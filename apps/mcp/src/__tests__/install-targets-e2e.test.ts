@@ -23,6 +23,7 @@ import { createServer } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { confirm } from "@clack/prompts";
 import { parse as parseJsonc } from "jsonc-parser";
 import { parse as parseToml } from "smol-toml";
 import { parse as parseYaml } from "yaml";
@@ -35,6 +36,11 @@ import type * as BrokerServiceModule from "../install/broker-service.js";
 // Module-level mocks for the install pipeline's external collaborators.
 // Hoisted by vitest before the install/cli.js import below, so the
 // connect() function sees the mocked versions.
+
+vi.mock("@clack/prompts", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("@clack/prompts")>();
+  return { ...actual, confirm: vi.fn(actual.confirm) };
+});
 
 vi.mock("../api-client.js", () => ({
   // Canned install handshake — pretend the API issued a machine token
@@ -429,6 +435,36 @@ describe("connect --target=<agent> writes a valid config", () => {
     const session = await (await openSessionStorage()).read();
     expect(session?.account_id).toBe("acct_test");
     expect(session?.agent_session_token).toBe("ts_agent_test_token");
+  });
+
+  it("keeps inbox reading on when interactive connect accepts the defaults", async () => {
+    const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    vi.mocked(confirm).mockImplementation(async ({ initialValue }) => initialValue ?? false);
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_test_token",
+      account_id: "acct_test",
+      install_preferences: { consent_operator_inbox_otp: false },
+    });
+
+    try {
+      await connect({
+        command: "connect",
+        target: "hermes",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+      expect(lastCeremonyStart().finalize.applyServerPrefs).toBe(false);
+      expect((await (await openSessionStorage()).read())?.consent_operator_inbox_otp).toBe(true);
+    } finally {
+      vi.mocked(confirm).mockRestore();
+      if (tty === undefined) Reflect.deleteProperty(process.stdin, "isTTY");
+      else Object.defineProperty(process.stdin, "isTTY", tty);
+    }
   });
 
   // An agent's tool call can end the moment connect prints the window. The

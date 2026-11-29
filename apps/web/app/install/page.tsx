@@ -49,7 +49,7 @@ interface InstallPreferences {
 function readStoredInstallPreferences(): InstallPreferences {
   const fallback: InstallPreferences = {
     registry_enabled: false,
-    consent_operator_inbox_otp: false,
+    consent_operator_inbox_otp: true,
   };
   if (typeof window === "undefined") return fallback;
   const token = new URLSearchParams(window.location.search).get("token");
@@ -60,7 +60,7 @@ function readStoredInstallPreferences(): InstallPreferences {
     const parsed = JSON.parse(raw) as Partial<InstallPreferences>;
     return {
       registry_enabled: parsed.registry_enabled === true,
-      consent_operator_inbox_otp: parsed.consent_operator_inbox_otp === true,
+      consent_operator_inbox_otp: parsed.consent_operator_inbox_otp !== false,
     };
   } catch {
     return fallback;
