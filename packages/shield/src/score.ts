@@ -95,8 +95,13 @@ function dist(a: { x: number; y: number }, b: { x: number; y: number }): number 
   return Math.hypot(b.x - a.x, b.y - a.y);
 }
 
-export function evaluateHardTells(protocol: ProtocolProbePayload): CheckFinding[] {
+export function evaluateHardTells(
+  protocol: ProtocolProbePayload,
+  userAgent?: string,
+): CheckFinding[] {
   const findings: CheckFinding[] = [];
+  const effectiveUa = userAgent ?? protocol.workerConsistency.main.userAgent ?? "";
+  const isChromiumUa = /Chrome\/|Chromium\/|Edg\//i.test(effectiveUa);
 
   // 1. CDP Runtime.enable serialization trap
   const trap = protocol.runtimeEnableTrap;
@@ -113,15 +118,20 @@ export function evaluateHardTells(protocol: ProtocolProbePayload): CheckFinding[
       : "No console/Error serialization side effect detected (load, mid-session, or submit)",
   });
 
-  // 2. navigator.webdriver
+  // 2. navigator.webdriver (also catches stealth plugins that delete Navigator.prototype.webdriver)
   const wd = protocol.webdriver;
+  const deletedProtoOnChrome = isChromiumUa && !wd.prototypeDescriptorExists;
   const wdFailed =
     wd.value === true ||
     wd.ownPropertyOnNavigator ||
+    deletedProtoOnChrome ||
     (wd.prototypeDescriptorExists && !wd.prototypeGetterNative);
   const wdReasons: string[] = [];
   if (wd.value === true) wdReasons.push("navigator.webdriver === true");
   if (wd.ownPropertyOnNavigator) wdReasons.push("webdriver defined as own property on navigator");
+  if (deletedProtoOnChrome) {
+    wdReasons.push("Navigator.prototype.webdriver descriptor missing/deleted on Chrome");
+  }
   if (wd.prototypeDescriptorExists && !wd.prototypeGetterNative) {
     wdReasons.push(
       `Navigator.prototype.webdriver getter is non-native (${wd.prototypeGetterSnippet ?? "missing"})`,
@@ -511,7 +521,12 @@ export function extractBehavioralSummary(
   const scrollDwells: number[] = [];
   for (let i = 0; i < scrolls.length; i++) {
     const s = scrolls[i]!;
-    if (!s.viaWheel && !s.viaScrollKey) programmaticScrolls += 1;
+    const authentic =
+      s.viaWheel ||
+      s.viaScrollKey ||
+      s.viaScrollbarDrag === true ||
+      s.viaFocusScroll === true;
+    if (!authentic) programmaticScrolls += 1;
     if (i > 0) {
       const dt = s.t - scrolls[i - 1]!.t;
       if (dt >= 0) scrollDwells.push(dt);
@@ -551,6 +566,10 @@ export function extractBehavioralSummary(
   };
 }
 
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(max, value));
+}
+
 export function evaluateBehavioralMetrics(
   behavioral: BehavioralTelemetryPayload,
   baseline?: HumanBaseline,
@@ -563,21 +582,45 @@ export function evaluateBehavioralMetrics(
   const metrics: BehavioralMetricResult[] = [];
   const ref = DEFAULT_HUMAN_REFERENCE;
 
-  // Derive adaptive thresholds if a human baseline is supplied
+  // Calibrate thresholds symmetrically from a clean human baseline when supplied,
+  // bounded within realistic human ranges so a baseline can tighten or relax checks.
+  const bm = baseline?.metrics;
+  const minCurvature =
+    bm?.pointerCurvatureMedian !== null && bm?.pointerCurvatureMedian !== undefined
+      ? round3(clamp(bm.pointerCurvatureMedian * 0.45, 0.008, 0.06))
+      : ref.minPointerCurvature;
+  const maxApproachDecel =
+    bm?.pointerApproachDecelRatio !== null && bm?.pointerApproachDecelRatio !== undefined
+      ? round3(clamp(bm.pointerApproachDecelRatio + 0.2, 0.65, 0.92))
+      : ref.maxApproachDecelRatio;
   const minHover =
-    baseline?.metrics.hoverToClickDwellMedianMs !== null &&
-    baseline?.metrics.hoverToClickDwellMedianMs !== undefined
-      ? Math.max(20, Math.min(ref.minHoverDwellMs, baseline.metrics.hoverToClickDwellMedianMs * 0.5))
+    bm?.hoverToClickDwellMedianMs !== null && bm?.hoverToClickDwellMedianMs !== undefined
+      ? round2(clamp(bm.hoverToClickDwellMedianMs * 0.5, 25, 180))
       : ref.minHoverDwellMs;
   const minClickHold =
-    baseline?.metrics.clickHoldMedianMs !== null &&
-    baseline?.metrics.clickHoldMedianMs !== undefined
-      ? Math.max(20, Math.min(ref.minClickHoldMs, baseline.metrics.clickHoldMedianMs * 0.5))
+    bm?.clickHoldMedianMs !== null && bm?.clickHoldMedianMs !== undefined
+      ? round2(clamp(bm.clickHoldMedianMs * 0.55, 25, 110))
       : ref.minClickHoldMs;
+  const minFlightMean =
+    bm?.keyFlightMeanMs !== null && bm?.keyFlightMeanMs !== undefined
+      ? round2(clamp(bm.keyFlightMeanMs * 0.5, 40, 140))
+      : ref.minKeyFlightMeanMs;
   const minFlightCv =
-    baseline?.metrics.keyFlightCv !== null && baseline?.metrics.keyFlightCv !== undefined
-      ? Math.max(0.12, Math.min(ref.minKeyFlightCv, baseline.metrics.keyFlightCv * 0.6))
+    bm?.keyFlightCv !== null && bm?.keyFlightCv !== undefined
+      ? round3(clamp(bm.keyFlightCv * 0.65, 0.14, 0.35))
       : ref.minKeyFlightCv;
+  const minKeyHold =
+    bm?.keyHoldMedianMs !== null && bm?.keyHoldMedianMs !== undefined
+      ? round2(clamp(bm.keyHoldMedianMs * 0.55, 25, 100))
+      : ref.minKeyHoldMs;
+  const minLoadLatency =
+    bm?.loadToFirstActionMs !== null && bm?.loadToFirstActionMs !== undefined
+      ? round2(clamp(bm.loadToFirstActionMs * 0.35, 200, 1200))
+      : ref.minLoadToFirstActionMs;
+  const maxProgScroll =
+    bm?.programmaticScrollRatio !== null && bm?.programmaticScrollRatio !== undefined
+      ? round3(clamp(bm.programmaticScrollRatio + 0.15, 0.15, 0.4))
+      : ref.maxProgrammaticScrollRatio;
 
   // 1. Pointer teleport ratio (max penalty 18)
   {
@@ -626,7 +669,7 @@ export function evaluateBehavioralMetrics(
       severity = "fail";
       penalty = 10;
       evidence = `Dead-straight linear paths (median curvature=${v})`;
-    } else if (v < ref.minPointerCurvature) {
+    } else if (v < minCurvature) {
       severity = "warn";
       penalty = 4;
       evidence = `Very low path curvature (median=${v})`;
@@ -638,7 +681,7 @@ export function evaluateBehavioralMetrics(
       label: "Pointer path curvature",
       value: v,
       unit: "ratio",
-      referenceRange: `>= ${ref.minPointerCurvature}`,
+      referenceRange: `>= ${minCurvature}`,
       severity,
       penalty,
       evidence,
@@ -661,7 +704,7 @@ export function evaluateBehavioralMetrics(
       severity = "fail";
       penalty = 10;
       evidence = `No terminal deceleration before target (end/mid velocity=${v}; uniform stepping)`;
-    } else if (v > ref.maxApproachDecelRatio) {
+    } else if (v > maxApproachDecel) {
       severity = "warn";
       penalty = 5;
       evidence = `Weak terminal deceleration (end/mid velocity=${v})`;
@@ -673,7 +716,7 @@ export function evaluateBehavioralMetrics(
       label: "Approach deceleration (Fitts)",
       value: v,
       unit: "ratio",
-      referenceRange: `<= ${ref.maxApproachDecelRatio}`,
+      referenceRange: `<= ${maxApproachDecel}`,
       severity,
       penalty,
       evidence,
@@ -760,7 +803,7 @@ export function evaluateBehavioralMetrics(
         severity = "fail";
         penalty = 15;
         evidence = `Metronomic/robotic typing rhythm (within-field CV=${cv}, mean=${meanMs}ms)`;
-      } else if (cv < minFlightCv || meanMs < ref.minKeyFlightMeanMs) {
+      } else if (cv < minFlightCv || meanMs < minFlightMean) {
         severity = "warn";
         penalty = 8;
         evidence = `Low typing cadence variance or fast speed (within-field CV=${cv}, mean=${meanMs}ms)`;
@@ -773,7 +816,7 @@ export function evaluateBehavioralMetrics(
       label: "Keystroke flight variance (CV)",
       value: cv,
       unit: "cv",
-      referenceRange: `>= ${round3(minFlightCv)} (mean >= ${ref.minKeyFlightMeanMs}ms)`,
+      referenceRange: `>= ${round3(minFlightCv)} (mean >= ${minFlightMean}ms)`,
       severity,
       penalty,
       evidence,
@@ -791,7 +834,7 @@ export function evaluateBehavioralMetrics(
         severity = "fail";
         penalty = 10;
         evidence = `Synthetic instant key release (median key hold=${v}ms, CV=${summary.keyHoldCv ?? "n/a"})`;
-      } else if (v < ref.minKeyHoldMs) {
+      } else if (v < minKeyHold) {
         severity = "warn";
         penalty = 5;
         evidence = `Short key hold duration (median=${v}ms, CV=${summary.keyHoldCv ?? "n/a"})`;
@@ -808,7 +851,7 @@ export function evaluateBehavioralMetrics(
       label: "Keystroke hold duration",
       value: v,
       unit: "ms",
-      referenceRange: `>= ${ref.minKeyHoldMs}ms`,
+      referenceRange: `>= ${minKeyHold}ms`,
       severity,
       penalty,
       evidence,
@@ -863,7 +906,7 @@ export function evaluateBehavioralMetrics(
         severity = "fail";
         penalty = 5;
         evidence = `Inhumanly fast reaction after load (${v}ms)`;
-      } else if (v < ref.minLoadToFirstActionMs) {
+      } else if (v < minLoadLatency) {
         severity = "warn";
         penalty = 2;
         evidence = `Fast reaction after load (${v}ms)`;
@@ -876,7 +919,7 @@ export function evaluateBehavioralMetrics(
       label: "Load-to-first-action latency",
       value: v,
       unit: "ms",
-      referenceRange: `>= ${ref.minLoadToFirstActionMs}ms`,
+      referenceRange: `>= ${minLoadLatency}ms`,
       severity,
       penalty,
       evidence,
@@ -896,12 +939,12 @@ export function evaluateBehavioralMetrics(
         const dwellLabel =
           summary.scrollDwellMedianMs !== null ? `${summary.scrollDwellMedianMs}ms` : "n/a";
         evidence = `${Math.round(v * 100)}% programmatic scrolls without wheel/key input (dwell=${dwellLabel})`;
-      } else if (v > ref.maxProgrammaticScrollRatio) {
+      } else if (v > maxProgScroll) {
         severity = "warn";
         penalty = 4;
         evidence = `${Math.round(v * 100)}% programmatic scroll events`;
       } else {
-        evidence = `Wheel/keyboard-driven scrolling (${Math.round(v * 100)}% programmatic)`;
+        evidence = `Authentic human scrolling (${Math.round(v * 100)}% programmatic)`;
       }
     }
     metrics.push({
@@ -909,7 +952,37 @@ export function evaluateBehavioralMetrics(
       label: "Scroll authenticity (wheel vs JS)",
       value: v,
       unit: "ratio",
-      referenceRange: `<= ${ref.maxProgrammaticScrollRatio}`,
+      referenceRange: `<= ${maxProgScroll}`,
+      severity,
+      penalty,
+      evidence,
+    });
+  }
+
+  // 11. Same-origin iframe verification coverage & authenticity
+  {
+    const iframe = behavioral.iframeInteraction;
+    const iframeClicks = behavioral.pointerClicks.filter((c) => c.inIframe);
+    let severity: CheckSeverity = "pass";
+    let penalty = 0;
+    let evidence: string;
+    if (!iframe.attempted) {
+      severity = "warn";
+      penalty = 0;
+      evidence = "Same-origin iframe verification step was skipped (not attempted)";
+    } else if (iframe.pointerTrusted === false || iframe.keyTrusted === false) {
+      severity = "fail";
+      penalty = 6;
+      evidence = `Untrusted iframe event(s): pointerTrusted=${String(iframe.pointerTrusted)}, keyTrusted=${String(iframe.keyTrusted)}`;
+    } else {
+      evidence = `Completed (${iframe.typedLength} chars, clicked=${iframe.clicked}, capturedClicks=${iframeClicks.length})`;
+    }
+    metrics.push({
+      id: "iframe-interaction",
+      label: "Same-origin iframe interaction",
+      value: iframe.attempted ? 1 : 0,
+      unit: "flag",
+      referenceRange: "attempted",
       severity,
       penalty,
       evidence,
@@ -975,7 +1048,10 @@ export function scoreSubmission(
     baseline?: HumanBaseline | undefined;
   },
 ): ScorecardResult {
-  const hardTells = evaluateHardTells(submission.protocol);
+  const hardTells = evaluateHardTells(
+    submission.protocol,
+    submission.environment.browserSurface.userAgent,
+  );
   const environmentFlags = evaluateEnvironmentFlags(
     submission.environment,
     options.hostContext,
@@ -1046,7 +1122,10 @@ export function extractHumanBaseline(
   submission: ProbeSubmission,
   hostContext: HostContext,
 ): HumanBaseline {
-  const hardTells = evaluateHardTells(submission.protocol);
+  const hardTells = evaluateHardTells(
+    submission.protocol,
+    submission.environment.browserSurface.userAgent,
+  );
   const hardTellsPassed =
     hardTells.every((h) => h.severity !== "fail") &&
     !submission.environment.browserSurface.headlessUa;
@@ -1086,11 +1165,19 @@ export async function saveHumanBaseline(
   await writeFile(filePath, `${JSON.stringify(baseline, null, 2)}\n`, "utf8");
 }
 
-export async function loadHumanBaseline(filePath: string): Promise<HumanBaseline> {
+export async function loadHumanBaseline(
+  filePath: string,
+  options: { allowTainted?: boolean } = {},
+): Promise<HumanBaseline> {
   const raw = await readFile(filePath, "utf8");
   const parsed = JSON.parse(raw) as Partial<HumanBaseline>;
   if (parsed.version !== 1 || typeof parsed.metrics !== "object" || parsed.metrics === null) {
     throw new Error(`Invalid human baseline JSON at ${filePath}`);
+  }
+  if (parsed.hardTellsPassed !== true && options.allowTainted !== true) {
+    throw new Error(
+      `Refusing to load tainted baseline at ${filePath}: hardTellsPassed=${String(parsed.hardTellsPassed)} (recorded with automation or DevTools tells active). Re-capture in stock Chrome without DevTools open.`,
+    );
   }
   return parsed as HumanBaseline;
 }

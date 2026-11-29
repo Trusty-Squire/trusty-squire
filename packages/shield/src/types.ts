@@ -179,6 +179,8 @@ export interface ScrollEventSample {
   deltaY: number;
   viaWheel: boolean;
   viaScrollKey: boolean;
+  viaScrollbarDrag?: boolean | undefined;
+  viaFocusScroll?: boolean | undefined;
   wheelTrusted: boolean | null;
 }
 

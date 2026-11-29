@@ -78,6 +78,12 @@ export function renderIframeHtml(): string {
       var input = document.getElementById("iframe-code");
       var button = document.getElementById("iframe-confirm");
       var status = document.getElementById("iframe-status");
+      var slotMap = Object.create(null);
+      var slotSeq = 0;
+      var prevLen = 0;
+      var lastEraseTs = -1e9;
+      var lastKeydownTs = -1e9;
+      var activeDown = null;
       var state = {
         attempted: false,
         focused: false,
@@ -86,9 +92,23 @@ export function renderIframeHtml(): string {
         pointerTrusted: null,
         keyTrusted: null
       };
-      function emit() {
+      function absNow() {
+        return performance.timeOrigin + performance.now();
+      }
+      function slotFor(code) {
+        var k = String(code || "unknown");
+        if (!slotMap[k]) {
+          slotSeq += 1;
+          slotMap[k] = "fk" + String(slotSeq);
+        }
+        return slotMap[k];
+      }
+      function emit(extra) {
         try {
-          window.parent.postMessage({ type: "shield-iframe-telemetry", payload: state }, window.location.origin);
+          window.parent.postMessage(
+            Object.assign({ type: "shield-iframe-telemetry", payload: state }, extra || {}),
+            window.location.origin
+          );
         } catch (_) {}
       }
       input.addEventListener("focus", function () {
@@ -97,19 +117,84 @@ export function renderIframeHtml(): string {
         emit();
       });
       input.addEventListener("keydown", function (ev) {
+        var now = performance.now();
         state.attempted = true;
+        lastKeydownTs = now;
+        var isErase = ev.key === "Backspace" || ev.key === "Delete";
+        var isSelectAll = (ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "a";
+        if (isErase || isSelectAll) lastEraseTs = now;
         state.keyTrusted = state.keyTrusted === null ? Boolean(ev.isTrusted) : (state.keyTrusted && Boolean(ev.isTrusted));
-        emit();
+        emit({
+          keyEvent: {
+            type: "keydown",
+            slot: slotFor(ev.code),
+            absT: absNow(),
+            isTrusted: Boolean(ev.isTrusted),
+            targetId: "iframe-code",
+            isEraseKey: isErase,
+            isSelectAll: isSelectAll
+          }
+        });
       });
-      input.addEventListener("input", function () {
+      input.addEventListener("keyup", function (ev) {
+        var isErase = ev.key === "Backspace" || ev.key === "Delete";
+        var isSelectAll = (ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "a";
+        emit({
+          keyEvent: {
+            type: "keyup",
+            slot: slotFor(ev.code),
+            absT: absNow(),
+            isTrusted: Boolean(ev.isTrusted),
+            targetId: "iframe-code",
+            isEraseKey: isErase,
+            isSelectAll: isSelectAll
+          }
+        });
+      });
+      input.addEventListener("input", function (ev) {
+        var now = performance.now();
         state.attempted = true;
-        state.typedLength = input.value.length;
-        emit();
+        var nextLen = input.value.length;
+        var pLen = prevLen;
+        prevLen = nextLen;
+        state.typedLength = nextLen;
+        emit({
+          inputEvent: {
+            absT: absNow(),
+            targetId: "iframe-code",
+            inputType: typeof ev.inputType === "string" ? ev.inputType : null,
+            isTrusted: Boolean(ev.isTrusted),
+            valueLength: nextLen,
+            prevValueLength: pLen,
+            clearedToEmpty: nextLen === 0 && (pLen > 0 || ev.inputType === "insertReplacementText" || ev.inputType === null),
+            hadRecentEraseKey: now - lastEraseTs <= 350,
+            hadRecentKeydown: now - lastKeydownTs <= 350
+          }
+        });
       });
       button.addEventListener("pointerdown", function (ev) {
         state.attempted = true;
         state.pointerTrusted = state.pointerTrusted === null ? Boolean(ev.isTrusted) : (state.pointerTrusted && Boolean(ev.isTrusted));
+        activeDown = {
+          absDown: absNow(),
+          absUp: null,
+          x: Math.round(ev.clientX * 10) / 10,
+          y: Math.round(ev.clientY * 10) / 10,
+          targetTag: "button",
+          targetId: "iframe-confirm",
+          isTrustedDown: Boolean(ev.isTrusted),
+          isTrustedUp: null,
+          inIframe: true
+        };
         emit();
+      });
+      button.addEventListener("pointerup", function (ev) {
+        if (activeDown && activeDown.absUp === null) {
+          activeDown.absUp = absNow();
+          activeDown.isTrustedUp = Boolean(ev.isTrusted);
+          emit({ clickEvent: activeDown });
+          activeDown = null;
+        }
       });
       button.addEventListener("click", function (ev) {
         state.attempted = true;
@@ -118,7 +203,14 @@ export function renderIframeHtml(): string {
           state.pointerTrusted = Boolean(ev.isTrusted);
         }
         status.textContent = "Verified (" + String(input.value.length) + " chars)";
-        emit();
+        if (activeDown) {
+          activeDown.absUp = absNow();
+          activeDown.isTrustedUp = Boolean(ev.isTrusted);
+          emit({ clickEvent: activeDown });
+          activeDown = null;
+        } else {
+          emit();
+        }
       });
     })();
   </script>
@@ -797,6 +889,10 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
       var lastWheelTs = -1e9;
       var lastWheelTrusted = null;
       var lastScrollKeyTs = -1e9;
+      var lastAuthenticScrollTs = -1e9;
+      var lastTouchTs = -1e9;
+      var lastTabOrFocusTs = -1e9;
+      var scrollbarDragActive = false;
       var lastProgrammaticScrollTs = -1e9;
       var programmaticScrollJumps = 0;
       var scrollBeforePointerCount = 0;
@@ -844,6 +940,9 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
       document.addEventListener("pointerdown", function (ev) {
         var t = performance.now();
         markAction(t);
+        if (ev.clientX >= window.innerWidth - 24) {
+          scrollbarDragActive = true;
+        }
         if (t - lastProgrammaticScrollTs <= 250 && t - lastWheelTs > 250) {
           scrollBeforePointerCount += 1;
         }
@@ -863,12 +962,16 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
       }, true);
 
       document.addEventListener("pointerup", function (ev) {
+        scrollbarDragActive = false;
         var t = performance.now();
         if (activeDown && activeDown.tUp === null) {
           activeDown.tUp = Math.round(t * 100) / 100;
           activeDown.isTrustedUp = Boolean(ev.isTrusted);
         }
       }, true);
+
+      window.addEventListener("touchstart", function () { lastTouchTs = performance.now(); }, { passive: true, capture: true });
+      window.addEventListener("touchmove", function () { lastTouchTs = performance.now(); }, { passive: true, capture: true });
 
       var SCROLL_KEYS = new Set(["ArrowDown", "ArrowUp", "PageDown", "PageUp", "Space", "Home", "End"]);
 
@@ -879,8 +982,15 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
         var isErase = ev.key === "Backspace" || ev.key === "Delete";
         var isSelectAll = (ev.ctrlKey || ev.metaKey) && String(ev.key || "").toLowerCase() === "a";
         if (isErase || isSelectAll) lastEraseKeyTs = t;
-        if (SCROLL_KEYS.has(ev.code)) lastScrollKeyTs = t;
         var target = ev.target instanceof Element ? ev.target : null;
+        var targetTag = target ? target.tagName.toUpperCase() : "";
+        var isFormControl =
+          targetTag === "INPUT" ||
+          targetTag === "TEXTAREA" ||
+          targetTag === "SELECT" ||
+          Boolean(target && target.isContentEditable);
+        if (SCROLL_KEYS.has(ev.code) && !isFormControl) lastScrollKeyTs = t;
+        if (ev.key === "Tab") lastTabOrFocusTs = t;
         if (keyEvents.length < MAX_KEYS) {
           keyEvents.push({
             type: "keydown",
@@ -949,9 +1059,18 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
         var delta = curY - lastScrollY;
         lastScrollY = curY;
         if (delta === 0) return;
-        var viaWheel = t - lastWheelTs <= 250;
-        var viaScrollKey = t - lastScrollKeyTs <= 250;
-        if (!viaWheel && !viaScrollKey) {
+        // Recognize smooth-scroll/momentum tails (up to 700ms after wheel/key or
+        // chained within 300ms of an authentic scroll frame), scrollbar/touch drags,
+        // and Tab/focus-driven scroll-into-view without masking JS scrollBy() jumps.
+        var inSmoothTail = t - lastAuthenticScrollTs <= 300;
+        var viaWheel = t - lastWheelTs <= 700 || (inSmoothTail && t - lastWheelTs <= 1500);
+        var viaScrollKey = t - lastScrollKeyTs <= 700 || (inSmoothTail && t - lastScrollKeyTs <= 1500);
+        var viaScrollbarDrag = scrollbarDragActive || t - lastTouchTs <= 700;
+        var viaFocusScroll = t - lastTabOrFocusTs <= 350;
+        var authentic = viaWheel || viaScrollKey || viaScrollbarDrag || viaFocusScroll;
+        if (authentic) {
+          lastAuthenticScrollTs = t;
+        } else {
           programmaticScrollJumps += 1;
           lastProgrammaticScrollTs = t;
         }
@@ -962,6 +1081,8 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
             deltaY: Math.round(delta),
             viaWheel: viaWheel,
             viaScrollKey: viaScrollKey,
+            viaScrollbarDrag: viaScrollbarDrag,
+            viaFocusScroll: viaFocusScroll,
             wheelTrusted: viaWheel ? lastWheelTrusted : null
           });
         }
@@ -991,8 +1112,57 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
 
       window.addEventListener("message", function (ev) {
         if (ev.origin !== window.location.origin) return;
-        if (ev.data && ev.data.type === "shield-iframe-telemetry" && ev.data.payload) {
-          iframeInteraction = ev.data.payload;
+        if (ev.data && ev.data.type === "shield-iframe-telemetry") {
+          if (ev.data.payload) {
+            iframeInteraction = ev.data.payload;
+          }
+          if (ev.data.keyEvent && keyEvents.length < MAX_KEYS) {
+            var ke = ev.data.keyEvent;
+            var relT = Math.max(0, Math.round((ke.absT - performance.timeOrigin) * 100) / 100);
+            markAction(relT);
+            keyEvents.push({
+              type: ke.type,
+              slot: ke.slot,
+              t: relT,
+              isTrusted: Boolean(ke.isTrusted),
+              targetId: ke.targetId || "iframe-code",
+              isEraseKey: Boolean(ke.isEraseKey),
+              isSelectAll: Boolean(ke.isSelectAll)
+            });
+          }
+          if (ev.data.inputEvent) {
+            var ie = ev.data.inputEvent;
+            var relInT = Math.max(0, Math.round((ie.absT - performance.timeOrigin) * 100) / 100);
+            markAction(relInT);
+            inputEvents.push({
+              t: relInT,
+              targetId: ie.targetId || "iframe-code",
+              inputType: ie.inputType,
+              isTrusted: Boolean(ie.isTrusted),
+              valueLength: ie.valueLength,
+              prevValueLength: ie.prevValueLength,
+              clearedToEmpty: Boolean(ie.clearedToEmpty),
+              hadRecentEraseKey: Boolean(ie.hadRecentEraseKey),
+              hadRecentKeydown: Boolean(ie.hadRecentKeydown)
+            });
+          }
+          if (ev.data.clickEvent) {
+            var ce = ev.data.clickEvent;
+            var relDown = Math.max(0, Math.round((ce.absDown - performance.timeOrigin) * 100) / 100);
+            var relUp = ce.absUp === null ? null : Math.max(0, Math.round((ce.absUp - performance.timeOrigin) * 100) / 100);
+            markAction(relDown);
+            pointerClicks.push({
+              tDown: relDown,
+              tUp: relUp,
+              x: ce.x,
+              y: ce.y,
+              targetTag: ce.targetTag || "button",
+              targetId: ce.targetId || "iframe-confirm",
+              isTrustedDown: Boolean(ce.isTrustedDown),
+              isTrustedUp: ce.isTrustedUp === null ? null : Boolean(ce.isTrustedUp),
+              inIframe: true
+            });
+          }
         }
       });
 

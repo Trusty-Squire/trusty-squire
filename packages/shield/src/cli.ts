@@ -205,11 +205,21 @@ export async function runCli(argv: readonly string[]): Promise<number> {
   if (args.baselinePath !== null) {
     resolvedBaselinePath = resolve(args.baselinePath);
     baseline = await loadHumanBaseline(resolvedBaselinePath);
+    process.stderr.write(`[shield] loaded human baseline from ${resolvedBaselinePath}\n`);
   } else {
     const defaultPath = resolve(DEFAULT_BASELINE_FILENAME);
     if (await fileExists(defaultPath)) {
-      resolvedBaselinePath = defaultPath;
-      baseline = await loadHumanBaseline(defaultPath);
+      try {
+        baseline = await loadHumanBaseline(defaultPath);
+        resolvedBaselinePath = defaultPath;
+        process.stderr.write(
+          `[shield] auto-loaded human baseline from ${defaultPath}\n`,
+        );
+      } catch (err) {
+        process.stderr.write(
+          `[shield] warning: ignoring invalid/tainted auto-discovered baseline at ${defaultPath}: ${err instanceof Error ? err.message : String(err)}\n`,
+        );
+      }
     }
   }
 

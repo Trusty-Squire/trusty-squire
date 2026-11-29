@@ -430,6 +430,24 @@ describe("shield hard-tell evaluator", () => {
     expect(trapFinding?.evidence).toContain("mid-session");
     expect(trapFinding?.evidence).toContain("post-interaction");
   });
+
+  it("fails when Navigator.prototype.webdriver is deleted on Chrome (stealth bypass)", () => {
+    const deleted = buildCleanSubmission();
+    deleted.protocol.webdriver = {
+      value: undefined,
+      ownPropertyOnNavigator: false,
+      prototypeDescriptorExists: false,
+      prototypeGetterNative: false,
+      prototypeGetterSnippet: null,
+    };
+    const findings = evaluateHardTells(
+      deleted.protocol,
+      deleted.environment.browserSurface.userAgent,
+    );
+    const wd = findings.find((f) => f.id === "navigator-webdriver");
+    expect(wd?.severity).toBe("fail");
+    expect(wd?.evidence).toContain("missing/deleted on Chrome");
+  });
 });
 
 describe("shield environment & observation evaluators", () => {
@@ -534,6 +552,37 @@ describe("shield behavioral scorer", () => {
     expect(flightMetric?.severity).toBe("fail");
     expect(holdMetric?.severity).toBe("fail");
   });
+
+  it("warns when iframe verification is skipped and treats scrollbar/focus scrolls as authentic", () => {
+    const beh = buildHumanLikeBehavioral();
+    beh.iframeInteraction.attempted = false;
+    beh.scrollEvents = [
+      {
+        t: 3100,
+        scrollY: 180,
+        deltaY: 180,
+        viaWheel: false,
+        viaScrollKey: false,
+        viaScrollbarDrag: true,
+        viaFocusScroll: false,
+        wheelTrusted: null,
+      },
+      {
+        t: 3500,
+        scrollY: 360,
+        deltaY: 180,
+        viaWheel: false,
+        viaScrollKey: false,
+        viaScrollbarDrag: false,
+        viaFocusScroll: true,
+        wheelTrusted: null,
+      },
+    ];
+    const result = evaluateBehavioralMetrics(beh);
+    expect(result.metrics.find((m) => m.id === "iframe-interaction")?.severity).toBe("warn");
+    expect(result.summary.programmaticScrollRatio).toBe(0);
+    expect(result.metrics.find((m) => m.id === "scroll-authenticity")?.severity).toBe("pass");
+  });
 });
 
 describe("human baseline extraction & persistence", () => {
@@ -554,13 +603,31 @@ describe("human baseline extraction & persistence", () => {
       expect(loaded.hardTellsPassed).toBe(true);
       expect(loaded.metrics.clickHoldMedianMs).toBeGreaterThan(50);
 
-      // Using the loaded baseline works end-to-end in scoreSubmission
+      // Using the loaded baseline works end-to-end in scoreSubmission and tightens click hold above default
       const sc = scoreSubmission(sub, {
         hostContext: makeHostContext({ runnerName: "compared" }),
         baseline: loaded,
       });
       expect(sc.baselineSource).toBe("human-baseline");
       expect(sc.verdict).toBe("clean");
+      const clickHoldMetric = sc.behavioralMetrics.find((m) => m.id === "click-hold-duration");
+      expect(clickHoldMetric?.referenceRange).toContain("45.1ms");
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("refuses to load a tainted baseline recorded with failed hard tells", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "shield-tainted-baseline-"));
+    try {
+      const filePath = join(dir, "tainted.json");
+      const sub = buildCleanSubmission();
+      sub.protocol.webdriver.value = true;
+      const tainted = extractHumanBaseline(sub, makeHostContext({ runnerName: "bot" }));
+      expect(tainted.hardTellsPassed).toBe(false);
+      await saveHumanBaseline(filePath, tainted);
+
+      await expect(loadHumanBaseline(filePath)).rejects.toThrow(/tainted baseline/);
     } finally {
       await rm(dir, { recursive: true, force: true });
     }

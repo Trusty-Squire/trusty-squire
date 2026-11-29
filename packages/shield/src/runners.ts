@@ -239,6 +239,10 @@ export async function runSquireTarget(
           selector: "#iframe-confirm",
           method: "click",
         });
+      } else {
+        process.stderr.write(
+          `[shield] warning: ${runnerName} could not locate /iframe.html target in observation; skipping iframe verification step\n`,
+        );
       }
 
       await controller!.click({

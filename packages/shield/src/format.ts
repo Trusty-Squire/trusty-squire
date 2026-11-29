@@ -21,6 +21,7 @@ function formatMetricValue(value: number | null, unit: string): string {
   if (unit === "ms") return `${value}ms`;
   if (unit === "ratio") return `${Math.round(value * 100)}%`;
   if (unit === "cv") return value.toFixed(3);
+  if (unit === "flag") return value > 0 ? "yes" : "skipped";
   return String(value);
 }
 
