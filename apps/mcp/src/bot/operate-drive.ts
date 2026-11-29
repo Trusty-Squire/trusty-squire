@@ -122,6 +122,7 @@ import type { CaptchaSolveResult } from "./captcha.js";
 import {
   displayedTexts,
   extractCredentials,
+  type DisplayedTexts,
   copySourceClick,
   storableCredentials,
   type ExtractResult,
@@ -4135,8 +4136,10 @@ export function buildDriveQuestions(
           name === "SCROLL_target" ? 4 : name === DRIVE_VALUE_QUESTION ? 2 : 1,
         ),
   );
+  // Phrases cut from the goal are not supplied values: given priority, a long
+  // goal beside one free-text box left the page's own buttons a single choice.
   const valueShares = choices.map(([name, question], index) =>
-    name.startsWith("form_value_") || name === DRIVE_VALUE_QUESTION
+    name.startsWith("form_value_")
       ? sizes[index]!
       : name === "TYPE_TEXT_target"
         ? Object.keys(question.criteria).filter((slug) => valueFieldSlugs.has(slug)).length
@@ -4188,6 +4191,39 @@ export function buildDriveQuestions(
     }
   }
   return questions;
+}
+
+/** Offer the page's displayed values so the model can point at the key the goal stores. */
+function keyDisplayQuestion(shown: DisplayedTexts): JevQuestion {
+  const criteria: Record<string, string> = {
+    [DRIVE_FIXED_NONE]: "no displayed text is the complete value",
+    ...Object.fromEntries(shown.previews.map((preview, index) => [`text_${index + 1}`, preview])),
+  };
+  return {
+    type: "choice",
+    instructions:
+      "Which displayed text is the complete value of the API key, token, or secret the goal asks to store? Choose none when no such value is shown in full; a masked or partial value does not count.",
+    criteria,
+  };
+}
+
+/** The pointed element's current text, when the model pointed at one confidently. */
+async function pointedKeyValue(
+  shown: DisplayedTexts,
+  question: JevQuestion,
+  answer: JevAnswer | undefined,
+): Promise<string | null> {
+  const criteria = question.type === "choice" ? question.criteria : {};
+  const choice = answer?.choice;
+  if (
+    validateChoiceReason(criteria, answer) !== undefined ||
+    choice === undefined ||
+    choice === DRIVE_FIXED_NONE ||
+    confidenceOf(answer) < DRIVE_CONFIDENCE_THRESHOLD
+  ) {
+    return null;
+  }
+  return await shown.read(Number(choice.slice("text_".length)) - 1);
 }
 
 export function confidenceOf(answer: JevAnswer | undefined): number {
@@ -6670,10 +6706,7 @@ async function driveLoop(input: {
     if (shown === null) return null;
     try {
       if (shown.previews.length === 0) return null;
-      const criteria: Record<string, string> = Object.fromEntries(
-        shown.previews.map((preview, index) => [`text_${index + 1}`, preview]),
-      );
-      criteria[DRIVE_FIXED_NONE] = "no displayed text is the complete value";
+      const question = keyDisplayQuestion(shown);
       const jev = await ask(
         {
           goal: drive.goal,
@@ -6683,27 +6716,14 @@ async function driveLoop(input: {
             text: composeDrivePageText(observationNoticeTexts(observation), observation.dom ?? ""),
           },
         },
-        {
-          [DRIVE_KEY_DISPLAY_QUESTION]: {
-            type: "choice",
-            instructions:
-              "Which displayed text is the complete value of the API key, token, or secret this goal just created or revealed? Choose none when no such value is shown in full; a masked, partial, or previously existing value does not count.",
-            criteria,
-          },
-        },
+        { [DRIVE_KEY_DISPLAY_QUESTION]: question },
       );
       if (!("result" in jev)) return jev;
-      const answer = jev.result.answers[DRIVE_KEY_DISPLAY_QUESTION];
-      const choice = answer?.choice;
-      if (
-        validateChoiceReason(criteria, answer) !== undefined ||
-        choice === undefined ||
-        choice === DRIVE_FIXED_NONE ||
-        confidenceOf(answer) < DRIVE_CONFIDENCE_THRESHOLD
-      ) {
-        return null;
-      }
-      const value = await shown.read(Number(choice.slice("text_".length)) - 1);
+      const value = await pointedKeyValue(
+        shown,
+        question,
+        jev.result.answers[DRIVE_KEY_DISPLAY_QUESTION],
+      );
       if (value === null) return null;
       drive.history.push("model pointed at the revealed key");
       return { session_id: sessionId, url: page.url(), credentials: { api_key: value } };
@@ -8734,8 +8754,43 @@ async function driveLoop(input: {
           : { dispatchFailure: drive.lastDispatchFailure }),
         ...(drive.facts.card_ref === undefined ? {} : { cardRef: drive.facts.card_ref }),
       });
+    // With a store destination, the model may point at the key on any step.
+    const shownKeys =
+      context?.persistCredentials !== undefined && session.browser.page !== null
+        ? await displayedTexts(session.browser.page).catch(() => null)
+        : null;
+    if (shownKeys !== null && shownKeys.previews.length > 0) {
+      questions[DRIVE_KEY_DISPLAY_QUESTION] = keyDisplayQuestion(shownKeys);
+    }
     const jev = await ask(state, questions);
-    if (!("result" in jev)) return jev;
+    if (!("result" in jev)) {
+      await shownKeys?.dispose();
+      return jev;
+    }
+    const pointedKey =
+      shownKeys === null || questions[DRIVE_KEY_DISPLAY_QUESTION] === undefined
+        ? null
+        : await pointedKeyValue(
+            shownKeys,
+            questions[DRIVE_KEY_DISPLAY_QUESTION],
+            jev.result.answers[DRIVE_KEY_DISPLAY_QUESTION],
+          );
+    await shownKeys?.dispose();
+    delete questions[DRIVE_KEY_DISPLAY_QUESTION];
+    if (pointedKey !== null && context?.persistCredentials !== undefined) {
+      const page = session.browser.page;
+      const stored = await context
+        .persistCredentials({
+          session_id: sessionId,
+          url: page?.url() ?? observation.url,
+          credentials: { api_key: pointedKey },
+        })
+        .catch(() => null);
+      if (stored !== null) {
+        drive.history.push("model pointed at the revealed key; stored");
+        return finish("complete", { storedCredential: stored });
+      }
+    }
     decideAfterPreActChange = false;
     const dispatchStarted = Date.now();
     let answers = jev.result.answers;

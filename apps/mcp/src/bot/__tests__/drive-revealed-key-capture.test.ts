@@ -324,10 +324,10 @@ describe("a key shown as plain text with no Copy control", () => {
     );
     expect(result).toMatchObject({ status: "complete", stored_credential: STORED });
     // The model is offered every displayed value, but never a long value in full.
-    expect(pointedQuestions).toHaveLength(1);
-    expect(Object.values(pointedQuestions[0]!).some((text) => text.includes("INVITE-7Q2X"))).toBe(
-      true,
-    );
+    expect(pointedQuestions.length).toBeGreaterThan(0);
+    expect(
+      Object.values(pointedQuestions.at(-1)!).some((text) => text.includes("INVITE-7Q2X")),
+    ).toBe(true);
     expect(JSON.stringify(pointedQuestions)).not.toContain(key);
   }, 20_000);
 

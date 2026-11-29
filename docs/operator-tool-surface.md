@@ -437,11 +437,12 @@ The drive considers up to 250 candidates and caps each decision batch at 128
 total choice criteria, including operation and goal-value choices. The allocator
 first reserves all operation and email-code choices, plus a minimum share for
 each remaining question (including a usable goal-value choice alongside `none`
-when available). It then prioritizes form-value and goal-value choices and their
-eligible text targets before distributing the remaining budget in question order.
-Long click lists therefore yield space to supplied values and the fields that
-can receive them; value choices can still be truncated if those shares exhaust
-the budget. Truncation is disclosed in the question instructions; retained
+when available). It then prioritizes form-value choices and their eligible text
+targets before distributing the remaining budget in question order. Long click
+lists therefore yield space to supplied values and the fields that can receive
+them; value choices can still be truncated if those shares exhaust the budget.
+Phrases cut from the goal get no such priority, so a long goal beside a
+free-text field cannot crowd out the page's own controls. Truncation is disclosed in the question instructions; retained
 dropdown choices with omitted siblings carry `options_elided` in planner state.
 Omitted choices cannot be selected in that batch. Regression coverage lives in
 [`drive-fact-budget.test.ts`](../apps/mcp/src/bot/__tests__/drive-fact-budget.test.ts).
@@ -706,12 +707,14 @@ dispatched Copy click rearms capture even when that page state was already
 attempted.
 
 DONE also attempts extraction and requires successful storage if a credential
-is extracted. When no Copy source yields a value and a destination is set, the
-drive asks the model which displayed text is the complete value of the key the
-goal created or revealed. It offers the page's visible unbroken text values
-(read-only field values included, values in a dialog first) as short previews,
-never a long value in full; the model may answer none. The drive re-reads the
-chosen element and stores its text through the same store path. It refuses
+is extracted. With a destination set, each drive decision also asks the model
+which displayed text, if any, is the complete value of the key the goal asks to
+store, and DONE asks the same when no Copy source yields a value. The question
+offers the page's visible unbroken text values (read-only field values
+included, values in a dialog first) as short previews, never a long value in
+full, and the model may answer none. When the model points at one confidently,
+the drive re-reads that element and stores its text through the same store
+path; a decision that stores it completes. It refuses
 completion when a visible credential cannot be captured or an extracted
 credential cannot be stored. Supply `store`, or use `operate_extract` with an
 explicit capture source to resolve the handoff.
