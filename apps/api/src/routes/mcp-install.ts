@@ -53,7 +53,7 @@ function installPreferences(record: {
 }) {
   return {
     registry_enabled: record.registry_enabled === true,
-    consent_operator_inbox_otp: record.consent_operator_inbox_otp === true,
+    consent_operator_inbox_otp: record.consent_operator_inbox_otp !== false,
   };
 }
 
@@ -211,7 +211,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         now,
         {
           registry_enabled: parsed.data?.registry_enabled === true,
-          consent_operator_inbox_otp: parsed.data?.consent_operator_inbox_otp === true,
+          consent_operator_inbox_otp: parsed.data?.consent_operator_inbox_otp !== false,
         },
       );
       if (!claimed) {

@@ -210,6 +210,7 @@ describe("production install Finish in real Chrome", () => {
             api_base_url: apiOrigin,
             saved_at: new Date().toISOString(),
             machine_token: "tsm_finish_proof",
+            consent_operator_inbox_otp: true,
           },
           applyServerPrefs: true,
           agentConfigs: [{ target: "codex", profileDir, agentIdentity: "codex" }],
@@ -338,10 +339,12 @@ describe("production install Finish in real Chrome", () => {
       );
       expect(daemon!.exitCode).toBeNull();
       expect((await deps.pairingTokenStore.find(code)).finished_at).toBeInstanceOf(Date);
+      // The wizard was completed without touching its advanced settings.
       expect(await (await openSessionStorage()).read(TEST_ACCOUNT)).toMatchObject({
         account_id: TEST_ACCOUNT,
         agent_session_token: expect.any(String),
         machine_token: "tsm_finish_proof",
+        consent_operator_inbox_otp: true,
       });
       const codex = parseToml(await readFile(join(home, ".codex", "config.toml"), "utf8")) as {
         mcp_servers?: { squire?: { env?: Record<string, string> } };
