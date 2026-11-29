@@ -6663,6 +6663,13 @@ async function driveLoop(input: {
     }
     if (values.size === 0) return null;
     criteria[DRIVE_FIXED_NONE] = "no listed mail holds what this step needs yet";
+    // Mail times are in the browser's local zone; give the model the same clock.
+    const now =
+      (await session.browser.page
+        ?.evaluate(() =>
+          new Date().toLocaleString("en-US", { dateStyle: "medium", timeStyle: "short" }),
+        )
+        .catch(() => undefined)) ?? new Date().toISOString();
     const jev = await ask(
       {
         goal: drive.goal,
@@ -6677,7 +6684,7 @@ async function driveLoop(input: {
           type: "choice",
           instructions: `The inbox was read for this step of the goal${
             planKind === "otp" ? ", to fill the field chosen for an emailed code" : ""
-          }. Which value from which mail does the page need: a code to type or a link to open? Choose none when no listed mail is the one this page sent.`,
+          }. Which value from which mail does the page need: a code to type or a link to open? Mails are listed newest first and it is now ${now}: what this page just sent is in a mail received moments ago, and an older mail from the same sender holds an expired value. Choose none when the page's mail has not arrived yet.`,
           criteria,
         },
       },
