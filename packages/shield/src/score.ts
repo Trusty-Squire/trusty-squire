@@ -497,17 +497,23 @@ export function extractBehavioralSummary(
     }
   }
 
-  // Untrusted events across all streams
+  // Untrusted events on main-frame streams (iframe trust is scored once in iframe-interaction
+  // so untrusted iframe events are never penalized twice).
   let untrustedEventCount = 0;
   for (const m of behavioral.pointerMoves) if (!m.isTrusted) untrustedEventCount += 1;
   for (const c of behavioral.pointerClicks) {
+    if (c.inIframe) continue;
     if (!c.isTrustedDown) untrustedEventCount += 1;
     if (c.isTrustedUp === false) untrustedEventCount += 1;
   }
-  for (const k of behavioral.keyEvents) if (!k.isTrusted) untrustedEventCount += 1;
-  for (const inp of behavioral.inputEvents) if (!inp.isTrusted) untrustedEventCount += 1;
-  if (behavioral.iframeInteraction.pointerTrusted === false) untrustedEventCount += 1;
-  if (behavioral.iframeInteraction.keyTrusted === false) untrustedEventCount += 1;
+  for (const k of behavioral.keyEvents) {
+    if (k.targetId === "iframe-code") continue;
+    if (!k.isTrusted) untrustedEventCount += 1;
+  }
+  for (const inp of behavioral.inputEvents) {
+    if (inp.targetId === "iframe-code") continue;
+    if (!inp.isTrusted) untrustedEventCount += 1;
+  }
 
   // Load-to-first-action latency
   const loadToFirstActionMs =

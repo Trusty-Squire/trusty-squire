@@ -583,6 +583,26 @@ describe("shield behavioral scorer", () => {
     expect(result.summary.programmaticScrollRatio).toBe(0);
     expect(result.metrics.find((m) => m.id === "scroll-authenticity")?.severity).toBe("pass");
   });
+
+  it("penalizes untrusted iframe events once (not twice across input and iframe metrics)", () => {
+    const beh = buildHumanLikeBehavioral();
+    beh.iframeInteraction.pointerTrusted = false;
+    beh.pointerClicks.push({
+      tDown: 4000,
+      tUp: 4070,
+      x: 50,
+      y: 40,
+      targetTag: "button",
+      targetId: "iframe-confirm",
+      isTrustedDown: false,
+      isTrustedUp: false,
+      inIframe: true,
+    });
+    const result = evaluateBehavioralMetrics(beh);
+    expect(result.metrics.find((m) => m.id === "programmatic-input")?.penalty).toBe(0);
+    expect(result.metrics.find((m) => m.id === "iframe-interaction")?.severity).toBe("fail");
+    expect(result.metrics.find((m) => m.id === "iframe-interaction")?.penalty).toBe(6);
+  });
 });
 
 describe("human baseline extraction & persistence", () => {

@@ -892,7 +892,7 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
       var lastAuthenticScrollTs = -1e9;
       var lastTouchTs = -1e9;
       var lastTabOrFocusTs = -1e9;
-      var scrollbarDragActive = false;
+      var lastScrollbarDragTs = -1e9;
       var lastProgrammaticScrollTs = -1e9;
       var programmaticScrollJumps = 0;
       var scrollBeforePointerCount = 0;
@@ -924,6 +924,9 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
       document.addEventListener("pointermove", function (ev) {
         var t = performance.now();
         markAction(t);
+        if (ev.buttons === 0) {
+          lastScrollbarDragTs = -1e9;
+        }
         if (pointerMoves.length < MAX_MOVES) {
           var coalesced = typeof ev.getCoalescedEvents === "function" ? ev.getCoalescedEvents().length : 0;
           pointerMoves.push({
@@ -941,7 +944,7 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
         var t = performance.now();
         markAction(t);
         if (ev.clientX >= window.innerWidth - 24) {
-          scrollbarDragActive = true;
+          lastScrollbarDragTs = t;
         }
         if (t - lastProgrammaticScrollTs <= 250 && t - lastWheelTs > 250) {
           scrollBeforePointerCount += 1;
@@ -962,12 +965,16 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
       }, true);
 
       document.addEventListener("pointerup", function (ev) {
-        scrollbarDragActive = false;
+        lastScrollbarDragTs = -1e9;
         var t = performance.now();
         if (activeDown && activeDown.tUp === null) {
           activeDown.tUp = Math.round(t * 100) / 100;
           activeDown.isTrustedUp = Boolean(ev.isTrusted);
         }
+      }, true);
+
+      document.addEventListener("pointercancel", function () {
+        lastScrollbarDragTs = -1e9;
       }, true);
 
       window.addEventListener("touchstart", function () { lastTouchTs = performance.now(); }, { passive: true, capture: true });
@@ -1065,7 +1072,11 @@ export function renderGauntletHtml(options: { mode: ShieldMode; sessionId: strin
         var inSmoothTail = t - lastAuthenticScrollTs <= 300;
         var viaWheel = t - lastWheelTs <= 700 || (inSmoothTail && t - lastWheelTs <= 1500);
         var viaScrollKey = t - lastScrollKeyTs <= 700 || (inSmoothTail && t - lastScrollKeyTs <= 1500);
-        var viaScrollbarDrag = scrollbarDragActive || t - lastTouchTs <= 700;
+        var viaScrollbarDrag = t - lastScrollbarDragTs <= 1200 || t - lastTouchTs <= 700;
+        if (t - lastScrollbarDragTs <= 1200) {
+          // Refresh only while consecutive drag-scroll frames keep arriving; expires if idle
+          lastScrollbarDragTs = t;
+        }
         var viaFocusScroll = t - lastTabOrFocusTs <= 350;
         var authentic = viaWheel || viaScrollKey || viaScrollbarDrag || viaFocusScroll;
         if (authentic) {
