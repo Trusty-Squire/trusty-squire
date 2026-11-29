@@ -63,3 +63,7 @@ tools/bin/
 /.pnpm-store/
 /.core-baseline/
 /.core-performance/
+
+# Shield local human baseline & ad-hoc benchmark reports
+.shield-human-baseline.json
+.shield-report.json

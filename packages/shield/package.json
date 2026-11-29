@@ -1,0 +1,36 @@
+{
+  "name": "@trusty-squire/shield",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Local automation-detection shield harness for benchmarking Trusty Squire against deterministic hard tells, environment fingerprints, behavioral biometrics, and observation footprints.",
+  "license": "MIT",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "import": "./dist/index.js"
+    }
+  },
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "build": "tsc -p tsconfig.json",
+    "typecheck": "tsc --noEmit -p tsconfig.json",
+    "test": "vitest run",
+    "shield": "tsx src/cli.ts",
+    "benchmark": "tsx src/cli.ts run",
+    "human": "tsx src/cli.ts human",
+    "serve": "tsx src/cli.ts serve"
+  },
+  "dependencies": {},
+  "devDependencies": {
+    "@types/node": "^20.10.0",
+    "playwright": "^1.59.0",
+    "tsx": "^4.7.0",
+    "typescript": "^5.3.3",
+    "vitest": "^1.2.0"
+  }
+}
