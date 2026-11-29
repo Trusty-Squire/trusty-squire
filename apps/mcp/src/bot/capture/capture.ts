@@ -15,6 +15,17 @@ import { audit, sessionForCall } from "../session/lifecycle.js";
 import { invalidateCompactV2Snapshot, operationPageForSession } from "../observe/observe.js";
 import { waitForPageReady } from "../page-ready.js";
 import { captureFrameSnapshot } from "../drive-snapshot.js";
+import {
+  ensureOriginClipboardPermission,
+  mintCaptureDocumentToken,
+  readPageClipboardResult,
+  verifyCaptureDocument,
+  writeDocumentBoundClipboard,
+  type CaptureDocumentBinding,
+  type ClipboardPermissionResult,
+  type ClipboardReadResult,
+  type ReadClipboardOptions,
+} from "../clipboard-access.js";
 
 // ── extraction (the `extract` thick tool) ──
 
@@ -344,6 +355,9 @@ interface CaptureSourceResolution {
     | "capture_clipboard_unchanged"
     | "capture_clipboard_empty"
     | "capture_clipboard_unreadable";
+  // Initiating document binding for clipboard captures; verified again right
+  // before vault storage and never serialized into tool responses.
+  documentBinding?: CaptureDocumentBinding;
 }
 
 async function readCaptureElement(handle: ElementHandle<Node>) {
@@ -444,6 +458,40 @@ export interface CaptureSourceProbe {
   candidate_count: number;
   value?: string;
   handle?: ElementHandle<Node>;
+  documentBinding?: CaptureDocumentBinding;
+  clipboard_baseline_ok?: boolean;
+  clipboard_error?: "capture_clipboard_unreadable";
+}
+
+async function readCaptureClipboard(
+  browser: Session["browser"],
+  page: Page,
+  options: ReadClipboardOptions,
+): Promise<ClipboardReadResult> {
+  if (typeof browser.readClipboardResult === "function") {
+    return await browser.readClipboardResult(page, options);
+  }
+  if (
+    options.expectedDocument !== undefined &&
+    !(await verifyCaptureDocument(page, options.expectedDocument))
+  ) {
+    return { ok: false, reason: "document_changed" };
+  }
+  try {
+    const text = await browser.readClipboard(page);
+    if (
+      options.expectedDocument !== undefined &&
+      !(await verifyCaptureDocument(page, options.expectedDocument))
+    ) {
+      return { ok: false, reason: "document_changed" };
+    }
+    return { ok: true, text };
+  } catch (error) {
+    return {
+      ok: false,
+      reason: `read_error: ${error instanceof Error ? error.message : String(error)}`,
+    };
+  }
 }
 
 export async function probeCaptureSource(
@@ -455,10 +503,45 @@ export async function probeCaptureSource(
   const page = operationPageForSession(session);
   if (page === undefined) throw new Error("capture page unavailable");
   if ("clipboard" in source) {
-    // The pre-click clipboard is the baseline: only a value the click newly
-    // writes there is evidence of a copied credential.
-    await ensureCaptureClipboardPermission(page);
-    return { candidate_count: 1, value: (await session.browser.readClipboard(page)).trim() };
+    // Bind capture to the exact initiating document, grant per-origin read +
+    // write permissions, and take a typed baseline read so permission denial or
+    // read errors never collapse to "" and masquerade as an empty clipboard.
+    const doc = await mintCaptureDocumentToken(page);
+    if (doc === null) {
+      return {
+        candidate_count: 0,
+        clipboard_baseline_ok: false,
+        clipboard_error: "capture_clipboard_unreadable",
+      };
+    }
+    const perm = await ensureCaptureClipboardPermission(page, doc);
+    if (!perm.granted) {
+      return {
+        candidate_count: 0,
+        documentBinding: doc,
+        clipboard_baseline_ok: false,
+        clipboard_error: "capture_clipboard_unreadable",
+      };
+    }
+    const baseline = await readCaptureClipboard(session.browser, page, {
+      grantPermission: false,
+      focusPage: true,
+      expectedDocument: doc,
+    });
+    if (!baseline.ok) {
+      return {
+        candidate_count: 0,
+        documentBinding: doc,
+        clipboard_baseline_ok: false,
+        clipboard_error: "capture_clipboard_unreadable",
+      };
+    }
+    return {
+      candidate_count: 1,
+      value: baseline.text.trim(),
+      documentBinding: doc,
+      clipboard_baseline_ok: true,
+    };
   }
   const handles = await captureSourceTargets(page, source)
     .elementHandles()
@@ -552,25 +635,59 @@ async function resolveChangedPostActionSource(
 }
 
 /** Read the clipboard after a click until it holds a non-empty value that
- * differs from the pre-click baseline, within the mutation render budget. */
+ * differs from the pre-click baseline, within the mutation render budget.
+ * Bound to the initiating document: aborts immediately on navigation, focus
+ * loss, or read failure without granting permissions on a destination origin. */
 async function resolvePostActionClipboard(
   page: Page,
   browser: Session["browser"],
   pre: CaptureSourceProbe,
 ): Promise<CaptureSourceResolution> {
+  if (
+    pre.clipboard_baseline_ok !== true ||
+    pre.clipboard_error !== undefined ||
+    pre.documentBinding === undefined
+  ) {
+    return { candidate_count: 0, clipboard_error: "capture_clipboard_unreadable" };
+  }
+  const doc = pre.documentBinding;
   const before = pre.value ?? "";
   const deadline = Date.now() + CAPTURE_MUTATION_RENDER_BUDGET_MS;
   for (;;) {
-    const value = (await browser.readClipboard(page).catch(() => "")).trim();
-    if (value.length > 0 && value !== before)
-      return { candidate_count: 1, value, resolved_from: "post_action" };
+    if (!(await verifyCaptureDocument(page, doc))) {
+      return { candidate_count: 0, clipboard_error: "capture_clipboard_unreadable" };
+    }
+    const remainingMs = Math.max(50, deadline - Date.now());
+    const read = await readCaptureClipboard(browser, page, {
+      grantPermission: false,
+      focusPage: false,
+      expectedDocument: doc,
+      timeoutMs: Math.min(1_000, remainingMs),
+    });
+    if (!read.ok) {
+      return { candidate_count: 0, clipboard_error: "capture_clipboard_unreadable" };
+    }
+    const value = read.text.trim();
+    if (value.length > 0 && value !== before) {
+      if (!(await verifyCaptureDocument(page, doc))) {
+        return { candidate_count: 0, clipboard_error: "capture_clipboard_unreadable" };
+      }
+      return {
+        candidate_count: 1,
+        value,
+        resolved_from: "post_action",
+        documentBinding: doc,
+      };
+    }
     if (Date.now() >= deadline)
       return {
         candidate_count: 0,
         clipboard_error:
           value.length === 0 ? "capture_clipboard_empty" : "capture_clipboard_unchanged",
       };
-    await new Promise((resolve) => setTimeout(resolve, CAPTURE_MUTATION_RENDER_POLL_MS));
+    await new Promise((resolve) =>
+      setTimeout(resolve, Math.min(CAPTURE_MUTATION_RENDER_POLL_MS, Math.max(0, deadline - Date.now()))),
+    );
   }
 }
 
@@ -604,11 +721,23 @@ export async function captureCredentialSource(
   const page = operationPageForSession(session);
   if (page === undefined) throw new Error("capture page unavailable");
   if ("clipboard" in source) {
-    // Without a pre-click baseline a clipboard value could be stale, so the
-    // clipboard source is only judged after a click that was probed first.
-    if (afterAction?.pre === undefined)
+    // Without a valid, readable pre-click baseline bound to the initiating
+    // document, a clipboard value could be stale or cross-document.
+    if (
+      afterAction?.pre === undefined ||
+      afterAction.pre.clipboard_baseline_ok !== true ||
+      afterAction.pre.clipboard_error !== undefined ||
+      afterAction.pre.documentBinding === undefined
+    ) {
       return { candidate_count: 0, clipboard_error: "capture_clipboard_unreadable" };
+    }
+    if (!(await verifyCaptureDocument(page, afterAction.pre.documentBinding))) {
+      return { candidate_count: 0, clipboard_error: "capture_clipboard_unreadable" };
+    }
     await waitForPageReady(page, { kind: "manual-action" });
+    if (!(await verifyCaptureDocument(page, afterAction.pre.documentBinding))) {
+      return { candidate_count: 0, clipboard_error: "capture_clipboard_unreadable" };
+    }
     return await resolvePostActionClipboard(page, session.browser, afterAction.pre);
   }
   if (afterAction !== undefined) {
@@ -622,44 +751,44 @@ export async function captureCredentialSource(
   return await resolveCaptureSourceOnce(page, source);
 }
 
-/** A CDP-attached headed Chrome may accept only part of the launch-time
- * context grant. Check the live origin before the first clipboard read: a
- * missing read grant can otherwise leave Chrome's permission prompt pending. */
-async function ensureCaptureClipboardPermission(page: Page | undefined): Promise<void> {
-  if (page === undefined) return;
-  const permissions = await page
-    .evaluate(async () => {
-      try {
-        const clipboardRead = (
-          await navigator.permissions.query({ name: "clipboard-read" as PermissionName })
-        ).state;
-        const geolocation = (
-          await navigator.permissions.query({ name: "geolocation" as PermissionName })
-        ).state;
-        return { clipboardRead, geolocation };
-      } catch {
-        return { clipboardRead: "prompt", geolocation: "prompt" };
-      }
-    })
-    .catch(() => ({ clipboardRead: "prompt", geolocation: "prompt" }));
-  if (permissions.clipboardRead === "granted") return;
-  try {
-    const origin = new URL(page.url()).origin;
-    if (origin !== "null")
-      await page
-        .context()
-        .grantPermissions(
-          [
-            "clipboard-read",
-            "clipboard-write",
-            ...(permissions.geolocation === "granted" ? ["geolocation"] : []),
-          ],
-          { origin },
-        );
-  } catch {
-    // The normal DOM capture paths still have a chance when the page denies it.
-  }
+/** Ensure both `clipboard-read` and `clipboard-write` are granted for the live
+ * page's origin only, preserving `geolocation` when already granted. Returns an
+ * explicit `{ granted, origin?, reason? }` status. */
+export async function ensureCaptureClipboardPermission(
+  page: Page | undefined,
+  expectedDocument?: CaptureDocumentBinding,
+): Promise<ClipboardPermissionResult> {
+  return await ensureOriginClipboardPermission(page, expectedDocument);
 }
+
+/** Verify that a session's active capture page still hosts the exact initiating
+ * document and origin captured earlier. Used as the final gate before vault
+ * storage. */
+export async function verifyCaptureDocumentForSession(
+  sessionId: string,
+  expected: CaptureDocumentBinding | undefined,
+): Promise<boolean> {
+  if (expected === undefined) return false;
+  const session = sessionForCall(sessionId);
+  if (session === undefined) return false;
+  const page = operationPageForSession(session);
+  return await verifyCaptureDocument(page, expected);
+}
+
+const extractDocumentBindings = new WeakMap<ExtractResult, CaptureDocumentBinding>();
+
+export function extractDocumentBinding(result: ExtractResult): CaptureDocumentBinding | undefined {
+  return extractDocumentBindings.get(result);
+}
+
+const pendingCopyDispatches = new WeakMap<
+  Page,
+  { binding: CaptureDocumentBinding; baselineOk: boolean }
+>();
+
+const COPY_SOURCE_SETTLE_BUDGET_MS = 1_500;
+const COPY_DISPATCH_SETTLE_BUDGET_MS = 1_000;
+const COPY_SOURCE_POLL_MS = 50;
 
 /** Copy-control cues: English plus the common localized labels (Kenari's
  * Indonesian "Salin"/"Tersalin"). A source string because `page.evaluate`
@@ -669,8 +798,16 @@ const COPY_CUE_SOURCE = String.raw`cop(?:y|ied)|clipboard|(?<!\p{L})(?:salin|ter
 type CopySourceWindow = Window & {
   /** A control whose click wrote `token` (or a cue-matched Copy control). */
   __tsCopySource?: { element: Element; token?: string | undefined };
-  /** The next Copy candidate and its pre-click clipboard. */
-  __tsCopyDispatch?: { element: Element; token?: string; before: string };
+  /** The next Copy candidate and its pre-click clipboard, bound to the initiating document. */
+  __tsCopyDispatch?: {
+    element: Element;
+    token?: string;
+    before: string;
+    documentToken: string;
+    origin: string;
+  };
+  /** Element held briefly while copyCredentialFromDialog polls a pending dispatch. */
+  __tsPendingCopyElement?: Element;
   __tsDriveRegistry?: { nodes: Map<string, Element> };
 };
 
@@ -831,29 +968,50 @@ export async function copySourceClick(
     inline?.cued === true ? inline : inline === null ? await findCopySource(page, false) : null;
   const control = source ?? inline;
   if (control === null) return null;
-  await ensureCaptureClipboardPermission(page);
+  const doc = await mintCaptureDocumentToken(page);
+  if (doc === null) return null;
+  const perm = await ensureCaptureClipboardPermission(page, doc);
+  const baseline: ClipboardReadResult = perm.granted
+    ? await readPageClipboardResult(page, {
+        grantPermission: false,
+        focusPage: true,
+        expectedDocument: doc,
+      })
+    : { ok: false, reason: perm.reason ?? "permission_denied" };
   const marked = await control.button
     .evaluate(
-      async (element, { ref, token, asSource }) => {
+      (element, { ref, token, asSource, baselineOk, before, documentToken, origin }) => {
         const sourceWindow = window as CopySourceWindow;
+        if (window.location.origin !== origin) return false;
         if (sourceWindow.__tsDriveRegistry?.nodes.get(ref) !== element) return false;
-        const before = await navigator.clipboard.readText().catch(() => undefined);
-        if (asSource) sourceWindow.__tsCopySource = { element, token };
+        if (asSource && baselineOk) sourceWindow.__tsCopySource = { element, token };
         delete sourceWindow.__tsCopyDispatch;
-        if (before !== undefined) {
+        if (baselineOk) {
           sourceWindow.__tsCopyDispatch = {
             element,
-            before: before.trim(),
+            before,
+            documentToken,
+            origin,
             ...(token === undefined ? {} : { token }),
           };
         }
         return true;
       },
-      { ref, token: control.token, asSource: source !== null },
+      {
+        ref,
+        token: control.token,
+        asSource: source !== null,
+        baselineOk: baseline.ok,
+        before: baseline.ok ? baseline.text.trim() : "",
+        documentToken: doc.token,
+        origin: doc.origin,
+      },
       { timeout: 1500 },
     )
     .catch(() => false);
   if (marked !== true) return null;
+  pendingCopyDispatches.set(page, { binding: doc, baselineOk: baseline.ok });
+  if (!perm.granted || !baseline.ok) return null;
   return source !== null ? "source" : "candidate";
 }
 
@@ -1047,74 +1205,184 @@ async function findCopySource(page: Page, withSnapshot = true): Promise<CopyCont
 async function copyCredentialFromDialog(
   page: Page | undefined,
   browser: Session["browser"],
+  doc: CaptureDocumentBinding,
 ): Promise<string | null> {
   if (page === undefined) return null;
+  if (!(await verifyCaptureDocument(page, doc))) return null;
   // The model's latest click beside a shown key has already run, even if the
   // page then replaced that control: its clipboard is the evidence, and only
   // that key counts. A control proven this way is remembered for retries.
-  const clipboard = (await browser.readClipboard(page).catch(() => "")).trim();
-  const dispatched: unknown = await page
-    .evaluate((clipboard) => {
-      const sourceWindow = window as CopySourceWindow;
-      const dispatch = sourceWindow.__tsCopyDispatch;
-      delete sourceWindow.__tsCopyDispatch;
-      if (
-        dispatch === undefined ||
-        clipboard.length === 0 ||
-        clipboard === dispatch.before ||
-        (dispatch.token !== undefined && dispatch.token !== clipboard)
-      ) {
-        return false;
+  const dispatchInfo = await page
+    .evaluate(
+      ({ expectedToken, expectedOrigin }) => {
+        const sourceWindow = window as CopySourceWindow;
+        const dispatch = sourceWindow.__tsCopyDispatch;
+        delete sourceWindow.__tsCopyDispatch;
+        delete sourceWindow.__tsPendingCopyElement;
+        if (
+          dispatch === undefined ||
+          dispatch.documentToken !== expectedToken ||
+          dispatch.origin !== expectedOrigin ||
+          window.location.origin !== expectedOrigin
+        ) {
+          return null;
+        }
+        sourceWindow.__tsPendingCopyElement = dispatch.element;
+        return { before: dispatch.before, token: dispatch.token };
+      },
+      { expectedToken: doc.token, expectedOrigin: doc.origin },
+    )
+    .catch(() => null);
+  if (dispatchInfo !== null) {
+    const deadline = Date.now() + COPY_DISPATCH_SETTLE_BUDGET_MS;
+    try {
+      for (;;) {
+        if (!(await verifyCaptureDocument(page, doc))) return null;
+        const remainingMs = Math.max(50, deadline - Date.now());
+        const read = await readCaptureClipboard(browser, page, {
+          grantPermission: false,
+          focusPage: false,
+          expectedDocument: doc,
+          timeoutMs: Math.min(1_000, remainingMs),
+        });
+        if (!read.ok) return null;
+        const clipboard = read.text.trim();
+        if (
+          clipboard.length > 0 &&
+          clipboard !== dispatchInfo.before &&
+          (dispatchInfo.token === undefined || dispatchInfo.token === clipboard)
+        ) {
+          if (!(await verifyCaptureDocument(page, doc))) return null;
+          await page
+            .evaluate((token) => {
+              const sourceWindow = window as CopySourceWindow;
+              const element = sourceWindow.__tsPendingCopyElement;
+              delete sourceWindow.__tsPendingCopyElement;
+              if (element?.isConnected) sourceWindow.__tsCopySource = { element, token };
+            }, dispatchInfo.token)
+            .catch(() => undefined);
+          return clipboard;
+        }
+        if (Date.now() >= deadline) break;
+        await new Promise((resolve) =>
+          setTimeout(resolve, Math.min(COPY_SOURCE_POLL_MS, Math.max(0, deadline - Date.now()))),
+        );
       }
-      if (dispatch.element.isConnected) sourceWindow.__tsCopySource = dispatch;
-      return true;
-    }, clipboard)
-    .catch(() => false);
-  if (dispatched === true) return clipboard;
-  return await copyFromSource(page, browser);
+    } finally {
+      await page
+        .evaluate(() => {
+          delete (window as CopySourceWindow).__tsPendingCopyElement;
+        })
+        .catch(() => undefined);
+    }
+    if (!(await verifyCaptureDocument(page, doc))) return null;
+  }
+  return await copyFromSource(page, browser, doc);
 }
 
-async function copyFromSource(page: Page, browser: Session["browser"]): Promise<string | null> {
+async function copyFromSource(
+  page: Page,
+  browser: Session["browser"],
+  doc: CaptureDocumentBinding,
+): Promise<string | null> {
+  if (!(await verifyCaptureDocument(page, doc))) return null;
   const source = await findCopySource(page);
   if (source === null) return null;
   const copyButton = source.button;
-  // Empty the clipboard first: a value present after the click was written by
-  // this click, even when it equals what an earlier Copy click left there.
-  const before = await browser.readClipboard(page).catch(() => "");
-  const writeClipboard = async (text: string): Promise<boolean> =>
-    await page
-      .evaluate(async (value) => {
-        try {
-          await navigator.clipboard.writeText(value);
-          return true;
-        } catch {
-          return false;
-        }
-      }, text)
-      .catch(() => false);
-  const cleared = await writeClipboard("");
-  let copied = "";
-  try {
-    await copyButton.click({ timeout: 1500 });
-    copied = (await browser.readClipboard(page).catch(() => "")).trim();
-  } catch {
-    // Fall through: nothing was copied.
-  }
-  if (
-    copied.length === 0 ||
-    (!cleared && copied === before.trim()) ||
-    (source.token !== undefined && copied !== source.token)
-  ) {
-    // Leave the clipboard as the page found it when this control wrote nothing.
-    if (cleared && before.length > 0) await writeClipboard(before);
+  const perm = await ensureCaptureClipboardPermission(page, doc);
+  if (!perm.granted) return null;
+  // Typed baseline read: an unreadable clipboard (denied permission, timeout,
+  // focus loss, or error) must abort rather than collapse to "".
+  const beforeRead = await readCaptureClipboard(browser, page, {
+    grantPermission: false,
+    focusPage: true,
+    expectedDocument: doc,
+  });
+  if (!beforeRead.ok) return null;
+  const before = beforeRead.text;
+  // Empty the clipboard first on the initiating document: a value present
+  // after the click was written by this click, even when it equals what an
+  // earlier Copy click left there (PR #1036).
+  const clearResult = await writeDocumentBoundClipboard(page, doc, "");
+  if (clearResult.reason === "document_changed" || clearResult.reason === "origin_changed") {
     return null;
   }
+  const cleared = clearResult.ok;
+  if (!(await verifyCaptureDocument(page, doc))) return null;
+  let clickFailed = false;
+  try {
+    await copyButton.click({ timeout: 1500 });
+  } catch {
+    clickFailed = true;
+  }
+  // Never continue or restore clipboard onto a navigated destination document.
+  if (!(await verifyCaptureDocument(page, doc))) return null;
+  let copied: string | null = null;
+  let abortedUnsafeToRestore = false;
+  if (!clickFailed) {
+    const deadline = Date.now() + COPY_SOURCE_SETTLE_BUDGET_MS;
+    for (;;) {
+      if (!(await verifyCaptureDocument(page, doc))) {
+        abortedUnsafeToRestore = true;
+        break;
+      }
+      const remainingMs = Math.max(50, deadline - Date.now());
+      const read = await readCaptureClipboard(browser, page, {
+        grantPermission: false,
+        focusPage: false,
+        expectedDocument: doc,
+        timeoutMs: Math.min(1_000, remainingMs),
+      });
+      if (!read.ok) {
+        abortedUnsafeToRestore = true;
+        break;
+      }
+      const candidate = read.text.trim();
+      const valid =
+        candidate.length > 0 &&
+        (cleared || candidate !== before.trim()) &&
+        (source.token === undefined || candidate === source.token);
+      if (valid) {
+        if (await verifyCaptureDocument(page, doc)) {
+          copied = candidate;
+        } else {
+          abortedUnsafeToRestore = true;
+        }
+        break;
+      }
+      // If we cleared the clipboard and the button already wrote a different
+      // non-empty value than the inline token, stop polling immediately.
+      if (cleared && candidate.length > 0 && source.token !== undefined && candidate !== source.token) {
+        break;
+      }
+      if (Date.now() >= deadline) break;
+      await new Promise((resolve) =>
+        setTimeout(resolve, Math.min(COPY_SOURCE_POLL_MS, Math.max(0, deadline - Date.now()))),
+      );
+    }
+  }
+  if (copied === null) {
+    // Leave the clipboard as the initiating document found it when this
+    // control wrote nothing, ONLY while the exact initiating document still
+    // matches and remains focused.
+    if (
+      !abortedUnsafeToRestore &&
+      cleared &&
+      before.length > 0 &&
+      (await verifyCaptureDocument(page, doc))
+    ) {
+      await writeDocumentBoundClipboard(page, doc, before);
+    }
+    return null;
+  }
+  if (!(await verifyCaptureDocument(page, doc))) return null;
   // This control wrote the clipboard: a retry after a failed store reuses it.
   await copyButton
     .evaluate((element, token) => {
       (window as CopySourceWindow).__tsCopySource = { element, token };
     }, source.token)
     .catch(() => undefined);
+  if (!(await verifyCaptureDocument(page, doc))) return null;
   return copied;
 }
 
@@ -1125,17 +1393,47 @@ export async function extractCredentials(sessionId: string): Promise<ExtractResu
   const page = operationPageForSession(session);
   invalidateCompactV2Snapshot(session);
 
-  // The Copy click establishes provenance; storage eligibility is checked
-  // separately by storableCredentials.
-  await ensureCaptureClipboardPermission(page);
-  const copied = await copyCredentialFromDialog(page, browser);
+  let copied: string | null = null;
+  let activeDoc: CaptureDocumentBinding | null = null;
+  if (page !== undefined) {
+    const pending = pendingCopyDispatches.get(page);
+    if (pending !== undefined) {
+      pendingCopyDispatches.delete(page);
+      // If a pending copySourceClick navigated to a new document, abort
+      // immediately without granting clipboard permissions on the destination.
+      if (pending.baselineOk && (await verifyCaptureDocument(page, pending.binding))) {
+        const perm = await ensureCaptureClipboardPermission(page, pending.binding);
+        if (perm.granted) {
+          activeDoc = pending.binding;
+          copied = await copyCredentialFromDialog(page, browser, pending.binding);
+        }
+      }
+    } else {
+      const doc = await mintCaptureDocumentToken(page);
+      if (doc !== null) {
+        const perm = await ensureCaptureClipboardPermission(page, doc);
+        if (perm.granted) {
+          activeDoc = doc;
+          copied = await copyCredentialFromDialog(page, browser, doc);
+        }
+      }
+    }
+    if (copied !== null && (activeDoc === null || !(await verifyCaptureDocument(page, activeDoc)))) {
+      copied = null;
+    }
+  }
+
   audit(sessionId, "extract", { found: copied !== null });
-  return {
+  const result: ExtractResult = {
     session_id: sessionId,
     url: page?.url() ?? browser.currentUrl(),
     credentials: copied === null ? {} : { api_key: copied },
     ...(copied === null ? { error: EXTRACT_NO_SOURCE_ERROR } : {}),
   };
+  if (copied !== null && activeDoc !== null) {
+    extractDocumentBindings.set(result, activeDoc);
+  }
+  return result;
 }
 
 /** Visible text values on the page, for the drive model to point at the one

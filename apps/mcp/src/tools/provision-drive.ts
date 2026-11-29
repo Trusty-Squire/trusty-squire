@@ -40,9 +40,12 @@ import {
   formSelectMany,
   TargetStaleError,
   extractCredentials,
+  extractDocumentBinding,
   storableCredentials,
   captureCredentialSource,
   probeCaptureSource,
+  verifyCaptureDocumentForSession,
+  EXTRACT_NO_SOURCE_ERROR,
   type CaptureSourceProbe,
   finishProvisionSession,
   finishProvisionSessionWithPreparation,
@@ -459,6 +462,23 @@ async function captureIntoVault(
         retry: "extract_only",
       };
     }
+    if ("clipboard" in capture.source) {
+      const binding = extracted.documentBinding ?? afterAction?.pre?.documentBinding;
+      if (
+        binding !== undefined &&
+        !(await verifyCaptureDocumentForSession(sessionId, binding))
+      ) {
+        return {
+          ...base,
+          execution: "completed",
+          stored: false,
+          storage: "unknown",
+          error: "capture_clipboard_unreadable",
+          candidate_count: 0,
+          retry: "extract_only",
+        };
+      }
+    }
     const stored = await persistExtracted(
       sessionId,
       currentProvisionUrl(sessionId),
@@ -511,7 +531,20 @@ interface ExtractArgs {
 }
 
 async function handleExtract(args: ExtractArgs, api: ApiClient | null) {
-  const extracted = await extractCredentials(args.session_id);
+  let extracted = await extractCredentials(args.session_id);
+  const docBinding = extractDocumentBinding(extracted);
+  if (
+    docBinding !== undefined &&
+    Object.keys(extracted.credentials).length > 0 &&
+    !(await verifyCaptureDocumentForSession(args.session_id, docBinding))
+  ) {
+    extracted = {
+      session_id: extracted.session_id,
+      url: extracted.url,
+      credentials: {},
+      error: EXTRACT_NO_SOURCE_ERROR,
+    };
+  }
 
   // Slot transfer: capture the primary secret into a session-local slot so a
   // later type_secret can enter it into another site's form without the host
@@ -1529,6 +1562,13 @@ export const operateDriveTool: Tool<z.infer<typeof driveSchema>> = {
           ? {}
           : {
               persistCredentials: async (extracted: ExtractResult) => {
+                const docBinding = extractDocumentBinding(extracted);
+                if (
+                  docBinding !== undefined &&
+                  !(await verifyCaptureDocumentForSession(extracted.session_id, docBinding))
+                ) {
+                  return null;
+                }
                 const stored = await persistExtracted(
                   extracted.session_id,
                   extracted.url,

@@ -123,6 +123,8 @@ import type { CaptchaSolveResult } from "./captcha.js";
 import {
   displayedTexts,
   extractCredentials,
+  extractDocumentBinding,
+  verifyCaptureDocumentForSession,
   type DisplayedTexts,
   copySourceClick,
   storableCredentials,
@@ -6792,7 +6794,13 @@ async function driveLoop(input: {
         if (pointed !== null && !("credentials" in pointed)) return pointed;
         if (pointed !== null) extracted = pointed;
       }
-      const hasCredential = storableCredentials(extracted?.credentials ?? {}) !== null;
+      const extractedDocBinding =
+        extracted !== null ? extractDocumentBinding(extracted) : undefined;
+      const docStillBound =
+        extractedDocBinding === undefined ||
+        (await verifyCaptureDocumentForSession(sessionId, extractedDocBinding));
+      const hasCredential =
+        docStillBound && storableCredentials(extracted?.credentials ?? {}) !== null;
       const stored =
         hasCredential && extracted !== null && context?.persistCredentials !== undefined
           ? await context.persistCredentials(extracted).catch(() => null)
@@ -8198,8 +8206,15 @@ async function driveLoop(input: {
         revealedKeyCaptureAttempts.add(captureKey);
         drive.pendingCopyCapture = null;
         const extracted = await extractCredentials(sessionId).catch(() => null);
+        const extractedDocBinding =
+          extracted !== null ? extractDocumentBinding(extracted) : undefined;
+        const docStillBound =
+          extractedDocBinding === undefined ||
+          (await verifyCaptureDocumentForSession(sessionId, extractedDocBinding));
         const stored =
-          extracted !== null && storableCredentials(extracted.credentials) !== null
+          docStillBound &&
+          extracted !== null &&
+          storableCredentials(extracted.credentials) !== null
             ? await context.persistCredentials(extracted).catch(() => null)
             : null;
         if (stored !== null) {

@@ -602,13 +602,10 @@ export class BrowserProcessOwner {
       "--enable-unsafe-swiftshader",
       "--ignore-gpu-blocklist",
     ];
-    // F10 clipboard + egress-matched geolocation permission, built once for
-    // either path. Typed as string[] (Playwright's grantPermissions /
-    // permissions option both accept it).
+    // Egress-matched geolocation permission at launch; clipboard permissions
+    // are granted lazily per-origin before Copy capture or clipboard reads.
     const grantedPermissions: string[] = [
       ...(geo?.geolocation !== undefined ? ["geolocation"] : []),
-      "clipboard-read",
-      "clipboard-write",
     ];
     // The Turnstile-safe launch is not optional: the broker always launches
     // the binary itself and attaches over CDP when it can. The only remaining
@@ -650,7 +647,9 @@ export class BrowserProcessOwner {
       };
       context = await launch();
       try {
-        await context.grantPermissions(grantedPermissions);
+        if (grantedPermissions.length > 0) {
+          await context.grantPermissions(grantedPermissions);
+        }
         if (geo?.geolocation !== undefined) {
           await context.setGeolocation(geo.geolocation);
         }
@@ -743,7 +742,7 @@ export class BrowserProcessOwner {
               viewport: null,
               locale: "en-US",
               timezoneId: geo?.timezoneId ?? "America/New_York",
-              permissions: grantedPermissions,
+              ...(grantedPermissions.length > 0 ? { permissions: grantedPermissions } : {}),
               ...(geo?.geolocation !== undefined ? { geolocation: geo.geolocation } : {}),
             },
             cancellation: this.startCancellation,
