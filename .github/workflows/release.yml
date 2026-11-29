@@ -18,9 +18,13 @@ name: Release mcp
 # promotion publishes the same tree under the operator-supplied stable version
 # (package.json is rewritten in the runner only — nothing is committed back).
 #
-# If a git tag v<version> already exists, or npm already serves that version,
-# the job is a no-op (idempotent). Re-pushing main without bumping the version
-# does NOT republish, and a promotion can never overwrite a live version.
+# If a git tag v<version> already exists, the job is a no-op (idempotent).
+# If npm already serves that version without a v<version> git tag (for example,
+# an earlier run timed out waiting for npm propagation), re-running or
+# re-dispatching skips npm publish, runs all registry/install verification
+# checks and MCP registry sync, and cuts the v<version> GitHub release.
+# Re-pushing main without bumping the version does NOT republish, and a
+# promotion can never overwrite a live version.
 #
 # Publishing is version-driven, so source-only changes do not need a release
 # runner. A release commit must bump apps/mcp/package.json; lockfile/workflow
@@ -65,6 +69,7 @@ jobs:
       version: ${{ steps.read.outputs.version }}
       is_prerelease: ${{ steps.read.outputs.is_prerelease }}
       tag_exists: ${{ steps.read.outputs.tag_exists }}
+      npm_has: ${{ steps.read.outputs.npm_has }}
       npm_dist_tag: ${{ steps.read.outputs.npm_dist_tag }}
       gh_prerelease: ${{ steps.read.outputs.gh_prerelease }}
       should_publish: ${{ steps.read.outputs.should_publish }}
@@ -126,18 +131,20 @@ jobs:
           echo "Resolved release version: $VERSION (promotion=$IS_PROMOTION, prerelease=$IS_PRE)"
 
       # Most matching pushes are lockfile/workflow edits or retries of a version
-      # that is already live. Decide before installs or builds; the final read
-      # step still runs and supplies the normal publish outputs.
+      # that is already fully released (git tag v<version> exists). Decide
+      # before installs or builds; the final read step still runs and supplies
+      # the normal publish outputs. When npm already serves the version without
+      # a git tag, we do not fast-path skip so the publish job can finalize
+      # verification, MCP registry sync, and GitHub release creation.
       - name: Fast-path already released versions
         id: fast_path
         env:
           VERSION: ${{ steps.resolve.outputs.version }}
         run: |
           set -euo pipefail
-          if git rev-parse --quiet --verify "refs/tags/v$VERSION" >/dev/null \
-            || npm view "@trusty-squire/mcp@$VERSION" version >/dev/null 2>&1; then
+          if git rev-parse --quiet --verify "refs/tags/v$VERSION" >/dev/null; then
             echo "already_released=true" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping expensive verification: mcp $VERSION is already released."
+            echo "::notice::Skipping expensive verification: git tag v$VERSION already exists."
           else
             echo "already_released=false" >> "$GITHUB_OUTPUT"
           fi
@@ -325,18 +332,25 @@ jobs:
             echo "gh_prerelease=false" >> "$GITHUB_OUTPUT"
           fi
 
-          # Also short-circuit if npm already has this exact version published.
-          # Don't fail — just skip. Lets us re-run main with no version bump.
-          if npm view "@trusty-squire/mcp@$VERSION" version >/dev/null 2>&1; then
+          # Check whether npm already serves this exact version. npm_has=true
+          # without a git tag does NOT short-circuit should_publish: the publish
+          # job skips npm build/publish and finishes verification, MCP registry
+          # sync, and GitHub release creation.
+          NPM_FOUND=$(npm view "@trusty-squire/mcp@$VERSION" version 2>/dev/null || echo "")
+          if [[ "$NPM_FOUND" == "$VERSION" ]]; then
             NPM_HAS=true
           else
             NPM_HAS=false
           fi
           echo "npm_has=$NPM_HAS"
+          echo "npm_has=$NPM_HAS" >> "$GITHUB_OUTPUT"
 
-          if [[ "$TAG_EXISTS" == "true" || "$NPM_HAS" == "true" ]]; then
+          if [[ "$TAG_EXISTS" == "true" ]]; then
             echo "should_publish=false" >> "$GITHUB_OUTPUT"
-            echo "::notice::Skipping publish: version $VERSION already released (tag_exists=$TAG_EXISTS, npm_has=$NPM_HAS)"
+            echo "::notice::Skipping publish: version $VERSION already tagged (tag_exists=$TAG_EXISTS, npm_has=$NPM_HAS)"
+          elif [[ "$NPM_HAS" == "true" ]]; then
+            echo "should_publish=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::Version $VERSION is already on npm without git tag v$VERSION — continuing in finalize-only mode (skipping npm publish)."
           else
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
@@ -376,9 +390,11 @@ jobs:
       # install (NOT disk space — `df -h` shows 100GB free; it's inodes,
       # which `df -i` would show exhausted).
       - name: Install (mcp dep tree only)
+        if: needs.verify.outputs.npm_has != 'true'
         run: pnpm install --frozen-lockfile --filter '@trusty-squire/mcp...'
 
       - name: Build mcp's workspace deps
+        if: needs.verify.outputs.npm_has != 'true'
         # Build ONLY what mcp depends on. A full `pnpm -r build` pulls in
         # apps/web (Next.js) which rebuilds @prisma/client in parallel.
         # Keep in sync with apps/mcp/package.json workspace deps.
@@ -391,7 +407,7 @@ jobs:
       # package.json at runtime, so rewriting before the build is enough for the
       # shipped server to report the stable version too.
       - name: Apply promoted stable version
-        if: needs.verify.outputs.is_promotion == 'true'
+        if: needs.verify.outputs.npm_has != 'true' && needs.verify.outputs.is_promotion == 'true'
         working-directory: apps/mcp
         env:
           V: ${{ needs.verify.outputs.version }}
@@ -417,6 +433,7 @@ jobs:
       # `npm run build` will be a no-op. The 0.6.14 release shipped with
       # an outdated dist/install/cli.js for exactly this reason.
       - name: Clean + rebuild MCP package (publish prerequisite)
+        if: needs.verify.outputs.npm_has != 'true'
         working-directory: apps/mcp
         run: |
           rm -rf dist tsconfig.build.tsbuildinfo
@@ -434,6 +451,7 @@ jobs:
       # rewritten tarball with npm so the npm CLI performs OIDC authentication
       # and provenance generation without an npm token.
       - name: Ensure npm supports OIDC trusted publishing
+        if: needs.verify.outputs.npm_has != 'true'
         run: |
           set -euo pipefail
           NPM_VERSION="$(npm --version)"
@@ -445,6 +463,7 @@ jobs:
             }
           ' "$NPM_VERSION"
       - name: Publish to npm
+        if: needs.verify.outputs.npm_has != 'true'
         run: |
           set -euo pipefail
           PACK_DIR="$(mktemp -d)"
@@ -470,10 +489,11 @@ jobs:
       # `latest` stuck on 0.6.12. The tarball-only check missed it.
       - name: Verify version is live on registry
         id: registry_live
+        env:
+          V: ${{ needs.verify.outputs.version }}
+          TAG: ${{ needs.verify.outputs.npm_dist_tag }}
         run: |
           set -euo pipefail
-          V="${{ needs.verify.outputs.version }}"
-          TAG="${{ needs.verify.outputs.npm_dist_tag }}"
           # Use `npm view` not HEAD-on-tgz: npm's metadata index updates
           # ~10s after publish, but the tarball CDN (Fastly /-/foo.tgz) can
           # lag 5-10min behind in some regions. `npm view <pkg>@<ver>` is
@@ -481,10 +501,7 @@ jobs:
           #
           # npm's own publish response says the package is "being processed
           # and may take a few minutes to become available". Poll for 20min —
-          # four times that upper bound. The prior 5min window failed a good
-          # publish in run 35634239878 (1.1.16-rc.4): it gave up at
-          # 17:55:58Z, and the registry was serving the version at 17:56:55Z.
-          # A registry that is merely slow must not be reported as a failure.
+          # four times that upper bound.
           ATTEMPTS=120 # 120 x 10s = 20min
           echo "Polling: npm view @trusty-squire/mcp@$V version (up to 20min) ..."
           LIVE=false
@@ -500,21 +517,20 @@ jobs:
           done
           echo "live=$LIVE" >> "$GITHUB_OUTPUT"
 
-          # Not live after the window: report an UNVERIFIED publish and exit 0.
-          # npm accepted the upload; a slow registry is not a publish failure.
-          # A publish npm actually rejects already failed loudly at the
-          # `Publish to npm` step above. The `::warning::` annotation plus the
-          # step summary on a GREEN job is deliberately distinct from that
-          # red `::error::` failure. Downstream registry-dependent steps are
-          # guarded on this output so the job cannot go red for the same
-          # slowness we just reported.
+          # Not live after the 20-minute window: fail the job so we never report
+          # a green release or cut an unverified git tag / GitHub release while
+          # npm is still returning 404. Because verify splits npm_has from
+          # tag_exists, re-running or re-dispatching once npm serves $V skips
+          # Publish to npm and completes verification + GitHub release creation.
           if [[ "$LIVE" != "true" ]]; then
-            echo "::warning title=Unverified publish::npm accepted @trusty-squire/mcp@$V but the registry did not serve it within 20min. This is an UNVERIFIED publish, not a rejected one. Check by hand: npm view @trusty-squire/mcp@$V version && npm view @trusty-squire/mcp dist-tags. Expected dist-tag: $TAG."
+            echo "::error title=Registry verification timed out::npm accepted @trusty-squire/mcp@$V but the registry did not serve it within 20min. No git tag or GitHub release was created. Once 'npm view @trusty-squire/mcp@$V version' returns $V, re-run or re-dispatch 'Release mcp' to finish verification and cut v$V (Publish to npm will be skipped)."
             {
-              echo "## ⚠️ Unverified publish — \`@trusty-squire/mcp@$V\`"
+              echo "## ❌ Registry verification timed out — \`@trusty-squire/mcp@$V\`"
               echo ""
-              echo "npm **accepted** the publish, but the registry did not serve \`$V\` within the 20-minute verification window."
-              echo "This is **not** a publish failure — the upload was not rejected. Check by hand:"
+              echo "npm **accepted** the upload, but the registry did not serve \`$V\` within the 20-minute verification window."
+              echo "**No git tag or GitHub release was created.**"
+              echo ""
+              echo "Wait until \`npm view\` serves \`$V\`, then re-run or re-dispatch **Release mcp** to skip \`Publish to npm\`, run all verification checks + MCP registry sync, and create the \`v$V\` GitHub release:"
               echo ""
               echo '```bash'
               echo "npm view @trusty-squire/mcp@$V version"
@@ -525,6 +541,7 @@ jobs:
               echo "- Expected dist-tag: \`$TAG\` → \`$V\`"
               echo "- Tarball: https://registry.npmjs.org/@trusty-squire/mcp/-/mcp-$V.tgz"
             } >> "$GITHUB_STEP_SUMMARY"
+            exit 1
           fi
 
       # ---- Publish to the official MCP registry (github.com/mcp) -----------
@@ -539,8 +556,7 @@ jobs:
       # this server.json `name`, hence this runs only after the live-on-registry
       # check passes. Non-fatal: a registry hiccup must not fail a good npm release.
       - name: Publish to MCP registry (github.com/mcp)
-        # Requires npm to already serve the version; skip when the registry
-        # check above reported an unverified publish instead of piling on.
+        # Requires npm to already serve the version.
         if: steps.registry_live.outputs.live == 'true'
         continue-on-error: true
         run: |
@@ -564,8 +580,7 @@ jobs:
           MCP_REGISTRY_DNS_KEY: ${{ secrets.MCP_REGISTRY_DNS_KEY }}
 
       - name: Verify tarball contents (case "connect" sentinel)
-        # Skip when the version is unverified — the tarball cannot be checked
-        # either, and the unverified outcome was already reported above.
+        # Requires npm to serve the version before downloading its tarball.
         if: steps.registry_live.outputs.live == 'true'
         run: |
           set -euo pipefail
@@ -608,8 +623,7 @@ jobs:
           echo "✓ Tarball contains case \"connect\""
 
       - name: Verify dist-tag points at this version
-        # Skip when the version is unverified — dist-tags cannot be checked
-        # either, and the unverified outcome was already reported above.
+        # Requires npm to serve the version before checking dist-tags.
         if: steps.registry_live.outputs.live == 'true'
         run: |
           set -euo pipefail
@@ -644,8 +658,7 @@ jobs:
           exit 1
 
       - name: Canonical install verification
-        # Skip when the version is unverified — installing from npm cannot
-        # succeed yet, and the unverified outcome was already reported above.
+        # Requires npm to serve the version before installing from npm.
         if: steps.registry_live.outputs.live == 'true'
         env:
           EXPECTED_TAG: ${{ needs.verify.outputs.npm_dist_tag }}
@@ -654,13 +667,24 @@ jobs:
           scripts/verify-install.sh "@trusty-squire/mcp" "${{ needs.verify.outputs.version }}" 'case "connect"'
 
       # ---- GitHub release --------------------------------------------------
-      - name: Build release tarball for GitHub
-        working-directory: apps/mcp
+      # Download the already-verified npm tarball so the GitHub release asset
+      # is byte-for-byte identical to npm (with workspace:* rewritten and
+      # launcher permissions restored) and works in finalize-only mode when
+      # the build steps were skipped.
+      - name: Download verified release tarball for GitHub
+        if: steps.registry_live.outputs.live == 'true'
+        env:
+          V: ${{ needs.verify.outputs.version }}
         run: |
-          npm pack
-          ls -la -- ./*.tgz
+          set -euo pipefail
+          URL="https://registry.npmjs.org/@trusty-squire/mcp/-/mcp-$V.tgz"
+          OUT="apps/mcp/trusty-squire-mcp-$V.tgz"
+          curl -fsSL "$URL" -o "$OUT"
+          test -s "$OUT"
+          ls -la -- "$OUT"
 
       - name: Create GitHub release
+        if: steps.registry_live.outputs.live == 'true'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
@@ -682,6 +706,7 @@ jobs:
             --target "$GITHUB_SHA"
 
       - name: Summary
+        if: steps.registry_live.outputs.live == 'true'
         run: |
           {
             echo "## Released @trusty-squire/mcp@${{ needs.verify.outputs.version }}"
