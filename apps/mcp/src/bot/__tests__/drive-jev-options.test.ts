@@ -7,7 +7,7 @@ import {
   candidateDestinations,
   DRIVE_EMAIL_CODE_QUESTION,
   decideAfterJev,
-  driveTargetRetry,
+  driveActionRetry,
   driveTargetSets,
   elementState,
   emailCodeCandidates,
@@ -84,13 +84,162 @@ it("retries the form edit when Jev splits between typing and waiting", () => {
     confidence: 0.54,
   };
   expect(admitsChoice(operations, firstVote)).toMatchObject({ kind: "low_confidence" });
-  const retry = driveTargetRetry(questions, firstVote);
-  expect(retry?.operation).toBe("TYPE_TEXT");
+  const retry = driveActionRetry(questions);
   const criteria = retry!.question.criteria;
-  const email = slugFor(criteria, "Email");
-  expect(Object.keys(criteria)).toEqual([email, "none"]);
-  const secondVote = { ...answer(criteria, { [email]: 0.9, none: 0.1 }), confidence: 0.8 };
+  const email = slugFor(criteria, "TYPE_TEXT Email");
+  expect(criteria).toHaveProperty("WAIT");
+  const secondVote = { ...answer(criteria, { [email]: 0.9, WAIT: 0.1 }), confidence: 0.8 };
   expect(admitsChoice(criteria, secondVote)).toEqual({ ok: true });
+});
+
+it("offers the editable name in Gemini's form-less Create key dialog", () => {
+  const url = "https://aistudio.google.com/apikey";
+  const rows: WireRow[] = [
+    ["@e:f0d42", "b", "Close dialog"],
+    ["@e:f0d43", "t", "Name your key|n=Gemini API Key 3"],
+    ["@e:f0d44", "combobox", "Default Gemini Project|a=picker"],
+    ["@e:f0d45", "b", "Cancel"],
+    ["@e:f0d46", "b", "Create key"],
+  ];
+  const goal = "Create an API key with the supplied label for the free project.";
+  const facts = { label: "grunt" };
+  const questions = buildDriveQuestions(rows, facts, goal, false, [], url);
+  const operation = answer(choiceCriteria(questions, "operation"), {
+    CLICK: 0.29,
+    TYPE_TEXT: 0.28,
+    WAIT: 0.25,
+    NONE_OF_THESE: 0.18,
+  });
+  const menu = driveActionRetry(questions)!;
+  const typeName = slugFor(menu.question.criteria, "TYPE_TEXT Name your key");
+  const input = {
+    rows,
+    facts,
+    goal,
+    questions,
+    pageUrl: url,
+    lastFingerprint: null,
+    lastActionKey: null,
+    fingerprint: "gemini-dialog",
+    answers: {
+      operation,
+      form_value_1: answer(choiceCriteria(questions, "form_value_1"), { label: 1 }),
+    },
+  };
+  expect(decideAfterJev(input)).toMatchObject({ kind: "low_confidence" });
+  expect(
+    decideAfterJev({
+      ...input,
+      retry: { menu, answer: answer(menu.question.criteria, { [typeName]: 0.95, WAIT: 0.05 }) },
+    }),
+  ).toMatchObject({ kind: "act", action: { kind: "type", target: "@e:f0d43", text: "grunt" } });
+});
+
+it("uses a separate judgment for one specific Gemini key when the click vote is split", () => {
+  const url = "https://aistudio.google.com/api-keys";
+  const rows: WireRow[] = [
+    ["@e:f0d27", "b", "Copy API key|ctx=Default ...abcd Free tier"],
+    ["@e:f0d35", "b", "Copy API key|ctx=Default ...wxyz Free tier"],
+    ["@e:f0d19", "b", "Create API key"],
+  ];
+  const goal = "Reuse one API key on the Free tier.";
+  const facts = {};
+  const questions = buildDriveQuestions(rows, facts, goal, false, [], url);
+  const clicks = choiceCriteria(questions, "CLICK_target");
+  const [copyA, copyB, create] = Object.keys(clicks);
+  const menu = driveActionRetry(questions)!;
+  const key = `CLICK:${copyA}`;
+  const input = {
+    rows,
+    facts,
+    goal,
+    questions,
+    pageUrl: url,
+    lastFingerprint: null,
+    lastActionKey: null,
+    fingerprint: "gemini-keys",
+    answers: {
+      operation: answer(choiceCriteria(questions, "operation"), { CLICK: 1 }),
+      CLICK_target: answer(clicks, { [copyA!]: 0.34, [copyB!]: 0.33, [create!]: 0.33 }),
+    },
+  };
+  const selection = answer(menu.question.criteria, {
+    [key]: 0.34,
+    [`CLICK:${copyB}`]: 0.33,
+    BLOCKED: 0.33,
+  });
+  expect(decideAfterJev(input)).toMatchObject({ kind: "low_confidence" });
+  expect(
+    decideAfterJev({
+      ...input,
+      retry: { menu, answer: selection, proposal: { key, answer: { noul: 0.2 } } },
+    }),
+  ).toMatchObject({ kind: "low_confidence" });
+  expect(
+    decideAfterJev({
+      ...input,
+      retry: { menu, answer: selection, proposal: { key, answer: { noul: 0.9 } } },
+    }),
+  ).toMatchObject({ kind: "act", action: { kind: "click", target: "@e:f0d27" } });
+});
+
+it("offers a recovery action and a stop on Groq's unchanged error page", () => {
+  const url = "https://console.groq.com/keys";
+  const rows: WireRow[] = [
+    ["@e:f0d1", "l", "Groq Status|u=https://groqstatus.com/"],
+    ["@e:f0d2", "l", "Return to Dashboard|u=https://console.groq.com/"],
+    ["@e:f0d3", "l", "Retry|u=https://console.groq.com/keys"],
+  ];
+  const goal = "Get an API key for the free organization.";
+  const facts = {};
+  const sets = driveTargetSets(rows, facts, false, [], url, new Map(), (text) => text, [
+    stableControlKey(rows[2]!, url),
+  ]);
+  const questions = buildDriveQuestions(rows, facts, goal, false, [], url, new Map(), sets);
+  const operation = answer(choiceCriteria(questions, "operation"), {
+    BLOCKED: 0.29,
+    CLICK: 0.28,
+    GO_BACK: 0.22,
+    NONE_OF_THESE: 0.21,
+  });
+  const menu = driveActionRetry(questions)!;
+  const dashboard = slugFor(menu.question.criteria, "CLICK Return to Dashboard");
+  expect(Object.values(menu.question.criteria)).not.toContain("CLICK Retry");
+  const input = {
+    rows,
+    facts,
+    goal,
+    sets,
+    questions,
+    pageUrl: url,
+    lastFingerprint: "groq-error",
+    lastActionKey: "@e:f0d3",
+    fingerprint: "groq-error",
+    answers: { operation },
+  };
+  expect(decideAfterJev(input)).toMatchObject({ kind: "low_confidence" });
+  expect(
+    decideAfterJev({
+      ...input,
+      retry: { menu, answer: answer(menu.question.criteria, { [dashboard]: 0.9, BLOCKED: 0.1 }) },
+    }),
+  ).toMatchObject({ kind: "act", action: { kind: "click", target: "@e:f0d2" } });
+  expect(
+    decideAfterJev({
+      ...input,
+      retry: { menu, answer: answer(menu.question.criteria, { BLOCKED: 0.9, [dashboard]: 0.1 }) },
+    }),
+  ).toMatchObject({ kind: "stuck" });
+  expect(
+    decideAfterJev({
+      ...input,
+      answers: { ...input.answers, dead_end: { noul: 0.91 } },
+      retry: {
+        menu,
+        answer: answer(menu.question.criteria, { [dashboard]: 0.36, BLOCKED: 0.33, WAIT: 0.31 }),
+      },
+    }),
+  ).toMatchObject({ kind: "stuck", confidence: 0.91 });
 });
 
 describe("submit detection uses the page's own marker", () => {

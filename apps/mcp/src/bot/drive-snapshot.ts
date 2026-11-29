@@ -842,9 +842,12 @@ function inPageSnapshot(arg: DriveSnapshotArg): DriveInPageSnapshot | null {
         element.getAttribute("aria-readonly") === "true" ||
         (element instanceof HTMLInputElement &&
           (element.readOnly || ["date", "datetime-local", "month"].includes(element.type))));
+    // A button outside a form defaults to type=submit too. Leave it in DOM
+    // order so the drive can associate preceding fields with a script action.
     const submit =
       (element instanceof HTMLButtonElement || element instanceof HTMLInputElement) &&
-      element.type === "submit";
+      element.type === "submit" &&
+      element.form !== null;
     const operations: Array<"click" | "fill" | "select"> = [];
     if (element.tagName === "SELECT") operations.push("select");
     else if (editable) {

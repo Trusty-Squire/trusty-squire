@@ -4578,36 +4578,59 @@ export function candidateDestinations(
   return destinations;
 }
 
-/** Ask about the strongest actionable operation in the model's first vote. */
-export function driveTargetRetry(
-  questions: Record<string, JevQuestion>,
-  operationAnswer: JevAnswer | undefined,
-): {
-  operation: DriveOperation;
-  originalCriteria: Record<string, string>;
+type DriveActionRetry = {
+  choices: Map<string, { operation: string; target?: string }>;
   question: Extract<JevQuestion, { type: "choice" }>;
-} | undefined {
-  const probabilities = operationAnswer?.probabilities ?? {};
-  const operations = [...DRIVE_OPERATIONS].sort(
-    (left, right) => (probabilities[right] ?? 0) - (probabilities[left] ?? 0),
-  );
-  for (const operation of operations) {
-    const target = questions[targetQuestionName(operation)];
-    if (target?.type !== "choice") continue;
-    return {
-      operation,
-      originalCriteria: target.criteria,
-      question: {
-        type: "choice",
-        instructions: target.instructions,
-        criteria: {
-          ...target.criteria,
-          [DRIVE_FIXED_NONE]: "none of these controls advance the goal now",
-        },
-      },
-    };
+};
+
+type DriveRetryAnswer = {
+  menu: DriveActionRetry;
+  answer: JevAnswer | undefined;
+  proposal?: { key: string; answer: JevAnswer | undefined };
+};
+
+/** Resolve uncertainty over concrete operations and their targets in one vote. */
+export function driveActionRetry(
+  questions: Record<string, JevQuestion>,
+): DriveActionRetry | undefined {
+  const operationQuestion = questions.operation;
+  if (operationQuestion?.type !== "choice") return undefined;
+  const criteria: Record<string, string> = {};
+  const choices: DriveActionRetry["choices"] = new Map();
+  let hasTargets = false;
+  for (const [operation, description] of Object.entries(operationQuestion.criteria)) {
+    const targets = questions[`${operation}_target`];
+    if (targets?.type !== "choice") {
+      criteria[operation] = description;
+      choices.set(operation, { operation });
+      continue;
+    }
+    for (const [target, label] of Object.entries(targets.criteria)) {
+      const key = `${operation}:${target}`;
+      criteria[key] = `${operation} ${label}`;
+      choices.set(key, { operation, target });
+      hasTargets = true;
+    }
   }
-  return undefined;
+  return hasTargets ? { choices, question: { ...operationQuestion, criteria } } : undefined;
+}
+
+function nominatedDriveAction(
+  questions: Record<string, JevQuestion>,
+  answers: Record<string, JevAnswer>,
+): string | undefined {
+  const operation = answers.operation?.choice;
+  if (operation === undefined || questions.operation?.type !== "choice") return undefined;
+  if (validateChoiceReason(questions.operation.criteria, answers.operation) !== undefined)
+    return undefined;
+  const name = `${operation}_target`;
+  const target = questions[name];
+  if (
+    target?.type !== "choice" ||
+    validateChoiceReason(target.criteria, answers[name]) !== undefined
+  )
+    return undefined;
+  return `${operation}:${answers[name]!.choice!}`;
 }
 
 function refuseAdmission(
@@ -4662,6 +4685,7 @@ export function decideAfterJev(input: {
   boundFingerprint?: string | null;
   sets?: DriveTargetSets;
   questions?: Record<string, JevQuestion>;
+  retry?: DriveRetryAnswer;
   /** Why the last action never reached the page, if it did not. Named ahead of
    *  any page description so the reason reports the loop's own dispatch
    *  failure rather than describing an unchanged page. */
@@ -4766,7 +4790,7 @@ export function decideAfterJev(input: {
   const decideChosen = (
     choice: string,
     confidence: number,
-    targetOverride?: JevAnswer,
+    targetOverride?: JevAnswer | string,
   ): DriveDecision => {
     if (choice === DRIVE_FIXED_NONE_OF_THESE) {
       return { kind: "none_of_these", confidence, reason: noticeReason() };
@@ -4790,7 +4814,10 @@ export function decideAfterJev(input: {
     const targetName = targetQuestionName(choice as DriveOperation);
     const targetQuestion = questions[targetName];
     const targetCriteria = targetQuestion?.type === "choice" ? targetQuestion.criteria : {};
-    const targetAnswer = targetOverride ?? input.answers[targetName];
+    const targetAnswer =
+      typeof targetOverride === "string"
+        ? undefined
+        : (targetOverride ?? input.answers[targetName]);
     const targetInstructions =
       targetQuestion?.type === "choice" ? targetQuestion.instructions : `Which ${choice} target?`;
     if (Object.keys(targetCriteria).length === 0) {
@@ -4802,37 +4829,37 @@ export function decideAfterJev(input: {
         "empty_target_criteria",
       );
     }
-    const targetAdmission = admitsChoice(
-      targetCriteria,
-      targetAnswer,
-      {
-        reversible: REVERSIBLE_OPERATIONS.has(choice as DriveOperation),
-        ...(choice === "CLICK"
-          ? { destinations: candidateDestinations(sets.CLICK, input.pageUrl ?? "") }
-          : {}),
-      },
-      threshold,
-    );
-    if (
-      !("ok" in targetAdmission) &&
-      !(
-        targetAdmission.kind === "low_confidence" &&
-        choice === "CLICK" &&
-        isSessionIdentityAccountChoice(sets.CLICK, targetAnswer?.choice, input.identityEmail)
-      )
-    ) {
-      return refuseAdmission(targetAdmission, targetInstructions, targetCriteria, targetAnswer);
+    if (typeof targetOverride !== "string") {
+      const targetAdmission = admitsChoice(
+        targetCriteria,
+        targetAnswer,
+        {
+          reversible: REVERSIBLE_OPERATIONS.has(choice as DriveOperation),
+          ...(choice === "CLICK"
+            ? { destinations: candidateDestinations(sets.CLICK, input.pageUrl ?? "") }
+            : {}),
+        },
+        threshold,
+      );
+      if (
+        !("ok" in targetAdmission) &&
+        !(
+          targetAdmission.kind === "low_confidence" &&
+          choice === "CLICK" &&
+          isSessionIdentityAccountChoice(sets.CLICK, targetAnswer?.choice, input.identityEmail)
+        )
+      ) {
+        return refuseAdmission(targetAdmission, targetInstructions, targetCriteria, targetAnswer);
+      }
     }
-    const targetChoice = targetAnswer!.choice!;
+    const targetChoice =
+      typeof targetOverride === "string" ? targetOverride : targetAnswer!.choice!;
+    const candidates = sets[choice as keyof Omit<DriveTargetSets, "operations">] ?? [];
+    const candidate = resolveActionChoice(targetChoice, candidates);
     const actionKey =
       choice === "SCROLL" && (DRIVE_SCROLL_DIRECTIONS as readonly string[]).includes(targetChoice)
         ? `scroll:${targetChoice}`
-        : (resolveActionChoice(targetChoice, [
-            ...sets.CLICK,
-            ...sets.TYPE_TEXT,
-            ...sets.SELECT,
-            ...sets.SCROLL,
-          ])?.ref ?? targetChoice);
+        : (candidate?.ref ?? targetChoice);
 
     if (
       input.boundFingerprint === input.fingerprint &&
@@ -4855,12 +4882,6 @@ export function decideAfterJev(input: {
       };
     }
 
-    const candidate = resolveActionChoice(targetChoice, [
-      ...sets.CLICK,
-      ...sets.TYPE_TEXT,
-      ...sets.SELECT,
-      ...sets.SCROLL,
-    ]);
     if (candidate === undefined) {
       return refusalQuestion(
         "invalid_answer",
@@ -5020,6 +5041,40 @@ export function decideAfterJev(input: {
       confidence,
     };
   };
+  if (input.retry !== undefined) {
+    const { menu, answer, proposal } = input.retry;
+    const destinations = Object.fromEntries(
+      Object.entries(candidateDestinations(sets.CLICK, input.pageUrl ?? "")).map(
+        ([target, destination]) => [`CLICK:${target}`, destination],
+      ),
+    );
+    const { criteria, instructions } = menu.question;
+    const admission = admitsChoice(criteria, answer, { destinations }, threshold);
+    if ("ok" in admission) {
+      const selected = menu.choices.get(answer!.choice!)!;
+      return decideChosen(selected.operation, confidenceOf(answer), selected.target);
+    }
+    // A separate model judgment about the exact proposed step is independent
+    // of how the choice vote split across the alternatives.
+    if (proposal !== undefined && admission.kind === "low_confidence") {
+      const confirmed = proposal.answer?.noul ?? 0;
+      const selected = menu.choices.get(proposal.key);
+      if (selected !== undefined && confirmed >= threshold && confirmed <= 1) {
+        return decideChosen(selected.operation, confirmed, selected.target);
+      }
+    }
+    const deadEnd = input.answers.dead_end?.noul ?? 0;
+    if (
+      (tentative === "BLOCKED" || tentative === DRIVE_FIXED_NONE_OF_THESE) &&
+      !("ok" in operationAdmission) &&
+      operationAdmission.kind === "low_confidence" &&
+      deadEnd >= threshold &&
+      deadEnd <= 1
+    ) {
+      return decideChosen(tentative, deadEnd);
+    }
+    return refuseAdmission(admission, instructions, criteria, answer);
+  }
   if ("ok" in operationAdmission) {
     if (tentative === undefined) {
       return refuseAdmission(
@@ -8973,7 +9028,7 @@ async function driveLoop(input: {
     const stateBytes = Buffer.byteLength(JSON.stringify(state));
     if (drive.boundFingerprint !== fingerprint) drive.consumedActionKey = null;
     drive.boundFingerprint = fingerprint;
-    const decide = (answers: Record<string, JevAnswer>): DriveDecision =>
+    const decide = (answers: Record<string, JevAnswer>, retry?: DriveRetryAnswer): DriveDecision =>
       decideAfterJev({
         answers,
         rows,
@@ -8989,6 +9044,7 @@ async function driveLoop(input: {
         boundFingerprint: drive.boundFingerprint,
         sets,
         questions,
+        ...(retry === undefined ? {} : { retry }),
         identityEmail: session.userEmail,
         ...(drive.lastDispatchFailure === undefined
           ? {}
@@ -9049,44 +9105,34 @@ async function driveLoop(input: {
       drive.jevCalls < DRIVE_MAX_JEV_CALLS &&
       remainingMs() > 0
     ) {
-      const retry = driveTargetRetry(questions, answers.operation);
-      if (retry !== undefined) {
-        const checked = await ask(state, { next_target: retry.question });
+      const menu = driveActionRetry(questions);
+      if (menu !== undefined) {
+        const key = nominatedDriveAction(questions, answers);
+        const proposedAction = key === undefined ? undefined : menu.question.criteria[key];
+        const checked = await ask(
+          proposedAction === undefined ? state : { ...state, proposed_action: proposedAction },
+          {
+            next_action: menu.question,
+            ...(proposedAction === undefined
+              ? {}
+              : {
+                  confirm_action: {
+                    type: "noul",
+                    instructions: "The proposed next action advances the goal on the current page.",
+                  },
+                }),
+          },
+        );
         if (!("result" in checked)) return checked;
         jevMs += checked.elapsedMs;
-        const answer = checked.result.answers.next_target;
-        const choice = answer?.choice;
-        const destinations =
-          retry.operation === "CLICK" ? candidateDestinations(sets.CLICK, pageUrl) : undefined;
-        if (
-          choice !== undefined &&
-          choice !== DRIVE_FIXED_NONE &&
-          "ok" in admitsChoice(
-            retry.question.criteria,
-            answer,
-            destinations === undefined ? {} : { destinations },
-          )
-        ) {
-          const confidence = confidenceOf(answer);
-          const name = targetQuestionName(retry.operation);
-          decision = decide({
-            ...answers,
-            operation: {
-              choice: retry.operation,
-              confidence,
-              probabilities: peakedProbabilities(
-                Object.keys(operationCriteria(sets.operations)),
-                retry.operation,
-                1,
-              ),
-            },
-            [name]: {
-              choice,
-              confidence,
-              probabilities: peakedProbabilities(Object.keys(retry.originalCriteria), choice, 1),
-            },
-          });
-        }
+        const retried = decide(answers, {
+          menu,
+          answer: checked.result.answers.next_action,
+          ...(key === undefined
+            ? {}
+            : { proposal: { key, answer: checked.result.answers.confirm_action } }),
+        });
+        if (retried.kind !== "invalid_answer") decision = retried;
       }
     }
     appendDriveTrace(session, {
