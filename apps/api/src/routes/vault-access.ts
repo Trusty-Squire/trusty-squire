@@ -54,6 +54,19 @@ const browserFillBody = z
     message: "one of reference, service, or name is required",
   });
 
+function unwrapQuotedHeaderNames(headers: Record<string, string>): Record<string, string> {
+  // Agents can include literal JSON quotes around a header name. Prefer an
+  // explicitly unquoted name when both spellings are present.
+  const explicitNames = new Set(Object.keys(headers).map((name) => name.toLowerCase()));
+  const entries: [string, string][] = [];
+  for (const [name, value] of Object.entries(headers)) {
+    const unquoted = name.replace(/^"([!#$%&'*+.^_\x60|~0-9A-Za-z-]+)"$/, "$1");
+    if (unquoted !== name && explicitNames.has(unquoted.toLowerCase())) continue;
+    entries.push([unquoted, value]);
+  }
+  return Object.fromEntries(entries);
+}
+
 function normaliseHost(raw: string): string | null {
   let host = raw.trim().toLowerCase();
   if (host.length === 0) return null;
@@ -223,7 +236,7 @@ export const registerVaultAccessRoute: FastifyPluginAsync<{
     const http = {
       method: data.http.method,
       url: data.http.url,
-      ...(data.http.headers !== undefined ? { headers: data.http.headers } : {}),
+      ...(data.http.headers !== undefined ? { headers: unwrapQuotedHeaderNames(data.http.headers) } : {}),
       ...(data.http.body !== undefined ? { body: data.http.body } : {}),
       ...(data.http.query !== undefined ? { query: data.http.query } : {}),
     };
