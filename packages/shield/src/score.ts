@@ -264,14 +264,23 @@ export function evaluateEnvironmentFlags(
 
   // 5. Pre-granted permissions without prior user gesture
   const preGranted = env.permissions.preGrantedWithoutGesture;
+  const nonGeolocationPreGranted = preGranted.filter((p) => p !== "geolocation");
+  const permSeverity: CheckSeverity =
+    nonGeolocationPreGranted.length > 0
+      ? "fail"
+      : preGranted.length > 0
+        ? "warn"
+        : "pass";
   findings.push({
     id: "pre-granted-permissions",
     label: "Permissions pre-granted before user gesture",
-    severity: preGranted.length > 0 ? "fail" : "pass",
+    severity: permSeverity,
     evidence:
-      preGranted.length > 0
+      nonGeolocationPreGranted.length > 0
         ? `Pre-granted at load: ${preGranted.join(", ")}`
-        : `No sensitive permissions pre-granted (clipboard-read=${env.permissions.clipboardRead ?? "n/a"}, clipboard-write=${env.permissions.clipboardWrite ?? "n/a"})`,
+        : preGranted.length > 0
+          ? `Pre-granted at load (informational): ${preGranted.join(", ")}`
+          : `No sensitive permissions pre-granted (clipboard-read=${env.permissions.clipboardRead ?? "n/a"}, clipboard-write=${env.permissions.clipboardWrite ?? "n/a"})`,
   });
 
   // 6. Plugins, codecs & timezone consistency

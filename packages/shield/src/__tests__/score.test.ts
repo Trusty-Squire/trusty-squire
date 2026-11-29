@@ -472,6 +472,56 @@ describe("shield environment & observation evaluators", () => {
     expect(perms?.evidence).toContain("clipboard-read");
   });
 
+  it("scores pre-granted permissions as pass when empty, warn for geolocation-only, and fail for other sensitive permissions", () => {
+    const hostContext = makeHostContext();
+
+    // None pre-granted -> pass
+    const clean = buildCleanSubmission();
+    const cleanPerms = evaluateEnvironmentFlags(clean.environment, hostContext).find(
+      (f) => f.id === "pre-granted-permissions",
+    );
+    expect(cleanPerms?.severity).toBe("pass");
+
+    // Geolocation only -> informational warn (does not fail verdict)
+    const geoOnly = buildCleanSubmission();
+    geoOnly.environment.permissions.geolocation = "granted";
+    geoOnly.environment.permissions.preGrantedWithoutGesture = ["geolocation"];
+    const geoPerms = evaluateEnvironmentFlags(geoOnly.environment, hostContext).find(
+      (f) => f.id === "pre-granted-permissions",
+    );
+    expect(geoPerms?.severity).toBe("warn");
+    expect(geoPerms?.evidence).toContain("geolocation");
+    const geoScorecard = scoreSubmission(geoOnly, { hostContext });
+    expect(geoScorecard.environmentFailures).toBe(0);
+    expect(geoScorecard.environmentWarnings).toBe(1);
+    expect(geoScorecard.verdict).toBe("clean");
+
+    // Notifications pre-granted -> fail
+    const notif = buildCleanSubmission();
+    notif.environment.permissions.notifications = "granted";
+    notif.environment.permissions.preGrantedWithoutGesture = ["notifications"];
+    const notifPerms = evaluateEnvironmentFlags(notif.environment, hostContext).find(
+      (f) => f.id === "pre-granted-permissions",
+    );
+    expect(notifPerms?.severity).toBe("fail");
+    expect(notifPerms?.evidence).toContain("notifications");
+
+    // Combined clipboard-read + geolocation -> still fail
+    const combined = buildCleanSubmission();
+    combined.environment.permissions.clipboardRead = "granted";
+    combined.environment.permissions.geolocation = "granted";
+    combined.environment.permissions.preGrantedWithoutGesture = ["clipboard-read", "geolocation"];
+    const combinedPerms = evaluateEnvironmentFlags(combined.environment, hostContext).find(
+      (f) => f.id === "pre-granted-permissions",
+    );
+    expect(combinedPerms?.severity).toBe("fail");
+    expect(combinedPerms?.evidence).toContain("clipboard-read");
+    expect(combinedPerms?.evidence).toContain("geolocation");
+    const combinedScorecard = scoreSubmission(combined, { hostContext });
+    expect(combinedScorecard.environmentFailures).toBe(1);
+    expect(combinedScorecard.verdict).toBe("suspicious");
+  });
+
   it("flags programmatic scroll before pointer and injected DOM attributes", () => {
     const flags = evaluateObservationFootprint({
       focusBlurEvents: [],
