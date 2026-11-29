@@ -154,7 +154,7 @@ export interface DriveCallContext {
   consentInboxRead?: boolean;
   /** Vault an extracted credential; null when nothing was stored. */
   persistCredentials?: (extracted: ExtractResult) => Promise<DriveStoredCredential | null>;
-  /** Vault an invented sign-up login; true only once it is stored. */
+  /** Deliver an invented login; true only once it is stored. */
   persistLogin?: (login: InventedLogin) => Promise<boolean>;
 }
 
@@ -167,13 +167,13 @@ export interface DriveStoredCredential {
 
 export interface InventedLogin {
   sessionId: string;
-  /** The sign-up page the password is typed into. */
+  /** The page the password is typed into. */
   url: string;
   login: string;
   password: string;
 }
 
-/** The session slot that holds the drive's invented sign-up password. */
+/** The session slot that holds the drive's invented password. */
 export const DRIVE_PASSWORD_SLOT = "drive_password";
 
 export type InjectCardFn = (
@@ -2458,13 +2458,15 @@ function isPopulatedPasswordRow(row: WireRow): boolean {
 export interface NewAccountPasswordTargets {
   password: WireRow;
   confirms: WireRow[];
+  /** A proposed reset, subject to the model's judgment before generation. */
+  reset?: true;
   /** The account identifier already on the form, when the form has one. */
   login?: string;
   identity?: WireRow;
 }
 
 /**
- * The empty new-password field of a sign-up form, with its confirm field(s),
+ * The empty new-password field of a sign-up or reset form, with its confirm field(s),
  * when no password was supplied. A sign-in form's password is the user's
  * existing secret and is never invented. A form whose email/username is still
  * empty uses the supplied fact for that field as the saved login (the drive
@@ -2476,6 +2478,7 @@ export function newAccountPasswordTargets(
   filledRefs: readonly string[],
   headingsFor: (row: WireRow) => readonly string[] = () => [],
   reuseInventedPasswordFor: (row: WireRow) => boolean = () => false,
+  considerReset = false,
 ): NewAccountPasswordTargets | undefined {
   const filled = new Set(filledRefs);
   const open = (row: WireRow): boolean =>
@@ -2513,7 +2516,8 @@ export function newAccountPasswordTargets(
     }
     const pool = submits.length > 0 ? submits : buttons;
     const evidence = [...pool.map(readableLabel), ...headingsFor(password)];
-    if (evidence.some((label) => LOGIN_LABEL.test(label) || RESET_PASSWORD_LABEL.test(label))) {
+    const reset = evidence.some((label) => RESET_PASSWORD_LABEL.test(label));
+    if (evidence.some((label) => LOGIN_LABEL.test(label)) || (reset && !considerReset)) {
       continue;
     }
     const identity = scope.find(
@@ -2537,23 +2541,23 @@ export function newAccountPasswordTargets(
       (reuseInventedPassword && isConfirmPasswordRow(password)) ||
       (identity !== undefined && askedText.length >= 2) ||
       evidence.some((label) => CREATE_ACCOUNT_LABEL.test(label));
-    if (!signup) continue;
+    if (!signup && !reset) continue;
+    const targets: NewAccountPasswordTargets = { password, confirms, ...(reset ? { reset } : {}) };
     if (identity !== undefined) {
       const login = rowCurrentValue(identity);
       if (login !== undefined && login.trim().length > 0) {
-        return { password, confirms, identity };
+        return { ...targets, identity };
       }
       // The identifier is still empty; the account is made with the fact the
       // drive types there, so the saved login names that fact.
       const factKey = matchingFactKeys(facts, identity)[0];
       const supplied = factKey === undefined ? undefined : facts[factKey]?.trim();
       if (supplied === undefined || supplied.length === 0) continue;
-      return { password, confirms, login: supplied };
+      return { ...targets, login: supplied };
     }
     const supplied = facts.email ?? facts.username;
     return {
-      password,
-      confirms,
+      ...targets,
       ...(supplied === undefined || supplied.trim().length === 0 ? {} : { login: supplied.trim() }),
     };
   }
@@ -2794,27 +2798,38 @@ function formValueCriteria(_goal: string, facts: Record<string, string>): Record
   return criteria;
 }
 
-/** The characters of the supplied values that could fill a run of one-character
- *  fields: values at most twice as long as the run. */
+/** Project a fact that fits the run onto the current box. Keep the source
+ *  offset in the choice key so it still identifies the original character. */
 function oneCharacterCriteria(
   facts: Record<string, string>,
-  fields: number,
+  position: { index: number; total: number },
 ): Record<string, string> {
   const criteria: Record<string, string> = {};
+  const unaligned: Record<string, string> = {};
   const used = new Set<string>([DRIVE_FIXED_NONE]);
   for (const [key, value] of Object.entries(formValueCriteria("", facts))) {
     if (key === DRIVE_FIXED_NONE) continue;
-    const characters = [...value];
-    if (characters.length > fields * 2) continue;
-    characters.forEach((character, index) => {
-      const seed = characters.length === 1 ? key : `${key}_${index + 1}`;
+    const source = [...value].map((character, index) => ({ character, index }));
+    const aligned =
+      source.length === position.total
+        ? source
+        : source.filter(({ character }) => !/[\s\p{Dash_Punctuation}]/u.test(character));
+    const fits = aligned.length === position.total;
+    const offered = fits ? [aligned[position.index - 1]!] : source;
+    if (!fits && source.length > position.total * 2) continue;
+    for (const { character, index } of offered) {
+      const seed = source.length === 1 ? key : `${key}_${index + 1}`;
       const slug = used.has(seed) ? uniqueCriteriaSlug(seed, used) : seed;
       used.add(slug);
-      criteria[slug] = character;
-    });
+      (fits ? criteria : unaligned)[slug] = character;
+    }
   }
-  criteria[DRIVE_FIXED_NONE] = "no supplied value belongs in this field";
-  return criteria;
+  return {
+    ...(position.total > 1 && Object.keys(criteria).length > 0
+      ? criteria
+      : { ...criteria, ...unaligned }),
+    [DRIVE_FIXED_NONE]: "no supplied value belongs in this field",
+  };
 }
 
 function formValueQuestionName(
@@ -4063,7 +4078,7 @@ export function buildDriveQuestions(
       questions[name] = {
         type: "choice",
         instructions: `Which character should be typed for: ${candidate.description}? Each choice is one character of a supplied value; its key names the value and the character's position (code_3 is the third character of code). Judge the field in the context of the whole form. Choose none when no supplied value belongs there.`,
-        criteria: oneCharacterCriteria(facts, position.total),
+        criteria: oneCharacterCriteria(facts, position),
       };
       continue;
     }
@@ -6241,7 +6256,7 @@ async function driveLoop(input: {
       needsUser: wall,
     });
 
-  // Fill the drive's password slot for this sign-up form, vaulting the login
+  // Fill the drive's password slot for this form, delivering the login
   // before anything is typed. A login that could not be saved is never typed:
   // an account whose password exists nowhere else is lost the moment it is made.
   const passwordRequirementsFor = (row: WireRow) => {
@@ -6253,7 +6268,7 @@ async function driveLoop(input: {
       control?.minLength,
     );
   };
-  const signupLocationFor = (row: WireRow): { url: string; host: string } | undefined => {
+  const passwordLocationFor = (row: WireRow): { url: string; host: string } | undefined => {
     const url = drivePasswordControls.get(session)?.get(row[0])?.frameUrl;
     if (url === undefined) return undefined;
     try {
@@ -6263,9 +6278,9 @@ async function driveLoop(input: {
       return undefined;
     }
   };
-  const inventSignupPassword = async (targets: NewAccountPasswordTargets): Promise<boolean> => {
+  const storeGeneratedPassword = async (targets: NewAccountPasswordTargets): Promise<boolean> => {
     if (context?.persistLogin === undefined) return false;
-    const location = signupLocationFor(targets.password);
+    const location = passwordLocationFor(targets.password);
     if (location === undefined) return false;
     const { url, host } = location;
     const controls = drivePasswordControls.get(session);
@@ -6281,6 +6296,7 @@ async function driveLoop(input: {
       prior !== null &&
       prior.host === host &&
       prior.login === login &&
+      prior.reset === targets.reset &&
       session.secretSlots.has(DRIVE_PASSWORD_SLOT)
     ) {
       const password = session.secretSlots.get(DRIVE_PASSWORD_SLOT)!;
@@ -6290,14 +6306,19 @@ async function driveLoop(input: {
     const password = inventPassword(requirements[0]!, ...requirements.slice(1));
     if (password === undefined) return false;
     const stored = await context
-      .persistLogin({ sessionId, url, login, password })
+      .persistLogin({
+        sessionId,
+        url: targets.reset === true ? feedbackPagePath(url) : url,
+        login,
+        password,
+      })
       .catch(() => false);
     if (!stored) {
       drive.history.push("invented password not typed: the login could not be saved");
       return false;
     }
     stashSecretSlot(sessionId, DRIVE_PASSWORD_SLOT, password);
-    drive.inventedLogin = { host, login };
+    drive.inventedLogin = { host, login, ...(targets.reset === true ? { reset: true } : {}) };
     drive.history.push(`invented a password for ${login} and saved the login`);
     return true;
   };
@@ -8314,9 +8335,7 @@ async function driveLoop(input: {
         spendStep("expiry_rewrite");
         continue;
       }
-      // A sign-up form's new password is invented rather than handed back:
-      // saved to the vault first, then typed from a sealed slot, so the value
-      // never reaches the model, the trace, or the handoff.
+      // Generated passwords are delivered before they are typed from a sealed slot.
       const passwordTargets =
         context?.persistLogin === undefined
           ? undefined
@@ -8327,8 +8346,9 @@ async function driveLoop(input: {
               (row) => drivePasswordControls.get(session)?.get(row[0])?.frameHeadings ?? [],
               (row) =>
                 drive.inventedLogin != null &&
-                drive.inventedLogin.host === signupLocationFor(row)?.host &&
+                drive.inventedLogin.host === passwordLocationFor(row)?.host &&
                 session.secretSlots.has(DRIVE_PASSWORD_SLOT),
+              true,
             );
       const passwordAttemptKey =
         passwordTargets === undefined
@@ -8340,7 +8360,43 @@ async function driveLoop(input: {
         !passwordAttempts.has(passwordAttemptKey)
       ) {
         passwordAttempts.add(passwordAttemptKey);
-        const slotted = await inventSignupPassword(passwordTargets);
+        let generate = true;
+        if (passwordTargets.reset === true) {
+          const criteria = {
+            generate: "Set a new password for the account as part of the requested goal",
+            [DRIVE_FIXED_NONE]:
+              "This field needs a current password, or the goal does not call for a reset",
+          };
+          const judgment = await ask(
+            {
+              goal: drive.goal,
+              page: {
+                url: feedbackPagePath(observation.url),
+                title: observation.semantic?.title ?? "",
+                text: composeDrivePageText(
+                  observationNoticeTexts(observation),
+                  observation.dom ?? "",
+                ),
+              },
+              field: readableLabel(passwordTargets.password),
+              trail: (drive.outcomeTrail ?? []).slice(-DRIVE_TRAIL_CAP),
+            },
+            {
+              password_setup: {
+                type: "choice",
+                instructions: "Should the drive generate a new password for this field?",
+                criteria,
+              },
+            },
+          );
+          if (!("result" in judgment)) return judgment;
+          const answer = judgment.result.answers.password_setup;
+          generate =
+            answer?.choice === "generate" &&
+            confidenceOf(answer) >= DRIVE_CONFIDENCE_THRESHOLD &&
+            validateChoice(criteria, answer);
+        }
+        const slotted = generate && (await storeGeneratedPassword(passwordTargets));
         if (slotted) {
           for (const target of [passwordTargets.password, ...passwordTargets.confirms]) {
             const current = rows.find((row) => row[0] === target[0]);
@@ -8822,6 +8878,56 @@ async function driveLoop(input: {
       jevMs += retried.elapsedMs;
       answers = retried.result.answers;
       decision = decide(answers);
+    }
+    const clicks = questions.CLICK_target;
+    if (
+      decision.kind === "low_confidence" &&
+      clicks?.type === "choice" &&
+      drive.jevCalls < DRIVE_MAX_JEV_CALLS &&
+      remainingMs() > 0
+    ) {
+      // Resolve the action and target together when the separate judgments
+      // could not produce a click. The same observed controls stay in scope.
+      const criteria = {
+        ...clicks.criteria,
+        [DRIVE_FIXED_NONE]: "no control advances the goal now",
+      };
+      const checked = await ask(state, {
+        next_click: {
+          type: "choice",
+          instructions: "Which control, if any, should be clicked next to advance the goal?",
+          criteria,
+        },
+      });
+      if (!("result" in checked)) return checked;
+      jevMs += checked.elapsedMs;
+      const answer = checked.result.answers.next_click;
+      const choice = answer?.choice;
+      const confidence = confidenceOf(answer);
+      if (
+        choice !== undefined &&
+        choice !== DRIVE_FIXED_NONE &&
+        confidence >= DRIVE_CONFIDENCE_THRESHOLD &&
+        validateChoice(criteria, answer)
+      ) {
+        decision = decide({
+          ...answers,
+          operation: {
+            choice: "CLICK",
+            confidence,
+            probabilities: peakedProbabilities(
+              Object.keys(operationCriteria(sets.operations)),
+              "CLICK",
+              1,
+            ),
+          },
+          CLICK_target: {
+            choice,
+            confidence,
+            probabilities: peakedProbabilities(Object.keys(clicks.criteria), choice, 1),
+          },
+        });
+      }
     }
     appendDriveTrace(session, {
       at: "step",

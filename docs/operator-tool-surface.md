@@ -104,8 +104,10 @@ password field; a masked input whose words name another field, such as a
 verification code, keeps that field. Initial invention requires explicit
 Create account, Sign up, or Register evidence, or a form that asks for an
 email/username plus at least one more text field (name, username, referral)
-beside the password; English sign-in, reset, and current/old/existing-password
-cues exclude the form. Populated password controls are preserved. Account
+beside the password. Sign-in and current/old/existing-password cues exclude the
+form. On a reset form, the model decides whether setting a new password
+advances the requested goal before the drive generates one. Populated password
+controls are preserved. Account
 identifiers and confirmation controls are scoped to the password's form and
 frame. The account identifier comes from the form's exact email/username value;
 while that field is still empty, from the supplied fact for it; or, on a
@@ -142,11 +144,11 @@ rejected or truncated. A separate year control uses its own maxlength: two
 digits take `exp_year_short`, anything else takes the four-digit `exp_year`.
 
 A field whose maxlength is 1 is described as such, with its position among its
-form's one-character fields. Its value choice offers the single characters of
-the supplied facts that are at most twice as long as that run of fields, keyed
-by fact and position (`user_code_3` is the third character of `user_code`), so
-the model assigns each field its character, separators included or skipped as
-the page needs. Each field is typed as its own action.
+form's one-character fields. A fact that fits that group, either verbatim or
+with spaces and dashes omitted, contributes the character at the field's
+position. The choice key identifies the fact and its original character
+position. The model chooses the supplied value for each field and the drive
+types each character as its own action.
 
 A decision with more questions than the platform accepts (12) is sent as
 several requests of at most 12 questions over the same state, and their

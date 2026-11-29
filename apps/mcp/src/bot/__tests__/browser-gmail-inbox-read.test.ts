@@ -212,13 +212,18 @@ const MULTI_ROW_LIST =
   ) +
   `</tbody></table>`;
 
-type Fixture = { rowOpensConversation: boolean; convHtml?: string };
+type Fixture = {
+  rowOpensConversation: boolean;
+  convHtml?: string;
+  listHtml?: string;
+  listDelayMs?: number;
+};
 
 function fixtureHandler(fixture: Fixture): (url: string) => string {
   return (_url) => {
     const swapScript = fixture.rowOpensConversation
       ? `<script>
-          document.getElementById("row-proton").addEventListener("click", () => {
+          document.querySelector("tr.zA").addEventListener("click", () => {
             document.getElementById("list").hidden = true;
             document.getElementById("conv").hidden = false;
             location.hash = "inbox/18f3c2a1b9d4e6f80217";
@@ -229,8 +234,11 @@ function fixtureHandler(fixture: Fixture): (url: string) => string {
     return (
       `<!doctype html><html><head><title>Gmail</title></head><body>` +
       GMAIL_CHROME_HTML +
-      `<div id="list" role="main">${LIST_FILLER}${LIST_ROW}</div>` +
+      `<div id="list" role="main" ${fixture.listDelayMs === undefined ? "" : "hidden"}>${LIST_FILLER}${fixture.listHtml ?? LIST_ROW}</div>` +
       `<div id="conv" hidden>${convBody}</div>` +
+      (fixture.listDelayMs === undefined
+        ? ""
+        : `<script>setTimeout(() => document.getElementById("list").hidden = false, ${fixture.listDelayMs});</script>`) +
       swapScript +
       `</body></html>`
     );
@@ -378,6 +386,43 @@ const THREAD_CARD_WITHOUT_CODE = `
 `;
 
 describe("operate_read_inbox listing (real Chromium)", () => {
+  it.skipIf(!available)(
+    "reads Token Harbor's code when Gmail renders the results after navigation",
+    async () => {
+      const sentAt = Date.now();
+      const subject = "Your Token Harbor verification code";
+      const listHtml = `<table><tbody>${gRow(
+        "row-verification",
+        "verification@example.test",
+        "Token Harbor",
+        subject,
+        "Your Token Harbor verification code is 610229.",
+        gmailDateTitle(new Date(sentAt)),
+        "10:48 PM",
+      )}</tbody></table>`;
+      const convHtml = `<div class="adn"><div class="gD" email="verification@example.test">Token Harbor</div>
+        <span class="g3" title="${gmailDateTitle(new Date(sentAt))}">10:48 PM</span>
+        <div class="ii">Your Token Harbor verification code is 610229.</div></div>`;
+      const { context } = await harness({
+        rowOpensConversation: true,
+        listHtml,
+        convHtml,
+        listDelayMs: 750,
+      });
+      try {
+        const res = await readInbox(context);
+        expect(res.messages).toHaveLength(1);
+        expect(res.messages?.[0]).toMatchObject({
+          subject,
+          codes: expect.arrayContaining(["610229"]),
+        });
+      } finally {
+        await context.close();
+      }
+    },
+    60_000,
+  );
+
   it.skipIf(!available)(
     "returns messages from different senders for the agent to choose",
     async () => {
