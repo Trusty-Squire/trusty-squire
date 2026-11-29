@@ -677,8 +677,10 @@ without that evidence, remain eligible. Regression coverage lives in
 Credential capture uses the selected source. `operate_extract` without
 `capture` clicks the Copy button in an open key dialog and keeps the value
 that click writes to the clipboard as `api_key`. It can also use a Copy
-control beside a displayed value on a key page. For an inline Copy, the
-clipboard must match the adjacent value. A Copy label that explicitly names a
+control beside a displayed value on a key page. For a drive-selected named
+Copy control on a key table, the clipboard can be verified against a unique
+masked suffix in the same row. Other inline Copy controls use the adjacent
+value. A Copy label that explicitly names a
 key takes precedence over a generic Copy label. Ambiguous sources require
 explicit capture. Copy controls support localized labels such as Indonesian
 `Salin`. When no Copy yields a value, extraction returns an `error` asking

@@ -342,6 +342,37 @@ it("requires an inline source and its remembered retry to copy the associated ba
   expect((await extractCredentials("fixture-session")).credentials).toEqual({});
 });
 
+it("binds a selected Copy API key button to the masked value in its own table row", async () => {
+  const key = "fixture.0123456789abcd";
+  const otherKey = "fixture_0123456789wxyz";
+  const html = `<!doctype html><main><h1>API keys</h1><table>
+    <tr><td><button>...wxyz</button></td><td><button aria-label="Copy API key">Copy</button></td></tr>
+    <tr><td><button>...abcd</button></td><td><button aria-label="Copy API key" id="copy">Copy</button><button>View usage</button></td></tr>
+    </table></main>
+    <script>document.querySelector('#copy').onclick = () => navigator.clipboard.writeText(window.copiedValue);</script>`;
+  await page.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: html }));
+  await page.goto("http://127.0.0.1/keys");
+  await context.grantPermissions(["clipboard-read", "clipboard-write"]);
+  await page.evaluate(async (value) => {
+    Reflect.set(window, "copiedValue", value);
+    await navigator.clipboard.writeText(value);
+    Reflect.set(window, "__tsDriveRegistry", {
+      nodes: new Map([["copy", document.querySelector("#copy")]]),
+    });
+  }, key);
+
+  // Re-copying the value already on the clipboard must still go through the
+  // existing document-bound retry and verify the copied value.
+  expect(await copySourceClick(page, "copy")).toBe("source");
+  await page.locator("#copy").click();
+  expect((await extractCredentials("fixture-session")).credentials).toEqual({ api_key: key });
+
+  await page.evaluate((value) => Reflect.set(window, "copiedValue", value), otherKey);
+  expect(await copySourceClick(page, "copy")).toBe("source");
+  await page.locator("#copy").click();
+  expect((await extractCredentials("fixture-session")).credentials).toEqual({});
+});
+
 it.each(["⧉", '<svg width="16" height="16"><rect width="12" height="12" /></svg>'])(
   "recognizes an icon dispatch beside a nested captioned key: %s",
   async (icon) => {

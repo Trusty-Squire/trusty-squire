@@ -496,8 +496,8 @@ function peaked(ids: string[], pick: string, peak = 0.91): Record<string, number
 }
 
 // A close runner-up preserves handback fixtures under clear-winner admission.
-function ambiguousOperation(result: JevCallOutcome, question = "operation"): void {
-  const answer = result.result.answers[question];
+function ambiguousOperation(result: JevCallOutcome): void {
+  const answer = result.result.answers.operation;
   if (answer === undefined) return;
   const choice = answer.choice!;
   const keys = Object.keys(answer.probabilities!);
@@ -540,7 +540,7 @@ function jevFromQuestions(
             ? (selectKeys[0] ?? keys[0]!)
             : name === "CLICK_target"
               ? (clickKeys[0] ?? keys[0]!)
-              : name === "email_code_field" || name === "password_setup"
+              : name === "email_code_field" || name === "next_target" || name === "password_setup"
                 ? DRIVE_FIXED_NONE
                 : keys[0]!;
     answers[name] = {
@@ -549,9 +549,7 @@ function jevFromQuestions(
       probabilities: peaked(keys, pick),
     };
   }
-  const result = { attempts: 1, elapsedMs: 12, result: { answers } };
-  ambiguousOperation(result, "next_action");
-  return result;
+  return { attempts: 1, elapsedMs: 12, result: { answers } };
 }
 
 function jevChoose(
@@ -730,17 +728,15 @@ describe("operate_drive real-browser fixture", () => {
       try {
         const ask: DriveDependencies["askJev"] = async (_api, _state, questions) => {
           const decision = jevFromQuestions(questions);
-          if (questions.next_action === undefined) {
+          if (questions.next_target === undefined) {
             ambiguousOperation(decision);
             return decision;
           }
-          const criteria = choiceCriteria(questions.next_action);
-          const choice = Object.keys(criteria).find(
-            (key) => criteria[key] === `CLICK ${fixture.target}`,
-          );
+          const criteria = choiceCriteria(questions.next_target);
+          const choice = Object.keys(criteria).find((key) => criteria[key] === fixture.target);
           expect(choice).toBeDefined();
-          expect(criteria).toHaveProperty("NONE_OF_THESE");
-          decision.result.answers.next_action = {
+          expect(criteria).toHaveProperty("none");
+          decision.result.answers.next_target = {
             choice: choice!,
             confidence: 0.93,
             probabilities: peaked(Object.keys(criteria), choice!),
@@ -761,50 +757,6 @@ describe("operate_drive real-browser fixture", () => {
       }
     },
   );
-
-  it("keeps the Gemini create-key field before form-less footer buttons", async () => {
-    const html = `<main>
-      <h1>Create a new key</h1><button aria-label="Close dialog">×</button>
-      <label>Name your key <input value="Gemini API Key 3"></label>
-      <button role="combobox" aria-expanded="false">Default Gemini Project</button>
-      <button>Cancel</button><button>Create key</button>
-    </main>`;
-    const { context, page, started } = await openFixture(
-      html,
-      "aistudio.google.com",
-      "drive",
-      "/apikey",
-    );
-    try {
-      const ask: DriveDependencies["askJev"] = async (_api, _state, questions) => {
-        const result = jevChoose(questions, "TYPE_TEXT", /^Name your key$/);
-        const criteria = choiceCriteria(questions.form_value_1);
-        expect(criteria.label).toBe("grunt");
-        result.result.answers.form_value_1 = {
-          choice: "label",
-          confidence: 0.93,
-          probabilities: peaked(Object.keys(criteria), "label"),
-        };
-        return result;
-      };
-      const result = await runOperateDrive(
-        {
-          session_id: started.session_id,
-          goal: "Type the supplied label into the Name your key field.",
-          facts: { label: "grunt" },
-          max_steps: 1,
-        },
-        api(),
-        undefined,
-        deps(ask),
-      );
-      expect(result.trajectory.map(({ action }) => action)).toEqual(["type"]);
-      expect(await page.getByRole("textbox", { name: "Name your key" }).inputValue()).toBe("grunt");
-    } finally {
-      await finishProvisionSession(started.session_id);
-      await context.close();
-    }
-  });
 
   it.each(["AB12-CD34", "AB12CD34"])(
     "can address GitHub's partially populated device-code fields individually for %s",
@@ -1246,7 +1198,7 @@ describe("operate_drive real-browser fixture", () => {
     try {
       await page.setViewportSize({ width: 800, height: 600 });
       const dependencies = deps(async (_api, _state, questions) => {
-        if (questions.next_action !== undefined) return jevFromQuestions(questions);
+        if (questions.next_target !== undefined) return jevFromQuestions(questions);
         const answer = jevChoose(questions, "CLICK", /^Add to cart$/i);
         ambiguousOperation(answer);
         return answer;

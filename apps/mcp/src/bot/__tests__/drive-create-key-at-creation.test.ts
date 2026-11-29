@@ -44,12 +44,11 @@ it("creates a named key when existing keys are masked, then captures its one-tim
       <script>
         document.querySelector('#open').addEventListener('click', () => {
           document.querySelector('main').innerHTML =
-            '<h1>Create API Key</h1><form id="create-form">' +
-            '<label>API Key Name <input name="key_name" required></label>' +
-            '<button type="submit">Create Key</button></form>';
-          document.querySelector('#create-form').addEventListener('submit', (event) => {
-            event.preventDefault();
-            const name = document.querySelector('[name=key_name]').value;
+            '<h1>Create API Key</h1><section id="create-form">' +
+            '<label>Name your key <input id="key-name" value="API Key 3"></label>' +
+            '<button>Cancel</button><button id="create">Create Key</button></section>';
+          document.querySelector('#create').addEventListener('click', () => {
+            const name = document.querySelector('#key-name').value;
             if (!name) return;
             document.querySelector('main').innerHTML =
               '<h1>New API key</h1><p>Name: ' + name + '</p>' +
@@ -75,9 +74,9 @@ it("creates a named key when existing keys are masked, then captures its one-tim
   const goal = "Create a new API key named Corpus Key and get its full value";
   const askJev: DriveDependencies["askJev"] = async (_api, _state, questions) => {
     const form = await page.locator("#create-form").count();
-    const name = form ? await page.locator('[name="key_name"]').inputValue() : "";
+    const name = form ? await page.locator("#key-name").inputValue() : "";
     const revealed = await page.locator(`input[value="${key}"]`).count();
-    const operation = revealed ? "DONE" : !form ? "CLICK" : name ? "CLICK" : "TYPE_TEXT";
+    const operation = revealed ? "DONE" : !form || name === "Corpus Key" ? "CLICK" : "TYPE_TEXT";
     const answers: Record<string, JevAnswer> = {};
     for (const [questionName, question] of Object.entries(questions)) {
       if (question.type === "noul") {
@@ -94,7 +93,7 @@ it("creates a named key when existing keys are masked, then captures its one-tim
             : questionName === "form_value_1"
               ? "key_name"
               : questionName === "TYPE_TEXT_target"
-                ? entries.find(([, label]) => label.includes("API Key Name"))?.[0]
+                ? entries.find(([, label]) => label.includes("Name your key"))?.[0]
                 : questionName === "CLICK_target"
                   ? entries.find(([, label]) =>
                       label.includes(form ? "Create Key" : "Create API Key"),
