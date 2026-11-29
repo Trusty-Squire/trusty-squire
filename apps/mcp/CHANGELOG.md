@@ -1,5 +1,14 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.2.4-rc.1 (2026-11-29)
+
+- Enter split verification codes as model-selected values, fixing the `1.2.3` typing regression on multi-box code inputs (#1224).
+- Shipped in `v1.2.3` after `1.2.3-rc.1`:
+  - Ground signup retries in live page evidence (#1222).
+  - Harden tool-mode click, wheel scroll, and typing correctness (#1223).
+  - Remove `Runtime.enable` from observation listener discovery (#1221).
+  - Narrow clipboard grants to per-origin document-bound capture (#1217).
+
 ## 1.2.3-rc.1 (2026-11-29)
 
 - Preserve model decisions through signup drives: ask the model before generating and delivering a new password on reset forms, project aligned characters onto one-character code boxes without crowding out later boxes, resolve `low_confidence` clicks via a combined next-click choice, and use backoff sleeps instead of captcha-settle waits during Gmail inbox row retries (#1219).
