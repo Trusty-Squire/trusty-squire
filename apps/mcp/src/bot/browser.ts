@@ -56,6 +56,11 @@ import {
   throwIfOperatorRequestCancelled,
 } from "./request-cancellation.js";
 import { BrowserProcessOwner } from "./browser-process-owner.js";
+import {
+  readPageClipboardResult,
+  type ClipboardReadResult,
+  type ReadClipboardOptions,
+} from "./clipboard-access.js";
 import { UploadError, type UploadFailure } from "./upload-error.js";
 import { routeFilePickerToChooser, type FilePickerRoute } from "./file-picker-route.js";
 import { resizeCeremonyWindow, type CeremonyDisplayClip } from "./ceremony-window.js";
@@ -4643,39 +4648,29 @@ export class BrowserController implements BrowserDriver {
     }
   }
 
+  // Typed clipboard read distinguishing permission denial, focus loss,
+  // document change, timeout, and read errors from a valid empty clipboard "".
+  async readClipboardResult(
+    page: Page | null = this.page,
+    options?: ReadClipboardOptions,
+  ): Promise<ClipboardReadResult> {
+    if (!page) return { ok: false, reason: "browser_not_started" };
+    return await readPageClipboardResult(page, options);
+  }
+
   // F10: read the clipboard contents (typically populated by the
   // user-modal's Copy button — every modern API-key reveal modal puts
-  // the full secret here while displaying a masked stub). Requires
-  // `clipboard-read` permission, granted at context creation. Returns
-  // an empty string if the clipboard is empty; throws on permission
-  // failure (caller catches and falls through to other paths).
+  // the full secret here while displaying a masked stub). Grants per-origin
+  // `clipboard-read` + `clipboard-write` lazily for the active page origin
+  // before reading. Returns "" on empty clipboard or read failure for
+  // backwards compatibility; capture paths use readClipboardResult().
   async readClipboard(page: Page | null = this.page): Promise<string> {
     if (!page) throw new Error("Browser not started");
-    // navigator.clipboard.readText() REJECTS ("Document is not focused") unless
-    // the page has focus — which a sequence of Playwright actions + page.evaluate
-    // reads between the copy-click and here can drop, silently yielding "". Bring
-    // the tab to front and focus the document first. MEASURED 2026-06-24
-    // (deepinfra: the copy-key clipboard held the 32-char key in a probe but the
-    // replay's read came back empty — focus was the difference).
-    await page.bringToFront().catch(() => undefined);
-    await page.evaluate(() => window.focus()).catch(() => undefined);
-    return await page.evaluate(async () => {
-      let timeout: number | undefined;
-      try {
-        return await Promise.race([
-          navigator.clipboard.readText(),
-          new Promise<string>((resolve) => {
-            // A headed Chrome permission prompt can leave readText pending
-            // indefinitely even though the page remains responsive.
-            timeout = window.setTimeout(() => resolve(""), 1_000);
-          }),
-        ]);
-      } catch {
-        return "";
-      } finally {
-        if (timeout !== undefined) window.clearTimeout(timeout);
-      }
+    const result = await this.readClipboardResult(page, {
+      grantPermission: true,
+      focusPage: true,
     });
+    return result.ok ? result.text : "";
   }
 
   // Wait for the signup form to actually render before the planner

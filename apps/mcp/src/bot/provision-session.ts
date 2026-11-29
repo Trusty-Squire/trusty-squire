@@ -337,9 +337,12 @@ import {
 // below), as with the lifecycle, observe and act names.
 export {
   extractCredentials,
+  extractDocumentBinding,
   captureCredentialSource,
   probeCaptureSource,
   storableCredentials,
+  verifyCaptureDocumentForSession,
+  EXTRACT_NO_SOURCE_ERROR,
   type CaptureFoundCandidate,
   type CaptureSourceProbe,
   type ExtractResult,
