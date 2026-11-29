@@ -1,35 +1,26 @@
 // Embedded Signup-as-a-Service entry point (`@trusty-squire/mcp/signup`).
 //
 // Lets embedding applications (such as Grunt) run Trusty Squire's Google
-// sign-in ceremony and automated website signup + API key capture against an
-// app-owned Chrome profile directory (or explicit CDP endpoint) and an
-// app-owned session store — without touching Squire's personal Chrome profile,
-// personal session store, shared broker daemon, or hosted credential vault.
+// sign-in and automated website signup + API key capture. The kit owns no
+// browser profile: it connects to the machine's one broker for the profile,
+// reusing it or starting it under the existing launch rules, and drives there.
+// Captured keys and invented logins return over that connection to the
+// caller's in-process callbacks; they are never written to the hosted vault.
 
+import { randomUUID } from "node:crypto";
 import { getDomain } from "tldts";
-import {
-  ApiClient,
-  installInitiate,
-  issueMachineToken,
-  type InstallAsnPayload,
-} from "./api-client.js";
+import { installInitiate, issueMachineToken, type InstallAsnPayload } from "./api-client.js";
 import { detectAsn } from "./bot/asn.js";
-import { BrowserController, type BrowserControllerOptions } from "./bot/browser.js";
-import { pollInstallStatus, type InstallStatus } from "./bot/broker/ceremony.js";
+import { readBrokerAccountBinding } from "./bot/broker/account-binding.js";
+import type { CeremonyRequest, CeremonyView } from "./bot/broker/ceremony.js";
+import { resolveBrokerSocket } from "./bot/broker/discovery.js";
+import { OperatorForwarder } from "./bot/broker/forwarder.js";
+import type { BrokerNotifier } from "./bot/broker/transport.js";
+import { hasDisplay } from "./bot/display-env.js";
 import {
-  captureCredentialSource,
-  extractCredentials,
-  probeCaptureSource,
-  storableCredentials,
-  type CaptureSourceProbe,
-  type ExtractResult,
-} from "./bot/capture/capture.js";
-import { type CaptureSource } from "./bot/credential-capture.js";
-import { drawsWindowsNatively, hasDisplay } from "./bot/display-env.js";
-import {
+  confirmLiveGoogleProviderSnapshot,
   detectProviderSessionsFromProfile,
-  exposeSharedBrokerCeremonyDisplay,
-  type SharedCeremonyExposure,
+  requestBrokerCeremony,
 } from "./bot/google-login.js";
 import type {
   SafeControlV2,
@@ -37,40 +28,18 @@ import type {
   SafeStageV2,
 } from "./bot/compact-observation-v2.js";
 import type { OAuthProviderId } from "./bot/oauth-providers.js";
-import {
-  runOperateDrive,
-  type DriveArgs,
-  type DriveDependencies,
-  type DriveHandoff,
-  type DriveStatus,
-  type DriveStoredCredential,
-  type InventedLogin,
-  type WireRow,
-} from "./bot/operate-drive.js";
-import {
-  act,
-  currentProvisionUrl,
-  finishProvisionSession,
-  forceFinishProvisionSession,
-  observe,
-  observedHostsForSession,
-  startHarnessProvisionSession,
-  type NeedsUserLogin,
-  type Observation,
-} from "./bot/provision-session.js";
+import type { DriveHandoff, DriveStatus, WireRow } from "./bot/operate-drive.js";
+import { currentProfileDir } from "./bot/profile-path.js";
+import type { NeedsUserLogin, Observation } from "./bot/provision-session.js";
 import { namedTunnelConfig, type NamedLoginTunnel } from "./bot/remote-login-display.js";
 import type { DriveTrajectoryStep } from "./bot/session/model.js";
 import { PAIRING_TOKEN_TTL_MS } from "./pairing-ttl.js";
+import { openSessionStorage, type SessionData } from "./session.js";
+import type { DeliveredCredential } from "./tools/provision-drive.js";
 import {
-  assertIsolatedProfileDir,
-  assertIsolatedSessionPath,
   redactSecrets,
   redactUnknownSecrets,
-  resolveSignupBrowserTarget,
   SignupConfigError,
-  SignupProfileIsolationError,
-  SignupSessionIsolationError,
-  type ResolvedSignupBrowserTarget,
   type SignupConfigErrorCode,
 } from "./signup/isolation.js";
 import {
@@ -81,13 +50,10 @@ import {
   readSignupSession,
   resolveDefaultSignupApiBaseUrl,
   writeSignupSession,
-  type SessionStoreGuardOptions,
   type SignupSession,
 } from "./signup/session-store.js";
 
 export {
-  assertIsolatedProfileDir,
-  assertIsolatedSessionPath,
   clearSignupSession,
   DEFAULT_SIGNUP_API_BASE_URL,
   DEFAULT_SIGNUP_REGISTRY_BASE_URL,
@@ -96,19 +62,15 @@ export {
   redactSecrets,
   redactUnknownSecrets,
   SignupConfigError,
-  SignupProfileIsolationError,
-  SignupSessionIsolationError,
   writeSignupSession,
 };
 export type {
-  CaptureSource,
   DriveStatus,
   DriveTrajectoryStep,
   OAuthProviderId,
   SafeControlV2,
   SafePageSemanticsV2,
   SafeStageV2,
-  SessionStoreGuardOptions,
   SignupConfigErrorCode,
   SignupSession,
   WireRow,
@@ -116,14 +78,12 @@ export type {
 
 const DEFAULT_AGENT_IDENTITY = "embedded-signup";
 const DEFAULT_POLL_INTERVAL_MS = 1_500;
-const GOOGLE_LOGOUT_URL = "https://accounts.google.com/Logout";
 export const DEFAULT_MAX_SIGNUP_HANDOFFS = 10;
 
 export type SignupBrowserLocation =
   | { kind: "none" }
   | { kind: "host_screen" }
   | { kind: "virtual"; url: string }
-  | { kind: "remote_cdp"; endpoint: string }
   | { kind: "unreachable"; reason: string };
 
 export interface SignupCeremonyOpenInfo {
@@ -133,16 +93,8 @@ export interface SignupCeremonyOpenInfo {
 }
 
 export interface ConnectSignupProfileOptions {
-  /** Caller-owned Chrome profile directory. Required unless `cdpEndpoint` is provided. */
-  profileDir?: string;
-  /** Optional external Chrome CDP endpoint (alternative to `profileDir`). */
-  cdpEndpoint?: string;
-  /** Explicit escape hatch to permit Trusty Squire's default personal profile. Defaults to false. */
-  allowDefaultProfile?: boolean;
   /** Optional file path where the resulting `SignupSession` is persisted with 0600 permissions. */
   sessionPath?: string;
-  /** Explicit escape hatch to permit Squire's default session store path. Defaults to false. */
-  allowDefaultSessionStore?: boolean;
   /** Optional callback invoked with the established `SignupSession`. */
   onSessionSaved?: (session: SignupSession) => Promise<void> | void;
   /** Trusty Squire API base URL. Defaults to `TRUSTY_SQUIRE_API_BASE` or production API. */
@@ -151,11 +103,9 @@ export interface ConnectSignupProfileOptions {
   registryBaseUrl?: string;
   /** App identity passed to install initiation (e.g. `"grunt"`). Defaults to `"embedded-signup"`. */
   agentIdentity?: string;
-  /** Optional per-launch HTTP/HTTPS/SOCKS5 proxy URL. */
-  proxyUrl?: string;
-  /** Sign out of Google before navigating to the confirm page so the user can choose an account. */
+  /** Sign out of Google in the sign-in tab first so the user can choose an account. */
   forceRelogin?: boolean;
-  /** Default inbox OTP reading consent for this session. Defaults to true. */
+  /** Inbox OTP reading consent recorded on the account session. Defaults to the install's choice. */
   consentOperatorInboxOtp?: boolean;
   /** Whether to wait for the user to click Finish after claiming the install. Defaults to true. */
   waitForFinish?: boolean;
@@ -163,11 +113,11 @@ export interface ConnectSignupProfileOptions {
   timeoutMs?: number;
   /** Status poll interval in milliseconds. Defaults to 1500ms. */
   pollIntervalMs?: number;
-  /** Optional abort signal to cancel sign-in and tear down the browser immediately. */
+  /** Optional abort signal to stop waiting for sign-in. */
   signal?: AbortSignal;
   /** Optional named tunnel config for headless Linux noVNC display exposure. */
   namedTunnel?: NamedLoginTunnel | null;
-  /** Called as soon as the sign-in window is open and visible (or reachable via noVNC). */
+  /** Called as soon as the sign-in tab is open and visible (or reachable via noVNC). */
   onSignInOpen?: (info: SignupCeremonyOpenInfo) => Promise<void> | void;
 }
 
@@ -182,7 +132,7 @@ export type SignupConnectResult =
       session: SignupSession;
       providers: OAuthProviderId[];
       browserLocation: SignupBrowserLocation;
-      /** Set only if saving the claimed session to sessionPath/onSessionSaved still failed after retries. The claimed session is still returned so the one-time token is never lost. */
+      /** Set only if saving the session to sessionPath/onSessionSaved failed. The session is still returned. */
       sessionSaveError?: string;
     }
   | {
@@ -198,35 +148,20 @@ export type SignupConnectResult =
       reason: string;
     };
 
-/**
- * Internal/testable browser surface for embedded signup operations.
- * `BrowserController` satisfies this interface directly.
- */
-export interface EmbeddedBrowserLike {
-  start(): Promise<void>;
-  goto(url: string, page?: unknown, waitUntil?: "load" | "document-ready"): Promise<void>;
-  close(options?: { cancelStart?: boolean }): Promise<unknown>;
-  showPhoneCeremonyWindow?: () => Promise<{
-    left: number;
-    top: number;
-    width: number;
-    height: number;
-  }>;
-  restoreCeremonyWindow?: () => Promise<void>;
-  currentUrl?: () => string;
-}
-
 export interface SignupConnectRuntime {
   fetchImpl?: typeof fetch;
   detectAsn?: () => Promise<InstallAsnPayload | null>;
   issueMachineToken?: typeof issueMachineToken;
   installInitiate?: typeof installInitiate;
-  pollInstallStatus?: typeof pollInstallStatus;
-  createBrowser?: (options: BrowserControllerOptions) => EmbeddedBrowserLike;
-  detectProviders?: (profileDir: string) => Promise<OAuthProviderId[]>;
+  /** The broker's sign-in ceremony for the machine's profile. */
+  requestCeremony?: (request: CeremonyRequest) => Promise<CeremonyView>;
+  /** The account the profile's broker is bound to, or null when none. */
+  readProfileAccount?: () => Promise<string | null>;
+  /** Squire's account session store entry (the current account when no id is given). */
+  readAccountSession?: (accountId?: string) => Promise<SessionData | null>;
+  /** Live provider sessions in the profile, or null when that cannot be read. */
+  detectProviders?: () => Promise<OAuthProviderId[] | null>;
   hasDisplay?: () => boolean;
-  drawsWindowsNatively?: () => boolean;
-  exposeDisplay?: typeof exposeSharedBrokerCeremonyDisplay;
   sleep?: (ms: number, signal?: AbortSignal) => Promise<void>;
   now?: () => number;
 }
@@ -237,8 +172,7 @@ export interface CapturedCredential {
   url: string;
   fields: Record<string, string>;
   fieldNames: string[];
-  source: "extract" | "capture_source" | "invented_login";
-  resolvedSource?: { tag: string; role?: string; name?: string; selector?: string };
+  source: "extract" | "invented_login";
   observedHosts: string[];
   capturedAt: string;
 }
@@ -249,8 +183,7 @@ export interface CapturedCredentialMetadata {
   url: string;
   captured: true;
   fieldNames: string[];
-  source: "extract" | "capture_source" | "invented_login";
-  resolvedSource?: { tag: string; role?: string; name?: string; selector?: string };
+  source: "extract" | "invented_login";
   observedHosts: string[];
 }
 
@@ -335,40 +268,24 @@ export interface CreateSignupSessionOptions {
   service?: string;
   /** Initial facts bag supplied to Jev for form filling (merged with per-`drive()` facts). */
   facts?: Record<string, string>;
-  /** Caller-owned Chrome profile directory. Required unless `cdpEndpoint` is provided. */
-  profileDir?: string;
-  /** Optional external Chrome CDP endpoint (alternative to `profileDir`). */
-  cdpEndpoint?: string;
-  /** Explicit escape hatch to permit Trusty Squire's default personal profile. Defaults to false. */
-  allowDefaultProfile?: boolean;
   /** Authenticated `SignupSession` (from `connectSignupProfile` / `ensureSignupSession`). */
   session?: SignupSession;
-  /** Alternative to `session`: explicit app-owned session file path to load from. */
+  /** Alternative to `session`: session file path to load from. */
   sessionPath?: string;
-  /** Explicit escape hatch to permit Squire's default session store path. Defaults to false. */
-  allowDefaultSessionStore?: boolean;
   /** In-process callback that receives raw captured credentials. Required. */
   onCredentialCaptured: (credential: CapturedCredential) => Promise<void> | void;
   /** Optional dedicated callback for invented username/password signups. Defaults to `onCredentialCaptured`. */
   onLoginCreated?: (credential: CapturedCredential) => Promise<void> | void;
-  /** Optional default explicit DOM/CSS/role/clipboard capture source(s) to read once a drive finishes. */
-  captureSource?: CaptureSource | readonly CaptureSource[];
   /** Optional progress/notification callback (always redacted of captured secrets). */
   onProgress?: (message: string, data?: Record<string, unknown>) => Promise<void> | void;
-  /** App identity header sent on API requests. Defaults to `"embedded-signup"`. */
-  agentIdentity?: string;
-  /** Optional per-launch HTTP/HTTPS/SOCKS5 proxy URL. */
+  /** Optional per-session HTTP/HTTPS/SOCKS5 proxy URL for the broker's browser. */
   proxyUrl?: string;
-  /** Whether to humanize browser interactions. Defaults to true. */
-  humanize?: boolean;
-  /** Whether OTP inbox reading is permitted during this session. Defaults to session setting or true. */
-  consentInboxRead?: boolean;
   /** Optional session-level abort signal; aborting cancels in-flight work and closes the session cleanly. */
   signal?: AbortSignal;
 }
 
 export interface SignupDriveOptions {
-  /** Natural-language goal for `runOperateDrive` (e.g. "Sign up with Google and create an API key"). */
+  /** Natural-language goal for the drive (e.g. "Sign up with Google and create an API key"). */
   goal: string;
   /** Target URL for the first `drive()` call when not already set on `createSignupSession`. Ignored once open. */
   url?: string;
@@ -376,8 +293,6 @@ export interface SignupDriveOptions {
   facts?: Record<string, string>;
   /** Answer to a prior `needs_value` / `low_confidence` pause on the active session. */
   answer?: string;
-  /** Optional explicit DOM/CSS/role/clipboard capture source(s) for this drive call. */
-  captureSource?: CaptureSource | readonly CaptureSource[];
   /** Maximum drive steps for this call. */
   maxSteps?: number;
   /** Maximum drive duration in seconds for this call. */
@@ -391,7 +306,7 @@ export interface SignupDriveOptions {
 export interface EmbeddedSignupSession {
   /** Logical service name inferred from `url` or supplied explicitly. */
   readonly service: string;
-  /** Active underlying provision session ID once started by the first `drive()`, or `null`. */
+  /** Active broker session ID once started by the first `drive()`, or `null`. */
   readonly sessionId: string | null;
   /** Latest known page URL, or `null` if no URL has been supplied yet. */
   readonly currentUrl: string | null;
@@ -400,104 +315,91 @@ export interface EmbeddedSignupSession {
   /** Redacted metadata for all credentials captured so far in this session. */
   readonly credentials: readonly CapturedCredentialMetadata[];
   /**
-   * Drives the signup flow on the session's live browser tab and provision session.
-   * The first call opens Chrome and starts the harness session at `url`; subsequent
-   * calls pass the live `sessionId`, `answer`, and merged `facts` directly to
-   * `runOperateDrive` on the same open page/dialog without restarting Chrome or
-   * reloading `url`.
+   * Drives the signup flow in the broker's browser. The first call opens a tab
+   * at `url`; later calls resume the same tab with `answer` and merged `facts`.
    */
   drive(options: SignupDriveOptions): Promise<SignupResult>;
-  /**
-   * Clicks a safe control ref/label on the active session via `act(sessionId, { kind: "click", target: ref })`
-   * without tearing down the browser or provision session.
-   */
+  /** Clicks a control ref on the active page. */
   click(ref: string): Promise<SignupObservationSummary>;
-  /**
-   * Captures a redacted safe observation summary of the active page without
-   * tearing down the session.
-   */
+  /** A redacted observation summary of the active page. */
   observe(format?: "compact" | "full"): Promise<SignupObservationSummary>;
-  /**
-   * Idempotently tears down the provision session (`finishSession` /
-   * `forceFinishSession`) and closes the isolated browser (`browser.close({ cancelStart: true })`).
-   */
+  /** Idempotently finishes the broker session and closes the connection. */
   close(): Promise<void>;
 }
 
 export interface RunSignupOptions {
   /** Target website signup or dashboard URL. */
   url: string;
-  /** Natural-language goal for `runOperateDrive` (e.g. "Sign up with Google and create an API key"). */
+  /** Natural-language goal for the drive (e.g. "Sign up with Google and create an API key"). */
   goal: string;
   /** Logical service name for metadata (defaults to registrable domain of `url`). */
   service?: string;
   /** Facts bag supplied to Jev for form filling (e.g. `{ email, company, name }`). */
   facts?: Record<string, string>;
-  /** Caller-owned Chrome profile directory. Required unless `cdpEndpoint` is provided. */
-  profileDir?: string;
-  /** Optional external Chrome CDP endpoint (alternative to `profileDir`). */
-  cdpEndpoint?: string;
-  /** Explicit escape hatch to permit Trusty Squire's default personal profile. Defaults to false. */
-  allowDefaultProfile?: boolean;
   /** Authenticated `SignupSession` (from `connectSignupProfile` / `ensureSignupSession`). */
   session?: SignupSession;
-  /** Alternative to `session`: explicit app-owned session file path to load from. */
+  /** Alternative to `session`: session file path to load from. */
   sessionPath?: string;
-  /** Explicit escape hatch to permit Squire's default session store path. Defaults to false. */
-  allowDefaultSessionStore?: boolean;
   /** In-process callback that receives raw captured credentials. Required. */
   onCredentialCaptured: (credential: CapturedCredential) => Promise<void> | void;
   /** Optional dedicated callback for invented username/password signups. Defaults to `onCredentialCaptured`. */
   onLoginCreated?: (credential: CapturedCredential) => Promise<void> | void;
-  /** Optional explicit DOM/CSS/role/clipboard capture source(s) to read once the drive finishes. */
-  captureSource?: CaptureSource | readonly CaptureSource[];
   /** Optional progress/notification callback (always redacted of captured secrets). */
   onProgress?: (message: string, data?: Record<string, unknown>) => Promise<void> | void;
   /**
-   * Optional pause/handoff callback invoked when `runOperateDrive` pauses for
-   * input (`needs_value`), an ambiguous/OAuth choice (`low_confidence`), or a
-   * human action (`needs_human`). Returning `{ answer }`, `{ facts }`, or
-   * `{ resume: true }` keeps the browser session open and resumes
-   * `runOperateDrive` on the same `session_id`.
+   * Optional pause/handoff callback invoked when the drive pauses for input
+   * (`needs_value`), an ambiguous/OAuth choice (`low_confidence`), or a human
+   * action (`needs_human`). Returning `{ answer }`, `{ facts }`, or
+   * `{ resume: true }` resumes the same broker session.
    */
   onHandoff?: SignupHandoffCallback;
   /** Maximum number of handoff-resume cycles allowed per `runSignup` call. Defaults to 10. */
   maxHandoffs?: number;
-  /** App identity header sent on API requests. Defaults to `"embedded-signup"`. */
-  agentIdentity?: string;
-  /** Optional per-launch HTTP/HTTPS/SOCKS5 proxy URL. */
+  /** Optional per-session HTTP/HTTPS/SOCKS5 proxy URL for the broker's browser. */
   proxyUrl?: string;
-  /** Whether to humanize browser interactions. Defaults to true. */
-  humanize?: boolean;
-  /** Whether OTP inbox reading is permitted during this run. Defaults to session setting or true. */
-  consentInboxRead?: boolean;
   /** Maximum drive steps. */
   maxSteps?: number;
   /** Maximum drive duration in seconds. */
   maxSeconds?: number;
-  /** Optional overall wall-clock timeout in milliseconds (cancels browser + drive cleanly). */
+  /** Optional overall wall-clock timeout in milliseconds (cancels the run cleanly). */
   timeoutMs?: number;
-  /** Optional abort signal to cancel the run and tear down the browser cleanly. */
+  /** Optional abort signal to cancel the run cleanly. */
   signal?: AbortSignal;
 }
 
+/** The broker connection a signup session drives through. */
+export interface SignupOperator {
+  invoke(
+    name: string,
+    args: Record<string, unknown>,
+    requestId?: string,
+    signal?: AbortSignal,
+    notifyUser?: BrokerNotifier,
+  ): Promise<unknown>;
+  close(): Promise<void>;
+}
+
 export interface SignupRunRuntime {
-  fetchImpl?: typeof fetch;
-  createBrowser?: (options: BrowserControllerOptions) => BrowserController;
-  createApiClient?: (session: SignupSession, fetchImpl?: typeof fetch) => ApiClient;
-  startHarnessSession?: typeof startHarnessProvisionSession;
-  finishSession?: typeof finishProvisionSession;
-  forceFinishSession?: typeof forceFinishProvisionSession;
-  runDrive?: typeof runOperateDrive;
-  driveDependencies?: Partial<DriveDependencies>;
-  act?: typeof act;
-  observe?: typeof observe;
-  extractCredentials?: typeof extractCredentials;
-  captureCredentialSource?: typeof captureCredentialSource;
-  probeCaptureSource?: typeof probeCaptureSource;
-  observedHostsForSession?: typeof observedHostsForSession;
-  currentProvisionUrl?: typeof currentProvisionUrl;
+  /** The broker connection for one signup session. Defaults to the machine's one broker. */
+  createOperator?: (session: SignupSession) => SignupOperator;
   now?: () => number;
+}
+
+/** The machine's one broker for the profile, acting as the signup account. */
+function brokerSignupOperator(session: SignupSession): SignupOperator {
+  return new OperatorForwarder(
+    resolveBrokerSocket(),
+    {
+      bind: async () => ({
+        api_base_url: session.apiBaseUrl,
+        saved_at: session.savedAt,
+        account_id: session.accountId,
+        agent_session_token: session.agentSessionToken,
+        machine_token: session.machineToken,
+      }),
+    },
+    { deliverCredentials: true },
+  );
 }
 
 function defaultSleep(ms: number, signal?: AbortSignal): Promise<void> {
@@ -548,141 +450,131 @@ function inferServiceName(url: string, explicit?: string): string {
   }
 }
 
-function buildBrowserControllerOptions(
-  target: ResolvedSignupBrowserTarget,
-  extra: { proxyUrl?: string | undefined; humanize?: boolean | undefined } = {},
-): BrowserControllerOptions {
-  return {
-    ...(target.profileDir !== undefined ? { profileDir: target.profileDir } : {}),
-    ...(target.cdpEndpoint !== undefined ? { cdpEndpoint: target.cdpEndpoint } : {}),
-    ...(extra.proxyUrl !== undefined ? { proxyUrl: extra.proxyUrl } : {}),
-    ...(extra.humanize !== undefined ? { humanize: extra.humanize } : {}),
+function signupSessionFromAccount(
+  data: SessionData | null,
+  registryBaseUrl: string,
+): SignupSession | null {
+  if (data === null) return null;
+  const session: Partial<SignupSession> = {
+    apiBaseUrl: data.api_base_url,
+    savedAt: data.saved_at,
+    registryBaseUrl,
+    ...(data.account_id !== undefined ? { accountId: data.account_id } : {}),
+    ...(data.agent_session_token !== undefined
+      ? { agentSessionToken: data.agent_session_token }
+      : {}),
+    ...(data.machine_token !== undefined ? { machineToken: data.machine_token } : {}),
+    ...(data.consent_operator_inbox_otp !== undefined
+      ? { consentOperatorInboxOtp: data.consent_operator_inbox_otp }
+      : {}),
   };
+  return isCompleteSignupSession(session) ? session : null;
 }
 
-function createNoVaultApiClient(
+async function liveProviders(): Promise<OAuthProviderId[] | null> {
+  const profileDir = currentProfileDir();
+  const snapshot = await detectProviderSessionsFromProfile(profileDir).catch(() => null);
+  if (snapshot === null) return null;
+  return await confirmLiveGoogleProviderSnapshot(profileDir, snapshot).catch(() => null);
+}
+
+/** Saves the session where the caller asked; the session is returned either way. */
+async function persistSignupSession(
+  options: Pick<ConnectSignupProfileOptions, "sessionPath" | "onSessionSaved">,
   session: SignupSession,
-  agentIdentity: string,
-  runtime?: Pick<SignupRunRuntime, "createApiClient" | "fetchImpl">,
-): ApiClient {
-  const client =
-    runtime?.createApiClient !== undefined
-      ? runtime.createApiClient(session, runtime.fetchImpl)
-      : new ApiClient({
-          apiBaseUrl: session.apiBaseUrl,
-          agentSessionToken: session.agentSessionToken,
-          agentIdentity,
-          registryBaseUrl: session.registryBaseUrl ?? DEFAULT_SIGNUP_REGISTRY_BASE_URL,
-          accountId: session.accountId,
-          ...(runtime?.fetchImpl !== undefined ? { fetch: runtime.fetchImpl } : {}),
-        });
-  if (typeof client.setRequestingAgent === "function") {
-    client.setRequestingAgent(agentIdentity);
+): Promise<string | undefined> {
+  const secrets = [session.agentSessionToken, session.machineToken];
+  const errors: string[] = [];
+  if (options.sessionPath !== undefined) {
+    try {
+      await writeSignupSession(options.sessionPath, session);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      errors.push(`session file write failed: ${redactSecrets(message, secrets)}`);
+    }
   }
-  // Defense-in-depth: embedded signup runs must NEVER store captured
-  // credentials in Squire's hosted cloud vault.
-  Object.defineProperty(client, "storeCredential", {
-    configurable: true,
-    writable: true,
-    value: async (): Promise<never> => {
-      throw new Error(
-        "embedded signup forbids writing credentials to the hosted Trusty Squire vault",
-      );
-    },
-  });
-  return client;
+  if (options.onSessionSaved !== undefined) {
+    try {
+      await options.onSessionSaved(session);
+    } catch (err) {
+      const message = err instanceof Error ? err.message : String(err);
+      errors.push(`onSessionSaved callback failed: ${redactSecrets(message, secrets)}`);
+    }
+  }
+  return errors.length > 0 ? errors.join("; ") : undefined;
 }
 
 /**
- * Ensures an isolated `SignupSession` and live Google profile session exist.
+ * Returns a live `SignupSession` for the account the machine's browser profile
+ * serves, starting the broker's sign-in ceremony only when needed.
  *
- * When a complete session is already available (via `existingSession` or
- * `sessionPath`), its `agentSessionToken` is still accepted by the API, and
- * `profileDir` already holds persisted Google session cookies (or the caller
- * targets an explicit `cdpEndpoint` without a local `profileDir`), this returns
- * `{ status: "already_connected", ... }` immediately without opening a browser.
- * Otherwise it runs `connectSignupProfile`.
+ * The caller's session (`existingSession`, else `sessionPath`) is used when the
+ * profile is bound to its account or to none. Otherwise the profile's own
+ * account session is adopted. Either is `already_connected` only while its
+ * token is accepted and the profile holds a live Google session; anything
+ * else runs `connectSignupProfile`.
  */
 export async function ensureSignupSession(
   options: EnsureSignupSessionOptions,
   runtime: SignupConnectRuntime = {},
 ): Promise<SignupConnectResult> {
-  const target = resolveSignupBrowserTarget(options);
-  if (options.sessionPath !== undefined) {
-    assertIsolatedSessionPath(options.sessionPath, {
-      ...(options.allowDefaultSessionStore !== undefined
-        ? { allowDefaultSessionStore: options.allowDefaultSessionStore }
-        : {}),
-    });
-  }
-
   if (options.forceRelogin !== true) {
-    const existing =
+    const registryBaseUrl = (
+      options.registryBaseUrl?.trim() || DEFAULT_SIGNUP_REGISTRY_BASE_URL
+    ).replace(/\/+$/, "");
+    const bound = await (
+      runtime.readProfileAccount ?? (() => readBrokerAccountBinding(currentProfileDir()))
+    )();
+    const own =
       options.existingSession !== undefined
         ? options.existingSession
         : options.sessionPath !== undefined
-          ? await readSignupSession(options.sessionPath, {
-              ...(options.allowDefaultSessionStore !== undefined
-                ? { allowDefaultSessionStore: options.allowDefaultSessionStore }
-                : {}),
-            })
+          ? await readSignupSession(options.sessionPath)
           : null;
-
-    if (isCompleteSignupSession(existing)) {
-      const fetchImpl = runtime.fetchImpl ?? globalThis.fetch;
-      const tokenValid = await isSignupTokenValid(
-        existing.apiBaseUrl,
-        existing.agentSessionToken,
-        fetchImpl,
-      );
-      if (tokenValid) {
-        if (target.cdpEndpoint === undefined && target.profileDir !== undefined) {
-          const detectProviders = runtime.detectProviders ?? detectProviderSessionsFromProfile;
-          const providers = await detectProviders(target.profileDir).catch(
-            (): OAuthProviderId[] => [],
-          );
-          if (providers.includes("google")) {
-            return {
-              status: "already_connected",
-              session: existing,
-              providers,
-              browserLocation: { kind: "none" },
-            };
-          }
-        } else {
-          return {
-            status: "already_connected",
-            session: existing,
-            providers: [],
-            browserLocation: { kind: "none" },
-          };
-        }
+    const readAccount =
+      runtime.readAccountSession ??
+      (async (accountId?: string) => await (await openSessionStorage()).read(accountId));
+    const candidate =
+      isCompleteSignupSession(own) && (bound === null || bound === own.accountId)
+        ? own
+        : bound === null
+          ? null
+          : signupSessionFromAccount(await readAccount(bound), registryBaseUrl);
+    if (
+      candidate !== null &&
+      (await isSignupTokenValid(
+        candidate.apiBaseUrl,
+        candidate.agentSessionToken,
+        runtime.fetchImpl ?? globalThis.fetch,
+      ))
+    ) {
+      const providers = await (runtime.detectProviders ?? liveProviders)();
+      if (providers?.includes("google") === true) {
+        const sessionSaveError =
+          candidate === own ? undefined : await persistSignupSession(options, candidate);
+        return {
+          status: "already_connected",
+          session: candidate,
+          providers,
+          browserLocation: { kind: "none" },
+          ...(sessionSaveError !== undefined ? { sessionSaveError } : {}),
+        };
       }
     }
   }
-
   return await connectSignupProfile(options, runtime);
 }
 
 /**
- * Runs Trusty Squire's one-time Google sign-in and install-claim ceremony
- * directly inside the caller's isolated `profileDir` (or `cdpEndpoint`) without
- * starting or touching Squire's shared broker daemon or personal session store.
+ * Runs Trusty Squire's one-time Google sign-in and install claim in the
+ * machine's broker browser (the same ceremony `connect` uses). The broker
+ * writes the claimed account session and binds the profile to it; this waits
+ * for that session and returns it.
  */
 export async function connectSignupProfile(
   options: ConnectSignupProfileOptions,
   runtime: SignupConnectRuntime = {},
 ): Promise<SignupConnectResult> {
-  const target = resolveSignupBrowserTarget(options);
-  const safeSessionPath =
-    options.sessionPath !== undefined
-      ? assertIsolatedSessionPath(options.sessionPath, {
-          ...(options.allowDefaultSessionStore !== undefined
-            ? { allowDefaultSessionStore: options.allowDefaultSessionStore }
-            : {}),
-        })
-      : undefined;
-
   const fetchImpl = runtime.fetchImpl ?? globalThis.fetch;
   const now = runtime.now ?? Date.now;
   const sleep = runtime.sleep ?? defaultSleep;
@@ -697,6 +589,12 @@ export async function connectSignupProfile(
   const pollIntervalMs = Math.max(50, options.pollIntervalMs ?? DEFAULT_POLL_INTERVAL_MS);
   const timeoutMs = Math.max(1, options.timeoutMs ?? PAIRING_TOKEN_TTL_MS);
   const waitForFinish = options.waitForFinish !== false;
+  const requestCeremony =
+    runtime.requestCeremony ??
+    (async (request: CeremonyRequest) => await requestBrokerCeremony(currentProfileDir(), request));
+  const readAccount =
+    runtime.readAccountSession ??
+    (async (accountId?: string) => await (await openSessionStorage()).read(accountId));
 
   if (options.signal?.aborted) {
     return {
@@ -719,230 +617,64 @@ export async function connectSignupProfile(
     machine.machine_token,
     fetchImpl,
   );
-
-  const browser = (runtime.createBrowser ?? ((opts) => new BrowserController(opts)))(
-    buildBrowserControllerOptions(target, { proxyUrl: options.proxyUrl }),
-  );
-  let stopExposure: (() => Promise<void>) | null = null;
-  let browserLocation: SignupBrowserLocation = { kind: "none" };
-
-  const onAbort = () => {
-    void browser.close({ cancelStart: true }).catch(() => undefined);
-  };
-  options.signal?.addEventListener("abort", onAbort, { once: true });
-
-  try {
-    if (options.signal?.aborted) {
-      return {
-        status: "cancelled",
-        confirmUrl: initiate.confirm_url,
-        browserLocation,
-        reason: "Sign-in ceremony cancelled.",
-      };
-    }
-
-    await browser.start();
-    if (options.forceRelogin === true) {
-      await browser.goto(GOOGLE_LOGOUT_URL, undefined, "document-ready").catch(() => undefined);
-    }
-    await browser.goto(initiate.confirm_url, undefined, "document-ready");
-
-    // Determine how the user sees the ceremony browser window.
-    // BrowserProcessOwner attaches over CDP whenever cdpEndpoint is set, so
-    // cdpEndpoint alone decides whether the window runs in a remote browser.
-    if (target.cdpEndpoint !== undefined) {
-      browserLocation = { kind: "remote_cdp", endpoint: target.cdpEndpoint };
-    } else {
-      const nativeWindows = (runtime.drawsWindowsNatively ?? drawsWindowsNatively)();
-      const callerHasDisplay = (runtime.hasDisplay ?? hasDisplay)();
-      if (nativeWindows || callerHasDisplay) {
-        browserLocation = { kind: "host_screen" };
-      } else if (target.profileDir !== undefined) {
-        const expose = runtime.exposeDisplay ?? exposeSharedBrokerCeremonyDisplay;
-        const windowControl =
-          browser.showPhoneCeremonyWindow !== undefined &&
-          browser.restoreCeremonyWindow !== undefined
-            ? {
-                showPhone: () => browser.showPhoneCeremonyWindow!(),
-                restore: () => browser.restoreCeremonyWindow!(),
-              }
-            : undefined;
-        const exposure: SharedCeremonyExposure = await expose(
-          target.profileDir,
-          undefined,
-          windowControl,
-          callerHasDisplay,
-          options.namedTunnel !== undefined ? options.namedTunnel : namedTunnelConfig(),
-        );
-        if (exposure.kind === "unshowable") {
-          return {
-            status: "unshowable",
-            confirmUrl: initiate.confirm_url,
-            browserLocation: { kind: "unreachable", reason: exposure.reason },
-            reason: exposure.reason,
-          };
-        }
-        if (exposure.kind === "exposed") {
-          stopExposure = exposure.stop;
-          browserLocation = { kind: "virtual", url: exposure.url };
-        } else {
-          browserLocation = { kind: "host_screen" };
-        }
-      }
-    }
-
-    await options.onSignInOpen?.({
-      confirmUrl: initiate.confirm_url,
-      setupCode: initiate.setup_code,
-      browserLocation,
-    });
-
-    const deadline = now() + timeoutMs;
-    const poll = runtime.pollInstallStatus ?? pollInstallStatus;
-    let claimedSession: SignupSession | null = null;
-    let filePersisted = safeSessionPath === undefined;
-    let callbackPersisted = options.onSessionSaved === undefined;
-    let lastSaveError: string | null = null;
-
-    // The server delivers the agent session token only once. Never let a
-    // persistence error discard a claimed session: retry on every poll and
-    // still return the claimed session to the caller even if saving fails.
-    const persistClaim = async (session: SignupSession): Promise<void> => {
-      if (filePersisted && callbackPersisted) return;
-      const secrets = [session.agentSessionToken, session.machineToken];
-      const errors: string[] = [];
-      if (!filePersisted && safeSessionPath !== undefined) {
-        try {
-          await writeSignupSession(safeSessionPath, session, {
-            ...(options.allowDefaultSessionStore !== undefined
-              ? { allowDefaultSessionStore: options.allowDefaultSessionStore }
-              : {}),
-          });
-          filePersisted = true;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          errors.push(`session file write failed: ${redactSecrets(message, secrets)}`);
-        }
-      }
-      if (!callbackPersisted && options.onSessionSaved !== undefined) {
-        try {
-          await options.onSessionSaved(session);
-          callbackPersisted = true;
-        } catch (err) {
-          const message = err instanceof Error ? err.message : String(err);
-          errors.push(`onSessionSaved callback failed: ${redactSecrets(message, secrets)}`);
-        }
-      }
-      lastSaveError = errors.length > 0 ? errors.join("; ") : null;
-    };
-
-    while (now() < deadline) {
-      if (options.signal?.aborted) {
-        if (claimedSession !== null) break;
-        return {
-          status: "cancelled",
-          confirmUrl: initiate.confirm_url,
-          browserLocation,
-          reason: "Sign-in ceremony cancelled.",
-        };
-      }
-
-      let status: InstallStatus | null = null;
-      try {
-        status = await poll(apiBaseUrl, initiate.setup_code, fetchImpl);
-      } catch {
-        status = null;
-      }
-
-      if (status?.status === "claimed") {
-        const consentOtp =
-          options.consentOperatorInboxOtp !== undefined
-            ? options.consentOperatorInboxOtp
-            : status.install_preferences?.consent_operator_inbox_otp !== false;
-        claimedSession = {
-          apiBaseUrl,
-          registryBaseUrl,
-          accountId: status.account_id,
-          agentSessionToken: status.agent_session_token,
-          machineToken: machine.machine_token,
-          savedAt: new Date(now()).toISOString(),
-          consentOperatorInboxOtp: consentOtp,
-        };
-      }
-
-      if (claimedSession !== null && (!filePersisted || !callbackPersisted)) {
-        await persistClaim(claimedSession);
-      }
-
-      if (status?.status === "claimed") {
-        if (!waitForFinish || status.finished) {
-          break;
-        }
-      } else if (status?.status === "delivered") {
-        if (claimedSession !== null && (!waitForFinish || status.finished)) {
-          break;
-        }
-      } else if (status?.status === "expired") {
-        if (claimedSession !== null) break;
-        return {
-          status: "expired",
-          confirmUrl: initiate.confirm_url,
-          browserLocation,
-          reason: "The sign-in pairing window expired before completion.",
-        };
-      }
-
-      const remaining = deadline - now();
-      if (remaining <= 0) break;
-      try {
-        await sleep(Math.min(pollIntervalMs, remaining), options.signal);
-      } catch {
-        if (options.signal?.aborted) {
-          if (claimedSession !== null) break;
-          return {
-            status: "cancelled",
-            confirmUrl: initiate.confirm_url,
-            browserLocation,
-            reason: "Sign-in ceremony cancelled.",
-          };
-        }
-        throw new Error("Sign-in ceremony poll interrupted");
-      }
-    }
-
-    if (claimedSession === null) {
-      return {
-        status: "timed_out",
-        confirmUrl: initiate.confirm_url,
-        browserLocation,
-        reason: "Timed out waiting for the user to complete Google sign-in.",
-      };
-    }
-
-    if (!filePersisted || !callbackPersisted) {
-      await persistClaim(claimedSession);
-    }
-
-    // Close the browser before probing disk cookies so Chrome flushes SQLite.
-    await stopExposure?.().catch(() => undefined);
-    stopExposure = null;
-    await browser.close().catch(() => undefined);
-
-    const providers =
-      target.cdpEndpoint === undefined && target.profileDir !== undefined
-        ? await (runtime.detectProviders ?? detectProviderSessionsFromProfile)(
-            target.profileDir,
-          ).catch((): OAuthProviderId[] => [])
-        : [];
-
+  const startedAt = now();
+  const deadline = startedAt + timeoutMs;
+  const namedTunnel = options.namedTunnel !== undefined ? options.namedTunnel : namedTunnelConfig();
+  const view = await requestCeremony({
+    action: "start",
+    confirmUrl: initiate.confirm_url,
+    setupCode: initiate.setup_code,
+    apiBase: apiBaseUrl,
+    ttlMs: timeoutMs,
+    callerHasDisplay: (runtime.hasDisplay ?? hasDisplay)(),
+    ...(namedTunnel !== null
+      ? { namedTunnel: { hostname: namedTunnel.hostname, port: namedTunnel.port } }
+      : {}),
+    ...(options.forceRelogin === true ? { forceReloginProviders: ["google"] } : {}),
+    finalize: {
+      baseSession: {
+        api_base_url: apiBaseUrl,
+        saved_at: new Date(startedAt).toISOString(),
+        machine_token: machine.machine_token,
+        ...(options.consentOperatorInboxOtp !== undefined
+          ? { consent_operator_inbox_otp: options.consentOperatorInboxOtp }
+          : {}),
+      },
+      applyServerPrefs: options.consentOperatorInboxOtp === undefined,
+      agentConfigs: [],
+    },
+  });
+  if (view.state === "unshowable") {
     return {
-      status: "connected",
-      session: claimedSession,
-      providers,
-      browserLocation,
-      ...(lastSaveError !== null ? { sessionSaveError: lastSaveError } : {}),
+      status: "unshowable",
+      confirmUrl: initiate.confirm_url,
+      browserLocation: { kind: "unreachable", reason: view.reason },
+      reason: view.reason,
     };
-  } catch (err) {
+  }
+  if (view.state === "none") {
+    return {
+      status: "expired",
+      confirmUrl: initiate.confirm_url,
+      browserLocation: { kind: "none" },
+      reason: "The browser service opened no sign-in.",
+    };
+  }
+  const browserLocation: SignupBrowserLocation = view.browser_location;
+  await options.onSignInOpen?.({
+    confirmUrl: initiate.confirm_url,
+    setupCode: initiate.setup_code,
+    browserLocation,
+  });
+
+  // The broker writes the claimed session, so a session saved since this
+  // ceremony started is the one it claimed.
+  const claimed = async (): Promise<SignupSession | null> => {
+    const session = signupSessionFromAccount(await readAccount(), registryBaseUrl);
+    return session !== null && Date.parse(session.savedAt) >= startedAt ? session : null;
+  };
+  let session: SignupSession | null = null;
+  while (now() < deadline) {
     if (options.signal?.aborted) {
       return {
         status: "cancelled",
@@ -951,12 +683,42 @@ export async function connectSignupProfile(
         reason: "Sign-in ceremony cancelled.",
       };
     }
-    throw err;
-  } finally {
-    options.signal?.removeEventListener("abort", onAbort);
-    await stopExposure?.().catch(() => undefined);
-    await browser.close({ cancelStart: true }).catch(() => undefined);
+    session = await claimed();
+    const live = (await requestCeremony({ action: "get" }).catch(() => null))?.state === "live";
+    if (session !== null && (!waitForFinish || !live)) break;
+    if (!live) {
+      return {
+        status: "expired",
+        confirmUrl: initiate.confirm_url,
+        browserLocation,
+        reason: "The sign-in ended before an account was claimed.",
+      };
+    }
+    try {
+      await sleep(Math.min(pollIntervalMs, Math.max(1, deadline - now())), options.signal);
+    } catch {
+      if (options.signal?.aborted) continue;
+      throw new Error("Sign-in ceremony poll interrupted");
+    }
   }
+  session ??= await claimed();
+  if (session === null) {
+    return {
+      status: "timed_out",
+      confirmUrl: initiate.confirm_url,
+      browserLocation,
+      reason: "Timed out waiting for the user to complete Google sign-in.",
+    };
+  }
+  const sessionSaveError = await persistSignupSession(options, session);
+  const providers = (await (runtime.detectProviders ?? liveProviders)()) ?? [];
+  return {
+    status: "connected",
+    session,
+    providers,
+    browserLocation,
+    ...(sessionSaveError !== undefined ? { sessionSaveError } : {}),
+  };
 }
 
 function mapDriveStatus(handoff: DriveHandoff): SignupStatus {
@@ -1044,13 +806,6 @@ function validateSignupUrl(rawUrl: string | undefined, caller: string): string {
   return rawUrl;
 }
 
-function normalizeCaptureSources(
-  source: CaptureSource | readonly CaptureSource[] | undefined,
-): readonly CaptureSource[] {
-  if (source === undefined) return [];
-  return Array.isArray(source) ? (source as readonly CaptureSource[]) : [source as CaptureSource];
-}
-
 function toSafeObservationSummary(
   observation: Observation | undefined,
   capturedSecrets: Iterable<string>,
@@ -1131,6 +886,21 @@ interface InternalSignupSession {
   redactValue: <T>(value: T) => T;
 }
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+/** A broker drive result as the kit reads it. */
+type BrokerDriveResult = DriveHandoff & { delivered_credentials?: DeliveredCredential[] };
+
+function isDriveResult(value: unknown): value is BrokerDriveResult {
+  return isRecord(value) && typeof value.status === "string" && Array.isArray(value.trajectory);
+}
+
+function isObservation(value: unknown): value is Observation {
+  return isRecord(value) && typeof value.url === "string";
+}
+
 async function createSignupSessionInternal(
   options: CreateSignupSessionOptions,
   runtime: SignupRunRuntime = {},
@@ -1145,19 +915,14 @@ async function createSignupSessionInternal(
   const initialUrl =
     options.url !== undefined ? validateSignupUrl(options.url, callerName) : undefined;
 
-  const target = resolveSignupBrowserTarget(options);
   let signupSession: SignupSession | null = options.session ?? null;
   if (signupSession === null && options.sessionPath !== undefined) {
-    signupSession = await readSignupSession(options.sessionPath, {
-      ...(options.allowDefaultSessionStore !== undefined
-        ? { allowDefaultSessionStore: options.allowDefaultSessionStore }
-        : {}),
-    });
+    signupSession = await readSignupSession(options.sessionPath);
   }
   if (!isCompleteSignupSession(signupSession)) {
     throw new SignupConfigError(
       "session_required",
-      `${callerName} requires a complete SignupSession (pass \`session\` or an app-owned \`sessionPath\` populated by \`connectSignupProfile\`).`,
+      `${callerName} requires a complete SignupSession (pass \`session\` or a \`sessionPath\` populated by \`ensureSignupSession\`).`,
     );
   }
 
@@ -1166,63 +931,24 @@ async function createSignupSessionInternal(
     initialUrl !== undefined
       ? inferServiceName(initialUrl, options.service)
       : options.service?.trim() || "unknown";
-  const agentIdentity = options.agentIdentity?.trim() || DEFAULT_AGENT_IDENTITY;
-  const api = createNoVaultApiClient(signupSession, agentIdentity, runtime);
-  const browser = (runtime.createBrowser ?? ((opts) => new BrowserController(opts)))(
-    buildBrowserControllerOptions(target, {
-      proxyUrl: options.proxyUrl,
-      humanize: options.humanize,
-    }),
-  );
-
-  const startHarness = runtime.startHarnessSession ?? startHarnessProvisionSession;
-  const finishSession = runtime.finishSession ?? finishProvisionSession;
-  const forceFinishSession = runtime.forceFinishSession ?? forceFinishProvisionSession;
-  const runDrive = runtime.runDrive ?? runOperateDrive;
-  const runExtract = runtime.extractCredentials ?? extractCredentials;
-  const runCaptureSource = runtime.captureCredentialSource ?? captureCredentialSource;
-  const runProbeSource = runtime.probeCaptureSource ?? probeCaptureSource;
-  const readCurrentUrl = runtime.currentProvisionUrl ?? currentProvisionUrl;
+  const operator = (runtime.createOperator ?? brokerSignupOperator)(signupSession);
 
   const capturedSecrets = new Set<string>();
   const deliveredSignatures = new Set<string>();
   const capturedMetadata: CapturedCredentialMetadata[] = [];
-  const tornDownSessionIds = new Set<string>();
   let currentFacts: Record<string, string> | undefined =
     options.facts !== undefined ? { ...options.facts } : undefined;
   let callbackFailure: string | null = null;
-  let apiKeyCapturedThisDrive = false;
   let sessionId: string | undefined;
   let lastKnownUrl: string | null = initialUrl ?? null;
-  let preClipboardProbe: CaptureSourceProbe | undefined;
-  let pendingNeedsClipboardPreProbe = false;
-  let browserStarted = false;
   let inFlight = false;
   let closed = false;
   let abortedBySessionSignal = false;
   let closePromise: Promise<void> | null = null;
 
   const sessionAbortController = new AbortController();
-
-  const resolveCurrentUrl = (fallbackUrl: string): string => {
-    if (sessionId !== undefined) {
-      try {
-        return readCurrentUrl(sessionId);
-      } catch {
-        // fall through
-      }
-    }
-    return fallbackUrl;
-  };
-
-  const teardownProvisionSession = async (targetSessionId: string): Promise<void> => {
-    if (tornDownSessionIds.has(targetSessionId)) return;
-    tornDownSessionIds.add(targetSessionId);
-    const finished = await finishSession(targetSessionId).catch(() => null);
-    if (finished === null || finished.closed !== true) {
-      await forceFinishSession(targetSessionId).catch(() => undefined);
-    }
-  };
+  const redactError = (err: unknown): Error =>
+    new Error(redactSecrets(err instanceof Error ? err.message : String(err), capturedSecrets));
 
   const onSessionAbort = () => {
     abortedBySessionSignal = true;
@@ -1248,9 +974,11 @@ async function createSignupSessionInternal(
     sessionId = undefined;
     closePromise = (async () => {
       if (activeSessionId !== undefined) {
-        await teardownProvisionSession(activeSessionId);
+        await operator
+          .invoke("operate_finish", { session_id: activeSessionId, outcome: "none" })
+          .catch(() => undefined);
       }
-      await browser.close({ cancelStart: true }).catch(() => undefined);
+      await operator.close().catch(() => undefined);
     })();
     return closePromise;
   };
@@ -1262,14 +990,7 @@ async function createSignupSessionInternal(
     options.signal?.addEventListener("abort", onSessionAbort, { once: true });
   }
 
-  const deliverCredential = async (input: {
-    kind: "api_key" | "login";
-    url: string;
-    fields: Record<string, string>;
-    source: "extract" | "capture_source" | "invented_login";
-    resolvedSource?: { tag: string; role?: string; name?: string; selector?: string };
-    useLoginCallback?: boolean;
-  }): Promise<boolean> => {
+  const deliverCredential = async (input: DeliveredCredential): Promise<boolean> => {
     for (const value of Object.values(input.fields)) {
       if (value.trim().length > 0) capturedSecrets.add(value);
     }
@@ -1282,111 +1003,55 @@ async function createSignupSessionInternal(
         .sort()
         .map((key) => [key, input.fields[key]]),
     ]);
-    if (deliveredSignatures.has(signature)) {
-      if (input.kind === "api_key") apiKeyCapturedThisDrive = true;
-      return true;
-    }
-
-    const observedHosts = (() => {
-      const domain = getDomain(input.url, { allowPrivateDomains: true });
-      const sessionHosts =
-        sessionId !== undefined
-          ? (() => {
-              try {
-                return (runtime.observedHostsForSession ?? observedHostsForSession)(sessionId);
-              } catch {
-                return [];
-              }
-            })()
-          : [];
-      return [...new Set([...sessionHosts, ...(domain !== null ? [`*.${domain}`] : [])])];
-    })();
-
+    if (deliveredSignatures.has(signature)) return true;
+    const domain = getDomain(input.url, { allowPrivateDomains: true });
+    const observedHosts = domain !== null ? [`*.${domain}`] : [];
+    const source = input.kind === "login" ? "invented_login" : "extract";
     const credential: CapturedCredential = {
       kind: input.kind,
       service,
       url: input.url,
       fields: { ...input.fields },
       fieldNames,
-      source: input.source,
-      ...(input.resolvedSource !== undefined ? { resolvedSource: input.resolvedSource } : {}),
+      source,
       observedHosts,
       capturedAt: new Date(now()).toISOString(),
     };
-
     const callback =
-      input.useLoginCallback === true && options.onLoginCreated !== undefined
+      input.kind === "login" && options.onLoginCreated !== undefined
         ? options.onLoginCreated
         : options.onCredentialCaptured;
     try {
       await callback(credential);
       callbackFailure = null;
     } catch (err) {
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      callbackFailure = redactSecrets(rawMessage, capturedSecrets);
+      callbackFailure = redactSecrets(err instanceof Error ? err.message : String(err), [
+        ...capturedSecrets,
+      ]);
       return false;
     }
-
     deliveredSignatures.add(signature);
-    if (input.kind === "api_key") apiKeyCapturedThisDrive = true;
     capturedMetadata.push({
       kind: input.kind,
       service,
       url: input.url,
       captured: true,
       fieldNames,
-      source: input.source,
-      ...(input.resolvedSource !== undefined ? { resolvedSource: input.resolvedSource } : {}),
+      source,
       observedHosts,
     });
     return true;
   };
 
-  let cachedDriveDeps: DriveDependencies | null = null;
-
-  const localStartSession: DriveDependencies["startSession"] = async (startOpts) => {
-    const obs = await startHarness({
-      browser,
-      serviceUrl: startOpts.serviceUrl,
-      ...(startOpts.format !== undefined ? { format: startOpts.format } : {}),
-      ...(startOpts.initialObservation !== undefined
-        ? { initialObservation: startOpts.initialObservation }
-        : {}),
-      ...(startOpts.consentInboxRead !== undefined
-        ? { consentInboxRead: startOpts.consentInboxRead }
-        : {}),
-      ...(startOpts.api !== undefined ? { api: startOpts.api } : {}),
-    });
-    if (closed || sessionAbortController.signal.aborted) {
-      await teardownProvisionSession(obs.session_id);
-      throw sessionAbortController.signal.reason ?? new Error("signup_cancelled");
-    }
-    sessionId = obs.session_id;
-    lastKnownUrl = resolveCurrentUrl(obs.url || startOpts.serviceUrl);
-    if (pendingNeedsClipboardPreProbe) {
-      preClipboardProbe = await runProbeSource(sessionId, { clipboard: true }).catch(
-        () => undefined,
-      );
-    }
-    return obs;
-  };
-
-  const getDriveDeps = async (): Promise<DriveDependencies> => {
-    if (cachedDriveDeps !== null) return cachedDriveDeps;
-    cachedDriveDeps = (
-      runtime.driveDependencies !== undefined
-        ? {
-            ...runtime.driveDependencies,
-            startSession: localStartSession,
-          }
-        : {
-            // Only override startSession while keeping operate-drive's defaults
-            // for askJev, act, observe, awaitVerification, and injectCard.
-            ...(await defaultDriveDepsWithLocalStart(localStartSession)),
-          }
-    ) as DriveDependencies;
-    return cachedDriveDeps;
-  };
+  const notifyUser: BrokerNotifier | undefined =
+    options.onProgress === undefined
+      ? undefined
+      : async (message, data) => {
+          await options.onProgress!(
+            redactSecrets(message, capturedSecrets),
+            data === undefined ? undefined : redactUnknownSecrets(data, capturedSecrets),
+          );
+        };
 
   const drive = async (driveOptions: SignupDriveOptions): Promise<SignupResult> => {
     const goal = driveOptions.goal?.trim() ?? "";
@@ -1422,68 +1087,30 @@ async function createSignupSessionInternal(
       driveOptions.timeoutMs,
     );
     const effectiveSignal = composed.signal;
-
-    const effectiveCaptureSource =
-      driveOptions.captureSource !== undefined ? driveOptions.captureSource : options.captureSource;
-    const captureSources = normalizeCaptureSources(effectiveCaptureSource);
-    pendingNeedsClipboardPreProbe = captureSources.some((src) => "clipboard" in src);
-
     inFlight = true;
-    callbackFailure = null;
-    apiKeyCapturedThisDrive = false;
-
     try {
       if (effectiveSignal?.aborted) {
-        if (abortedBySessionSignal) {
-          await close();
-        }
+        if (abortedBySessionSignal) await close();
         return redactUnknownSecrets(
           {
             status: "cancelled",
             service,
-            url: resolveCurrentUrl(lastKnownUrl ?? startUrl ?? ""),
+            url: lastKnownUrl ?? startUrl ?? "",
             captured: capturedMetadata.length > 0,
             credentials: [...capturedMetadata],
             steps: 0,
             seconds: (now() - driveStartedAt) / 1000,
             jevCalls: 0,
-            reason: redactSecrets(
-              effectiveSignal.reason instanceof Error
-                ? effectiveSignal.reason.message
-                : "Embedded signup cancelled before browser launch.",
-              capturedSecrets,
-            ),
+            reason: "Embedded signup cancelled before the drive started.",
             trajectory: [],
           },
           capturedSecrets,
         );
       }
 
-      if (!browserStarted) {
-        await awaitWithSignal(() => browser.start(), effectiveSignal);
-        browserStarted = true;
-        if (effectiveSignal?.aborted) {
-          throw effectiveSignal.reason ?? new Error("signup_cancelled");
-        }
-      }
-
-      if (
-        sessionId !== undefined &&
-        pendingNeedsClipboardPreProbe &&
-        preClipboardProbe === undefined
-      ) {
-        preClipboardProbe = await runProbeSource(sessionId, { clipboard: true }).catch(
-          () => undefined,
-        );
-      }
-
       if (driveOptions.facts !== undefined) {
-        currentFacts =
-          currentFacts === undefined
-            ? { ...driveOptions.facts }
-            : { ...currentFacts, ...driveOptions.facts };
+        currentFacts = { ...currentFacts, ...driveOptions.facts };
       }
-
       const maxSeconds =
         driveOptions.maxSeconds !== undefined
           ? driveOptions.maxSeconds
@@ -1495,126 +1122,82 @@ async function createSignupSessionInternal(
           ? driveOptions.answer
           : undefined;
 
-      const driveContext = {
-        ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
-        consentInboxRead: options.consentInboxRead ?? signupSession.consentOperatorInboxOtp ?? true,
-        ...(options.onProgress !== undefined
-          ? {
-              notifyUser: async (message: string, data?: Record<string, unknown>) => {
-                await options.onProgress!(
-                  redactSecrets(message, capturedSecrets),
-                  data === undefined ? undefined : redactUnknownSecrets(data, capturedSecrets),
-                );
-              },
-            }
-          : {}),
-        persistCredentials: async (
-          extracted: ExtractResult,
-        ): Promise<DriveStoredCredential | null> => {
-          const storable = storableCredentials(extracted.credentials);
-          if (storable === null) return null;
-          const ok = await deliverCredential({
-            kind: "api_key",
-            url: extracted.url,
-            fields: storable,
-            source: "extract",
-          });
-          if (!ok) return null;
-          return {
-            reference: "embedded:callback",
-            service,
-            label: undefined,
-          };
-        },
-        persistLogin: async (invented: InventedLogin): Promise<boolean> => {
-          return await deliverCredential({
-            kind: "login",
-            url: invented.url,
-            fields: { login: invented.login, password: invented.password },
-            source: "invented_login",
-            useLoginCallback: true,
-          });
-        },
+      // A proxied session opens first; the drive then resumes that session.
+      if (sessionId === undefined && options.proxyUrl !== undefined) {
+        const started = await operator.invoke(
+          "operate_start",
+          { service_url: startUrl!, proxy: options.proxyUrl },
+          randomUUID(),
+          effectiveSignal,
+        );
+        if (isRecord(started) && typeof started.session_id === "string" && !closed) {
+          sessionId = started.session_id;
+        }
+      }
+      const driveArgs: Record<string, unknown> = {
+        ...(sessionId === undefined ? { url: startUrl } : { session_id: sessionId }),
+        goal,
+        ...(currentFacts !== undefined ? { facts: { ...currentFacts } } : {}),
+        ...(nextAnswer !== undefined ? { answer: nextAnswer } : {}),
+        ...(driveOptions.maxSteps !== undefined ? { max_steps: driveOptions.maxSteps } : {}),
+        ...(maxSeconds !== undefined ? { max_seconds: maxSeconds } : {}),
       };
-
-      const driveDeps = await getDriveDeps();
-      const driveArgs: DriveArgs =
-        sessionId === undefined
-          ? {
-              url: startUrl!,
-              goal,
-              ...(currentFacts !== undefined ? { facts: { ...currentFacts } } : {}),
-              ...(nextAnswer !== undefined ? { answer: nextAnswer } : {}),
-              ...(driveOptions.maxSteps !== undefined ? { max_steps: driveOptions.maxSteps } : {}),
-              ...(maxSeconds !== undefined ? { max_seconds: maxSeconds } : {}),
-            }
-          : {
-              session_id: sessionId,
-              goal,
-              ...(currentFacts !== undefined ? { facts: { ...currentFacts } } : {}),
-              ...(nextAnswer !== undefined ? { answer: nextAnswer } : {}),
-              ...(driveOptions.maxSteps !== undefined ? { max_steps: driveOptions.maxSteps } : {}),
-              ...(maxSeconds !== undefined ? { max_seconds: maxSeconds } : {}),
-            };
-
-      const handoff = await runDrive(driveArgs, api, driveContext, driveDeps);
-
+      const raw = await operator.invoke(
+        "operate_drive",
+        driveArgs,
+        randomUUID(),
+        effectiveSignal,
+        notifyUser,
+      );
+      if (!isDriveResult(raw)) throw new Error("The broker returned no drive result.");
+      const handoff = raw;
       if (sessionId === undefined && handoff.session_id !== undefined) {
         if (closed || sessionAbortController.signal.aborted) {
-          await teardownProvisionSession(handoff.session_id);
+          await operator
+            .invoke("operate_finish", { session_id: handoff.session_id, outcome: "none" })
+            .catch(() => undefined);
         } else {
           sessionId = handoff.session_id;
         }
       }
 
-      const cancelledAfterDrive = closed || effectiveSignal?.aborted === true;
-      if (closed || abortedBySessionSignal) {
-        await close();
+      let apiKeyDelivered = false;
+      for (const delivered of handoff.delivered_credentials ?? []) {
+        if ((await deliverCredential(delivered)) && delivered.kind === "api_key") {
+          apiKeyDelivered = true;
+        }
       }
 
-      const activeSessionId = sessionId;
-      const currentUrl = resolveCurrentUrl(handoff.observation?.url ?? lastKnownUrl ?? "");
+      const cancelledAfterDrive = closed || effectiveSignal?.aborted === true;
+      if (closed || abortedBySessionSignal) await close();
+      const currentUrl = handoff.observation?.url ?? lastKnownUrl ?? startUrl ?? "";
       lastKnownUrl = currentUrl;
 
-      // Post-drive capture: explicit captureSource(s) or a final extract fallback.
-      if (handoff.status === "complete" && !cancelledAfterDrive && activeSessionId !== undefined) {
-        if (captureSources.length > 0) {
-          for (const source of captureSources) {
-            const captured = await runCaptureSource(
-              activeSessionId,
-              source,
-              "clipboard" in source ? { pre: preClipboardProbe } : undefined,
-            ).catch(() => null);
-            if (
-              captured !== null &&
-              captured.candidate_count === 1 &&
-              captured.value !== undefined
-            ) {
-              const storable = storableCredentials({ api_key: captured.value });
-              if (storable !== null) {
-                await deliverCredential({
-                  kind: "api_key",
-                  url: currentUrl,
-                  fields: storable,
-                  source: "capture_source",
-                  ...(captured.resolved_source !== undefined
-                    ? { resolvedSource: captured.resolved_source }
-                    : {}),
-                });
-              }
-            }
-          }
-        } else if (!apiKeyCapturedThisDrive) {
-          const extracted = await runExtract(activeSessionId).catch(() => null);
-          const storable = extracted !== null ? storableCredentials(extracted.credentials) : null;
-          if (extracted !== null && storable !== null) {
-            await deliverCredential({
-              kind: "api_key",
-              url: extracted.url,
-              fields: storable,
-              source: "extract",
-            });
-          }
+      // A completed drive's Copy source, read once when the drive stored nothing.
+      if (
+        handoff.status === "complete" &&
+        !cancelledAfterDrive &&
+        !apiKeyDelivered &&
+        sessionId !== undefined
+      ) {
+        const extracted = await operator
+          .invoke("operate_extract", { session_id: sessionId })
+          .catch(() => null);
+        const credentials =
+          isRecord(extracted) && isRecord(extracted.credentials) ? extracted.credentials : {};
+        const fields = Object.fromEntries(
+          Object.entries(credentials).filter(
+            (entry): entry is [string, string] =>
+              typeof entry[1] === "string" && entry[1].length > 0,
+          ),
+        );
+        if (Object.keys(fields).length > 0) {
+          await deliverCredential({
+            kind: "api_key",
+            url:
+              isRecord(extracted) && typeof extracted.url === "string" ? extracted.url : currentUrl,
+            fields,
+          });
         }
       }
 
@@ -1624,7 +1207,6 @@ async function createSignupSessionInternal(
         : callbackFailure !== null
           ? "failed"
           : mapDriveStatus(handoff);
-
       const rawResult: SignupResult = {
         status: mappedStatus,
         service,
@@ -1665,27 +1247,21 @@ async function createSignupSessionInternal(
         ...(safeObservation !== undefined ? { observation: safeObservation } : {}),
         trajectory: handoff.trajectory,
       };
-
       return redactUnknownSecrets(rawResult, capturedSecrets);
     } catch (err) {
-      if (abortedBySessionSignal || closed) {
-        await close();
-      }
-      const elapsedSeconds = (now() - driveStartedAt) / 1000;
-      const rawReason = err instanceof Error ? err.message : String(err);
-      const reason = redactSecrets(rawReason, capturedSecrets);
+      if (abortedBySessionSignal || closed) await close();
       const aborted = effectiveSignal?.aborted === true;
       return redactUnknownSecrets(
         {
           status: aborted ? "cancelled" : "failed",
           service,
-          url: resolveCurrentUrl(lastKnownUrl ?? startUrl ?? ""),
+          url: lastKnownUrl ?? startUrl ?? "",
           captured: capturedMetadata.length > 0,
           credentials: [...capturedMetadata],
           steps: 0,
-          seconds: elapsedSeconds,
+          seconds: (now() - driveStartedAt) / 1000,
           jevCalls: 0,
-          reason,
+          reason: redactSecrets(err instanceof Error ? err.message : String(err), capturedSecrets),
           trajectory: [],
         },
         capturedSecrets,
@@ -1696,55 +1272,11 @@ async function createSignupSessionInternal(
     }
   };
 
-  const click = async (ref: string): Promise<SignupObservationSummary> => {
-    if (closed) {
-      throw new SignupConfigError(
-        "session_closed",
-        "Embedded signup session has already been closed.",
-      );
-    }
-    if (sessionId === undefined) {
-      throw new SignupConfigError(
-        "session_not_started",
-        "Cannot click before the embedded signup session has been started with drive().",
-      );
-    }
-    const targetRef = ref?.trim() ?? "";
-    if (targetRef.length === 0) {
-      throw new SignupConfigError("invalid_target", "click requires a non-empty ref.");
-    }
-    if (inFlight) {
-      throw new SignupConfigError(
-        "session_busy",
-        "Embedded signup session already has an active operation in flight.",
-      );
-    }
-    inFlight = true;
-    try {
-      const actFn = runtime.act ?? runtime.driveDependencies?.act ?? act;
-      const obs = await actFn(
-        sessionId,
-        { kind: "click", target: targetRef },
-        "compact",
-        "compact",
-      );
-      const currentUrl = resolveCurrentUrl(obs.url || lastKnownUrl || "");
-      lastKnownUrl = currentUrl;
-      return (
-        toSafeObservationSummary(obs, capturedSecrets) ??
-        redactUnknownSecrets({ url: currentUrl }, capturedSecrets)
-      );
-    } catch (err) {
-      if (err instanceof SignupConfigError) throw err;
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      throw new Error(redactSecrets(rawMessage, capturedSecrets));
-    } finally {
-      inFlight = false;
-    }
-  };
-
-  const observeActive = async (
-    format: "compact" | "full" = "compact",
+  /** One operator verb on the live session that answers with an observation. */
+  const pageCommand = async (
+    verb: "click" | "observe",
+    name: string,
+    args: Record<string, unknown>,
   ): Promise<SignupObservationSummary> => {
     if (closed) {
       throw new SignupConfigError(
@@ -1755,7 +1287,7 @@ async function createSignupSessionInternal(
     if (sessionId === undefined) {
       throw new SignupConfigError(
         "session_not_started",
-        "Cannot observe before the embedded signup session has been started with drive().",
+        `Cannot ${verb} before the embedded signup session has been started with drive().`,
       );
     }
     if (inFlight) {
@@ -1766,22 +1298,37 @@ async function createSignupSessionInternal(
     }
     inFlight = true;
     try {
-      const observeFn = runtime.observe ?? runtime.driveDependencies?.observe ?? observe;
-      const obs = await observeFn(sessionId, format);
-      const currentUrl = resolveCurrentUrl(obs.url || lastKnownUrl || "");
-      lastKnownUrl = currentUrl;
+      const result = await operator.invoke(name, { session_id: sessionId, ...args });
+      const observation =
+        isRecord(result) && isObservation(result.observation)
+          ? result.observation
+          : isObservation(result)
+            ? result
+            : undefined;
+      if (observation !== undefined) lastKnownUrl = observation.url;
       return (
-        toSafeObservationSummary(obs, capturedSecrets) ??
-        redactUnknownSecrets({ url: currentUrl }, capturedSecrets)
+        toSafeObservationSummary(observation, capturedSecrets) ??
+        redactUnknownSecrets({ url: lastKnownUrl ?? "" }, capturedSecrets)
       );
     } catch (err) {
-      if (err instanceof SignupConfigError) throw err;
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      throw new Error(redactSecrets(rawMessage, capturedSecrets));
+      throw redactError(err);
     } finally {
       inFlight = false;
     }
   };
+
+  const click = async (ref: string): Promise<SignupObservationSummary> => {
+    const targetRef = ref?.trim() ?? "";
+    if (targetRef.length === 0) {
+      throw new SignupConfigError("invalid_target", "click requires a non-empty ref.");
+    }
+    return await pageCommand("click", "operate_click", { ref: targetRef });
+  };
+
+  const observeActive = async (
+    format: "compact" | "full" = "compact",
+  ): Promise<SignupObservationSummary> =>
+    await pageCommand("observe", "operate_observe", { format });
 
   const handle: EmbeddedSignupSession = {
     get service() {
@@ -1791,7 +1338,7 @@ async function createSignupSessionInternal(
       return sessionId ?? null;
     },
     get currentUrl() {
-      return lastKnownUrl === null ? null : resolveCurrentUrl(lastKnownUrl);
+      return lastKnownUrl;
     },
     get closed() {
       return closed;
@@ -1813,14 +1360,13 @@ async function createSignupSessionInternal(
 }
 
 /**
- * Opens a stateful embedded signup session against an app-owned Chrome profile
- * (or explicit `cdpEndpoint`).
+ * Opens a stateful embedded signup session in the machine's broker browser.
  *
- * Keeps both the isolated browser and underlying provision session alive across
- * `drive()` calls (for `needs_value`, `low_confidence`, `budget`, etc.),
- * supports safe `click(ref)` / `observe()` on the live page, delivers captured
- * credentials strictly in-process to `onCredentialCaptured` (never the hosted
- * vault), and tears down idempotently in `close()` or on session `AbortSignal`.
+ * The broker session stays open across `drive()` calls (for `needs_value`,
+ * `low_confidence`, `budget`, etc.), supports `click(ref)` / `observe()` on the
+ * live page, delivers captured credentials in-process to `onCredentialCaptured`
+ * (never the hosted vault), and finishes idempotently in `close()` or on the
+ * session `AbortSignal`.
  */
 export async function createSignupSession(
   options: CreateSignupSessionOptions,
@@ -1829,14 +1375,6 @@ export async function createSignupSession(
   return (await createSignupSessionInternal(options, runtime, "createSignupSession")).handle;
 }
 
-/**
- * Runs an automated website signup and API key capture against an app-owned
- * Chrome profile (or explicit `cdpEndpoint`).
- *
- * Captured credentials are delivered strictly in-process to
- * `onCredentialCaptured` (never written to Trusty Squire's hosted vault, never
- * logged, and never included in the returned `SignupResult`).
- */
 export async function runSignup(
   options: RunSignupOptions,
   runtime: SignupRunRuntime = {},
@@ -1865,26 +1403,12 @@ export async function runSignup(
         url: options.url,
         ...(options.service !== undefined ? { service: options.service } : {}),
         ...(options.facts !== undefined ? { facts: options.facts } : {}),
-        ...(options.profileDir !== undefined ? { profileDir: options.profileDir } : {}),
-        ...(options.cdpEndpoint !== undefined ? { cdpEndpoint: options.cdpEndpoint } : {}),
-        ...(options.allowDefaultProfile !== undefined
-          ? { allowDefaultProfile: options.allowDefaultProfile }
-          : {}),
         ...(options.session !== undefined ? { session: options.session } : {}),
         ...(options.sessionPath !== undefined ? { sessionPath: options.sessionPath } : {}),
-        ...(options.allowDefaultSessionStore !== undefined
-          ? { allowDefaultSessionStore: options.allowDefaultSessionStore }
-          : {}),
         onCredentialCaptured: options.onCredentialCaptured,
         ...(options.onLoginCreated !== undefined ? { onLoginCreated: options.onLoginCreated } : {}),
-        ...(options.captureSource !== undefined ? { captureSource: options.captureSource } : {}),
         ...(options.onProgress !== undefined ? { onProgress: options.onProgress } : {}),
-        ...(options.agentIdentity !== undefined ? { agentIdentity: options.agentIdentity } : {}),
         ...(options.proxyUrl !== undefined ? { proxyUrl: options.proxyUrl } : {}),
-        ...(options.humanize !== undefined ? { humanize: options.humanize } : {}),
-        ...(options.consentInboxRead !== undefined
-          ? { consentInboxRead: options.consentInboxRead }
-          : {}),
         ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
       },
       runtime,
@@ -2063,24 +1587,4 @@ export async function runSignup(
     await signupSession.close();
     composed.dispose();
   }
-}
-
-async function defaultDriveDepsWithLocalStart(
-  startSession: DriveDependencies["startSession"],
-): Promise<DriveDependencies> {
-  const [{ askJev }, { act, observe, awaitVerification }, { injectCardOnSession }] =
-    await Promise.all([
-      import("./bot/jev-client.js"),
-      import("./bot/provision-session.js"),
-      import("./tools/inject-card.js"),
-    ]);
-  return {
-    askJev,
-    act,
-    observe,
-    startSession,
-    awaitVerification,
-    injectCard: async (session, args, api, options) =>
-      await injectCardOnSession(session, args, api, options),
-  };
 }
