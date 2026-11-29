@@ -1,4 +1,4 @@
-import { symlinkSync } from "node:fs";
+import { existsSync, symlinkSync } from "node:fs";
 import { mkdir, mkdtemp, rm } from "node:fs/promises";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
@@ -11,6 +11,7 @@ import {
   BrowserBusy,
   BrowserNeedsUser,
   browserBusy,
+  brokerResident,
   ExternalBrowserError,
   openTab,
   UnservableProfileError,
@@ -352,5 +353,19 @@ describe("browserBusy asks the broker rather than inferring", () => {
 
   it("reads free when no broker is resident and no process holds the profile", async () => {
     await expect(browserBusy()).resolves.toEqual({ busy: false });
+  });
+});
+
+describe("brokerResident asks the socket and starts nothing", () => {
+  it("is true when a broker answers on the served profile's socket", async () => {
+    const calls = await broker(() => ({ busy: false }));
+    await expect(brokerResident()).resolves.toBe(true);
+    expect(calls.map((call) => call.method)).toEqual(["status"]);
+  });
+
+  it("is false when no broker is resident, without creating anything", async () => {
+    await expect(brokerResident()).resolves.toBe(false);
+    await expect(brokerResident()).resolves.toBe(false);
+    expect(existsSync(socket)).toBe(false);
   });
 });

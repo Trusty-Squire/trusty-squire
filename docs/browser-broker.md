@@ -578,6 +578,13 @@ thin client of that call. A client cannot fold this from outside — a live
 socket says nothing about whose Chrome holds the lease or whether custody is
 draining, so a listener alone cannot establish availability.
 
+`brokerResident()` answers the earlier question an embedding app asks first:
+is there a broker for this installation's one served profile at all? It makes
+the same read-only `status` call and returns `false` when nothing listens on
+the socket. It never starts an on-demand broker, repairs a lock or creates a
+profile, so an app can use it to decide whether to drive through the machine's
+broker, and do no browser work of its own when there is none.
+
 The result carries the refusal `code` the same condition would produce on
 `open`, and the client maps code to layer; the wire deliberately carries no
 second copy of that mapping to drift from. Only when **no** broker is resident

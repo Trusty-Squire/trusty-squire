@@ -319,6 +319,29 @@ export async function browserBusy(): Promise<BrowserStatus> {
 }
 
 /**
+ * Whether a broker is resident for this installation's one served profile.
+ * Read-only, like browserBusy(): it asks the broker's socket and never starts
+ * a broker, repairs a lock or creates a profile. An app that embeds the package
+ * uses it to decide whether to drive through the machine's broker at all.
+ */
+export async function brokerResident(): Promise<boolean> {
+  let client: BrokerClient;
+  try {
+    client = await BrokerClient.connect(brokerSocketPath(), { probe: true });
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ECONNREFUSED") return false;
+    throw error;
+  }
+  try {
+    await client.call("status", {});
+    return true;
+  } finally {
+    await client.close();
+  }
+}
+
+/**
  * The broker is the only path that returns a tab, and it is reachable from any
  * process: connect over the local socket exactly as the operator forwarder
  * does, then `open` / `command` / `close`.
