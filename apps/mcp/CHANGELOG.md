@@ -1,5 +1,9 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.2.5-rc.1 (2026-11-29)
+
+- Keep script-driven buttons outside forms in DOM order so key-creation dialog fields stay typeable, and bind selected Copy actions on key tables to masked key rows (#1226).
+
 ## 1.2.4-rc.1 (2026-11-29)
 
 - Enter split verification codes as model-selected values, fixing the `1.2.3` typing regression on multi-box code inputs (#1224).
