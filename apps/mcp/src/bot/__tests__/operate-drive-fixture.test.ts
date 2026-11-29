@@ -540,7 +540,7 @@ function jevFromQuestions(
             ? (selectKeys[0] ?? keys[0]!)
             : name === "CLICK_target"
               ? (clickKeys[0] ?? keys[0]!)
-              : name === "email_code_field" || name === "next_click" || name === "password_setup"
+              : name === "email_code_field" || name === "next_target" || name === "password_setup"
                 ? DRIVE_FIXED_NONE
                 : keys[0]!;
     answers[name] = {
@@ -727,15 +727,15 @@ describe("operate_drive real-browser fixture", () => {
       try {
         const ask: DriveDependencies["askJev"] = async (_api, _state, questions) => {
           const decision = jevFromQuestions(questions);
-          if (questions.next_click === undefined) {
+          if (questions.next_target === undefined) {
             ambiguousOperation(decision);
             return decision;
           }
-          const criteria = choiceCriteria(questions.next_click);
+          const criteria = choiceCriteria(questions.next_target);
           const choice = Object.keys(criteria).find((key) => criteria[key] === fixture.target);
           expect(choice).toBeDefined();
           expect(criteria).toHaveProperty("none");
-          decision.result.answers.next_click = {
+          decision.result.answers.next_target = {
             choice: choice!,
             confidence: 0.93,
             probabilities: peaked(Object.keys(criteria), choice!),
@@ -1124,7 +1124,7 @@ describe("operate_drive real-browser fixture", () => {
     try {
       await page.setViewportSize({ width: 800, height: 600 });
       const dependencies = deps(async (_api, _state, questions) => {
-        if (questions.next_click !== undefined) return jevFromQuestions(questions);
+        if (questions.next_target !== undefined) return jevFromQuestions(questions);
         const answer = jevChoose(questions, "CLICK", /^Add to cart$/i);
         ambiguousOperation(answer);
         return answer;

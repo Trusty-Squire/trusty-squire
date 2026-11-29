@@ -13,6 +13,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from "vitest";
 import { chromium, type Browser } from "playwright";
 import type { ApiClient } from "../../api-client.js";
 import { BrowserController } from "../browser.js";
+import { captureFrameSnapshot } from "../drive-snapshot.js";
 import type { JevCallOutcome } from "../jev-client.js";
 import { runOperateDrive, type DriveDependencies } from "../operate-drive.js";
 import {
@@ -78,6 +79,41 @@ const PAGE = `<!doctype html><meta charset="utf-8"><title>Acme</title>
   <div role="status" class="customer-feedback">${TESTIMONIAL}</div>
   <pre role="status" id="payload">${PAYLOAD}</pre>
 </main>`;
+
+it("keeps the signup translation catalog out of drive notices", async () => {
+  // The live signup capture reported an enabled submit beside three supposed
+  // errors. These strings came from the page's i18n script.
+  const catalog = {
+    "status.error": "Could not load the status. Retrying in 30 s.",
+    "dash.error": "Could not load your account. Reload the page.",
+    "signup.hs.error": "The human check could not load. Reload the page or try another browser.",
+  };
+  const html = `<!doctype html><title>SIGN UP · 100milionseek</title>
+    <script type="application/json" id="i18n">${JSON.stringify(catalog)}</script>
+    <main id="main">
+      <h1>Get your free key.</h1>
+      <div class="box form signup-slots" role="status" aria-live="polite" data-signup-slots>
+        <div class="cell"><p class="num">Gradual reopening · 200 sign-ups per hour</p></div>
+      </div>
+      <form class="box form" id="signup" novalidate>
+        <p class="hs" id="hs-state" data-hs aria-live="polite" hidden></p>
+        <button class="btn big" type="submit" aria-describedby="hs-state">Create my key</button>
+      </form>
+    </main>`;
+  const context = await browser.newContext();
+  try {
+    const page = await context.newPage();
+    await page.setContent(html);
+    const snapshot = await captureFrameSnapshot(page, [], 0);
+    expect(snapshot?.notices).toEqual(["Gradual reopening · 200 sign-ups per hour"]);
+    expect(snapshot?.text).toContain("Create my key");
+    for (const message of Object.values(catalog)) {
+      expect(snapshot?.text).not.toContain(message);
+    }
+  } finally {
+    await context.close();
+  }
+});
 
 describe("drive stop reason is not page prose", () => {
   it("keeps passive page copy out of the blocker list and the stop reason", async () => {
