@@ -124,6 +124,8 @@ jobs:
               .github/workflows/*)
                 if [[ "$path" == ".github/workflows/ci.yml" ]]; then
                   mark_all
+                elif [[ "$path" == ".github/workflows/release.yml" ]]; then
+                  shell_tests=true
                 fi
                 ;;
               docs/*|*.md|LICENSE|LICENSE.*)
@@ -352,6 +354,9 @@ jobs:
       - name: Test release-mcp single-main next-rc + stable refusal
         if: needs.secret-scan.outputs.shell_tests == 'true'
         run: bash tools/__tests__/release-mcp.test.sh
+      - name: Test release workflow guards and finalize-only mode
+        if: needs.secret-scan.outputs.shell_tests == 'true'
+        run: bash scripts/__tests__/release-workflow.test.sh
       - uses: pnpm/action-setup@v4
         with:
           version: 8.15.0
