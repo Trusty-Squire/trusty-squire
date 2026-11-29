@@ -336,13 +336,18 @@ describe("Plan 4 dispatch pacing, Fitts Bezier deceleration, wheel chunking, and
     }
   });
 
-  it("typedInputMatchesExpected accepts exact or separator-formatted text and rejects drift", () => {
+  it("typedInputMatchesExpected accepts exact or formatter-transformed text and rejects drift", () => {
     expect(typedInputMatchesExpected("alex@example.com", "alex@example.com")).toBe(true);
     expect(typedInputMatchesExpected("(555) 123-4567", "5551234567")).toBe(true);
+    expect(typedInputMatchesExpected("+1 (555) 123-4567", "5551234567")).toBe(true);
+    expect(typedInputMatchesExpected("+1 555-123-4567", "5551234567")).toBe(true);
+    expect(typedInputMatchesExpected("AB12CD", "ab12cd")).toBe(true);
+    expect(typedInputMatchesExpected("$42.50", "42.50")).toBe(true);
     expect(typedInputMatchesExpected("", "")).toBe(true);
     expect(typedInputMatchesExpected("old@example.comalex@example.com", "alex@example.com")).toBe(
       false,
     );
+    expect(typedInputMatchesExpected("99988877775551234567", "5551234567")).toBe(false);
     expect(typedInputMatchesExpected("lex@example.com", "alex@example.com")).toBe(false);
     expect(typedInputMatchesExpected("", "alex@example.com")).toBe(false);
   });

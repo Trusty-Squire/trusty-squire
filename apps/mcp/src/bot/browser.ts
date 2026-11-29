@@ -477,13 +477,30 @@ export function splitWheelDelta(totalDelta: number, chunks: number): number[] {
 }
 
 /** Compare an input's observed value against the typed string, allowing live
- * formatting separators without accepting truncation, drops, or autofill prefixes. */
+ * case/separator/symbol/phone-prefix reformatting without accepting dropped
+ * characters or autofill text prefixes. */
 export function typedInputMatchesExpected(actual: string, expected: string): boolean {
   if (actual === expected) return true;
   if (expected.length === 0) return actual.length === 0;
-  const normActual = actual.replace(/[\s\-().]/g, "");
-  const normExpected = expected.replace(/[\s\-().]/g, "");
-  return normExpected.length > 0 && normActual === normExpected && actual.length >= expected.length;
+  const normActual = actual.replace(/[\s\-()]/g, "").toLowerCase();
+  const normExpected = expected.replace(/[\s\-()]/g, "").toLowerCase();
+  if (normExpected.length === 0) return false;
+  if (normActual === normExpected) return true;
+  const idx = normActual.indexOf(normExpected);
+  if (idx < 0) return false;
+  const prefix = normActual.slice(0, idx);
+  const suffix = normActual.slice(idx + normExpected.length);
+  // Allow pure symbol/currency masks (e.g. "$", "%", "#") around the exact typed text.
+  if (/^[^a-z0-9]*$/i.test(prefix) && /^[^a-z0-9]*$/i.test(suffix)) return true;
+  // Allow a short dialing country-code prefix (e.g. "+1", "+44", "1") on digit-only phone inputs.
+  if (
+    suffix.length === 0 &&
+    /^\+?\d{7,}$/.test(normExpected) &&
+    /^\+?\d{1,3}$/.test(prefix)
+  ) {
+    return true;
+  }
+  return false;
 }
 
 // Non-enumerable symbol key on isolated-world globalThis holding a
@@ -1796,7 +1813,7 @@ export class BrowserController implements BrowserDriver {
     // PR #808 hosted payment card field typing invariant: leave inject_card
     // OOPIF writing untouched.
     if (opts.preserveHostedCardWrite === true) {
-      if ((await locator.getAttribute("type", timeout))?.toLowerCase() === "date") {
+      if ((await locator.getAttribute("type"))?.toLowerCase() === "date") {
         await locator.fill(text, timeout);
         return;
       }
@@ -1815,50 +1832,77 @@ export class BrowserController implements BrowserDriver {
       return;
     }
 
-    // Avoid unnecessary programmatic fill("") clears on already-empty ordinary
-    // fields. When a field already contains autofilled or default text, clear
-    // via real keyboard shortcuts first and only fall back to fill("") if text
-    // remains.
-    if (initialState !== null && initialState.value.length > 0) {
-      await this.clearNonEmptyInputWithRealKeys(target, timeout);
-    }
-
-    const [keyMin, keyMax] = this.dispatchPacing.keyDelayMs;
     const verifiable =
       initialState !== null &&
       initialState.verifiable &&
       !(initialState.maxLength > 0 && initialState.maxLength < text.length);
+    const initialHandle = verifiable
+      ? await target.elementHandle(timeout).catch(() => null)
+      : null;
 
-    let firstAttemptError: unknown = null;
-    if (text.length > 0) {
-      try {
-        await target.pressSequentially(text, { delay: rand(keyMin, keyMax), ...timeout });
-      } catch (error) {
-        if (!verifiable) throw error;
-        firstAttemptError = error;
+    try {
+      // Avoid unnecessary programmatic fill("") clears on already-empty ordinary
+      // fields. When a field already contains autofilled or default text, clear
+      // via real keyboard shortcuts first and only fall back to fill("") if text
+      // remains.
+      if (initialState !== null && initialState.value.length > 0) {
+        await this.clearNonEmptyInputWithRealKeys(target, timeout);
       }
-    }
 
-    if (!verifiable) return;
+      const [keyMin, keyMax] = this.dispatchPacing.keyDelayMs;
+      let firstAttemptError: unknown = null;
+      if (text.length > 0) {
+        try {
+          await target.pressSequentially(text, { delay: rand(keyMin, keyMax), ...timeout });
+        } catch (error) {
+          if (!verifiable) throw error;
+          firstAttemptError = error;
+        }
+      }
 
-    const afterFirst =
-      firstAttemptError === null ? await this.readTypeTargetState(target, timeout) : null;
-    if (afterFirst !== null && typedInputMatchesExpected(afterFirst.value, text)) {
-      return;
-    }
+      if (!verifiable) return;
 
-    // Recovery for autofill injection on focus or SPA input remount mid-type:
-    // re-resolve via the live locator, clear any remaining text, and re-type.
-    const liveBeforeRetry = afterFirst ?? (await this.readTypeTargetState(target, timeout));
-    if (liveBeforeRetry !== null && liveBeforeRetry.value.length > 0) {
-      await this.clearNonEmptyInputWithRealKeys(target, timeout);
-    }
-    if (text.length > 0) {
-      await target.pressSequentially(text, { delay: rand(keyMin, keyMax), ...timeout });
-    }
-    const afterRetry = await this.readTypeTargetState(target, timeout);
-    if (afterRetry !== null && !typedInputMatchesExpected(afterRetry.value, text)) {
-      await target.fill(text, timeout).catch(() => undefined);
+      // If the original DOM node is still connected and focus has left it, the
+      // page advanced focus itself (e.g. a multi-box OTP form without maxlength).
+      // Skip verify-and-retry so we never overwrite box 1 or re-advance focus.
+      if (firstAttemptError === null && initialHandle !== null) {
+        const focusState = await initialHandle
+          .evaluate((el) => {
+            if (!el.isConnected) return { connected: false, focused: false };
+            let active: Element | null = el.ownerDocument.activeElement;
+            while (active !== null) {
+              if (active === el) return { connected: true, focused: true };
+              active = active.shadowRoot?.activeElement ?? null;
+            }
+            return { connected: true, focused: false };
+          })
+          .catch(() => null);
+        if (focusState?.connected === true && !focusState.focused) {
+          return;
+        }
+      }
+
+      const afterFirst =
+        firstAttemptError === null ? await this.readTypeTargetState(target, timeout) : null;
+      if (afterFirst !== null && typedInputMatchesExpected(afterFirst.value, text)) {
+        return;
+      }
+
+      // Recovery for autofill injection on focus or SPA input remount mid-type:
+      // re-resolve via the live locator, clear any remaining text, and re-type.
+      const liveBeforeRetry = afterFirst ?? (await this.readTypeTargetState(target, timeout));
+      if (liveBeforeRetry !== null && liveBeforeRetry.value.length > 0) {
+        await this.clearNonEmptyInputWithRealKeys(target, timeout);
+      }
+      if (text.length > 0) {
+        await target.pressSequentially(text, { delay: rand(keyMin, keyMax), ...timeout });
+      }
+      const afterRetry = await this.readTypeTargetState(target, timeout);
+      if (afterRetry !== null && !typedInputMatchesExpected(afterRetry.value, text)) {
+        await target.fill(text, timeout).catch(() => undefined);
+      }
+    } finally {
+      await initialHandle?.dispose().catch(() => undefined);
     }
   }
 

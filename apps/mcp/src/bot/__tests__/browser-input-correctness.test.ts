@@ -739,6 +739,127 @@ describe("Plan 4: input correctness and reliability (real Chromium)", () => {
     }
   }, 15_000);
 
+  it("types a 6-box one-time-code form with no maxlength once and preserves all six digits", async () => {
+    const { context, page, controller } = await newIsolatedPage();
+    try {
+      await page.setContent(`<!doctype html>
+        <form id="otp-form">
+          ${Array.from({ length: 6 }, (_, i) => `<input id="otp-${i + 1}" name="otp-${i + 1}" type="text" />`).join("")}
+        </form>
+        <script>
+          window.__keydowns = 0;
+          const boxes = Array.from(document.querySelectorAll("#otp-form input"));
+          boxes.forEach((box, idx) => {
+            box.addEventListener("keydown", () => { window.__keydowns += 1; });
+            box.addEventListener("input", () => {
+              // Keep only the last character and auto-advance focus without maxlength.
+              if (box.value.length > 1) box.value = box.value.slice(-1);
+              if (box.value.length === 1 && idx + 1 < boxes.length) {
+                boxes[idx + 1].focus();
+              }
+            });
+          });
+        </script>`);
+
+      await controller.withDispatchPacing(TOOL_DISPATCH_PACING, () =>
+        controller.type({ kind: "selector", selector: "#otp-1" }, "123456"),
+      );
+
+      const state = await page.evaluate(() => ({
+        values: Array.from(document.querySelectorAll<HTMLInputElement>("#otp-form input")).map(
+          (el) => el.value,
+        ),
+        keydowns: (window as unknown as { __keydowns: number }).__keydowns,
+      }));
+      expect(state.values).toEqual(["1", "2", "3", "4", "5", "6"]);
+      expect(state.keydowns).toBe(6);
+    } finally {
+      await context.close();
+    }
+  }, 15_000);
+
+  it("types uppercasing and +1 phone prefix-mask inputs once without redundant clear or retype", async () => {
+    const { context, page, controller } = await newIsolatedPage();
+    try {
+      await page.setContent(`<!doctype html>
+        <form id="fmt-form">
+          <input id="upper-code" name="upperCode" type="text" />
+          <input id="phone-mask" name="phoneMask" type="tel" />
+          <button id="submit" type="submit">Submit</button>
+        </form>
+        <script>
+          window.__upperKeydowns = 0;
+          window.__upperClears = 0;
+          window.__phoneKeydowns = 0;
+          window.__phoneClears = 0;
+          window.__submitted = null;
+
+          const upper = document.getElementById("upper-code");
+          upper.addEventListener("keydown", () => { window.__upperKeydowns += 1; });
+          upper.addEventListener("input", () => {
+            if (upper.value === "") window.__upperClears += 1;
+            upper.value = upper.value.toUpperCase();
+          });
+
+          const phone = document.getElementById("phone-mask");
+          phone.addEventListener("keydown", () => { window.__phoneKeydowns += 1; });
+          phone.addEventListener("input", () => {
+            if (phone.value === "") window.__phoneClears += 1;
+            const digits = phone.value.replace(/^\\+1\\s*/, "").replace(/\\D/g, "").slice(0, 10);
+            if (digits.length === 0) {
+              phone.value = "";
+            } else if (digits.length <= 3) {
+              phone.value = "+1 " + digits;
+            } else if (digits.length <= 6) {
+              phone.value = "+1 " + digits.slice(0, 3) + "-" + digits.slice(3);
+            } else {
+              phone.value = "+1 " + digits.slice(0, 3) + "-" + digits.slice(3, 6) + "-" + digits.slice(6);
+            }
+          });
+
+          document.getElementById("fmt-form").addEventListener("submit", (e) => {
+            e.preventDefault();
+            window.__submitted = Object.fromEntries(new FormData(e.currentTarget).entries());
+          });
+        </script>`);
+
+      await controller.withDispatchPacing(TOOL_DISPATCH_PACING, async () => {
+        await controller.type({ kind: "selector", selector: "#upper-code" }, "ab12cd");
+        await controller.type({ kind: "selector", selector: "#phone-mask" }, "5551234567");
+        await controller.click({ kind: "selector", selector: "#submit", method: "click" });
+      });
+
+      const state = await page.evaluate(() => {
+        const w = window as unknown as {
+          __upperKeydowns: number;
+          __upperClears: number;
+          __phoneKeydowns: number;
+          __phoneClears: number;
+          __submitted: Record<string, string> | null;
+        };
+        return {
+          upperKeydowns: w.__upperKeydowns,
+          upperClears: w.__upperClears,
+          phoneKeydowns: w.__phoneKeydowns,
+          phoneClears: w.__phoneClears,
+          submitted: w.__submitted,
+        };
+      });
+
+      expect(state.submitted).toEqual({
+        upperCode: "AB12CD",
+        phoneMask: "+1 555-123-4567",
+      });
+      // Typed once only: exact character count, zero clear/retype retries.
+      expect(state.upperKeydowns).toBe(6);
+      expect(state.upperClears).toBe(0);
+      expect(state.phoneKeydowns).toBe(10);
+      expect(state.phoneClears).toBe(0);
+    } finally {
+      await context.close();
+    }
+  }, 15_000);
+
   it("keeps DRIVE_DISPATCH_PACING fast without Bezier, hover pause, or click hold", async () => {
     const { context, page, controller } = await newIsolatedPage();
     try {
