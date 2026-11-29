@@ -7,6 +7,7 @@ import {
   candidateDestinations,
   DRIVE_EMAIL_CODE_QUESTION,
   decideAfterJev,
+  driveTargetRetry,
   driveTargetSets,
   elementState,
   emailCodeCandidates,
@@ -49,6 +50,48 @@ function slugFor(criteria: Record<string, string>, label: string): string {
   if (slug === undefined) throw new Error(`no option ${label}`);
   return slug;
 }
+
+it("retries the form edit when Jev splits between typing and waiting", () => {
+  // Captured /signup controls from the live broker's next-click diagnosis.
+  const url = "https://100milionseek.top/signup";
+  const rows: WireRow[] = [
+    ["@e:f0d22", "b", "Create my key|s=d|v=offscreen|a=submit|fm=1"],
+    ["@e:f0d18", "l", "Refresh availability|u=https://100milionseek.top/signup?lang=en"],
+    [
+      "@e:f0d19",
+      "t",
+      "Email Use an address that can receive mail. We check that its domain has a mail server before the human check. One account per inbox: name+tag and dotted Gmail addresses count as the same inbox. Used only to identify your account.|f=email|s=r|w=254|ph=you@example.com|fm=1",
+    ],
+    [
+      "@e:f0d23",
+      "l",
+      "Lost your key? Get a new one by email.|f=email|v=offscreen|u=https://100milionseek.top/recover",
+    ],
+  ];
+  const goal = "Reuse the existing account or create one free account with the connected email.";
+  const facts = { email: "connected@example.test" };
+  const questions = buildDriveQuestions(rows, facts, goal, false, [], url);
+  const operations = choiceCriteria(questions, "operation");
+  const firstVote = {
+    ...answer(operations, {
+      WAIT: 0.59,
+      TYPE_TEXT: 0.33,
+      BLOCKED: 0.03,
+      NONE_OF_THESE: 0.01,
+      SCROLL: 0.03,
+      CLICK: 0.01,
+    }),
+    confidence: 0.54,
+  };
+  expect(admitsChoice(operations, firstVote)).toMatchObject({ kind: "low_confidence" });
+  const retry = driveTargetRetry(questions, firstVote);
+  expect(retry?.operation).toBe("TYPE_TEXT");
+  const criteria = retry!.question.criteria;
+  const email = slugFor(criteria, "Email");
+  expect(Object.keys(criteria)).toEqual([email, "none"]);
+  const secondVote = { ...answer(criteria, { [email]: 0.9, none: 0.1 }), confidence: 0.8 };
+  expect(admitsChoice(criteria, secondVote)).toEqual({ ok: true });
+});
 
 describe("submit detection uses the page's own marker", () => {
   // Darus register form (squire-1.1.58 L160): "Register now" in Indonesian.

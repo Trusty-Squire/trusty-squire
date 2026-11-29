@@ -4477,6 +4477,38 @@ export function candidateDestinations(
   return destinations;
 }
 
+/** Ask about the strongest actionable operation in the model's first vote. */
+export function driveTargetRetry(
+  questions: Record<string, JevQuestion>,
+  operationAnswer: JevAnswer | undefined,
+): {
+  operation: DriveOperation;
+  originalCriteria: Record<string, string>;
+  question: Extract<JevQuestion, { type: "choice" }>;
+} | undefined {
+  const probabilities = operationAnswer?.probabilities ?? {};
+  const operations = [...DRIVE_OPERATIONS].sort(
+    (left, right) => (probabilities[right] ?? 0) - (probabilities[left] ?? 0),
+  );
+  for (const operation of operations) {
+    const target = questions[targetQuestionName(operation)];
+    if (target?.type !== "choice") continue;
+    return {
+      operation,
+      originalCriteria: target.criteria,
+      question: {
+        type: "choice",
+        instructions: target.instructions,
+        criteria: {
+          ...target.criteria,
+          [DRIVE_FIXED_NONE]: "none of these controls advance the goal now",
+        },
+      },
+    };
+  }
+  return undefined;
+}
+
 function refuseAdmission(
   admission: Exclude<ReturnType<typeof admitsChoice>, { ok: true }>,
   instructions: string,
@@ -8894,54 +8926,49 @@ async function driveLoop(input: {
       answers = retried.result.answers;
       decision = decide(answers);
     }
-    const clicks = questions.CLICK_target;
     if (
       decision.kind === "low_confidence" &&
-      clicks?.type === "choice" &&
       drive.jevCalls < DRIVE_MAX_JEV_CALLS &&
       remainingMs() > 0
     ) {
-      // Resolve the action and target together when the separate judgments
-      // could not produce a click. The same observed controls stay in scope.
-      const criteria = {
-        ...clicks.criteria,
-        [DRIVE_FIXED_NONE]: "no control advances the goal now",
-      };
-      const checked = await ask(state, {
-        next_click: {
-          type: "choice",
-          instructions: "Which control, if any, should be clicked next to advance the goal?",
-          criteria,
-        },
-      });
-      if (!("result" in checked)) return checked;
-      jevMs += checked.elapsedMs;
-      const answer = checked.result.answers.next_click;
-      const choice = answer?.choice;
-      const confidence = confidenceOf(answer);
-      if (
-        choice !== undefined &&
-        choice !== DRIVE_FIXED_NONE &&
-        confidence >= DRIVE_CONFIDENCE_THRESHOLD &&
-        validateChoice(criteria, answer)
-      ) {
-        decision = decide({
-          ...answers,
-          operation: {
-            choice: "CLICK",
-            confidence,
-            probabilities: peakedProbabilities(
-              Object.keys(operationCriteria(sets.operations)),
-              "CLICK",
-              1,
-            ),
-          },
-          CLICK_target: {
-            choice,
-            confidence,
-            probabilities: peakedProbabilities(Object.keys(clicks.criteria), choice, 1),
-          },
-        });
+      const retry = driveTargetRetry(questions, answers.operation);
+      if (retry !== undefined) {
+        const checked = await ask(state, { next_target: retry.question });
+        if (!("result" in checked)) return checked;
+        jevMs += checked.elapsedMs;
+        const answer = checked.result.answers.next_target;
+        const choice = answer?.choice;
+        const destinations =
+          retry.operation === "CLICK" ? candidateDestinations(sets.CLICK, pageUrl) : undefined;
+        if (
+          choice !== undefined &&
+          choice !== DRIVE_FIXED_NONE &&
+          "ok" in admitsChoice(
+            retry.question.criteria,
+            answer,
+            destinations === undefined ? {} : { destinations },
+          )
+        ) {
+          const confidence = confidenceOf(answer);
+          const name = targetQuestionName(retry.operation);
+          decision = decide({
+            ...answers,
+            operation: {
+              choice: retry.operation,
+              confidence,
+              probabilities: peakedProbabilities(
+                Object.keys(operationCriteria(sets.operations)),
+                retry.operation,
+                1,
+              ),
+            },
+            [name]: {
+              choice,
+              confidence,
+              probabilities: peakedProbabilities(Object.keys(retry.originalCriteria), choice, 1),
+            },
+          });
+        }
       }
     }
     appendDriveTrace(session, {
