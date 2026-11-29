@@ -7,7 +7,8 @@
 // from browser-use/jev-ultrafast (MIT). The per-step snapshot evaluate is
 // modeled on jev-ultrafast snapshot.js (MIT). Identifying values stay in the
 // facts bag. A search or query field may receive a phrase Jev assigns from the
-// goal's own words or the facts, as can a split verification code.
+// goal's own words or the facts, and a one-character field (maxlength 1) a
+// character of a supplied value Jev assigns to it; nothing is composed.
 //
 // Confidence admission and its session-identity exception are documented in
 // docs/operator-tool-surface.md. Safety net is validate_choice, fingerprint-bound consume-once,
@@ -22,6 +23,7 @@ import {
   JevRequestError,
   JevInvalidResponseError,
   askJev,
+  askJevInBatches,
   type JevAnswer,
   type JevCallOutcome,
   type JevQuestion,
@@ -78,7 +80,6 @@ import {
   captureFrameSnapshot,
   driveRowsFromSnapshot,
   frameDynamicsSignature,
-  groupDriveCodeRows,
   isFrameRendered,
   mergeSnapshots,
   snapshotSelectOptions,
@@ -119,6 +120,7 @@ import {
 } from "./captcha.js";
 import type { CaptchaSolveResult } from "./captcha.js";
 import {
+  displayedTexts,
   extractCredentials,
   copySourceClick,
   storableCredentials,
@@ -240,6 +242,9 @@ export const DRIVE_FIXED_STUCK = "BLOCKED";
 export const DRIVE_FIXED_NONE = "none";
 export const DRIVE_VALUE_QUESTION = "TYPE_TEXT_value";
 export const DRIVE_EMAIL_CODE_QUESTION = "email_code_field";
+export const DRIVE_KEY_DISPLAY_QUESTION = "key_display";
+export const DRIVE_INBOX_VALUE_QUESTION = "inbox_value";
+export const DRIVE_CREDENTIAL_EFFECT_QUESTION = "credential_effect";
 export const DRIVE_CHECK_EMAIL = "check_email";
 export const DRIVE_INJECT_CARD_HISTORY = "inject card";
 export const DRIVE_CHECK_EMAIL_INSTRUCTIONS =
@@ -1579,21 +1584,20 @@ export function isKeyCreateRow(row: WireRow): boolean {
   return (create && thing) || (isCreateEntryRow(row) && thing);
 }
 
-function isCredentialReadRow(row: WireRow): boolean {
-  return ["b", "button", "l", "link", "m", "menuitem"].includes(row[1]) && isRevealOrCopyRow(row);
+/** A control in a row that shows an existing credential. What pressing it does
+ *  (reveal or copy, versus revoke, rotate, or edit) is the model's judgment. */
+export function isCredentialRowControl(row: WireRow): boolean {
+  return /(?:^|\|)credential=1(?:\||$)/.test(row[2] ?? "");
 }
 
-export function isExistingCredentialMutationRow(row: WireRow): boolean {
-  return /(?:^|\|)credential=1(?:\||$)/.test(row[2] ?? "") && !isCredentialReadRow(row);
-}
-
+/** A dialog control that follows a press on a credential row the model did not
+ *  judge a read. */
 export function isCredentialMutationConfirmRow(
   row: WireRow,
   pageUrl: string,
   pressed: { url: string; credentialRow?: boolean } | null | undefined,
 ): boolean {
   return (
-    !isCredentialReadRow(row) &&
     pressed?.credentialRow === true &&
     pagePathKey(pressed.url) === pagePathKey(pageUrl) &&
     /(?:^|\|)dialog=[^|]+/.test(row[2] ?? "")
@@ -2225,7 +2229,6 @@ export function allowsGoalValueAssignment(row: WireRow): boolean {
 
 /** A field in a submitted form may need a fact whose key does not resemble its label. */
 function isFormValueField(row: WireRow, rows: readonly WireRow[], _goal = ""): boolean {
-  if (splitCodeLength(row) !== undefined) return true;
   const formId = rowFormId(row);
   const submitRows = rows.filter(
     (other) => (other[1] === "b" || other[1] === "button") && isSubmitLikeRow(other),
@@ -2344,18 +2347,6 @@ export function rowLooksLikeEmail(row: WireRow): boolean {
 export function matchingFactKeys(facts: Record<string, string>, row: WireRow): string[] {
   const keys = Object.keys(facts);
   if (keys.length === 0) return [];
-  const codeLength = splitCodeLength(row);
-  if (codeLength !== undefined) {
-    const aliases =
-      rowField(row) === "device_code"
-        ? ["device_code", "user_code", "activation_code", "code"]
-        : ["otp", "totp", "verification_code", "confirmation_code", "code", "pin"];
-    return aliases.flatMap((alias) =>
-      keys.filter(
-        (key) => normalizeKey(key) === alias && splitCode(facts[key]!, codeLength) !== undefined,
-      ),
-    );
-  }
   if (rowLooksLikeEmail(row)) {
     const emailKeys = new Set(aliasKeysFor("email").map((key) => normalizeKey(key)));
     return keys.filter((key) => emailKeys.has(normalizeKey(key)));
@@ -2658,6 +2649,27 @@ function rowListChoice(row: WireRow): { index: number; total: number } | undefin
   return { index: Number(match[1]), total: Number(match[2]) };
 }
 
+/** A field that holds one character (maxlength 1), and its place among the
+ *  one-character fields of its form in page order. */
+function oneCharacterFieldPosition(
+  row: WireRow,
+  rows: readonly WireRow[],
+): { index: number; total: number } | undefined {
+  const oneCharacter = (other: WireRow) =>
+    rowWidth(other) === 1 && isFillableRow(other) && !isSelectRow(other);
+  if (!oneCharacter(row)) return undefined;
+  const fields = rows.filter((other) => oneCharacter(other) && rowFormId(other) === rowFormId(row));
+  const index = fields.findIndex((other) => other[0] === row[0]);
+  return index < 0 ? undefined : { index: index + 1, total: fields.length };
+}
+
+function oneCharacterFieldNote(row: WireRow, rows: readonly WireRow[]): string {
+  const position = oneCharacterFieldPosition(row, rows);
+  return position === undefined
+    ? ""
+    : ` (holds one character; field ${position.index} of ${position.total} one-character fields in this form)`;
+}
+
 function searchFieldLabel(rows: readonly WireRow[]): string | undefined {
   for (const row of rows) {
     if (!isFillableRow(row) || isSelectRow(row)) continue;
@@ -2681,12 +2693,9 @@ export function actionDescription(
   const label = readableLabel(row);
   const role = ROLE_WORDS[row[1]] ?? "control";
   if (operation === "CLICK" && isPickerRow(row)) return `Open ${label}`;
-  const codeLength = splitCodeLength(row);
-  if (codeLength !== undefined)
-    return `enter the full ${label.toLowerCase()} across ${codeLength} boxes`;
   if (isFillableRow(row)) {
     if (row[1] === "s" || row[1] === "select") return `choose an option in the ${label} field`;
-    return `type into the ${label} field`;
+    return `type into the ${label} field${oneCharacterFieldNote(row, rows)}`;
   }
   if (row[1] === "c" || row[1] === "checkbox") return `toggle the checkbox labeled "${label}"`;
   const field = searchFieldLabel(rows);
@@ -2747,7 +2756,6 @@ export function goalValuePhrases(goal: string): string[] {
 export function goalValueCriteria(
   goal: string,
   facts: Record<string, string>,
-  accepts: (text: string, factKey?: string) => boolean = () => true,
 ): Record<string, string> {
   const criteria: Record<string, string> = {};
   const used = new Set<string>();
@@ -2761,13 +2769,11 @@ export function goalValueCriteria(
     used.add(slug);
     criteria[slug] = value;
   };
-  for (const phrase of goalValuePhrases(goal)) {
-    if (accepts(phrase)) add(phrase);
-  }
+  for (const phrase of goalValuePhrases(goal)) add(phrase);
   for (const [key, value] of Object.entries(facts)) {
     // A released card value is never a goal phrase. Left in, the drive can be
     // told to type the expiry or the cardholder name into a site-search box.
-    if (CARD_DERIVED_FACTS.has(key) || !accepts(value, key)) continue;
+    if (CARD_DERIVED_FACTS.has(key)) continue;
     add(value, key);
   }
   criteria[DRIVE_FIXED_NONE] = "none of the listed phrases belong in this field; skip it";
@@ -2780,6 +2786,29 @@ function formValueCriteria(_goal: string, facts: Record<string, string>): Record
   for (const [key, value] of Object.entries(facts)) {
     if (key === "card_ref" || CARD_DERIVED_FACTS.has(key) || value.trim().length === 0) continue;
     criteria[key] = value;
+  }
+  criteria[DRIVE_FIXED_NONE] = "no supplied value belongs in this field";
+  return criteria;
+}
+
+/** The characters of the supplied values that could fill a run of one-character
+ *  fields: values at most twice as long as the run. */
+function oneCharacterCriteria(
+  facts: Record<string, string>,
+  fields: number,
+): Record<string, string> {
+  const criteria: Record<string, string> = {};
+  const used = new Set<string>([DRIVE_FIXED_NONE]);
+  for (const [key, value] of Object.entries(formValueCriteria("", facts))) {
+    if (key === DRIVE_FIXED_NONE) continue;
+    const characters = [...value];
+    if (characters.length > fields * 2) continue;
+    characters.forEach((character, index) => {
+      const seed = characters.length === 1 ? key : `${key}_${index + 1}`;
+      const slug = used.has(seed) ? uniqueCriteriaSlug(seed, used) : seed;
+      used.add(slug);
+      criteria[slug] = character;
+    });
   }
   criteria[DRIVE_FIXED_NONE] = "no supplied value belongs in this field";
   return criteria;
@@ -3133,18 +3162,6 @@ function rowWidth(row: WireRow): number | undefined {
   return Number.isFinite(width) && width > 0 ? width : undefined;
 }
 
-function splitCodeLength(row: WireRow): number | undefined {
-  const match = /(?:^|\|)code=(\d+)(?:\||$)/.exec(row[2] ?? "");
-  return match === null ? undefined : Number(match[1]);
-}
-
-function splitCode(text: string, length: number): string | undefined {
-  const trimmed = text.trim();
-  if (!/^[a-z0-9]+(?:[-\s]+[a-z0-9]+)*$/i.test(trimmed)) return undefined;
-  const code = trimmed.replace(/[-\s]/g, "");
-  return code.length === length ? code : undefined;
-}
-
 function rowCurrentValue(row: WireRow): string | undefined {
   const match = /(?:^|\|)n=([^|]+)/.exec(row[2] ?? "");
   return match?.[1];
@@ -3204,10 +3221,6 @@ function rowAlreadyShowsFact(
 ): boolean {
   const fact = firstFactValue(facts, matchedKeys);
   const current = rowCurrentValue(row);
-  const length = splitCodeLength(row);
-  if (length !== undefined) {
-    return fact !== undefined && current !== undefined && splitCode(fact, length) === current;
-  }
   return fact !== undefined && current !== undefined && factValuesMatch(current, fact);
 }
 
@@ -3388,7 +3401,6 @@ export interface DriveJevState {
     title: string;
     text: string;
     notices: string[];
-
   };
   goal: { text: string; done_when: string };
   elements: DriveStateElement[];
@@ -3727,7 +3739,6 @@ export function buildJevState(
       title: title ?? "",
       text: pageText,
       notices: [...(feedback.notices ?? [])],
-
     },
     goal: { text: goal, ...goalPhaseAndDoneWhen(goal) },
     elements,
@@ -3915,6 +3926,7 @@ export function driveTargetSets(
 function criteriaFromCandidates(
   candidates: readonly DriveCandidate[],
   operation?: DriveOperation,
+  rows: readonly WireRow[] = [],
 ): Record<string, string> {
   const criteria: Record<string, string> = {};
   for (const candidate of candidates) {
@@ -3923,7 +3935,7 @@ function criteriaFromCandidates(
         `${readableLabel(candidate.row)} → ${candidate.optionLabel ?? candidate.option}`;
       continue;
     }
-    const label = labelInRow(candidate.row);
+    const label = `${labelInRow(candidate.row)}${oneCharacterFieldNote(candidate.row, rows)}`;
     criteria[candidate.slug] =
       operation === "CLICK" && isPickerRow(candidate.row)
         ? `Open ${label}`
@@ -3952,8 +3964,7 @@ export function emailCodeCandidates(
         !isPaymentRow(row) &&
         !isCvvRow(row) &&
         !isPasswordRow(row) &&
-        !isSearchRow(row) &&
-        !(splitCodeLength(row) !== undefined && rowField(row) === "device_code"),
+        !isSearchRow(row),
     )
     .slice(0, 12)
     .map((row, index) => {
@@ -4036,7 +4047,7 @@ export function buildDriveQuestions(
     questions.TYPE_TEXT_target = {
       type: "choice",
       instructions: "Which field should receive a provided fact or an assigned goal phrase?",
-      criteria: criteriaFromCandidates(sets.TYPE_TEXT),
+      criteria: criteriaFromCandidates(sets.TYPE_TEXT, "TYPE_TEXT", rows),
     };
   }
   for (const candidate of sets.TYPE_TEXT) {
@@ -4044,22 +4055,12 @@ export function buildDriveQuestions(
     if (matchingFactKeys(facts, candidate.row).length > 0) continue;
     const name = formValueQuestionName(candidate, sets, rows, goal);
     if (name === undefined) continue;
-    const codeLength = splitCodeLength(candidate.row);
-    if (codeLength !== undefined) {
-      const criteria = goalValueCriteria(
-        goal,
-        facts,
-        (text, key) =>
-          key !== "card_ref" &&
-          splitCode(text, codeLength) !== undefined &&
-          (key !== undefined || /[0-9-]/.test(text) || /^[A-Z ]+$/.test(text)),
-      );
-      if (Object.keys(criteria).length === 1) continue;
-      criteria[DRIVE_FIXED_NONE] = "no supplied value is the requested code";
+    const position = oneCharacterFieldPosition(candidate.row, rows);
+    if (position !== undefined) {
       questions[name] = {
         type: "choice",
-        instructions: `Which supplied value is the complete ${codeLength}-character code for these boxes? Choose none if it was not provided.`,
-        criteria,
+        instructions: `Which character should be typed for: ${candidate.description}? Each choice is one character of a supplied value; its key names the value and the character's position (code_3 is the third character of code). Judge the field in the context of the whole form. Choose none when no supplied value belongs there.`,
+        criteria: oneCharacterCriteria(facts, position.total),
       };
       continue;
     }
@@ -4337,29 +4338,6 @@ export function inboxSpecialPlan(
     return undefined;
   }
   return undefined;
-}
-
-export function inboxVerificationDecision(
-  verification: Pick<VerificationResult, "found" | "code" | "link" | "messages">,
-  planKind: InboxSpecialPlan["kind"],
-): "type_code" | "goto_link" | "retry" | "needs_code" {
-  const { code, link } = driveInboxValue(verification);
-  if (planKind === "otp" && code !== null) return "type_code";
-  if (link !== null) return "goto_link";
-  if (code !== null) return "needs_code";
-  return "retry";
-}
-
-/** Drive has no model pick between reads, so use the newest returned value. */
-export function driveInboxValue(
-  verification: Pick<VerificationResult, "code" | "link" | "messages">,
-): { code: string | null; link: string | null } {
-  if (verification.messages === undefined)
-    return { code: verification.code, link: verification.link };
-  return {
-    code: verification.messages.find((message) => message.codes.length > 0)?.codes[0] ?? null,
-    link: verification.messages.find((message) => message.links.length > 0)?.links[0]?.url ?? null,
-  };
 }
 
 export function senderHost(url: string): string | undefined {
@@ -4732,10 +4710,7 @@ export function decideAfterJev(input: {
         return filled ?? { kind: "needs_value", field: fieldLabelForRow(row) };
       }
       const formQuestionName = formValueQuestionName(candidate, sets, input.rows, input.goal);
-      if (
-        formQuestionName !== undefined &&
-        (splitCodeLength(row) === undefined || questions[formQuestionName] !== undefined)
-      ) {
+      if (formQuestionName !== undefined) {
         const question = questions[formQuestionName];
         const criteria = question?.type === "choice" ? question.criteria : {};
         const answer = input.answers[formQuestionName];
@@ -4750,7 +4725,7 @@ export function decideAfterJev(input: {
         }
         const chosen = answer?.choice;
         if (chosen === undefined || chosen === DRIVE_FIXED_NONE) {
-          return isRequiredRow(row) || splitCodeLength(row) !== undefined
+          return isRequiredRow(row)
             ? { kind: "needs_value", field: fieldLabelForRow(row) }
             : { kind: "replan", confidence, reason: "no supplied value belongs in this field" };
         }
@@ -5227,7 +5202,6 @@ const driveFrameCache = new WeakMap<
   Map<string, { frame: Frame; signature: string; snapshot: DriveSnapshot }>
 >();
 const drivePasswordControls = new WeakMap<Session, Map<string, DriveSnapshotElement>>();
-const driveCodeGroups = new WeakMap<Session, Map<string, string[]>>();
 const driveFrameListeners = new WeakSet<Page>();
 const driveRefBridges = new WeakMap<Session, DriveRefBridge>();
 
@@ -5350,7 +5324,6 @@ async function captureDriveSession(
   // on every fallback return, so a fallback cannot abandon the next decision.
   drive.snapshotControlDigest = null;
   drivePasswordControls.delete(session);
-  driveCodeGroups.delete(session);
   const timed = (
     observation: Observation,
     rows: WireRow[],
@@ -5560,11 +5533,9 @@ async function captureDriveSession(
       : { safe_table: publicObservation.safe_table }),
     ...(publicObservation.semantic === undefined ? {} : { semantic: publicObservation.semantic }),
   };
-  const { rows, codes } = groupDriveCodeRows(snapshot, rawRows);
-  if (codes.size > 0) driveCodeGroups.set(session, codes);
   return timed(
     publicObservation,
-    codes.size === 0 ? finalized.rows : maskSnapshotOutputs(session, publicObservation, rows).rows,
+    finalized.rows,
     snapshot.scriptMs,
     snapshot.wallMs,
     snapshot.timedOut === true,
@@ -5640,55 +5611,9 @@ async function actDriveSafely(
   deps: DriveDependencies,
   deadline?: OAuthActionDeadline,
 ): Promise<DriveActResult> {
-  const dispatch = deps.driveAct ?? dispatchDriveAct;
-  const page = session.browser.page;
-  const group =
-    action.kind === "type" ? driveCodeGroups.get(session)?.get(action.target) : undefined;
-  if (group === undefined || action.kind !== "type") {
-    return deps.driveAct === undefined && page === null
-      ? { kind: "unsupported" }
-      : await dispatch(sessionId, action, deadline);
-  }
-  const refused = { kind: "stale", reason: "stale_ref" } as const;
-  const code = splitCode(action.text, group.length);
-  const anchor = session.drive?.identities?.get(action.target);
-  if (page === null || anchor === undefined || code === undefined) return refused;
-  const scope = await resolveIdentityScope(page, action.target, anchor);
-  if (scope === null) return refused;
-  const read = () =>
-    evaluateBound(
-      scope,
-      (refs: string[]) => {
-        const registry = (
-          window as Window & { __tsDriveRegistry?: { nodes: Map<string, Element> } }
-        ).__tsDriveRegistry;
-        return refs.map((ref) => {
-          const node = registry?.nodes.get(ref);
-          return node instanceof HTMLInputElement &&
-            node.isConnected &&
-            node.maxLength === 1 &&
-            !node.matches(":disabled") &&
-            !node.readOnly
-            ? node.value
-            : null;
-        });
-      },
-      group,
-    ).catch(() => null);
-  const before = await read();
-  if (before === null || before.includes(null)) return refused;
-  for (const [index, target] of group.entries()) {
-    const result = await dispatch(
-      sessionId,
-      { kind: "type", target, text: code[index]! },
-      deadline,
-    );
-    if (result.kind !== "ok") return result.kind === "stale" ? result : refused;
-  }
-  const after = await read();
-  return after?.every((value, index) => value === code[index]) === true
-    ? { kind: "ok", combobox: false }
-    : refused;
+  if (deps.driveAct !== undefined) return await deps.driveAct(sessionId, action, deadline);
+  if (session.browser.page === null) return { kind: "unsupported" };
+  return await dispatchDriveAct(sessionId, action, deadline);
 }
 
 /** The loop's own, page-independent account of a refused/undispatched act. */
@@ -6589,6 +6514,204 @@ async function driveLoop(input: {
     return outcome;
   };
 
+  const ask = async (
+    state: unknown,
+    questions: Record<string, JevQuestion>,
+  ): Promise<JevCallOutcome | DriveHandoff> => {
+    try {
+      const { requests, ...jev } = await askJevInBatches(
+        dependencies.askJev,
+        api!,
+        maskCardValues(session, state),
+        maskCardValues(session, questions),
+        context?.signal,
+      );
+      drive.jevCalls += requests;
+      return jev;
+    } catch (error) {
+      if (
+        error instanceof JevUnavailableError ||
+        error instanceof JevRequestError ||
+        error instanceof JevInvalidResponseError
+      ) {
+        return finish("jev_unavailable", { jevRetried: error.message, reason: error.message });
+      }
+      throw error;
+    }
+  };
+
+  // A press on a control beside an existing credential is dispatched only when
+  // the model judges that it reveals or copies the value; anything it judges a
+  // change, or does not judge confidently, stays the operator's decision (null).
+  let credentialReadRef: string | null = null;
+  const judgeCredentialEffect = async (row: WireRow): Promise<"reads" | DriveHandoff | null> => {
+    if (api === null) return null;
+    const rowCtx = rowContext(row);
+    const criteria: Record<string, string> = {
+      changes:
+        "It deletes, revokes, rotates, regenerates, disables, or edits a credential, or its effect is unclear",
+      reads:
+        "It only reveals, shows, or copies the credential's value, even if the site first asks to verify",
+    };
+    const jev = await ask(
+      {
+        goal: drive.goal,
+        page: {
+          url: observation.url,
+          title: observation.semantic?.title ?? "",
+          text: composeDrivePageText(observationNoticeTexts(observation), observation.dom ?? ""),
+        },
+      },
+      {
+        [DRIVE_CREDENTIAL_EFFECT_QUESTION]: {
+          type: "choice",
+          instructions: `The chosen control "${readableLabel(row)}"${
+            rowCtx === undefined ? "" : ` in the row "${rowCtx}"`
+          } sits with an existing credential. What does pressing it do?`,
+          criteria,
+        },
+      },
+    );
+    if (!("result" in jev)) return jev;
+    const answer = jev.result.answers[DRIVE_CREDENTIAL_EFFECT_QUESTION];
+    return validateChoiceReason(criteria, answer) === undefined &&
+      answer?.choice === "reads" &&
+      confidenceOf(answer) >= DRIVE_CONFIDENCE_THRESHOLD
+      ? "reads"
+      : null;
+  };
+
+  // The model picks which mail's code or link this step needs. Null while no
+  // listed mail offers a value the model takes, so the caller keeps polling.
+  const pickInboxValue = async (
+    verification: Pick<VerificationResult, "code" | "link" | "messages">,
+    planKind: InboxSpecialPlan["kind"],
+  ): Promise<{ kind: "code" | "link"; value: string } | DriveHandoff | null> => {
+    const values = new Map<string, { kind: "code" | "link"; value: string }>();
+    const criteria: Record<string, string> = {};
+    const offer = (kind: "code" | "link", value: string, description: string) => {
+      const key = `${kind}_${values.size + 1}`;
+      values.set(key, { kind, value });
+      criteria[key] = description;
+    };
+    const messages = verification.messages ?? [
+      {
+        index: 0,
+        from: null,
+        subject: null,
+        received_at: null,
+        body: "",
+        codes: verification.code === null ? [] : [verification.code],
+        links: verification.link === null ? [] : [{ url: verification.link, text: null }],
+      },
+    ];
+    for (const message of messages) {
+      const mail = `in mail from ${message.from ?? "unknown sender"}${
+        message.subject === null ? "" : ` "${message.subject.slice(0, 80)}"`
+      }${message.received_at === null ? "" : ` (${message.received_at})`}`;
+      for (const code of message.codes.slice(0, 3)) offer("code", code, `code ${code} ${mail}`);
+      for (const link of message.links.slice(0, 5)) {
+        let shown = link.url;
+        try {
+          const url = new URL(link.url);
+          shown = `${url.host}${url.pathname}`;
+        } catch {
+          // Keep the raw text for a value that is not a URL.
+        }
+        const text =
+          link.text === null || link.text.trim() === ""
+            ? ""
+            : ` ("${link.text.trim().slice(0, 40)}")`;
+        offer("link", link.url, `link ${shown.slice(0, 80)}${text} ${mail}`);
+      }
+    }
+    if (values.size === 0) return null;
+    criteria[DRIVE_FIXED_NONE] = "no listed mail holds what this step needs yet";
+    const jev = await ask(
+      {
+        goal: drive.goal,
+        page: {
+          url: observation.url,
+          title: observation.semantic?.title ?? "",
+          text: composeDrivePageText(observationNoticeTexts(observation), observation.dom ?? ""),
+        },
+      },
+      {
+        [DRIVE_INBOX_VALUE_QUESTION]: {
+          type: "choice",
+          instructions: `The inbox was read for this step of the goal${
+            planKind === "otp" ? ", to fill the field chosen for an emailed code" : ""
+          }. Which value from which mail does the page need: a code to type or a link to open? Choose none when no listed mail is the one this page sent.`,
+          criteria,
+        },
+      },
+    );
+    if (!("result" in jev)) return jev;
+    const answer = jev.result.answers[DRIVE_INBOX_VALUE_QUESTION];
+    const choice = answer?.choice;
+    if (
+      validateChoiceReason(criteria, answer) !== undefined ||
+      choice === undefined ||
+      choice === DRIVE_FIXED_NONE ||
+      confidenceOf(answer) < DRIVE_CONFIDENCE_THRESHOLD
+    ) {
+      return null;
+    }
+    return values.get(choice) ?? null;
+  };
+
+  // The page shows a key with no Copy source: the model points at the element
+  // holding it and the drive stores that element's text. Null when it points
+  // at nothing.
+  const pointedKeyCapture = async (): Promise<ExtractResult | DriveHandoff | null> => {
+    const page = session.browser.page;
+    if (page === null || api === null) return null;
+    const shown = await displayedTexts(page).catch(() => null);
+    if (shown === null) return null;
+    try {
+      if (shown.previews.length === 0) return null;
+      const criteria: Record<string, string> = Object.fromEntries(
+        shown.previews.map((preview, index) => [`text_${index + 1}`, preview]),
+      );
+      criteria[DRIVE_FIXED_NONE] = "no displayed text is the complete value";
+      const jev = await ask(
+        {
+          goal: drive.goal,
+          page: {
+            url: observation.url,
+            title: observation.semantic?.title ?? "",
+            text: composeDrivePageText(observationNoticeTexts(observation), observation.dom ?? ""),
+          },
+        },
+        {
+          [DRIVE_KEY_DISPLAY_QUESTION]: {
+            type: "choice",
+            instructions:
+              "Which displayed text is the complete value of the API key, token, or secret this goal just created or revealed? Choose none when no such value is shown in full; a masked, partial, or previously existing value does not count.",
+            criteria,
+          },
+        },
+      );
+      if (!("result" in jev)) return jev;
+      const answer = jev.result.answers[DRIVE_KEY_DISPLAY_QUESTION];
+      const choice = answer?.choice;
+      if (
+        validateChoiceReason(criteria, answer) !== undefined ||
+        choice === undefined ||
+        choice === DRIVE_FIXED_NONE ||
+        confidenceOf(answer) < DRIVE_CONFIDENCE_THRESHOLD
+      ) {
+        return null;
+      }
+      const value = await shown.read(Number(choice.slice("text_".length)) - 1);
+      if (value === null) return null;
+      drive.history.push("model pointed at the revealed key");
+      return { session_id: sessionId, url: page.url(), credentials: { api_key: value } };
+    } finally {
+      await shown.dispose();
+    }
+  };
+
   // The repeat-cap is a model-facing budget: it withholds an operation the
   // model already tried. The loop's own probes (combobox pre-fill, settle
   // wait, inbox read) have their own guards, so recording them here both
@@ -6616,10 +6739,19 @@ async function driveLoop(input: {
         automaticDecisionRefused = true;
         return "continue";
       }
-      // Try the known Copy source on DONE. If a key control is still visible
-      // after extraction fails, hand back for explicit capture.
+      // Try the known Copy source on DONE, then the element the model points at.
+      // If a key control is still visible after both fail, hand back for
+      // explicit capture.
       drive.pendingCopyCapture = null;
-      const extracted = await extractCredentials(sessionId).catch(() => null);
+      let extracted = await extractCredentials(sessionId).catch(() => null);
+      if (
+        storableCredentials(extracted?.credentials ?? {}) === null &&
+        context?.persistCredentials !== undefined
+      ) {
+        const pointed = await pointedKeyCapture();
+        if (pointed !== null && !("credentials" in pointed)) return pointed;
+        if (pointed !== null) extracted = pointed;
+      }
       const hasCredential = storableCredentials(extracted?.credentials ?? {}) !== null;
       const stored =
         hasCredential && extracted !== null && context?.persistCredentials !== undefined
@@ -6962,16 +7094,22 @@ async function driveLoop(input: {
       decision.action.kind === "click" && liveRow !== undefined && session.browser.page !== null
         ? await copySourceClick(session.browser.page, decision.actionKey)
         : null;
+    credentialReadRef = null;
     if (
       (decision.action.kind === "click" || decision.action.kind === "select") &&
       liveRow !== undefined &&
       copyClick !== "source" &&
-      (isExistingCredentialMutationRow(liveRow) ||
+      (isCredentialRowControl(liveRow) ||
         isCredentialMutationConfirmRow(liveRow, observation.url, drive.lastActBinding))
     ) {
-      return finish("stuck", {
-        reason: `operator decision required before ${readableLabel(liveRow)} on ${observation.url}; no action was dispatched`,
-      });
+      const effect = decision.action.kind === "click" ? await judgeCredentialEffect(liveRow) : null;
+      if (effect !== null && effect !== "reads") return effect;
+      if (effect === null) {
+        return finish("stuck", {
+          reason: `operator decision required before ${readableLabel(liveRow)} on ${observation.url}; no action was dispatched`,
+        });
+      }
+      credentialReadRef = liveRow[0];
     }
     const blockedSubmitField =
       decision.action.kind === "click" &&
@@ -7087,8 +7225,8 @@ async function driveLoop(input: {
       const deadline = clock() + DRIVE_INBOX_POLL_MS;
       const inboxArgs = {};
       let verification = await dependencies.awaitVerification(sessionId, inboxArgs);
-      let inboxNext = inboxVerificationDecision(verification, planKind);
-      while (inboxNext === "retry") {
+      let picked = await pickInboxValue(verification, planKind);
+      while (picked === null) {
         // The drive's own budget ending the poll is not a dead end: the mail may
         // still arrive, so report budget (resume) and leave no "no mail" trail
         // entry that would stop the resumed call from reading the inbox again.
@@ -7127,26 +7265,30 @@ async function driveLoop(input: {
         }
         await sleepDrive(DRIVE_WAIT_MS, context?.signal);
         verification = await dependencies.awaitVerification(sessionId, inboxArgs);
-        inboxNext = inboxVerificationDecision(verification, planKind);
+        picked = await pickInboxValue(verification, planKind);
       }
-      if (inboxNext === "needs_code") {
-        return finish("needs_value", { field: "verification_code" });
+      if (!("value" in picked)) return picked;
+      if (picked.kind === "code" && decision.action.kind !== "type") {
+        // The model asked for the mail's code without naming a field: it becomes
+        // a fact the next decision types into the field the model picks.
+        drive.facts = { ...drive.facts, verification_code: picked.value };
+        drive.trajectory.push({
+          action: "inbox",
+          target: "inbox_link",
+          confidence: decision.confidence,
+          url: observation.url,
+        });
+        drive.history.push("read the verification code from the inbox as fact verification_code");
+        return "continue";
       }
-      if (
-        inboxNext === "type_code" &&
-        driveInboxValue(verification).code !== null &&
-        decision.action.kind === "type"
-      ) {
+      if (picked.kind === "code" && decision.action.kind === "type") {
         const typed: ProvisionAction = {
           kind: "type",
           target: decision.action.target,
-          text: driveInboxValue(verification).code!,
+          text: picked.value,
         };
         const acted = await actDriveSafely(session, sessionId, typed, dependencies);
         if (acted.kind !== "ok") {
-          if (driveCodeGroups.get(session)?.has(typed.target)) {
-            return finish("needs_value", { field: "verification_code" });
-          }
           const safe = await actSafely(dependencies, sessionId, typed);
           if (safe.dispatchFailure === undefined) dispatchedActs += 1;
           drive.lastDispatchFailure = safe.dispatchFailure ?? null;
@@ -7158,20 +7300,12 @@ async function driveLoop(input: {
           if (page !== null)
             await waitForPageReady(page, { kind: "drive-action", combobox: acted.combobox });
         }
-      } else if (inboxNext === "goto_link" && driveInboxValue(verification).link !== null) {
-        const safe = await actSafely(dependencies, sessionId, {
-          kind: "goto",
-          url: driveInboxValue(verification).link!,
-        });
+      } else {
+        const safe = await actSafely(dependencies, sessionId, { kind: "goto", url: picked.value });
         if (safe.dispatchFailure === undefined) dispatchedActs += 1;
         drive.lastDispatchFailure = safe.dispatchFailure ?? null;
         drive.lastOauthBounceReason = null;
         observation = safe.observation;
-      } else {
-        const wall = verification.needs_user;
-        return wall !== undefined && wall.wall === "google_session"
-          ? finishOnWall(wall)
-          : finish("needs_value", { field: "verification_code" });
       }
       const inboxSnap = await refreshSnapshot(framesIfNeeded());
       if (inboxSnap.timedOut)
@@ -7184,7 +7318,7 @@ async function driveLoop(input: {
         snapshot_wall_ms: inboxSnap.snapshotWallMs,
       };
       drive.trajectory.push({
-        action: inboxNext === "type_code" ? "type_otp" : "goto_verify",
+        action: picked.kind === "code" ? "type_otp" : "goto_verify",
         target: decision.actionKey,
         confidence: decision.confidence,
         url: observation.url,
@@ -7193,7 +7327,7 @@ async function driveLoop(input: {
         ...takeActProfile(drive),
       });
       drive.history.push(
-        inboxNext === "type_code" ? "type verification code" : "open verification link",
+        picked.kind === "code" ? "type verification code" : "open verification link",
       );
       const nextFingerprint = driveProgressFingerprint(observation, rows, drive, session);
       return await noteProgress(fingerprint, nextFingerprint, decision.actionKey);
@@ -7342,7 +7476,9 @@ async function driveLoop(input: {
         step: drive.trajectory.length,
         dispatch: acted.kind,
         ...(acted.kind === "stale" ? { reason: acted.reason } : {}),
-        ...(acted.kind === "ok" && acted.oauth !== undefined ? { oauth_state: acted.oauth.state } : {}),
+        ...(acted.kind === "ok" && acted.oauth !== undefined
+          ? { oauth_state: acted.oauth.state }
+          : {}),
         ...(acted.kind === "ok" && acted.needsUser !== undefined
           ? { needs_user: acted.needsUser.wall }
           : {}),
@@ -7657,7 +7793,6 @@ async function driveLoop(input: {
       if (
         intended.length > 0 &&
         typedRow !== undefined &&
-        splitCodeLength(typedRow) === undefined &&
         !isPasswordRow(typedRow) &&
         shown !== undefined &&
         !typedValueEquals(shown, intended, typedRow)
@@ -7694,7 +7829,7 @@ async function driveLoop(input: {
           binding: decisionTargetBinding(clicked, urlBeforeClick),
           url: urlBeforeClick,
           label: readableLabel(clicked),
-          credentialRow: isExistingCredentialMutationRow(clicked),
+          credentialRow: isCredentialRowControl(clicked) && credentialReadRef !== clicked[0],
         };
         if (isSubmitLikeRow(clicked) && !isKeyCreateOpener(clicked)) {
           drive.submittedThisDrive = true;
@@ -7877,31 +8012,6 @@ async function driveLoop(input: {
     if (resumed !== "continue") return resumed;
     spendStep("resume");
   }
-
-  const ask = async (
-    state: unknown,
-    questions: Record<string, JevQuestion>,
-  ): Promise<JevCallOutcome | DriveHandoff> => {
-    try {
-      const jev = await dependencies.askJev(
-        api!,
-        maskCardValues(session, state),
-        maskCardValues(session, questions),
-        context?.signal,
-      );
-      drive.jevCalls += 1;
-      return jev;
-    } catch (error) {
-      if (
-        error instanceof JevUnavailableError ||
-        error instanceof JevRequestError ||
-        error instanceof JevInvalidResponseError
-      ) {
-        return finish("jev_unavailable", { jevRetried: error.message, reason: error.message });
-      }
-      throw error;
-    }
-  };
 
   while (steps < maxSteps && remainingMs() > 0) {
     await yieldOperateDriveToHuman(session, context?.signal);

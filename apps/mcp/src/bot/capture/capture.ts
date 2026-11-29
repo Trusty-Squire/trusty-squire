@@ -21,15 +21,16 @@ import { captureFrameSnapshot } from "../drive-snapshot.js";
 export interface ExtractResult {
   session_id: string;
   url: string;
-  // A value from a credential Copy control or a single labeled display.
+  // Only a value with a known source: what this extraction's own Copy click
+  // in a credential dialog wrote to the clipboard. Page text is never scanned.
   credentials: Record<string, string>;
   // Set when no key had a known source; nothing is stored.
   error?: string;
 }
 
 export const EXTRACT_NO_SOURCE_ERROR =
-  "no_key_source: nothing stored. No credential Copy control or unambiguous labeled key display " +
-  "yielded a value. Read the page " +
+  "no_key_source: nothing stored. operate_extract without capture stores only the value " +
+  "a Copy button in a key dialog writes to the clipboard, and none did. Read the page " +
   "with operate_observe, then point capture at the key: operate_extract with " +
   "capture:{source:{selector}|{role,name?},store}, or operate_click on its Copy button " +
   "with capture:{source:{clipboard:true},store}.";
@@ -709,7 +710,8 @@ async function inlineKeyCopy(
         const valueOf = (element: Element): string =>
           (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement
             ? element.value
-            : element.textContent ?? "").trim();
+            : (element.textContent ?? "")
+          ).trim();
         // Plain text can share its node with a display label such as "API key:".
         const displayText = (text: string): string =>
           text.trim().replace(/^(?:(?:your|new)\s+)*(?:api[- ]?key|key|token|secret):\s+/i, "");
@@ -1123,64 +1125,80 @@ export async function extractCredentials(sessionId: string): Promise<ExtractResu
   const page = operationPageForSession(session);
   invalidateCompactV2Snapshot(session);
 
-  // Prefer Copy when available. It may hold a full value behind a masked display.
+  // The Copy click establishes provenance; storage eligibility is checked
+  // separately by storableCredentials.
   await ensureCaptureClipboardPermission(page);
   const copied = await copyCredentialFromDialog(page, browser);
-  const key =
-    copied === null || isWebUrl(copied) ? ((await readLabeledKeyDisplay(page)) ?? copied) : copied;
-  audit(sessionId, "extract", { found: key !== null });
+  audit(sessionId, "extract", { found: copied !== null });
   return {
     session_id: sessionId,
     url: page?.url() ?? browser.currentUrl(),
-    credentials: key === null ? {} : { api_key: key },
-    ...(key === null ? { error: EXTRACT_NO_SOURCE_ERROR } : {}),
+    credentials: copied === null ? {} : { api_key: copied },
+    ...(copied === null ? { error: EXTRACT_NO_SOURCE_ERROR } : {}),
   };
 }
 
-/** A one-time key can appear as ordinary text with no Copy control. Require a
- * label attached to the display itself or directly before it. */
-async function readLabeledKeyDisplay(page: Page | undefined): Promise<string | null> {
-  if (page === undefined) return null;
-  return await page
-    .evaluate(() => {
-      const keyLabel =
-        /^(?:(?:your|new|generated|created)\s+)*api[- ]+(?:key|token|secret)(?:\s+(?:created|generated))?\s*:?$/i;
-      const visible = (element: HTMLElement): boolean =>
-        element.checkVisibility({ opacityProperty: true, visibilityProperty: true });
-      const values = new Set<string>();
-      const displays = document.querySelectorAll<HTMLElement>("pre, code, div, p, span, output, dd");
-      for (const display of Array.from(displays)) {
-        if (!display.matches("pre, code") && display.childElementCount > 0) continue;
-        const labelIds = display.getAttribute("aria-labelledby")?.trim().split(/\s+/) ?? [];
-        const label = labelIds
-          .map((id) => document.getElementById(id)?.textContent ?? "")
-          .join(" ")
-          .trim();
-        const previous = display.previousElementSibling;
-        if (
-          !keyLabel.test(label || display.getAttribute("aria-label")?.trim() || "") &&
-          !(
-            previous instanceof HTMLElement &&
-            previous.matches(
-              "h1, h2, h3, h4, h5, h6, [role=heading], label, dt, p, span, strong",
-            ) &&
-            visible(previous) &&
-            keyLabel.test(previous.innerText.trim())
-          )
-        ) {
-          continue;
-        }
-        if (!visible(display)) continue;
-        const value = display.innerText.trim();
-        if (
-          value.length > 0 &&
-          value.length <= 8192 &&
-          !/\s|\*{2,}|[•●…]|\.{3}|^https?:\/\//i.test(value)
-        ) {
-          values.add(value);
-        }
+/** Visible text values on the page, for the drive model to point at the one
+ * that is a newly shown key. This module only reads; the model chooses. */
+export interface DisplayedTexts {
+  /** One entry per value: a short preview, never the whole of a long value. */
+  previews: string[];
+  /** The pointed element's current text, or null when it changed or is gone. */
+  read(index: number): Promise<string | null>;
+  dispose(): Promise<void>;
+}
+
+export async function displayedTexts(page: Page, limit = 60): Promise<DisplayedTexts> {
+  const handle = await page.evaluateHandle((max) => {
+    // An element's own text (its direct text nodes) or a read-only field's value.
+    const textOf = (element: Element): string => {
+      if (element instanceof HTMLInputElement || element instanceof HTMLTextAreaElement) {
+        return element.readOnly ? element.value.trim() : "";
       }
-      return values.size === 1 ? values.values().next().value! : null;
-    })
-    .catch(() => null);
+      return Array.from(element.childNodes)
+        .filter((node) => node.nodeType === Node.TEXT_NODE)
+        .map((node) => node.textContent ?? "")
+        .join("")
+        .trim();
+    };
+    const found: { element: Element; text: string; inDialog: boolean }[] = [];
+    const seen = new Set<string>();
+    const walk = (root: Document | ShadowRoot) => {
+      for (const element of Array.from(root.querySelectorAll("*"))) {
+        if (element.shadowRoot !== null) walk(element.shadowRoot);
+        if (element.closest("script, style, noscript, template, head") !== null) continue;
+        const text = textOf(element);
+        // A key is one unbroken value; prose and labels are not candidates.
+        if (text.length === 0 || text.length > 8192 || /\s/.test(text) || seen.has(text)) continue;
+        if (!element.checkVisibility({ opacityProperty: true, visibilityProperty: true })) continue;
+        seen.add(text);
+        const inDialog = element.closest('dialog, [role="dialog"], [role="alertdialog"]') !== null;
+        found.push({ element, text, inDialog });
+      }
+    };
+    walk(document);
+    const chosen = [
+      ...found.filter((entry) => entry.inDialog),
+      ...found.filter((entry) => !entry.inDialog),
+    ].slice(0, max);
+    return { chosen, textOf };
+  }, limit);
+  const entries = await handle.evaluate(({ chosen }) =>
+    chosen.map(({ text, inDialog }) => ({ text, inDialog })),
+  );
+  return {
+    previews: entries.map(({ text, inDialog }) => {
+      const shown = text.length <= 12 ? text : `${text.slice(0, 6)}…${text.slice(-4)}`;
+      return `"${shown}" (${text.length} characters${inDialog ? ", in a dialog" : ""})`;
+    }),
+    read: async (index) =>
+      await handle
+        .evaluate(({ chosen, textOf }, at) => {
+          const entry = chosen[at];
+          if (entry === undefined || !entry.element.isConnected) return null;
+          return textOf(entry.element) === entry.text ? entry.text : null;
+        }, index)
+        .catch(() => null),
+    dispose: async () => await handle.dispose().catch(() => undefined),
+  };
 }

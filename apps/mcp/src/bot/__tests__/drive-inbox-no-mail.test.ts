@@ -335,3 +335,104 @@ it.each([
   },
   20_000,
 );
+
+it("types the emailed code the model picks instead of opening a link from the mail", async () => {
+  // Darus (2026-11-28): after 'Kirim OTP' the model chose INBOX with no code
+  // field named; the drive used to open the mail's site link.
+  const context = await browser.newContext();
+  const page = await context.newPage();
+  const url = "https://gateway.example.test/daftar";
+  const body = `<meta charset="utf-8"><main><h1>Daftar</h1><form>
+    <label>Email <input type="email" value="person@example.test"></label>
+    <label>Kode verifikasi <input name="kode" placeholder="Mis. 5UHRWNL8"></label>
+    <button type="submit">Verifikasi</button></form></main>`;
+  await page.route("**/*", (route) => route.fulfill({ contentType: "text/html", body }));
+  await page.goto(url);
+  const started = await startHarnessProvisionSession({
+    browser: BrowserController.fromHarnessPage(page),
+    serviceUrl: url,
+    format: "compact",
+    initialObservation: "drive",
+  });
+  const sessionId = started.session_id;
+  const message = (
+    index: number,
+    from: string,
+    subject: string,
+    codes: string[],
+    link: string,
+  ) => ({
+    index,
+    from,
+    subject,
+    received_at: null,
+    body: subject,
+    codes,
+    links: [{ url: link, text: null }],
+  });
+  const awaitVerification = vi.fn<DriveDependencies["awaitVerification"]>(async () => ({
+    session_id: sessionId,
+    found: true,
+    code: null,
+    link: null,
+    messages: [
+      message(0, "news@other.example", "Weekly digest", [], "https://other.example/digest"),
+      message(
+        1,
+        "noreply@gateway.example.test",
+        "Q7RWNL82 adalah kode verifikasi",
+        ["Q7RWNL82"],
+        "https://gateway.example.test/",
+      ),
+    ],
+  }));
+  let inboxRead = false;
+  const askJev = vi.fn<DriveDependencies["askJev"]>(async (api_, state, questions) => {
+    const criteria = (name: string) => {
+      const question = questions[name];
+      return question?.type === "choice" ? question.criteria : {};
+    };
+    return await answering((name) => {
+      if (name === "inbox_value") {
+        inboxRead = true;
+        return Object.keys(criteria(name)).find((key) =>
+          criteria(name)[key]!.startsWith("code Q7RWNL82"),
+        );
+      }
+      if (name === "operation") return inboxRead ? "TYPE_TEXT" : "INBOX";
+      if (name === DRIVE_EMAIL_CODE_QUESTION) return "none";
+      if (name === "TYPE_TEXT_target")
+        return Object.keys(criteria(name)).find((key) => /Kode/.test(criteria(name)[key]!));
+      if (name.startsWith("form_value_")) return "verification_code";
+      return undefined;
+    })(api_, state, questions);
+  });
+  try {
+    const result = await runOperateDrive(
+      {
+        session_id: sessionId,
+        goal: "Sign up and verify the email with the emailed code.",
+        max_steps: 3,
+        max_seconds: 20,
+      },
+      api,
+      undefined,
+      {
+        askJev,
+        act,
+        observe,
+        startSession: async () => {
+          throw new Error("existing session");
+        },
+        awaitVerification,
+        injectCard: async () => ({ status: "unused" }),
+      },
+    );
+    expect(await page.locator('input[name="kode"]').inputValue()).toBe("Q7RWNL82");
+    expect(page.url()).toBe(url);
+    expect(result.trajectory.some((step) => step.action === "goto_verify")).toBe(false);
+  } finally {
+    await finishProvisionSession(sessionId);
+    await context.close();
+  }
+}, 30_000);

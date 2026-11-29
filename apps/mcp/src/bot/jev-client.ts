@@ -251,6 +251,48 @@ export async function askJev(
   }
 }
 
+/** The platform route refuses a request with more questions (413 too_many_questions). */
+export const JEV_QUESTION_LIMIT = 12;
+
+/**
+ * Ask every question, splitting the set into requests of at most
+ * JEV_QUESTION_LIMIT. The questions are independent judgments over the same
+ * state, so separate requests answer them as one request would.
+ */
+export async function askJevInBatches(
+  ask: typeof askJev,
+  api: ApiClient,
+  state: unknown,
+  questions: Record<string, JevQuestion>,
+  signal?: AbortSignal,
+): Promise<JevCallOutcome & { requests: number }> {
+  const entries = Object.entries(questions);
+  const batches: Record<string, JevQuestion>[] = [];
+  for (let start = 0; start < entries.length; start += JEV_QUESTION_LIMIT) {
+    batches.push(Object.fromEntries(entries.slice(start, start + JEV_QUESTION_LIMIT)));
+  }
+  if (batches.length <= 1) return { ...(await ask(api, state, questions, signal)), requests: 1 };
+  const outcomes = await Promise.all(batches.map((batch) => ask(api, state, batch, signal)));
+  const usage = outcomes.reduce<JevUsage>(
+    (total, { result }) => ({
+      input_tokens: (total.input_tokens ?? 0) + (result.usage?.input_tokens ?? 0),
+      output_tokens: (total.output_tokens ?? 0) + (result.usage?.output_tokens ?? 0),
+    }),
+    {},
+  );
+  const model = outcomes.find(({ result }) => result.model !== undefined)?.result.model;
+  return {
+    result: {
+      answers: Object.assign({}, ...outcomes.map(({ result }) => result.answers)),
+      ...(model === undefined ? {} : { model }),
+      usage,
+    },
+    attempts: Math.max(...outcomes.map(({ attempts }) => attempts)),
+    elapsedMs: Math.max(...outcomes.map(({ elapsedMs }) => elapsedMs)),
+    requests: batches.length,
+  };
+}
+
 function parseJevResult(body: string): JevResult {
   let parsed: unknown;
   try {

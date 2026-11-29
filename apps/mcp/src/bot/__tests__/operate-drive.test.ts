@@ -48,8 +48,6 @@ import {
   lastNonWaitWasClick,
   inboxSpecialPlan,
   pageSuggestsInboxWait,
-  inboxVerificationDecision,
-  driveInboxValue,
   snapshotNeedsSettle,
   pageHasListedWork,
   isSubmitLikeRow,
@@ -142,7 +140,7 @@ import {
   rowLooksLikeEmail,
   isOffProductNavRow,
   isCodeSampleRow,
-  isExistingCredentialMutationRow,
+  isCredentialRowControl,
   resetDriveGoalMemory,
   emptyDriveState,
 } from "../operate-drive.js";
@@ -784,10 +782,8 @@ describe("clear-winner decision routing", () => {
         answers: { operation: valid("CLICK", ops), CLICK_target: valid(wrong, targets, 0.4) },
       }),
     ).toMatchObject({ kind: "act", action: { kind: "click", target: "@e:b5" } });
-    expect(isExistingCredentialMutationRow(["@e:delete", "b", "Delete API key|credential=1"])).toBe(
-      true,
-    );
-    expect(isExistingCredentialMutationRow(["@e:delete", "b", "Delete project"])).toBe(false);
+    expect(isCredentialRowControl(["@e:delete", "b", "Delete API key|credential=1"])).toBe(true);
+    expect(isCredentialRowControl(["@e:delete", "b", "Delete project"])).toBe(false);
   });
 
   it("preserves consume-once and last-action failure behavior for low-score targets", () => {
@@ -2712,51 +2708,6 @@ describe("form-fill assignment helpers", () => {
       ),
     ).toBeUndefined();
   });
-
-  it("follows a verify link and retries an empty inbox instead of asking for a code", () => {
-    expect(
-      inboxVerificationDecision({ found: true, code: null, link: "https://x.test/v" }, "link"),
-    ).toBe("goto_link");
-    expect(inboxVerificationDecision({ found: false, code: null, link: null }, "link")).toBe(
-      "retry",
-    );
-    expect(inboxVerificationDecision({ found: true, code: "123456", link: null }, "otp")).toBe(
-      "type_code",
-    );
-    expect(inboxVerificationDecision({ found: true, code: "123456", link: null }, "link")).toBe(
-      "needs_code",
-    );
-  });
-
-  it("takes the newest listed code for an automatic OTP step", () => {
-    const listing = {
-      found: true,
-      code: null,
-      link: null,
-      messages: [
-        {
-          index: 0,
-          from: "noreply@dev.tiktok.com",
-          subject: "Code",
-          received_at: "2026-10-08",
-          body: "Code 614208",
-          codes: ["614208"],
-          links: [],
-        },
-        {
-          index: 1,
-          from: "other@example.com",
-          subject: "Old code",
-          received_at: "2026-10-07",
-          body: "Code 123456",
-          codes: ["123456"],
-          links: [],
-        },
-      ],
-    };
-    expect(inboxVerificationDecision(listing, "otp")).toBe("type_code");
-    expect(driveInboxValue(listing).code).toBe("614208");
-  });
 });
 
 describe("handoff shape", () => {
@@ -4328,10 +4279,10 @@ describe("dialog overlay secret and oauth bounce rules", () => {
     expect(sets.CLICK.map((candidate) => candidate.ref)).toContain("@e:reveal");
     expect(sets.CLICK.map((candidate) => candidate.ref)).toContain("@e:rotate");
     expect(sets.CLICK.map((candidate) => candidate.ref)).toContain("@e:reset");
-    expect(isExistingCredentialMutationRow(rows[1]!)).toBe(true);
-    expect(isExistingCredentialMutationRow(rows[2]!)).toBe(true);
-    expect(isExistingCredentialMutationRow(["@e:action", "s", "Action|credential=1"])).toBe(true);
-    expect(isExistingCredentialMutationRow(["@e:delete", "b", "Delete"])).toBe(false);
+    expect(isCredentialRowControl(rows[1]!)).toBe(true);
+    expect(isCredentialRowControl(rows[2]!)).toBe(true);
+    expect(isCredentialRowControl(["@e:action", "s", "Action|credential=1"])).toBe(true);
+    expect(isCredentialRowControl(["@e:delete", "b", "Delete"])).toBe(false);
   });
 
   it("keeps a covered dialog's Create and Cancel beside Close (BeatAPI trace)", () => {
