@@ -46,6 +46,7 @@ import { OperatorEvidenceCollector } from "./operator-evidence.js";
 
 import { type StealthProfile } from "./browser-process-runtime.js";
 
+import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import type { BrowserContext, ElementHandle, FileChooser, Frame, Locator, Page } from "playwright";
 import type { MailResultRow, OpenedMailMessage } from "./capture/verification.js";
@@ -431,7 +432,14 @@ export const DRIVE_DISPATCH_PACING: DispatchPacing = {
   scrollBottomRoot: "documentElement",
 };
 
+// Non-enumerable symbol key on isolated-world globalThis holding a
+// WeakMap<Element, Set<string>> of per-run touched controls. Keeps touched
+// state off the live DOM so pages with MutationObserver see zero attribute
+// injections while preserving per-node, per-controller run identity.
+const TOUCHED_CONTROLS_SYMBOL_KEY = "ts.touchedControls";
+
 export class BrowserController implements BrowserDriver {
+  private readonly touchedRunToken = randomUUID();
   private ceremonyWindowRestore: (() => Promise<void>) | null = null;
 
   async showPhoneCeremonyWindow(): Promise<CeremonyDisplayClip> {
@@ -3187,107 +3195,132 @@ export class BrowserController implements BrowserDriver {
     }
 
     if (tagName === "select") {
-      // Keep the resolved target as a Locator. Walker selectors can include
-      // Playwright chains such as `select.foo >> nth=1`; appending CSS text to
-      // those strings changes the chain's meaning (`... >> nth=1 option`) and
-      // makes a full select appear option-less. Descendant lookup, selection,
-      // and verification must all stay anchored to the same resolved element.
+      // Pin the exact HTMLSelectElement handle up front. Walker selectors can
+      // include Playwright chains such as `select.foo >> nth=1`; pinning the
+      // resolved node ensures option lookup, selection, post-handler commit
+      // verification, and WeakMap touched bookkeeping all stay anchored to the
+      // exact same DOM node (even if a handler detaches or replaces it).
       const selectLocator = page.locator(activeSelector).first();
-      const optionLocator = selectLocator.locator("option");
-      // Native path. rc.15 — keep value="" options selectable. The
-      // Railway workspace dropdown's "No workspace" option is value=""
-      // and it IS the right pick for an account-scoped token. The
-      // prior implementation filtered empty strings out of the fallback
-      // list AND rejected matched value="" picks, so the planner could
-      // never reach that option. Now: fallback list keeps every option
-      // (with the first option's value, even if empty), and a matched
-      // text-based pick is honored verbatim — including empty values.
-      const allValues = await optionLocator.evaluateAll((opts) =>
-        opts.map((o) => (o instanceof HTMLOptionElement ? o.value : "")),
-      );
-      if (allValues.length === 0) {
-        throw new Error(`<select> ${activeSelector} has no selectable option`);
+      const selectHandle = await selectLocator.elementHandle({ timeout: 8000 });
+      if (selectHandle === null) {
+        throw new Error(`<select> ${activeSelector}: element detached before select`);
       }
-      // Default to the first NON-empty value when the planner gave no
-      // hint — historic behavior, kept because "Select…" placeholder
-      // options are almost always the wrong default pick.
-      const firstReal = allValues.find((v) => v.length > 0);
-      let chosenValue: string | undefined = firstReal !== undefined ? firstReal : allValues[0];
-      if (optionMatcher !== undefined) {
-        // Whitespace-normalized on both sides so a matcher read from a
-        // wrapped inventory line still compares cleanly.
-        const matcherLower = optionMatcher.replace(/\s+/g, " ").trim().toLowerCase();
-        // Whitespace-normalized, case-insensitive. An EXACT match wins
-        // outright. A substring fallback is taken only when it is UNIQUE:
-        // `includes` + first-match silently committed the wrong option on
-        // any text collision (measured live: "Guinea" committed
-        // "Equatorial Guinea", "Korea" committed "North Korea"), and a
-        // silent wrong pick is worse than a loud refusal the planner can
-        // re-plan from. Ambiguity names the candidates and refuses.
-        // Returns either a chosen value (may be "") or the ambiguous texts.
-        const matched = await optionLocator.evaluateAll((opts, needle) => {
-          const options = opts.filter(
-            (o): o is HTMLOptionElement => o instanceof HTMLOptionElement,
-          );
+      try {
+        // Native path. Keep value="" options selectable (e.g. Railway's
+        // "No workspace" option is value="" and is the right pick for an
+        // account-scoped token). When no matcher is supplied, default to the
+        // first non-empty value if one exists, otherwise the first option.
+        // When a matcher is supplied: whitespace-normalized, case-insensitive
+        // exact match wins outright; substring fallback is taken only when
+        // unique; ambiguity names the candidates and refuses loudly.
+        const matcherLower =
+          optionMatcher !== undefined
+            ? optionMatcher.replace(/\s+/g, " ").trim().toLowerCase()
+            : null;
+        const resolved = await selectHandle.evaluate((el, needle) => {
+          if (!(el instanceof HTMLSelectElement)) {
+            return { kind: "no_options" as const };
+          }
+          const options = Array.from(el.options);
+          if (options.length === 0) {
+            return { kind: "no_options" as const };
+          }
+          if (needle === null) {
+            const firstReal = options.find((o) => o.value.length > 0);
+            return { kind: "chosen" as const, value: (firstReal ?? options[0]!).value };
+          }
           const text = (o: HTMLOptionElement): string =>
             (o.textContent ?? "").replace(/\s+/g, " ").trim().toLowerCase();
           const exact = options.find((o) => text(o) === needle);
-          if (exact !== undefined) return { value: exact.value };
+          if (exact !== undefined) return { kind: "chosen" as const, value: exact.value };
           const partial = options.filter((o) => text(o).includes(needle));
           const only = partial[0];
-          if (partial.length === 1 && only !== undefined) return { value: only.value };
+          if (partial.length === 1 && only !== undefined) {
+            return { kind: "chosen" as const, value: only.value };
+          }
           if (partial.length > 1) {
             return {
+              kind: "ambiguous" as const,
               ambiguous: partial.slice(0, 6).map((o) => (o.textContent ?? "").trim()),
             };
           }
-          return null;
+          return { kind: "no_match" as const };
         }, matcherLower);
-        if (matched === null) {
+
+        if (resolved.kind === "no_options") {
+          throw new Error(`<select> ${activeSelector} has no selectable option`);
+        }
+        if (resolved.kind === "no_match") {
           throw new Error(
             `<select> ${activeSelector}: no option matched ${JSON.stringify(optionMatcher)}`,
           );
         }
-        if ("ambiguous" in matched) {
+        if (resolved.kind === "ambiguous") {
           throw new Error(
             `<select> ${activeSelector}: ${JSON.stringify(optionMatcher)} matches several options ` +
-              `(${matched.ambiguous.map((t) => JSON.stringify(t)).join(", ")}) — ` +
+              `(${resolved.ambiguous.map((t) => JSON.stringify(t)).join(", ")}) — ` +
               "pass the exact option text",
           );
         }
-        chosenValue = matched.value;
-      }
-      if (chosenValue === undefined) {
-        throw new Error(`<select> ${activeSelector} has no selectable option`);
-      }
-      // Bounded like every other click path: selectOption's actionability
-      // retry loop otherwise runs the Playwright default 30s when the select
-      // was unmounted/hidden by a re-render between the fresh extract and
-      // this write (measured: 31.0s ok:false select burn on a remounting
-      // address-autocomplete element). 8s = the click-path bound.
-      await selectLocator.selectOption(chosenValue, { timeout: 8000 });
-      const committedValue = await selectLocator.inputValue();
-      if (committedValue !== chosenValue) {
-        throw new Error(
-          `<select> ${activeSelector}: selected value ${JSON.stringify(chosenValue)} did not stick`,
+        const chosenValue = resolved.value;
+
+        // Bounded like every other click path: selectOption's actionability
+        // retry loop otherwise runs the Playwright default 30s when the select
+        // was unmounted/hidden by a re-render between the fresh extract and
+        // this write. 8s = the click-path bound.
+        await selectHandle.selectOption(chosenValue, { timeout: 8000 });
+
+        // Verify on the exact pinned node AFTER synchronous input/change
+        // handlers finish. Only when the original node is still connected and
+        // holds chosenValue do we record this run's token in the isolated-world
+        // WeakMap (zero live DOM attribute mutations).
+        const commit = await selectHandle.evaluate(
+          (el, { expectedValue, runToken, symbolKey }) => {
+            if (!(el instanceof HTMLSelectElement) || !el.isConnected) {
+              return { ok: false as const, detached: true };
+            }
+            if (el.value !== expectedValue) {
+              return { ok: false as const, detached: false };
+            }
+            const sym = Symbol.for(symbolKey);
+            const host = globalThis as Record<symbol, unknown>;
+            let touched = host[sym] as WeakMap<Element, Set<string>> | undefined;
+            if (!(touched instanceof WeakMap)) {
+              touched = new WeakMap<Element, Set<string>>();
+              Object.defineProperty(globalThis, sym, {
+                value: touched,
+                enumerable: false,
+                configurable: true,
+                writable: false,
+              });
+            }
+            let runs = touched.get(el);
+            if (runs === undefined) {
+              runs = new Set<string>();
+              touched.set(el, runs);
+            }
+            runs.add(runToken);
+            return {
+              ok: true as const,
+              text: (el.selectedOptions[0]?.textContent ?? "").replace(/\s+/g, " ").trim(),
+            };
+          },
+          {
+            expectedValue: chosenValue,
+            runToken: this.touchedRunToken,
+            symbolKey: TOUCHED_CONTROLS_SYMBOL_KEY,
+          },
         );
+        if (!commit.ok) {
+          throw new Error(
+            `<select> ${activeSelector}: selected value ${JSON.stringify(chosenValue)} did not stick` +
+              (commit.detached ? " (element was detached or replaced)" : ""),
+          );
+        }
+        return commit.text;
+      } finally {
+        await selectHandle.dispose().catch(() => undefined);
       }
-      // rc.17 — mark the element as touched so subsequent inventory
-      // reads can suppress the DEFAULTED-dropdown warning for it.
-      // Without this, a select whose committed value is "" (Railway's
-      // "No workspace") keeps tripping the warning every round, and
-      // the planner gets stuck in a select→select→… loop trying to
-      // satisfy a warning the form has already satisfied.
-      await selectLocator
-        .evaluate((el) => {
-          if (el instanceof HTMLElement) el.setAttribute("data-ts-touched", "1");
-        })
-        .catch(() => {});
-      return await selectLocator.evaluate((select) =>
-        select instanceof HTMLSelectElement
-          ? (select.selectedOptions[0]?.textContent ?? "").replace(/\s+/g, " ").trim()
-          : "",
-      );
     }
 
     // Custom combobox path. Sentry, Radix, Headless UI, React Aria
@@ -4937,7 +4970,14 @@ export class BrowserController implements BrowserDriver {
   // it once for the main frame and once per child frame, tagging each result
   // with where it came from.
   private async extractElementsFromContext(ctx: Page | Frame) {
-    return await ctx.evaluate(() => {
+    return await ctx.evaluate(({ touchedRunToken, touchedSymbolKey }) => {
+      const touchedControls = (globalThis as Record<symbol, unknown>)[
+        Symbol.for(touchedSymbolKey)
+      ];
+      const isTouchedThisRun = (el: Element): boolean =>
+        touchedControls instanceof WeakMap &&
+        (touchedControls.get(el) as Set<string> | undefined)?.has(touchedRunToken) === true;
+
       const SELECTOR =
         // rc.26 — added Radix/Headless-UI menu + option items so
         // dropdown contents (Fireworks "Create API Key" → API Key /
@@ -5669,7 +5709,7 @@ export class BrowserController implements BrowserDriver {
             el instanceof HTMLSelectElement
               ? clean(el.options[el.selectedIndex]?.textContent ?? null)
               : null,
-          interactedThisRun: el.getAttribute("data-ts-touched") === "1",
+          interactedThisRun: isTouchedThisRun(el),
           screenPath:
             `${container ?? "body:root"} > ${elementKind(el)}:` +
             slug(pathLabel, `${elementKind(el)}-${out.length}`),
@@ -5682,6 +5722,9 @@ export class BrowserController implements BrowserDriver {
         });
       }
       return { out, clusterMeta, documentOrigin: location.origin };
+    }, {
+      touchedRunToken: this.touchedRunToken,
+      touchedSymbolKey: TOUCHED_CONTROLS_SYMBOL_KEY,
     });
   }
 
@@ -6020,7 +6063,7 @@ export class BrowserController implements BrowserDriver {
     try {
       await markOperatorMutationDispatchAttempted();
       const result = await handle.evaluate(
-        (element, needle) => {
+        (element, { needle, runToken, symbolKey }) => {
           let control: Element | null = element;
           if (control instanceof HTMLLabelElement) control = control.control;
           if (!(control instanceof HTMLSelectElement)) {
@@ -6074,17 +6117,52 @@ export class BrowserController implements BrowserDriver {
           // merchant form listens on these; mirror it.
           control.dispatchEvent(new Event("input", { bubbles: true }));
           control.dispatchEvent(new Event("change", { bubbles: true }));
-          // Same touched-marker as the main-frame path (DEFAULTED-dropdown
-          // warning suppression).
-          control.setAttribute("data-ts-touched", "1");
+          // Verify AFTER synchronous input/change handlers finish so a handler
+          // that reverts control.value or detaches/replaces control cannot earn
+          // touched credit.
+          if (!control.isConnected || control.value !== chosen.value) {
+            return {
+              ok: false as const,
+              reason: control.isConnected
+                ? "selected value did not stick"
+                : "selected value did not stick (element was detached or replaced)",
+            };
+          }
+          // Record touched state in the frame's isolated-world WeakMap keyed by
+          // this controller's run token (zero live DOM attribute mutations).
+          const sym = Symbol.for(symbolKey);
+          const host = globalThis as Record<symbol, unknown>;
+          let touched = host[sym] as WeakMap<Element, Set<string>> | undefined;
+          if (!(touched instanceof WeakMap)) {
+            touched = new WeakMap<Element, Set<string>>();
+            Object.defineProperty(globalThis, sym, {
+              value: touched,
+              enumerable: false,
+              configurable: true,
+              writable: false,
+            });
+          }
+          let runs = touched.get(control);
+          if (runs === undefined) {
+            runs = new Set<string>();
+            touched.set(control, runs);
+          }
+          runs.add(runToken);
           return {
             ok: true as const,
-            text: (chosen.textContent ?? "").replace(/\s+/g, " ").trim(),
+            text: (control.selectedOptions[0]?.textContent ?? chosen.textContent ?? "")
+              .replace(/\s+/g, " ")
+              .trim(),
           };
         },
-        optionMatcher !== undefined
-          ? optionMatcher.replace(/\s+/g, " ").trim().toLowerCase()
-          : null,
+        {
+          needle:
+            optionMatcher !== undefined
+              ? optionMatcher.replace(/\s+/g, " ").trim().toLowerCase()
+              : null,
+          runToken: this.touchedRunToken,
+          symbolKey: TOUCHED_CONTROLS_SYMBOL_KEY,
+        },
       );
       if (!result.ok) {
         const detail =
@@ -6833,9 +6911,10 @@ export interface InteractiveElement {
   // an option by name. Both null for non-select elements.
   selectOptions?: Array<{ value: string; text: string }> | null;
   selectedOptionText?: string | null;
-  // True when the bot has issued a selectOption / type / etc. against
-  // this element earlier in this run, leaving a `data-ts-touched`
-  // attribute. Inventory rendering uses this to suppress the
+  // True when the bot has committed a selectOption / selectInFrame against
+  // this exact DOM element earlier in this BrowserController run (tracked in
+  // an isolated-world WeakMap keyed by per-controller run token, with no DOM
+  // attribute mutation). Inventory rendering uses this to suppress the
   // DEFAULTED-dropdown warning on selects we've already committed —
   // a Railway "No workspace" (value="") select otherwise re-trips
   // the warning every round and the planner gets stuck in a select

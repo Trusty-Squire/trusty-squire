@@ -411,12 +411,14 @@ describe.skipIf(corpusDir === null)("widget corpus eval (real captured DOMs)", (
           await ctrl.select({ kind: "selector", selector: s.selector }, matcher);
           const after = await readSelect(page, s.selector);
           expect(after?.value, `${rec.service}: ${s.selector} matcher "${matcher}"`).toBe(expected);
-          // The committed-select marker consumed by inventory rendering.
-          const touched = await page
+          // Committed select reports interactedThisRun without mutating the DOM.
+          const touchedAttr = await page
             .locator(s.selector)
             .first()
             .evaluate((node) => node.getAttribute("data-ts-touched"));
-          expect(touched).toBe("1");
+          expect(touchedAttr).toBeNull();
+          const afterEls = await ctrl.extractInteractiveElements();
+          expect(afterEls.find((e) => e.selector === s.selector)?.interactedThisRun).toBe(true);
           drivenHere += 1;
           stats.driven += 1;
         }
@@ -761,7 +763,9 @@ describe.skipIf(corpusDir === null)("widget corpus eval (real captured DOMs)", (
           await ctrl.select({ kind: "selector", selector: s.selector }, matcher);
           const after = await readSelect(page, s.selector);
           expect(after?.value, `${rec.service}: ${s.selector} matcher "${matcher}"`).toBe(expected);
-          expect(await page.locator(s.selector).first().getAttribute("data-ts-touched")).toBe("1");
+          expect(await page.locator(s.selector).first().getAttribute("data-ts-touched")).toBeNull();
+          const afterEls = await ctrl.extractInteractiveElements();
+          expect(afterEls.find((e) => e.selector === s.selector)?.interactedThisRun).toBe(true);
           console.log(
             `[widget-corpus-eval] nth-chain select verified on ${rec.service}: ` +
               `"${s.selector}" drove ${JSON.stringify(expected)}`,

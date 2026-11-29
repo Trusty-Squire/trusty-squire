@@ -272,10 +272,13 @@ describe("extractInteractiveElements — frame support (real Chromium, real HTTP
           value: select?.value,
           input: select?.getAttribute("data-input"),
           changed: select?.getAttribute("data-changed"),
-          touched: select?.getAttribute("data-ts-touched"),
+          touchedAttr: select?.getAttribute("data-ts-touched"),
         };
       });
-      expect(state).toEqual({ value: "exp", input: "1", changed: "1", touched: "1" });
+      expect(state).toEqual({ value: "exp", input: "1", changed: "1", touchedAttr: null });
+      const afterEls = await ctrl.extractInteractiveElements();
+      const afterSel = afterEls.find((e) => e.testId === "shipping-select");
+      expect(afterSel?.interactedThisRun).toBe(true);
     } finally {
       await page.close();
     }

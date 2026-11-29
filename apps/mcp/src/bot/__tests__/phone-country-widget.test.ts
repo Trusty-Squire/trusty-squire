@@ -352,7 +352,17 @@ describe("setPhoneCountry — real Chromium widget fixtures", () => {
       await ctrl.select({ kind: "selector", selector: "select.country >> nth=1" }, "South Korea");
       expect(await page.locator("select.country").nth(0).inputValue()).toBe("US");
       expect(await page.locator("select.country").nth(1).inputValue()).toBe("KR");
-      expect(await page.locator("select.country").nth(1).getAttribute("data-ts-touched")).toBe("1");
+      expect(
+        await page.locator("select.country").nth(0).getAttribute("data-ts-touched"),
+      ).toBeNull();
+      expect(
+        await page.locator("select.country").nth(1).getAttribute("data-ts-touched"),
+      ).toBeNull();
+      const els = await ctrl.extractInteractiveElements();
+      const selects = els.filter((e) => e.tag === "select");
+      expect(selects).toHaveLength(2);
+      expect(selects[0]?.interactedThisRun).toBe(false);
+      expect(selects[1]?.interactedThisRun).toBe(true);
     } finally {
       await page.close();
     }
