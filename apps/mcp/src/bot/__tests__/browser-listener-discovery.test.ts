@@ -569,19 +569,55 @@ describe("Runtime.enable-free listener discovery (real Chromium)", () => {
           </script>
         </body></html>`);
 
+        const probeTrap = () =>
+          page.evaluate(() => {
+            window.dispatchEvent(new Event("probe-trap"));
+            return document.body.dataset.trapTriggered;
+          });
+
+        // Probe while the capture CDP session is still attached — right after
+        // DOMDebugger.getEventListeners returns — because the trap only fires
+        // while a session with Runtime enabled is still open.
+        const inFlightProbes: Array<string | undefined> = [];
+        const origNewCdpSession = context.newCDPSession.bind(context);
+        vi.spyOn(context, "newCDPSession").mockImplementation(async (target) => {
+          const session = await origNewCdpSession(target);
+          const origSend = session.send.bind(session);
+          vi.spyOn(session, "send").mockImplementation((async (
+            method: string,
+            params?: Record<string, unknown>,
+          ) => {
+            const result = await (
+              origSend as (m: string, p?: Record<string, unknown>) => Promise<unknown>
+            )(method, params);
+            if (method === "DOMDebugger.getEventListeners") {
+              inFlightProbes.push(await probeTrap());
+            }
+            return result;
+          }) as typeof session.send);
+          return session;
+        });
+
         const capture = await captureBrowserUseDOM(
           page as unknown as Page,
           [],
           framePathFor(page as unknown as Page),
         );
-        const trapTriggered = await page.evaluate(() => {
-          window.dispatchEvent(new Event("probe-trap"));
-          return document.body.dataset.trapTriggered;
-        });
 
-        expect(trapTriggered).toBe("false");
+        expect(inFlightProbes.length).toBeGreaterThanOrEqual(1);
+        expect(inFlightProbes).toEqual(inFlightProbes.map(() => "false"));
         expect(capture.elements.some((e) => e.id === "trap-cta")).toBe(true);
         expect(capture.omissions).toEqual([]);
+
+        // Positive control: prove the trap actually fires inside Patchright
+        // while a CDP session with Runtime.enable is attached.
+        const controlSession = await origNewCdpSession(page);
+        try {
+          await controlSession.send("Runtime.enable");
+          expect(await probeTrap()).toBe("true");
+        } finally {
+          await controlSession.detach().catch(() => undefined);
+        }
         await context.close();
       } finally {
         await prBrowser.close();

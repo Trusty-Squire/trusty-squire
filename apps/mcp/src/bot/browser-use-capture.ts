@@ -707,12 +707,15 @@ export async function captureBrowserUseDOM(
           },
         });
       };
+      let rootDocObjectId: string | undefined;
       try {
+        // Omit objectGroup so Chrome does not wrap and serialize handler /
+        // originalHandler RemoteObjects (and their source text) for every
+        // listener on the page; backendNodeId is still returned directly.
         const resolvedRoot = await client.send("DOM.resolveNode", {
           backendNodeId: dom.root.backendNodeId,
-          objectGroup: "ts-observation",
         });
-        const rootDocObjectId = resolvedRoot.object.objectId;
+        rootDocObjectId = resolvedRoot.object.objectId;
         if (rootDocObjectId === undefined) {
           recordListenerFailure("Root document handle unavailable for listener scan");
         } else {
@@ -841,6 +844,12 @@ export async function captureBrowserUseDOM(
         }
       } catch (error) {
         recordListenerFailure(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (rootDocObjectId !== undefined) {
+          await client
+            .send("Runtime.releaseObject", { objectId: rootDocObjectId })
+            .catch(() => undefined);
+        }
       }
     }
     const liveBackendNodeIds = new Set<number>();
