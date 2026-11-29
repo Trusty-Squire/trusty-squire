@@ -5,11 +5,17 @@
 // by end-to-end signup tests against real services.
 
 import { describe, expect, it, vi } from "vitest";
+import type { Page } from "playwright";
 import {
   BrowserController,
+  DRIVE_DISPATCH_PACING,
+  TOOL_DISPATCH_PACING,
   captureOwnedChromeProcessTreeProof,
+  fittsBezierProgress,
   ownedChromeProcessTreeState,
   signalOwnedChromeProcessTree,
+  splitWheelDelta,
+  typedInputMatchesExpected,
 } from "../browser.js";
 import { closeProfileWithProof } from "../profile.js";
 import type { BrowserDriver } from "../driver/types.js";
@@ -240,5 +246,109 @@ describe("self-managed Chrome process ownership", () => {
       }),
     ).toBe(true);
     expect(killed).toEqual([4_244]);
+  });
+});
+
+describe("Plan 4 dispatch pacing, Fitts Bezier deceleration, wheel chunking, and typing match", () => {
+  it("configures tool-mode click press-and-hold while keeping drive pacing fast", () => {
+    expect(TOOL_DISPATCH_PACING.bezier).toBe(true);
+    expect(TOOL_DISPATCH_PACING.hoverMs).toEqual([80, 300]);
+    expect(TOOL_DISPATCH_PACING.clickHoldMs).toEqual([45, 95]);
+
+    expect(DRIVE_DISPATCH_PACING.bezier).toBe(false);
+    expect(DRIVE_DISPATCH_PACING.hoverMs).toEqual([0, 0]);
+    expect(DRIVE_DISPATCH_PACING.clickHoldMs).toEqual([0, 0]);
+    expect(DRIVE_DISPATCH_PACING.keyDelayMs).toEqual([20, 20]);
+  });
+
+  it("produces monotonic ease-in-out Fitts progress with terminal deceleration <= 0.85", () => {
+    expect(fittsBezierProgress(0)).toBe(0);
+    expect(fittsBezierProgress(1)).toBe(1);
+    let prev = 0;
+    for (let i = 1; i <= 20; i++) {
+      const next = fittsBezierProgress(i / 20);
+      expect(next).toBeGreaterThanOrEqual(prev);
+      prev = next;
+    }
+    const midVel = (fittsBezierProgress(0.75) - fittsBezierProgress(0.25)) / 0.5;
+    const endVel = (1 - fittsBezierProgress(0.75)) / 0.25;
+    expect(endVel / midVel).toBeLessThanOrEqual(0.85);
+  });
+
+  it("bezierMouseTo decelerates into target and updates tracked mouse coordinates", async () => {
+    const browser = new BrowserController({ humanize: true });
+    let clockMs = 0;
+    const samples: Array<{ x: number; y: number; t: number }> = [];
+    const fakePage = {
+      mouse: {
+        move: vi.fn(async (x: number, y: number) => {
+          samples.push({ x, y, t: clockMs });
+        }),
+      },
+    } as unknown as Page;
+    vi.spyOn(browser, "sleep").mockImplementation(async (ms: number) => {
+      clockMs += ms;
+    });
+
+    await browser.bezierMouseTo(580, 420, fakePage);
+
+    expect(samples.length).toBeGreaterThanOrEqual(14);
+    const last = samples[samples.length - 1]!;
+    expect(last.x).toBeCloseTo(580, 6);
+    expect(last.y).toBeCloseTo(420, 6);
+    expect(browser.mouseX).toBeCloseTo(580, 6);
+    expect(browser.mouseY).toBeCloseTo(420, 6);
+
+    const startT = samples[0]!.t;
+    const totalDur = last.t - startT;
+    const t25 = startT + totalDur * 0.25;
+    const t75 = startT + totalDur * 0.75;
+    let midDist = 0;
+    let midTime = 0;
+    let endDist = 0;
+    let endTime = 0;
+    for (let i = 1; i < samples.length; i++) {
+      const a = samples[i - 1]!;
+      const b = samples[i]!;
+      const dt = b.t - a.t;
+      if (dt <= 0) continue;
+      const d = Math.hypot(b.x - a.x, b.y - a.y);
+      const midPtT = (a.t + b.t) / 2;
+      if (midPtT >= t25 && midPtT < t75) {
+        midDist += d;
+        midTime += dt;
+      } else if (midPtT >= t75) {
+        endDist += d;
+        endTime += dt;
+      }
+    }
+    const ratio = endDist / endTime / (midDist / midTime);
+    expect(ratio).toBeLessThanOrEqual(0.85);
+  });
+
+  it("splitWheelDelta preserves exact signed total across chunks", () => {
+    for (const delta of [600, -560, 123, -17, 0]) {
+      const parts = splitWheelDelta(delta, 4);
+      const sum = parts.reduce((acc, v) => acc + v, 0);
+      expect(sum).toBe(delta);
+      if (delta > 0) expect(parts.every((p) => p >= 0)).toBe(true);
+      if (delta < 0) expect(parts.every((p) => p <= 0)).toBe(true);
+    }
+  });
+
+  it("typedInputMatchesExpected accepts exact or formatter-transformed text and rejects drift", () => {
+    expect(typedInputMatchesExpected("alex@example.com", "alex@example.com")).toBe(true);
+    expect(typedInputMatchesExpected("(555) 123-4567", "5551234567")).toBe(true);
+    expect(typedInputMatchesExpected("+1 (555) 123-4567", "5551234567")).toBe(true);
+    expect(typedInputMatchesExpected("+1 555-123-4567", "5551234567")).toBe(true);
+    expect(typedInputMatchesExpected("AB12CD", "ab12cd")).toBe(true);
+    expect(typedInputMatchesExpected("$42.50", "42.50")).toBe(true);
+    expect(typedInputMatchesExpected("", "")).toBe(true);
+    expect(typedInputMatchesExpected("old@example.comalex@example.com", "alex@example.com")).toBe(
+      false,
+    );
+    expect(typedInputMatchesExpected("99988877775551234567", "5551234567")).toBe(false);
+    expect(typedInputMatchesExpected("lex@example.com", "alex@example.com")).toBe(false);
+    expect(typedInputMatchesExpected("", "alex@example.com")).toBe(false);
   });
 });
