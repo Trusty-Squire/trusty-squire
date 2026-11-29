@@ -23,6 +23,21 @@ const goal = "Create an ordinary free account";
 describe("drive session email fact", () => {
   it.each([
     {
+      profileEmail: "connected@example.test",
+      expected: "connected@example.test",
+    },
+    {
+      profileEmail: "connected@example.test",
+      callerEmail: "caller@example.test",
+      expected: "caller@example.test",
+    },
+    {
+      profileEmail: "connected@example.test",
+      savedEmail: "retained@example.test",
+      expected: "retained@example.test",
+    },
+    { profileEmail: null, expected: undefined },
+    {
       sessionEmail: "owner@example.test",
       callerEmail: undefined,
       savedEmail: undefined,
@@ -48,12 +63,29 @@ describe("drive session email fact", () => {
     },
     { sessionEmail: undefined, callerEmail: undefined, savedEmail: undefined, expected: undefined },
   ])(
-    "types $expected from session=$sessionEmail, caller=$callerEmail, retained=$savedEmail",
-    async ({ sessionEmail, callerEmail, savedEmail, expected }) => {
+    "types $expected from profile=$profileEmail, session=$sessionEmail, caller=$callerEmail, retained=$savedEmail",
+    async ({ profileEmail, sessionEmail, callerEmail, savedEmail, expected }) => {
+      const googlePage = {
+        goto: vi.fn(async () => undefined),
+        url: () =>
+          profileEmail ? "https://myaccount.google.com/" : "https://accounts.google.com/",
+        locator: () => ({
+          evaluateAll: async () => [`Google Account: Connected (${profileEmail})`],
+        }),
+        close: vi.fn(async () => undefined),
+      };
+      const context = {
+        cookies: vi.fn(async () =>
+          profileEmail === undefined
+            ? []
+            : [{ name: "SID", value: "fixture-session-cookie", domain: ".google.com" }],
+        ),
+        newPage: vi.fn(async () => googlePage),
+      };
       state.session = {
         id: "email-unit",
-        userEmail: sessionEmail,
-        browser: { page: null, currentUrl: () => url },
+        userEmail: sessionEmail ?? null,
+        browser: { context, page: null, currentUrl: () => url },
         drive: savedEmail === undefined ? null : emptyDriveState(goal, { email: savedEmail }),
         lastElements: [],
         secretSlots: new Map(),
@@ -86,8 +118,11 @@ describe("drive session email fact", () => {
             ] satisfies WireRow[],
           }) as unknown as Observation,
       );
-      const askJev = vi.fn<DriveDependencies["askJev"]>(async (_api, _state, questions) => {
+      const askJev = vi.fn<DriveDependencies["askJev"]>(async (_api, modelState, questions) => {
         choices += 1;
+        if (choices === 1) {
+          expect(modelState).toMatchObject({ facts: expected === undefined ? [] : ["email"] });
+        }
         if (expected !== undefined && typed === undefined) {
           expect(questions.TYPE_TEXT_target).toMatchObject({ type: "choice" });
           expect(state.session!.drive!.facts.email).toBe(expected);
@@ -164,6 +199,13 @@ describe("drive session email fact", () => {
         expect(driveAct).toHaveBeenCalledTimes(2);
         expect(choices).toBe(2);
       }
+      const probed =
+        profileEmail !== undefined &&
+        sessionEmail === undefined &&
+        callerEmail === undefined &&
+        savedEmail === undefined;
+      expect(context.newPage).toHaveBeenCalledTimes(probed ? 1 : 0);
+      expect(googlePage.close).toHaveBeenCalledTimes(probed ? 1 : 0);
     },
   );
 });
