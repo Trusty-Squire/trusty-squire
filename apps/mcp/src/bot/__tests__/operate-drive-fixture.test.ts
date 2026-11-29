@@ -497,7 +497,8 @@ function peaked(ids: string[], pick: string, peak = 0.91): Record<string, number
 
 // A close runner-up preserves handback fixtures under clear-winner admission.
 function ambiguousOperation(result: JevCallOutcome): void {
-  const answer = result.result.answers.operation!;
+  const answer = result.result.answers.operation;
+  if (answer === undefined) return;
   const choice = answer.choice!;
   const keys = Object.keys(answer.probabilities!);
   const runnerUp = keys.find((key) => key !== choice)!;
@@ -539,7 +540,7 @@ function jevFromQuestions(
             ? (selectKeys[0] ?? keys[0]!)
             : name === "CLICK_target"
               ? (clickKeys[0] ?? keys[0]!)
-              : name === "email_code_field"
+              : name === "email_code_field" || name === "next_click" || name === "password_setup"
                 ? DRIVE_FIXED_NONE
                 : keys[0]!;
     answers[name] = {
@@ -689,6 +690,73 @@ const GITHUB_DEVICE_CODE_HTML = `<style>
 </script>`;
 
 describe("operate_drive real-browser fixture", () => {
+  it.each([
+    {
+      site: "100milionseek.top",
+      path: "/signup",
+      next: "/recover",
+      goal: "Get an API key for the existing account without joining a paid plan.",
+      target: "Lost your key? Get a new one by email.",
+      // Drive trace L8591 and L8598.
+      html: `<header><a href="/pass">No free spot this hour? Join right now with a pass →</a></header>
+        <main><h1>Get started</h1><a href="/signup?refresh=1">Refresh availability</a>
+          <form><label>Email <input type="email" value="person@example.test"></label>
+          <button disabled>Create my key</button></form>
+          <a href="/recover">Lost your key? Get a new one by email.</a></main>`,
+    },
+    {
+      site: "tokenharbor.ai",
+      path: "/dashboard/api-keys",
+      next: "/dashboard/api-keys?reveal=1",
+      goal: "Reveal the existing API key. Do not create or change a key.",
+      target: "Show plaintext key",
+      // The existing key and adjacent controls in drive trace L8576.
+      html: `<main><h1>API keys</h1><button>+ New key</button>
+        <table><tr><td>Default</td><td><button>Edit</button><button>Revoke</button>
+          <button onclick="location.search = 'reveal=1'">Show plaintext key</button></td></tr></table></main>`,
+    },
+  ])(
+    "gets a model-selected next click on $site when operation judgment is split",
+    async (fixture) => {
+      const { context, page, started } = await openFixture(
+        fixture.html,
+        fixture.site,
+        "drive",
+        fixture.path,
+      );
+      try {
+        const ask: DriveDependencies["askJev"] = async (_api, _state, questions) => {
+          const decision = jevFromQuestions(questions);
+          if (questions.next_click === undefined) {
+            ambiguousOperation(decision);
+            return decision;
+          }
+          const criteria = choiceCriteria(questions.next_click);
+          const choice = Object.keys(criteria).find((key) => criteria[key] === fixture.target);
+          expect(choice).toBeDefined();
+          expect(criteria).toHaveProperty("none");
+          decision.result.answers.next_click = {
+            choice: choice!,
+            confidence: 0.93,
+            probabilities: peaked(Object.keys(criteria), choice!),
+          };
+          return decision;
+        };
+        const result = await runOperateDrive(
+          { session_id: started.session_id, goal: fixture.goal, max_steps: 1 },
+          api(),
+          undefined,
+          deps(ask),
+        );
+        expect(result.trajectory.map((step) => step.action)).toContain("click");
+        expect(page.url()).toBe(`https://${fixture.site}${fixture.next}`);
+      } finally {
+        await finishProvisionSession(started.session_id);
+        await context.close();
+      }
+    },
+  );
+
   it.each(["AB12-CD34", "AB12CD34"])(
     "fills GitHub's eight device-code fields one character at a time for %s",
     async (code) => {
@@ -737,7 +805,10 @@ describe("operate_drive real-browser fixture", () => {
             const box = Number(/field (\d+) of 8/.exec(question.instructions)?.[1]);
             const position = [...code].map((_, i) => i).filter((i) => code[i] !== "-")[box - 1]!;
             const key = `user_code_${position + 1}`;
-            expect(question.criteria[key]).toBe(code[position]);
+            expect(question.criteria).toEqual({
+              [key]: code[position],
+              none: "no supplied value belongs in this field",
+            });
             answers[name] = {
               choice: key,
               confidence: 0.93,
@@ -760,7 +831,15 @@ describe("operate_drive real-browser fixture", () => {
           {
             session_id: started.session_id,
             goal: "Enter the device code, press Continue, and finish when the code is accepted.",
-            facts: { user_code: code },
+            // Free-Pi's signup carried ordinary acquisition facts alongside
+            // the device code. Repeating each fact's chars for every box
+            // crowded later boxes' own chars out of the decision budget.
+            facts: {
+              plan: "free",
+              project_name: "grunt",
+              key_name: "grunt",
+              user_code: code,
+            },
             max_steps: 12,
           },
           api(),
@@ -1045,6 +1124,7 @@ describe("operate_drive real-browser fixture", () => {
     try {
       await page.setViewportSize({ width: 800, height: 600 });
       const dependencies = deps(async (_api, _state, questions) => {
+        if (questions.next_click !== undefined) return jevFromQuestions(questions);
         const answer = jevChoose(questions, "CLICK", /^Add to cart$/i);
         ambiguousOperation(answer);
         return answer;
@@ -4547,7 +4627,7 @@ describe("operate_drive real-browser fixture", () => {
     ["Reset password", "Reset password"],
     ["Sign in", "Get started"],
   ])(
-    "never invents on a %s form with a %s submit",
+    "does not invent an unrequested password on a %s form with a %s submit",
     async (heading, submit) => {
       const html = `<!doctype html><h1>${heading}</h1><form>
       <label>Email<input type="email" value="ada@fixture.test" required></label>
@@ -4572,7 +4652,10 @@ describe("operate_drive real-browser fixture", () => {
           },
           api(),
           { persistLogin },
-          deps(async (_api, _state, questions) => jevChoose(questions, "DONE")),
+          deps(async (_api, _state, questions) => {
+            if (questions.password_setup !== undefined) return jevFromQuestions(questions);
+            return jevChoose(questions, "DONE");
+          }),
         );
         expect(persistLogin).not.toHaveBeenCalled();
         expect(await page.locator("#password").inputValue()).toBe("");
@@ -4584,6 +4667,70 @@ describe("operate_drive real-browser fixture", () => {
     },
     60_000,
   );
+
+  it("delivers and fills a model-approved new password on the Darus reset form", async () => {
+    // Drive trace L8658: one required password and a disabled Reset password submit.
+    const html = `<!doctype html><main><h1>Reset password</h1>
+      <form onsubmit="event.preventDefault(); document.querySelector('main').textContent = 'Password updated'">
+        <input id="password" name="password" required type="password" minlength="12"
+          placeholder="Min. 12 karakter, kuat" oninput="this.form.querySelector('[type=submit]').disabled = !this.validity.valid">
+        <button type="submit" disabled>Reset password</button>
+      </form></main>`;
+    const { context, page, started } = await openFixture(
+      html,
+      "darus-fixture.test",
+      "drive",
+      "/lupa-password?token=fixture-token",
+    );
+    const login = "existing@example.test";
+    const persisted = vi.fn(async (invented: { login: string; password: string; url: string }) => {
+      expect(await page.locator("#password").inputValue()).toBe("");
+      expect(invented.login).toBe(login);
+      expect(invented.url).toBe("https://darus-fixture.test/lupa-password");
+      expect(invented.password).toHaveLength(24);
+      return true;
+    });
+    const modelInputs: string[] = [];
+    try {
+      const result = await runOperateDrive(
+        {
+          session_id: started.session_id,
+          goal: "Reset the existing account's password from the verified link.",
+          facts: { email: login },
+          max_steps: 5,
+        },
+        api(),
+        { persistLogin: persisted },
+        deps(async (_api, state, questions) => {
+          modelInputs.push(JSON.stringify({ state, questions }));
+          if (questions.password_setup !== undefined) {
+            const decision = jevFromQuestions(questions);
+            decision.result.answers.password_setup = {
+              choice: "generate",
+              confidence: 0.93,
+              probabilities: peaked(
+                Object.keys(choiceCriteria(questions.password_setup)),
+                "generate",
+              ),
+            };
+            return decision;
+          }
+          return (await page.locator("form").count())
+            ? jevChoose(questions, "CLICK", /^Reset password$/)
+            : jevChoose(questions, "DONE");
+        }),
+      );
+      expect(result.status).toBe("complete");
+      expect(await page.locator("main").textContent()).toBe("Password updated");
+      expect(persisted).toHaveBeenCalledOnce();
+      const password = persisted.mock.calls[0]![0].password;
+      expect(JSON.stringify(result)).not.toContain(password);
+      expect(modelInputs.join("\n")).not.toContain(password);
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  });
 
   it("invalidates iframe signatures on password population without retaining values", async () => {
     const html = `<!doctype html><iframe srcdoc='<form>

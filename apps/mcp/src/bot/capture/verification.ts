@@ -3,7 +3,6 @@
 import type { Page } from "playwright";
 import type { BrowserController } from "../browser.js";
 import { withOAuthActionLease } from "../oauth-login.js";
-import { waitForCaptchaChallengeToSettle } from "../captcha.js";
 import {
   audit,
   googleSessionGateForSession,
@@ -158,14 +157,11 @@ async function listRows(
     if (rows.length > 0) return rows;
     if (new URL(page.url()).hostname === "accounts.google.com") return [];
     if (attempt < 3) {
-      await waitForCaptchaChallengeToSettle(
-        browser,
+      await browser.sleep(
         isGmailTransientErrorText(text) || isEmptyGmailResultText(text)
           ? gmailTransientBackoffMs(attempt)
           : 400,
-        0,
-        page,
-      ).catch(() => false);
+      );
       if (isGmailTransientErrorText(text)) await browser.goto(url, page);
     }
   }
