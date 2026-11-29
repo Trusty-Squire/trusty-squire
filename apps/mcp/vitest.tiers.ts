@@ -50,6 +50,7 @@ export const REAL_BROWSER_FILES = [
   "src/bot/__tests__/browser-gmail-inbox-read.test.ts",
   "src/bot/__tests__/browser-hosted-field-remount.test.ts",
   "src/bot/__tests__/browser-inject-card.test.ts",
+  "src/bot/__tests__/browser-input-correctness.test.ts",
   "src/bot/__tests__/browser-oopif-observation.test.ts",
   "src/bot/__tests__/browser-screenshot.test.ts",
   "src/bot/__tests__/browser-three-ds-method.test.ts",

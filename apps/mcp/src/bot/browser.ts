@@ -405,6 +405,7 @@ export type DispatchPacing = {
   visibleTimeoutMs: number;
   disabledPollMs: number;
   hoverMs: readonly [number, number];
+  clickHoldMs: readonly [number, number];
   bezier: boolean;
   keyDelayMs: readonly [number, number];
   scrollStepPx: number | null;
@@ -416,6 +417,7 @@ export const TOOL_DISPATCH_PACING: DispatchPacing = {
   visibleTimeoutMs: 20_000,
   disabledPollMs: 15_000,
   hoverMs: [80, 300],
+  clickHoldMs: [45, 95],
   bezier: true,
   keyDelayMs: [40, 110],
   scrollStepPx: null,
@@ -430,12 +432,59 @@ export const DRIVE_DISPATCH_PACING: DispatchPacing = {
   visibleTimeoutMs: 2_000,
   disabledPollMs: 1_000,
   hoverMs: [0, 0],
+  clickHoldMs: [0, 0],
   bezier: false,
   keyDelayMs: [20, 20],
   scrollStepPx: 560,
   scrollDwellMs: 0,
   scrollBottomRoot: "documentElement",
 };
+
+/** Smoothstep / Fitts-like easing mapping normalized progress u in [0, 1] -> [0, 1].
+ * Accelerates smoothly off the start, peaks mid-flight, and decelerates into the target
+ * so terminal velocity stays well below mid-flight velocity (end/mid <= 0.85). */
+export function fittsBezierProgress(u: number): number {
+  const clamped = Math.max(0, Math.min(1, u));
+  return clamped * clamped * (3 - 2 * clamped);
+}
+
+/** Split a wheel scroll delta into slightly uneven chunks summing exactly to totalDelta. */
+export function splitWheelDelta(totalDelta: number, chunks: number): number[] {
+  const count = Math.max(1, Math.floor(chunks));
+  if (count === 1 || totalDelta === 0) return [totalDelta];
+  const weights: number[] = [];
+  let weightSum = 0;
+  for (let i = 0; i < count; i++) {
+    // Bell-shaped flick profile with slight jitter so wheel bursts look natural.
+    const pos = (i + 0.5) / count;
+    const bell = 0.55 + Math.sin(pos * Math.PI);
+    const w = bell * (0.85 + Math.random() * 0.3);
+    weights.push(w);
+    weightSum += w;
+  }
+  const result: number[] = [];
+  let assigned = 0;
+  for (let i = 0; i < count; i++) {
+    if (i === count - 1) {
+      result.push(totalDelta - assigned);
+    } else {
+      const part = Math.round((totalDelta * weights[i]!) / weightSum);
+      result.push(part);
+      assigned += part;
+    }
+  }
+  return result;
+}
+
+/** Compare an input's observed value against the typed string, allowing live
+ * formatting separators without accepting truncation, drops, or autofill prefixes. */
+export function typedInputMatchesExpected(actual: string, expected: string): boolean {
+  if (actual === expected) return true;
+  if (expected.length === 0) return actual.length === 0;
+  const normActual = actual.replace(/[\s\-().]/g, "");
+  const normExpected = expected.replace(/[\s\-().]/g, "");
+  return normExpected.length > 0 && normActual === normExpected && actual.length >= expected.length;
+}
 
 // Non-enumerable symbol key on isolated-world globalThis holding a
 // WeakMap<Element, Set<string>> of per-run touched controls. Keeps touched
@@ -547,6 +596,15 @@ export class BrowserController implements BrowserDriver {
   // along a continuous path (humans don't teleport between clicks).
   mouseX = 100;
   mouseY = 100;
+  private pointerPositioned = false;
+  // Tracks an in-progress press-and-hold mouse button so interruptions
+  // (SPA rerender, AbortSignal, or native dialog) always release pointer
+  // state cleanly before the next pointer action.
+  private pointerButtonPressed = false;
+  private pointerButtonPage: Page | null = null;
+  private activePointerDownPromise: Promise<void> | null = null;
+  private pointerReleasePromise: Promise<void> | null = null;
+  private deferredPointerReleaseUnsub: (() => void) | null = null;
 
   /** Run `fn` with `pacing` in force for every dispatch it issues. */
   async withDispatchPacing<T>(pacing: DispatchPacing, fn: () => Promise<T>): Promise<T> {
@@ -925,8 +983,8 @@ export class BrowserController implements BrowserDriver {
   }
 
   /** Attach normal controller behavior to a harness-owned Playwright page. */
-  static fromHarnessPage(page: Page): BrowserController {
-    const controller = new BrowserController({ humanize: false });
+  static fromHarnessPage(page: Page, opts: { humanize?: boolean } = {}): BrowserController {
+    const controller = new BrowserController({ humanize: opts.humanize ?? false });
     controller.processOwner.context = page.context();
     controller.page = page;
     controller.primaryPage = page;
@@ -995,29 +1053,334 @@ export class BrowserController implements BrowserDriver {
   async scroll(direction: "up" | "down" | "top" | "bottom", page?: Page | null): Promise<void> {
     const target = page === undefined ? this.page : page;
     if (!target) throw new Error("Browser not started");
-    await target.evaluate(
-      (input: { dir: string; stepPx: number | null; bottomRoot: "body" | "documentElement" }) => {
-        const step =
-          input.stepPx === null
-            ? Math.round(window.innerHeight * 0.8)
-            : Math.min(input.stepPx, window.innerHeight);
-        const bottom =
-          input.bottomRoot === "body"
-            ? document.body.scrollHeight
-            : document.documentElement.scrollHeight;
-        if (input.dir === "bottom") window.scrollTo(0, bottom);
-        else if (input.dir === "top") window.scrollTo(0, 0);
-        else if (input.dir === "up") window.scrollBy(0, -step);
-        else window.scrollBy(0, step);
+    if (direction === "top" || direction === "bottom") {
+      await target.evaluate(
+        (input: { dir: "top" | "bottom"; bottomRoot: "body" | "documentElement" }) => {
+          const bottom =
+            input.bottomRoot === "body"
+              ? document.body.scrollHeight
+              : document.documentElement.scrollHeight;
+          if (input.dir === "bottom") window.scrollTo(0, bottom);
+          else window.scrollTo(0, 0);
+        },
+        {
+          dir: direction,
+          bottomRoot: this.dispatchPacing.scrollBottomRoot,
+        },
+      );
+      if (this.dispatchPacing.scrollDwellMs > 0) {
+        await this.sleep(this.dispatchPacing.scrollDwellMs);
+      }
+      return;
+    }
+
+    if (this.pointerButtonPressed || this.pointerReleasePromise !== null) {
+      await this.ensurePointerReleased(target);
+    }
+
+    const startedAt = Date.now();
+    const probeKey = `__tsWheelProbe_${randomUUID().replace(/-/g, "")}`;
+    const setup = await target.evaluate(
+      (input: {
+        dir: "up" | "down";
+        stepPx: number | null;
+        pointerX: number;
+        pointerY: number;
+        pointerPositioned: boolean;
+        probeKey: string;
+      }) => {
+        const vw = Math.max(1, window.innerWidth);
+        const vh = Math.max(1, window.innerHeight);
+        const step = input.stepPx === null ? Math.round(vh * 0.8) : Math.min(input.stepPx, vh);
+        const deltaY = input.dir === "up" ? -step : step;
+        const scrollingEl = document.scrollingElement ?? document.documentElement;
+        const composedParent = (node: Node): Element | null => {
+          const parent = node.parentNode;
+          if (parent === null) return null;
+          if (parent instanceof ShadowRoot) return parent.host;
+          return parent instanceof Element ? parent : null;
+        };
+        const deepElementAt = (x: number, y: number): Element | null => {
+          let hit = document.elementFromPoint(x, y);
+          while (hit !== null && hit.shadowRoot !== null) {
+            const inner = hit.shadowRoot.elementFromPoint(x, y);
+            if (inner === null || inner === hit) break;
+            hit = inner;
+          }
+          return hit;
+        };
+        const isIframeHit = (x: number, y: number): boolean => {
+          const topHit = document.elementFromPoint(x, y);
+          if (topHit?.tagName === "IFRAME") return true;
+          const deepHit = deepElementAt(x, y);
+          return deepHit?.tagName === "IFRAME";
+        };
+        const collectScrollableAncestors = (
+          start: Element | null,
+        ): Array<{
+          el: Element;
+          beforeTop: number;
+          contained: boolean;
+          atBoundary: boolean;
+        }> => {
+          const list: Array<{
+            el: Element;
+            beforeTop: number;
+            contained: boolean;
+            atBoundary: boolean;
+          }> = [];
+          let cur: Element | null = start;
+          while (cur !== null) {
+            if (cur !== scrollingEl && cur !== document.documentElement && cur !== document.body) {
+              const style = window.getComputedStyle(cur);
+              const oy = style.overflowY;
+              const isScrollContainer = oy === "auto" || oy === "scroll" || oy === "overlay";
+              const canOverflow = cur.scrollHeight > cur.clientHeight + 1;
+              if (isScrollContainer && canOverflow) {
+                const maxTop = Math.max(0, cur.scrollHeight - cur.clientHeight);
+                const obY = style.overscrollBehaviorY;
+                const ob = style.overscrollBehavior;
+                const contained =
+                  obY === "contain" || obY === "none" || ob === "contain" || ob === "none";
+                const atBoundary =
+                  input.dir === "up" ? cur.scrollTop <= 0 : cur.scrollTop >= maxTop - 1;
+                list.push({
+                  el: cur,
+                  beforeTop: cur.scrollTop,
+                  contained,
+                  atBoundary,
+                });
+              }
+            }
+            cur = composedParent(cur);
+          }
+          return list;
+        };
+
+        const clampPoint = (x: number, y: number): { x: number; y: number } => ({
+          x: Math.max(Math.min(12, vw / 2), Math.min(vw - 12, Math.round(x))),
+          y: Math.max(Math.min(12, vh / 2), Math.min(vh - 12, Math.round(y))),
+        });
+
+        let chosen = clampPoint(vw * 0.5, vh * 0.5);
+        let overIframe = false;
+
+        // If the pointer was explicitly positioned inside an inner scrollable
+        // container, keep scrolling that container rather than jumping away.
+        const inViewport =
+          input.pointerPositioned &&
+          input.pointerX >= 0 &&
+          input.pointerX < vw &&
+          input.pointerY >= 0 &&
+          input.pointerY < vh;
+        if (inViewport && !isIframeHit(input.pointerX, input.pointerY)) {
+          const hit = deepElementAt(input.pointerX, input.pointerY);
+          if (collectScrollableAncestors(hit).length > 0) {
+            chosen = clampPoint(input.pointerX, input.pointerY);
+          } else if (isIframeHit(chosen.x, chosen.y)) {
+            chosen = clampPoint(input.pointerX, input.pointerY);
+          }
+        }
+
+        if (isIframeHit(chosen.x, chosen.y)) {
+          const candidates = [
+            clampPoint(vw * 0.5, vh * 0.18),
+            clampPoint(vw * 0.5, vh * 0.82),
+            clampPoint(vw * 0.12, vh * 0.5),
+            clampPoint(vw * 0.88, vh * 0.5),
+            clampPoint(vw * 0.12, vh * 0.12),
+            clampPoint(vw * 0.88, vh * 0.88),
+            clampPoint(12, 12),
+          ];
+          const safe = candidates.find((pt) => !isIframeHit(pt.x, pt.y));
+          if (safe !== undefined) {
+            chosen = safe;
+          } else {
+            overIframe = true;
+          }
+        }
+
+        const hitAtChosen = deepElementAt(chosen.x, chosen.y);
+        const ancestors = collectScrollableAncestors(hitAtChosen);
+        const beforeWindowY = window.scrollY;
+        const windowMaxY = Math.max(0, scrollingEl.scrollHeight - vh);
+        const windowAtBoundary =
+          input.dir === "up" ? beforeWindowY <= 0 : beforeWindowY >= windowMaxY - 1;
+
+        const probe = {
+          beforeWindowY,
+          windowAtBoundary,
+          ancestors,
+          received: false,
+          defaultPrevented: false,
+          events: [] as WheelEvent[],
+          cleanup: (): void => undefined,
+        };
+        const onWheel = (ev: WheelEvent): void => {
+          probe.received = true;
+          probe.events.push(ev);
+          queueMicrotask(() => {
+            if (ev.defaultPrevented) probe.defaultPrevented = true;
+          });
+        };
+        // Capture-phase observes every wheel event even when an overlay calls
+        // stopPropagation() alongside preventDefault(); inspecting ev.defaultPrevented
+        // after dispatch still reflects the overlay's preventDefault() call.
+        window.addEventListener("wheel", onWheel, { passive: true, capture: true });
+        probe.cleanup = (): void => {
+          window.removeEventListener("wheel", onWheel, { capture: true });
+        };
+        Object.defineProperty(window, input.probeKey, {
+          value: probe,
+          configurable: true,
+          enumerable: false,
+          writable: true,
+        });
+
+        return {
+          deltaY,
+          wheelX: chosen.x,
+          wheelY: chosen.y,
+          overIframe,
+        };
       },
       {
         dir: direction,
         stepPx: this.dispatchPacing.scrollStepPx,
-        bottomRoot: this.dispatchPacing.scrollBottomRoot,
+        pointerX: this.mouseX,
+        pointerY: this.mouseY,
+        pointerPositioned: this.pointerPositioned,
+        probeKey,
       },
     );
+
+    const cleanupProbe = async (): Promise<void> => {
+      await target
+        .evaluate((key: string) => {
+          const w = window as unknown as Record<string, { cleanup?: () => void } | undefined>;
+          w[key]?.cleanup?.();
+          delete w[key];
+        }, probeKey)
+        .catch(() => undefined);
+    };
+
+    try {
+      const distToWheel = Math.hypot(setup.wheelX - this.mouseX, setup.wheelY - this.mouseY);
+      if (distToWheel >= 2 || !this.pointerPositioned) {
+        if (this.dispatchPacing.bezier && target === this.page) {
+          await this.bezierMouseTo(setup.wheelX, setup.wheelY, target);
+        } else {
+          await target.mouse.move(setup.wheelX, setup.wheelY);
+          if (target === this.page) {
+            this.mouseX = setup.wheelX;
+            this.mouseY = setup.wheelY;
+            this.pointerPositioned = true;
+          }
+        }
+      }
+
+      const useHumanChunks = this.dispatchPacing.bezier || this.dispatchPacing.scrollDwellMs > 0;
+      const chunks = useHumanChunks ? splitWheelDelta(setup.deltaY, rand(3, 5)) : [setup.deltaY];
+      for (let i = 0; i < chunks.length; i++) {
+        const chunk = chunks[i]!;
+        if (chunk !== 0) {
+          await target.mouse.wheel(0, chunk);
+        }
+        if (useHumanChunks && i < chunks.length - 1) {
+          await this.sleep(rand(20, 50));
+        }
+      }
+
+      // Allow compositor wheel scroll and smooth/delayed scroll handlers a
+      // bounded chance to commit before inspecting scroll offsets.
+      const readOutcome = async (waitFrames: boolean) =>
+        await target.evaluate(
+          async (input: { key: string; waitFrames: boolean }) => {
+            if (input.waitFrames) {
+              await new Promise<void>((resolve) =>
+                requestAnimationFrame(() => requestAnimationFrame(() => resolve())),
+              );
+            }
+            const w = window as unknown as Record<
+              string,
+              | {
+                  beforeWindowY: number;
+                  windowAtBoundary: boolean;
+                  ancestors: Array<{
+                    el: Element;
+                    beforeTop: number;
+                    contained: boolean;
+                    atBoundary: boolean;
+                  }>;
+                  received: boolean;
+                  defaultPrevented: boolean;
+                  events: WheelEvent[];
+                }
+              | undefined
+            >;
+            const probe = w[input.key];
+            if (probe === undefined) {
+              return {
+                windowMoved: true,
+                ancestorMoved: false,
+                defaultPrevented: false,
+                containedAtBoundary: false,
+                windowAtBoundary: false,
+              };
+            }
+            const windowMoved = Math.abs(window.scrollY - probe.beforeWindowY) >= 1;
+            const ancestorMoved = probe.ancestors.some(
+              (a) => a.el.isConnected && Math.abs(a.el.scrollTop - a.beforeTop) >= 1,
+            );
+            const defaultPrevented =
+              probe.defaultPrevented || probe.events.some((ev) => ev.defaultPrevented);
+            const containedAtBoundary = probe.ancestors.some(
+              (a) => a.el.isConnected && a.contained && a.atBoundary,
+            );
+            return {
+              windowMoved,
+              ancestorMoved,
+              defaultPrevented,
+              containedAtBoundary,
+              windowAtBoundary: probe.windowAtBoundary,
+            };
+          },
+          { key: probeKey, waitFrames },
+        );
+
+      let outcome = await readOutcome(true);
+      const isValidOutcome = (o: typeof outcome): boolean =>
+        o.windowMoved ||
+        o.ancestorMoved ||
+        o.defaultPrevented ||
+        o.containedAtBoundary ||
+        o.windowAtBoundary ||
+        setup.overIframe;
+
+      if (!isValidOutcome(outcome)) {
+        // Bounded settle window for delayed/smooth JS wheel scrolling so we
+        // never double-scroll a page whose scroll animation starts asynchronously.
+        const settleDeadline = Date.now() + 120;
+        while (Date.now() < settleDeadline && !isValidOutcome(outcome)) {
+          await this.sleep(30);
+          outcome = await readOutcome(false);
+        }
+      }
+
+      if (!isValidOutcome(outcome)) {
+        await target.evaluate((dy: number) => {
+          window.scrollBy(0, dy);
+        }, setup.deltaY);
+      }
+    } finally {
+      await cleanupProbe();
+    }
+
     if (this.dispatchPacing.scrollDwellMs > 0) {
-      await target.waitForTimeout(this.dispatchPacing.scrollDwellMs);
+      const remainingDwell = this.dispatchPacing.scrollDwellMs - (Date.now() - startedAt);
+      if (remainingDwell > 0) {
+        await this.sleep(remainingDwell);
+      }
     }
   }
 
@@ -1427,18 +1790,144 @@ export class BrowserController implements BrowserDriver {
   private async typeWithRealKeys(
     locator: Locator,
     text: string,
-    opts: { timeoutMs?: number } = {},
+    opts: { timeoutMs?: number; preserveHostedCardWrite?: boolean } = {},
   ): Promise<void> {
     const timeout = opts.timeoutMs === undefined ? undefined : { timeout: opts.timeoutMs };
-    // Native date inputs are segmented locale controls: typing an ISO string
-    // as keys can leave the submitted value empty even when segments display.
-    if ((await locator.getAttribute("type"))?.toLowerCase() === "date") {
-      await locator.fill(text, timeout);
+    // PR #808 hosted payment card field typing invariant: leave inject_card
+    // OOPIF writing untouched.
+    if (opts.preserveHostedCardWrite === true) {
+      if ((await locator.getAttribute("type", timeout))?.toLowerCase() === "date") {
+        await locator.fill(text, timeout);
+        return;
+      }
+      await locator.fill("", timeout).catch(() => undefined);
+      const [keyMin, keyMax] = this.dispatchPacing.keyDelayMs;
+      await locator.pressSequentially(text, { delay: rand(keyMin, keyMax), ...timeout });
       return;
     }
-    await locator.fill("", timeout).catch(() => undefined);
+
+    const target = locator.first();
+    const initialState = await this.readTypeTargetState(target, timeout);
+    // Native date inputs are segmented locale controls: typing an ISO string
+    // as keys can leave the submitted value empty even when segments display.
+    if (initialState?.inputType === "date") {
+      await target.fill(text, timeout);
+      return;
+    }
+
+    // Avoid unnecessary programmatic fill("") clears on already-empty ordinary
+    // fields. When a field already contains autofilled or default text, clear
+    // via real keyboard shortcuts first and only fall back to fill("") if text
+    // remains.
+    if (initialState !== null && initialState.value.length > 0) {
+      await this.clearNonEmptyInputWithRealKeys(target, timeout);
+    }
+
     const [keyMin, keyMax] = this.dispatchPacing.keyDelayMs;
-    await locator.pressSequentially(text, { delay: rand(keyMin, keyMax), ...timeout });
+    const verifiable =
+      initialState !== null &&
+      initialState.verifiable &&
+      !(initialState.maxLength > 0 && initialState.maxLength < text.length);
+
+    let firstAttemptError: unknown = null;
+    if (text.length > 0) {
+      try {
+        await target.pressSequentially(text, { delay: rand(keyMin, keyMax), ...timeout });
+      } catch (error) {
+        if (!verifiable) throw error;
+        firstAttemptError = error;
+      }
+    }
+
+    if (!verifiable) return;
+
+    const afterFirst =
+      firstAttemptError === null ? await this.readTypeTargetState(target, timeout) : null;
+    if (afterFirst !== null && typedInputMatchesExpected(afterFirst.value, text)) {
+      return;
+    }
+
+    // Recovery for autofill injection on focus or SPA input remount mid-type:
+    // re-resolve via the live locator, clear any remaining text, and re-type.
+    const liveBeforeRetry = afterFirst ?? (await this.readTypeTargetState(target, timeout));
+    if (liveBeforeRetry !== null && liveBeforeRetry.value.length > 0) {
+      await this.clearNonEmptyInputWithRealKeys(target, timeout);
+    }
+    if (text.length > 0) {
+      await target.pressSequentially(text, { delay: rand(keyMin, keyMax), ...timeout });
+    }
+    const afterRetry = await this.readTypeTargetState(target, timeout);
+    if (afterRetry !== null && !typedInputMatchesExpected(afterRetry.value, text)) {
+      await target.fill(text, timeout).catch(() => undefined);
+    }
+  }
+
+  private async clearNonEmptyInputWithRealKeys(
+    target: Locator,
+    timeout: { timeout: number } | undefined,
+  ): Promise<void> {
+    await target.focus(timeout).catch(() => undefined);
+    await target.press("ControlOrMeta+a", timeout).catch(() => undefined);
+    await target.press("Backspace", timeout).catch(() => undefined);
+    const remaining = await this.readTypeTargetState(target, timeout);
+    if (remaining !== null && remaining.value.length > 0) {
+      await target.fill("", timeout).catch(() => undefined);
+    }
+  }
+
+  private async readTypeTargetState(
+    target: Locator,
+    timeout: { timeout: number } | undefined,
+  ): Promise<{
+    inputType: string | null;
+    value: string;
+    maxLength: number;
+    verifiable: boolean;
+  } | null> {
+    try {
+      return await target.evaluate(
+        (el) => {
+          if (el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement) {
+            const inputType = el instanceof HTMLInputElement ? el.type.toLowerCase() : null;
+            const nonTextTypes = new Set([
+              "checkbox",
+              "radio",
+              "file",
+              "submit",
+              "button",
+              "reset",
+              "image",
+              "range",
+              "color",
+            ]);
+            return {
+              inputType,
+              value: el.value,
+              maxLength: el.maxLength,
+              verifiable: inputType === null || !nonTextTypes.has(inputType),
+            };
+          }
+          if (el instanceof HTMLElement && el.isContentEditable) {
+            return {
+              inputType: null,
+              value: el.textContent ?? "",
+              maxLength: -1,
+              verifiable: true,
+            };
+          }
+          return {
+            inputType: el.getAttribute("type")?.toLowerCase() ?? null,
+            value: "",
+            maxLength: -1,
+            verifiable: false,
+          };
+        },
+        undefined,
+        timeout,
+      );
+    } catch {
+      return null;
+    }
   }
 
   // Best-effort scan for the SPECIFIC unfilled required field(s) blocking a
@@ -1838,6 +2327,9 @@ export class BrowserController implements BrowserDriver {
     page?: Page | null,
   ): Promise<void> {
     const p = page ?? undefined;
+    if (this.pointerButtonPressed || this.pointerReleasePromise !== null) {
+      await this.ensurePointerReleased(p ?? this.page);
+    }
     const tracked = target.method === "click" && (p === undefined || this.isActivePage(p));
     if (target.kind === "handle") {
       if (tracked) {
@@ -3859,6 +4351,9 @@ export class BrowserController implements BrowserDriver {
   // strict-mode locator would throw before we could disambiguate.
   private async humanClickLocator(locator: Locator): Promise<void> {
     if (!this.page) throw new Error("Browser not started");
+    if (this.pointerButtonPressed || this.pointerReleasePromise !== null) {
+      await this.ensurePointerReleased(this.page);
+    }
     // 0.8.3-rc.1 — widened from 10s to 20s for SPA-load races. The
     // mixpanel-class signup page (Next.js + heavy auth JS, ~12-15s
     // to first-paint the form) was timing out here even when the
@@ -3936,63 +4431,412 @@ export class BrowserController implements BrowserDriver {
     // regular .click() path auto-scrolls; the humanized path must too
     // — same fix check() already carries.
     await locator.scrollIntoViewIfNeeded({ timeout: 5000 }).catch(() => {});
-    const box = await locator.boundingBox();
-    if (box === null) {
-      // Element exists but isn't in the layout (e.g., display:none).
-      // Fall back to the regular click which will fail loudly with a
-      // useful error. Bounded like the rest of the click paths — an
-      // unbounded click here burns the Playwright default 30s.
-      await locator.click({ timeout: 8000 });
+    const [hoverMin, hoverMax] = this.dispatchPacing.hoverMs;
+    const [holdMin, holdMax] = this.dispatchPacing.clickHoldMs;
+    const needsPostTravelIdentityCheck = this.dispatchPacing.bezier || hoverMax > 0 || holdMax > 0;
+    const targetHandle = needsPostTravelIdentityCheck
+      ? await locator
+          .first()
+          .elementHandle({ timeout: 2000 })
+          .catch(() => null)
+      : null;
+    try {
+      const box =
+        targetHandle !== null ? await targetHandle.boundingBox() : await locator.boundingBox();
+      if (box === null) {
+        // Element exists but isn't in the layout (e.g., display:none).
+        // Fall back to the regular click which will fail loudly with a
+        // useful error. Bounded like the rest of the click paths — an
+        // unbounded click here burns the Playwright default 30s.
+        await locator.click({ timeout: 8000 });
+        return;
+      }
+      // Aim for a random point inside the bounding box (not always the
+      // exact center — that's a fingerprintable bot tell).
+      let clickX = box.x + rand(box.width * 0.25, box.width * 0.75);
+      let clickY = box.y + rand(box.height * 0.25, box.height * 0.75);
+
+      if (this.dispatchPacing.bezier) {
+        await this.bezierMouseTo(clickX, clickY);
+      } else {
+        await this.page.mouse.move(clickX, clickY);
+        this.mouseX = clickX;
+        this.mouseY = clickY;
+        this.pointerPositioned = true;
+      }
+      // Hover hesitation. Real users land on a button and pause briefly
+      // before clicking. 80-300ms is short enough not to slow runs much
+      // and long enough to register as "non-instant" in scoring JS.
+      if (hoverMax > 0) await this.sleep(rand(hoverMin, hoverMax));
+
+      // Re-verify target identity right before click activation so a hover
+      // menu, overlay, or DOM replacement that appeared during cursor travel
+      // after boundingBox() cannot be clicked by mistake.
+      if (targetHandle !== null) {
+        let check = await this.verifyClickTargetAtPoint(targetHandle, clickX, clickY);
+        if (!check.ok && check.reason === "occluded" && check.alternatePoint !== undefined) {
+          clickX = check.alternatePoint.x;
+          clickY = check.alternatePoint.y;
+          await this.page.mouse.move(clickX, clickY);
+          this.mouseX = clickX;
+          this.mouseY = clickY;
+          this.pointerPositioned = true;
+          check = await this.verifyClickTargetAtPoint(targetHandle, clickX, clickY);
+        }
+        if (!check.ok) {
+          const reason =
+            check.reason === "occluded"
+              ? "click target occluded before activation: another element intercepts pointer events"
+              : check.reason === "disabled"
+                ? "click target became disabled before activation"
+                : "click target detached before activation";
+          throw new BrowserClickDispatchError("not_dispatched", new Error(reason));
+        }
+      }
+
+      if (holdMax <= 0) {
+        await this.page.mouse.click(clickX, clickY);
+        this.mouseX = clickX;
+        this.mouseY = clickY;
+        this.pointerPositioned = true;
+        return;
+      }
+
+      const holdMs = rand(holdMin, holdMax);
+      const dialogRevBefore = this.nativeDialogs.revision;
+      const page = this.page;
+      let completedUp = false;
+      let interruptedByDialog = false;
+
+      await this.nativeDialogs.interrupt(async () => {
+        this.pointerButtonPressed = true;
+        this.pointerButtonPage = page;
+        try {
+          const downPromise = page.mouse.down();
+          this.activePointerDownPromise = downPromise;
+          try {
+            await downPromise;
+          } finally {
+            if (this.activePointerDownPromise === downPromise) {
+              this.activePointerDownPromise = null;
+            }
+          }
+          if (this.nativeDialogs.blocked || this.nativeDialogs.revision !== dialogRevBefore) {
+            interruptedByDialog = true;
+            if (this.nativeDialogs.blocked) {
+              this.scheduleDeferredPointerRelease(page);
+            } else {
+              await this.releaseInterruptedPointer(page);
+            }
+            return;
+          }
+          const dialogOpenedDuringHold = await this.sleepOrNativeDialog(holdMs, dialogRevBefore);
+          if (
+            dialogOpenedDuringHold ||
+            this.nativeDialogs.blocked ||
+            this.nativeDialogs.revision !== dialogRevBefore
+          ) {
+            interruptedByDialog = true;
+            this.scheduleDeferredPointerRelease(page);
+            return;
+          }
+          if (targetHandle !== null) {
+            const preUpCheck = await this.verifyClickTargetAtPoint(targetHandle, clickX, clickY);
+            if (!preUpCheck.ok) {
+              await this.releaseInterruptedPointer(page);
+              throw new BrowserClickDispatchError(
+                "unknown",
+                new Error(
+                  `click interrupted between pointerdown and pointerup: target ${preUpCheck.reason} before release`,
+                ),
+              );
+            }
+          }
+          await page.mouse.up();
+          completedUp = true;
+          this.pointerButtonPressed = false;
+          this.pointerButtonPage = null;
+          this.mouseX = clickX;
+          this.mouseY = clickY;
+          this.pointerPositioned = true;
+        } catch (error) {
+          if (this.pointerButtonPressed && !completedUp) {
+            if (this.nativeDialogs.blocked) {
+              this.scheduleDeferredPointerRelease(page);
+            } else {
+              await this.releaseInterruptedPointer(page);
+            }
+          }
+          throw error;
+        }
+      });
+
+      if (
+        !completedUp &&
+        (interruptedByDialog ||
+          this.nativeDialogs.blocked ||
+          this.nativeDialogs.revision !== dialogRevBefore)
+      ) {
+        if (this.pointerButtonPressed) {
+          this.scheduleDeferredPointerRelease(page);
+        }
+        throw new BrowserClickDispatchError(
+          "unknown",
+          new Error("click interrupted by native dialog between pointerdown and pointerup"),
+        );
+      }
+    } finally {
+      await targetHandle?.dispose().catch(() => undefined);
+    }
+  }
+
+  private async verifyClickTargetAtPoint(
+    handle: ElementHandle<Element>,
+    x: number,
+    y: number,
+  ): Promise<
+    | { ok: true }
+    | {
+        ok: false;
+        reason: "detached" | "disabled" | "occluded";
+        alternatePoint?: { x: number; y: number };
+      }
+  > {
+    try {
+      return await handle.evaluate(
+        (el, point) => {
+          if (!el.isConnected) return { ok: false as const, reason: "detached" as const };
+          const composedParent = (node: Node): Element | null => {
+            const parent = node.parentNode;
+            if (parent === null) return null;
+            if (parent instanceof ShadowRoot) return parent.host;
+            return parent instanceof Element ? parent : null;
+          };
+          let anc: Element | null = el;
+          while (anc !== null) {
+            if (
+              (anc instanceof HTMLButtonElement || anc instanceof HTMLInputElement) &&
+              anc.disabled
+            ) {
+              return { ok: false as const, reason: "disabled" as const };
+            }
+            const aria = anc.getAttribute("aria-disabled");
+            if (aria === "true" || aria === "") {
+              return { ok: false as const, reason: "disabled" as const };
+            }
+            anc = composedParent(anc);
+          }
+          const deepElementFromPoint = (doc: Document, px: number, py: number): Element | null => {
+            let hit: Element | null = doc.elementFromPoint(px, py);
+            while (hit !== null && hit.shadowRoot !== null) {
+              const inner = hit.shadowRoot.elementFromPoint(px, py);
+              if (inner === null || inner === hit) break;
+              hit = inner;
+            }
+            return hit;
+          };
+          const isTargetHit = (target: Element, hit: Element | null): boolean => {
+            if (hit === null) return false;
+            let cur: Element | null = hit;
+            while (cur !== null) {
+              if (cur === target) return true;
+              cur = composedParent(cur);
+            }
+            if (hit instanceof HTMLLabelElement && hit.control === target) return true;
+            const hitLabel = hit.closest("label");
+            if (hitLabel instanceof HTMLLabelElement && hitLabel.control === target) return true;
+            if (target instanceof HTMLLabelElement && target.control === hit) return true;
+            if (window.getComputedStyle(target).pointerEvents === "none") {
+              let parent: Element | null = composedParent(target);
+              while (parent !== null) {
+                if (parent === hit) return true;
+                parent = composedParent(parent);
+              }
+            }
+            return false;
+          };
+
+          const doc = el.ownerDocument;
+          if (isTargetHit(el, deepElementFromPoint(doc, point.x, point.y))) {
+            return { ok: true as const };
+          }
+          const rect = el.getBoundingClientRect();
+          if (rect.width > 0 && rect.height > 0) {
+            const vw = window.innerWidth;
+            const vh = window.innerHeight;
+            const fractions: ReadonlyArray<readonly [number, number]> = [
+              [0.5, 0.5],
+              [0.25, 0.5],
+              [0.75, 0.5],
+              [0.5, 0.25],
+              [0.5, 0.75],
+            ];
+            for (const [fx, fy] of fractions) {
+              const cx = rect.left + rect.width * fx;
+              const cy = rect.top + rect.height * fy;
+              if (cx < 0 || cy < 0 || cx >= vw || cy >= vh) continue;
+              if (isTargetHit(el, deepElementFromPoint(doc, cx, cy))) {
+                return {
+                  ok: false as const,
+                  reason: "occluded" as const,
+                  alternatePoint: { x: cx, y: cy },
+                };
+              }
+            }
+          }
+          return { ok: false as const, reason: "occluded" as const };
+        },
+        { x, y },
+      );
+    } catch {
+      return { ok: false, reason: "detached" };
+    }
+  }
+
+  private sleepOrNativeDialog(ms: number, dialogRevBefore: number): Promise<boolean> {
+    if (this.nativeDialogs.blocked || this.nativeDialogs.revision !== dialogRevBefore) {
+      return Promise.resolve(true);
+    }
+    const signal = currentOperatorRequestSignal();
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new Error("operator_request_cancelled"));
+    }
+    return new Promise<boolean>((resolve, reject) => {
+      const cleanup = (): void => {
+        clearTimeout(timer);
+        unsubscribe();
+        signal?.removeEventListener("abort", onAbort);
+      };
+      const timer = setTimeout(() => {
+        cleanup();
+        resolve(false);
+      }, ms);
+      const onAbort = (): void => {
+        cleanup();
+        reject(signal?.reason ?? new Error("operator_request_cancelled"));
+      };
+      const unsubscribe = this.nativeDialogs.subscribe(() => {
+        if (this.nativeDialogs.blocked || this.nativeDialogs.revision !== dialogRevBefore) {
+          cleanup();
+          resolve(true);
+        }
+      });
+      signal?.addEventListener("abort", onAbort, { once: true });
+    });
+  }
+
+  private async releaseInterruptedPointer(page: Page | null): Promise<void> {
+    if (this.deferredPointerReleaseUnsub !== null) {
+      this.deferredPointerReleaseUnsub();
+      this.deferredPointerReleaseUnsub = null;
+    }
+    if (this.pointerReleasePromise !== null) {
+      await this.pointerReleasePromise;
       return;
     }
-    // Aim for a random point inside the bounding box (not always the
-    // exact center — that's a fingerprintable bot tell).
-    const targetX = box.x + rand(box.width * 0.25, box.width * 0.75);
-    const targetY = box.y + rand(box.height * 0.25, box.height * 0.75);
+    if (!this.pointerButtonPressed) return;
+    const targetPage = page ?? this.pointerButtonPage ?? this.page;
+    const release = (async (): Promise<void> => {
+      try {
+        if (targetPage !== null && !targetPage.isClosed()) {
+          await targetPage.mouse.move(-1, -1).catch(() => undefined);
+          await targetPage.mouse.up().catch(() => undefined);
+        }
+      } finally {
+        this.pointerButtonPressed = false;
+        this.pointerButtonPage = null;
+        this.mouseX = 100;
+        this.mouseY = 100;
+        this.pointerPositioned = false;
+        this.pointerReleasePromise = null;
+      }
+    })();
+    this.pointerReleasePromise = release;
+    await release;
+  }
 
-    if (this.dispatchPacing.bezier) await this.bezierMouseTo(targetX, targetY);
-    else await this.page.mouse.move(targetX, targetY);
-    // Hover hesitation. Real users land on a button and pause briefly
-    // before clicking. 80-300ms is short enough not to slow runs much
-    // and long enough to register as "non-instant" in scoring JS.
-    const [hoverMin, hoverMax] = this.dispatchPacing.hoverMs;
-    if (hoverMax > 0) await this.sleep(rand(hoverMin, hoverMax));
-    await this.page.mouse.click(targetX, targetY);
-    this.mouseX = targetX;
-    this.mouseY = targetY;
+  private scheduleDeferredPointerRelease(page: Page): void {
+    if (!this.pointerButtonPressed) return;
+    if (!this.nativeDialogs.blocked) {
+      void this.releaseInterruptedPointer(page);
+      return;
+    }
+    if (this.deferredPointerReleaseUnsub !== null) return;
+    const unsubscribe = this.nativeDialogs.subscribe(() => {
+      if (!this.nativeDialogs.blocked) {
+        unsubscribe();
+        if (this.deferredPointerReleaseUnsub === unsubscribe) {
+          this.deferredPointerReleaseUnsub = null;
+        }
+        if (this.pointerButtonPressed) {
+          void this.releaseInterruptedPointer(page);
+        }
+      }
+    });
+    this.deferredPointerReleaseUnsub = unsubscribe;
+  }
+
+  private async ensurePointerReleased(page: Page | null): Promise<void> {
+    if (this.activePointerDownPromise !== null) {
+      await this.activePointerDownPromise.catch(() => undefined);
+    }
+    if (this.pointerReleasePromise !== null) {
+      await this.pointerReleasePromise;
+    }
+    if (this.pointerButtonPressed && !this.nativeDialogs.blocked) {
+      await this.releaseInterruptedPointer(page);
+    }
   }
 
   // Moves the mouse along a bezier curve from the current position to
-  // (x, y). Uses 12-25 intermediate steps with small per-step delays.
-  // The curve avoids the dead-straight teleport that Playwright's
-  // default move() does.
+  // (x, y) using an ease-in-out / Fitts-like deceleration profile.
+  // Keeps total travel duration unchanged (~150-350ms) while achieving
+  // clear terminal deceleration (end/mid velocity <= 0.85).
   async bezierMouseTo(x: number, y: number, page: Page | null = this.page): Promise<void> {
     if (!page) throw new Error("Browser not started");
-    const steps = rand(12, 25);
+    if (this.pointerButtonPressed || this.pointerReleasePromise !== null) {
+      await this.ensurePointerReleased(page);
+    }
+    const startX = this.mouseX;
+    const startY = this.mouseY;
+    const dx = x - startX;
+    const dy = y - startY;
+    const distance = Math.sqrt(dx * dx + dy * dy);
+    if (distance < 1) {
+      await page.mouse.move(x, y);
+      this.mouseX = x;
+      this.mouseY = y;
+      this.pointerPositioned = true;
+      return;
+    }
+    const steps = rand(14, 24);
     // Bezier control points: bow the curve slightly perpendicular to
     // the travel direction so it's a recognizable arc, not a straight
     // line. Magnitude scales with distance.
-    const dx = x - this.mouseX;
-    const dy = y - this.mouseY;
-    const distance = Math.sqrt(dx * dx + dy * dy);
     const bowMagnitude = Math.min(distance * 0.2, 80);
     // Perpendicular direction (rotate the (dx, dy) vector 90°), then
     // randomize which side of the line we bow toward.
-    const perpX = -dy / (distance || 1);
-    const perpY = dx / (distance || 1);
+    const perpX = -dy / distance;
+    const perpY = dx / distance;
     const sign = Math.random() < 0.5 ? -1 : 1;
-    const cx = this.mouseX + dx / 2 + perpX * bowMagnitude * sign;
-    const cy = this.mouseY + dy / 2 + perpY * bowMagnitude * sign;
+    const cx = startX + dx / 2 + perpX * bowMagnitude * sign;
+    const cy = startY + dy / 2 + perpY * bowMagnitude * sign;
 
     for (let i = 1; i <= steps; i++) {
-      const t = i / steps;
+      const u = i / steps;
+      const t = fittsBezierProgress(u);
       // Quadratic bezier: (1-t)^2 * P0 + 2(1-t)t * P1 + t^2 * P2
       const oneMinusT = 1 - t;
-      const px = oneMinusT * oneMinusT * this.mouseX + 2 * oneMinusT * t * cx + t * t * x;
-      const py = oneMinusT * oneMinusT * this.mouseY + 2 * oneMinusT * t * cy + t * t * y;
+      const px = oneMinusT * oneMinusT * startX + 2 * oneMinusT * t * cx + t * t * x;
+      const py = oneMinusT * oneMinusT * startY + 2 * oneMinusT * t * cy + t * t * y;
       await page.mouse.move(px, py);
-      // 6-18ms per step → ~150-400ms total travel for a typical click.
-      await this.sleep(rand(6, 18));
+      this.mouseX = px;
+      this.mouseY = py;
+      this.pointerPositioned = true;
+      // Slightly faster mid-flight and longer precision settle at the end,
+      // keeping total travel duration (~150-300ms) unchanged.
+      const stepDelay = u >= 0.7 ? rand(10, 18) : rand(5, 12);
+      await this.sleep(stepDelay);
     }
   }
 
@@ -6311,6 +7155,7 @@ export class BrowserController implements BrowserDriver {
             if (owner === null) throw new Error("target has no owning frame");
             await this.typeWithRealKeys(owner.locator(element.selector).first(), value, {
               timeoutMs: CARD_FIELD_WRITE_TIMEOUT_MS,
+              preserveHostedCardWrite: true,
             });
           } else {
             // ElementHandle.type emits the same keyboard events while retaining
