@@ -1,5 +1,10 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.2.3-rc.1 (2026-11-29)
+
+- Preserve model decisions through signup drives: ask the model before generating and delivering a new password on reset forms, project aligned characters onto one-character code boxes without crowding out later boxes, resolve `low_confidence` clicks via a combined next-click choice, and use backoff sleeps instead of captcha-settle waits during Gmail inbox row retries (#1219).
+- Replace the `data-ts-touched` DOM attribute with an isolated-world `WeakMap` so touched-control tracking leaves page DOM untouched (shipped in `v1.2.2` after `1.2.2-rc.1`) (#1215).
+
 ## 1.2.2-rc.1 (2026-11-29)
 
 - Seed `operate_drive` with the signed-in Google account email from the broker's connected browser profile before its first decision when no explicit or retained email fact is supplied (#1214).
