@@ -795,6 +795,19 @@ const COPY_SOURCE_POLL_MS = 50;
  * code cannot import; each in-page reader compiles it with the `iu` flags. */
 const COPY_CUE_SOURCE = String.raw`cop(?:y|ied)|clipboard|(?<!\p{L})(?:salin|tersalin|disalin|copiar|copiado|copiada|copia|copiato|copier|copié|copiée|kopieren|kopiert|kopiëren|gekopieerd|kopiuj|skopiuj|kopiera|kopierad|kopier|kopioi|kopyala|sao chép)(?!\p{L})|копировать|скопировать|скопировано|コピー|复制|複製|복사|คัดลอก`;
 
+const MASKED_KEY_SUFFIX = String.raw`^(?:\.{3}|…)([A-Za-z0-9_-]+)$`;
+
+function matchesCopyToken(value: string, token: string | undefined): boolean {
+  if (token === undefined) return true;
+  const suffix = new RegExp(MASKED_KEY_SUFFIX).exec(token)?.[1];
+  if (suffix === undefined) return value === token;
+  return (
+    /^[A-Za-z0-9_-]+(?:\.[A-Za-z0-9_-]+)*$/.test(value) &&
+    value.length > suffix.length &&
+    value.endsWith(suffix)
+  );
+}
+
 type CopySourceWindow = Window & {
   /** A control whose click wrote `token` (or a cue-matched Copy control). */
   __tsCopySource?: { element: Element; token?: string | undefined };
@@ -819,7 +832,7 @@ async function inlineKeyCopy(
 ): Promise<{ button: Locator; token: string; cued: boolean } | null> {
   const picked = await page
     .evaluate(
-      ({ copyCue, clickedRef }) => {
+      ({ copyCue, clickedRef, maskedKeySuffix }) => {
         const selector = 'button, [role="button"]';
         const controls = Array.from(document.querySelectorAll(selector));
         const clicked =
@@ -852,6 +865,23 @@ async function inlineKeyCopy(
         // Plain text can share its node with a display label such as "API key:".
         const displayText = (text: string): string =>
           text.trim().replace(/^(?:(?:your|new)\s+)*(?:api[- ]?key|key|token|secret):\s+/i, "");
+        // A key table can put its masked display and Copy in separate cells.
+        // Consider that row only when the drive selected this named control.
+        const maskedValueInRow = (control: Element): string | undefined => {
+          const row = control.closest('tr, [role="row"]');
+          if (row === null) return undefined;
+          const pattern = new RegExp(maskedKeySuffix);
+          const values = new Set<string>();
+          for (const element of Array.from(row.querySelectorAll("*"))) {
+            const text = Array.from(element.childNodes)
+              .filter((node) => node.nodeType === Node.TEXT_NODE)
+              .map((node) => node.textContent ?? "")
+              .join("")
+              .trim();
+            if (pattern.test(text) && shown(element)) values.add(text);
+          }
+          return values.size === 1 ? values.values().next().value : undefined;
+        };
         const valueBeside = (control: Element, namedKey: boolean): string | undefined => {
           let anchor = control;
           for (let depth = 0; depth < 6; depth++) {
@@ -906,7 +936,11 @@ async function inlineKeyCopy(
           ) {
             return [];
           }
-          const token = valueBeside(control, namedKey);
+          const masked =
+            clickedRef !== undefined && namedKey && cue.test(label)
+              ? maskedValueInRow(control)
+              : undefined;
+          const token = masked ?? valueBeside(control, namedKey);
           return token === undefined || /^https?:\/\/\S+$/i.test(token)
             ? []
             : [{ index, token, cued, namedKey }];
@@ -917,7 +951,7 @@ async function inlineKeyCopy(
           ? (eligible[0] ?? null)
           : null;
       },
-      { copyCue: COPY_CUE_SOURCE, clickedRef },
+      { copyCue: COPY_CUE_SOURCE, clickedRef, maskedKeySuffix: MASKED_KEY_SUFFIX },
     )
     .catch(() => null);
   if (picked === null) return null;
@@ -1259,7 +1293,7 @@ async function copyCredentialFromDialog(
         if (
           clipboard.length > 0 &&
           clipboard !== dispatchInfo.before &&
-          (dispatchInfo.token === undefined || dispatchInfo.token === clipboard)
+          matchesCopyToken(clipboard, dispatchInfo.token)
         ) {
           if (!(await verifyCaptureDocument(page, doc))) return null;
           await page
@@ -1356,7 +1390,7 @@ async function copyFromSource(
       const valid =
         candidate.length > 0 &&
         (cleared || candidate !== before.trim()) &&
-        (source.token === undefined || candidate === source.token);
+        matchesCopyToken(candidate, source.token);
       if (valid) {
         if (await verifyCaptureDocument(page, doc)) {
           copied = candidate;
@@ -1367,7 +1401,7 @@ async function copyFromSource(
       }
       // If we cleared the clipboard and the button already wrote a different
       // non-empty value than the inline token, stop polling immediately.
-      if (cleared && candidate.length > 0 && source.token !== undefined && candidate !== source.token) {
+      if (cleared && candidate.length > 0 && !matchesCopyToken(candidate, source.token)) {
         break;
       }
       if (Date.now() >= deadline) break;
