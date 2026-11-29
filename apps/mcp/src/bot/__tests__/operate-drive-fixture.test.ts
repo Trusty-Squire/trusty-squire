@@ -617,6 +617,7 @@ async function openFixture(
   host: string,
   initialObservation: "standard" | "drive" = "standard",
   path = "/",
+  humanize = false,
 ) {
   const context = await browser.newContext();
   const page = await context.newPage();
@@ -624,7 +625,7 @@ async function openFixture(
   await page.route("**/*", (route) => route.fulfill({ contentType: "text/html", body: html }));
   await page.goto(url);
   const started = await startHarnessProvisionSession({
-    browser: BrowserController.fromHarnessPage(page),
+    browser: BrowserController.fromHarnessPage(page, { humanize }),
     serviceUrl: url,
     format: "compact",
     initialObservation,
@@ -758,10 +759,10 @@ describe("operate_drive real-browser fixture", () => {
   );
 
   it.each(["AB12-CD34", "AB12CD34"])(
-    "fills GitHub's eight device-code fields one character at a time for %s",
+    "can address GitHub's partially populated device-code fields individually for %s",
     async (code) => {
       const { context, page, started } = await openFixture(
-        GITHUB_DEVICE_CODE_HTML,
+        GITHUB_DEVICE_CODE_HTML.replace('id="user-code-0"', 'id="user-code-0" value="A"'),
         "github.com",
         "drive",
         "/login/device",
@@ -862,6 +863,79 @@ describe("operate_drive real-browser fixture", () => {
     },
     60_000,
   );
+
+  it("enters a model-selected complete device code across the captured GitHub fields", async () => {
+    const { context, page, started } = await openFixture(
+      GITHUB_DEVICE_CODE_HTML.replace(
+        "document.querySelector('output').textContent = [...new FormData(event.target).values()].join('');",
+        `const code = [...new FormData(event.target).values()].join('');
+        const output = document.querySelector('output');
+        output.textContent = code;
+        if (code === 'AB12-CD34') {
+          event.target.remove();
+          setTimeout(() => {
+            output.insertAdjacentHTML('afterend', '<button>Authorize</button>');
+          }, 100);
+        }`,
+      ),
+      "github.com",
+      "drive",
+      "/login/device",
+      true,
+    );
+    try {
+      const result = await runOperateDrive(
+        {
+          session_id: started.session_id,
+          goal: "Enter the supplied device code and continue until Authorize is offered.",
+          facts: { plan: "free", user_code: "AB12-CD34", device_code: "AB12-CD34" },
+          max_steps: 10,
+        },
+        api(),
+        undefined,
+        deps(async (_api, _state, questions) => {
+          if (!("operation" in questions)) return jevFromQuestions(questions);
+          const fields = choiceCriteria(questions.TYPE_TEXT_target);
+          const sequence = Object.entries(fields).find(([, label]) =>
+            label.includes("8 one-character fields"),
+          );
+          if (await page.getByRole("button", { name: "Authorize" }).count()) {
+            return jevChoose(questions, "DONE");
+          }
+          if (sequence === undefined) {
+            return Object.values(choiceCriteria(questions.CLICK_target)).includes("Continue")
+              ? jevChoose(questions, "CLICK", /^Continue$/)
+              : jevChoose(questions, "WAIT");
+          }
+          expect(Object.keys(fields)).toEqual([sequence[0]]);
+          const outcome = jevChoose(questions, "TYPE_TEXT", /8 one-character fields/);
+          const question = Object.entries(questions).find(
+            ([name, value]) =>
+              name.startsWith("form_value_") &&
+              value.type === "choice" &&
+              value.instructions.includes("8 one-character fields"),
+          )!;
+          const criteria = choiceCriteria(question[1]);
+          const sequences = Object.keys(criteria).filter((key) => criteria[key] === "AB12CD34");
+          expect(sequences).toHaveLength(1);
+          expect(Object.keys(criteria)).toHaveLength(2);
+          const choice = sequences[0]!;
+          outcome.result.answers[question[0]] = {
+            choice,
+            confidence: 0.93,
+            probabilities: peaked(Object.keys(criteria), choice),
+          };
+          return outcome;
+        }),
+      );
+      expect(result.status).toBe("complete");
+      expect(await page.locator("output").textContent()).toBe("AB12-CD34");
+      expect(result.trajectory.filter((step) => step.action === "type")).toHaveLength(1);
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  });
 
   it("asks a form with more than 12 fields in batches the platform accepts", async () => {
     const names = Array.from({ length: 14 }, (_, i) => `Answer ${i + 1}`);

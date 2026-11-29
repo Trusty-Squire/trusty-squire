@@ -362,6 +362,7 @@ export interface DriveCandidate {
   option?: string;
   optionLabel?: string;
   optionsElided?: boolean;
+  typeSequences?: ReadonlyMap<string, readonly DriveTypeCharacter[]>;
   /** The empty field of its own form this refused submit waits on. */
   waitsFor?: string;
 }
@@ -2663,13 +2664,24 @@ function rowListChoice(row: WireRow): { index: number; total: number } | undefin
 function oneCharacterFieldPosition(
   row: WireRow,
   rows: readonly WireRow[],
-): { index: number; total: number } | undefined {
+): { index: number; total: number; fields: WireRow[]; contiguous: boolean } | undefined {
   const oneCharacter = (other: WireRow) =>
     rowWidth(other) === 1 && isFillableRow(other) && !isSelectRow(other);
   if (!oneCharacter(row)) return undefined;
-  const fields = rows.filter((other) => oneCharacter(other) && rowFormId(other) === rowFormId(row));
+  const frame = /^@e:f\d+d/.exec(row[0])?.[0];
+  const form = rowFormId(row);
+  const inputs = rows.filter(
+    (other) =>
+      isFillableRow(other) &&
+      rowFormId(other) === form &&
+      /^@e:f\d+d/.exec(other[0])?.[0] === frame,
+  );
+  const fields = inputs.filter(oneCharacter);
   const index = fields.findIndex((other) => other[0] === row[0]);
-  return index < 0 ? undefined : { index: index + 1, total: fields.length };
+  if (index < 0) return undefined;
+  const start = inputs.indexOf(fields[0]!);
+  const contiguous = fields.every((field, offset) => inputs[start + offset] === field);
+  return { index: index + 1, total: fields.length, fields, contiguous };
 }
 
 function oneCharacterFieldNote(row: WireRow, rows: readonly WireRow[]): string {
@@ -2800,8 +2812,57 @@ function formValueCriteria(_goal: string, facts: Record<string, string>): Record
   return criteria;
 }
 
+type DriveTypeCharacter = { ref: string; text: string };
+
+function alignedCharacters(value: string, total: number) {
+  const source = [...value].map((character, index) => ({ character, index }));
+  const aligned =
+    source.length === total
+      ? source
+      : source.filter(({ character }) => !/[\s\p{Dash_Punctuation}]/u.test(character));
+  return { source, aligned };
+}
+
+function oneCharacterSequences(
+  facts: Record<string, string>,
+  position: NonNullable<ReturnType<typeof oneCharacterFieldPosition>>,
+): Map<string, DriveTypeCharacter[]> {
+  const sequences = new Map<string, DriveTypeCharacter[]>();
+  if (
+    position.total < 2 ||
+    !position.contiguous ||
+    rowFormId(position.fields[0]!) === undefined ||
+    position.fields.some(
+      (field) =>
+        isDisabledRow(field) ||
+        isIdentityOrPaymentRow(field) ||
+        rowCurrentValue(field) !== undefined ||
+        matchingFactKeys(facts, field).length > 0,
+    )
+  )
+    return sequences;
+
+  const seen = new Set<string>();
+  for (const [key, value] of Object.entries(formValueCriteria("", facts))) {
+    if (key === DRIVE_FIXED_NONE) continue;
+    const { aligned } = alignedCharacters(value, position.total);
+    if (aligned.length !== position.total) continue;
+    const text = aligned.map(({ character }) => character).join("");
+    if (seen.has(text)) continue;
+    seen.add(text);
+    sequences.set(
+      key,
+      aligned.map(({ character }, index) => ({
+        ref: position.fields[index]![0],
+        text: character,
+      })),
+    );
+  }
+  return sequences;
+}
+
 /** Project a fact that fits the run onto the current box. Keep the source
- *  offset in the choice key so it still identifies the original character. */
+ * offset in the choice key so it still identifies the original character. */
 function oneCharacterCriteria(
   facts: Record<string, string>,
   position: { index: number; total: number },
@@ -2811,19 +2872,19 @@ function oneCharacterCriteria(
   const used = new Set<string>([DRIVE_FIXED_NONE]);
   for (const [key, value] of Object.entries(formValueCriteria("", facts))) {
     if (key === DRIVE_FIXED_NONE) continue;
-    const source = [...value].map((character, index) => ({ character, index }));
-    const aligned =
-      source.length === position.total
-        ? source
-        : source.filter(({ character }) => !/[\s\p{Dash_Punctuation}]/u.test(character));
+    const { source, aligned } = alignedCharacters(value, position.total);
     const fits = aligned.length === position.total;
     const offered = fits ? [aligned[position.index - 1]!] : source;
     if (!fits && source.length > position.total * 2) continue;
+    const choices = fits ? criteria : unaligned;
     for (const { character, index } of offered) {
+      // Aliases for the same supplied value are one action, so they should
+      // not compete for the model's confidence on each character.
+      if (Object.values(choices).includes(character)) continue;
       const seed = source.length === 1 ? key : `${key}_${index + 1}`;
       const slug = used.has(seed) ? uniqueCriteriaSlug(seed, used) : seed;
       used.add(slug);
-      (fits ? criteria : unaligned)[slug] = character;
+      choices[slug] = character;
     }
   }
   return {
@@ -3685,9 +3746,11 @@ export function elementState(
     id: candidate.slug,
     role: ROLE_WORDS[candidate.row[1]] ?? candidate.role,
     description:
-      candidate.option === undefined
-        ? label
-        : `${label} → ${candidate.optionLabel ?? candidate.option}`,
+      candidate.typeSequences !== undefined
+        ? candidate.description
+        : candidate.option === undefined
+          ? label
+          : `${label} → ${candidate.optionLabel ?? candidate.option}`,
     operations: operationsForRow(candidate.row),
     ...(checked === undefined ? {} : { checked }),
     ...(valueMatch === null ? {} : { value: valueMatch[1] }),
@@ -3895,13 +3958,30 @@ export function driveTargetSets(
     failedKeys: aim.failedKeys ?? [],
     ...(aim.goal === undefined ? {} : { goal: aim.goal }),
   };
-  const typeText = takeCapped(
-    rankDriveCandidates(
-      typeable.filter((candidate) => !skipped.has(candidate.ref) && keepRow(candidate.row)),
-      aimInput,
-    ),
-    candidateBudget(),
+  const availableText = typeable.filter(
+    (candidate) => !skipped.has(candidate.ref) && keepRow(candidate.row),
   );
+  const availableTextRefs = new Set(availableText.map(({ ref }) => ref));
+  const groupedRefs = new Set<string>();
+  const typeTargets: DriveCandidate[] = [];
+  for (const candidate of availableText) {
+    if (groupedRefs.has(candidate.ref)) continue;
+    const position = oneCharacterFieldPosition(candidate.row, rows);
+    if (position?.index === 1 && position.fields.every(([ref]) => availableTextRefs.has(ref))) {
+      const sequences = oneCharacterSequences(facts, position);
+      if (sequences.size > 0) {
+        for (const [ref] of position.fields) groupedRefs.add(ref);
+        typeTargets.push({
+          ...candidate,
+          description: `${readableLabel(candidate.row)} (${position.total} one-character fields)`,
+          typeSequences: sequences,
+        });
+        continue;
+      }
+    }
+    typeTargets.push(candidate);
+  }
+  const typeText = takeCapped(rankDriveCandidates(typeTargets, aimInput), candidateBudget());
   const select = takeCapped(
     rankDriveCandidates(
       selectTargets(
@@ -3950,6 +4030,10 @@ function criteriaFromCandidates(
 ): Record<string, string> {
   const criteria: Record<string, string> = {};
   for (const candidate of candidates) {
+    if (candidate.typeSequences !== undefined) {
+      criteria[candidate.slug] = candidate.description;
+      continue;
+    }
     if (candidate.option !== undefined) {
       criteria[candidate.slug] =
         `${readableLabel(candidate.row)} → ${candidate.optionLabel ?? candidate.option}`;
@@ -4075,6 +4159,22 @@ export function buildDriveQuestions(
     if (matchingFactKeys(facts, candidate.row).length > 0) continue;
     const name = formValueQuestionName(candidate, sets, rows, goal);
     if (name === undefined) continue;
+    if (candidate.typeSequences !== undefined) {
+      questions[name] = {
+        type: "choice",
+        instructions: `Which supplied value belongs in ${candidate.description}?`,
+        criteria: {
+          ...Object.fromEntries(
+            [...candidate.typeSequences].map(([key, characters]) => [
+              key,
+              characters.map(({ text }) => text).join(""),
+            ]),
+          ),
+          [DRIVE_FIXED_NONE]: "no supplied value belongs in this field",
+        },
+      };
+      continue;
+    }
     const position = oneCharacterFieldPosition(candidate.row, rows);
     if (position !== undefined) {
       questions[name] = {
@@ -4280,6 +4380,7 @@ export type DriveDecision =
       actionKey: string;
       confidence: number;
       special?: "oauth" | "inbox" | "card";
+      typeSequence?: readonly DriveTypeCharacter[];
     };
 
 export function resolveActionChoice(
@@ -4818,11 +4919,13 @@ export function decideAfterJev(input: {
         }
         const text = criteria[chosen];
         if (text === undefined) return { kind: "needs_value", field: fieldLabelForRow(row) };
+        const typeSequence = candidate.typeSequences?.get(chosen);
         return {
           kind: "act",
           action: { kind: "type", target: ref, text },
           actionKey: ref,
           confidence,
+          ...(typeSequence === undefined ? {} : { typeSequence }),
         };
       }
       if (isOtpRow(row)) {
@@ -7434,11 +7537,14 @@ async function driveLoop(input: {
       return await noteProgress(fingerprint, nextFingerprint, decision.actionKey);
     }
 
-    const historyLine = actionHistoryLine(
-      decision.action,
-      findRow(rows, decision.actionKey, observation.url),
-      rows,
-    );
+    const historyLine =
+      decision.typeSequence === undefined
+        ? actionHistoryLine(
+            decision.action,
+            findRow(rows, decision.actionKey, observation.url),
+            rows,
+          )
+        : `type across ${decision.typeSequence.length} one-character fields`;
     const beforeEpoch =
       drive.lastDocumentEpoch ??
       (session.browser.page === null
@@ -7892,6 +7998,7 @@ async function driveLoop(input: {
       const typedRow = findRow(rows, decision.actionKey, observation.url);
       const shown = shownValue(typedRow);
       if (
+        decision.typeSequence === undefined &&
         intended.length > 0 &&
         typedRow !== undefined &&
         !isPasswordRow(typedRow) &&
@@ -7964,7 +8071,18 @@ async function driveLoop(input: {
         completionEpoch.length > 0 &&
         documentOriginOf(beforeEpoch) === documentOriginOf(completionEpoch)
       ) {
-        if (!drive.filledRefs.includes(decision.actionKey)) {
+        if (decision.typeSequence !== undefined) {
+          // A page may advance focus itself while the keys are being typed.
+          // Accept only the slots the fresh snapshot shows landed correctly.
+          const sequenceRefs = new Set(decision.typeSequence.map(({ ref }) => ref));
+          drive.filledRefs = drive.filledRefs.filter((ref) => !sequenceRefs.has(ref));
+          for (const { ref, text } of decision.typeSequence) {
+            const row = rows.find((candidate) => candidate[0] === ref);
+            if (row !== undefined && typedValueEquals(rowCurrentValue(row), text, row)) {
+              drive.filledRefs.push(ref);
+            }
+          }
+        } else if (!drive.filledRefs.includes(decision.actionKey)) {
           drive.filledRefs.push(decision.actionKey);
         }
         if (decision.action.kind === "type") {
