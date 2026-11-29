@@ -193,6 +193,15 @@ const MULTI_ROW_LIST =
     "5:03 AM",
   ) +
   gRow(
+    "row-darus",
+    "otp@gateway.example.test",
+    "Darus Gateway",
+    "715260 adalah kode verifikasi Darus Gateway Anda",
+    "Buka Darus Gateway",
+    gmailDateTitle(new Date(Date.now() - 3 * 60_000)),
+    "5:14 AM",
+  ) +
+  gRow(
     "row-craigslist",
     "automail@craigslist.org",
     "craigslist",
@@ -265,6 +274,9 @@ function multiRowHandler(): (url: string) => string {
       "row-calcom":
         '<div class="adn"><div class="gD">Cal.com &lt;no-reply@cal.com&gt;</div><div class="ii">Please verify your email address by clicking the button below.</div></div>',
       "row-craigslist": CRAIGSLIST_CARD,
+      // The code is only in the subject; the opened mail shows its date.
+      "row-darus":
+        '<div class="adn"><div class="gD">Darus Gateway &lt;otp@gateway.example.test&gt;</div><div class="ii">Buka Darus Gateway. Nov 28, 2026</div></div>',
     });
     const openScript = `<script>
       const cards = ${cards};
@@ -274,6 +286,7 @@ function multiRowHandler(): (url: string) => string {
         ["row-proton", "inbox/11aa22bb33cc44dd55e6"],
         ["row-calcom", "inbox/22bb33cc44dd55e6ff17"],
         ["row-craigslist", "inbox/33cc44dd55e6ff170a28"],
+        ["row-darus", "inbox/44dd55e6ff170a2839b4"],
       ]) {
         document.getElementById(id).addEventListener("click", () => {
           list.hidden = true;
@@ -376,6 +389,10 @@ describe("operate_read_inbox listing (real Chromium)", () => {
         expect(res.messages?.some((message) => message.from?.includes("craigslist.org"))).toBe(
           true,
         );
+        const darus = res.messages?.find((message) =>
+          message.from?.includes("gateway.example.test"),
+        );
+        expect(darus?.codes).toContain("715260");
         expect(res.code).toBeNull();
       } finally {
         await context.close();

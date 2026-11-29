@@ -14,8 +14,11 @@ import {
   JEV_RETRY_BUDGET_MS,
   JEV_RETRY_MAX_ATTEMPTS,
   JEV_SERVICE,
+  JEV_QUESTION_LIMIT,
   JevUnavailableError,
   askJev,
+  askJevInBatches,
+  type JevQuestion,
 } from "../jev-client.js";
 
 type UseCredentialInput = Parameters<ApiClient["useCredential"]>[0];
@@ -365,5 +368,49 @@ describe("askJev retry on transient unavailability", () => {
     });
     await expect(askJev(api, "state", QUESTIONS)).rejects.toBeInstanceOf(JevUnavailableError);
     expect(api.decide).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("askJevInBatches", () => {
+  const many = (count: number): Record<string, JevQuestion> =>
+    Object.fromEntries(
+      Array.from({ length: count }, (_, i) => [
+        `q${i + 1}`,
+        { type: "choice", instructions: `question ${i + 1}`, criteria: { a: "A", b: "B" } },
+      ]),
+    );
+
+  it("sends more than the platform limit as requests within it and merges every answer", async () => {
+    const ask = vi.fn<typeof askJev>(async (_api, _state, questions) => {
+      // The platform route refuses a larger request with 413 too_many_questions.
+      expect(Object.keys(questions).length).toBeLessThanOrEqual(JEV_QUESTION_LIMIT);
+      return {
+        attempts: 1,
+        elapsedMs: 5,
+        result: {
+          answers: Object.fromEntries(
+            Object.keys(questions).map((name) => [name, { choice: "a", confidence: 0.9 }]),
+          ),
+          usage: { input_tokens: 10, output_tokens: 1 },
+        },
+      };
+    });
+    const outcome = await askJevInBatches(ask, mockApi({}), { page: "same" }, many(25));
+    expect(ask).toHaveBeenCalledTimes(3);
+    for (const call of ask.mock.calls) expect(call[1]).toEqual({ page: "same" });
+    expect(Object.keys(outcome.result.answers).sort()).toEqual(Object.keys(many(25)).sort());
+    expect(outcome.requests).toBe(3);
+    expect(outcome.result.usage).toEqual({ input_tokens: 30, output_tokens: 3 });
+  });
+
+  it("sends a set within the limit as one request", async () => {
+    const ask = vi.fn<typeof askJev>(async () => ({
+      attempts: 1,
+      elapsedMs: 5,
+      result: { answers: {} },
+    }));
+    const outcome = await askJevInBatches(ask, mockApi({}), "state", many(JEV_QUESTION_LIMIT));
+    expect(ask).toHaveBeenCalledTimes(1);
+    expect(outcome.requests).toBe(1);
   });
 });

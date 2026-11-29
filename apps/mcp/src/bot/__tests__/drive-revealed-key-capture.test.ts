@@ -25,7 +25,9 @@ describe("revealedKeyCaptureDue", () => {
   const inlineCopy: WireRow = ["@e:copy", "b", "Copy key"];
 
   it("is due for a key Copy control inside a dialog", () => {
-    expect(revealedKeyCaptureDue([["@e:copy", "b", "Copy key|dialog=@e:dialog"]], false)).toBe(true);
+    expect(revealedKeyCaptureDue([["@e:copy", "b", "Copy key|dialog=@e:dialog"]], false)).toBe(
+      true,
+    );
   });
 
   it("is due after a recorded Copy click, regardless of the new label", () => {
@@ -228,3 +230,111 @@ it.each(["dialog", "pre"])(
   expectDriveToCaptureRelabeledCopy,
   15_000,
 );
+
+describe("a key shown as plain text with no Copy control", () => {
+  async function driveToPlainKey(pointAt: "key" | "none") {
+    const context = await browser.newContext();
+    const page = await context.newPage();
+    const url = "https://app.example.test/keys";
+    const body = `<main><h1>Dashboard</h1>
+      <button type="button" onclick="document.querySelector('#created').hidden = false; this.remove()">Create my key</button>
+      <section id="created" hidden><h2>Your new key</h2><pre>${key}</pre></section>
+      <section><h2>Invite friends</h2><code>INVITE-7Q2X</code></section></main>`;
+    await page.route("**/*", (route) => route.fulfill({ contentType: "text/html", body }));
+    await page.goto(url);
+    const started = await startHarnessProvisionSession({
+      browser: BrowserController.fromHarnessPage(page),
+      serviceUrl: url,
+      format: "compact",
+      initialObservation: "drive",
+    });
+    const pointedQuestions: Record<string, string>[] = [];
+    const answer = (keys: string[], choice: string) => {
+      const rest = keys.length > 1 ? 0.05 / (keys.length - 1) : 0;
+      return {
+        choice,
+        confidence: 0.95,
+        probabilities: Object.fromEntries(
+          keys.map((k) => [k, k === choice ? 1 - rest * (keys.length - 1) : rest]),
+        ),
+      };
+    };
+    const askJev = vi.fn<DriveDependencies["askJev"]>(async (_api, _state, questions) => {
+      const answers: Record<string, ReturnType<typeof answer>> = {};
+      const display = questions.key_display;
+      if (display?.type === "choice") {
+        pointedQuestions.push(display.criteria);
+        const keys = Object.keys(display.criteria);
+        const pick =
+          pointAt === "none"
+            ? "none"
+            : keys.find((k) => display.criteria[k]!.startsWith(`"${key.slice(0, 6)}`))!;
+        answers.key_display = answer(keys, pick);
+      }
+      for (const [name, question] of Object.entries(questions)) {
+        if (question.type !== "choice" || name === "key_display") continue;
+        const keys = Object.keys(question.criteria);
+        const created = !(await page.locator("#created").isHidden());
+        const choice =
+          name === "operation"
+            ? created
+              ? "DONE"
+              : "CLICK"
+            : name === "CLICK_target"
+              ? (keys.find((k) => /create my key/i.test(question.criteria[k]!)) ?? keys[0]!)
+              : keys[0]!;
+        answers[name] = answer(keys, choice);
+      }
+      return { attempts: 1, elapsedMs: 1, result: { answers } };
+    });
+    const persistCredentials = vi.fn(async () => STORED);
+    try {
+      const result = await runOperateDrive(
+        {
+          session_id: started.session_id,
+          goal: "Create an API key and store it in the vault",
+          max_steps: 4,
+          max_seconds: 15,
+        },
+        api,
+        { persistCredentials },
+        {
+          askJev,
+          act,
+          observe,
+          awaitVerification,
+          startSession: async () => {
+            throw new Error("existing session");
+          },
+          injectCard: async () => ({ status: "unused" }),
+        },
+      );
+      return { result, persistCredentials, pointedQuestions };
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  }
+
+  it("stores the text of the element the model points at", async () => {
+    const { result, persistCredentials, pointedQuestions } = await driveToPlainKey("key");
+    expect(persistCredentials).toHaveBeenCalledTimes(1);
+    expect(persistCredentials).toHaveBeenCalledWith(
+      expect.objectContaining({ credentials: { api_key: key } }),
+    );
+    expect(result).toMatchObject({ status: "complete", stored_credential: STORED });
+    // The model is offered every displayed value, but never a long value in full.
+    expect(pointedQuestions.length).toBeGreaterThan(0);
+    expect(
+      Object.values(pointedQuestions.at(-1)!).some((text) => text.includes("INVITE-7Q2X")),
+    ).toBe(true);
+    expect(JSON.stringify(pointedQuestions)).not.toContain(key);
+  }, 20_000);
+
+  it("stores nothing when the model points at no displayed value", async () => {
+    const { result, persistCredentials, pointedQuestions } = await driveToPlainKey("none");
+    expect(pointedQuestions.length).toBeGreaterThan(0);
+    expect(persistCredentials).not.toHaveBeenCalled();
+    expect(result.stored_credential).toBeUndefined();
+  }, 20_000);
+});

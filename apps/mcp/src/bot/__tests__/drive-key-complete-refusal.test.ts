@@ -4,7 +4,7 @@ import type { ApiClient } from "../../api-client.js";
 import { BrowserController } from "../browser.js";
 import {
   emptyDriveState,
-  isExistingCredentialMutationRow,
+  isCredentialRowControl,
   runOperateDrive,
   type DriveDependencies,
 } from "../operate-drive.js";
@@ -455,7 +455,7 @@ it.each([
     expect(snapshot).not.toBeNull();
     const button = driveRowsFromSnapshot(snapshot!).find((row) => row[1] === "b");
     expect(button).toBeDefined();
-    expect(isExistingCredentialMutationRow(button!)).toBe(guarded);
+    expect(isCredentialRowControl(button!)).toBe(guarded);
   });
 });
 
@@ -502,7 +502,9 @@ it.each(
                     ? "CLICK"
                     : name === "CLICK_target"
                       ? (keys.find((key) => question.criteria[key] === "Copy") ?? keys[0]!)
-                      : keys[0]!;
+                      : name === "credential_effect"
+                        ? "reads"
+                        : keys[0]!;
                 return [
                   [
                     name,
@@ -532,4 +534,94 @@ it.each(
     );
   },
   15_000,
+);
+
+// Token Harbor (2026-11-28): "Show plaintext key" on the new key's row opens an
+// email-verification dialog. Its words decide nothing; the model judges what
+// the press does.
+it.each([
+  { effect: "reads", dispatched: true },
+  { effect: "changes", dispatched: false },
+])(
+  "dispatches a credential-row control only when the model judges it $effect a read",
+  async ({ effect, dispatched }) => {
+    await withKeyPage(
+      `<main><h1>API keys</h1><table><tbody><tr><td>Default <code>th_••••••••3fa1</code></td>
+        <td><button type="button" onclick="document.querySelector('dialog').showModal()">Show plaintext key</button></td></tr></tbody></table>
+        <dialog aria-label="Verify your email to continue"><p>We'll email a 6-digit code.</p>
+        <button type="button" onclick="document.querySelector('output').textContent='sent'">Send code</button></dialog>
+        <output></output></main>`,
+      async (sessionId) => {
+        const page = sessionForCall(sessionId)!.browser.page!;
+        const effects: string[] = [];
+        const askJev = vi.fn<DriveDependencies["askJev"]>(async (_api, _state, questions) => {
+          const sent = (await page.locator("output").textContent()) === "sent";
+          return {
+            attempts: 1,
+            elapsedMs: 1,
+            result: {
+              answers: Object.fromEntries(
+                Object.entries(questions).flatMap(([name, question]) => {
+                  if (question.type !== "choice") return [];
+                  const keys = Object.keys(question.criteria);
+                  const dialogOpen = keys.some((key) => /Send code/.test(question.criteria[key]!));
+                  if (name === "credential_effect") effects.push(question.instructions);
+                  const choice =
+                    name === "credential_effect"
+                      ? effect
+                      : name === "operation"
+                        ? sent
+                          ? "DONE"
+                          : "CLICK"
+                        : name === "CLICK_target"
+                          ? keys.find((key) =>
+                              (dialogOpen ? /Send code/ : /Show plaintext key/).test(
+                                question.criteria[key]!,
+                              ),
+                            )!
+                          : keys[0]!;
+                  return [
+                    [
+                      name,
+                      {
+                        choice,
+                        confidence: 0.95,
+                        probabilities: Object.fromEntries(
+                          keys.map((key) => [key, key === choice ? 1 : 0]),
+                        ),
+                      },
+                    ],
+                  ];
+                }),
+              ),
+            },
+          };
+        });
+        const result = await runOperateDrive(
+          {
+            session_id: sessionId,
+            goal: "Show the new API key's plaintext value",
+            max_steps: 4,
+            max_seconds: 15,
+          },
+          api,
+          undefined,
+          dependencies(askJev),
+        );
+        expect(effects[0]).toContain("Show plaintext key");
+        if (dispatched) {
+          // The verification dialog that follows the read is the model's to drive.
+          expect(await page.locator("output").textContent()).toBe("sent");
+          expect(result.reason ?? "").not.toContain("operator decision required");
+        } else {
+          expect(result.status).toBe("stuck");
+          expect(result.reason).toContain("operator decision required before Show plaintext key");
+          expect(await page.locator("dialog").evaluate((d) => (d as HTMLDialogElement).open)).toBe(
+            false,
+          );
+        }
+      },
+    );
+  },
+  20_000,
 );

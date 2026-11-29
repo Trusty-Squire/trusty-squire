@@ -12,6 +12,7 @@ import { chromium, type Browser, type Page } from "playwright";
 import type { ApiClient } from "../../api-client.js";
 import { BrowserController } from "../browser.js";
 import {
+  JevRequestError,
   JevUnavailableError,
   askJev,
   type JevCallOutcome,
@@ -44,7 +45,6 @@ import {
   captureFrameSnapshot,
   driveRowsFromSnapshot,
   frameDynamicsSignature,
-  groupDriveCodeRows,
 } from "../drive-snapshot.js";
 import { dispatchDriveAct } from "../act/act.js";
 import { rememberDriveIdentities } from "../act/identity.js";
@@ -595,7 +595,12 @@ function choiceCriteria(question: JevQuestion | undefined): Record<string, strin
 
 function deps(ask: DriveDependencies["askJev"]): DriveDependencies {
   return {
-    askJev: ask,
+    // After an inbox read the model picks the mail's value; these fixtures each
+    // list one mail, so its first offered value is the one the page sent.
+    askJev: async (api, state, questions, signal) =>
+      "inbox_value" in questions && !("operation" in questions)
+        ? jevFromQuestions(questions)
+        : await ask(api, state, questions, signal),
     act,
     observe,
     startSession: async () => {
@@ -650,14 +655,6 @@ function refFor(started: { safe_table?: unknown }, label: string): string {
   throw new Error(`missing ${label}`);
 }
 
-function deviceCodeBoxes(start: number, end: number): string {
-  return Array.from(
-    { length: end - start },
-    (_, i) => `<input size="1" maxlength="1" required name="user-code[]"
-      aria-label="Character ${start + i + 1}" oninput="this.nextElementSibling?.focus()">`,
-  ).join("");
-}
-
 const GITHUB_DEVICE_CODE_HTML = `<style>
   .d-flex { display: flex; }
   .d-none { display: none; }
@@ -692,146 +689,135 @@ const GITHUB_DEVICE_CODE_HTML = `<style>
 </script>`;
 
 describe("operate_drive real-browser fixture", () => {
-  it.each([
-    { layout: "one group", code: "AB12-CD34", separator: null, suppliedAsFact: false },
-    { layout: "GitHub groups", code: "AB12-CD34", separator: "-", suppliedAsFact: true },
-    { layout: "GitHub groups", code: "AB12CD34", separator: "-", suppliedAsFact: true },
-    { layout: "groups with a spacer", code: "AB12CD34", separator: "", suppliedAsFact: true },
-  ])("fills all eight device-code boxes in $layout for $code", async ({
-    code,
-    separator,
-    suppliedAsFact,
-  }) => {
-    const codeEntry =
-      separator === null
-        ? deviceCodeBoxes(0, 8)
-        : `<div role="group">${deviceCodeBoxes(0, 4)}</div>
-           <span aria-hidden="true">${separator}</span>
-           <div role="group">${deviceCodeBoxes(4, 8)}</div>`;
-    const html = `<main><h1>Device activation</h1>
-      <form><p>Enter the user code displayed on your device.</p>
-        ${codeEntry}
-        <button type="submit">Continue</button>
-      </form><output></output></main>
-      <script>document.querySelector('form').onsubmit = (event) => {
-        event.preventDefault();
-        document.querySelector('output').textContent =
-          new FormData(event.target).getAll('user-code[]').join('');
-      };</script>`;
-    const { context, page, started } = await openFixture(html, "device-code.test", "drive");
-    try {
-      const ask = vi.fn<DriveDependencies["askJev"]>(async (_api, _state, questions) => {
-        expect(Object.keys(questions).length).toBeLessThanOrEqual(12);
-        if ((await page.locator("output").textContent()) === "AB12CD34") {
-          return jevChoose(questions, "DONE");
-        }
-        if (Object.keys(choiceCriteria(questions.TYPE_TEXT_target)).length === 0) {
-          return jevChoose(questions, "CLICK", /^Continue$/);
-        }
-        expect(Object.values(choiceCriteria(questions.TYPE_TEXT_target))).toHaveLength(1);
-        const values = Object.entries(questions).filter(([name]) => name.startsWith("form_value_"));
-        const result = jevChoose(questions, "TYPE_TEXT");
-        if (suppliedAsFact) {
-          expect(values).toHaveLength(0);
-          return result;
-        }
-        expect(values).toHaveLength(1);
-        const [name, question] = values[0]!;
-        const criteria = choiceCriteria(question);
-        const key = Object.keys(criteria).find((candidate) => criteria[candidate] === code)!;
-        expect(key).toBeDefined();
-        result.result.answers[name] = {
-          choice: key,
-          confidence: 0.93,
-          probabilities: peaked(Object.keys(criteria), key),
-        };
-        return result;
-      });
-      const result = await runOperateDrive(
-        {
-          session_id: started.session_id,
-          goal: `Enter the device code${suppliedAsFact ? "" : ` ${code}`}, press Continue, and finish when the code is accepted.`,
-          ...(suppliedAsFact ? { facts: { user_code: code } } : {}),
-          max_steps: 4,
-        },
-        api(),
-        undefined,
-        deps(ask),
+  it.each(["AB12-CD34", "AB12CD34"])(
+    "fills GitHub's eight device-code fields one character at a time for %s",
+    async (code) => {
+      const { context, page, started } = await openFixture(
+        GITHUB_DEVICE_CODE_HTML,
+        "github.com",
+        "drive",
+        "/login/device",
       );
-      expect(result.status).toBe("complete");
-      expect(await page.locator("output").textContent()).toBe("AB12CD34");
-      expect(result.trajectory.filter((step) => step.action === "type")).toHaveLength(1);
-    } finally {
-      await finishProvisionSession(started.session_id);
-      await context.close();
-    }
-  }, 30_000);
+      const requests: number[] = [];
+      try {
+        const ask = vi.fn<DriveDependencies["askJev"]>(async (_api, _state, questions) => {
+          // The platform route refuses more than 12 questions with 413 too_many_questions.
+          if (Object.keys(questions).length > 12) {
+            throw new JevRequestError("jev_request_failed: HTTP 413 too_many_questions", 413);
+          }
+          requests.push(Object.keys(questions).length);
+          if (!("operation" in questions)) {
+            // A later batch of the same step: answer only what it asks.
+            return jevFromQuestions(questions);
+          }
+          if ((await page.locator("output").textContent()) === "AB12-CD34") {
+            return jevChoose(questions, "DONE");
+          }
+          const fields = choiceCriteria(questions.TYPE_TEXT_target);
+          const next = Object.entries(fields)
+            .map(([key, label]) => ({ key, box: Number(/field (\d+) of 8/.exec(label)?.[1]) }))
+            .sort((a, b) => a.box - b.box)[0];
+          if (next === undefined) return jevChoose(questions, "CLICK", /^Continue$/);
+          const result = jevChoose(questions, "TYPE_TEXT");
+          result.result.answers.TYPE_TEXT_target = {
+            choice: next.key,
+            confidence: 0.93,
+            probabilities: peaked(Object.keys(fields), next.key),
+          };
+          return result;
+        });
+        // Each field's own value question lands in whichever batch carries it.
+        const valueAnswers = (questions: Record<string, JevQuestion>) => {
+          const answers: Record<
+            string,
+            { choice: string; confidence: number; probabilities: Record<string, number> }
+          > = {};
+          for (const [name, question] of Object.entries(questions)) {
+            if (!name.startsWith("form_value_") || question.type !== "choice") continue;
+            const box = Number(/field (\d+) of 8/.exec(question.instructions)?.[1]);
+            const position = [...code].map((_, i) => i).filter((i) => code[i] !== "-")[box - 1]!;
+            const key = `user_code_${position + 1}`;
+            expect(question.criteria[key]).toBe(code[position]);
+            answers[name] = {
+              choice: key,
+              confidence: 0.93,
+              probabilities: peaked(Object.keys(question.criteria), key),
+            };
+          }
+          return answers;
+        };
+        const askWithValues: DriveDependencies["askJev"] = async (
+          api,
+          state,
+          questions,
+          signal,
+        ) => {
+          const outcome = await ask(api, state, questions, signal);
+          Object.assign(outcome.result.answers, valueAnswers(questions));
+          return outcome;
+        };
+        const result = await runOperateDrive(
+          {
+            session_id: started.session_id,
+            goal: "Enter the device code, press Continue, and finish when the code is accepted.",
+            facts: { user_code: code },
+            max_steps: 12,
+          },
+          api(),
+          undefined,
+          deps(askWithValues),
+        );
+        expect(result.status).toBe("complete");
+        expect(await page.locator("output").textContent()).toBe("AB12-CD34");
+        const typed = result.trajectory.filter((step) => step.action === "type");
+        expect(typed).toHaveLength(8);
+        // Eight one-character fields ask more than 12 questions; each request stays within it.
+        expect(Math.max(...requests)).toBeLessThanOrEqual(12);
+        expect(
+          ask.mock.calls.filter(([, , questions]) => !("operation" in questions)).length,
+        ).toBeGreaterThan(0);
+      } finally {
+        await finishProvisionSession(started.session_id);
+        await context.close();
+      }
+    },
+    60_000,
+  );
 
-  it.each(["AB12-CD34", "AB12CD34"])("fills GitHub's device form for %s", async (code) => {
-    const { context, page, started } = await openFixture(
-      GITHUB_DEVICE_CODE_HTML,
-      "github.com",
-      "drive",
-      "/login/device",
-    );
+  it("asks a form with more than 12 fields in batches the platform accepts", async () => {
+    const names = Array.from({ length: 14 }, (_, i) => `Answer ${i + 1}`);
+    const html = `<main><h1>Survey</h1><form>${names
+      .map((name) => `<label>${name} <input name="a${name.slice(7)}"></label>`)
+      .join("")}<button type="submit">Send</button></form></main>`;
+    const { context, page, started } = await openFixture(html, "survey.test", "drive");
+    const sizes: number[] = [];
     try {
-      const snapshot = await captureFrameSnapshot(page, [], 0);
-      expect(snapshot).not.toBeNull();
-      const { codes, rows } = groupDriveCodeRows(snapshot!, driveRowsFromSnapshot(snapshot!));
-      const deviceRows = rows.filter((row) => row[2]?.includes("f=device_code"));
-      expect(deviceRows).toHaveLength(1);
-      expect(deviceRows[0]?.[2]).toContain("code=8");
-      expect([...codes.values()].map((refs) => refs.length)).toEqual([8]);
-
       const result = await runOperateDrive(
         {
           session_id: started.session_id,
-          goal: "Enter the device code, press Continue, and finish when the code is accepted.",
-          facts: { user_code: code },
-          max_steps: 4,
+          goal: "Answer the first survey question with the supplied reply.",
+          facts: { reply: "yes" },
+          max_steps: 1,
         },
         api(),
         undefined,
         deps(async (_api, _state, questions) => {
-          expect(Object.keys(questions).length).toBeLessThanOrEqual(12);
-          if ((await page.locator("output").textContent()) === "AB12-CD34") {
-            return jevChoose(questions, "DONE");
+          if (Object.keys(questions).length > 12) {
+            throw new JevRequestError("jev_request_failed: HTTP 413 too_many_questions", 413);
           }
-          if (Object.keys(choiceCriteria(questions.TYPE_TEXT_target)).length === 0) {
-            return jevChoose(questions, "CLICK", /^Continue$/);
-          }
+          sizes.push(Object.keys(questions).length);
+          if (!("operation" in questions)) return jevFromQuestions(questions);
           return jevChoose(questions, "TYPE_TEXT");
         }),
       );
-      expect(result.status).toBe("complete");
-      expect(await page.locator("output").textContent()).toBe("AB12-CD34");
-      expect(result.trajectory.filter((step) => step.action === "type")).toHaveLength(1);
+      expect(sizes.reduce((total, size) => total + size, 0)).toBeGreaterThan(12);
+      expect(result.status).not.toBe("jev_unavailable");
+      expect(await page.locator('input[name="a1"]').inputValue()).toBe("yes");
     } finally {
       await finishProvisionSession(started.session_id);
       await context.close();
     }
   }, 30_000);
-
-  it("keeps code groups separate across text, other controls, and form boundaries", async () => {
-    const group = `<fieldset>${deviceCodeBoxes(0, 4)}</fieldset>`;
-    const page = await browser.newPage();
-    try {
-      await page.setContent(`
-        <form>${group}<p>Enter the next code.</p>${group}</form>
-        <form>${group}<input aria-label="Account">${group}</form>
-        <form>${group}</form><span>-</span><form>${group}</form>
-        <form>${deviceCodeBoxes(0, 4)}<input type="hidden" value="next">${deviceCodeBoxes(4, 8)}</form>
-        <form>${deviceCodeBoxes(0, 4)}<input readonly value="-">${deviceCodeBoxes(4, 8)}</form>
-        <form>${deviceCodeBoxes(0, 4)}<span role="button" aria-label="Cancel"></span>${deviceCodeBoxes(4, 8)}</form>
-      `);
-      const snapshot = await captureFrameSnapshot(page, [], 0);
-      expect(snapshot).not.toBeNull();
-      const { codes } = groupDriveCodeRows(snapshot!, driveRowsFromSnapshot(snapshot!));
-      expect([...codes.values()].map((refs) => refs.length)).toEqual(Array(12).fill(4));
-    } finally {
-      await page.close();
-    }
-  });
 
   it("toggles a covered native checkbox using its associated text label", async () => {
     const html = `<style>

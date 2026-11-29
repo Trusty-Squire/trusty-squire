@@ -140,6 +140,17 @@ rewrites that control once with the four-digit year when the write was
 rejected or truncated. A separate year control uses its own maxlength: two
 digits take `exp_year_short`, anything else takes the four-digit `exp_year`.
 
+A field whose maxlength is 1 is described as such, with its position among its
+form's one-character fields. Its value choice offers the single characters of
+the supplied facts that are at most twice as long as that run of fields, keyed
+by fact and position (`user_code_3` is the third character of `user_code`), so
+the model assigns each field its character, separators included or skipped as
+the page needs. Each field is typed as its own action.
+
+A decision with more questions than the platform accepts (12) is sent as
+several requests of at most 12 questions over the same state, and their
+answers are combined.
+
 The approval a fresh card release mints carries the total the checkout page
 itself presents: the drive reads the page's last summary total — a line the
 total label opens, carrying a currency symbol or code — and signs the human's
@@ -184,6 +195,11 @@ choice validation, WAIT, SELECT option targets, snapshot evaluate, and drive
 rules prose are adapted from browser-use/jev-ultrafast (MIT).
 The model's INBOX rule prefers listed controls that send, request, or enter a
 verification code or link before reading mail.
+After an inbox read, the model chooses which listed mail's code or link the
+step needs (links are shown as host and path), or none, in which case the
+drive keeps polling. A chosen code is typed into the field the model chose for
+an emailed code; when it named none, the code becomes the fact
+`verification_code` for the next decision. A chosen link is opened.
 After the inbox poll window expires with no matching mail, that miss remains
 in the outcome trail and suppresses the emailed-code question while it is the latest outcome
 on that page. A later action or a different page makes the question eligible
@@ -421,11 +437,12 @@ The drive considers up to 250 candidates and caps each decision batch at 128
 total choice criteria, including operation and goal-value choices. The allocator
 first reserves all operation and email-code choices, plus a minimum share for
 each remaining question (including a usable goal-value choice alongside `none`
-when available). It then prioritizes form-value and goal-value choices and their
-eligible text targets before distributing the remaining budget in question order.
-Long click lists therefore yield space to supplied values and the fields that
-can receive them; value choices can still be truncated if those shares exhaust
-the budget. Truncation is disclosed in the question instructions; retained
+when available). It then prioritizes form-value choices and their eligible text
+targets before distributing the remaining budget in question order. Long click
+lists therefore yield space to supplied values and the fields that can receive
+them; value choices can still be truncated if those shares exhaust the budget.
+Phrases cut from the goal get no such priority, so a long goal beside a
+free-text field cannot crowd out the page's own controls. Truncation is disclosed in the question instructions; retained
 dropdown choices with omitted siblings carry `options_elided` in planner state.
 Omitted choices cannot be selected in that batch. Regression coverage lives in
 [`drive-fact-budget.test.ts`](../apps/mcp/src/bot/__tests__/drive-fact-budget.test.ts).
@@ -637,13 +654,17 @@ inferred `already_closed`. Clients should feature-detect the output schema in
 
 ## Credential capture and retrieval
 
-Before dispatching a drive click or select, the drive hands back `stuck` for
-controls marked `credential=1`, except Copy/reveal buttons, links, and menu
-items. The marker comes from the nearest table row or list item (including
-ARIA equivalents) with a visible inline code element or readonly field.
-This structural check applies regardless of the mutation control's label. A
-DOM dialog control following a recorded credential-row mutation click on the
-same page path is also refused, with the same Copy/reveal exception. Native confirmations use that same recorded-click
+Before dispatching a drive click on a control marked `credential=1`, the drive
+asks the model what pressing it does: only reveal, show, or copy the value, or
+change the credential (delete, revoke, rotate, regenerate, disable, edit, or
+unclear). It dispatches the click only when the model judges it a read at
+confidence of at least 0.6; otherwise it hands back `stuck` without
+dispatching. A select in such a row is always handed back. The control's
+words decide nothing. The marker comes from the nearest table row or list item (including
+ARIA equivalents) with a visible inline code element or readonly field. A
+confirmed Copy source passes without the question. A DOM dialog control
+following a recorded credential-row click on the same page path that the model
+did not judge a read goes through the same check. Native confirmations use that same recorded-click
 provenance to offer a human handoff and require confidence of at least 0.6
 for an automatic accept or dismiss; dialog wording alone does not classify
 them as credential mutations. Other rows, including new-key creation controls
@@ -655,11 +676,9 @@ Credential capture uses the selected source. `operate_extract` without
 that click writes to the clipboard as `api_key`. It can also use a Copy
 control beside a displayed value on a key page. For an inline Copy, the
 clipboard must match the adjacent value. A Copy label that explicitly names a
-key takes precedence over a generic Copy label. Copy controls support
-localized labels such as Indonesian `Salin`. If Copy yields no usable key,
-extraction accepts a single distinct visible value directly associated with an
-API key label, including values shown in `<pre>`, `<code>`, or plain text.
-When no such source yields a value, extraction returns an `error` asking
+key takes precedence over a generic Copy label. Ambiguous sources require
+explicit capture. Copy controls support localized labels such as Indonesian
+`Salin`. When no Copy yields a value, extraction returns an `error` asking
 the agent to read the page with `operate_observe` and point
 `capture` at the key. A targeted `capture` (selector, role, or the clipboard
 after an `operate_click`) stores the pointed value as is. The one exception on
@@ -688,9 +707,17 @@ dispatched Copy click rearms capture even when that page state was already
 attempted.
 
 DONE also attempts extraction and requires successful storage if a credential
-is extracted. It refuses completion when a visible credential cannot be
-captured or an extracted credential cannot be stored. Supply `store`, or use
-`operate_extract` with an explicit capture source to resolve the handoff.
+is extracted. With a destination set, each drive decision also asks the model
+which displayed text, if any, is the complete value of the key the goal asks to
+store, and DONE asks the same when no Copy source yields a value. The question
+offers the page's visible unbroken text values (read-only field values
+included, values in a dialog first) as short previews, never a long value in
+full, and the model may answer none. When the model points at one confidently,
+the drive re-reads that element and stores its text through the same store
+path; a decision that stores it completes. It refuses
+completion when a visible credential cannot be captured or an extracted
+credential cannot be stored. Supply `store`, or use `operate_extract` with an
+explicit capture source to resolve the handoff.
 
 `operate_click` and `operate_extract` accept an optional `capture` field:
 

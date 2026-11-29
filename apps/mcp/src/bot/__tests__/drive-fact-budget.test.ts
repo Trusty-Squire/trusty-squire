@@ -401,3 +401,56 @@ describe("drive budget keeps supplied facts beside a long checkbox list", () => 
     }
   });
 });
+
+describe("drive budget keeps the page's controls beside a long goal", () => {
+  // Perch (2026-11-28): a chat search box beside the plan buttons turned the long goal
+  // into 116 phrase choices, leaving the model one click choice, the first
+  // button on the page: a paid banner.
+  it("offers every button even when a long goal could fill a free-text box", () => {
+    const longGoal = Array.from(
+      { length: 6 },
+      (_, index) =>
+        `Step ${index + 1}: use the existing account, confirm the plan shown is the free Starter plan, and never start a purchase, upgrade or paid trial.`,
+    ).join(" ");
+    const buttons = [
+      "Unlimited DeepSeek",
+      ...Array.from({ length: 30 }, (_, index) => `Conversation ${index + 1}`),
+      "Continue on the free Starter plan",
+    ];
+    const rows: WireRow[] = [
+      ["@e:search", "t", "Search chats|f=search|ph=Search chats"],
+      ...buttons.map((label, index): WireRow => [`@e:b${index}`, "b", label]),
+    ];
+    const sets = driveTargetSets(
+      rows,
+      {},
+      false,
+      [],
+      "https://chat.example.test/",
+      new Map(),
+      (text) => text,
+      [],
+      {
+        goal: longGoal,
+      },
+    );
+    const questions = buildDriveQuestions(
+      rows,
+      {},
+      longGoal,
+      false,
+      [],
+      "https://chat.example.test/",
+      new Map(),
+      sets,
+    );
+    const total = Object.values(questions).reduce(
+      (n, question) => n + (question.type === "choice" ? Object.keys(question.criteria).length : 0),
+      0,
+    );
+    expect(total).toBeLessThanOrEqual(DRIVE_MAX_CRITERIA);
+    expect(Object.values(choiceCriteria(questions.CLICK_target))).toEqual(
+      expect.arrayContaining(buttons),
+    );
+  });
+});

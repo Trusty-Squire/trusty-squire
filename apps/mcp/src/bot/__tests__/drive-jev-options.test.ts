@@ -12,7 +12,7 @@ import {
   emailCodeCandidates,
   emptyDriveState,
   isCredentialMutationConfirmRow,
-  isExistingCredentialMutationRow,
+  isCredentialRowControl,
   isSubmitLikeRow,
   pageHasUntriedPendingAction,
   recordUndeliveredDecision,
@@ -608,37 +608,26 @@ describe("credential changes are caught by structure", () => {
   it.each(["Cabut key", "Ganti key", "Ganti", "任意"])(
     "refuses an existing credential row's %s control",
     (label) => {
-      expect(isExistingCredentialMutationRow(["@e:x", "b", `${label}|credential=1`])).toBe(true);
-      expect(isExistingCredentialMutationRow(["@e:x", "s", `${label}|credential=1`])).toBe(true);
-      expect(isExistingCredentialMutationRow(["@e:x", "b", label])).toBe(false);
+      expect(isCredentialRowControl(["@e:x", "b", `${label}|credential=1`])).toBe(true);
+      expect(isCredentialRowControl(["@e:x", "s", `${label}|credential=1`])).toBe(true);
+      expect(isCredentialRowControl(["@e:x", "b", label])).toBe(false);
     },
   );
 
-  it("leaves creation, workspace menus and just-shown key presentation available", () => {
+  it("leaves controls outside credential rows available, whatever their words", () => {
     for (const label of ["Create key", "Buat API Key", "Ganti workspace", "Salin", "Reveal key"]) {
-      expect(isExistingCredentialMutationRow(["@e:x", "b", label])).toBe(false);
+      expect(isCredentialRowControl(["@e:x", "b", label])).toBe(false);
     }
   });
 
-  it.each(["b", "button", "l", "link", "m", "menuitem"])(
-    "allows credential reads through the %s role without creation history",
+  it.each(["b", "button", "l", "link", "m", "menuitem", "s"])(
+    "leaves a %s in a credential row to the model's judgment, whatever its words",
     (role) => {
-      for (const label of ["Copy", "Reveal key"]) {
-        const row: WireRow = ["@e:read", role, `${label}|credential=1|dialog=@e:dialog`];
-        expect(isExistingCredentialMutationRow(row)).toBe(false);
-        expect(isCredentialMutationConfirmRow(row, url, { url, credentialRow: true })).toBe(false);
-      }
-      for (const label of ["Cabut key", "Ganti key", "Ganti"]) {
-        expect(isExistingCredentialMutationRow(["@e:rotate", role, `${label}|credential=1`])).toBe(
-          true,
-        );
+      for (const label of ["Copy", "Reveal key", "Show plaintext key", "Cabut key", "Ganti"]) {
+        expect(isCredentialRowControl(["@e:x", role, `${label}|credential=1`])).toBe(true);
       }
     },
   );
-
-  it("does not treat a dropdown named Copy as a read action", () => {
-    expect(isExistingCredentialMutationRow(["@e:select", "s", "Copy|credential=1"])).toBe(true);
-  });
 
   it("guards a following dialog regardless of the confirmation's words", () => {
     const pressed = { url, credentialRow: true };

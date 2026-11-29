@@ -180,7 +180,8 @@ function toInboxMessage(message: OpenedMailMessage, row: MailResultRow): InboxMe
     subject: row.subject,
     received_at: message.dateTitle ?? row.dateTitle,
     body,
-    codes: extractInboxCodes(message.text),
+    // A code can sit only in the subject line ("715260 is your code").
+    codes: extractInboxCodes(`${row.subject ?? ""}\n${message.text}`),
     links: message.links.filter((link) => link.url.length > 0),
   };
 }
