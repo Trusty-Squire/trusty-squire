@@ -8,6 +8,7 @@
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
+import { validateHeaderName } from "node:http";
 import type { FastifyInstance } from "fastify";
 import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/session.js";
@@ -24,12 +25,13 @@ interface Harness {
 }
 
 // Records the substituted request the executor saw (server-side only).
-const seen: Array<{ url: string; auth: string | undefined }> = [];
+const seen: Array<{ url: string; auth: string | undefined; headers: Record<string, string> }> = [];
 function fakeExecutor(): HttpProxyExecutor {
   return new HttpProxyExecutor({
     lookup: async () => ({ address: "203.0.113.9", family: 4 }),
     dispatch: async (input) => {
-      seen.push({ url: input.url.toString(), auth: input.headers.authorization });
+      for (const name of Object.keys(input.headers)) validateHeaderName(name);
+      seen.push({ url: input.url.toString(), auth: input.headers.authorization, headers: input.headers });
       return {
         status: 200,
         headers: { "content-type": "application/json" },
@@ -151,6 +153,41 @@ describe("POST /v1/vault/use", () => {
     expect(seen[0]!.auth).toBe("Bearer sk-the-real-secret");
     // The agent's response body does NOT contain the secret.
     expect(body.response.body).not.toContain("sk-the-real-secret");
+  });
+
+  it("unwraps quoted HTTP header names supplied by an agent", async () => {
+    const account = await h.deps.accountStore.createAccount("u@example.test", "U");
+    const cookie = await webCookie(h.deps, account.id);
+    const token = await agentToken(h.deps, account.id);
+    const reference = await storeCred(h, cookie, "GitHub");
+
+    const res = await h.server.inject({
+      method: "POST",
+      url: "/v1/vault/use",
+      headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+      payload: {
+        reference,
+        http: {
+          method: "GET",
+          url: "https://api.github.com/rate_limit",
+          headers: {
+            '"User-Agent"': "beeline",
+            "Content-Type": "application/json",
+            '"content-type"': "text/plain",
+            '"authorization"': "Bearer ${SECRET}",
+          },
+        },
+      },
+    });
+    expect(res.statusCode).toBe(200);
+    expect(res.json().response.status).toBe(200);
+    expect(seen[0]!.headers).toMatchObject({
+      "User-Agent": "beeline",
+      "Content-Type": "application/json",
+      authorization: "Bearer sk-the-real-secret",
+    });
+    expect(seen[0]!.headers).not.toHaveProperty("content-type");
+    expect(res.body).not.toContain("sk-the-real-secret");
   });
 
   it("HARD-REJECTS an off-allowlist host with 403 (no upstream dispatch)", async () => {
