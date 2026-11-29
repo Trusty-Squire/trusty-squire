@@ -1429,21 +1429,27 @@ export async function detectSessionProviders(
 export async function detectGoogleAccountEmail(
   browser: BrowserController,
   expectedGoogleAccountEmail?: string,
+  options: { requireSessionCookie?: boolean; timeoutMs?: number } = {},
 ): Promise<string | null> {
-  if (browser.context === null) return null;
+  const context = browser.context;
+  if (context === null) return null;
   let identityPage: Page | null = null;
   try {
+    const identityUrl = new URL("https://myaccount.google.com/");
+    if (options.requireSessionCookie === true) {
+      const cookies = await context.cookies(identityUrl.href);
+      if (!sessionProvidersFromCookies(cookies).includes("google")) return null;
+    }
     // Deliberately unregistered: this identity probe (and its popups) must
     // never become the session's working page.
-    identityPage = await browser.context.newPage();
-    const identityUrl = new URL("https://myaccount.google.com/");
+    identityPage = await context.newPage();
     const expectedEmail = expectedGoogleAccountEmail?.trim();
     if (expectedEmail !== undefined && expectedEmail.length > 0) {
       identityUrl.searchParams.set("authuser", expectedEmail);
     }
     await identityPage.goto(identityUrl.href, {
       waitUntil: "domcontentloaded",
-      timeout: 20_000,
+      timeout: options.timeoutMs ?? 20_000,
     });
     if (!googleAccountPageIsSignedIn(identityPage.url())) return null;
     const identityTokens = await identityPage

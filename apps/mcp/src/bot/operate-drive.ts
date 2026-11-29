@@ -47,6 +47,7 @@ import type { OAuthProviderId } from "./oauth-providers.js";
 import {
   OAuthAwaitingHumanError,
   OAuthCallerDeadlineError,
+  detectGoogleAccountEmail,
   oauthActionDeadline,
   oauthActionRemainingMs,
   withinOAuthCallerDeadline,
@@ -198,6 +199,7 @@ export type InjectCardFn = (
 export const DRIVE_CONFIDENCE_THRESHOLD = 0.6;
 export const DRIVE_DEFAULT_MAX_STEPS = 60;
 export const DRIVE_DEFAULT_MAX_SECONDS = 45;
+const DRIVE_IDENTITY_LOOKUP_MS = 5_000;
 export const DRIVE_HISTORY_CAP = 20;
 export const DRIVE_MAX_JEV_CALLS = 120;
 export const DRIVE_MAX_CANDIDATES = 250;
@@ -5957,9 +5959,6 @@ export async function runOperateDrive(
   }
 
   const facts = mergeFacts(session.drive?.facts ?? {}, args.facts);
-  // The connected account is the default signup identity. Explicit caller or
-  // retained facts still name the identity the drive was asked to use.
-  if (facts.email === undefined && session.userEmail) facts.email = session.userEmail;
   const drive = session.drive ?? emptyDriveState(args.goal, facts);
   if (!Array.isArray(drive.filledRefs)) drive.filledRefs = [];
   if (!Array.isArray(drive.expiryShortWrittenRefs)) drive.expiryShortWrittenRefs = [];
@@ -6102,6 +6101,20 @@ async function driveLoop(input: {
       jevCalls: drive.jevCalls,
       reason: "Operator reported the drive blocked and is taking over from this observation",
     });
+  }
+  if (drive.facts.email === undefined) {
+    // Read identity from the session's broker-owned context before the first
+    // decision. The provider gates still run at the actions that need them.
+    const timeoutMs = Math.min(DRIVE_IDENTITY_LOOKUP_MS, remainingMs());
+    const email =
+      session.userEmail ??
+      (timeoutMs > 0 && context?.signal?.aborted !== true
+        ? await detectGoogleAccountEmail(session.browser, undefined, {
+            requireSessionCookie: true,
+            timeoutMs,
+          })
+        : null);
+    if (email) drive.facts.email = email;
   }
   const includePaymentAtStart = drive.facts.card_ref !== undefined;
   const firstSnap = await snapshotDriveSession(
