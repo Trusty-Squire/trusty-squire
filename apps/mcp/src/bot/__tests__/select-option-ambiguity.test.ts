@@ -87,6 +87,8 @@ describe("select — native <option> resolution", () => {
       // Nothing moved — the refusal is not a partial commit.
       expect(await valueOf(page, "#country")).toBe("GQ");
       expect(await page.locator("#country").getAttribute("data-ts-touched")).toBeNull();
+      const els = await ctrl.extractInteractiveElements();
+      expect(els.find((e) => e.id === "country")?.interactedThisRun).toBe(false);
     } finally {
       await page.close();
     }
@@ -97,6 +99,9 @@ describe("select — native <option> resolution", () => {
     try {
       await ctrl.select(selectTarget("#country"), "Guinea-Bissau");
       expect(await valueOf(page, "#country")).toBe("GW");
+      expect(await page.locator("#country").getAttribute("data-ts-touched")).toBeNull();
+      const els = await ctrl.extractInteractiveElements();
+      expect(els.find((e) => e.id === "country")?.interactedThisRun).toBe(true);
     } finally {
       await page.close();
     }
@@ -156,9 +161,7 @@ describe("select — combobox option resolution", () => {
       <button id="trigger" role="combobox" aria-haspopup="listbox" aria-expanded="false">Framework</button>
       <ul id="list" role="listbox" hidden>
         ${options
-          .map(
-            (o) => `<li role="option" tabindex="-1" onclick="commit('${o}')">${o}</li>`,
-          )
+          .map((o) => `<li role="option" tabindex="-1" onclick="commit('${o}')">${o}</li>`)
           .join("")}
       </ul>
       <div id="out">none</div>

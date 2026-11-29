@@ -56,8 +56,9 @@ asserts the properties that are
    from both the current value and the no-matcher default is passed to
    `selectOption`; the committed value is read back off the DOM node and
    compared against an independently re-derived expectation of the matcher
-   contract (case-insensitive substring, first match wins). The
-   `data-ts-touched` marker is asserted too.
+   contract (case-insensitive substring, first match wins). In-run
+   `interactedThisRun` tracking is asserted too, with zero `data-ts-touched`
+   DOM attribute mutation.
 3. **Phone-country native driving and refusal.** Real supported native
    phone-country selects are driven through `setPhoneCountry` and their
    committed value is verified. Custom-trigger captures without a supported
