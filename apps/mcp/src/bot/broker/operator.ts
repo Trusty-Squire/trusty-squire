@@ -49,6 +49,7 @@ const commandSchema = z
         apiBaseUrl: z.string().min(1),
       })
       .optional(),
+    deliverCredentials: z.literal(true).optional(),
   })
   .strict();
 // The tool's own input schema stays the single validator (exactly as before
@@ -319,7 +320,16 @@ export class OperatorBroker implements BrokerTransportPort {
                 )
               : undefined;
           },
-          invoke: async (name, commandArgs, signal, commandId, prepared, callAccount, caller) => {
+          invoke: async (
+            name,
+            commandArgs,
+            signal,
+            commandId,
+            prepared,
+            callAccount,
+            caller,
+            deliverCredentials,
+          ) => {
             if (!session.browser.isConnected())
               throw new BrokerRefusal(
                 "browser_lost",
@@ -338,6 +348,7 @@ export class OperatorBroker implements BrokerTransportPort {
               await command.handler(translated, commandApi, {
                 signal,
                 ...(notifyUser ? { notifyUser } : {}),
+                ...(deliverCredentials === true ? { deliverCredentials: true } : {}),
               });
             const execute = async () =>
               prepared === undefined
@@ -469,6 +480,7 @@ export class OperatorBroker implements BrokerTransportPort {
         args,
         requestSignal,
         input.account,
+        input.deliverCredentials === true,
       );
       if (result instanceof DeliveredPreDispatchFailure)
         return { preDispatchFailure: { error: result.error, dispatch: "not_dispatched" } };

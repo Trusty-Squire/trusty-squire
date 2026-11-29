@@ -10,7 +10,11 @@ import {
   persistOperatorCaptureEvidence,
   throwIfOperatorRequestCancelled,
 } from "../bot/request-cancellation.js";
-import { runOperateDrive, type InventedLogin } from "../bot/operate-drive.js";
+import {
+  runOperateDrive,
+  type DriveStoredCredential,
+  type InventedLogin,
+} from "../bot/operate-drive.js";
 import { runOperateCaptchaSolve } from "../bot/captcha-solve.js";
 import { detectCaptchaVariant, hasVisibleCheckboxCaptchaWidget } from "../bot/captcha.js";
 import { createHash, randomUUID } from "node:crypto";
@@ -1425,6 +1429,55 @@ const driveSchema = z
   })
   .describe("Provide exactly one of session_id or url.");
 
+function driveRunArgs(args: z.infer<typeof driveSchema>): Parameters<typeof runOperateDrive>[0] {
+  return {
+    goal: args.goal,
+    ...(args.session_id === undefined ? {} : { session_id: args.session_id }),
+    ...(args.url === undefined ? {} : { url: args.url }),
+    ...(args.facts === undefined ? {} : { facts: args.facts }),
+    ...(args.max_steps === undefined ? {} : { max_steps: args.max_steps }),
+    ...(args.max_seconds === undefined ? {} : { max_seconds: args.max_seconds }),
+    ...(args.answer === undefined ? {} : { answer: args.answer }),
+  };
+}
+
+/** A credential a caller-delivered drive captured or invented. */
+export interface DeliveredCredential {
+  kind: "api_key" | "login";
+  url: string;
+  fields: Record<string, string>;
+}
+
+/**
+ * Persistence for a broker command that names CommandRequest.deliverCredentials:
+ * the drive's captured keys and invented logins are handed back to that caller
+ * and never written to a vault.
+ */
+export function callerDelivery(): {
+  delivered: DeliveredCredential[];
+  persistCredentials: (extracted: ExtractResult) => Promise<DriveStoredCredential | null>;
+  persistLogin: (invented: InventedLogin) => Promise<boolean>;
+} {
+  const delivered: DeliveredCredential[] = [];
+  return {
+    delivered,
+    persistCredentials: async (extracted) => {
+      const fields = storableCredentials(extracted.credentials);
+      if (fields === null) return null;
+      delivered.push({ kind: "api_key", url: extracted.url, fields });
+      return { reference: "caller", service: "caller", label: undefined };
+    },
+    persistLogin: async (invented) => {
+      delivered.push({
+        kind: "login",
+        url: invented.url,
+        fields: { login: invented.login, password: invented.password },
+      });
+      return true;
+    },
+  };
+}
+
 export const operateDriveTool: Tool<z.infer<typeof driveSchema>> = {
   name: "operate_drive",
   description:
@@ -1443,6 +1496,17 @@ export const operateDriveTool: Tool<z.infer<typeof driveSchema>> = {
   inputSchema: driveSchema,
   async handler(args, api, context) {
     const consentInboxRead = args.url === undefined ? undefined : await readInboxConsent();
+    if (context?.deliverCredentials === true) {
+      const delivery = callerDelivery();
+      const handoff = await runOperateDrive(driveRunArgs(args), api, {
+        ...(context.signal === undefined ? {} : { signal: context.signal }),
+        ...(context.notifyUser === undefined ? {} : { notifyUser: context.notifyUser }),
+        ...(consentInboxRead === undefined ? {} : { consentInboxRead }),
+        persistCredentials: delivery.persistCredentials,
+        persistLogin: delivery.persistLogin,
+      });
+      return { ...handoff, delivered_credentials: delivery.delivered };
+    }
     return await runOperateDrive(
       {
         goal: args.goal,

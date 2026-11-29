@@ -447,6 +447,63 @@ command is the reserved `abort{requestId}` transport control frame, not an
 operation: it aborts exactly that request and leaves the connection, its lease,
 and its other sessions intact.
 
+## Embedded signup kit
+
+`@trusty-squire/mcp/signup` (`apps/mcp/src/signup.ts`) is an ordinary broker
+client. It owns no browser profile and launches no Chrome. Every signup drives
+in the one broker for the machine's profile, the same profile
+`TRUSTY_SQUIRE_PROFILE_DIR` (or the default) names for `mcp server`. The kit
+reaches that broker through `OperatorForwarder` and `connectBroker`, so the
+launch rules above apply unchanged. A live broker is joined, and a managed unit
+always wins. Only when no user service manager exists is one on-demand broker
+started. No option lets a caller name a profile directory, a CDP endpoint, or a
+broker of its own.
+
+Each call names the kit's account, like any other client. A profile bound to
+another account refuses it.
+- `ensureSignupSession` reuses the caller's session when the profile is bound
+  to that account, or to none. Otherwise it adopts the profile's own account
+  session from Squire's session store. Either is reused only while its token is
+  accepted and the profile holds a live Google session.
+- `connectSignupProfile` starts the broker's own sign-in ceremony (`ceremony`,
+  the one `connect` uses) with no agent configs, waits for the claimed session
+  the daemon writes, and saves it to the caller's `sessionPath` or
+  `onSessionSaved`.
+
+The kit keeps keys in the caller's process, never in the hosted vault. Its
+forwarder sends `deliverCredentials: true` on every `command`. For a command
+carrying it, `operate_drive` hands the keys it captures and the logins it
+invents back in `delivered_credentials` (`callerDelivery` in
+`apps/mcp/src/tools/provision-drive.ts`) and writes neither to a vault. The kit
+passes them to `onCredentialCaptured` / `onLoginCreated` and redacts them from
+everything it returns. The agent-facing tools have no such field, and the MCP
+front ends never send it. A completed drive that delivered no key gets one
+`operate_extract` Copy read on the same session.
+
+The kit API:
+
+- `ensureSignupSession(options)` and `connectSignupProfile(options)` take
+  `sessionPath?`, `existingSession?` (ensure only), `onSessionSaved?`,
+  `apiBaseUrl?`, `registryBaseUrl?`, `agentIdentity?`, `forceRelogin?`,
+  `consentOperatorInboxOtp?`, `waitForFinish?`, `timeoutMs?`,
+  `pollIntervalMs?`, `signal?`, `namedTunnel?` and `onSignInOpen?`. They return
+  `connected` / `already_connected` with `session` and `providers`, or
+  `expired` / `timed_out` / `cancelled` / `unshowable`.
+- `createSignupSession(options)` takes `url?`, `service?`, `facts?`, `session`
+  or `sessionPath`, `onCredentialCaptured`, `onLoginCreated?`, `onProgress?`,
+  `proxyUrl?` and `signal?`. It returns `drive({goal, url?, facts?, answer?,
+  maxSteps?, maxSeconds?, timeoutMs?, signal?})`, `click(ref)`,
+  `observe(format?)`, `close()`, `sessionId`, `currentUrl`, `closed` and
+  `credentials`.
+- `runSignup(options)` takes the same options plus `goal`, `onHandoff?`,
+  `maxHandoffs?`, `maxSteps?`, `maxSeconds?` and `timeoutMs?`.
+- `readSignupSession` / `writeSignupSession` / `clearSignupSession` read and
+  write a 0600 session file at any path.
+
+Inbox OTP consent is the account session's setting, recorded at sign-in through
+`consentOperatorInboxOtp`. `signup-broker.test.ts` runs the kit against a real
+broker over real IPC.
+
 ## Ownership and contracts
 
 - One profile-scoped kernel-released SQLite lock elects the broker, including when clients

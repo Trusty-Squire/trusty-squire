@@ -44,7 +44,8 @@ export const ceremonyFinalizePlanSchema = z
     // The non-interactive path lets the wizard's stored choices win; an
     // interactive connect just asked the person, so its answers stand.
     applyServerPrefs: z.boolean(),
-    agentConfigs: z.array(agentConfigPlanSchema).min(1),
+    // Empty for the embedded signup kit's ceremony, which configures no host agent.
+    agentConfigs: z.array(agentConfigPlanSchema),
     twoCaptchaKey: z.string().min(1).optional(),
   })
   .strict();

@@ -108,6 +108,14 @@ export interface CommandRequest {
    * write, a card release) names the account here, at the call.
    */
   account?: BrokerAccount;
+  /**
+   * The embedded signup kit's own wire client keeps keys in its own vault:
+   * credentials a drive captures and logins it invents return to this caller
+   * in the result (`delivered_credentials`) and are never written to a vault.
+   * The agent-facing tools have no such field, and the MCP front ends never
+   * send it.
+   */
+  deliverCredentials?: true;
 }
 export interface CommandResult {
   result?: unknown;

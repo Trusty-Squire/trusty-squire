@@ -23,6 +23,8 @@ export interface BrokerSessionPort {
     prepared?: unknown,
     account?: BrokerAccount,
     caller?: BrokerPrincipal,
+    /** See CommandRequest.deliverCredentials. */
+    deliverCredentials?: boolean,
   ): Promise<unknown>;
   /** True only after owned tabs and pending outcome custody are resolved. */
   close(reason?: "finish" | "disconnect" | "expiry"): Promise<boolean>;
@@ -134,6 +136,7 @@ export class BrokerAuthority {
     args: Record<string, unknown>,
     requestSignal?: AbortSignal,
     account?: BrokerAccount,
+    deliverCredentials = false,
   ): Promise<unknown> {
     const actor = this.resolve(principal, sessionId);
     if (["operate_observe", "operate_screenshot"].includes(name) && actor.pending > 0)
@@ -162,7 +165,16 @@ export class BrokerAuthority {
     actor.pending += 1;
     const invokePrepared = async (prepared: unknown): Promise<unknown> => {
       if (signal.aborted) throw new BrokerRefusal("cancelled", "Command fenced before dispatch");
-      return await actor.port.invoke(name, args, signal, requestId, prepared, account, principal);
+      return await actor.port.invoke(
+        name,
+        args,
+        signal,
+        requestId,
+        prepared,
+        account,
+        principal,
+        deliverCredentials,
+      );
     };
     const result =
       preparation === undefined

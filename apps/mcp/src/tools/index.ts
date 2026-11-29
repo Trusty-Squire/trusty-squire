@@ -51,6 +51,8 @@ export interface ToolContext {
   signal?: AbortSignal;
   /** Broker-only startup hint: a direct drive owns its first perception. */
   initialObservation?: "drive";
+  /** Broker-only: see CommandRequest.deliverCredentials. */
+  deliverCredentials?: boolean;
 }
 
 // Re-exported for convenience; defined in its own module to avoid a

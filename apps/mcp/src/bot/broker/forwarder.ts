@@ -84,7 +84,9 @@ export class OperatorForwarder {
   private readonly refusedStarts = new Map<string, Record<string, unknown>>();
   constructor(
     private readonly path: string,
-    private readonly guard: SessionGuard,
+    private readonly guard: Pick<SessionGuard, "bind">,
+    /** The embedded signup kit's own client: see CommandRequest.deliverCredentials. */
+    private readonly options: { deliverCredentials?: true } = {},
   ) {}
   private connect(): Promise<BrokerClient> {
     if (this.connection === undefined) {
@@ -307,6 +309,7 @@ export class OperatorForwarder {
         name,
         args,
         ...(account === undefined ? {} : { account }),
+        ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
       };
       const rawReply = await dispatch("command", { ...commandRequest });
       if (!isRecord(rawReply))
