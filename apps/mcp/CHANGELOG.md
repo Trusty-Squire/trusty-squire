@@ -1,7 +1,8 @@
 # Changelog — @trusty-squire/mcp
 
-## 1.3.0-rc.1 (2026-11-29)
+## 1.2.2-rc.1 (2026-11-29)
 
+- Seed `operate_drive` with the signed-in Google account email from the broker's connected browser profile before its first decision when no explicit or retained email fact is supplied (#1214).
 - Route the embedded signup kit (`@trusty-squire/mcp/signup`) through the machine's single broker instead of launching app-owned browser profiles, removing app-owned profile and session-store options (`profileDir`, `cdpEndpoint`, `allowDefaultProfile`, `allowDefaultSessionStore`, isolation helpers, `captureSource`, `humanize`, and in-process runtime hooks), reusing the broker's sign-in ceremony, and returning `delivered_credentials` directly to the kit caller without vaulting (#1212).
 - Replace page-wording and site-shaped drive rules with model-driven decisions for key capture (including asking for the shown key on every store step so revealed keys like Token Harbor's complete cleanly), batched code-box questions over the 12-question limit, subject-line OTP codes and current-time context when picking inbox values (fixing Darus), credential-row read clicks, and keeping goal phrases from crowding out page controls (Perch option budget) (#1210).
 - Join GitHub device codes across hidden dashes and adjacent device-code groups (#1207, #1208).
