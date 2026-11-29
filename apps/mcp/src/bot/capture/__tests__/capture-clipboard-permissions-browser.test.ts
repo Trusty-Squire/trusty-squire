@@ -539,4 +539,110 @@ describe("Plan 3A — failure fixtures (bounded completion, zero vault entry)", 
     // Only the test's own write of destinationSecret occurred; zero restore of priorUserClipboard.
     expect(destWritesSubcase2).toEqual([destinationSecret]);
   });
+
+  it("captures a new page's Copy modal on the first extract after an earlier page's Copy click", async () => {
+    const key1 = "plan3a_first_page_key_Aa1Bb2Cc3Dd4Ee5Ff6Gg7Hh8Ii9";
+    const key2 = "plan3a_second_page_key_Zz9Yy8Xx7Ww6Vv5Uu4Tt3Ss2Rr1";
+    const key3 = "plan3a_cross_origin_key_Mm5Nn6Pp7Qq8Rr9Ss0Tt1Uu2Vv";
+
+    originA.setHandler((req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      if (req.url === "/keys1") {
+        res.end(`<!doctype html>
+          <div role="dialog" aria-label="API key created">
+            <h2>API key created</h2>
+            <button type="button" id="copy-1" aria-label="Copy API key">Copy</button>
+          </div>
+          <script>
+            document.getElementById('copy-1').addEventListener('click', () =>
+              navigator.clipboard.writeText(${JSON.stringify(key1)}));
+          </script>`);
+        return;
+      }
+      res.end(`<!doctype html>
+        <div role="dialog" aria-label="API key created">
+          <h2>API key created</h2>
+          <button type="button" id="copy-2" aria-label="Copy API key">Copy</button>
+        </div>
+        <script>
+          document.getElementById('copy-2').addEventListener('click', () =>
+            navigator.clipboard.writeText(${JSON.stringify(key2)}));
+        </script>`);
+    });
+
+    originB.setHandler((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+        <div role="dialog" aria-label="API key created">
+          <h2>API key created</h2>
+          <button type="button" id="copy-3" aria-label="Copy API key">Copy</button>
+        </div>
+        <script>
+          document.getElementById('copy-3').addEventListener('click', () =>
+            navigator.clipboard.writeText(${JSON.stringify(key3)}));
+        </script>`);
+    });
+
+    // 1. Click Copy via copySourceClick on /keys1, then navigate same-origin to /keys2.
+    await activePage.goto(`${originA.origin}/keys1`);
+    await activePage.evaluate(() => {
+      (
+        window as Window & { __tsDriveRegistry?: { nodes: Map<string, Element | null> } }
+      ).__tsDriveRegistry = {
+        nodes: new Map([["copy1", document.getElementById("copy-1")]]),
+      };
+    });
+    expect(await copySourceClick(activePage, "copy1")).toBe("source");
+    await activePage.locator("#copy-1").click();
+
+    await activePage.goto(`${originA.origin}/keys2`);
+    const firstSameOrigin = await extractCredentials("fixture-session");
+    expect(firstSameOrigin.credentials).toEqual({ api_key: key2 });
+
+    // 2. Click Copy via copySourceClick on Origin A /keys1, then navigate cross-origin to Origin B.
+    await activePage.goto(`${originA.origin}/keys1`);
+    await activePage.evaluate(() => {
+      (
+        window as Window & { __tsDriveRegistry?: { nodes: Map<string, Element | null> } }
+      ).__tsDriveRegistry = {
+        nodes: new Map([["copy1", document.getElementById("copy-1")]]),
+      };
+    });
+    expect(await copySourceClick(activePage, "copy1")).toBe("source");
+    await activePage.locator("#copy-1").click();
+
+    await activePage.goto(`${originB.origin}/keys3`);
+    expect(await queryPermissionState(activePage, "clipboard-read")).toBe("prompt");
+    const firstCrossOrigin = await extractCredentials("fixture-session");
+    expect(firstCrossOrigin.credentials).toEqual({ api_key: key3 });
+    expect(await queryPermissionState(activePage, "clipboard-read")).toBe("granted");
+  });
+
+  it("restores prior clipboard text when a post-click read fails while still on the same document", async () => {
+    const priorClipboard = "prior-user-clipboard-restored-on-same-doc-timeout";
+    originB.setHandler((_req, res) => {
+      res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+      res.end(`<!doctype html>
+        <div role="dialog" aria-label="API key created">
+          <h2>API key created</h2>
+          <button type="button" id="noop-copy" aria-label="Copy API key">Copy</button>
+        </div>`);
+    });
+
+    await activePage.goto(`${originB.origin}/keys`);
+    await ensureCaptureClipboardPermission(activePage);
+    await activePage.evaluate((value) => navigator.clipboard.writeText(value), priorClipboard);
+
+    const originalRead = activeController.readClipboardResult.bind(activeController);
+    let calls = 0;
+    vi.spyOn(activeController, "readClipboardResult").mockImplementation(async (target, opts) => {
+      calls += 1;
+      if (calls === 1) return await originalRead(target, opts);
+      return { ok: false, reason: "timeout" };
+    });
+
+    const extracted = await extractCredentials("fixture-session");
+    expect(extracted.credentials).toEqual({});
+    expect(await activePage.evaluate(() => navigator.clipboard.readText())).toBe(priorClipboard);
+  });
 });

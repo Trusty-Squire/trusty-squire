@@ -1234,6 +1234,15 @@ async function copyCredentialFromDialog(
     )
     .catch(() => null);
   if (dispatchInfo !== null) {
+    const perm = await ensureCaptureClipboardPermission(page, doc);
+    if (!perm.granted) {
+      await page
+        .evaluate(() => {
+          delete (window as CopySourceWindow).__tsPendingCopyElement;
+        })
+        .catch(() => undefined);
+      return null;
+    }
     const deadline = Date.now() + COPY_DISPATCH_SETTLE_BUDGET_MS;
     try {
       for (;;) {
@@ -1318,12 +1327,12 @@ async function copyFromSource(
   // Never continue or restore clipboard onto a navigated destination document.
   if (!(await verifyCaptureDocument(page, doc))) return null;
   let copied: string | null = null;
-  let abortedUnsafeToRestore = false;
+  let documentChanged = false;
   if (!clickFailed) {
     const deadline = Date.now() + COPY_SOURCE_SETTLE_BUDGET_MS;
     for (;;) {
       if (!(await verifyCaptureDocument(page, doc))) {
-        abortedUnsafeToRestore = true;
+        documentChanged = true;
         break;
       }
       const remainingMs = Math.max(50, deadline - Date.now());
@@ -1334,7 +1343,13 @@ async function copyFromSource(
         timeoutMs: Math.min(1_000, remainingMs),
       });
       if (!read.ok) {
-        abortedUnsafeToRestore = true;
+        if (
+          read.reason === "document_changed" ||
+          read.reason === "origin_changed" ||
+          read.reason === "page_closed"
+        ) {
+          documentChanged = true;
+        }
         break;
       }
       const candidate = read.text.trim();
@@ -1346,7 +1361,7 @@ async function copyFromSource(
         if (await verifyCaptureDocument(page, doc)) {
           copied = candidate;
         } else {
-          abortedUnsafeToRestore = true;
+          documentChanged = true;
         }
         break;
       }
@@ -1363,10 +1378,10 @@ async function copyFromSource(
   }
   if (copied === null) {
     // Leave the clipboard as the initiating document found it when this
-    // control wrote nothing, ONLY while the exact initiating document still
-    // matches and remains focused.
+    // control wrote nothing or a same-page post-click read failed, ONLY while
+    // the exact initiating document still matches and remains focused.
     if (
-      !abortedUnsafeToRestore &&
+      !documentChanged &&
       cleared &&
       before.length > 0 &&
       (await verifyCaptureDocument(page, doc))
@@ -1397,25 +1412,31 @@ export async function extractCredentials(sessionId: string): Promise<ExtractResu
   let activeDoc: CaptureDocumentBinding | null = null;
   if (page !== undefined) {
     const pending = pendingCopyDispatches.get(page);
+    let abortedSameDocument = false;
     if (pending !== undefined) {
       pendingCopyDispatches.delete(page);
-      // If a pending copySourceClick navigated to a new document, abort
-      // immediately without granting clipboard permissions on the destination.
-      if (pending.baselineOk && (await verifyCaptureDocument(page, pending.binding))) {
-        const perm = await ensureCaptureClipboardPermission(page, pending.binding);
-        if (perm.granted) {
-          activeDoc = pending.binding;
-          copied = await copyCredentialFromDialog(page, browser, pending.binding);
+      if (await verifyCaptureDocument(page, pending.binding)) {
+        if (!pending.baselineOk) {
+          abortedSameDocument = true;
+        } else {
+          const perm = await ensureCaptureClipboardPermission(page, pending.binding);
+          if (perm.granted) {
+            activeDoc = pending.binding;
+            copied = await copyCredentialFromDialog(page, browser, pending.binding);
+          } else {
+            abortedSameDocument = true;
+          }
         }
       }
-    } else {
+      // If the page navigated away from pending.binding, discard the stale
+      // record and let the current document run its own capture flow (only
+      // granting permissions when the current document actually has a Copy source).
+    }
+    if (activeDoc === null && !abortedSameDocument) {
       const doc = await mintCaptureDocumentToken(page);
       if (doc !== null) {
-        const perm = await ensureCaptureClipboardPermission(page, doc);
-        if (perm.granted) {
-          activeDoc = doc;
-          copied = await copyCredentialFromDialog(page, browser, doc);
-        }
+        activeDoc = doc;
+        copied = await copyCredentialFromDialog(page, browser, doc);
       }
     }
     if (copied !== null && (activeDoc === null || !(await verifyCaptureDocument(page, activeDoc)))) {
