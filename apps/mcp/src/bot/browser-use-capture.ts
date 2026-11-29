@@ -124,6 +124,35 @@ interface Layout {
   inputValue?: string;
   checked?: boolean;
 }
+const STANDARD_CLICK_LISTENER_TYPES = new Set([
+  "click",
+  "mousedown",
+  "mouseup",
+  "pointerdown",
+  "pointerup",
+]);
+const CUSTOM_EXTRA_LISTENER_TYPES = new Set(["keydown", "keyup"]);
+export const DEFAULT_MAX_LISTENER_MATCHES = 500;
+
+export interface BrowserUseListenerScanStatus {
+  complete: boolean;
+  truncated: boolean;
+  failed: boolean;
+  retained: number;
+  total: number;
+  cap: number;
+  errors: Array<{
+    framePath: string | null;
+    url: string;
+    message: string;
+  }>;
+}
+
+export interface CaptureBrowserUseDOMOptions {
+  /** Maximum deduplicated listener-bearing elements retained per CDP session. */
+  maxListenerMatches?: number;
+}
+
 export interface BrowserUseCapture {
   root: BrowserUseNode;
   elements: InteractiveElement[];
@@ -135,12 +164,27 @@ export interface BrowserUseCapture {
   /** Closed-shadow/iframe/frame-set structural signature (delta change hash). */
   dynamics: string;
   omissions: Array<{
-    kind: "frame_binding_failed" | "frame_accessibility_failed" | "frame_attach_failed";
+    kind:
+      | "frame_binding_failed"
+      | "frame_accessibility_failed"
+      | "frame_attach_failed"
+      | "listener_scan_truncated"
+      | "listener_scan_failed";
     framePath: string | null;
     url: string;
     /** Identity of the iframe element that was not read, when resolvable. */
     source?: { src: string | null; id: string | null; name: string | null; title: string | null };
+    /** Structured coverage details when listener discovery was truncated or errored. */
+    listenerScan?: {
+      status: "truncated" | "failed";
+      retained: number;
+      total?: number;
+      cap?: number;
+      error?: string;
+    };
   }>;
+  /** Structured listener discovery status so truncated/failed scans differ from empty results. */
+  listenerScan?: BrowserUseListenerScanStatus;
 }
 const rect = (v: number[] | undefined): DOMBounds | null =>
   v && v.length >= 4 ? { x: v[0]!, y: v[1]!, width: v[2]!, height: v[3]! } : null;
@@ -226,21 +270,43 @@ export function pairFrameChildren<T extends { url(): string }>(
   return paired;
 }
 
-type FrameOmission = BrowserUseCapture["omissions"][number];
+type BrowserUseOmission = BrowserUseCapture["omissions"][number];
+type FrameOmissionKind =
+  | "frame_binding_failed"
+  | "frame_accessibility_failed"
+  | "frame_attach_failed";
 
 /** The one definition of "which iframe element this omission is about". */
-const iframeSource = (n: BrowserUseNode): NonNullable<FrameOmission["source"]> => ({
+const iframeSource = (n: BrowserUseNode): NonNullable<BrowserUseOmission["source"]> => ({
   src: n.attributes.src ?? null,
   id: n.attributes.id ?? null,
   name: n.attributes.name ?? null,
   title: n.attributes.title ?? null,
 });
 
-const frameFailureReason: Record<FrameOmission["kind"], string> = {
+const frameFailureReason: Record<FrameOmissionKind, string> = {
   frame_binding_failed: "binding failed",
   frame_accessibility_failed: "accessibility failed",
   frame_attach_failed: "attach failed",
 };
+
+function rawAttr(raw: RawNode, name: string): string | undefined {
+  const attrs = raw.attributes;
+  if (!attrs) return undefined;
+  for (let i = 0; i + 1 < attrs.length; i += 2) {
+    if (attrs[i] === name) return attrs[i + 1];
+  }
+  return undefined;
+}
+
+function hasRawAttr(raw: RawNode, name: string): boolean {
+  const attrs = raw.attributes;
+  if (!attrs) return false;
+  for (let i = 0; i + 1 < attrs.length; i += 2) {
+    if (attrs[i] === name) return true;
+  }
+  return false;
+}
 
 /**
  * Row text replacing "(scroll)" on a frame that produced an omission. Such a
@@ -251,7 +317,7 @@ const frameFailureReason: Record<FrameOmission["kind"], string> = {
  * tree regardless of binding, so its content is visible (and serialized)
  * while being unusable, and claiming it was "not read" there would be false.
  */
-const unreadFrameMarker = (kind: FrameOmission["kind"], contentInTree: boolean): string =>
+const unreadFrameMarker = (kind: FrameOmissionKind, contentInTree: boolean): string =>
   `frame content ${contentInTree ? "not actionable" : "not read"} — ${frameFailureReason[kind]}`;
 
 /** Capture the three canonical Chrome trees. No page mutation and no Python runtime. */
@@ -259,15 +325,29 @@ export async function captureBrowserUseDOM(
   page: Page,
   existing: readonly InteractiveElement[],
   framePath: (frame: Frame) => string | null,
+  options?: CaptureBrowserUseDOMOptions,
 ): Promise<BrowserUseCapture> {
   const nodeElements = new Map<string, InteractiveElement>();
   const actionProxyNodeIds = new Map<string, string>();
   const omissions: BrowserUseCapture["omissions"] = [];
+  const maxListenerMatches = Math.max(
+    1,
+    Math.floor(options?.maxListenerMatches ?? DEFAULT_MAX_LISTENER_MATCHES),
+  );
+  const listenerScan: BrowserUseListenerScanStatus = {
+    complete: true,
+    truncated: false,
+    failed: false,
+    retained: 0,
+    total: 0,
+    cap: maxListenerMatches,
+    errors: [],
+  };
   // Rows whose frame produced an omission. The marker is decided only once the
   // whole tree exists: a same-process frame's document is pierced into the tree
   // regardless of binding, and an unbound out-of-process frame can still be
   // attached afterwards — in both cases its content WAS read.
-  const unreadFrameRows: Array<{ node: BrowserUseNode; kind: FrameOmission["kind"] }> = [];
+  const unreadFrameRows: Array<{ node: BrowserUseNode; kind: FrameOmissionKind }> = [];
   const renderedNodes = new Map<string, boolean>();
   const frameViews = new Map<Frame, { width: number; height: number; x: number; y: number }>();
   const viewMetadata = new Map<
@@ -361,7 +441,7 @@ export async function captureBrowserUseDOM(
       }
       return false;
     };
-    const unboundOmissions = new Map<string, (typeof omissions)[number]>();
+    const unboundOmissions = new Map<string, BrowserUseOmission & { kind: FrameOmissionKind }>();
     // A CDP frame we could not pair has no known Playwright counterpart, so it
     // is attributed by its own CDP identity alone. Naming one by sibling index
     // would re-commit the index-alignment error pairFrameChildren exists to
@@ -435,15 +515,7 @@ export async function captureBrowserUseDOM(
     const baseUris = new Map<Frame, string>();
     const baseTargets = new Map<Frame, string>();
     const formOwners = new Map<number, number | null>();
-    const mainWorldContexts = new Map<string, number>();
-    client.on(
-      "Runtime.executionContextCreated",
-      (event: { context: { id: number; auxData?: { frameId?: string; isDefault?: boolean } } }) => {
-        const { frameId, isDefault } = event.context.auxData ?? {};
-        if (frameId && isDefault) mainWorldContexts.set(frameId, event.context.id);
-      },
-    );
-    await client.send("Runtime.enable");
+    const rootFrameId = frameIds[0];
     for (const frameId of frameIds) {
       const frame = frameById.get(frameId);
       if (!frame) continue;
@@ -471,7 +543,6 @@ export async function captureBrowserUseDOM(
       }
       const candidates = inventory.filter((e) => (e.framePath ?? null) === path);
       const frameBindings = new Map<number, InteractiveElement>();
-      const frameListeners = new Set<number>();
       const validitySelections = new Map<number, string>();
       const valueStateSelections = new Map<number, { empty: boolean; valid: boolean | null }>();
       let formAssociated = new Set<string>();
@@ -594,75 +665,7 @@ export async function captureBrowserUseDOM(
               }),
             );
         }
-        try {
-          const listenerTargets = await client.send("Runtime.evaluate", {
-            expression: `(() => { const roots=[document], priority=[], fallback=[], limit=100,getShadowRoot=Object.getOwnPropertyDescriptor(Element.prototype,'shadowRoot')?.get; for(let i=0;i<roots.length;i++) for(const el of roots[i].querySelectorAll('*')) { const shadowRoot=getShadowRoot?.call(el); if(shadowRoot) roots.push(shadowRoot); if(!el.localName.includes('-')) continue; const r=el.getBoundingClientRect(), s=getComputedStyle(el), visible=r.width>1&&r.height>1&&r.bottom>0&&r.right>0&&r.top<innerHeight&&r.left<innerWidth&&s.display!=='none'&&s.visibility!=='hidden'&&Number(s.opacity)>0; const role=el.getAttribute('role')||''; const likely=visible&&(/(?:quick-add|add-to-cart|product-form|buy|cart)/.test(el.localName)||el.closest("form,[class*='product'],[id*='product'],[class*='price'],[id*='price']")!==null||['button','link','checkbox','radio','combobox','textbox','menuitem','option','tab'].includes(role)||el.hasAttribute('command')||el.hasAttribute('commandfor')||el.hasAttribute('popovertarget')); const targets=likely?priority:fallback; if(targets.length<limit) targets.push(el); } return [...priority,...fallback].slice(0,limit); })()`,
-            contextId: context.executionContextId,
-            objectGroup: "ts-observation",
-          });
-          if (listenerTargets.result.objectId) {
-            const props = await client.send("Runtime.getProperties", {
-              objectId: listenerTargets.result.objectId,
-              ownProperties: true,
-            });
-            const indexed = props.result.filter((p) => /^\d+$/.test(p.name) && p.value?.objectId);
-            for (let i = 0; i < indexed.length; i += 8) {
-              const batches = await Promise.all(
-                indexed.slice(i, i + 8).map((p) =>
-                  client.send("DOMDebugger.getEventListeners", {
-                    objectId: p.value!.objectId!,
-                    depth: 0,
-                    pierce: true,
-                  }),
-                ),
-              );
-              for (const events of batches)
-                for (const listener of events.listeners)
-                  if (
-                    listener.backendNodeId !== undefined &&
-                    [
-                      "click",
-                      "mousedown",
-                      "mouseup",
-                      "pointerdown",
-                      "pointerup",
-                      "keydown",
-                      "keyup",
-                    ].includes(listener.type)
-                  )
-                    frameListeners.add(listener.backendNodeId);
-            }
-          }
-        } catch {}
-        try {
-          const mainWorldContextId = mainWorldContexts.get(frameId);
-          if (mainWorldContextId !== undefined) {
-            const clickObjects = await client.send("Runtime.evaluate", {
-              expression: `(() => { if(typeof getEventListeners!=='function')return null; const roots=[document],found=[],getShadowRoot=Object.getOwnPropertyDescriptor(Element.prototype,'shadowRoot')?.get; let count=0; for(let i=0;i<roots.length;i++) for(const el of roots[i].querySelectorAll('*')) { const shadowRoot=getShadowRoot?.call(el); if(shadowRoot)roots.push(shadowRoot); if(++count>10000)return null; if(el.localName.includes('-'))continue; const l=getEventListeners(el); if(l.click||l.mousedown||l.mouseup||l.pointerdown||l.pointerup){found.push(el);if(found.length>100)return null;} } return found;})()`,
-              contextId: mainWorldContextId,
-              includeCommandLineAPI: true,
-              objectGroup: "ts-observation",
-            });
-            if (clickObjects.result.objectId) {
-              const props = await client.send("Runtime.getProperties", {
-                objectId: clickObjects.result.objectId,
-                ownProperties: true,
-              });
-              const indexed = props.result.filter((p) => /^\d+$/.test(p.name) && p.value?.objectId);
-              for (let i = 0; i < indexed.length; i += 8)
-                await Promise.all(
-                  indexed.slice(i, i + 8).map(async (p) => {
-                    const d = await client.send("DOM.describeNode", {
-                      objectId: p.value!.objectId!,
-                    });
-                    frameListeners.add(d.node.backendNodeId);
-                  }),
-                );
-            }
-          }
-        } catch {}
         for (const [backendNodeId, element] of frameBindings) bindings.set(backendNodeId, element);
-        for (const backendNodeId of frameListeners) listeners.add(backendNodeId);
       } catch {
         const failed = frameById.get(frameId);
         const omission = {
@@ -673,6 +676,180 @@ export async function captureBrowserUseDOM(
         omissions.push(omission);
         unboundOmissions.set(frameId, omission);
         forgetFrame(frameId);
+      }
+    }
+    // Discover main-world click/pointer listeners (plus keydown/keyup on custom
+    // elements) via DOM.resolveNode(dom.root.backendNodeId) +
+    // DOMDebugger.getEventListeners({ depth: -1, pierce: true }).
+    // Resolving dom.root via DOM.resolveNode binds the document handle in its
+    // own main-world context without enabling the CDP Runtime domain (avoiding
+    // both the Runtime.enable serialization trap and the Chrome 148 renderer
+    // crash triggered when passing an isolated-world objectId to pierced
+    // DOMDebugger.getEventListeners).
+    if (rootFrameId !== undefined && !isFrameUnbound(owningFrame)) {
+      const rootFramePath = framePathById.get(rootFrameId) ?? null;
+      const recordListenerFailure = (message: string): void => {
+        listenerScan.complete = false;
+        listenerScan.failed = true;
+        listenerScan.errors.push({
+          framePath: rootFramePath,
+          url: owningFrame.url(),
+          message,
+        });
+        omissions.push({
+          kind: "listener_scan_failed",
+          framePath: rootFramePath,
+          url: owningFrame.url(),
+          listenerScan: {
+            status: "failed",
+            retained: 0,
+            error: message,
+          },
+        });
+      };
+      let rootDocObjectId: string | undefined;
+      try {
+        // Omit objectGroup so Chrome does not wrap and serialize handler /
+        // originalHandler RemoteObjects (and their source text) for every
+        // listener on the page; backendNodeId is still returned directly.
+        const resolvedRoot = await client.send("DOM.resolveNode", {
+          backendNodeId: dom.root.backendNodeId,
+        });
+        rootDocObjectId = resolvedRoot.object.objectId;
+        if (rootDocObjectId === undefined) {
+          recordListenerFailure("Root document handle unavailable for listener scan");
+        } else {
+          const events = await client.send("DOMDebugger.getEventListeners", {
+            objectId: rootDocObjectId,
+            depth: -1,
+            pierce: true,
+          });
+          interface IndexedDomNode {
+            raw: RawNode;
+            frame: Frame | null;
+            domOrder: number;
+            inInertOrHiddenSubtree: boolean;
+          }
+          const indexedDomNodes = new Map<number, IndexedDomNode>();
+          let domOrder = 0;
+          const indexDom = (raw: RawNode, frame: Frame | null, ancestorInactive: boolean): void => {
+            const layout = layouts.get(raw.backendNodeId);
+            const selfInactive =
+              ancestorInactive ||
+              hasRawAttr(raw, "inert") ||
+              hasRawAttr(raw, "hidden") ||
+              rawAttr(raw, "aria-hidden") === "true" ||
+              layout?.styles.display === "none" ||
+              layout?.styles.visibility === "hidden" ||
+              layout?.styles.visibility === "collapse" ||
+              Number(layout?.styles.opacity ?? "1") <= 0;
+            indexedDomNodes.set(raw.backendNodeId, {
+              raw,
+              frame,
+              domOrder: domOrder++,
+              inInertOrHiddenSubtree: selfInactive,
+            });
+            for (const child of raw.children ?? []) indexDom(child, frame, selfInactive);
+            for (const shadow of raw.shadowRoots ?? []) indexDom(shadow, frame, selfInactive);
+            if (raw.contentDocument) {
+              const contentFrame = raw.frameId ? (frameById.get(raw.frameId) ?? null) : null;
+              indexDom(raw.contentDocument, contentFrame, selfInactive);
+            }
+          };
+          indexDom(dom.root, owningFrame, false);
+
+          const matchedNodes = new Map<number, IndexedDomNode>();
+          for (const listener of events.listeners) {
+            const backendNodeId = listener.backendNodeId;
+            if (backendNodeId === undefined || matchedNodes.has(backendNodeId)) continue;
+            const entry = indexedDomNodes.get(backendNodeId);
+            if (!entry || entry.raw.nodeType !== 1) continue;
+            if (entry.frame === null || isFrameUnbound(entry.frame)) continue;
+            const tag = entry.raw.nodeName.toLowerCase();
+            if (tag === "html" || tag === "body") continue;
+            const isCustom = tag.includes("-");
+            if (
+              !STANDARD_CLICK_LISTENER_TYPES.has(listener.type) &&
+              !(isCustom && CUSTOM_EXTRA_LISTENER_TYPES.has(listener.type))
+            )
+              continue;
+            matchedNodes.set(backendNodeId, entry);
+          }
+
+          const totalMatched = matchedNodes.size;
+          listenerScan.total += totalMatched;
+          if (totalMatched <= maxListenerMatches) {
+            for (const backendNodeId of matchedNodes.keys()) listeners.add(backendNodeId);
+            listenerScan.retained += totalMatched;
+          } else {
+            // Prioritize visible/actionable controls over hidden/inert nodes so
+            // late-in-DOM visible buttons are never starved when hitting the cap.
+            const tier0: Array<{ id: number; order: number }> = [];
+            const tier1: Array<{ id: number; order: number }> = [];
+            const tier2: Array<{ id: number; order: number }> = [];
+            for (const [backendNodeId, entry] of matchedNodes) {
+              const raw = entry.raw;
+              const disabled =
+                hasRawAttr(raw, "disabled") || rawAttr(raw, "aria-disabled") === "true";
+              const layout = layouts.get(backendNodeId);
+              const rendered =
+                !entry.inInertOrHiddenSubtree &&
+                !!layout?.bounds &&
+                layout.bounds.width > 1 &&
+                layout.bounds.height > 1;
+              const view = entry.frame === null ? undefined : frameViews.get(entry.frame);
+              const inViewport =
+                rendered &&
+                (!view ||
+                  (layout!.bounds!.x - view.x < view.width &&
+                    layout!.bounds!.x + layout!.bounds!.width > view.x &&
+                    layout!.bounds!.y - view.y < view.height &&
+                    layout!.bounds!.y + layout!.bounds!.height > view.y));
+              const axNode = axs.get(backendNodeId);
+              const axOperable =
+                axNode !== undefined &&
+                axNode.ignored !== true &&
+                !(axNode.properties ?? []).some((p) => p.name === "hidden" && p.value?.value) &&
+                (axNode.properties ?? []).some(
+                  (p) =>
+                    (p.name === "focusable" || p.name === "disabled") && p.value?.value === true,
+                );
+              const item = { id: backendNodeId, order: entry.domOrder };
+              if (!disabled && !hasRawAttr(raw, "inert") && (inViewport || axOperable))
+                tier0.push(item);
+              else if (!disabled && rendered) tier1.push(item);
+              else tier2.push(item);
+            }
+            const byOrder = (a: { order: number }, b: { order: number }) => a.order - b.order;
+            tier0.sort(byOrder);
+            tier1.sort(byOrder);
+            tier2.sort(byOrder);
+            const kept = [...tier0, ...tier1, ...tier2].slice(0, maxListenerMatches);
+            for (const item of kept) listeners.add(item.id);
+            listenerScan.retained += kept.length;
+            listenerScan.complete = false;
+            listenerScan.truncated = true;
+            omissions.push({
+              kind: "listener_scan_truncated",
+              framePath: rootFramePath,
+              url: owningFrame.url(),
+              listenerScan: {
+                status: "truncated",
+                retained: kept.length,
+                total: totalMatched,
+                cap: maxListenerMatches,
+              },
+            });
+          }
+        }
+      } catch (error) {
+        recordListenerFailure(error instanceof Error ? error.message : String(error));
+      } finally {
+        if (rootDocObjectId !== undefined) {
+          await client
+            .send("Runtime.releaseObject", { objectId: rootDocObjectId })
+            .catch(() => undefined);
+        }
       }
     }
     const liveBackendNodeIds = new Set<number>();
@@ -866,15 +1043,20 @@ export async function captureBrowserUseDOM(
       selectorsById.set(id, selector);
       const childList = raw.children ?? [];
       const shadowIds = new Set(raw.shadowRoots?.map((s) => s.nodeId));
-      n.children = childList
-        .filter((c) => !shadowIds.has(c.nodeId))
-        .map((c) => {
-          const siblings = childList.filter((s) => s.nodeName === c.nodeName);
-          const part =
-            c.nodeType === 1
-              ? `${c.nodeName.toLowerCase()}${siblings.length > 1 ? `:nth-of-type(${siblings.indexOf(c) + 1})` : ""}`
-              : "";
-          return build(
+      const tagTotals = new Map<string, number>();
+      for (const s of childList) tagTotals.set(s.nodeName, (tagTotals.get(s.nodeName) ?? 0) + 1);
+      const tagIndices = new Map<string, number>();
+      const builtChildren: BrowserUseNode[] = [];
+      for (const c of childList) {
+        const index = (tagIndices.get(c.nodeName) ?? 0) + 1;
+        tagIndices.set(c.nodeName, index);
+        if (shadowIds.has(c.nodeId)) continue;
+        const part =
+          c.nodeType === 1
+            ? `${c.nodeName.toLowerCase()}${(tagTotals.get(c.nodeName) ?? 0) > 1 ? `:nth-of-type(${index})` : ""}`
+            : "";
+        builtChildren.push(
+          build(
             c,
             chain,
             n,
@@ -882,8 +1064,10 @@ export async function captureBrowserUseDOM(
               ? (selector ? selector + (selector.endsWith("=") ? "" : " > ") : "") + part
               : selector,
             frame,
-          );
-        });
+          ),
+        );
+      }
+      n.children = builtChildren;
       for (const shadow of raw.shadowRoots ?? [])
         n.children.push(build(shadow, chain, n, selector + " >> css=", frame));
       if (raw.contentDocument) {
@@ -1709,6 +1893,7 @@ export async function captureBrowserUseDOM(
       moreBelow: moreBelow || scroll.below,
       dynamics,
       omissions,
+      listenerScan,
     };
   } finally {
     await Promise.all(sessions.map((s) => s.detach().catch(() => undefined)));
