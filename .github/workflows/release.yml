@@ -383,6 +383,29 @@ jobs:
           # without a token-based .npmrc auth line.
           registry-url: https://registry.npmjs.org
 
+      # Re-check npm inside publish so GitHub's "Re-run failed jobs" (which
+      # reuses stale verify outputs from before the initial upload) still
+      # enters finalize-only mode instead of trying to publish a second time.
+      - name: Check whether npm already serves this version
+        id: publish_npm_check
+        env:
+          V: ${{ needs.verify.outputs.version }}
+          VERIFY_NPM_HAS: ${{ needs.verify.outputs.npm_has }}
+        run: |
+          set -euo pipefail
+          if [[ "$VERIFY_NPM_HAS" == "true" ]]; then
+            echo "npm_has=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::verify already observed @trusty-squire/mcp@$V on npm — skipping npm build/publish (finalize-only mode)."
+            exit 0
+          fi
+          NPM_FOUND=$(npm view "@trusty-squire/mcp@$V" version 2>/dev/null || echo "")
+          if [[ "$NPM_FOUND" == "$V" ]]; then
+            echo "npm_has=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::@trusty-squire/mcp@$V is already live on npm — skipping npm build/publish (finalize-only mode)."
+          else
+            echo "npm_has=false" >> "$GITHUB_OUTPUT"
+          fi
+
       # Install ONLY mcp's dep tree (mcp + transitive workspace deps), not
       # the entire monorepo. A full `pnpm install` creates ~4M symlinks
       # across apps/web + its Next.js node_modules, which
@@ -390,11 +413,11 @@ jobs:
       # install (NOT disk space — `df -h` shows 100GB free; it's inodes,
       # which `df -i` would show exhausted).
       - name: Install (mcp dep tree only)
-        if: needs.verify.outputs.npm_has != 'true'
+        if: needs.verify.outputs.npm_has != 'true' && steps.publish_npm_check.outputs.npm_has != 'true'
         run: pnpm install --frozen-lockfile --filter '@trusty-squire/mcp...'
 
       - name: Build mcp's workspace deps
-        if: needs.verify.outputs.npm_has != 'true'
+        if: needs.verify.outputs.npm_has != 'true' && steps.publish_npm_check.outputs.npm_has != 'true'
         # Build ONLY what mcp depends on. A full `pnpm -r build` pulls in
         # apps/web (Next.js) which rebuilds @prisma/client in parallel.
         # Keep in sync with apps/mcp/package.json workspace deps.
@@ -407,7 +430,7 @@ jobs:
       # package.json at runtime, so rewriting before the build is enough for the
       # shipped server to report the stable version too.
       - name: Apply promoted stable version
-        if: needs.verify.outputs.npm_has != 'true' && needs.verify.outputs.is_promotion == 'true'
+        if: needs.verify.outputs.npm_has != 'true' && steps.publish_npm_check.outputs.npm_has != 'true' && needs.verify.outputs.is_promotion == 'true'
         working-directory: apps/mcp
         env:
           V: ${{ needs.verify.outputs.version }}
@@ -433,7 +456,7 @@ jobs:
       # `npm run build` will be a no-op. The 0.6.14 release shipped with
       # an outdated dist/install/cli.js for exactly this reason.
       - name: Clean + rebuild MCP package (publish prerequisite)
-        if: needs.verify.outputs.npm_has != 'true'
+        if: needs.verify.outputs.npm_has != 'true' && steps.publish_npm_check.outputs.npm_has != 'true'
         working-directory: apps/mcp
         run: |
           rm -rf dist tsconfig.build.tsbuildinfo
@@ -451,7 +474,7 @@ jobs:
       # rewritten tarball with npm so the npm CLI performs OIDC authentication
       # and provenance generation without an npm token.
       - name: Ensure npm supports OIDC trusted publishing
-        if: needs.verify.outputs.npm_has != 'true'
+        if: needs.verify.outputs.npm_has != 'true' && steps.publish_npm_check.outputs.npm_has != 'true'
         run: |
           set -euo pipefail
           NPM_VERSION="$(npm --version)"
@@ -463,7 +486,7 @@ jobs:
             }
           ' "$NPM_VERSION"
       - name: Publish to npm
-        if: needs.verify.outputs.npm_has != 'true'
+        if: needs.verify.outputs.npm_has != 'true' && steps.publish_npm_check.outputs.npm_has != 'true'
         run: |
           set -euo pipefail
           PACK_DIR="$(mktemp -d)"

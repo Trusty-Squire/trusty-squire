@@ -71,16 +71,31 @@ for sid in ("fast_path", "read"):
     with open(os.path.join(scripts_dir, f"{sid}.sh"), "w", encoding="utf-8") as out:
         out.write(v_steps_by_id[sid]["run"])
 
-# 3. publish setup ordering: pnpm/action-setup must stay unconditional before setup-node (cache: pnpm)
+# 3. publish setup ordering: pnpm/action-setup must stay unconditional before setup-node (cache: pnpm),
+#    followed by unconditional publish_npm_check before any build/publish step
 p_steps = publish["steps"]
 pnpm_idx = next((i for i, s in enumerate(p_steps) if str(s.get("uses", "")).startswith("pnpm/action-setup@")), None)
 node_idx = next((i for i, s in enumerate(p_steps) if str(s.get("uses", "")).startswith("actions/setup-node@")), None)
+npm_check_idx = next((i for i, s in enumerate(p_steps) if s.get("id") == "publish_npm_check"), None)
+install_idx = next((i for i, s in enumerate(p_steps) if s.get("name") == "Install (mcp dep tree only)"), None)
 assert pnpm_idx is not None and node_idx is not None, "Expected pnpm/action-setup and actions/setup-node in publish"
 assert pnpm_idx < node_idx, "pnpm/action-setup must precede actions/setup-node"
 assert "if" not in p_steps[pnpm_idx], f"pnpm/action-setup must be unconditional, got if={p_steps[pnpm_idx].get('if')!r}"
 assert "if" not in p_steps[node_idx], f"actions/setup-node must be unconditional, got if={p_steps[node_idx].get('if')!r}"
+assert npm_check_idx is not None, "Missing publish step id=publish_npm_check"
+assert install_idx is not None, "Missing publish step Install (mcp dep tree only)"
+assert node_idx < npm_check_idx < install_idx, (
+    f"Expected publish_npm_check between setup-node ({node_idx}) and install ({install_idx}), got {npm_check_idx}"
+)
+assert "if" not in p_steps[npm_check_idx], (
+    f"publish_npm_check must be unconditional, got if={p_steps[npm_check_idx].get('if')!r}"
+)
+with open(os.path.join(scripts_dir, "publish_npm_check.sh"), "w", encoding="utf-8") as out:
+    out.write(p_steps[npm_check_idx]["run"])
 
-# 4. npm build + publish steps must be gated on needs.verify.outputs.npm_has != 'true'
+# 4. npm build + publish steps must be gated on BOTH needs.verify.outputs.npm_has != 'true'
+#    AND steps.publish_npm_check.outputs.npm_has != 'true' (so GitHub's "Re-run failed jobs"
+#    also skips npm publish when verify's cached npm_has is stale).
 npm_publish_steps = [
     "Install (mcp dep tree only)",
     "Build mcp's workspace deps",
@@ -95,6 +110,9 @@ for name in npm_publish_steps:
     cond = str(p_steps_by_name[name].get("if", ""))
     assert "needs.verify.outputs.npm_has != 'true'" in cond, (
         f"Expected publish step {name!r} to require needs.verify.outputs.npm_has != 'true', got if={cond!r}"
+    )
+    assert "steps.publish_npm_check.outputs.npm_has != 'true'" in cond, (
+        f"Expected publish step {name!r} to require steps.publish_npm_check.outputs.npm_has != 'true', got if={cond!r}"
     )
 
 promo_cond = str(p_steps_by_name["Apply promoted stable version"].get("if", ""))
@@ -286,6 +304,32 @@ run_decision_case "empty-npm-view" "false" "empty-ok" "1.2.5" "true" "false" "fa
 run_decision_case "finalize-only" "false" "present" "1.2.5" "true" "false" "false" "true" "true"
 
 echo "Decision state combinations (TAG_EXISTS / NPM_HAS): OK"
+
+# In-job publish_npm_check: covers GitHub "Re-run failed jobs" where verify's
+# cached npm_has=false is stale while npm now serves the version.
+run_publish_npm_check_case() {
+  local label=$1 verify_npm_has=$2 npm_mode=$3 version=$4 expected=$5
+  local out="$TEST_DIR/pnc-${label}.out"
+  : >"$out"
+
+  PATH="$MOCK_BIN:$PATH" \
+    MOCK_NPM_MODE="$npm_mode" \
+    MOCK_NPM_VERSION="$version" \
+    V="$version" \
+    VERIFY_NPM_HAS="$verify_npm_has" \
+    GITHUB_OUTPUT="$out" \
+    bash "$SCRIPTS_DIR/publish_npm_check.sh" >/dev/null
+
+  assert_kv "$out" "npm_has" "$expected" "publish_npm_check/$label"
+}
+
+run_publish_npm_check_case "rerun-failed-jobs-stable" "false" "present" "1.2.5" "true"
+run_publish_npm_check_case "rerun-failed-jobs-rc" "false" "present" "1.2.5-rc.1" "true"
+run_publish_npm_check_case "fresh-missing" "false" "missing" "1.2.5" "false"
+run_publish_npm_check_case "fresh-empty-ok" "false" "empty-ok" "1.2.5" "false"
+run_publish_npm_check_case "verify-already-true" "true" "missing" "1.2.5" "true"
+
+echo "In-job publish_npm_check (Re-run failed jobs recovery): OK"
 
 # Registry live timeout path: must exit non-zero, set live=false, emit ::error and summary
 rm -f "$STATE_DIR"/*
