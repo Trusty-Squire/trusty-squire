@@ -53,6 +53,7 @@ import type { DriveSnapshot } from "../drive-snapshot.js";
 import { sessionForCall } from "../session/lifecycle.js";
 import { DriveEvaluateTimeout } from "../drive-evaluate.js";
 import { OAuthAwaitingHumanError, OAuthCallerDeadlineError } from "../oauth-login.js";
+import { extractTurnstileSitekey, type CaptchaSolveResult } from "../captcha.js";
 
 const SIGNUP_HTML = `<!doctype html><meta charset="utf-8"><title>Signup fixture</title>
 <main>
@@ -7430,4 +7431,277 @@ describe("capture flow key evidence", () => {
       await context.close();
     }
   }, 30_000);
+});
+
+// Turnstile gates whose widget iframe sits in a CLOSED shadow root: no selector
+// reaches it, but the frame is attached and its URL carries the sitekey.
+const FIXTURE_TURNSTILE_SITEKEY = "0x4AAAAAAAFixtureKey000000";
+const FIXTURE_TURNSTILE_URL = `https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv0/0/abc12/${FIXTURE_TURNSTILE_SITEKEY}/light/fbE/new/normal`;
+const FIXTURE_MANAGED_URL =
+  "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/g/turnstile/if/ov2/av0/rcv0/0/abc12/light/fbE/new/normal";
+
+/** Mounts the widget iframe in a closed shadow root when the test calls
+ * window.mountWidget(url), after the challenge route exists. */
+const CLOSED_SHADOW_MOUNT = `<script>
+  window.mountWidget = (src) => {
+    const host = document.getElementById('cf-host');
+    const root = host.attachShadow({ mode: 'closed' });
+    const frame = document.createElement('iframe');
+    frame.src = src;
+    frame.style.cssText = 'width:300px;height:65px;border:0';
+    root.appendChild(frame);
+    return new Promise((resolve) => frame.addEventListener('load', () => resolve(true)));
+  };
+</script>`;
+
+const TURNSTILE_SIGNUP_HTML = `<!doctype html><meta charset="utf-8"><title>Sign up</title>
+<main>
+  <h1>Create account</h1>
+  <form id="f" onsubmit="event.preventDefault()">
+    <label>Email <input id="email" name="email" type="email" required></label>
+    <div id="cf-host"></div>
+    <button id="go" type="button" disabled data-gated="1" onclick="
+      document.querySelector('main').innerHTML = '<p id=done>Account created</p>';
+    ">Sign up</button>
+  </form>
+</main>${CLOSED_SHADOW_MOUNT}`;
+
+const CLOUDFLARE_INTERSTITIAL_HTML = `<!doctype html><meta charset="utf-8"><title>Just a moment...</title>
+<main>
+  <h1>openference.test</h1>
+  <p>Verify you are human by completing the action below.</p>
+  <p>openference.test needs to review the security of your connection before proceeding.</p>
+  <div id="cf-host"></div>
+</main>${CLOSED_SHADOW_MOUNT}`;
+
+const OAUTH_TURNSTILE_LOGIN_HTML = `<!doctype html><meta charset="utf-8"><title>Log in</title>
+<main>
+  <h1>Welcome back</h1>
+  <button id="google" type="button">Continue with Google</button>
+  <form id="f" onsubmit="event.preventDefault()">
+    <label>Email <input id="email" name="email" type="email"></label>
+    <div id="cf-host"></div>
+    <button id="go" type="button" disabled>Continue</button>
+  </form>
+</main>${CLOSED_SHADOW_MOUNT}`;
+
+async function mountClosedShadowWidget(page: Page, src: string): Promise<void> {
+  await page.route("https://challenges.cloudflare.com/**", (route) =>
+    route.fulfill({
+      contentType: "text/html",
+      body: "<!doctype html><body><div>Verify you are human</div></body>",
+    }),
+  );
+  await page.evaluate(
+    (url) =>
+      (window as unknown as { mountWidget: (u: string) => Promise<boolean> }).mountWidget(url),
+    src,
+  );
+}
+
+describe("drive escalates an unsolved Turnstile gate to the token solver", () => {
+  const unsolvedPress = async (): Promise<CaptchaSolveResult> => ({
+    found: true,
+    solved: false,
+    kind: "turnstile",
+  });
+
+  it("solves a closed-shadow Turnstile on a filled form before any submit", async () => {
+    const { context, page, started } = await openFixture(
+      TURNSTILE_SIGNUP_HTML,
+      "turnstile-signup.test",
+    );
+    try {
+      await mountClosedShadowWidget(page, FIXTURE_TURNSTILE_URL);
+      // A light-DOM query cannot see the widget; the frame tree can.
+      expect(await page.locator('iframe[src*="challenges.cloudflare.com"]').count()).toBe(0);
+      const solverCalls: Array<string | null> = [];
+      let presses = 0;
+      const dependencies = deps(async (_api, _state, questions) => {
+        if ((await page.locator("#done").count()) > 0) return jevFromQuestions(questions, true);
+        if (Object.keys(choiceCriteria(questions.TYPE_TEXT_target)).length > 0) {
+          return jevChoose(questions, "TYPE_TEXT");
+        }
+        const enabled = await page.locator("#go:not([disabled])").count();
+        if (enabled > 0) return jevChoose(questions, "CLICK", /sign up/i);
+        return jevChoose(questions, "WAIT");
+      });
+      dependencies.pressCheckboxChallenge = async () => {
+        presses += 1;
+        return unsolvedPress();
+      };
+      dependencies.attemptCaptchaAutoSolve = async (session, target) => {
+        solverCalls.push(await extractTurnstileSitekey(session.browser, target ?? page));
+        if (solverCalls.length === 1) return "fetch_started";
+        const unlocked = await page.evaluate(() => {
+          const go = document.getElementById("go") as HTMLButtonElement | null;
+          if (go === null || !go.disabled) return false;
+          go.disabled = false;
+          return true;
+        });
+        return unlocked ? "injected" : "no_challenge";
+      };
+      const handoff = await runOperateDrive(
+        {
+          session_id: started.session_id,
+          goal: "create an account",
+          facts: { email: "ada@fixture.test" },
+          max_seconds: 60,
+        },
+        api(),
+        undefined,
+        dependencies,
+      );
+      expect(presses).toBeGreaterThanOrEqual(1);
+      expect(solverCalls.length).toBeGreaterThanOrEqual(1);
+      expect(solverCalls[0]).toBe(FIXTURE_TURNSTILE_SITEKEY);
+      expect(await page.locator("#done").count()).toBe(1);
+      expect(handoff.status).toBe("complete");
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  }, 60_000);
+
+  it("presses, then token-solves, an empty Cloudflare interstitial", async () => {
+    const { context, page, started } = await openFixture(
+      CLOUDFLARE_INTERSTITIAL_HTML,
+      "openference.test",
+      "standard",
+      "/register",
+    );
+    try {
+      await mountClosedShadowWidget(page, FIXTURE_TURNSTILE_URL);
+      const solverCalls: Array<string | null> = [];
+      let presses = 0;
+      const dependencies = deps(async (_api, _state, questions) =>
+        jevFromQuestions(questions, true),
+      );
+      dependencies.pressCheckboxChallenge = async () => {
+        presses += 1;
+        return unsolvedPress();
+      };
+      dependencies.attemptCaptchaAutoSolve = async (session, target) => {
+        solverCalls.push(await extractTurnstileSitekey(session.browser, target ?? page));
+        if (solverCalls.length === 1) return "fetch_started";
+        await page.evaluate(() => {
+          document.querySelector("main")!.innerHTML = "<h1 id=done>Register</h1>";
+        });
+        return "injected";
+      };
+      await runOperateDrive(
+        { session_id: started.session_id, goal: "create an account", max_seconds: 60 },
+        api(),
+        undefined,
+        dependencies,
+      );
+      expect(presses).toBe(1);
+      expect(solverCalls).toEqual([FIXTURE_TURNSTILE_SITEKEY, FIXTURE_TURNSTILE_SITEKEY]);
+      expect(await page.locator("#done").count()).toBe(1);
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  }, 60_000);
+
+  it("reports a missing sitekey on a managed interstitial instead of polling", async () => {
+    const { context, page, started } = await openFixture(
+      CLOUDFLARE_INTERSTITIAL_HTML,
+      "managed-gate.test",
+    );
+    try {
+      await mountClosedShadowWidget(page, FIXTURE_MANAGED_URL);
+      const solverCalls: string[] = [];
+      const dependencies = deps(async (_api, _state, questions) =>
+        jevFromQuestions(questions, true),
+      );
+      dependencies.pressCheckboxChallenge = unsolvedPress;
+      dependencies.attemptCaptchaAutoSolve = async () => {
+        solverCalls.push("solve");
+        return "fetch_started";
+      };
+      const handoff = await runOperateDrive(
+        { session_id: started.session_id, goal: "create an account", max_seconds: 30 },
+        api(),
+        undefined,
+        dependencies,
+      );
+      expect(solverCalls).toEqual([]);
+      expect(handoff.status).toBe("stuck");
+      expect(handoff.reason).toContain("missing_sitekey");
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  }, 60_000);
+
+  it("does not buy a token on an untouched OAuth login page with a Turnstile widget", async () => {
+    const { context, page, started } = await openFixture(
+      OAUTH_TURNSTILE_LOGIN_HTML,
+      "oauth-turnstile.test",
+    );
+    try {
+      await mountClosedShadowWidget(page, FIXTURE_TURNSTILE_URL);
+      const solverCalls: string[] = [];
+      const dependencies = deps(async (_api, _state, questions) =>
+        jevFromQuestions(questions, true),
+      );
+      dependencies.pressCheckboxChallenge = unsolvedPress;
+      dependencies.attemptCaptchaAutoSolve = async () => {
+        solverCalls.push("solve");
+        return "fetch_started";
+      };
+      await runOperateDrive(
+        { session_id: started.session_id, goal: "log in", max_steps: 6, max_seconds: 30 },
+        api(),
+        undefined,
+        dependencies,
+      );
+      expect(solverCalls).toEqual([]);
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  }, 60_000);
+
+  it("adds no checkbox press or solver call on an ordinary form", async () => {
+    const { context, page, started } = await openFixture(SIGNUP_HTML, "plain-signup.test");
+    try {
+      let solverCalls = 0;
+      let presses = 0;
+      const dependencies = deps(async (_api, _state, questions) =>
+        (await page.locator("#done").count()) > 0
+          ? jevFromQuestions(questions, true)
+          : jevFromQuestions(questions),
+      );
+      dependencies.pressCheckboxChallenge = async () => {
+        presses += 1;
+        return { found: false };
+      };
+      dependencies.attemptCaptchaAutoSolve = async () => {
+        solverCalls += 1;
+        return "no_challenge";
+      };
+      const handoff = await runOperateDrive(
+        {
+          session_id: started.session_id,
+          goal: "create an account",
+          facts: { email: "ada@fixture.test", company: "Fixture Co" },
+          max_seconds: 30,
+        },
+        api(),
+        undefined,
+        dependencies,
+      );
+      expect(await page.locator("#done").count()).toBe(1);
+      expect(handoff.status).toBe("complete");
+      expect(presses).toBe(0);
+      // Only the drive's existing post-submit check, the same count as before
+      // Turnstile escalation existed; nothing new runs on an ordinary page.
+      expect(solverCalls).toBe(1);
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  }, 60_000);
 });

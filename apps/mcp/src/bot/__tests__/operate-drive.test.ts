@@ -2165,6 +2165,16 @@ describe("form-fill assignment helpers", () => {
     ];
     expect(disabledSubmitKind(staticDisabled, 0)).toBe("none");
     expect(disabledSubmitKind(staticDisabled, 0, [], true)).toBe("widget_unready");
+    // A ready form gated by a captcha widget frame needs no prior submit.
+    expect(disabledSubmitKind(staticDisabled, 0, [], false, false, true)).toBe("widget_unready");
+    expect(disabledSubmitKind(staticDisabled, 0, [], false, true, true)).toBe("in_flight");
+    expect(disabledSubmitKind(staticDisabled, 1, [], false, false, true)).toBe("needs_fill");
+    const turnstileCheckbox: WireRow[] = [
+      ...staticDisabled,
+      ["@e:cf", "c", "Verify you are human|x=x"],
+    ];
+    expect(disabledSubmitKind(turnstileCheckbox, 0, [], false, false, true)).toBe("widget_unready");
+    expect(disabledSubmitKind(turnstileCheckbox, 0, [], false, false, false)).toBe("none");
     const captchaGate: WireRow[] = [
       ["@e:email", "t", "Email|f=email|n=a@b.test"],
       ["@e:go", "b", "Sign Up|s=d"],
