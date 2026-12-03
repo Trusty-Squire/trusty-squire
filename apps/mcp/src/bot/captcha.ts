@@ -643,6 +643,87 @@ export async function hasVisibleCheckboxCaptchaWidget(page: Page | null): Promis
   return false;
 }
 
+/**
+ * A checkbox-family captcha widget frame is attached to the page. Reads only
+ * Playwright's local frame tree (no CDP round trip, no page evaluate), so a
+ * drive step can ask it on every page without slowing ordinary pages down.
+ * Frames inside a CLOSED shadow root are still listed here.
+ */
+export function hasCaptchaWidgetFrame(page: Page | null): boolean {
+  if (page === null) return false;
+  const main = page.mainFrame();
+  return page
+    .frames()
+    .some(
+      (frame) =>
+        frame !== main && !frame.isDetached() && captchaWidgetKindForFrameUrl(frame.url()) !== null,
+    );
+}
+
+const CLOUDFLARE_CHALLENGE_HOST_RE = /(?:^|\.)challenges\.cloudflare\.com$/i;
+
+/** The document is a Cloudflare challenge page by its own URL (`__cf_chl_*`). */
+export function isCloudflareChallengeDocumentUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    return CLOUDFLARE_CHALLENGE_HOST_RE.test(url.hostname) || /[?&]__cf_chl_/i.test(url.search);
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * A Cloudflare challenge is on the page: a `challenges.cloudflare.com` child
+ * frame is attached, or the document URL is a challenge URL. Frame tree only,
+ * like `hasCaptchaWidgetFrame`.
+ */
+export function hasCloudflareChallengeFrame(page: Page | null): boolean {
+  if (page === null) return false;
+  const main = page.mainFrame();
+  return page.frames().some((frame) => {
+    if (frame.isDetached()) return false;
+    if (frame === main) return isCloudflareChallengeDocumentUrl(frame.url());
+    try {
+      return CLOUDFLARE_CHALLENGE_HOST_RE.test(new URL(frame.url()).hostname);
+    } catch {
+      return false;
+    }
+  });
+}
+
+const TURNSTILE_SITEKEY_RE = /^0x[A-Za-z0-9_-]{18,}$/;
+
+/**
+ * The Turnstile sitekey carried by a Cloudflare challenge frame URL: the `0x…`
+ * path segment (`/cdn-cgi/challenge-platform/…/turnstile/if/…/0x4AAA…/light/…`)
+ * or a `sitekey` query param. Null for any other URL.
+ */
+export function turnstileSitekeyFromFrameUrl(rawUrl: string): string | null {
+  let url: URL;
+  try {
+    url = new URL(rawUrl);
+  } catch {
+    return null;
+  }
+  if (!CLOUDFLARE_CHALLENGE_HOST_RE.test(url.hostname)) return null;
+  for (const segment of url.pathname.split("/")) {
+    if (TURNSTILE_SITEKEY_RE.test(segment)) return segment;
+  }
+  const query = url.searchParams.get("sitekey");
+  return query !== null && TURNSTILE_SITEKEY_RE.test(query) ? query : null;
+}
+
+/** First Turnstile sitekey found on an attached child frame's URL. */
+export function turnstileSitekeyFromFrames(page: Page): string | null {
+  const main = page.mainFrame();
+  for (const frame of page.frames()) {
+    if (frame === main || frame.isDetached()) continue;
+    const sitekey = turnstileSitekeyFromFrameUrl(frame.url());
+    if (sitekey !== null) return sitekey;
+  }
+  return null;
+}
+
 // Pure-read captcha classification for spike telemetry (T3.2).
 // Reports which captcha family is on the page and whether a solvable
 // image-grid challenge has actually rendered. Clicks nothing and
@@ -1479,11 +1560,15 @@ export async function recaptchaPageReacted(
 // Cloudflare Turnstile sitekey. On the `.cf-turnstile` widget's
 // data-sitekey, or as the `0x…` path segment in the challenge iframe src
 // (challenges.cloudflare.com/.../0x4AAAAA…/…). Returns null when absent.
+// The frame tree is read first: a widget mounted in a CLOSED shadow root hides
+// its iframe from document.querySelectorAll, but the frame is still attached.
 export async function extractTurnstileSitekey(
   browser: BrowserController,
   page: Page | null = browser.page,
 ): Promise<string | null> {
   if (!page) throw new Error("Browser not started");
+  const fromFrames = turnstileSitekeyFromFrames(page);
+  if (fromFrames !== null) return fromFrames;
   try {
     return await page.evaluate(() => {
       // Turnstile sitekeys are `0x` + ~22 base64url chars (e.g.

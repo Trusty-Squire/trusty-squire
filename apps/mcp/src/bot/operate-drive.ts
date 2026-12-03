@@ -116,6 +116,9 @@ import {
 import {
   RES_POLL_INTERVAL_MS,
   RES_TIMEOUT_MS,
+  extractTurnstileSitekey,
+  hasCaptchaWidgetFrame,
+  hasCloudflareChallengeFrame,
   hasVisibleCheckboxCaptchaWidget,
   isCaptchaFrameUrl,
 } from "./captcha.js";
@@ -2141,9 +2144,13 @@ export function checkoutWorkBeforeCard(
 
 export type DisabledSubmitKind = "in_flight" | "needs_fill" | "widget_unready" | "none";
 
+function isCrossOriginRow(row: WireRow): boolean {
+  return /(?:^|\|)x=x(?:\||$)/.test(row[2] ?? "");
+}
+
 /** A rendered image/audio challenge in a cross-origin frame. */
 export function isRenderedCaptchaRow(row: WireRow): boolean {
-  if (!/(?:^|\|)x=x(?:\||$)/.test(row[2] ?? "")) return false;
+  if (!isCrossOriginRow(row)) return false;
   // A checkbox widget can say "Verify you are human" before it is pressed.
   // Only the image/audio challenge path should suppress the checkbox press.
   if (row[1] === "c") return false;
@@ -2159,8 +2166,10 @@ export function pageHasRenderedCaptcha(rows: readonly WireRow[]): boolean {
 /**
  * A disabled submit is three states, not one dead end.
  * A rendered challenge is widget_unready on sight — before the spinner
- * check, and without waiting for an inbox poll. inboxSilent remains
- * only for a disabled submit with no visible challenge.
+ * check, and without waiting for an inbox poll. A filled form whose submit
+ * stays disabled while a captcha widget frame is attached is widget_unready
+ * too (captchaWidgetFrame), before any submit. inboxSilent remains only for a
+ * disabled submit with no captcha in sight.
  */
 export function disabledSubmitKind(
   rows: readonly WireRow[],
@@ -2168,13 +2177,18 @@ export function disabledSubmitKind(
   filledRefs: readonly string[] = [],
   inboxSilent: boolean = false,
   captchaConsumed: boolean = false,
+  captchaWidgetFrame: boolean = false,
 ): DisabledSubmitKind {
   if (pageHasRenderedCaptcha(rows) && !captchaConsumed) return "widget_unready";
   if (rows.length === 0) return "in_flight";
   const surface = formSurfaceRows(rows);
   if (surface.length === 0) return "none";
   if (outstandingEmptyFill(rows, filledRefs) !== undefined) return "needs_fill";
-  const liveChoice = surface.some((row) => isChoiceRow(row) && !isDisabledRow(row));
+  // The widget's own cross-origin checkbox is the gate, not a form choice.
+  const liveChoice = surface.some(
+    (row) =>
+      isChoiceRow(row) && !isDisabledRow(row) && !(captchaWidgetFrame && isCrossOriginRow(row)),
+  );
   if (liveChoice) return "none";
   const submits = surface.filter((row) => isSubmitLikeRow(row));
   if (submits.length === 0 || !submits.every((row) => isDisabledRow(row))) return "none";
@@ -2184,7 +2198,7 @@ export function disabledSubmitKind(
   if (remainingFillCount !== 0) return "none";
   if (submits.some((row) => isProgressSubmitRow(row))) return "in_flight";
   if (captchaConsumed) return "in_flight";
-  return inboxSilent ? "widget_unready" : "none";
+  return inboxSilent || captchaWidgetFrame ? "widget_unready" : "none";
 }
 
 /** Empty page, or a form whose only remaining surface is disabled — mid-transition, not blocked. */
@@ -6313,6 +6327,8 @@ async function driveLoop(input: {
   let captchaAfterSubmit = false;
   let lastCaptchaOutcome: string | undefined;
   let captchaSolveStartedAt = 0;
+  // A token solve was started for an empty Cloudflare challenge page.
+  let cloudflareSolveArmed = false;
   // A pre-act rejection must reach Jev on the refreshed page. Otherwise a
   // deterministic key advance can immediately choose the same control again
   // and spend every remaining step in the guard without a new decision.
@@ -8605,14 +8621,26 @@ async function driveLoop(input: {
         drive.inFlightStartedAt = null;
       }
       // Disabled submit: needs_fill first, in_flight waits, widget_unready on a
-      // rendered challenge or after the inbox is silent.
+      // rendered challenge, on a ready form gated by a captcha widget frame, or
+      // after the inbox is silent.
       const captchaConsumed = drive.captchaDeliveredProgressKey === progressKey;
+      // Frame-tree reads only (no page round trip), so ordinary pages pay nothing.
+      const captchaWidgetFrame = rows.length > 0 && hasCaptchaWidgetFrame(session.browser.page);
+      const cloudflareGate = rows.length === 0 && hasCloudflareChallengeFrame(session.browser.page);
+      // A paid token solve waits for the form: every fill done, and an untouched
+      // page that also offers OAuth sign-in is left for the model to choose.
+      const formCaptchaReady =
+        captchaWidgetFrame &&
+        remainingFills.length === 0 &&
+        (drive.filledRefs.length > 0 ||
+          !rows.some((row) => isOauthChromeRow(row) && !isDisabledRow(row)));
       const disableKind = disabledSubmitKind(
         rows,
         remainingFills.length,
         drive.filledRefs,
         inboxSilent,
         captchaConsumed,
+        formCaptchaReady,
       );
       const finishWithSubmitResponse = (
         status: "stuck" | "budget" = "stuck",
@@ -8628,7 +8656,7 @@ async function driveLoop(input: {
       // grid is excluded — that needs a token, and the widget_unready branch
       // below owns it.
       if (
-        rows.length > 0 &&
+        (rows.length > 0 || cloudflareGate) &&
         session.browser.page !== null &&
         !pageHasRenderedCaptcha(rows) &&
         !captchaAutoSolveHasWork(session) &&
@@ -8650,9 +8678,38 @@ async function driveLoop(input: {
         ];
         const pressed = await pressCheckboxChallenge(pressBudget);
         if (pressed.found) dispatchedActs += 1;
-        if (pressed.found && pressed.solved) lastCaptchaOutcome = "ok";
+        let escalated: string | undefined;
+        if (pressed.found && pressed.solved) {
+          lastCaptchaOutcome = "ok";
+        } else if (cloudflareGate && hasCloudflareChallengeFrame(session.browser.page)) {
+          // The click did not clear the Cloudflare page. A managed challenge
+          // without a sitekey cannot be token-solved; say so instead of polling.
+          const sitekey = await extractTurnstileSitekey(
+            session.browser,
+            session.browser.page,
+          ).catch(() => null);
+          if (sitekey === null) {
+            return (
+              finishWithSubmitResponse() ??
+              finish("stuck", { reason: widgetUnreadySolveReason("missing_sitekey") })
+            );
+          }
+          escalated = await solveCaptcha();
+          cloudflareSolveArmed = true;
+        } else if (formCaptchaReady && hasCaptchaWidgetFrame(session.browser.page)) {
+          // The click did not clear the widget on a ready form: escalate to the
+          // token solver now rather than after a submit that cannot happen.
+          escalated = await solveCaptcha();
+        }
+        if (escalated !== undefined) {
+          lastCaptchaOutcome = escalated;
+          if (captchaSolveStartedAt === 0 && captchaSolveStillWorking(escalated)) {
+            captchaSolveStartedAt = now();
+          }
+        }
         const pressedSnap = await snapshotOrTimeout(framesIfNeeded());
         if (pressedSnap !== "ok") return pressedSnap;
+        if (escalated !== undefined) markCaptchaDelivered(escalated);
         spendStep("checkbox_challenge");
         continue;
       }
@@ -8677,11 +8734,19 @@ async function driveLoop(input: {
         const answered = finishWithSubmitResponse();
         if (answered !== undefined) return answered;
         terminalOnly = true;
-      } else if (rows.length > 0 && disableKind === "widget_unready") {
+      } else if (
+        (rows.length > 0 && disableKind === "widget_unready") ||
+        (cloudflareGate && cloudflareSolveArmed)
+      ) {
         // One re-observe only for an ambiguous disabled submit. A rendered
         // challenge goes to the solver immediately — and we never reset this
         // counter, so an in-progress solve cannot fall back into a bare wait.
-        if (!pageHasRenderedCaptcha(rows) && widgetWaits < DRIVE_WIDGET_UNREADY_WAITS) {
+        // A Cloudflare page whose press already failed polls its solve directly.
+        if (
+          !cloudflareGate &&
+          !pageHasRenderedCaptcha(rows) &&
+          widgetWaits < DRIVE_WIDGET_UNREADY_WAITS
+        ) {
           widgetWaits += 1;
           const applied = await applyDecision({ kind: "wait", confidence: 1 });
           if (applied !== "continue") return applied;
@@ -8697,20 +8762,24 @@ async function driveLoop(input: {
         const solvedSnap = await snapshotOrTimeout(framesIfNeeded());
         if (solvedSnap !== "ok") return solvedSnap;
         markCaptchaDelivered(outcome);
-        const afterSolve = disabledSubmitKind(
-          rows,
-          remainingFills.length,
-          drive.filledRefs,
-          inboxSilent,
-          drive.captchaDeliveredProgressKey ===
-            pageProgressKey(
-              observation.url,
+        const stillGated = cloudflareGate
+          ? rows.length === 0 && hasCloudflareChallengeFrame(session.browser.page)
+          : disabledSubmitKind(
               rows,
+              remainingFills.length,
               drive.filledRefs,
-              observation.semantic?.headings ?? [],
-            ),
-        );
-        if (afterSolve !== "widget_unready") {
+              inboxSilent,
+              drive.captchaDeliveredProgressKey ===
+                pageProgressKey(
+                  observation.url,
+                  rows,
+                  drive.filledRefs,
+                  observation.semantic?.headings ?? [],
+                ),
+              formCaptchaReady && hasCaptchaWidgetFrame(session.browser.page),
+            ) === "widget_unready";
+        if (!stillGated) {
+          cloudflareSolveArmed = false;
           // A solved gate can enable the same submit control that was refused
           // while disabled. Its old refusal must not hide the enabled control.
           const enabled = rows.filter((row) => isSubmitLikeRow(row) && !isDisabledRow(row));
