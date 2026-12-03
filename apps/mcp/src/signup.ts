@@ -925,6 +925,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** A broker drive result as the kit reads it. */
 type BrokerDriveResult = DriveHandoff & { delivered_credentials?: DeliveredCredential[] };
 
+function extractionDeliveries(reply: unknown, fallbackUrl: string): DeliveredCredential[] {
+  if (!isRecord(reply)) return [];
+  if (Array.isArray(reply.delivered_credentials)) return reply.delivered_credentials;
+  if (!isRecord(reply.credentials)) return [];
+  const fields = Object.fromEntries(
+    Object.entries(reply.credentials).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0,
+    ),
+  );
+  if (Object.keys(fields).length === 0) return [];
+  return [
+    { kind: "api_key", url: typeof reply.url === "string" ? reply.url : fallbackUrl, fields },
+  ];
+}
+
 function isDriveResult(value: unknown): value is BrokerDriveResult {
   return isRecord(value) && typeof value.status === "string" && Array.isArray(value.trajectory);
 }
@@ -1215,22 +1230,8 @@ async function createSignupSessionInternal(
         const extracted = await operator
           .invoke("operate_extract", { session_id: sessionId })
           .catch(() => null);
-        const credentials =
-          isRecord(extracted) && isRecord(extracted.credentials) ? extracted.credentials : {};
-        const fields = Object.fromEntries(
-          Object.entries(credentials).filter(
-            (entry): entry is [string, string] =>
-              typeof entry[1] === "string" && entry[1].length > 0,
-          ),
-        );
-        if (Object.keys(fields).length > 0) {
-          await deliverCredential({
-            kind: "api_key",
-            url:
-              isRecord(extracted) && typeof extracted.url === "string" ? extracted.url : currentUrl,
-            fields,
-          });
-        }
+        for (const item of extractionDeliveries(extracted, currentUrl))
+          await deliverCredential(item);
       }
 
       const safeObservation = toSafeObservationSummary(handoff.observation, capturedSecrets);
@@ -1332,9 +1333,12 @@ async function createSignupSessionInternal(
     try {
       const result = await operator.invoke(name, { ...args, session_id: sessionId });
       const record = isRecord(result) ? result : {};
-      const deliveries: DeliveredCredential[] = Array.isArray(record.delivered_credentials)
-        ? record.delivered_credentials
-        : [];
+      const deliveries: DeliveredCredential[] =
+        name === "operate_extract"
+          ? extractionDeliveries(result, lastKnownUrl ?? "")
+          : Array.isArray(record.delivered_credentials)
+            ? record.delivered_credentials
+            : [];
       for (const item of deliveries) {
         for (const value of Object.values(item.fields)) if (value) capturedSecrets.add(value);
       }
@@ -1423,7 +1427,7 @@ async function createSignupSessionInternal(
       pageCommand(
         "extract",
         "operate_extract",
-        opts.capture ? { capture: opts.capture } : { store: opts.store ?? { service } },
+        opts.capture ? { capture: opts.capture } : opts.store ? { store: opts.store } : {},
       ),
     type: (ref, input) =>
       pageCommand("type", "operate_type", {

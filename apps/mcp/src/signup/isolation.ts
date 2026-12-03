@@ -27,7 +27,7 @@ export class SignupConfigError extends Error {
  * Secrets are matched longest-first so shorter fragments cannot leave tails.
  */
 export function redactSecrets(text: string, secrets: Iterable<string>): string {
-  const unique = [...new Set([...secrets].map((s) => s.trim()).filter((s) => s.length >= 3))].sort(
+  const unique = [...new Set([...secrets].map((s) => s.trim()).filter((s) => s.length > 0))].sort(
     (a, b) => b.length - a.length,
   );
   if (unique.length === 0 || text.length === 0) return text;
@@ -44,7 +44,7 @@ export function redactSecrets(text: string, secrets: Iterable<string>): string {
  * Recursively redacts secret strings inside returned metadata/handoff objects.
  */
 export function redactUnknownSecrets<T>(value: T, secrets: Iterable<string>): T {
-  const list = [...new Set([...secrets].map((s) => s.trim()).filter((s) => s.length >= 3))];
+  const list = [...new Set([...secrets].map((s) => s.trim()).filter((s) => s.length > 0))];
   if (list.length === 0) return value;
   const walk = (node: unknown): unknown => {
     if (typeof node === "string") return redactSecrets(node, list);

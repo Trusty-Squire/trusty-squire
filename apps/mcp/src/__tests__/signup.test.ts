@@ -509,10 +509,10 @@ describe("createSignupSession through the broker", () => {
     await session.close();
   });
 
-  it.each(["click", "extract"] as const)(
+  it.each(["click", "extract", "bare extract"] as const)(
     "redacts a throwing callback during manual %s",
     async (verb) => {
-      const key = "test_manual_key_123456789";
+      const key = verb === "bare extract" ? "Q!" : "test_manual_key_123456789";
       const reply = {
         url: "https://a.test",
         delivered_credentials: [
@@ -522,7 +522,11 @@ describe("createSignupSession through the broker", () => {
       };
       const operator = scriptedOperator([makeHandoff({ status: "needs_value" })], {
         operate_click: () => reply,
-        operate_extract: () => reply,
+        operate_extract: (args) => {
+          if (verb !== "bare extract") return reply;
+          expect(args).toEqual({ session_id: "sess-1" });
+          return { url: reply.url, credentials: { api_key: key }, error: "echo: " + key };
+        },
         operate_observe: () => ({ url: "https://a.test", safe_table: [["a", "b", key]] }),
       });
       const callback = vi
@@ -535,13 +539,16 @@ describe("createSignupSession through the broker", () => {
       );
       const capture = { store: { service: "fixture" }, source: { selector: "code" } };
       const run = () =>
-        verb === "click" ? session.click("@create", { capture }) : session.extract({ capture });
+        verb === "click"
+          ? session.click("@create", { capture })
+          : session.extract(verb === "extract" ? { capture } : undefined);
       await expect(run()).rejects.toMatchObject({ code: "session_not_started" });
       await session.drive({ goal: "signup" });
-      await expect(run()).rejects.toThrow(/storage rejected/);
+      await expect(run()).rejects.toThrow("storage rejected [REDACTED]");
       expect(JSON.stringify(await session.observe())).not.toContain(key);
       const result = await run();
-      expect(result).toMatchObject({ stored: true });
+      if (verb !== "bare extract") expect(result).toMatchObject({ stored: true });
+      expect(result).not.toHaveProperty("credentials");
       expect(result).not.toHaveProperty("delivered_credentials");
       expect(JSON.stringify(result)).not.toContain(key);
       expect(callback).toHaveBeenCalledTimes(2);

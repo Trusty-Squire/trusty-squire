@@ -595,12 +595,12 @@ async function handleExtract(args: ExtractArgs, api: ApiClient | null, context?:
     };
   }
 
-  if (args.store !== undefined && context?.deliverCredentials === true) {
+  if (context?.deliverCredentials === true) {
     return {
       session_id: args.session_id,
       url: extracted.url,
       ...(extracted.error === undefined ? {} : { error: extracted.error }),
-      ...callerCapture(extracted.url, extracted.credentials, args.store),
+      ...callerCapture(extracted.url, extracted.credentials, args.store ?? { service: "caller" }),
     };
   }
   if (args.store === undefined || Object.keys(extracted.credentials).length === 0) {

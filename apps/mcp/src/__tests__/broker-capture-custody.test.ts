@@ -146,6 +146,40 @@ it("keeps ordinary actions and vaulting usable while a capture is unresolved", a
     expect(finish.isError).toBe(true);
     expect(JSON.stringify(finish)).toContain("operate_extract");
     expect(storeCredential).toHaveBeenCalledTimes(3);
+    const stored = await client.callTool({
+      name: "operate_extract",
+      arguments: { session_id: sessionId, store: capture.store, deliverCredentials: true },
+    });
+    expect(stored.structuredContent).toMatchObject({
+      stored_credential: { reference: "vault://new" },
+    });
+    const prepared = await client.callTool({
+      name: "operate_login",
+      arguments: { session_id: sessionId, action: "prepare_signup" },
+    });
+    expect(prepared.isError).not.toBe(true);
+    const login = await client.callTool({
+      name: "operate_login",
+      arguments: {
+        session_id: sessionId,
+        action: "store_signup",
+        service: "Example",
+        login_hosts: ["example.test"],
+        deliverCredentials: true,
+      },
+    });
+    expect(login.structuredContent).toMatchObject({ reference: "vault://new" });
+    const loginFields = storeCredential.mock.calls.at(-1)?.[0].fields;
+    expect(loginFields).toMatchObject({
+      login: "fixture@example.test",
+      password: expect.any(String),
+    });
+    for (const response of [repeated, recovered, stored, login]) {
+      const serialized = JSON.stringify(response);
+      expect(serialized).not.toContain("delivered_credentials");
+      expect(serialized).not.toContain("fixture-secret");
+      expect(serialized).not.toContain(loginFields.password);
+    }
   } finally {
     await client.close();
     await server.close();
@@ -221,6 +255,7 @@ it("pins custody across commands and delivers only the current signup pair", asy
       ["operate_click", { ref: "@create", capture: { store, source: { role: "code" } } }],
       ["operate_extract", { capture: { store, source: { role: "code" } } }],
       ["operate_extract", { store }],
+      ["operate_extract", {}],
     ] as const) {
       await expect(localCommand(name, args)).resolves.toMatchObject({
         result: { storage: "caller" },
