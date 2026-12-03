@@ -63,6 +63,8 @@ export interface ConnectResult {
 
 /** open: start one operator session on the shared browser. */
 export interface OpenRequest {
+  /** Pin credential delivery to the embedded caller for this session. */
+  deliverCredentials?: true;
   serviceUrl: string;
   format?: "compact" | "full";
   proxy?: string;

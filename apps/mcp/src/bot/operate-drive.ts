@@ -6436,7 +6436,7 @@ async function driveLoop(input: {
       prior.reset === targets.reset &&
       session.secretSlots.has(DRIVE_PASSWORD_SLOT)
     ) {
-      const password = session.secretSlots.get(DRIVE_PASSWORD_SLOT)!;
+      const password = session.secretSlots.get(DRIVE_PASSWORD_SLOT)!.value;
       return requirements.every((requirement) => passwordMeetsRequirements(password, requirement));
     }
     if (isConfirmPasswordRow(targets.password)) return false;
@@ -6454,7 +6454,7 @@ async function driveLoop(input: {
       drive.history.push("invented password not typed: the login could not be saved");
       return false;
     }
-    stashSecretSlot(sessionId, DRIVE_PASSWORD_SLOT, password);
+    stashSecretSlot(sessionId, DRIVE_PASSWORD_SLOT, password, { origin: "drive_signup" });
     drive.inventedLogin = { host, login, ...(targets.reset === true ? { reset: true } : {}) };
     drive.history.push(`invented a password for ${login} and saved the login`);
     return true;
@@ -8566,7 +8566,7 @@ async function driveLoop(input: {
           for (const target of [passwordTargets.password, ...passwordTargets.confirms]) {
             const current = rows.find((row) => row[0] === target[0]);
             if (current === undefined || isPopulatedPasswordRow(current)) continue;
-            const password = session.secretSlots.get(DRIVE_PASSWORD_SLOT);
+            const password = session.secretSlots.get(DRIVE_PASSWORD_SLOT)?.value;
             if (
               password === undefined ||
               !passwordMeetsRequirements(password, passwordRequirementsFor(current))

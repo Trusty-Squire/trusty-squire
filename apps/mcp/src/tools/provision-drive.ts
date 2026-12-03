@@ -27,7 +27,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { z } from "zod";
 import { getDomain } from "tldts";
 import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
-import type { Tool } from "./index.js";
+import type { Tool, ToolContext } from "./index.js";
 import type { ApiClient } from "../api-client.js";
 import {
   startProvisionSession,
@@ -59,6 +59,7 @@ import {
   type ProvisionAction,
   type ExtractResult,
 } from "../bot/provision-session.js";
+import { readPreparedSignupPair } from "../bot/session/slots.js";
 import { openSessionStorage } from "../session.js";
 import { servingAccountId } from "../session-guard.js";
 import {
@@ -366,6 +367,8 @@ const captureSchema = z
       .optional(),
   })
   .strict();
+export type SignupStore = StoreSpec;
+export type SignupCapture = z.infer<typeof captureSchema>;
 const captureClickSchema = captureSchema.omit({ write_id: true });
 const captureExtractSchema = captureSchema.extend({
   source: z.union([captureSourceSchema.options[0], captureSourceSchema.options[1]], {
@@ -392,10 +395,22 @@ const CLICK_CAPTURE_NOTE =
 const EXTRACT_CAPTURE_NOTE =
   " Only operate_extract accepts capture.write_id to retry storage after an unresolved capture.";
 
+function callerCapture(url: string, credentials: Record<string, string>, store: StoreSpec) {
+  const fields = storableCredentials(credentials);
+  if (fields === null) return { stored: false, stored_credential: null };
+  return {
+    stored: true,
+    storage: "caller",
+    stored_credential: { reference: "caller", service: store.service, label: store.label },
+    delivered_credentials: [{ kind: "api_key", url, fields } satisfies DeliveredCredential],
+  };
+}
+
 async function captureIntoVault(
   sessionId: string,
   capture: z.infer<typeof captureSchema>,
-  api: ApiClient,
+  api: ApiClient | null,
+  context: ToolContext | undefined,
   afterAction?: { pre?: CaptureSourceProbe | undefined },
 ) {
   const writeId = capture.write_id!;
@@ -464,10 +479,7 @@ async function captureIntoVault(
     }
     if ("clipboard" in capture.source) {
       const binding = extracted.documentBinding ?? afterAction?.pre?.documentBinding;
-      if (
-        binding !== undefined &&
-        !(await verifyCaptureDocumentForSession(sessionId, binding))
-      ) {
+      if (binding !== undefined && !(await verifyCaptureDocumentForSession(sessionId, binding))) {
         return {
           ...base,
           execution: "completed",
@@ -479,6 +491,19 @@ async function captureIntoVault(
         };
       }
     }
+    if (context?.deliverCredentials === true) {
+      return {
+        ...base,
+        execution: "completed",
+        resolved_source: extracted.resolved_source ?? describeCaptureSource(capture.source),
+        ...callerCapture(
+          currentProvisionUrl(sessionId),
+          { api_key: extracted.value },
+          capture.store,
+        ),
+      };
+    }
+    if (api === null) throw new Error("Hosted capture requires an active session");
     const stored = await persistExtracted(
       sessionId,
       currentProvisionUrl(sessionId),
@@ -530,7 +555,7 @@ interface ExtractArgs {
   store?: StoreSpec | undefined;
 }
 
-async function handleExtract(args: ExtractArgs, api: ApiClient | null) {
+async function handleExtract(args: ExtractArgs, api: ApiClient | null, context?: ToolContext) {
   let extracted = await extractCredentials(args.session_id);
   const docBinding = extractDocumentBinding(extracted);
   if (
@@ -561,7 +586,7 @@ async function handleExtract(args: ExtractArgs, api: ApiClient | null) {
         blocked_reason: extracted.error,
       };
     }
-    const handle = stashSecretSlot(args.session_id, args.into_slot, full);
+    const handle = stashSecretSlot(args.session_id, args.into_slot, full, { origin: "extract" });
     return {
       session_id: extracted.session_id,
       url: extracted.url,
@@ -570,6 +595,14 @@ async function handleExtract(args: ExtractArgs, api: ApiClient | null) {
     };
   }
 
+  if (context?.deliverCredentials === true) {
+    return {
+      session_id: args.session_id,
+      url: extracted.url,
+      ...(extracted.error === undefined ? {} : { error: extracted.error }),
+      ...callerCapture(extracted.url, extracted.credentials, args.store ?? { service: "caller" }),
+    };
+  }
   if (args.store === undefined || Object.keys(extracted.credentials).length === 0) {
     return extracted;
   }
@@ -755,11 +788,17 @@ async function handlePrepareLogin(args: z.infer<typeof prepareLoginSchema>) {
       },
     };
   }
-  const login = stashSecretSlot(args.session_id, args.login_slot ?? "login", email);
+  const signupPairId = randomUUID();
+  const login = stashSecretSlot(args.session_id, args.login_slot ?? "login", email, {
+    origin: "prepare_signup",
+    signupPairId,
+    signupRole: "login",
+  });
   const password = stashSecretSlot(
     args.session_id,
     args.password_slot ?? "password",
     generatePassword(args.password_length ?? 24),
+    { origin: "prepare_signup", signupPairId, signupRole: "password" },
   );
   return {
     session_id: args.session_id,
@@ -795,7 +834,31 @@ const storeLoginSchema = z.object({
   login_hosts: z.array(z.string().min(1).max(253)).min(1).max(20),
 });
 
-async function handleStoreLogin(args: z.infer<typeof storeLoginSchema>, api: ApiClient | null) {
+async function handleStoreLogin(
+  args: z.infer<typeof storeLoginSchema>,
+  api: ApiClient | null,
+  context?: ToolContext,
+) {
+  if (context?.deliverCredentials === true) {
+    const fields = readPreparedSignupPair(
+      args.session_id,
+      args.login_slot ?? "login",
+      args.password_slot ?? "password",
+    );
+    return {
+      session_id: args.session_id,
+      reference: "caller",
+      storage: "caller",
+      service: args.service,
+      delivered_credentials: [
+        {
+          kind: "login",
+          url: currentProvisionUrl(args.session_id),
+          fields,
+        } satisfies DeliveredCredential,
+      ],
+    };
+  }
   if (api === null) {
     throw new Error("operate_login store_signup requires an active Trusty Squire session");
   }
@@ -872,7 +935,9 @@ async function handleSealVaultCredential(
       },
       Buffer.from(encrypted, "base64"),
     ).toString("utf8");
-    slots[field] = stashSecretSlot(args.session_id, `${args.slot_prefix}_${field}`, value);
+    slots[field] = stashSecretSlot(args.session_id, `${args.slot_prefix}_${field}`, value, {
+      origin: "vault_fill",
+    });
   }
   return {
     session_id: args.session_id,
@@ -924,7 +989,7 @@ export const operateLoginTool: Tool<z.infer<typeof loginSchema>> = {
     "'load_saved' fetches an allowed saved login through encrypted browser-fill and seals " +
     "its fields into session slots. Use operate_type with slot to fill returned slots.",
   inputSchema: loginSchema,
-  async handler(args, api) {
+  async handler(args, api, context) {
     if ("provider" in args) {
       return await runAction(args.session_id, {
         kind: "oauth_login",
@@ -938,8 +1003,10 @@ export const operateLoginTool: Tool<z.infer<typeof loginSchema>> = {
       case "prepare_signup":
         return await handlePrepareLogin(args);
       case "store_signup":
-        return await handleStoreLogin(args, api);
+        return await handleStoreLogin(args, api, context);
       case "load_saved":
+        if (context?.deliverCredentials)
+          throw new Error("Hosted browser fill requires a hosted session");
         return await handleSealVaultCredential(args, api);
     }
   },
@@ -1660,7 +1727,8 @@ for (const tool of OPERATE_TOOLS) {
   const handler = tool.handler;
   tool.handler = async (args, api, context) => {
     if (args.capture === undefined) return await handler(args, api, context);
-    if (api === null) throw new Error("capture requires an active Trusty Squire session");
+    if (api === null && context?.deliverCredentials !== true)
+      throw new Error("capture requires an active Trusty Squire session");
     const capture: z.infer<typeof captureSchema> =
       tool.name === "operate_extract"
         ? captureExtractSchema.parse(args.capture)
@@ -1705,6 +1773,7 @@ for (const tool of OPERATE_TOOLS) {
               args.session_id,
               capture,
               api,
+              context,
               tool.name === "operate_click" ? { pre: preProbe } : undefined,
             )),
             ...(actionResult !== null &&
@@ -1744,7 +1813,7 @@ for (const tool of OPERATE_TOOLS) {
         retry: notDispatched ? "action" : "extract_only",
       };
     }
-    return await captureIntoVault(args.session_id, capture, api);
+    return await captureIntoVault(args.session_id, capture, api, context);
   };
 }
 

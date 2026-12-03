@@ -35,7 +35,7 @@ import { namedTunnelConfig, type NamedLoginTunnel } from "./bot/remote-login-dis
 import type { DriveTrajectoryStep } from "./bot/session/model.js";
 import { PAIRING_TOKEN_TTL_MS } from "./pairing-ttl.js";
 import { openSessionStorage, type SessionData } from "./session.js";
-import type { DeliveredCredential } from "./tools/provision-drive.js";
+import type { DeliveredCredential, SignupCapture, SignupStore } from "./tools/provision-drive.js";
 import {
   redactSecrets,
   redactUnknownSecrets,
@@ -303,6 +303,33 @@ export interface SignupDriveOptions {
   signal?: AbortSignal;
 }
 
+export type SignupTypeInput =
+  | string
+  | { text: string; slot?: never }
+  | { slot: string; text?: never };
+export interface PrepareSignupLoginOptions {
+  login_slot?: string;
+  password_slot?: string;
+  password_length?: number;
+}
+export interface StoreSignupLoginOptions {
+  service: string;
+  login_hosts: string[];
+  login_slot?: string;
+  password_slot?: string;
+  signin_url?: string;
+  label?: string;
+}
+export interface SignupManualSummary extends SignupObservationSummary {
+  stored?: boolean;
+  storage?: string;
+  stored_credential?: { reference: string; service: string; label?: string } | null;
+  slots?: Record<string, { slot: string; preview: string; length: number }>;
+  reference?: string;
+  write_id?: string;
+  error?: string;
+  retry?: string;
+}
 export interface EmbeddedSignupSession {
   /** Logical service name inferred from `url` or supplied explicitly. */
   readonly service: string;
@@ -319,8 +346,13 @@ export interface EmbeddedSignupSession {
    * at `url`; later calls resume the same tab with `answer` and merged `facts`.
    */
   drive(options: SignupDriveOptions): Promise<SignupResult>;
-  /** Clicks a control ref on the active page. */
-  click(ref: string): Promise<SignupObservationSummary>;
+  /** Manual operations use the session opened by drive(). */
+  click(ref: string, options?: { capture?: SignupCapture }): Promise<SignupManualSummary>;
+  extract(options?: { capture?: SignupCapture; store?: SignupStore }): Promise<SignupManualSummary>;
+  type(ref: string, input: SignupTypeInput): Promise<SignupManualSummary>;
+  navigate(url: string): Promise<SignupManualSummary>;
+  prepareLogin(options?: PrepareSignupLoginOptions): Promise<SignupManualSummary>;
+  storeLogin(options: StoreSignupLoginOptions): Promise<SignupManualSummary>;
   /** A redacted observation summary of the active page. */
   observe(format?: "compact" | "full"): Promise<SignupObservationSummary>;
   /** Idempotently finishes the broker session and closes the connection. */
@@ -893,6 +925,21 @@ function isRecord(value: unknown): value is Record<string, unknown> {
 /** A broker drive result as the kit reads it. */
 type BrokerDriveResult = DriveHandoff & { delivered_credentials?: DeliveredCredential[] };
 
+function extractionDeliveries(reply: unknown, fallbackUrl: string): DeliveredCredential[] {
+  if (!isRecord(reply)) return [];
+  if (Array.isArray(reply.delivered_credentials)) return reply.delivered_credentials;
+  if (!isRecord(reply.credentials)) return [];
+  const fields = Object.fromEntries(
+    Object.entries(reply.credentials).filter(
+      (entry): entry is [string, string] => typeof entry[1] === "string" && entry[1].length > 0,
+    ),
+  );
+  if (Object.keys(fields).length === 0) return [];
+  return [
+    { kind: "api_key", url: typeof reply.url === "string" ? reply.url : fallbackUrl, fields },
+  ];
+}
+
 function isDriveResult(value: unknown): value is BrokerDriveResult {
   return isRecord(value) && typeof value.status === "string" && Array.isArray(value.trajectory);
 }
@@ -1183,22 +1230,8 @@ async function createSignupSessionInternal(
         const extracted = await operator
           .invoke("operate_extract", { session_id: sessionId })
           .catch(() => null);
-        const credentials =
-          isRecord(extracted) && isRecord(extracted.credentials) ? extracted.credentials : {};
-        const fields = Object.fromEntries(
-          Object.entries(credentials).filter(
-            (entry): entry is [string, string] =>
-              typeof entry[1] === "string" && entry[1].length > 0,
-          ),
-        );
-        if (Object.keys(fields).length > 0) {
-          await deliverCredential({
-            kind: "api_key",
-            url:
-              isRecord(extracted) && typeof extracted.url === "string" ? extracted.url : currentUrl,
-            fields,
-          });
-        }
+        for (const item of extractionDeliveries(extracted, currentUrl))
+          await deliverCredential(item);
       }
 
       const safeObservation = toSafeObservationSummary(handoff.observation, capturedSecrets);
@@ -1274,20 +1307,14 @@ async function createSignupSessionInternal(
 
   /** One operator verb on the live session that answers with an observation. */
   const pageCommand = async (
-    verb: "click" | "observe",
+    verb: string,
     name: string,
     args: Record<string, unknown>,
-  ): Promise<SignupObservationSummary> => {
+  ): Promise<SignupManualSummary> => {
     if (closed) {
       throw new SignupConfigError(
         "session_closed",
         "Embedded signup session has already been closed.",
-      );
-    }
-    if (sessionId === undefined) {
-      throw new SignupConfigError(
-        "session_not_started",
-        `Cannot ${verb} before the embedded signup session has been started with drive().`,
       );
     }
     if (inFlight) {
@@ -1296,9 +1323,31 @@ async function createSignupSessionInternal(
         "Embedded signup session already has an active operation in flight.",
       );
     }
+    if (sessionId === undefined) {
+      throw new SignupConfigError(
+        "session_not_started",
+        `Cannot ${verb} before the embedded signup session has been started with drive().`,
+      );
+    }
     inFlight = true;
     try {
-      const result = await operator.invoke(name, { session_id: sessionId, ...args });
+      const result = await operator.invoke(name, { ...args, session_id: sessionId });
+      const record = isRecord(result) ? result : {};
+      const deliveries: DeliveredCredential[] =
+        name === "operate_extract"
+          ? extractionDeliveries(result, lastKnownUrl ?? "")
+          : Array.isArray(record.delivered_credentials)
+            ? record.delivered_credentials
+            : [];
+      for (const item of deliveries) {
+        for (const value of Object.values(item.fields)) if (value) capturedSecrets.add(value);
+      }
+      let deliveryError: string | null = null;
+      for (const item of deliveries) {
+        if (!(await deliverCredential(item)))
+          deliveryError ??= callbackFailure ?? "Credential delivery failed";
+      }
+      if (deliveryError !== null) throw new Error(deliveryError);
       const observation =
         isRecord(result) && isObservation(result.observation)
           ? result.observation
@@ -1306,9 +1355,29 @@ async function createSignupSessionInternal(
             ? result
             : undefined;
       if (observation !== undefined) lastKnownUrl = observation.url;
-      return (
-        toSafeObservationSummary(observation, capturedSecrets) ??
-        redactUnknownSecrets({ url: lastKnownUrl ?? "" }, capturedSecrets)
+      const metadata = Object.fromEntries(
+        [
+          "stored",
+          "storage",
+          "stored_credential",
+          "reference",
+          "write_id",
+          "error",
+          "retry",
+          "slots",
+          "needs_user",
+        ]
+          .filter((key) => record[key] !== undefined)
+          .map((key) => [key, record[key]]),
+      );
+      return redactUnknownSecrets(
+        {
+          ...(toSafeObservationSummary(observation, capturedSecrets) ?? {
+            url: lastKnownUrl ?? "",
+          }),
+          ...metadata,
+        },
+        capturedSecrets,
       );
     } catch (err) {
       throw redactError(err);
@@ -1317,12 +1386,18 @@ async function createSignupSessionInternal(
     }
   };
 
-  const click = async (ref: string): Promise<SignupObservationSummary> => {
+  const click = async (
+    ref: string,
+    options?: { capture?: SignupCapture },
+  ): Promise<SignupManualSummary> => {
     const targetRef = ref?.trim() ?? "";
     if (targetRef.length === 0) {
       throw new SignupConfigError("invalid_target", "click requires a non-empty ref.");
     }
-    return await pageCommand("click", "operate_click", { ref: targetRef });
+    return await pageCommand("click", "operate_click", {
+      ref: targetRef,
+      ...(options?.capture ? { capture: options.capture } : {}),
+    });
   };
 
   const observeActive = async (
@@ -1338,16 +1413,32 @@ async function createSignupSessionInternal(
       return sessionId ?? null;
     },
     get currentUrl() {
-      return lastKnownUrl;
+      return lastKnownUrl === null ? null : redactSecrets(lastKnownUrl, capturedSecrets);
     },
     get closed() {
       return closed;
     },
     get credentials() {
-      return [...capturedMetadata];
+      return redactUnknownSecrets([...capturedMetadata], capturedSecrets);
     },
     drive,
     click,
+    extract: (opts = {}) =>
+      pageCommand(
+        "extract",
+        "operate_extract",
+        opts.capture ? { capture: opts.capture } : opts.store ? { store: opts.store } : {},
+      ),
+    type: (ref, input) =>
+      pageCommand("type", "operate_type", {
+        ref,
+        ...(typeof input === "string" ? { text: input } : input),
+      }),
+    navigate: (url) => pageCommand("navigate", "operate_navigate", { url }),
+    prepareLogin: (opts) =>
+      pageCommand("prepareLogin", "operate_login", { ...opts, action: "prepare_signup" }),
+    storeLogin: (opts) =>
+      pageCommand("storeLogin", "operate_login", { ...opts, action: "store_signup" }),
     observe: observeActive,
     close,
   };

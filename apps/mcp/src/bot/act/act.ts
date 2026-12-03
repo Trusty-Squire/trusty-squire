@@ -1203,7 +1203,7 @@ async function executeAct(
         break;
       }
       case "type_secret": {
-        const value = session.secretSlots.get(action.slot);
+        const value = session.secretSlots.get(action.slot)?.value;
         if (value === undefined) {
           throw new CompactV2ActionFailureError(
             "missing_secret_slot: no sealed slot is loaded. For a saved login, call " +

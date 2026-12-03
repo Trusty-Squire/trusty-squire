@@ -203,6 +203,7 @@ export class OperatorForwarder {
           throw new BrokerRefusal("invalid_arguments", "operate_start requires a service_url");
         const openRequest: OpenRequest = {
           serviceUrl: args.service_url,
+          ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
           ...(args.format === "compact" || args.format === "full" ? { format: args.format } : {}),
           ...(typeof args.proxy === "string" ? { proxy: args.proxy } : {}),
           ...(account === undefined ? {} : { account }),
@@ -242,6 +243,7 @@ export class OperatorForwarder {
           await dispatch("open", {
             serviceUrl: args.url,
             initialObservation: "drive",
+            ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
             ...(account === undefined ? {} : { account }),
           }),
         );

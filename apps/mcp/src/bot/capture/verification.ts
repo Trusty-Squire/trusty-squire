@@ -375,7 +375,7 @@ export async function awaitVerification(
   if (opts.intoSlot !== undefined && opts.pick !== undefined) {
     const code = result.messages[opts.pick]?.codes[0];
     if (code !== undefined) {
-      response.slot = stashSecretSlot(sessionId, opts.intoSlot, code);
+      response.slot = stashSecretSlot(sessionId, opts.intoSlot, code, { origin: "verification" });
       response.sealed = true;
       const mask = (value: string | null): string | null =>
         value?.replaceAll(code, "[code]") ?? null;
