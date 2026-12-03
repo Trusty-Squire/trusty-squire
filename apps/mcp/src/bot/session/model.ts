@@ -32,6 +32,11 @@ import type { DriveTrailEntry } from "../drive-feedback.js";
 // metadata and excluded from credential egress. None filters browser requests.
 export type HostSource = "start" | "mid_session" | "auto_widen";
 
+export type SlotOrigin =
+  | { origin: "prepare_signup"; signupPairId: string; signupRole: "login" | "password" }
+  | { origin: "vault_fill" | "extract" | "drive_signup" | "verification" };
+export type SecretSlot = { value: string } & SlotOrigin;
+
 export interface AllowedHostEntry {
   host: string;
   source: HostSource;
@@ -60,7 +65,8 @@ export interface Session {
   // later type_secret can enter them into another site's form without the host
   // having to relay them. This is a transfer convenience, not a read seal —
   // observations show whatever the page renders, including a slotted value.
-  secretSlots: Map<string, string>;
+  secretSlots: Map<string, SecretSlot>;
+  preparedSignupPairId?: string;
   // The last extracted elements, kept so resolveTarget can be unit-tested
   // against a snapshot, but act() always RE-extracts first (re-resolution).
   lastElements: InteractiveElement[];

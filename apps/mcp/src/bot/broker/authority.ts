@@ -14,6 +14,7 @@ export interface BrokerPrincipal {
 }
 export interface BrokerSessionPort {
   targetId: string;
+  readonly deliverCredentials?: boolean;
   prepare?(name: string, args: Record<string, unknown>): Promise<unknown> | unknown;
   invoke(
     name: string,
@@ -139,6 +140,13 @@ export class BrokerAuthority {
     deliverCredentials = false,
   ): Promise<unknown> {
     const actor = this.resolve(principal, sessionId);
+    if (deliverCredentials && actor.port.deliverCredentials !== true)
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "Credential delivery was not enabled at session open",
+      );
+    if (actor.port.deliverCredentials && name === "operate_login" && args.action === "load_saved")
+      throw new BrokerRefusal("invalid_arguments", "Hosted browser fill requires a hosted session");
     if (["operate_observe", "operate_screenshot"].includes(name) && actor.pending > 0)
       return Promise.resolve({
         session_id: sessionId,
@@ -173,7 +181,7 @@ export class BrokerAuthority {
         prepared,
         account,
         principal,
-        deliverCredentials,
+        actor.port.deliverCredentials === true,
       );
     };
     const result =

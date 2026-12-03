@@ -61,6 +61,7 @@ const commandSchema = z
 const openSchema = z
   .object({
     serviceUrl: z.string().min(1),
+    deliverCredentials: z.literal(true).optional(),
     format: z.enum(["compact", "full"]).optional(),
     proxy: z.string().optional(),
     initialObservation: z.literal("drive").optional(),
@@ -310,6 +311,7 @@ export class OperatorBroker implements BrokerTransportPort {
         targetId = await session.browser.brokerTargetId();
         return {
           targetId,
+          deliverCredentials: input.deliverCredentials === true,
           prepare: async (name, commandArgs) => {
             const ref = commandArgs.ref;
             return name === "operate_login" &&

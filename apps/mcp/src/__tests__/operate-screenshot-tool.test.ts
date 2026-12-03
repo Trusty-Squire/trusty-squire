@@ -234,7 +234,10 @@ describe("operate_screenshot — real MCP protocol round trip", () => {
     const client = await connectedClient();
 
     try {
-      paymentSession(started.session_id).secretSlots.set("otp", "123456");
+      paymentSession(started.session_id).secretSlots.set("otp", {
+        value: "123456",
+        origin: "verification",
+      });
 
       const result = await client.callTool({
         name: "operate_screenshot",

@@ -509,6 +509,89 @@ describe("createSignupSession through the broker", () => {
     await session.close();
   });
 
+  it.each(["click", "extract"] as const)(
+    "redacts a throwing callback during manual %s",
+    async (verb) => {
+      const key = "test_manual_key_123456789";
+      const reply = {
+        url: "https://a.test",
+        delivered_credentials: [
+          { kind: "api_key", url: "https://a.test", fields: { api_key: key } },
+        ],
+        stored: true,
+      };
+      const operator = scriptedOperator([makeHandoff({ status: "needs_value" })], {
+        operate_click: () => reply,
+        operate_extract: () => reply,
+        operate_observe: () => ({ url: "https://a.test", safe_table: [["a", "b", key]] }),
+      });
+      const callback = vi
+        .fn()
+        .mockRejectedValueOnce(new Error("storage rejected " + key))
+        .mockResolvedValue(undefined);
+      const session = await createSignupSession(
+        { url: "https://a.test", session: SAMPLE_SESSION, onCredentialCaptured: callback },
+        { createOperator: () => operator },
+      );
+      const capture = { store: { service: "fixture" }, source: { selector: "code" } };
+      const run = () =>
+        verb === "click" ? session.click("@create", { capture }) : session.extract({ capture });
+      await expect(run()).rejects.toMatchObject({ code: "session_not_started" });
+      await session.drive({ goal: "signup" });
+      await expect(run()).rejects.toThrow(/storage rejected/);
+      expect(JSON.stringify(await session.observe())).not.toContain(key);
+      const result = await run();
+      expect(result).toMatchObject({ stored: true });
+      expect(result).not.toHaveProperty("delivered_credentials");
+      expect(JSON.stringify(result)).not.toContain(key);
+      expect(callback).toHaveBeenCalledTimes(2);
+      await session.close();
+      await expect(run()).rejects.toMatchObject({ code: "session_closed" });
+    },
+  );
+
+  it("drives a manual signup and delivers a login before releasing the session", async () => {
+    const url = "https://a.test";
+    const fields = { login: "fixture@example.test", password: "fixture-passphrase" };
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const onLoginCreated = vi.fn(async () => {
+      await gate;
+    });
+    const operator = scriptedOperator([makeHandoff({ status: "needs_value" })], {
+      operate_navigate: () => ({ url }),
+      operate_type: () => ({ url }),
+      operate_login: (args) =>
+        args.action === "prepare_signup"
+          ? { slots: { password: { slot: "password", preview: "masked", length: 18 } } }
+          : { reference: "caller", delivered_credentials: [{ kind: "login", url, fields }] },
+    });
+    const session = await createSignupSession(
+      { url, session: SAMPLE_SESSION, onLoginCreated, onCredentialCaptured: vi.fn() },
+      { createOperator: () => operator },
+    );
+    await session.drive({ goal: "signup" });
+    await session.navigate(url);
+    expect(await session.prepareLogin()).toMatchObject({
+      slots: { password: { slot: "password" } },
+    });
+    await session.type("@email", "fixture");
+    await session.type("@password", { slot: "password" });
+    const storing = session.storeLogin({ service: "fixture", login_hosts: ["a.test"] });
+    try {
+      await expect(session.navigate(url)).rejects.toMatchObject({ code: "session_busy" });
+    } finally {
+      release();
+    }
+    expect(await storing).toMatchObject({ reference: "caller" });
+    expect(onLoginCreated).toHaveBeenCalledWith(expect.objectContaining({ kind: "login", fields }));
+    expect(session.credentials).toHaveLength(1);
+    expect(JSON.stringify(session.credentials)).not.toContain(fields.password);
+    await session.close();
+  });
+
   it("opens a proxied session with operate_start, then drives it", async () => {
     const operator = scriptedOperator([makeHandoff({ session_id: "sess-proxied" })], {
       operate_start: () => ({ session_id: "sess-proxied", url: "https://a.test" }),

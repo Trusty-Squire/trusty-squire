@@ -86,7 +86,7 @@ describe("createSession", () => {
   it("gives each session its own collection instances", () => {
     const first = createSession(input({ id: "a" }));
     const second = createSession(input({ id: "b" }));
-    first.secretSlots.set("slot", "value");
+    first.secretSlots.set("slot", { value: "value", origin: "extract" });
     expect(second.secretSlots.size).toBe(0);
     expect(second.compactV2HintPages).toEqual([]);
   });

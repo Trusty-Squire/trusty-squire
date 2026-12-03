@@ -6,6 +6,7 @@
 // returned to the host; the stash path hands back only a handle + masked
 // preview. Extends the write-only-vault moat to in-session credential
 // transfer.
+import type { SlotOrigin } from "./model.js";
 import { audit, sessionForCall } from "./lifecycle.js";
 
 // Mask a secret for a host-facing preview: keep a short prefix + last few
@@ -26,10 +27,16 @@ export interface SlotHandle {
 
 // Stash a secret into a session-local slot and return ONLY a handle + masked
 // preview.
-export function stashSecretSlot(sessionId: string, slot: string, value: string): SlotHandle {
+export function stashSecretSlot(
+  sessionId: string,
+  slot: string,
+  value: string,
+  origin: SlotOrigin = { origin: "extract" },
+): SlotHandle {
   const session = sessionForCall(sessionId);
   if (session === undefined) throw new Error(`unknown provision session ${sessionId}`);
-  session.secretSlots.set(slot, value);
+  session.secretSlots.set(slot, { value, ...origin });
+  if (origin.origin === "prepare_signup") session.preparedSignupPairId = origin.signupPairId;
   audit(sessionId, "secret_slot_set", { slot, length: value.length });
   return { slot, preview: maskSecretValue(value), length: value.length };
 }
@@ -42,5 +49,21 @@ export function readSecretSlotValue(sessionId: string, slot: string): string {
   if (session === undefined) throw new Error(`unknown provision session ${sessionId}`);
   const value = session.secretSlots.get(slot);
   if (value === undefined) throw new Error(`no sealed slot named "${slot}"`);
-  return value;
+  return value.value;
+}
+
+export function readPreparedSignupPair(sessionId: string, loginSlot: string, passwordSlot: string) {
+  const session = sessionForCall(sessionId);
+  const login = session?.secretSlots.get(loginSlot);
+  const password = session?.secretSlots.get(passwordSlot);
+  if (
+    login?.origin !== "prepare_signup" ||
+    password?.origin !== "prepare_signup" ||
+    login.signupRole !== "login" ||
+    password.signupRole !== "password" ||
+    login.signupPairId !== password.signupPairId ||
+    login.signupPairId !== session?.preparedSignupPairId
+  )
+    throw new Error("Caller delivery requires the current prepared signup login and password");
+  return { login: login.value, password: password.value };
 }
