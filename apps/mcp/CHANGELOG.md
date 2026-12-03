@@ -1,5 +1,13 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.2.6-rc.1 (2026-12-02)
+
+- Escalate unsolved Cloudflare Turnstile gates in `operate_drive` to the token solver, including widgets inside closed shadow roots and disabled submits once fills finish (#1232).
+- Pin broker session custody and deliver manual signup credentials and bare SDK extractions to SDK callbacks (#1231).
+- Gate GitHub release creation on a live npm check and support finalize-only recovery in the release workflow (#1229).
+- Unwrap quoted vault use header names in the API (#1230).
+- Default browser install inbox consent on (#1228).
+
 ## 1.2.5-rc.1 (2026-11-29)
 
 - Keep script-driven buttons outside forms in DOM order so key-creation dialog fields stay typeable, and bind selected Copy actions on key tables to masked key rows (#1226).
