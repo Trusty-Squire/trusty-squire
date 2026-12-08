@@ -1,5 +1,9 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.2.7-rc.1 (2026-12-08)
+
+- Scroll a specific observed element with `operate_scroll` (an optional `ref`), and let `operate_drive` scroll a nearby scroll box when a disabled control asks to scroll to the bottom, unlocking scroll-gated terms (#1234).
+
 ## 1.2.6-rc.1 (2026-12-02)
 
 - Escalate unsolved Cloudflare Turnstile gates in `operate_drive` to the token solver, including widgets inside closed shadow roots and disabled submits once fills finish (#1232).
