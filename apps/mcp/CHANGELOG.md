@@ -1,5 +1,9 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.2.8-rc.1 (2026-12-08)
+
+- Update the OAuth popup regression test to cover page-level scrolling with the optional element target omitted.
+
 ## 1.2.7-rc.1 (2026-12-08)
 
 - Scroll a specific observed element with `operate_scroll` (an optional `ref`), and let `operate_drive` scroll a nearby scroll box when a disabled control asks to scroll to the bottom, unlocking scroll-gated terms (#1234).

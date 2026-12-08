@@ -984,8 +984,8 @@ describe("BrowserController OAuth popup lifecycle", () => {
       const originalScroll = controller.scroll.bind(controller);
       const scrollSpy = vi
         .spyOn(controller, "scroll")
-        .mockImplementation(async (direction = "down", page = null): Promise<void> => {
-          await originalScroll(direction, page);
+        .mockImplementation(async (...args) => {
+          await originalScroll(...args);
           scrollEntered();
           await scrollResume;
         });
@@ -999,7 +999,7 @@ describe("BrowserController OAuth popup lifecycle", () => {
       expect(opened.url).toBe(ordinaryUrl);
       expect(scrolled.url).toBe(sourceUrl);
       expect(scrolled.dom).toContain("Source tab");
-      expect(scrollSpy).toHaveBeenCalledWith("bottom", source);
+      expect(scrollSpy).toHaveBeenCalledWith("bottom", source, undefined);
       expect((await observe(sessionId)).url).toBe(ordinaryUrl);
       scrollSpy.mockRestore();
     } finally {
