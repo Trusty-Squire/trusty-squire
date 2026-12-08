@@ -1089,6 +1089,7 @@ async function executeAct(
   let compactV2Authorization = internalAuthorization;
   if (
     "target" in action &&
+    action.target !== undefined &&
     !((action.kind === "click" || action.kind === "upload") && action.screenshot)
   ) {
     if (session.compactV2Active && !internalAccess) {
@@ -1117,7 +1118,8 @@ async function executeAct(
   if (compactV2ActionPage?.isClosed()) {
     if ((action.kind === "click" || action.kind === "upload") && action.screenshot)
       throw new ScreenshotClickError("stale_screenshot", "not_dispatched");
-    if (!("target" in action)) throw new Error("action source page is closed");
+    if (!("target" in action) || action.target === undefined)
+      throw new Error("action source page is closed");
     if (session.compactV2Active) throwCompactV2StaleRef();
     throw new TargetStaleError({
       status: "target_stale",
@@ -1199,7 +1201,26 @@ async function executeAct(
         break;
       }
       case "scroll": {
-        await browser.scroll(action.direction ?? "down", compactV2ActionPage);
+        let target: DriverTarget | undefined;
+        if (action.target !== undefined) {
+          timing?.enter("target_resolution");
+          const { el } = await resolveFreshActTarget(
+            session,
+            browser,
+            compactV2ActionPage,
+            compactV2Authorization,
+            resolutionTarget!,
+            internalAccess,
+            "scroll",
+            "",
+            action.target,
+            false,
+          );
+          target = actDriverTarget(el);
+          timing?.enter("browser_action");
+        }
+        await browser.scroll(action.direction ?? "down", compactV2ActionPage, target);
+        if (target !== undefined) await settle();
         break;
       }
       case "type_secret": {

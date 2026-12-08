@@ -26,6 +26,11 @@ still require another observation or an explicit wait.
 | Vault-aware browser work | `operate_login({action:"load_saved"})`, `operate_extract` |
 | Payments and vault lists | `inject_card`, `list_credentials`, `list_payment_cards`, `edit_payment_card` |
 
+`operate_scroll` accepts an optional `ref` from the control map. Use a scroll box's
+ref or a control inside it to scroll the box in the given direction. With no ref,
+the tool uses the ordinary page scroll behavior. `direction:"bottom"` reaches the
+end of the scroll box and the result reports updated controls.
+
 `operate_share({session_id})` gives a trusted server-side proxy an interactive
 view of that session's tab. Lifetime, human control, navigation notifications,
 and Beeline proxy mapping are specified in [Operate live share](operate-live-share.md).
@@ -95,6 +100,8 @@ SCROLL, WAIT, DONE, BLOCKED) plus a matching per-operation target; unused
 target heads cannot act. Identifying values come only from the facts bag. A
 search or query field may receive a phrase Jev assigns from the goal's own
 words or the facts; identity and payment fields still require a fact.
+When nearby text calls for scrolling to the bottom before a disabled control is
+available, the drive scrolls the nearby box and re-observes before choosing its next action.
 
 On a new-account form, omit the password fact to let the drive invent a random
 password. Password fields and confirmation controls are recognized from English

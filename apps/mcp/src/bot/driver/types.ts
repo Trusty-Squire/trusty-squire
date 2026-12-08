@@ -60,7 +60,11 @@ export interface BrowserDriver {
   // 5 press
   press(key: string, page?: PageHandle | null): Promise<void>;
   // 6 scroll
-  scroll(direction: "up" | "down" | "top" | "bottom", page?: PageHandle | null): Promise<void>;
+  scroll(
+    direction: "up" | "down" | "top" | "bottom",
+    page?: PageHandle | null,
+    element?: DriverTarget,
+  ): Promise<void>;
   // 7 screenshot
   screenshot(): Promise<DriverScreenshot>;
   // the ONE hook into the serializer: raw capture only, never a formatted observation

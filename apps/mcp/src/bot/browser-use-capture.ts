@@ -985,6 +985,13 @@ export async function captureBrowserUseDOM(
           ));
       const showScroll =
         t === "iframe" || (scrollable && (["html", "body"].includes(t) || !parent?.scrollable));
+      const scrollTarget =
+        t !== "html" &&
+        t !== "body" &&
+        !!l?.scroll &&
+        !!l.client &&
+        l.scroll.height > l.client.height &&
+        ["auto", "scroll", "overlay"].includes(overflow["overflow-y"] ?? "visible");
       const scrollParts: string[] = [];
       if (scrollable && l?.scroll && l.client) {
         const s = l.scroll,
@@ -1012,6 +1019,7 @@ export async function captureBrowserUseDOM(
         paintOrder: l?.paintOrder ?? null,
         computedStyles: l?.styles ?? null,
         scrollable,
+        ...(scrollTarget ? { scrollTarget: true } : {}),
         showScroll,
         scrollText: t === "iframe" ? "scroll" : scrollParts.join(" "),
         clickListener: listeners.has(raw.backendNodeId),
@@ -1423,10 +1431,13 @@ export async function captureBrowserUseDOM(
         frame = nodeFrame.get(n.id)!;
       const proxyTarget = proxyTargets.get(n);
       const bound = bindings.get(raw.backendNodeId);
+      const interactive = browserUseInteractive(n);
+      const scrollOnly = n.scrollTarget === true && !interactive && proxyTarget === undefined;
       const ownsAction =
         proxyTarget !== undefined ||
         (proxyOwners.get(n) === undefined &&
-          (browserUseInteractive(n) ||
+          (interactive ||
+            n.scrollTarget === true ||
             (bound !== undefined && ["IFRAME", "FRAME"].includes(n.nodeName))));
       n.actionOwned = ownsAction;
       let el = bound;
@@ -1478,7 +1489,7 @@ export async function captureBrowserUseDOM(
                   (["a", "button", "input", "select", "textarea"].includes(t) ? null : "generic"))
                 : (proxyTarget.attributes.type ?? "button")),
             labelText: null,
-            visibleText: rawText(n).trim() || null,
+            visibleText: scrollOnly ? null : rawText(n).trim() || null,
             selector,
             visible: true,
             inViewport: n.visible,
@@ -1530,7 +1541,7 @@ export async function captureBrowserUseDOM(
               ]),
           n.nodeName,
           n.axRole,
-          viewMetadata.get(n.id)?.name,
+          scrollOnly ? null : viewMetadata.get(n.id)?.name,
           n.attributes.type,
           n.attributes.role,
           n.attributes.name,
@@ -1558,6 +1569,10 @@ export async function captureBrowserUseDOM(
       }
       if (el) {
         el.inViewport = n.visible;
+        if (scrollOnly) {
+          el.role = "scroll";
+          el.visibleText = null;
+        }
         if (renderedNodes.get(n.id) !== true) {
           // Recovered by the browser's accessibility description rather than
           // layout: carry Chrome's accessible name so queries and the full DOM
@@ -1700,14 +1715,15 @@ export async function captureBrowserUseDOM(
         el.compactNames = {
           ariaLabel: semanticNode.attributes["aria-label"]?.trim() || ownedLabel || null,
           labelledByText: labelledByText(semanticNode),
-          accessibleName:
-            viewMetadata.get(semanticNode.id)?.name.trim() ||
-            (proxyTarget === undefined ? null : labelText(n)),
+          accessibleName: scrollOnly
+            ? null
+            : viewMetadata.get(semanticNode.id)?.name.trim() ||
+              (proxyTarget === undefined ? null : labelText(n)),
           labelText:
             proxyTarget === undefined ? associatedLabelText(n) : associatedLabelText(proxyTarget),
-          visibleText: visibleText(n).trim() || null,
+          visibleText: scrollOnly ? null : visibleText(n).trim() || null,
           alt: semanticNode.attributes.alt ?? null,
-          iconLabel: iconLabel(n),
+          iconLabel: scrollOnly ? null : iconLabel(n),
           title: semanticNode.attributes.title ?? null,
           placeholder: semanticNode.attributes.placeholder ?? null,
           name: semanticNode.attributes.name ?? null,
