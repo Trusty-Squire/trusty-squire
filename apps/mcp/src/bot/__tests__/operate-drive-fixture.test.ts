@@ -32,6 +32,7 @@ import {
   type DriveDependencies,
   type WireRow,
 } from "../operate-drive.js";
+import { operateClickTool, operateScrollTool } from "../../tools/provision-drive-schema.js";
 import { storeInventedLogin } from "../../tools/provision-drive.js";
 import { finishProvisionSession, startHarnessProvisionSession } from "../provision-session.js";
 import type { Observation, ProvisionAction } from "../provision-session.js";
@@ -69,6 +70,33 @@ const SIGNUP_HTML = `<!doctype html><meta charset="utf-8"><title>Signup fixture<
     ">Continue</button>
   </form>
 </main>`;
+
+const SCROLL_GATED_TERMS_HTML = `<!doctype html><title>Terms fixture</title>
+<style>
+  body { min-height: 300vh }
+  #terms { height: 100px; overflow-y: auto; scroll-behavior: smooth }
+  #unrelated { height: 50px; overflow-y: auto }
+</style>
+<aside id="unrelated"><div style="height: 300px">Unrelated scroll box</div></aside>
+<dialog open>
+  <h1>Terms &amp; Content Safety</h1>
+  <div id="terms" aria-label="Terms text">
+    <button type="button">Terms summary</button>
+    <div style="height: 800px">Terms text goes here.</div>
+  </div>
+  <p>Scroll to the bottom to continue.</p>
+  <button id="agree" type="button" disabled>Agree &amp; Continue</button>
+</dialog>
+<script>
+  const terms = document.querySelector('#terms');
+  const agree = document.querySelector('#agree');
+  terms.addEventListener('scroll', () => {
+    if (terms.scrollTop + terms.clientHeight >= terms.scrollHeight - 1) agree.disabled = false;
+  });
+  agree.addEventListener('click', () => {
+    document.querySelector('dialog').outerHTML = '<h1>Terms accepted</h1>';
+  });
+</script>`;
 
 const PRODUCT_WITH_NEWSLETTER_HTML = `<!doctype html><meta charset="utf-8"><title>The Glow Serum</title>
 <style>body { margin: 0; } main { padding-top: 900px; } footer { margin-top: 800px; }</style>
@@ -692,6 +720,91 @@ const GITHUB_DEVICE_CODE_HTML = `<style>
 </script>`;
 
 describe("operate_drive real-browser fixture", () => {
+  it("uses an observed element or descendant ref to scroll, returns a delta, and clicks Agree", async () => {
+    const { context, page, started } = await openFixture(
+      SCROLL_GATED_TERMS_HTML,
+      "manual-terms-scroll.test",
+    );
+    try {
+      const scroll = (direction: string, ref?: string) =>
+        operateScrollTool.handler(
+          operateScrollTool.inputSchema.parse({ session_id: started.session_id, direction, ref }),
+          null,
+        );
+      const terms = refFor(started, "@terms-text");
+      const summary = refFor(started, "@terms-summary");
+      const agree = refFor(started, "@agree-continue");
+      const scrollTop = () => page.locator("#terms").evaluate((node) => node.scrollTop);
+      expect(await page.locator("#agree").isDisabled()).toBe(true);
+
+      await scroll("bottom");
+      expect(await page.evaluate(() => window.scrollY)).toBeGreaterThan(0);
+      expect(await scrollTop()).toBe(0);
+      await scroll("top");
+      await scroll("down", terms);
+      const down = await scrollTop();
+      expect(down).toBeGreaterThan(0);
+      await scroll("up", terms);
+      expect(await scrollTop()).toBeLessThan(down);
+      await scroll("down", terms);
+      await scroll("top", terms);
+      expect(await scrollTop()).toBe(0);
+
+      const delta = await scroll("bottom", summary);
+      expect(delta).toMatchObject({ delta: true });
+      expect(delta).toHaveProperty(
+        "safe_table",
+        expect.arrayContaining([
+          expect.arrayContaining([agree, "b", expect.not.stringMatching(/s=[^|]*d/)]),
+        ]),
+      );
+      expect(await scrollTop()).toBe(
+        await page.locator("#terms").evaluate((node) => node.scrollHeight - node.clientHeight),
+      );
+      expect(await page.evaluate(() => window.scrollY)).toBe(0);
+      expect(await page.locator("#agree").isEnabled()).toBe(true);
+      await operateClickTool.handler(
+        operateClickTool.inputSchema.parse({ session_id: started.session_id, ref: agree }),
+        null,
+      );
+      expect(await page.getByRole("heading", { name: "Terms accepted" }).count()).toBe(1);
+      await expect(scroll("bottom", terms)).rejects.toThrow("stale_ref");
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  }, 30_000);
+
+  it("scrolls the terms pane before offering the disabled Agree control to Jev", async () => {
+    const { context, page, started } = await openFixture(
+      SCROLL_GATED_TERMS_HTML,
+      "drive-terms-scroll.test",
+      "drive",
+    );
+    try {
+      expect(await page.locator("#agree").isDisabled()).toBe(true);
+      const handoff = await runOperateDrive(
+        { session_id: started.session_id, goal: "accept the terms and continue" },
+        api(),
+        undefined,
+        deps(async (_api, _state, questions) => {
+          if (await page.getByRole("heading", { name: "Terms accepted" }).count()) {
+            return jevChoose(questions, "DONE");
+          }
+          expect(await page.locator("#agree").isEnabled()).toBe(true);
+          return jevChoose(questions, "CLICK", /^Agree & Continue$/);
+        }),
+      );
+      expect(handoff.status).toBe("complete");
+      expect(handoff.trajectory.map((step) => step.action)).toEqual(["scroll", "click"]);
+      expect(await page.getByRole("heading", { name: "Terms accepted" }).count()).toBe(1);
+      expect(await page.locator("#unrelated").evaluate((node) => node.scrollTop)).toBe(0);
+      expect(await page.evaluate(() => window.scrollY)).toBe(0);
+    } finally {
+      await finishProvisionSession(started.session_id);
+      await context.close();
+    }
+  }, 30_000);
   it.each([
     {
       site: "100milionseek.top",

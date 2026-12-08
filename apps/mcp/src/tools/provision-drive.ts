@@ -1374,6 +1374,7 @@ export const operateSolveCaptchaTool: Tool<z.infer<typeof solveCaptchaSchema>> =
 
 const scrollSchema = z.object({
   ...sessionShape,
+  ref: refSchema.optional(),
   direction: z.enum(["down", "up", "bottom", "top"]).default("down"),
   format: actionFormatSchema.optional(),
 });
@@ -1381,12 +1382,16 @@ export const operateScrollTool: Tool<z.infer<typeof scrollSchema>> = {
   name: "operate_scroll",
   description:
     ACTION_FORMAT_NOTE +
-    "Scroll the page viewport down, up, to the bottom, or to the top. Observe again to discover newly visible controls.",
+    "Scroll down, up, to the bottom, or to the top. Pass an observed ref to scroll that element or its nearest scrollable ancestor. Omit ref to scroll the page.",
   inputSchema: scrollSchema,
   handler: async (args) =>
     await runAction(
       args.session_id,
-      { kind: "scroll", direction: args.direction },
+      {
+        kind: "scroll",
+        direction: args.direction,
+        ...(args.ref === undefined ? {} : { target: args.ref }),
+      },
       args.format ?? "compact",
     ),
 };

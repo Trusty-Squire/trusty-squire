@@ -26,6 +26,8 @@ export interface BrowserUseNode {
   paintOrder?: number | null;
   computedStyles?: Record<string, string> | null;
   scrollable: boolean;
+  /** A vertical scroll box in a live capture, addressable like other controls. */
+  scrollTarget?: boolean;
   showScroll: boolean;
   scrollText: string;
   clickListener: boolean;
@@ -936,6 +938,7 @@ export function serializeBrowserUseDOM(
     if (n.code === undefined && !n.excluded && (!paintedOver.has(o) || efficient)) {
       if (o.scrollable)
         n.interactive =
+          o.scrollTarget === true ||
           ["listbox", "menu", "combobox", "menubar", "tree", "grid"].includes(a.role ?? "") ||
           t === "select" ||
           (a.class ?? "")

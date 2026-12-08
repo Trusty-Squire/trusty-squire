@@ -239,7 +239,7 @@ export type ProvisionAction =
   | { kind: "type_secret"; slot: string; target: string; submit?: boolean }
   // Reveal below-the-fold controls on a long SPA form, then re-observe to pick
   // up the newly-visible elements (heavy consoles render fields off-viewport).
-  | { kind: "scroll"; direction?: "down" | "up" | "bottom" | "top" }
+  | { kind: "scroll"; direction?: "down" | "up" | "bottom" | "top"; target?: string }
   // Attach a LOCAL file. target = the visible upload button/menu-item (or the
   // file <input>); path = an absolute local file path. The bot sets the file via
   // Playwright (filechooser/setInputFiles), so the OS dialog is never driven.

@@ -5405,7 +5405,7 @@ const driveFrameCache = new WeakMap<
   Session,
   Map<string, { frame: Frame; signature: string; snapshot: DriveSnapshot }>
 >();
-const drivePasswordControls = new WeakMap<Session, Map<string, DriveSnapshotElement>>();
+const driveSnapshotControls = new WeakMap<Session, Map<string, DriveSnapshotElement>>();
 const driveFrameListeners = new WeakSet<Page>();
 const driveRefBridges = new WeakMap<Session, DriveRefBridge>();
 
@@ -5527,7 +5527,7 @@ async function captureDriveSession(
   // refresh them. Clearing first makes "unknown" distinguishable from "differs"
   // on every fallback return, so a fallback cannot abandon the next decision.
   drive.snapshotControlDigest = null;
-  drivePasswordControls.delete(session);
+  driveSnapshotControls.delete(session);
   const timed = (
     observation: Observation,
     rows: WireRow[],
@@ -5693,7 +5693,7 @@ async function captureDriveSession(
   bridge.reserve(compactV2EpochDoc(session, page), frameParts);
   rememberDriveIdentities(drive, snapshot.elements, snapshot.url);
   drive.snapshotControlDigest = main.controlDigest ?? null;
-  drivePasswordControls.set(
+  driveSnapshotControls.set(
     session,
     new Map(snapshot.elements.map((element) => [element.ref, element])),
   );
@@ -5853,7 +5853,7 @@ async function actSafely(
   // The drive's own dispatcher uses private registry keys. A fallback into the
   // public action surface must use the shared observed handle for every verb.
   const publicAction: ProvisionAction =
-    "target" in action
+    "target" in action && action.target !== undefined
       ? {
           ...action,
           target:
@@ -6320,6 +6320,7 @@ async function driveLoop(input: {
   let selectMustYield = false;
   const passwordAttempts = new Set<string>();
   const expiryRewriteAttempts = new Set<string>();
+  const scrollGateAttempts = new Set<string>();
   let typeMustYield = false;
   let settleWaits = 0;
   let widgetWaits = 0;
@@ -6413,7 +6414,7 @@ async function driveLoop(input: {
   // before anything is typed. A login that could not be saved is never typed:
   // an account whose password exists nowhere else is lost the moment it is made.
   const passwordRequirementsFor = (row: WireRow) => {
-    const control = drivePasswordControls.get(session)?.get(row[0]);
+    const control = driveSnapshotControls.get(session)?.get(row[0]);
     return parsePasswordRequirements(
       `${readableLabel(row)}\n${control?.placeholder ?? ""}\n${control?.description ?? ""}`,
       control?.width,
@@ -6422,7 +6423,7 @@ async function driveLoop(input: {
     );
   };
   const passwordLocationFor = (row: WireRow): { url: string; host: string } | undefined => {
-    const url = drivePasswordControls.get(session)?.get(row[0])?.frameUrl;
+    const url = driveSnapshotControls.get(session)?.get(row[0])?.frameUrl;
     if (url === undefined) return undefined;
     try {
       const host = new URL(url).hostname.toLowerCase();
@@ -6436,7 +6437,7 @@ async function driveLoop(input: {
     const location = passwordLocationFor(targets.password);
     if (location === undefined) return false;
     const { url, host } = location;
-    const controls = drivePasswordControls.get(session);
+    const controls = driveSnapshotControls.get(session);
     const login =
       targets.identity === undefined
         ? (targets.login ?? session.signupIdentifier ?? getSessionUserEmail(sessionId))
@@ -8008,7 +8009,7 @@ async function driveLoop(input: {
       // the read-back compares the snapshot's own value for the control.
       const shownValue = (row: WireRow | undefined): string | undefined => {
         if (row === undefined) return undefined;
-        const raw = drivePasswordControls.get(session)?.get(row[0])?.value;
+        const raw = driveSnapshotControls.get(session)?.get(row[0])?.value;
         return raw !== undefined && raw.length > 0 ? raw : rowCurrentValue(row);
       };
       const typedRow = findRow(rows, decision.actionKey, observation.url);
@@ -8524,7 +8525,7 @@ async function driveLoop(input: {
               rows,
               drive.facts,
               drive.filledRefs,
-              (row) => drivePasswordControls.get(session)?.get(row[0])?.frameHeadings ?? [],
+              (row) => driveSnapshotControls.get(session)?.get(row[0])?.frameHeadings ?? [],
               (row) =>
                 drive.inventedLogin != null &&
                 drive.inventedLogin.host === passwordLocationFor(row)?.host &&
@@ -8619,6 +8620,28 @@ async function driveLoop(input: {
         settleWaits = 0;
         widgetWaits = 0;
         drive.inFlightStartedAt = null;
+      }
+      const controls = driveSnapshotControls.get(session);
+      const scrollGate = rows
+        .map((row) => controls?.get(row[0])?.scrollGateRef)
+        .find(
+          (ref) =>
+            ref !== undefined && !scrollGateAttempts.has(`${drive.lastDocumentEpoch}:${ref}`),
+        );
+      if (scrollGate !== undefined) {
+        scrollGateAttempts.add(`${drive.lastDocumentEpoch}:${scrollGate}`);
+        drive.boundFingerprint = driveProgressFingerprint(observation, rows, drive, session);
+        drive.consumedActionKey = null;
+        const applied = await applyDecision({
+          kind: "act",
+          action: { kind: "scroll", target: scrollGate, direction: "bottom" },
+          actionKey: scrollGate,
+          confidence: 1,
+        });
+        if (applied !== "continue") return applied;
+        if (automaticDecisionRefused) break automaticDecisions;
+        spendStep("scroll_gate");
+        continue;
       }
       // Disabled submit: needs_fill first, in_flight waits, widget_unready on a
       // rendered challenge, on a ready form gated by a captcha widget frame, or

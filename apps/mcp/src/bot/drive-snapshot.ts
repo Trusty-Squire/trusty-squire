@@ -64,6 +64,7 @@ export interface DriveSnapshotElement {
   rowContext?: string;
   entityHasValueControl?: boolean;
   dialogRef?: string;
+  scrollGateRef?: string;
   /** Covering control ref, or a region kind when the cover is not a listed control. */
   occludedBy?: string;
   operations: Array<"click" | "fill" | "select">;
@@ -660,10 +661,13 @@ function inPageSnapshot(arg: DriveSnapshotArg): DriveInPageSnapshot | null {
       truncated: nameVisits >= arg.maxNameVisits || performance.now() >= nameDeadline,
     };
   };
+  const scrollTargets = new Set<Element>();
   // Act-time identity reads the control back through the SAME derivation, with
   // the name budget re-armed, so a node React mutated in place cannot pass as
   // the control the decision named.
   cache.describe = (element: Element): { role: string; label: string; href: string } | null => {
+    if (scrollTargets.has(element))
+      return { role: "scroll", label: "Scrollable content", href: "" };
     const role = roleOf(element);
     if (role === null) return null;
     nameVisits = 0;
@@ -1127,6 +1131,85 @@ function inPageSnapshot(arg: DriveSnapshotArg): DriveInPageSnapshot | null {
     ...inView.filter((row) => row.submit !== true),
     ...offscreenControls.filter((row) => row.submit !== true),
   ].slice(0, arg.maxElements);
+  const scrollToEnd = /\bscroll(?:\s+all the way)?(?:\s+down)?\s+to\s+(?:the\s+)?(?:bottom|end)\b/i;
+  const hasScrollInstruction = (text: string): boolean =>
+    scrollToEnd.test(text.replace(/\s+/g, " "));
+  const instructionsByScope = new Map<Element, boolean>();
+  const scrollBoxes = new Map<Element, Element[]>();
+  const boxesIn = (scope: Element): Element[] => {
+    const cached = scrollBoxes.get(scope);
+    if (cached !== undefined) return cached;
+    const boxes: Element[] = [];
+    const walker = document.createTreeWalker(scope, NodeFilter.SHOW_ELEMENT);
+    for (let visits = 0; visits < arg.maxWalkNodes && !expired(); visits += 1) {
+      const node = visits === 0 ? scope : (walker.nextNode() as Element | null);
+      if (node === null) break;
+      if (
+        node !== document.body &&
+        node.scrollHeight - node.clientHeight - node.scrollTop > 1 &&
+        ["auto", "scroll", "overlay"].includes(getComputedStyle(node).overflowY) &&
+        visible(node)
+      ) {
+        const rect = node.getBoundingClientRect();
+        if (rect.width > 0 && rect.bottom > 0 && rect.top < innerHeight) boxes.push(node);
+      }
+    }
+    scrollBoxes.set(scope, boxes);
+    return boxes;
+  };
+  for (const row of elements.slice()) {
+    if (expired()) break;
+    if (!row.disabled || row.offscreen || row.occludedBy) continue;
+    const control = cache.nodes.get(row.ref);
+    if (control === undefined) continue;
+    let instructed = hasScrollInstruction(`${row.label} ${row.description ?? ""}`);
+    const parent = composedParent(control);
+    for (
+      let scope = parent;
+      scope !== null && scope !== document.documentElement && !expired();
+      scope = composedParent(scope)
+    ) {
+      // A direct child can have nearby siblings under body. Otherwise keep
+      // the search in the surrounding UI instead of scanning the whole page.
+      if (scope === document.body && scope !== parent) break;
+      if (!instructed && scope instanceof HTMLElement) {
+        instructed = instructionsByScope.get(scope) ?? hasScrollInstruction(scope.innerText);
+        instructionsByScope.set(scope, instructed);
+      }
+      if (instructed) {
+        const boxes = boxesIn(scope);
+        // Prefer an inner terms pane to a page or dialog scroller wrapping it.
+        const controlRect = control.getBoundingClientRect();
+        const distance = (box: Element): number => {
+          const rect = box.getBoundingClientRect();
+          return (
+            Math.max(0, controlRect.left - rect.right, rect.left - controlRect.right) +
+            Math.max(0, controlRect.top - rect.bottom, rect.top - controlRect.bottom)
+          );
+        };
+        const box = boxes
+          .filter((outer) => !boxes.some((inner) => outer !== inner && outer.contains(inner)))
+          .sort((left, right) => distance(left) - distance(right))[0];
+        if (box !== undefined) {
+          const ref = identity(box);
+          row.scrollGateRef = ref;
+          if (!elements.some((element) => element.ref === ref)) {
+            scrollTargets.add(box);
+            elements.push({
+              ref,
+              role: "scroll",
+              label: "Scrollable content",
+              operations: [],
+              selector: selectorFor(box),
+              frameOrdinal,
+            });
+          }
+          break;
+        }
+      }
+      if (scope.matches('dialog,[role="dialog"],[role="alertdialog"]')) break;
+    }
+  }
   const headings: string[] = [];
   for (const heading of queryAll("h1,h2,h3,h4,h5,h6")) {
     if (!visible(heading)) continue;

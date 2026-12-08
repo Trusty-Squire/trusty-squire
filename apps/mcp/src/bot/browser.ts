@@ -1067,9 +1067,65 @@ export class BrowserController implements BrowserDriver {
     await this.nativeDialogs.interrupt(() => target.keyboard.press(key).catch(() => {}));
   }
 
-  async scroll(direction: "up" | "down" | "top" | "bottom", page?: Page | null): Promise<void> {
+  async scroll(
+    direction: "up" | "down" | "top" | "bottom",
+    page?: Page | null,
+    element?: DriverTarget,
+  ): Promise<void> {
     const target = page === undefined ? this.page : page;
     if (!target) throw new Error("Browser not started");
+    if (element !== undefined) {
+      const handle: ElementHandle<Element> | null =
+        element.kind === "handle"
+          ? element.handle
+          : element.kind === "frame"
+            ? await this.resolveFrameElementInFrame(
+                this.resolveFrame(element.frame, target),
+                element.frame,
+                element.selector,
+                0,
+                target,
+              )
+            : await target.$(element.selector);
+      if (handle === null) throw new Error("stale_ref");
+      try {
+        const result = await handle.evaluate((node, dir) => {
+          if (!node.isConnected) return "stale_ref";
+          const doc = node.ownerDocument;
+          let current: Element | null = node;
+          while (current !== null) {
+            const rootScroller = current === doc.scrollingElement;
+            if (
+              current.scrollHeight > current.clientHeight &&
+              (rootScroller
+                ? !["hidden", "clip"].includes(getComputedStyle(current).overflowY) &&
+                  !["hidden", "clip"].includes(getComputedStyle(doc.body ?? current).overflowY)
+                : ["auto", "scroll", "overlay"].includes(getComputedStyle(current).overflowY))
+            ) {
+              const step = current.clientHeight * 0.8;
+              const top =
+                dir === "top"
+                  ? 0
+                  : dir === "bottom"
+                    ? current.scrollHeight
+                    : current.scrollTop + (dir === "down" ? step : -step);
+              current.scrollTo({ top, behavior: "instant" });
+              return "scrolled";
+            }
+            const root = current.getRootNode();
+            current =
+              current.assignedSlot ??
+              current.parentElement ??
+              (root instanceof ShadowRoot ? root.host : null);
+          }
+          return "no_scrollable_ancestor";
+        }, direction);
+        if (result !== "scrolled") throw new Error(result);
+      } finally {
+        if (element.kind !== "handle") await handle.dispose().catch(() => undefined);
+      }
+      return;
+    }
     if (direction === "top" || direction === "bottom") {
       await target.evaluate(
         (input: { dir: "top" | "bottom"; bottomRoot: "body" | "documentElement" }) => {
