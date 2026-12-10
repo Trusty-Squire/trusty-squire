@@ -48,10 +48,12 @@ import { listenBroker } from "../../broker/transport.js";
 import { asDocumentGeneration, asOpaqueContextId, asOpaquePageId } from "../../driver/types.js";
 import {
   acquireProfileOperationGuard,
+  darwinPsEnv,
   findMarkedProfileProcesses,
   isSystemChromeDefaultProfileDir,
   OPERATOR_BROWSER_MARKER_FLAG,
   parseWindowsCommandLine,
+  processBirthIdentity,
   processHasOperatorMarker,
   processProfileState,
   profileDeviceIdentity,
@@ -1131,6 +1133,134 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     ).rejects.toMatchObject({ code: "profile_busy" });
     expect(macRecycled).toBe(true);
     expect(macKills).toEqual([]);
+  });
+
+  it("forces stable C locale and UTC timezone on every macOS ps read when inheriting a non-default locale", async () => {
+    const marker = "m2-darwin-locale-marker";
+    const macProfile = join(profilesDir, "mac-locale-recovery");
+    mkdirSync(macProfile, { recursive: true });
+
+    const inheritedEnv: NodeJS.ProcessEnv = {
+      PATH: "/usr/bin:/bin",
+      LC_ALL: "ja_JP.UTF-8",
+      LC_TIME: "ja_JP.UTF-8",
+      LANG: "ja_JP.UTF-8",
+      TZ: "Asia/Tokyo",
+    };
+    expect(darwinPsEnv(inheritedEnv)).toMatchObject({
+      PATH: "/usr/bin:/bin",
+      LC_ALL: "C",
+      LC_TIME: "C",
+      LANG: "C",
+      TZ: "UTC",
+    });
+
+    const canonicalBrokerTs = "Thu Dec 10 08:40:00 2026";
+    const canonicalChromeTs = "Thu Dec 10 08:45:12 2026";
+    // Simulated Apple `ps` behavior: honors LC_ALL/LC_TIME/LANG/TZ from options.env,
+    // emitting a year-first localized timestamp if non-C locale or non-UTC TZ leaked through.
+    const formatAppleLstart = (
+      canonical: string,
+      env: NodeJS.ProcessEnv | undefined,
+    ): string => {
+      if (
+        env?.LC_ALL === "C" &&
+        env?.LC_TIME === "C" &&
+        env?.LANG === "C" &&
+        env?.TZ === "UTC"
+      ) {
+        return canonical;
+      }
+      return "2026 12月 10 17:45:12";
+    };
+
+    const observedEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
+    let chromeAlive = true;
+    const darwinLocaleDeps = {
+      platform: "darwin" as const,
+      env: inheritedEnv,
+      exec: (
+        _cmd: string,
+        args: readonly string[],
+        options?: { env?: NodeJS.ProcessEnv },
+      ): string => {
+        observedEnvs.push(options?.env);
+        const brokerTs = formatAppleLstart(canonicalBrokerTs, options?.env);
+        const chromeTs = formatAppleLstart(canonicalChromeTs, options?.env);
+        if (args.includes("-axo")) {
+          return chromeAlive
+            ? `  7101 ${chromeTs} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new`
+            : "";
+        }
+        if (args.includes("7100") && args.includes("lstart=")) {
+          return `${brokerTs}\n`;
+        }
+        if (args.includes("7101") && args.includes("lstart=,args=")) {
+          return chromeAlive
+            ? `${chromeTs} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new`
+            : "";
+        }
+        return "";
+      },
+      existsState: (pid: number) =>
+        pid === 7101 && !chromeAlive
+          ? { state: "missing" as const }
+          : pid === 7099
+            ? { state: "missing" as const }
+            : { state: "unknown" as const },
+    };
+
+    // 1. Broker birth record uses stable C/UTC timestamp even with ja_JP.UTF-8 / Asia/Tokyo inherited.
+    const brokerBirth = processBirthIdentity(7100, darwinLocaleDeps);
+    expect(brokerBirth).toEqual({
+      pid: 7100,
+      start_time: `darwin:${canonicalBrokerTs}`,
+    });
+
+    // 2. Survivor discovery & verification succeed under inherited non-default locale.
+    const found = findMarkedProfileProcesses(macProfile, marker, darwinLocaleDeps);
+    expect(found).toHaveLength(1);
+    expect(found[0]).toMatchObject({
+      pid: 7101,
+      start_time: `darwin:${canonicalChromeTs}`,
+      process_marker: marker,
+    });
+    expect(profileProcessIdentityState(found[0]!, macProfile, {}, darwinLocaleDeps)).toBe(
+      "matching",
+    );
+
+    // 3. End-to-end crash recovery fences the survivor cleanly using the same non-default inherited locale.
+    writeFileSync(
+      join(macProfile, PROFILE_BROKER_OWNER_FILE),
+      JSON.stringify({
+        version: 1,
+        host: hostname(),
+        pid: 7099,
+        start_time: `darwin:${canonicalBrokerTs}`,
+        launch_marker: marker,
+        updated_at: new Date().toISOString(),
+      }),
+    );
+    const fenced = await fenceStaleProfileOwner(macProfile, {
+      readLockHolder: () => (chromeAlive ? { host: hostname(), pid: 7101, stale: false } : null),
+      processInspection: darwinLocaleDeps,
+      kill: (pid) => {
+        if (pid === 7101) chromeAlive = false;
+      },
+      gracefulExitTimeoutMs: 50,
+      pollIntervalMs: 5,
+    });
+    expect(fenced.signalledOrphanChrome).toBe(true);
+    expect(fenced.fencedStaleMetadata).toBe(true);
+    expect(observedEnvs.length).toBeGreaterThanOrEqual(4);
+    for (const env of observedEnvs) {
+      expect(env).toMatchObject({
+        LC_ALL: "C",
+        LC_TIME: "C",
+        LANG: "C",
+        TZ: "UTC",
+      });
+    }
   });
 
   it("defers ephemeral idle reaping during active page.share or ceremony pins and reaps deterministically after both clear", async () => {

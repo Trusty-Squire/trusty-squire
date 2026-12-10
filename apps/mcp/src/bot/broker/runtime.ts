@@ -22,6 +22,7 @@ import {
   profileProcessIdentity,
   profileProcessIdentityState,
   readLockHolder,
+  readProcessStartTime,
   resolveNamedProfileDir,
   signalProfileProcess,
   type LockHolder,
@@ -143,7 +144,10 @@ export async function fenceStaleProfileOwner(
     } else if (parsed.pid !== currentPid) {
       const birthState = processBirthIdentityState(
         { pid: parsed.pid, start_time: parsed.start_time },
-        deps.readStartTime,
+        deps.readStartTime ??
+          (deps.processInspection !== undefined
+            ? (pid) => readProcessStartTime(pid, deps.processInspection)
+            : undefined),
       );
       if (birthState === "matching") {
         throw new BrokerRefusal("profile_busy", PROFILE_BUSY_MESSAGE);

@@ -81,9 +81,55 @@ export type ProcessStartTimeRead =
   | { state: "missing" }
   | { state: "unknown" };
 
-function readProcessStartTime(pid: number): ProcessStartTimeRead {
+/**
+ * Canonical environment for macOS `/bin/ps` invocations so `lstart` is always
+ * formatted in POSIX `C` locale and `UTC` regardless of inherited `LANG` /
+ * `LC_*` / `TZ` settings or daylight-saving transitions.
+ */
+export function darwinPsEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  return {
+    ...baseEnv,
+    LC_ALL: "C",
+    LC_TIME: "C",
+    LANG: "C",
+    TZ: "UTC",
+  };
+}
+
+export interface ProcessInspectionDeps {
+  platform?: NodeJS.Platform;
+  exec?: (
+    command: string,
+    args: readonly string[],
+    options?: { env?: NodeJS.ProcessEnv },
+  ) => string;
+  env?: NodeJS.ProcessEnv;
+  readStartTime?: (pid: number) => ProcessStartTimeRead;
+  existsState?: (pid: number) => ProcessStartTimeRead;
+}
+
+function defaultExecProcessInspect(
+  command: string,
+  args: readonly string[],
+  options?: { env?: NodeJS.ProcessEnv },
+): string {
+  return execFileSync(command, args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+    ...(options?.env !== undefined ? { env: options.env } : {}),
+  });
+}
+
+export function readProcessStartTime(
+  pid: number,
+  deps: ProcessInspectionDeps = {},
+): ProcessStartTimeRead {
   if (!Number.isSafeInteger(pid) || pid <= 0) return { state: "unknown" };
-  if (process.platform === "linux") {
+  const platform = deps.platform ?? process.platform;
+  const exec = deps.exec ?? defaultExecProcessInspect;
+  const existsState = deps.existsState ?? processExistenceState;
+  if (platform === "linux") {
     try {
       const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
       const close = stat.lastIndexOf(")");
@@ -95,33 +141,30 @@ function readProcessStartTime(pid: number): ProcessStartTimeRead {
     }
   }
   try {
-    if (process.platform === "darwin") {
-      const startTime = execFileSync("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
-        encoding: "utf8",
-        stdio: ["ignore", "pipe", "ignore"],
+    if (platform === "darwin") {
+      const startTime = exec("/bin/ps", ["-p", String(pid), "-o", "lstart="], {
+        env: darwinPsEnv(deps.env),
       })
         .trim()
         .replace(/\s+/g, " ");
       return startTime.length > 0
         ? { state: "present", startTime: `darwin:${startTime}` }
-        : processExistenceState(pid);
+        : existsState(pid);
     }
-    if (process.platform === "win32") {
+    if (platform === "win32") {
       const command =
         `$p=Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}';` +
         `if ($null -eq $p) { exit 3 };` +
         `$p.CreationDate.ToUniversalTime().ToString('O')`;
-      const startTime = execFileSync(
-        "powershell.exe",
-        ["-NoProfile", "-NonInteractive", "-Command", command],
-        { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] },
-      ).trim();
+      const startTime = exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]).trim();
       return startTime.length > 0
         ? { state: "present", startTime: `win32:${startTime}` }
-        : processExistenceState(pid);
+        : existsState(pid);
     }
-  } catch {
-    return processExistenceState(pid);
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (platform === "win32" && status === 3) return { state: "missing" };
+    return existsState(pid);
   }
   return { state: "unknown" };
 }
@@ -156,8 +199,9 @@ function processExistenceState(pid: number): ProcessStartTimeRead {
 
 export function processBirthIdentity(
   pid: number,
+  deps: ProcessInspectionDeps = {},
 ): Pick<ProfileProcessIdentity, "pid" | "start_time"> | null {
-  const read = readProcessStartTime(pid);
+  const read = readProcessStartTime(pid, deps);
   return read.state === "present" ? { pid, start_time: read.startTime } : null;
 }
 
@@ -170,21 +214,6 @@ export function processBirthIdentityState(
   if (actual.state === "missing") return "stale";
   if (actual.state === "unknown") return "unknown";
   return actual.startTime === identity.start_time ? "matching" : "stale";
-}
-
-export interface ProcessInspectionDeps {
-  platform?: NodeJS.Platform;
-  exec?: (command: string, args: readonly string[]) => string;
-  readStartTime?: (pid: number) => ProcessStartTimeRead;
-  existsState?: (pid: number) => ProcessStartTimeRead;
-}
-
-function defaultExecProcessInspect(command: string, args: readonly string[]): string {
-  return execFileSync(command, args, {
-    encoding: "utf8",
-    stdio: ["ignore", "pipe", "ignore"],
-    timeout: 5_000,
-  });
 }
 
 function normalizeProfileDirForPlatform(dir: string, platform: NodeJS.Platform): string {
@@ -364,7 +393,9 @@ function readProcessSnapshot(
   }
   try {
     if (platform === "darwin") {
-      const out = exec("/bin/ps", ["-p", String(pid), "-ww", "-o", "lstart=,args="]);
+      const out = exec("/bin/ps", ["-p", String(pid), "-ww", "-o", "lstart=,args="], {
+        env: darwinPsEnv(deps.env),
+      });
       const line = out.split(/\r?\n/).find((entry) => entry.trim().length > 0);
       if (line !== undefined) {
         const match = DARWIN_SINGLE_SNAPSHOT_RE.exec(line);
@@ -643,7 +674,9 @@ export function findMarkedProfileProcesses(
 
   try {
     if (platform === "darwin") {
-      const out = exec("/bin/ps", ["-axo", "pid=,lstart=,args=", "-ww"]);
+      const out = exec("/bin/ps", ["-axo", "pid=,lstart=,args=", "-ww"], {
+        env: darwinPsEnv(deps.env),
+      });
       for (const line of out.split(/\r?\n/)) {
         const match = DARWIN_LIST_SNAPSHOT_RE.exec(line);
         if (match === null) continue;
