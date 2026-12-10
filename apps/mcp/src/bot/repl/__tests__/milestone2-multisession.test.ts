@@ -1135,7 +1135,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(macKills).toEqual([]);
   });
 
-  it("pins LC_TIME=C, TZ=UTC, and LC_CTYPE=UTF-8 without LC_ALL on every macOS ps read, preserving non-ASCII profile paths", async () => {
+  it("clears inherited LC_* overrides and pins LANG=C, LC_CTYPE=UTF-8, LC_TIME=C, and TZ=UTC on macOS ps reads, preserving non-ASCII profile paths", async () => {
     const marker = "m2-darwin-locale-marker";
     const macProfile = join(profilesDir, "Café", "work");
     mkdirSync(macProfile, { recursive: true });
@@ -1145,32 +1145,63 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       LC_ALL: "ja_JP.UTF-8",
       LC_TIME: "ja_JP.UTF-8",
       LC_CTYPE: "C",
+      // Invalid category previously masked by valid LC_ALL; leaking it causes
+      // Apple's `setlocale(LC_ALL, "")` to roll back every category (including LC_CTYPE) to C.
+      LC_NUMERIC: "invalid_LOCALE.UTF-8",
+      LC_MONETARY: "broken_LOCALE",
       LANG: "ja_JP.UTF-8",
       TZ: "Asia/Tokyo",
     };
     const psEnv = darwinPsEnv(inheritedEnv);
     expect(psEnv.LC_ALL).toBeUndefined();
+    expect(psEnv.LC_NUMERIC).toBeUndefined();
+    expect(psEnv.LC_MONETARY).toBeUndefined();
+    expect(Object.keys(psEnv).filter((k) => k.startsWith("LC_")).sort()).toEqual([
+      "LC_CTYPE",
+      "LC_TIME",
+    ]);
     expect(psEnv).toMatchObject({
       PATH: "/usr/bin:/bin",
-      LC_TIME: "C",
+      LANG: "C",
       LC_CTYPE: "UTF-8",
+      LC_TIME: "C",
       TZ: "UTC",
     });
 
     const canonicalBrokerTs = "Thu Dec 10 08:40:00 2026";
     const canonicalChromeTs = "Thu Dec 10 08:45:12 2026";
-    // Simulated Apple `ps` behavior:
-    // - `lstart` follows LC_ALL > LC_TIME > LANG and TZ; non-C locale emits year-first timestamp.
-    // - `args` follows LC_ALL > LC_CTYPE > LANG via vis(3); C ctype escapes non-ASCII UTF-8 bytes.
-    const effectiveTimeLocale = (env: NodeJS.ProcessEnv | undefined): string =>
-      env?.LC_ALL || env?.LC_TIME || env?.LANG || "C";
-    const effectiveCtypeLocale = (env: NodeJS.ProcessEnv | undefined): string =>
-      env?.LC_ALL || env?.LC_CTYPE || env?.LANG || "C";
+    const validLocales = new Set(["C", "POSIX", "UTF-8", "ja_JP.UTF-8", "en_US.UTF-8"]);
+    // Simulated Apple `setlocale(LC_ALL, "")` + `ps`:
+    // - If `LC_ALL` is absent and ANY `LC_*` or `LANG` has an invalid locale, libc rolls back ALL
+    //   categories to `C` (which breaks UTF-8 rendering in vis(3)!).
+    const resolveAppleLocales = (
+      env: NodeJS.ProcessEnv | undefined,
+    ): { time: string; ctype: string } => {
+      if (env?.LC_ALL) {
+        if (!validLocales.has(env.LC_ALL)) return { time: "C", ctype: "C" };
+        return { time: env.LC_ALL, ctype: env.LC_ALL };
+      }
+      const fallback = env?.LANG || "C";
+      const categories = [
+        fallback,
+        ...Object.entries(env ?? {})
+          .filter(([k, v]) => k.startsWith("LC_") && v !== undefined && v !== "")
+          .map(([, v]) => v!),
+      ];
+      if (categories.some((loc) => !validLocales.has(loc))) {
+        // FreeBSD/Apple setlocale rollback: every category reverts to C.
+        return { time: "C", ctype: "C" };
+      }
+      return {
+        time: env?.LC_TIME || fallback,
+        ctype: env?.LC_CTYPE || fallback,
+      };
+    };
     const formatAppleLstart = (
       canonical: string,
       env: NodeJS.ProcessEnv | undefined,
     ): string => {
-      if (effectiveTimeLocale(env) === "C" && env?.TZ === "UTC") {
+      if (resolveAppleLocales(env).time === "C" && env?.TZ === "UTC") {
         return canonical;
       }
       return "2026 12月 10 17:45:12";
@@ -1179,11 +1210,11 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       raw: string,
       env: NodeJS.ProcessEnv | undefined,
     ): string => {
-      const ctype = effectiveCtypeLocale(env);
+      const ctype = resolveAppleLocales(env).ctype;
       if (/utf-?8/i.test(ctype)) {
         return raw;
       }
-      // Escape non-ASCII bytes the way BSD vis(3) does under LC_CTYPE=C / LC_ALL=C.
+      // Escape non-ASCII bytes the way BSD vis(3) does under LC_CTYPE=C / rollback to C.
       return raw.replace(/[^\x20-\x7e]/g, (ch) =>
         Array.from(Buffer.from(ch, "utf8"))
           .map((b) => `\\M-${String.fromCharCode(b & 0x7f)}`)
@@ -1225,7 +1256,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
             : { state: "unknown" as const },
     };
 
-    // 1. Broker birth record uses stable C/UTC timestamp even with ja_JP.UTF-8 / Asia/Tokyo inherited.
+    // 1. Broker birth record uses stable C/UTC timestamp even with ja_JP.UTF-8 + invalid LC_NUMERIC inherited.
     const brokerBirth = processBirthIdentity(7100, darwinLocaleDeps);
     expect(brokerBirth).toEqual({
       pid: 7100,
@@ -1271,9 +1302,12 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(observedEnvs.length).toBeGreaterThanOrEqual(4);
     for (const env of observedEnvs) {
       expect(env?.LC_ALL).toBeUndefined();
+      expect(env?.LC_NUMERIC).toBeUndefined();
+      expect(env?.LC_MONETARY).toBeUndefined();
       expect(env).toMatchObject({
-        LC_TIME: "C",
+        LANG: "C",
         LC_CTYPE: "UTF-8",
+        LC_TIME: "C",
         TZ: "UTC",
       });
     }

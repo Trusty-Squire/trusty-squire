@@ -83,15 +83,22 @@ export type ProcessStartTimeRead =
 
 /**
  * Canonical environment for macOS `/bin/ps` invocations:
- * - Clears `LC_ALL` so per-category settings take effect.
- * - Pins `LC_TIME=C` and `TZ=UTC` so `lstart` always uses the stable POSIX UTC format.
+ * - Clears all inherited `LC_*` overrides so an invalid category previously masked by `LC_ALL`
+ *   cannot cause Apple's `setlocale(LC_ALL, "")` to roll back all categories to `C`.
+ * - Sets `LANG=C` as a valid baseline for all remaining categories.
  * - Pins `LC_CTYPE=UTF-8` so Apple's `ps`/`vis(3)` keeps non-ASCII UTF-8 profile paths unescaped.
+ * - Pins `LC_TIME=C` and `TZ=UTC` so `lstart` always uses the stable POSIX UTC format.
  */
 export function darwinPsEnv(baseEnv: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = { ...baseEnv };
-  delete env.LC_ALL;
-  env.LC_TIME = "C";
+  for (const key of Object.keys(env)) {
+    if (key.startsWith("LC_")) {
+      delete env[key];
+    }
+  }
+  env.LANG = "C";
   env.LC_CTYPE = "UTF-8";
+  env.LC_TIME = "C";
   env.TZ = "UTC";
   return env;
 }
