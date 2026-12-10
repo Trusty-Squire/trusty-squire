@@ -944,6 +944,77 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
             await dyingBroker.shutdown();
           }
 
+          // 3b. Compiled CLI with real Chrome: tunnel dies AND ephemeral session expires BEFORE the turn completes!
+          //     CLI MUST treat `stale_lease` on shareStatus as terminal, clear needs_owner_action, skip handoff,
+          //     and report `sessionExpired: true` + `closed: true` with exit code 0!
+          const expiringCustody = new MultiProfileBrokerCustody({
+            defaultProfileDir: join(workRoot, "expiring-default"),
+            profilesRootDir: join(workRoot, "expiring-profiles"),
+            defaultEphemeralIdleTtlMs: 180,
+          });
+          resetBrokerBrowserCustodyForTest(expiringCustody);
+          const expiringSocket = join(workRoot, "broker-expiring-share.sock");
+          let expiringTunnelAlive = true;
+          const expiringBroker = new OperatorBroker({
+            registryBaseUrl: "https://registry.m2.test",
+            profilesRootDir: join(workRoot, "expiring-profiles"),
+            shareTunnelFactory: async (port) => {
+              expiringTunnelAlive = true;
+              setTimeout(() => {
+                expiringTunnelAlive = false;
+              }, 60);
+              return {
+                url: `http://127.0.0.1:${port}`,
+                alive: () => expiringTunnelAlive,
+                close: async () => undefined,
+              };
+            },
+          });
+          const expiringListener = await listenBroker(expiringSocket, {
+            connected: () => expiringBroker.connected(),
+            call: (p, m, params, id) => expiringBroker.call(p, m, params, id),
+            abort: (p, id) => expiringBroker.cancel(p, id),
+            disconnect: (p, explicit) => expiringBroker.disconnect(p, explicit),
+          });
+          try {
+            const expiredShareCli = await spawnCompiledCli([
+              "exec",
+              "--socket",
+              expiringSocket,
+              "--ephemeral",
+              "--url",
+              `${fixtureOrigin}/set`,
+              "--json",
+              "-e",
+              `await page.share({ reason: "Expires before turn ends" }); await new Promise((r) => setTimeout(r, 700)); return "finished_after_expiry";`,
+            ]);
+            expect(expiredShareCli.exitCode).toBe(CLI_EXIT_OK);
+            const expiredPayload = JSON.parse(expiredShareCli.stdout) as {
+              ok: boolean;
+              value: string;
+              status?: string;
+              resumeToken?: string;
+              handoffError?: unknown;
+              closed: boolean;
+              sessionExpired?: boolean;
+              needsOwnerAction?: unknown;
+            };
+            expect(expiredPayload.ok).toBe(true);
+            expect(expiredPayload.value).toBe("finished_after_expiry");
+            expect(expiredPayload.closed).toBe(true);
+            expect(expiredPayload.sessionExpired).toBe(true);
+            expect(expiredPayload.status).toBeUndefined();
+            expect(expiredPayload.resumeToken).toBeUndefined();
+            expect(expiredPayload.handoffError).toBeUndefined();
+            expect(expiredPayload.needsOwnerAction).toBeUndefined();
+            expect(expiringBroker.authority.inventory().sessions).toBe(0);
+          } finally {
+            await expiringListener.close();
+            await expiringBroker.shutdown();
+            await expiringCustody.close().catch(() => undefined);
+            resetBrokerBrowserCustodyForTest(custody);
+          }
+
           // 4. Compiled CLI preserves broker typed owner-action refusal on open (`google_session`, NOT generic `needs_user`).
           const wallSocket = join(workRoot, "broker-wall.sock");
           const wallListener = await listenBroker(wallSocket, {

@@ -48,7 +48,11 @@ import { listenBroker } from "../../broker/transport.js";
 import { asDocumentGeneration, asOpaqueContextId, asOpaquePageId } from "../../driver/types.js";
 import {
   acquireProfileOperationGuard,
+  findMarkedProfileProcesses,
   isSystemChromeDefaultProfileDir,
+  OPERATOR_BROWSER_MARKER_FLAG,
+  processHasOperatorMarker,
+  processProfileState,
   profileDeviceIdentity,
   resolveNamedProfileDir,
   validateNamedProfileSlug,
@@ -854,6 +858,116 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(await custody.close()).toBe(true);
   });
 
+  it("identifies startup-crash Chrome survivors via launch_marker on macOS (darwin) and Windows (win32) while ignoring unmarked foreign Chrome", async () => {
+    const marker = "m2-marker-uuid-1234";
+
+    // macOS (`darwin`): `ps` output with both marked survivor and unmarked foreign Chrome.
+    const darwinProfile = join(profilesDir, "mac-profile");
+    mkdirSync(darwinProfile, { recursive: true });
+    const darwinPsAll = [
+      `  4101 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`,
+      `  4102 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} about:blank`,
+    ].join("\n");
+    const darwinExec = (_cmd: string, args: readonly string[]): string => {
+      if (args.includes("-axo")) return darwinPsAll;
+      if (args.includes("4101")) {
+        return `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`;
+      }
+      if (args.includes("4102")) {
+        return `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} about:blank`;
+      }
+      return "";
+    };
+    const darwinDeps = {
+      platform: "darwin" as const,
+      exec: darwinExec,
+      readStartTime: (pid: number) => ({ state: "present" as const, startTime: `darwin:t_${pid}` }),
+    };
+    expect(processHasOperatorMarker(4101, marker, darwinDeps)).toBe("matching");
+    expect(processHasOperatorMarker(4102, marker, darwinDeps)).toBe("stale");
+    expect(processProfileState(4101, darwinProfile, darwinDeps)).toBe("matching");
+    const darwinFound = findMarkedProfileProcesses(darwinProfile, marker, darwinDeps);
+    expect(darwinFound).toHaveLength(1);
+    expect(darwinFound[0]).toMatchObject({
+      pid: 4101,
+      start_time: "darwin:t_4101",
+    });
+
+    // Windows (`win32`): `Get-CimInstance Win32_Process` output with quoted backslash path.
+    const winProfile = "C:\\Users\\Alice Smith\\.trusty-squire\\profiles\\work";
+    const winPsAll = [
+      `5201\t"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`,
+      `5202\t"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" about:blank`,
+    ].join("\r\n");
+    const winExec = (_cmd: string, args: readonly string[]): string => {
+      const script = args[args.length - 1] ?? "";
+      if (script.includes("ProcessId = 5201")) {
+        return `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`;
+      }
+      if (script.includes("ProcessId = 5202")) {
+        return `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" about:blank`;
+      }
+      return winPsAll;
+    };
+    const winDeps = {
+      platform: "win32" as const,
+      exec: winExec,
+      readStartTime: (pid: number) => ({ state: "present" as const, startTime: `win32:t_${pid}` }),
+    };
+    expect(processHasOperatorMarker(5201, marker, winDeps)).toBe("matching");
+    expect(processHasOperatorMarker(5202, marker, winDeps)).toBe("stale");
+    expect(processProfileState(5201, winProfile, winDeps)).toBe("matching");
+    const winFound = findMarkedProfileProcesses(winProfile, marker, winDeps);
+    expect(winFound).toHaveLength(1);
+    expect(winFound[0]).toMatchObject({
+      pid: 5201,
+      start_time: "win32:t_5201",
+    });
+
+    // End-to-end fenceStaleProfileOwner using macOS discovery: fences 4101, refuses live unmarked foreign 4102.
+    writeFileSync(
+      join(darwinProfile, PROFILE_BROKER_OWNER_FILE),
+      JSON.stringify({
+        version: 1,
+        host: hostname(),
+        pid: 2147483640,
+        start_time: "99999999",
+        launch_marker: marker,
+        updated_at: new Date().toISOString(),
+      }),
+    );
+    let survivorAlive = true;
+    const fencedDarwin = await fenceStaleProfileOwner(darwinProfile, {
+      readStartTime: () => ({ state: "missing" }),
+      readLockHolder: () =>
+        survivorAlive ? { host: hostname(), pid: 4101, stale: false } : null,
+      hasLaunchMarker: (pid, m) => processHasOperatorMarker(pid, m, darwinDeps),
+      findMarkedProcesses: (dir, m) => findMarkedProfileProcesses(dir, m, darwinDeps),
+      identityState: (id) => (id.pid === 4101 && survivorAlive ? "matching" : "stale"),
+      kill: (pid) => {
+        if (pid === 4101) survivorAlive = false;
+      },
+      gracefulExitTimeoutMs: 50,
+      pollIntervalMs: 5,
+    });
+    expect(fencedDarwin.signalledOrphanChrome).toBe(true);
+    expect(fencedDarwin.fencedStaleMetadata).toBe(true);
+
+    // Unmarked foreign Chrome (4102) MUST still be refused with `profile_busy` and NEVER signalled.
+    const foreignKills: number[] = [];
+    await expect(
+      fenceStaleProfileOwner(darwinProfile, {
+        readLockHolder: () => ({ host: hostname(), pid: 4102, stale: false }),
+        hasLaunchMarker: (pid, m) => processHasOperatorMarker(pid, m, darwinDeps),
+        findMarkedProcesses: (dir, m) => findMarkedProfileProcesses(dir, m, darwinDeps),
+        kill: (pid) => {
+          foreignKills.push(pid);
+        },
+      }),
+    ).rejects.toMatchObject({ code: "profile_busy" });
+    expect(foreignKills).toEqual([]);
+  });
+
   it("defers ephemeral idle reaping during active page.share or ceremony pins and reaps deterministically after both clear", async () => {
     vi.useFakeTimers();
     const reaper = new EphemeralIdleReaper();
@@ -1117,6 +1231,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       orphan: async () => undefined,
     }));
 
+    let shareLive = false;
     const bridge = new ReplBrokerBridge({
       authority,
       sessionId,
@@ -1126,21 +1241,34 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       defaultEphemeralIdleTtlMs: 300,
       liveShare: {
         startShare: async ({ onEnded }) => {
-          lastOnEnded = onEnded;
-          return await new Promise((resolve) => {
+          shareLive = false;
+          lastOnEnded = () => {
+            shareLive = false;
+            onEnded?.();
+          };
+          const started = await new Promise<{
+            url: string;
+            expiresAt: string;
+            control: "agent";
+          }>((resolve) => {
             resolveSlowStart = resolve;
             notifyStartEntered?.();
           });
+          shareLive = true;
+          return started;
         },
         stopShare: async () => {
+          shareLive = false;
           stopShareCalls += 1;
           events.push("stop_share");
           return { stopped: true };
         },
+        isShareLive: () => shareLive,
       },
     });
 
-    // 1. Slow startup: pin MUST be acquired BEFORE tunnel startup so idle TTL cannot reap mid-startup.
+    // 1. Slow startup: pin MUST be acquired BEFORE tunnel startup AND a concurrent
+    //    `page.shareStatus` check while the tunnel is still pending MUST NOT drop the pin.
     await bridge.dispatch("c_eph1", "browser.newContext", {
       ephemeral: true,
       url: "https://shop.example/eph",
@@ -1152,6 +1280,9 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       reason: "Slow tunnel startup",
     });
     await startEntered;
+    const statusWhilePending = await bridge.dispatch("c_status_pending", "page.shareStatus", {});
+    expect(statusWhilePending.ok).toBe(true);
+    expect(statusWhilePending.result).toEqual({ active: false });
     await vi.advanceTimersByTimeAsync(1_000);
     expect(ephClosed).toBe(false);
     expect(bridge.isEphemeralContextTracked(ephCtx)).toBe(true);
@@ -1919,6 +2050,122 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
       expect(finalEvent.closed).toBe(true);
       expect(finalEvent.resumeToken).toBeUndefined();
     } finally {
+      await listener.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("treats stale_lease from page.shareStatus as terminal session expiry in both CLI and MCP ReplToolRuntime", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m2-expired-share-"));
+    const sock = join(dir, "broker.sock");
+    let handoffCalled = false;
+    let closeCalled = false;
+    const listener = await listenBroker(sock, {
+      connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+      call: async (_principal, method, params) => {
+        if (method === "open") {
+          return { sessionId: "sess_exp_1", observation: { session_id: "sess_exp_1" } };
+        }
+        if (method === "rpc") {
+          if (params.method === "page.share") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: {
+                status: "needs_owner_action",
+                reason: "Share before expiry",
+                shareUrl: "https://share.test/s/exp/",
+                receiptId: "r_share_exp",
+              },
+              receipt: {
+                version: 1,
+                callId: "r_share_exp",
+                method: "page.share",
+                status: "needs_owner_action",
+                reason: "Share before expiry",
+                shareUrl: "https://share.test/s/exp/",
+                principal: { agentId: "a", clientId: "c" },
+                startedAt: Date.now(),
+                finishedAt: Date.now(),
+              },
+            };
+          }
+          if (params.method === "page.shareStatus") {
+            throw new BrokerRefusal("stale_lease", "Session expired");
+          }
+        }
+        if (method === "handoff") {
+          handoffCalled = true;
+          throw new BrokerRefusal("stale_lease", "Should not attempt handoff");
+        }
+        if (method === "close") {
+          if (typeof params.sessionId === "string" && params.sessionId.length > 0) {
+            closeCalled = true;
+            throw new BrokerRefusal("stale_lease", "Should not attempt session close");
+          }
+          return { closed: true };
+        }
+        throw new BrokerRefusal("unknown_method", method);
+      },
+      abort: () => false,
+      disconnect: async () => undefined,
+    });
+    const forwarder = new OperatorForwarder(sock, testGuard);
+    const mcpRuntime = new ReplToolRuntime(forwarder);
+    try {
+      // 1. CLI `exec` clears needs_owner_action, skips handoff/close, and reports sessionExpired + closed.
+      const out = captureStream();
+      const err = captureStream();
+      const code = await runReplCli(
+        [
+          "exec",
+          "--socket",
+          sock,
+          "--ephemeral",
+          "--url",
+          "https://example.com",
+          "--json",
+          "-e",
+          `await page.share({ reason: "Share before expiry" }); return "done";`,
+        ],
+        { stdout: out.stream, stderr: err.stream, isTTY: false, guard: testGuard },
+      );
+      expect(code).toBe(0);
+      expect(handoffCalled).toBe(false);
+      expect(closeCalled).toBe(false);
+      const cliPayload = JSON.parse(out.read()) as {
+        ok: boolean;
+        value: string;
+        status?: string;
+        needsOwnerAction?: unknown;
+        resumeToken?: string;
+        handoffError?: unknown;
+        closed: boolean;
+        sessionExpired?: boolean;
+      };
+      expect(cliPayload.ok).toBe(true);
+      expect(cliPayload.value).toBe("done");
+      expect(cliPayload.closed).toBe(true);
+      expect(cliPayload.sessionExpired).toBe(true);
+      expect(cliPayload.status).toBeUndefined();
+      expect(cliPayload.needsOwnerAction).toBeUndefined();
+      expect(cliPayload.resumeToken).toBeUndefined();
+      expect(cliPayload.handoffError).toBeUndefined();
+
+      // 2. MCP `ReplToolRuntime` applies the exact same terminal expiry handling.
+      const mcpRes = await mcpRuntime.execute({
+        ephemeral: true,
+        url: "https://example.com",
+        code: `await page.share({ reason: "Share before expiry" }); return "done";`,
+      });
+      expect(mcpRes.ok).toBe(true);
+      expect(mcpRes.closed).toBe(true);
+      expect(mcpRes.sessionExpired).toBe(true);
+      expect(mcpRes.status).toBeUndefined();
+      expect(mcpRes.needsOwnerAction).toBeUndefined();
+    } finally {
+      await mcpRuntime.closeAll().catch(() => undefined);
+      await forwarder.close().catch(() => undefined);
       await listener.close();
       rmSync(dir, { recursive: true, force: true });
     }

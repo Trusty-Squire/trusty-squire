@@ -2025,9 +2025,6 @@ export class ReplBrokerBridge {
             this.liveShare?.isShareLive !== undefined
               ? this.liveShare.isShareLive()
               : this.shareActive;
-          if (!live && (this.shareActive || this.activeSharePins.size > 0)) {
-            this.releaseAllSharePins();
-          }
           result = { active: live };
           break;
         }

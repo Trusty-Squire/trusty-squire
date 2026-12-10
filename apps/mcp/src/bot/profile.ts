@@ -172,60 +172,146 @@ export function processBirthIdentityState(
   return actual.startTime === identity.start_time ? "matching" : "stale";
 }
 
+export interface ProcessInspectionDeps {
+  platform?: NodeJS.Platform;
+  exec?: (command: string, args: readonly string[]) => string;
+  readStartTime?: (pid: number) => ProcessStartTimeRead;
+  existsState?: (pid: number) => ProcessStartTimeRead;
+}
+
+function defaultExecProcessInspect(command: string, args: readonly string[]): string {
+  return execFileSync(command, args, {
+    encoding: "utf8",
+    stdio: ["ignore", "pipe", "ignore"],
+    timeout: 5_000,
+  });
+}
+
+function normalizeProfileDirForPlatform(dir: string, platform: NodeJS.Platform): string {
+  if (platform === "win32") {
+    return dir.replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+  }
+  return profilePathIdentity(dir);
+}
+
+function extractUserDataDirFromCommandLine(raw: string): string | undefined {
+  const nulTokens = raw.includes("\0")
+    ? raw.split("\0").filter((arg) => arg.length > 0)
+    : [];
+  if (nulTokens.length > 1) {
+    return nulTokens
+      .find((arg) => arg.startsWith("--user-data-dir="))
+      ?.slice("--user-data-dir=".length);
+  }
+  const single = nulTokens.length === 1 ? nulTokens[0]! : raw;
+  const match =
+    /(?:^|\s)--user-data-dir=(?:"([^"]+)"|'([^']+)'|(.+?))(?=\s--|\sabout:blank|\s*$)/.exec(
+      single,
+    );
+  return match?.[1] ?? match?.[2] ?? match?.[3];
+}
+
+function commandLineHasLaunchMarker(raw: string, marker: string): boolean {
+  const expected = `${OPERATOR_BROWSER_MARKER_FLAG}${marker}`;
+  if (raw.includes("\0")) {
+    const tokens = raw.split("\0").filter((entry) => entry.length > 0);
+    if (tokens.includes(expected)) return true;
+    if (tokens.length !== 1) return false;
+    raw = tokens[0]!;
+  }
+  const escaped = expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  return new RegExp(`(?:^|\\s)${escaped}(?=\\s|$)`).test(raw);
+}
+
+type ProcessCommandLineRead =
+  | { state: "present"; commandLine: string }
+  | { state: "missing" }
+  | { state: "unknown" };
+
+function readProcessCommandLine(
+  pid: number,
+  deps: ProcessInspectionDeps = {},
+): ProcessCommandLineRead {
+  if (!Number.isSafeInteger(pid) || pid <= 0) return { state: "unknown" };
+  const platform = deps.platform ?? process.platform;
+  const exec = deps.exec ?? defaultExecProcessInspect;
+  const existsState = deps.existsState ?? processExistenceState;
+  if (platform === "linux") {
+    try {
+      return { state: "present", commandLine: readFileSync(`/proc/${pid}/cmdline`, "utf8") };
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException).code;
+      return code === "ENOENT" || code === "ESRCH" ? { state: "missing" } : { state: "unknown" };
+    }
+  }
+  try {
+    if (platform === "darwin") {
+      const out = exec("/bin/ps", ["-p", String(pid), "-ww", "-o", "args="]).trim();
+      if (out.length > 0) return { state: "present", commandLine: out };
+      return existsState(pid).state === "missing" ? { state: "missing" } : { state: "unknown" };
+    }
+    if (platform === "win32") {
+      const command =
+        `$p=Get-CimInstance Win32_Process -Filter 'ProcessId = ${pid}';` +
+        `if ($null -eq $p) { exit 3 };` +
+        `if ($null -ne $p.CommandLine) { Write-Output $p.CommandLine }`;
+      const out = exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]).trim();
+      if (out.length > 0) return { state: "present", commandLine: out };
+      return existsState(pid).state === "missing" ? { state: "missing" } : { state: "unknown" };
+    }
+  } catch (err) {
+    const status = (err as { status?: number }).status;
+    if (platform === "win32" && status === 3) return { state: "missing" };
+    return existsState(pid).state === "missing" ? { state: "missing" } : { state: "unknown" };
+  }
+  return { state: "unknown" };
+}
+
 export type ProcessProfileArgumentState = ProcessIdentityState | "missing";
 
 export function processProfileArgumentState(
   pid: number,
   profileDir: string,
+  deps: ProcessInspectionDeps = {},
 ): ProcessProfileArgumentState {
-  if (process.platform !== "linux") return "unknown";
-  try {
-    const expected = profilePathIdentity(profileDir);
-    const argv = readFileSync(`/proc/${pid}/cmdline`, "utf8")
-      .split("\0")
-      .filter((arg) => arg.length > 0);
-    let candidate = argv
-      .find((arg) => arg.startsWith("--user-data-dir="))
-      ?.slice("--user-data-dir=".length);
-
-    // Chrome may overwrite argv with a human-readable process title after
-    // launch. Linux then exposes one space-delimited cmdline entry instead of
-    // the original NUL-delimited argv. Keep the launch identity usable only
-    // when that title still contains one exact --user-data-dir argument.
-    if (candidate === undefined && argv.length === 1) {
-      const match = /(?:^|\s)--user-data-dir=(?:"([^"]+)"|'([^']+)'|([^\s]+))(?=\s|$)/.exec(
-        argv[0]!,
-      );
-      candidate = match?.[1] ?? match?.[2] ?? match?.[3];
-    }
-    if (candidate === undefined) return "missing";
-    return profilePathIdentity(candidate) === expected ? "matching" : "stale";
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ESRCH" ? "stale" : "unknown";
-  }
+  const platform = deps.platform ?? process.platform;
+  const read = readProcessCommandLine(pid, deps);
+  if (read.state === "missing") return "stale";
+  if (read.state === "unknown") return "unknown";
+  const candidate = extractUserDataDirFromCommandLine(read.commandLine);
+  if (candidate === undefined) return "missing";
+  return normalizeProfileDirForPlatform(candidate, platform) ===
+    normalizeProfileDirForPlatform(profileDir, platform)
+    ? "matching"
+    : "stale";
 }
 
-export function processProfileState(pid: number, profileDir: string): ProcessIdentityState {
-  const state = processProfileArgumentState(pid, profileDir);
+export function processProfileState(
+  pid: number,
+  profileDir: string,
+  deps: ProcessInspectionDeps = {},
+): ProcessIdentityState {
+  const state = processProfileArgumentState(pid, profileDir, deps);
   return state === "missing" ? "stale" : state;
 }
 
 export function profileProcessIdentity(
   pid: number,
   profileDir: string,
+  deps: ProcessInspectionDeps = {},
 ): ProfileProcessIdentity | null {
-  const startTime = readProcessStartTime(pid);
-  if (startTime.state !== "present" || processProfileState(pid, profileDir) !== "matching") {
+  const platform = deps.platform ?? process.platform;
+  const startTime = (deps.readStartTime ?? readProcessStartTime)(pid);
+  if (startTime.state !== "present" || processProfileState(pid, profileDir, deps) !== "matching") {
     return null;
   }
-  const processGroupId = readLinuxProcessGroupId(pid);
+  const processGroupId = platform === "linux" ? readLinuxProcessGroupId(pid) : "unknown";
   return {
     host: hostname(),
     pid,
     start_time: startTime.startTime,
-    user_data_dir: profilePathIdentity(profileDir),
-    ...(process.platform === "linux"
+    user_data_dir: platform === "win32" ? profileDir : profilePathIdentity(profileDir),
+    ...(platform === "linux"
       ? { process_group_id: processGroupId === pid ? processGroupId : "unknown" }
       : {}),
   };
@@ -238,69 +324,111 @@ interface ProfileProcessIdentityReaders {
 
 export const OPERATOR_BROWSER_MARKER_FLAG = "--trusty-squire-launch-marker=";
 
-function linuxOperatorMarkerCmdlineState(pid: number, marker: string): ProcessIdentityState {
-  try {
-    const raw = readFileSync(`/proc/${pid}/cmdline`, "utf8");
-    const expected = `${OPERATOR_BROWSER_MARKER_FLAG}${marker}`;
-    const tokens = raw.split("\0").filter((entry) => entry.length > 0);
-    if (tokens.includes(expected)) return "matching";
-    if (
-      tokens.length === 1 &&
-      new RegExp(`(?:^|\\s)${expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=\\s|$)`).test(
-        tokens[0]!,
-      )
-    ) {
-      return "matching";
-    }
-    return "stale";
-  } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    return code === "ENOENT" || code === "ESRCH" ? "stale" : "unknown";
-  }
-}
-
 function linuxOperatorMarkerState(pid: number, marker: string): ProcessIdentityState {
-  const cmdState = linuxOperatorMarkerCmdlineState(pid, marker);
-  if (cmdState === "matching") return "matching";
+  const cmdRead = readProcessCommandLine(pid, { platform: "linux" });
+  if (cmdRead.state === "present" && commandLineHasLaunchMarker(cmdRead.commandLine, marker)) {
+    return "matching";
+  }
+  if (cmdRead.state === "missing") return "stale";
   try {
     const entries = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
     if (entries.includes(`TRUSTY_SQUIRE_OPERATOR_BROWSER_MARKER=${marker}`)) {
       return "matching";
     }
-    return cmdState === "unknown" ? "unknown" : "stale";
+    return cmdRead.state === "unknown" ? "unknown" : "stale";
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ESRCH") return "stale";
-    return cmdState === "stale" ? "stale" : "unknown";
+    return cmdRead.state === "present" ? "stale" : "unknown";
   }
 }
 
-/** Check whether a live process carries a specific broker launch marker in its cmdline or environment. */
-export function processHasOperatorMarker(pid: number, marker: string): ProcessIdentityState {
-  if (process.platform !== "linux") return "unknown";
-  return linuxOperatorMarkerState(pid, marker);
+/** Check whether a live process carries a specific broker launch marker across Linux, macOS, and Windows. */
+export function processHasOperatorMarker(
+  pid: number,
+  marker: string,
+  deps: ProcessInspectionDeps = {},
+): ProcessIdentityState {
+  const platform = deps.platform ?? process.platform;
+  if (platform === "linux") {
+    return linuxOperatorMarkerState(pid, marker);
+  }
+  const read = readProcessCommandLine(pid, deps);
+  if (read.state === "missing") return "stale";
+  if (read.state === "unknown") return "unknown";
+  return commandLineHasLaunchMarker(read.commandLine, marker) ? "matching" : "stale";
 }
 
-/** Find live Chrome processes carrying BOTH `marker` and `--user-data-dir=<profileDir>`. */
+/** Find live Chrome processes carrying BOTH `marker` and `--user-data-dir=<profileDir>` across Linux, macOS, and Windows. */
 export function findMarkedProfileProcesses(
   profileDir: string,
   marker: string,
+  deps: ProcessInspectionDeps = {},
 ): ProfileProcessIdentity[] {
-  if (process.platform !== "linux") return [];
+  const platform = deps.platform ?? process.platform;
+  const exec = deps.exec ?? defaultExecProcessInspect;
   const found: ProfileProcessIdentity[] = [];
+  if (platform === "linux") {
+    try {
+      for (const entry of readdirSync("/proc")) {
+        if (!/^\d+$/.test(entry)) continue;
+        const pid = Number(entry);
+        if (linuxOperatorMarkerState(pid, marker) !== "matching") continue;
+        if (processProfileState(pid, profileDir, deps) !== "matching") continue;
+        const identity = profileProcessIdentity(pid, profileDir, deps);
+        if (identity !== null) {
+          found.push(
+            typeof identity.process_group_id === "number"
+              ? { ...identity, process_marker: marker }
+              : identity,
+          );
+        }
+      }
+    } catch {
+      return found;
+    }
+    return found;
+  }
+
+  const expectedProfile = normalizeProfileDirForPlatform(profileDir, platform);
+  const readStartTime = deps.readStartTime ?? readProcessStartTime;
+  const inspectCandidate = (pid: number, cmdline: string): void => {
+    if (!Number.isSafeInteger(pid) || pid <= 0) return;
+    if (!commandLineHasLaunchMarker(cmdline, marker)) return;
+    const candidateDir = extractUserDataDirFromCommandLine(cmdline);
+    if (
+      candidateDir === undefined ||
+      normalizeProfileDirForPlatform(candidateDir, platform) !== expectedProfile
+    ) {
+      return;
+    }
+    const startTime = readStartTime(pid);
+    if (startTime.state !== "present") return;
+    found.push({
+      host: hostname(),
+      pid,
+      start_time: startTime.startTime,
+      user_data_dir: platform === "win32" ? profileDir : profilePathIdentity(profileDir),
+    });
+  };
+
   try {
-    for (const entry of readdirSync("/proc")) {
-      if (!/^\d+$/.test(entry)) continue;
-      const pid = Number(entry);
-      if (linuxOperatorMarkerState(pid, marker) !== "matching") continue;
-      if (processProfileState(pid, profileDir) !== "matching") continue;
-      const identity = profileProcessIdentity(pid, profileDir);
-      if (identity !== null) {
-        found.push(
-          typeof identity.process_group_id === "number"
-            ? { ...identity, process_marker: marker }
-            : identity,
-        );
+    if (platform === "darwin") {
+      const out = exec("/bin/ps", ["-axo", "pid=,args=", "-ww"]);
+      for (const line of out.split(/\r?\n/)) {
+        const match = /^\s*(\d+)\s+(.*)$/.exec(line);
+        if (match === null) continue;
+        inspectCandidate(Number(match[1]), match[2]!);
+      }
+    } else if (platform === "win32") {
+      const command =
+        `Get-CimInstance Win32_Process | Where-Object { $_.CommandLine -like '*${OPERATOR_BROWSER_MARKER_FLAG}*' } | ` +
+        `ForEach-Object { "$($_.ProcessId)\`t$($_.CommandLine)" }`;
+      const out = exec("powershell.exe", ["-NoProfile", "-NonInteractive", "-Command", command]);
+      for (const line of out.split(/\r?\n/)) {
+        const tab = line.indexOf("\t");
+        if (tab <= 0) continue;
+        inspectCandidate(Number(line.slice(0, tab).trim()), line.slice(tab + 1));
       }
     }
   } catch {

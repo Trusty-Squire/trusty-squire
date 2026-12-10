@@ -76,6 +76,7 @@ export interface ReplToolResult {
   readonly receipts: readonly BrokerCallReceipt[];
   readonly workerRespawned?: boolean;
   readonly closed: boolean;
+  readonly sessionExpired?: boolean;
   readonly closeError?: { readonly code: string; readonly message: string };
 }
 
@@ -402,6 +403,7 @@ export class ReplToolRuntime {
       }
     }
 
+    let sessionExpired = false;
     let needsOwnerAction = extractNeedsOwnerAction(turn.value, turn.receipts);
     if (
       !closed &&
@@ -422,9 +424,21 @@ export class ReplToolRuntime {
           statusReply.result.active === false
         ) {
           needsOwnerAction = undefined;
+        } else if (!statusReply.ok && statusReply.error?.code === "stale_lease") {
+          needsOwnerAction = undefined;
+          sessionExpired = true;
+          closed = true;
         }
-      } catch {
-        // Older broker or closing session — retain receipt state.
+      } catch (err) {
+        if (err instanceof BrokerRefusal && err.code === "stale_lease") {
+          needsOwnerAction = undefined;
+          sessionExpired = true;
+          closed = true;
+        }
+      }
+      if (sessionExpired) {
+        this.hostPromises.delete(sessionId);
+        await host.close().catch(() => undefined);
       }
     }
     return {
@@ -440,6 +454,7 @@ export class ReplToolRuntime {
       receipts: turn.receipts,
       ...(turn.workerRespawned === true ? { workerRespawned: true } : {}),
       closed,
+      ...(sessionExpired ? { sessionExpired: true } : {}),
       ...(closeError !== undefined ? { closeError } : {}),
     };
   }

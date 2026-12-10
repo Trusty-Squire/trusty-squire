@@ -439,6 +439,7 @@ function writeTurnOutput(
   meta: {
     resumeToken?: string;
     closed?: boolean;
+    sessionExpired?: boolean;
     needsOwnerAction?: NeedsOwnerActionStatus;
     handoffError?: { code: string; message: string };
     closeError?: { code: string; message: string };
@@ -453,6 +454,7 @@ function writeTurnOutput(
       ...(sessionId.length > 0 ? { sessionId } : {}),
       ...(meta.resumeToken !== undefined ? { resumeToken: meta.resumeToken } : {}),
       ...(meta.closed !== undefined ? { closed: meta.closed } : {}),
+      ...(meta.sessionExpired === true ? { sessionExpired: true } : {}),
       ...(meta.handoffError !== undefined ? { handoffError: meta.handoffError } : {}),
       ...(meta.closeError !== undefined ? { closeError: meta.closeError } : {}),
       ...(turn.ok && turn.value !== undefined ? { value: turn.value } : {}),
@@ -478,6 +480,9 @@ function writeTurnOutput(
   }
   if (meta.resumeToken !== undefined && sessionId.length > 0) {
     writePlainTextHandoff(stderr, sessionId, meta.resumeToken);
+  }
+  if (meta.sessionExpired === true && sessionId.length > 0) {
+    stderr.write(`Session ${sessionId} expired.\n`);
   }
   if (meta.handoffError !== undefined) {
     stderr.write(`[${meta.handoffError.code}] ${meta.handoffError.message}\n`);
@@ -758,12 +763,14 @@ async function resumeBrokerSessionForCli(
   }
 }
 
-async function isBrokerShareStillLive(
+type BrokerShareProbeState = "live" | "ended" | "expired" | "unknown";
+
+async function probeBrokerShareStatus(
   client: BrokerClient,
   sessionId: string,
   account: BrokerAccount | undefined,
-): Promise<boolean | undefined> {
-  if (sessionId.length === 0 || !client.isConnected()) return undefined;
+): Promise<BrokerShareProbeState> {
+  if (sessionId.length === 0 || !client.isConnected()) return "unknown";
   try {
     const raw = (await client.call(
       "rpc",
@@ -777,12 +784,18 @@ async function isBrokerShareStillLive(
       `cli:share-status:${randomUUID()}`,
     )) as BrokerRpcResponse;
     if (raw.ok && isRecord(raw.result) && typeof raw.result.active === "boolean") {
-      return raw.result.active;
+      return raw.result.active ? "live" : "ended";
     }
-  } catch {
-    // Older broker or already-closed session — fall back to receipt state.
+    if (!raw.ok && raw.error?.code === "stale_lease") {
+      return "expired";
+    }
+  } catch (err) {
+    if (err instanceof BrokerRefusal && err.code === "stale_lease") {
+      return "expired";
+    }
+    // Older broker without page.shareStatus — fall back to receipt state.
   }
-  return undefined;
+  return "unknown";
 }
 
 async function resolveLiveOwnerActionForCli(
@@ -790,12 +803,25 @@ async function resolveLiveOwnerActionForCli(
   client: BrokerClient,
   sessionId: string,
   account: BrokerAccount | undefined,
-): Promise<NeedsOwnerActionStatus | undefined> {
-  if (candidate === undefined) return undefined;
+): Promise<{
+  needsOwnerAction: NeedsOwnerActionStatus | undefined;
+  sessionExpired: boolean;
+}> {
+  if (candidate === undefined) {
+    return { needsOwnerAction: undefined, sessionExpired: false };
+  }
   // Only share-backed owner actions depend on live share/tunnel liveness.
-  if (candidate.shareUrl === undefined) return candidate;
-  const live = await isBrokerShareStillLive(client, sessionId, account);
-  return live === false ? undefined : candidate;
+  if (candidate.shareUrl === undefined) {
+    return { needsOwnerAction: candidate, sessionExpired: false };
+  }
+  const state = await probeBrokerShareStatus(client, sessionId, account);
+  if (state === "expired") {
+    return { needsOwnerAction: undefined, sessionExpired: true };
+  }
+  if (state === "ended") {
+    return { needsOwnerAction: undefined, sessionExpired: false };
+  }
+  return { needsOwnerAction: candidate, sessionExpired: false };
 }
 
 async function handoffBrokerSessionForCli(
@@ -898,14 +924,20 @@ async function executeScriptAgainstBroker(params: {
     );
     await host.close().catch(() => undefined);
     host = undefined;
-    const needsOwnerAction = await resolveLiveOwnerActionForCli(
+    const ownerActionProbe = await resolveLiveOwnerActionForCli(
       turnNeedsOwnerAction(turn),
       client,
       sessionId,
       account,
     );
+    const needsOwnerAction = ownerActionProbe.needsOwnerAction;
+    const sessionExpired = ownerActionProbe.sessionExpired;
+    if (sessionExpired) {
+      sessionClosed = true;
+      ownsSession = false;
+    }
     keepAliveForPendingApproval =
-      turnHasPendingApproval(turn) || needsOwnerAction !== undefined;
+      !sessionExpired && (turnHasPendingApproval(turn) || needsOwnerAction !== undefined);
     const shouldClose =
       params.closeOnExit && (params.explicitClose === true || !keepAliveForPendingApproval);
     let handoffError: { code: string; message: string } | undefined;
@@ -949,6 +981,7 @@ async function executeScriptAgainstBroker(params: {
     writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr, {
       ...(nextResumeToken !== undefined ? { resumeToken: nextResumeToken } : {}),
       ...(sessionId.length > 0 ? { closed: sessionClosed } : {}),
+      ...(sessionExpired ? { sessionExpired: true } : {}),
       ...(needsOwnerAction !== undefined ? { needsOwnerAction } : {}),
       ...(handoffError !== undefined ? { handoffError } : {}),
       ...(closeError !== undefined ? { closeError } : {}),
@@ -1043,6 +1076,7 @@ async function runInteractiveRepl(params: {
   let lastExitCode = CLI_EXIT_OK;
   let hasOutcomeUnknown = false;
   let sessionClosed = false;
+  let sessionExpired = false;
   let nextResumeToken: string | undefined;
   let activeOwnerAction: NeedsOwnerActionStatus | undefined;
   try {
@@ -1104,13 +1138,20 @@ async function runInteractiveRepl(params: {
       if (lastExitCode === CLI_EXIT_OUTCOME_UNKNOWN) {
         hasOutcomeUnknown = true;
       }
-      activeOwnerAction = await resolveLiveOwnerActionForCli(
+      const turnProbe = await resolveLiveOwnerActionForCli(
         turnNeedsOwnerAction(turn, activeOwnerAction),
         client,
         sessionId,
         account,
       );
+      activeOwnerAction = turnProbe.needsOwnerAction;
+      if (turnProbe.sessionExpired) {
+        sessionExpired = true;
+        sessionClosed = true;
+        ownsSession = false;
+      }
       writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr, {
+        ...(turnProbe.sessionExpired ? { closed: true, sessionExpired: true } : {}),
         ...(activeOwnerAction !== undefined ? { needsOwnerAction: activeOwnerAction } : {}),
       });
       if (!params.json && !rlClosed) rl.prompt();
@@ -1118,17 +1159,39 @@ async function runInteractiveRepl(params: {
     await host.close().catch(() => undefined);
     host = undefined;
 
-    activeOwnerAction = await resolveLiveOwnerActionForCli(
-      activeOwnerAction,
-      client,
-      sessionId,
-      account,
-    );
+    if (!sessionExpired) {
+      const exitProbe = await resolveLiveOwnerActionForCli(
+        activeOwnerAction,
+        client,
+        sessionId,
+        account,
+      );
+      activeOwnerAction = exitProbe.needsOwnerAction;
+      if (exitProbe.sessionExpired) {
+        sessionExpired = true;
+        sessionClosed = true;
+        ownsSession = false;
+      }
+    }
     let handoffError: { code: string; message: string } | undefined;
     let closeError: { code: string; message: string } | undefined;
     const shouldCloseInteractive =
       params.closeOnExit && (params.explicitClose === true || activeOwnerAction === undefined);
-    if (ownsSession && sessionId.length > 0 && client.isConnected()) {
+    if (sessionExpired && sessionId.length > 0) {
+      if (params.json) {
+        params.io.stdout.write(
+          `${JSON.stringify({
+            ok: true,
+            event: "session_expired",
+            sessionId,
+            closed: true,
+            sessionExpired: true,
+          })}\n`,
+        );
+      } else {
+        params.io.stderr.write(`Session ${sessionId} expired.\n`);
+      }
+    } else if (ownsSession && sessionId.length > 0 && client.isConnected()) {
       if (shouldCloseInteractive) {
         try {
           const closeReply = await client.call("close", {
