@@ -1,36 +1,45 @@
+import type { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import type { Frame, Page } from "playwright";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
+import type { ApiClient } from "../../../api-client.js";
+import { z, type Tool } from "../../../tools/index.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
   asOpaquePageId,
+  asOpaqueTargetRef,
   type ClickMethod,
   type DocumentGeneration,
+  type FrameTarget,
   type OpaqueDriverTarget,
   type OpaqueFrameInfo,
   type OpaquePageInfo,
+  type OpaqueTargetRef,
   type PageCapture,
   type PageHandle,
   type ReplDriverBackend,
 } from "../../driver/types.js";
 import { OpaqueBrowserDriverAdapter } from "../../driver/adapter.js";
 import { BrowserController } from "../../browser.js";
-import { CardValueOutputMask, compositePngCardMasks } from "../../card-value-output-mask.js";
+import { CardValueOutputMask } from "../../card-value-output-mask.js";
 import { OperatorEvidenceCollector } from "../../operator-evidence.js";
+import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
 import { BrokerAuthority, type BrokerPrincipal } from "../../broker/authority.js";
 import { CeremonyJournal } from "../../broker/ceremony-journal.js";
 import { CeremonyGate, type BrokerSessionEvent } from "../../broker/ceremony-gate.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
-import type { BrokerRpcResponse } from "../../broker/protocol.js";
 import {
   ReplBrokerBridge,
   ReplWorkerHost,
   buildWorkerArgs,
+  createWireReplWorkerHost,
   nodePermissionFlagForVersion,
+  parsePsCpuTimeMs,
   type ReplVaultProvider,
 } from "../index.js";
 
@@ -124,9 +133,14 @@ class SyntheticTrustDriver implements ReplDriverBackend {
 
   readonly fills: SyntheticFillRecord[] = [];
   readonly submits: SyntheticSubmitRecord[] = [];
+  private readonly targetRefs = new Map<
+    OpaqueTargetRef,
+    { selector: string; frame?: FrameTarget }
+  >();
   onBeforeType?: ((target: OpaqueDriverTarget, text: string) => void) | undefined;
   onAfterType?: ((target: OpaqueDriverTarget, text: string) => void) | undefined;
   onEvaluate?: ((expression: string) => void) | undefined;
+  onObserve?: (() => Promise<void> | void) | undefined;
   onSubmitDispatched?: ((record: SyntheticSubmitRecord) => void) | undefined;
   realPngBase64 = "";
 
@@ -134,6 +148,22 @@ class SyntheticTrustDriver implements ReplDriverBackend {
     private readonly gate: CeremonyGate,
     private readonly sessionId: string,
   ) {}
+
+  registerTargetRef(
+    ref: string,
+    target: { selector: string; frame?: FrameTarget },
+  ): OpaqueTargetRef {
+    const branded = asOpaqueTargetRef(ref);
+    this.targetRefs.set(branded, target);
+    return branded;
+  }
+
+  async resolveTargetRefInfo(
+    _page: PageHandle,
+    ref: OpaqueTargetRef,
+  ): Promise<{ selector: string; frame?: FrameTarget } | null> {
+    return this.targetRefs.get(ref) ?? null;
+  }
 
   currentHandle(): PageHandle & { readonly docGen: DocumentGeneration } {
     return {
@@ -151,15 +181,30 @@ class SyntheticTrustDriver implements ReplDriverBackend {
     pci.frameDocGen = asDocumentGeneration(nextDocGen ?? pci.frameDocGen + 1);
   }
 
+  /**
+   * Simulate a brand-new replacement <iframe> at the EXACT SAME path, origin,
+   * URL, AND starting generation (`frameDocGen = 1`), differing ONLY by its new
+   * `frameId` — mirroring how real browser frame replacement starts a new frame counter.
+   */
+  replacePciFrameWithNewIdSameGen(newFrameId = "frame_pci_replacement"): void {
+    const pci = this.frames.find((f) => f.framePath === "iframe[name=pci-card]");
+    if (pci === undefined) return;
+    pci.frameId = newFrameId;
+    pci.frameOrigin = PCI_ORIGIN;
+    pci.frameUrl = `${PCI_ORIGIN}/card-form`;
+    pci.frameDocGen = asDocumentGeneration(1);
+  }
+
   detachPciFrame(): void {
     const pci = this.frames.find((f) => f.framePath === "iframe[name=pci-card]");
     if (pci !== undefined) pci.detached = true;
   }
 
-  restorePciFrame(docGen = 1): void {
+  restorePciFrame(docGen = 1, frameId = "frame_pci"): void {
     const pci = this.frames.find((f) => f.framePath === "iframe[name=pci-card]");
     if (pci === undefined) return;
     pci.detached = false;
+    pci.frameId = frameId;
     pci.frameOrigin = PCI_ORIGIN;
     pci.frameUrl = `${PCI_ORIGIN}/card-form`;
     pci.frameDocGen = asDocumentGeneration(docGen);
@@ -312,6 +357,7 @@ class SyntheticTrustDriver implements ReplDriverBackend {
   }
 
   async observe(): Promise<PageCapture> {
+    await this.onObserve?.();
     return {
       url: this.url,
       title: `Checkout ${SYNTHETIC_PAN} cvv=${SYNTHETIC_CVV} pass=${SYNTHETIC_LOGIN_PASSWORD} otp=${SYNTHETIC_OTP_CODE}`,
@@ -534,33 +580,32 @@ describe("Milestone 0 trust-contract harness", () => {
     };
   }
 
-  it("wires OpaqueBrowserDriverAdapter, OperatorEvidenceCollector silencing, and real PNG masking", async () => {
+  it("exercises composed OperatorBroker normal open, OpaqueBrowserDriverAdapter masked PNG screenshots, OperatorEvidenceCollector silencing, and default ApiClient vault bridge", async () => {
     // 1. OpaqueBrowserDriverAdapter implements ReplDriverBackend and enforces explicit handles.
-    const controller = new BrowserController({ humanize: false });
-    const adapter: ReplDriverBackend = new OpaqueBrowserDriverAdapter(controller);
+    const rawController = new BrowserController({ humanize: false });
+    const rawAdapter: ReplDriverBackend = new OpaqueBrowserDriverAdapter(rawController);
     const badHandle = {
       contextId: asOpaqueContextId("ctx_wrong"),
       pageId: asOpaquePageId("page_missing"),
       docGen: asDocumentGeneration(1),
     };
-    await expect(adapter.screenshot(undefined as unknown as PageHandle)).rejects.toThrow(
+    await expect(rawAdapter.screenshot(undefined as unknown as PageHandle)).rejects.toThrow(
       "explicit_page_handle_required",
     );
-    await expect(adapter.screenshot(badHandle)).rejects.toThrow("stale_page_handle");
+    await expect(rawAdapter.screenshot(badHandle)).rejects.toThrow("stale_page_handle");
 
     // 2. Real production OperatorEvidenceCollector wired into CeremonyGate silences & drains buffers!
-    const gate = new CeremonyGate();
+    const unitGate = new CeremonyGate();
     const mask = new CardValueOutputMask();
     mask.register({ pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV });
     const evidence = new OperatorEvidenceCollector(mask);
-    const detachEvidence = evidence.attachCeremonyGate(gate);
-    const unbindController = controller.bindCeremonyGate(gate);
+    const detachEvidence = evidence.attachCeremonyGate(unitGate);
+    const unbindRawController = rawController.bindCeremonyGate(unitGate);
 
-    // Pre-buffer screenshot record before ceremony starts.
     evidence.recordScreenshot({ url: MERCHANT_ORIGIN, frame_url: null, full_page: false });
     expect(evidence.read(0).screenshots).toHaveLength(1);
 
-    const lease = gate.acquireLease({
+    const lease = unitGate.acquireLease({
       principal: { agentId: "repl-agent", clientId: "client-a" },
       sessionId: "sess-1",
       contextId: asOpaqueContextId("ctx_1"),
@@ -569,33 +614,308 @@ describe("Milestone 0 trust-contract harness", () => {
       kind: "payment",
     });
 
-    // Pre-buffered evidence was immediately drained on lease entry; reads & screenshots are refused!
     expect(evidence.ceremonySuppressionStats().drained).toBeGreaterThanOrEqual(1);
     expect(() => evidence.read(0)).toThrow("Evidence reads are silenced during ceremony");
-    await expect(controller.screenshot()).rejects.toThrow(
+    await expect(rawController.screenshot()).rejects.toThrow(
       "screenshot is silenced during an active ceremony",
     );
 
-    // Screenshot emitted during ceremony is dropped at production.
     evidence.recordScreenshot({ url: PCI_ORIGIN, frame_url: PCI_ORIGIN, full_page: false });
     expect(evidence.ceremonySuppressionStats().suppressed).toBeGreaterThanOrEqual(1);
 
-    gate.releaseLease(lease.leaseId);
+    unitGate.releaseLease(lease.leaseId);
     expect(evidence.read(0).screenshots).toHaveLength(0);
     detachEvidence();
-    unbindController();
+    unbindRawController();
 
-    // 3. Real PNG image bytes compositing via compositePngCardMasks.
+    // 3. Composed normal `open` broker path over a real Unix socket:
+    //    BrokerClient -> `open` -> OperatorBroker -> real BrowserController + OpaqueBrowserDriverAdapter
+    //    + durable WAL + OS-confined ReplWorkerHost (`createWireReplWorkerHost`) -> vault.pay + masked PNG!
+    const dir = mkdtempSync(join(tmpdir(), "ts-m0-composed-"));
+    tempDirs.push(dir);
+    const sockPath = join(dir, "broker.sock");
+    const walPath = join(dir, "composed.wal.sqlite");
     const rawPngBase64 = await createRealPngBase64();
     const rawPngBuf = Buffer.from(rawPngBase64, "base64");
-    expect(rawPngBuf.subarray(0, 8)).toEqual(
-      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
-    );
 
-    const maskedPngBase64 = await compositePngCardMasks(rawPngBase64, [
-      { x: 10, y: 10, width: 80, height: 20 },
+    const pciFills: Array<{ selector: string; value: string; sealedAttr: boolean }> = [];
+    const pciClicks: string[] = [];
+
+    const makeFixtureHandle = (selector: string, frameRef: () => Frame) => {
+      let sealedAttr = false;
+      return {
+        waitForElementState: async () => undefined,
+        ownerFrame: async () => frameRef(),
+        evaluate: async (fn: (el: unknown, arg?: unknown) => unknown, arg?: unknown) => {
+          const src = String(fn);
+          if (src.includes("data-ts-sealed-payment")) {
+            sealedAttr = true;
+            return undefined;
+          }
+          if (src.includes("labelTexts")) {
+            return {
+              ariaLabel: null,
+              inputValue: null,
+              textContent: selector === "#pay" ? "Pay Now" : "",
+              labelTexts: [],
+            };
+          }
+          if (src.includes("__trustySquireClickDispatch")) {
+            return src.includes("not_dispatched") ? "dispatched" : undefined;
+          }
+          if (src.includes("isConnected")) return true;
+          if (src.includes("inert")) return false;
+          const fakeEl = {
+            isConnected: true,
+            tagName: selector === "#pay" ? "BUTTON" : "INPUT",
+            textContent: selector === "#pay" ? "Pay Now" : "",
+            value: "",
+            parentNode: null,
+            getAttribute: () => null,
+            closest: () => null,
+            setAttribute: (k: string, v: string) => {
+              if (k === "data-ts-sealed-payment" && v === "1") sealedAttr = true;
+            },
+          };
+          try {
+            return fn(fakeEl, arg);
+          } catch {
+            return selector === "#pay" ? ["Pay Now"] : [];
+          }
+        },
+        fill: async (val: string) => {
+          pciFills.push({ selector, value: val, sealedAttr });
+        },
+        click: async () => {
+          pciClicks.push(selector);
+        },
+        dispose: async () => undefined,
+      };
+    };
+
+    let mainFrame!: Frame;
+    let pciFrame!: Frame;
+    pciFrame = {
+      url: () => `${PCI_ORIGIN}/card-form`,
+      isDetached: () => false,
+      childFrames: () => [],
+      parentFrame: () => mainFrame,
+      frameElement: async () => ({
+        boundingBox: async () => ({ x: 10, y: 10, width: 80, height: 20 }),
+        dispose: async () => undefined,
+      }),
+      evaluate: async () => [{ x: 0, y: 0, width: 80, height: 20 }],
+      locator: (selector: string) => ({
+        nth: () => ({
+          elementHandle: async () => makeFixtureHandle(selector, () => pciFrame),
+        }),
+        first: () => ({
+          elementHandle: async () => makeFixtureHandle(selector, () => pciFrame),
+        }),
+      }),
+    } as unknown as Frame;
+
+    mainFrame = {
+      url: () => `${MERCHANT_ORIGIN}/checkout`,
+      isDetached: () => false,
+      childFrames: () => [pciFrame],
+      parentFrame: () => null,
+      evaluate: async () => [],
+    } as unknown as Frame;
+
+    const fixturePage = {
+      url: () => `${MERCHANT_ORIGIN}/checkout`,
+      isClosed: () => false,
+      mainFrame: () => mainFrame,
+      frames: () => [mainFrame, pciFrame],
+      on: (() => fixturePage) as unknown as EventEmitter["on"],
+      off: (() => fixturePage) as unknown as EventEmitter["off"],
+      goto: async () => undefined,
+      waitForLoadState: async () => undefined,
+      waitForTimeout: async () => undefined,
+      locator: () => ({
+        first: () => ({
+          count: async () => 0,
+          isVisible: async () => false,
+        }),
+        count: async () => 0,
+      }),
+      screenshot: async (opts?: { type?: string }) => {
+        expect(opts?.type).toBe("png");
+        return rawPngBuf;
+      },
+      evaluate: async (_fn: unknown, expr?: string) => ({ evaluatedIn: MERCHANT_ORIGIN, expr }),
+      close: async () => undefined,
+    } as unknown as Page;
+
+    const fixtureContext = {
+      pages: () => [fixturePage],
+      newCDPSession: async () => ({
+        send: async () => ({ targetInfo: { targetId: "composed-target-1" } }),
+        detach: async () => undefined,
+      }),
+    };
+
+    const controller = new BrowserController({ humanize: false });
+    (controller as unknown as { processOwner: { context: unknown } }).processOwner.context =
+      fixtureContext;
+    controller.page = fixturePage;
+    controller.primaryPage = fixturePage;
+
+    const createdInternalIds: string[] = [];
+    const operator = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      ceremonyJournalPath: walPath,
+      replVaultProviderFactory: () => createSyntheticVault(),
+    });
+    const localStartTool: Tool = {
+      name: "operate_start",
+      description: "Local fixture operate_start for Milestone 0 composed broker test",
+      inputSchema: z.object({ service_url: z.string() }).passthrough(),
+      handler: async () => {
+        const started = await startHarnessProvisionSession(
+          {
+            browser: controller,
+            serviceUrl: `${MERCHANT_ORIGIN}/checkout`,
+            initialObservation: "drive",
+          },
+          {
+            observeSession: async () => {
+              throw new Error("observeSession unused in drive start");
+            },
+            compactV2StartMetadata: () => ({}),
+          },
+        );
+        createdInternalIds.push(started.session_id);
+        return started;
+      },
+    } as unknown as Tool;
+    Object.defineProperty(operator, "tools", { value: [localStartTool] });
+
+    const listener = await listenBroker(sockPath, operator);
+    openCleanups.push(async () => {
+      await listener.close();
+      await operator.shutdown();
+      for (const internalId of createdInternalIds) {
+        await finishProvisionSession(internalId).catch(() => undefined);
+      }
+    });
+
+    const client = await BrokerClient.connect(sockPath);
+    openCleanups.push(async () => {
+      await client.close();
+    });
+
+    // Normal broker `open` constructs the real OpaqueBrowserDriverAdapter, binds CeremonyGate, and attaches WAL!
+    const opened = (await client.call("open", {
+      serviceUrl: `${MERCHANT_ORIGIN}/checkout`,
+      initialObservation: "drive",
+    })) as { sessionId: string; observation: unknown };
+    expect(opened.sessionId).toBeTruthy();
+    expect(opened.observation).toBeTruthy();
+
+    const host = createWireReplWorkerHost(client, opened.sessionId);
+    openHosts.push(host);
+
+    const turn = await host.eval(`
+      const p = await browser.currentPage();
+      const frames = await page.frames();
+      const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(PCI_ORIGIN)});
+      let xoErr = null;
+      try {
+        await page.frame({ frameId: pci.frameId, framePath: pci.framePath }).evaluate("document.cookie");
+      } catch (e) {
+        xoErr = e.code;
+      }
+      await vault.grant({
+        approvalId: "appr_composed_1",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: pci.frameOrigin,
+        frameId: pci.frameId,
+        frameDocGen: pci.frameDocGen,
+      });
+      const paid = await vault.pay({
+        approvalId: "appr_composed_1",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_composed_1",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: pci.frameOrigin,
+        frameId: pci.frameId,
+        framePath: pci.framePath,
+        frameDocGen: pci.frameDocGen,
+        fields: {
+          panTarget: {
+            kind: "frame",
+            frame: {
+              frameId: pci.frameId,
+              framePath: pci.framePath,
+              frameOrigin: pci.frameOrigin,
+              frameUrl: pci.frameUrl,
+              frameDocGen: pci.frameDocGen,
+            },
+            selector: "#pan",
+          },
+          cvvTarget: {
+            kind: "frame",
+            frame: {
+              frameId: pci.frameId,
+              framePath: pci.framePath,
+              frameOrigin: pci.frameOrigin,
+              frameUrl: pci.frameUrl,
+              frameDocGen: pci.frameDocGen,
+            },
+            selector: "#cvv",
+          },
+          submitTarget: {
+            kind: "frame",
+            frame: {
+              frameId: pci.frameId,
+              framePath: pci.framePath,
+              frameOrigin: pci.frameOrigin,
+              frameUrl: pci.frameUrl,
+              frameDocGen: pci.frameDocGen,
+            },
+            selector: "#pay",
+          },
+        },
+      });
+      const shot = await page.screenshot();
+      return { pciFrameId: pci.frameId, xoErr, paid, shotBase64: shot.image };
+    `);
+
+    expect(turn.error).toBeUndefined();
+    expect(turn.ok).toBe(true);
+    const composed = turn.value as {
+      pciFrameId: string;
+      xoErr: string;
+      paid: { submitted: boolean; approvalId: string; dispatchCount: number };
+      shotBase64: string;
+    };
+    expect(composed.xoErr).toBe("cross_origin_frame_evaluate_blocked");
+    expect(composed.paid).toMatchObject({
+      submitted: true,
+      approvalId: "appr_composed_1",
+      dispatchCount: 1,
+    });
+    expect(pciFills.map((f) => [f.selector, f.value, f.sealedAttr])).toEqual([
+      ["#pan", SYNTHETIC_PAN, true],
+      ["#cvv", SYNTHETIC_CVV, true],
     ]);
-    const maskedPngBuf = Buffer.from(maskedPngBase64, "base64");
+    expect(pciClicks).toEqual(["#pay"]);
+
+    const walRec = operator.authority.ceremonyJournal?.getApproval("appr_composed_1");
+    expect(walRec?.status).toBe("succeeded");
+    expect(walRec?.frameId).toBe(composed.pciFrameId);
+
+    // Verify `OpaqueBrowserDriverAdapter.screenshot(page)` returned REAL masked PNG bytes!
+    const maskedPngBuf = Buffer.from(composed.shotBase64, "base64");
     expect(maskedPngBuf.subarray(0, 8)).toEqual(
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     );
@@ -603,16 +923,72 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(meta.format).toBe("png");
     expect(meta.width).toBe(120);
     expect(meta.height).toBe(40);
-    // Verify the masked pixel inside (20, 20) became neutral #e8e8e8 (232, 232, 232),
-    // while pixel (2, 2) outside the rect kept original blue background (24, 48, 96).
     const { data } = await sharp(maskedPngBuf).raw().toBuffer({ resolveWithObject: true });
     const insideIdx = (20 * 120 + 20) * 4;
     const outsideIdx = (2 * 120 + 2) * 4;
     expect([data[insideIdx], data[insideIdx + 1], data[insideIdx + 2]]).toEqual([232, 232, 232]);
     expect([data[outsideIdx], data[outsideIdx + 1], data[outsideIdx + 2]]).toEqual([24, 48, 96]);
+
+    // 4. Verify normal `open` WITHOUT a custom replVaultProviderFactory uses the ApiClient-backed
+    //    vault provider (not an empty stub) for `vault.list()` and `vault.cards()`.
+    const defaultSockPath = join(dir, "default-broker.sock");
+    const defaultOp = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      ceremonyJournalPath: join(dir, "default.wal.sqlite"),
+      apiFactory: () =>
+        ({
+          listCredentials: async () => ({
+            credentials: [
+              {
+                id: "api_cred_1",
+                service: "ShopAPI",
+                label: "ShopAPI",
+                type: "login",
+                login_hosts: [MERCHANT_ORIGIN],
+                signin_url: `${MERCHANT_ORIGIN}/login`,
+              },
+            ],
+          }),
+          listPaymentCards: async () => [
+            { id: "api_card_1", brand: "mastercard", last4: "5555", label: "Ops Card" },
+          ],
+        }) as unknown as ApiClient,
+    });
+    Object.defineProperty(defaultOp, "tools", { value: [localStartTool] });
+    const defaultListener = await listenBroker(defaultSockPath, defaultOp);
+    openCleanups.push(async () => {
+      await defaultListener.close();
+      await defaultOp.shutdown();
+    });
+    const defaultClient = await BrokerClient.connect(defaultSockPath);
+    openCleanups.push(async () => {
+      await defaultClient.close();
+    });
+    const defaultOpened = (await defaultClient.call("open", {
+      serviceUrl: `${MERCHANT_ORIGIN}/checkout`,
+      initialObservation: "drive",
+      account: {
+        accountId: "acct_1",
+        agentSessionToken: "tok_1",
+        apiBaseUrl: "https://api.invalid",
+      },
+    })) as { sessionId: string };
+    const defaultHost = createWireReplWorkerHost(defaultClient, defaultOpened.sessionId);
+    openHosts.push(defaultHost);
+    const metaTurn = await defaultHost.eval(`
+      return {
+        creds: await vault.list(),
+        cards: await vault.cards(),
+      };
+    `);
+    expect(metaTurn.ok).toBe(true);
+    expect(metaTurn.value).toMatchObject({
+      creds: [{ id: "api_cred_1", service: "ShopAPI" }],
+      cards: [{ cardId: "api_card_1", brand: "mastercard", last4: "5555" }],
+    });
   });
 
-  it("routes versioned REPL RPCs through OperatorBroker over a real broker Unix socket with durable WAL", async () => {
+  it("routes versioned REPL RPCs and request cancellation through OperatorBroker over a real broker Unix socket with durable WAL", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m0-wire-"));
     tempDirs.push(dir);
     const sockPath = join(dir, "broker.sock");
@@ -645,22 +1021,8 @@ describe("Milestone 0 trust-contract harness", () => {
       vault: createSyntheticVault(),
     });
 
-    // Attach ReplWorkerHost directly to the broker wire `rpc` method!
-    const host = new ReplWorkerHost({
-      dispatchRpc: async (_callId, method, params) => {
-        const reply = (await client.call("rpc", {
-          rpcVersion: 1,
-          sessionId,
-          method,
-          params,
-        })) as BrokerRpcResponse;
-        return {
-          ok: reply.ok,
-          ...(reply.ok ? { result: reply.result } : {}),
-          ...(reply.error !== undefined ? { error: reply.error } : {}),
-          receipt: reply.receipt,
-        };
-      },
+    // Attach ReplWorkerHost directly to the broker wire `rpc` method via the first-class helper!
+    const host = createWireReplWorkerHost(client, sessionId, {
       onDisconnect: () => {
         void operator.disconnect(clientPrincipal, false);
       },
@@ -684,6 +1046,7 @@ describe("Milestone 0 trust-contract harness", () => {
         docGen: p.docGen,
         topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
         recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameId: "frame_pci",
         frameDocGen: 1,
       });
       const paid = await vault.pay({
@@ -695,22 +1058,23 @@ describe("Milestone 0 trust-contract harness", () => {
         docGen: p.docGen,
         topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
         recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameId: "frame_pci",
         framePath: "iframe[name=pci-card]",
         frameDocGen: 1,
         fields: {
           panTarget: {
             kind: "frame",
-            frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
             selector: "#pan",
           },
           cvvTarget: {
             kind: "frame",
-            frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
             selector: "#cvv",
           },
           submitTarget: {
             kind: "frame",
-            frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
             selector: "#pay",
           },
         },
@@ -718,6 +1082,7 @@ describe("Milestone 0 trust-contract harness", () => {
       return { cardCount: cards.length, xoErr, paid };
     `);
 
+    expect(turn.error).toBeUndefined();
     expect(turn.ok).toBe(true);
     expect(turn.value).toMatchObject({
       cardCount: 1,
@@ -728,6 +1093,62 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(operator.authority.ceremonyJournal?.getApproval("appr_wire_1")?.status).toBe(
       "succeeded",
     );
+
+    // Verify request cancellation propagates through OperatorBroker.rpc() and halts BEFORE browser writes!
+    let resolveLookupGate!: () => void;
+    const lookupGate = new Promise<void>((r) => {
+      resolveLookupGate = r;
+    });
+    let lookupStarted!: () => void;
+    const lookupStartedPromise = new Promise<void>((r) => {
+      lookupStarted = r;
+    });
+    const cancelDriver = new SyntheticTrustDriver(operator.authority.ceremonyGate, "cancel-sess");
+    const cancelVault: ReplVaultProvider = {
+      ...createSyntheticVault(),
+      resolveLoginSecret: async () => {
+        lookupStarted();
+        await lookupGate;
+        return { username: "buyer@example.com", password: SYNTHETIC_LOGIN_PASSWORD };
+      },
+    };
+    const cancelSessionId = await operator.openReplSession(clientPrincipal, {
+      driver: cancelDriver,
+      vault: cancelVault,
+    });
+    const cancelCall = operator.withRegisteredRequest(
+      clientPrincipal,
+      "req_cancel_login",
+      async (signal) =>
+        await operator.rpc(
+          clientPrincipal,
+          {
+            rpcVersion: 1,
+            sessionId: cancelSessionId,
+            method: "vault.login",
+            params: {
+              credentialId: "cred_shop",
+              contextId: cancelDriver.contextId,
+              pageId: cancelDriver.pageId,
+              docGen: cancelDriver.docGen,
+              topOrigin: MERCHANT_ORIGIN,
+              fields: {
+                usernameTarget: { kind: "selector", selector: "#email" },
+                passwordTarget: { kind: "selector", selector: "#password" },
+              },
+            },
+          },
+          "req_cancel_login",
+          signal,
+        ),
+    );
+    await lookupStartedPromise;
+    expect(operator.cancel(clientPrincipal, "req_cancel_login")).toBe(true);
+    resolveLookupGate();
+    const cancelledRes = await cancelCall;
+    expect(cancelledRes.ok).toBe(false);
+    expect(cancelledRes.error?.code).toBe("cancelled");
+    expect(cancelDriver.fills).toHaveLength(0);
 
     // Verify a second connected client CANNOT call `rpc` on Client A's session.
     const clientB = await BrokerClient.connect(sockPath);
@@ -924,6 +1345,42 @@ describe("Milestone 0 trust-contract harness", () => {
     const bootRes = await slowBootHost.eval(`return 1;`);
     expect(bootRes.ok).toBe(false);
     expect(bootRes.error?.code).toBe("worker_startup_timeout");
+
+    // 12. Fail closed when no OS confinement backend is available!
+    const unconfinedHost = new ReplWorkerHost({
+      detectOsSandboxOverride: () => null,
+      dispatchRpc: async () => {
+        throw new Error("should never spawn unconfined");
+      },
+    });
+    openHosts.push(unconfinedHost);
+    const unconfinedRes = await unconfinedHost.eval(`return 1;`);
+    expect(unconfinedRes.ok).toBe(false);
+    expect(unconfinedRes.error?.code).toBe("worker_confinement_unavailable");
+
+    // 13. macOS `ps -o time=` CPU accounting parser handles MM:SS.ss, HH:MM:SS, and D-HH:MM:SS.
+    expect(parsePsCpuTimeMs("0:01.25")).toBe(1250);
+    expect(parsePsCpuTimeMs("02:03.50")).toBe(123500);
+    expect(parsePsCpuTimeMs("01:02:03")).toBe(3723000);
+    expect(parsePsCpuTimeMs("1-00:02:03")).toBe(86523000);
+
+    // 14. Aggregate output budget caps combined `output` + `value` + `receipts` bytes!
+    const receiptBudgetHarness = await buildHarness(undefined, {
+      maxOutputBytes: 420,
+    });
+    const manyReceiptsTurn = await receiptBudgetHarness.host.eval(`
+      for (let i = 0; i < 6; i++) {
+        await browser.pages();
+      }
+      return { ok: true, pad: "Z".repeat(300) };
+    `);
+    expect(manyReceiptsTurn.ok).toBe(true);
+    expect(manyReceiptsTurn.outputTruncated).toBe(true);
+    const totalSerializedBytes =
+      Buffer.byteLength(manyReceiptsTurn.output, "utf8") +
+      Buffer.byteLength(JSON.stringify(manyReceiptsTurn.value ?? null), "utf8") +
+      Buffer.byteLength(JSON.stringify(manyReceiptsTurn.receipts), "utf8");
+    expect(totalSerializedBytes).toBeLessThanOrEqual(700);
   });
 
   it("unconditionally blocks cross-origin frame.evaluate, revalidates live document on delivery, and sanitizes errors/receipts", async () => {
@@ -1042,9 +1499,53 @@ describe("Milestone 0 trust-contract harness", () => {
         releaseBlocker();
         await expect(bInFlight).rejects.toThrow(/ceremony/);
         await expect(bQueued).rejects.toThrow(/ceremony/);
+        // Even the lease holder itself CANNOT bypass the ceremony fence with direct commands!
+        expect(() =>
+          authority.invoke(clientA, sessA, "req_holder_bypass", "operate_click", {}),
+        ).toThrow(/ceremony/);
       },
     );
     expect(clientBDispatchedDuringCeremony).toBe(false);
+
+    // Overlapping read started BEFORE a ceremony and finishing AFTER the ceremony releases
+    // MUST fail delivery via `ceremonyEpoch` check!
+    let observeEntered!: () => void;
+    const observeEnteredPromise = new Promise<void>((r) => {
+      observeEntered = r;
+    });
+    let releaseObserve!: () => void;
+    const observeGate = new Promise<void>((r) => {
+      releaseObserve = r;
+    });
+    driver.onObserve = async () => {
+      observeEntered();
+      await observeGate;
+    };
+    const overlappingReadTurn = host.eval(`
+      try {
+        await page.observe();
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
+    await observeEnteredPromise;
+    await authority.runExclusiveCeremony(
+      {
+        principal: clientA,
+        sessionId: sessA,
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        kind: "payment",
+      },
+      async () => undefined,
+    );
+    releaseObserve();
+    driver.onObserve = undefined;
+    const overlapResult = await overlappingReadTurn;
+    expect(overlapResult.ok).toBe(true);
+    expect((overlapResult.value as { code: string }).code).toBe("ceremony_active");
 
     // Token refusal + broker-injected OTP.
     const tokenAttempt = await host.eval(`
@@ -1135,6 +1636,7 @@ describe("Milestone 0 trust-contract harness", () => {
         docGen: p.docGen,
         topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
         recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameId: "frame_pci",
         frameDocGen: 1,
       });
       try {
@@ -1173,6 +1675,47 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(driver.fills).toHaveLength(0);
     expect(driver.submits).toHaveLength(0);
 
+    // 2b. Opaque target ref pointing to a mismatched stored frame (main doc) is ALSO rejected with 0 fills!
+    driver.registerTargetRef("ref_main_spoof", { selector: "#stolen-cvv" });
+    const mismatchedOpaqueRef = await host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.pay({
+          approvalId: "appr_pin_1",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_opaque_ref_mismatch_1",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+          frameId: "frame_pci",
+          framePath: "iframe[name=pci-card]",
+          frameDocGen: 1,
+          fields: {
+            panTarget: {
+              kind: "frame",
+              frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pan",
+            },
+            cvvTarget: { kind: "ref", ref: "ref_main_spoof" },
+            submitTarget: {
+              kind: "frame",
+              frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pay",
+            },
+          },
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
+    expect(mismatchedOpaqueRef.ok).toBe(true);
+    expect((mismatchedOpaqueRef.value as { code: string }).code).toBe("target_binding_mismatch");
+    expect(driver.fills).toHaveLength(0);
+    expect(driver.submits).toHaveLength(0);
+
     // 3. Client B CANNOT revoke Client A's approval!
     const bridgeB = new ReplBrokerBridge({
       authority,
@@ -1188,16 +1731,16 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(revokeAttemptB.ok).toBe(false);
     expect(revokeAttemptB.error?.code).toBe("unauthorized_principal");
 
-    // 4. SAME-ORIGIN frame replacement (same PCI_ORIGIN + same URL, bumped frameDocGen 1 -> 2):
-    // MUST abort with 0 fills!
-    driver.replacePciFrame(PCI_ORIGIN, 2, true);
-    const sameOriginReplaced = await host.eval(`
+    // 4. SAME-ORIGIN, SAME-PATH, SAME-GENERATION (frameDocGen = 1!) replacement iframe with a new frameId:
+    //    (a) Pre-fill replacement: even if caller omits frameId on vault.pay, WAL approval pinned "frame_pci" -> 0 fills!
+    driver.replacePciFrameWithNewIdSameGen("frame_pci_replaced_pre");
+    const sameGenPreReplaced = await host.eval(`
       const p = await browser.currentPage();
       try {
         await vault.pay({
           approvalId: "appr_pin_1",
           cardId: "card_visa_4242",
-          submitIntentId: "intent_sameorigin_1",
+          submitIntentId: "intent_samegen_pre_1",
           contextId: p.contextId,
           pageId: p.pageId,
           docGen: p.docGen,
@@ -1228,9 +1771,108 @@ describe("Milestone 0 trust-contract harness", () => {
         return { code: e.code };
       }
     `);
+    expect(sameGenPreReplaced.ok).toBe(true);
+    expect((sameGenPreReplaced.value as { code: string }).code).toBe("binding_mismatch");
+    expect(driver.fills).toHaveLength(0);
+    expect(driver.submits).toHaveLength(0);
+
+    //    (b) MID-FILL same-origin, same-path, SAME-GENERATION (frameDocGen = 1!) replacement between PAN and CVV:
+    //        The ceremony locked the original frameId ("frame_pci") on initial resolution, so it rejects the
+    //        replacement with `frame_replaced_mid_fill` (0 CVV fills, 0 submits)!
+    driver.restorePciFrame(1, "frame_pci");
+    driver.onAfterType = (target) => {
+      if (target.kind === "frame" && target.selector === "#pan") {
+        driver.replacePciFrameWithNewIdSameGen("frame_pci_replaced_mid");
+      }
+    };
+    const sameGenMidReplaced = await host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.pay({
+          approvalId: "appr_pin_1",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_samegen_mid_1",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+          framePath: "iframe[name=pci-card]",
+          frameDocGen: 1,
+          fields: {
+            panTarget: {
+              kind: "frame",
+              frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pan",
+            },
+            cvvTarget: {
+              kind: "frame",
+              frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#cvv",
+            },
+            submitTarget: {
+              kind: "frame",
+              frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pay",
+            },
+          },
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
+    expect(sameGenMidReplaced.ok).toBe(true);
+    expect((sameGenMidReplaced.value as { code: string }).code).toBe("frame_replaced_mid_fill");
+    expect(driver.fills.filter((f) => f.selector === "#cvv")).toHaveLength(0);
+    expect(driver.submits).toHaveLength(0);
+    driver.onAfterType = undefined;
+
+    // 4c. SAME-ORIGIN frame navigation (bumped frameDocGen 1 -> 2 on same frameId): MUST abort with 0 new fills!
+    const fillsBeforeNav = driver.fills.length;
+    driver.restorePciFrame(1, "frame_pci");
+    driver.replacePciFrame(PCI_ORIGIN, 2, true);
+    const sameOriginReplaced = await host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.pay({
+          approvalId: "appr_pin_1",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_sameorigin_1",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+          frameId: "frame_pci",
+          framePath: "iframe[name=pci-card]",
+          frameDocGen: 1,
+          fields: {
+            panTarget: {
+              kind: "frame",
+              frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pan",
+            },
+            cvvTarget: {
+              kind: "frame",
+              frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#cvv",
+            },
+            submitTarget: {
+              kind: "frame",
+              frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pay",
+            },
+          },
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
     expect(sameOriginReplaced.ok).toBe(true);
     expect((sameOriginReplaced.value as { code: string }).code).toBe("frame_replaced_mid_fill");
-    expect(driver.fills).toHaveLength(0);
+    expect(driver.fills).toHaveLength(fillsBeforeNav);
     expect(driver.submits).toHaveLength(0);
 
     // 5. Cross-origin frame replacement MID-FILL (between PAN and CVV):
@@ -1496,6 +2138,7 @@ describe("Milestone 0 trust-contract harness", () => {
         docGen: p.docGen,
         topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
         recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameId: "frame_pci",
         frameDocGen: 1,
         detail: { amountCents: 4999, currency: "USD" },
       });
@@ -1533,7 +2176,17 @@ describe("Milestone 0 trust-contract harness", () => {
     `);
 
     expect(payCrashTurn.ok).toBe(false);
-    expect(payCrashTurn.error?.code).toBe("worker_disconnected");
+    // The interrupted caller receives the durable WAL `outcome_unknown` receipt directly!
+    expect(payCrashTurn.error?.code).toBe("outcome_unknown");
+    expect(
+      payCrashTurn.receipts.some(
+        (r) =>
+          r.approvalId === "appr_checkout_1" &&
+          r.status === "outcome_unknown" &&
+          r.reconciliationRequired === true &&
+          r.dispatchCount === 1,
+      ),
+    ).toBe(true);
     expect(driver.submits).toHaveLength(1);
     expect(driver.submits[0]!.frameOrigin).toBe(PCI_ORIGIN);
 
@@ -1724,6 +2377,7 @@ describe("Milestone 0 trust-contract harness", () => {
       docGen: asDocumentGeneration(1),
       topOrigin: MERCHANT_ORIGIN,
       recipientFrameOrigin: PCI_ORIGIN,
+      frameId: "frame_pci",
       frameDocGen: asDocumentGeneration(1),
     };
     j1.recordApproval({ approvalId: "appr_crash_1", kind: "payment", binding });
@@ -1742,6 +2396,7 @@ describe("Milestone 0 trust-contract harness", () => {
     openJournals.push(j2);
     const recovered = j2.getApproval("appr_crash_1");
     expect(recovered?.status).toBe("outcome_unknown");
+    expect(recovered?.frameId).toBe("frame_pci");
     expect(recovered?.dispatchCount).toBe(1);
     expect(recovered?.receipt.reconciliationRequired).toBe(true);
     expect(j2.listEvents("appr_crash_1").some((e) => e.eventType === "broker_restarted")).toBe(

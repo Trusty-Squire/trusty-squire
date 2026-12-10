@@ -26,6 +26,7 @@ export interface CeremonyBinding {
   docGen: DocumentGeneration;
   topOrigin: string;
   recipientFrameOrigin: string;
+  frameId?: string;
   frameDocGen?: DocumentGeneration;
 }
 
@@ -38,6 +39,7 @@ export interface CeremonyJournalReceipt {
   reconciliationRequired: boolean;
   topOrigin: string;
   recipientFrameOrigin: string;
+  frameId?: string;
   frameDocGen?: DocumentGeneration;
   authorizedBy: ApprovalAuthoritySource;
   reason?: string;
@@ -54,6 +56,7 @@ export interface CeremonyJournalRecord {
   docGen: DocumentGeneration;
   topOrigin: string;
   recipientFrameOrigin: string;
+  frameId: string | null;
   frameDocGen: DocumentGeneration | null;
   authorizedBy: ApprovalAuthoritySource;
   status: CeremonyApprovalStatus;
@@ -133,6 +136,7 @@ interface ApprovalRow {
   doc_gen: number;
   top_origin: string;
   recipient_frame_origin: string;
+  frame_id: string | null;
   frame_doc_gen: number | null;
   authorized_by: string;
   status: CeremonyApprovalStatus;
@@ -166,6 +170,7 @@ function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
       reconciliationRequired: row.status === "outcome_unknown",
       topOrigin: row.top_origin,
       recipientFrameOrigin: row.recipient_frame_origin,
+      ...(row.frame_id !== null ? { frameId: row.frame_id } : {}),
       ...(row.frame_doc_gen !== null
         ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
         : {}),
@@ -185,6 +190,7 @@ function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
     docGen: row.doc_gen as DocumentGeneration,
     topOrigin: row.top_origin,
     recipientFrameOrigin: row.recipient_frame_origin,
+    frameId: row.frame_id ?? null,
     frameDocGen: row.frame_doc_gen === null ? null : (row.frame_doc_gen as DocumentGeneration),
     authorizedBy,
     status: row.status,
@@ -207,6 +213,9 @@ function bindingsEqual(row: ApprovalRow, binding: CeremonyBinding): boolean {
     row.recipient_frame_origin !== binding.recipientFrameOrigin
   ) {
     return false;
+  }
+  if (row.frame_id !== null || binding.frameId !== undefined) {
+    if (row.frame_id !== (binding.frameId ?? null)) return false;
   }
   if (row.frame_doc_gen !== null || binding.frameDocGen !== undefined) {
     return row.frame_doc_gen === (binding.frameDocGen ?? null);
@@ -259,6 +268,7 @@ export class CeremonyJournal {
         doc_gen INTEGER NOT NULL,
         top_origin TEXT NOT NULL,
         recipient_frame_origin TEXT NOT NULL,
+        frame_id TEXT,
         frame_doc_gen INTEGER,
         authorized_by TEXT NOT NULL DEFAULT 'broker_authority',
         status TEXT NOT NULL,
@@ -285,6 +295,9 @@ export class CeremonyJournal {
       name: string;
     }>;
     const names = new Set(cols.map((c) => c.name));
+    if (!names.has("frame_id")) {
+      this.db.exec(`ALTER TABLE ceremony_approvals ADD COLUMN frame_id TEXT`);
+    }
     if (!names.has("frame_doc_gen")) {
       this.db.exec(`ALTER TABLE ceremony_approvals ADD COLUMN frame_doc_gen INTEGER`);
     }
@@ -379,6 +392,7 @@ export class CeremonyJournal {
         reconciliationRequired: false,
         topOrigin: input.binding.topOrigin,
         recipientFrameOrigin: input.binding.recipientFrameOrigin,
+        ...(input.binding.frameId !== undefined ? { frameId: input.binding.frameId } : {}),
         ...(input.binding.frameDocGen !== undefined
           ? { frameDocGen: input.binding.frameDocGen }
           : {}),
@@ -391,9 +405,9 @@ export class CeremonyJournal {
           `INSERT INTO ceremony_approvals (
             approval_id, kind, principal_client_id, principal_agent_id,
             context_id, page_id, doc_gen, top_origin, recipient_frame_origin,
-            frame_doc_gen, authorized_by,
+            frame_id, frame_doc_gen, authorized_by,
             status, dispatch_count, submit_intent_id, receipt_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?, ?)`,
         )
         .run(
           input.approvalId,
@@ -405,6 +419,7 @@ export class CeremonyJournal {
           input.binding.docGen,
           input.binding.topOrigin,
           input.binding.recipientFrameOrigin,
+          input.binding.frameId ?? null,
           input.binding.frameDocGen ?? null,
           authorizedBy,
           JSON.stringify(receipt),

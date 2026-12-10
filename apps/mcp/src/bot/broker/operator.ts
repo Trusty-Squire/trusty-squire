@@ -110,10 +110,43 @@ const rpcWireSchema = z
   })
   .strict();
 
-function createDefaultVaultProvider(): ReplVaultProvider {
+function createBrokerApiVaultProvider(api: ApiClient | null): ReplVaultProvider {
   return {
-    list: async () => [],
-    cards: async () => [],
+    list: async (filter) => {
+      if (api === null) return [];
+      const res = await api.listCredentials().catch(() => ({ credentials: [] }));
+      return res.credentials
+        .filter((c) => {
+          const svc = (c.service ?? c.label ?? "").toLowerCase();
+          if (filter?.service !== undefined && !svc.includes(filter.service.toLowerCase())) {
+            return false;
+          }
+          if (filter?.origin !== undefined) {
+            const needle = filter.origin.toLowerCase();
+            const hosts = [...c.login_hosts, ...(c.signin_url ? [c.signin_url] : [])];
+            if (!hosts.some((h) => h.toLowerCase().includes(needle))) return false;
+          }
+          return true;
+        })
+        .map((c) => ({
+          id: c.id,
+          service: c.service ?? c.label,
+          kind: c.type === "login" ? "login" : "api_key",
+          origins: [...c.login_hosts, ...(c.signin_url ? [c.signin_url] : [])],
+        }));
+    },
+    cards: async () => {
+      if (api === null) return [];
+      const cards = await api.listPaymentCards().catch(() => []);
+      return cards.map((card) => ({
+        cardId: card.id,
+        brand: card.brand ?? "card",
+        last4: card.last4 ?? "",
+        expMonth: "",
+        expYear: "",
+        ...(card.label.length > 0 ? { label: card.label } : {}),
+      }));
+    },
     resolveLoginSecret: async () => null,
     resolveOtpSecret: async () => null,
     resolveCardSecret: async () => null,
@@ -312,7 +345,7 @@ export class OperatorBroker implements BrokerTransportPort {
     if (method === "command")
       return await this.command(principal, params, requestId, requestSignal);
     if (method === "close") return await this.closeSession(principal, params, requestId);
-    if (method === "rpc") return await this.rpc(principal, params, requestId);
+    if (method === "rpc") return await this.rpc(principal, params, requestId, requestSignal);
     throw new BrokerRefusal("unknown_method", "Unknown broker method");
   }
 
@@ -321,6 +354,7 @@ export class OperatorBroker implements BrokerTransportPort {
     principal: BrokerPrincipal,
     params: Record<string, unknown>,
     requestId: string,
+    requestSignal?: AbortSignal,
   ): Promise<BrokerRpcResponse> {
     const parsed = rpcWireSchema.safeParse(params);
     if (!parsed.success) {
@@ -338,7 +372,12 @@ export class OperatorBroker implements BrokerTransportPort {
     ) {
       throw new BrokerRefusal("stale_lease", "Session does not name an owned live REPL session");
     }
-    const dispatched = await entry.bridge.dispatch(requestId, input.method, input.params);
+    const dispatched = await entry.bridge.dispatch(
+      requestId,
+      input.method,
+      input.params,
+      requestSignal,
+    );
     return {
       rpcVersion: 1,
       ok: dispatched.ok,
@@ -450,7 +489,7 @@ export class OperatorBroker implements BrokerTransportPort {
             principal,
             sessionId: id,
             api: pinnedApi,
-          }) ?? createDefaultVaultProvider();
+          }) ?? createBrokerApiVaultProvider(pinnedApi);
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,

@@ -176,6 +176,10 @@ export interface ReplDriverBackend extends BrowserDriver {
     page: PageHandle,
     frameRef: { frameId?: string; framePath?: string },
   ): Promise<OpaqueFrameInfo | null>;
+  resolveTargetRefInfo?(
+    page: PageHandle,
+    ref: OpaqueTargetRef,
+  ): Promise<{ selector: string; frame?: FrameTarget } | null>;
   evaluate(page: PageHandle, expression: string): Promise<unknown>;
   evaluateInFrame(page: PageHandle, frame: OpaqueFrameInfo, expression: string): Promise<unknown>;
   submitPayment?(

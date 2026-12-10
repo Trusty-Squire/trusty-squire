@@ -30,7 +30,11 @@ export {
 export {
   ReplWorkerHost,
   buildWorkerArgs,
+  createWireReplWorkerHost,
+  detectOsSandbox,
   nodePermissionFlagForVersion,
+  parsePsCpuTimeMs,
+  type OsSandboxKind,
   type ReplWorkerHostOptions,
   type WorkerIsolationInfo,
 } from "./worker-host.js";

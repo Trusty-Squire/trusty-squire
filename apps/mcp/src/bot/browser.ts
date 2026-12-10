@@ -578,8 +578,12 @@ export class BrowserController implements BrowserDriver {
     this.unbindCeremonyGate?.();
     this.ceremonyGate = gate;
     const unsubEvidence = this.operatorEvidence.attachCeremonyGate(gate);
+    const unsubCardMask = gate.onCardMaskRegistered((card) => {
+      this.registerCardValueOutputMask(card);
+    });
     this.unbindCeremonyGate = () => {
       unsubEvidence();
+      unsubCardMask();
       if (this.ceremonyGate === gate) this.ceremonyGate = null;
       this.unbindCeremonyGate = null;
     };
@@ -840,6 +844,24 @@ export class BrowserController implements BrowserDriver {
     }
     assertSameOriginEvaluate(topOrigin, this.frameOrigin(live));
     return await live.evaluate((expr: string) => (0, eval)(expr) as unknown, expression);
+  }
+
+  resolveTargetRefInfo(
+    page: LegacyPageArg,
+    ref: OpaqueTargetRef,
+  ): { selector: string; frame?: FrameTarget } | null {
+    const resolved = this.resolvePageArg(page);
+    if (!resolved) return null;
+    const record = this.opaqueTargetRefs.get(ref);
+    if (record === undefined) return null;
+    const meta = this.opaquePageMeta.get(resolved);
+    if (meta === undefined || meta.pageId !== record.pageId || meta.docGen !== record.docGen) {
+      return null;
+    }
+    return {
+      selector: record.selector,
+      ...(record.frame !== undefined ? { frame: { ...record.frame } } : {}),
+    };
   }
 
   private resolveTargetArg(
@@ -5347,10 +5369,38 @@ export class BrowserController implements BrowserDriver {
     await this.sleep(seconds * 1000);
   }
 
-  async screenshot(page?: LegacyPageArg): Promise<string> {
+  async captureMaskedScreenshot(page?: LegacyPageArg): Promise<string> {
     this.assertNotCeremonySilenced("screenshot");
     const target = this.resolvePageArg(page);
     if (!target) throw new Error("Browser not started");
+    const epochBefore = this.ceremonyGate?.ceremonyEpoch;
+    const maskRectsBefore = await this.cardMaskPixelRects(target);
+    const buffer = await target.screenshot({
+      fullPage: false,
+      type: "png",
+      timeout: 8_000,
+    });
+    let base64 = buffer.toString("base64");
+    const maskRectsAfter = await this.cardMaskPixelRects(target);
+    const rects = [...maskRectsBefore, ...maskRectsAfter];
+    if (rects.length > 0) {
+      base64 = await compositePngCardMasks(base64, rects);
+    }
+    this.assertNotCeremonySilenced("screenshot");
+    if (epochBefore !== undefined) {
+      this.ceremonyGate?.assertCeremonyEpochUnchanged(epochBefore, "Screenshot");
+    }
+    return base64;
+  }
+
+  async screenshot(page?: LegacyPageArg): Promise<string> {
+    this.assertNotCeremonySilenced("screenshot");
+    if (this.cardValueOutputMask.active) {
+      return await this.captureMaskedScreenshot(page);
+    }
+    const target = this.resolvePageArg(page);
+    if (!target) throw new Error("Browser not started");
+    const epochBefore = this.ceremonyGate?.ceremonyEpoch;
     // PERF: JPEG quality=70 yields ~250-400KB vs PNG's 1-3MB, with
     // no loss of legibility for the planner (Claude reads button
     // labels, not pixel detail). Smaller upload + faster Claude
@@ -5362,6 +5412,10 @@ export class BrowserController implements BrowserDriver {
       quality: 70,
       timeout: 8_000,
     });
+    this.assertNotCeremonySilenced("screenshot");
+    if (epochBefore !== undefined) {
+      this.ceremonyGate?.assertCeremonyEpochUnchanged(epochBefore, "Screenshot");
+    }
     return buffer.toString("base64");
   }
 

@@ -60,6 +60,7 @@ export interface HandleBinding {
 export interface FrameBindingExpectation {
   readonly topOrigin: string;
   readonly recipientFrameOrigin: string;
+  readonly frameId?: string;
   readonly framePath?: string;
   readonly frameDocGen?: DocumentGeneration;
 }
@@ -67,6 +68,7 @@ export interface FrameBindingExpectation {
 export interface FrameBindingActual {
   readonly topOrigin: string;
   readonly frameOrigin: string;
+  readonly frameId?: string;
   readonly framePath: string;
   readonly frameDocGen: DocumentGeneration;
   readonly detached?: boolean;
@@ -148,6 +150,12 @@ export function assertFrameTargetBinding(
       `Recipient frame origin changed mid-ceremony: expected ${expected.recipientFrameOrigin}, live ${actual.frameOrigin}`,
     );
   }
+  if (expected.frameId !== undefined && actual.frameId !== expected.frameId) {
+    throw new BrokerRefusal(
+      "frame_replaced_mid_fill",
+      `Recipient frame identity changed mid-ceremony: expected ${expected.frameId}, live ${String(actual.frameId)}`,
+    );
+  }
   if (expected.framePath !== undefined && actual.framePath !== expected.framePath) {
     throw new BrokerRefusal(
       "frame_replaced_mid_fill",
@@ -190,9 +198,11 @@ export function assertSameOriginEvaluate(topOrigin: string, frameOrigin: string)
  */
 export class CeremonyGate {
   private lease: CeremonyLease | null = null;
+  private epoch = 0;
   private readonly subscribers = new Map<string, EventSubscriber>();
   private readonly silencers = new Set<ProducerSilencerHook>();
   private readonly cardMask = new CardValueOutputMask();
+  private readonly cardMaskListeners = new Set<(card: CardMaskRegistration) => void>();
   private readonly secretLiterals = new Set<string>();
   private suppressedEventCount = 0;
   private flushedBufferedEventCount = 0;
@@ -201,8 +211,33 @@ export class CeremonyGate {
     return this.lease;
   }
 
+  /** Monotonic counter incremented on every ceremony lease acquisition and release. */
+  get ceremonyEpoch(): number {
+    return this.epoch;
+  }
+
   isCeremonyActive(): boolean {
     return this.lease !== null;
+  }
+
+  /** Fail closed whenever ANY exclusive ceremony lease is active (no holder exemption). */
+  assertNoActiveCeremony(context = "Operation"): void {
+    if (this.lease !== null) {
+      throw new BrokerRefusal(
+        "ceremony_active",
+        `${context} is blocked by an exclusive ${this.lease.kind} ceremony`,
+      );
+    }
+  }
+
+  /** Fail closed if a ceremony began or ran since `epochBefore`. */
+  assertCeremonyEpochUnchanged(epochBefore: number, context = "Operation"): void {
+    if (this.lease !== null || this.epoch !== epochBefore) {
+      throw new BrokerRefusal(
+        "ceremony_active",
+        `${context} overlapped an exclusive ceremony (epoch ${String(epochBefore)} -> ${String(this.epoch)})`,
+      );
+    }
   }
 
   shouldEmit(category: BrokerEventCategory): boolean {
@@ -228,6 +263,20 @@ export class CeremonyGate {
 
   registerCardMask(card: CardMaskRegistration): void {
     this.cardMask.register(card);
+    for (const listener of this.cardMaskListeners) {
+      try {
+        listener(card);
+      } catch {
+        // Listener errors must never disable broker-side masking.
+      }
+    }
+  }
+
+  onCardMaskRegistered(listener: (card: CardMaskRegistration) => void): () => void {
+    this.cardMaskListeners.add(listener);
+    return () => {
+      this.cardMaskListeners.delete(listener);
+    };
   }
 
   /** Register a raw secret marker (password, OTP, token, synthetic marker) for session-wide scrubbing. */
@@ -304,6 +353,7 @@ export class CeremonyGate {
       acquiredAt: Date.now(),
     };
     this.lease = lease;
+    this.epoch += 1;
     this.flushAllClientBuffers();
     for (const silencer of this.silencers) {
       try {
@@ -321,6 +371,7 @@ export class CeremonyGate {
     // Drain any residual buffers before re-enabling event production.
     this.flushAllClientBuffers();
     this.lease = null;
+    this.epoch += 1;
     for (const silencer of this.silencers) {
       try {
         silencer.onResume(released);

@@ -1,11 +1,20 @@
-import { spawn, spawnSync, type ChildProcess } from "node:child_process";
-import { createHash, randomUUID } from "node:crypto";
-import { chmodSync, existsSync, readFileSync, realpathSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  chmodSync,
+  existsSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import type { BrokerCallReceipt, BrokerRpcMethod } from "../broker/protocol.js";
+import type { BrokerCallReceipt, BrokerRpcMethod, BrokerRpcResponse } from "../broker/protocol.js";
+import type { BrokerClient } from "../broker/transport.js";
 import type { ReplBrokerBridge, RpcDispatchResult } from "./broker-bridge.js";
 import {
   DEFAULT_REPL_RESOURCE_LIMITS,
@@ -19,8 +28,10 @@ import {
   type ReplTurnResult,
 } from "./protocol.js";
 
+export type OsSandboxKind = "bwrap" | "unshare_net" | "sandbox_exec";
+
 export interface WorkerIsolationInfo {
-  readonly osSandbox: "bwrap" | "unshare_net" | "sandbox_exec" | "node_permission_only";
+  readonly osSandbox: OsSandboxKind;
   readonly nodePermissionFlag: "--permission" | "--experimental-permission";
   readonly networkIsolated: boolean;
   readonly fsReadOnly: boolean;
@@ -35,11 +46,16 @@ export interface ReplWorkerHostOptions {
     method: BrokerRpcMethod,
     params: Record<string, unknown>,
   ) => Promise<RpcDispatchResult>;
-  /** Invoked when the worker dies, times out, or violates protocol. */
-  onDisconnect?: (reason: string) => void;
+  /**
+   * Invoked when the worker dies, times out, or violates protocol.
+   * May return durable WAL `outcome_unknown` receipts for interrupted submits.
+   */
+  onDisconnect?: (reason: string) => BrokerCallReceipt[] | void;
   limits?: Partial<ReplResourceLimits>;
   /** Override worker entry script path (defaults to sibling worker-entry.js/.ts). */
   workerEntryPath?: string;
+  /** Internal test hook to override OS sandbox probe. */
+  detectOsSandboxOverride?: () => OsSandboxKind | null;
 }
 
 interface ActiveTurn {
@@ -77,28 +93,21 @@ function resolveRawWorkerEntryPath(override?: string): { path: string; isTs: boo
   return { path: realpathSync(tsPath), isTs: true };
 }
 
-const transpiledEntryCache = new Map<string, string>();
-
 /**
  * On Node < 22.6 when running directly from `.ts` source (Vitest/dev), transpile
- * `worker-entry.ts` ONCE in the privileged host into a read-only `.mjs` file.
- * The unprivileged worker NEVER loads `tsx` and NEVER needs write access.
+ * `worker-entry.ts` into an exclusively created file (`flag: "wx"`, mode 0400)
+ * inside a fresh private `0700` directory so shared `/tmp` paths are never trusted.
  */
-function prepareRunnableWorkerEntry(
+function preparePrivateRunnableWorkerEntry(
   raw: { path: string; isTs: boolean },
   nodeVersion = process.versions.node,
-): { path: string; isTs: boolean } {
+): { path: string; isTs: boolean; privateDir?: string } {
   if (!raw.isTs) return raw;
   const { major, minor } = parseNodeVersion(nodeVersion);
   if (major >= 24 || major === 23 || (major === 22 && minor >= 6)) {
     return raw;
   }
   const source = readFileSync(raw.path, "utf8");
-  const digest = createHash("sha256").update(source).digest("hex").slice(0, 16);
-  const cached = transpiledEntryCache.get(digest);
-  if (cached !== undefined && existsSync(cached)) {
-    return { path: cached, isTs: false };
-  }
   const req = createRequire(import.meta.url);
   const ts = req("typescript") as {
     ModuleKind: { ESNext: number };
@@ -115,18 +124,11 @@ function prepareRunnableWorkerEntry(
     },
     fileName: raw.path,
   });
-  const outPath = join(tmpdir(), `ts-repl-worker-${digest}.mjs`);
-  if (!existsSync(outPath)) {
-    writeFileSync(outPath, output.outputText, { mode: 0o444 });
-    try {
-      chmodSync(outPath, 0o444);
-    } catch {
-      // Best-effort read-only mode.
-    }
-  }
-  const resolvedOut = realpathSync(outPath);
-  transpiledEntryCache.set(digest, resolvedOut);
-  return { path: resolvedOut, isTs: false };
+  const privateDir = mkdtempSync(join(tmpdir(), "ts-repl-entry-"));
+  chmodSync(privateDir, 0o700);
+  const outPath = join(privateDir, "worker-entry.mjs");
+  writeFileSync(outPath, output.outputText, { flag: "wx", mode: 0o400 });
+  return { path: realpathSync(outPath), isTs: false, privateDir };
 }
 
 export function buildWorkerArgs(
@@ -144,11 +146,10 @@ export function buildWorkerArgs(
   return args;
 }
 
-let cachedOsSandbox: "bwrap" | "unshare_net" | "sandbox_exec" | "node_permission_only" | null =
-  null;
+let cachedOsSandbox: OsSandboxKind | null | undefined;
 
-function detectOsSandbox(): "bwrap" | "unshare_net" | "sandbox_exec" | "node_permission_only" {
-  if (cachedOsSandbox !== null) return cachedOsSandbox;
+export function detectOsSandbox(): OsSandboxKind | null {
+  if (cachedOsSandbox !== undefined) return cachedOsSandbox;
   if (process.platform === "linux") {
     const bwrapProbe = spawnSync(
       "bwrap",
@@ -195,28 +196,34 @@ function detectOsSandbox(): "bwrap" | "unshare_net" | "sandbox_exec" | "node_per
       return cachedOsSandbox;
     }
   }
-  cachedOsSandbox = "node_permission_only";
+  cachedOsSandbox = null;
   return cachedOsSandbox;
 }
 
 function buildConfinedSpawnCommand(
   entry: { path: string; isTs: boolean },
+  sandboxDetector: () => OsSandboxKind | null,
   nodeVersion = process.versions.node,
 ): {
   command: string;
   args: string[];
   isolation: WorkerIsolationInfo;
 } {
+  const osSandbox = sandboxDetector();
+  if (osSandbox === null) {
+    const err = new Error(
+      "worker_confinement_unavailable: OS confinement (bwrap, unshare --user --net, or macOS sandbox-exec) is required to run the unprivileged REPL worker",
+    );
+    (err as Error & { code?: string }).code = "worker_confinement_unavailable";
+    throw err;
+  }
+
   const nodeBin = realpathSync(process.execPath);
   const nodeDir = dirname(nodeBin);
   const nodeArgs = buildWorkerArgs(entry, nodeVersion);
   const permFlag = nodePermissionFlagForVersion(nodeVersion);
-  const osSandbox = detectOsSandbox();
 
   if (osSandbox === "bwrap") {
-    // Mount namespace exposes ONLY minimal read-only system libs, read-only node dir,
-    // empty /tmp, and the single read-only entry script (bound AFTER --tmpfs /tmp).
-    // Network, IPC, and UTS namespaces are completely unshared (--unshare-net).
     const bwrapArgs = [
       "--unshare-net",
       "--unshare-ipc",
@@ -278,62 +285,156 @@ function buildConfinedSpawnCommand(
     };
   }
 
-  if (osSandbox === "sandbox_exec") {
-    const profile = `(version 1)(allow default)(deny network*)(deny file-write*)`;
-    return {
-      command: "sandbox-exec",
-      args: ["-p", profile, nodeBin, ...nodeArgs],
-      isolation: {
-        osSandbox: "sandbox_exec",
-        nodePermissionFlag: permFlag,
-        networkIsolated: true,
-        fsReadOnly: true,
-      },
-    };
-  }
-
+  const profile = `(version 1)(allow default)(deny network*)(deny file-write*)`;
   return {
-    command: nodeBin,
-    args: nodeArgs,
+    command: "sandbox-exec",
+    args: ["-p", profile, nodeBin, ...nodeArgs],
     isolation: {
-      osSandbox: "node_permission_only",
+      osSandbox: "sandbox_exec",
       nodePermissionFlag: permFlag,
-      networkIsolated: false,
+      networkIsolated: true,
       fsReadOnly: true,
     },
   };
 }
 
-/** Read accumulated user+sys CPU milliseconds of a Linux child process from /proc. */
-function readLinuxProcessCpuMs(pid: number): number | null {
-  if (process.platform !== "linux") return null;
-  try {
-    const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
-    const closeParen = stat.lastIndexOf(")");
-    if (closeParen < 0) return null;
-    const fields = stat.slice(closeParen + 2).split(" ");
-    const utime = Number(fields[11] ?? 0);
-    const stime = Number(fields[12] ?? 0);
-    if (!Number.isFinite(utime) || !Number.isFinite(stime)) return null;
-    // Linux USER_HZ is 100 ticks/sec (10ms per tick).
-    return (utime + stime) * 10;
-  } catch {
+/**
+ * Parse `ps -o time=` output (`[[DD-]HH:]MM:SS[.cc]`) into CPU milliseconds.
+ */
+export function parsePsCpuTimeMs(raw: string): number | null {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  let days = 0;
+  let rest = trimmed;
+  const dashIdx = rest.indexOf("-");
+  if (dashIdx >= 0) {
+    days = Number(rest.slice(0, dashIdx));
+    rest = rest.slice(dashIdx + 1);
+  }
+  const parts = rest.split(":");
+  if (parts.length < 2 || parts.length > 3) return null;
+  const seconds = Number(parts[parts.length - 1]);
+  const minutes = Number(parts[parts.length - 2]);
+  const hours = parts.length === 3 ? Number(parts[0]) : 0;
+  if (
+    !Number.isFinite(days) ||
+    !Number.isFinite(hours) ||
+    !Number.isFinite(minutes) ||
+    !Number.isFinite(seconds)
+  ) {
     return null;
   }
+  return Math.round(((days * 24 + hours) * 3600 + minutes * 60 + seconds) * 1000);
+}
+
+/**
+ * Read accumulated user+sys CPU milliseconds of the ACTUAL worker PID on
+ * both Linux (`/proc/<pid>/stat`) and macOS (`ps -o time= -p <pid>`).
+ */
+function readProcessCpuMs(pid: number): number | null {
+  if (process.platform === "linux") {
+    try {
+      const stat = readFileSync(`/proc/${pid}/stat`, "utf8");
+      const closeParen = stat.lastIndexOf(")");
+      if (closeParen < 0) return null;
+      const fields = stat.slice(closeParen + 2).split(" ");
+      const utime = Number(fields[11] ?? 0);
+      const stime = Number(fields[12] ?? 0);
+      if (!Number.isFinite(utime) || !Number.isFinite(stime)) return null;
+      return (utime + stime) * 10;
+    } catch {
+      return null;
+    }
+  }
+  if (process.platform === "darwin") {
+    try {
+      const output = execFileSync("ps", ["-o", "time=", "-p", String(pid)], {
+        encoding: "utf8",
+        timeout: 500,
+        stdio: ["ignore", "pipe", "ignore"],
+      });
+      return parsePsCpuTimeMs(output);
+    } catch {
+      return null;
+    }
+  }
+  return null;
+}
+
+/**
+ * Enforce an aggregate byte cap across `output`, `value`, AND `receipts`
+ * combined so huge receipt bursts cannot bypass `maxOutputBytes`.
+ */
+function applyAggregateOutputBudget(
+  input: {
+    output: string;
+    value: unknown;
+    hasValue: boolean;
+    receipts: BrokerCallReceipt[];
+    alreadyTruncated: boolean;
+  },
+  maxBytes: number,
+): {
+  output: string;
+  value: unknown;
+  receipts: BrokerCallReceipt[];
+  outputTruncated: boolean;
+} {
+  let truncated = input.alreadyTruncated;
+
+  // 1. Fit receipts first (preserving critical outcome_unknown / aborted receipts),
+  // compacting verbose messages or dropping oldest ok receipts if receipts alone exceed budget.
+  let receipts = [...input.receipts];
+  let receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
+  const receiptCap = Math.max(256, Math.floor(maxBytes * 0.75));
+  if (receiptsBytes > receiptCap) {
+    truncated = true;
+    // Strip verbose message text on receipts if needed, keeping status/code/approval/dispatchCount.
+    receipts = receipts.map((r) => {
+      if (r.message !== undefined && r.message.length > 64) {
+        const clipped = truncateUtf8(r.message, 64);
+        return { ...r, message: clipped.text, outputTruncated: true };
+      }
+      return r;
+    });
+    receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
+    while (receipts.length > 1 && receiptsBytes > receiptCap) {
+      // Drop the oldest non-critical receipt first so outcome_unknown/aborted receipts survive.
+      const dropIdx = receipts.findIndex(
+        (r) => r.status !== "outcome_unknown" && r.status !== "aborted",
+      );
+      receipts.splice(dropIdx >= 0 ? dropIdx : 0, 1);
+      receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
+    }
+  }
+
+  // 2. Fit `output` into the remaining budget after receipts.
+  const remainingAfterReceipts = Math.max(0, maxBytes - receiptsBytes);
+  const boundedOutput = truncateUtf8(input.output, remainingAfterReceipts);
+  if (boundedOutput.truncated) truncated = true;
+  const outputBytes = Buffer.byteLength(boundedOutput.text, "utf8");
+
+  // 3. Fit `value` into the remaining budget after receipts + output.
+  let finalValue = input.value;
+  if (input.hasValue && finalValue !== undefined) {
+    const remainingForValue = Math.max(32, maxBytes - receiptsBytes - outputBytes);
+    const serialized = JSON.stringify(finalValue);
+    if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") > remainingForValue) {
+      finalValue = truncateUtf8(serialized, remainingForValue).text;
+      truncated = true;
+    }
+  }
+
+  return {
+    output: boundedOutput.text,
+    value: finalValue,
+    receipts,
+    outputTruncated: truncated,
+  };
 }
 
 /**
  * Privileged host controller for an OS-confined unprivileged JS REPL child process.
- *
- * Security & fault-containment boundaries:
- * - Spawns an OS-confined child (`bwrap` mount+net namespace / `unshare --user --net` /
- *   `sandbox-exec`) + Node `--permission`/`--experimental-permission` across Node 20/22/24
- *   with stripped `env` and ONLY FDs 0/1/2.
- * - Reserves each turn synchronously BEFORE startup so simultaneous first evaluations
- *   never race or leave callers unresolved.
- * - Rejects any unsolicited RPC frame outside an active turn or with mismatched `turnId`.
- * - Enforces hard host-side caps on startup time, IPC frame bytes, pending RPC calls,
- *   CPU time (sync + async), wall time, and accumulated output bytes.
  */
 export class ReplWorkerHost {
   readonly limits: ReplResourceLimits;
@@ -342,8 +443,10 @@ export class ReplWorkerHost {
     method: BrokerRpcMethod,
     params: Record<string, unknown>,
   ) => Promise<RpcDispatchResult>;
-  private readonly onDisconnectFn: (reason: string) => void;
+  private readonly onDisconnectFn: (reason: string) => BrokerCallReceipt[] | void;
   private readonly workerEntryPath: string | undefined;
+  private readonly sandboxDetector: () => OsSandboxKind | null;
+  private readonly privateEntryDirs = new Set<string>();
   private child: ChildProcess | null = null;
   private reportedWorkerPid: number | null = null;
   private lastIsolation: WorkerIsolationInfo | null = null;
@@ -368,6 +471,7 @@ export class ReplWorkerHost {
       throw new Error("ReplWorkerHost requires either bridge or dispatchRpc");
     }
     this.workerEntryPath = options.workerEntryPath;
+    this.sandboxDetector = options.detectOsSandboxOverride ?? detectOsSandbox;
     this.limits = {
       ...DEFAULT_REPL_RESOURCE_LIMITS,
       ...(options.limits ?? {}),
@@ -387,6 +491,17 @@ export class ReplWorkerHost {
     return this.lastIsolation;
   }
 
+  private cleanupPrivateDirs(): void {
+    for (const dir of this.privateEntryDirs) {
+      try {
+        rmSync(dir, { recursive: true, force: true });
+      } catch {
+        // Best-effort cleanup.
+      }
+    }
+    this.privateEntryDirs.clear();
+  }
+
   async ensureStarted(): Promise<void> {
     if (this.closed) {
       throw new Error("repl_worker_host_closed");
@@ -400,14 +515,16 @@ export class ReplWorkerHost {
 
   private async spawnWorker(): Promise<void> {
     const rawEntry = resolveRawWorkerEntryPath(this.workerEntryPath);
-    const runnableEntry = prepareRunnableWorkerEntry(rawEntry);
-    const launch = buildConfinedSpawnCommand(runnableEntry);
+    const runnableEntry = preparePrivateRunnableWorkerEntry(rawEntry);
+    if (runnableEntry.privateDir !== undefined) {
+      this.privateEntryDirs.add(runnableEntry.privateDir);
+    }
+    const launch = buildConfinedSpawnCommand(runnableEntry, this.sandboxDetector);
     this.lastIsolation = launch.isolation;
     this.decoder = new IpcFrameDecoder(this.limits.maxFrameBytes);
     this.pendingRpcCount = 0;
     this.reportedWorkerPid = null;
 
-    // Completely stripped environment and ONLY FDs 0/1/2.
     const child = spawn(launch.command, launch.args, {
       cwd: tmpdir(),
       env: { NODE_NO_WARNINGS: "1" },
@@ -542,6 +659,24 @@ export class ReplWorkerHost {
     }
   }
 
+  private mergeReceipts(
+    existing: BrokerCallReceipt[],
+    extras: BrokerCallReceipt[] | void,
+  ): BrokerCallReceipt[] {
+    if (!Array.isArray(extras) || extras.length === 0) return [...existing];
+    const merged = [...existing];
+    for (const extra of extras) {
+      const dup = merged.some(
+        (r) =>
+          r.approvalId !== undefined &&
+          r.approvalId === extra.approvalId &&
+          r.status === extra.status,
+      );
+      if (!dup) merged.push(extra);
+    }
+    return merged;
+  }
+
   private async handleRpcCall(
     child: ChildProcess,
     turnId: string,
@@ -549,7 +684,6 @@ export class ReplWorkerHost {
     method: BrokerRpcMethod,
     params: Record<string, unknown>,
   ): Promise<void> {
-    // Reject unsolicited RPC frames outside an active turn or with mismatched turnId!
     const turn = this.activeTurn;
     if (turn === null || turn.settled || turn.turnId !== turnId) {
       this.terminateWorker(
@@ -622,26 +756,52 @@ export class ReplWorkerHost {
     this.activeTurn = null;
     this.turnReserved = false;
 
-    const boundedOutput = truncateUtf8(msg.output, this.limits.maxOutputBytes);
-    let finalValue = msg.value;
-    let valueTruncated = false;
-    if (msg.ok && finalValue !== undefined) {
-      const outBytes = Buffer.byteLength(boundedOutput.text, "utf8");
-      const remaining = Math.max(128, this.limits.maxOutputBytes - outBytes);
-      const serialized = JSON.stringify(finalValue);
-      if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") > remaining) {
-        const clipped = truncateUtf8(serialized, remaining);
-        finalValue = clipped.text;
-        valueTruncated = true;
-      }
-    }
+    const budgeted = applyAggregateOutputBudget(
+      {
+        output: msg.output,
+        value: msg.value,
+        hasValue: msg.ok,
+        receipts: turn.receipts,
+        alreadyTruncated: msg.outputTruncated,
+      },
+      this.limits.maxOutputBytes,
+    );
+
     turn.resolve({
       ok: msg.ok,
-      ...(msg.ok ? { value: finalValue } : {}),
+      ...(msg.ok ? { value: budgeted.value } : {}),
       ...(msg.error !== undefined ? { error: msg.error } : {}),
-      output: boundedOutput.text,
-      outputTruncated: msg.outputTruncated || boundedOutput.truncated || valueTruncated,
-      receipts: [...turn.receipts],
+      output: budgeted.output,
+      outputTruncated: budgeted.outputTruncated,
+      receipts: budgeted.receipts,
+    });
+  }
+
+  private settleInterruptedTurn(
+    code: string,
+    message: string,
+    disconnectReceipts: BrokerCallReceipt[] | void,
+  ): void {
+    const turn = this.activeTurn;
+    if (turn === null || turn.settled) return;
+    turn.settled = true;
+    this.clearTurnTimers(turn);
+    this.activeTurn = null;
+    this.turnReserved = false;
+    const mergedReceipts = this.mergeReceipts(turn.receipts, disconnectReceipts);
+    const hasUnknown = mergedReceipts.some((r) => r.status === "outcome_unknown");
+    turn.resolve({
+      ok: false,
+      error: hasUnknown
+        ? {
+            code: "outcome_unknown",
+            message: `${message}; durable WAL recorded outcome_unknown (reconciliation required)`,
+          }
+        : { code, message },
+      output: "",
+      outputTruncated: false,
+      receipts: mergedReceipts,
+      workerRespawned: true,
     });
   }
 
@@ -651,22 +811,8 @@ export class ReplWorkerHost {
       this.readyPromise = null;
       this.reportedWorkerPid = null;
     }
-    this.onDisconnectFn(`${code}: ${message}`);
-    const turn = this.activeTurn;
-    if (turn !== null && !turn.settled) {
-      turn.settled = true;
-      this.clearTurnTimers(turn);
-      this.activeTurn = null;
-      this.turnReserved = false;
-      turn.resolve({
-        ok: false,
-        error: { code, message },
-        output: "",
-        outputTruncated: false,
-        receipts: [...turn.receipts],
-        workerRespawned: true,
-      });
-    }
+    const disconnectReceipts = this.onDisconnectFn(`${code}: ${message}`);
+    this.settleInterruptedTurn(code, message, disconnectReceipts);
   }
 
   private terminateWorker(code: string, message: string, child: ChildProcess): void {
@@ -680,29 +826,26 @@ export class ReplWorkerHost {
     } catch {
       // Already exited.
     }
-    this.onDisconnectFn(`${code}: ${message}`);
-    const turn = this.activeTurn;
-    if (turn !== null && !turn.settled) {
-      turn.settled = true;
-      this.clearTurnTimers(turn);
-      this.activeTurn = null;
-      this.turnReserved = false;
-      turn.resolve({
-        ok: false,
-        error: { code, message },
-        output: "",
-        outputTruncated: false,
-        receipts: [...turn.receipts],
-        workerRespawned: true,
-      });
-    }
+    const disconnectReceipts = this.onDisconnectFn(`${code}: ${message}`);
+    this.settleInterruptedTurn(code, message, disconnectReceipts);
   }
 
   /** Force-kill the running worker child (e.g., to simulate post-submit crash/disconnect). */
   killWorker(signal: NodeJS.Signals = "SIGKILL"): void {
     const child = this.child;
     if (child === null) return;
-    this.onDisconnectFn(`worker_killed_${signal}`);
+    const disconnectReceipts = this.onDisconnectFn(`worker_killed_${signal}`);
+    if (this.activeTurn !== null && !this.activeTurn.settled) {
+      for (const r of disconnectReceipts ?? []) {
+        if (
+          !this.activeTurn.receipts.some(
+            (existing) => existing.approvalId === r.approvalId && existing.status === r.status,
+          )
+        ) {
+          this.activeTurn.receipts.push(r);
+        }
+      }
+    }
     try {
       child.kill(signal);
     } catch {
@@ -710,13 +853,10 @@ export class ReplWorkerHost {
     }
   }
 
-  /** Evaluate one JavaScript turn inside the confined unprivileged REPL worker child. */
   async eval(
     code: string,
     options?: { wallTimeoutMs?: number; cpuTimeoutMs?: number },
   ): Promise<ReplTurnResult> {
-    // Reserve the turn SYNCHRONOUSLY before awaiting startup so simultaneous
-    // first evaluations never overwrite each other or leave one unresolved.
     if (this.turnReserved || this.activeTurn !== null) {
       return {
         ok: false,
@@ -793,12 +933,13 @@ export class ReplWorkerHost {
         );
       }, wallTimeoutMs);
 
-      const childPid = child.pid;
-      const startCpuMs = childPid !== undefined ? readLinuxProcessCpuMs(childPid) : null;
-      if (childPid !== undefined && startCpuMs !== null) {
+      // Measure the ACTUAL worker PID (reported by worker `ready` frame), NOT the bwrap launcher!
+      const actualPid = this.reportedWorkerPid ?? child.pid;
+      const startCpuMs = actualPid !== undefined ? readProcessCpuMs(actualPid) : null;
+      if (actualPid !== undefined && startCpuMs !== null) {
         turn.cpuPoll = setInterval(() => {
           if (turn.settled) return;
-          const nowCpuMs = readLinuxProcessCpuMs(childPid);
+          const nowCpuMs = readProcessCpuMs(actualPid);
           if (nowCpuMs !== null && nowCpuMs - startCpuMs > cpuTimeoutMs + 100) {
             this.terminateWorker(
               "cpu_timeout",
@@ -837,17 +978,8 @@ export class ReplWorkerHost {
     this.readyPromise = null;
     this.reportedWorkerPid = null;
     if (this.activeTurn !== null && !this.activeTurn.settled) {
-      const turn = this.activeTurn;
-      turn.settled = true;
-      this.clearTurnTimers(turn);
-      this.activeTurn = null;
-      turn.resolve({
-        ok: false,
-        error: { code: "host_closed", message: "REPL worker host closed" },
-        output: "",
-        outputTruncated: false,
-        receipts: [...turn.receipts],
-      });
+      const disconnectReceipts = this.onDisconnectFn("host_closed");
+      this.settleInterruptedTurn("host_closed", "REPL worker host closed", disconnectReceipts);
     }
     if (child !== null && child.exitCode === null && !child.killed) {
       try {
@@ -870,5 +1002,34 @@ export class ReplWorkerHost {
         });
       });
     }
+    this.cleanupPrivateDirs();
   }
+}
+
+/**
+ * First-class helper connecting an OS-confined `ReplWorkerHost` directly to a
+ * live `BrokerClient` over the broker's versioned `"rpc"` wire method.
+ */
+export function createWireReplWorkerHost(
+  client: BrokerClient,
+  sessionId: string,
+  options?: Omit<ReplWorkerHostOptions, "bridge" | "dispatchRpc">,
+): ReplWorkerHost {
+  return new ReplWorkerHost({
+    ...options,
+    dispatchRpc: async (_callId, method, params) => {
+      const reply = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId,
+        method,
+        params,
+      })) as BrokerRpcResponse;
+      return {
+        ok: reply.ok,
+        ...(reply.ok ? { result: reply.result } : {}),
+        ...(reply.error !== undefined ? { error: reply.error } : {}),
+        receipt: reply.receipt,
+      };
+    },
+  });
 }

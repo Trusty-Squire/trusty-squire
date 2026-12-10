@@ -4,9 +4,11 @@ import {
   type ClickMethod,
   type ContextHandle,
   type DriverScreenshot,
+  type FrameTarget,
   type OpaqueDriverTarget,
   type OpaqueFrameInfo,
   type OpaquePageInfo,
+  type OpaqueTargetRef,
   type PageCapture,
   type PageHandle,
   type ReplDriverBackend,
@@ -67,6 +69,13 @@ export class OpaqueBrowserDriverAdapter implements ReplDriverBackend {
     return this.controller.resolveOpaqueFrameInfo(assertExplicitPageHandle(page), frameRef);
   }
 
+  async resolveTargetRefInfo(
+    page: PageHandle,
+    ref: OpaqueTargetRef,
+  ): Promise<{ selector: string; frame?: FrameTarget } | null> {
+    return this.controller.resolveTargetRefInfo(assertExplicitPageHandle(page), ref);
+  }
+
   async evaluate(page: PageHandle, expression: string): Promise<unknown> {
     return await this.controller.evaluateOnPage(assertExplicitPageHandle(page), expression);
   }
@@ -124,7 +133,9 @@ export class OpaqueBrowserDriverAdapter implements ReplDriverBackend {
   }
 
   async screenshot(page: PageHandle): Promise<DriverScreenshot> {
-    return await this.controller.screenshot(assertExplicitPageHandle(page));
+    // Always use the masked PNG capture path for REPL screenshots so released
+    // card pixels are composited out even if DOM text/inputs hold card digits.
+    return await this.controller.captureMaskedScreenshot(assertExplicitPageHandle(page));
   }
 
   async observe(page: PageHandle, settlePage?: boolean): Promise<PageCapture> {
