@@ -494,7 +494,7 @@ describe("POST /v1/vault/use", () => {
           reference,
           redact_echoes: true,
           http: {
-            method: "GET",
+            method: "VERSION-CONTROL",
             url: "https://api.openai.com/v1/ok",
             headers: { authorization: "Bearer ${SECRET}" },
           },
@@ -502,6 +502,56 @@ describe("POST /v1/vault/use", () => {
       });
       expect(okRes.statusCode).toBe(200);
       expect(okRes.body).not.toContain(shortSecret);
+
+      // Short secret matching a JSON boolean substring ("tr" in `true`) must NOT corrupt JSON!
+      const shortBoolStore = await shortServer.inject({
+        method: "POST",
+        url: "/v1/vault/credentials/manual",
+        headers: { cookie, "content-type": "application/json" },
+        payload: {
+          service: "OpenAI",
+          value: "tr",
+          type: "api_key",
+        },
+      });
+      expect([200, 201]).toContain(shortBoolStore.statusCode);
+      const shortBoolRef = (shortBoolStore.json() as { reference: string }).reference;
+      mode = "body";
+      const jsonSafeRes = await shortServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference: shortBoolRef,
+          redact_echoes: true,
+          http: {
+            method: "GET",
+            url: "https://api.openai.com/v1/echo-bool",
+            headers: { authorization: "Bearer ${SECRET}" },
+          },
+        },
+      });
+      expect(jsonSafeRes.statusCode).toBe(200);
+      const jsonSafeOuter = jsonSafeRes.json() as { response: { body: string } };
+      expect(JSON.parse(jsonSafeOuter.response.body)).toEqual({ leaked: "[REDACTED]" });
+      mode = "clean";
+      const jsonBoolIntactRes = await shortServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference: shortBoolRef,
+          redact_echoes: true,
+          http: {
+            method: "GET",
+            url: "https://api.openai.com/v1/ok-bool",
+            headers: { authorization: "Bearer ${SECRET}" },
+          },
+        },
+      });
+      expect(jsonBoolIntactRes.statusCode).toBe(200);
+      const jsonBoolOuter = jsonBoolIntactRes.json() as { response: { body: string } };
+      expect(JSON.parse(jsonBoolOuter.response.body)).toEqual({ ok: true });
     } finally {
       await shortServer.close();
     }

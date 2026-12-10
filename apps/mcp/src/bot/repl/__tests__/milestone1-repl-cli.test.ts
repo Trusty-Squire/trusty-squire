@@ -65,6 +65,16 @@ function makeGuard(accountId = "acct_m1"): SessionGuard {
 const guard = makeGuard("acct_m1");
 
 function makeProxyBackedMockApi(): ApiClient {
+  const credentialFields: Record<string, string> = {
+    api_key: "sk-revealed-single-field",
+    other_field: "do-not-leak-sibling-field",
+  };
+  const revealApprovals = new Map<
+    string,
+    { field?: string; consumed: boolean }
+  >();
+  let revealSeq = 0;
+
   return {
     setRequestingAgent: vi.fn(),
     listCredentials: vi.fn().mockResolvedValue({
@@ -75,7 +85,7 @@ function makeProxyBackedMockApi(): ApiClient {
           service: "OpenAI",
           label: "openai-prod",
           type: "api_key",
-          field_names: ["api_key"],
+          field_names: ["api_key", "other_field"],
           // Wildcard entry must admit BOTH apex `allowed.example` and subdomains `api.allowed.example`.
           allowed_hosts: ["*.allowed.example"],
           login_hosts: [],
@@ -85,19 +95,52 @@ function makeProxyBackedMockApi(): ApiClient {
       ],
     }),
     listPaymentCards: vi.fn().mockResolvedValue([]),
-    createCredentialFetchApproval: vi.fn().mockResolvedValue({
-      approval_id: "appr_reveal_m1",
-      approval_url: "https://app.trustysquire.invalid/approve/appr_reveal_m1",
-      status: "pending",
-    }),
-    getCredentialFetchApproval: vi.fn().mockResolvedValue({
-      approval_id: "appr_reveal_m1",
-      approval_url: "https://app.trustysquire.invalid/approve/appr_reveal_m1",
-      status: "consumed",
-      fields: {
-        api_key: "sk-revealed-single-field",
-        other_field: "do-not-leak-sibling-field",
+    createCredentialFetchApproval: vi.fn().mockImplementation(
+      async (input: { reference?: string; service?: string; field?: string; reason?: string }) => {
+        if (input.field !== undefined && !(input.field in credentialFields)) {
+          throw new ApiCallError(
+            404,
+            "credential_field_not_found",
+            `Field "${input.field}" does not exist on credential`,
+          );
+        }
+        revealSeq += 1;
+        const approvalId = `appr_reveal_m1_${revealSeq}`;
+        revealApprovals.set(approvalId, {
+          ...(input.field !== undefined ? { field: input.field } : {}),
+          consumed: false,
+        });
+        return {
+          approval_id: approvalId,
+          approval_url: `https://app.trustysquire.invalid/approve/${approvalId}`,
+          status: "pending",
+        };
       },
+    ),
+    getCredentialFetchApproval: vi.fn().mockImplementation(async (approvalId: string) => {
+      const rec = revealApprovals.get(approvalId);
+      if (rec === undefined) {
+        throw new ApiCallError(404, "approval_not_found", `Approval ${approvalId} not found`);
+      }
+      if (rec.consumed) {
+        // Real one-use delivery: subsequent reads return status "consumed" with NO fields.
+        return {
+          approval_id: approvalId,
+          approval_url: `https://app.trustysquire.invalid/approve/${approvalId}`,
+          status: "consumed",
+        };
+      }
+      rec.consumed = true;
+      const fields =
+        rec.field !== undefined
+          ? { [rec.field]: credentialFields[rec.field]! }
+          : { ...credentialFields };
+      return {
+        approval_id: approvalId,
+        approval_url: `https://app.trustysquire.invalid/approve/${approvalId}`,
+        status: "consumed",
+        fields,
+      };
     }),
     useCredential: vi.fn().mockImplementation(
       async (input: {
@@ -1193,8 +1236,8 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       expect(fetchOk.stderr).not.toContain(SYNTHETIC_SECRET);
     }
 
-    // 3b. `mcp fetch` accepts HEAD, OPTIONS, and RFC 7230 method tokens with punctuation (no allowlist).
-    for (const extraMethod of ["HEAD", "OPTIONS", "M-SEARCH"] as const) {
+    // 3b. `mcp fetch` accepts HEAD, OPTIONS, and RFC 7230 method tokens up to 16 chars (no allowlist).
+    for (const extraMethod of ["HEAD", "OPTIONS", "M-SEARCH", "VERSION-CONTROL"] as const) {
       const res = await captureCli([
         "fetch",
         "vault://acct_m1/cred_openai",
@@ -1215,12 +1258,24 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     }
 
     // 3c. `vault.reveal({ ref, field, reason, approvalId? })` matches Engineering Plan v2 §3.3:
-    //     pending returns structured `{ status: "approval_pending", approvalId, approvalUrl }`,
-    //     approved returns ONLY the requested field `{ value, receiptId }` without sibling fields!
+    //     - Passes `field` into approval creation so an invalid field fails BEFORE minting an approval.
+    //     - Pending returns structured `{ status: "approval_pending", approvalId, approvalUrl }`.
+    //     - First resume consumes the one-use approval and returns ONLY `{ value, receiptId }`.
+    //     - Second resume with the same approvalId is denied cleanly (`approval_consumed`).
     const revealFlow = await captureCli([
       "repl",
       "-e",
       `
+        let badFieldCode = null;
+        try {
+          await vault.reveal({
+            ref: "vault://acct_m1/cred_openai",
+            field: "nonexistent",
+            reason: "test typo field before approval",
+          });
+        } catch (e) {
+          badFieldCode = e.code;
+        }
         const pending = await vault.reveal({
           ref: "vault://acct_m1/cred_openai",
           field: "api_key",
@@ -1232,18 +1287,18 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
           reason: "test reveal flow",
           approvalId: pending.approvalId,
         });
-        let missingFieldCode = null;
+        let replayCode = null;
         try {
           await vault.reveal({
             ref: "vault://acct_m1/cred_openai",
-            field: "nonexistent",
-            reason: "test missing field",
+            field: "api_key",
+            reason: "test replay consumed approval",
             approvalId: pending.approvalId,
           });
         } catch (e) {
-          missingFieldCode = e.code;
+          replayCode = e.code;
         }
-        return { pending, revealed, missingFieldCode };
+        return { badFieldCode, pending, revealed, replayCode };
       `,
       "--json",
       "--socket",
@@ -1253,21 +1308,28 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     const revealJson = JSON.parse(revealFlow.stdout) as {
       ok: boolean;
       value: {
+        badFieldCode: string;
         pending: { status: string; approvalId: string; approvalUrl: string };
         revealed: { value: string; receiptId: string };
-        missingFieldCode: string;
+        replayCode: string;
       };
     };
     expect(revealJson.ok).toBe(true);
+    expect(revealJson.value.badFieldCode).toBe("credential_field_not_found");
+    expect(mockApi.createCredentialFetchApproval).toHaveBeenCalledWith({
+      reference: "vault://acct_m1/cred_openai",
+      field: "api_key",
+      reason: "test reveal flow",
+    });
     expect(revealJson.value.pending).toEqual({
       status: "approval_pending",
-      approvalId: "appr_reveal_m1",
-      approvalUrl: "https://app.trustysquire.invalid/approve/appr_reveal_m1",
+      approvalId: "appr_reveal_m1_1",
+      approvalUrl: "https://app.trustysquire.invalid/approve/appr_reveal_m1_1",
     });
     expect(revealJson.value.revealed.value).toBe("sk-revealed-single-field");
     expect(revealJson.value.revealed.receiptId).toBeTruthy();
     expect(revealFlow.stdout).not.toContain("do-not-leak-sibling-field");
-    expect(revealJson.value.missingFieldCode).toBe("field_not_found");
+    expect(revealJson.value.replayCode).toBe("approval_consumed");
 
     // 4. `mcp fetch` SSRF & unapproved host refusals
     const ssrfCases: Array<[string, string]> = [

@@ -761,52 +761,60 @@ function createBrokerApiVaultProvider(
           "Trusty Squire account session is required for vault.reveal",
         );
       }
-      if (params.approvalId === undefined) {
-        const selector = await resolveCredentialSelector(api, params.ref);
-        const started = await api.createCredentialFetchApproval({
-          ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
-          ...(selector.service !== undefined ? { service: selector.service } : {}),
-          reason: params.reason,
-        });
-        return {
-          status: "approval_pending",
-          approvalId: started.approval_id,
-          approvalUrl: started.approval_url,
-        };
-      }
-      const approval = await api.getCredentialFetchApproval(params.approvalId);
-      if (approval.status === "pending") {
-        return {
-          status: "approval_pending",
-          approvalId: approval.approval_id,
-          approvalUrl: approval.approval_url,
-        };
-      }
-      if (approval.status === "consumed" && approval.fields !== undefined) {
-        if (params.field !== undefined) {
-          const selected = approval.fields[params.field];
-          if (typeof selected !== "string") {
-            throw new BrokerRefusal(
-              "field_not_found",
-              `Credential does not contain field "${params.field}"`,
-            );
+      try {
+        if (params.approvalId === undefined) {
+          const selector = await resolveCredentialSelector(api, params.ref);
+          const started = await api.createCredentialFetchApproval({
+            ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
+            ...(selector.service !== undefined ? { service: selector.service } : {}),
+            ...(params.field !== undefined ? { field: params.field } : {}),
+            reason: params.reason,
+          });
+          return {
+            status: "approval_pending",
+            approvalId: started.approval_id,
+            approvalUrl: started.approval_url,
+          };
+        }
+        const approval = await api.getCredentialFetchApproval(params.approvalId);
+        if (approval.status === "pending") {
+          return {
+            status: "approval_pending",
+            approvalId: approval.approval_id,
+            approvalUrl: approval.approval_url,
+          };
+        }
+        if (approval.status === "consumed" && approval.fields !== undefined) {
+          if (params.field !== undefined) {
+            const selected = approval.fields[params.field];
+            if (typeof selected !== "string") {
+              throw new BrokerRefusal(
+                "field_not_found",
+                `Credential does not contain field "${params.field}"`,
+              );
+            }
+            return { status: "revealed", value: selected };
           }
-          return { status: "revealed", value: selected };
+          const entries = Object.values(approval.fields);
+          if (entries.length === 1) {
+            return { status: "revealed", value: entries[0]! };
+          }
+          throw new BrokerRefusal(
+            "invalid_arguments",
+            "vault.reveal requires `field` when a credential has multiple fields",
+          );
         }
-        const entries = Object.values(approval.fields);
-        if (entries.length === 1) {
-          return { status: "revealed", value: entries[0]! };
+        return {
+          status: "denied",
+          code: `approval_${approval.status}`,
+          message: `Reveal approval ${approval.approval_id} is ${approval.status}`,
+        };
+      } catch (err) {
+        if (err instanceof ApiCallError) {
+          throw new BrokerRefusal(err.code || "vault_reveal_failed", err.message);
         }
-        throw new BrokerRefusal(
-          "invalid_arguments",
-          "vault.reveal requires `field` when a credential has multiple fields",
-        );
+        throw err;
       }
-      return {
-        status: "denied",
-        code: `approval_${approval.status}`,
-        message: `Reveal approval ${approval.approval_id} is ${approval.status}`,
-      };
     },
   };
 }

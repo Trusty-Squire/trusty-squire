@@ -265,6 +265,42 @@ export function redactProxyText(text: string, needles: readonly string[]): strin
   return scrubbed;
 }
 
+function redactJsonValue(value: unknown, needles: readonly string[]): unknown {
+  if (typeof value === "string") {
+    return redactProxyText(value, needles);
+  }
+  if (Array.isArray(value)) {
+    return value.map((item) => redactJsonValue(item, needles));
+  }
+  if (value !== null && typeof value === "object") {
+    const out: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
+      out[redactProxyText(k, needles)] = redactJsonValue(v, needles);
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Redact echoed secret values in an upstream response body while preserving
+ * JSON syntax and non-string primitives (booleans, numbers, null) so short
+ * secrets cannot break JSON parsing.
+ */
+export function redactProxyBody(body: string, needles: readonly string[]): string {
+  if (body.length === 0 || needles.length === 0) return body;
+  const trimmed = body.trimStart();
+  if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith('"')) {
+    try {
+      const parsed: unknown = JSON.parse(body);
+      return JSON.stringify(redactJsonValue(parsed, needles));
+    } catch {
+      // Fall back to text scrubbing when body is not valid JSON.
+    }
+  }
+  return redactProxyText(body, needles);
+}
+
 const VALID_HTTP_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 
 export function redactProxyHeaders(
@@ -473,7 +509,7 @@ export class HttpProxyExecutor {
         ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
       });
       const safeHeaders = redactProxyHeaders(headers, needles);
-      const safeBody = redactProxyText(body, needles);
+      const safeBody = redactProxyBody(body, needles);
       return {
         status: dispatched.status,
         headers: safeHeaders,

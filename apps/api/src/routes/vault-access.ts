@@ -26,7 +26,7 @@ const useBody = z
     name: z.string().min(1).max(60).optional(),
     redact_echoes: z.boolean().optional(),
     http: z.object({
-      method: z.string().min(1).max(10),
+      method: z.string().min(1).max(16),
       url: z.string().min(1).max(2048),
       headers: z.record(z.string()).optional(),
       body: z
