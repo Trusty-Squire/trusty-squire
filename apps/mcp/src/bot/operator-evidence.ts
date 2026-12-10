@@ -1,5 +1,7 @@
 import type { CDPSession, ConsoleMessage, Page } from "playwright";
 import type { CardValueOutputMask } from "./card-value-output-mask.js";
+import type { BrokerEventCategory, CeremonyGate } from "./broker/ceremony-gate.js";
+import { BrokerRefusal } from "./broker/refusal.js";
 
 export interface OperatorNetworkRecord {
   seq: number;
@@ -97,8 +99,75 @@ export class OperatorEvidenceCollector {
   private readonly attachments = new WeakMap<Page, Promise<void>>();
   private readonly sessions = new WeakMap<Page, CDPSession>();
   private threeDsSdkError: ThreeDsSdkErrorEvidence | null = null;
+  private ceremonyGate: CeremonyGate | null = null;
+  private unsubscribeGate: (() => void) | null = null;
+  private silenced = false;
+  private suppressedCount = 0;
+  private drainedCount = 0;
 
   constructor(private readonly mask: CardValueOutputMask) {}
+
+  /**
+   * Bind this collector to the broker's `CeremonyGate` so raw console,
+   * exception, network, and screenshot events are silenced at production and
+   * all pre-buffered evidence is drained on ceremony entry and exit.
+   */
+  attachCeremonyGate(gate: CeremonyGate): () => void {
+    this.unsubscribeGate?.();
+    this.ceremonyGate = gate;
+    this.silenced = gate.isCeremonyActive();
+    if (this.silenced) this.drainAllBuffers();
+    const unsub = gate.registerProducerSilencer({
+      onSilence: () => {
+        this.silenced = true;
+        this.drainAllBuffers();
+      },
+      onResume: () => {
+        this.drainAllBuffers();
+        this.silenced = false;
+      },
+    });
+    this.unsubscribeGate = () => {
+      unsub();
+      if (this.ceremonyGate === gate) {
+        this.ceremonyGate = null;
+        this.silenced = false;
+      }
+      this.unsubscribeGate = null;
+    };
+    return this.unsubscribeGate;
+  }
+
+  /** Flush all pre-buffered network, console, and screenshot entries immediately. */
+  drainAllBuffers(): number {
+    const count = this.network.size + this.console.length + this.screenshots.length;
+    this.network.clear();
+    this.console.length = 0;
+    this.screenshots.length = 0;
+    this.drainedCount += count;
+    return count;
+  }
+
+  ceremonySuppressionStats(): { silenced: boolean; suppressed: number; drained: number } {
+    return {
+      silenced: this.silenced,
+      suppressed: this.suppressedCount,
+      drained: this.drainedCount,
+    };
+  }
+
+  private isSuppressed(category: BrokerEventCategory): boolean {
+    if (this.silenced || (this.ceremonyGate !== null && !this.ceremonyGate.shouldEmit(category))) {
+      this.suppressedCount += 1;
+      return true;
+    }
+    return false;
+  }
+
+  private scrubOutput<T>(value: T): T {
+    const cardMasked = this.mask.maskValue(value);
+    return this.ceremonyGate !== null ? this.ceremonyGate.scrubValue(cardMasked) : cardMasked;
+  }
 
   private next(): number {
     this.sequence += 1;
@@ -150,7 +219,8 @@ export class OperatorEvidenceCollector {
 
   private async attachPage(page: Page): Promise<void> {
     const onConsole = (message: ConsoleMessage): void => {
-      const text = this.mask.maskText(message.text());
+      if (this.isSuppressed("console")) return;
+      const text = this.scrubOutput(message.text());
       this.noteThreeDsSdkError(text, "console");
       this.boundedPush(this.console, {
         seq: this.next(),
@@ -162,7 +232,8 @@ export class OperatorEvidenceCollector {
       });
     };
     const onPageError = (error: Error): void => {
-      const text = this.mask.maskText(error.message);
+      if (this.isSuppressed("stack")) return;
+      const text = this.scrubOutput(error.message);
       this.noteThreeDsSdkError(text, "page_exception");
       this.boundedPush(this.console, {
         seq: this.next(),
@@ -188,6 +259,7 @@ export class OperatorEvidenceCollector {
     this.sessions.set(page, cdp);
     await cdp.send("Network.enable", { maxPostDataSize: 65_536 });
     cdp.on("Network.requestWillBeSent", (event: CdpRequest) => {
+      if (this.isSuppressed("network")) return;
       const previous = this.network.get(event.requestId);
       const record: OperatorNetworkRecord = {
         seq: this.next(),
@@ -195,16 +267,16 @@ export class OperatorEvidenceCollector {
         frame_id: event.frameId ?? null,
         target_url: page.url(),
         method: event.request.method,
-        url: this.mask.maskText(event.request.url),
+        url: this.scrubOutput(event.request.url),
         started_at: Math.round(event.timestamp * 1000),
         completed_at: null,
         state: "pending",
         status: null,
-        request_headers: this.mask.maskValue(event.request.headers ?? {}),
+        request_headers: this.scrubOutput(event.request.headers ?? {}),
         request_body:
           event.request.postData === undefined
             ? null
-            : this.mask.maskText(event.request.postData, "request_body"),
+            : this.scrubOutput(this.mask.maskText(event.request.postData, "request_body")),
         response_headers: null,
         response_body: null,
         loading_failed: null,
@@ -215,13 +287,15 @@ export class OperatorEvidenceCollector {
       if (this.network.size > 500) this.network.delete(this.network.keys().next().value as string);
     });
     cdp.on("Network.responseReceived", (event: CdpResponse) => {
+      if (this.isSuppressed("network")) return;
       const record = this.network.get(event.requestId);
       if (record === undefined) return;
       record.seq = this.next();
       record.status = event.response.status;
-      record.response_headers = this.mask.maskValue(event.response.headers ?? {});
+      record.response_headers = this.scrubOutput(event.response.headers ?? {});
     });
     cdp.on("Network.loadingFinished", (event: { requestId: string; timestamp: number }) => {
+      if (this.isSuppressed("network")) return;
       const record = this.network.get(event.requestId);
       if (record === undefined) return;
       record.seq = this.next();
@@ -230,19 +304,23 @@ export class OperatorEvidenceCollector {
       void cdp
         .send("Network.getResponseBody", { requestId: event.requestId })
         .then((body) => {
-          record.response_body = this.mask.maskText(body.body.slice(0, 65_536), "response_body");
+          if (this.isSuppressed("network")) return;
+          record.response_body = this.scrubOutput(
+            this.mask.maskText(body.body.slice(0, 65_536), "response_body"),
+          );
           record.seq = this.next();
         })
         .catch(() => undefined);
     });
     cdp.on("Network.loadingFailed", (event: CdpFailure) => {
+      if (this.isSuppressed("network")) return;
       const record = this.network.get(event.requestId);
       if (record === undefined) return;
       record.seq = this.next();
       record.state = "failed";
       record.completed_at = Math.round(event.timestamp * 1000);
       record.loading_failed = {
-        error_text: this.mask.maskText(event.errorText),
+        error_text: this.scrubOutput(event.errorText),
         canceled: event.canceled === true,
         blocked_reason: event.blockedReason ?? null,
         cors_error: event.corsErrorStatus?.corsError ?? null,
@@ -251,6 +329,7 @@ export class OperatorEvidenceCollector {
   }
 
   recordScreenshot(value: Omit<OperatorScreenshotRecord, "seq" | "kind" | "at">): void {
+    if (this.isSuppressed("screenshot")) return;
     this.boundedPush(this.screenshots, {
       seq: this.next(),
       kind: "screenshot",
@@ -268,22 +347,25 @@ export class OperatorEvidenceCollector {
     console: OperatorConsoleRecord[];
     screenshots: OperatorScreenshotRecord[];
   } {
+    if (this.silenced || this.ceremonyGate?.isCeremonyActive() === true) {
+      throw new BrokerRefusal("ceremony_active", "Evidence reads are silenced during ceremony");
+    }
     const network = [...this.network.values()]
       .filter(
         (record) =>
           record.seq > since && (requestId === undefined || record.request_id === requestId),
       )
       .sort((left, right) => left.seq - right.seq)
-      .map((record) => this.mask.maskValue(record));
+      .map((record) => this.scrubOutput(record));
     return {
       cursor: this.sequence,
       network,
       console: this.console
         .filter((record) => record.seq > since && requestId === undefined)
-        .map((record) => this.mask.maskValue(record)),
+        .map((record) => this.scrubOutput(record)),
       screenshots: this.screenshots
         .filter((record) => record.seq > since && requestId === undefined)
-        .map((record) => this.mask.maskValue(record)),
+        .map((record) => this.scrubOutput(record)),
     };
   }
 }

@@ -373,8 +373,12 @@ export async function runBrokerDaemon(): Promise<void> {
   installBrokerBrowserCustody(runtime);
   setSelfManagedChromeTerminationSignalExitEnabled(false);
   runtime.claimProfile();
+  const ceremonyJournalPath =
+    process.env.TRUSTY_SQUIRE_CEREMONY_JOURNAL_PATH ||
+    join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");
   const operator = new OperatorBroker({
     registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
+    ceremonyJournalPath,
   });
   const clients = new BrokerClientRegistry();
   // connect's sign-in runs here, in the process that outlives it.
@@ -448,7 +452,7 @@ export async function runBrokerDaemon(): Promise<void> {
       // Register before guard inspection or runtime awaits. A dropped connection
       // or an `abort` control frame therefore always sees — and aborts — the
       // actual in-flight request.
-      return method === "open" || method === "command"
+      return method === "open" || method === "command" || method === "rpc"
         ? await operator.withRegisteredRequest(principal, id, execute)
         : await execute();
     },

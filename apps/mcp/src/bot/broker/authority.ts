@@ -1,7 +1,39 @@
 import { composeOperatorSignals } from "../request-cancellation.js";
 import { randomUUID } from "node:crypto";
+import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { BrokerAccount } from "./protocol.js";
+import {
+  CeremonyGate,
+  assertHandleBinding,
+  type CeremonyLease,
+  type CeremonyLeaseRequest,
+  type HandleBinding,
+} from "./ceremony-gate.js";
+import type { CeremonyJournal } from "./ceremony-journal.js";
+
+/** Bounded per-session resource limits enforced across broker + REPL workers. */
+export interface SessionResourceLimits {
+  readonly maxFrameBytes: number;
+  readonly maxPendingPerSession: number;
+  readonly turnCpuTimeoutMs: number;
+  readonly turnWallTimeoutMs: number;
+  readonly maxOutputBytes: number;
+}
+
+export const DEFAULT_SESSION_RESOURCE_LIMITS: SessionResourceLimits = {
+  maxFrameBytes: 256 * 1024,
+  maxPendingPerSession: 32,
+  turnCpuTimeoutMs: 5_000,
+  turnWallTimeoutMs: 15_000,
+  maxOutputBytes: 64 * 1024,
+};
+
+export interface BrokerAuthorityOptions {
+  ceremonyGate?: CeremonyGate;
+  ceremonyJournal?: CeremonyJournal;
+  limits?: Partial<SessionResourceLimits>;
+}
 
 /**
  * Who is calling. Deliberately NOT an account: the connection proves only that
@@ -49,6 +81,23 @@ interface Actor {
   closePromise?: Promise<boolean>;
 }
 
+const READ_ONLY_OPERATOR_COMMANDS = new Set([
+  "operate_observe",
+  "operate_screenshot",
+  "operate_network",
+  "operate_fetch_text",
+  "operate_share",
+  "operate_download",
+]);
+
+interface InFlightCommand {
+  principal: BrokerPrincipal;
+  sessionId: string;
+  abort: AbortController;
+  isMutation: boolean;
+  settled: Promise<void>;
+}
+
 /** This object lives only in the broker. No Page, Browser or CDP handle crosses
  * the transport. A principal is established by connection setup, which takes
  * no credential and names no account. A session is named by a plain session id
@@ -58,6 +107,286 @@ export class BrokerAuthority {
   private readonly actors = new Map<string, Actor>();
   private readonly admissions = new Map<string, Admission>();
   private readonly pendingGraceCloses = new Set<string>();
+  private readonly sessionBindings = new Map<string, Map<OpaquePageId, HandleBinding>>();
+  private readonly inFlightCommands = new Set<InFlightCommand>();
+  readonly ceremonyGate: CeremonyGate;
+  readonly ceremonyJournal?: CeremonyJournal;
+  readonly limits: SessionResourceLimits;
+
+  constructor(options?: BrokerAuthorityOptions) {
+    this.ceremonyGate = options?.ceremonyGate ?? new CeremonyGate();
+    if (options?.ceremonyJournal !== undefined) {
+      this.ceremonyJournal = options.ceremonyJournal;
+    }
+    this.limits = {
+      ...DEFAULT_SESSION_RESOURCE_LIMITS,
+      ...(options?.limits ?? {}),
+    };
+  }
+
+  /** Register or update an opaque `(principal, contextId, pageId, docGen)` binding for a session. */
+  bindSessionHandle(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    handle: {
+      contextId: OpaqueContextId;
+      pageId: OpaquePageId;
+      docGen: DocumentGeneration;
+      topOrigin?: string;
+    },
+  ): HandleBinding {
+    const actor = this.resolve(principal, sessionId);
+    const binding: HandleBinding = {
+      principal: { ...actor.principal },
+      contextId: handle.contextId,
+      pageId: handle.pageId,
+      docGen: handle.docGen,
+      ...(handle.topOrigin !== undefined ? { topOrigin: handle.topOrigin } : {}),
+    };
+    let pages = this.sessionBindings.get(sessionId);
+    if (pages === undefined) {
+      pages = new Map();
+      this.sessionBindings.set(sessionId, pages);
+    }
+    pages.set(handle.pageId, binding);
+    return binding;
+  }
+
+  /** Update the live `docGen` / `topOrigin` when a bound page navigates. */
+  updateHandleGeneration(
+    sessionId: string,
+    pageId: OpaquePageId,
+    docGen: DocumentGeneration,
+    topOrigin?: string,
+  ): HandleBinding | undefined {
+    const pages = this.sessionBindings.get(sessionId);
+    const current = pages?.get(pageId);
+    if (current === undefined) return undefined;
+    const next: HandleBinding = {
+      ...current,
+      docGen,
+      ...(topOrigin !== undefined
+        ? { topOrigin }
+        : current.topOrigin !== undefined
+          ? { topOrigin: current.topOrigin }
+          : {}),
+    };
+    pages!.set(pageId, next);
+    return next;
+  }
+
+  /**
+   * Revalidate `(principal, contextId, pageId, docGen[, topOrigin])` at
+   * dispatch and delivery boundaries. Throws `BrokerRefusal` on any mismatch.
+   */
+  revalidateHandle(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    expected: {
+      contextId: OpaqueContextId;
+      pageId: OpaquePageId;
+      docGen: DocumentGeneration;
+      topOrigin?: string;
+    },
+  ): HandleBinding {
+    this.resolve(principal, sessionId);
+    const live = this.sessionBindings.get(sessionId)?.get(expected.pageId);
+    if (live === undefined) {
+      throw new BrokerRefusal(
+        "stale_lease",
+        "Opaque page handle is not registered on this session",
+      );
+    }
+    assertHandleBinding(
+      {
+        principal,
+        contextId: expected.contextId,
+        pageId: expected.pageId,
+        docGen: expected.docGen,
+        ...(expected.topOrigin !== undefined ? { topOrigin: expected.topOrigin } : {}),
+      },
+      live,
+    );
+    return live;
+  }
+
+  /**
+   * Keep an already-dispatched browser mutation (such as an interrupted payment
+   * submit whose caller disconnected while the browser operation is still
+   * running) fenced as an active mutation until it settles.
+   * Subsequent ceremonies drain this promise before starting secret work (or
+   * fail closed on drain timeout), and serialized session mutations queue behind it.
+   */
+  trackDetachedMutation(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    operation: Promise<unknown>,
+  ): void {
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((r) => {
+      resolveSettled = r;
+    });
+    const entry: InFlightCommand = {
+      principal: { ...principal },
+      sessionId,
+      abort: new AbortController(),
+      isMutation: true,
+      settled,
+    };
+    this.inFlightCommands.add(entry);
+
+    const actor = this.actors.get(sessionId);
+    const done = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    if (actor !== undefined) {
+      actor.pending += 1;
+      actor.tail = actor.tail
+        .then(() => done)
+        .finally(() => {
+          this.inFlightCommands.delete(entry);
+          actor.pending = Math.max(0, actor.pending - 1);
+          resolveSettled();
+        });
+    } else {
+      void done.finally(() => {
+        this.inFlightCommands.delete(entry);
+        resolveSettled();
+      });
+    }
+  }
+
+  /** Run a login/payment/OTP ceremony under an exclusive broker-wide lease.
+   * Immediately fences and aborts ALL queued or in-flight non-ceremony commands
+   * (including commands from the same client), then drains any already-dispatched
+   * browser mutations to settlement before starting secret work. */
+  async runExclusiveCeremony<T>(
+    request: CeremonyLeaseRequest,
+    work: (lease: CeremonyLease) => Promise<T>,
+    options?: { mutationDrainTimeoutMs?: number },
+  ): Promise<T> {
+    this.resolve(request.principal, request.sessionId);
+    const drainTimeoutMs = options?.mutationDrainTimeoutMs ?? 5_000;
+    return await this.ceremonyGate.runExclusive(request, async (lease) => {
+      const snapshot = [...this.inFlightCommands];
+      for (const entry of snapshot) {
+        if (!entry.abort.signal.aborted) {
+          entry.abort.abort(
+            new BrokerRefusal(
+              "ceremony_active",
+              `Command fenced by exclusive ${lease.kind} ceremony`,
+            ),
+          );
+        }
+      }
+      const mutationDrains = snapshot
+        .filter((entry) => entry.isMutation)
+        .map((entry) => entry.settled);
+      if (mutationDrains.length > 0) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            Promise.all(mutationDrains),
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                reject(
+                  new BrokerRefusal(
+                    "ceremony_drain_timeout",
+                    `Dispatched browser mutation did not settle within ${drainTimeoutMs}ms before ${lease.kind} ceremony`,
+                  ),
+                );
+              }, drainTimeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
+        }
+      }
+      return await work(lease);
+    });
+  }
+
+  /**
+   * Execute a non-ceremony broker RPC under the shared command fence and
+   * per-session mutation queue. Rechecks ceremony epoch at dispatch AND
+   * delivery so any read/mutation overlapping a ceremony fails closed.
+   */
+  executeFencedRpc<T>(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    work: (signal: AbortSignal) => Promise<T>,
+    options?: { serialize?: boolean; signal?: AbortSignal },
+  ): Promise<T> {
+    this.ceremonyGate.assertNoActiveCeremony("Broker RPC");
+    const actor = this.resolve(principal, sessionId);
+    if (actor.pending >= this.limits.maxPendingPerSession) {
+      throw new BrokerRefusal(
+        "resource_limit_exceeded",
+        `Pending call limit exceeded (${this.limits.maxPendingPerSession})`,
+      );
+    }
+    const epochBefore = this.ceremonyGate.ceremonyEpoch;
+    const ceremonyFence = new AbortController();
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((r) => {
+      resolveSettled = r;
+    });
+    const isMutation = options?.serialize !== false;
+    const flightEntry: InFlightCommand = {
+      principal: { ...principal },
+      sessionId,
+      abort: ceremonyFence,
+      isMutation,
+      settled,
+    };
+    this.inFlightCommands.add(flightEntry);
+    const composed = composeOperatorSignals([
+      actor.abort.signal,
+      ceremonyFence.signal,
+      ...(options?.signal ? [options.signal] : []),
+    ]);
+    const signal = composed.signal;
+    const run = async (): Promise<T> => {
+      this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, "Broker RPC");
+      if (signal.aborted) {
+        throw signal.reason ?? new BrokerRefusal("cancelled", "RPC fenced before dispatch");
+      }
+      const result = await work(signal);
+      this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, "Broker RPC delivery");
+      if (ceremonyFence.signal.aborted) {
+        throw (
+          ceremonyFence.signal.reason ??
+          new BrokerRefusal("ceremony_active", "RPC delivery fenced by ceremony")
+        );
+      }
+      return result;
+    };
+
+    if (!isMutation) {
+      return run().finally(() => {
+        this.inFlightCommands.delete(flightEntry);
+        composed.dispose();
+        resolveSettled();
+      });
+    }
+
+    const previousTail = actor.tail;
+    actor.pending += 1;
+    const resultPromise = previousTail.then(() => run());
+    actor.tail = resultPromise
+      .then(
+        () => undefined,
+        () => undefined,
+      )
+      .finally(() => {
+        this.inFlightCommands.delete(flightEntry);
+        actor.pending -= 1;
+        composed.dispose();
+        resolveSettled();
+      });
+    return resultPromise;
+  }
 
   private resolve(principal: BrokerPrincipal, sessionId: string): Actor {
     const actor = this.actors.get(sessionId);
@@ -117,6 +446,7 @@ export class BrokerAuthority {
     principal: BrokerPrincipal,
     sessionId: string,
   ): Record<string, unknown> | undefined {
+    this.ceremonyGate.assertNoActiveCeremony("Read");
     const actor = this.resolve(principal, sessionId);
     if (actor.pending === 0) return undefined;
     return {
@@ -139,7 +469,14 @@ export class BrokerAuthority {
     account?: BrokerAccount,
     deliverCredentials = false,
   ): Promise<unknown> {
+    this.ceremonyGate.assertNoActiveCeremony(`Command ${name}`);
     const actor = this.resolve(principal, sessionId);
+    if (actor.pending >= this.limits.maxPendingPerSession) {
+      throw new BrokerRefusal(
+        "resource_limit_exceeded",
+        `Pending call limit exceeded (${this.limits.maxPendingPerSession})`,
+      );
+    }
     if (deliverCredentials && actor.port.deliverCredentials !== true)
       throw new BrokerRefusal(
         "invalid_arguments",
@@ -156,9 +493,24 @@ export class BrokerAuthority {
         cleanup: "open",
         closed: false,
       });
+    const epochBefore = this.ceremonyGate.ceremonyEpoch;
     const invocationLease = actor.abort;
+    const ceremonyFence = new AbortController();
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((r) => {
+      resolveSettled = r;
+    });
+    const flightEntry: InFlightCommand = {
+      principal: { ...principal },
+      sessionId,
+      abort: ceremonyFence,
+      isMutation: !READ_ONLY_OPERATOR_COMMANDS.has(name),
+      settled,
+    };
+    this.inFlightCommands.add(flightEntry);
     const composed = composeOperatorSignals([
       invocationLease.signal,
+      ceremonyFence.signal,
       ...(requestSignal ? [requestSignal] : []),
     ]);
     const signal = composed.signal;
@@ -167,13 +519,19 @@ export class BrokerAuthority {
       actor.port.prepare === undefined
         ? undefined
         : Promise.resolve().then(() => {
-            if (signal.aborted) throw new BrokerRefusal("cancelled", "Preparation cancelled");
+            this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, `Prepare ${name}`);
+            if (signal.aborted)
+              throw signal.reason ?? new BrokerRefusal("cancelled", "Preparation cancelled");
             return actor.port.prepare!(name, args);
           });
     actor.pending += 1;
     const invokePrepared = async (prepared: unknown): Promise<unknown> => {
-      if (signal.aborted) throw new BrokerRefusal("cancelled", "Command fenced before dispatch");
-      return await actor.port.invoke(
+      // Fence queued commands right at dispatch before touching the browser port.
+      this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, `Command ${name}`);
+      if (signal.aborted) {
+        throw signal.reason ?? new BrokerRefusal("cancelled", "Command fenced before dispatch");
+      }
+      const value = await actor.port.invoke(
         name,
         args,
         signal,
@@ -183,6 +541,15 @@ export class BrokerAuthority {
         principal,
         actor.port.deliverCredentials === true,
       );
+      // Fence delivery against ANY ceremony that started or completed while this command ran.
+      this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, `Delivery of ${name}`);
+      if (ceremonyFence.signal.aborted) {
+        throw (
+          ceremonyFence.signal.reason ??
+          new BrokerRefusal("ceremony_active", "Delivery fenced by ceremony")
+        );
+      }
+      return value;
     };
     const result =
       preparation === undefined
@@ -200,8 +567,10 @@ export class BrokerAuthority {
         () => undefined,
       )
       .finally(() => {
+        this.inFlightCommands.delete(flightEntry);
         actor.pending -= 1;
         composed.dispose();
+        resolveSettled();
       });
     return result;
   }
@@ -231,8 +600,10 @@ export class BrokerAuthority {
   /** Terminal cleanup already removed the session; drop its broker bookkeeping. */
   retire(principal: BrokerPrincipal, sessionId: string): void {
     const actor = this.actors.get(sessionId);
-    if (actor !== undefined && actor.principal.clientId === principal.clientId)
+    if (actor !== undefined && actor.principal.clientId === principal.clientId) {
       this.actors.delete(sessionId);
+      this.sessionBindings.delete(sessionId);
+    }
   }
 
   async close(
@@ -253,7 +624,10 @@ export class BrokerAuthority {
     actor.closePromise = (async () => {
       await actor.tail.catch(() => undefined);
       const proven = await actor.port.close(reason).catch(() => false);
-      if (proven) this.actors.delete(actor.sessionId);
+      if (proven) {
+        this.actors.delete(actor.sessionId);
+        this.sessionBindings.delete(actor.sessionId);
+      }
       return proven;
     })();
     return actor.closePromise;
@@ -268,6 +642,10 @@ export class BrokerAuthority {
   }
 
   async disconnect(principal: BrokerPrincipal, explicit = false): Promise<void> {
+    this.ceremonyJournal?.markPrincipalInFlightUnknown(
+      principal.clientId,
+      explicit ? "client_disconnected_explicitly" : "client_disconnected_post_submit",
+    );
     for (const admission of this.admissions.values())
       if (admission.clientId === principal.clientId) admission.abort.abort();
     if (explicit || this.actors.size === 0) {

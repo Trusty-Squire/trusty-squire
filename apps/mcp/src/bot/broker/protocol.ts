@@ -27,9 +27,83 @@
 // starts or reads it and returns without holding a session of its own.
 
 import type { Observation } from "../provision-session.js";
+import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
 
-/** The four operations the wire expresses, plus the read that answers for them. */
-export type BrokerWireMethod = "connect" | "open" | "command" | "close" | "status" | "ceremony";
+/** The wire methods: legacy Contract B operations plus versioned `rpc` for vNext REPL. */
+export type BrokerWireMethod =
+  | "connect"
+  | "open"
+  | "command"
+  | "close"
+  | "status"
+  | "ceremony"
+  | "rpc";
+
+/** Versioned `rpc` wire request routed to a session's `ReplBrokerBridge`. */
+export interface BrokerRpcRequest {
+  readonly rpcVersion: 1;
+  readonly sessionId: string;
+  readonly method: BrokerRpcMethod;
+  readonly params: Record<string, unknown>;
+}
+
+/** Versioned `rpc` wire reply carrying the structured per-call receipt. */
+export interface BrokerRpcResponse {
+  readonly rpcVersion: 1;
+  readonly ok: boolean;
+  readonly result?: unknown;
+  readonly error?: { readonly code: string; readonly message: string };
+  readonly receipt: BrokerCallReceipt;
+}
+
+/** Versioned vNext broker RPC methods exposed to the unprivileged REPL worker. */
+export type BrokerRpcMethod =
+  | "browser.pages"
+  | "browser.currentPage"
+  | "browser.newPage"
+  | "browser.closePage"
+  | "page.navigate"
+  | "page.click"
+  | "page.type"
+  | "page.select"
+  | "page.press"
+  | "page.scroll"
+  | "page.screenshot"
+  | "page.observe"
+  | "page.frames"
+  | "page.evaluate"
+  | "page.frame.evaluate"
+  | "vault.list"
+  | "vault.cards"
+  | "vault.login"
+  | "vault.otp"
+  | "vault.pay"
+  | "vault.capture"
+  | "vault.fetch"
+  | "vault.grant"
+  | "vault.revoke"
+  | "vault.reveal";
+
+/** Structured per-call receipt emitted for every versioned broker RPC. */
+export interface BrokerCallReceipt {
+  readonly version: 1;
+  readonly callId: string;
+  readonly method: BrokerRpcMethod | string;
+  readonly status: "ok" | "refused" | "aborted" | "outcome_unknown";
+  readonly code?: string;
+  readonly message?: string;
+  readonly principal: { readonly agentId: string; readonly clientId: string };
+  readonly contextId?: OpaqueContextId;
+  readonly pageId?: OpaquePageId;
+  readonly docGen?: DocumentGeneration;
+  readonly approvalId?: string;
+  readonly submitIntentId?: string;
+  readonly dispatchCount?: number;
+  readonly reconciliationRequired?: boolean;
+  readonly startedAt: number;
+  readonly finishedAt: number;
+  readonly outputTruncated?: boolean;
+}
 
 /**
  * The account a call acts as. It is named by the call that spends that

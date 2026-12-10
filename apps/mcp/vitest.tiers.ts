@@ -119,6 +119,7 @@ export const REAL_BROWSER_FILES = [
   "src/bot/__tests__/select-option-ambiguity.test.ts",
   "src/bot/__tests__/select-touched-state.test.ts",
   "src/bot/__tests__/shadow-dom-topmost.test.ts",
+  "src/bot/repl/__tests__/milestone0-real-browser.test.ts",
 ];
 
 // Tier helpers: the behavior/payment lists below document FULL coverage;
