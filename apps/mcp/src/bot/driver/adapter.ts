@@ -5,6 +5,7 @@ import {
   type ContextHandle,
   type DriverScreenshot,
   type FrameTarget,
+  type OpaqueContextId,
   type OpaqueDriverTarget,
   type OpaqueFrameInfo,
   type OpaquePageInfo,
@@ -56,6 +57,14 @@ export class OpaqueBrowserDriverAdapter implements ReplDriverBackend {
 
   async closePage(page: PageHandle): Promise<void> {
     return await this.controller.closeOpaquePage(assertExplicitPageHandle(page));
+  }
+
+  async newContext(opts?: { ephemeral?: boolean; url?: string }): Promise<OpaquePageInfo> {
+    return await this.controller.openOpaqueContext(opts);
+  }
+
+  async closeContext(contextId: OpaqueContextId): Promise<boolean> {
+    return await this.controller.closeOpaqueContext(contextId);
   }
 
   async listFrames(page: PageHandle): Promise<OpaqueFrameInfo[]> {

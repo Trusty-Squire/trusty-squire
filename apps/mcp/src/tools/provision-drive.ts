@@ -213,6 +213,12 @@ export const provisionStartTool: Tool<z.infer<typeof startSchema>> = {
       ...(context?.initialObservation === undefined
         ? {}
         : { initialObservation: context.initialObservation }),
+      ...(context?.profile === undefined ? {} : { profile: context.profile }),
+      ...(context?.ephemeral === true ? { ephemeral: true } : {}),
+      ...(context?.ephemeralIdleTtlMs === undefined
+        ? {}
+        : { ephemeralIdleTtlMs: context.ephemeralIdleTtlMs }),
+      ...(context?.background === undefined ? {} : { background: context.background }),
       consentInboxRead,
       ...(args.proxy !== undefined ? { proxyUrl: args.proxy } : {}),
       // Thread the api-client so the captcha paths — the provision gate and the

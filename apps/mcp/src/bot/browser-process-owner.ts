@@ -26,7 +26,10 @@ import {
 } from "./owner-process-reaper.js";
 import {
   activeStealthProfileValue,
+  BASE_OPERATOR_LAUNCH_ARGS,
   bindOwnerBrowserLaunchBounded,
+  buildBackgroundBrowserLaunchArgs,
+  buildBackgroundBrowserSpawnOptions,
   canSelfLaunchWithProxy,
   captureOwnedChromeProcessTreeProof,
   chromeScopeLauncherExecutable,
@@ -153,11 +156,15 @@ export class BrowserProcessOwner {
   // are never subject to host-network classification.
   private readonly proxyOverride: string | null;
 
+  // When true, launch Chrome silently in the background without stealing OS
+  // foreground window focus across macOS, Linux, and Windows.
+  private readonly backgroundLaunch: boolean;
+
   // Surfaced in the run trail so operators can distinguish local headed,
   // remote, and headless launches.
   launchedMode: "headed" | "headless" | "remote" | "unknown" = "unknown";
   constructor(
-    opts: { profileDir?: string; cdpEndpoint?: string; proxyUrl?: string },
+    opts: { profileDir?: string; cdpEndpoint?: string; proxyUrl?: string; background?: boolean },
     private readonly pages: PageDriver,
     private readonly initializePages: (
       context: BrowserContext,
@@ -172,6 +179,12 @@ export class BrowserProcessOwner {
         : null;
     this.proxyOverride =
       opts.proxyUrl !== undefined && opts.proxyUrl.trim().length > 0 ? opts.proxyUrl.trim() : null;
+    this.backgroundLaunch = opts.background === true;
+  }
+
+  /** Underlying Playwright/Patchright Browser handle when connected, for spawning isolated ephemeral contexts. */
+  get browser(): Browser | null {
+    return this.cdpBrowser ?? this.context?.browser() ?? null;
   }
 
   private resolveRemoteCdpEndpoint(): string {
@@ -335,27 +348,35 @@ export class BrowserProcessOwner {
     const endpoint = await (async () => {
       this.throwIfStartCancelled();
       rmSync(join(this.profileDir, DEVTOOLS_ACTIVE_PORT_FILE), { force: true });
+      const dedupedExtraArgs = params.args.filter(
+        (flag) =>
+          flag !== "--no-first-run" &&
+          flag !== "--no-default-browser-check" &&
+          flag !== "--password-store=basic",
+      );
       const argv = [
         "--remote-debugging-port=0",
         "--remote-debugging-address=127.0.0.1",
         `--user-data-dir=${this.profileDir}`,
         "--no-first-run",
         "--no-default-browser-check",
-        "--password-store=basic",
-        "--window-position=0,0",
+        ...(process.platform === "darwin" ? [] : ["--password-store=basic"]),
+        ...(this.backgroundLaunch ? [] : ["--window-position=0,0"]),
         `--window-size=${params.window.width},${params.window.height}`,
         "--lang=en-US",
-        ...params.args,
+        ...dedupedExtraArgs,
         ...(params.proxy !== null ? [`--proxy-server=${params.proxy.server}`] : []),
         "about:blank",
       ];
       this.commitProfileLaunch();
+      const spawnOpts = buildBackgroundBrowserSpawnOptions(process.platform);
       const child = spawnLocalBrowser(params.binary, argv, this.profileDir, {
         env: params.env,
         stdio: ["ignore", "ignore", "pipe"],
         // A dedicated process group gives the session a single, identity-
         // proven teardown target for Chrome plus every renderer/GPU helper.
-        detached: process.platform !== "win32",
+        detached: spawnOpts.detached,
+        windowsHide: spawnOpts.windowsHide,
         marker: this.operatorBrowserMarker(),
       });
       this.childChrome = child;
@@ -544,7 +565,10 @@ export class BrowserProcessOwner {
           `(real-host GPU + egress; local fingerprint spoof + display setup disabled)`,
       );
     }
-    const browserEnv = remoteMode ? process.env : await this.ownedHeadedBrowserEnvironment();
+    const browserEnv =
+      remoteMode || this.backgroundLaunch
+        ? { ...process.env }
+        : await this.ownedHeadedBrowserEnvironment();
     if (!remoteMode && !linuxBrowserUsesScope() && !this.ownerLaunchTracked) {
       registerLocalBrowserLaunch(this.profileDir, browserEnv, this.operatorBrowserMarker());
       this.ownerLaunchTracked = true;
@@ -565,10 +589,9 @@ export class BrowserProcessOwner {
             : ""),
       );
     }
-    // Keep the operator browser headed: the machine screen when one exists,
-    // otherwise the operator's Xvfb, preserving the normal Chrome surface
-    // OAuth providers see. Preserve remote mode when attaching over CDP.
-    if (!remoteMode) this.launchedMode = "headed";
+    // Keep the operator browser headed on the legacy path (machine screen or
+    // Xvfb), or silent headless-new when launched in background mode.
+    if (!remoteMode) this.launchedMode = this.backgroundLaunch ? "headless" : "headed";
 
     // T3: a PERSISTENT context backed by this operator session's unique
     // profile. launchPersistentContext takes launch + context options in one
@@ -585,23 +608,14 @@ export class BrowserProcessOwner {
     // confounded the A/B). One binary for both arms.
     this.launchedChannel = channel;
     // Launch args shared by BOTH paths (launchPersistentContext and the
-    // self-launch). See the per-flag rationale: swiftshader gives a real
-    // (software) WebGL context on GPU-less hosts; the others are the
-    // standard headless/sandbox flags. The background-throttling disables keep
-    // interactive pages and authentication frames responsive when backgrounded.
+    // self-launch). Background mode adds cross-platform non-focus-stealing
+    // flags (`--headless=new`, muted audio, no keychain/notification popups).
     // NOTE we deliberately do NOT include Playwright's automation flags
     // (--enable-automation et al.) — on the self-launch path their ABSENCE is
     // the whole fix.
-    const launchArgs: readonly string[] = [
-      "--disable-blink-features=AutomationControlled",
-      "--disable-background-timer-throttling",
-      "--disable-backgrounding-occluded-windows",
-      "--disable-renderer-backgrounding",
-      "--no-sandbox",
-      "--disable-dev-shm-usage",
-      "--enable-unsafe-swiftshader",
-      "--ignore-gpu-blocklist",
-    ];
+    const launchArgs: readonly string[] = this.backgroundLaunch
+      ? buildBackgroundBrowserLaunchArgs({ platform: process.platform, mode: "background" })
+      : BASE_OPERATOR_LAUNCH_ARGS;
     // Egress-matched geolocation permission at launch; clipboard permissions
     // are granted lazily per-origin before Copy capture or clipboard reads.
     const grantedPermissions: string[] = [
@@ -715,7 +729,7 @@ export class BrowserProcessOwner {
           return await launchCancellablePersistentContext({
             launch: (options) => launcher.launchPersistentContext(this.profileDir, options),
             options: {
-              headless: OPERATOR_BROWSER_HEADLESS,
+              headless: this.backgroundLaunch ? true : OPERATOR_BROWSER_HEADLESS,
               env: {
                 ...browserEnv,
                 [OPERATOR_BROWSER_MARKER_ENV]: this.operatorBrowserMarker(),

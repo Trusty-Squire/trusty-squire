@@ -251,6 +251,9 @@ export interface BrowserControllerOptions {
   // ASN; malformed or unreachable values fail startup rather than using direct
   // egress. Unset means direct egress.
   proxyUrl?: string;
+  // Launch Chrome silently in background mode without stealing OS foreground
+  // window focus across macOS, Linux, and Windows.
+  background?: boolean;
 }
 
 // Classify an anti-bot interstitial page from its (title + body) text.
@@ -329,7 +332,14 @@ export function stripCloudflareChallengeParams(rawUrl: string): string | null {
 
 // The bounded graceful-quit primitives behind the old plain-login browser
 // remain the operator owner's shared teardown path.
-export { BROWSER_QUIT_SIGNAL, quitBrowserGracefully } from "./browser-process-runtime.js";
+export {
+  BASE_OPERATOR_LAUNCH_ARGS,
+  BROWSER_QUIT_SIGNAL,
+  buildBackgroundBrowserLaunchArgs,
+  buildBackgroundBrowserSpawnOptions,
+  quitBrowserGracefully,
+  type BackgroundBrowserLaunchOptions,
+} from "./browser-process-runtime.js";
 
 // Dev-runtime guard: when the bot is run through `tsx`, esbuild may inject
 // calls to its `__name(fn, "name")` helper into functions passed to
@@ -545,13 +555,18 @@ export class BrowserController implements BrowserDriver {
   private readonly touchedRunToken = randomUUID();
   private ceremonyWindowRestore: (() => Promise<void>) | null = null;
   private readonly opaqueContextId: OpaqueContextId = asOpaqueContextId(`ctx_${randomUUID()}`);
+  private isolatedContext: BrowserContext | null = null;
+  private readonly extraContexts = new Map<
+    OpaqueContextId,
+    { context: BrowserContext; ephemeral: boolean }
+  >();
   private readonly opaquePageMeta = new WeakMap<
     Page,
-    { pageId: OpaquePageId; docGen: DocumentGeneration }
+    { contextId: OpaqueContextId; pageId: OpaquePageId; docGen: DocumentGeneration }
   >();
   private readonly opaquePagesById = new Map<
     OpaquePageId,
-    { page: Page; docGen: DocumentGeneration }
+    { contextId: OpaqueContextId; page: Page; docGen: DocumentGeneration }
   >();
   private readonly opaqueTargetRefs = new Map<
     OpaqueTargetRef,
@@ -632,14 +647,18 @@ export class BrowserController implements BrowserDriver {
    * Return or mint an opaque `PageHandle` for a live Playwright `Page`,
    * binding a monotonic `DocumentGeneration` that bumps on main-frame navigation.
    */
-  pageHandle(page: Page | null = this.page): PageHandle & { readonly docGen: DocumentGeneration } {
+  pageHandle(
+    page: Page | null = this.page,
+    contextIdOverride?: OpaqueContextId,
+  ): PageHandle & { readonly docGen: DocumentGeneration } {
     if (!page) throw new Error("Browser not started");
     let meta = this.opaquePageMeta.get(page);
     if (meta === undefined) {
       const pageId = asOpaquePageId(`page_${randomUUID()}`);
-      meta = { pageId, docGen: asDocumentGeneration(1) };
+      const contextId = contextIdOverride ?? this.opaqueContextId;
+      meta = { contextId, pageId, docGen: asDocumentGeneration(1) };
       this.opaquePageMeta.set(page, meta);
-      this.opaquePagesById.set(pageId, { page, docGen: meta.docGen });
+      this.opaquePagesById.set(pageId, { contextId, page, docGen: meta.docGen });
       if (typeof page.on === "function") {
         page.on("framenavigated", (frame) => {
           const frameMeta = this.frameMetaFor(frame);
@@ -662,7 +681,7 @@ export class BrowserController implements BrowserDriver {
       }
     }
     return {
-      contextId: this.opaqueContextId,
+      contextId: meta.contextId,
       pageId: meta.pageId,
       docGen: meta.docGen,
     };
@@ -702,12 +721,12 @@ export class BrowserController implements BrowserDriver {
   /** Resolve a `PageHandle` (strictly validating contextId/pageId/docGen) or legacy `Page`. */
   resolvePageArg(page?: LegacyPageArg): Page | null {
     if (isPageHandle(page)) {
-      if (page.contextId !== this.opaqueContextId) {
-        throw new Error("stale_page_handle: contextId mismatch");
-      }
       const entry = this.opaquePagesById.get(page.pageId);
       if (entry === undefined) {
         throw new Error("stale_page_handle: unknown or closed pageId");
+      }
+      if (page.contextId !== entry.contextId) {
+        throw new Error("stale_page_handle: contextId mismatch");
       }
       if (typeof entry.page.isClosed === "function" && entry.page.isClosed()) {
         this.opaquePagesById.delete(page.pageId);
@@ -764,10 +783,83 @@ export class BrowserController implements BrowserDriver {
   async closeOpaquePage(page: PageHandle): Promise<void> {
     const resolved = this.resolvePageArg(page);
     if (!resolved) throw new Error("stale_page_handle: unknown page");
+    const entry = this.opaquePagesById.get(page.pageId);
+    const contextId = entry?.contextId ?? page.contextId;
     this.opaquePagesById.delete(page.pageId);
     if (!resolved.isClosed()) {
       await resolved.close();
     }
+    const extra = this.extraContexts.get(contextId);
+    if (extra !== undefined && extra.ephemeral) {
+      const remaining = [...this.opaquePagesById.values()].some(
+        (item) => item.contextId === contextId && !item.page.isClosed(),
+      );
+      if (!remaining) {
+        this.extraContexts.delete(contextId);
+        await Promise.race([
+          extra.context.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+        ]);
+      }
+    }
+  }
+
+  /**
+   * Create a fresh isolated disposable `BrowserContext` (clean cookies and storage)
+   * on the underlying browser instance and open its initial page.
+   */
+  async openOpaqueContext(opts?: { ephemeral?: boolean; url?: string }): Promise<OpaquePageInfo> {
+    const browser = this.processOwner.browser ?? this.context?.browser() ?? null;
+    if (browser === null) {
+      throw new Error("BrowserController.openOpaqueContext: browser has no live Browser instance");
+    }
+    const newContext = await browser.newContext({
+      viewport: { width: 1280, height: 1024 },
+      locale: "en-US",
+    });
+    const contextId = asOpaqueContextId(`ctx_${randomUUID()}`);
+    this.extraContexts.set(contextId, {
+      context: newContext,
+      ephemeral: opts?.ephemeral !== false,
+    });
+    try {
+      const created = await newContext.newPage();
+      this.ownedPages.register(created);
+      await this.operatorEvidence.attach(created).catch(() => undefined);
+      await this.installPageNormalization(created, this.processOwner.launchMode === "remote");
+      const handle = this.pageHandle(created, contextId);
+      if (opts?.url !== undefined) {
+        await this.navigate(opts.url, handle);
+      }
+      return this.opaquePageInfo(created);
+    } catch (error) {
+      this.extraContexts.delete(contextId);
+      await newContext.close().catch(() => undefined);
+      throw error;
+    }
+  }
+
+  /** Deterministically close an isolated context created via `openOpaqueContext`. */
+  async closeOpaqueContext(contextId: OpaqueContextId): Promise<boolean> {
+    const extra = this.extraContexts.get(contextId);
+    if (extra === undefined) return false;
+    this.extraContexts.delete(contextId);
+    for (const [pageId, item] of [...this.opaquePagesById]) {
+      if (item.contextId === contextId) {
+        this.opaquePagesById.delete(pageId);
+        if (!item.page.isClosed()) {
+          await Promise.race([
+            item.page.close().catch(() => undefined),
+            new Promise<void>((resolve) => setTimeout(resolve, 1_000)),
+          ]);
+        }
+      }
+    }
+    await Promise.race([
+      extra.context.close().catch(() => undefined),
+      new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+    ]);
+    return true;
   }
 
   listOpaqueFrames(page: LegacyPageArg = this.page): OpaqueFrameInfo[] {
@@ -903,9 +995,13 @@ export class BrowserController implements BrowserDriver {
   }
 
   get context(): BrowserContext | null {
-    return this.processOwner.context;
+    return this.isolatedContext ?? this.processOwner.context;
   }
   private set context(value: BrowserContext | null) {
+    if (this.isolatedContext !== null) {
+      this.isolatedContext = value;
+      return;
+    }
     this.processOwner.context = value;
   }
 
@@ -1062,7 +1158,10 @@ export class BrowserController implements BrowserDriver {
 
   constructor(opts: BrowserControllerOptions = {}, sharedFrom?: BrowserController) {
     this.humanize = opts.humanize ?? true;
-    this.pageDriver = new PageDriver(() => this.processOwner.context, this.humanize);
+    this.pageDriver = new PageDriver(
+      () => this.isolatedContext ?? this.processOwner.context,
+      this.humanize,
+    );
     this.processOwner =
       sharedFrom !== undefined
         ? sharedFrom.processOwner
@@ -1080,6 +1179,45 @@ export class BrowserController implements BrowserDriver {
     const session = new BrowserController(opts, owner);
     await session.attachOwnPage();
     return session;
+  }
+
+  /**
+   * Broker ephemeral context port: shares only the Chrome process owner,
+   * opening a fresh disposable isolated `BrowserContext` (clean cookies and
+   * storage) that is destroyed when this session closes or is reaped.
+   */
+  static async attachEphemeralContext(
+    owner: BrowserController,
+    opts: BrowserControllerOptions = {},
+  ): Promise<BrowserController> {
+    const session = new BrowserController(opts, owner);
+    await session.attachOwnEphemeralContext();
+    return session;
+  }
+
+  private async attachOwnEphemeralContext(): Promise<void> {
+    const browser = this.processOwner.browser ?? this.processOwner.context?.browser() ?? null;
+    if (browser === null) {
+      throw new Error(
+        "BrowserController.attachEphemeralContext: shared browser has no live Browser instance",
+      );
+    }
+    const isolated = await browser.newContext({
+      viewport: { width: 1280, height: 1024 },
+      locale: "en-US",
+    });
+    this.isolatedContext = isolated;
+    try {
+      const page = await isolated.newPage();
+      this.page = page;
+      this.primaryPage = page;
+      this.trackOpenedTabs(page);
+      await this.installPageNormalization(page, this.processOwner.launchMode === "remote");
+    } catch (error) {
+      this.isolatedContext = null;
+      await isolated.close().catch(() => undefined);
+      throw error;
+    }
   }
 
   // Opens and registers this controller's OWN page in the shared context.
@@ -1155,6 +1293,24 @@ export class BrowserController implements BrowserDriver {
       }),
     );
     if ([...family].some((page) => !page.isClosed())) return "unknown";
+    const extraContexts = [...this.extraContexts.values()];
+    this.extraContexts.clear();
+    await Promise.all(
+      extraContexts.map(async ({ context }) => {
+        await Promise.race([
+          context.close().catch(() => undefined),
+          new Promise<void>((resolve) => setTimeout(resolve, 1_500)),
+        ]);
+      }),
+    );
+    const isolated = this.isolatedContext;
+    this.isolatedContext = null;
+    if (isolated !== null) {
+      await Promise.race([
+        isolated.close().catch(() => undefined),
+        new Promise<void>((resolve) => setTimeout(resolve, 2_000)),
+      ]);
+    }
     this.pageDriver.disposeRegistrations();
     this.pageDriver.page = null;
     this.pageDriver.primaryPage = null;

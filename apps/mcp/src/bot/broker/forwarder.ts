@@ -23,6 +23,13 @@ export interface BrokerRpcCallParams {
   readonly params: Record<string, unknown>;
 }
 
+export interface OpenReplSessionOptions {
+  readonly profile?: string;
+  readonly ephemeral?: boolean;
+  readonly ephemeralIdleTtlMs?: number;
+  readonly background?: boolean;
+}
+
 /** Shared transport contract implemented by `OperatorForwarder` and `InProcessOperatorPrincipal`. */
 export interface OperatorRpcTransport {
   invoke(
@@ -46,6 +53,7 @@ export interface OperatorRpcTransport {
     requestId?: string,
     signal?: AbortSignal,
     notifyUser?: BrokerNotifier,
+    options?: OpenReplSessionOptions,
   ): Promise<{ sessionId?: string; observation: Record<string, unknown> }>;
   closeReplSession(
     sessionId: string,
@@ -286,6 +294,7 @@ export class OperatorForwarder implements OperatorRpcTransport {
     requestId: string = randomUUID(),
     signal?: AbortSignal,
     notifyUser?: BrokerNotifier,
+    options?: OpenReplSessionOptions,
   ): Promise<{ sessionId?: string; observation: Record<string, unknown> }> {
     const client = await this.ensureClient(signal);
     if (!supportsBrokerRpcV1(client.welcome)) {
@@ -309,6 +318,12 @@ export class OperatorForwarder implements OperatorRpcTransport {
           {
             serviceUrl: url,
             initialObservation: "drive",
+            ...(options?.profile !== undefined ? { profile: options.profile } : {}),
+            ...(options?.ephemeral === true ? { ephemeral: true } : {}),
+            ...(options?.ephemeralIdleTtlMs !== undefined
+              ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }
+              : {}),
+            ...(options?.background !== undefined ? { background: options.background } : {}),
             ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
             ...(account === undefined ? {} : { account }),
           },

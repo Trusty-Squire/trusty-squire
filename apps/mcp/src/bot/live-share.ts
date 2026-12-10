@@ -751,13 +751,17 @@ export class LiveShare {
 export async function shareOperateSession(
   session: Session,
   tunnelFactory: TunnelFactory = startQuickViewTunnel,
+  targetPage?: Page,
 ): Promise<ShareDetails> {
   const pending = pendingShares.get(session);
   if (pending !== undefined) return await pending;
   const starting = (async (): Promise<ShareDetails> => {
-    const page = session.browser.page;
+    const page = targetPage ?? session.browser.page;
     if (page === null || page.isClosed() || session.closing)
       throw new Error("operate session is closed");
+    if (targetPage !== undefined && session.browser.page !== targetPage) {
+      session.browser.page = targetPage;
+    }
     const old = shares.get(session);
     const existingUrl = old?.activeUrl;
     if (old !== undefined && existingUrl !== null && existingUrl !== undefined) {
@@ -770,9 +774,10 @@ export async function shareOperateSession(
     }
     old?.stop();
     await old?.waitForInputToSettle();
-    if (session.closing || session.browser.page === null || session.browser.page.isClosed())
+    const livePage = targetPage ?? session.browser.page;
+    if (session.closing || livePage === null || livePage.isClosed())
       throw new Error("operate session is closed");
-    const share = new LiveShare(session, session.browser.page);
+    const share = new LiveShare(session, livePage);
     shares.set(session, share);
     try {
       const url = await share.start(tunnelFactory);
@@ -808,6 +813,11 @@ export async function yieldOperateDriveToHuman(
   signal?: AbortSignal,
 ): Promise<void> {
   await shares.get(session)?.yieldAgentAction(signal);
+}
+
+export function hasActiveOperateShare(session: Session): boolean {
+  const share = shares.get(session);
+  return share !== undefined && share.activeUrl !== null;
 }
 
 export function stopOperateShare(session: Session): void {

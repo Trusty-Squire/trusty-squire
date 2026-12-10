@@ -1,9 +1,144 @@
 import { mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
-import { basename, dirname, join, resolve } from "node:path";
+import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
+import { BrokerRefusal } from "./broker/refusal.js";
 
 export const CHROME_PROFILE_DIR =
   process.env.TRUSTY_SQUIRE_PROFILE_DIR ?? join(homedir(), ".trusty-squire", "chrome-profile");
+
+/** Allowed slug grammar for named durable profiles under `~/.trusty-squire/profiles/<slug>`. */
+export const NAMED_PROFILE_SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{0,47}$/;
+
+/** Root directory holding named durable browser profiles (`~/.trusty-squire/profiles`). */
+export function namedProfilesRootDir(explicitRoot?: string): string {
+  if (explicitRoot !== undefined && explicitRoot.trim().length > 0) {
+    return resolve(explicitRoot.trim());
+  }
+  const configured = (process.env.TRUSTY_SQUIRE_PROFILES_DIR ?? "").trim();
+  if (configured.length > 0) return resolve(configured);
+  return join(homedir(), ".trusty-squire", "profiles");
+}
+
+function normalizePosixPath(value: string): string {
+  return resolve(value).replace(/\\/g, "/").replace(/\/+$/, "").toLowerCase();
+}
+
+/**
+ * Detect system Chrome / Chromium / Edge / Brave default user-data directories
+ * across macOS, Linux, and Windows so Squire never touches the user's primary
+ * desktop browser profile.
+ */
+export function isSystemChromeDefaultProfileDir(candidateDir: string): boolean {
+  const normalized = normalizePosixPath(candidateDir);
+  const home = normalizePosixPath(homedir());
+  const localAppData =
+    (process.env.LOCALAPPDATA ?? "").trim().length > 0
+      ? normalizePosixPath(process.env.LOCALAPPDATA!)
+      : `${home}/appdata/local`;
+  const forbiddenRoots = [
+    // macOS
+    `${home}/library/application support/google/chrome`,
+    `${home}/library/application support/google/chrome beta`,
+    `${home}/library/application support/google/chrome canary`,
+    `${home}/library/application support/chromium`,
+    `${home}/library/application support/microsoft edge`,
+    `${home}/library/application support/bravesoftware/brave-browser`,
+    // Linux
+    `${home}/.config/google-chrome`,
+    `${home}/.config/google-chrome-beta`,
+    `${home}/.config/google-chrome-unstable`,
+    `${home}/.config/chromium`,
+    `${home}/.config/microsoft-edge`,
+    `${home}/.config/bravesoftware/brave-browser`,
+    // Windows
+    `${localAppData}/google/chrome/user data`,
+    `${localAppData}/google/chrome beta/user data`,
+    `${localAppData}/google/chrome sxs/user data`,
+    `${localAppData}/chromium/user data`,
+    `${localAppData}/microsoft/edge/user data`,
+    `${localAppData}/bravesoftware/brave-browser/user data`,
+  ];
+  return forbiddenRoots.some(
+    (root) => normalized === root || normalized.startsWith(`${root}/`),
+  );
+}
+
+/**
+ * Validate a named durable profile slug strictly before touching disk.
+ * Rejects path traversal, absolute paths, separators, uppercase, and any
+ * slug outside `[a-z0-9][a-z0-9_-]{0,47}` with a typed `invalid_profile` refusal.
+ */
+export function validateNamedProfileSlug(profile: unknown): string {
+  if (typeof profile !== "string" || profile.length === 0) {
+    throw new BrokerRefusal(
+      "invalid_profile",
+      "Profile name must be a non-empty slug matching [a-z0-9][a-z0-9_-]{0,47}",
+    );
+  }
+  if (
+    profile.includes("/") ||
+    profile.includes("\\") ||
+    profile.includes("..") ||
+    profile.includes("\0") ||
+    isAbsolute(profile) ||
+    !NAMED_PROFILE_SLUG_PATTERN.test(profile)
+  ) {
+    throw new BrokerRefusal(
+      "invalid_profile",
+      `Invalid profile name "${profile}": expected slug matching [a-z0-9][a-z0-9_-]{0,47}`,
+    );
+  }
+  return profile;
+}
+
+/**
+ * Resolve a validated named durable profile directory under `~/.trusty-squire/profiles/<slug>`.
+ * Validates before touching disk, refuses traversal/symlink escapes, and refuses
+ * system Chrome's default user-data directory.
+ */
+export function resolveNamedProfileDir(
+  profile: unknown,
+  opts?: { profilesRootDir?: string },
+): string {
+  const slug = validateNamedProfileSlug(profile);
+  const root = namedProfilesRootDir(opts?.profilesRootDir);
+  if (isSystemChromeDefaultProfileDir(root)) {
+    throw new BrokerRefusal(
+      "invalid_profile",
+      "Profiles root must not point inside system Chrome's default user-data directory",
+    );
+  }
+  const candidate = resolve(root, slug);
+  const rel = relative(resolve(root), candidate);
+  if (rel !== slug || rel.startsWith("..") || isAbsolute(rel)) {
+    throw new BrokerRefusal(
+      "invalid_profile",
+      `Profile "${slug}" resolves outside the managed profiles root`,
+    );
+  }
+  const canonicalRoot = profilePathIdentity(root);
+  const canonicalCandidate = profilePathIdentity(candidate);
+  const canonicalRel = relative(canonicalRoot, canonicalCandidate);
+  if (
+    canonicalRel.length === 0 ||
+    canonicalRel.startsWith("..") ||
+    canonicalRel.includes("/") ||
+    canonicalRel.includes("\\") ||
+    isAbsolute(canonicalRel)
+  ) {
+    throw new BrokerRefusal(
+      "invalid_profile",
+      `Profile "${slug}" resolves outside the canonical managed profiles root`,
+    );
+  }
+  if (isSystemChromeDefaultProfileDir(canonicalCandidate)) {
+    throw new BrokerRefusal(
+      "invalid_profile",
+      `Profile "${slug}" must not target system Chrome's default user-data directory`,
+    );
+  }
+  return candidate;
+}
 
 /**
  * The profile in force for this call. CHROME_PROFILE_DIR freezes the launch

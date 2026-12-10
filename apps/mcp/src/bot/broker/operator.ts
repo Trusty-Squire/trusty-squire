@@ -25,7 +25,8 @@ import { CeremonyJournal } from "./ceremony-journal.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
-import { withAgentShareControl } from "../live-share.js";
+import { shareOperateSession, stopOperateShare, withAgentShareControl } from "../live-share.js";
+import { resolveNamedProfileDir } from "../profile.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import { createOpaqueBrowserDriver } from "../driver/adapter.js";
 import type { ReplDriverBackend } from "../driver/types.js";
@@ -38,6 +39,7 @@ import type { CheckoutCard } from "../checkout.js";
 import {
   ReplBrokerBridge,
   assertSafeVaultFetchUrl,
+  type ReplLiveShareProvider,
   type ReplVaultProvider,
   type VaultCardSecret,
 } from "../repl/broker-bridge.js";
@@ -92,6 +94,10 @@ const openSchema = z
     deliverCredentials: z.literal(true).optional(),
     format: z.enum(["compact", "full"]).optional(),
     proxy: z.string().optional(),
+    profile: z.string().optional(),
+    ephemeral: z.boolean().optional(),
+    ephemeralIdleTtlMs: z.number().int().min(10).max(24 * 60 * 60 * 1000).optional(),
+    background: z.boolean().optional(),
     initialObservation: z.literal("drive").optional(),
     ceremony: z.boolean().optional(),
     account: z
@@ -915,6 +921,10 @@ export class OperatorBroker implements BrokerTransportPort {
       ceremonyJournal?: CeremonyJournal;
       ceremonyGate?: CeremonyGate;
       cardReleaseOverrides?: Partial<CardReleaseOverrides>;
+      /** Optional tunnel factory override for `page.share` / `live-share.ts` (defaults to `startQuickViewTunnel`). */
+      shareTunnelFactory?: Parameters<typeof shareOperateSession>[1];
+      /** Optional custom profiles root dir used for named profile validation/resolution. */
+      profilesRootDir?: string;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -947,6 +957,10 @@ export class OperatorBroker implements BrokerTransportPort {
     options: {
       driver: ReplDriverBackend;
       vault?: ReplVaultProvider;
+      liveShare?: ReplLiveShareProvider;
+      onPinSession?: (kind: "ceremony" | "share", pinId?: string) => () => void;
+      onTouchSession?: () => void;
+      defaultEphemeralIdleTtlMs?: number;
       accountId?: string | null;
       targetId?: string;
       cleanup?: () => void;
@@ -982,6 +996,12 @@ export class OperatorBroker implements BrokerTransportPort {
       principal,
       driver: options.driver,
       vault: options.vault ?? defaultVault!,
+      ...(options.liveShare !== undefined ? { liveShare: options.liveShare } : {}),
+      ...(options.onPinSession !== undefined ? { onPinSession: options.onPinSession } : {}),
+      ...(options.onTouchSession !== undefined ? { onTouchSession: options.onTouchSession } : {}),
+      ...(options.defaultEphemeralIdleTtlMs !== undefined
+        ? { defaultEphemeralIdleTtlMs: options.defaultEphemeralIdleTtlMs }
+        : {}),
       getAccountId: () => sessionAccountId,
       ...(this.authority.ceremonyJournal !== undefined
         ? { journal: this.authority.ceremonyJournal }
@@ -1252,6 +1272,21 @@ export class OperatorBroker implements BrokerTransportPort {
     requestSignal?: AbortSignal,
   ): Promise<OpenResult> {
     const input = openSchema.parse(params);
+    if (input.profile !== undefined && input.ephemeral === true) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "Cannot combine named durable profile with ephemeral: true",
+      );
+    }
+    if (input.profile !== undefined) {
+      // Strictly validate slug & path safety BEFORE touching disk or admitting a session.
+      resolveNamedProfileDir(
+        input.profile,
+        this.config.profilesRootDir !== undefined
+          ? { profilesRootDir: this.config.profilesRootDir }
+          : undefined,
+      );
+    }
     const tool = findTool("operate_start", this.tools);
     if (tool === null || !isOperatorCommand(tool.name))
       throw new BrokerRefusal("unknown_tool", "Tool is not an operator command");
@@ -1289,6 +1324,12 @@ export class OperatorBroker implements BrokerTransportPort {
                   ...(input.initialObservation === undefined
                     ? {}
                     : { initialObservation: input.initialObservation }),
+                  ...(input.profile === undefined ? {} : { profile: input.profile }),
+                  ...(input.ephemeral === true ? { ephemeral: true } : {}),
+                  ...(input.ephemeralIdleTtlMs === undefined
+                    ? {}
+                    : { ephemeralIdleTtlMs: input.ephemeralIdleTtlMs }),
+                  ...(input.background === undefined ? {} : { background: input.background }),
                 }),
             ),
         );
@@ -1326,12 +1367,40 @@ export class OperatorBroker implements BrokerTransportPort {
             sessionId: id,
             api: pinnedApi,
           }) ?? defaultVault;
+        const liveShareProvider: ReplLiveShareProvider = {
+          startShare: async ({ handle }) => {
+            const targetPage = session.browser.resolvePageArg(handle) ?? undefined;
+            const details = await shareOperateSession(
+              session,
+              this.config.shareTunnelFactory,
+              targetPage,
+            );
+            return {
+              url: details.url,
+              expiresAt: details.expires_at,
+              control: details.control,
+            };
+          },
+          stopShare: async () => {
+            stopOperateShare(session);
+            return { stopped: true };
+          },
+        };
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,
           principal,
           driver: opaqueBackend,
           vault: vaultProvider,
+          liveShare: liveShareProvider,
+          onPinSession: (kind, pinId) =>
+            brokerBrowserCustody()?.pinSession?.(session.browser, kind, pinId) ?? (() => undefined),
+          onTouchSession: () => {
+            brokerBrowserCustody()?.touchSession?.(session.browser);
+          },
+          ...(input.ephemeralIdleTtlMs !== undefined
+            ? { defaultEphemeralIdleTtlMs: input.ephemeralIdleTtlMs }
+            : {}),
           getAccountId: () => sessionAccountId,
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
@@ -1349,6 +1418,7 @@ export class OperatorBroker implements BrokerTransportPort {
             sessionApi = nextApi;
           },
           cleanup: () => {
+            stopOperateShare(session);
             defaultVault.cleanup();
             unbindGate?.();
           },

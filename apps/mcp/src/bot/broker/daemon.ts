@@ -21,7 +21,7 @@ import {
 } from "../profile.js";
 import { brokerBusyStatus } from "./status.js";
 import { installBrokerBrowserCustody } from "./custody.js";
-import { BrokerRuntime } from "./runtime.js";
+import { MultiProfileBrokerCustody } from "./runtime.js";
 import { stopBrowserScope } from "../browser-scope.js";
 import { OperatorBroker } from "./operator.js";
 import { BrokerRefusal } from "./refusal.js";
@@ -369,10 +369,13 @@ export async function runBrokerDaemon(): Promise<void> {
     recursive: true,
     force: true,
   });
-  const runtime = new BrokerRuntime();
+  const runtime = new MultiProfileBrokerCustody({
+    defaultProfileDir: CHROME_PROFILE_DIR,
+    preAcquiredProfiles: [CHROME_PROFILE_DIR],
+  });
   installBrokerBrowserCustody(runtime);
   setSelfManagedChromeTerminationSignalExitEnabled(false);
-  runtime.claimProfile();
+  runtime.claimProfile(CHROME_PROFILE_DIR);
   const ceremonyJournalPath =
     process.env.TRUSTY_SQUIRE_CEREMONY_JOURNAL_PATH ||
     join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");

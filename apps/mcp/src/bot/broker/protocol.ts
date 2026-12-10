@@ -89,6 +89,7 @@ export type BrokerRpcMethod =
   | "browser.currentPage"
   | "browser.newPage"
   | "browser.closePage"
+  | "browser.newContext"
   | "page.navigate"
   | "page.click"
   | "page.type"
@@ -100,6 +101,8 @@ export type BrokerRpcMethod =
   | "page.frames"
   | "page.evaluate"
   | "page.frame.evaluate"
+  | "page.share"
+  | "page.stopShare"
   | "vault.list"
   | "vault.cards"
   | "vault.login"
@@ -111,14 +114,24 @@ export type BrokerRpcMethod =
   | "vault.revoke"
   | "vault.reveal";
 
+/** Typed human-handoff status returned when owner action (OS passkey, interactive OAuth/CAPTCHA, live share) is required. */
+export interface NeedsOwnerActionStatus {
+  readonly status: "needs_owner_action";
+  readonly reason: string;
+  readonly shareUrl?: string;
+  readonly receiptId: string;
+}
+
 /** Structured per-call receipt emitted for every versioned broker RPC. */
 export interface BrokerCallReceipt {
   readonly version: 1;
   readonly callId: string;
   readonly method: BrokerRpcMethod | string;
-  readonly status: "ok" | "refused" | "aborted" | "outcome_unknown";
+  readonly status: "ok" | "refused" | "aborted" | "outcome_unknown" | "needs_owner_action";
   readonly code?: string;
   readonly message?: string;
+  readonly reason?: string;
+  readonly shareUrl?: string;
   readonly principal: { readonly agentId: string; readonly clientId: string };
   readonly contextId?: OpaqueContextId;
   readonly pageId?: OpaquePageId;
@@ -183,6 +196,14 @@ export interface OpenRequest {
   serviceUrl: string;
   format?: "compact" | "full";
   proxy?: string;
+  /** Optional validated durable profile slug (`personal`, `work`, etc.) resolved under `~/.trusty-squire/profiles/<slug>`. */
+  profile?: string;
+  /** When true, open a disposable isolated ephemeral `BrowserContext` instead of attaching to the persistent profile context. */
+  ephemeral?: boolean;
+  /** Optional idle TTL in milliseconds for disposable ephemeral sessions. */
+  ephemeralIdleTtlMs?: number;
+  /** Launch background Chrome with non-focus-stealing cross-platform flags. */
+  background?: boolean;
   /** A direct drive takes its first perception through the drive snapshot. */
   initialObservation?: "drive";
   /** This open IS the connect re-auth ceremony, and one thing follows from it:

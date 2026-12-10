@@ -169,6 +169,7 @@ function createSandboxContext(): vm.Context {
     currentPage: () => rpcCall("browser.currentPage", {}),
     newPage: (opts: Record<string, unknown> = {}) => rpcCall("browser.newPage", opts),
     closePage: (pageId: string) => rpcCall("browser.closePage", { pageId }),
+    newContext: (opts: Record<string, unknown> = {}) => rpcCall("browser.newContext", opts),
   });
 
   const pageApi = Object.freeze({
@@ -209,6 +210,8 @@ function createSandboxContext(): vm.Context {
         evaluate: (expression: string, opts: Record<string, unknown> = {}) =>
           rpcCall("page.frame.evaluate", { frame: frameRef, expression, ...opts }),
       }),
+    share: (opts: Record<string, unknown> = {}) => rpcCall("page.share", opts),
+    stopShare: (opts: Record<string, unknown> = {}) => rpcCall("page.stopShare", opts),
   });
 
   const vaultApi = Object.freeze({

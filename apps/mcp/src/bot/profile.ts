@@ -14,21 +14,31 @@ import { hostname } from "node:os";
 import { dirname, join } from "node:path";
 import {
   CHROME_PROFILE_DIR,
+  NAMED_PROFILE_SLUG_PATTERN,
   currentProfileDir,
   ensureProfileDeviceAnchor,
+  isSystemChromeDefaultProfileDir,
+  namedProfilesRootDir,
   profileDeviceAnchor,
   profileDeviceIdentity,
   profilePathIdentity,
+  resolveNamedProfileDir,
+  validateNamedProfileSlug,
 } from "./profile-path.js";
 import { loadBetterSqlite3 } from "./sqlite-native.js";
 
 export {
   CHROME_PROFILE_DIR,
+  NAMED_PROFILE_SLUG_PATTERN,
   currentProfileDir,
   ensureProfileDeviceAnchor,
+  isSystemChromeDefaultProfileDir,
+  namedProfilesRootDir,
   profileDeviceAnchor,
   profileDeviceIdentity,
   profilePathIdentity,
+  resolveNamedProfileDir,
+  validateNamedProfileSlug,
 };
 export type { ProfileDeviceAnchor } from "./profile-path.js";
 

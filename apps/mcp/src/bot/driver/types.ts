@@ -171,6 +171,8 @@ export interface ReplDriverBackend extends BrowserDriver {
   currentPage(): Promise<OpaquePageInfo>;
   newPage(opts?: { url?: string }): Promise<OpaquePageInfo>;
   closePage(page: PageHandle): Promise<void>;
+  newContext?(opts?: { ephemeral?: boolean; url?: string }): Promise<OpaquePageInfo>;
+  closeContext?(contextId: OpaqueContextId): Promise<boolean>;
   listFrames(page: PageHandle): Promise<OpaqueFrameInfo[]>;
   resolveFrameInfo(
     page: PageHandle,

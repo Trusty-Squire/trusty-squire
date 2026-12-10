@@ -126,7 +126,22 @@ async function acquireWarmBrowser(opts: StartOptions): Promise<AcquiredBrowser> 
   const generation = provisionStartGeneration();
   const custody = brokerBrowserCustody();
   if (custody !== undefined) {
-    const acquired = await custody.acquire(opts, brokerAdmissionAccount()?.accountId);
+    const acquired = await custody.acquire(
+      {
+        ...(opts.profileDir !== undefined ? { profileDir: opts.profileDir } : {}),
+        ...(opts.profile !== undefined ? { profile: opts.profile } : {}),
+        ...(opts.ephemeral === true ? { ephemeral: true } : {}),
+        ...(opts.ephemeralIdleTtlMs !== undefined
+          ? { ephemeralIdleTtlMs: opts.ephemeralIdleTtlMs }
+          : {}),
+        ...(opts.background !== undefined ? { background: opts.background } : {}),
+        ...(opts.proxyUrl !== undefined ? { proxyUrl: opts.proxyUrl } : {}),
+        ...(opts.onEphemeralReaped !== undefined
+          ? { onEphemeralReaped: opts.onEphemeralReaped }
+          : {}),
+      },
+      brokerAdmissionAccount()?.accountId,
+    );
     try {
       assertProvisionStartAdmitted(generation);
     } catch (error) {
@@ -442,6 +457,16 @@ export interface StartOptions {
   initialObservation?: "standard" | "drive";
   // The user's real Chrome profile. Operate opens this directory directly.
   profileDir?: string;
+  /** Optional validated durable profile slug (`personal`, `work`, etc.) resolved under `~/.trusty-squire/profiles/<slug>`. */
+  profile?: string;
+  /** When true, open a disposable isolated ephemeral `BrowserContext`. */
+  ephemeral?: boolean;
+  /** Optional idle TTL in milliseconds for disposable ephemeral sessions. */
+  ephemeralIdleTtlMs?: number;
+  /** Launch background Chrome with non-focus-stealing cross-platform flags. */
+  background?: boolean;
+  /** Optional hook invoked when an idle ephemeral session is reaped. */
+  onEphemeralReaped?: () => void | Promise<void>;
   proxyUrl?: string;
   // Deprecated compatibility input; ignored.
   extraAllowedHosts?: readonly string[];
@@ -585,7 +610,21 @@ export async function startProvisionSession(
   const id = randomUUID();
   const requestedFormat = opts.format ?? "full";
   let browser: BrowserController;
-  const acquired = await acquireWarmBrowser(opts);
+  let createdSession: Session | undefined;
+  const acquired = await acquireWarmBrowser({
+    ...opts,
+    ...(opts.ephemeral === true
+      ? {
+          onEphemeralReaped: async () => {
+            if (createdSession !== undefined) {
+              createdSession.closing = true;
+              deregisterProvisionSession(createdSession);
+            }
+            await opts.onEphemeralReaped?.();
+          },
+        }
+      : {}),
+  });
   browser = acquired.controller;
   try {
     assertProvisionStartAdmitted(acquired.shutdownGeneration);
@@ -609,6 +648,7 @@ export async function startProvisionSession(
     userEmail: null,
     ...(opts.api !== undefined ? { api: opts.api } : {}),
   });
+  createdSession = session;
   sessions.set(id, session);
   startSessionWatchdog(session);
   try {

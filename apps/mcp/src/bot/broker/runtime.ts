@@ -1,19 +1,334 @@
+import { randomUUID } from "node:crypto";
+import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { hostname } from "node:os";
+import { join } from "node:path";
 import { brokerAccountBindingPath } from "./account-binding.js";
 import { brokerAdmissionId } from "./admission-context.js";
-import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { BrowserController } from "../browser.js";
 import { IdentityRuntime } from "../identity-runtime.js";
 import {
-  profilePathIdentity,
+  acquireProfileOperationGuard,
   CHROME_PROFILE_DIR,
+  processBirthIdentity,
+  processBirthIdentityState,
+  PROFILE_BUSY_MESSAGE,
   ProfileBusyError,
+  profileDeviceIdentity,
+  profilePathIdentity,
+  profileProcessIdentityState,
+  readLockHolder,
+  resolveNamedProfileDir,
+  signalProfileProcess,
+  type LockHolder,
+  type ProcessIdentityState,
+  type ProcessStartTimeRead,
+  type ProfileOperationLease,
+  type ProfileProcessIdentity,
 } from "../profile.js";
-import type { BrokerBrowserCustody } from "./custody.js";
+import type {
+  BrokerAcquireOptions,
+  BrokerBrowserCustody,
+  SessionReapPinKind,
+} from "./custody.js";
 import { BrokerRefusal } from "./refusal.js";
+
+export const DEFAULT_EPHEMERAL_IDLE_TTL_MS = 10 * 60_000;
+export const PROFILE_BROKER_OWNER_FILE = ".trusty-squire-broker-owner.json";
+
+export interface ProfileBrokerOwnerMetadata {
+  version: 1;
+  host: string;
+  pid: number;
+  start_time: string;
+  chrome?: ProfileProcessIdentity;
+  updated_at: string;
+}
+
+export interface StaleProfileFenceDeps {
+  readStartTime?: (pid: number) => ProcessStartTimeRead;
+  readLockHolder?: (profileDir: string) => LockHolder | null;
+  identityState?: (identity: ProfileProcessIdentity, profileDir: string) => ProcessIdentityState;
+  kill?: (pid: number, signal: NodeJS.Signals) => unknown;
+  nowHost?: string;
+  currentPid?: number;
+}
+
+export interface StaleProfileFenceResult {
+  fencedStaleMetadata: boolean;
+  fencedStaleSingletonLock: boolean;
+  signalledOrphanChrome: boolean;
+}
+
+/**
+ * Reuse `profile.ts` process-identity verification to fence any stale broker
+ * metadata or dead Chrome lock on a durable profile before launch, while
+ * refusing with typed `profile_busy` whenever a live foreign Chrome or live
+ * competing broker owns the profile.
+ */
+export async function fenceStaleProfileOwner(
+  profileDir: string,
+  deps: StaleProfileFenceDeps = {},
+): Promise<StaleProfileFenceResult> {
+  const host = deps.nowHost ?? hostname();
+  const currentPid = deps.currentPid ?? process.pid;
+  const ownerFile = join(profileDir, PROFILE_BROKER_OWNER_FILE);
+  let fencedStaleMetadata = false;
+  let signalledOrphanChrome = false;
+
+  try {
+    const raw = await readFile(ownerFile, "utf8");
+    let parsed: ProfileBrokerOwnerMetadata | null = null;
+    try {
+      const candidate = JSON.parse(raw) as Partial<ProfileBrokerOwnerMetadata>;
+      if (
+        candidate !== null &&
+        typeof candidate === "object" &&
+        candidate.version === 1 &&
+        typeof candidate.host === "string" &&
+        typeof candidate.pid === "number" &&
+        typeof candidate.start_time === "string"
+      ) {
+        parsed = candidate as ProfileBrokerOwnerMetadata;
+      }
+    } catch {
+      parsed = null;
+    }
+
+    if (parsed === null) {
+      await rm(ownerFile, { force: true }).catch(() => undefined);
+      fencedStaleMetadata = true;
+    } else if (parsed.host !== host) {
+      throw new BrokerRefusal(
+        "profile_busy",
+        `Profile is owned by another host (${parsed.host})`,
+      );
+    } else if (parsed.pid !== currentPid) {
+      const birthState = processBirthIdentityState(
+        { pid: parsed.pid, start_time: parsed.start_time },
+        deps.readStartTime,
+      );
+      if (birthState === "matching") {
+        throw new BrokerRefusal("profile_busy", PROFILE_BUSY_MESSAGE);
+      }
+      if (birthState === "unknown") {
+        throw new BrokerRefusal(
+          "profile_busy",
+          "Cannot prove previous broker owner exited; refusing to take over profile",
+        );
+      }
+      // Confirmed stale (dead/recycled) prior broker: fence its orphaned Chrome if proven ours.
+      if (parsed.chrome !== undefined) {
+        const chromeState =
+          deps.identityState?.(parsed.chrome, profileDir) ??
+          profileProcessIdentityState(parsed.chrome, profileDir);
+        if (chromeState === "matching") {
+          signalledOrphanChrome = signalProfileProcess(
+            parsed.chrome,
+            profileDir,
+            "SIGINT",
+            deps.kill,
+          );
+        }
+      }
+      await rm(ownerFile, { force: true }).catch(() => undefined);
+      fencedStaleMetadata = true;
+    }
+  } catch (error) {
+    if (error instanceof BrokerRefusal) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
+
+  const holder = (deps.readLockHolder ?? readLockHolder)(profileDir);
+  if (holder !== null && !holder.stale) {
+    throw new BrokerRefusal("profile_busy", PROFILE_BUSY_MESSAGE);
+  }
+  const fencedStaleSingletonLock = holder !== null && holder.stale;
+
+  return {
+    fencedStaleMetadata,
+    fencedStaleSingletonLock,
+    signalledOrphanChrome,
+  };
+}
+
+export async function writeProfileBrokerOwnerMetadata(
+  profileDir: string,
+  chrome?: ProfileProcessIdentity,
+): Promise<void> {
+  const birth = processBirthIdentity(process.pid);
+  if (birth === null) return;
+  await mkdir(profileDir, { recursive: true, mode: 0o700 });
+  const payload: ProfileBrokerOwnerMetadata = {
+    version: 1,
+    host: hostname(),
+    pid: birth.pid,
+    start_time: birth.start_time,
+    ...(chrome !== undefined ? { chrome } : {}),
+    updated_at: new Date().toISOString(),
+  };
+  await writeFile(join(profileDir, PROFILE_BROKER_OWNER_FILE), JSON.stringify(payload), {
+    mode: 0o600,
+  });
+}
+
+interface EphemeralReapEntry {
+  readonly id: string;
+  readonly idleTtlMs: number;
+  lastActivityAt: number;
+  readonly ceremonyPins: Set<string>;
+  readonly sharePins: Set<string>;
+  reapDeferred: boolean;
+  reaping: boolean;
+  reaped: boolean;
+  timer: ReturnType<typeof setTimeout> | null;
+  readonly onReap: () => Promise<void>;
+}
+
+/**
+ * Deterministic ceremony- and live-share-aware idle reaper for disposable
+ * ephemeral sessions and contexts. Defers reaping whenever a ceremony pin or
+ * `page.share` pin is held, and reaps deterministically once all pins clear.
+ */
+export class EphemeralIdleReaper {
+  private readonly entries = new Map<string, EphemeralReapEntry>();
+
+  register(
+    id: string,
+    opts: { idleTtlMs?: number; onReap: () => Promise<void> },
+  ): void {
+    this.unregister(id);
+    const idleTtlMs = Math.max(1, opts.idleTtlMs ?? DEFAULT_EPHEMERAL_IDLE_TTL_MS);
+    const entry: EphemeralReapEntry = {
+      id,
+      idleTtlMs,
+      lastActivityAt: Date.now(),
+      ceremonyPins: new Set(),
+      sharePins: new Set(),
+      reapDeferred: false,
+      reaping: false,
+      reaped: false,
+      timer: null,
+      onReap: opts.onReap,
+    };
+    this.entries.set(id, entry);
+    this.schedule(entry, idleTtlMs);
+  }
+
+  private schedule(entry: EphemeralReapEntry, delayMs: number): void {
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    if (entry.reaped) return;
+    const timer = setTimeout(() => {
+      entry.timer = null;
+      void this.tryReap(entry.id);
+    }, Math.max(1, delayMs));
+    timer.unref?.();
+    entry.timer = timer;
+  }
+
+  touch(id: string): void {
+    const entry = this.entries.get(id);
+    if (entry === undefined || entry.reaped) return;
+    entry.lastActivityAt = Date.now();
+    entry.reapDeferred = false;
+    this.schedule(entry, entry.idleTtlMs);
+  }
+
+  pin(id: string, kind: SessionReapPinKind, pinId: string = randomUUID()): () => void {
+    const entry = this.entries.get(id);
+    if (entry === undefined || entry.reaped) {
+      return () => undefined;
+    }
+    const targetSet = kind === "ceremony" ? entry.ceremonyPins : entry.sharePins;
+    targetSet.add(pinId);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      targetSet.delete(pinId);
+      if (entry.reaped || entry.reaping) return;
+      if (entry.ceremonyPins.size === 0 && entry.sharePins.size === 0) {
+        const elapsed = Date.now() - entry.lastActivityAt;
+        if (entry.reapDeferred || elapsed >= entry.idleTtlMs) {
+          void this.tryReap(id);
+        } else if (entry.timer === null) {
+          this.schedule(entry, Math.max(1, entry.idleTtlMs - elapsed));
+        }
+      }
+    };
+  }
+
+  isPinned(id: string): boolean {
+    const entry = this.entries.get(id);
+    if (entry === undefined || entry.reaped) return false;
+    return entry.ceremonyPins.size > 0 || entry.sharePins.size > 0;
+  }
+
+  isDeferred(id: string): boolean {
+    return this.entries.get(id)?.reapDeferred === true;
+  }
+
+  has(id: string): boolean {
+    const entry = this.entries.get(id);
+    return entry !== undefined && !entry.reaped;
+  }
+
+  async tryReap(id: string): Promise<boolean> {
+    const entry = this.entries.get(id);
+    if (entry === undefined || entry.reaped || entry.reaping) return false;
+    if (entry.ceremonyPins.size > 0 || entry.sharePins.size > 0) {
+      entry.reapDeferred = true;
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+      return false;
+    }
+    const elapsed = Date.now() - entry.lastActivityAt;
+    if (!entry.reapDeferred && elapsed < entry.idleTtlMs) {
+      this.schedule(entry, Math.max(1, entry.idleTtlMs - elapsed));
+      return false;
+    }
+    entry.reaping = true;
+    entry.reaped = true;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    this.entries.delete(id);
+    await entry.onReap().catch(() => undefined);
+    return true;
+  }
+
+  unregister(id: string): void {
+    const entry = this.entries.get(id);
+    if (entry === undefined) return;
+    entry.reaped = true;
+    if (entry.timer !== null) {
+      clearTimeout(entry.timer);
+      entry.timer = null;
+    }
+    this.entries.delete(id);
+  }
+
+  closeAll(): void {
+    for (const entry of this.entries.values()) {
+      entry.reaped = true;
+      if (entry.timer !== null) {
+        clearTimeout(entry.timer);
+        entry.timer = null;
+      }
+    }
+    this.entries.clear();
+  }
+}
 
 interface Settings {
   profileDir: string;
   proxyUrl?: string;
+  background?: boolean;
 }
 
 /** Physical custody belongs to the broker. The otherwise-unused root controller
@@ -23,13 +338,22 @@ interface Settings {
  * from the account a call names (see bindAccount), so a broker can serve the
  * enrollment ceremony before any account exists. */
 export class BrokerRuntime implements BrokerBrowserCustody {
-  private readonly runtimeIdentity = new IdentityRuntime<BrowserController, Settings>();
+  private readonly runtimeIdentity = new IdentityRuntime<BrowserController, Settings>({
+    settingsCompatible: (live, requested) =>
+      live.profileDir === requested.profileDir &&
+      live.proxyUrl === requested.proxyUrl &&
+      (requested.background === undefined ||
+        live.background === undefined ||
+        live.background === requested.background),
+  });
   private readonly sessions = new Map<BrowserController, () => void>();
   private readonly admissionIds = new Map<BrowserController, string>();
   private readonly pendingAdmissions = new Map<string, number>();
   private readonly releases = new Map<BrowserController, Promise<void>>();
   private readonly releaseHooks = new Map<BrowserController, Set<() => Promise<void>>>();
   private readonly provenClosed = new WeakSet<BrowserController>();
+  private readonly ephemeralIds = new Map<BrowserController, string>();
+  private readonly ephemeralReaper = new EphemeralIdleReaper();
   private claimedProfile: string | undefined;
   private owner: BrowserController | undefined;
   private closing = false;
@@ -70,12 +394,14 @@ export class BrokerRuntime implements BrokerBrowserCustody {
   }
 
   async acquire(
-    options: {
-      profileDir?: string;
-      proxyUrl?: string;
-    },
+    options: BrokerAcquireOptions,
     accountId?: string,
-  ): Promise<{ browser: BrowserController; profileDir: string }> {
+  ): Promise<{
+    browser: BrowserController;
+    profileDir: string;
+    profile?: string;
+    ephemeral?: boolean;
+  }> {
     if (this.closing) throw new BrokerRefusal("maintenance", "Identity cell is draining");
     // Distinct from incompatible_runtime: that code means "not now, finish the
     // sessions pinning this identity". This is a standing configuration choice
@@ -91,9 +417,10 @@ export class BrokerRuntime implements BrokerBrowserCustody {
     if (this.browserLost()) await this.recycleLostBrowser();
     const profileDir = profilePathIdentity(options.profileDir ?? CHROME_PROFILE_DIR);
     if (accountId !== undefined) await this.bindAccount(profileDir, accountId);
-    const settings = {
+    const settings: Settings = {
       profileDir,
       ...(options.proxyUrl === undefined ? {} : { proxyUrl: options.proxyUrl }),
+      ...(options.background === undefined ? {} : { background: options.background }),
     };
     if (this.recycling || this.runtimeIdentity.requestsIncompatibleIdentity(settings)) {
       if (this.recycling)
@@ -156,14 +483,36 @@ export class BrokerRuntime implements BrokerBrowserCustody {
       let browser: BrowserController;
       try {
         if (this.closing) throw new BrokerRefusal("maintenance", "Identity cell is draining");
-        browser = await BrowserController.attachSessionPage(acquired.handle, options);
+        browser =
+          options.ephemeral === true
+            ? await BrowserController.attachEphemeralContext(acquired.handle, options)
+            : await BrowserController.attachSessionPage(acquired.handle, options);
       } catch (error) {
         acquired.releaseTabs();
         throw error;
       }
       this.sessions.set(browser, acquired.releaseTabs);
       if (admissionId !== undefined) this.admissionIds.set(browser, admissionId);
-      return { browser, profileDir };
+      if (options.ephemeral === true) {
+        const ephemeralId = `eph_${randomUUID()}`;
+        this.ephemeralIds.set(browser, ephemeralId);
+        this.ephemeralReaper.register(ephemeralId, {
+          ...(options.ephemeralIdleTtlMs !== undefined
+            ? { idleTtlMs: options.ephemeralIdleTtlMs }
+            : {}),
+          onReap: async () => {
+            this.ephemeralIds.delete(browser);
+            await this.release(browser).catch(() => undefined);
+            await options.onEphemeralReaped?.();
+          },
+        });
+      }
+      return {
+        browser,
+        profileDir,
+        ...(options.profile !== undefined ? { profile: options.profile } : {}),
+        ...(options.ephemeral === true ? { ephemeral: true } : {}),
+      };
     } catch (error) {
       // Chrome's SingletonLock refuses with a plain ProfileBusyError. Preserve
       // that cause on the wire as profile_busy.
@@ -177,6 +526,32 @@ export class BrokerRuntime implements BrokerBrowserCustody {
         else this.pendingAdmissions.set(admissionId, count);
       }
     }
+  }
+
+  pinSession(
+    browser: BrowserController,
+    kind: SessionReapPinKind,
+    pinId?: string,
+  ): () => void {
+    const ephemeralId = this.ephemeralIds.get(browser);
+    if (ephemeralId === undefined) return () => undefined;
+    return this.ephemeralReaper.pin(ephemeralId, kind, pinId);
+  }
+
+  touchSession(browser: BrowserController): void {
+    const ephemeralId = this.ephemeralIds.get(browser);
+    if (ephemeralId !== undefined) {
+      this.ephemeralReaper.touch(ephemeralId);
+    }
+  }
+
+  isSessionPinned(browser: BrowserController): boolean {
+    const ephemeralId = this.ephemeralIds.get(browser);
+    return ephemeralId !== undefined && this.ephemeralReaper.isPinned(ephemeralId);
+  }
+
+  ownsBrowser(browser: BrowserController): boolean {
+    return this.sessions.has(browser) || this.releases.has(browser) || this.provenClosed.has(browser);
   }
 
   /** The proxy the shared browser is currently live (or launching) under,
@@ -218,6 +593,8 @@ export class BrokerRuntime implements BrokerBrowserCustody {
     for (const release of [...this.sessions.values()]) release();
     this.sessions.clear();
     this.admissionIds.clear();
+    this.ephemeralIds.clear();
+    this.ephemeralReaper.closeAll();
     if (this.owner !== undefined) {
       const closed =
         (await this.owner.close().catch(() => "unknown" as const)) === "closed" ||
@@ -256,6 +633,11 @@ export class BrokerRuntime implements BrokerBrowserCustody {
   async orphan(browser: BrowserController): Promise<void> {
     const release = this.sessions.get(browser);
     if (release === undefined) return;
+    const ephemeralId = this.ephemeralIds.get(browser);
+    if (ephemeralId !== undefined) {
+      this.ephemeralReaper.unregister(ephemeralId);
+      this.ephemeralIds.delete(browser);
+    }
     this.sessions.delete(browser);
     this.admissionIds.delete(browser);
     release();
@@ -290,6 +672,11 @@ export class BrokerRuntime implements BrokerBrowserCustody {
         throw new BrokerRefusal("cleanup_unknown", "No retained closure proof for this tab family");
       for (const hook of hooks) await hook();
       return;
+    }
+    const ephemeralId = this.ephemeralIds.get(browser);
+    if (ephemeralId !== undefined) {
+      this.ephemeralReaper.unregister(ephemeralId);
+      this.ephemeralIds.delete(browser);
     }
     const state = await browser.closeOwnPagesOnly();
     if (state !== "closed") {
@@ -337,6 +724,7 @@ export class BrokerRuntime implements BrokerBrowserCustody {
     if (this.pending > 0 || this.sessions.size > 0) return false;
     const priorClosing = this.closing;
     this.closing = true;
+    this.ephemeralReaper.closeAll();
     if (
       this.owner !== undefined &&
       (await this.owner.close().catch(() => "unknown")) !== "closed"
@@ -348,6 +736,326 @@ export class BrokerRuntime implements BrokerBrowserCustody {
     }
     this.owner = undefined;
     this.runtimeIdentity.forgetAfterShutdown();
+    return true;
+  }
+}
+
+export interface MultiProfileBrokerCustodyOptions {
+  /** Default physical profile directory when `profile` is omitted (defaults to `CHROME_PROFILE_DIR`). */
+  defaultProfileDir?: string;
+  /** Optional root directory for named durable profiles (defaults to `~/.trusty-squire/profiles`). */
+  profilesRootDir?: string;
+  /** Physical profile paths whose exclusive OS SQLite lease is already held by the daemon process. */
+  preAcquiredProfiles?: readonly string[];
+  /** Optional default idle TTL in ms for ephemeral sessions. */
+  defaultEphemeralIdleTtlMs?: number;
+  /** Optional custom factory for per-profile runtime cells (used in unit tests). */
+  createRuntime?: (profileDir: string) => BrokerRuntime;
+  /** Optional custom OS lease acquirer (defaults to `acquireProfileOperationGuard`). */
+  acquireProfileLease?: (profileDir: string) => ProfileOperationLease;
+  /** Optional stale-owner fencer (defaults to `fenceStaleProfileOwner`). */
+  fenceStaleOwner?: (profileDir: string) => Promise<StaleProfileFenceResult>;
+}
+
+interface ProfileCell {
+  readonly key: string;
+  readonly profileDir: string;
+  readonly profileName?: string;
+  readonly runtime: BrokerRuntime;
+  readonly preAcquired: boolean;
+  lease: ProfileOperationLease | null;
+  prepared: boolean;
+  preparePromise: Promise<void> | null;
+}
+
+/**
+ * Multi-profile broker custody coordinator managing isolated per-profile
+ * `BrokerRuntime` cells keyed by canonical `profileDeviceIdentity`.
+ *
+ * - Default profile (omitted `profile`, `ephemeral !== true`) routes to
+ *   `defaultProfileDir` (`CHROME_PROFILE_DIR`) for 100% `1.2.xx` compatibility.
+ * - Named durable profiles (`profile: "work"`, `"personal"`, ...) resolve under
+ *   `~/.trusty-squire/profiles/<slug>`, each with its own `--user-data-dir`,
+ *   exclusive OS SQLite lease, stale-broker fencing, and coalesced startup.
+ * - Ephemeral sessions (`ephemeral: true`) attach a disposable isolated
+ *   `BrowserContext` with ceremony/share-aware idle reaping.
+ */
+export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
+  private readonly defaultProfileDir: string;
+  private readonly profilesRootDir?: string;
+  private readonly preAcquiredKeys = new Set<string>();
+  private readonly defaultEphemeralIdleTtlMs?: number;
+  private readonly createRuntime: (profileDir: string) => BrokerRuntime;
+  private readonly acquireProfileLease: (profileDir: string) => ProfileOperationLease;
+  private readonly fenceStaleOwner: (profileDir: string) => Promise<StaleProfileFenceResult>;
+  private readonly cells = new Map<string, ProfileCell>();
+  private readonly browserCells = new Map<BrowserController, ProfileCell>();
+  private closing = false;
+
+  constructor(options: MultiProfileBrokerCustodyOptions = {}) {
+    this.defaultProfileDir = profilePathIdentity(options.defaultProfileDir ?? CHROME_PROFILE_DIR);
+    if (options.profilesRootDir !== undefined) {
+      this.profilesRootDir = options.profilesRootDir;
+    }
+    for (const dir of options.preAcquiredProfiles ?? []) {
+      this.preAcquiredKeys.add(profileDeviceIdentity(dir));
+    }
+    if (options.defaultEphemeralIdleTtlMs !== undefined) {
+      this.defaultEphemeralIdleTtlMs = options.defaultEphemeralIdleTtlMs;
+    }
+    this.createRuntime = options.createRuntime ?? (() => new BrokerRuntime());
+    this.acquireProfileLease = options.acquireProfileLease ?? acquireProfileOperationGuard;
+    this.fenceStaleOwner = options.fenceStaleOwner ?? ((dir) => fenceStaleProfileOwner(dir));
+    // Pre-create the default cell so `status`, `claimProfile`, and `liveProxyUrl`
+    // behave identically to a single-profile `BrokerRuntime`.
+    const defaultCell = this.getOrCreateCell(this.defaultProfileDir);
+    defaultCell.runtime.claimProfile(this.defaultProfileDir);
+  }
+
+  claimProfile(profileDir = this.defaultProfileDir): void {
+    const resolved = profilePathIdentity(profileDir);
+    const cell = this.getOrCreateCell(resolved);
+    cell.runtime.claimProfile(resolved);
+  }
+
+  private resolveTargetProfile(options: BrokerAcquireOptions): {
+    profileDir: string;
+    profileName?: string;
+  } {
+    if (options.profile !== undefined && options.ephemeral === true) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "Cannot combine named durable profile with ephemeral: true",
+      );
+    }
+    if (options.profile !== undefined) {
+      const dir = resolveNamedProfileDir(
+        options.profile,
+        this.profilesRootDir !== undefined ? { profilesRootDir: this.profilesRootDir } : undefined,
+      );
+      return { profileDir: profilePathIdentity(dir), profileName: options.profile };
+    }
+    const dir = profilePathIdentity(options.profileDir ?? this.defaultProfileDir);
+    return { profileDir: dir };
+  }
+
+  private getOrCreateCell(profileDir: string, profileName?: string): ProfileCell {
+    const key = profileDeviceIdentity(profileDir);
+    const existing = this.cells.get(key);
+    if (existing !== undefined) return existing;
+    const preAcquired = this.preAcquiredKeys.has(key);
+    const runtime = this.createRuntime(profileDir);
+    const cell: ProfileCell = {
+      key,
+      profileDir,
+      ...(profileName !== undefined ? { profileName } : {}),
+      runtime,
+      preAcquired,
+      lease: null,
+      prepared: preAcquired,
+      preparePromise: null,
+    };
+    this.cells.set(key, cell);
+    return cell;
+  }
+
+  private async ensureCellPrepared(cell: ProfileCell): Promise<void> {
+    if (cell.prepared) return;
+    if (cell.preparePromise !== null) {
+      return await cell.preparePromise;
+    }
+    let preparing: Promise<void> | null = null;
+    preparing = (async () => {
+      let acquiredLease: ProfileOperationLease | null = null;
+      try {
+        if (!cell.preAcquired && cell.lease === null) {
+          try {
+            acquiredLease = this.acquireProfileLease(cell.profileDir);
+          } catch (error) {
+            if (error instanceof ProfileBusyError) {
+              throw new BrokerRefusal("profile_busy", error.message);
+            }
+            throw error;
+          }
+          cell.lease = acquiredLease;
+        }
+        await this.fenceStaleOwner(cell.profileDir);
+        await writeProfileBrokerOwnerMetadata(cell.profileDir).catch(() => undefined);
+        cell.runtime.claimProfile(cell.profileDir);
+        cell.prepared = true;
+      } catch (error) {
+        if (acquiredLease !== null) {
+          try {
+            acquiredLease.release();
+          } catch {
+            // Best effort release on failed preparation.
+          }
+          if (cell.lease === acquiredLease) cell.lease = null;
+        }
+        throw error;
+      } finally {
+        if (cell.preparePromise === preparing) {
+          cell.preparePromise = null;
+        }
+      }
+    })();
+    cell.preparePromise = preparing;
+    await preparing;
+  }
+
+  async acquire(
+    options: BrokerAcquireOptions,
+    accountId?: string,
+  ): Promise<{
+    browser: BrowserController;
+    profileDir: string;
+    profile?: string;
+    ephemeral?: boolean;
+  }> {
+    if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
+    const { profileDir, profileName } = this.resolveTargetProfile(options);
+    const cell = this.getOrCreateCell(profileDir, profileName);
+    await this.ensureCellPrepared(cell);
+    const acquired = await cell.runtime.acquire(
+      {
+        ...options,
+        profileDir,
+        ...(options.ephemeral === true &&
+        options.ephemeralIdleTtlMs === undefined &&
+        this.defaultEphemeralIdleTtlMs !== undefined
+          ? { ephemeralIdleTtlMs: this.defaultEphemeralIdleTtlMs }
+          : {}),
+      },
+      accountId,
+    );
+    this.browserCells.set(acquired.browser, cell);
+    return {
+      ...acquired,
+      ...(profileName !== undefined ? { profile: profileName } : {}),
+    };
+  }
+
+  liveProxyUrl(profileDir?: string): string | undefined {
+    const key = profileDeviceIdentity(profilePathIdentity(profileDir ?? this.defaultProfileDir));
+    return this.cells.get(key)?.runtime.liveProxyUrl();
+  }
+
+  pinSession(
+    browser: BrowserController,
+    kind: SessionReapPinKind,
+    pinId?: string,
+  ): () => void {
+    const cell = this.browserCells.get(browser);
+    if (cell === undefined) return () => undefined;
+    return cell.runtime.pinSession(browser, kind, pinId);
+  }
+
+  touchSession(browser: BrowserController): void {
+    this.browserCells.get(browser)?.runtime.touchSession(browser);
+  }
+
+  isSessionPinned(browser: BrowserController): boolean {
+    return this.browserCells.get(browser)?.runtime.isSessionPinned(browser) ?? false;
+  }
+
+  async cleanupAdmission(sessionId: string): Promise<boolean> {
+    const results = await Promise.all(
+      [...this.cells.values()].map(async (cell) => await cell.runtime.cleanupAdmission(sessionId)),
+    );
+    return results.every(Boolean);
+  }
+
+  async orphanAdmission(sessionId: string): Promise<void> {
+    await Promise.all(
+      [...this.cells.values()].map(async (cell) => await cell.runtime.orphanAdmission(sessionId)),
+    );
+  }
+
+  async orphan(browser: BrowserController): Promise<void> {
+    const cell = this.browserCells.get(browser);
+    if (cell !== undefined) {
+      await cell.runtime.orphan(browser);
+      this.browserCells.delete(browser);
+      return;
+    }
+    for (const candidate of this.cells.values()) {
+      if (candidate.runtime.ownsBrowser(browser)) {
+        await candidate.runtime.orphan(browser);
+        return;
+      }
+    }
+  }
+
+  async release(browser: BrowserController, beforeRelease?: () => Promise<void>): Promise<void> {
+    const cell =
+      this.browserCells.get(browser) ??
+      [...this.cells.values()].find((candidate) => candidate.runtime.ownsBrowser(browser));
+    if (cell === undefined) {
+      if (beforeRelease !== undefined) {
+        throw new BrokerRefusal("cleanup_unknown", "No retained closure proof for this tab family");
+      }
+      return;
+    }
+    await cell.runtime.release(browser, beforeRelease);
+    this.browserCells.delete(browser);
+  }
+
+  custodyStatus(): { draining: boolean; ownsLiveBrowser: boolean } {
+    const defaultKey = profileDeviceIdentity(this.defaultProfileDir);
+    const defaultCell = this.cells.get(defaultKey);
+    const defaultStatus = defaultCell?.runtime.custodyStatus() ?? {
+      draining: this.closing,
+      ownsLiveBrowser: false,
+    };
+    const anyLive = [...this.cells.values()].some(
+      (cell) => cell.runtime.custodyStatus().ownsLiveBrowser,
+    );
+    return {
+      draining: this.closing || defaultStatus.draining,
+      ownsLiveBrowser: defaultStatus.ownsLiveBrowser || anyLive,
+    };
+  }
+
+  activeSessionCount(): number {
+    let total = 0;
+    for (const cell of this.cells.values()) {
+      total += cell.runtime.activeSessionCount();
+    }
+    return total;
+  }
+
+  activeProfiles(): string[] {
+    return [...this.cells.values()].map((cell) => cell.profileDir);
+  }
+
+  async close(): Promise<boolean> {
+    if (this.activeSessionCount() > 0) return false;
+    const priorClosing = this.closing;
+    this.closing = true;
+    let allClosed = true;
+    for (const cell of this.cells.values()) {
+      const closed = await cell.runtime.close();
+      if (!closed) {
+        allClosed = false;
+        continue;
+      }
+      if (cell.lease !== null) {
+        try {
+          cell.lease.release();
+        } catch {
+          // Best-effort lease release on shutdown.
+        }
+        cell.lease = null;
+        cell.prepared = cell.preAcquired;
+      }
+      await rm(join(cell.profileDir, PROFILE_BROKER_OWNER_FILE), { force: true }).catch(
+        () => undefined,
+      );
+    }
+    if (!allClosed) {
+      this.closing = priorClosing;
+      return false;
+    }
     return true;
   }
 }
