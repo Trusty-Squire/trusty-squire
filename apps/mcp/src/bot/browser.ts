@@ -1155,7 +1155,8 @@ export class BrowserController implements BrowserDriver {
   /**
    * Surface the active browser tab (and restore a minimized/offscreen headed
    * Chrome window via CDP `Browser.setWindowBounds`) for owner handback such
-   * as native OS passkey or OAuth prompts.
+   * as native OS passkey or OAuth prompts. Reports `focused: true` ONLY when
+   * both tab activation and headed onscreen normal window bounds are verified.
    */
   async bringToForeground(
     targetPage?: Page,
@@ -1165,13 +1166,17 @@ export class BrowserController implements BrowserDriver {
     if (page === null || page.isClosed()) {
       return { focused: false, mode };
     }
-    await page.bringToFront().catch(() => undefined);
+    try {
+      await page.bringToFront();
+    } catch {
+      return { focused: false, mode };
+    }
     if (mode !== "headed") {
       return { focused: false, mode };
     }
     const browser = page.context().browser() ?? this.processOwner.browser;
     if (browser === null) {
-      return { focused: true, mode };
+      return { focused: false, mode };
     }
     let targetCdp: Awaited<ReturnType<BrowserContext["newCDPSession"]>> | null = null;
     let browserCdp: Awaited<ReturnType<NonNullable<typeof browser>["newBrowserCDPSession"]>> | null =
@@ -1198,9 +1203,15 @@ export class BrowserController implements BrowserDriver {
           bounds: { windowState: "normal", left: 80, top: 80 },
         });
       }
-      return { focused: true, mode };
+      const verified = (await browserCdp.send("Browser.getWindowBounds", { windowId })).bounds;
+      const isNormal =
+        verified.windowState === undefined || verified.windowState === "normal";
+      const isOnscreen =
+        (typeof verified.left !== "number" || verified.left >= -10_000) &&
+        (typeof verified.top !== "number" || verified.top >= -10_000);
+      return { focused: isNormal && isOnscreen, mode };
     } catch {
-      return { focused: true, mode };
+      return { focused: false, mode };
     } finally {
       await browserCdp?.detach().catch(() => undefined);
       await targetCdp?.detach().catch(() => undefined);

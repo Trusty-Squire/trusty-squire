@@ -549,6 +549,13 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(startedModes).toEqual([false, true]);
     expect(attachSpy).toHaveBeenCalledTimes(2);
 
+    // 4. While background Chrome is live, an omitted-background open (legacy client or connect ceremony)
+    //    shares the live background Chrome instead of hitting `incompatible_runtime`.
+    const sharedLegacy = await custody.acquire({ profileDir: defaultDir });
+    expect(attachSpy).toHaveBeenCalledTimes(3);
+    expect(startedModes).toEqual([false, true]);
+
+    await custody.release(sharedLegacy.browser);
     await custody.release(bg.browser);
     expect(await custody.close()).toBe(true);
   });
@@ -1057,6 +1064,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     const ephPage = asOpaquePageId("page_arb_eph");
     let ephClosed = false;
     let clicked = false;
+    let pageClosed = false;
     let foregroundRequested = false;
 
     const pages = [
@@ -1070,7 +1078,9 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       listPages: async () => [...pages],
       currentPage: async () => pages[0]!,
       newPage: async () => pages[0]!,
-      closePage: async () => undefined,
+      closePage: async () => {
+        pageClosed = true;
+      },
       newContext: async ({ url } = {}) => {
         ephClosed = false;
         const created = {
@@ -1108,18 +1118,32 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     };
 
     const journal = new CeremonyJournal(join(root, "approval-ttl.wal.sqlite"));
+    const approvalGate: {
+      resolve?: (value: {
+        approved: false;
+        pending: true;
+        approvalId: string;
+        approvalUrl: string;
+      }) => void;
+    } = {};
     const vault: ReplVaultProvider = {
       list: async () => [],
       cards: async () => [],
       resolveLoginSecret: async () => null,
       resolveOtpSecret: async () => null,
       resolveCardSecret: async () => null,
-      requestApproval: async (req) => ({
-        approved: false,
-        pending: true,
-        approvalId: req.approvalId,
-        approvalUrl: "https://approve.test/a1",
-      }),
+      requestApproval: async (req) =>
+        await new Promise((resolve) => {
+          approvalGate.resolve = resolve;
+          if (req.approvalId !== "appr_slow_first") {
+            resolve({
+              approved: false,
+              pending: true,
+              approvalId: req.approvalId,
+              approvalUrl: "https://approve.test/a1",
+            });
+          }
+        }),
     };
 
     let releaseHumanControl!: () => void;
@@ -1183,11 +1207,15 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       });
       await bridge.dispatch("c_fg_stop", "page.stopShare", {});
 
-      // 2. While human has control, `page.click` yields until human releases control, while `page.observe` proceeds.
+      // 2. While human has control, BOTH `page.click` and `browser.closePage` yield until human releases control,
+      //    while read-only `page.observe` proceeds.
       const clickPromise = bridge.dispatch("c_click", "page.click", {
         contextId: ctx1,
         pageId: page1,
         target: { kind: "selector", selector: "#buy" },
+      });
+      const closePagePromise = bridge.dispatch("c_close_page", "browser.closePage", {
+        pageId: page1,
       });
       const obsRes = await bridge.dispatch("c_obs", "page.observe", {
         contextId: ctx1,
@@ -1195,24 +1223,38 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       });
       expect(obsRes.ok).toBe(true);
       expect(clicked).toBe(false);
+      expect(pageClosed).toBe(false);
       releaseHumanControl();
       expect((await clickPromise).ok).toBe(true);
+      expect((await closePagePromise).ok).toBe(true);
       expect(clicked).toBe(true);
+      expect(pageClosed).toBe(true);
 
-      // 3. Abandoned pending approval pin protects ephemeral context up to TTL, then expires so reaper reaps.
+      // 3. Slow first `vault.grant` approval MUST pin BEFORE `requestApproval` resolves,
+      //    then transfer to the bounded pending-approval pin which expires when abandoned.
       await bridge.dispatch("c_eph_appr", "browser.newContext", {
         ephemeral: true,
         url: "https://shop.example/eph",
       });
-      const pending = await bridge.dispatch("c_grant_pending", "vault.grant", {
+      const pendingPromise = bridge.dispatch("c_grant_pending", "vault.grant", {
         contextId: ephCtx,
         pageId: ephPage,
         docGen: 1,
         kind: "payment",
         topOrigin: "https://shop.example",
         recipientFrameOrigin: "https://shop.example",
-        approvalId: "appr_abandoned_1",
+        approvalId: "appr_slow_first",
       });
+      // Advance WELL past ephemeral idle TTL (200ms) BEFORE the first approval reply arrives!
+      await vi.advanceTimersByTimeAsync(400);
+      expect(ephClosed).toBe(false);
+      approvalGate.resolve?.({
+        approved: false,
+        pending: true,
+        approvalId: "appr_slow_first",
+        approvalUrl: "https://approve.test/slow",
+      });
+      const pending = await pendingPromise;
       expect(pending.ok).toBe(true);
       await vi.advanceTimersByTimeAsync(350);
       expect(ephClosed).toBe(false);
@@ -1223,6 +1265,110 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     } finally {
       bridge.close("test_done");
       journal.close();
+    }
+  });
+
+  it("reports bringToForeground focused: true only when tab activation and headed onscreen window bounds are verified, and cleans up sessionless vault bridges", async () => {
+    // 1. Verify real `BrowserController.bringToForeground` behavior across headed success, CDP failure, and headless mode.
+    const makeController = (opts: {
+      mode: "headed" | "headless";
+      bringToFrontThrows?: boolean;
+      setBoundsThrows?: boolean;
+      verifiedBounds?: { windowState?: string; left?: number; top?: number };
+    }) => {
+      const controller = new BrowserController({ humanize: false });
+      (controller as unknown as { processOwner: { launchMode: string; browser: unknown } }).processOwner = {
+        launchMode: opts.mode,
+        browser: {
+          newBrowserCDPSession: async () => ({
+            send: async (method: string) => {
+              if (method === "Browser.getWindowForTarget") {
+                return { windowId: 7, bounds: { windowState: "minimized", left: -32000, top: -32000 } };
+              }
+              if (method === "Browser.setWindowBounds") {
+                if (opts.setBoundsThrows) throw new Error("window bounds failed");
+                return {};
+              }
+              if (method === "Browser.getWindowBounds") {
+                return {
+                  bounds: opts.verifiedBounds ?? { windowState: "normal", left: 80, top: 80 },
+                };
+              }
+              return {};
+            },
+            detach: async () => undefined,
+          }),
+        },
+      };
+      const fakePage = {
+        isClosed: () => false,
+        bringToFront: async () => {
+          if (opts.bringToFrontThrows) throw new Error("bringToFront failed");
+        },
+        context: () => ({
+          browser: () =>
+            (controller as unknown as { processOwner: { browser: unknown } }).processOwner.browser,
+          newCDPSession: async () => ({
+            send: async () => ({ targetInfo: { targetId: "tgt_1" } }),
+            detach: async () => undefined,
+          }),
+        }),
+      };
+      return { controller, fakePage: fakePage as never };
+    };
+
+    const okHeaded = makeController({ mode: "headed" });
+    expect(await okHeaded.controller.bringToForeground(okHeaded.fakePage)).toEqual({
+      focused: true,
+      mode: "headed",
+    });
+
+    const failedTab = makeController({ mode: "headed", bringToFrontThrows: true });
+    expect(await failedTab.controller.bringToForeground(failedTab.fakePage)).toEqual({
+      focused: false,
+      mode: "headed",
+    });
+
+    const failedWindow = makeController({ mode: "headed", setBoundsThrows: true });
+    expect(await failedWindow.controller.bringToForeground(failedWindow.fakePage)).toEqual({
+      focused: false,
+      mode: "headed",
+    });
+
+    const stillMinimized = makeController({
+      mode: "headed",
+      verifiedBounds: { windowState: "minimized", left: 80, top: 80 },
+    });
+    expect(await stillMinimized.controller.bringToForeground(stillMinimized.fakePage)).toEqual({
+      focused: false,
+      mode: "headed",
+    });
+
+    const headless = makeController({ mode: "headless" });
+    expect(await headless.controller.bringToForeground(headless.fakePage)).toEqual({
+      focused: false,
+      mode: "headless",
+    });
+
+    // 2. Repeated one-shot sessionless vault RPCs must NOT leak producer silencers on CeremonyGate.
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.m2.test" });
+    const principal = { agentId: "agent_sl", clientId: "client_sl" };
+    const silencersSet = (
+      broker.authority.ceremonyGate as unknown as { silencers: Set<unknown> }
+    ).silencers;
+    const before = silencersSet.size;
+    try {
+      for (let i = 0; i < 5; i += 1) {
+        const res = await broker.rpc(
+          principal,
+          { rpcVersion: 1, method: "vault.list", params: {} },
+          `req_sl_${i}`,
+        );
+        expect(res.ok).toBe(true);
+      }
+      expect(silencersSet.size).toBe(before);
+    } finally {
+      await broker.shutdown();
     }
   });
 

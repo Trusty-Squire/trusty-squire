@@ -1193,19 +1193,24 @@ export class OperatorBroker implements BrokerTransportPort {
           ? { journal: this.authority.ceremonyJournal }
           : {}),
       });
-      const dispatched = await bridge.dispatch(
-        requestId,
-        input.method,
-        input.params,
-        requestSignal,
-      );
-      return {
-        rpcVersion: 1,
-        ok: dispatched.ok,
-        ...(dispatched.ok ? { result: dispatched.result } : {}),
-        ...(dispatched.error !== undefined ? { error: dispatched.error } : {}),
-        receipt: dispatched.receipt,
-      };
+      try {
+        const dispatched = await bridge.dispatch(
+          requestId,
+          input.method,
+          input.params,
+          requestSignal,
+        );
+        return {
+          rpcVersion: 1,
+          ok: dispatched.ok,
+          ...(dispatched.ok ? { result: dispatched.result } : {}),
+          ...(dispatched.error !== undefined ? { error: dispatched.error } : {}),
+          receipt: dispatched.receipt,
+        };
+      } finally {
+        bridge.close("sessionless_rpc_complete");
+        defaultVault.cleanup();
+      }
     }
     const entry = this.replBridges.get(input.sessionId);
     if (

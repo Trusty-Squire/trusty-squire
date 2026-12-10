@@ -405,8 +405,14 @@ interface Settings {
   background?: boolean;
 }
 
-function effectiveLaunchMode(settings: Settings): "background" | "headed" {
-  return settings.background === true ? "background" : "headed";
+function launchModeCompatible(live: Settings, requested: Settings): boolean {
+  // An explicit background request must never attach to a headed Chrome window.
+  if (requested.background === true) return live.background === true;
+  // An explicit headed request requires a headed Chrome window.
+  if (requested.background === false) return live.background !== true;
+  // Omitted `background` (legacy client or identity-neutral connect ceremony)
+  // shares whichever launch mode is already live on the profile.
+  return true;
 }
 
 export interface BrokerRuntimeOptions {
@@ -428,7 +434,7 @@ export class BrokerRuntime implements BrokerBrowserCustody {
     settingsCompatible: (live, requested) =>
       live.profileDir === requested.profileDir &&
       live.proxyUrl === requested.proxyUrl &&
-      effectiveLaunchMode(live) === effectiveLaunchMode(requested),
+      launchModeCompatible(live, requested),
   });
   private readonly sessions = new Map<BrowserController, () => void>();
   private readonly admissionIds = new Map<BrowserController, string>();

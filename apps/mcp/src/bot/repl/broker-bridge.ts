@@ -812,27 +812,31 @@ export class ReplBrokerBridge {
     }
     // End any active viewer stream and release share pins the instant an
     // exclusive ceremony begins, so no already-open viewer can observe secret
-    // fill or send input during a ceremony.
-    this.unregisterCeremonySilencer = this.authority.ceremonyGate.registerProducerSilencer({
-      onSilence: () => {
-        if (this.shareActive || this.activeSharePins.size > 0) {
-          this.shareActive = false;
-          const stopOp = Promise.resolve(this.liveShare?.stopShare())
-            .then(
-              () => undefined,
-              () => undefined,
-            )
-            .finally(() => {
-              if (this.activeShareStopPromise === stopOp) {
-                this.activeShareStopPromise = null;
+    // fill or send input during a ceremony. Skip registration on sessionless
+    // vault bridges that have no liveShare provider.
+    this.unregisterCeremonySilencer =
+      this.liveShare !== undefined
+        ? this.authority.ceremonyGate.registerProducerSilencer({
+            onSilence: () => {
+              if (this.shareActive || this.activeSharePins.size > 0) {
+                this.shareActive = false;
+                const stopOp = Promise.resolve(this.liveShare?.stopShare())
+                  .then(
+                    () => undefined,
+                    () => undefined,
+                  )
+                  .finally(() => {
+                    if (this.activeShareStopPromise === stopOp) {
+                      this.activeShareStopPromise = null;
+                    }
+                  });
+                this.activeShareStopPromise = stopOp;
+                this.releaseAllSharePins();
               }
-            });
-          this.activeShareStopPromise = stopOp;
-          this.releaseAllSharePins();
-        }
-      },
-      onResume: () => undefined,
-    });
+            },
+            onResume: () => undefined,
+          })
+        : () => undefined;
   }
 
   private pinAll(
@@ -1413,7 +1417,10 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              await this.driver.closePage(handle);
+              await this.runAgentBrowserAction(
+                () => this.driver.closePage(handle),
+                signal,
+              );
               const remainingInContext = (await this.driver.listPages()).some(
                 (p) => p.handle.contextId === handle.contextId,
               );
@@ -2745,67 +2752,15 @@ export class ReplBrokerBridge {
           }
           const requestedApprovalId = parsed.approvalId ?? `appr_${randomUUID()}`;
           receiptApprovalId = requestedApprovalId;
-          const decision = await this.vault.requestApproval({
-            approvalId: requestedApprovalId,
-            explicitApprovalId: parsed.approvalId !== undefined,
-            kind: parsed.kind,
-            principal: { ...this.principal },
-            contextId: handle.contextId,
-            pageId: handle.pageId,
-            docGen: handle.docGen,
-            topOrigin: parsed.topOrigin,
-            recipientFrameOrigin: parsed.recipientFrameOrigin,
-            ...(parsed.frameId !== undefined ? { frameId: parsed.frameId } : {}),
-            ...(parsed.frameDocGen !== undefined
-              ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
-              : {}),
-            ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
-            signal: callSignal,
-          });
-          this.assertNotFenced(callSignal);
-          if (!decision.approved) {
-            if (decision.pending === true) {
-              const pendingId = decision.approvalId ?? requestedApprovalId;
-              receiptApprovalId = pendingId;
-              this.holdPendingApprovalPin(pendingId, handle.contextId);
-              const pendingResult = {
-                approved: false,
-                status: "approval_pending",
-                approvalId: pendingId,
-                ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
-                ...(decision.message !== undefined ? { message: decision.message } : {}),
-              };
-              const scrubbedPending = this.authority.ceremonyGate.scrubValue(pendingResult);
-              const receipt = recordReceipt("ok", {
-                code: "approval_pending",
-                ...(decision.message !== undefined ? { message: decision.message } : {}),
-              });
-              return { ok: true, result: scrubbedPending, receipt };
-            }
-            this.releasePendingApprovalPin(requestedApprovalId);
-            if (decision.approvalId !== undefined) {
-              this.releasePendingApprovalPin(decision.approvalId);
-            }
-            throw new BrokerRefusal(
-              decision.code ?? "approval_denied",
-              decision.message ?? "Approval request denied by broker authority",
-            );
-          }
-          const approvalId = decision.approvalId ?? requestedApprovalId;
-          this.releasePendingApprovalPin(requestedApprovalId);
-          this.releasePendingApprovalPin(approvalId);
-          receiptApprovalId = approvalId;
-          const detailWithTerms =
-            decision.checkoutTerms !== undefined
-              ? { ...(parsed.detail ?? {}), signedCheckoutTerms: decision.checkoutTerms }
-              : parsed.detail;
-          const rec = this.journal.recordApproval({
-            approvalId,
-            kind: parsed.kind,
-            authorizedBy: "broker_authority",
-            binding: {
-              principal: this.principal,
-              accountId: this.currentAccountId(),
+          // Pin BEFORE `requestApproval` starts so a slow first approval call
+          // cannot be reaped mid-flight by an ephemeral idle TTL.
+          const unpinInFlightGrant = this.pinAll("ceremony", handle.contextId, `grant:${callId}`);
+          try {
+            const decision = await this.vault.requestApproval({
+              approvalId: requestedApprovalId,
+              explicitApprovalId: parsed.approvalId !== undefined,
+              kind: parsed.kind,
+              principal: { ...this.principal },
               contextId: handle.contextId,
               pageId: handle.pageId,
               docGen: handle.docGen,
@@ -2815,22 +2770,85 @@ export class ReplBrokerBridge {
               ...(parsed.frameDocGen !== undefined
                 ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
                 : {}),
-            },
-            ...(detailWithTerms !== undefined ? { detail: detailWithTerms } : {}),
-          });
-          this.recordedApprovalIds.add(rec.approvalId);
-          result = {
-            approved: true,
-            approvalId: rec.approvalId,
-            status: rec.status,
-            topOrigin: rec.topOrigin,
-            recipientFrameOrigin: rec.recipientFrameOrigin,
-            ...(rec.frameId !== null ? { frameId: rec.frameId } : {}),
-            ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
-            ...(decision.checkoutTerms !== undefined
-              ? { checkoutTerms: decision.checkoutTerms }
-              : {}),
-          };
+              ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
+              signal: callSignal,
+            });
+            this.assertNotFenced(callSignal);
+            if (!decision.approved) {
+              if (decision.pending === true) {
+                const pendingId = decision.approvalId ?? requestedApprovalId;
+                receiptApprovalId = pendingId;
+                // Transfer custody from the in-flight pin to the bounded pending
+                // approval pin BEFORE `finally` releases `unpinInFlightGrant`.
+                this.holdPendingApprovalPin(pendingId, handle.contextId);
+                const pendingResult = {
+                  approved: false,
+                  status: "approval_pending",
+                  approvalId: pendingId,
+                  ...(decision.approvalUrl !== undefined
+                    ? { approvalUrl: decision.approvalUrl }
+                    : {}),
+                  ...(decision.message !== undefined ? { message: decision.message } : {}),
+                };
+                const scrubbedPending = this.authority.ceremonyGate.scrubValue(pendingResult);
+                const receipt = recordReceipt("ok", {
+                  code: "approval_pending",
+                  ...(decision.message !== undefined ? { message: decision.message } : {}),
+                });
+                return { ok: true, result: scrubbedPending, receipt };
+              }
+              this.releasePendingApprovalPin(requestedApprovalId);
+              if (decision.approvalId !== undefined) {
+                this.releasePendingApprovalPin(decision.approvalId);
+              }
+              throw new BrokerRefusal(
+                decision.code ?? "approval_denied",
+                decision.message ?? "Approval request denied by broker authority",
+              );
+            }
+            const approvalId = decision.approvalId ?? requestedApprovalId;
+            this.releasePendingApprovalPin(requestedApprovalId);
+            this.releasePendingApprovalPin(approvalId);
+            receiptApprovalId = approvalId;
+            const detailWithTerms =
+              decision.checkoutTerms !== undefined
+                ? { ...(parsed.detail ?? {}), signedCheckoutTerms: decision.checkoutTerms }
+                : parsed.detail;
+            const rec = this.journal.recordApproval({
+              approvalId,
+              kind: parsed.kind,
+              authorizedBy: "broker_authority",
+              binding: {
+                principal: this.principal,
+                accountId: this.currentAccountId(),
+                contextId: handle.contextId,
+                pageId: handle.pageId,
+                docGen: handle.docGen,
+                topOrigin: parsed.topOrigin,
+                recipientFrameOrigin: parsed.recipientFrameOrigin,
+                ...(parsed.frameId !== undefined ? { frameId: parsed.frameId } : {}),
+                ...(parsed.frameDocGen !== undefined
+                  ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
+                  : {}),
+              },
+              ...(detailWithTerms !== undefined ? { detail: detailWithTerms } : {}),
+            });
+            this.recordedApprovalIds.add(rec.approvalId);
+            result = {
+              approved: true,
+              approvalId: rec.approvalId,
+              status: rec.status,
+              topOrigin: rec.topOrigin,
+              recipientFrameOrigin: rec.recipientFrameOrigin,
+              ...(rec.frameId !== null ? { frameId: rec.frameId } : {}),
+              ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
+              ...(decision.checkoutTerms !== undefined
+                ? { checkoutTerms: decision.checkoutTerms }
+                : {}),
+            };
+          } finally {
+            unpinInFlightGrant();
+          }
           break;
         }
 
