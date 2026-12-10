@@ -42,8 +42,11 @@ export interface ReplCliIo {
 interface ParsedReplArgs {
   code?: string;
   sessionId?: string;
+  resumeToken?: string;
   url?: string;
   timeoutMs?: number;
+  close: boolean;
+  keepOpen: boolean;
   json: boolean;
   socketPath?: string;
   help: boolean;
@@ -99,13 +102,17 @@ function parseHeaderArg(raw: string): [string, string] {
 }
 
 export function parseReplArgs(args: readonly string[]): ParsedReplArgs {
-  const out: ParsedReplArgs = { json: false, help: false };
+  const out: ParsedReplArgs = { close: false, keepOpen: false, json: false, help: false };
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
     if (arg === "-h" || arg === "--help") {
       out.help = true;
     } else if (arg === "--json") {
       out.json = true;
+    } else if (arg === "--close") {
+      out.close = true;
+    } else if (arg === "--keep-open") {
+      out.keepOpen = true;
     } else if (arg === "-e" || arg === "--eval") {
       out.code = readNextFlagValue(args, i, arg);
       i += 1;
@@ -116,6 +123,11 @@ export function parseReplArgs(args: readonly string[]): ParsedReplArgs {
       i += 1;
     } else if (arg.startsWith("--session=")) {
       out.sessionId = arg.slice("--session=".length);
+    } else if (arg === "--resume-token") {
+      out.resumeToken = readNextFlagValue(args, i, arg);
+      i += 1;
+    } else if (arg.startsWith("--resume-token=")) {
+      out.resumeToken = arg.slice("--resume-token=".length);
     } else if (arg === "--url") {
       out.url = readNextFlagValue(args, i, arg);
       i += 1;
@@ -139,7 +151,13 @@ export function parseReplArgs(args: readonly string[]): ParsedReplArgs {
 }
 
 export function parseExecArgs(args: readonly string[]): ParsedExecArgs {
-  const out: ParsedExecArgs = { json: false, help: false, fromStdin: false };
+  const out: ParsedExecArgs = {
+    close: false,
+    keepOpen: false,
+    json: false,
+    help: false,
+    fromStdin: false,
+  };
   const positionals: string[] = [];
   for (let i = 0; i < args.length; i += 1) {
     const arg = args[i]!;
@@ -147,6 +165,10 @@ export function parseExecArgs(args: readonly string[]): ParsedExecArgs {
       out.help = true;
     } else if (arg === "--json") {
       out.json = true;
+    } else if (arg === "--close") {
+      out.close = true;
+    } else if (arg === "--keep-open") {
+      out.keepOpen = true;
     } else if (arg === "-e" || arg === "--eval") {
       out.code = readNextFlagValue(args, i, arg);
       i += 1;
@@ -157,6 +179,11 @@ export function parseExecArgs(args: readonly string[]): ParsedExecArgs {
       i += 1;
     } else if (arg.startsWith("--session=")) {
       out.sessionId = arg.slice("--session=".length);
+    } else if (arg === "--resume-token") {
+      out.resumeToken = readNextFlagValue(args, i, arg);
+      i += 1;
+    } else if (arg.startsWith("--resume-token=")) {
+      out.resumeToken = arg.slice("--resume-token=".length);
     } else if (arg === "--url") {
       out.url = readNextFlagValue(args, i, arg);
       i += 1;
@@ -257,14 +284,18 @@ export function parseFetchArgs(args: readonly string[]): ParsedFetchArgs {
 }
 
 export function exitCodeForTurnResult(turn: ReplTurnResult): number {
-  if (turn.ok) return CLI_EXIT_OK;
   const code = turn.error?.code;
+  // Reconciliation-required receipts ALWAYS take precedence even if user JS
+  // caught the RPC error and returned normally.
   if (
     code === "outcome_unknown" ||
-    turn.receipts.some((r) => r.status === "outcome_unknown")
+    turn.receipts.some(
+      (r) => r.status === "outcome_unknown" || r.reconciliationRequired === true,
+    )
   ) {
     return CLI_EXIT_OUTCOME_UNKNOWN;
   }
+  if (turn.ok) return CLI_EXIT_OK;
   if (
     code === "turn_timeout" ||
     code === "cpu_timeout" ||
@@ -371,11 +402,14 @@ function writeTurnOutput(
   jsonMode: boolean,
   stdout: Writable,
   stderr: Writable,
+  meta: { resumeToken?: string; closed?: boolean } = {},
 ): void {
   if (jsonMode) {
     const payload = {
       ok: turn.ok,
       ...(sessionId.length > 0 ? { sessionId } : {}),
+      ...(meta.resumeToken !== undefined ? { resumeToken: meta.resumeToken } : {}),
+      ...(meta.closed !== undefined ? { closed: meta.closed } : {}),
       ...(turn.ok && turn.value !== undefined ? { value: turn.value } : {}),
       ...(turn.error !== undefined ? { error: turn.error } : {}),
       output: turn.output,
@@ -466,11 +500,41 @@ async function openBrokerSessionForCli(
   return raw.sessionId;
 }
 
+async function resumeBrokerSessionForCli(
+  client: BrokerClient,
+  sessionId: string,
+  resumeToken: string | undefined,
+  account: BrokerAccount | undefined,
+): Promise<void> {
+  const raw = await client.call("resume", {
+    sessionId,
+    ...(resumeToken !== undefined ? { resumeToken } : {}),
+    ...(account !== undefined ? { account } : {}),
+  });
+  if (!isRecord(raw) || raw.resumed !== true) {
+    throw new BrokerRefusal("stale_lease", `Broker did not resume session ${sessionId}`);
+  }
+}
+
+async function handoffBrokerSessionForCli(
+  client: BrokerClient,
+  sessionId: string,
+  account: BrokerAccount | undefined,
+): Promise<string | undefined> {
+  const raw = await client.call("handoff", {
+    sessionId,
+    ...(account !== undefined ? { account } : {}),
+  });
+  return isRecord(raw) && typeof raw.resumeToken === "string" ? raw.resumeToken : undefined;
+}
+
 async function executeScriptAgainstBroker(params: {
   code: string;
   sessionId?: string | undefined;
+  resumeToken?: string | undefined;
   url?: string | undefined;
   timeoutMs?: number | undefined;
+  closeOnExit: boolean;
   json: boolean;
   socketPath?: string | undefined;
   io: Required<Pick<ReplCliIo, "stdout" | "stderr" | "env" | "guard">> &
@@ -487,13 +551,18 @@ async function executeScriptAgainstBroker(params: {
     return exitCodeForError(err);
   }
 
-  let openedSessionId: string | undefined;
   let sessionId = params.sessionId ?? "";
+  let ownsSession = false;
   let host: ReturnType<typeof createWireReplWorkerHost> | undefined;
+  let sessionClosed = false;
+  let nextResumeToken: string | undefined;
   try {
-    if (sessionId.length === 0 && params.url !== undefined) {
-      openedSessionId = await openBrokerSessionForCli(client, params.url, account);
-      sessionId = openedSessionId;
+    if (sessionId.length > 0) {
+      await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
+      ownsSession = true;
+    } else if (params.url !== undefined) {
+      sessionId = await openBrokerSessionForCli(client, params.url, account);
+      ownsSession = true;
     }
     host = createWireReplWorkerHost(
       wrapAccountRpcClient(client, account),
@@ -509,7 +578,28 @@ async function executeScriptAgainstBroker(params: {
           }
         : undefined,
     );
-    writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr);
+    await host.close().catch(() => undefined);
+    host = undefined;
+    if (ownsSession && sessionId.length > 0 && client.isConnected()) {
+      if (params.closeOnExit) {
+        const closeReply = await client
+          .call("close", {
+            sessionId,
+            args: { outcome: "none" },
+            ...(account !== undefined ? { account } : {}),
+          })
+          .catch(() => null);
+        sessionClosed = isRecord(closeReply) && closeReply.closed === true;
+        ownsSession = false;
+      } else {
+        nextResumeToken = await handoffBrokerSessionForCli(client, sessionId, account);
+        ownsSession = false;
+      }
+    }
+    writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr, {
+      ...(nextResumeToken !== undefined ? { resumeToken: nextResumeToken } : {}),
+      ...(sessionId.length > 0 ? { closed: sessionClosed } : {}),
+    });
     return exitCodeForTurnResult(turn);
   } catch (err) {
     const code = err instanceof BrokerRefusal ? err.code : "repl_execution_failed";
@@ -518,14 +608,18 @@ async function executeScriptAgainstBroker(params: {
     return exitCodeForError(err);
   } finally {
     await host?.close().catch(() => undefined);
-    if (openedSessionId !== undefined && client.isConnected()) {
-      await client
-        .call("close", {
-          sessionId: openedSessionId,
-          args: { outcome: "none" },
-          ...(account !== undefined ? { account } : {}),
-        })
-        .catch(() => undefined);
+    if (ownsSession && sessionId.length > 0 && client.isConnected()) {
+      if (params.closeOnExit) {
+        await client
+          .call("close", {
+            sessionId,
+            args: { outcome: "none" },
+            ...(account !== undefined ? { account } : {}),
+          })
+          .catch(() => undefined);
+      } else {
+        await handoffBrokerSessionForCli(client, sessionId, account).catch(() => undefined);
+      }
     }
     await client.release().catch(async () => {
       await client.close().catch(() => undefined);
@@ -535,8 +629,10 @@ async function executeScriptAgainstBroker(params: {
 
 async function runInteractiveRepl(params: {
   sessionId?: string | undefined;
+  resumeToken?: string | undefined;
   url?: string | undefined;
   timeoutMs?: number | undefined;
+  closeOnExit: boolean;
   json: boolean;
   socketPath?: string | undefined;
   io: Required<Pick<ReplCliIo, "stdin" | "stdout" | "stderr" | "env" | "guard">> &
@@ -553,14 +649,17 @@ async function runInteractiveRepl(params: {
     return exitCodeForError(err);
   }
 
-  let openedSessionId: string | undefined;
   let sessionId = params.sessionId ?? "";
+  let ownsSession = false;
   let host: ReturnType<typeof createWireReplWorkerHost> | undefined;
   let lastExitCode = CLI_EXIT_OK;
   try {
-    if (sessionId.length === 0 && params.url !== undefined) {
-      openedSessionId = await openBrokerSessionForCli(client, params.url, account);
-      sessionId = openedSessionId;
+    if (sessionId.length > 0) {
+      await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
+      ownsSession = true;
+    } else if (params.url !== undefined) {
+      sessionId = await openBrokerSessionForCli(client, params.url, account);
+      ownsSession = true;
     }
     host = createWireReplWorkerHost(
       wrapAccountRpcClient(client, account),
@@ -605,14 +704,18 @@ async function runInteractiveRepl(params: {
     return exitCodeForError(err);
   } finally {
     await host?.close().catch(() => undefined);
-    if (openedSessionId !== undefined && client.isConnected()) {
-      await client
-        .call("close", {
-          sessionId: openedSessionId,
-          args: { outcome: "none" },
-          ...(account !== undefined ? { account } : {}),
-        })
-        .catch(() => undefined);
+    if (ownsSession && sessionId.length > 0 && client.isConnected()) {
+      if (params.closeOnExit) {
+        await client
+          .call("close", {
+            sessionId,
+            args: { outcome: "none" },
+            ...(account !== undefined ? { account } : {}),
+          })
+          .catch(() => undefined);
+      } else {
+        await handoffBrokerSessionForCli(client, sessionId, account).catch(() => undefined);
+      }
     }
     await client.release().catch(async () => {
       await client.close().catch(() => undefined);
@@ -751,12 +854,16 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       stdout.write(replUsage());
       return CLI_EXIT_OK;
     }
+    // `repl` keeps sessions alive via broker handoff unless `--close` is specified.
+    const closeOnExit = parsed.close;
     if (parsed.code !== undefined) {
       return await executeScriptAgainstBroker({
         code: parsed.code,
         sessionId: parsed.sessionId,
+        resumeToken: parsed.resumeToken,
         url: parsed.url,
         timeoutMs: parsed.timeoutMs,
+        closeOnExit,
         json: parsed.json,
         socketPath: parsed.socketPath,
         io,
@@ -776,8 +883,10 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       return await executeScriptAgainstBroker({
         code,
         sessionId: parsed.sessionId,
+        resumeToken: parsed.resumeToken,
         url: parsed.url,
         timeoutMs: parsed.timeoutMs,
+        closeOnExit,
         json: parsed.json,
         socketPath: parsed.socketPath,
         io,
@@ -785,8 +894,10 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
     }
     return await runInteractiveRepl({
       sessionId: parsed.sessionId,
+      resumeToken: parsed.resumeToken,
       url: parsed.url,
       timeoutMs: parsed.timeoutMs,
+      closeOnExit,
       json: parsed.json,
       socketPath: parsed.socketPath,
       io,
@@ -832,11 +943,17 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       }
       return CLI_EXIT_USAGE_ERROR;
     }
+    // `exec` closes an ephemeral `--url` session unless `--keep-open` is passed;
+    // when resuming an existing `--session`, it hands back off unless `--close` is passed.
+    const closeOnExit =
+      parsed.close || (parsed.sessionId === undefined && parsed.url !== undefined && !parsed.keepOpen);
     return await executeScriptAgainstBroker({
       code,
       sessionId: parsed.sessionId,
+      resumeToken: parsed.resumeToken,
       url: parsed.url,
       timeoutMs: parsed.timeoutMs,
+      closeOnExit,
       json: parsed.json,
       socketPath: parsed.socketPath,
       io,

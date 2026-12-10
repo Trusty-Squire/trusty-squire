@@ -81,6 +81,7 @@ export interface VaultApprovalRequest {
 
 export interface VaultApprovalDecision {
   readonly approved: boolean;
+  readonly approvalId?: string;
   readonly code?: string;
   readonly message?: string;
 }
@@ -131,6 +132,7 @@ export interface ReplBrokerBridgeOptions {
   driver: ReplDriverBackend;
   vault: ReplVaultProvider;
   journal?: CeremonyJournal;
+  getAccountId?: () => string | null;
 }
 
 export interface RpcDispatchResult {
@@ -676,10 +678,11 @@ function journalRecordToCallReceipt(
 export class ReplBrokerBridge {
   private readonly authority: BrokerAuthority;
   private readonly sessionId: string;
-  private readonly principal: BrokerPrincipal;
+  private principal: BrokerPrincipal;
   private readonly driver: ReplDriverBackend;
   private readonly vault: ReplVaultProvider;
   private readonly journal?: CeremonyJournal;
+  private readonly getAccountIdFn: () => string | null;
   private readonly inFlightApprovals = new Map<string, BrokerRpcMethod>();
   private readonly disconnectedApprovals = new Set<string>();
   private readonly receipts: BrokerCallReceipt[] = [];
@@ -692,10 +695,20 @@ export class ReplBrokerBridge {
     this.principal = { ...options.principal };
     this.driver = options.driver;
     this.vault = options.vault;
+    this.getAccountIdFn = options.getAccountId ?? (() => null);
     const journal = options.journal ?? options.authority.ceremonyJournal;
     if (journal !== undefined) {
       this.journal = journal;
     }
+  }
+
+  private currentAccountId(): string | null {
+    return this.getAccountIdFn() ?? null;
+  }
+
+  /** Transfer bridge principal ownership after a broker-authorized handoff/resume. */
+  transferPrincipal(nextPrincipal: BrokerPrincipal): void {
+    this.principal = { ...nextPrincipal };
   }
 
   allReceipts(): readonly BrokerCallReceipt[] {
@@ -1578,6 +1591,7 @@ export class ReplBrokerBridge {
                     : {}),
                   binding: {
                     principal: this.principal,
+                    accountId: this.currentAccountId(),
                     contextId: handle.contextId,
                     pageId: handle.pageId,
                     docGen: handle.docGen,
@@ -1625,6 +1639,7 @@ export class ReplBrokerBridge {
                     submitIntentId,
                     binding: {
                       principal: this.principal,
+                      accountId: this.currentAccountId(),
                       contextId: handle.contextId,
                       pageId: handle.pageId,
                       docGen: handle.docGen,
@@ -1769,26 +1784,50 @@ export class ReplBrokerBridge {
             );
           }
 
+          const currentAccountId = this.currentAccountId();
           const existingByIntent = this.journal.getBySubmitIntent(parsed.submitIntentId);
           const existingByApproval = this.journal.getApproval(parsed.approvalId);
-          const unresolvedSameOrigin = this.journal
-            .listUnresolved()
-            .find((rec) => rec.kind === "payment" && rec.topOrigin === parsed.topOrigin);
-          const existing = existingByIntent ?? existingByApproval ?? unresolvedSameOrigin ?? null;
-          if (existing !== null && existing.status !== "pending") {
+          const unresolvedForCheckout =
+            this.journal.listUnresolvedForScope({
+              kind: "payment",
+              accountId: currentAccountId,
+              topOrigin: parsed.topOrigin,
+            })[0] ?? null;
+
+          // Non-pending exact matches block immediately; otherwise an unresolved payment
+          // on the same (accountId, topOrigin) blocks EVEN IF `parsed.approvalId` is newly pending.
+          const blockingRecord =
+            (existingByIntent !== null && existingByIntent.status !== "pending"
+              ? existingByIntent
+              : null) ??
+            (existingByApproval !== null && existingByApproval.status !== "pending"
+              ? existingByApproval
+              : null) ??
+            unresolvedForCheckout;
+
+          if (blockingRecord !== null) {
+            const sameAccount = (blockingRecord.accountId ?? null) === currentAccountId;
+            if (!sameAccount) {
+              throw new BrokerRefusal(
+                "duplicate_submit_blocked",
+                "Payment approval or submit intent is not available for this account",
+              );
+            }
             const isUnknown =
-              existing.status === "outcome_unknown" ||
-              existing.status === "consumed" ||
-              existing.status === "dispatched";
-            receiptApprovalId = existing.approvalId;
-            if (existing.submitIntentId !== null) receiptSubmitIntentId = existing.submitIntentId;
-            receiptDispatchCount = existing.dispatchCount;
+              blockingRecord.status === "outcome_unknown" ||
+              blockingRecord.status === "consumed" ||
+              blockingRecord.status === "dispatched";
+            receiptApprovalId = blockingRecord.approvalId;
+            if (blockingRecord.submitIntentId !== null) {
+              receiptSubmitIntentId = blockingRecord.submitIntentId;
+            }
+            receiptDispatchCount = blockingRecord.dispatchCount;
             receiptReconciliationRequired = isUnknown;
             const status = isUnknown ? "outcome_unknown" : "refused";
             const code = isUnknown ? "outcome_unknown" : "duplicate_submit_blocked";
             const message = isUnknown
-              ? `Payment ${existing.approvalId} has outcome_unknown (dispatchCount=${existing.dispatchCount}); reconcile before retrying`
-              : `Payment ${existing.approvalId} already finalized/dispatched (${existing.status}, dispatchCount=${existing.dispatchCount})`;
+              ? `Payment ${blockingRecord.approvalId} has outcome_unknown (dispatchCount=${blockingRecord.dispatchCount}); reconcile before retrying`
+              : `Payment ${blockingRecord.approvalId} already finalized/dispatched (${blockingRecord.status}, dispatchCount=${blockingRecord.dispatchCount})`;
             const receipt = recordReceipt(status, { code, message });
             return {
               ok: false,
@@ -1875,6 +1914,7 @@ export class ReplBrokerBridge {
 
           const approvalBinding = {
             principal: this.principal,
+            accountId: currentAccountId,
             contextId: handle.contextId,
             pageId: handle.pageId,
             docGen: handle.docGen,
@@ -2081,21 +2121,17 @@ export class ReplBrokerBridge {
         case "vault.capture": {
           const parsed = vaultCaptureSchema.parse(rawParams);
           if (this.vault.capture === undefined) {
-            result = {
-              entryId: `cap_${randomUUID()}`,
-              stored: true,
-              name: parsed.name,
-              origin: parsed.origin,
-              kind: parsed.kind,
-            };
-          } else {
-            result = await this.vault.capture({
-              name: parsed.name,
-              origin: parsed.origin,
-              kind: parsed.kind,
-              ...(parsed.fields !== undefined ? { fields: parsed.fields } : {}),
-            });
+            throw new BrokerRefusal(
+              "vault_capture_not_configured",
+              "Vault capture is not configured on this broker",
+            );
           }
+          result = await this.vault.capture({
+            name: parsed.name,
+            origin: parsed.origin,
+            kind: parsed.kind,
+            ...(parsed.fields !== undefined ? { fields: parsed.fields } : {}),
+          });
           break;
         }
 
@@ -2138,10 +2174,10 @@ export class ReplBrokerBridge {
               "Approval requests require a privileged broker approval authority",
             );
           }
-          const approvalId = parsed.approvalId ?? `appr_${randomUUID()}`;
-          receiptApprovalId = approvalId;
+          const requestedApprovalId = parsed.approvalId ?? `appr_${randomUUID()}`;
+          receiptApprovalId = requestedApprovalId;
           const decision = await this.vault.requestApproval({
-            approvalId,
+            approvalId: requestedApprovalId,
             kind: parsed.kind,
             principal: { ...this.principal },
             contextId: handle.contextId,
@@ -2162,12 +2198,15 @@ export class ReplBrokerBridge {
               decision.message ?? "Approval request denied by broker authority",
             );
           }
+          const approvalId = decision.approvalId ?? requestedApprovalId;
+          receiptApprovalId = approvalId;
           const rec = this.journal.recordApproval({
             approvalId,
             kind: parsed.kind,
             authorizedBy: "broker_authority",
             binding: {
               principal: this.principal,
+              accountId: this.currentAccountId(),
               contextId: handle.contextId,
               pageId: handle.pageId,
               docGen: handle.docGen,

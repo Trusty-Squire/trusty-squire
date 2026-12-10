@@ -29,7 +29,7 @@
 import type { Observation } from "../provision-session.js";
 import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
 
-/** The wire methods: legacy Contract B operations plus versioned `rpc` for vNext REPL. */
+/** The wire methods: legacy Contract B operations plus versioned `rpc` and session handoff/resume for vNext REPL. */
 export type BrokerWireMethod =
   | "connect"
   | "open"
@@ -37,7 +37,33 @@ export type BrokerWireMethod =
   | "close"
   | "status"
   | "ceremony"
-  | "rpc";
+  | "rpc"
+  | "handoff"
+  | "resume";
+
+/** Detach an owned session so another authorized invocation of the same user/agent can resume it. */
+export interface HandoffRequest {
+  readonly sessionId: string;
+  readonly account?: BrokerAccount;
+}
+
+export interface HandoffResult {
+  readonly sessionId: string;
+  readonly resumeToken: string;
+  readonly handedOff: true;
+}
+
+/** Claim a previously handed-off session on a new broker wire connection. */
+export interface ResumeRequest {
+  readonly sessionId: string;
+  readonly resumeToken?: string;
+  readonly account?: BrokerAccount;
+}
+
+export interface ResumeResult {
+  readonly sessionId: string;
+  readonly resumed: true;
+}
 
 /** Versioned `rpc` wire request routed to a session's `ReplBrokerBridge` (or sessionless vault RPC). */
 export interface BrokerRpcRequest {

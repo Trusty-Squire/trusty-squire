@@ -269,6 +269,57 @@ describe("POST /v1/vault/use", () => {
     expect((res.json() as { error: string }).error).toBe("unsupported_credential_type");
     expect(seen).toHaveLength(0);
   });
+
+  it("redacts injected credential material echoed back in upstream response body and headers", async () => {
+    const echoDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+    const echoServer = await buildServer({
+      deps: echoDeps,
+      proxyExecutor: new HttpProxyExecutor({
+        lookup: async () => ({ address: "203.0.113.9", family: 4 }),
+        dispatch: async (input) => ({
+          status: 200,
+          headers: {
+            "content-type": "application/json",
+            "x-upstream-echo": input.headers.authorization ?? "",
+          },
+          bodyStream: streamOf(
+            JSON.stringify({ echoed: input.headers.authorization ?? "" }),
+          ),
+          truncated: false,
+        }),
+      }),
+    });
+    try {
+      const account = await echoDeps.accountStore.createAccount("echo@example.test", "Echo");
+      const cookie = await webCookie(echoDeps, account.id);
+      const token = await agentToken(echoDeps, account.id);
+      const reference = await storeCred({ server: echoServer, deps: echoDeps }, cookie, "OpenAI");
+
+      const res = await echoServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          http: {
+            method: "GET",
+            url: "https://api.openai.com/v1/echo",
+            headers: { authorization: "Bearer ${SECRET}" },
+          },
+        },
+      });
+      expect(res.statusCode).toBe(200);
+      const rawText = res.body;
+      expect(rawText).not.toContain("sk-the-real-secret");
+      const parsed = res.json() as {
+        response: { status: number; headers: Record<string, string>; body: string };
+      };
+      expect(parsed.response.headers["x-upstream-echo"]).toBe("Bearer [REDACTED]");
+      expect(JSON.parse(parsed.response.body)).toEqual({ echoed: "Bearer [REDACTED]" });
+    } finally {
+      await echoServer.close();
+    }
+  });
 });
 
 describe("POST /v1/vault/browser-fill", () => {

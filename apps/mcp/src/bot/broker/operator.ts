@@ -1,3 +1,5 @@
+import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
+import { getDomain } from "tldts";
 import { brokerNotifier } from "./transport.js";
 import { withBrokerAdmission } from "./admission-context.js";
 import { brokerBrowserCustody } from "./custody.js";
@@ -28,9 +30,16 @@ import { attachOperatorRequestAbort, withOperatorRequestContext } from "../reque
 import { createOpaqueBrowserDriver } from "../driver/adapter.js";
 import type { ReplDriverBackend } from "../driver/types.js";
 import {
+  executeCardReleaseApproval,
+  type PendingApprovalWait,
+  type ReleasedCardApproval,
+} from "../card-release-approval.js";
+import type { CheckoutCard } from "../checkout.js";
+import {
   ReplBrokerBridge,
   assertSafeVaultFetchUrl,
   type ReplVaultProvider,
+  type VaultCardSecret,
 } from "../repl/broker-bridge.js";
 import { replRpcMethodSchema } from "../repl/protocol.js";
 import {
@@ -40,7 +49,9 @@ import {
   type BrokerRpcResponse,
   type CloseResult,
   type CommandResult,
+  type HandoffResult,
   type OpenResult,
+  type ResumeResult,
 } from "./protocol.js";
 
 class DeliveredPreDispatchFailure {
@@ -123,6 +134,33 @@ const rpcWireSchema = z
   })
   .strict();
 
+const handoffWireSchema = z
+  .object({
+    sessionId: z.string().min(1),
+    account: z
+      .object({
+        accountId: z.string().min(1),
+        agentSessionToken: z.string().min(1),
+        apiBaseUrl: z.string().min(1),
+      })
+      .optional(),
+  })
+  .strict();
+
+const resumeWireSchema = z
+  .object({
+    sessionId: z.string().min(1),
+    resumeToken: z.string().min(1).optional(),
+    account: z
+      .object({
+        accountId: z.string().min(1),
+        agentSessionToken: z.string().min(1),
+        apiBaseUrl: z.string().min(1),
+      })
+      .optional(),
+  })
+  .strict();
+
 const SESSIONLESS_VAULT_RPC_METHODS = new Set<BrokerRpcMethod>([
   "vault.list",
   "vault.cards",
@@ -131,20 +169,29 @@ const SESSIONLESS_VAULT_RPC_METHODS = new Set<BrokerRpcMethod>([
   "vault.reveal",
 ]);
 
-function hostAllowedByCredential(targetHost: string, allowedHosts: readonly string[]): boolean {
+/**
+ * Reuse exact vault allowlist semantics (`packages/vault/src/credential-vault.ts`):
+ * bare hosts match strictly; `*.domain` admits both the apex `domain` and its
+ * subdomains when `domain` is a valid registrable domain (not a public suffix).
+ */
+export function hostAllowedByCredential(
+  targetHost: string,
+  allowedHosts: readonly string[],
+): boolean {
   const normalizedTarget = targetHost.toLowerCase().replace(/\.$/, "");
-  for (const rawEntry of allowedHosts) {
+  return allowedHosts.some((rawEntry) => {
     const entry = rawEntry.trim().toLowerCase().replace(/\.$/, "");
-    if (entry.length === 0) continue;
+    if (entry.length === 0) return false;
     if (entry === normalizedTarget) return true;
     if (entry.startsWith("*.")) {
-      const suffix = entry.slice(1);
-      if (normalizedTarget.endsWith(suffix) && normalizedTarget.length > suffix.length) {
-        return true;
-      }
+      const suffix = entry.slice(2);
+      return (
+        getDomain(suffix, { allowPrivateDomains: true }) !== null &&
+        (normalizedTarget === suffix || normalizedTarget.endsWith(`.${suffix}`))
+      );
     }
-  }
-  return false;
+    return false;
+  });
 }
 
 const SESSIONLESS_STUB_DRIVER: ReplDriverBackend = {
@@ -198,8 +245,64 @@ const SESSIONLESS_STUB_DRIVER: ReplDriverBackend = {
   },
 };
 
-function createBrokerApiVaultProvider(getApi: () => ApiClient | null): ReplVaultProvider {
+function safeOriginFromUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return null;
+  }
+}
+
+export type CardReleaseOverrides = Parameters<typeof executeCardReleaseApproval>[3];
+
+function createBrokerApiVaultProvider(
+  getApi: () => ApiClient | null,
+  options: {
+    getCurrentUrl?: () => string;
+    cardReleaseOverrides?: Partial<CardReleaseOverrides>;
+  } = {},
+): ReplVaultProvider & { cleanup(): void } {
+  const pendingPaymentWaits = new Map<string, PendingApprovalWait>();
+  const releasedCards = new Map<
+    string,
+    { cardId: string; secret: VaultCardSecret; expiresAt: number }
+  >();
+
+  const resolveCredentialSelector = async (
+    api: ApiClient,
+    credentialId: string,
+  ): Promise<{ reference?: string; service?: string; allowedHosts?: readonly string[] }> => {
+    if (credentialId.startsWith("vault://")) {
+      const listed = await api.listCredentials().catch(() => null);
+      const matched = listed?.credentials.find((c) => c.reference === credentialId);
+      return {
+        reference: credentialId,
+        ...(matched !== undefined ? { allowedHosts: matched.allowed_hosts } : {}),
+      };
+    }
+    const listed = await api.listCredentials().catch(() => null);
+    if (listed !== null) {
+      const needle = credentialId.toLowerCase();
+      const matched = listed.credentials.find(
+        (c) =>
+          c.reference === credentialId ||
+          c.id === credentialId ||
+          c.label.toLowerCase() === needle ||
+          (c.service !== null && c.service.toLowerCase() === needle),
+      );
+      if (matched !== undefined) {
+        return { reference: matched.reference, allowedHosts: matched.allowed_hosts };
+      }
+    }
+    return { service: credentialId };
+  };
+
   return {
+    cleanup: () => {
+      pendingPaymentWaits.clear();
+      releasedCards.clear();
+    },
     list: async (filter) => {
       const api = getApi();
       if (api === null) return [];
@@ -218,9 +321,9 @@ function createBrokerApiVaultProvider(getApi: () => ApiClient | null): ReplVault
           return true;
         })
         .map((c) => ({
-          id: c.id,
+          id: c.id ?? c.reference,
           service: c.service ?? c.label,
-          kind: c.type === "login" ? "login" : "api_key",
+          kind: c.type === "login" || c.auth_strategy === "username_password" ? "login" : "api_key",
           origins: [...c.login_hosts, ...(c.signin_url ? [c.signin_url] : [])],
         }));
     },
@@ -237,9 +340,258 @@ function createBrokerApiVaultProvider(getApi: () => ApiClient | null): ReplVault
         ...(card.label.length > 0 ? { label: card.label } : {}),
       }));
     },
-    resolveLoginSecret: async () => null,
-    resolveOtpSecret: async () => null,
-    resolveCardSecret: async () => null,
+    resolveLoginSecret: async (credentialId, topOrigin) => {
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required for vault.login",
+        );
+      }
+      const selector = await resolveCredentialSelector(api, credentialId);
+      const { publicKey, privateKey } = generateKeyPairSync("rsa", {
+        modulusLength: 2048,
+        publicKeyEncoding: { type: "spki", format: "pem" },
+        privateKeyEncoding: { type: "pkcs8", format: "pem" },
+      });
+      try {
+        const response = await api.browserFillCredential({
+          ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
+          ...(selector.service !== undefined ? { service: selector.service } : {}),
+          current_host: topOrigin,
+          fields: ["login", "password"],
+          encrypted_response_public_key: publicKey,
+        });
+        const decrypted: Record<string, string> = {};
+        for (const [field, encrypted] of Object.entries(response.encrypted_fields)) {
+          decrypted[field] = privateDecrypt(
+            {
+              key: privateKey,
+              padding: constants.RSA_PKCS1_OAEP_PADDING,
+              oaepHash: "sha256",
+            },
+            Buffer.from(encrypted, "base64"),
+          ).toString("utf8");
+        }
+        const password = decrypted.password;
+        if (typeof password !== "string" || password.length === 0) {
+          return null;
+        }
+        const username = decrypted.login ?? decrypted.username ?? decrypted.email ?? "";
+        return { username, password };
+      } catch (err) {
+        if (err instanceof ApiCallError) {
+          throw new BrokerRefusal(err.code || "vault_login_failed", err.message);
+        }
+        throw err;
+      }
+    },
+    resolveOtpSecret: async () => {
+      throw new BrokerRefusal(
+        "vault_otp_not_supported",
+        "vault.otp is not supported by the default broker vault provider",
+      );
+    },
+    requestApproval: async (request) => {
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required for vault.grant",
+        );
+      }
+      if (request.kind !== "payment") {
+        throw new BrokerRefusal(
+          "approval_kind_not_supported",
+          `Default broker vault provider only supports payment passkey approvals (got ${request.kind})`,
+        );
+      }
+      const detail = request.detail ?? {};
+      const merchant =
+        typeof detail.merchant === "string" && detail.merchant.trim().length > 0
+          ? detail.merchant.trim()
+          : new URL(request.topOrigin).hostname;
+      const rawAmount =
+        typeof detail.amountCents === "number"
+          ? detail.amountCents
+          : typeof detail.amount_cents === "number"
+            ? detail.amount_cents
+            : undefined;
+      const currency =
+        typeof detail.currency === "string" && /^[A-Za-z]{3}$/.test(detail.currency)
+          ? detail.currency.toUpperCase()
+          : undefined;
+      const cardRef =
+        typeof detail.cardId === "string" && detail.cardId.trim().length > 0
+          ? detail.cardId.trim()
+          : typeof detail.card_ref === "string" && detail.card_ref.trim().length > 0
+            ? detail.card_ref.trim()
+            : undefined;
+      const item =
+        typeof detail.item === "string" && detail.item.trim().length > 0
+          ? detail.item.trim()
+          : undefined;
+      const reason =
+        typeof detail.reason === "string" && detail.reason.trim().length > 0
+          ? detail.reason.trim()
+          : undefined;
+      if (
+        rawAmount === undefined ||
+        !Number.isInteger(rawAmount) ||
+        rawAmount < 0 ||
+        currency === undefined ||
+        cardRef === undefined ||
+        item === undefined ||
+        reason === undefined
+      ) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          "Payment vault.grant requires detail: { merchant, amountCents, currency, cardId, item, reason }",
+        );
+      }
+      const resumeFrom = pendingPaymentWaits.get(request.approvalId);
+      const notifyUser = brokerNotifier();
+      let releasedCard: CheckoutCard | null = null;
+      let filledApproval: ReleasedCardApproval | null = null;
+      const pollBudgetMs =
+        typeof detail.pollBudgetMs === "number" && detail.pollBudgetMs >= 0
+          ? detail.pollBudgetMs
+          : undefined;
+
+      const releaseResult = await executeCardReleaseApproval(
+        {
+          merchant,
+          amount_cents: rawAmount,
+          currency,
+          card_ref: cardRef,
+          item,
+          reason,
+        },
+        api,
+        {
+          injectCardFields: async (card) => {
+            releasedCard = { ...card, billing: { ...card.billing } };
+          },
+          currentUrl: () => options.getCurrentUrl?.() ?? request.topOrigin,
+        },
+        {
+          ...(options.cardReleaseOverrides ?? {}),
+          ...(resumeFrom !== undefined
+            ? { resumeFrom, requiredApprovalId: resumeFrom.approval_id }
+            : {}),
+          ...(pollBudgetMs !== undefined ? { pollBudgetMs } : {}),
+          surfaceApprovalUrl: async (url) => {
+            await notifyUser?.(`Approve this purchase on your phone: ${url}`, {
+              approval_url: url,
+            });
+          },
+          onApprovalPending: (state) => {
+            pendingPaymentWaits.set(state.approval_id, state);
+          },
+          onApprovalTerminal: () => {
+            if (resumeFrom !== undefined) {
+              pendingPaymentWaits.delete(resumeFrom.approval_id);
+            }
+          },
+          onCardFilled: (pending) => {
+            filledApproval = pending;
+          },
+        },
+      );
+
+      if (releasedCard === null || filledApproval === null) {
+        const status =
+          typeof releaseResult.status === "string" ? releaseResult.status : "approval_denied";
+        const approvalUrl =
+          typeof releaseResult.approval_url === "string" ? releaseResult.approval_url : undefined;
+        const pendingId =
+          typeof releaseResult.approval_id === "string" ? releaseResult.approval_id : undefined;
+        const message =
+          status === "approval_pending" && approvalUrl !== undefined
+            ? `Payment approval pending (${pendingId ?? request.approvalId}): ${approvalUrl}`
+            : `Payment approval did not complete (${status})`;
+        return {
+          approved: false,
+          ...(pendingId !== undefined ? { approvalId: pendingId } : {}),
+          code: status,
+          message,
+        };
+      }
+
+      const card = releasedCard as CheckoutCard;
+      const approved = filledApproval as ReleasedCardApproval;
+      pendingPaymentWaits.delete(approved.approval_id);
+      releasedCards.set(approved.approval_id, {
+        cardId: approved.card_ref,
+        secret: {
+          pan: card.pan,
+          cvv: card.cvv,
+          expMonth: card.exp_month,
+          expYear: card.exp_year,
+          holder: card.name,
+        },
+        expiresAt: approved.deadline ?? Date.now() + 5 * 60_000,
+      });
+      return {
+        approved: true,
+        approvalId: approved.approval_id,
+      };
+    },
+    resolveCardSecret: async (cardId, approvalId) => {
+      const entry = releasedCards.get(approvalId);
+      if (entry === undefined) return null;
+      if (entry.cardId !== cardId || Date.now() >= entry.expiresAt) {
+        releasedCards.delete(approvalId);
+        return null;
+      }
+      // Single-use delivery: remove from broker memory once handed to the ceremony fill.
+      releasedCards.delete(approvalId);
+      return entry.secret;
+    },
+    capture: async (params) => {
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required for vault.capture",
+        );
+      }
+      if (params.fields === undefined || Object.keys(params.fields).length === 0) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          "vault.capture requires non-empty fields to persist in the vault",
+        );
+      }
+      let originHost: string;
+      try {
+        originHost = new URL(params.origin).hostname;
+      } catch {
+        throw new BrokerRefusal("invalid_arguments", `Invalid capture origin: ${params.origin}`);
+      }
+      try {
+        const res = await api.storeCredential({
+          service: params.name,
+          fields: params.fields,
+          type: params.kind,
+          ...(params.kind === "login"
+            ? {
+                auth_strategy: "username_password" as const,
+                signin_url: params.origin,
+                login_hosts: [originHost],
+              }
+            : {
+                ...(params.kind === "api_key" ? { auth_strategy: "api_key" as const } : {}),
+                observed_hosts: [originHost],
+              }),
+        });
+        return { entryId: res.reference, stored: true };
+      } catch (err) {
+        if (err instanceof ApiCallError) {
+          throw new BrokerRefusal(err.code || "vault_capture_failed", err.message);
+        }
+        throw err;
+      }
+    },
     fetch: async (params) => {
       const parsedUrl = assertSafeVaultFetchUrl(params.url);
       const api = getApi();
@@ -249,37 +601,21 @@ function createBrokerApiVaultProvider(getApi: () => ApiClient | null): ReplVault
           "Trusty Squire account session is required for vault.fetch",
         );
       }
-      const listed = await api.listCredentials().catch(() => null);
-      let selector: { reference?: string; service?: string } = params.credentialId.startsWith(
-        "vault://",
-      )
-        ? { reference: params.credentialId }
-        : { service: params.credentialId };
-      if (listed !== null) {
-        const needle = params.credentialId.toLowerCase();
-        const matched = listed.credentials.find(
-          (c) =>
-            c.reference === params.credentialId ||
-            c.id === params.credentialId ||
-            c.label.toLowerCase() === needle ||
-            (c.service !== null && c.service.toLowerCase() === needle),
+      const selector = await resolveCredentialSelector(api, params.credentialId);
+      if (
+        selector.allowedHosts !== undefined &&
+        (selector.allowedHosts.length === 0 ||
+          !hostAllowedByCredential(parsedUrl.hostname, selector.allowedHosts))
+      ) {
+        throw new BrokerRefusal(
+          "host_not_allowed",
+          `Target host ${parsedUrl.hostname} is not on credential ${selector.reference ?? params.credentialId} allowed_hosts`,
         );
-        if (matched !== undefined) {
-          if (
-            matched.allowed_hosts.length === 0 ||
-            !hostAllowedByCredential(parsedUrl.hostname, matched.allowed_hosts)
-          ) {
-            throw new BrokerRefusal(
-              "host_not_allowed",
-              `Target host ${parsedUrl.hostname} is not on credential ${matched.reference} allowed_hosts`,
-            );
-          }
-          selector = { reference: matched.reference };
-        }
       }
       try {
         const res = await api.useCredential({
-          ...selector,
+          ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
+          ...(selector.service !== undefined ? { service: selector.service } : {}),
           http: {
             method: params.method ?? "GET",
             url: params.url,
@@ -299,6 +635,40 @@ function createBrokerApiVaultProvider(getApi: () => ApiClient | null): ReplVault
         }
         throw err;
       }
+    },
+    reveal: async (params) => {
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required for vault.reveal",
+        );
+      }
+      if (params.approvalId === undefined) {
+        const selector = await resolveCredentialSelector(api, params.credentialId);
+        const started = await api.createCredentialFetchApproval({
+          ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
+          ...(selector.service !== undefined ? { service: selector.service } : {}),
+          reason: params.reason,
+        });
+        return {
+          allowed: false,
+          code: "reveal_requires_approval",
+          message: `Passkey approval required (${started.approval_id}): ${started.approval_url}`,
+        };
+      }
+      const approval = await api.getCredentialFetchApproval(params.approvalId);
+      if (approval.status === "consumed" && approval.fields !== undefined) {
+        return { allowed: true, value: JSON.stringify(approval.fields) };
+      }
+      return {
+        allowed: false,
+        code: approval.status === "pending" ? "reveal_requires_approval" : `approval_${approval.status}`,
+        message:
+          approval.status === "pending"
+            ? `Passkey approval pending (${approval.approval_id}): ${approval.approval_url}`
+            : `Reveal approval ${approval.approval_id} is ${approval.status}`,
+      };
     },
   };
 }
@@ -376,6 +746,9 @@ export class OperatorBroker implements BrokerTransportPort {
     {
       principal: BrokerPrincipal;
       bridge: ReplBrokerBridge;
+      getAccountId: () => string | null;
+      setAccountId: (accountId: string | null) => void;
+      getTopOrigin: () => Promise<string | null>;
       setApi?: (api: ApiClient | null) => void;
       cleanup?: () => void;
     }
@@ -395,6 +768,7 @@ export class OperatorBroker implements BrokerTransportPort {
       ceremonyJournalPath?: string;
       ceremonyJournal?: CeremonyJournal;
       ceremonyGate?: CeremonyGate;
+      cardReleaseOverrides?: Partial<CardReleaseOverrides>;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -427,10 +801,12 @@ export class OperatorBroker implements BrokerTransportPort {
     options: {
       driver: ReplDriverBackend;
       vault: ReplVaultProvider;
+      accountId?: string | null;
       targetId?: string;
       cleanup?: () => void;
     },
   ): Promise<string> {
+    let sessionAccountId: string | null = options.accountId ?? null;
     const sessionId = await this.authority.open(principal, async () => ({
       targetId: options.targetId ?? "repl-opaque-target",
       invoke: async () => ({ ok: true }),
@@ -451,6 +827,7 @@ export class OperatorBroker implements BrokerTransportPort {
       principal,
       driver: options.driver,
       vault: options.vault,
+      getAccountId: () => sessionAccountId,
       ...(this.authority.ceremonyJournal !== undefined
         ? { journal: this.authority.ceremonyJournal }
         : {}),
@@ -458,6 +835,18 @@ export class OperatorBroker implements BrokerTransportPort {
     this.replBridges.set(sessionId, {
       principal: { ...principal },
       bridge,
+      getAccountId: () => sessionAccountId,
+      setAccountId: (next) => {
+        sessionAccountId = next;
+      },
+      getTopOrigin: async () => {
+        try {
+          const current = await options.driver.currentPage();
+          return current.origin;
+        } catch {
+          return null;
+        }
+      },
       ...(options.cleanup !== undefined ? { cleanup: options.cleanup } : {}),
     });
     return sessionId;
@@ -506,6 +895,8 @@ export class OperatorBroker implements BrokerTransportPort {
       if (method === "command") return await this.command(principal, params, requestId, signal);
       if (method === "close") return await this.closeSession(principal, params, requestId);
       if (method === "rpc") return await this.rpc(principal, params, requestId, signal);
+      if (method === "handoff") return await this.handoffSession(principal, params);
+      if (method === "resume") return await this.resumeSession(principal, params);
       throw new BrokerRefusal("unknown_method", "Unknown broker method");
     };
     if (
@@ -515,6 +906,63 @@ export class OperatorBroker implements BrokerTransportPort {
       return await this.withRegisteredRequest(principal, requestId, (signal) => dispatch(signal));
     }
     return await dispatch(requestSignal);
+  }
+
+  /** handoff: detach an owned session so an authorized CLI invocation can resume it. */
+  async handoffSession(
+    principal: BrokerPrincipal,
+    params: Record<string, unknown>,
+  ): Promise<HandoffResult> {
+    const parsed = handoffWireSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid handoff payload: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+    const input = parsed.data;
+    const entry = this.replBridges.get(input.sessionId);
+    const accountId = input.account?.accountId ?? entry?.getAccountId() ?? null;
+    const resumeToken = this.authority.handoff(principal, input.sessionId, accountId);
+    return {
+      sessionId: input.sessionId,
+      resumeToken,
+      handedOff: true,
+    };
+  }
+
+  /** resume: claim a previously handed-off session on a new broker wire connection. */
+  async resumeSession(
+    principal: BrokerPrincipal,
+    params: Record<string, unknown>,
+  ): Promise<ResumeResult> {
+    const parsed = resumeWireSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid resume payload: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+    const input = parsed.data;
+    const accountId = input.account?.accountId ?? null;
+    this.authority.resume(principal, input.sessionId, {
+      accountId,
+      ...(input.resumeToken !== undefined ? { resumeToken: input.resumeToken } : {}),
+    });
+    const entry = this.replBridges.get(input.sessionId);
+    if (entry !== undefined) {
+      entry.principal = { ...principal };
+      entry.bridge.transferPrincipal(principal);
+      if (input.account !== undefined) {
+        setServingAccountId(input.account.accountId);
+        entry.setAccountId(input.account.accountId);
+        entry.setApi?.(this.apiFor(principal, input.account));
+      }
+    }
+    return {
+      sessionId: input.sessionId,
+      resumed: true,
+    };
   }
 
   /** rpc: versioned broker RPC routed to a session's `ReplBrokerBridge` (or sessionless vault RPC). */
@@ -540,18 +988,24 @@ export class OperatorBroker implements BrokerTransportPort {
       if (input.account !== undefined) {
         setServingAccountId(input.account.accountId);
       }
+      const defaultVault = createBrokerApiVaultProvider(() => api, {
+        ...(this.config.cardReleaseOverrides !== undefined
+          ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
+          : {}),
+      });
       const vaultProvider =
         this.config.replVaultProviderFactory?.({
           principal,
           sessionId: "",
           api,
-        }) ?? createBrokerApiVaultProvider(() => api);
+        }) ?? defaultVault;
       const bridge = new ReplBrokerBridge({
         authority: this.authority,
         sessionId: "",
         principal,
         driver: SESSIONLESS_STUB_DRIVER,
         vault: vaultProvider,
+        getAccountId: () => input.account?.accountId ?? null,
         ...(this.authority.ceremonyJournal !== undefined
           ? { journal: this.authority.ceremonyJournal }
           : {}),
@@ -580,6 +1034,7 @@ export class OperatorBroker implements BrokerTransportPort {
     }
     if (input.account !== undefined) {
       setServingAccountId(input.account.accountId);
+      entry.setAccountId(input.account.accountId);
       entry.setApi?.(this.apiFor(principal, input.account));
     }
     const dispatched = await entry.bridge.dispatch(
@@ -700,18 +1155,26 @@ export class OperatorBroker implements BrokerTransportPort {
             : undefined;
         const opaqueBackend = createOpaqueBrowserDriver(session.browser);
         let sessionApi: ApiClient | null = pinnedApi;
+        let sessionAccountId: string | null = account?.accountId ?? null;
+        const defaultVault = createBrokerApiVaultProvider(() => sessionApi, {
+          getCurrentUrl: () => session.browser.currentUrl(),
+          ...(this.config.cardReleaseOverrides !== undefined
+            ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
+            : {}),
+        });
         const vaultProvider =
           this.config.replVaultProviderFactory?.({
             principal,
             sessionId: id,
             api: pinnedApi,
-          }) ?? createBrokerApiVaultProvider(() => sessionApi);
+          }) ?? defaultVault;
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,
           principal,
           driver: opaqueBackend,
           vault: vaultProvider,
+          getAccountId: () => sessionAccountId,
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
             : {}),
@@ -719,10 +1182,18 @@ export class OperatorBroker implements BrokerTransportPort {
         this.replBridges.set(id, {
           principal: { ...principal },
           bridge: replBridge,
+          getAccountId: () => sessionAccountId,
+          setAccountId: (nextAccountId) => {
+            sessionAccountId = nextAccountId;
+          },
+          getTopOrigin: async () => safeOriginFromUrl(session.browser.currentUrl()),
           setApi: (nextApi) => {
             sessionApi = nextApi;
           },
-          ...(unbindGate !== undefined ? { cleanup: unbindGate } : {}),
+          cleanup: () => {
+            defaultVault.cleanup();
+            unbindGate?.();
+          },
         });
         return {
           targetId,
@@ -898,12 +1369,35 @@ export class OperatorBroker implements BrokerTransportPort {
       if (tool.name === "inject_card" && this.authority.ceremonyJournal !== undefined) {
         this.authority.assertOwnedSession(principal, input.sessionId);
         const journal = this.authority.ceremonyJournal;
+        const bridgeEntry = this.replBridges.get(input.sessionId);
+        const callerAccountId = input.account?.accountId ?? bridgeEntry?.getAccountId() ?? null;
+        const checkoutOrigin = (await bridgeEntry?.getTopOrigin()) ?? null;
         const requestedApprovalId =
           typeof args.approval_id === "string" ? args.approval_id : undefined;
+
+        const exactRecord =
+          requestedApprovalId !== undefined ? journal.getApproval(requestedApprovalId) : null;
+        if (exactRecord !== null && (exactRecord.accountId ?? null) !== callerAccountId) {
+          throw new BrokerRefusal(
+            "unauthorized_principal",
+            "Approval does not belong to the calling account",
+          );
+        }
+
+        const scopedUnresolved =
+          checkoutOrigin !== null
+            ? (journal.listUnresolvedForScope({
+                kind: "payment",
+                accountId: callerAccountId,
+                topOrigin: checkoutOrigin,
+              })[0] ?? null)
+            : null;
+
         const matched =
-          (requestedApprovalId !== undefined ? journal.getApproval(requestedApprovalId) : null) ??
-          journal.listUnresolved().find((record) => record.kind === "payment") ??
-          null;
+          (exactRecord !== null && exactRecord.kind === "payment" && exactRecord.status !== "pending"
+            ? exactRecord
+            : null) ?? scopedUnresolved;
+
         if (matched !== null && matched.kind === "payment" && matched.status !== "pending") {
           const isUnknown =
             matched.status === "outcome_unknown" ||
@@ -995,8 +1489,8 @@ export class OperatorBroker implements BrokerTransportPort {
   }
 
   async disconnect(principal: BrokerPrincipal, explicit = false): Promise<void> {
-    for (const entry of this.replBridges.values()) {
-      if (entry.principal.clientId === principal.clientId) {
+    for (const [sessionId, entry] of this.replBridges.entries()) {
+      if (entry.principal.clientId === principal.clientId && !this.authority.isHandedOff(sessionId)) {
         entry.bridge.onWorkerDisconnect(
           explicit ? "client_disconnected_explicitly" : "client_disconnected_post_submit",
         );

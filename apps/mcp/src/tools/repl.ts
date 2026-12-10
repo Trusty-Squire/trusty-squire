@@ -59,6 +59,7 @@ export interface ReplToolResult {
   readonly receipts: readonly BrokerCallReceipt[];
   readonly workerRespawned?: boolean;
   readonly closed: boolean;
+  readonly closeError?: { readonly code: string; readonly message: string };
 }
 
 export type ReplCapableForwarder = Pick<OperatorForwarder, "invoke"> &
@@ -79,12 +80,17 @@ The worker exposes only \`browser\`, \`page\`, and \`vault\` globals (plus bound
 
 Same-origin \`page.evaluate()\` is permitted; cross-origin \`frame.evaluate()\` is hard-refused. Secrets stay inside the privileged broker; payments and sensitive credential actions require approval and durable WAL journaling. Pass \`url\` to start a browser session, \`sessionId\` to continue one, or omit both for sessionless vault calls. Pass \`close: true\` when done. Returns bounded output and structured \`receipts\`.`;
 
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
 /**
  * Per-MCP-connection controller owning persistent OS-confined `ReplWorkerHost`
- * instances keyed by broker `sessionId`.
+ * instances keyed by broker `sessionId`. Host creation is serialized per
+ * session so overlapping turns never spawn duplicate worker processes.
  */
 export class ReplToolRuntime {
-  private readonly hosts = new Map<string, ReplWorkerHost>();
+  private readonly hostPromises = new Map<string, Promise<ReplWorkerHost>>();
   private closed = false;
 
   constructor(
@@ -96,18 +102,33 @@ export class ReplToolRuntime {
     sessionId: string,
     signal?: AbortSignal,
   ): Promise<ReplWorkerHost> {
-    const existing = this.hosts.get(sessionId);
-    if (existing !== undefined) return existing;
+    const existing = this.hostPromises.get(sessionId);
+    if (existing !== undefined) return await existing;
     if (this.transport.createRpcClient === undefined) {
       throw new BrokerRefusal(
         "broker_upgrade_required",
         "Connected broker does not support rpcV1; upgrade and restart the broker service to use repl",
       );
     }
-    const rpcClient = await this.transport.createRpcClient(signal);
-    const host = createWireReplWorkerHost(rpcClient, sessionId, this.hostOptions);
-    this.hosts.set(sessionId, host);
-    return host;
+    const createRpcClient = this.transport.createRpcClient.bind(this.transport);
+    const pending = (async () => {
+      const rpcClient = await createRpcClient(signal);
+      const host = createWireReplWorkerHost(rpcClient, sessionId, this.hostOptions);
+      if (this.closed) {
+        await host.close().catch(() => undefined);
+        throw new BrokerRefusal("broker_lost", "REPL runtime is closed");
+      }
+      return host;
+    })();
+    this.hostPromises.set(sessionId, pending);
+    try {
+      return await pending;
+    } catch (err) {
+      if (this.hostPromises.get(sessionId) === pending) {
+        this.hostPromises.delete(sessionId);
+      }
+      throw err;
+    }
   }
 
   async execute(args: ReplToolInput, ctx: ReplExecutionContext = {}): Promise<ReplToolResult> {
@@ -203,15 +224,43 @@ export class ReplToolRuntime {
 
     // 4. Optional teardown when caller passed `close: true`.
     let closed = false;
+    let closeError: { readonly code: string; readonly message: string } | undefined;
     if (args.close === true) {
-      this.hosts.delete(sessionId);
+      this.hostPromises.delete(sessionId);
       await host.close().catch(() => undefined);
-      if (sessionId.length > 0 && this.transport.closeReplSession !== undefined) {
-        await this.transport
-          .closeReplSession(sessionId, `${requestId}:close`, undefined, ctx.notifyUser)
-          .catch(() => undefined);
+      if (sessionId.length === 0) {
+        closed = true;
+      } else if (this.transport.closeReplSession === undefined) {
+        closed = false;
+        closeError = {
+          code: "close_unsupported",
+          message: "Connected broker transport cannot close browser sessions",
+        };
+      } else {
+        try {
+          const closeReply = await this.transport.closeReplSession(
+            sessionId,
+            `${requestId}:close`,
+            undefined,
+            ctx.notifyUser,
+          );
+          const confirmedClosed =
+            closeReply === true || (isRecord(closeReply) && closeReply.closed === true);
+          closed = confirmedClosed;
+          if (!confirmedClosed) {
+            closeError = {
+              code: "session_close_incomplete",
+              message: `Broker did not confirm closure of session ${sessionId}`,
+            };
+          }
+        } catch (err) {
+          closed = false;
+          closeError = {
+            code: err instanceof BrokerRefusal ? err.code : "session_close_failed",
+            message: err instanceof Error ? err.message : String(err),
+          };
+        }
       }
-      closed = true;
     }
 
     return {
@@ -224,14 +273,20 @@ export class ReplToolRuntime {
       receipts: turn.receipts,
       ...(turn.workerRespawned === true ? { workerRespawned: true } : {}),
       closed,
+      ...(closeError !== undefined ? { closeError } : {}),
     };
   }
 
   async closeAll(): Promise<void> {
     this.closed = true;
-    const entries = [...this.hosts.values()];
-    this.hosts.clear();
-    await Promise.allSettled(entries.map((host) => host.close()));
+    const pendingEntries = [...this.hostPromises.values()];
+    this.hostPromises.clear();
+    await Promise.allSettled(
+      pendingEntries.map(async (hostPromise) => {
+        const host = await hostPromise.catch(() => null);
+        await host?.close();
+      }),
+    );
   }
 }
 

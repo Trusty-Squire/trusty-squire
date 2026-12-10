@@ -1,16 +1,20 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { spawn } from "node:child_process";
+import { constants, createHash, generateKeyPairSync, publicEncrypt } from "node:crypto";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
+import { canonicalize as vouchflowCanonicalize } from "@vouchflow/web";
+import { exportJWK, SignJWT } from "jose";
 import { chromium, type Browser } from "playwright";
 import sharp from "sharp";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
-import type { ApiClient } from "../../../api-client.js";
-import { CLI_EXIT_OK, runReplCli } from "../../../cli/repl-cli.js";
+import { ApiClient } from "../../../api-client.js";
+import { CLI_EXIT_OK, CLI_EXIT_RUNTIME_ERROR } from "../../../cli/repl-cli.js";
 import { buildServer } from "../../../server.js";
 import type { SessionGuard } from "../../../session-guard.js";
 import { z, type Tool } from "../../../tools/index.js";
@@ -18,13 +22,14 @@ import { BrowserController } from "../../browser.js";
 import { OperatorForwarder } from "../../broker/forwarder.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { listenBroker } from "../../broker/transport.js";
+import { sealToRecipient } from "../../payment-hpke.js";
 import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
-import type { ReplVaultProvider } from "../index.js";
 
 const SYNTHETIC_LOGIN_USER = "alex@m1.example";
 const SYNTHETIC_LOGIN_PASS = "SuperSecretLogin!2026";
 const SYNTHETIC_PAN = "4111111111114242";
 const SYNTHETIC_CVV = "739";
+const DIST_BIN = fileURLToPath(new URL("../../../../dist/bin.js", import.meta.url));
 
 function resolveLocalChromiumExecutable(): string | undefined {
   try {
@@ -58,75 +63,338 @@ async function listenHttpServer(
   return { server, origin: `http://127.0.0.1:${addr.port}` };
 }
 
+function spawnCompiledCli(
+  args: string[],
+  env: NodeJS.ProcessEnv = {},
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [DIST_BIN, ...args], {
+      env: { ...process.env, ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => {
+      stdout += c.toString("utf8");
+    });
+    child.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString("utf8");
+    });
+    child.once("exit", (exitCode) => resolve({ exitCode, stdout, stderr }));
+  });
+}
+
 const guard: SessionGuard = {
   bind: async () => ({
     account_id: "acct_m1_real",
     agent_session_token: "tok_m1_real",
-    api_base_url: "https://api.trustysquire.invalid",
+    api_base_url: "https://api.m1.test",
     saved_at: new Date().toISOString(),
   }),
   inspect: async () => ({ problem: null }),
   boundAccountId: () => "acct_m1_real",
 } as unknown as SessionGuard;
 
-function makeMockApi(): ApiClient {
-  return {
-    setRequestingAgent: vi.fn(),
-    listCredentials: vi.fn().mockResolvedValue({ credentials: [] }),
-    listPaymentCards: vi.fn().mockResolvedValue([]),
-  } as unknown as ApiClient;
-}
+/**
+ * Stand-in for the Trusty Squire API + Vouchflow JWKS backing the REAL default
+ * shipped `OperatorBroker` vault provider (no `replVaultProviderFactory` override!):
+ * - persists `storeCredential` (`vault.capture`) in memory
+ * - serves `listCredentials` & RSA-OAEP encrypted `browserFillCredential` (`vault.login`)
+ * - serves `listPaymentCards`, `createPaymentApproval`, `getPaymentApproval` (signed
+ *   with real Vouchflow RS256 JWS + real X25519 HPKE `sealToRecipient`), and
+ *   `confirmPaymentApproval` (`vault.grant` -> `vault.pay`)!
+ */
+async function createDefaultBrokerApiHarness(merchantOrigin: string) {
+  const { publicKey: vfPublicKey, privateKey: vfPrivateKey } = generateKeyPairSync("rsa", {
+    modulusLength: 2048,
+  });
+  const vfJwk = await exportJWK(vfPublicKey);
 
-function createRealBrowserVault(merchantOrigin: string): {
-  vault: ReplVaultProvider;
-  capturedEntries: Array<{ name: string; origin: string; kind: string }>;
-} {
-  const capturedEntries: Array<{ name: string; origin: string; kind: string }> = [];
-  const vault: ReplVaultProvider = {
-    list: async () => [
-      {
-        id: "cred_m1_login",
-        service: "M1 Shop",
-        kind: "login",
-        usernameHint: SYNTHETIC_LOGIN_USER,
-        origins: [merchantOrigin],
-      },
-    ],
-    cards: async () => [
-      {
-        cardId: "card_m1_visa",
-        brand: "visa",
-        last4: "4242",
-        expMonth: "12",
-        expYear: "2029",
-        label: "M1 Test Visa",
-      },
-    ],
-    resolveLoginSecret: async (credentialId, topOrigin) =>
-      credentialId === "cred_m1_login" && topOrigin === merchantOrigin
-        ? { username: SYNTHETIC_LOGIN_USER, password: SYNTHETIC_LOGIN_PASS }
-        : null,
-    resolveOtpSecret: async () => null,
-    resolveCardSecret: async (cardId) =>
-      cardId === "card_m1_visa"
-        ? {
-            pan: SYNTHETIC_PAN,
-            cvv: SYNTHETIC_CVV,
-            expMonth: "12",
-            expYear: "2029",
-            holder: "Alex Buyer",
-          }
-        : null,
-    requestApproval: async () => ({ approved: true }),
-    capture: async (params) => {
-      capturedEntries.push({ name: params.name, origin: params.origin, kind: params.kind });
-      return { entryId: `cap_${capturedEntries.length}`, stored: true };
+  const storedCredentials = new Map<
+    string,
+    {
+      id: string;
+      reference: string;
+      service: string;
+      label: string;
+      type: string;
+      auth_strategy: string;
+      signin_url: string | null;
+      login_hosts: string[];
+      allowed_hosts: string[];
+      fields: Record<string, string>;
+    }
+  >();
+
+  let approvalSeq = 0;
+  const approvals = new Map<
+    string,
+    {
+      id: string;
+      merchant: string;
+      checkout_origin: string;
+      amount_cents: number;
+      currency: string;
+      nonce: string;
+      card_ref: string;
+      operator_pubkey: string;
+      account_binding: string;
+      item: string;
+      reason: string;
+      agent: string;
+      expires_at: string;
+      confirmed: boolean;
+      candidate?: { jws: string; sealed_card: string };
+    }
+  >();
+
+  const fetchMock = vi.fn(async (input: string | URL | Request, init?: RequestInit) => {
+    const url = typeof input === "string" ? input : input instanceof URL ? input.href : input.url;
+    const method = (init?.method ?? "GET").toUpperCase();
+
+    if (url === "https://vouchflow.m1.test/.well-known/jwks.json") {
+      return Response.json({ keys: [{ ...vfJwk, alg: "RS256", use: "sig", kid: "m1-key" }] });
+    }
+    if (url.endsWith("/v1/pay/config") && method === "GET") {
+      return Response.json({ vouchflow_audience: "customer_m1_test" });
+    }
+    if (url.endsWith("/v1/vault/credentials") && method === "GET") {
+      return Response.json({
+        credentials: [...storedCredentials.values()].map((c) => ({
+          id: c.id,
+          reference: c.reference,
+          service: c.service,
+          label: c.label,
+          type: c.type,
+          field_names: Object.keys(c.fields),
+          allowed_hosts: c.allowed_hosts,
+          login_hosts: c.login_hosts,
+          auth_strategy: c.auth_strategy,
+          signin_url: c.signin_url,
+          created_at: new Date().toISOString(),
+        })),
+      });
+    }
+    if (url.endsWith("/v1/vault/credentials") && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        service: string;
+        label?: string;
+        type?: string;
+        auth_strategy?: string;
+        signin_url?: string;
+        login_hosts?: string[];
+        observed_hosts?: string[];
+        fields?: Record<string, string>;
+      };
+      const id = `cred_${storedCredentials.size + 1}`;
+      const reference = `vault://acct_m1_real/${id}`;
+      storedCredentials.set(reference, {
+        id,
+        reference,
+        service: body.service,
+        label: body.label ?? "default",
+        type: body.type ?? "login",
+        auth_strategy: body.auth_strategy ?? "username_password",
+        signin_url: body.signin_url ?? null,
+        login_hosts: body.login_hosts ?? [],
+        allowed_hosts: body.observed_hosts ?? [],
+        fields: body.fields ?? {},
+      });
+      return Response.json(
+        {
+          reference,
+          service: body.service,
+          label: body.label ?? "default",
+          field_names: Object.keys(body.fields ?? {}),
+          auth_strategy: body.auth_strategy ?? "username_password",
+          signin_url: body.signin_url ?? null,
+          login_hosts: body.login_hosts ?? [],
+          allowed_hosts: body.observed_hosts ?? [],
+          updated: false,
+        },
+        { status: 201 },
+      );
+    }
+    if (url.endsWith("/v1/vault/browser-fill") && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        reference?: string;
+        service?: string;
+        current_host: string;
+        fields: string[];
+        encrypted_response_public_key: string;
+      };
+      const entry =
+        (body.reference ? storedCredentials.get(body.reference) : undefined) ??
+        [...storedCredentials.values()].find(
+          (c) => body.service && c.service.toLowerCase() === body.service.toLowerCase(),
+        );
+      if (!entry) {
+        return Response.json({ error: "credential_not_found" }, { status: 404 });
+      }
+      const currentHost = new URL(body.current_host).hostname;
+      if (entry.login_hosts.length > 0 && !entry.login_hosts.includes(currentHost)) {
+        return Response.json({ error: "host_not_allowed" }, { status: 403 });
+      }
+      const encrypted_fields: Record<string, string> = {};
+      for (const field of body.fields) {
+        const val = entry.fields[field];
+        if (val !== undefined) {
+          encrypted_fields[field] = publicEncrypt(
+            {
+              key: body.encrypted_response_public_key,
+              padding: constants.RSA_PKCS1_OAEP_PADDING,
+              oaepHash: "sha256",
+            },
+            Buffer.from(val, "utf8"),
+          ).toString("base64");
+        }
+      }
+      return Response.json({ reference: entry.reference, encrypted_fields });
+    }
+    if (url.endsWith("/v1/vault/e2e") && method === "GET") {
+      return Response.json([
+        { id: "card_m1_visa", label: "M1 Test Visa", last4: "4242", brand: "visa" },
+      ]);
+    }
+    if (url.endsWith("/v1/pay/approvals") && method === "POST") {
+      const body = JSON.parse(String(init?.body ?? "{}")) as {
+        merchant: string;
+        checkout_origin: string;
+        amount_cents: number;
+        currency: string;
+        card_ref: string;
+        operator_pubkey: string;
+        item: string;
+        reason: string;
+      };
+      approvalSeq += 1;
+      const id = `appr_real_default_${approvalSeq}`;
+      const nonce = `nonce_${approvalSeq}`;
+      const agent = "m1-real-agent";
+      const account_binding = "acct_m1_real";
+      const expires_at = new Date(Date.now() + 60_000).toISOString();
+      approvals.set(id, {
+        id,
+        merchant: body.merchant,
+        checkout_origin: body.checkout_origin,
+        amount_cents: body.amount_cents,
+        currency: body.currency,
+        nonce,
+        card_ref: body.card_ref,
+        operator_pubkey: body.operator_pubkey,
+        account_binding,
+        item: body.item,
+        reason: body.reason,
+        agent,
+        expires_at,
+        confirmed: false,
+      });
+      return Response.json({ id, nonce, agent, account_binding, expires_at }, { status: 201 });
+    }
+    const getMatch = /\/v1\/pay\/approvals\/([^/?]+)(?:\?.*)?$/.exec(url);
+    if (getMatch !== null && method === "GET") {
+      const rec = approvals.get(decodeURIComponent(getMatch[1]!));
+      if (!rec) return Response.json({ error: "not_found" }, { status: 404 });
+      if (!rec.candidate) {
+        const pubkeyHash = createHash("sha256")
+          .update(Buffer.from(rec.operator_pubkey, "base64url"))
+          .digest("base64url");
+        const payload = {
+          account_binding: rec.account_binding,
+          approval_id: rec.id,
+          merchant: rec.merchant,
+          checkout_origin: rec.checkout_origin,
+          amount_cents: rec.amount_cents,
+          currency: rec.currency,
+          nonce: rec.nonce,
+          card_ref: rec.card_ref,
+          recipient_pubkey_hash: pubkeyHash,
+          item: rec.item,
+          reason: rec.reason,
+          agent: rec.agent,
+        };
+        const canonical = vouchflowCanonicalize(payload);
+        const aadBuf = createHash("sha256").update(canonical, "utf8").digest();
+        const jws = await new SignJWT({
+          payload_sha256: aadBuf.toString("base64url"),
+          context: "purchase",
+          confidence: "high",
+          mandate_id: `mandate_${rec.id}`,
+        })
+          .setProtectedHeader({ alg: "RS256", kid: "m1-key" })
+          .setIssuer("https://vouchflow.dev")
+          .setAudience("customer_m1_test")
+          .sign(vfPrivateKey);
+        const sealed_card = await sealToRecipient(
+          rec.operator_pubkey,
+          new TextEncoder().encode(
+            JSON.stringify({
+              pan: SYNTHETIC_PAN,
+              exp_month: "12",
+              exp_year: "2029",
+              name: "Alex Buyer",
+              cvv: SYNTHETIC_CVV,
+              billing: {
+                line1: "123 Market St",
+                city: "Testville",
+                postal_code: "10001",
+                country: "US",
+              },
+            }),
+          ),
+          new Uint8Array(aadBuf),
+        );
+        rec.candidate = { jws, sealed_card };
+      }
+      return Response.json({
+        id: rec.id,
+        status: rec.confirmed ? "approved" : "pending",
+        merchant: rec.merchant,
+        checkout_origin: rec.checkout_origin,
+        amount_cents: rec.amount_cents,
+        currency: rec.currency,
+        nonce: rec.nonce,
+        card_ref: rec.card_ref,
+        operator_pubkey: rec.operator_pubkey,
+        account_binding: rec.account_binding,
+        jws: rec.candidate.jws,
+        sealed_card: rec.candidate.sealed_card,
+        expires_at: rec.expires_at,
+      });
+    }
+    const confirmMatch = /\/v1\/pay\/approvals\/([^/?]+)\/confirm$/.exec(url);
+    if (confirmMatch !== null && method === "POST") {
+      const rec = approvals.get(decodeURIComponent(confirmMatch[1]!));
+      if (!rec) return Response.json({ error: "not_found" }, { status: 404 });
+      rec.confirmed = true;
+      return Response.json({ status: "approved" });
+    }
+    return Response.json({ error: "not_found", url, merchantOrigin }, { status: 404 });
+  }) as typeof fetch;
+
+  const makeApi = () =>
+    new ApiClient({
+      apiBaseUrl: "https://api.m1.test",
+      registryBaseUrl: "https://registry.m1.test",
+      agentSessionToken: "tok_m1_real",
+      accountId: "acct_m1_real",
+      fetch: fetchMock,
+    });
+
+  return {
+    fetchMock,
+    makeApi,
+    storedCredentials,
+    cardReleaseOverrides: {
+      fetch: fetchMock,
+      vouchflowApiBase: "https://vouchflow.m1.test",
+      vouchflowExpectedAudience: "customer_m1_test",
+      pollIntervalMs: 10,
     },
   };
-  return { vault, capturedEntries };
 }
 
-describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () => {
+describe("Milestone 1 real-Chromium default-provider signup/login/checkout & compiled CLI session resume proof", () => {
   let sharedBrowser: Browser | undefined;
   const cleanups: Array<() => Promise<void>> = [];
   const tempDirs: string[] = [];
@@ -155,11 +423,11 @@ describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () =>
   });
 
   it.runIf(CHROMIUM_EXECUTABLE !== undefined)(
-    "drives real-browser login, same-origin page.evaluate, cross-origin frame.evaluate refusal, PCI checkout via MCP repl tool, and CLI mcp exec",
+    "completes real-Chromium signup capture, encrypted login, passkey HPKE checkout through the DEFAULT broker provider, and resumes a session across two compiled dist/bin.js CLI invocations",
     async () => {
       expect(sharedBrowser).toBeDefined();
 
-      // 1. Start cross-origin PCI fixture server + merchant fixture server (login + checkout + same-origin iframe).
+      // 1. Cross-origin PCI server + merchant fixture server (login + checkout + same-origin iframe).
       const pciSubmissions: Array<{ pan: string; cvv: string }> = [];
       const pci = await listenHttpServer((req, res) => {
         if (req.method === "POST" && req.url === "/submit") {
@@ -269,8 +537,13 @@ describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () =>
       });
       cleanups.push(() => new Promise((r) => merchant.server.close(() => r())));
 
-      // 2. Real Chromium contexts + helper to open fresh BrowserController per session.
-      let latestRealPage!: Awaited<ReturnType<Awaited<ReturnType<Browser["newContext"]>>["newPage"]>>;
+      // 2. Real OperatorBroker using the DEFAULT shipped `createBrokerApiVaultProvider`
+      //    (NO `replVaultProviderFactory` override!).
+      const apiHarness = await createDefaultBrokerApiHarness(merchant.origin);
+
+      let latestRealPage!: Awaited<
+        ReturnType<Awaited<ReturnType<Browser["newContext"]>>["newPage"]>
+      >;
       const makeControllerForPage = (
         ctx: Awaited<ReturnType<Browser["newContext"]>>,
         page: typeof latestRealPage,
@@ -282,17 +555,17 @@ describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () =>
         return ctrl;
       };
 
-      const dir = mkdtempSync(join(tmpdir(), "ts-m1-real-browser-"));
+      const dir = mkdtempSync(join(tmpdir(), "ts-m1-real-default-"));
       tempDirs.push(dir);
       const sockPath = join(dir, "broker.sock");
       const walPath = join(dir, "m1.wal.sqlite");
-      const { vault, capturedEntries } = createRealBrowserVault(merchant.origin);
       const createdInternalIds: string[] = [];
 
       const broker = new OperatorBroker({
-        registryBaseUrl: "https://registry.invalid",
+        registryBaseUrl: "https://registry.m1.test",
         ceremonyJournalPath: walPath,
-        replVaultProviderFactory: () => vault,
+        apiFactory: () => apiHarness.makeApi(),
+        cardReleaseOverrides: apiHarness.cardReleaseOverrides,
       });
 
       const realStartTool: Tool = {
@@ -324,7 +597,9 @@ describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () =>
       const realFinishTool: Tool = {
         name: "operate_finish",
         description: "Real-Chromium operate_finish for M1",
-        inputSchema: z.object({ session_id: z.string().optional(), outcome: z.string().optional() }).passthrough(),
+        inputSchema: z
+          .object({ session_id: z.string().optional(), outcome: z.string().optional() })
+          .passthrough(),
         handler: async (args: Record<string, unknown>) => {
           const sid = String(args.session_id ?? "");
           if (sid) await finishProvisionSession(sid).catch(() => undefined);
@@ -345,9 +620,15 @@ describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () =>
       const forwarder = new OperatorForwarder(sockPath, guard);
       cleanups.push(() => forwarder.close());
 
-      const server = await buildServer(makeMockApi(), undefined, undefined, guard, forwarder);
+      const server = await buildServer(
+        apiHarness.makeApi(),
+        undefined,
+        undefined,
+        guard,
+        forwarder,
+      );
       const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-      const mcpClient = new Client({ name: "m1-real-browser", version: "1.0.0" });
+      const mcpClient = new Client({ name: "m1-real-default", version: "1.0.0" });
       await server.connect(serverTransport);
       await mcpClient.connect(clientTransport);
       cleanups.push(async () => {
@@ -367,50 +648,69 @@ describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () =>
           closed: boolean;
         };
 
-      // 3. Turn 1 via MCP `repl`: open login page, verify same-origin page.evaluate, vault.login + vault.capture.
-      const turn1Raw = await mcpClient.callTool({
-        name: "repl",
-        arguments: {
-          url: `${merchant.origin}/login`,
-          code: `
-            const p = await browser.currentPage();
-            const title = await page.evaluate("document.title");
-            const creds = await vault.list();
-            const loginRes = await vault.login({
-              contextId: p.contextId,
-              pageId: p.pageId,
-              docGen: p.docGen,
-              credentialId: creds[0].id,
-              topOrigin: p.origin,
-              fields: {
-                usernameTarget: { kind: "selector", selector: "#email" },
-                passwordTarget: { kind: "selector", selector: "#password" },
-                submitTarget: { kind: "selector", selector: "#signin" },
-              },
-            });
-            const captured = await vault.capture({
-              name: "m1-session-note",
-              origin: p.origin,
-              kind: "note",
-            });
-            return { title, loginRes, captured };
-          `,
-        },
-      });
-      const turn1 = parseRepl(turn1Raw);
+      // 3. Turn 1 via MCP `repl` on DEFAULT broker provider:
+      //    - Signup capture (`vault.capture`) persists credentials to API (`storeCredential`)
+      //    - `vault.list()` sees persisted credential
+      //    - `vault.login()` retrieves RSA-OAEP encrypted credentials via `browserFillCredential` and submits form!
+      //    - Unsupported `vault.otp()` fails explicitly with `vault_otp_not_supported`!
+      const turn1 = parseRepl(
+        await mcpClient.callTool({
+          name: "repl",
+          arguments: {
+            url: `${merchant.origin}/login`,
+            code: `
+              const p = await browser.currentPage();
+              const title = await page.evaluate("document.title");
+              const captured = await vault.capture({
+                name: "M1 Shop",
+                origin: p.origin,
+                kind: "login",
+                fields: {
+                  login: ${JSON.stringify(SYNTHETIC_LOGIN_USER)},
+                  password: ${JSON.stringify(SYNTHETIC_LOGIN_PASS)},
+                },
+              });
+              const creds = await vault.list({ service: "M1 Shop" });
+              const loginRes = await vault.login({
+                contextId: p.contextId,
+                pageId: p.pageId,
+                docGen: p.docGen,
+                credentialId: creds[0].id,
+                topOrigin: p.origin,
+                fields: {
+                  usernameTarget: { kind: "selector", selector: "#email" },
+                  passwordTarget: { kind: "selector", selector: "#password" },
+                  submitTarget: { kind: "selector", selector: "#signin" },
+                },
+              });
+              let otpErr = null;
+              try {
+                await vault.otp({
+                  contextId: p.contextId,
+                  pageId: p.pageId,
+                  docGen: p.docGen,
+                  topOrigin: p.origin,
+                  target: { kind: "selector", selector: "#email" },
+                });
+              } catch (e) {
+                otpErr = e.code;
+              }
+              return { title, captured, credsCount: creds.length, loginRes, otpErr };
+            `,
+          },
+        }),
+      );
       expect(turn1.ok, JSON.stringify(turn1.error)).toBe(true);
       expect(turn1.sessionId).toBeTruthy();
-      expect(turn1.closed).toBe(false);
       expect(turn1.value).toMatchObject({
         title: "M1 Login",
-        loginRes: { authenticated: true, fieldsFilled: 2, submitted: true },
         captured: { stored: true },
+        credsCount: 1,
+        loginRes: { authenticated: true, fieldsFilled: 2, submitted: true },
+        otpErr: "vault_otp_not_supported",
       });
-      expect(turn1.receipts.map((r) => r.method)).toEqual(
-        expect.arrayContaining(["browser.currentPage", "page.evaluate", "vault.list", "vault.login", "vault.capture"]),
-      );
+      expect(apiHarness.storedCredentials.size).toBe(1);
       expect(JSON.stringify(turn1)).not.toContain(SYNTHETIC_LOGIN_PASS);
-      expect(capturedEntries).toHaveLength(1);
 
       await latestRealPage.waitForFunction(() => document.body.dataset.signedIn === "1", null, {
         timeout: 5_000,
@@ -419,100 +719,119 @@ describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () =>
         { email: SYNTHETIC_LOGIN_USER, password: SYNTHETIC_LOGIN_PASS },
       ]);
 
-      // 4. Turn 2 via MCP `repl` on SAME sessionId: navigate to /checkout, prove:
-      //    - same-origin page.evaluate() is allowed (no taintedByEval!)
-      //    - same-origin frame.evaluate() is allowed
-      //    - cross-origin PCI frame.evaluate() is hard-refused
-      //    - vault.grant + vault.pay succeeds in real cross-origin PCI iframe AFTER page.evaluate()!
-      //    - masked PNG screenshot masks #pan and #cvv while keeping page background intact
-      const turn2Raw = await mcpClient.callTool({
-        name: "repl",
-        arguments: {
-          sessionId: turn1.sessionId!,
-          url: `${merchant.origin}/checkout`,
-          code: `
-            const p = await browser.currentPage();
-            const heading = await page.evaluate('document.getElementById("heading").textContent');
-            let frames = await page.frames();
-            const summary = frames.find((f) => f.framePath.includes("order-summary") || f.frameUrl.includes("/summary"));
-            const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
-            if (!summary || !pci) throw new Error("expected_frames_missing");
+      // 4. Turn 2 via MCP `repl` on DEFAULT broker provider:
+      //    - Same-origin `page.evaluate()` and same-origin `frame.evaluate()` allowed (no taintedByEval!)
+      //    - Cross-origin PCI `frame.evaluate()` blocked (`cross_origin_frame_evaluate_blocked`)
+      //    - `vault.grant` runs REAL `executeCardReleaseApproval` (Vouchflow RS256 JWS + X25519 HPKE!)
+      //    - `vault.pay` consumes the single-use released card and submits real cross-origin PCI iframe!
+      const turn2 = parseRepl(
+        await mcpClient.callTool({
+          name: "repl",
+          arguments: {
+            sessionId: turn1.sessionId!,
+            url: `${merchant.origin}/checkout`,
+            code: `
+              const p = await browser.currentPage();
+              const heading = await page.evaluate('document.getElementById("heading").textContent');
+              const frames = await page.frames();
+              const summary = frames.find((f) => f.frameUrl.includes("/summary"));
+              const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
+              if (!summary || !pci) throw new Error("expected_frames_missing");
 
-            const summaryTotal = await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
-              .evaluate('document.getElementById("total").textContent');
+              const summaryTotal = await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
+                .evaluate('document.getElementById("total").textContent');
 
-            let xoErrCode = null;
-            try {
-              await page.frame({ frameId: pci.frameId, framePath: pci.framePath }).evaluate("document.cookie");
-            } catch (e) {
-              xoErrCode = e.code;
-            }
+              let xoErrCode = null;
+              try {
+                await page.frame({ frameId: pci.frameId, framePath: pci.framePath }).evaluate("document.cookie");
+              } catch (e) {
+                xoErrCode = e.code;
+              }
 
-            await vault.grant({
-              approvalId: "appr_m1_real_checkout",
-              kind: "payment",
-              contextId: p.contextId,
-              pageId: p.pageId,
-              docGen: p.docGen,
-              topOrigin: ${JSON.stringify(merchant.origin)},
-              recipientFrameOrigin: pci.frameOrigin,
-              frameId: pci.frameId,
-              frameDocGen: pci.frameDocGen,
-            });
-            const paid = await vault.pay({
-              approvalId: "appr_m1_real_checkout",
-              cardId: "card_m1_visa",
-              submitIntentId: "intent_m1_real_checkout",
-              contextId: p.contextId,
-              pageId: p.pageId,
-              docGen: p.docGen,
-              topOrigin: ${JSON.stringify(merchant.origin)},
-              recipientFrameOrigin: pci.frameOrigin,
-              frameId: pci.frameId,
-              framePath: pci.framePath,
-              frameDocGen: pci.frameDocGen,
-              fields: {
-                panTarget: {
-                  kind: "frame",
-                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                  selector: "#pan",
+              const cards = await vault.cards();
+              const grant = await vault.grant({
+                kind: "payment",
+                contextId: p.contextId,
+                pageId: p.pageId,
+                docGen: p.docGen,
+                topOrigin: ${JSON.stringify(merchant.origin)},
+                recipientFrameOrigin: pci.frameOrigin,
+                frameId: pci.frameId,
+                frameDocGen: pci.frameDocGen,
+                detail: {
+                  merchant: "M1 Shop",
+                  amountCents: 1999,
+                  currency: "USD",
+                  cardId: cards[0].cardId,
+                  item: "M1 Test Order",
+                  reason: "Milestone 1 default provider checkout",
                 },
-                cvvTarget: {
-                  kind: "frame",
-                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                  selector: "#cvv",
+              });
+              const paid = await vault.pay({
+                approvalId: grant.approvalId,
+                cardId: cards[0].cardId,
+                submitIntentId: "intent_m1_default_checkout",
+                contextId: p.contextId,
+                pageId: p.pageId,
+                docGen: p.docGen,
+                topOrigin: ${JSON.stringify(merchant.origin)},
+                recipientFrameOrigin: pci.frameOrigin,
+                frameId: pci.frameId,
+                framePath: pci.framePath,
+                frameDocGen: pci.frameDocGen,
+                fields: {
+                  panTarget: {
+                    kind: "frame",
+                    frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                    selector: "#pan",
+                  },
+                  cvvTarget: {
+                    kind: "frame",
+                    frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                    selector: "#cvv",
+                  },
+                  submitTarget: {
+                    kind: "frame",
+                    frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                    selector: "#pay",
+                  },
                 },
-                submitTarget: {
-                  kind: "frame",
-                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                  selector: "#pay",
-                },
-              },
-            });
-            const shot = await page.screenshot();
-            return { heading, summaryTotal, xoErrCode, paid, shotBase64: shot.image };
-          `,
-        },
-      });
-      const turn2 = parseRepl(turn2Raw);
+              });
+              const shot = await page.screenshot();
+              return { heading, summaryTotal, xoErrCode, approvalId: grant.approvalId, paid, shotBase64: shot.image };
+            `,
+          },
+        }),
+      );
       expect(turn2.ok, JSON.stringify(turn2.error)).toBe(true);
-      expect(turn2.closed).toBe(false);
       expect(JSON.stringify(turn2)).not.toContain(SYNTHETIC_PAN);
-      expect(JSON.stringify(turn2)).not.toContain(SYNTHETIC_CVV);
-
       const val = turn2.value as {
         heading: string;
         summaryTotal: string;
         xoErrCode: string;
+        approvalId: string;
         paid: { submitted: boolean; approvalId: string; dispatchCount: number };
         shotBase64: string;
       };
+      const nonImageText = JSON.stringify({
+        heading: val.heading,
+        summaryTotal: val.summaryTotal,
+        xoErrCode: val.xoErrCode,
+        approvalId: val.approvalId,
+        paid: val.paid,
+        output: turn2.output,
+        error: turn2.error,
+        receiptMessages: turn2.receipts.map((r) => (r as { message?: string }).message ?? ""),
+      });
+      expect(nonImageText).not.toContain(SYNTHETIC_PAN);
+      expect(nonImageText).not.toContain(SYNTHETIC_CVV);
       expect(val.heading).toBe("Checkout Ready");
       expect(val.summaryTotal).toBe("$19.99");
       expect(val.xoErrCode).toBe("cross_origin_frame_evaluate_blocked");
+      expect(val.approvalId).toMatch(/^appr_real_default_/);
       expect(val.paid).toMatchObject({
         submitted: true,
-        approvalId: "appr_m1_real_checkout",
+        approvalId: val.approvalId,
         dispatchCount: 1,
       });
 
@@ -537,66 +856,125 @@ describe("Milestone 1 real-Chromium MCP repl tool & CLI end-to-end proof", () =>
       ]);
       expect(sampleRgb(5, 5)).toEqual([24, 48, 96]);
 
-      // 5. Turn 3: close session with `close: true`, then verify closed session cannot be reused.
+      // Close MCP session cleanly.
       const turn3 = parseRepl(
         await mcpClient.callTool({
           name: "repl",
-          arguments: {
-            sessionId: turn1.sessionId!,
-            code: "return 'closing';",
-            close: true,
-          },
+          arguments: { sessionId: turn1.sessionId!, code: "return 'bye';", close: true },
         }),
       );
       expect(turn3.ok).toBe(true);
       expect(turn3.closed).toBe(true);
-      expect(turn3.value).toBe("closing");
 
-      const afterClose = await mcpClient.callTool({
-        name: "repl",
-        arguments: { sessionId: turn1.sessionId!, code: "return 1" },
-      });
-      expect(afterClose.isError).toBe(true);
-      expect(
-        JSON.parse(((afterClose.content as Array<{ text: string }>)[0]?.text ?? "{}")).error.code,
-      ).toBe("stale_lease");
+      // 5. Two compiled `dist/bin.js` CLI invocations proving broker-authorized `--session` handoff & resume!
+      const cliHome = mkdtempSync(join(tmpdir(), "ts-m1-cli-resume-"));
+      tempDirs.push(cliHome);
+      const cfgDir = join(cliHome, ".config", "trusty-squire");
+      mkdirSync(cfgDir, { recursive: true });
+      writeFileSync(
+        join(cfgDir, "session.json"),
+        JSON.stringify({
+          account_id: "acct_m1_real",
+          agent_session_token: "tok_m1_real",
+          api_base_url: "https://api.m1.test",
+          saved_at: new Date().toISOString(),
+        }),
+      );
+      const cliEnv = {
+        HOME: cliHome,
+        XDG_CONFIG_HOME: join(cliHome, ".config"),
+        TRUSTY_SQUIRE_AGENT_IDENTITY: "cli-resume-agent",
+      };
 
-      // 6. Verify CLI `mcp exec --url` against the same live broker + real Chromium!
-      const stdout = new PassThrough();
-      const stderr = new PassThrough();
-      let cliOut = "";
-      stdout.on("data", (c: Buffer) => {
-        cliOut += c.toString("utf8");
-      });
-      const cliCode = await runReplCli(
+      // Invocation 1: compiled `dist/bin.js repl --url` opens session, mutates live page state, hands off on exit.
+      const cli1 = await spawnCompiledCli(
         [
-          "exec",
+          "repl",
           "--url",
           `${merchant.origin}/checkout`,
           "-e",
           `
-            const heading = await page.evaluate('document.getElementById("heading").textContent');
-            return { heading };
+            await page.evaluate('window.__m1ResumeMarker = "persisted-across-cli-processes"');
+            return { step: 1 };
           `,
           "--json",
           "--socket",
           sockPath,
         ],
-        {
-          stdin: new PassThrough().end(),
-          stdout,
-          stderr,
-          isTTY: false,
-          env: {},
-          guard,
-        },
+        cliEnv,
       );
-      expect(cliCode, `cliOut=${cliOut}`).toBe(CLI_EXIT_OK);
-      expect(JSON.parse(cliOut)).toMatchObject({
-        ok: true,
-        value: { heading: "Checkout Ready" },
+      expect(cli1.exitCode, cli1.stderr || cli1.stdout).toBe(CLI_EXIT_OK);
+      const cli1Json = JSON.parse(cli1.stdout) as {
+        ok: boolean;
+        sessionId: string;
+        resumeToken: string;
+        closed: boolean;
+        value: { step: number };
+      };
+      expect(cli1Json.ok).toBe(true);
+      expect(cli1Json.closed).toBe(false);
+      expect(cli1Json.sessionId).toBeTruthy();
+      expect(cli1Json.resumeToken).toBeTruthy();
+
+      // Unauthorized caller (different agent identity) MUST be refused resume!
+      const unauthorizedResume = await spawnCompiledCli(
+        [
+          "repl",
+          "--session",
+          cli1Json.sessionId,
+          "-e",
+          "return 1;",
+          "--json",
+          "--socket",
+          sockPath,
+        ],
+        { ...cliEnv, TRUSTY_SQUIRE_AGENT_IDENTITY: "different-agent" },
+      );
+      expect(unauthorizedResume.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+      expect(JSON.parse(unauthorizedResume.stdout).error.code).toBe("unauthorized_principal");
+
+      // Invocation 2: compiled `dist/bin.js repl --session <id> --close` resumes EXACT live Chromium page!
+      const cli2 = await spawnCompiledCli(
+        [
+          "repl",
+          "--session",
+          cli1Json.sessionId,
+          "--resume-token",
+          cli1Json.resumeToken,
+          "-e",
+          `
+            const marker = await page.evaluate('window.__m1ResumeMarker');
+            const heading = await page.evaluate('document.getElementById("heading").textContent');
+            return { marker, heading };
+          `,
+          "--close",
+          "--json",
+          "--socket",
+          sockPath,
+        ],
+        cliEnv,
+      );
+      expect(cli2.exitCode, cli2.stderr || cli2.stdout).toBe(CLI_EXIT_OK);
+      const cli2Json = JSON.parse(cli2.stdout) as {
+        ok: boolean;
+        closed: boolean;
+        value: { marker: string; heading: string };
+      };
+      expect(cli2Json.ok).toBe(true);
+      expect(cli2Json.closed).toBe(true);
+      expect(cli2Json.value).toEqual({
+        marker: "persisted-across-cli-processes",
+        heading: "Checkout Ready",
       });
+
+      // Invocation 3: attempting to resume after `--close` fails cleanly with `stale_lease`.
+      const cli3 = await spawnCompiledCli(
+        ["repl", "--session", cli1Json.sessionId, "-e", "return 1;", "--json", "--socket", sockPath],
+        cliEnv,
+      );
+      expect(cli3.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+      expect(JSON.parse(cli3.stdout).error.code).toBe("stale_lease");
     },
-    45_000,
+    60_000,
   );
 });

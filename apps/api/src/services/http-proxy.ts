@@ -182,6 +182,78 @@ function substituteAll(s: string, fields: Record<string, string>): string {
   );
 }
 
+const MIN_REDACTED_SECRET_LENGTH = 4;
+
+/**
+ * Collect exact secret spellings (raw, JSON-escaped, URL-encoded, and any
+ * Basic-auth base64 tokens emitted during substitution) so upstream responses
+ * that echo injected credentials cannot leak them back to the caller.
+ */
+export function collectProxyRedactionNeedles(
+  http: ProxyHttpRequest,
+  fields: Record<string, string>,
+  opts: { bodyVerbatim?: boolean } = {},
+): string[] {
+  const needles = new Set<string>();
+  const addNeedle = (candidate: string): void => {
+    if (candidate.length >= MIN_REDACTED_SECRET_LENGTH) {
+      needles.add(candidate);
+    }
+  };
+  for (const raw of Object.values(fields)) {
+    addNeedle(raw);
+    addNeedle(jsonEscapeSecret(raw));
+    try {
+      addNeedle(encodeURIComponent(raw));
+    } catch {
+      // Ignore malformed surrogate sequences.
+    }
+  }
+  const scanBasic = (source: string | undefined): void => {
+    if (source === undefined) return;
+    const re = new RegExp(TOKEN_SRC, "g");
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(source)) !== null) {
+      if (match[1] === "_BASIC") {
+        try {
+          const secret = resolveField(fields, undefined);
+          const userpass = match[2] !== undefined ? `${match[2]}:${secret}` : `${secret}:`;
+          addNeedle(Buffer.from(userpass, "utf8").toString("base64"));
+        } catch {
+          // Resolution errors are handled in substituteSecret.
+        }
+      }
+    }
+  };
+  for (const value of Object.values(http.headers ?? {})) scanBasic(value);
+  for (const value of Object.values(http.query ?? {})) scanBasic(value);
+  if (opts.bodyVerbatim !== true) scanBasic(http.body);
+  return [...needles].sort((a, b) => b.length - a.length);
+}
+
+export function redactProxyText(text: string, needles: readonly string[]): string {
+  if (text.length === 0 || needles.length === 0) return text;
+  let scrubbed = text;
+  for (const needle of needles) {
+    if (scrubbed.includes(needle)) {
+      scrubbed = scrubbed.split(needle).join("[REDACTED]");
+    }
+  }
+  return scrubbed;
+}
+
+export function redactProxyHeaders(
+  headers: Record<string, string>,
+  needles: readonly string[],
+): Record<string, string> {
+  if (needles.length === 0) return headers;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    out[k] = redactProxyText(v, needles);
+  }
+  return out;
+}
+
 export function substituteSecret(
   http: ProxyHttpRequest,
   fields: Record<string, string>,
@@ -349,6 +421,9 @@ export class HttpProxyExecutor {
     bodyVerbatim?: boolean;
   }): Promise<ProxyResult> {
     const dispatchInput = await this.buildDispatchInput(input);
+    const redactionNeedles = collectProxyRedactionNeedles(input.http, input.fields, {
+      ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
+    });
     const dispatched = await this.dispatch(dispatchInput);
     const canHaveBody = responseCanHaveBody(dispatchInput.method, dispatched);
     try {
@@ -360,8 +435,15 @@ export class HttpProxyExecutor {
       }
       const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
       const piped = pipeResponseBody(dispatched.bodyStream, headers, this.maxResponseBytes);
-      const body = await readBodyStream(piped.body);
-      return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
+      const rawBody = await readBodyStream(piped.body);
+      const safeHeaders = redactProxyHeaders(headers, redactionNeedles);
+      const safeBody = redactProxyText(rawBody, redactionNeedles);
+      return {
+        status: dispatched.status,
+        headers: safeHeaders,
+        body: safeBody,
+        truncated: dispatched.truncated,
+      };
     } catch (err) {
       dispatched.bodyStream.destroy();
       throw err;
@@ -383,6 +465,9 @@ export class HttpProxyExecutor {
     maxRequestBytes?: number;
   }): Promise<StreamedProxyResult> {
     const dispatchInput = await this.buildDispatchInput(input);
+    const redactionNeedles = collectProxyRedactionNeedles(input.http, input.fields, {
+      ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
+    });
     const dispatched = await this.dispatch(dispatchInput);
     try {
       const headers = this.headersForStream(dispatched.headers, {
@@ -391,7 +476,7 @@ export class HttpProxyExecutor {
       const piped = pipeResponseBody(dispatched.bodyStream, headers, Number.POSITIVE_INFINITY);
       return {
         status: dispatched.status,
-        headers,
+        headers: redactProxyHeaders(headers, redactionNeedles),
         body: piped.body,
         truncated: dispatched.truncated,
         bodyComplete: piped.bodyComplete,

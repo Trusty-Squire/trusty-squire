@@ -21,6 +21,7 @@ export type ApprovalAuthoritySource = "broker_authority";
 
 export interface CeremonyBinding {
   principal: BrokerPrincipal;
+  accountId?: string | null;
   contextId: OpaqueContextId;
   pageId: OpaquePageId;
   docGen: DocumentGeneration;
@@ -33,6 +34,7 @@ export interface CeremonyBinding {
 export interface CeremonyJournalReceipt {
   approvalId: string;
   submitIntentId: string | null;
+  accountId?: string | null;
   kind: CeremonyKind;
   status: CeremonyApprovalStatus;
   dispatchCount: number;
@@ -51,6 +53,7 @@ export interface CeremonyJournalRecord {
   approvalId: string;
   kind: CeremonyKind;
   principal: BrokerPrincipal;
+  accountId: string | null;
   contextId: OpaqueContextId;
   pageId: OpaquePageId;
   docGen: DocumentGeneration;
@@ -131,6 +134,7 @@ interface ApprovalRow {
   kind: CeremonyKind;
   principal_client_id: string;
   principal_agent_id: string;
+  account_id: string | null;
   context_id: string;
   page_id: string;
   doc_gen: number;
@@ -164,6 +168,7 @@ function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
     receipt = {
       approvalId: row.approval_id,
       submitIntentId: row.submit_intent_id,
+      ...(row.account_id !== null ? { accountId: row.account_id } : {}),
       kind: row.kind,
       status: row.status,
       dispatchCount: row.dispatch_count,
@@ -185,6 +190,7 @@ function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
       clientId: row.principal_client_id,
       agentId: row.principal_agent_id,
     },
+    accountId: row.account_id ?? null,
     contextId: row.context_id as OpaqueContextId,
     pageId: row.page_id as OpaquePageId,
     docGen: row.doc_gen as DocumentGeneration,
@@ -206,6 +212,7 @@ function bindingsEqual(row: ApprovalRow, binding: CeremonyBinding): boolean {
   if (
     row.principal_client_id !== binding.principal.clientId ||
     row.principal_agent_id !== binding.principal.agentId ||
+    (row.account_id ?? null) !== (binding.accountId ?? null) ||
     row.context_id !== binding.contextId ||
     row.page_id !== binding.pageId ||
     row.doc_gen !== binding.docGen ||
@@ -263,6 +270,7 @@ export class CeremonyJournal {
         kind TEXT NOT NULL,
         principal_client_id TEXT NOT NULL,
         principal_agent_id TEXT NOT NULL,
+        account_id TEXT,
         context_id TEXT NOT NULL,
         page_id TEXT NOT NULL,
         doc_gen INTEGER NOT NULL,
@@ -306,6 +314,9 @@ export class CeremonyJournal {
         `ALTER TABLE ceremony_approvals ADD COLUMN authorized_by TEXT NOT NULL DEFAULT 'broker_authority'`,
       );
     }
+    if (!names.has("account_id")) {
+      this.db.exec(`ALTER TABLE ceremony_approvals ADD COLUMN account_id TEXT`);
+    }
   }
 
   private recoverInFlightOnStartup(): void {
@@ -318,6 +329,7 @@ export class CeremonyJournal {
         const receipt: CeremonyJournalReceipt = {
           approvalId: row.approval_id,
           submitIntentId: row.submit_intent_id,
+          ...(row.account_id !== null ? { accountId: row.account_id } : {}),
           kind: row.kind,
           status: "outcome_unknown",
           dispatchCount: row.dispatch_count,
@@ -386,6 +398,7 @@ export class CeremonyJournal {
       const receipt: CeremonyJournalReceipt = {
         approvalId: input.approvalId,
         submitIntentId: null,
+        ...(input.binding.accountId != null ? { accountId: input.binding.accountId } : {}),
         kind: input.kind,
         status: "pending",
         dispatchCount: 0,
@@ -403,17 +416,18 @@ export class CeremonyJournal {
       this.db
         .prepare(
           `INSERT INTO ceremony_approvals (
-            approval_id, kind, principal_client_id, principal_agent_id,
+            approval_id, kind, principal_client_id, principal_agent_id, account_id,
             context_id, page_id, doc_gen, top_origin, recipient_frame_origin,
             frame_id, frame_doc_gen, authorized_by,
             status, dispatch_count, submit_intent_id, receipt_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?, ?)`,
         )
         .run(
           input.approvalId,
           input.kind,
           input.binding.principal.clientId,
           input.binding.principal.agentId,
+          input.binding.accountId ?? null,
           input.binding.contextId,
           input.binding.pageId,
           input.binding.docGen,
@@ -894,6 +908,41 @@ export class CeremonyJournal {
          ORDER BY updated_at DESC`,
       )
       .all() as ApprovalRow[];
+    return rows.map(rowToRecord);
+  }
+
+  /**
+   * Query unresolved ceremonies strictly scoped to the authorized account and
+   * checkout origin so one account/merchant never blocks or leaks into another.
+   */
+  listUnresolvedForScope(scope: {
+    kind?: CeremonyKind;
+    accountId?: string | null;
+    topOrigin?: string;
+  }): CeremonyJournalRecord[] {
+    const clauses = ["status IN ('consumed', 'dispatched', 'outcome_unknown')"];
+    const params: unknown[] = [];
+    if (scope.kind !== undefined) {
+      clauses.push("kind = ?");
+      params.push(scope.kind);
+    }
+    if (scope.topOrigin !== undefined) {
+      clauses.push("top_origin = ?");
+      params.push(scope.topOrigin);
+    }
+    if (scope.accountId != null && scope.accountId.length > 0) {
+      clauses.push("account_id = ?");
+      params.push(scope.accountId);
+    } else {
+      clauses.push("account_id IS NULL");
+    }
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM ceremony_approvals
+         WHERE ${clauses.join(" AND ")}
+         ORDER BY updated_at DESC`,
+      )
+      .all(...params) as ApprovalRow[];
     return rows.map(rowToRecord);
   }
 

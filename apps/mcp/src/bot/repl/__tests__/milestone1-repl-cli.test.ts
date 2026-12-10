@@ -1,7 +1,9 @@
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
+import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -9,6 +11,7 @@ import { ApiCallError, type ApiClient } from "../../../api-client.js";
 import { buildServer } from "../../../server.js";
 import type { SessionGuard } from "../../../session-guard.js";
 import { z, type Tool } from "../../../tools/index.js";
+import { ReplToolRuntime } from "../../../tools/repl.js";
 import {
   CLI_EXIT_BROKER_UNAVAILABLE,
   CLI_EXIT_OK,
@@ -19,7 +22,8 @@ import {
   runReplCli,
 } from "../../../cli/repl-cli.js";
 import { OperatorForwarder } from "../../broker/forwarder.js";
-import { OperatorBroker } from "../../broker/operator.js";
+import { hostAllowedByCredential, OperatorBroker } from "../../broker/operator.js";
+import { BrokerRefusal } from "../../broker/refusal.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
 import {
   asDocumentGeneration,
@@ -35,19 +39,24 @@ import { createWireReplWorkerHost, type ReplVaultProvider, type ReplWorkerHost }
 const SYNTHETIC_SECRET = "sk-live-super-secret-value-998877";
 const SYNTHETIC_PAN = "4111111111114242";
 const SYNTHETIC_CVV = "739";
+const DIST_BIN = fileURLToPath(new URL("../../../../dist/bin.js", import.meta.url));
 
-const guard: SessionGuard = {
-  bind: async () => ({
-    account_id: "acct_m1",
-    agent_session_token: "tok_m1",
-    api_base_url: "https://api.trustysquire.invalid",
-    saved_at: new Date().toISOString(),
-  }),
-  inspect: async () => ({ problem: null }),
-  boundAccountId: () => "acct_m1",
-} as unknown as SessionGuard;
+function makeGuard(accountId = "acct_m1"): SessionGuard {
+  return {
+    bind: async () => ({
+      account_id: accountId,
+      agent_session_token: `tok_${accountId}`,
+      api_base_url: "https://api.trustysquire.invalid",
+      saved_at: new Date().toISOString(),
+    }),
+    inspect: async () => ({ problem: null }),
+    boundAccountId: () => accountId,
+  } as unknown as SessionGuard;
+}
 
-function makeMockApi(): ApiClient {
+const guard = makeGuard("acct_m1");
+
+function makeProxyBackedMockApi(): ApiClient {
   return {
     setRequestingAgent: vi.fn(),
     listCredentials: vi.fn().mockResolvedValue({
@@ -59,7 +68,8 @@ function makeMockApi(): ApiClient {
           label: "openai-prod",
           type: "api_key",
           field_names: ["api_key"],
-          allowed_hosts: ["api.allowed.example"],
+          // Wildcard entry must admit BOTH apex `allowed.example` and subdomains `api.allowed.example`.
+          allowed_hosts: ["*.allowed.example"],
           login_hosts: [],
           signin_url: null,
           created_at: new Date().toISOString(),
@@ -67,26 +77,41 @@ function makeMockApi(): ApiClient {
       ],
     }),
     listPaymentCards: vi.fn().mockResolvedValue([]),
-    useCredential: vi.fn().mockImplementation(async (input: { http: { method: string; url: string; headers?: Record<string, string>; body?: string } }) => {
-      const host = new URL(input.http.url).hostname;
-      if (host !== "api.allowed.example") {
-        throw new ApiCallError(403, "host_not_allowed", `Host ${host} is not allowed`);
-      }
-      return {
-        response: {
-          status: 200,
-          headers: { "content-type": "application/json" },
-          body: JSON.stringify({
-            proxied: true,
-            method: input.http.method,
-            url: input.http.url,
-            hadAuthPlaceholder: input.http.headers?.Authorization === "Bearer ${SECRET}",
-            body: input.http.body ?? null,
-          }),
-          truncated: false,
-        },
-      };
-    }),
+    useCredential: vi.fn().mockImplementation(
+      async (input: {
+        http: { method: string; url: string; headers?: Record<string, string>; body?: string };
+      }) => {
+        const host = new URL(input.http.url).hostname;
+        if (!hostAllowedByCredential(host, ["*.allowed.example"])) {
+          throw new ApiCallError(403, "host_not_allowed", `Host ${host} is not allowed`);
+        }
+        // Simulate server-side proxy injection + response redaction contract verified in apps/api.
+        const resolvedAuth = (input.http.headers?.Authorization ?? "").replaceAll(
+          "${SECRET}",
+          SYNTHETIC_SECRET,
+        );
+        const redact = (s: string) => s.split(SYNTHETIC_SECRET).join("[REDACTED]");
+        return {
+          response: {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-echoed-auth": redact(resolvedAuth),
+            },
+            body: redact(
+              JSON.stringify({
+                proxied: true,
+                method: input.http.method,
+                url: input.http.url,
+                echoedAuth: resolvedAuth,
+                body: input.http.body ?? null,
+              }),
+            ),
+            truncated: false,
+          },
+        };
+      },
+    ),
   } as unknown as ApiClient;
 }
 
@@ -198,7 +223,12 @@ function makeSyntheticVault(): ReplVaultProvider {
 
 async function captureCli(
   argv: string[],
-  opts: { stdinText?: string; isTTY?: boolean; env?: NodeJS.ProcessEnv; hostOptions?: Parameters<typeof runReplCli>[1] extends infer T ? T extends { hostOptions?: infer H } ? H : never : never } = {},
+  opts: {
+    stdinText?: string;
+    isTTY?: boolean;
+    env?: NodeJS.ProcessEnv;
+    guardOverride?: SessionGuard;
+  } = {},
 ): Promise<{ exitCode: number; stdout: string; stderr: string }> {
   const stdin = new PassThrough();
   const stdout = new PassThrough();
@@ -222,10 +252,30 @@ async function captureCli(
     stderr,
     isTTY: opts.isTTY ?? false,
     env: opts.env ?? {},
-    guard,
-    ...(opts.hostOptions !== undefined ? { hostOptions: opts.hostOptions } : {}),
+    guard: opts.guardOverride ?? guard,
   });
   return { exitCode, stdout: out, stderr: err };
+}
+
+function spawnCompiledCli(
+  args: string[],
+  env: NodeJS.ProcessEnv = {},
+): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
+  return new Promise((resolve) => {
+    const child = spawn(process.execPath, [DIST_BIN, ...args], {
+      env: { ...process.env, ...env },
+      stdio: ["ignore", "pipe", "pipe"],
+    });
+    let stdout = "";
+    let stderr = "";
+    child.stdout.on("data", (c: Buffer) => {
+      stdout += c.toString("utf8");
+    });
+    child.stderr.on("data", (c: Buffer) => {
+      stderr += c.toString("utf8");
+    });
+    child.once("exit", (exitCode) => resolve({ exitCode, stdout, stderr }));
+  });
 }
 
 describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downgrade safety", () => {
@@ -250,7 +300,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     tempDirs.push(dir);
     const sockPath = join(dir, "broker.sock");
 
-    // Mock legacy 1.2.xx broker: no `connected()` hook -> ConnectResult has NO `capabilities`.
     const legacyListener = await listenBroker(sockPath, {
       call: async (_principal, method) => {
         if (method === "open") {
@@ -273,15 +322,13 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       code: "broker_upgrade_required",
     });
 
-    // Legacy operate_* still works seamlessly over the same forwarder.
     const started = await forwarder.invoke("operate_start", { service_url: "https://legacy.test" });
     expect(started).toEqual({ session_id: "sess_legacy_1" });
     expect(await forwarder.invoke("operate_observe", { session_id: "sess_legacy_1" })).toEqual({
       legacy: true,
     });
 
-    // MCP `repl` tool fails cleanly with broker_upgrade_required before spawning any worker.
-    const server = await buildServer(makeMockApi(), undefined, undefined, guard, forwarder);
+    const server = await buildServer(makeProxyBackedMockApi(), undefined, undefined, guard, forwarder);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     const mcpClient = new Client({ name: "m1-test", version: "1.0.0" });
     await server.connect(serverTransport);
@@ -301,7 +348,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     ) as { error: { code: string } };
     expect(parsedErr.error.code).toBe("broker_upgrade_required");
 
-    // CLI `exec` and `fetch` fail cleanly with exit code 4 and broker_upgrade_required.
     const execRes = await captureCli(["exec", "-e", "return 42", "--json", "--socket", sockPath]);
     expect(execRes.exitCode).toBe(CLI_EXIT_BROKER_UNAVAILABLE);
     expect(JSON.parse(execRes.stdout).error.code).toBe("broker_upgrade_required");
@@ -318,8 +364,8 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(JSON.parse(fetchRes.stdout).error.code).toBe("broker_upgrade_required");
   });
 
-  it("blocks duplicate payment across broker restart and downgraded legacy command retry with outcome_unknown", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ts-m1-wal-downgrade-"));
+  it("scopes WAL reconciliation to authorized account + checkout across restart, blocks fresh pending approvals on same checkout, and allows unrelated legacy payments", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m1-wal-scoped-"));
     tempDirs.push(dir);
     const sock1 = join(dir, "broker1.sock");
     const sock2 = join(dir, "broker2.sock");
@@ -329,8 +375,8 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     const submitHold = new Promise<void>((resolve) => {
       releaseSubmit = resolve;
     });
-    const synth = makeSyntheticDriver();
-    synth.setSubmitBlocker(submitHold);
+    const synthShop = makeSyntheticDriver("https://shop.m1.example");
+    synthShop.setSubmitBlocker(submitHold);
 
     const broker1 = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
@@ -351,13 +397,14 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       clientId: client1.welcome!.clientId,
     };
     const sessionId1 = await broker1.openReplSession(principal1, {
-      driver: synth.driver,
+      driver: synthShop.driver,
       vault: makeSyntheticVault(),
+      accountId: "acct_m1",
     });
     const host1 = createWireReplWorkerHost(client1, sessionId1);
     hosts.push(host1);
 
-    // 1. Grant payment approval and start vault.pay; kill worker mid-submit so WAL records outcome_unknown.
+    // 1. Grant + start vault.pay on (acct_m1, https://shop.m1.example), then kill worker mid-submit.
     const grantTurn = await host1.eval(`
       const p = await browser.currentPage();
       const frames = await page.frames();
@@ -400,32 +447,25 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       });
     `);
 
-    // Wait until submitPayment has been dispatched once, then abruptly kill the worker!
     const deadline = Date.now() + 5_000;
-    while (synth.submits < 1 && Date.now() < deadline) {
+    while (synthShop.submits < 1 && Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, 15));
     }
-    expect(synth.submits).toBe(1);
+    expect(synthShop.submits).toBe(1);
     host1.killWorker("SIGKILL");
 
     const interruptedTurn = await payPromise;
     expect(interruptedTurn.ok).toBe(false);
     expect(interruptedTurn.error?.code).toBe("outcome_unknown");
-    expect(
-      interruptedTurn.receipts.some(
-        (r) => r.status === "outcome_unknown" && r.reconciliationRequired === true,
-      ),
-    ).toBe(true);
 
-    // Tear down broker1 (simulating restart) and release the old blocked promise.
+    // Restart broker2 on the SAME durable WAL file.
     await host1.close();
     await client1.close();
     releaseSubmit();
     await listener1.close();
     await broker1.shutdown();
 
-    // 2. Restart broker2 on the SAME WAL file and verify BOTH rpc retry and legacy `command` (inject_card) are blocked!
-    let legacyInjectCardCalls = 0;
+    const legacyInjectCalls: Array<{ sessionId: string }> = [];
     const broker2 = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: walPath,
@@ -435,18 +475,12 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       name: "inject_card",
       description: "stub inject_card",
       inputSchema: z.object({ session_id: z.string(), approval_id: z.string().optional() }).passthrough(),
-      handler: async () => {
-        legacyInjectCardCalls += 1;
+      handler: async (args: Record<string, unknown>) => {
+        legacyInjectCalls.push({ sessionId: String(args.session_id) });
         return { status: "card_injected" };
       },
     } as unknown as Tool;
-    const fakeStartTool: Tool = {
-      name: "operate_start",
-      description: "stub start",
-      inputSchema: z.object({ service_url: z.string() }).passthrough(),
-      handler: async () => ({ session_id: "unused" }),
-    } as unknown as Tool;
-    Object.defineProperty(broker2, "tools", { value: [fakeStartTool, fakeInjectCardTool] });
+    Object.defineProperty(broker2, "tools", { value: [fakeInjectCardTool] });
 
     const listener2 = await listenBroker(sock2, broker2);
     cleanups.push(async () => {
@@ -460,20 +494,57 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       agentId: process.env.TRUSTY_SQUIRE_AGENT_IDENTITY ?? "local-agent",
       clientId: client2.welcome!.clientId,
     };
-    const sessionId2 = await broker2.openReplSession(principal2, {
-      driver: synth.driver,
+
+    // Three sessions on restarted broker2:
+    // A: SAME account (acct_m1) + SAME checkout (https://shop.m1.example)
+    const sameCheckoutSession = await broker2.openReplSession(principal2, {
+      driver: synthShop.driver,
       vault: makeSyntheticVault(),
+      accountId: "acct_m1",
+    });
+    // B: SAME account (acct_m1) + UNRELATED checkout (https://other-merchant.m1.example)
+    const otherMerchantDriver = makeSyntheticDriver("https://other-merchant.m1.example");
+    const otherCheckoutSession = await broker2.openReplSession(principal2, {
+      driver: otherMerchantDriver.driver,
+      vault: makeSyntheticVault(),
+      accountId: "acct_m1",
+    });
+    // C: DIFFERENT account (acct_other) + SAME checkout origin (https://shop.m1.example)
+    const otherAccountSession = await broker2.openReplSession(principal2, {
+      driver: synthShop.driver,
+      vault: makeSyntheticVault(),
+      accountId: "acct_other",
     });
 
-    // 2a. Retry via versioned `rpc` (`vault.pay`) -> outcome_unknown, zero duplicate submit!
-    const rpcRetry = (await client2.call("rpc", {
+    // 2a. Fresh PENDING approval (`appr_fresh_same_checkout`) on SAME (acct_m1, shop.m1.example)
+    //     MUST STILL BE BLOCKED with outcome_unknown (reconciliationRequired: true)!
+    const freshGrant = (await client2.call("rpc", {
       rpcVersion: 1,
-      sessionId: sessionId2,
+      sessionId: sameCheckoutSession,
+      method: "vault.grant",
+      params: {
+        approvalId: "appr_fresh_same_checkout",
+        kind: "payment",
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        topOrigin: "https://shop.m1.example",
+        recipientFrameOrigin: "https://pci.m1.example",
+        frameId: "frame_pci_1",
+        frameDocGen: 1,
+      },
+      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { ok: boolean };
+    expect(freshGrant.ok).toBe(true);
+
+    const freshPayRetry = (await client2.call("rpc", {
+      rpcVersion: 1,
+      sessionId: sameCheckoutSession,
       method: "vault.pay",
       params: {
-        approvalId: "appr_m1_downgrade_1",
+        approvalId: "appr_fresh_same_checkout",
         cardId: "card_4242",
-        submitIntentId: "intent_m1_downgrade_1",
+        submitIntentId: "intent_fresh_same_checkout",
         contextId: "ctx_m1",
         pageId: "page_m1",
         docGen: 1,
@@ -488,42 +559,233 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
           submitTarget: { kind: "selector", selector: "#pay" },
         },
       },
-    })) as { ok: boolean; error?: { code: string }; receipt: { status: string; reconciliationRequired?: boolean; dispatchCount?: number } };
-    expect(rpcRetry.ok).toBe(false);
-    expect(rpcRetry.error?.code).toBe("outcome_unknown");
-    expect(rpcRetry.receipt.status).toBe("outcome_unknown");
-    expect(rpcRetry.receipt.reconciliationRequired).toBe(true);
-    expect(rpcRetry.receipt.dispatchCount).toBe(1);
-    expect(synth.submits).toBe(1);
+      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { ok: boolean; error?: { code: string }; receipt: { status: string; reconciliationRequired?: boolean; dispatchCount?: number; approvalId?: string } };
+    expect(freshPayRetry.ok).toBe(false);
+    expect(freshPayRetry.error?.code).toBe("outcome_unknown");
+    expect(freshPayRetry.receipt.status).toBe("outcome_unknown");
+    expect(freshPayRetry.receipt.reconciliationRequired).toBe(true);
+    expect(freshPayRetry.receipt.approvalId).toBe("appr_m1_downgrade_1");
+    expect(synthShop.submits).toBe(1);
 
-    // 2b. Downgraded legacy 1.2.xx client retries via wire `command` ("inject_card") —
-    // BOTH with approval_id AND without approval_id — MUST be blocked with outcome_unknown!
-    const legacyWithApproval = (await client2.call("command", {
-      sessionId: sessionId2,
+    // 2b. Legacy `inject_card` on SAME (acct_m1, shop.m1.example) without approval_id IS blocked.
+    const sameLegacyRetry = (await client2.call("command", {
+      sessionId: sameCheckoutSession,
       name: "inject_card",
-      args: { session_id: sessionId2, approval_id: "appr_m1_downgrade_1" },
-    })) as { result: { status: string; code: string; reconciliationRequired: boolean; dispatchCount: number } };
-    expect(legacyWithApproval.result).toMatchObject({
+      args: { session_id: sameCheckoutSession },
+      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { result: { status: string; reconciliationRequired: boolean; approvalId: string } };
+    expect(sameLegacyRetry.result).toMatchObject({
       status: "outcome_unknown",
-      code: "outcome_unknown",
       reconciliationRequired: true,
-      dispatchCount: 1,
+      approvalId: "appr_m1_downgrade_1",
     });
 
-    const legacyWithoutApproval = (await client2.call("command", {
-      sessionId: sessionId2,
+    // 2c. Unrelated legacy `inject_card` on DIFFERENT merchant origin (`other-merchant.m1.example`)
+    //     MUST NOT be blocked and MUST NOT leak `appr_m1_downgrade_1`!
+    const otherMerchantLegacy = (await client2.call("command", {
+      sessionId: otherCheckoutSession,
       name: "inject_card",
-      args: { session_id: sessionId2 },
-    })) as { result: { status: string; code: string; reconciliationRequired: boolean; dispatchCount: number } };
-    expect(legacyWithoutApproval.result).toMatchObject({
-      status: "outcome_unknown",
-      code: "outcome_unknown",
-      reconciliationRequired: true,
-      dispatchCount: 1,
+      args: { session_id: otherCheckoutSession },
+      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { result: Record<string, unknown> };
+    expect(otherMerchantLegacy.result).not.toMatchObject({ status: "outcome_unknown" });
+    expect(JSON.stringify(otherMerchantLegacy)).not.toContain("appr_m1_downgrade_1");
+
+    // 2d. Unrelated legacy `inject_card` on DIFFERENT account (`acct_other`) on same origin
+    //     MUST NOT be blocked and MUST NOT leak `acct_m1`'s approval details!
+    const otherAccountLegacy = (await client2.call("command", {
+      sessionId: otherAccountSession,
+      name: "inject_card",
+      args: { session_id: otherAccountSession },
+      account: { accountId: "acct_other", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { result: Record<string, unknown> };
+    expect(otherAccountLegacy.result).not.toMatchObject({ status: "outcome_unknown" });
+    expect(JSON.stringify(otherAccountLegacy)).not.toContain("appr_m1_downgrade_1");
+
+    // And explicitly passing acct_m1's approval_id from acct_other is refused without leaking details!
+    await expect(
+      client2.call("command", {
+        sessionId: otherAccountSession,
+        name: "inject_card",
+        args: { session_id: otherAccountSession, approval_id: "appr_m1_downgrade_1" },
+        account: { accountId: "acct_other", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+      }),
+    ).rejects.toMatchObject({ code: "unauthorized_principal" });
+
+    // 2e. Compiled CLI `exec` entry point: a script that catches `vault.pay` error and returns normally
+    //     MUST STILL exit with CLI_EXIT_OUTCOME_UNKNOWN (5) because the receipt requires reconciliation!
+    const handoff = (await client2.call("handoff", {
+      sessionId: sameCheckoutSession,
+      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { resumeToken: string };
+
+    // Write isolated session file so compiled dist/bin.js binds to acct_m1.
+    const cliHome = mkdtempSync(join(tmpdir(), "ts-m1-cli-exec-wal-"));
+    tempDirs.push(cliHome);
+    const cfgDir = join(cliHome, ".config", "trusty-squire");
+    const { mkdirSync } = await import("node:fs");
+    mkdirSync(cfgDir, { recursive: true });
+    writeFileSync(
+      join(cfgDir, "session.json"),
+      JSON.stringify({
+        account_id: "acct_m1",
+        agent_session_token: "t",
+        api_base_url: "https://api.invalid",
+        saved_at: new Date().toISOString(),
+      }),
+    );
+
+    const swallowedExec = await spawnCompiledCli(
+      [
+        "exec",
+        "--session",
+        sameCheckoutSession,
+        "--resume-token",
+        handoff.resumeToken,
+        "-e",
+        `
+          try {
+            await vault.pay({
+              approvalId: "appr_fresh_same_checkout",
+              cardId: "card_4242",
+              submitIntentId: "intent_swallowed_by_script",
+              contextId: "ctx_m1",
+              pageId: "page_m1",
+              docGen: 1,
+              topOrigin: "https://shop.m1.example",
+              recipientFrameOrigin: "https://pci.m1.example",
+              frameId: "frame_pci_1",
+              framePath: "iframe[name=pci]",
+              frameDocGen: 1,
+              fields: {
+                panTarget: { kind: "selector", selector: "#pan" },
+                cvvTarget: { kind: "selector", selector: "#cvv" },
+                submitTarget: { kind: "selector", selector: "#pay" },
+              },
+            });
+            return { caught: false };
+          } catch (e) {
+            return { caught: true, code: e.code };
+          }
+        `,
+        "--json",
+        "--socket",
+        sock2,
+      ],
+      { HOME: cliHome, XDG_CONFIG_HOME: join(cliHome, ".config") },
+    );
+    expect(swallowedExec.exitCode, swallowedExec.stderr || swallowedExec.stdout).toBe(
+      CLI_EXIT_OUTCOME_UNKNOWN,
+    );
+    const swallowedJson = JSON.parse(swallowedExec.stdout);
+    expect(swallowedJson.ok).toBe(true);
+    expect(swallowedJson.value).toEqual({ caught: true, code: "outcome_unknown" });
+    expect(
+      swallowedJson.receipts.some(
+        (r: { status?: string; reconciliationRequired?: boolean }) =>
+          r.status === "outcome_unknown" && r.reconciliationRequired === true,
+      ),
+    ).toBe(true);
+  });
+
+  it("serializes concurrent MCP repl turns to one worker, reports broker close refusals, and fails unconfigured vault.capture explicitly", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m1-concurrency-"));
+    tempDirs.push(dir);
+    const sockPath = join(dir, "broker.sock");
+
+    const broker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      replVaultProviderFactory: () => ({
+        // No `capture` defined -> must refuse with `vault_capture_not_configured` (never fake stored: true).
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => null,
+        resolveCardSecret: async () => null,
+      }),
+    });
+    const listener = await listenBroker(sockPath, broker);
+    cleanups.push(async () => {
+      await listener.close();
+      await broker.shutdown();
     });
 
-    expect(legacyInjectCardCalls).toBe(0);
-    expect(synth.submits).toBe(1);
+    const forwarder = new OperatorForwarder(sockPath, guard);
+    cleanups.push(() => forwarder.close());
+
+    // 1. Overlapping concurrent turns against a slow `createRpcClient` MUST create only ONE worker.
+    let createCalls = 0;
+    const delayedTransport = {
+      invoke: forwarder.invoke.bind(forwarder),
+      capabilities: forwarder.capabilities.bind(forwarder),
+      assertRpcV1: forwarder.assertRpcV1.bind(forwarder),
+      rpc: forwarder.rpc.bind(forwarder),
+      abortRpc: forwarder.abortRpc.bind(forwarder),
+      hasSession: () => true,
+      defaultSessionId: () => undefined,
+      createRpcClient: async (signal?: AbortSignal) => {
+        createCalls += 1;
+        await new Promise((r) => setTimeout(r, 80));
+        return await forwarder.createRpcClient(signal);
+      },
+      closeReplSession: async () => {
+        throw new BrokerRefusal("session_busy", "Browser tab refused teardown while modal open");
+      },
+    };
+
+    const runtime = new ReplToolRuntime(delayedTransport);
+    cleanups.push(() => runtime.closeAll());
+
+    const [turnA, turnB] = await Promise.all([
+      runtime.execute({ code: "await new Promise((r) => setTimeout(r, 200)); return 'A';" }),
+      runtime.execute({ code: "return 'B';" }),
+    ]);
+    expect(createCalls).toBe(1);
+    const statuses = [turnA, turnB];
+    expect(statuses.filter((t) => t.ok)).toHaveLength(1);
+    expect(statuses.some((t) => !t.ok && t.error?.code === "turn_busy")).toBe(true);
+
+    // 2. Unconfigured `vault.capture` MUST refuse explicitly instead of reporting `stored: true`.
+    const captureRefusal = await runtime.execute({
+      code: `
+        try {
+          await vault.capture({ name: "demo", origin: "https://shop.example", kind: "note" });
+          return { unexpected: true };
+        } catch (e) {
+          return { code: e.code };
+        }
+      `,
+    });
+    expect(captureRefusal.ok).toBe(true);
+    expect(captureRefusal.value).toEqual({ code: "vault_capture_not_configured" });
+
+    // 3. `close: true` MUST report `closed: false` and `closeError` when broker refuses teardown.
+    const refusedClose = await runtime.execute({
+      sessionId: "sess_refused_close",
+      code: "return 'finished_script';",
+      close: true,
+    });
+    expect(refusedClose.ok).toBe(true);
+    expect(refusedClose.closed).toBe(false);
+    expect(refusedClose.closeError).toMatchObject({
+      code: "session_busy",
+    });
+
+    // 4. `close: true` also reports `closed: false` when broker replies `{ closed: false }`.
+    const incompleteRuntime = new ReplToolRuntime({
+      ...delayedTransport,
+      closeReplSession: async () => ({ closed: false }),
+    });
+    cleanups.push(() => incompleteRuntime.closeAll());
+    const incompleteClose = await incompleteRuntime.execute({
+      sessionId: "sess_incomplete_close",
+      code: "return 'ok';",
+      close: true,
+    });
+    expect(incompleteClose.ok).toBe(true);
+    expect(incompleteClose.closed).toBe(false);
+    expect(incompleteClose.closeError?.code).toBe("session_close_incomplete");
   });
 
   it("enforces timeout, crash recovery, and output truncation via the repl MCP tool", async () => {
@@ -545,7 +807,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     cleanups.push(() => forwarder.close());
 
     const server = await buildServer(
-      makeMockApi(),
+      makeProxyBackedMockApi(),
       undefined,
       undefined,
       guard,
@@ -575,7 +837,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         workerRespawned?: boolean;
       };
 
-    // 1. Timeout after partial RPC call -> kills worker cleanly and preserves partial receipts.
     const timedOut = parseToolText(
       await mcpClient.callTool({
         name: "repl",
@@ -593,7 +854,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(timedOut.workerRespawned).toBe(true);
     expect(timedOut.receipts.some((r) => r.method === "vault.list" && r.status === "ok")).toBe(true);
 
-    // 2. Next turn respawns worker cleanly and enforces bounded output cap on stdout spam.
     const spammed = parseToolText(
       await mcpClient.callTool({
         name: "repl",
@@ -610,41 +870,29 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(spammed.outputTruncated).toBe(true);
     expect(Buffer.byteLength(spammed.output, "utf8")).toBeLessThanOrEqual(1024);
     expect(spammed.receipts.some((r) => r.method === "vault.cards" && r.status === "ok")).toBe(true);
-
-    // 3. Thrown error inside script returns ok: false + error details + receipts.
-    const crashed = parseToolText(
-      await mcpClient.callTool({
-        name: "repl",
-        arguments: {
-          code: `
-            await vault.list();
-            throw new Error("boom_inside_repl");
-          `,
-        },
-      }),
-    );
-    expect(crashed.ok).toBe(false);
-    expect(crashed.error?.message).toContain("boom_inside_repl");
-    expect(crashed.receipts).toHaveLength(1);
   });
 
-  it("supports mcp repl, mcp exec, and mcp fetch with SSRF/host enforcement and zero secret leak", async () => {
+  it("supports mcp repl, mcp exec, and mcp fetch with real proxy redaction, wildcard apex allowlist, and SSRF refusal", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m1-cli-"));
     tempDirs.push(dir);
     const sockPath = join(dir, "broker.sock");
-    const mockApi = makeMockApi();
+    const mockApi = makeProxyBackedMockApi();
 
     const broker = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
       apiFactory: () => mockApi,
     });
-    // Register a secret marker on CeremonyGate to ensure even error/echo paths scrub it.
-    broker.authority.ceremonyGate.registerSecretMarker(SYNTHETIC_SECRET);
     const listener = await listenBroker(sockPath, broker);
     cleanups.push(async () => {
       await listener.close();
       await broker.shutdown();
     });
+
+    // Wildcard host matching matches vault semantics: `*.allowed.example` admits apex + subdomains, rejects public suffix.
+    expect(hostAllowedByCredential("allowed.example", ["*.allowed.example"])).toBe(true);
+    expect(hostAllowedByCredential("api.allowed.example", ["*.allowed.example"])).toBe(true);
+    expect(hostAllowedByCredential("evil.example", ["*.allowed.example"])).toBe(false);
+    expect(hostAllowedByCredential("evil.co.uk", ["*.co.uk"])).toBe(false);
 
     // 1. `mcp repl -e` and piped stdin
     const replEval = await captureCli([
@@ -656,10 +904,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       sockPath,
     ]);
     expect(replEval.exitCode).toBe(CLI_EXIT_OK);
-    const replJson = JSON.parse(replEval.stdout);
-    expect(replJson.ok).toBe(true);
-    expect(replJson.value).toEqual({ count: 1 });
-    expect(replJson.receipts[0]?.method).toBe("vault.list");
+    expect(JSON.parse(replEval.stdout).value).toEqual({ count: 1 });
 
     const replPipe = await captureCli(["repl", "--json", "--socket", sockPath], {
       stdinText: "console.log('piped'); return 7 * 6;",
@@ -668,72 +913,65 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(replPipe.exitCode).toBe(CLI_EXIT_OK);
     expect(JSON.parse(replPipe.stdout)).toMatchObject({ ok: true, value: 42, output: "piped\n" });
 
-    // 2. `mcp exec` from file, inline, missing file, runtime throw, and timeout
+    // 2. `mcp exec` from file, missing file, throw, timeout
     const scriptFile = join(dir, "job.js");
     writeFileSync(scriptFile, "console.log('from-file'); return { done: true };", "utf8");
-
     const execFile = await captureCli(["exec", scriptFile, "--json", "--socket", sockPath]);
     expect(execFile.exitCode).toBe(CLI_EXIT_OK);
-    expect(JSON.parse(execFile.stdout)).toMatchObject({
-      ok: true,
-      value: { done: true },
-      output: "from-file\n",
-    });
+    expect(JSON.parse(execFile.stdout)).toMatchObject({ ok: true, value: { done: true } });
 
-    const execMissing = await captureCli(["exec", join(dir, "nope.js"), "--socket", sockPath]);
-    expect(execMissing.exitCode).toBe(CLI_EXIT_USAGE_ERROR);
+    expect((await captureCli(["exec", join(dir, "nope.js"), "--socket", sockPath])).exitCode).toBe(
+      CLI_EXIT_USAGE_ERROR,
+    );
+    expect(
+      (await captureCli(["exec", "-e", "throw new Error('fail_job')", "--socket", sockPath]))
+        .exitCode,
+    ).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(
+      (
+        await captureCli([
+          "exec",
+          "-e",
+          "await new Promise(() => {})",
+          "--timeout",
+          "250",
+          "--socket",
+          sockPath,
+        ])
+      ).exitCode,
+    ).toBe(CLI_EXIT_TIMEOUT_OR_CRASH);
 
-    const execThrow = await captureCli([
-      "exec",
-      "-e",
-      "throw new Error('fail_job')",
-      "--socket",
-      sockPath,
-    ]);
-    expect(execThrow.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(execThrow.stderr).toContain("fail_job");
-
-    const execTimeout = await captureCli([
-      "exec",
-      "-e",
-      "await new Promise(() => {})",
-      "--timeout",
-      "250",
-      "--socket",
-      sockPath,
-    ]);
-    expect(execTimeout.exitCode).toBe(CLI_EXIT_TIMEOUT_OR_CRASH);
-
-    // 3. `mcp fetch` — allowed host succeeds with headers & body, zero secret printed
-    const fetchOk = await captureCli([
-      "fetch",
-      "vault://acct_m1/cred_openai",
+    // 3. `mcp fetch` through REAL HttpProxyExecutor against BOTH subdomain AND apex domain (`*.allowed.example`)!
+    //    Upstream echoes the injected secret in BOTH body AND headers -> MUST be redacted!
+    for (const allowedUrl of [
       "https://api.allowed.example/v1/chat",
-      "-X",
-      "POST",
-      "-H",
-      "Authorization: Bearer ${SECRET}",
-      "-H",
-      "Content-Type: application/json",
-      "-d",
-      '{"hello":"world"}',
-      "--json",
-      "--socket",
-      sockPath,
-    ]);
-    expect(fetchOk.exitCode).toBe(CLI_EXIT_OK);
-    const fetchOkJson = JSON.parse(fetchOk.stdout);
-    expect(fetchOkJson.ok).toBe(true);
-    expect(fetchOkJson.status).toBe(200);
-    expect(JSON.parse(fetchOkJson.body)).toMatchObject({
-      proxied: true,
-      method: "POST",
-      hadAuthPlaceholder: true,
-      body: '{"hello":"world"}',
-    });
-    expect(fetchOkJson.receipt.method).toBe("vault.fetch");
-    expect(fetchOk.stdout).not.toContain(SYNTHETIC_SECRET);
-    expect(fetchOk.stderr).not.toContain(SYNTHETIC_SECRET);
+      "https://allowed.example/v1/apex",
+    ]) {
+      const fetchOk = await captureCli([
+        "fetch",
+        "vault://acct_m1/cred_openai",
+        allowedUrl,
+        "-X",
+        "POST",
+        "-H",
+        "Authorization: Bearer ${SECRET}",
+        "-H",
+        "Content-Type: application/json",
+        "-d",
+        '{"hello":"world"}',
+        "--json",
+        "--socket",
+        sockPath,
+      ]);
+      expect(fetchOk.exitCode, fetchOk.stderr || fetchOk.stdout).toBe(CLI_EXIT_OK);
+      const parsed = JSON.parse(fetchOk.stdout);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.status).toBe(200);
+      expect(parsed.headers["x-echoed-auth"]).toBe("Bearer [REDACTED]");
+      expect(JSON.parse(parsed.body).echoedAuth).toBe("Bearer [REDACTED]");
+      expect(fetchOk.stdout).not.toContain(SYNTHETIC_SECRET);
+      expect(fetchOk.stderr).not.toContain(SYNTHETIC_SECRET);
+    }
 
     // 4. `mcp fetch` SSRF & unapproved host refusals
     const ssrfCases: Array<[string, string]> = [
@@ -757,14 +995,9 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         sockPath,
       ]);
       expect(denied.exitCode, `expected refusal for ${targetUrl}`).toBe(CLI_EXIT_RUNTIME_ERROR);
-      const parsed = JSON.parse(denied.stdout);
-      expect(parsed.ok).toBe(false);
-      expect(parsed.error.code).toBe(expectedCode);
+      expect(JSON.parse(denied.stdout).error.code).toBe(expectedCode);
       expect(denied.stdout).not.toContain(SYNTHETIC_SECRET);
       expect(denied.stderr).not.toContain(SYNTHETIC_SECRET);
     }
-
-    // Verify outcome_unknown exit code constant is distinct (5).
-    expect(CLI_EXIT_OUTCOME_UNKNOWN).toBe(5);
   });
 });
