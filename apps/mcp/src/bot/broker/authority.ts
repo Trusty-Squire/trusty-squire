@@ -403,6 +403,9 @@ export class BrokerAuthority {
   ): Promise<T> {
     this.ceremonyGate.assertNoActiveCeremony("Broker RPC");
     const actor = this.resolve(principal, sessionId);
+    if (actor.closePromise !== undefined || actor.abort.signal.aborted) {
+      throw new BrokerRefusal("stale_lease", "Session is closing or expired");
+    }
     if (actor.pending >= this.limits.maxPendingPerSession) {
       throw new BrokerRefusal(
         "resource_limit_exceeded",
@@ -554,6 +557,9 @@ export class BrokerAuthority {
   ): Promise<unknown> {
     this.ceremonyGate.assertNoActiveCeremony(`Command ${name}`);
     const actor = this.resolve(principal, sessionId);
+    if (actor.closePromise !== undefined || actor.abort.signal.aborted) {
+      throw new BrokerRefusal("stale_lease", "Session is closing or expired");
+    }
     if (actor.pending >= this.limits.maxPendingPerSession) {
       throw new BrokerRefusal(
         "resource_limit_exceeded",
@@ -697,6 +703,32 @@ export class BrokerAuthority {
   ): Promise<boolean> {
     if (terminalProven && !this.actors.has(sessionId)) return true;
     return await this.closeActor(this.resolve(principal, sessionId), "finish");
+  }
+
+  /** Tear down an expired session (e.g., idle-reaped ephemeral session),
+   * aborting in-flight work and releasing its actor slot and opaque bindings. */
+  async expireSession(sessionId: string): Promise<boolean> {
+    const actor = this.actors.get(sessionId);
+    if (actor === undefined) {
+      this.handedOff.delete(sessionId);
+      this.sessionBindings.delete(sessionId);
+      return true;
+    }
+    if (actor.closePromise !== undefined) return await actor.closePromise;
+    actor.abort.abort(
+      new BrokerRefusal("stale_lease", "Ephemeral session expired due to idle timeout"),
+    );
+    actor.closePromise = (async () => {
+      await actor.tail.catch(() => undefined);
+      const proven = await actor.port.close("expiry").catch(() => false);
+      if (proven) {
+        this.actors.delete(actor.sessionId);
+        this.handedOff.delete(actor.sessionId);
+        this.sessionBindings.delete(actor.sessionId);
+      }
+      return proven;
+    })();
+    return await actor.closePromise;
   }
 
   private closeActor(

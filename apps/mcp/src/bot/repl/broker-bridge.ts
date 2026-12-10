@@ -19,7 +19,9 @@ import {
   type ReplDriverBackend,
 } from "../driver/types.js";
 import type { BrokerAuthority, BrokerPrincipal } from "../broker/authority.js";
+import type { SessionReapPinKind } from "../broker/custody.js";
 import type { BrokerCallReceipt, BrokerRpcMethod } from "../broker/protocol.js";
+import { EphemeralIdleReaper, MAX_EPHEMERAL_IDLE_TTL_MS } from "../broker/runtime.js";
 import {
   assertFrameTargetBinding,
   assertSameOriginEvaluate,
@@ -144,15 +146,49 @@ export interface ReplVaultProvider {
   >;
 }
 
+export interface ReplLiveShareProvider {
+  startShare(params: {
+    handle: PageHandle & { readonly docGen: DocumentGeneration };
+    reason?: string;
+    foreground?: boolean;
+    signal?: AbortSignal;
+    onEnded?: () => void;
+  }): Promise<{
+    url: string;
+    expiresAt: string;
+    control: "agent" | "human";
+    foreground?: {
+      tabActivated: boolean;
+      focused: boolean;
+      mode: "headed" | "headless" | "remote" | "unknown";
+    };
+  }>;
+  stopShare(params?: {
+    handle?: PageHandle & { readonly docGen: DocumentGeneration };
+  }): Promise<{ stopped: boolean }>;
+  /** Synchronously report whether the underlying live share & tunnel are still active. */
+  isShareLive?: () => boolean;
+}
+
 export interface ReplBrokerBridgeOptions {
   authority: BrokerAuthority;
   sessionId: string;
   principal: BrokerPrincipal;
   driver: ReplDriverBackend;
   vault: ReplVaultProvider;
+  liveShare?: ReplLiveShareProvider;
+  /** Optional human/agent share input arbitration hook (reuses `withAgentShareControl`). */
+  withAgentAction?: <T>(action: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
+  onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
+  onTouchSession?: () => void;
+  defaultEphemeralIdleTtlMs?: number;
+  /** Maximum lifetime in ms for a pending approval pin before an abandoned approval unpins (default 10m). */
+  pendingApprovalPinTtlMs?: number;
   journal?: CeremonyJournal;
   getAccountId?: () => string | null;
 }
+
+export const DEFAULT_PENDING_APPROVAL_PIN_TTL_MS = 10 * 60_000;
 
 export interface RpcDispatchResult {
   readonly ok: boolean;
@@ -219,6 +255,24 @@ const frameEvaluateSchema = z
     expression: z.string().min(1),
   })
   .strict();
+
+const newContextSchema = z
+  .object({
+    ephemeral: z.boolean().optional(),
+    url: z.string().min(1).optional(),
+    idleTtlMs: z.number().int().min(1).max(MAX_EPHEMERAL_IDLE_TTL_MS).optional(),
+  })
+  .strict();
+
+const pageShareSchema = z
+  .object({
+    ...pageScopedBase,
+    reason: z.string().optional(),
+    foreground: z.boolean().optional(),
+  })
+  .strict();
+
+const pageStopShareSchema = z.object({ ...pageScopedBase }).strict();
 
 const vaultListSchema = z
   .object({
@@ -713,11 +767,29 @@ export class ReplBrokerBridge {
   private principal: BrokerPrincipal;
   private readonly driver: ReplDriverBackend;
   private readonly vault: ReplVaultProvider;
+  private readonly liveShare?: ReplLiveShareProvider;
+  private readonly withAgentAction?: <T>(
+    action: () => Promise<T>,
+    signal?: AbortSignal,
+  ) => Promise<T>;
+  private readonly onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
+  private readonly onTouchSession?: () => void;
+  private readonly defaultEphemeralIdleTtlMs?: number;
+  private readonly pendingApprovalPinTtlMs: number;
   private readonly journal?: CeremonyJournal;
   private readonly getAccountIdFn: () => string | null;
   private readonly inFlightApprovals = new Map<string, BrokerRpcMethod>();
   private readonly disconnectedApprovals = new Set<string>();
   private readonly recordedApprovalIds = new Set<string>();
+  private readonly ephemeralContextReaper = new EphemeralIdleReaper();
+  private readonly activeSharePins = new Map<string, () => void>();
+  private readonly pendingApprovalPins = new Map<
+    string,
+    { unpin: () => void; timer: ReturnType<typeof setTimeout> }
+  >();
+  private shareActive = false;
+  private activeShareStopPromise: Promise<void> | null = null;
+  private readonly unregisterCeremonySilencer: () => void;
   private readonly receipts: BrokerCallReceipt[] = [];
   private bridgeAbort = new AbortController();
   private closed = false;
@@ -728,11 +800,151 @@ export class ReplBrokerBridge {
     this.principal = { ...options.principal };
     this.driver = options.driver;
     this.vault = options.vault;
+    if (options.liveShare !== undefined) this.liveShare = options.liveShare;
+    if (options.withAgentAction !== undefined) this.withAgentAction = options.withAgentAction;
+    if (options.onPinSession !== undefined) this.onPinSession = options.onPinSession;
+    if (options.onTouchSession !== undefined) this.onTouchSession = options.onTouchSession;
+    if (options.defaultEphemeralIdleTtlMs !== undefined) {
+      this.defaultEphemeralIdleTtlMs = options.defaultEphemeralIdleTtlMs;
+    }
+    this.pendingApprovalPinTtlMs = Math.max(
+      1,
+      options.pendingApprovalPinTtlMs ?? DEFAULT_PENDING_APPROVAL_PIN_TTL_MS,
+    );
     this.getAccountIdFn = options.getAccountId ?? (() => null);
     const journal = options.journal ?? options.authority.ceremonyJournal;
     if (journal !== undefined) {
       this.journal = journal;
     }
+    // End any active viewer stream and release share pins the instant an
+    // exclusive ceremony begins, so no already-open viewer can observe secret
+    // fill or send input during a ceremony. Skip registration on sessionless
+    // vault bridges that have no liveShare provider.
+    this.unregisterCeremonySilencer =
+      this.liveShare !== undefined
+        ? this.authority.ceremonyGate.registerProducerSilencer({
+            onSilence: () => {
+              if (this.shareActive || this.activeSharePins.size > 0) {
+                this.shareActive = false;
+                const stopOp = Promise.resolve(this.liveShare?.stopShare())
+                  .then(
+                    () => undefined,
+                    () => undefined,
+                  )
+                  .finally(() => {
+                    if (this.activeShareStopPromise === stopOp) {
+                      this.activeShareStopPromise = null;
+                    }
+                  });
+                this.activeShareStopPromise = stopOp;
+                this.releaseAllSharePins();
+              }
+            },
+            onResume: () => undefined,
+          })
+        : () => undefined;
+  }
+
+  private pinAll(
+    kind: SessionReapPinKind,
+    contextId?: OpaqueContextId,
+    pinId?: string,
+  ): () => void {
+    const unpinSession = this.onPinSession?.(kind, pinId);
+    const unpinContext =
+      contextId !== undefined
+        ? this.ephemeralContextReaper.pin(contextId, kind, pinId)
+        : undefined;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      unpinContext?.();
+      unpinSession?.();
+    };
+  }
+
+  private releaseSharePin(sharePinId: string): void {
+    const unpin = this.activeSharePins.get(sharePinId);
+    if (unpin !== undefined) {
+      this.activeSharePins.delete(sharePinId);
+      unpin();
+    }
+    if (this.activeSharePins.size === 0) {
+      this.shareActive = false;
+    }
+  }
+
+  private runAgentBrowserAction<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    return this.withAgentAction !== undefined ? this.withAgentAction(action, signal) : action();
+  }
+
+  private holdPendingApprovalPin(approvalId: string, contextId: OpaqueContextId): void {
+    const existing = this.pendingApprovalPins.get(approvalId);
+    if (existing !== undefined) {
+      clearTimeout(existing.timer);
+      const timer = setTimeout(() => {
+        this.releasePendingApprovalPin(approvalId);
+      }, this.pendingApprovalPinTtlMs);
+      timer.unref?.();
+      existing.timer = timer;
+      return;
+    }
+    const unpin = this.pinAll("ceremony", contextId, `approval:${approvalId}`);
+    const timer = setTimeout(() => {
+      this.releasePendingApprovalPin(approvalId);
+    }, this.pendingApprovalPinTtlMs);
+    timer.unref?.();
+    this.pendingApprovalPins.set(approvalId, { unpin, timer });
+  }
+
+  private releasePendingApprovalPin(approvalId: string): void {
+    const entry = this.pendingApprovalPins.get(approvalId);
+    if (entry === undefined) return;
+    this.pendingApprovalPins.delete(approvalId);
+    clearTimeout(entry.timer);
+    entry.unpin();
+  }
+
+  private releaseAllPendingApprovalPins(): void {
+    const entries = [...this.pendingApprovalPins.values()];
+    this.pendingApprovalPins.clear();
+    for (const entry of entries) {
+      clearTimeout(entry.timer);
+      entry.unpin();
+    }
+  }
+
+  private releaseAllSharePins(): void {
+    this.shareActive = false;
+    const entries = [...this.activeSharePins.values()];
+    this.activeSharePins.clear();
+    for (const unpin of entries) {
+      unpin();
+    }
+  }
+
+  private async stopActiveShareForCeremony(): Promise<void> {
+    if (this.activeShareStopPromise !== null) {
+      await this.activeShareStopPromise;
+    }
+    if (!this.shareActive && this.activeSharePins.size === 0) return;
+    this.shareActive = false;
+    try {
+      await this.liveShare?.stopShare();
+    } catch {
+      // Best-effort share teardown before secret fill.
+    } finally {
+      this.releaseAllSharePins();
+    }
+  }
+
+  isShareActive(): boolean {
+    return this.shareActive;
+  }
+
+  isEphemeralContextTracked(contextId: OpaqueContextId): boolean {
+    return this.ephemeralContextReaper.has(contextId);
   }
 
   private currentAccountId(): string | null {
@@ -797,7 +1009,14 @@ export class ReplBrokerBridge {
 
   close(reason = "session_closed"): BrokerCallReceipt[] {
     this.closed = true;
+    this.unregisterCeremonySilencer();
     this.recordedApprovalIds.clear();
+    if (this.shareActive || this.activeSharePins.size > 0) {
+      void this.liveShare?.stopShare().catch(() => undefined);
+    }
+    this.releaseAllSharePins();
+    this.releaseAllPendingApprovalPins();
+    this.ephemeralContextReaper.closeAll();
     return this.onWorkerDisconnect(reason);
   }
 
@@ -812,11 +1031,14 @@ export class ReplBrokerBridge {
     }
   }
 
-  private async resolveAndBindPage(scoped: {
-    contextId?: string | undefined;
-    pageId?: string | undefined;
-    docGen?: number | undefined;
-  }): Promise<{
+  private async resolveAndBindPage(
+    scoped: {
+      contextId?: string | undefined;
+      pageId?: string | undefined;
+      docGen?: number | undefined;
+    },
+    opts: { touchEphemeral?: boolean } = {},
+  ): Promise<{
     pageInfo: OpaquePageInfo;
     handle: PageHandle & { readonly docGen: DocumentGeneration };
   }> {
@@ -872,6 +1094,9 @@ export class ReplBrokerBridge {
       pageId: expectedPageId,
       docGen: expectedDocGen,
     });
+    if (opts.touchEphemeral !== false) {
+      this.ephemeralContextReaper.touch(liveInfo.handle.contextId);
+    }
 
     return { pageInfo: liveInfo, handle: liveInfo.handle };
   }
@@ -1049,13 +1274,17 @@ export class ReplBrokerBridge {
 
     const recordReceipt = (
       status: BrokerCallReceipt["status"],
-      extra?: { code?: string; message?: string },
+      extra?: { code?: string; message?: string; reason?: string; shareUrl?: string },
     ): BrokerCallReceipt => {
       const scrubbedCode =
         extra?.code !== undefined ? this.authority.ceremonyGate.scrubValue(extra.code) : undefined;
       const scrubbedMessage =
         extra?.message !== undefined
           ? this.authority.ceremonyGate.scrubValue(extra.message)
+          : undefined;
+      const scrubbedReason =
+        extra?.reason !== undefined
+          ? this.authority.ceremonyGate.scrubValue(extra.reason)
           : undefined;
       const receipt: BrokerCallReceipt = {
         version: 1,
@@ -1076,6 +1305,8 @@ export class ReplBrokerBridge {
           : {}),
         ...(scrubbedCode !== undefined ? { code: scrubbedCode } : {}),
         ...(scrubbedMessage !== undefined ? { message: scrubbedMessage } : {}),
+        ...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
+        ...(extra?.shareUrl !== undefined ? { shareUrl: extra.shareUrl } : {}),
       };
       this.receipts.push(receipt);
       return receipt;
@@ -1083,6 +1314,9 @@ export class ReplBrokerBridge {
 
     try {
       this.assertNotFenced(callSignal);
+      if (method !== "page.stopShare" && method !== "page.shareStatus") {
+        this.onTouchSession?.();
+      }
 
       let result: unknown;
 
@@ -1189,8 +1423,68 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              await this.driver.closePage(handle);
+              await this.runAgentBrowserAction(
+                () => this.driver.closePage(handle),
+                signal,
+              );
+              const remainingInContext = (await this.driver.listPages()).some(
+                (p) => p.handle.contextId === handle.contextId,
+              );
+              if (!remainingInContext) {
+                this.ephemeralContextReaper.unregister(handle.contextId);
+              }
               return { closed: true, pageId: handle.pageId };
+            },
+            { serialize: true, signal: callSignal },
+          );
+          break;
+        }
+
+        case "browser.newContext": {
+          const parsed = newContextSchema.parse(rawParams);
+          if (this.driver.newContext === undefined) {
+            throw new BrokerRefusal(
+              "new_context_unsupported",
+              "Browser driver does not support isolated browser.newContext",
+            );
+          }
+          const ephemeral = parsed.ephemeral ?? true;
+          result = await this.authority.executeFencedRpc(
+            this.principal,
+            this.sessionId,
+            async (signal) => {
+              this.assertNotFenced(signal);
+              const created = await this.driver.newContext!({
+                ephemeral,
+                ...(parsed.url !== undefined ? { url: parsed.url } : {}),
+              });
+              this.assertNotFenced(signal);
+              this.authority.bindSessionHandle(this.principal, this.sessionId, {
+                contextId: created.handle.contextId,
+                pageId: created.handle.pageId,
+                docGen: created.handle.docGen,
+                topOrigin: created.origin,
+              });
+              receiptContextId = created.handle.contextId;
+              receiptPageId = created.handle.pageId;
+              receiptDocGen = created.handle.docGen;
+              if (ephemeral) {
+                const idleTtlMs = parsed.idleTtlMs ?? this.defaultEphemeralIdleTtlMs;
+                this.ephemeralContextReaper.register(created.handle.contextId, {
+                  ...(idleTtlMs !== undefined ? { idleTtlMs } : {}),
+                  onReap: async () => {
+                    await this.driver.closeContext?.(created.handle.contextId);
+                  },
+                });
+              }
+              return {
+                contextId: created.handle.contextId,
+                pageId: created.handle.pageId,
+                docGen: created.handle.docGen,
+                url: created.url,
+                origin: created.origin,
+                ephemeral,
+              };
             },
             { serialize: true, signal: callSignal },
           );
@@ -1208,7 +1502,10 @@ export class ReplBrokerBridge {
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
-              await this.driver.navigate(parsed.url, handle);
+              await this.runAgentBrowserAction(
+                () => this.driver.navigate(parsed.url, handle),
+                signal,
+              );
               this.assertNotFenced(signal);
               const updated = (await this.driver.listPages()).find(
                 (p) => p.handle.pageId === handle.pageId,
@@ -1251,7 +1548,11 @@ export class ReplBrokerBridge {
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
               const target = normalizeTarget(parsed.target);
-              await this.driver.click({ ...target, method: parsed.method as ClickMethod }, handle);
+              await this.runAgentBrowserAction(
+                () =>
+                  this.driver.click({ ...target, method: parsed.method as ClickMethod }, handle),
+                signal,
+              );
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
@@ -1282,7 +1583,10 @@ export class ReplBrokerBridge {
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
               const target = normalizeTarget(parsed.target);
-              await this.driver.type(target, parsed.text, parsed.sealed, handle);
+              await this.runAgentBrowserAction(
+                () => this.driver.type(target, parsed.text, parsed.sealed, handle),
+                signal,
+              );
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
@@ -1306,10 +1610,14 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              const selected = await this.driver.select(
-                normalizeTarget(parsed.target),
-                parsed.optionMatcher,
-                handle,
+              const selected = await this.runAgentBrowserAction(
+                () =>
+                  this.driver.select(
+                    normalizeTarget(parsed.target),
+                    parsed.optionMatcher,
+                    handle,
+                  ),
+                signal,
               );
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
@@ -1334,7 +1642,7 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              await this.driver.press(parsed.key, handle);
+              await this.runAgentBrowserAction(() => this.driver.press(parsed.key, handle), signal);
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
@@ -1358,10 +1666,14 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              await this.driver.scroll(
-                parsed.direction,
-                handle,
-                parsed.target !== undefined ? normalizeTarget(parsed.target) : undefined,
+              await this.runAgentBrowserAction(
+                () =>
+                  this.driver.scroll(
+                    parsed.direction,
+                    handle,
+                    parsed.target !== undefined ? normalizeTarget(parsed.target) : undefined,
+                  ),
+                signal,
               );
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
@@ -1461,7 +1773,10 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              const evalResult = await this.driver.evaluate(handle, parsed.expression);
+              const evalResult = await this.runAgentBrowserAction(
+                () => this.driver.evaluate(handle, parsed.expression),
+                signal,
+              );
               this.assertNotFenced(signal);
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
@@ -1503,10 +1818,9 @@ export class ReplBrokerBridge {
                   `Cross-origin frame.evaluate is unconditionally blocked (frame=${frameInfo.frameOrigin})`,
                 );
               }
-              const evalResult = await this.driver.evaluateInFrame(
-                handle,
-                frameInfo,
-                parsed.expression,
+              const evalResult = await this.runAgentBrowserAction(
+                () => this.driver.evaluateInFrame(handle, frameInfo, parsed.expression),
+                signal,
               );
               this.assertNotFenced(signal);
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
@@ -1516,6 +1830,202 @@ export class ReplBrokerBridge {
             },
             { serialize: true, signal: callSignal },
           );
+          break;
+        }
+
+        case "page.share": {
+          const parsed = pageShareSchema.parse(rawParams);
+          this.authority.ceremonyGate.assertNoActiveCeremony("page.share");
+          if (this.liveShare === undefined) {
+            throw new BrokerRefusal(
+              "live_share_unavailable",
+              "Live browser share is not configured on this broker session",
+            );
+          }
+          const shareOut = await this.authority.executeFencedRpc(
+            this.principal,
+            this.sessionId,
+            async (signal) => {
+              const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
+              this.authority.ceremonyGate.assertNoActiveCeremony("page.share");
+              this.assertNotFenced(signal);
+              const { handle } = await this.resolveAndBindPage(parsed);
+              this.assertNotFenced(signal);
+              receiptContextId = handle.contextId;
+              receiptPageId = handle.pageId;
+              receiptDocGen = handle.docGen;
+
+              // Pin BEFORE tunnel/share startup so idle reaping cannot close an
+              // ephemeral session or context while startup is in progress.
+              const sharePinId = `share:${handle.pageId}:${callId}`;
+              const unpinShare = this.pinAll("share", handle.contextId, sharePinId);
+              this.activeSharePins.set(sharePinId, unpinShare);
+
+              let endedExternally = false;
+              let rolledBack = false;
+              const rollbackShare = async (): Promise<void> => {
+                if (rolledBack) return;
+                rolledBack = true;
+                this.releaseSharePin(sharePinId);
+                await this.liveShare!.stopShare({ handle }).catch(() => undefined);
+              };
+
+              try {
+                const startPromise = this.liveShare!.startShare({
+                  handle,
+                  ...(parsed.reason !== undefined && parsed.reason.trim().length > 0
+                    ? { reason: parsed.reason.trim() }
+                    : {}),
+                  ...(parsed.foreground === true ? { foreground: true } : {}),
+                  signal,
+                  onEnded: () => {
+                    endedExternally = true;
+                    this.releaseSharePin(sharePinId);
+                  },
+                });
+                const shared = await new Promise<{
+                  url: string;
+                  expiresAt: string;
+                  control: "agent" | "human";
+                  foreground?: {
+                    tabActivated: boolean;
+                    focused: boolean;
+                    mode: "headed" | "headless" | "remote" | "unknown";
+                  };
+                }>((resolveShare, rejectShare) => {
+                  const onAbort = (): void => {
+                    // Release the pin immediately and roll back the share both
+                    // now and if `startPromise` resolves after cancellation.
+                    void rollbackShare();
+                    void startPromise.then(
+                      () => this.liveShare!.stopShare({ handle }).catch(() => undefined),
+                      () => undefined,
+                    );
+                    const reason = signal.reason;
+                    rejectShare(
+                      reason instanceof BrokerRefusal
+                        ? reason
+                        : new BrokerRefusal("cancelled", "page.share cancelled during startup"),
+                    );
+                  };
+                  if (signal.aborted) {
+                    onAbort();
+                    return;
+                  }
+                  signal.addEventListener("abort", onAbort, { once: true });
+                  startPromise.then(
+                    (res) => {
+                      signal.removeEventListener("abort", onAbort);
+                      resolveShare(res);
+                    },
+                    (err: unknown) => {
+                      signal.removeEventListener("abort", onAbort);
+                      rejectShare(err);
+                    },
+                  );
+                });
+
+                if (
+                  signal.aborted ||
+                  this.closed ||
+                  this.authority.ceremonyGate.isCeremonyActive() ||
+                  this.authority.ceremonyGate.ceremonyEpoch !== epochBefore
+                ) {
+                  await rollbackShare();
+                  this.authority.ceremonyGate.assertCeremonyEpochUnchanged(
+                    epochBefore,
+                    "page.share",
+                  );
+                  this.assertNotFenced(signal);
+                }
+                if (endedExternally) {
+                  this.releaseSharePin(sharePinId);
+                  throw new BrokerRefusal(
+                    "live_share_ended",
+                    "Live share ended before startup completed",
+                  );
+                }
+                this.shareActive = true;
+                return { handle, shared };
+              } catch (error) {
+                this.releaseSharePin(sharePinId);
+                throw error;
+              }
+            },
+            { serialize: true, signal: callSignal },
+          );
+          const trimmedReason = parsed.reason?.trim();
+          const reason =
+            trimmedReason !== undefined && trimmedReason.length > 0
+              ? trimmedReason
+              : "owner_action_required";
+          const receipt = recordReceipt("needs_owner_action", {
+            code: "needs_owner_action",
+            message: reason,
+            reason,
+            shareUrl: shareOut.shared.url,
+          });
+          const payload = this.authority.ceremonyGate.scrubValue({
+            status: "needs_owner_action" as const,
+            reason,
+            shareUrl: shareOut.shared.url,
+            url: shareOut.shared.url,
+            expiresAt: shareOut.shared.expiresAt,
+            control: shareOut.shared.control,
+            ...(shareOut.shared.foreground !== undefined
+              ? { foreground: shareOut.shared.foreground }
+              : {}),
+            contextId: shareOut.handle.contextId,
+            pageId: shareOut.handle.pageId,
+            docGen: shareOut.handle.docGen,
+            receiptId: receipt.callId,
+          });
+          return { ok: true, result: payload, receipt };
+        }
+
+        case "page.stopShare": {
+          const parsed = pageStopShareSchema.parse(rawParams);
+          result = await this.authority.executeFencedRpc(
+            this.principal,
+            this.sessionId,
+            async (signal) => {
+              this.assertNotFenced(signal);
+              let resolvedHandle:
+                | (PageHandle & { readonly docGen: DocumentGeneration })
+                | undefined;
+              if (parsed.pageId !== undefined || parsed.contextId !== undefined) {
+                const resolved = await this.resolveAndBindPage(parsed, {
+                  touchEphemeral: false,
+                }).catch(() => undefined);
+                resolvedHandle = resolved?.handle;
+                if (resolvedHandle !== undefined) {
+                  receiptContextId = resolvedHandle.contextId;
+                  receiptPageId = resolvedHandle.pageId;
+                  receiptDocGen = resolvedHandle.docGen;
+                }
+              }
+              await this.liveShare?.stopShare(
+                resolvedHandle !== undefined ? { handle: resolvedHandle } : undefined,
+              );
+              this.releaseAllSharePins();
+              return {
+                stopped: true,
+                ...(resolvedHandle !== undefined
+                  ? { contextId: resolvedHandle.contextId, pageId: resolvedHandle.pageId }
+                  : {}),
+              };
+            },
+            { serialize: true, signal: callSignal },
+          );
+          break;
+        }
+
+        case "page.shareStatus": {
+          const live =
+            this.liveShare?.isShareLive !== undefined
+              ? this.liveShare.isShareLive()
+              : this.shareActive;
+          result = { active: live };
           break;
         }
 
@@ -1592,17 +2102,21 @@ export class ReplBrokerBridge {
               : undefined;
           this.assertNotFenced(callSignal);
 
-          result = await this.authority.runExclusiveCeremony(
-            {
-              principal: this.principal,
-              sessionId: this.sessionId,
-              contextId: handle.contextId,
-              pageId: handle.pageId,
-              docGen: handle.docGen,
-              kind: "login",
-              ...(parsed.approvalId !== undefined ? { approvalId: parsed.approvalId } : {}),
-            },
-            async () => {
+          const unpinLoginCeremony = this.pinAll("ceremony", handle.contextId, `login:${callId}`);
+          try {
+            result = await this.authority.runExclusiveCeremony(
+              {
+                principal: this.principal,
+                sessionId: this.sessionId,
+                contextId: handle.contextId,
+                pageId: handle.pageId,
+                docGen: handle.docGen,
+                kind: "login",
+                ...(parsed.approvalId !== undefined ? { approvalId: parsed.approvalId } : {}),
+              },
+              async () => {
+              this.assertNotFenced(callSignal);
+              await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
               const secret = await this.vault.resolveLoginSecret(
                 parsed.credentialId,
@@ -1726,7 +2240,10 @@ export class ReplBrokerBridge {
                 submitted,
               };
             },
-          );
+            );
+          } finally {
+            unpinLoginCeremony();
+          }
           break;
         }
 
@@ -1765,16 +2282,20 @@ export class ReplBrokerBridge {
               : undefined;
           this.assertNotFenced(callSignal);
 
-          result = await this.authority.runExclusiveCeremony(
-            {
-              principal: this.principal,
-              sessionId: this.sessionId,
-              contextId: handle.contextId,
-              pageId: handle.pageId,
-              docGen: handle.docGen,
-              kind: "otp",
-            },
-            async () => {
+          const unpinOtpCeremony = this.pinAll("ceremony", handle.contextId, `otp:${callId}`);
+          try {
+            result = await this.authority.runExclusiveCeremony(
+              {
+                principal: this.principal,
+                sessionId: this.sessionId,
+                contextId: handle.contextId,
+                pageId: handle.pageId,
+                docGen: handle.docGen,
+                kind: "otp",
+              },
+              async () => {
+              this.assertNotFenced(callSignal);
+              await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
               const otp = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin);
               this.assertNotFenced(callSignal);
@@ -1805,7 +2326,10 @@ export class ReplBrokerBridge {
                 submitted,
               };
             },
-          );
+            );
+          } finally {
+            unpinOtpCeremony();
+          }
           break;
         }
 
@@ -1974,17 +2498,21 @@ export class ReplBrokerBridge {
             throw new BrokerRefusal(preCheck.reason, preCheck.message);
           }
 
-          result = await this.authority.runExclusiveCeremony(
-            {
-              principal: this.principal,
-              sessionId: this.sessionId,
-              contextId: handle.contextId,
-              pageId: handle.pageId,
-              docGen: handle.docGen,
-              kind: "payment",
-              approvalId: parsed.approvalId,
-            },
-            async () => {
+          const unpinPayCeremony = this.pinAll("ceremony", handle.contextId, `pay:${callId}`);
+          try {
+            result = await this.authority.runExclusiveCeremony(
+              {
+                principal: this.principal,
+                sessionId: this.sessionId,
+                contextId: handle.contextId,
+                pageId: handle.pageId,
+                docGen: handle.docGen,
+                kind: "payment",
+                approvalId: parsed.approvalId,
+              },
+              async () => {
+              this.assertNotFenced(callSignal);
+              await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
               // Re-verify the exact approval/submit intent inside the exclusive ceremony
               // before resolving card secrets so concurrent retries of the same submit fail closed.
@@ -2174,7 +2702,11 @@ export class ReplBrokerBridge {
                 dispatchCount: receiptDispatchCount ?? 1,
               };
             },
-          );
+            );
+          } finally {
+            unpinPayCeremony();
+            this.releasePendingApprovalPin(parsed.approvalId);
+          }
           break;
         }
 
@@ -2236,60 +2768,15 @@ export class ReplBrokerBridge {
           }
           const requestedApprovalId = parsed.approvalId ?? `appr_${randomUUID()}`;
           receiptApprovalId = requestedApprovalId;
-          const decision = await this.vault.requestApproval({
-            approvalId: requestedApprovalId,
-            explicitApprovalId: parsed.approvalId !== undefined,
-            kind: parsed.kind,
-            principal: { ...this.principal },
-            contextId: handle.contextId,
-            pageId: handle.pageId,
-            docGen: handle.docGen,
-            topOrigin: parsed.topOrigin,
-            recipientFrameOrigin: parsed.recipientFrameOrigin,
-            ...(parsed.frameId !== undefined ? { frameId: parsed.frameId } : {}),
-            ...(parsed.frameDocGen !== undefined
-              ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
-              : {}),
-            ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
-            signal: callSignal,
-          });
-          this.assertNotFenced(callSignal);
-          if (!decision.approved) {
-            if (decision.pending === true) {
-              const pendingId = decision.approvalId ?? requestedApprovalId;
-              receiptApprovalId = pendingId;
-              const pendingResult = {
-                approved: false,
-                status: "approval_pending",
-                approvalId: pendingId,
-                ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
-                ...(decision.message !== undefined ? { message: decision.message } : {}),
-              };
-              const scrubbedPending = this.authority.ceremonyGate.scrubValue(pendingResult);
-              const receipt = recordReceipt("ok", {
-                code: "approval_pending",
-                ...(decision.message !== undefined ? { message: decision.message } : {}),
-              });
-              return { ok: true, result: scrubbedPending, receipt };
-            }
-            throw new BrokerRefusal(
-              decision.code ?? "approval_denied",
-              decision.message ?? "Approval request denied by broker authority",
-            );
-          }
-          const approvalId = decision.approvalId ?? requestedApprovalId;
-          receiptApprovalId = approvalId;
-          const detailWithTerms =
-            decision.checkoutTerms !== undefined
-              ? { ...(parsed.detail ?? {}), signedCheckoutTerms: decision.checkoutTerms }
-              : parsed.detail;
-          const rec = this.journal.recordApproval({
-            approvalId,
-            kind: parsed.kind,
-            authorizedBy: "broker_authority",
-            binding: {
-              principal: this.principal,
-              accountId: this.currentAccountId(),
+          // Pin BEFORE `requestApproval` starts so a slow first approval call
+          // cannot be reaped mid-flight by an ephemeral idle TTL.
+          const unpinInFlightGrant = this.pinAll("ceremony", handle.contextId, `grant:${callId}`);
+          try {
+            const decision = await this.vault.requestApproval({
+              approvalId: requestedApprovalId,
+              explicitApprovalId: parsed.approvalId !== undefined,
+              kind: parsed.kind,
+              principal: { ...this.principal },
               contextId: handle.contextId,
               pageId: handle.pageId,
               docGen: handle.docGen,
@@ -2299,22 +2786,85 @@ export class ReplBrokerBridge {
               ...(parsed.frameDocGen !== undefined
                 ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
                 : {}),
-            },
-            ...(detailWithTerms !== undefined ? { detail: detailWithTerms } : {}),
-          });
-          this.recordedApprovalIds.add(rec.approvalId);
-          result = {
-            approved: true,
-            approvalId: rec.approvalId,
-            status: rec.status,
-            topOrigin: rec.topOrigin,
-            recipientFrameOrigin: rec.recipientFrameOrigin,
-            ...(rec.frameId !== null ? { frameId: rec.frameId } : {}),
-            ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
-            ...(decision.checkoutTerms !== undefined
-              ? { checkoutTerms: decision.checkoutTerms }
-              : {}),
-          };
+              ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
+              signal: callSignal,
+            });
+            this.assertNotFenced(callSignal);
+            if (!decision.approved) {
+              if (decision.pending === true) {
+                const pendingId = decision.approvalId ?? requestedApprovalId;
+                receiptApprovalId = pendingId;
+                // Transfer custody from the in-flight pin to the bounded pending
+                // approval pin BEFORE `finally` releases `unpinInFlightGrant`.
+                this.holdPendingApprovalPin(pendingId, handle.contextId);
+                const pendingResult = {
+                  approved: false,
+                  status: "approval_pending",
+                  approvalId: pendingId,
+                  ...(decision.approvalUrl !== undefined
+                    ? { approvalUrl: decision.approvalUrl }
+                    : {}),
+                  ...(decision.message !== undefined ? { message: decision.message } : {}),
+                };
+                const scrubbedPending = this.authority.ceremonyGate.scrubValue(pendingResult);
+                const receipt = recordReceipt("ok", {
+                  code: "approval_pending",
+                  ...(decision.message !== undefined ? { message: decision.message } : {}),
+                });
+                return { ok: true, result: scrubbedPending, receipt };
+              }
+              this.releasePendingApprovalPin(requestedApprovalId);
+              if (decision.approvalId !== undefined) {
+                this.releasePendingApprovalPin(decision.approvalId);
+              }
+              throw new BrokerRefusal(
+                decision.code ?? "approval_denied",
+                decision.message ?? "Approval request denied by broker authority",
+              );
+            }
+            const approvalId = decision.approvalId ?? requestedApprovalId;
+            this.releasePendingApprovalPin(requestedApprovalId);
+            this.releasePendingApprovalPin(approvalId);
+            receiptApprovalId = approvalId;
+            const detailWithTerms =
+              decision.checkoutTerms !== undefined
+                ? { ...(parsed.detail ?? {}), signedCheckoutTerms: decision.checkoutTerms }
+                : parsed.detail;
+            const rec = this.journal.recordApproval({
+              approvalId,
+              kind: parsed.kind,
+              authorizedBy: "broker_authority",
+              binding: {
+                principal: this.principal,
+                accountId: this.currentAccountId(),
+                contextId: handle.contextId,
+                pageId: handle.pageId,
+                docGen: handle.docGen,
+                topOrigin: parsed.topOrigin,
+                recipientFrameOrigin: parsed.recipientFrameOrigin,
+                ...(parsed.frameId !== undefined ? { frameId: parsed.frameId } : {}),
+                ...(parsed.frameDocGen !== undefined
+                  ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
+                  : {}),
+              },
+              ...(detailWithTerms !== undefined ? { detail: detailWithTerms } : {}),
+            });
+            this.recordedApprovalIds.add(rec.approvalId);
+            result = {
+              approved: true,
+              approvalId: rec.approvalId,
+              status: rec.status,
+              topOrigin: rec.topOrigin,
+              recipientFrameOrigin: rec.recipientFrameOrigin,
+              ...(rec.frameId !== null ? { frameId: rec.frameId } : {}),
+              ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
+              ...(decision.checkoutTerms !== undefined
+                ? { checkoutTerms: decision.checkoutTerms }
+                : {}),
+            };
+          } finally {
+            unpinInFlightGrant();
+          }
           break;
         }
 
@@ -2332,6 +2882,7 @@ export class ReplBrokerBridge {
             this.principal,
             parsed.reason ?? "revoked_by_owner",
           );
+          this.releasePendingApprovalPin(parsed.approvalId);
           this.recordedApprovalIds.delete(parsed.approvalId);
           result = { revoked: true, approvalId: parsed.approvalId };
           break;

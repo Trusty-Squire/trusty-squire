@@ -19,6 +19,7 @@ export {
   assertSafeVaultFetchUrl,
   type ReplBrokerBridgeOptions,
   type ReplDriverBackend,
+  type ReplLiveShareProvider,
   type ReplVaultProvider,
   type RpcDispatchResult,
   type VaultApprovalDecision,

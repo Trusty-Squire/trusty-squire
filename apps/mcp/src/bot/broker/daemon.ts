@@ -1,7 +1,7 @@
 import { resolveBrokerSocket } from "./discovery.js";
 import { execFileSync } from "node:child_process";
-import { readFileSync } from "node:fs";
-import { lstat, rm, unlink } from "node:fs/promises";
+import { existsSync, readFileSync } from "node:fs";
+import { lstat, readdir, rm, unlink } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { homedir, hostname } from "node:os";
@@ -10,6 +10,7 @@ import { setSelfManagedChromeTerminationSignalExitEnabled } from "../browser.js"
 import {
   acquireProfileOperationGuard,
   ensureProfileDeviceAnchor,
+  namedProfilesRootDir,
   profilePathIdentity,
   profileOperationLockPath,
   processBirthIdentity,
@@ -18,10 +19,15 @@ import {
   ProfileBusyError,
   CHROME_PROFILE_DIR,
   readLockHolder,
+  resolveNamedProfileDir,
 } from "../profile.js";
 import { brokerBusyStatus } from "./status.js";
 import { installBrokerBrowserCustody } from "./custody.js";
-import { BrokerRuntime } from "./runtime.js";
+import {
+  fenceStaleProfileOwner,
+  MultiProfileBrokerCustody,
+  PROFILE_BROKER_OWNER_FILE,
+} from "./runtime.js";
 import { stopBrowserScope } from "../browser-scope.js";
 import { OperatorBroker } from "./operator.js";
 import { BrokerRefusal } from "./refusal.js";
@@ -319,6 +325,51 @@ async function takeOverOldChrome(profileDir: string): Promise<void> {
     throw new ProfileBusyError("Old Chrome did not release this profile");
 }
 
+/**
+ * Best-effort startup recovery for managed named profiles left behind by a
+ * crashed predecessor broker. Only touches profiles that have stale broker
+ * owner metadata AND whose exclusive OS lease can be acquired cleanly; live
+ * brokers and live foreign Chrome profiles are never disturbed.
+ */
+export async function drainStaleNamedProfilesAtStartup(
+  profilesRootDir: string = namedProfilesRootDir(),
+): Promise<string[]> {
+  const drained: string[] = [];
+  let entries;
+  try {
+    entries = await readdir(profilesRootDir, { withFileTypes: true });
+  } catch {
+    return drained;
+  }
+  for (const entry of entries) {
+    if (!entry.isDirectory() || entry.isSymbolicLink()) continue;
+    let profileDir: string;
+    try {
+      profileDir = resolveNamedProfileDir(entry.name, { profilesRootDir });
+    } catch {
+      continue;
+    }
+    if (!existsSync(join(profileDir, PROFILE_BROKER_OWNER_FILE))) continue;
+    let lease: ReturnType<typeof acquireProfileOperationGuard> | null = null;
+    try {
+      lease = acquireProfileOperationGuard(profileDir);
+      const fenced = await fenceStaleProfileOwner(profileDir);
+      if (fenced.fencedStaleMetadata || fenced.signalledOrphanChrome) {
+        drained.push(entry.name);
+      }
+    } catch {
+      // Live competing broker or live foreign Chrome — leave untouched.
+    } finally {
+      try {
+        lease?.release();
+      } catch {
+        // Best-effort lease release.
+      }
+    }
+  }
+  return drained;
+}
+
 export async function runBrokerDaemon(): Promise<void> {
   // A managed-broker marker means a systemd unit owns this profile. Refuse
   // before touching the socket, the profile lock, or Chrome when this process
@@ -364,15 +415,19 @@ export async function runBrokerDaemon(): Promise<void> {
   }
   await stopBrowserScope(CHROME_PROFILE_DIR);
   if (startedByBrokerService(process.env)) await takeOverOldChrome(CHROME_PROFILE_DIR);
+  await drainStaleNamedProfilesAtStartup().catch(() => undefined);
   // One-time upgrade cleanup. Old file leases are not consulted by this broker.
   await rm(join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), ".trusty-squire-broker-leases"), {
     recursive: true,
     force: true,
   });
-  const runtime = new BrokerRuntime();
+  const runtime = new MultiProfileBrokerCustody({
+    defaultProfileDir: CHROME_PROFILE_DIR,
+    preAcquiredProfiles: [CHROME_PROFILE_DIR],
+  });
   installBrokerBrowserCustody(runtime);
   setSelfManagedChromeTerminationSignalExitEnabled(false);
-  runtime.claimProfile();
+  runtime.claimProfile(CHROME_PROFILE_DIR);
   const ceremonyJournalPath =
     process.env.TRUSTY_SQUIRE_CEREMONY_JOURNAL_PATH ||
     join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");

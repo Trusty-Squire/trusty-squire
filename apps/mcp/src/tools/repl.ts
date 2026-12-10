@@ -1,9 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { BrokerCallReceipt } from "../bot/broker/protocol.js";
+import type { BrokerCallReceipt, NeedsOwnerActionStatus } from "../bot/broker/protocol.js";
 import type { OperatorForwarder, OperatorRpcTransport } from "../bot/broker/forwarder.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
 import type { BrokerNotifier } from "../bot/broker/transport.js";
+import { validateNamedProfileSlug } from "../bot/profile.js";
 import {
   createWireReplWorkerHost,
   type ReplWorkerHost,
@@ -25,6 +26,20 @@ export const replInputSchema = z
       .optional()
       .describe(
         "URL to open a new browser session at when sessionId is omitted, or to navigate an existing sessionId to.",
+      ),
+    profile: z
+      .string()
+      .min(1)
+      .max(256)
+      .optional()
+      .describe(
+        "Optional named durable profile slug (`personal`, `work`, etc.) resolved under ~/.trusty-squire/profiles/<slug>. Mutually exclusive with ephemeral: true.",
+      ),
+    ephemeral: z
+      .boolean()
+      .optional()
+      .describe(
+        "When true, open a disposable isolated BrowserContext (clean cookies/storage, reaped on close or idle TTL). Mutually exclusive with profile.",
       ),
     code: z
       .string()
@@ -51,6 +66,8 @@ export type ReplToolInput = z.infer<typeof replInputSchema>;
 
 export interface ReplToolResult {
   readonly ok: boolean;
+  readonly status?: "needs_owner_action";
+  readonly needsOwnerAction?: NeedsOwnerActionStatus;
   readonly sessionId?: string;
   readonly value?: unknown;
   readonly error?: { readonly code: string; readonly message: string };
@@ -59,6 +76,7 @@ export interface ReplToolResult {
   readonly receipts: readonly BrokerCallReceipt[];
   readonly workerRespawned?: boolean;
   readonly closed: boolean;
+  readonly sessionExpired?: boolean;
   readonly closeError?: { readonly code: string; readonly message: string };
 }
 
@@ -74,14 +92,58 @@ export interface ReplExecutionContext {
 const DESCRIPTION = `Execute an async JavaScript snippet inside Trusty Squire's OS-confined, unprivileged REPL worker over the versioned broker RPC channel.
 
 The worker exposes only \`browser\`, \`page\`, and \`vault\` globals (plus bounded \`console\` and timers) with zero direct filesystem, network, env, or secret access:
-- \`browser\`: \`pages()\`, \`currentPage()\`, \`newPage({ url? })\`, \`closePage(pageId)\`
-- \`page\`: \`handle()\`, \`navigate(url)\`, \`observe()\`, \`frames()\`, \`click(target)\`, \`type(target, text)\`, \`select(target, option?)\`, \`press(key)\`, \`scroll(dir)\`, \`screenshot()\`, \`evaluate(expr)\`, \`frame(ref).evaluate(expr)\`
+- \`browser\`: \`pages()\`, \`currentPage()\`, \`newPage({ url? })\`, \`closePage(pageId)\`, \`newContext({ ephemeral?, url? })\`
+- \`page\`: \`handle()\`, \`navigate(url)\`, \`observe()\`, \`frames()\`, \`click(target)\`, \`type(target, text)\`, \`select(target, option?)\`, \`press(key)\`, \`scroll(dir)\`, \`screenshot()\`, \`evaluate(expr)\`, \`frame(ref).evaluate(expr)\`, \`share({ pageId?, reason? })\`, \`stopShare({ pageId? })\`
 - \`vault\`: \`list(filter?)\`, \`cards()\`, \`login(params)\`, \`otp(params)\`, \`pay(params)\`, \`capture(params)\`, \`fetch(params)\`, \`grant(params)\`, \`revoke(params)\`, \`reveal(params)\`
 
-Same-origin \`page.evaluate()\` is permitted; cross-origin \`frame.evaluate()\` is hard-refused. Secrets stay inside the privileged broker; payments and sensitive credential actions require approval and durable WAL journaling. Pass \`url\` to start a browser session, \`sessionId\` to continue one, or omit both for sessionless vault calls. Pass \`close: true\` when done. Returns bounded output and structured \`receipts\`.`;
+Same-origin \`page.evaluate()\` is permitted; cross-origin \`frame.evaluate()\` is hard-refused. Secrets stay inside the privileged broker; payments and sensitive credential actions require approval and durable WAL journaling. Pass \`url\` (plus optional \`profile\` for an isolated durable profile or \`ephemeral: true\` for a disposable context) to start a browser session, \`sessionId\` to continue one, or omit all to run sessionless vault calls. Pass \`close: true\` when done. Returns bounded output and structured \`receipts\`.`;
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function extractNeedsOwnerAction(
+  value: unknown,
+  receipts: readonly BrokerCallReceipt[],
+): NeedsOwnerActionStatus | undefined {
+  let activeShareOwnerAction: NeedsOwnerActionStatus | undefined;
+  let otherOwnerAction: NeedsOwnerActionStatus | undefined;
+  let sawShareLifecycleReceipt = false;
+  for (const r of receipts) {
+    if (r.method === "page.share" && r.status === "needs_owner_action") {
+      sawShareLifecycleReceipt = true;
+      activeShareOwnerAction = {
+        status: "needs_owner_action",
+        reason: r.reason ?? r.message ?? "owner_action_required",
+        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
+        receiptId: r.callId,
+      };
+    } else if (r.method === "page.stopShare" && r.status === "ok") {
+      sawShareLifecycleReceipt = true;
+      activeShareOwnerAction = undefined;
+    } else if (r.status === "needs_owner_action") {
+      otherOwnerAction = {
+        status: "needs_owner_action",
+        reason: r.reason ?? r.message ?? "owner_action_required",
+        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
+        receiptId: r.callId,
+      };
+    }
+  }
+  if (activeShareOwnerAction !== undefined) return activeShareOwnerAction;
+  if (otherOwnerAction !== undefined) return otherOwnerAction;
+  if (!sawShareLifecycleReceipt && isRecord(value) && value.status === "needs_owner_action") {
+    return {
+      status: "needs_owner_action",
+      reason: typeof value.reason === "string" ? value.reason : "owner_action_required",
+      ...(typeof value.shareUrl === "string" ? { shareUrl: value.shareUrl } : {}),
+      receiptId:
+        typeof value.receiptId === "string"
+          ? value.receiptId
+          : receipts[receipts.length - 1]?.callId ?? "repl_turn",
+    };
+  }
+  return undefined;
 }
 
 /**
@@ -151,6 +213,16 @@ export class ReplToolRuntime {
     if (this.closed) {
       throw new BrokerRefusal("broker_lost", "REPL runtime is closed");
     }
+    if (args.profile !== undefined && args.ephemeral === true) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "Cannot combine named durable profile with ephemeral: true",
+      );
+    }
+    if (args.profile !== undefined) {
+      // Strictly validate slug before contacting the broker or touching disk.
+      validateNamedProfileSlug(args.profile);
+    }
     const requestId = ctx.requestId ?? randomUUID();
 
     // 1. Negotiate `rpcV1` capability BEFORE opening a session or spawning a worker.
@@ -183,26 +255,69 @@ export class ReplToolRuntime {
           );
         }
       }
-    } else if (args.url !== undefined) {
+    } else if (args.url !== undefined || args.profile !== undefined || args.ephemeral === true) {
       if (this.transport.openReplSession === undefined) {
         throw new BrokerRefusal(
           "broker_upgrade_required",
           "Connected broker transport cannot open REPL sessions",
         );
       }
+      const openOpts = {
+        ...(args.profile !== undefined ? { profile: args.profile } : {}),
+        ...(args.ephemeral === true ? { ephemeral: true } : {}),
+        ...(process.env.TRUSTY_SQUIRE_BACKGROUND_CHROME === "0" ? {} : { background: true }),
+      };
       const opened = await this.transport.openReplSession(
-        args.url,
+        args.url ?? "about:blank",
         `${requestId}:open`,
         ctx.signal,
         ctx.notifyUser,
+        openOpts,
       );
       if (opened.sessionId === undefined) {
+        const needsUser = isRecord(opened.observation.needs_user)
+          ? opened.observation.needs_user
+          : undefined;
+        const code =
+          (typeof needsUser?.wall === "string" && needsUser.wall.length > 0
+            ? needsUser.wall
+            : undefined) ??
+          (typeof needsUser?.code === "string" && needsUser.code.length > 0
+            ? needsUser.code
+            : undefined) ??
+          "needs_owner_action";
+        const reason =
+          (typeof needsUser?.reason === "string" && needsUser.reason.length > 0
+            ? needsUser.reason
+            : undefined) ??
+          (typeof needsUser?.message === "string" && needsUser.message.length > 0
+            ? needsUser.message
+            : undefined) ??
+          (typeof needsUser?.wall === "string" && needsUser.wall.length > 0
+            ? needsUser.wall
+            : undefined) ??
+          "Browser session requires human attention before REPL execution";
+        const shareUrl =
+          (typeof needsUser?.shareUrl === "string" && needsUser.shareUrl.length > 0
+            ? needsUser.shareUrl
+            : undefined) ??
+          (typeof needsUser?.share_url === "string" && needsUser.share_url.length > 0
+            ? needsUser.share_url
+            : undefined);
+        const needsOwnerAction: NeedsOwnerActionStatus = {
+          status: "needs_owner_action",
+          reason,
+          ...(shareUrl !== undefined ? { shareUrl } : {}),
+          receiptId: `${requestId}:open`,
+        };
         return {
           ok: false,
+          status: "needs_owner_action",
+          needsOwnerAction,
           value: opened.observation,
           error: {
-            code: "needs_user",
-            message: "Browser session requires human attention before REPL execution",
+            code,
+            message: reason,
           },
           output: "",
           outputTruncated: false,
@@ -288,8 +403,49 @@ export class ReplToolRuntime {
       }
     }
 
+    let sessionExpired = false;
+    let needsOwnerAction = extractNeedsOwnerAction(turn.value, turn.receipts);
+    if (
+      !closed &&
+      needsOwnerAction !== undefined &&
+      needsOwnerAction.shareUrl !== undefined &&
+      sessionId.length > 0 &&
+      this.transport.rpc !== undefined
+    ) {
+      try {
+        const statusReply = await this.transport.rpc(
+          { sessionId, method: "page.shareStatus", params: {} },
+          `${requestId}:share-status`,
+          ctx.signal,
+        );
+        if (
+          statusReply.ok &&
+          isRecord(statusReply.result) &&
+          statusReply.result.active === false
+        ) {
+          needsOwnerAction = undefined;
+        } else if (!statusReply.ok && statusReply.error?.code === "stale_lease") {
+          needsOwnerAction = undefined;
+          sessionExpired = true;
+          closed = true;
+        }
+      } catch (err) {
+        if (err instanceof BrokerRefusal && err.code === "stale_lease") {
+          needsOwnerAction = undefined;
+          sessionExpired = true;
+          closed = true;
+        }
+      }
+      if (sessionExpired) {
+        this.hostPromises.delete(sessionId);
+        await host.close().catch(() => undefined);
+      }
+    }
     return {
       ok: turn.ok,
+      ...(needsOwnerAction !== undefined
+        ? { status: "needs_owner_action" as const, needsOwnerAction }
+        : {}),
       ...(sessionId.length > 0 ? { sessionId } : {}),
       ...(turn.ok && turn.value !== undefined ? { value: turn.value } : {}),
       ...(turn.error !== undefined ? { error: turn.error } : {}),
@@ -298,6 +454,7 @@ export class ReplToolRuntime {
       receipts: turn.receipts,
       ...(turn.workerRespawned === true ? { workerRespawned: true } : {}),
       closed,
+      ...(sessionExpired ? { sessionExpired: true } : {}),
       ...(closeError !== undefined ? { closeError } : {}),
     };
   }

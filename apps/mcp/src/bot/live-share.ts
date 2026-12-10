@@ -198,6 +198,7 @@ export class LiveShare {
   private readonly pagePoll: NodeJS.Timeout;
   private pageUnavailable = false;
   private dialogCleanup: (() => void) | null = null;
+  private readonly onEndedCallbacks = new Set<() => void>();
 
   constructor(
     readonly session: Session,
@@ -276,13 +277,49 @@ export class LiveShare {
   }
 
   get activeUrl(): string | null {
-    return this.expired || this.gateway?.tunnel.alive?.() === false ? null : this.publicUrl;
+    return this.expired ||
+      this.tunnel?.alive?.() === false ||
+      this.gateway?.tunnel.alive?.() === false
+      ? null
+      : this.publicUrl;
+  }
+
+  /** Register a listener invoked once when this share stops or its tunnel dies. */
+  addOnEndedListener(listener: () => void): () => void {
+    if (this.expired) {
+      try {
+        listener();
+      } catch {
+        // Never throw from a lifecycle callback.
+      }
+      return () => undefined;
+    }
+    this.onEndedCallbacks.add(listener);
+    return () => {
+      this.onEndedCallbacks.delete(listener);
+    };
+  }
+
+  private fireOnEnded(): void {
+    const callbacks = [...this.onEndedCallbacks];
+    this.onEndedCallbacks.clear();
+    for (const cb of callbacks) {
+      try {
+        cb();
+      } catch {
+        // Never allow listener errors to disrupt share teardown.
+      }
+    }
   }
 
   /** The compatibility expiry rolls forward for the owning session's lifetime. */
   renew(): void {
     if (this.expired) return;
-    if (this.session.closing) {
+    if (
+      this.session.closing ||
+      this.tunnel?.alive?.() === false ||
+      this.gateway?.tunnel.alive?.() === false
+    ) {
       this.stop();
       return;
     }
@@ -384,6 +421,14 @@ export class LiveShare {
 
   private refreshPage(): void {
     if (this.expired) return;
+    if (
+      this.session.closing ||
+      this.tunnel?.alive?.() === false ||
+      this.gateway?.tunnel.alive?.() === false
+    ) {
+      this.stop();
+      return;
+    }
     if (this.page.isClosed() && this.session.browser.page === this.page)
       this.session.browser.returnFromClosedPopup?.(this.page);
     const current = this.session.browser.page;
@@ -449,6 +494,7 @@ export class LiveShare {
   }
 
   private broadcast(message: Record<string, unknown>): void {
+    if (this.expired) return;
     const wire = JSON.stringify(message);
     for (const viewer of this.viewers)
       if (
@@ -582,7 +628,14 @@ export class LiveShare {
   }
 
   private async handleInput(viewer: WebSocket, raw: string): Promise<void> {
-    if (!this.viewers.has(viewer) || raw.length > MAX_INPUT_BYTES || this.cdp === null) return;
+    if (
+      this.expired ||
+      this.session.closing ||
+      !this.viewers.has(viewer) ||
+      raw.length > MAX_INPUT_BYTES ||
+      this.cdp === null
+    )
+      return;
     let message: unknown;
     try {
       message = JSON.parse(raw);
@@ -726,14 +779,20 @@ export class LiveShare {
   stop(): void {
     if (this.expired) return;
     this.expired = true;
+    if (shares.get(this.session) === this) shares.delete(this.session);
     if (this.timer !== null) clearTimeout(this.timer);
     this.timer = null;
     clearInterval(this.pagePoll);
     this.dialogCleanup?.();
     this.dialogCleanup = null;
-    this.navigationCleanup?.();
-    this.navigationCleanup = null;
-    if (this.viewers.size === 0) this.stopStream();
+    // Stop CDP screencast and fallback frame capture immediately — even while
+    // viewer sockets are still closing — so no frames leak into a ceremony.
+    this.stopStream();
+    this.controlOwner = null;
+    this.humanWanted = false;
+    this.humanDriving = false;
+    wakeAll(this.agentWaiters);
+    wakeAll(this.idleWaiters);
     for (const viewer of [...this.viewers]) {
       viewer.close(1000, "share ended");
       this.release(viewer);
@@ -745,23 +804,44 @@ export class LiveShare {
     const tunnel = this.tunnel;
     this.tunnel = null;
     if (tunnel !== null) void tunnel.close().catch(() => undefined);
+    this.fireOnEnded();
   }
 }
 
 export async function shareOperateSession(
   session: Session,
   tunnelFactory: TunnelFactory = startQuickViewTunnel,
+  targetPage?: Page,
+  options?: { onEnded?: () => void; signal?: AbortSignal },
 ): Promise<ShareDetails> {
+  if (options?.signal?.aborted) {
+    throw options.signal.reason ?? new Error("operator_request_cancelled");
+  }
   const pending = pendingShares.get(session);
-  if (pending !== undefined) return await pending;
+  if (pending !== undefined) {
+    const details = await pending;
+    if (options?.signal?.aborted) {
+      throw options.signal.reason ?? new Error("operator_request_cancelled");
+    }
+    if (options?.onEnded !== undefined) {
+      shares.get(session)?.addOnEndedListener(options.onEnded);
+    }
+    return details;
+  }
   const starting = (async (): Promise<ShareDetails> => {
-    const page = session.browser.page;
+    const page = targetPage ?? session.browser.page;
     if (page === null || page.isClosed() || session.closing)
       throw new Error("operate session is closed");
+    if (targetPage !== undefined && session.browser.page !== targetPage) {
+      session.browser.page = targetPage;
+    }
     const old = shares.get(session);
     const existingUrl = old?.activeUrl;
     if (old !== undefined && existingUrl !== null && existingUrl !== undefined) {
       old.renew();
+      if (options?.onEnded !== undefined) {
+        old.addOnEndedListener(options.onEnded);
+      }
       return {
         url: existingUrl,
         expires_at: new Date(old.expiresAt).toISOString(),
@@ -770,12 +850,27 @@ export async function shareOperateSession(
     }
     old?.stop();
     await old?.waitForInputToSettle();
-    if (session.closing || session.browser.page === null || session.browser.page.isClosed())
+    if (options?.signal?.aborted) {
+      throw options.signal.reason ?? new Error("operator_request_cancelled");
+    }
+    const livePage = targetPage ?? session.browser.page;
+    if (session.closing || livePage === null || livePage.isClosed())
       throw new Error("operate session is closed");
-    const share = new LiveShare(session, session.browser.page);
+    const share = new LiveShare(session, livePage);
+    if (options?.onEnded !== undefined) {
+      share.addOnEndedListener(options.onEnded);
+    }
     shares.set(session, share);
+    const onAbort = (): void => {
+      share.stop();
+    };
+    options?.signal?.addEventListener("abort", onAbort, { once: true });
     try {
       const url = await share.start(tunnelFactory);
+      if (options?.signal?.aborted) {
+        share.stop();
+        throw options.signal.reason ?? new Error("operator_request_cancelled");
+      }
       return {
         url,
         expires_at: new Date(share.expiresAt).toISOString(),
@@ -783,7 +878,10 @@ export async function shareOperateSession(
       };
     } catch (error) {
       if (shares.get(session) === share) shares.delete(session);
+      share.stop();
       throw error;
+    } finally {
+      options?.signal?.removeEventListener("abort", onAbort);
     }
   })();
   pendingShares.set(session, starting);
@@ -810,8 +908,22 @@ export async function yieldOperateDriveToHuman(
   await shares.get(session)?.yieldAgentAction(signal);
 }
 
+export function hasActiveOperateShare(session: Session): boolean {
+  const share = shares.get(session);
+  return share !== undefined && share.activeUrl !== null;
+}
+
 export function stopOperateShare(session: Session): void {
   const share = shares.get(session);
   shares.delete(session);
   share?.stop();
+}
+
+export async function stopOperateShareAndWait(session: Session): Promise<void> {
+  const share = shares.get(session);
+  shares.delete(session);
+  if (share !== undefined) {
+    share.stop();
+    await share.waitForInputToSettle().catch(() => undefined);
+  }
 }

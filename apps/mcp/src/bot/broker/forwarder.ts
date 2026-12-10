@@ -6,6 +6,7 @@ import type { BrokerClient, BrokerNotifier } from "./transport.js";
 import { BrokerRefusal } from "./refusal.js";
 import { ProvenPreDispatchMutationError } from "../mutation-dispatch-evidence.js";
 import {
+  supportsBrokerMultiSessionV1,
   supportsBrokerRpcV1,
   type BrokerAccount,
   type BrokerCapabilities,
@@ -21,6 +22,13 @@ export interface BrokerRpcCallParams {
   readonly sessionId?: string;
   readonly method: BrokerRpcMethod;
   readonly params: Record<string, unknown>;
+}
+
+export interface OpenReplSessionOptions {
+  readonly profile?: string;
+  readonly ephemeral?: boolean;
+  readonly ephemeralIdleTtlMs?: number;
+  readonly background?: boolean;
 }
 
 /** Shared transport contract implemented by `OperatorForwarder` and `InProcessOperatorPrincipal`. */
@@ -46,6 +54,7 @@ export interface OperatorRpcTransport {
     requestId?: string,
     signal?: AbortSignal,
     notifyUser?: BrokerNotifier,
+    options?: OpenReplSessionOptions,
   ): Promise<{ sessionId?: string; observation: Record<string, unknown> }>;
   closeReplSession(
     sessionId: string,
@@ -286,12 +295,24 @@ export class OperatorForwarder implements OperatorRpcTransport {
     requestId: string = randomUUID(),
     signal?: AbortSignal,
     notifyUser?: BrokerNotifier,
+    options?: OpenReplSessionOptions,
   ): Promise<{ sessionId?: string; observation: Record<string, unknown> }> {
     const client = await this.ensureClient(signal);
     if (!supportsBrokerRpcV1(client.welcome)) {
       throw new BrokerRefusal(
         "broker_upgrade_required",
         "Connected broker does not support rpcV1; upgrade and restart the broker service to use repl/exec/fetch",
+      );
+    }
+    const supportsMultiSession = supportsBrokerMultiSessionV1(client.welcome);
+    const requiresMultiSession =
+      options?.profile !== undefined ||
+      options?.ephemeral === true ||
+      options?.ephemeralIdleTtlMs !== undefined;
+    if (requiresMultiSession && !supportsMultiSession) {
+      throw new BrokerRefusal(
+        "broker_upgrade_required",
+        "Connected broker does not support named profiles or ephemeral sessions; upgrade and restart the broker service",
       );
     }
     const account = await this.callAccount();
@@ -309,6 +330,16 @@ export class OperatorForwarder implements OperatorRpcTransport {
           {
             serviceUrl: url,
             initialObservation: "drive",
+            ...(supportsMultiSession && options?.profile !== undefined
+              ? { profile: options.profile }
+              : {}),
+            ...(supportsMultiSession && options?.ephemeral === true ? { ephemeral: true } : {}),
+            ...(supportsMultiSession && options?.ephemeralIdleTtlMs !== undefined
+              ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }
+              : {}),
+            ...(supportsMultiSession && options?.background !== undefined
+              ? { background: options.background }
+              : {}),
             ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
             ...(account === undefined ? {} : { account }),
           },

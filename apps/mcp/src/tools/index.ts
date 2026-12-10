@@ -52,6 +52,16 @@ export interface ToolContext {
   signal?: AbortSignal;
   /** Broker-only startup hint: a direct drive owns its first perception. */
   initialObservation?: "drive";
+  /** Broker-only startup hint: validated named durable profile slug (`personal`, `work`, ...). */
+  profile?: string;
+  /** Broker-only startup hint: open an isolated disposable ephemeral BrowserContext. */
+  ephemeral?: boolean;
+  /** Broker-only startup hint: optional idle TTL in ms for disposable ephemeral sessions. */
+  ephemeralIdleTtlMs?: number;
+  /** Broker-only lifecycle hook: invoked when an idle ephemeral session is reaped. */
+  onEphemeralReaped?: () => void | Promise<void>;
+  /** Broker-only startup hint: launch background Chrome without stealing OS focus. */
+  background?: boolean;
   /** Broker-only: see CommandRequest.deliverCredentials. */
   deliverCredentials?: boolean;
 }

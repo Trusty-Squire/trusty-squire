@@ -23,9 +23,17 @@ import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
 import type { CeremonyGate } from "./ceremony-gate.js";
 import { CeremonyJournal } from "./ceremony-journal.js";
 import { BrokerRefusal } from "./refusal.js";
+import { MAX_EPHEMERAL_IDLE_TTL_MS } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
-import { withAgentShareControl } from "../live-share.js";
+import {
+  hasActiveOperateShare,
+  shareOperateSession,
+  stopOperateShare,
+  stopOperateShareAndWait,
+  withAgentShareControl,
+} from "../live-share.js";
+import { resolveNamedProfileDir } from "../profile.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import { createOpaqueBrowserDriver } from "../driver/adapter.js";
 import type { ReplDriverBackend } from "../driver/types.js";
@@ -38,6 +46,7 @@ import type { CheckoutCard } from "../checkout.js";
 import {
   ReplBrokerBridge,
   assertSafeVaultFetchUrl,
+  type ReplLiveShareProvider,
   type ReplVaultProvider,
   type VaultCardSecret,
 } from "../repl/broker-bridge.js";
@@ -92,6 +101,10 @@ const openSchema = z
     deliverCredentials: z.literal(true).optional(),
     format: z.enum(["compact", "full"]).optional(),
     proxy: z.string().optional(),
+    profile: z.string().optional(),
+    ephemeral: z.boolean().optional(),
+    ephemeralIdleTtlMs: z.number().int().min(1).max(MAX_EPHEMERAL_IDLE_TTL_MS).optional(),
+    background: z.boolean().optional(),
     initialObservation: z.literal("drive").optional(),
     ceremony: z.boolean().optional(),
     account: z
@@ -915,6 +928,10 @@ export class OperatorBroker implements BrokerTransportPort {
       ceremonyJournal?: CeremonyJournal;
       ceremonyGate?: CeremonyGate;
       cardReleaseOverrides?: Partial<CardReleaseOverrides>;
+      /** Optional tunnel factory override for `page.share` / `live-share.ts` (defaults to `startQuickViewTunnel`). */
+      shareTunnelFactory?: Parameters<typeof shareOperateSession>[1];
+      /** Optional custom profiles root dir used for named profile validation/resolution. */
+      profilesRootDir?: string;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -947,6 +964,10 @@ export class OperatorBroker implements BrokerTransportPort {
     options: {
       driver: ReplDriverBackend;
       vault?: ReplVaultProvider;
+      liveShare?: ReplLiveShareProvider;
+      onPinSession?: (kind: "ceremony" | "share", pinId?: string) => () => void;
+      onTouchSession?: () => void;
+      defaultEphemeralIdleTtlMs?: number;
       accountId?: string | null;
       targetId?: string;
       cleanup?: () => void;
@@ -982,6 +1003,12 @@ export class OperatorBroker implements BrokerTransportPort {
       principal,
       driver: options.driver,
       vault: options.vault ?? defaultVault!,
+      ...(options.liveShare !== undefined ? { liveShare: options.liveShare } : {}),
+      ...(options.onPinSession !== undefined ? { onPinSession: options.onPinSession } : {}),
+      ...(options.onTouchSession !== undefined ? { onTouchSession: options.onTouchSession } : {}),
+      ...(options.defaultEphemeralIdleTtlMs !== undefined
+        ? { defaultEphemeralIdleTtlMs: options.defaultEphemeralIdleTtlMs }
+        : {}),
       getAccountId: () => sessionAccountId,
       ...(this.authority.ceremonyJournal !== undefined
         ? { journal: this.authority.ceremonyJournal }
@@ -1168,19 +1195,24 @@ export class OperatorBroker implements BrokerTransportPort {
           ? { journal: this.authority.ceremonyJournal }
           : {}),
       });
-      const dispatched = await bridge.dispatch(
-        requestId,
-        input.method,
-        input.params,
-        requestSignal,
-      );
-      return {
-        rpcVersion: 1,
-        ok: dispatched.ok,
-        ...(dispatched.ok ? { result: dispatched.result } : {}),
-        ...(dispatched.error !== undefined ? { error: dispatched.error } : {}),
-        receipt: dispatched.receipt,
-      };
+      try {
+        const dispatched = await bridge.dispatch(
+          requestId,
+          input.method,
+          input.params,
+          requestSignal,
+        );
+        return {
+          rpcVersion: 1,
+          ok: dispatched.ok,
+          ...(dispatched.ok ? { result: dispatched.result } : {}),
+          ...(dispatched.error !== undefined ? { error: dispatched.error } : {}),
+          receipt: dispatched.receipt,
+        };
+      } finally {
+        bridge.close("sessionless_rpc_complete");
+        defaultVault.cleanup();
+      }
     }
     const entry = this.replBridges.get(input.sessionId);
     if (
@@ -1252,6 +1284,21 @@ export class OperatorBroker implements BrokerTransportPort {
     requestSignal?: AbortSignal,
   ): Promise<OpenResult> {
     const input = openSchema.parse(params);
+    if (input.profile !== undefined && input.ephemeral === true) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "Cannot combine named durable profile with ephemeral: true",
+      );
+    }
+    if (input.profile !== undefined) {
+      // Strictly validate slug & path safety BEFORE touching disk or admitting a session.
+      resolveNamedProfileDir(
+        input.profile,
+        this.config.profilesRootDir !== undefined
+          ? { profilesRootDir: this.config.profilesRootDir }
+          : undefined,
+      );
+    }
     const tool = findTool("operate_start", this.tools);
     if (tool === null || !isOperatorCommand(tool.name))
       throw new BrokerRefusal("unknown_tool", "Tool is not an operator command");
@@ -1273,6 +1320,7 @@ export class OperatorBroker implements BrokerTransportPort {
     let observation: unknown;
     let internalId = "";
     let targetId = "no-page";
+    let reapedDuringOpen = false;
     const sessionId = await this.authority.open(
       principal,
       async (id, signal) => {
@@ -1289,6 +1337,26 @@ export class OperatorBroker implements BrokerTransportPort {
                   ...(input.initialObservation === undefined
                     ? {}
                     : { initialObservation: input.initialObservation }),
+                  ...(input.profile === undefined ? {} : { profile: input.profile }),
+                  ...(input.ephemeral === true
+                    ? {
+                        ephemeral: true,
+                        onEphemeralReaped: async () => {
+                          reapedDuringOpen = true;
+                          const bridgeEntry = this.replBridges.get(id);
+                          if (bridgeEntry !== undefined) {
+                            bridgeEntry.bridge.close("ephemeral_idle_reaped");
+                            bridgeEntry.cleanup?.();
+                            this.replBridges.delete(id);
+                          }
+                          await this.authority.expireSession(id);
+                        },
+                      }
+                    : {}),
+                  ...(input.ephemeralIdleTtlMs === undefined
+                    ? {}
+                    : { ephemeralIdleTtlMs: input.ephemeralIdleTtlMs }),
+                  ...(input.background === undefined ? {} : { background: input.background }),
                 }),
             ),
         );
@@ -1326,12 +1394,52 @@ export class OperatorBroker implements BrokerTransportPort {
             sessionId: id,
             api: pinnedApi,
           }) ?? defaultVault;
+        const liveShareProvider: ReplLiveShareProvider = {
+          startShare: async ({ handle, foreground, signal: shareSignal, onEnded }) => {
+            const targetPage = session.browser.resolvePageArg(handle) ?? undefined;
+            const fg =
+              foreground === true
+                ? await session.browser.bringToForeground(targetPage)
+                : undefined;
+            const details = await shareOperateSession(
+              session,
+              this.config.shareTunnelFactory,
+              targetPage,
+              {
+                ...(shareSignal !== undefined ? { signal: shareSignal } : {}),
+                ...(onEnded !== undefined ? { onEnded } : {}),
+              },
+            );
+            return {
+              url: details.url,
+              expiresAt: details.expires_at,
+              control: details.control,
+              ...(fg !== undefined ? { foreground: fg } : {}),
+            };
+          },
+          stopShare: async () => {
+            await stopOperateShareAndWait(session);
+            return { stopped: true };
+          },
+          isShareLive: () => hasActiveOperateShare(session),
+        };
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,
           principal,
           driver: opaqueBackend,
           vault: vaultProvider,
+          liveShare: liveShareProvider,
+          withAgentAction: (action, actionSignal) =>
+            withAgentShareControl(session, action, actionSignal),
+          onPinSession: (kind, pinId) =>
+            brokerBrowserCustody()?.pinSession?.(session.browser, kind, pinId) ?? (() => undefined),
+          onTouchSession: () => {
+            brokerBrowserCustody()?.touchSession?.(session.browser);
+          },
+          ...(input.ephemeralIdleTtlMs !== undefined
+            ? { defaultEphemeralIdleTtlMs: input.ephemeralIdleTtlMs }
+            : {}),
           getAccountId: () => sessionAccountId,
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
@@ -1349,6 +1457,7 @@ export class OperatorBroker implements BrokerTransportPort {
             sessionApi = nextApi;
           },
           cleanup: () => {
+            stopOperateShare(session);
             defaultVault.cleanup();
             unbindGate?.();
           },
@@ -1483,6 +1592,10 @@ export class OperatorBroker implements BrokerTransportPort {
       },
       requestSignal,
     );
+    if (reapedDuringOpen) {
+      await this.authority.expireSession(sessionId);
+      throw new BrokerRefusal("stale_lease", "Ephemeral session expired during startup");
+    }
     if (targetId === "no-page") {
       await this.authority.close(principal, sessionId);
       return {

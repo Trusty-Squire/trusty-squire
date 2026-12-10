@@ -1,21 +1,50 @@
 import type { BrowserController } from "../browser.js";
 
+export interface BrokerAcquireOptions {
+  profileDir?: string;
+  /** Optional validated durable profile slug (`personal`, `work`, etc.) resolved under `~/.trusty-squire/profiles/<slug>`. */
+  profile?: string;
+  /** When true, acquire an isolated disposable `BrowserContext` instead of attaching to the persistent profile context. */
+  ephemeral?: boolean;
+  /** Optional idle TTL in milliseconds for disposable ephemeral sessions. */
+  ephemeralIdleTtlMs?: number;
+  /** Optional hook invoked when an idle ephemeral session is deterministically reaped. */
+  onEphemeralReaped?: () => void | Promise<void>;
+  /** Launch background Chrome with non-focus-stealing cross-platform flags. */
+  background?: boolean;
+  proxyUrl?: string;
+}
+
+export type SessionReapPinKind = "ceremony" | "share";
+
 /** Installed only by the browser-owning broker entrypoint, never by MCP
  * clients. Lifecycle keeps the existing drain/audit/cleanup transaction. */
 export interface BrokerBrowserCustody {
   /** `accountId` is the account the acquiring call named, when it named one;
    * a ceremony open names none and touches no binding. */
   acquire(
-    options: {
-      profileDir?: string;
-      proxyUrl?: string;
-    },
+    options: BrokerAcquireOptions,
     accountId?: string,
-  ): Promise<{ browser: BrowserController; profileDir: string }>;
+  ): Promise<{
+    browser: BrowserController;
+    profileDir: string;
+    profile?: string;
+    ephemeral?: boolean;
+  }>;
   /** The proxy the shared browser is currently live (or launching) under,
    * or undefined when none is live or the browser runs bare. Optional: only
    * the real browser-owning broker provides it. */
-  liveProxyUrl?(): string | undefined;
+  liveProxyUrl?(profileDir?: string): string | undefined;
+  /** Pin an ephemeral session against idle reaping while a ceremony or `page.share` handoff is active. Returns an idempotent unpin function. */
+  pinSession?(
+    browser: BrowserController,
+    kind: SessionReapPinKind,
+    pinId?: string,
+  ): () => void;
+  /** Record activity on a session so its ephemeral idle TTL resets. */
+  touchSession?(browser: BrowserController): void;
+  /** True when the session currently holds an active ceremony or share pin. */
+  isSessionPinned?(browser: BrowserController): boolean;
   cleanupAdmission(sessionId: string): Promise<boolean>;
   orphanAdmission(sessionId: string): Promise<void>;
   orphan(browser: BrowserController): Promise<void>;
@@ -24,6 +53,10 @@ export interface BrokerBrowserCustody {
 let custody: BrokerBrowserCustody | undefined;
 export function installBrokerBrowserCustody(value: BrokerBrowserCustody): void {
   if (custody !== undefined) throw new Error("Broker browser custody is already installed");
+  custody = value;
+}
+/** Test-only helper to replace or clear broker browser custody between test cases. */
+export function resetBrokerBrowserCustodyForTest(value?: BrokerBrowserCustody): void {
   custody = value;
 }
 export function brokerBrowserCustody(): BrokerBrowserCustody | undefined {

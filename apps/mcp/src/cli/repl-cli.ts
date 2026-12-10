@@ -5,12 +5,15 @@ import type { Readable, Writable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { connectBroker, resolveBrokerSocket } from "../bot/broker/discovery.js";
 import {
+  supportsBrokerMultiSessionV1,
   supportsBrokerRpcV1,
   type BrokerAccount,
   type BrokerCallReceipt,
   type BrokerRpcResponse,
+  type NeedsOwnerActionStatus,
 } from "../bot/broker/protocol.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
+import { validateNamedProfileSlug } from "../bot/profile.js";
 import { BrokerClient } from "../bot/broker/transport.js";
 import type { ReplTurnResult } from "../bot/repl/protocol.js";
 import {
@@ -43,6 +46,8 @@ interface ParsedReplArgs {
   sessionId?: string;
   resumeToken?: string;
   url?: string;
+  profile?: string;
+  ephemeral: boolean;
   timeoutMs?: number;
   interactive: boolean;
   close: boolean;
@@ -103,6 +108,7 @@ function parseHeaderArg(raw: string): [string, string] {
 
 export function parseReplArgs(args: readonly string[]): ParsedReplArgs {
   const out: ParsedReplArgs = {
+    ephemeral: false,
     interactive: false,
     close: false,
     keepOpen: false,
@@ -121,6 +127,13 @@ export function parseReplArgs(args: readonly string[]): ParsedReplArgs {
       out.close = true;
     } else if (arg === "--keep-open") {
       out.keepOpen = true;
+    } else if (arg === "--ephemeral") {
+      out.ephemeral = true;
+    } else if (arg === "--profile") {
+      out.profile = readNextFlagValue(args, i, arg);
+      i += 1;
+    } else if (arg.startsWith("--profile=")) {
+      out.profile = arg.slice("--profile=".length);
     } else if (arg === "-e" || arg === "--eval") {
       out.code = readNextFlagValue(args, i, arg);
       i += 1;
@@ -160,6 +173,7 @@ export function parseReplArgs(args: readonly string[]): ParsedReplArgs {
 
 export function parseExecArgs(args: readonly string[]): ParsedExecArgs {
   const out: ParsedExecArgs = {
+    ephemeral: false,
     interactive: false,
     close: false,
     keepOpen: false,
@@ -178,6 +192,13 @@ export function parseExecArgs(args: readonly string[]): ParsedExecArgs {
       out.close = true;
     } else if (arg === "--keep-open") {
       out.keepOpen = true;
+    } else if (arg === "--ephemeral") {
+      out.ephemeral = true;
+    } else if (arg === "--profile") {
+      out.profile = readNextFlagValue(args, i, arg);
+      i += 1;
+    } else if (arg.startsWith("--profile=")) {
+      out.profile = arg.slice("--profile=".length);
     } else if (arg === "-e" || arg === "--eval") {
       out.code = readNextFlagValue(args, i, arg);
       i += 1;
@@ -418,6 +439,8 @@ function writeTurnOutput(
   meta: {
     resumeToken?: string;
     closed?: boolean;
+    sessionExpired?: boolean;
+    needsOwnerAction?: NeedsOwnerActionStatus;
     handoffError?: { code: string; message: string };
     closeError?: { code: string; message: string };
   } = {},
@@ -425,9 +448,13 @@ function writeTurnOutput(
   if (jsonMode) {
     const payload = {
       ok: turn.ok,
+      ...(meta.needsOwnerAction !== undefined
+        ? { status: "needs_owner_action" as const, needsOwnerAction: meta.needsOwnerAction }
+        : {}),
       ...(sessionId.length > 0 ? { sessionId } : {}),
       ...(meta.resumeToken !== undefined ? { resumeToken: meta.resumeToken } : {}),
       ...(meta.closed !== undefined ? { closed: meta.closed } : {}),
+      ...(meta.sessionExpired === true ? { sessionExpired: true } : {}),
       ...(meta.handoffError !== undefined ? { handoffError: meta.handoffError } : {}),
       ...(meta.closeError !== undefined ? { closeError: meta.closeError } : {}),
       ...(turn.ok && turn.value !== undefined ? { value: turn.value } : {}),
@@ -453,6 +480,9 @@ function writeTurnOutput(
   }
   if (meta.resumeToken !== undefined && sessionId.length > 0) {
     writePlainTextHandoff(stderr, sessionId, meta.resumeToken);
+  }
+  if (meta.sessionExpired === true && sessionId.length > 0) {
+    stderr.write(`Session ${sessionId} expired.\n`);
   }
   if (meta.handoffError !== undefined) {
     stderr.write(`[${meta.handoffError.code}] ${meta.handoffError.message}\n`);
@@ -485,7 +515,7 @@ function writeCliError(
 
 function replUsage(): string {
   return [
-    "usage: mcp repl [-e <code>] [-i] [--url <url>] [--session <id> --resume-token <token>] [--timeout <ms>] [--close] [--json]",
+    "usage: mcp repl [-e <code>] [-i] [--url <url>] [--profile <name> | --ephemeral] [--session <id> --resume-token <token>] [--timeout <ms>] [--close] [--json]",
     "",
     "Run JavaScript in Trusty Squire's isolated REPL worker over the broker RPC channel.",
     "Reads from stdin when -e is omitted (interactive line mode on a TTY or with -i, single script when piped).",
@@ -494,7 +524,7 @@ function replUsage(): string {
 
 function execUsage(): string {
   return [
-    "usage: mcp exec <file.js | - | -e <code>> [--url <url>] [--session <id> --resume-token <token>] [--timeout <ms>] [--keep-open] [--close] [--json]",
+    "usage: mcp exec <file.js | - | -e <code>> [--url <url>] [--profile <name> | --ephemeral] [--session <id> --resume-token <token>] [--timeout <ms>] [--keep-open] [--close] [--json]",
     "",
     "Execute a JavaScript file or inline snippet in Trusty Squire's isolated REPL worker",
     "with deterministic exit codes (0=ok, 1=error, 2=usage, 3=timeout/crash, 4=broker, 5=outcome_unknown).",
@@ -510,6 +540,55 @@ function fetchUsage(): string {
   ].join("\n") + "\n";
 }
 
+function turnNeedsOwnerAction(
+  turn: ReplTurnResult,
+  priorOwnerAction?: NeedsOwnerActionStatus,
+): NeedsOwnerActionStatus | undefined {
+  let activeShareOwnerAction: NeedsOwnerActionStatus | undefined = priorOwnerAction;
+  let otherOwnerAction: NeedsOwnerActionStatus | undefined;
+  let sawShareLifecycleReceipt = false;
+  for (const r of turn.receipts) {
+    if (r.method === "page.share" && r.status === "needs_owner_action") {
+      sawShareLifecycleReceipt = true;
+      activeShareOwnerAction = {
+        status: "needs_owner_action",
+        reason: r.reason ?? r.message ?? "owner_action_required",
+        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
+        receiptId: r.callId,
+      };
+    } else if (r.method === "page.stopShare" && r.status === "ok") {
+      sawShareLifecycleReceipt = true;
+      activeShareOwnerAction = undefined;
+    } else if (r.status === "needs_owner_action") {
+      otherOwnerAction = {
+        status: "needs_owner_action",
+        reason: r.reason ?? r.message ?? "owner_action_required",
+        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
+        receiptId: r.callId,
+      };
+    }
+  }
+  if (activeShareOwnerAction !== undefined) return activeShareOwnerAction;
+  if (otherOwnerAction !== undefined) return otherOwnerAction;
+  if (
+    !sawShareLifecycleReceipt &&
+    turn.ok &&
+    isRecord(turn.value) &&
+    turn.value.status === "needs_owner_action"
+  ) {
+    return {
+      status: "needs_owner_action",
+      reason: typeof turn.value.reason === "string" ? turn.value.reason : "owner_action_required",
+      ...(typeof turn.value.shareUrl === "string" ? { shareUrl: turn.value.shareUrl } : {}),
+      receiptId:
+        typeof turn.value.receiptId === "string"
+          ? turn.value.receiptId
+          : turn.receipts[turn.receipts.length - 1]?.callId ?? "cli_turn",
+    };
+  }
+  return undefined;
+}
+
 function turnHasPendingApproval(turn: ReplTurnResult): boolean {
   if (
     turn.receipts.some(
@@ -523,23 +602,149 @@ function turnHasPendingApproval(turn: ReplTurnResult): boolean {
   return turn.ok && isRecord(turn.value) && turn.value.status === "approval_pending";
 }
 
+type CliOpenSessionResult =
+  | { readonly ok: true; readonly sessionId: string }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly needsOwnerAction: NeedsOwnerActionStatus;
+      readonly observation?: unknown;
+    };
+
+function extractOpenOwnerAction(raw: unknown): {
+  code: string;
+  needsOwnerAction: NeedsOwnerActionStatus;
+  observation?: unknown;
+} {
+  const rec = isRecord(raw) ? raw : {};
+  const obs = isRecord(rec.observation) ? rec.observation : rec;
+  const directOwnerAction = isRecord(rec.needsOwnerAction)
+    ? rec.needsOwnerAction
+    : isRecord(obs.needsOwnerAction)
+      ? obs.needsOwnerAction
+      : undefined;
+  const needsUser = isRecord(obs.needs_user) ? obs.needs_user : undefined;
+
+  const code =
+    (typeof needsUser?.wall === "string" && needsUser.wall.length > 0
+      ? needsUser.wall
+      : undefined) ??
+    (typeof needsUser?.code === "string" && needsUser.code.length > 0
+      ? needsUser.code
+      : undefined) ??
+    (typeof obs.code === "string" && obs.code.length > 0 ? obs.code : undefined) ??
+    (typeof rec.code === "string" && rec.code.length > 0 ? rec.code : undefined) ??
+    "needs_owner_action";
+
+  const reason =
+    (typeof directOwnerAction?.reason === "string" && directOwnerAction.reason.length > 0
+      ? directOwnerAction.reason
+      : undefined) ??
+    (typeof needsUser?.reason === "string" && needsUser.reason.length > 0
+      ? needsUser.reason
+      : undefined) ??
+    (typeof needsUser?.message === "string" && needsUser.message.length > 0
+      ? needsUser.message
+      : undefined) ??
+    (typeof needsUser?.wall === "string" && needsUser.wall.length > 0
+      ? needsUser.wall
+      : undefined) ??
+    (typeof obs.reason === "string" && obs.reason.length > 0 ? obs.reason : undefined) ??
+    (typeof obs.message === "string" && obs.message.length > 0 ? obs.message : undefined) ??
+    "Browser session requires owner action before execution";
+
+  const shareUrl =
+    (typeof directOwnerAction?.shareUrl === "string" && directOwnerAction.shareUrl.length > 0
+      ? directOwnerAction.shareUrl
+      : undefined) ??
+    (typeof needsUser?.shareUrl === "string" && needsUser.shareUrl.length > 0
+      ? needsUser.shareUrl
+      : undefined) ??
+    (typeof needsUser?.share_url === "string" && needsUser.share_url.length > 0
+      ? needsUser.share_url
+      : undefined) ??
+    (typeof obs.shareUrl === "string" && obs.shareUrl.length > 0 ? obs.shareUrl : undefined) ??
+    (typeof obs.share_url === "string" && obs.share_url.length > 0 ? obs.share_url : undefined);
+
+  const receiptId =
+    (typeof directOwnerAction?.receiptId === "string" && directOwnerAction.receiptId.length > 0
+      ? directOwnerAction.receiptId
+      : undefined) ??
+    (typeof obs.session_id === "string" && obs.session_id.length > 0 ? obs.session_id : "cli_open");
+
+  return {
+    code,
+    needsOwnerAction: {
+      status: "needs_owner_action",
+      reason,
+      ...(shareUrl !== undefined ? { shareUrl } : {}),
+      receiptId,
+    },
+    ...(rec.observation !== undefined ? { observation: rec.observation } : {}),
+  };
+}
+
+function writeOpenOwnerActionOutput(
+  opened: Extract<CliOpenSessionResult, { ok: false }>,
+  jsonMode: boolean,
+  stdout: Writable,
+  stderr: Writable,
+): void {
+  if (jsonMode) {
+    stdout.write(
+      `${JSON.stringify({
+        ok: false,
+        status: "needs_owner_action" as const,
+        needsOwnerAction: opened.needsOwnerAction,
+        error: { code: opened.code, message: opened.needsOwnerAction.reason },
+        ...(opened.observation !== undefined ? { value: opened.observation } : {}),
+        output: "",
+        outputTruncated: false,
+        receipts: [],
+        closed: false,
+      })}\n`,
+    );
+    return;
+  }
+  stderr.write(`[${opened.code}] ${opened.needsOwnerAction.reason}\n`);
+  if (opened.needsOwnerAction.shareUrl !== undefined) {
+    stderr.write(`Share URL: ${opened.needsOwnerAction.shareUrl}\n`);
+  }
+}
+
 async function openBrokerSessionForCli(
   client: BrokerClient,
   url: string,
   account: BrokerAccount | undefined,
-): Promise<string> {
+  opts?: { profile?: string | undefined; ephemeral?: boolean | undefined },
+): Promise<CliOpenSessionResult> {
+  const supportsMultiSession = supportsBrokerMultiSessionV1(client.welcome);
+  if ((opts?.profile !== undefined || opts?.ephemeral === true) && !supportsMultiSession) {
+    throw new BrokerRefusal(
+      "broker_upgrade_required",
+      "Connected broker does not support --profile or --ephemeral; upgrade and restart the broker service",
+    );
+  }
   const raw = await client.call("open", {
     serviceUrl: url,
     initialObservation: "drive",
+    ...(supportsMultiSession && process.env.TRUSTY_SQUIRE_BACKGROUND_CHROME !== "0"
+      ? { background: true }
+      : {}),
+    ...(supportsMultiSession && opts?.profile !== undefined ? { profile: opts.profile } : {}),
+    ...(supportsMultiSession && opts?.ephemeral === true ? { ephemeral: true } : {}),
     ...(account !== undefined ? { account } : {}),
   });
   if (!isRecord(raw) || typeof raw.sessionId !== "string" || raw.sessionId.length === 0) {
-    throw new BrokerRefusal(
-      "needs_user",
-      "Broker did not open a live browser session for the requested URL",
-    );
+    const ownerAction = extractOpenOwnerAction(raw);
+    return {
+      ok: false,
+      code: ownerAction.code,
+      needsOwnerAction: ownerAction.needsOwnerAction,
+      ...(ownerAction.observation !== undefined ? { observation: ownerAction.observation } : {}),
+    };
   }
-  return raw.sessionId;
+  return { ok: true, sessionId: raw.sessionId };
 }
 
 async function resumeBrokerSessionForCli(
@@ -556,6 +761,67 @@ async function resumeBrokerSessionForCli(
   if (!isRecord(raw) || raw.resumed !== true) {
     throw new BrokerRefusal("stale_lease", `Broker did not resume session ${sessionId}`);
   }
+}
+
+type BrokerShareProbeState = "live" | "ended" | "expired" | "unknown";
+
+async function probeBrokerShareStatus(
+  client: BrokerClient,
+  sessionId: string,
+  account: BrokerAccount | undefined,
+): Promise<BrokerShareProbeState> {
+  if (sessionId.length === 0 || !client.isConnected()) return "unknown";
+  try {
+    const raw = (await client.call(
+      "rpc",
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "page.shareStatus",
+        params: {},
+        ...(account !== undefined ? { account } : {}),
+      },
+      `cli:share-status:${randomUUID()}`,
+    )) as BrokerRpcResponse;
+    if (raw.ok && isRecord(raw.result) && typeof raw.result.active === "boolean") {
+      return raw.result.active ? "live" : "ended";
+    }
+    if (!raw.ok && raw.error?.code === "stale_lease") {
+      return "expired";
+    }
+  } catch (err) {
+    if (err instanceof BrokerRefusal && err.code === "stale_lease") {
+      return "expired";
+    }
+    // Older broker without page.shareStatus — fall back to receipt state.
+  }
+  return "unknown";
+}
+
+async function resolveLiveOwnerActionForCli(
+  candidate: NeedsOwnerActionStatus | undefined,
+  client: BrokerClient,
+  sessionId: string,
+  account: BrokerAccount | undefined,
+): Promise<{
+  needsOwnerAction: NeedsOwnerActionStatus | undefined;
+  sessionExpired: boolean;
+}> {
+  if (candidate === undefined) {
+    return { needsOwnerAction: undefined, sessionExpired: false };
+  }
+  // Only share-backed owner actions depend on live share/tunnel liveness.
+  if (candidate.shareUrl === undefined) {
+    return { needsOwnerAction: candidate, sessionExpired: false };
+  }
+  const state = await probeBrokerShareStatus(client, sessionId, account);
+  if (state === "expired") {
+    return { needsOwnerAction: undefined, sessionExpired: true };
+  }
+  if (state === "ended") {
+    return { needsOwnerAction: undefined, sessionExpired: false };
+  }
+  return { needsOwnerAction: candidate, sessionExpired: false };
 }
 
 async function handoffBrokerSessionForCli(
@@ -575,6 +841,8 @@ async function executeScriptAgainstBroker(params: {
   sessionId?: string | undefined;
   resumeToken?: string | undefined;
   url?: string | undefined;
+  profile?: string | undefined;
+  ephemeral?: boolean | undefined;
   timeoutMs?: number | undefined;
   closeOnExit: boolean;
   explicitClose?: boolean | undefined;
@@ -583,6 +851,26 @@ async function executeScriptAgainstBroker(params: {
   io: Required<Pick<ReplCliIo, "stdout" | "stderr" | "env" | "guard">> &
     Pick<ReplCliIo, "hostOptions">;
 }): Promise<number> {
+  if (params.profile !== undefined && params.ephemeral === true) {
+    writeCliError(
+      "invalid_arguments",
+      "Cannot combine --profile with --ephemeral",
+      params.json,
+      params.io.stdout,
+      params.io.stderr,
+    );
+    return CLI_EXIT_USAGE_ERROR;
+  }
+  if (params.profile !== undefined) {
+    try {
+      validateNamedProfileSlug(params.profile);
+    } catch (err) {
+      const code = err instanceof BrokerRefusal ? err.code : "invalid_profile";
+      const message = err instanceof Error ? err.message : String(err);
+      writeCliError(code, message, params.json, params.io.stdout, params.io.stderr);
+      return CLI_EXIT_RUNTIME_ERROR;
+    }
+  }
   const account = await resolveAccount(params.io.guard);
   let client: BrokerClient;
   try {
@@ -604,8 +892,20 @@ async function executeScriptAgainstBroker(params: {
     if (sessionId.length > 0) {
       await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
       ownsSession = true;
-    } else if (params.url !== undefined) {
-      sessionId = await openBrokerSessionForCli(client, params.url, account);
+    } else if (
+      params.url !== undefined ||
+      params.profile !== undefined ||
+      params.ephemeral === true
+    ) {
+      const opened = await openBrokerSessionForCli(client, params.url ?? "about:blank", account, {
+        profile: params.profile,
+        ephemeral: params.ephemeral,
+      });
+      if (!opened.ok) {
+        writeOpenOwnerActionOutput(opened, params.json, params.io.stdout, params.io.stderr);
+        return CLI_EXIT_RUNTIME_ERROR;
+      }
+      sessionId = opened.sessionId;
       ownsSession = true;
     }
     host = createWireReplWorkerHost(
@@ -624,7 +924,20 @@ async function executeScriptAgainstBroker(params: {
     );
     await host.close().catch(() => undefined);
     host = undefined;
-    keepAliveForPendingApproval = turnHasPendingApproval(turn);
+    const ownerActionProbe = await resolveLiveOwnerActionForCli(
+      turnNeedsOwnerAction(turn),
+      client,
+      sessionId,
+      account,
+    );
+    const needsOwnerAction = ownerActionProbe.needsOwnerAction;
+    const sessionExpired = ownerActionProbe.sessionExpired;
+    if (sessionExpired) {
+      sessionClosed = true;
+      ownsSession = false;
+    }
+    keepAliveForPendingApproval =
+      !sessionExpired && (turnHasPendingApproval(turn) || needsOwnerAction !== undefined);
     const shouldClose =
       params.closeOnExit && (params.explicitClose === true || !keepAliveForPendingApproval);
     let handoffError: { code: string; message: string } | undefined;
@@ -668,6 +981,8 @@ async function executeScriptAgainstBroker(params: {
     writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr, {
       ...(nextResumeToken !== undefined ? { resumeToken: nextResumeToken } : {}),
       ...(sessionId.length > 0 ? { closed: sessionClosed } : {}),
+      ...(sessionExpired ? { sessionExpired: true } : {}),
+      ...(needsOwnerAction !== undefined ? { needsOwnerAction } : {}),
       ...(handoffError !== undefined ? { handoffError } : {}),
       ...(closeError !== undefined ? { closeError } : {}),
     });
@@ -714,13 +1029,36 @@ async function runInteractiveRepl(params: {
   sessionId?: string | undefined;
   resumeToken?: string | undefined;
   url?: string | undefined;
+  profile?: string | undefined;
+  ephemeral?: boolean | undefined;
   timeoutMs?: number | undefined;
   closeOnExit: boolean;
+  explicitClose?: boolean | undefined;
   json: boolean;
   socketPath?: string | undefined;
   io: Required<Pick<ReplCliIo, "stdin" | "stdout" | "stderr" | "env" | "guard">> &
     Pick<ReplCliIo, "hostOptions">;
 }): Promise<number> {
+  if (params.profile !== undefined && params.ephemeral === true) {
+    writeCliError(
+      "invalid_arguments",
+      "Cannot combine --profile with --ephemeral",
+      params.json,
+      params.io.stdout,
+      params.io.stderr,
+    );
+    return CLI_EXIT_USAGE_ERROR;
+  }
+  if (params.profile !== undefined) {
+    try {
+      validateNamedProfileSlug(params.profile);
+    } catch (err) {
+      const code = err instanceof BrokerRefusal ? err.code : "invalid_profile";
+      const message = err instanceof Error ? err.message : String(err);
+      writeCliError(code, message, params.json, params.io.stdout, params.io.stderr);
+      return CLI_EXIT_RUNTIME_ERROR;
+    }
+  }
   const account = await resolveAccount(params.io.guard);
   let client: BrokerClient;
   try {
@@ -738,13 +1076,27 @@ async function runInteractiveRepl(params: {
   let lastExitCode = CLI_EXIT_OK;
   let hasOutcomeUnknown = false;
   let sessionClosed = false;
+  let sessionExpired = false;
   let nextResumeToken: string | undefined;
+  let activeOwnerAction: NeedsOwnerActionStatus | undefined;
   try {
     if (sessionId.length > 0) {
       await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
       ownsSession = true;
-    } else if (params.url !== undefined) {
-      sessionId = await openBrokerSessionForCli(client, params.url, account);
+    } else if (
+      params.url !== undefined ||
+      params.profile !== undefined ||
+      params.ephemeral === true
+    ) {
+      const opened = await openBrokerSessionForCli(client, params.url ?? "about:blank", account, {
+        profile: params.profile,
+        ephemeral: params.ephemeral,
+      });
+      if (!opened.ok) {
+        writeOpenOwnerActionOutput(opened, params.json, params.io.stdout, params.io.stderr);
+        return CLI_EXIT_RUNTIME_ERROR;
+      }
+      sessionId = opened.sessionId;
       ownsSession = true;
     }
     host = createWireReplWorkerHost(
@@ -786,16 +1138,61 @@ async function runInteractiveRepl(params: {
       if (lastExitCode === CLI_EXIT_OUTCOME_UNKNOWN) {
         hasOutcomeUnknown = true;
       }
-      writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr);
+      const turnProbe = await resolveLiveOwnerActionForCli(
+        turnNeedsOwnerAction(turn, activeOwnerAction),
+        client,
+        sessionId,
+        account,
+      );
+      activeOwnerAction = turnProbe.needsOwnerAction;
+      if (turnProbe.sessionExpired) {
+        sessionExpired = true;
+        sessionClosed = true;
+        ownsSession = false;
+      }
+      writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr, {
+        ...(turnProbe.sessionExpired ? { closed: true, sessionExpired: true } : {}),
+        ...(activeOwnerAction !== undefined ? { needsOwnerAction: activeOwnerAction } : {}),
+      });
       if (!params.json && !rlClosed) rl.prompt();
     }
     await host.close().catch(() => undefined);
     host = undefined;
 
+    if (!sessionExpired) {
+      const exitProbe = await resolveLiveOwnerActionForCli(
+        activeOwnerAction,
+        client,
+        sessionId,
+        account,
+      );
+      activeOwnerAction = exitProbe.needsOwnerAction;
+      if (exitProbe.sessionExpired) {
+        sessionExpired = true;
+        sessionClosed = true;
+        ownsSession = false;
+      }
+    }
     let handoffError: { code: string; message: string } | undefined;
     let closeError: { code: string; message: string } | undefined;
-    if (ownsSession && sessionId.length > 0 && client.isConnected()) {
-      if (params.closeOnExit) {
+    const shouldCloseInteractive =
+      params.closeOnExit && (params.explicitClose === true || activeOwnerAction === undefined);
+    if (sessionExpired && sessionId.length > 0) {
+      if (params.json) {
+        params.io.stdout.write(
+          `${JSON.stringify({
+            ok: true,
+            event: "session_expired",
+            sessionId,
+            closed: true,
+            sessionExpired: true,
+          })}\n`,
+        );
+      } else {
+        params.io.stderr.write(`Session ${sessionId} expired.\n`);
+      }
+    } else if (ownsSession && sessionId.length > 0 && client.isConnected()) {
+      if (shouldCloseInteractive) {
         try {
           const closeReply = await client.call("close", {
             sessionId,
@@ -834,9 +1231,10 @@ async function runInteractiveRepl(params: {
         params.io.stdout.write(
           `${JSON.stringify({
             ok: handoffError === undefined && closeError === undefined,
-            event: params.closeOnExit ? "session_closed" : "session_handoff",
+            event: shouldCloseInteractive ? "session_closed" : "session_handoff",
             sessionId,
             ...(nextResumeToken !== undefined ? { resumeToken: nextResumeToken } : {}),
+            ...(activeOwnerAction !== undefined ? { needsOwnerAction: activeOwnerAction } : {}),
             closed: sessionClosed,
             ...(handoffError !== undefined ? { handoffError } : {}),
             ...(closeError !== undefined ? { closeError } : {}),
@@ -1030,6 +1428,8 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
         sessionId: parsed.sessionId,
         resumeToken: parsed.resumeToken,
         url: parsed.url,
+        profile: parsed.profile,
+        ephemeral: parsed.ephemeral,
         timeoutMs: parsed.timeoutMs,
         closeOnExit,
         explicitClose: parsed.close,
@@ -1043,8 +1443,11 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
         sessionId: parsed.sessionId,
         resumeToken: parsed.resumeToken,
         url: parsed.url,
+        profile: parsed.profile,
+        ephemeral: parsed.ephemeral,
         timeoutMs: parsed.timeoutMs,
         closeOnExit,
+        explicitClose: parsed.close,
         json: parsed.json,
         socketPath: parsed.socketPath,
         io,
@@ -1065,6 +1468,8 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       sessionId: parsed.sessionId,
       resumeToken: parsed.resumeToken,
       url: parsed.url,
+      profile: parsed.profile,
+      ephemeral: parsed.ephemeral,
       timeoutMs: parsed.timeoutMs,
       closeOnExit,
       explicitClose: parsed.close,
@@ -1118,12 +1523,17 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
     // broker session stays alive while the human approves on their phone.
     // When resuming an existing `--session`, it hands back off unless `--close` is passed.
     const closeOnExit =
-      parsed.close || (parsed.sessionId === undefined && parsed.url !== undefined && !parsed.keepOpen);
+      parsed.close ||
+      (parsed.sessionId === undefined &&
+        (parsed.url !== undefined || parsed.profile !== undefined || parsed.ephemeral) &&
+        !parsed.keepOpen);
     return await executeScriptAgainstBroker({
       code,
       sessionId: parsed.sessionId,
       resumeToken: parsed.resumeToken,
       url: parsed.url,
+      profile: parsed.profile,
+      ephemeral: parsed.ephemeral,
       timeoutMs: parsed.timeoutMs,
       closeOnExit,
       explicitClose: parsed.close,

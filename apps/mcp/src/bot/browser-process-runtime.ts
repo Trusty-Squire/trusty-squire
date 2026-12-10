@@ -128,6 +128,88 @@ export async function closeBrowserContextWithin(
   return outcome;
 }
 
+export interface BackgroundBrowserLaunchOptions {
+  platform?: NodeJS.Platform;
+  /** "background" keeps Chrome silent and non-focus-stealing; "foreground" surfaces a visible window for explicit handoff. */
+  mode?: "background" | "foreground";
+  /** Use Chromium's `--headless=new` engine in background mode (default true). Set false for headed offscreen background launches. */
+  headlessNew?: boolean;
+}
+
+export const BASE_OPERATOR_LAUNCH_ARGS: readonly string[] = Object.freeze([
+  "--disable-blink-features=AutomationControlled",
+  "--disable-background-timer-throttling",
+  "--disable-backgrounding-occluded-windows",
+  "--disable-renderer-backgrounding",
+  "--no-sandbox",
+  "--disable-dev-shm-usage",
+  "--enable-unsafe-swiftshader",
+  "--ignore-gpu-blocklist",
+]);
+
+/**
+ * Cross-platform Chrome launch flags that prevent background launches and tab
+ * opens from stealing foreground OS window focus on macOS, Linux, and Windows,
+ * while preserving full Chromium rendering, CDP screencast (`page.share`), and
+ * warm-browser reuse. Foreground handoff omits headless/offscreen flags.
+ */
+export function buildBackgroundBrowserLaunchArgs(
+  options: BackgroundBrowserLaunchOptions = {},
+): string[] {
+  const platform = options.platform ?? process.platform;
+  const mode = options.mode ?? "background";
+  const headlessNew = options.headlessNew ?? true;
+  const args = [...BASE_OPERATOR_LAUNCH_ARGS];
+
+  if (mode !== "background") {
+    return args;
+  }
+
+  // Common silent non-focus-stealing defaults across macOS, Linux, and Windows.
+  args.push(
+    "--no-first-run",
+    "--no-default-browser-check",
+    "--mute-audio",
+    "--disable-notifications",
+    "--disable-features=MediaRouter",
+  );
+
+  if (headlessNew) {
+    args.push("--headless=new");
+  } else {
+    args.push("--window-position=-32000,-32000");
+  }
+
+  if (platform === "darwin") {
+    // Avoid macOS Keychain prompts and background focus activation.
+    args.push("--use-mock-keychain");
+    if (!headlessNew) {
+      args.push("--no-startup-window");
+    }
+  } else if (platform === "linux") {
+    // Avoid GNOME Keyring / KWallet modals stealing desktop focus on Linux.
+    args.push("--password-store=basic");
+  } else if (platform === "win32") {
+    // Prevent foreground window activation / taskbar focus steal on Windows.
+    args.push("--disable-background-mode");
+    if (!headlessNew) {
+      args.push("--start-minimized");
+    }
+  }
+
+  return args;
+}
+
+/** Platform-appropriate `spawn()` process options for background Chrome launches. */
+export function buildBackgroundBrowserSpawnOptions(
+  platform: NodeJS.Platform = process.platform,
+): { detached: boolean; windowsHide: boolean } {
+  return {
+    detached: platform !== "win32",
+    windowsHide: platform === "win32",
+  };
+}
+
 export function spawnLocalBrowser(
   binary: string,
   args: readonly string[],
@@ -136,6 +218,7 @@ export function spawnLocalBrowser(
     env: NodeJS.ProcessEnv;
     stdio: ["ignore", "ignore", "pipe"];
     detached: boolean;
+    windowsHide?: boolean;
     marker?: string;
   },
 ): ChildProcess {
@@ -146,6 +229,7 @@ export function spawnLocalBrowser(
       env: ownership.env,
       stdio: options.stdio,
       detached: options.detached,
+      ...(options.windowsHide === true ? { windowsHide: true } : {}),
     });
     localBrowserLaunchMarkers.set(child, ownership.marker);
     if (!linuxBrowserUsesScope()) child.once("exit", () => {

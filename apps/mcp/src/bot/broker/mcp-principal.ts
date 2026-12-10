@@ -11,7 +11,11 @@ import {
   type BrokerRpcResponse,
 } from "./protocol.js";
 import type { BrokerPrincipal } from "./authority.js";
-import type { BrokerRpcCallParams, OperatorRpcTransport } from "./forwarder.js";
+import type {
+  BrokerRpcCallParams,
+  OpenReplSessionOptions,
+  OperatorRpcTransport,
+} from "./forwarder.js";
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -267,6 +271,7 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
     requestId: string = randomUUID(),
     signal?: AbortSignal,
     notifyUser?: BrokerNotifier,
+    options?: OpenReplSessionOptions,
   ): Promise<{ sessionId?: string; observation: Record<string, unknown> }> {
     if (this.closed) throw new BrokerRefusal("broker_lost", "MCP connection is closed");
     if (signal?.aborted) throw signal.reason;
@@ -289,6 +294,12 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
                   {
                     serviceUrl: url,
                     initialObservation: "drive",
+                    ...(options?.profile !== undefined ? { profile: options.profile } : {}),
+                    ...(options?.ephemeral === true ? { ephemeral: true } : {}),
+                    ...(options?.ephemeralIdleTtlMs !== undefined
+                      ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }
+                      : {}),
+                    ...(options?.background !== undefined ? { background: options.background } : {}),
                     ...(account ? { account } : {}),
                   },
                   requestId,
