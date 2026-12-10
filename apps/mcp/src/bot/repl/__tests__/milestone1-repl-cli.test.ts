@@ -28,11 +28,9 @@ import { OperatorForwarder } from "../../broker/forwarder.js";
 import {
   hostAllowedByCredential,
   OperatorBroker,
-  paymentAccountBindingForId,
 } from "../../broker/operator.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
-import { loadBetterSqlite3 } from "../../sqlite-native.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
@@ -223,7 +221,10 @@ function makeSyntheticVault(): ReplVaultProvider {
         expYear: "2029",
       },
     ],
-    resolveLoginSecret: async () => null,
+    resolveLoginSecret: async (credentialId) =>
+      credentialId === "cred_shop"
+        ? { username: "buyer@shop.example", password: "shop-password-1" }
+        : null,
     resolveOtpSecret: async () => null,
     resolveCardSecret: async (cardId) =>
       cardId === "card_4242" ? { pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV } : null,
@@ -381,7 +382,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(JSON.parse(fetchRes.stdout).error.code).toBe("broker_upgrade_required");
   });
 
-  it("scopes WAL reconciliation to authorized account + checkout across restart, blocks fresh pending approvals on same checkout, and allows unrelated legacy payments", async () => {
+  it("scopes WAL duplicate-submit protection to the same payment submit across restart while allowing different orders and logins on the same site", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m1-wal-scoped-"));
     tempDirs.push(dir);
     const sock1 = join(dir, "broker1.sock");
@@ -533,35 +534,17 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       accountId: "acct_other",
     });
 
-    // 2a. Fresh PENDING approval (`appr_fresh_same_checkout`) on SAME (acct_m1, shop.m1.example)
-    //     MUST STILL BE BLOCKED with outcome_unknown (reconciliationRequired: true)!
-    const freshGrant = (await client2.call("rpc", {
-      rpcVersion: 1,
-      sessionId: sameCheckoutSession,
-      method: "vault.grant",
-      params: {
-        approvalId: "appr_fresh_same_checkout",
-        kind: "payment",
-        contextId: "ctx_m1",
-        pageId: "page_m1",
-        docGen: 1,
-        topOrigin: "https://shop.m1.example",
-        recipientFrameOrigin: "https://pci.m1.example",
-        frameId: "frame_pci_1",
-        frameDocGen: 1,
-      },
-      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
-    })) as { ok: boolean };
-    expect(freshGrant.ok).toBe(true);
-
-    const freshPayRetry = (await client2.call("rpc", {
+    // 2a. Retrying the SAME unresolved payment (`appr_m1_downgrade_1` / `intent_m1_downgrade_1`)
+    //     after broker restart MUST return `outcome_unknown` (`reconciliationRequired: true`)
+    //     with zero duplicate submit!
+    const samePayRetry = (await client2.call("rpc", {
       rpcVersion: 1,
       sessionId: sameCheckoutSession,
       method: "vault.pay",
       params: {
-        approvalId: "appr_fresh_same_checkout",
+        approvalId: "appr_m1_downgrade_1",
         cardId: "card_4242",
-        submitIntentId: "intent_fresh_same_checkout",
+        submitIntentId: "intent_m1_downgrade_1",
         contextId: "ctx_m1",
         pageId: "page_m1",
         docGen: 1,
@@ -578,18 +561,18 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       },
       account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
     })) as { ok: boolean; error?: { code: string }; receipt: { status: string; reconciliationRequired?: boolean; dispatchCount?: number; approvalId?: string } };
-    expect(freshPayRetry.ok).toBe(false);
-    expect(freshPayRetry.error?.code).toBe("outcome_unknown");
-    expect(freshPayRetry.receipt.status).toBe("outcome_unknown");
-    expect(freshPayRetry.receipt.reconciliationRequired).toBe(true);
-    expect(freshPayRetry.receipt.approvalId).toBe("appr_m1_downgrade_1");
+    expect(samePayRetry.ok).toBe(false);
+    expect(samePayRetry.error?.code).toBe("outcome_unknown");
+    expect(samePayRetry.receipt.status).toBe("outcome_unknown");
+    expect(samePayRetry.receipt.reconciliationRequired).toBe(true);
+    expect(samePayRetry.receipt.approvalId).toBe("appr_m1_downgrade_1");
     expect(synthShop.submits).toBe(1);
 
-    // 2b. Legacy `inject_card` on SAME (acct_m1, shop.m1.example) without approval_id IS blocked.
+    // 2b. Legacy `inject_card` retrying the SAME unresolved approval_id IS blocked with outcome_unknown.
     const sameLegacyRetry = (await client2.call("command", {
       sessionId: sameCheckoutSession,
       name: "inject_card",
-      args: { session_id: sameCheckoutSession },
+      args: { session_id: sameCheckoutSession, approval_id: "appr_m1_downgrade_1" },
       account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
     })) as { result: { status: string; reconciliationRequired: boolean; approvalId: string } };
     expect(sameLegacyRetry.result).toMatchObject({
@@ -598,8 +581,85 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       approvalId: "appr_m1_downgrade_1",
     });
 
-    // 2c. Unrelated legacy `inject_card` on DIFFERENT merchant origin (`other-merchant.m1.example`)
-    //     MUST NOT be blocked and MUST NOT leak `appr_m1_downgrade_1`!
+    // 2c. A DIFFERENT order (fresh approval + fresh submitIntentId) AND a login on the SAME
+    //     site MUST NOT be blocked by the unrelated unresolved payment!
+    const differentOrderGrant = (await client2.call("rpc", {
+      rpcVersion: 1,
+      sessionId: sameCheckoutSession,
+      method: "vault.grant",
+      params: {
+        approvalId: "appr_different_order_same_site",
+        kind: "payment",
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        topOrigin: "https://shop.m1.example",
+        recipientFrameOrigin: "https://pci.m1.example",
+        frameId: "frame_pci_1",
+        frameDocGen: 1,
+      },
+      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { ok: boolean };
+    expect(differentOrderGrant.ok).toBe(true);
+
+    const pciFrameForDifferentOrder = {
+      frameId: "frame_pci_1",
+      framePath: "iframe[name=pci]",
+      frameOrigin: "https://pci.m1.example",
+      frameUrl: "https://pci.m1.example/card",
+      frameDocGen: 1,
+    };
+    const differentOrderPay = (await client2.call("rpc", {
+      rpcVersion: 1,
+      sessionId: sameCheckoutSession,
+      method: "vault.pay",
+      params: {
+        approvalId: "appr_different_order_same_site",
+        cardId: "card_4242",
+        submitIntentId: "intent_different_order_same_site",
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        topOrigin: "https://shop.m1.example",
+        recipientFrameOrigin: "https://pci.m1.example",
+        frameId: "frame_pci_1",
+        framePath: "iframe[name=pci]",
+        frameDocGen: 1,
+        fields: {
+          panTarget: { kind: "frame", frame: pciFrameForDifferentOrder, selector: "#pan" },
+          cvvTarget: { kind: "frame", frame: pciFrameForDifferentOrder, selector: "#cvv" },
+          submitTarget: { kind: "frame", frame: pciFrameForDifferentOrder, selector: "#pay" },
+        },
+      },
+      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { ok: boolean; error?: { code: string; message: string }; result?: { submitted?: boolean } };
+    expect(differentOrderPay.ok, JSON.stringify(differentOrderPay.error)).toBe(true);
+    expect(differentOrderPay.result?.submitted).toBe(true);
+    expect(synthShop.submits).toBe(2);
+
+    const loginOnSameSite = (await client2.call("rpc", {
+      rpcVersion: 1,
+      sessionId: sameCheckoutSession,
+      method: "vault.login",
+      params: {
+        credentialId: "cred_shop",
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        topOrigin: "https://shop.m1.example",
+        fields: {
+          usernameTarget: { kind: "selector", selector: "#user" },
+          passwordTarget: { kind: "selector", selector: "#pass" },
+          submitTarget: { kind: "selector", selector: "#login-submit" },
+        },
+      },
+      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
+    })) as { ok: boolean; result?: { authenticated?: boolean; submitted?: boolean } };
+    expect(loginOnSameSite.ok).toBe(true);
+    expect(loginOnSameSite.result).toMatchObject({ authenticated: true, submitted: true });
+
+    // 2d. Unrelated legacy `inject_card` on DIFFERENT merchant origin (`other-merchant.m1.example`)
+    //     and DIFFERENT account (`acct_other`) MUST NOT be blocked and MUST NOT leak details!
     const otherMerchantLegacy = (await client2.call("command", {
       sessionId: otherCheckoutSession,
       name: "inject_card",
@@ -609,8 +669,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(otherMerchantLegacy.result).not.toMatchObject({ status: "outcome_unknown" });
     expect(JSON.stringify(otherMerchantLegacy)).not.toContain("appr_m1_downgrade_1");
 
-    // 2d. Unrelated legacy `inject_card` on DIFFERENT account (`acct_other`) on same origin
-    //     MUST NOT be blocked and MUST NOT leak `acct_m1`'s approval details!
     const otherAccountLegacy = (await client2.call("command", {
       sessionId: otherAccountSession,
       name: "inject_card",
@@ -677,9 +735,9 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         `
           try {
             await vault.pay({
-              approvalId: "appr_fresh_same_checkout",
+              approvalId: "appr_m1_downgrade_1",
               cardId: "card_4242",
-              submitIntentId: "intent_swallowed_by_script",
+              submitIntentId: "intent_m1_downgrade_1",
               contextId: "ctx_m1",
               pageId: "page_m1",
               docGen: 1,
@@ -735,9 +793,9 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
           `
             try {
               await vault.pay({
-                approvalId: "appr_fresh_same_checkout",
+                approvalId: "appr_m1_downgrade_1",
                 cardId: "card_4242",
-                submitIntentId: "intent_swallowed_handoff_fail",
+                submitIntentId: "intent_m1_downgrade_1",
                 contextId: "ctx_m1",
                 pageId: "page_m1",
                 docGen: 1,
@@ -799,7 +857,10 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         // No `capture` defined -> must refuse with `vault_capture_not_configured` (never fake stored: true).
         list: async () => [],
         cards: async () => [],
-        resolveLoginSecret: async () => null,
+        resolveLoginSecret: async (credentialId) =>
+      credentialId === "cred_shop"
+        ? { username: "buyer@shop.example", password: "shop-password-1" }
+        : null,
         resolveOtpSecret: async () => null,
         resolveCardSecret: async () => null,
       }),
@@ -1118,6 +1179,27 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       expect(fetchOk.stderr).not.toContain(SYNTHETIC_SECRET);
     }
 
+    // 3b. `mcp fetch` accepts HEAD and OPTIONS (no 5-method allowlist restricting valid HTTP methods).
+    for (const extraMethod of ["HEAD", "OPTIONS"] as const) {
+      const res = await captureCli([
+        "fetch",
+        "vault://acct_m1/cred_openai",
+        "https://api.allowed.example/v1/probe",
+        "-X",
+        extraMethod,
+        "-H",
+        "Authorization: Bearer ${SECRET}",
+        "--json",
+        "--socket",
+        sockPath,
+      ]);
+      expect(res.exitCode, res.stderr || res.stdout).toBe(CLI_EXIT_OK);
+      const parsed = JSON.parse(res.stdout);
+      expect(parsed.ok).toBe(true);
+      expect(parsed.status).toBe(200);
+      expect(res.stdout).not.toContain(SYNTHETIC_SECRET);
+    }
+
     // 4. `mcp fetch` SSRF & unapproved host refusals
     const ssrfCases: Array<[string, string]> = [
       ["http://api.allowed.example/v1/chat", "not_https"],
@@ -1146,14 +1228,14 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     }
   });
 
-  it("blocks concurrent racing payment approvals atomically and preserves pre-migration NULL-account WAL reconciliation without cross-account leaks", async () => {
+  it("serializes concurrent retries of the same submit atomically and keeps ephemeral CLI exec sessions alive during a passkey wait", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m1-wal-race-"));
     tempDirs.push(dir);
     const dbPath = join(dir, "ceremony.sqlite");
     const sockPath = join(dir, "broker.sock");
 
-    // Part A: Two distinct pending payment approvals racing concurrently into `vault.pay`
-    // on the same checkout MUST atomically serialize and allow at most ONE submit dispatch.
+    // Part A: Concurrent `vault.pay` retries of the SAME submit (`approvalId` / `submitIntentId`)
+    // serialize atomically and allow at most ONE submit dispatch.
     let submitCount = 0;
     const broker = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
@@ -1161,13 +1243,27 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       replVaultProviderFactory: () => ({
         list: async () => [],
         cards: async () => [],
-        resolveLoginSecret: async () => null,
+        resolveLoginSecret: async (credentialId) =>
+      credentialId === "cred_shop"
+        ? { username: "buyer@shop.example", password: "shop-password-1" }
+        : null,
         resolveOtpSecret: async () => null,
         resolveCardSecret: async (cardId) =>
           cardId === "card_4242"
             ? { pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV, expMonth: "12", expYear: "2029" }
             : null,
-        requestApproval: async () => ({ approved: true }),
+        requestApproval: async (req) => {
+          if (req.explicitApprovalId) {
+            return { approved: true, approvalId: req.approvalId };
+          }
+          return {
+            approved: false,
+            pending: true,
+            approvalId: "appr_pending_cli_wait",
+            approvalUrl: "https://vouchflow.example/approve/appr_pending_cli_wait",
+            message: "Approve purchase on your phone",
+          };
+        },
       }),
     });
     const listener = await listenBroker(sockPath, broker);
@@ -1187,22 +1283,13 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       },
     };
     const clientA = await BrokerClient.connect(sockPath, { handshakeTimeoutMs: 5_000 });
-    const clientB = await BrokerClient.connect(sockPath, { handshakeTimeoutMs: 5_000 });
     cleanups.push(() => clientA.close());
-    cleanups.push(() => clientB.close());
 
     const agentId = process.env.TRUSTY_SQUIRE_AGENT_IDENTITY ?? "local-agent";
     const principalA = { clientId: clientA.welcome!.clientId, agentId };
-    const principalB = { clientId: clientB.welcome!.clientId, agentId };
-    const raceVault = makeSyntheticVault();
     const sessA = await broker.openReplSession(principalA, {
       driver,
-      vault: raceVault,
-      accountId: "acct_race",
-    });
-    const sessB = await broker.openReplSession(principalB, {
-      driver,
-      vault: raceVault,
+      vault: makeSyntheticVault(),
       accountId: "acct_race",
     });
 
@@ -1218,24 +1305,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       method: "vault.grant",
       account: acctRace,
       params: {
-        approvalId: "appr_race_a",
-        kind: "payment",
-        contextId: "ctx_m1",
-        pageId: "page_m1",
-        docGen: 1,
-        topOrigin: "https://shop.m1.example",
-        recipientFrameOrigin: "https://pci.m1.example",
-        frameId: "frame_pci_1",
-        frameDocGen: 1,
-      },
-    })) as { ok: boolean };
-    const gB = (await clientB.call("rpc", {
-      rpcVersion: 1,
-      sessionId: sessB,
-      method: "vault.grant",
-      account: acctRace,
-      params: {
-        approvalId: "appr_race_b",
+        approvalId: "appr_race_same",
         kind: "payment",
         contextId: "ctx_m1",
         pageId: "page_m1",
@@ -1247,699 +1317,217 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       },
     })) as { ok: boolean };
     expect(gA.ok).toBe(true);
-    expect(gB.ok).toBe(true);
 
-    const makePayParams = (approvalId: string, submitIntentId: string) => {
-      const pciFrame = {
-        frameId: "frame_pci_1",
-        framePath: "iframe[name=pci]",
-        frameOrigin: "https://pci.m1.example",
-        frameUrl: "https://pci.m1.example/card",
-        frameDocGen: 1,
-      };
-      return {
-        approvalId,
-        cardId: "card_4242",
-        submitIntentId,
-        contextId: "ctx_m1",
-        pageId: "page_m1",
-        docGen: 1,
-        topOrigin: "https://shop.m1.example",
-        recipientFrameOrigin: "https://pci.m1.example",
-        frameId: "frame_pci_1",
-        framePath: "iframe[name=pci]",
-        frameDocGen: 1,
-        fields: {
-          panTarget: { kind: "frame", frame: pciFrame, selector: "#pan" },
-          cvvTarget: { kind: "frame", frame: pciFrame, selector: "#cvv" },
-          submitTarget: { kind: "frame", frame: pciFrame, selector: "#pay" },
-        },
-      };
+    const pciFrame = {
+      frameId: "frame_pci_1",
+      framePath: "iframe[name=pci]",
+      frameOrigin: "https://pci.m1.example",
+      frameUrl: "https://pci.m1.example/card",
+      frameDocGen: 1,
+    };
+    const samePayParams = {
+      approvalId: "appr_race_same",
+      cardId: "card_4242",
+      submitIntentId: "intent_race_same",
+      contextId: "ctx_m1",
+      pageId: "page_m1",
+      docGen: 1,
+      topOrigin: "https://shop.m1.example",
+      recipientFrameOrigin: "https://pci.m1.example",
+      frameId: "frame_pci_1",
+      framePath: "iframe[name=pci]",
+      frameDocGen: 1,
+      fields: {
+        panTarget: { kind: "frame", frame: pciFrame, selector: "#pan" },
+        cvvTarget: { kind: "frame", frame: pciFrame, selector: "#cvv" },
+        submitTarget: { kind: "frame", frame: pciFrame, selector: "#pay" },
+      },
     };
 
-    const payResults = (await Promise.all([
+    const [pay1, pay2] = (await Promise.all([
       clientA.call("rpc", {
         rpcVersion: 1,
         sessionId: sessA,
         method: "vault.pay",
         account: acctRace,
-        params: makePayParams("appr_race_a", "intent_race_a"),
+        params: samePayParams,
       }),
-      clientB.call("rpc", {
+      clientA.call("rpc", {
         rpcVersion: 1,
-        sessionId: sessB,
+        sessionId: sessA,
         method: "vault.pay",
         account: acctRace,
-        params: makePayParams("appr_race_b", "intent_race_b"),
+        params: samePayParams,
       }),
     ])) as [
       { ok: boolean; error?: { code: string }; receipt: { status: string; reconciliationRequired?: boolean } },
       { ok: boolean; error?: { code: string }; receipt: { status: string; reconciliationRequired?: boolean } },
     ];
-    const [payA, payB] = payResults;
 
-    // Only ONE submit left the broker; BOTH callers receive `outcome_unknown` reconciliation.
+    // Only ONE submit left the broker: the winning call records `outcome_unknown`, the
+    // overlapping concurrent call is fenced (`ceremony_active` or `outcome_unknown`),
+    // and any subsequent retry returns `outcome_unknown` with zero duplicate submit.
     expect(submitCount).toBe(1);
-    expect(payA.ok).toBe(false);
-    expect(payB.ok).toBe(false);
-    expect(payA.error?.code).toBe("outcome_unknown");
-    expect(payB.error?.code).toBe("outcome_unknown");
-    expect(payA.receipt.reconciliationRequired).toBe(true);
-    expect(payB.receipt.reconciliationRequired).toBe(true);
+    expect(pay1.ok).toBe(false);
+    expect(pay2.ok).toBe(false);
+    const codes = [pay1.error?.code, pay2.error?.code];
+    expect(codes).toContain("outcome_unknown");
+    expect(codes.every((c) => c === "outcome_unknown" || c === "ceremony_active")).toBe(true);
+    expect([pay1, pay2].some((p) => p.receipt.reconciliationRequired === true)).toBe(true);
 
-    // Direct transactional check: even bypassing runExclusiveCeremony, CeremonyJournal's
-    // IMMEDIATE transaction rechecks checkout-wide unresolved rows atomically!
-    const txJournal = broker.authority.ceremonyJournal!;
-    const txBinding = {
-      principal: principalA,
-      accountId: "acct_tx_direct",
-      contextId: asOpaqueContextId("ctx_tx"),
-      pageId: asOpaquePageId("page_tx"),
-      docGen: asDocumentGeneration(1),
-      topOrigin: "https://tx-shop.m1.example",
-      recipientFrameOrigin: "https://pci.m1.example",
-      frameId: "frame_tx",
-      frameDocGen: asDocumentGeneration(1),
-    };
-    txJournal.recordApproval({
-      approvalId: "appr_tx_1",
-      kind: "payment",
-      authorizedBy: "broker_authority",
-      binding: txBinding,
-    });
-    txJournal.recordApproval({
-      approvalId: "appr_tx_2",
-      kind: "payment",
-      authorizedBy: "broker_authority",
-      binding: txBinding,
-    });
-    const firstConsume = txJournal.consumeApprovalAndRecordIntent({
-      approvalId: "appr_tx_1",
-      kind: "payment",
-      submitIntentId: "intent_tx_1",
-      binding: txBinding,
-    });
-    expect(firstConsume.ok).toBe(true);
-    const secondConsume = txJournal.consumeApprovalAndRecordIntent({
-      approvalId: "appr_tx_2",
-      kind: "payment",
-      submitIntentId: "intent_tx_2",
-      binding: txBinding,
-    });
-    expect(secondConsume.ok).toBe(false);
-    if (!secondConsume.ok) {
-      expect(secondConsume.reason).toBe("outcome_unknown");
-      expect(secondConsume.record?.approvalId).toBe("appr_tx_1");
-    }
-
-    // Part B: Pre-migration SQLite WAL DB (created WITHOUT `account_id` column) containing an
-    // unresolved row MUST still block named-account retries on that checkout WITHOUT leaking
-    // legacy approval/intent IDs, and MUST support explicit reconciliation to unblock.
-    const legacyDbPath = join(dir, "pre-migration.sqlite");
-    const Sqlite = loadBetterSqlite3();
-    const preDb = new Sqlite(legacyDbPath);
-    preDb.exec(`
-      CREATE TABLE ceremony_approvals (
-        approval_id TEXT PRIMARY KEY,
-        kind TEXT NOT NULL,
-        principal_client_id TEXT NOT NULL,
-        principal_agent_id TEXT NOT NULL,
-        context_id TEXT NOT NULL,
-        page_id TEXT NOT NULL,
-        doc_gen INTEGER NOT NULL,
-        top_origin TEXT NOT NULL,
-        recipient_frame_origin TEXT NOT NULL,
-        frame_id TEXT,
-        frame_doc_gen INTEGER,
-        authorized_by TEXT NOT NULL DEFAULT 'broker_authority',
-        status TEXT NOT NULL,
-        dispatch_count INTEGER NOT NULL DEFAULT 0,
-        submit_intent_id TEXT UNIQUE,
-        receipt_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL,
-        updated_at INTEGER NOT NULL
-      );
-      CREATE TABLE ceremony_events (
-        seq INTEGER PRIMARY KEY AUTOINCREMENT,
-        approval_id TEXT NOT NULL,
-        event_type TEXT NOT NULL,
-        detail_json TEXT NOT NULL,
-        created_at INTEGER NOT NULL
-      );
-    `);
-    const now = Date.now();
-    const insertLegacyRow = preDb.prepare(
-      `INSERT INTO ceremony_approvals (
-        approval_id, kind, principal_client_id, principal_agent_id,
-        context_id, page_id, doc_gen, top_origin, recipient_frame_origin,
-        frame_id, frame_doc_gen, authorized_by, status, dispatch_count,
-        submit_intent_id, receipt_json, created_at, updated_at
-      ) VALUES (?, 'payment', 'old_client', 'old_agent', 'ctx_old', 'page_old', 1,
-        'https://shop.m1.example', 'https://pci.m1.example', 'frame_old', 1,
-        'broker_authority', 'dispatched', 1, ?, ?, ?, ?)`,
-    );
-    for (const [legacyAppr, legacyIntent] of [
-      ["appr_legacy_secret_99", "intent_legacy_secret_99"],
-      ["appr_legacy_secret_100", "intent_legacy_secret_100"],
-    ] as const) {
-      insertLegacyRow.run(
-        legacyAppr,
-        legacyIntent,
-        JSON.stringify({
-          approvalId: legacyAppr,
-          submitIntentId: legacyIntent,
-          kind: "payment",
-          status: "dispatched",
-          dispatchCount: 1,
-          reconciliationRequired: false,
-          topOrigin: "https://shop.m1.example",
-          recipientFrameOrigin: "https://pci.m1.example",
-          authorizedBy: "broker_authority",
-          updatedAt: now,
-        }),
-        now,
-        now,
-      );
-    }
-    preDb.close();
-
-    // Trusted API server verifying Bearer tokens for GET /v1/pay/approvals/:id
-    // (maps real tokens -> server-verified account_id, never trusting client labels!).
-    const tokenToAccount = new Map<string, string>([
-      ["tok_owner_verified", "acct_other_owner"],
-      ["tok_named_verified", "acct_named_after_migration"],
-      ["tok_unrelated_verified", "acct_unrelated_caller"],
-    ]);
-    const apiApprovals = new Map<
-      string,
-      { ownerAccountId: string; checkoutOrigin: string }
-    >([
-      [
-        "appr_legacy_secret_99",
-        { ownerAccountId: "acct_named_after_migration", checkoutOrigin: "https://shop.m1.example" },
-      ],
-      [
-        "appr_other_acct_owned",
-        { ownerAccountId: "acct_other_owner", checkoutOrigin: "https://other-owner.m1.example" },
-      ],
-    ]);
-    const reconcileApiServer = createServer((req, res) => {
-      const m = req.url?.match(/^\/v1\/pay\/approvals\/([^/?]+)/);
-      if (m && req.method === "GET") {
-        const authHeader = req.headers.authorization ?? "";
-        const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice("Bearer ".length) : "";
-        const verifiedAccountId = tokenToAccount.get(bearer);
-        if (verifiedAccountId === undefined) {
-          res.writeHead(401, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "unauthorized" }));
-          return;
-        }
-        const id = decodeURIComponent(m[1]!);
-        const rec = apiApprovals.get(id);
-        if (rec === undefined || rec.ownerAccountId !== verifiedAccountId) {
-          res.writeHead(404, { "content-type": "application/json" });
-          res.end(JSON.stringify({ error: "payment_approval_not_found" }));
-          return;
-        }
-        res.writeHead(200, { "content-type": "application/json" });
-        res.end(
-          JSON.stringify({
-            id,
-            status: "approved",
-            merchant: "Shop M1",
-            checkout_origin: rec.checkoutOrigin,
-            amount_cents: 1999,
-            currency: "USD",
-            nonce: "n1",
-            card_ref: "card_1",
-            operator_pubkey: "pub_1",
-            account_binding: paymentAccountBindingForId(rec.ownerAccountId),
-            jws: null,
-            sealed_card: null,
-            expires_at: new Date(Date.now() + 60_000).toISOString(),
-          }),
-        );
-        return;
-      }
-      res.writeHead(404).end();
-    });
-    await new Promise<void>((r) => reconcileApiServer.listen(0, "127.0.0.1", () => r()));
-    cleanups.push(() => new Promise<void>((r) => reconcileApiServer.close(() => r())));
-    const trustedReconcileApiBase = `http://127.0.0.1:${(reconcileApiServer.address() as AddressInfo).port}`;
-    const OPERATOR_RECONCILE_SECRET = "op_secret_reconcile_token_m1";
-
-    const makeAuthGuard = (
-      accountId: string,
-      token: string,
-      apiBaseUrl = trustedReconcileApiBase,
-    ): SessionGuard =>
-      ({
-        bind: async () => ({
-          account_id: accountId,
-          agent_session_token: token,
-          api_base_url: apiBaseUrl,
-          saved_at: new Date().toISOString(),
-        }),
-        inspect: async () => ({ problem: null }),
-        boundAccountId: () => accountId,
-      }) as unknown as SessionGuard;
-
-    const sockLegacy = join(dir, "broker-legacy.sock");
-    const migratedBroker = new OperatorBroker({
-      registryBaseUrl: "https://registry.invalid",
-      ceremonyJournalPath: legacyDbPath,
-      trustedApiBaseUrl: trustedReconcileApiBase,
-      operatorReconcileToken: OPERATOR_RECONCILE_SECRET,
-      replVaultProviderFactory: () => makeSyntheticVault(),
-    });
-    const stubInjectCardTool: Tool = {
-      name: "inject_card",
-      description: "test legacy inject_card",
-      inputSchema: z.object({ session_id: z.string(), approval_id: z.string().optional() }).passthrough(),
-      handler: async () => ({ status: "card_released" }),
-    } as unknown as Tool;
-    Object.defineProperty(migratedBroker, "tools", { value: [stubInjectCardTool] });
-    const migratedListener = await listenBroker(sockLegacy, migratedBroker);
-    cleanups.push(async () => {
-      await migratedListener.close();
-      await migratedBroker.shutdown();
-    });
-
-    const namedClient = await BrokerClient.connect(sockLegacy, { handshakeTimeoutMs: 5_000 });
-    cleanups.push(() => namedClient.close());
-    const namedPrincipal = { clientId: namedClient.welcome!.clientId, agentId };
-    const acctNamed = {
-      accountId: "acct_named_after_migration",
-      agentSessionToken: "t_named",
-      apiBaseUrl: "https://api.invalid",
-    };
-
-    const namedSameShopSess = await migratedBroker.openReplSession(namedPrincipal, {
-      driver: makeSyntheticDriver("https://shop.m1.example").driver,
-      vault: makeSyntheticVault(),
-      accountId: "acct_named_after_migration",
-    });
-    const namedOtherShopSess = await migratedBroker.openReplSession(namedPrincipal, {
-      driver: makeSyntheticDriver("https://other.m1.example").driver,
-      vault: makeSyntheticVault(),
-      accountId: "acct_named_after_migration",
-    });
-
-    await namedClient.call("rpc", {
+    const payRetryAfter = (await clientA.call("rpc", {
       rpcVersion: 1,
-      sessionId: namedSameShopSess,
-      method: "vault.grant",
-      account: acctNamed,
-      params: {
-        approvalId: "appr_named_fresh",
-        kind: "payment",
-        contextId: "ctx_m1",
-        pageId: "page_m1",
-        docGen: 1,
-        topOrigin: "https://shop.m1.example",
-        recipientFrameOrigin: "https://pci.m1.example",
-        frameId: "frame_pci_1",
-        frameDocGen: 1,
-      },
-    });
-
-    // Also seed an unresolved payment belonging to a DIFFERENT named account (on its own checkout
-    // so it commits cleanly as `dispatched` without being blocked by the pre-migration rows).
-    const otherAcctBinding = {
-      principal: { clientId: "other_client", agentId: "other_agent" },
-      accountId: "acct_other_owner",
-      contextId: asOpaqueContextId("ctx_other"),
-      pageId: asOpaquePageId("page_other"),
-      docGen: asDocumentGeneration(1),
-      topOrigin: "https://other-owner.m1.example",
-      recipientFrameOrigin: "https://pci.m1.example",
-      frameId: "frame_other",
-      frameDocGen: asDocumentGeneration(1),
-    };
-    migratedBroker.authority.ceremonyJournal!.recordApproval({
-      approvalId: "appr_other_acct_owned",
-      kind: "payment",
-      authorizedBy: "broker_authority",
-      binding: otherAcctBinding,
-    });
-    const otherConsumed = migratedBroker.authority.ceremonyJournal!.consumeApprovalAndRecordIntent({
-      approvalId: "appr_other_acct_owned",
-      kind: "payment",
-      submitIntentId: "intent_other_acct_owned",
-      binding: otherAcctBinding,
-    });
-    expect(otherConsumed.ok).toBe(true);
-
-    // Named account `vault.pay` on migrated checkout MUST block WITHOUT leaking legacy IDs.
-    const blockedRpc = (await namedClient.call("rpc", {
-      rpcVersion: 1,
-      sessionId: namedSameShopSess,
+      sessionId: sessA,
       method: "vault.pay",
-      account: acctNamed,
-      params: makePayParams("appr_named_fresh", "intent_named_fresh"),
-    })) as {
-      ok: boolean;
-      error?: { code: string; message: string };
-      receipt: { status: string; reconciliationRequired?: boolean };
-    };
-    expect(blockedRpc.ok).toBe(false);
-    expect(blockedRpc.error?.code).toBe("outcome_unknown");
-    expect(blockedRpc.receipt.reconciliationRequired).toBe(true);
-    expect(JSON.stringify(blockedRpc)).not.toContain("appr_legacy_secret_99");
-    expect(JSON.stringify(blockedRpc)).not.toContain("intent_legacy_secret_99");
-    expect(JSON.stringify(blockedRpc)).not.toContain("appr_legacy_secret_100");
-    expect(JSON.stringify(blockedRpc)).not.toContain("appr_other_acct_owned");
+      account: acctRace,
+      params: samePayParams,
+    })) as { ok: boolean; error?: { code: string }; receipt: { status: string; reconciliationRequired?: boolean } };
+    expect(submitCount).toBe(1);
+    expect(payRetryAfter.ok).toBe(false);
+    expect(payRetryAfter.error?.code).toBe("outcome_unknown");
+    expect(payRetryAfter.receipt.reconciliationRequired).toBe(true);
 
-    // Legacy `inject_card` on migrated checkout ALSO blocks WITHOUT leaking legacy IDs.
-    const blockedLegacy = (await namedClient.call("command", {
-      sessionId: namedSameShopSess,
-      name: "inject_card",
-      args: { session_id: namedSameShopSess },
-      account: acctNamed,
-    })) as { result: { status: string; reconciliationRequired?: boolean } };
-    expect(blockedLegacy.result.status).toBe("outcome_unknown");
-    expect(blockedLegacy.result.reconciliationRequired).toBe(true);
-    expect(JSON.stringify(blockedLegacy)).not.toContain("appr_legacy_secret_99");
-    expect(JSON.stringify(blockedLegacy)).not.toContain("intent_legacy_secret_99");
-    expect(JSON.stringify(blockedLegacy)).not.toContain("appr_legacy_secret_100");
-
-    // Unrelated merchant checkout is NOT blocked by the pre-migration rows.
-    const allowedOther = (await namedClient.call("command", {
-      sessionId: namedOtherShopSess,
-      name: "inject_card",
-      args: { session_id: namedOtherShopSess },
-      account: acctNamed,
-    })) as { result: { ok?: boolean } };
-    expect(allowedOther.result.ok).toBe(true);
-
-    // Also seed a non-payment (`kind: "login"`) record so we verify reconcile rejects non-payment rows!
-    const loginNonPaymentBinding = {
-      principal: { clientId: "login_client", agentId: "old_agent" },
-      accountId: "acct_named_after_migration",
-      contextId: asOpaqueContextId("ctx_login"),
-      pageId: asOpaquePageId("page_login"),
-      docGen: asDocumentGeneration(1),
-      topOrigin: "https://shop.m1.example",
-      recipientFrameOrigin: "https://shop.m1.example",
-    };
-    migratedBroker.authority.ceremonyJournal!.recordApproval({
-      approvalId: "appr_login_non_payment",
-      kind: "login",
-      authorizedBy: "broker_authority",
-      binding: loginNonPaymentBinding,
-    });
-    migratedBroker.authority.ceremonyJournal!.consumeApprovalAndRecordIntent({
-      approvalId: "appr_login_non_payment",
-      kind: "login",
-      submitIntentId: "intent_login_non_payment",
-      binding: loginNonPaymentBinding,
-    });
-
-    // Non-payment ceremony record MUST be rejected even with operator token or valid session!
-    const nonPaymentReconcile = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_login_non_payment",
-        "--origin",
-        "https://shop.m1.example",
-        "--status",
-        "aborted",
-        "--operator-token",
-        OPERATOR_RECONCILE_SECRET,
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
-    );
-    expect(nonPaymentReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(nonPaymentReconcile.stdout).error.code).toBe("invalid_arguments");
-
-    // Spoofed accountId label (`acct_other_owner`) with an unrelated/forged token MUST be refused!
-    const spoofedLabelScoped = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_other_acct_owned",
-        "--origin",
-        "https://other-owner.m1.example",
-        "--status",
-        "aborted",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_other_owner", "tok_unrelated_verified") },
-    );
-    expect(spoofedLabelScoped.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(spoofedLabelScoped.stdout).error.code).toBe("unauthorized_principal");
-
-    // Spoofed untrusted apiBaseUrl MUST be refused!
-    const spoofedApiBase = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_other_acct_owned",
-        "--origin",
-        "https://other-owner.m1.example",
-        "--status",
-        "aborted",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_other_owner", "tok_owner_verified", "http://127.0.0.1:9") },
-    );
-    expect(spoofedApiBase.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(spoofedApiBase.stdout).error.code).toBe("unauthorized_principal");
-
-    // Unrelated caller (valid token for a different account, OR matching `old_agent` label without
-    // verified API ownership or operator token) CANNOT clear a pre-migration retry block!
-    const unrelatedMigrated = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_legacy_secret_99",
-        "--origin",
-        "https://shop.m1.example",
-        "--status",
-        "aborted",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_unrelated_caller", "tok_unrelated_verified") },
-    );
-    expect(unrelatedMigrated.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(unrelatedMigrated.stdout).error.code).toBe("unauthorized_principal");
-
-    const spoofedAgentMigrated = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_legacy_secret_99",
-        "--origin",
-        "https://shop.m1.example",
-        "--status",
-        "aborted",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      {
-        guardOverride: {
-          bind: async () => null,
-          inspect: async () => ({ problem: null }),
-          boundAccountId: () => null,
-        } as unknown as SessionGuard,
-        env: { ...process.env, TRUSTY_SQUIRE_AGENT_IDENTITY: "old_agent" },
+    // Part B: Ephemeral CLI `exec` keeps the broker session alive (hands off instead of closing)
+    // when a turn returns a pending passkey approval (`approval_pending`), so a subsequent
+    // invocation can resume the SAME session and finish the approval!
+    const waitSession = await broker.openReplSession(principalA, {
+      driver: makeSyntheticDriver("https://shop.m1.example").driver,
+      vault: {
+        ...makeSyntheticVault(),
+        requestApproval: async (req) => {
+          if (req.explicitApprovalId) {
+            return { approved: true, approvalId: req.approvalId };
+          }
+          return {
+            approved: false,
+            pending: true,
+            approvalId: "appr_cli_wait_1",
+            approvalUrl: "https://vouchflow.example/approve/appr_cli_wait_1",
+            message: "Approve purchase on your phone",
+          };
+        },
       },
-    );
-    expect(spoofedAgentMigrated.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(spoofedAgentMigrated.stdout).error.code).toBe("unauthorized_principal");
-
-    const badOpTokenMigrated = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_legacy_secret_100",
-        "--origin",
-        "https://shop.m1.example",
-        "--status",
-        "aborted",
-        "--operator-token",
-        "wrong-operator-token",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_unrelated_caller", "tok_unrelated_verified") },
-    );
-    expect(badOpTokenMigrated.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(badOpTokenMigrated.stdout).error.code).toBe("unauthorized_principal");
-
-    // Retry block MUST still stand after all unauthorized reconcile attempts!
-    const stillBlockedAfterUnauthorized = (await namedClient.call("command", {
-      sessionId: namedSameShopSess,
-      name: "inject_card",
-      args: { session_id: namedSameShopSess },
-      account: acctNamed,
-    })) as { result: { status: string; reconciliationRequired?: boolean } };
-    expect(stillBlockedAfterUnauthorized.result.status).toBe("outcome_unknown");
-    expect(stillBlockedAfterUnauthorized.result.reconciliationRequired).toBe(true);
-
-    // Reconciling a pre-migration row without matching --origin MUST be refused!
-    const missingOriginReconcile = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_legacy_secret_99",
-        "--status",
-        "aborted",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
-    );
-    expect(missingOriginReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(missingOriginReconcile.stdout).error.code).toBe("invalid_arguments");
-
-    const wrongOriginReconcile = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_legacy_secret_99",
-        "--origin",
-        "https://wrong.m1.example",
-        "--status",
-        "aborted",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
-    );
-    expect(wrongOriginReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(wrongOriginReconcile.stdout).error.code).toBe("binding_mismatch");
-
-    // Operational individual reconciliation of the FIRST legacy payment via API-verified account
-    // ownership: settles ONLY `appr_legacy_secret_99` while preserving `appr_legacy_secret_100`!
-    const reconcileFirst = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_legacy_secret_99",
-        "--origin",
-        "https://shop.m1.example",
-        "--status",
-        "aborted",
-        "--note",
-        "verified_no_charge_1",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
-    );
-    expect(reconcileFirst.exitCode, reconcileFirst.stderr || reconcileFirst.stdout).toBe(CLI_EXIT_OK);
-    expect(JSON.parse(reconcileFirst.stdout)).toMatchObject({
-      ok: true,
-      reconciled: true,
-      approvalId: "appr_legacy_secret_99",
-      status: "aborted",
-      topOrigin: "https://shop.m1.example",
-      remainingUnresolvedForOrigin: 1,
+      accountId: "acct_race",
     });
-    expect(migratedBroker.authority.ceremonyJournal!.getApproval("appr_legacy_secret_99")?.status).toBe(
-      "aborted",
-    );
-    expect(
-      migratedBroker.authority.ceremonyJournal!.getApproval("appr_legacy_secret_100")?.status,
-    ).toBe("outcome_unknown");
+    const initialHandoff = (await clientA.call("handoff", {
+      sessionId: waitSession,
+      account: acctRace,
+    })) as { resumeToken: string };
 
-    // Because `appr_legacy_secret_100` is STILL unresolved, checkout MUST remain blocked without leaking its ID!
-    const stillBlocked = (await namedClient.call("command", {
-      sessionId: namedSameShopSess,
-      name: "inject_card",
-      args: { session_id: namedSameShopSess },
-      account: acctNamed,
-    })) as { result: { status: string; reconciliationRequired?: boolean } };
-    expect(stillBlocked.result.status).toBe("outcome_unknown");
-    expect(stillBlocked.result.reconciliationRequired).toBe(true);
-    expect(JSON.stringify(stillBlocked)).not.toContain("appr_legacy_secret_100");
-
-    // Individually reconcile the SECOND legacy payment via explicit operator authorization!
-    const reconcileSecond = await captureCli(
-      [
-        "reconcile",
-        "--intent",
-        "intent_legacy_secret_100",
-        "--origin",
-        "https://shop.m1.example",
-        "--status",
-        "succeeded",
-        "--note",
-        "verified_charged_2",
-        "--operator-token",
-        OPERATOR_RECONCILE_SECRET,
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
-    );
-    expect(reconcileSecond.exitCode, reconcileSecond.stderr || reconcileSecond.stdout).toBe(
-      CLI_EXIT_OK,
-    );
-    expect(JSON.parse(reconcileSecond.stdout)).toMatchObject({
-      ok: true,
-      reconciled: true,
-      approvalId: "appr_legacy_secret_100",
-      submitIntentId: "intent_legacy_secret_100",
-      status: "succeeded",
-      topOrigin: "https://shop.m1.example",
-      remainingUnresolvedForOrigin: 0,
+    // Simulate an ephemeral `--url` exec (closeOnExit=true, explicitClose=false) by spying on `open`:
+    // we test the real `exec --url` flow by stubbing `broker.open` to return `waitSession` via openReplSession!
+    const openSpy = vi.spyOn(broker, "open").mockImplementationOnce(async (p) => {
+      const id = await broker.openReplSession(p, {
+        driver: makeSyntheticDriver("https://shop.m1.example").driver,
+        vault: {
+          ...makeSyntheticVault(),
+          requestApproval: async (req) => {
+            if (req.explicitApprovalId) {
+              return { approved: true, approvalId: req.approvalId };
+            }
+            return {
+              approved: false,
+              pending: true,
+              approvalId: "appr_cli_wait_ephemeral",
+              approvalUrl: "https://vouchflow.example/approve/appr_cli_wait_ephemeral",
+              message: "Approve purchase on your phone",
+            };
+          },
+        },
+        accountId: "acct_race",
+      });
+      return { sessionId: id, observation: { session_id: id } as never };
     });
+    try {
+      const execPending = await captureCli(
+        [
+          "exec",
+          "--url",
+          "https://shop.m1.example/checkout",
+          "-e",
+          `
+            const pending = await vault.grant({
+              kind: "payment",
+              contextId: "ctx_m1",
+              pageId: "page_m1",
+              docGen: 1,
+              topOrigin: "https://shop.m1.example",
+              recipientFrameOrigin: "https://pci.m1.example",
+              frameId: "frame_pci_1",
+              frameDocGen: 1,
+            });
+            return pending;
+          `,
+          "--json",
+          "--socket",
+          sockPath,
+        ],
+        { guardOverride: makeGuard("acct_race") },
+      );
+      expect(execPending.exitCode, execPending.stderr || execPending.stdout).toBe(CLI_EXIT_OK);
+      const pendingJson = JSON.parse(execPending.stdout) as {
+        ok: boolean;
+        closed: boolean;
+        sessionId: string;
+        resumeToken?: string;
+        value: { approved: boolean; status: string; approvalId: string; approvalUrl: string };
+      };
+      expect(pendingJson.ok).toBe(true);
+      expect(pendingJson.closed).toBe(false);
+      expect(pendingJson.sessionId).toBeTruthy();
+      expect(pendingJson.resumeToken).toBeTruthy();
+      expect(pendingJson.value).toMatchObject({
+        approved: false,
+        status: "approval_pending",
+        approvalId: "appr_cli_wait_ephemeral",
+      });
 
-    const unblockedAfterReconcile = (await namedClient.call("command", {
-      sessionId: namedSameShopSess,
-      name: "inject_card",
-      args: { session_id: namedSameShopSess },
-      account: acctNamed,
-    })) as { result: { ok?: boolean } };
-    expect(unblockedAfterReconcile.result.ok).toBe(true);
-    // Other named account's unresolved row stays untouched until its verified owner reconciles it!
-    expect(
-      migratedBroker.authority.ceremonyJournal!.getApproval("appr_other_acct_owned")?.status,
-    ).toBe("dispatched");
-
-    // Verified owner of `appr_other_acct_owned` CAN reconcile their own scoped payment via trusted API!
-    const verifiedOwnerReconcile = await captureCli(
-      [
-        "reconcile",
-        "--approval",
-        "appr_other_acct_owned",
-        "--origin",
-        "https://other-owner.m1.example",
-        "--status",
-        "failed",
-        "--note",
-        "verified_declined",
-        "--json",
-        "--socket",
-        sockLegacy,
-      ],
-      { guardOverride: makeAuthGuard("acct_other_owner", "tok_owner_verified") },
-    );
-    expect(
-      verifiedOwnerReconcile.exitCode,
-      verifiedOwnerReconcile.stderr || verifiedOwnerReconcile.stdout,
-    ).toBe(CLI_EXIT_OK);
-    expect(
-      migratedBroker.authority.ceremonyJournal!.getApproval("appr_other_acct_owned")?.status,
-    ).toBe("failed");
+      // Follow-up CLI invocation resumes the kept-alive session and completes the approval!
+      const execResumed = await captureCli(
+        [
+          "exec",
+          "--session",
+          pendingJson.sessionId,
+          "--resume-token",
+          pendingJson.resumeToken!,
+          "-e",
+          `
+            return await vault.grant({
+              approvalId: "appr_cli_wait_ephemeral",
+              kind: "payment",
+              contextId: "ctx_m1",
+              pageId: "page_m1",
+              docGen: 1,
+              topOrigin: "https://shop.m1.example",
+              recipientFrameOrigin: "https://pci.m1.example",
+              frameId: "frame_pci_1",
+              frameDocGen: 1,
+            });
+          `,
+          "--close",
+          "--json",
+          "--socket",
+          sockPath,
+        ],
+        { guardOverride: makeGuard("acct_race") },
+      );
+      expect(execResumed.exitCode, execResumed.stderr || execResumed.stdout).toBe(CLI_EXIT_OK);
+      const resumedJson = JSON.parse(execResumed.stdout) as {
+        ok: boolean;
+        closed: boolean;
+        value: { approved: boolean; approvalId: string };
+      };
+      expect(resumedJson.ok).toBe(true);
+      expect(resumedJson.closed).toBe(true);
+      expect(resumedJson.value).toMatchObject({
+        approved: true,
+        approvalId: "appr_cli_wait_ephemeral",
+      });
+    } finally {
+      openSpy.mockRestore();
+      // Clean up unused waitSession token
+      expect(initialHandoff.resumeToken).toBeTruthy();
+    }
   });
 
   it("resolves both login and username credential shapes through the default broker against the real /v1/vault/browser-fill route", async () => {

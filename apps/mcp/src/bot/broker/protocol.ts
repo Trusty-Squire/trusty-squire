@@ -39,8 +39,7 @@ export type BrokerWireMethod =
   | "ceremony"
   | "rpc"
   | "handoff"
-  | "resume"
-  | "reconcile";
+  | "resume";
 
 /** Detach an owned session so another authorized invocation of the same user/agent can resume it. */
 export interface HandoffRequest {
@@ -64,26 +63,6 @@ export interface ResumeRequest {
 export interface ResumeResult {
   readonly sessionId: string;
   readonly resumed: true;
-}
-
-/** Reconcile one individually verified unresolved ceremony record in durable WAL. */
-export interface ReconcileRequest {
-  readonly approvalId?: string;
-  readonly submitIntentId?: string;
-  readonly topOrigin?: string;
-  readonly status: "succeeded" | "failed" | "aborted";
-  readonly note?: string;
-  readonly operatorToken?: string;
-  readonly account?: BrokerAccount;
-}
-
-export interface ReconcileResult {
-  readonly reconciled: true;
-  readonly approvalId: string;
-  readonly submitIntentId?: string;
-  readonly status: "succeeded" | "failed" | "aborted";
-  readonly topOrigin: string;
-  readonly remainingUnresolvedForOrigin: number;
 }
 
 /** Versioned `rpc` wire request routed to a session's `ReplBrokerBridge` (or sessionless vault RPC). */

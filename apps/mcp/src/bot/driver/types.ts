@@ -182,15 +182,6 @@ export interface ReplDriverBackend extends BrowserDriver {
   ): Promise<{ selector: string; frame?: FrameTarget } | null>;
   evaluate(page: PageHandle, expression: string): Promise<unknown>;
   evaluateInFrame(page: PageHandle, frame: OpaqueFrameInfo, expression: string): Promise<unknown>;
-  /**
-   * Broker-internal same-origin checkout DOM reader used inside an exclusive
-   * payment ceremony BEFORE card release (never evaluates cross-origin frames
-   * and never exposes raw eval to the worker).
-   */
-  readSameOriginCheckoutDom?(
-    page: PageHandle,
-    expression: string,
-  ): Promise<Array<{ frameOrigin: string; value: unknown }>>;
   submitPayment?(
     page: PageHandle,
     target: OpaqueDriverTarget,

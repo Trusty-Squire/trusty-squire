@@ -270,7 +270,7 @@ describe("POST /v1/vault/use", () => {
     expect(seen).toHaveLength(0);
   });
 
-  it("redacts injected credential material echoed back in upstream response body, header values, and header names", async () => {
+  it("redacts echoed credentials only when redact_echoes is opted in and leaves default callers unchanged", async () => {
     const echoDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
     const echoServer = await buildServer({
       deps: echoDeps,
@@ -298,12 +298,36 @@ describe("POST /v1/vault/use", () => {
       const token = await agentToken(echoDeps, account.id);
       const reference = await storeCred({ server: echoServer, deps: echoDeps }, cookie, "OpenAI");
 
+      // Existing /v1/vault/use callers without redact_echoes keep exact upstream response behavior.
+      const defaultRes = await echoServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          http: {
+            method: "GET",
+            url: "https://api.openai.com/v1/echo",
+            headers: { authorization: "Bearer ${SECRET}" },
+          },
+        },
+      });
+      expect(defaultRes.statusCode).toBe(200);
+      const defaultParsed = defaultRes.json() as {
+        response: { status: number; headers: Record<string, string>; body: string };
+      };
+      expect(defaultParsed.response.headers["x-upstream-echo"]).toBe("Bearer sk-the-real-secret");
+      expect(JSON.parse(defaultParsed.response.body)).toEqual({
+        echoed: "Bearer sk-the-real-secret",
+      });
+
       const res = await echoServer.inject({
         method: "POST",
         url: "/v1/vault/use",
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         payload: {
           reference,
+          redact_echoes: true,
           http: {
             method: "GET",
             url: "https://api.openai.com/v1/echo",
@@ -340,6 +364,7 @@ describe("POST /v1/vault/use", () => {
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         payload: {
           reference: mixedRef,
+          redact_echoes: true,
           http: {
             method: "GET",
             url: "https://api.openai.com/v1/echo-mixed",
@@ -358,7 +383,7 @@ describe("POST /v1/vault/use", () => {
     }
   });
 
-  it("refuses upstream responses that echo short (<4 char) credentials in body, header value, or header name while admitting non-echoed replies", async () => {
+  it("refuses upstream responses that echo short (<4 char) credentials when redact_echoes is opted in while leaving default callers unchanged", async () => {
     const shortSecret = "k9!";
     let mode: "body" | "header-value" | "header-name" | "clean" = "body";
     const shortDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
@@ -427,6 +452,7 @@ describe("POST /v1/vault/use", () => {
           headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
           payload: {
             reference,
+            redact_echoes: true,
             http: {
               method: "GET",
               url: "https://api.openai.com/v1/echo",
@@ -439,6 +465,23 @@ describe("POST /v1/vault/use", () => {
         expect((res.json() as { error: string }).error).toBe("response_redaction_unsafe");
       }
 
+      // Without redact_echoes, existing /v1/vault/use callers are not rejected on short substrings.
+      mode = "body";
+      const legacyRes = await shortServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          http: {
+            method: "GET",
+            url: "https://api.openai.com/v1/echo",
+            headers: { authorization: "Bearer ${SECRET}" },
+          },
+        },
+      });
+      expect(legacyRes.statusCode).toBe(200);
+
       mode = "clean";
       const okRes = await shortServer.inject({
         method: "POST",
@@ -446,6 +489,7 @@ describe("POST /v1/vault/use", () => {
         headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
         payload: {
           reference,
+          redact_echoes: true,
           http: {
             method: "GET",
             url: "https://api.openai.com/v1/ok",

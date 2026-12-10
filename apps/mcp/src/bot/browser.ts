@@ -846,35 +846,6 @@ export class BrowserController implements BrowserDriver {
     return await live.evaluate((expr: string) => (0, eval)(expr) as unknown, expression);
   }
 
-  /**
-   * Broker-internal read of same-origin main + child frame checkout DOM used
-   * inside an exclusive payment ceremony BEFORE card secrets are released.
-   * Never evaluates cross-origin frames.
-   */
-  async readSameOriginCheckoutDom(
-    page: PageHandle,
-    expression: string,
-  ): Promise<Array<{ frameOrigin: string; value: unknown }>> {
-    const resolved = this.resolvePageArg(page);
-    if (!resolved) throw new Error("Browser not started");
-    const mainFrame = resolved.mainFrame();
-    const topOrigin = this.frameOrigin(mainFrame);
-    const out: Array<{ frameOrigin: string; value: unknown }> = [];
-    for (const frame of resolved.frames()) {
-      if (frame.isDetached()) continue;
-      const origin = this.frameOrigin(frame);
-      if (origin !== topOrigin) continue;
-      assertSameOriginEvaluate(topOrigin, origin);
-      try {
-        const value = await frame.evaluate((expr: string) => (0, eval)(expr) as unknown, expression);
-        out.push({ frameOrigin: origin, value });
-      } catch {
-        // Skip transient or non-evaluable same-origin helper frames.
-      }
-    }
-    return out;
-  }
-
   resolveTargetRefInfo(
     page: LegacyPageArg,
     ref: OpaqueTargetRef,

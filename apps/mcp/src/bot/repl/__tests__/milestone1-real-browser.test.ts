@@ -824,322 +824,36 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
 
               // A. Delayed passkey approval: first vault.grant returns pending link immediately
               //    without blocking, then resumed vault.grant waits boundedly for approval.
-              const pending1 = await vault.grant(baseGrantArgs);
-              if (pending1.approved !== false || pending1.status !== "approval_pending" || !pending1.approvalUrl) {
-                throw new Error("expected_immediate_pending_link: " + JSON.stringify(pending1));
+              const pending = await vault.grant(baseGrantArgs);
+              if (pending.approved !== false || pending.status !== "approval_pending" || !pending.approvalUrl) {
+                throw new Error("expected_immediate_pending_link: " + JSON.stringify(pending));
               }
-              const granted1 = await vault.grant({ ...baseGrantArgs, approvalId: pending1.approvalId });
+              const grant = await vault.grant({ ...baseGrantArgs, approvalId: pending.approvalId });
 
-              // B1. Unreadable live payable total on the SAME page ("Calculating...") alongside
-              //     an unrelated matching price ($19.99 in #promo-price) MUST refuse BEFORE card fill!
-              await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
-                .evaluate('document.getElementById("total").textContent = "Calculating..."');
-              let unreadableTotalCode = null;
-              try {
-                await vault.pay({
-                  approvalId: granted1.approvalId,
-                  cardId: cards[0].cardId,
-                  submitIntentId: "intent_m1_unreadable_total",
-                  contextId: p.contextId,
-                  pageId: p.pageId,
-                  docGen: p.docGen,
-                  topOrigin: ${JSON.stringify(merchant.origin)},
-                  recipientFrameOrigin: pci.frameOrigin,
-                  frameId: pci.frameId,
-                  framePath: pci.framePath,
-                  frameDocGen: pci.frameDocGen,
-                  amountCents: 1999,
-                  currency: "USD",
-                  fields: payFields,
-                });
-              } catch (e) {
-                unreadableTotalCode = e.code;
-              }
-              return {
-                heading,
-                summaryTotal,
-                xoErrCode,
-                pending1,
-                checkoutTerms: granted1.checkoutTerms,
-                unreadableTotalCode,
-              };
-            `,
-          },
-        }),
-      );
-      expect(turn2.ok, JSON.stringify(turn2.error)).toBe(true);
-      expect(JSON.stringify(turn2)).not.toContain(SYNTHETIC_PAN);
-      const val2a = turn2.value as {
-        heading: string;
-        summaryTotal: string;
-        xoErrCode: string;
-        pending1: { approved: boolean; status: string; approvalId: string; approvalUrl: string };
-        checkoutTerms: {
-          merchant: string;
-          origin: string;
-          amountCents: number;
-          currency: string;
-          cardId: string;
-        };
-        unreadableTotalCode: string;
-      };
-      expect(val2a.heading).toBe("Checkout Ready");
-      expect(val2a.summaryTotal).toBe("$19.99");
-      expect(val2a.xoErrCode).toBe("cross_origin_frame_evaluate_blocked");
-      expect(val2a.pending1.approved).toBe(false);
-      expect(val2a.pending1.status).toBe("approval_pending");
-      expect(val2a.pending1.approvalUrl).toContain(val2a.pending1.approvalId);
-      expect(val2a.checkoutTerms).toMatchObject({
-        merchant: "M1 Shop",
-        origin: merchant.origin,
-        amountCents: 1999,
-        currency: "USD",
-        cardId: "card_m1_visa",
-      });
-      expect(val2a.unreadableTotalCode).toBe("checkout_terms_mismatch");
-
-      // Directly inspect the live Chromium PCI iframe DOM after unreadable total:
-      // NO card fields were written and NO submit occurred!
-      const livePciFrameAfterUnreadable = latestRealPage
-        .frames()
-        .find((f) => f.url().startsWith(pci.origin));
-      expect(livePciFrameAfterUnreadable).toBeDefined();
-      expect(await livePciFrameAfterUnreadable!.locator("#pan").inputValue()).toBe("");
-      expect(await livePciFrameAfterUnreadable!.locator("#cvv").inputValue()).toBe("");
-      expect(pciSubmissions).toHaveLength(0);
-
-      // 4a-2. B2: Changed live payable total ($29.99) alongside an unrelated matching price
-      //       ($19.99 in #promo-price) while keeping original RPC arguments (1999 USD)
-      //       MUST refuse BEFORE card fill or submit!
-      const turn2ChangedTotal = parseRepl(
-        await mcpClient.callTool({
-          name: "repl",
-          arguments: {
-            sessionId: turn1.sessionId!,
-            code: `
-              const p = await browser.currentPage();
-              const frames = await page.frames();
-              const summary = frames.find((f) => f.frameUrl.includes("/summary"));
-              const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
-              if (!summary || !pci) throw new Error("expected_frames_missing");
-              await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
-                .evaluate('document.getElementById("total").textContent = "$19.99"');
-              const cards = await vault.cards();
-              const grantArgs = {
-                kind: "payment",
-                contextId: p.contextId,
-                pageId: p.pageId,
-                docGen: p.docGen,
-                topOrigin: ${JSON.stringify(merchant.origin)},
-                recipientFrameOrigin: pci.frameOrigin,
-                frameId: pci.frameId,
-                frameDocGen: pci.frameDocGen,
-                detail: {
-                  merchant: "M1 Shop",
-                  amountCents: 1999,
-                  currency: "USD",
-                  cardId: cards[0].cardId,
-                  item: "M1 Test Order",
-                  reason: "Milestone 1 changed total with unrelated matching price",
-                  pollBudgetMs: 5000,
-                },
-              };
-              const pending = await vault.grant(grantArgs);
-              const granted = await vault.grant({ ...grantArgs, approvalId: pending.approvalId });
-              // Mutate payable total to $29.99 while #promo-price still shows "$19.99".
-              await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
-                .evaluate('document.getElementById("total").textContent = "$29.99"');
-              let changedTotalCode = null;
-              try {
-                await vault.pay({
-                  approvalId: granted.approvalId,
-                  cardId: cards[0].cardId,
-                  submitIntentId: "intent_m1_changed_total_with_promo",
-                  contextId: p.contextId,
-                  pageId: p.pageId,
-                  docGen: p.docGen,
-                  topOrigin: ${JSON.stringify(merchant.origin)},
-                  recipientFrameOrigin: pci.frameOrigin,
-                  frameId: pci.frameId,
-                  framePath: pci.framePath,
-                  frameDocGen: pci.frameDocGen,
-                  amountCents: 1999,
-                  currency: "USD",
-                  fields: {
-                    panTarget: {
-                      kind: "frame",
-                      frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                      selector: "#pan",
-                    },
-                    cvvTarget: {
-                      kind: "frame",
-                      frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                      selector: "#cvv",
-                    },
-                    submitTarget: {
-                      kind: "frame",
-                      frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                      selector: "#pay",
-                    },
-                  },
-                });
-              } catch (e) {
-                changedTotalCode = e.code;
-              }
-              return { changedTotalCode };
-            `,
-          },
-        }),
-      );
-      expect(turn2ChangedTotal.ok, JSON.stringify(turn2ChangedTotal.error)).toBe(true);
-      expect((turn2ChangedTotal.value as { changedTotalCode: string }).changedTotalCode).toBe(
-        "checkout_terms_mismatch",
-      );
-      const livePciFrameAfterDrift = latestRealPage
-        .frames()
-        .find((f) => f.url().startsWith(pci.origin));
-      expect(livePciFrameAfterDrift).toBeDefined();
-      expect(await livePciFrameAfterDrift!.locator("#pan").inputValue()).toBe("");
-      expect(await livePciFrameAfterDrift!.locator("#cvv").inputValue()).toBe("");
-      expect(pciSubmissions).toHaveLength(0);
-
-      // 4b. Restore live checkout total ($19.99), verify URL drift refusal, then complete valid payment.
-      const turn2b = parseRepl(
-        await mcpClient.callTool({
-          name: "repl",
-          arguments: {
-            sessionId: turn1.sessionId!,
-            code: `
-              const p = await browser.currentPage();
-              const frames = await page.frames();
-              const summary = frames.find((f) => f.frameUrl.includes("/summary"));
-              const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
-              if (!summary || !pci) throw new Error("expected_frames_missing");
-              await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
-                .evaluate('document.getElementById("total").textContent = "$19.99"');
-              const cards = await vault.cards();
-              const baseGrantArgs = {
-                kind: "payment",
-                contextId: p.contextId,
-                pageId: p.pageId,
-                docGen: p.docGen,
-                topOrigin: ${JSON.stringify(merchant.origin)},
-                recipientFrameOrigin: pci.frameOrigin,
-                frameId: pci.frameId,
-                frameDocGen: pci.frameDocGen,
-                detail: {
-                  merchant: "M1 Shop",
-                  amountCents: 1999,
-                  currency: "USD",
-                  cardId: cards[0].cardId,
-                  item: "M1 Test Order",
-                  reason: "Milestone 1 default provider checkout",
-                  pollBudgetMs: 5000,
-                },
-              };
-              const payFields = {
-                panTarget: {
-                  kind: "frame",
-                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                  selector: "#pan",
-                },
-                cvvTarget: {
-                  kind: "frame",
-                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                  selector: "#cvv",
-                },
-                submitTarget: {
-                  kind: "frame",
-                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                  selector: "#pay",
-                },
-              };
-
-              // C. Live checkout URL change between grant and pay MUST refuse before card release!
-              const pending2 = await vault.grant(baseGrantArgs);
-              const granted2 = await vault.grant({ ...baseGrantArgs, approvalId: pending2.approvalId });
-              await page.navigate(${JSON.stringify(`${merchant.origin}/checkout?order=tampered`)});
-              let urlDriftCode = null;
-              try {
-                await vault.pay({
-                  approvalId: granted2.approvalId,
-                  cardId: cards[0].cardId,
-                  submitIntentId: "intent_m1_url_drift",
-                  contextId: p.contextId,
-                  pageId: p.pageId,
-                  docGen: p.docGen,
-                  topOrigin: ${JSON.stringify(merchant.origin)},
-                  recipientFrameOrigin: pci.frameOrigin,
-                  frameId: pci.frameId,
-                  framePath: pci.framePath,
-                  frameDocGen: pci.frameDocGen,
-                  amountCents: 1999,
-                  currency: "USD",
-                  fields: payFields,
-                });
-              } catch (e) {
-                urlDriftCode = e.code;
-              }
-              await page.navigate(${JSON.stringify(`${merchant.origin}/checkout`)});
-
-              // D. Valid checkout with matching signed terms succeeds through default provider!
-              const pFinal = await page.handle();
-              let pciFinal = null;
-              for (let i = 0; i < 30; i += 1) {
-                const finalFrames = await page.frames();
-                pciFinal = finalFrames.find((f) => f.framePath !== "main" && f.frameOrigin === ${JSON.stringify(pci.origin)});
-                if (pciFinal) break;
-                await new Promise((r) => setTimeout(r, 100));
-              }
-              if (!pciFinal) throw new Error("missing_pci_frame_after_restore");
-              const finalGrantArgs = {
-                ...baseGrantArgs,
-                contextId: pFinal.contextId,
-                pageId: pFinal.pageId,
-                docGen: pFinal.docGen,
-                recipientFrameOrigin: pciFinal.frameOrigin,
-                frameId: pciFinal.frameId,
-                frameDocGen: pciFinal.frameDocGen,
-              };
-              const finalPayFields = {
-                panTarget: {
-                  kind: "frame",
-                  frame: { frameId: pciFinal.frameId, framePath: pciFinal.framePath, frameOrigin: pciFinal.frameOrigin, frameUrl: pciFinal.frameUrl, frameDocGen: pciFinal.frameDocGen },
-                  selector: "#pan",
-                },
-                cvvTarget: {
-                  kind: "frame",
-                  frame: { frameId: pciFinal.frameId, framePath: pciFinal.framePath, frameOrigin: pciFinal.frameOrigin, frameUrl: pciFinal.frameUrl, frameDocGen: pciFinal.frameDocGen },
-                  selector: "#cvv",
-                },
-                submitTarget: {
-                  kind: "frame",
-                  frame: { frameId: pciFinal.frameId, framePath: pciFinal.framePath, frameOrigin: pciFinal.frameOrigin, frameUrl: pciFinal.frameUrl, frameDocGen: pciFinal.frameDocGen },
-                  selector: "#pay",
-                },
-              };
-              const pending3 = await vault.grant(finalGrantArgs);
-              const grant = await vault.grant({ ...finalGrantArgs, approvalId: pending3.approvalId });
+              // B. Valid checkout succeeds through the default provider using the signed passkey grant!
               const paid = await vault.pay({
                 approvalId: grant.approvalId,
                 cardId: cards[0].cardId,
                 submitIntentId: "intent_m1_default_checkout",
-                contextId: pFinal.contextId,
-                pageId: pFinal.pageId,
-                docGen: pFinal.docGen,
+                contextId: p.contextId,
+                pageId: p.pageId,
+                docGen: p.docGen,
                 topOrigin: ${JSON.stringify(merchant.origin)},
-                recipientFrameOrigin: pciFinal.frameOrigin,
-                frameId: pciFinal.frameId,
-                framePath: pciFinal.framePath,
-                frameDocGen: pciFinal.frameDocGen,
+                recipientFrameOrigin: pci.frameOrigin,
+                frameId: pci.frameId,
+                framePath: pci.framePath,
+                frameDocGen: pci.frameDocGen,
                 amountCents: 1999,
                 currency: "USD",
-                fields: finalPayFields,
+                fields: payFields,
               });
               const shot = await page.screenshot();
               return {
+                heading,
+                summaryTotal,
+                xoErrCode,
+                pending,
                 checkoutTerms: grant.checkoutTerms,
-                urlDriftCode,
                 approvalId: grant.approvalId,
                 paid,
                 shotBase64: shot.image,
@@ -1148,9 +862,13 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
           },
         }),
       );
-      expect(turn2b.ok, JSON.stringify(turn2b.error)).toBe(true);
-      expect(JSON.stringify(turn2b)).not.toContain(SYNTHETIC_PAN);
-      const val = turn2b.value as {
+      expect(turn2.ok, JSON.stringify(turn2.error)).toBe(true);
+      expect(JSON.stringify(turn2)).not.toContain(SYNTHETIC_PAN);
+      const val = turn2.value as {
+        heading: string;
+        summaryTotal: string;
+        xoErrCode: string;
+        pending: { approved: boolean; status: string; approvalId: string; approvalUrl: string };
         checkoutTerms: {
           merchant: string;
           origin: string;
@@ -1158,28 +876,37 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
           currency: string;
           cardId: string;
         };
-        urlDriftCode: string;
         approvalId: string;
         paid: { submitted: boolean; approvalId: string; dispatchCount: number };
         shotBase64: string;
       };
       const nonImageText = JSON.stringify({
-        heading: val2a.heading,
-        summaryTotal: val2a.summaryTotal,
-        xoErrCode: val2a.xoErrCode,
-        pending1: val2a.pending1,
+        heading: val.heading,
+        summaryTotal: val.summaryTotal,
+        xoErrCode: val.xoErrCode,
+        pending: val.pending,
         checkoutTerms: val.checkoutTerms,
-        unreadableTotalCode: val2a.unreadableTotalCode,
-        urlDriftCode: val.urlDriftCode,
         approvalId: val.approvalId,
         paid: val.paid,
-        output: turn2b.output,
-        error: turn2b.error,
-        receiptMessages: turn2b.receipts.map((r) => (r as { message?: string }).message ?? ""),
+        output: turn2.output,
+        error: turn2.error,
+        receiptMessages: turn2.receipts.map((r) => (r as { message?: string }).message ?? ""),
       });
       expect(nonImageText).not.toContain(SYNTHETIC_PAN);
       expect(nonImageText).not.toContain(SYNTHETIC_CVV);
-      expect(["checkout_terms_mismatch", "stale_doc_gen"]).toContain(val.urlDriftCode);
+      expect(val.heading).toBe("Checkout Ready");
+      expect(val.summaryTotal).toBe("$19.99");
+      expect(val.xoErrCode).toBe("cross_origin_frame_evaluate_blocked");
+      expect(val.pending.approved).toBe(false);
+      expect(val.pending.status).toBe("approval_pending");
+      expect(val.pending.approvalUrl).toContain(val.pending.approvalId);
+      expect(val.checkoutTerms).toMatchObject({
+        merchant: "M1 Shop",
+        origin: merchant.origin,
+        amountCents: 1999,
+        currency: "USD",
+        cardId: "card_m1_visa",
+      });
       expect(val.approvalId).toMatch(/^appr_real_default_/);
       expect(val.paid).toMatchObject({
         submitted: true,

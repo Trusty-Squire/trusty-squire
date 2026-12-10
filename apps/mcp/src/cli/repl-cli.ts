@@ -9,7 +9,6 @@ import {
   type BrokerAccount,
   type BrokerCallReceipt,
   type BrokerRpcResponse,
-  type ReconcileResult,
 } from "../bot/broker/protocol.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
 import { BrokerClient } from "../bot/broker/transport.js";
@@ -27,8 +26,7 @@ export const CLI_EXIT_TIMEOUT_OR_CRASH = 3;
 export const CLI_EXIT_BROKER_UNAVAILABLE = 4;
 export const CLI_EXIT_OUTCOME_UNKNOWN = 5;
 
-const ALLOWED_FETCH_METHODS = new Set(["GET", "POST", "PUT", "PATCH", "DELETE"] as const);
-type FetchMethod = "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+const VALID_HTTP_METHOD_RE = /^[A-Za-z]{1,16}$/;
 
 export interface ReplCliIo {
   stdin?: Readable;
@@ -59,22 +57,10 @@ interface ParsedExecArgs extends ParsedReplArgs {
   fromStdin: boolean;
 }
 
-interface ParsedReconcileArgs {
-  approvalId?: string;
-  submitIntentId?: string;
-  topOrigin?: string;
-  status?: "succeeded" | "failed" | "aborted";
-  note?: string;
-  operatorToken?: string;
-  json: boolean;
-  socketPath?: string;
-  help: boolean;
-}
-
 interface ParsedFetchArgs {
   credentialId?: string;
   url?: string;
-  method?: FetchMethod;
+  method?: string;
   headers: Record<string, string>;
   body?: string;
   json: boolean;
@@ -249,18 +235,18 @@ export function parseFetchArgs(args: readonly string[]): ParsedFetchArgs {
     } else if (arg === "--json") {
       out.json = true;
     } else if (arg === "-X" || arg === "--method") {
-      const upper = readNextFlagValue(args, i, arg).toUpperCase();
-      if (!ALLOWED_FETCH_METHODS.has(upper as FetchMethod)) {
-        throw new Error(`Unsupported HTTP method "${upper}" (allowed: GET, POST, PUT, PATCH, DELETE)`);
+      const upper = readNextFlagValue(args, i, arg).trim().toUpperCase();
+      if (!VALID_HTTP_METHOD_RE.test(upper)) {
+        throw new Error(`Invalid HTTP method "${upper}"`);
       }
-      out.method = upper as FetchMethod;
+      out.method = upper;
       i += 1;
     } else if (arg.startsWith("--method=")) {
-      const upper = arg.slice("--method=".length).toUpperCase();
-      if (!ALLOWED_FETCH_METHODS.has(upper as FetchMethod)) {
-        throw new Error(`Unsupported HTTP method "${upper}" (allowed: GET, POST, PUT, PATCH, DELETE)`);
+      const upper = arg.slice("--method=".length).trim().toUpperCase();
+      if (!VALID_HTTP_METHOD_RE.test(upper)) {
+        throw new Error(`Invalid HTTP method "${upper}"`);
       }
-      out.method = upper as FetchMethod;
+      out.method = upper;
     } else if (arg === "-H" || arg === "--header") {
       const [key, value] = parseHeaderArg(readNextFlagValue(args, i, arg));
       out.headers[key] = value;
@@ -302,66 +288,6 @@ export function parseFetchArgs(args: readonly string[]): ParsedFetchArgs {
   }
   if (positionals.length > 0) {
     throw new Error(`Unexpected extra arguments: ${positionals.join(" ")}`);
-  }
-  return out;
-}
-
-const ALLOWED_RECONCILE_STATUSES = new Set(["succeeded", "failed", "aborted"] as const);
-
-export function parseReconcileArgs(args: readonly string[]): ParsedReconcileArgs {
-  const out: ParsedReconcileArgs = { json: false, help: false };
-  for (let i = 0; i < args.length; i += 1) {
-    const arg = args[i]!;
-    if (arg === "-h" || arg === "--help") {
-      out.help = true;
-    } else if (arg === "--json") {
-      out.json = true;
-    } else if (arg === "--approval") {
-      out.approvalId = readNextFlagValue(args, i, arg);
-      i += 1;
-    } else if (arg.startsWith("--approval=")) {
-      out.approvalId = arg.slice("--approval=".length);
-    } else if (arg === "--intent") {
-      out.submitIntentId = readNextFlagValue(args, i, arg);
-      i += 1;
-    } else if (arg.startsWith("--intent=")) {
-      out.submitIntentId = arg.slice("--intent=".length);
-    } else if (arg === "--origin") {
-      out.topOrigin = readNextFlagValue(args, i, arg);
-      i += 1;
-    } else if (arg.startsWith("--origin=")) {
-      out.topOrigin = arg.slice("--origin=".length);
-    } else if (arg === "--status") {
-      const val = readNextFlagValue(args, i, arg).toLowerCase();
-      if (!ALLOWED_RECONCILE_STATUSES.has(val as "succeeded" | "failed" | "aborted")) {
-        throw new Error(`Invalid --status "${val}" (expected succeeded, failed, or aborted)`);
-      }
-      out.status = val as "succeeded" | "failed" | "aborted";
-      i += 1;
-    } else if (arg.startsWith("--status=")) {
-      const val = arg.slice("--status=".length).toLowerCase();
-      if (!ALLOWED_RECONCILE_STATUSES.has(val as "succeeded" | "failed" | "aborted")) {
-        throw new Error(`Invalid --status "${val}" (expected succeeded, failed, or aborted)`);
-      }
-      out.status = val as "succeeded" | "failed" | "aborted";
-    } else if (arg === "--note") {
-      out.note = readNextFlagValue(args, i, arg);
-      i += 1;
-    } else if (arg.startsWith("--note=")) {
-      out.note = arg.slice("--note=".length);
-    } else if (arg === "--operator-token") {
-      out.operatorToken = readNextFlagValue(args, i, arg);
-      i += 1;
-    } else if (arg.startsWith("--operator-token=")) {
-      out.operatorToken = arg.slice("--operator-token=".length);
-    } else if (arg === "--socket") {
-      out.socketPath = readNextFlagValue(args, i, arg);
-      i += 1;
-    } else if (arg.startsWith("--socket=")) {
-      out.socketPath = arg.slice("--socket=".length);
-    } else {
-      throw new Error(`Unknown option for reconcile: ${arg}`);
-    }
   }
   return out;
 }
@@ -584,12 +510,13 @@ function fetchUsage(): string {
   ].join("\n") + "\n";
 }
 
-function reconcileUsage(): string {
-  return [
-    "usage: mcp reconcile (--approval <id> | --intent <id>) --status <succeeded|failed|aborted> [--origin <origin>] [--note <text>] [--operator-token <token>] [--json]",
-    "",
-    "Reconcile a single individually verified unresolved payment record in the broker WAL journal.",
-  ].join("\n") + "\n";
+function turnHasPendingApproval(turn: ReplTurnResult): boolean {
+  if (
+    turn.receipts.some((r) => r.method === "vault.grant" && r.code === "approval_pending")
+  ) {
+    return true;
+  }
+  return turn.ok && isRecord(turn.value) && turn.value.status === "approval_pending";
 }
 
 async function openBrokerSessionForCli(
@@ -646,6 +573,7 @@ async function executeScriptAgainstBroker(params: {
   url?: string | undefined;
   timeoutMs?: number | undefined;
   closeOnExit: boolean;
+  explicitClose?: boolean | undefined;
   json: boolean;
   socketPath?: string | undefined;
   io: Required<Pick<ReplCliIo, "stdout" | "stderr" | "env" | "guard">> &
@@ -667,6 +595,7 @@ async function executeScriptAgainstBroker(params: {
   let host: ReturnType<typeof createWireReplWorkerHost> | undefined;
   let sessionClosed = false;
   let nextResumeToken: string | undefined;
+  let keepAliveForPendingApproval = false;
   try {
     if (sessionId.length > 0) {
       await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
@@ -691,14 +620,17 @@ async function executeScriptAgainstBroker(params: {
     );
     await host.close().catch(() => undefined);
     host = undefined;
+    keepAliveForPendingApproval = turnHasPendingApproval(turn);
+    const shouldClose =
+      params.closeOnExit && (params.explicitClose === true || !keepAliveForPendingApproval);
     let handoffError: { code: string; message: string } | undefined;
     let closeError: { code: string; message: string } | undefined;
     if (ownsSession && sessionId.length > 0 && client.isConnected()) {
-      if (params.closeOnExit) {
+      if (shouldClose) {
         try {
           const closeReply = await client.call("close", {
             sessionId,
-            args: { outcome: "none" },
+            args: { session_id: sessionId, outcome: "none" },
             ...(account !== undefined ? { account } : {}),
           });
           sessionClosed = isRecord(closeReply) && closeReply.closed === true;
@@ -754,11 +686,13 @@ async function executeScriptAgainstBroker(params: {
   } finally {
     await host?.close().catch(() => undefined);
     if (ownsSession && sessionId.length > 0 && client.isConnected()) {
-      if (params.closeOnExit) {
+      const shouldCloseInFinally =
+        params.closeOnExit && (params.explicitClose === true || !keepAliveForPendingApproval);
+      if (shouldCloseInFinally) {
         await client
           .call("close", {
             sessionId,
-            args: { outcome: "none" },
+            args: { session_id: sessionId, outcome: "none" },
             ...(account !== undefined ? { account } : {}),
           })
           .catch(() => undefined);
@@ -861,7 +795,7 @@ async function runInteractiveRepl(params: {
         try {
           const closeReply = await client.call("close", {
             sessionId,
-            args: { outcome: "none" },
+            args: { session_id: sessionId, outcome: "none" },
             ...(account !== undefined ? { account } : {}),
           });
           sessionClosed = isRecord(closeReply) && closeReply.closed === true;
@@ -939,7 +873,7 @@ async function runInteractiveRepl(params: {
         await client
           .call("close", {
             sessionId,
-            args: { outcome: "none" },
+            args: { session_id: sessionId, outcome: "none" },
             ...(account !== undefined ? { account } : {}),
           })
           .catch(() => undefined);
@@ -990,7 +924,7 @@ async function runFetchSubcommand(
   }
 
   try {
-    const method: FetchMethod = parsed.method ?? (parsed.body !== undefined ? "POST" : "GET");
+    const method: string = parsed.method ?? (parsed.body !== undefined ? "POST" : "GET");
     const hasHeaders = Object.keys(parsed.headers).length > 0;
     const raw = (await client.call(
       "rpc",
@@ -1051,79 +985,6 @@ async function runFetchSubcommand(
   }
 }
 
-async function runReconcileSubcommand(
-  args: readonly string[],
-  io: Required<Pick<ReplCliIo, "stdout" | "stderr" | "env" | "guard">>,
-): Promise<number> {
-  let parsed: ParsedReconcileArgs;
-  try {
-    parsed = parseReconcileArgs(args);
-  } catch (err) {
-    io.stderr.write(`${err instanceof Error ? err.message : String(err)}\n${reconcileUsage()}`);
-    return CLI_EXIT_USAGE_ERROR;
-  }
-  if (parsed.help) {
-    io.stdout.write(reconcileUsage());
-    return CLI_EXIT_OK;
-  }
-  if ((parsed.approvalId === undefined && parsed.submitIntentId === undefined) || parsed.status === undefined) {
-    const msg = "reconcile requires (--approval <id> | --intent <id>) and --status <succeeded|failed|aborted>";
-    if (parsed.json) {
-      writeCliError("invalid_arguments", msg, true, io.stdout, io.stderr);
-    } else {
-      io.stderr.write(`${msg}\n${reconcileUsage()}`);
-    }
-    return CLI_EXIT_USAGE_ERROR;
-  }
-
-  const account = await resolveAccount(io.guard);
-  let client: BrokerClient;
-  try {
-    client = await connectRpcBroker(parsed.socketPath, io.env, account);
-  } catch (err) {
-    const code = err instanceof BrokerRefusal ? err.code : "broker_unavailable";
-    const message = err instanceof Error ? err.message : String(err);
-    writeCliError(code, message, parsed.json, io.stdout, io.stderr);
-    return exitCodeForError(err);
-  }
-
-  try {
-    const operatorToken =
-      parsed.operatorToken ?? io.env.TRUSTY_SQUIRE_OPERATOR_RECONCILE_TOKEN?.trim() ?? undefined;
-    const raw = (await client.call(
-      "reconcile",
-      {
-        ...(parsed.approvalId !== undefined ? { approvalId: parsed.approvalId } : {}),
-        ...(parsed.submitIntentId !== undefined ? { submitIntentId: parsed.submitIntentId } : {}),
-        ...(parsed.topOrigin !== undefined ? { topOrigin: parsed.topOrigin } : {}),
-        status: parsed.status,
-        ...(parsed.note !== undefined ? { note: parsed.note } : {}),
-        ...(operatorToken !== undefined && operatorToken.length > 0 ? { operatorToken } : {}),
-        ...(account !== undefined ? { account } : {}),
-      },
-      `cli:reconcile:${randomUUID()}`,
-    )) as ReconcileResult;
-
-    if (parsed.json) {
-      io.stdout.write(`${JSON.stringify({ ok: true, ...raw })}\n`);
-    } else {
-      io.stdout.write(
-        `Reconciled ${raw.approvalId} -> ${raw.status} (remaining unresolved for ${raw.topOrigin}: ${raw.remainingUnresolvedForOrigin})\n`,
-      );
-    }
-    return CLI_EXIT_OK;
-  } catch (err) {
-    const code = err instanceof BrokerRefusal ? err.code : "reconcile_failed";
-    const message = err instanceof Error ? err.message : String(err);
-    writeCliError(code, message, parsed.json, io.stdout, io.stderr);
-    return exitCodeForError(err);
-  } finally {
-    await client.release().catch(async () => {
-      await client.close().catch(() => undefined);
-    });
-  }
-}
-
 export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {}): Promise<number> {
   const [subcommand, ...rest] = argv;
   const stdin = rawIo.stdin ?? process.stdin;
@@ -1143,10 +1004,6 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
 
   if (subcommand === "fetch") {
     return await runFetchSubcommand(rest, io);
-  }
-
-  if (subcommand === "reconcile") {
-    return await runReconcileSubcommand(rest, io);
   }
 
   if (subcommand === "repl") {
@@ -1171,6 +1028,7 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
         url: parsed.url,
         timeoutMs: parsed.timeoutMs,
         closeOnExit,
+        explicitClose: parsed.close,
         json: parsed.json,
         socketPath: parsed.socketPath,
         io,
@@ -1205,6 +1063,7 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       url: parsed.url,
       timeoutMs: parsed.timeoutMs,
       closeOnExit,
+      explicitClose: parsed.close,
       json: parsed.json,
       socketPath: parsed.socketPath,
       io,
@@ -1250,8 +1109,10 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       }
       return CLI_EXIT_USAGE_ERROR;
     }
-    // `exec` closes an ephemeral `--url` session unless `--keep-open` is passed;
-    // when resuming an existing `--session`, it hands back off unless `--close` is passed.
+    // `exec` closes an ephemeral `--url` session unless `--keep-open` is passed
+    // or the turn returned a pending passkey approval (`approval_pending`), so the
+    // broker session stays alive while the human approves on their phone.
+    // When resuming an existing `--session`, it hands back off unless `--close` is passed.
     const closeOnExit =
       parsed.close || (parsed.sessionId === undefined && parsed.url !== undefined && !parsed.keepOpen);
     return await executeScriptAgainstBroker({
@@ -1261,12 +1122,13 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
       url: parsed.url,
       timeoutMs: parsed.timeoutMs,
       closeOnExit,
+      explicitClose: parsed.close,
       json: parsed.json,
       socketPath: parsed.socketPath,
       io,
     });
   }
 
-  stderr.write(`Unknown subcommand "${subcommand ?? ""}". Expected repl, exec, fetch, or reconcile.\n`);
+  stderr.write(`Unknown subcommand "${subcommand ?? ""}". Expected repl, exec, or fetch.\n`);
   return CLI_EXIT_USAGE_ERROR;
 }

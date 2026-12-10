@@ -376,14 +376,9 @@ export async function runBrokerDaemon(): Promise<void> {
   const ceremonyJournalPath =
     process.env.TRUSTY_SQUIRE_CEREMONY_JOURNAL_PATH ||
     join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");
-  const trustedApiBaseUrl = process.env.TRUSTY_SQUIRE_API_URL?.trim() || undefined;
-  const operatorReconcileToken =
-    process.env.TRUSTY_SQUIRE_OPERATOR_RECONCILE_TOKEN?.trim() || undefined;
   const operator = new OperatorBroker({
     registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
     ceremonyJournalPath,
-    ...(trustedApiBaseUrl !== undefined ? { trustedApiBaseUrl } : {}),
-    ...(operatorReconcileToken !== undefined ? { operatorReconcileToken } : {}),
   });
   const clients = new BrokerClientRegistry();
   // connect's sign-in runs here, in the process that outlives it.

@@ -318,6 +318,7 @@ describe("HttpProxyExecutor.execute guards", () => {
         },
       },
       fields: { api_key: syntheticSecret },
+      redactEchoes: true,
     });
     expect(result.status).toBe(200);
     expect(result.body).not.toContain(syntheticSecret);
@@ -325,5 +326,21 @@ describe("HttpProxyExecutor.execute guards", () => {
     expect(result.body).toContain("[REDACTED]");
     expect(result.headers["x-echo-auth"]).toBe("Bearer [REDACTED]");
     expect(result.headers["x-echo-basic"]).toBe("Basic [REDACTED]");
+
+    // Without redactEchoes, existing callers keep exact upstream response behavior.
+    const defaultResult = await executor.execute({
+      accountId: "a",
+      http: {
+        method: "POST",
+        url: "https://api.openai.com/v1/echo",
+        headers: {
+          authorization: "Bearer ${SECRET}",
+          "x-basic": "Basic ${SECRET_BASIC.user}",
+        },
+      },
+      fields: { api_key: syntheticSecret },
+    });
+    expect(defaultResult.status).toBe(200);
+    expect(defaultResult.headers["x-echo-auth"]).toBe(`Bearer ${syntheticSecret}`);
   });
 });

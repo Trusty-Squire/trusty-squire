@@ -499,11 +499,11 @@ export class HttpProxyExecutor {
     // ${SECRET} template — it must reach upstream byte-for-byte, never
     // scanned or substituted. use_credential leaves this unset.
     bodyVerbatim?: boolean;
+    // Opt-in for the new `vault.fetch` / `mcp fetch` path so existing
+    // `use_credential` callers keep their exact upstream response behavior.
+    redactEchoes?: boolean;
   }): Promise<ProxyResult> {
     const dispatchInput = await this.buildDispatchInput(input);
-    const redactionSpec = collectProxyRedactionSpec(input.http, input.fields, {
-      ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
-    });
     const dispatched = await this.dispatch(dispatchInput);
     const canHaveBody = responseCanHaveBody(dispatchInput.method, dispatched);
     try {
@@ -515,9 +515,15 @@ export class HttpProxyExecutor {
       }
       const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
       const piped = pipeResponseBody(dispatched.bodyStream, headers, this.maxResponseBytes);
-      const rawBody = await readBodyStream(piped.body);
+      const body = await readBodyStream(piped.body);
+      if (input.redactEchoes !== true) {
+        return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
+      }
+      const redactionSpec = collectProxyRedactionSpec(input.http, input.fields, {
+        ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
+      });
       const safeHeaders = redactProxyHeaders(headers, redactionSpec.redactable);
-      const safeBody = redactProxyText(rawBody, redactionSpec.redactable);
+      const safeBody = redactProxyText(body, redactionSpec.redactable);
       assertNoShortSecretLeak(safeHeaders, safeBody, redactionSpec.shortSecrets);
       return {
         status: dispatched.status,
@@ -546,20 +552,15 @@ export class HttpProxyExecutor {
     maxRequestBytes?: number;
   }): Promise<StreamedProxyResult> {
     const dispatchInput = await this.buildDispatchInput(input);
-    const redactionSpec = collectProxyRedactionSpec(input.http, input.fields, {
-      ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
-    });
     const dispatched = await this.dispatch(dispatchInput);
     try {
       const headers = this.headersForStream(dispatched.headers, {
         canHaveBody: responseCanHaveBody(dispatchInput.method, dispatched),
       });
-      const safeHeaders = redactProxyHeaders(headers, redactionSpec.redactable);
-      assertNoShortSecretLeak(safeHeaders, undefined, redactionSpec.shortSecrets);
       const piped = pipeResponseBody(dispatched.bodyStream, headers, Number.POSITIVE_INFINITY);
       return {
         status: dispatched.status,
-        headers: safeHeaders,
+        headers,
         body: piped.body,
         truncated: dispatched.truncated,
         bodyComplete: piped.bodyComplete,

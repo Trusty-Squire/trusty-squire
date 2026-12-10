@@ -1,10 +1,4 @@
-import {
-  constants,
-  createHash,
-  generateKeyPairSync,
-  privateDecrypt,
-  timingSafeEqual,
-} from "node:crypto";
+import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
 import { getDomain } from "tldts";
 import { brokerNotifier } from "./transport.js";
 import { withBrokerAdmission } from "./admission-context.js";
@@ -27,7 +21,7 @@ import {
 } from "../provision-session.js";
 import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
 import type { CeremonyGate } from "./ceremony-gate.js";
-import { CeremonyJournal, type ReconcileAuthorization } from "./ceremony-journal.js";
+import { CeremonyJournal } from "./ceremony-journal.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
@@ -51,13 +45,11 @@ import { replRpcMethodSchema } from "../repl/protocol.js";
 import {
   BROKER_CAPABILITIES,
   type BrokerAccount,
-  type BrokerRpcMethod,
   type BrokerRpcResponse,
   type CloseResult,
   type CommandResult,
   type HandoffResult,
   type OpenResult,
-  type ReconcileResult,
   type ResumeResult,
 } from "./protocol.js";
 
@@ -168,41 +160,6 @@ const resumeWireSchema = z
   })
   .strict();
 
-const reconcileWireSchema = z
-  .object({
-    approvalId: z.string().min(1).optional(),
-    submitIntentId: z.string().min(1).optional(),
-    topOrigin: z.string().min(1).optional(),
-    status: z.enum(["succeeded", "failed", "aborted"]),
-    note: z.string().min(1).max(500).optional(),
-    operatorToken: z.string().min(1).optional(),
-    account: z
-      .object({
-        accountId: z.string().min(1),
-        agentSessionToken: z.string().min(1),
-        apiBaseUrl: z.string().min(1),
-      })
-      .optional(),
-  })
-  .strict();
-
-const DEFAULT_TRUSTED_API_BASE_URL = "https://api.trustysquire.com";
-
-export function paymentAccountBindingForId(accountId: string): string {
-  return createHash("sha256")
-    .update("trusty-squire/payment/account/v1\n")
-    .update(accountId)
-    .digest("base64url");
-}
-
-const SESSIONLESS_VAULT_RPC_METHODS = new Set<BrokerRpcMethod>([
-  "vault.list",
-  "vault.cards",
-  "vault.fetch",
-  "vault.capture",
-  "vault.reveal",
-]);
-
 /**
  * Reuse exact vault allowlist semantics (`packages/vault/src/credential-vault.ts`):
  * bare hosts match strictly; `*.domain` admits both the apex `domain` and its
@@ -288,16 +245,6 @@ function safeOriginFromUrl(rawUrl: string | null | undefined): string | null {
   }
 }
 
-function normalizeCheckoutUrl(rawUrl: string | null | undefined): string | null {
-  if (!rawUrl) return null;
-  try {
-    const parsed = new URL(rawUrl);
-    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
-  } catch {
-    return null;
-  }
-}
-
 const LOGIN_IDENTIFIER_FIELD_PRIORITY = [
   "login",
   "username",
@@ -325,7 +272,10 @@ export function selectLoginBrowserFillFields(fieldNames?: readonly string[]): st
   return ["login", "password"];
 }
 
-const DEFAULT_REPL_APPROVAL_POLL_BUDGET_MS = 15_000;
+// Kept safely under the 15s default REPL turn wall timeout so a resumed
+// `vault.grant` returns `approval_pending` cleanly (keeping the session alive)
+// instead of hitting `turn_timeout` while a human is still approving on their phone.
+const DEFAULT_REPL_APPROVAL_POLL_BUDGET_MS = 10_000;
 
 export type CardReleaseOverrides = Parameters<typeof executeCardReleaseApproval>[3];
 
@@ -342,7 +292,6 @@ function createBrokerApiVaultProvider(
     {
       cardId: string;
       checkout: ReleasedCardApproval["checkout"];
-      grantUrl: string | null;
       mandateId?: string;
       secret: VaultCardSecret;
       expiresAt: number;
@@ -670,11 +619,9 @@ function createBrokerApiVaultProvider(
       const card = releasedCard as CheckoutCard;
       const approved = filledApproval as ReleasedCardApproval;
       pendingPaymentWaits.delete(approved.approval_id);
-      const grantUrl = normalizeCheckoutUrl(options.getCurrentUrl?.() ?? request.topOrigin);
       releasedCards.set(approved.approval_id, {
         cardId: approved.card_ref,
         checkout: { ...approved.checkout },
-        grantUrl,
         ...(approved.mandate_id !== undefined ? { mandateId: approved.mandate_id } : {}),
         secret: {
           pan: card.pan,
@@ -699,7 +646,7 @@ function createBrokerApiVaultProvider(
         },
       };
     },
-    resolveCardSecret: async (cardId, approvalId, liveCheckout) => {
+    resolveCardSecret: async (cardId, approvalId) => {
       const entry = releasedCards.get(approvalId);
       if (entry === undefined) return null;
       if (Date.now() >= entry.expiresAt) {
@@ -708,70 +655,7 @@ function createBrokerApiVaultProvider(
       }
       if (entry.cardId !== cardId) {
         releasedCards.delete(approvalId);
-        throw new BrokerRefusal(
-          "checkout_terms_mismatch",
-          `Approved card ${entry.cardId} does not match requested card ${cardId}`,
-        );
-      }
-      const signedOrigin =
-        safeOriginFromUrl(entry.checkout.checkout_origin) ?? entry.checkout.checkout_origin;
-      const liveTopOrigin =
-        liveCheckout?.topOrigin !== undefined
-          ? (safeOriginFromUrl(liveCheckout.topOrigin) ?? liveCheckout.topOrigin)
-          : null;
-      const liveBrowserUrl = options.getCurrentUrl?.();
-      const liveBrowserOrigin = safeOriginFromUrl(liveBrowserUrl);
-      if (
-        (liveTopOrigin !== null && liveTopOrigin !== signedOrigin) ||
-        (liveBrowserOrigin !== null && liveBrowserOrigin !== signedOrigin)
-      ) {
-        releasedCards.delete(approvalId);
-        throw new BrokerRefusal(
-          "checkout_terms_mismatch",
-          `Live checkout origin changed after approval (expected ${signedOrigin})`,
-        );
-      }
-      const normalizedLiveUrl = normalizeCheckoutUrl(liveCheckout?.currentUrl ?? liveBrowserUrl);
-      if (
-        entry.grantUrl !== null &&
-        normalizedLiveUrl !== null &&
-        normalizedLiveUrl !== entry.grantUrl
-      ) {
-        releasedCards.delete(approvalId);
-        throw new BrokerRefusal(
-          "checkout_terms_mismatch",
-          `Live checkout URL changed after approval (expected ${entry.grantUrl}, got ${normalizedLiveUrl})`,
-        );
-      }
-      if (
-        liveCheckout?.amountCents !== undefined &&
-        liveCheckout.amountCents !== entry.checkout.amount_cents
-      ) {
-        releasedCards.delete(approvalId);
-        throw new BrokerRefusal(
-          "checkout_terms_mismatch",
-          `Checkout amount changed after approval (approved ${entry.checkout.amount_cents}, got ${liveCheckout.amountCents})`,
-        );
-      }
-      if (
-        liveCheckout?.currency !== undefined &&
-        liveCheckout.currency.toUpperCase() !== entry.checkout.currency.toUpperCase()
-      ) {
-        releasedCards.delete(approvalId);
-        throw new BrokerRefusal(
-          "checkout_terms_mismatch",
-          `Checkout currency changed after approval (approved ${entry.checkout.currency}, got ${liveCheckout.currency})`,
-        );
-      }
-      if (
-        liveCheckout?.merchant !== undefined &&
-        liveCheckout.merchant.trim().toLowerCase() !== entry.checkout.merchant.trim().toLowerCase()
-      ) {
-        releasedCards.delete(approvalId);
-        throw new BrokerRefusal(
-          "checkout_terms_mismatch",
-          `Checkout merchant changed after approval (approved ${entry.checkout.merchant}, got ${liveCheckout.merchant})`,
-        );
+        return null;
       }
       // Single-use delivery: remove from broker memory once handed to the ceremony fill.
       releasedCards.delete(approvalId);
@@ -842,7 +726,7 @@ function createBrokerApiVaultProvider(
         );
       }
       try {
-        const res = await api.useCredential({
+        const useInput = {
           ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
           ...(selector.service !== undefined ? { service: selector.service } : {}),
           http: {
@@ -851,7 +735,11 @@ function createBrokerApiVaultProvider(
             ...(params.headers !== undefined ? { headers: params.headers } : {}),
             ...(params.body !== undefined ? { body: params.body } : {}),
           },
-        });
+        };
+        const res =
+          typeof api.fetchWithVaultProxy === "function"
+            ? await api.fetchWithVaultProxy(useInput)
+            : await api.useCredential(useInput);
         return {
           status: res.response.status,
           headers: res.response.headers,
@@ -997,10 +885,6 @@ export class OperatorBroker implements BrokerTransportPort {
       ceremonyJournalPath?: string;
       ceremonyJournal?: CeremonyJournal;
       ceremonyGate?: CeremonyGate;
-      /** Trusted API base URL used to authenticate payment reconciliation ownership. */
-      trustedApiBaseUrl?: string;
-      /** Explicit broker-owned operator token authorizing reconciliation of pre-migration WAL rows. */
-      operatorReconcileToken?: string;
       cardReleaseOverrides?: Partial<CardReleaseOverrides>;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
@@ -1051,7 +935,7 @@ export class OperatorBroker implements BrokerTransportPort {
         : null;
     const sessionId = await this.authority.open(principal, async () => ({
       targetId: options.targetId ?? "repl-opaque-target",
-      invoke: async () => ({ ok: true }),
+      invoke: async (name) => (name === "operate_finish" ? { closed: true } : { ok: true }),
       close: async () => {
         const entry = this.replBridges.get(sessionId);
         if (entry !== undefined) {
@@ -1145,7 +1029,6 @@ export class OperatorBroker implements BrokerTransportPort {
       if (method === "rpc") return await this.rpc(principal, params, requestId, signal);
       if (method === "handoff") return await this.handoffSession(principal, params);
       if (method === "resume") return await this.resumeSession(principal, params);
-      if (method === "reconcile") return await this.reconcilePayment(principal, params);
       throw new BrokerRefusal("unknown_method", "Unknown broker method");
     };
     if (
@@ -1214,187 +1097,6 @@ export class OperatorBroker implements BrokerTransportPort {
     };
   }
 
-  /** reconcile: settle one individually verified unresolved payment ceremony in durable WAL. */
-  async reconcilePayment(
-    principal: BrokerPrincipal,
-    params: Record<string, unknown>,
-  ): Promise<ReconcileResult> {
-    const parsed = reconcileWireSchema.safeParse(params);
-    if (!parsed.success) {
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        `Invalid reconcile payload: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
-      );
-    }
-    const journal = this.authority.ceremonyJournal;
-    if (journal === undefined) {
-      throw new BrokerRefusal(
-        "journal_unavailable",
-        "Durable ceremony WAL journal is not configured on this broker",
-      );
-    }
-    const input = parsed.data;
-    if (input.approvalId === undefined && input.submitIntentId === undefined) {
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        "Reconciliation requires an individual approvalId or submitIntentId",
-      );
-    }
-    const candidate = journal.lookupForReconciliation({
-      ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
-      ...(input.submitIntentId !== undefined ? { submitIntentId: input.submitIntentId } : {}),
-    });
-    if (candidate === null) {
-      throw new BrokerRefusal("approval_not_found", "No matching payment record found");
-    }
-    if (candidate.kind !== "payment") {
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        `Only payment ceremonies can be reconciled (got ${candidate.kind})`,
-      );
-    }
-    if (candidate.accountId === null) {
-      if (input.topOrigin === undefined || input.topOrigin.length === 0) {
-        throw new BrokerRefusal(
-          "invalid_arguments",
-          "Reconciling a pre-migration payment requires topOrigin matching the checkout",
-        );
-      }
-      if (input.topOrigin !== candidate.topOrigin) {
-        throw new BrokerRefusal(
-          "binding_mismatch",
-          "Checkout origin does not match the specified pre-migration payment record",
-        );
-      }
-    } else if (input.topOrigin !== undefined && input.topOrigin !== candidate.topOrigin) {
-      throw new BrokerRefusal(
-        "binding_mismatch",
-        "Checkout origin does not match the specified payment record",
-      );
-    }
-
-    const verifyTrustedApiOwnership = async (): Promise<ReconcileAuthorization> => {
-      if (input.account === undefined) {
-        throw new BrokerRefusal(
-          "unauthorized_principal",
-          "Authenticated account session is required to reconcile this payment",
-        );
-      }
-      // Enforce trusted API origin so callers cannot point reconciliation at an attacker server.
-      const configuredTrustedBase =
-        this.config.trustedApiBaseUrl ??
-        (this.config.apiFactory === undefined
-          ? (process.env.TRUSTY_SQUIRE_API_URL?.trim() || DEFAULT_TRUSTED_API_BASE_URL)
-          : undefined);
-      if (configuredTrustedBase !== undefined) {
-        const expectedOrigin = safeOriginFromUrl(configuredTrustedBase);
-        const suppliedOrigin = safeOriginFromUrl(input.account.apiBaseUrl);
-        if (expectedOrigin === null || suppliedOrigin !== expectedOrigin) {
-          throw new BrokerRefusal(
-            "unauthorized_principal",
-            "Account API endpoint does not match trusted broker API origin",
-          );
-        }
-      }
-      const api = this.apiFor(principal, input.account);
-      if (api === null) {
-        throw new BrokerRefusal(
-          "unauthorized_principal",
-          "Authenticated API client is required to verify payment ownership",
-        );
-      }
-      let remoteApproval;
-      try {
-        remoteApproval = await api.getPaymentApproval(candidate.approvalId, "immediate");
-      } catch {
-        throw new BrokerRefusal(
-          "unauthorized_principal",
-          "Caller could not prove account ownership of this payment approval",
-        );
-      }
-      if (
-        remoteApproval.id !== candidate.approvalId ||
-        remoteApproval.checkout_origin !== candidate.topOrigin
-      ) {
-        throw new BrokerRefusal(
-          "unauthorized_principal",
-          "API payment approval metadata does not match this checkout record",
-        );
-      }
-      if (candidate.accountId !== null) {
-        const expectedBinding = paymentAccountBindingForId(candidate.accountId);
-        if (remoteApproval.account_binding !== expectedBinding) {
-          throw new BrokerRefusal(
-            "unauthorized_principal",
-            "Authenticated account does not own this payment record",
-          );
-        }
-        return { kind: "verified_account", accountId: candidate.accountId };
-      }
-      return { kind: "verified_account", accountId: input.account.accountId };
-    };
-
-    const verifyOperatorToken = (): boolean => {
-      const expected = this.config.operatorReconcileToken;
-      const supplied = input.operatorToken;
-      if (
-        typeof expected !== "string" ||
-        expected.length === 0 ||
-        typeof supplied !== "string" ||
-        supplied.length === 0
-      ) {
-        return false;
-      }
-      const a = Buffer.from(supplied, "utf8");
-      const b = Buffer.from(expected, "utf8");
-      return a.byteLength === b.byteLength && timingSafeEqual(a, b);
-    };
-
-    let authorization: ReconcileAuthorization;
-    if (candidate.accountId !== null) {
-      // Account-scoped records ALWAYS require cryptographically verified API account ownership.
-      authorization = await verifyTrustedApiOwnership();
-    } else if (input.operatorToken !== undefined) {
-      if (!verifyOperatorToken()) {
-        throw new BrokerRefusal(
-          "unauthorized_principal",
-          "Invalid or unauthorized operator reconciliation token",
-        );
-      }
-      authorization = { kind: "verified_operator" };
-    } else if (input.account !== undefined) {
-      // Pre-migration record without an operator token still requires verified API approval ownership.
-      authorization = await verifyTrustedApiOwnership();
-    } else {
-      throw new BrokerRefusal(
-        "unauthorized_principal",
-        "Reconciling a pre-migration payment requires verified account ownership or explicit operator authorization",
-      );
-    }
-
-    const outcome = journal.reconcileVerifiedPayment({
-      ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
-      ...(input.submitIntentId !== undefined ? { submitIntentId: input.submitIntentId } : {}),
-      ...(input.topOrigin !== undefined ? { topOrigin: input.topOrigin } : {}),
-      authorization,
-      resolvedStatus: input.status,
-      ...(input.note !== undefined ? { note: input.note } : {}),
-    });
-    if (!outcome.ok) {
-      throw new BrokerRefusal(outcome.code, outcome.message);
-    }
-    return {
-      reconciled: true,
-      approvalId: outcome.record.approvalId,
-      ...(outcome.record.submitIntentId !== null
-        ? { submitIntentId: outcome.record.submitIntentId }
-        : {}),
-      status: input.status,
-      topOrigin: outcome.record.topOrigin,
-      remainingUnresolvedForOrigin: outcome.remainingUnresolvedForOrigin,
-    };
-  }
-
   /** rpc: versioned broker RPC routed to a session's `ReplBrokerBridge` (or sessionless vault RPC). */
   async rpc(
     principal: BrokerPrincipal,
@@ -1411,9 +1113,6 @@ export class OperatorBroker implements BrokerTransportPort {
     }
     const input = parsed.data;
     if (input.sessionId === undefined) {
-      if (!SESSIONLESS_VAULT_RPC_METHODS.has(input.method)) {
-        throw new BrokerRefusal("stale_lease", "Session does not name an owned live REPL session");
-      }
       const api = this.apiFor(principal, input.account);
       if (input.account !== undefined) {
         setServingAccountId(input.account.accountId);
@@ -1801,77 +1500,45 @@ export class OperatorBroker implements BrokerTransportPort {
         const journal = this.authority.ceremonyJournal;
         const bridgeEntry = this.replBridges.get(input.sessionId);
         const callerAccountId = input.account?.accountId ?? bridgeEntry?.getAccountId() ?? null;
-        const checkoutOrigin = (await bridgeEntry?.getTopOrigin()) ?? null;
         const requestedApprovalId =
           typeof args.approval_id === "string" ? args.approval_id : undefined;
 
+        // Scope WAL downgrade protection strictly to the same payment approval so
+        // unrelated orders on the same site are never blocked.
         const exactRecord =
           requestedApprovalId !== undefined ? journal.getApproval(requestedApprovalId) : null;
-        if (exactRecord !== null && (exactRecord.accountId ?? null) !== callerAccountId) {
-          throw new BrokerRefusal(
-            "unauthorized_principal",
-            "Approval does not belong to the calling account",
-          );
-        }
-
-        const blockingScope =
-          checkoutOrigin !== null
-            ? journal.findBlockingUnresolvedForScope({
-                kind: "payment",
-                accountId: callerAccountId,
-                topOrigin: checkoutOrigin,
-              })
-            : null;
-
-        const exactNonPending =
-          exactRecord !== null && exactRecord.kind === "payment" && exactRecord.status !== "pending"
-            ? exactRecord
-            : null;
-
-        if (exactNonPending === null && blockingScope?.kind === "legacy_unscoped") {
-          return {
-            result: {
-              status: "outcome_unknown",
-              code: "outcome_unknown",
-              reconciliationRequired: true,
-              topOrigin: blockingScope.topOrigin,
-              message:
-                "An unresolved pre-migration payment exists for this checkout; reconcile before retrying",
-            },
-          };
-        }
-
-        const matched =
-          exactNonPending ?? (blockingScope?.kind === "scoped" ? blockingScope.record : null);
-
-        if (matched !== null && matched.kind === "payment" && matched.status !== "pending") {
+        if (exactRecord !== null && exactRecord.kind === "payment" && exactRecord.status !== "pending") {
+          if (exactRecord.accountId !== null && exactRecord.accountId !== callerAccountId) {
+            throw new BrokerRefusal(
+              "unauthorized_principal",
+              "Approval does not belong to the calling account",
+            );
+          }
           const isUnknown =
-            matched.status === "outcome_unknown" ||
-            matched.status === "consumed" ||
-            matched.status === "dispatched";
+            exactRecord.status === "outcome_unknown" ||
+            exactRecord.status === "consumed" ||
+            exactRecord.status === "dispatched";
           if (isUnknown) {
             return {
               result: {
                 status: "outcome_unknown",
                 code: "outcome_unknown",
                 reconciliationRequired: true,
-                approval_id: matched.approvalId,
-                approvalId: matched.approvalId,
-                ...(matched.submitIntentId !== null
-                  ? { submitIntentId: matched.submitIntentId }
+                approval_id: exactRecord.approvalId,
+                approvalId: exactRecord.approvalId,
+                ...(exactRecord.submitIntentId !== null
+                  ? { submitIntentId: exactRecord.submitIntentId }
                   : {}),
-                dispatchCount: matched.dispatchCount,
-                topOrigin: matched.topOrigin,
-                message: `Payment ${matched.approvalId} is ${matched.status} in durable WAL (dispatchCount=${matched.dispatchCount}); reconcile before retrying`,
+                dispatchCount: exactRecord.dispatchCount,
+                topOrigin: exactRecord.topOrigin,
+                message: `Payment ${exactRecord.approvalId} is ${exactRecord.status} in durable WAL (dispatchCount=${exactRecord.dispatchCount}); reconcile before retrying`,
               },
             };
           }
-          if (requestedApprovalId !== undefined) {
-            throw new BrokerRefusal(
-              "duplicate_submit_blocked",
-              `Payment approval ${matched.approvalId} was already finalized (${matched.status}, dispatchCount=${matched.dispatchCount})`,
-            );
-          }
+          throw new BrokerRefusal(
+            "duplicate_submit_blocked",
+            `Payment approval ${exactRecord.approvalId} was already finalized (${exactRecord.status}, dispatchCount=${exactRecord.dispatchCount})`,
+          );
         }
       }
       const result = await this.authority.invoke(

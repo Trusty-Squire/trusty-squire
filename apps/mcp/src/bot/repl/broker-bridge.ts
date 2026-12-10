@@ -74,258 +74,6 @@ export interface VaultSignedCheckoutTerms {
   readonly mandateId?: string;
 }
 
-export interface ObservedCheckoutAmount {
-  readonly amountCents: number;
-  readonly currency: string | null;
-  readonly symbol: string | null;
-  readonly raw: string;
-}
-
-export interface ObservedCheckoutSnapshot {
-  readonly url: string;
-  readonly origin: string;
-  readonly strictTotalAmounts: readonly ObservedCheckoutAmount[];
-  readonly allAmounts: readonly ObservedCheckoutAmount[];
-  readonly textLower: string;
-}
-
-const ZERO_DECIMAL_CURRENCIES = new Set([
-  "BIF",
-  "CLP",
-  "DJF",
-  "GNF",
-  "JPY",
-  "KMF",
-  "KRW",
-  "MGA",
-  "PYG",
-  "RWF",
-  "UGX",
-  "VND",
-  "VUV",
-  "XAF",
-  "XOF",
-  "XPF",
-]);
-
-const DOLLAR_CURRENCIES = new Set([
-  "USD",
-  "CAD",
-  "AUD",
-  "NZD",
-  "SGD",
-  "HKD",
-  "MXN",
-  "TWD",
-  "CLP",
-  "COP",
-  "ARS",
-]);
-
-const CHECKOUT_OBSERVE_EXPRESSION = `(() => {
-  const totalTexts = [];
-  const seen = new Set();
-  const excludedMeta = /(?:sub[-_]?total|discount|promo|saving|original|tax|shipping|delivery|item|unit)/i;
-  const nodes = document.querySelectorAll(
-    '[id*="total" i], [class*="total" i], [data-testid*="total" i], [aria-label*="total" i], [id*="amount-due" i], [id*="amount_due" i], [data-testid*="amount-due" i], [data-testid*="amount_due" i], [id*="payable" i], [data-testid*="payable" i]'
-  );
-  for (const el of nodes) {
-    const meta = [
-      el.id || "",
-      typeof el.className === "string" ? el.className : "",
-      el.getAttribute("data-testid") || "",
-      el.getAttribute("aria-label") || "",
-    ].join(" ");
-    if (excludedMeta.test(meta)) continue;
-    const text = (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim();
-    if (text.length > 0 && text.length <= 160 && !seen.has(text)) {
-      seen.add(text);
-      totalTexts.push(text);
-    }
-  }
-  const bodyText = (document.body ? (document.body.innerText || document.body.textContent || "") : "").slice(0, 16000);
-  return {
-    title: typeof document.title === "string" ? document.title : "",
-    totalTexts,
-    bodyText,
-  };
-})()`;
-
-function parseNumericAmountToMinorUnits(rawNumber: string, currencyHint: string): number | null {
-  const compact = rawNumber.replace(/\s+/g, "");
-  if (compact.length === 0) return null;
-  let normalized = compact;
-  const hasComma = normalized.includes(",");
-  const hasDot = normalized.includes(".");
-  if (hasComma && hasDot) {
-    if (normalized.lastIndexOf(",") > normalized.lastIndexOf(".")) {
-      // European format: 1.234,56
-      normalized = normalized.replace(/\./g, "").replace(",", ".");
-    } else {
-      // US/UK format: 1,234.56
-      normalized = normalized.replace(/,/g, "");
-    }
-  } else if (hasComma) {
-    const parts = normalized.split(",");
-    const last = parts[parts.length - 1] ?? "";
-    if (parts.length === 2 && last.length === 2) {
-      normalized = `${parts[0]}.${last}`;
-    } else {
-      normalized = normalized.replace(/,/g, "");
-    }
-  }
-  const value = Number(normalized);
-  if (!Number.isFinite(value) || value < 0) return null;
-  const zeroDecimal = ZERO_DECIMAL_CURRENCIES.has(currencyHint.toUpperCase());
-  return zeroDecimal ? Math.round(value) : Math.round(value * 100);
-}
-
-function currencyFromSymbol(sym: string): { currency: string | null; symbol: string } {
-  const upper = sym.toUpperCase();
-  if (upper === "US$") return { currency: "USD", symbol: "$" };
-  if (upper === "CA$") return { currency: "CAD", symbol: "$" };
-  if (upper === "A$") return { currency: "AUD", symbol: "$" };
-  if (upper === "NZ$") return { currency: "NZD", symbol: "$" };
-  if (upper === "HK$") return { currency: "HKD", symbol: "$" };
-  if (upper === "S$") return { currency: "SGD", symbol: "$" };
-  if (sym === "€") return { currency: "EUR", symbol: "€" };
-  if (sym === "£") return { currency: "GBP", symbol: "£" };
-  if (sym === "¥") return { currency: "JPY", symbol: "¥" };
-  if (sym === "₩") return { currency: "KRW", symbol: "₩" };
-  return { currency: null, symbol: "$" };
-}
-
-export function parseObservedMonetaryAmounts(
-  text: string,
-  targetCurrency: string,
-): ObservedCheckoutAmount[] {
-  const results: ObservedCheckoutAmount[] = [];
-  const seen = new Set<string>();
-  const add = (entry: ObservedCheckoutAmount): void => {
-    const key = `${entry.amountCents}:${entry.currency ?? ""}:${entry.symbol ?? ""}:${entry.raw}`;
-    if (!seen.has(key)) {
-      seen.add(key);
-      results.push(entry);
-    }
-  };
-  const symbolRe =
-    /(US\$|CA\$|A\$|NZ\$|HK\$|S\$|[$€£¥₩])\s*([0-9][0-9.,\s]*[0-9]|[0-9])(?:\s*(USD|EUR|GBP|CAD|AUD|NZD|JPY|KRW|CHF|SGD|HKD|MXN|INR|BRL))?/gi;
-  let match: RegExpExecArray | null;
-  while ((match = symbolRe.exec(text)) !== null) {
-    const { currency: symCurrency, symbol } = currencyFromSymbol(match[1]!);
-    const trailingIso = match[3] ? match[3].toUpperCase() : null;
-    const resolvedCurrency = trailingIso ?? symCurrency;
-    const cents = parseNumericAmountToMinorUnits(match[2]!, resolvedCurrency ?? targetCurrency);
-    if (cents !== null) {
-      add({ amountCents: cents, currency: resolvedCurrency, symbol, raw: match[0] });
-    }
-  }
-  const isoPrefixRe =
-    /\b(USD|EUR|GBP|CAD|AUD|NZD|JPY|KRW|CHF|SGD|HKD|MXN|INR|BRL)\s*([0-9][0-9.,]*[0-9]|[0-9])\b/gi;
-  while ((match = isoPrefixRe.exec(text)) !== null) {
-    const iso = match[1]!.toUpperCase();
-    const cents = parseNumericAmountToMinorUnits(match[2]!, iso);
-    if (cents !== null) {
-      add({ amountCents: cents, currency: iso, symbol: null, raw: match[0] });
-    }
-  }
-  const isoSuffixRe =
-    /\b([0-9][0-9.,]*[0-9]|[0-9])\s*(USD|EUR|GBP|CAD|AUD|NZD|JPY|KRW|CHF|SGD|HKD|MXN|INR|BRL)\b/gi;
-  while ((match = isoSuffixRe.exec(text)) !== null) {
-    const iso = match[2]!.toUpperCase();
-    const cents = parseNumericAmountToMinorUnits(match[1]!, iso);
-    if (cents !== null) {
-      add({ amountCents: cents, currency: iso, symbol: null, raw: match[0] });
-    }
-  }
-  return results;
-}
-
-function observedAmountMatchesSignedTerms(
-  observed: ObservedCheckoutAmount,
-  signed: VaultSignedCheckoutTerms,
-): boolean {
-  if (observed.amountCents !== signed.amountCents) return false;
-  const expectedCurrency = signed.currency.toUpperCase();
-  if (observed.currency !== null) {
-    if (observed.currency === "JPY" && expectedCurrency === "CNY" && observed.symbol === "¥") {
-      return true;
-    }
-    return observed.currency === expectedCurrency;
-  }
-  if (observed.symbol === "$") {
-    return DOLLAR_CURRENCIES.has(expectedCurrency);
-  }
-  return true;
-}
-
-function normalizeCheckoutUrlForComparison(rawUrl: string): string {
-  try {
-    const parsed = new URL(rawUrl);
-    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
-  } catch {
-    return rawUrl;
-  }
-}
-
-function assertLiveCheckoutMatchesSignedTerms(
-  signed: VaultSignedCheckoutTerms,
-  grantSnapshot: ObservedCheckoutSnapshot | null,
-  liveSnapshot: ObservedCheckoutSnapshot | null,
-): void {
-  if (liveSnapshot === null) {
-    throw new BrokerRefusal(
-      "checkout_terms_mismatch",
-      `Unable to observe live checkout terms before card release (expected ${signed.amountCents} ${signed.currency})`,
-    );
-  }
-  if (liveSnapshot.origin !== signed.origin) {
-    throw new BrokerRefusal(
-      "checkout_terms_mismatch",
-      `Live checkout origin changed after approval (expected ${signed.origin}, got ${liveSnapshot.origin})`,
-    );
-  }
-  if (
-    grantSnapshot !== null &&
-    normalizeCheckoutUrlForComparison(liveSnapshot.url) !==
-      normalizeCheckoutUrlForComparison(grantSnapshot.url)
-  ) {
-    throw new BrokerRefusal(
-      "checkout_terms_mismatch",
-      `Live checkout URL changed after approval (expected ${grantSnapshot.url}, got ${liveSnapshot.url})`,
-    );
-  }
-  // Require an unambiguous broker-observed payable order total and currency.
-  // Never fall back to unrelated prices elsewhere on the page.
-  if (liveSnapshot.strictTotalAmounts.length === 0) {
-    throw new BrokerRefusal(
-      "checkout_terms_mismatch",
-      `Unable to verify an unambiguous live payable order total and currency before card release (expected ${signed.amountCents} ${signed.currency})`,
-    );
-  }
-  const matches = (amt: ObservedCheckoutAmount) => observedAmountMatchesSignedTerms(amt, signed);
-  const conflicting = liveSnapshot.strictTotalAmounts.find((amt) => !matches(amt));
-  if (conflicting !== undefined || !liveSnapshot.strictTotalAmounts.some(matches)) {
-    const sample = conflicting ?? liveSnapshot.strictTotalAmounts[0]!;
-    throw new BrokerRefusal(
-      "checkout_terms_mismatch",
-      `Live checkout total (${sample.raw} -> ${sample.amountCents} ${sample.currency ?? sample.symbol ?? ""}) does not match approved terms (${signed.amountCents} ${signed.currency})`,
-    );
-  }
-  const merchantLower = signed.merchant.trim().toLowerCase();
-  if (
-    merchantLower.length > 0 &&
-    grantSnapshot !== null &&
-    grantSnapshot.textLower.includes(merchantLower) &&
-    !liveSnapshot.textLower.includes(merchantLower)
-  ) {
-    throw new BrokerRefusal(
-      "checkout_terms_mismatch",
-      `Live checkout merchant changed after approval (expected ${signed.merchant})`,
-    );
-  }
-}
-
 export interface VaultApprovalRequest {
   readonly approvalId: string;
   readonly explicitApprovalId?: boolean;
@@ -352,14 +100,6 @@ export interface VaultApprovalDecision {
   readonly message?: string;
 }
 
-export interface LiveCheckoutVerificationContext {
-  readonly topOrigin: string;
-  readonly currentUrl?: string;
-  readonly amountCents?: number;
-  readonly currency?: string;
-  readonly merchant?: string;
-}
-
 /**
  * Broker-side vault provider. Secret resolution and approval authorization run
  * ONLY inside the privileged broker process and never cross the REPL IPC bridge.
@@ -372,11 +112,7 @@ export interface ReplVaultProvider {
     sourceId: string | undefined,
     topOrigin: string,
   ): Promise<{ code: string } | null>;
-  resolveCardSecret(
-    cardId: string,
-    approvalId: string,
-    liveCheckout?: LiveCheckoutVerificationContext,
-  ): Promise<VaultCardSecret | null>;
+  resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(params: {
     name: string;
@@ -387,7 +123,7 @@ export interface ReplVaultProvider {
   fetch?(params: {
     credentialId: string;
     url: string;
-    method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+    method?: string;
     headers?: Record<string, string>;
     body?: string;
   }): Promise<{
@@ -698,7 +434,14 @@ const vaultFetchSchema = z
   .object({
     credentialId: z.string().min(1),
     url: z.string().url(),
-    method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).optional(),
+    method: z
+      .string()
+      .trim()
+      .min(1)
+      .max(16)
+      .regex(/^[A-Za-z]+$/)
+      .transform((m) => m.toUpperCase())
+      .optional(),
     headers: z.record(z.string()).optional(),
     body: z.string().optional(),
   })
@@ -964,13 +707,6 @@ export class ReplBrokerBridge {
   private readonly getAccountIdFn: () => string | null;
   private readonly inFlightApprovals = new Map<string, BrokerRpcMethod>();
   private readonly disconnectedApprovals = new Set<string>();
-  private readonly signedCheckoutTerms = new Map<
-    string,
-    {
-      readonly terms: VaultSignedCheckoutTerms;
-      readonly grantSnapshot: ObservedCheckoutSnapshot | null;
-    }
-  >();
   private readonly receipts: BrokerCallReceipt[] = [];
   private bridgeAbort = new AbortController();
   private closed = false;
@@ -1042,7 +778,6 @@ export class ReplBrokerBridge {
 
   close(reason = "session_closed"): BrokerCallReceipt[] {
     this.closed = true;
-    this.signedCheckoutTerms.clear();
     return this.onWorkerDisconnect(reason);
   }
 
@@ -1055,99 +790,6 @@ export class ReplBrokerBridge {
       if (reason instanceof BrokerRefusal) throw reason;
       throw new BrokerRefusal("cancelled", "Operation fenced by disconnect or cancellation");
     }
-  }
-
-  private async observeLiveCheckoutSnapshot(
-    handle: PageHandle,
-    livePage: OpaquePageInfo,
-    targetCurrency: string,
-  ): Promise<ObservedCheckoutSnapshot | null> {
-    const rawFrames: Array<{ title: string; totalTexts: string[]; bodyText: string }> = [];
-    const extractObservation = (
-      val: unknown,
-    ): { title: string; totalTexts: string[]; bodyText: string } | null => {
-      if (val === null || typeof val !== "object" || Array.isArray(val)) return null;
-      const rec = val as Record<string, unknown>;
-      if (typeof rec.bodyText !== "string" || !Array.isArray(rec.totalTexts)) return null;
-      return {
-        title: typeof rec.title === "string" ? rec.title : "",
-        totalTexts: rec.totalTexts.filter((t): t is string => typeof t === "string"),
-        bodyText: rec.bodyText,
-      };
-    };
-    if (this.driver.readSameOriginCheckoutDom !== undefined) {
-      const entries = await this.driver.readSameOriginCheckoutDom(
-        handle,
-        CHECKOUT_OBSERVE_EXPRESSION,
-      );
-      for (const entry of entries) {
-        if (entry.frameOrigin !== livePage.origin) continue;
-        const parsed = extractObservation(entry.value);
-        if (parsed !== null) rawFrames.push(parsed);
-      }
-    } else {
-      try {
-        const mainRaw = await this.driver.evaluate(handle, CHECKOUT_OBSERVE_EXPRESSION);
-        const parsedMain = extractObservation(mainRaw);
-        if (parsedMain !== null) rawFrames.push(parsedMain);
-      } catch {
-        // Synthetic drivers without DOM evaluate fall through cleanly.
-      }
-      try {
-        const frames = await this.driver.listFrames(handle);
-        for (const frame of frames) {
-          // Strictly same-origin child frames ONLY — never evaluate cross-origin frames!
-          if (frame.framePath === "main" || frame.frameOrigin !== livePage.origin) continue;
-          try {
-            const frameRaw = await this.driver.evaluateInFrame(
-              handle,
-              frame,
-              CHECKOUT_OBSERVE_EXPRESSION,
-            );
-            const parsedFrame = extractObservation(frameRaw);
-            if (parsedFrame !== null) rawFrames.push(parsedFrame);
-          } catch {
-            // Skip detached or non-evaluable same-origin helper frames.
-          }
-        }
-      } catch {
-        // Ignore frame-listing errors on synthetic drivers.
-      }
-    }
-    if (rawFrames.length === 0) return null;
-
-    const strictTotalAmounts: ObservedCheckoutAmount[] = [];
-    const allAmounts: ObservedCheckoutAmount[] = [];
-    const textChunks: string[] = [];
-    for (const obs of rawFrames) {
-      if (obs.title.length > 0) textChunks.push(obs.title);
-      if (obs.bodyText.length > 0) textChunks.push(obs.bodyText);
-      for (const totalText of obs.totalTexts) {
-        const parsed = parseObservedMonetaryAmounts(totalText, targetCurrency);
-        strictTotalAmounts.push(...parsed);
-        allAmounts.push(...parsed);
-      }
-      for (const line of obs.bodyText.split(/\r?\n/)) {
-        if (
-          /\b(?:grand\s+total|order\s+total|checkout\s+total|total\s+due|amount\s+due|total\s+payable|total)\b/i.test(
-            line,
-          ) &&
-          !/\b(?:sub[-_\s]?total|discount|promo|saving|original|tax|shipping|delivery|item)\b/i.test(
-            line,
-          )
-        ) {
-          strictTotalAmounts.push(...parseObservedMonetaryAmounts(line, targetCurrency));
-        }
-      }
-      allAmounts.push(...parseObservedMonetaryAmounts(obs.bodyText, targetCurrency));
-    }
-    return {
-      url: livePage.url,
-      origin: livePage.origin,
-      strictTotalAmounts,
-      allAmounts,
-      textLower: textChunks.join("\n").toLowerCase(),
-    };
   }
 
   private async resolveAndBindPage(scoped: {
@@ -2167,16 +1809,11 @@ export class ReplBrokerBridge {
           const currentAccountId = this.currentAccountId();
           const existingByIntent = this.journal.getBySubmitIntent(parsed.submitIntentId);
           const existingByApproval = this.journal.getApproval(parsed.approvalId);
-          const blockingScope = this.journal.findBlockingUnresolvedForScope({
-            kind: "payment",
-            accountId: currentAccountId,
-            topOrigin: parsed.topOrigin,
-          });
 
-          // Non-pending exact matches block immediately; otherwise an unresolved payment
-          // on the same (accountId, topOrigin) — or a pre-migration NULL-account row on
-          // the same checkout origin — blocks EVEN IF `parsed.approvalId` is newly pending.
-          const exactBlocking =
+          // Scope duplicate-submit protection strictly to the same payment submit
+          // (same submitIntentId or same approvalId) so unrelated orders on the
+          // same site are never blocked.
+          const blockingRecord =
             (existingByIntent !== null && existingByIntent.status !== "pending"
               ? existingByIntent
               : null) ??
@@ -2184,28 +1821,9 @@ export class ReplBrokerBridge {
               ? existingByApproval
               : null);
 
-          if (exactBlocking === null && blockingScope?.kind === "legacy_unscoped") {
-            receiptApprovalId = parsed.approvalId;
-            receiptSubmitIntentId = parsed.submitIntentId;
-            receiptReconciliationRequired = true;
-            const message =
-              "An unresolved pre-migration payment exists for this checkout; reconcile before retrying";
-            const receipt = recordReceipt("outcome_unknown", {
-              code: "outcome_unknown",
-              message,
-            });
-            return {
-              ok: false,
-              error: { code: "outcome_unknown", message },
-              receipt,
-            };
-          }
-
-          const blockingRecord =
-            exactBlocking ?? (blockingScope?.kind === "scoped" ? blockingScope.record : null);
-
           if (blockingRecord !== null) {
-            const sameAccount = (blockingRecord.accountId ?? null) === currentAccountId;
+            const sameAccount =
+              blockingRecord.accountId === null || blockingRecord.accountId === currentAccountId;
             if (!sameAccount) {
               throw new BrokerRefusal(
                 "duplicate_submit_blocked",
@@ -2347,101 +1965,22 @@ export class ReplBrokerBridge {
             },
             async () => {
               this.assertNotFenced(callSignal);
-              // Recheck checkout-wide unresolved payments inside the exclusive
-              // ceremony BEFORE releasing any card secret so concurrent approvals
-              // racing on the same checkout fail closed without filling card fields.
-              const inCeremonyBlock = this.journal!.findBlockingUnresolvedForScope({
+              // Re-verify the exact approval/submit intent inside the exclusive ceremony
+              // before resolving card secrets so concurrent retries of the same submit fail closed.
+              const inCeremonyCheck = this.journal!.verifyPendingApproval({
+                approvalId: parsed.approvalId,
                 kind: "payment",
-                accountId: currentAccountId,
-                topOrigin: pageInfo.origin,
-                excludeApprovalId: parsed.approvalId,
+                submitIntentId: parsed.submitIntentId,
+                binding: approvalBinding,
               });
-              if (inCeremonyBlock !== null) {
-                receiptReconciliationRequired = true;
-                if (inCeremonyBlock.kind === "scoped") {
-                  receiptApprovalId = inCeremonyBlock.record.approvalId;
-                  if (inCeremonyBlock.record.submitIntentId !== null) {
-                    receiptSubmitIntentId = inCeremonyBlock.record.submitIntentId;
-                  }
-                  receiptDispatchCount = inCeremonyBlock.record.dispatchCount;
-                  throw new BrokerRefusal(
-                    "outcome_unknown",
-                    `Payment ${inCeremonyBlock.record.approvalId} is ${inCeremonyBlock.record.status} (dispatchCount=${inCeremonyBlock.record.dispatchCount}); reconcile before retrying`,
-                  );
-                }
-                throw new BrokerRefusal(
-                  "outcome_unknown",
-                  "An unresolved pre-migration payment exists for this checkout; reconcile before retrying",
-                );
+              if (!inCeremonyCheck.ok) {
+                receiptDispatchCount = inCeremonyCheck.record?.dispatchCount ?? 0;
+                receiptReconciliationRequired = inCeremonyCheck.reason === "outcome_unknown";
+                throw new BrokerRefusal(inCeremonyCheck.reason, inCeremonyCheck.message);
               }
-              const { livePage: verifiedLivePage } = await this.resolveLiveRecipientFrame(
-                handle,
-                recipient,
-              );
+              await this.resolveLiveRecipientFrame(handle, recipient);
               this.assertNotFenced(callSignal);
-              const signedEntry = this.signedCheckoutTerms.get(parsed.approvalId);
-              if (signedEntry !== undefined) {
-                const signedTerms = signedEntry.terms;
-                if (signedTerms.cardId !== parsed.cardId) {
-                  throw new BrokerRefusal(
-                    "checkout_terms_mismatch",
-                    `Approved card ${signedTerms.cardId} does not match requested card ${parsed.cardId}`,
-                  );
-                }
-                if (verifiedLivePage.origin !== signedTerms.origin) {
-                  throw new BrokerRefusal(
-                    "checkout_terms_mismatch",
-                    `Live checkout origin changed after approval (expected ${signedTerms.origin}, got ${verifiedLivePage.origin})`,
-                  );
-                }
-                if (
-                  parsed.amountCents !== undefined &&
-                  parsed.amountCents !== signedTerms.amountCents
-                ) {
-                  throw new BrokerRefusal(
-                    "checkout_terms_mismatch",
-                    `Checkout amount changed after approval (approved ${signedTerms.amountCents}, got ${parsed.amountCents})`,
-                  );
-                }
-                if (
-                  parsed.currency !== undefined &&
-                  parsed.currency.toUpperCase() !== signedTerms.currency.toUpperCase()
-                ) {
-                  throw new BrokerRefusal(
-                    "checkout_terms_mismatch",
-                    `Checkout currency changed after approval (approved ${signedTerms.currency}, got ${parsed.currency})`,
-                  );
-                }
-                if (
-                  parsed.merchant !== undefined &&
-                  parsed.merchant.trim().toLowerCase() !== signedTerms.merchant.trim().toLowerCase()
-                ) {
-                  throw new BrokerRefusal(
-                    "checkout_terms_mismatch",
-                    `Checkout merchant changed after approval (approved ${signedTerms.merchant}, got ${parsed.merchant})`,
-                  );
-                }
-                // Verify signed checkout terms directly against broker-observed live checkout DOM
-                // (main frame + same-origin frames only) BEFORE releasing card secrets or filling fields.
-                const liveSnapshot = await this.observeLiveCheckoutSnapshot(
-                  handle,
-                  verifiedLivePage,
-                  signedTerms.currency,
-                );
-                this.assertNotFenced(callSignal);
-                assertLiveCheckoutMatchesSignedTerms(
-                  signedTerms,
-                  signedEntry.grantSnapshot,
-                  liveSnapshot,
-                );
-              }
-              const card = await this.vault.resolveCardSecret(parsed.cardId, parsed.approvalId, {
-                topOrigin: verifiedLivePage.origin,
-                currentUrl: verifiedLivePage.url,
-                ...(parsed.amountCents !== undefined ? { amountCents: parsed.amountCents } : {}),
-                ...(parsed.currency !== undefined ? { currency: parsed.currency } : {}),
-                ...(parsed.merchant !== undefined ? { merchant: parsed.merchant } : {}),
-              });
+              const card = await this.vault.resolveCardSecret(parsed.cardId, parsed.approvalId);
               this.assertNotFenced(callSignal);
               if (card === null) {
                 throw new BrokerRefusal(
@@ -2493,7 +2032,7 @@ export class ReplBrokerBridge {
                 },
               });
               if (!consumed.ok) {
-                if (consumed.record !== null && !consumed.legacyUnscoped) {
+                if (consumed.record !== null) {
                   receiptApprovalId = consumed.record.approvalId;
                   if (consumed.record.submitIntentId !== null) {
                     receiptSubmitIntentId = consumed.record.submitIntentId;
@@ -2503,7 +2042,6 @@ export class ReplBrokerBridge {
                 receiptReconciliationRequired = consumed.reason === "outcome_unknown";
                 throw new BrokerRefusal(consumed.reason, consumed.message);
               }
-              this.signedCheckoutTerms.delete(parsed.approvalId);
               receiptDispatchCount = consumed.record.dispatchCount;
               this.inFlightApprovals.set(parsed.approvalId, "vault.pay");
 
@@ -2657,7 +2195,7 @@ export class ReplBrokerBridge {
 
         case "vault.grant": {
           const parsed = vaultGrantSchema.parse(rawParams);
-          const { pageInfo: grantPageInfo, handle } = await this.resolveAndBindPage(parsed);
+          const { handle } = await this.resolveAndBindPage(parsed);
           this.assertNotFenced(callSignal);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
@@ -2698,14 +2236,19 @@ export class ReplBrokerBridge {
             if (decision.pending === true) {
               const pendingId = decision.approvalId ?? requestedApprovalId;
               receiptApprovalId = pendingId;
-              result = {
+              const pendingResult = {
                 approved: false,
                 status: "approval_pending",
                 approvalId: pendingId,
                 ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
                 ...(decision.message !== undefined ? { message: decision.message } : {}),
               };
-              break;
+              const scrubbedPending = this.authority.ceremonyGate.scrubValue(pendingResult);
+              const receipt = recordReceipt("ok", {
+                code: "approval_pending",
+                ...(decision.message !== undefined ? { message: decision.message } : {}),
+              });
+              return { ok: true, result: scrubbedPending, receipt };
             }
             throw new BrokerRefusal(
               decision.code ?? "approval_denied",
@@ -2714,18 +2257,6 @@ export class ReplBrokerBridge {
           }
           const approvalId = decision.approvalId ?? requestedApprovalId;
           receiptApprovalId = approvalId;
-          if (decision.checkoutTerms !== undefined) {
-            const grantSnapshot = await this.observeLiveCheckoutSnapshot(
-              handle,
-              grantPageInfo,
-              decision.checkoutTerms.currency,
-            );
-            this.assertNotFenced(callSignal);
-            this.signedCheckoutTerms.set(approvalId, {
-              terms: decision.checkoutTerms,
-              grantSnapshot,
-            });
-          }
           const detailWithTerms =
             decision.checkoutTerms !== undefined
               ? { ...(parsed.detail ?? {}), signedCheckoutTerms: decision.checkoutTerms }
@@ -2778,7 +2309,6 @@ export class ReplBrokerBridge {
             this.principal,
             parsed.reason ?? "revoked_by_owner",
           );
-          this.signedCheckoutTerms.delete(parsed.approvalId);
           result = { revoked: true, approvalId: parsed.approvalId };
           break;
         }
