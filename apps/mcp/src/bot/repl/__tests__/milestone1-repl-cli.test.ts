@@ -85,6 +85,20 @@ function makeProxyBackedMockApi(): ApiClient {
       ],
     }),
     listPaymentCards: vi.fn().mockResolvedValue([]),
+    createCredentialFetchApproval: vi.fn().mockResolvedValue({
+      approval_id: "appr_reveal_m1",
+      approval_url: "https://app.trustysquire.invalid/approve/appr_reveal_m1",
+      status: "pending",
+    }),
+    getCredentialFetchApproval: vi.fn().mockResolvedValue({
+      approval_id: "appr_reveal_m1",
+      approval_url: "https://app.trustysquire.invalid/approve/appr_reveal_m1",
+      status: "consumed",
+      fields: {
+        api_key: "sk-revealed-single-field",
+        other_field: "do-not-leak-sibling-field",
+      },
+    }),
     useCredential: vi.fn().mockImplementation(
       async (input: {
         http: { method: string; url: string; headers?: Record<string, string>; body?: string };
@@ -1179,8 +1193,8 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       expect(fetchOk.stderr).not.toContain(SYNTHETIC_SECRET);
     }
 
-    // 3b. `mcp fetch` accepts HEAD and OPTIONS (no 5-method allowlist restricting valid HTTP methods).
-    for (const extraMethod of ["HEAD", "OPTIONS"] as const) {
+    // 3b. `mcp fetch` accepts HEAD, OPTIONS, and RFC 7230 method tokens with punctuation (no allowlist).
+    for (const extraMethod of ["HEAD", "OPTIONS", "M-SEARCH"] as const) {
       const res = await captureCli([
         "fetch",
         "vault://acct_m1/cred_openai",
@@ -1199,6 +1213,61 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       expect(parsed.status).toBe(200);
       expect(res.stdout).not.toContain(SYNTHETIC_SECRET);
     }
+
+    // 3c. `vault.reveal({ ref, field, reason, approvalId? })` matches Engineering Plan v2 §3.3:
+    //     pending returns structured `{ status: "approval_pending", approvalId, approvalUrl }`,
+    //     approved returns ONLY the requested field `{ value, receiptId }` without sibling fields!
+    const revealFlow = await captureCli([
+      "repl",
+      "-e",
+      `
+        const pending = await vault.reveal({
+          ref: "vault://acct_m1/cred_openai",
+          field: "api_key",
+          reason: "test reveal flow",
+        });
+        const revealed = await vault.reveal({
+          ref: "vault://acct_m1/cred_openai",
+          field: "api_key",
+          reason: "test reveal flow",
+          approvalId: pending.approvalId,
+        });
+        let missingFieldCode = null;
+        try {
+          await vault.reveal({
+            ref: "vault://acct_m1/cred_openai",
+            field: "nonexistent",
+            reason: "test missing field",
+            approvalId: pending.approvalId,
+          });
+        } catch (e) {
+          missingFieldCode = e.code;
+        }
+        return { pending, revealed, missingFieldCode };
+      `,
+      "--json",
+      "--socket",
+      sockPath,
+    ]);
+    expect(revealFlow.exitCode, revealFlow.stderr || revealFlow.stdout).toBe(CLI_EXIT_OK);
+    const revealJson = JSON.parse(revealFlow.stdout) as {
+      ok: boolean;
+      value: {
+        pending: { status: string; approvalId: string; approvalUrl: string };
+        revealed: { value: string; receiptId: string };
+        missingFieldCode: string;
+      };
+    };
+    expect(revealJson.ok).toBe(true);
+    expect(revealJson.value.pending).toEqual({
+      status: "approval_pending",
+      approvalId: "appr_reveal_m1",
+      approvalUrl: "https://app.trustysquire.invalid/approve/appr_reveal_m1",
+    });
+    expect(revealJson.value.revealed.value).toBe("sk-revealed-single-field");
+    expect(revealJson.value.revealed.receiptId).toBeTruthy();
+    expect(revealFlow.stdout).not.toContain("do-not-leak-sibling-field");
+    expect(revealJson.value.missingFieldCode).toBe("field_not_found");
 
     // 4. `mcp fetch` SSRF & unapproved host refusals
     const ssrfCases: Array<[string, string]> = [
@@ -1414,11 +1483,13 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       account: acctRace,
     })) as { resumeToken: string };
 
-    // Simulate an ephemeral `--url` exec (closeOnExit=true, explicitClose=false) by spying on `open`:
-    // we test the real `exec --url` flow by stubbing `broker.open` to return `waitSession` via openReplSession!
+    // Simulate an ephemeral `--url` exec (closeOnExit=true, explicitClose=false) across THREE
+    // separate CLI invocations: (1) pending grant keeps session alive, (2) resumed grant approves
+    // and hands off, (3) third CLI process resumes with the carried WAL approval and executes `vault.pay`!
+    const waitDriver = makeSyntheticDriver("https://shop.m1.example");
     const openSpy = vi.spyOn(broker, "open").mockImplementationOnce(async (p) => {
       const id = await broker.openReplSession(p, {
-        driver: makeSyntheticDriver("https://shop.m1.example").driver,
+        driver: waitDriver.driver,
         vault: {
           ...makeSyntheticVault(),
           requestApproval: async (req) => {
@@ -1482,8 +1553,8 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         approvalId: "appr_cli_wait_ephemeral",
       });
 
-      // Follow-up CLI invocation resumes the kept-alive session and completes the approval!
-      const execResumed = await captureCli(
+      // Process 2: resumes kept-alive session, completes approval, and hands off WITHOUT closing!
+      const execApproved = await captureCli(
         [
           "exec",
           "--session",
@@ -1504,6 +1575,64 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
               frameDocGen: 1,
             });
           `,
+          "--json",
+          "--socket",
+          sockPath,
+        ],
+        { guardOverride: makeGuard("acct_race") },
+      );
+      expect(execApproved.exitCode, execApproved.stderr || execApproved.stdout).toBe(CLI_EXIT_OK);
+      const approvedJson = JSON.parse(execApproved.stdout) as {
+        ok: boolean;
+        closed: boolean;
+        resumeToken?: string;
+        value: { approved: boolean; approvalId: string };
+      };
+      expect(approvedJson.ok).toBe(true);
+      expect(approvedJson.closed).toBe(false);
+      expect(approvedJson.resumeToken).toBeTruthy();
+      expect(approvedJson.value).toMatchObject({
+        approved: true,
+        approvalId: "appr_cli_wait_ephemeral",
+      });
+
+      // Process 3: resumes with a brand-new clientId after handoff and executes `vault.pay`
+      // using the carried WAL approval (must NOT fail with `binding_mismatch`)!
+      const execPaid = await captureCli(
+        [
+          "exec",
+          "--session",
+          pendingJson.sessionId,
+          "--resume-token",
+          approvedJson.resumeToken!,
+          "-e",
+          `
+            const pci = {
+              frameId: "frame_pci_1",
+              framePath: "iframe[name=pci]",
+              frameOrigin: "https://pci.m1.example",
+              frameUrl: "https://pci.m1.example/card",
+              frameDocGen: 1,
+            };
+            return await vault.pay({
+              approvalId: "appr_cli_wait_ephemeral",
+              cardId: "card_4242",
+              submitIntentId: "intent_cli_wait_paid",
+              contextId: "ctx_m1",
+              pageId: "page_m1",
+              docGen: 1,
+              topOrigin: "https://shop.m1.example",
+              recipientFrameOrigin: "https://pci.m1.example",
+              frameId: "frame_pci_1",
+              framePath: "iframe[name=pci]",
+              frameDocGen: 1,
+              fields: {
+                panTarget: { kind: "frame", frame: pci, selector: "#pan" },
+                cvvTarget: { kind: "frame", frame: pci, selector: "#cvv" },
+                submitTarget: { kind: "frame", frame: pci, selector: "#pay" },
+              },
+            });
+          `,
           "--close",
           "--json",
           "--socket",
@@ -1511,18 +1640,20 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         ],
         { guardOverride: makeGuard("acct_race") },
       );
-      expect(execResumed.exitCode, execResumed.stderr || execResumed.stdout).toBe(CLI_EXIT_OK);
-      const resumedJson = JSON.parse(execResumed.stdout) as {
+      expect(execPaid.exitCode, execPaid.stderr || execPaid.stdout).toBe(CLI_EXIT_OK);
+      const paidJson = JSON.parse(execPaid.stdout) as {
         ok: boolean;
         closed: boolean;
-        value: { approved: boolean; approvalId: string };
+        value: { submitted: boolean; approvalId: string; dispatchCount: number };
       };
-      expect(resumedJson.ok).toBe(true);
-      expect(resumedJson.closed).toBe(true);
-      expect(resumedJson.value).toMatchObject({
-        approved: true,
+      expect(paidJson.ok).toBe(true);
+      expect(paidJson.closed).toBe(true);
+      expect(paidJson.value).toMatchObject({
+        submitted: true,
         approvalId: "appr_cli_wait_ephemeral",
+        dispatchCount: 1,
       });
+      expect(waitDriver.submits).toBe(1);
     } finally {
       openSpy.mockRestore();
       // Clean up unused waitSession token

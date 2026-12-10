@@ -762,29 +762,50 @@ function createBrokerApiVaultProvider(
         );
       }
       if (params.approvalId === undefined) {
-        const selector = await resolveCredentialSelector(api, params.credentialId);
+        const selector = await resolveCredentialSelector(api, params.ref);
         const started = await api.createCredentialFetchApproval({
           ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
           ...(selector.service !== undefined ? { service: selector.service } : {}),
           reason: params.reason,
         });
         return {
-          allowed: false,
-          code: "reveal_requires_approval",
-          message: `Passkey approval required (${started.approval_id}): ${started.approval_url}`,
+          status: "approval_pending",
+          approvalId: started.approval_id,
+          approvalUrl: started.approval_url,
         };
       }
       const approval = await api.getCredentialFetchApproval(params.approvalId);
+      if (approval.status === "pending") {
+        return {
+          status: "approval_pending",
+          approvalId: approval.approval_id,
+          approvalUrl: approval.approval_url,
+        };
+      }
       if (approval.status === "consumed" && approval.fields !== undefined) {
-        return { allowed: true, value: JSON.stringify(approval.fields) };
+        if (params.field !== undefined) {
+          const selected = approval.fields[params.field];
+          if (typeof selected !== "string") {
+            throw new BrokerRefusal(
+              "field_not_found",
+              `Credential does not contain field "${params.field}"`,
+            );
+          }
+          return { status: "revealed", value: selected };
+        }
+        const entries = Object.values(approval.fields);
+        if (entries.length === 1) {
+          return { status: "revealed", value: entries[0]! };
+        }
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          "vault.reveal requires `field` when a credential has multiple fields",
+        );
       }
       return {
-        allowed: false,
-        code: approval.status === "pending" ? "reveal_requires_approval" : `approval_${approval.status}`,
-        message:
-          approval.status === "pending"
-            ? `Passkey approval pending (${approval.approval_id}): ${approval.approval_url}`
-            : `Reveal approval ${approval.approval_id} is ${approval.status}`,
+        status: "denied",
+        code: `approval_${approval.status}`,
+        message: `Reveal approval ${approval.approval_id} is ${approval.status}`,
       };
     },
   };

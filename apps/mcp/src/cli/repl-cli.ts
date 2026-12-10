@@ -26,7 +26,7 @@ export const CLI_EXIT_TIMEOUT_OR_CRASH = 3;
 export const CLI_EXIT_BROKER_UNAVAILABLE = 4;
 export const CLI_EXIT_OUTCOME_UNKNOWN = 5;
 
-const VALID_HTTP_METHOD_RE = /^[A-Za-z]{1,16}$/;
+const VALID_HTTP_METHOD_RE = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,16}$/;
 
 export interface ReplCliIo {
   stdin?: Readable;
@@ -512,7 +512,11 @@ function fetchUsage(): string {
 
 function turnHasPendingApproval(turn: ReplTurnResult): boolean {
   if (
-    turn.receipts.some((r) => r.method === "vault.grant" && r.code === "approval_pending")
+    turn.receipts.some(
+      (r) =>
+        (r.method === "vault.grant" || r.method === "vault.reveal") &&
+        r.code === "approval_pending",
+    )
   ) {
     return true;
   }

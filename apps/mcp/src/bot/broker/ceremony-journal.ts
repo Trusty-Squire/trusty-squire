@@ -464,6 +464,66 @@ export class CeremonyJournal {
   }
 
   /**
+   * Re-bind pending approvals recorded in a session to the new principal after
+   * a broker-authorized handoff/resume so approved payments continue across CLI
+   * process boundaries without `binding_mismatch`.
+   */
+  transferPendingApprovals(
+    approvalIds: readonly string[],
+    fromPrincipal: BrokerPrincipal,
+    toPrincipal: BrokerPrincipal,
+  ): number {
+    if (approvalIds.length === 0) return 0;
+    const now = Date.now();
+    const tx = this.db.transaction((): number => {
+      let transferred = 0;
+      const selectStmt = this.db.prepare(
+        `SELECT * FROM ceremony_approvals WHERE approval_id = ?`,
+      );
+      const updateStmt = this.db.prepare(
+        `UPDATE ceremony_approvals
+         SET principal_client_id = ?, principal_agent_id = ?, updated_at = ?
+         WHERE approval_id = ? AND status = 'pending'
+           AND principal_client_id = ? AND principal_agent_id = ?`,
+      );
+      for (const approvalId of approvalIds) {
+        const row = selectStmt.get(approvalId) as ApprovalRow | undefined;
+        if (
+          row === undefined ||
+          row.status !== "pending" ||
+          row.principal_client_id !== fromPrincipal.clientId ||
+          row.principal_agent_id !== fromPrincipal.agentId
+        ) {
+          continue;
+        }
+        const info = updateStmt.run(
+          toPrincipal.clientId,
+          toPrincipal.agentId,
+          now,
+          approvalId,
+          fromPrincipal.clientId,
+          fromPrincipal.agentId,
+        );
+        if (info.changes > 0) {
+          transferred += 1;
+          this.appendEvent(
+            approvalId,
+            "approval_transferred",
+            {
+              fromClientId: fromPrincipal.clientId,
+              toClientId: toPrincipal.clientId,
+              agentId: toPrincipal.agentId,
+            },
+            now,
+          );
+        }
+      }
+      return transferred;
+    });
+    return tx.immediate();
+  }
+
+  /**
    * Read-only pre-fill verification: proves that a trusted pending approval
    * exists for this exact `(principal, kind, contextId, pageId, docGen,
    * topOrigin, recipientFrameOrigin, frameDocGen)` and that neither the

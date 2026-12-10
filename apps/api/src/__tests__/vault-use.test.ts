@@ -383,7 +383,7 @@ describe("POST /v1/vault/use", () => {
     }
   });
 
-  it("refuses upstream responses that echo short (<4 char) credentials when redact_echoes is opted in while leaving default callers unchanged", async () => {
+  it("scrubs echoed short (<4 char) injected credentials without dropping successful responses when redact_echoes is opted in", async () => {
     const shortSecret = "k9!";
     let mode: "body" | "header-value" | "header-name" | "clean" = "body";
     const shortDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
@@ -460,9 +460,12 @@ describe("POST /v1/vault/use", () => {
             },
           },
         });
-        expect(res.statusCode).toBe(502);
+        expect(res.statusCode).toBe(200);
         expect(res.body).not.toContain(shortSecret);
-        expect((res.json() as { error: string }).error).toBe("response_redaction_unsafe");
+        if (nextMode === "header-name") {
+          const parsed = res.json() as { response: { headers: Record<string, string> } };
+          expect(parsed.response.headers["x-leak-redacted"]).toBe("1");
+        }
       }
 
       // Without redact_echoes, existing /v1/vault/use callers are not rejected on short substrings.

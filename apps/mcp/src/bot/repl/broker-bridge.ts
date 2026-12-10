@@ -133,10 +133,15 @@ export interface ReplVaultProvider {
     truncated?: boolean;
   }>;
   reveal?(params: {
-    credentialId: string;
+    ref: string;
+    field?: string;
     approvalId?: string;
     reason: string;
-  }): Promise<{ allowed: boolean; value?: string; code?: string; message?: string }>;
+  }): Promise<
+    | { status: "approval_pending"; approvalId: string; approvalUrl: string }
+    | { status: "revealed"; value: string }
+    | { status: "denied"; code?: string; message?: string }
+  >;
 }
 
 export interface ReplBrokerBridgeOptions {
@@ -439,7 +444,7 @@ const vaultFetchSchema = z
       .trim()
       .min(1)
       .max(16)
-      .regex(/^[A-Za-z]+$/)
+      .regex(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/)
       .transform((m) => m.toUpperCase())
       .optional(),
     headers: z.record(z.string()).optional(),
@@ -471,11 +476,16 @@ const vaultRevokeSchema = z
 
 const vaultRevealSchema = z
   .object({
-    credentialId: z.string().min(1),
+    ref: z.string().min(1).optional(),
+    credentialId: z.string().min(1).optional(),
+    field: z.string().min(1).optional(),
     approvalId: z.string().min(1).optional(),
     reason: z.string().min(1),
   })
-  .strict();
+  .strict()
+  .refine((v) => v.ref !== undefined || v.credentialId !== undefined, {
+    message: "ref is required",
+  });
 
 function normalizeTarget(raw: z.infer<typeof opaqueDriverTargetSchema>): OpaqueDriverTarget {
   if (raw.kind === "selector") return { kind: "selector", selector: raw.selector };
@@ -707,6 +717,7 @@ export class ReplBrokerBridge {
   private readonly getAccountIdFn: () => string | null;
   private readonly inFlightApprovals = new Map<string, BrokerRpcMethod>();
   private readonly disconnectedApprovals = new Set<string>();
+  private readonly recordedApprovalIds = new Set<string>();
   private readonly receipts: BrokerCallReceipt[] = [];
   private bridgeAbort = new AbortController();
   private closed = false;
@@ -728,9 +739,17 @@ export class ReplBrokerBridge {
     return this.getAccountIdFn() ?? null;
   }
 
-  /** Transfer bridge principal ownership after a broker-authorized handoff/resume. */
+  /** Transfer bridge principal ownership and pending WAL approvals after a broker-authorized handoff/resume. */
   transferPrincipal(nextPrincipal: BrokerPrincipal): void {
+    const previousPrincipal = this.principal;
     this.principal = { ...nextPrincipal };
+    if (this.recordedApprovalIds.size > 0 && this.journal !== undefined) {
+      this.journal.transferPendingApprovals(
+        [...this.recordedApprovalIds],
+        previousPrincipal,
+        this.principal,
+      );
+    }
   }
 
   allReceipts(): readonly BrokerCallReceipt[] {
@@ -778,6 +797,7 @@ export class ReplBrokerBridge {
 
   close(reason = "session_closed"): BrokerCallReceipt[] {
     this.closed = true;
+    this.recordedApprovalIds.clear();
     return this.onWorkerDisconnect(reason);
   }
 
@@ -1677,6 +1697,7 @@ export class ReplBrokerBridge {
                     throw new BrokerRefusal(consumed.reason, consumed.message);
                   }
                   receiptDispatchCount = consumed.record.dispatchCount;
+                  this.recordedApprovalIds.delete(parsed.approvalId);
                   this.inFlightApprovals.set(parsed.approvalId, "vault.login");
                 }
                 await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
@@ -2043,6 +2064,7 @@ export class ReplBrokerBridge {
                 throw new BrokerRefusal(consumed.reason, consumed.message);
               }
               receiptDispatchCount = consumed.record.dispatchCount;
+              this.recordedApprovalIds.delete(parsed.approvalId);
               this.inFlightApprovals.set(parsed.approvalId, "vault.pay");
 
               let onSubmitAbort: (() => void) | undefined;
@@ -2280,6 +2302,7 @@ export class ReplBrokerBridge {
             },
             ...(detailWithTerms !== undefined ? { detail: detailWithTerms } : {}),
           });
+          this.recordedApprovalIds.add(rec.approvalId);
           result = {
             approved: true,
             approvalId: rec.approvalId,
@@ -2309,12 +2332,14 @@ export class ReplBrokerBridge {
             this.principal,
             parsed.reason ?? "revoked_by_owner",
           );
+          this.recordedApprovalIds.delete(parsed.approvalId);
           result = { revoked: true, approvalId: parsed.approvalId };
           break;
         }
 
         case "vault.reveal": {
           const parsed = vaultRevealSchema.parse(rawParams);
+          const ref = parsed.ref ?? parsed.credentialId!;
           if (parsed.approvalId !== undefined) receiptApprovalId = parsed.approvalId;
           if (this.vault.reveal === undefined) {
             throw new BrokerRefusal(
@@ -2323,18 +2348,36 @@ export class ReplBrokerBridge {
             );
           }
           const revealed = await this.vault.reveal({
-            credentialId: parsed.credentialId,
+            ref,
             reason: parsed.reason,
+            ...(parsed.field !== undefined ? { field: parsed.field } : {}),
             ...(parsed.approvalId !== undefined ? { approvalId: parsed.approvalId } : {}),
           });
-          if (!revealed.allowed) {
+          if (revealed.status === "approval_pending") {
+            receiptApprovalId = revealed.approvalId;
+            const pendingResult = {
+              status: "approval_pending" as const,
+              approvalId: revealed.approvalId,
+              approvalUrl: revealed.approvalUrl,
+            };
+            const receipt = recordReceipt("ok", {
+              code: "approval_pending",
+              message: `Passkey approval required (${revealed.approvalId}): ${revealed.approvalUrl}`,
+            });
+            return { ok: true, result: pendingResult, receipt };
+          }
+          if (revealed.status === "denied") {
             throw new BrokerRefusal(
               revealed.code ?? "reveal_requires_approval",
               revealed.message ?? "Secret reveal denied",
             );
           }
-          result = { revealed: true, value: revealed.value };
-          break;
+          const receipt = recordReceipt("ok");
+          return {
+            ok: true,
+            result: { value: revealed.value, receiptId: receipt.callId },
+            receipt,
+          };
         }
       }
 
