@@ -102,10 +102,9 @@ exports[`agent-facing steering text > operate_wait description is unchanged 1`] 
 
 exports[`agent-facing steering text > server instructions are unchanged 1`] = `
 "Trusty Squire drives signup, provisioning, and checkout in a real browser
-(\`operate_start\`/\`operate_observe\`/\`operate_click\`/\`operate_type\`/\`operate_upload\`/
-\`inject_card\`/\`operate_finish\`) with a write-only credential vault.
-Secrets live encrypted in the vault;
-they are NOT in the conversation context. Reading one back is possible but
+(\`repl\` for JS \`browser\`/\`page\`/\`vault\` scripts, or \`operate_*\`/\`inject_card\`)
+with a write-only vault. Same-origin \`page.evaluate\` works; cross-origin \`frame.evaluate\` is blocked.
+Secrets live encrypted in the vault, NOT in context. Reading one back is
 costly — see fetch_credential below.
 For inject_card, amount_cents is in the currency's smallest unit: USD $12.34 -> 1234;
 JPY ¥65,800 -> 65800 (do not multiply by 100); KRW works like JPY.
@@ -116,21 +115,18 @@ Vault routing:
 - User refers to a saved credential by name or service ('my OpenAI key',
   'the Stripe token') → call list_credentials to resolve the reference.
 - User wants an authenticated API call → call use_credential with the
-  service/reference + the HTTP request, using \${SECRET} (single-field)
-  or \${SECRET.<field>} (multi-field) placeholders. The server injects
-  the secret and returns only the upstream response; you never see the
-  value. The target host must be on the credential's allowed_hosts.
-- User wants to change allowed_hosts/login_hosts/name without changing the
-  secret → call edit_credential. User wants a saved credential removed → call
-  delete_credential. Both return a Telegram/passkey approval link first; resume
-  with action="resume" and the returned approval_id only after the user signs the exact mutation.
-- Rotating a secret value = call store_credential again with the new value (it
-  overwrites). edit_credential cannot read or change secret fields.
-- The raw value reaches you ONLY via fetch_credential, and only after the
-  user signs a passkey approval. It then lives in your transcript forever,
-  so use it only when the plaintext must land somewhere you control (a
-  GitHub Actions secret, a .env, a config file) with no server-side
-  injection path. For calling an API, use_credential is always the answer."
+  service/reference + HTTP request, using \${SECRET} or \${SECRET.<field>}
+  placeholders. The server injects the secret and returns only the upstream
+  response. The target host must be on the credential's allowed_hosts.
+- Change allowed_hosts/login_hosts/name → edit_credential; remove a saved
+  credential → delete_credential. Both return a passkey approval link first;
+  resume with action="resume" and the approval_id after the user signs.
+- Rotate a secret → call store_credential again (overwrites). edit_credential
+  cannot read or change secret fields.
+- Raw values reach you ONLY via fetch_credential after passkey approval, and
+  then live in your transcript forever. Use it only when plaintext must land
+  somewhere you control (GitHub Actions secret, .env, config) with no proxy
+  path. For calling an API, use_credential is always the answer."
 `;
 
 exports[`agent-facing steering text > use_credential description is unchanged 1`] = `

@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { z } from "zod";
 import { composeOperatorSignals } from "../request-cancellation.js";
 import {
@@ -64,8 +65,18 @@ export interface VaultCardSecret {
   readonly holder?: string;
 }
 
+export interface VaultSignedCheckoutTerms {
+  readonly merchant: string;
+  readonly origin: string;
+  readonly amountCents: number;
+  readonly currency: string;
+  readonly cardId: string;
+  readonly mandateId?: string;
+}
+
 export interface VaultApprovalRequest {
   readonly approvalId: string;
+  readonly explicitApprovalId?: boolean;
   readonly kind: CeremonyKind;
   readonly principal: BrokerPrincipal;
   readonly contextId: OpaqueContextId;
@@ -76,10 +87,15 @@ export interface VaultApprovalRequest {
   readonly frameId?: string;
   readonly frameDocGen?: DocumentGeneration;
   readonly detail?: Record<string, unknown>;
+  readonly signal?: AbortSignal;
 }
 
 export interface VaultApprovalDecision {
   readonly approved: boolean;
+  readonly pending?: boolean;
+  readonly approvalId?: string;
+  readonly approvalUrl?: string;
+  readonly checkoutTerms?: VaultSignedCheckoutTerms;
   readonly code?: string;
   readonly message?: string;
 }
@@ -107,15 +123,25 @@ export interface ReplVaultProvider {
   fetch?(params: {
     credentialId: string;
     url: string;
-    method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
+    method?: string;
     headers?: Record<string, string>;
     body?: string;
-  }): Promise<{ status: number; body: string }>;
+  }): Promise<{
+    status: number;
+    headers?: Record<string, string>;
+    body: string;
+    truncated?: boolean;
+  }>;
   reveal?(params: {
-    credentialId: string;
+    ref: string;
+    field?: string;
     approvalId?: string;
     reason: string;
-  }): Promise<{ allowed: boolean; value?: string; code?: string; message?: string }>;
+  }): Promise<
+    | { status: "approval_pending"; approvalId: string; approvalUrl: string }
+    | { status: "revealed"; value: string }
+    | { status: "denied"; code?: string; message?: string }
+  >;
 }
 
 export interface ReplBrokerBridgeOptions {
@@ -125,6 +151,7 @@ export interface ReplBrokerBridgeOptions {
   driver: ReplDriverBackend;
   vault: ReplVaultProvider;
   journal?: CeremonyJournal;
+  getAccountId?: () => string | null;
 }
 
 export interface RpcDispatchResult {
@@ -254,6 +281,7 @@ const vaultPaySchema = z
     frameDocGen: z.number().int().nonnegative(),
     amountCents: z.number().int().nonnegative().optional(),
     currency: z.string().min(3).max(8).optional(),
+    merchant: z.string().min(1).optional(),
     fields: z
       .object({
         panTarget: opaqueDriverTargetSchema,
@@ -276,11 +304,149 @@ const vaultCaptureSchema = z
   })
   .strict();
 
+const SECRET_PLACEHOLDER_IN_URL = /\$\{SECRET(?:_JSON|_BASIC)?(?:\.[^}]+)?\}/i;
+
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function parseMappedIpv4(hexOrDotted: string): string | null {
+  if (isIP(hexOrDotted) === 4) return hexOrDotted;
+  const groups = hexOrDotted.split(":");
+  if (groups.length === 2) {
+    const hi = parseInt(groups[0]!, 16);
+    const lo = parseInt(groups[1]!, 16);
+    if (
+      Number.isInteger(hi) &&
+      Number.isInteger(lo) &&
+      hi >= 0 &&
+      hi <= 0xffff &&
+      lo >= 0 &&
+      lo <= 0xffff
+    ) {
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  return null;
+}
+
+function isBlockedIpv6(rawIp: string): boolean {
+  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (ip === "::" || ip === "::1" || ip === "0:0:0:0:0:0:0:0" || ip === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (ip.startsWith("::ffff:")) {
+    const mapped = parseMappedIpv4(ip.slice("::ffff:".length));
+    return mapped === null ? true : isBlockedIpv4(mapped);
+  }
+  if (ip.startsWith("64:ff9b::")) {
+    const mapped = parseMappedIpv4(ip.slice("64:ff9b::".length));
+    return mapped === null ? true : isBlockedIpv4(mapped);
+  }
+  const firstGroup = parseInt(ip.split(":")[0] || "0", 16);
+  if (!Number.isInteger(firstGroup)) return true;
+  if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
+/**
+ * Broker-edge SSRF & transport guard for `vault.fetch`:
+ * requires HTTPS, rejects secret placeholders and userinfo in the URL, and
+ * refuses localhost, internal suffixes, and private/loopback/link-local/metadata IPs.
+ */
+export function assertSafeVaultFetchUrl(rawUrl: string): URL {
+  if (SECRET_PLACEHOLDER_IN_URL.test(rawUrl)) {
+    throw new BrokerRefusal("secret_in_url", "Secret placeholders are not allowed in vault.fetch URLs");
+  }
+  let decoded = rawUrl;
+  try {
+    decoded = decodeURIComponent(rawUrl);
+  } catch {
+    // Keep rawUrl if not valid percent-encoding; URL parser validates syntax below.
+  }
+  if (SECRET_PLACEHOLDER_IN_URL.test(decoded)) {
+    throw new BrokerRefusal("secret_in_url", "Secret placeholders are not allowed in vault.fetch URLs");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new BrokerRefusal("invalid_url", `Invalid vault.fetch URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new BrokerRefusal(
+      "not_https",
+      `vault.fetch requires an https:// URL (got ${parsed.protocol})`,
+    );
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new BrokerRefusal("invalid_url", "vault.fetch URLs must not contain embedded credentials");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (host.length === 0) {
+    throw new BrokerRefusal("invalid_url", "vault.fetch URL must include a hostname");
+  }
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata" ||
+    host === "metadata.google.internal"
+  ) {
+    throw new BrokerRefusal(
+      "blocked_address",
+      `vault.fetch refuses private or local target host: ${host}`,
+    );
+  }
+  const ipKind = isIP(host);
+  if (ipKind === 4 && isBlockedIpv4(host)) {
+    throw new BrokerRefusal(
+      "blocked_address",
+      `vault.fetch refuses private, loopback, or metadata IPv4 address: ${host}`,
+    );
+  }
+  if (ipKind === 6 && isBlockedIpv6(host)) {
+    throw new BrokerRefusal(
+      "blocked_address",
+      `vault.fetch refuses private, loopback, or link-local IPv6 address: ${host}`,
+    );
+  }
+  return parsed;
+}
+
 const vaultFetchSchema = z
   .object({
     credentialId: z.string().min(1),
     url: z.string().url(),
-    method: z.enum(["GET", "POST", "PUT", "PATCH", "DELETE"]).optional(),
+    method: z
+      .string()
+      .trim()
+      .min(1)
+      .max(16)
+      .regex(/^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/)
+      .transform((m) => m.toUpperCase())
+      .optional(),
     headers: z.record(z.string()).optional(),
     body: z.string().optional(),
   })
@@ -310,11 +476,16 @@ const vaultRevokeSchema = z
 
 const vaultRevealSchema = z
   .object({
-    credentialId: z.string().min(1),
+    ref: z.string().min(1).optional(),
+    credentialId: z.string().min(1).optional(),
+    field: z.string().min(1).optional(),
     approvalId: z.string().min(1).optional(),
     reason: z.string().min(1),
   })
-  .strict();
+  .strict()
+  .refine((v) => v.ref !== undefined || v.credentialId !== undefined, {
+    message: "ref is required",
+  });
 
 function normalizeTarget(raw: z.infer<typeof opaqueDriverTargetSchema>): OpaqueDriverTarget {
   if (raw.kind === "selector") return { kind: "selector", selector: raw.selector };
@@ -539,12 +710,14 @@ function journalRecordToCallReceipt(
 export class ReplBrokerBridge {
   private readonly authority: BrokerAuthority;
   private readonly sessionId: string;
-  private readonly principal: BrokerPrincipal;
+  private principal: BrokerPrincipal;
   private readonly driver: ReplDriverBackend;
   private readonly vault: ReplVaultProvider;
   private readonly journal?: CeremonyJournal;
+  private readonly getAccountIdFn: () => string | null;
   private readonly inFlightApprovals = new Map<string, BrokerRpcMethod>();
   private readonly disconnectedApprovals = new Set<string>();
+  private readonly recordedApprovalIds = new Set<string>();
   private readonly receipts: BrokerCallReceipt[] = [];
   private bridgeAbort = new AbortController();
   private closed = false;
@@ -555,9 +728,27 @@ export class ReplBrokerBridge {
     this.principal = { ...options.principal };
     this.driver = options.driver;
     this.vault = options.vault;
+    this.getAccountIdFn = options.getAccountId ?? (() => null);
     const journal = options.journal ?? options.authority.ceremonyJournal;
     if (journal !== undefined) {
       this.journal = journal;
+    }
+  }
+
+  private currentAccountId(): string | null {
+    return this.getAccountIdFn() ?? null;
+  }
+
+  /** Transfer bridge principal ownership and pending WAL approvals after a broker-authorized handoff/resume. */
+  transferPrincipal(nextPrincipal: BrokerPrincipal): void {
+    const previousPrincipal = this.principal;
+    this.principal = { ...nextPrincipal };
+    if (this.recordedApprovalIds.size > 0 && this.journal !== undefined) {
+      this.journal.transferPendingApprovals(
+        [...this.recordedApprovalIds],
+        previousPrincipal,
+        this.principal,
+      );
     }
   }
 
@@ -606,6 +797,7 @@ export class ReplBrokerBridge {
 
   close(reason = "session_closed"): BrokerCallReceipt[] {
     this.closed = true;
+    this.recordedApprovalIds.clear();
     return this.onWorkerDisconnect(reason);
   }
 
@@ -1441,6 +1633,7 @@ export class ReplBrokerBridge {
                     : {}),
                   binding: {
                     principal: this.principal,
+                    accountId: this.currentAccountId(),
                     contextId: handle.contextId,
                     pageId: handle.pageId,
                     docGen: handle.docGen,
@@ -1488,6 +1681,7 @@ export class ReplBrokerBridge {
                     submitIntentId,
                     binding: {
                       principal: this.principal,
+                      accountId: this.currentAccountId(),
                       contextId: handle.contextId,
                       pageId: handle.pageId,
                       docGen: handle.docGen,
@@ -1503,6 +1697,7 @@ export class ReplBrokerBridge {
                     throw new BrokerRefusal(consumed.reason, consumed.message);
                   }
                   receiptDispatchCount = consumed.record.dispatchCount;
+                  this.recordedApprovalIds.delete(parsed.approvalId);
                   this.inFlightApprovals.set(parsed.approvalId, "vault.login");
                 }
                 await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
@@ -1632,21 +1827,45 @@ export class ReplBrokerBridge {
             );
           }
 
+          const currentAccountId = this.currentAccountId();
           const existingByIntent = this.journal.getBySubmitIntent(parsed.submitIntentId);
           const existingByApproval = this.journal.getApproval(parsed.approvalId);
-          const existing = existingByIntent ?? existingByApproval;
-          if (existing !== null && existing.status !== "pending") {
-            receiptDispatchCount = existing.dispatchCount;
-            receiptReconciliationRequired = existing.status === "outcome_unknown";
-            const status = existing.status === "outcome_unknown" ? "outcome_unknown" : "refused";
-            const code =
-              existing.status === "outcome_unknown"
-                ? "outcome_unknown"
-                : "duplicate_submit_blocked";
-            const message =
-              existing.status === "outcome_unknown"
-                ? `Payment ${parsed.approvalId} has outcome_unknown (dispatchCount=${existing.dispatchCount}); reconcile before retrying`
-                : `Payment ${parsed.approvalId} already finalized/dispatched (${existing.status}, dispatchCount=${existing.dispatchCount})`;
+
+          // Scope duplicate-submit protection strictly to the same payment submit
+          // (same submitIntentId or same approvalId) so unrelated orders on the
+          // same site are never blocked.
+          const blockingRecord =
+            (existingByIntent !== null && existingByIntent.status !== "pending"
+              ? existingByIntent
+              : null) ??
+            (existingByApproval !== null && existingByApproval.status !== "pending"
+              ? existingByApproval
+              : null);
+
+          if (blockingRecord !== null) {
+            const sameAccount =
+              blockingRecord.accountId === null || blockingRecord.accountId === currentAccountId;
+            if (!sameAccount) {
+              throw new BrokerRefusal(
+                "duplicate_submit_blocked",
+                "Payment approval or submit intent is not available for this account",
+              );
+            }
+            const isUnknown =
+              blockingRecord.status === "outcome_unknown" ||
+              blockingRecord.status === "consumed" ||
+              blockingRecord.status === "dispatched";
+            receiptApprovalId = blockingRecord.approvalId;
+            if (blockingRecord.submitIntentId !== null) {
+              receiptSubmitIntentId = blockingRecord.submitIntentId;
+            }
+            receiptDispatchCount = blockingRecord.dispatchCount;
+            receiptReconciliationRequired = isUnknown;
+            const status = isUnknown ? "outcome_unknown" : "refused";
+            const code = isUnknown ? "outcome_unknown" : "duplicate_submit_blocked";
+            const message = isUnknown
+              ? `Payment ${blockingRecord.approvalId} has outcome_unknown (dispatchCount=${blockingRecord.dispatchCount}); reconcile before retrying`
+              : `Payment ${blockingRecord.approvalId} already finalized/dispatched (${blockingRecord.status}, dispatchCount=${blockingRecord.dispatchCount})`;
             const receipt = recordReceipt(status, { code, message });
             return {
               ok: false,
@@ -1733,6 +1952,7 @@ export class ReplBrokerBridge {
 
           const approvalBinding = {
             principal: this.principal,
+            accountId: currentAccountId,
             contextId: handle.contextId,
             pageId: handle.pageId,
             docGen: handle.docGen,
@@ -1765,6 +1985,21 @@ export class ReplBrokerBridge {
               approvalId: parsed.approvalId,
             },
             async () => {
+              this.assertNotFenced(callSignal);
+              // Re-verify the exact approval/submit intent inside the exclusive ceremony
+              // before resolving card secrets so concurrent retries of the same submit fail closed.
+              const inCeremonyCheck = this.journal!.verifyPendingApproval({
+                approvalId: parsed.approvalId,
+                kind: "payment",
+                submitIntentId: parsed.submitIntentId,
+                binding: approvalBinding,
+              });
+              if (!inCeremonyCheck.ok) {
+                receiptDispatchCount = inCeremonyCheck.record?.dispatchCount ?? 0;
+                receiptReconciliationRequired = inCeremonyCheck.reason === "outcome_unknown";
+                throw new BrokerRefusal(inCeremonyCheck.reason, inCeremonyCheck.message);
+              }
+              await this.resolveLiveRecipientFrame(handle, recipient);
               this.assertNotFenced(callSignal);
               const card = await this.vault.resolveCardSecret(parsed.cardId, parsed.approvalId);
               this.assertNotFenced(callSignal);
@@ -1818,11 +2053,18 @@ export class ReplBrokerBridge {
                 },
               });
               if (!consumed.ok) {
+                if (consumed.record !== null) {
+                  receiptApprovalId = consumed.record.approvalId;
+                  if (consumed.record.submitIntentId !== null) {
+                    receiptSubmitIntentId = consumed.record.submitIntentId;
+                  }
+                }
                 receiptDispatchCount = consumed.record?.dispatchCount ?? 0;
                 receiptReconciliationRequired = consumed.reason === "outcome_unknown";
                 throw new BrokerRefusal(consumed.reason, consumed.message);
               }
               receiptDispatchCount = consumed.record.dispatchCount;
+              this.recordedApprovalIds.delete(parsed.approvalId);
               this.inFlightApprovals.set(parsed.approvalId, "vault.pay");
 
               let onSubmitAbort: (() => void) | undefined;
@@ -1939,30 +2181,27 @@ export class ReplBrokerBridge {
         case "vault.capture": {
           const parsed = vaultCaptureSchema.parse(rawParams);
           if (this.vault.capture === undefined) {
-            result = {
-              entryId: `cap_${randomUUID()}`,
-              stored: true,
-              name: parsed.name,
-              origin: parsed.origin,
-              kind: parsed.kind,
-            };
-          } else {
-            result = await this.vault.capture({
-              name: parsed.name,
-              origin: parsed.origin,
-              kind: parsed.kind,
-              ...(parsed.fields !== undefined ? { fields: parsed.fields } : {}),
-            });
+            throw new BrokerRefusal(
+              "vault_capture_not_configured",
+              "Vault capture is not configured on this broker",
+            );
           }
+          result = await this.vault.capture({
+            name: parsed.name,
+            origin: parsed.origin,
+            kind: parsed.kind,
+            ...(parsed.fields !== undefined ? { fields: parsed.fields } : {}),
+          });
           break;
         }
 
         case "vault.fetch": {
           const parsed = vaultFetchSchema.parse(rawParams);
+          assertSafeVaultFetchUrl(parsed.url);
           if (this.vault.fetch === undefined) {
             throw new BrokerRefusal(
               "vault_fetch_not_configured",
-              "Broker vault.fetch provider is not configured in Milestone 0",
+              "Broker vault.fetch provider is not configured",
             );
           }
           const fetched = await this.vault.fetch({
@@ -1995,10 +2234,11 @@ export class ReplBrokerBridge {
               "Approval requests require a privileged broker approval authority",
             );
           }
-          const approvalId = parsed.approvalId ?? `appr_${randomUUID()}`;
-          receiptApprovalId = approvalId;
+          const requestedApprovalId = parsed.approvalId ?? `appr_${randomUUID()}`;
+          receiptApprovalId = requestedApprovalId;
           const decision = await this.vault.requestApproval({
-            approvalId,
+            approvalId: requestedApprovalId,
+            explicitApprovalId: parsed.approvalId !== undefined,
             kind: parsed.kind,
             principal: { ...this.principal },
             contextId: handle.contextId,
@@ -2011,20 +2251,45 @@ export class ReplBrokerBridge {
               ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
               : {}),
             ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
+            signal: callSignal,
           });
           this.assertNotFenced(callSignal);
           if (!decision.approved) {
+            if (decision.pending === true) {
+              const pendingId = decision.approvalId ?? requestedApprovalId;
+              receiptApprovalId = pendingId;
+              const pendingResult = {
+                approved: false,
+                status: "approval_pending",
+                approvalId: pendingId,
+                ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
+                ...(decision.message !== undefined ? { message: decision.message } : {}),
+              };
+              const scrubbedPending = this.authority.ceremonyGate.scrubValue(pendingResult);
+              const receipt = recordReceipt("ok", {
+                code: "approval_pending",
+                ...(decision.message !== undefined ? { message: decision.message } : {}),
+              });
+              return { ok: true, result: scrubbedPending, receipt };
+            }
             throw new BrokerRefusal(
               decision.code ?? "approval_denied",
               decision.message ?? "Approval request denied by broker authority",
             );
           }
+          const approvalId = decision.approvalId ?? requestedApprovalId;
+          receiptApprovalId = approvalId;
+          const detailWithTerms =
+            decision.checkoutTerms !== undefined
+              ? { ...(parsed.detail ?? {}), signedCheckoutTerms: decision.checkoutTerms }
+              : parsed.detail;
           const rec = this.journal.recordApproval({
             approvalId,
             kind: parsed.kind,
             authorizedBy: "broker_authority",
             binding: {
               principal: this.principal,
+              accountId: this.currentAccountId(),
               contextId: handle.contextId,
               pageId: handle.pageId,
               docGen: handle.docGen,
@@ -2035,14 +2300,20 @@ export class ReplBrokerBridge {
                 ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
                 : {}),
             },
-            ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
+            ...(detailWithTerms !== undefined ? { detail: detailWithTerms } : {}),
           });
+          this.recordedApprovalIds.add(rec.approvalId);
           result = {
+            approved: true,
             approvalId: rec.approvalId,
             status: rec.status,
             topOrigin: rec.topOrigin,
             recipientFrameOrigin: rec.recipientFrameOrigin,
             ...(rec.frameId !== null ? { frameId: rec.frameId } : {}),
+            ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
+            ...(decision.checkoutTerms !== undefined
+              ? { checkoutTerms: decision.checkoutTerms }
+              : {}),
           };
           break;
         }
@@ -2061,12 +2332,14 @@ export class ReplBrokerBridge {
             this.principal,
             parsed.reason ?? "revoked_by_owner",
           );
+          this.recordedApprovalIds.delete(parsed.approvalId);
           result = { revoked: true, approvalId: parsed.approvalId };
           break;
         }
 
         case "vault.reveal": {
           const parsed = vaultRevealSchema.parse(rawParams);
+          const ref = parsed.ref ?? parsed.credentialId!;
           if (parsed.approvalId !== undefined) receiptApprovalId = parsed.approvalId;
           if (this.vault.reveal === undefined) {
             throw new BrokerRefusal(
@@ -2075,18 +2348,36 @@ export class ReplBrokerBridge {
             );
           }
           const revealed = await this.vault.reveal({
-            credentialId: parsed.credentialId,
+            ref,
             reason: parsed.reason,
+            ...(parsed.field !== undefined ? { field: parsed.field } : {}),
             ...(parsed.approvalId !== undefined ? { approvalId: parsed.approvalId } : {}),
           });
-          if (!revealed.allowed) {
+          if (revealed.status === "approval_pending") {
+            receiptApprovalId = revealed.approvalId;
+            const pendingResult = {
+              status: "approval_pending" as const,
+              approvalId: revealed.approvalId,
+              approvalUrl: revealed.approvalUrl,
+            };
+            const receipt = recordReceipt("ok", {
+              code: "approval_pending",
+              message: `Passkey approval required (${revealed.approvalId}): ${revealed.approvalUrl}`,
+            });
+            return { ok: true, result: pendingResult, receipt };
+          }
+          if (revealed.status === "denied") {
             throw new BrokerRefusal(
               revealed.code ?? "reveal_requires_approval",
               revealed.message ?? "Secret reveal denied",
             );
           }
-          result = { revealed: true, value: revealed.value };
-          break;
+          const receipt = recordReceipt("ok");
+          return {
+            ok: true,
+            result: { value: revealed.value, receiptId: receipt.callId },
+            receipt,
+          };
         }
       }
 

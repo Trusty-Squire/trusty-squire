@@ -403,6 +403,14 @@ export class ApiClient extends SdkApiClient {
     return (await this.handleResponse(res, "GET", url)) as { adapters: DirectoryEntry[] };
   }
 
+  // ── Vault fetch proxy with opt-in response echo redaction ──
+
+  async fetchWithVaultProxy(
+    input: Parameters<SdkApiClient["useCredential"]>[0],
+  ): Promise<Awaited<ReturnType<SdkApiClient["useCredential"]>>> {
+    return this.post("/v1/vault/use", { ...input, redact_echoes: true });
+  }
+
   // ── Internal HTTP helpers ─────────────────────────────────
 
   protected override headers(): Record<string, string> {

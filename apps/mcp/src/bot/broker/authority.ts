@@ -1,5 +1,5 @@
 import { composeOperatorSignals } from "../request-cancellation.js";
-import { randomUUID } from "node:crypto";
+import { randomBytes, randomUUID, timingSafeEqual } from "node:crypto";
 import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { BrokerAccount } from "./protocol.js";
@@ -103,10 +103,17 @@ interface InFlightCommand {
  * no credential and names no account. A session is named by a plain session id
  * and owned by the connection that opened it: there are no capabilities,
  * leases, or detached states. */
+interface HandedOffSession {
+  readonly agentId: string;
+  readonly accountId: string | null;
+  readonly resumeToken: string;
+}
+
 export class BrokerAuthority {
   private readonly actors = new Map<string, Actor>();
   private readonly admissions = new Map<string, Admission>();
   private readonly pendingGraceCloses = new Set<string>();
+  private readonly handedOff = new Map<string, HandedOffSession>();
   private readonly sessionBindings = new Map<string, Map<OpaquePageId, HandleBinding>>();
   private readonly inFlightCommands = new Set<InFlightCommand>();
   readonly ceremonyGate: CeremonyGate;
@@ -254,6 +261,82 @@ export class BrokerAuthority {
         this.inFlightCommands.delete(entry);
         resolveSettled();
       });
+    }
+  }
+
+  /** Verify that `principal` currently owns `sessionId`, throwing `stale_lease` otherwise. */
+  assertOwnedSession(principal: BrokerPrincipal, sessionId: string): void {
+    this.resolve(principal, sessionId);
+  }
+
+  /** Whether `sessionId` is currently detached in a broker-authorized handoff state. */
+  isHandedOff(sessionId: string): boolean {
+    return this.handedOff.has(sessionId);
+  }
+
+  /**
+   * Explicitly detach an owned live session so a subsequent authorized invocation
+   * (e.g., a second CLI process) can resume it without losing the browser page.
+   */
+  handoff(principal: BrokerPrincipal, sessionId: string, accountId: string | null): string {
+    const actor = this.resolve(principal, sessionId);
+    if (actor.closePromise !== undefined) {
+      throw new BrokerRefusal("stale_lease", "Closing session cannot be handed off");
+    }
+    if (actor.pending > 0) {
+      throw new BrokerRefusal(
+        "session_busy",
+        "Cannot hand off a session while commands are still in flight",
+      );
+    }
+    const resumeToken = randomBytes(24).toString("base64url");
+    this.handedOff.set(sessionId, {
+      agentId: principal.agentId,
+      accountId,
+      resumeToken,
+    });
+    return resumeToken;
+  }
+
+  /**
+   * Transfer ownership of a previously handed-off session to `newPrincipal` after
+   * verifying agent, account, and the single-use handoff resume token.
+   */
+  resume(
+    newPrincipal: BrokerPrincipal,
+    sessionId: string,
+    options: { accountId: string | null; resumeToken?: string },
+  ): void {
+    const actor = this.actors.get(sessionId);
+    const grant = this.handedOff.get(sessionId);
+    if (actor === undefined || actor.closePromise !== undefined || grant === undefined) {
+      throw new BrokerRefusal("stale_lease", "Session is not available for resume");
+    }
+    if (grant.agentId !== newPrincipal.agentId || grant.accountId !== options.accountId) {
+      throw new BrokerRefusal(
+        "unauthorized_principal",
+        "Caller is not authorized to resume this session",
+      );
+    }
+    if (typeof options.resumeToken !== "string" || options.resumeToken.length === 0) {
+      throw new BrokerRefusal(
+        "unauthorized_principal",
+        "A valid single-use session resume token is required to resume this session",
+      );
+    }
+    const a = Buffer.from(options.resumeToken, "utf8");
+    const b = Buffer.from(grant.resumeToken, "utf8");
+    if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) {
+      throw new BrokerRefusal("unauthorized_principal", "Invalid session resume token");
+    }
+    // Single-use: consume the handoff grant immediately upon authorization.
+    this.handedOff.delete(sessionId);
+    actor.principal = { ...newPrincipal };
+    const bindings = this.sessionBindings.get(sessionId);
+    if (bindings !== undefined) {
+      for (const [pageId, binding] of bindings) {
+        bindings.set(pageId, { ...binding, principal: { ...newPrincipal } });
+      }
     }
   }
 
@@ -602,6 +685,7 @@ export class BrokerAuthority {
     const actor = this.actors.get(sessionId);
     if (actor !== undefined && actor.principal.clientId === principal.clientId) {
       this.actors.delete(sessionId);
+      this.handedOff.delete(sessionId);
       this.sessionBindings.delete(sessionId);
     }
   }
@@ -626,6 +710,7 @@ export class BrokerAuthority {
       const proven = await actor.port.close(reason).catch(() => false);
       if (proven) {
         this.actors.delete(actor.sessionId);
+        this.handedOff.delete(actor.sessionId);
         this.sessionBindings.delete(actor.sessionId);
       }
       return proven;
@@ -636,7 +721,10 @@ export class BrokerAuthority {
   private async closeOwnedSessions(clientId: string, reason: "finish" | "disconnect") {
     await Promise.all(
       [...this.actors.values()]
-        .filter((actor) => actor.principal.clientId === clientId)
+        .filter(
+          (actor) =>
+            actor.principal.clientId === clientId && !this.handedOff.has(actor.sessionId),
+        )
         .map(async (actor) => await this.closeActor(actor, reason)),
     );
   }
@@ -676,7 +764,10 @@ export class BrokerAuthority {
     await Promise.all(
       actors.map(async (actor) => {
         const closed = await actor.port.close("expiry").catch(() => false);
-        if (closed) this.actors.delete(actor.sessionId);
+        if (closed) {
+          this.actors.delete(actor.sessionId);
+          this.handedOff.delete(actor.sessionId);
+        }
       }),
     );
   }

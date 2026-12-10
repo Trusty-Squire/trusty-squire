@@ -284,4 +284,63 @@ describe("HttpProxyExecutor.execute guards", () => {
     });
     expect(await asyncCode(executor.execute({ accountId: "a", http: { method: "GET", url: "https://api.github.com/" }, fields: ONE }))).toBe("unsupported_response_type");
   });
+
+  it("redacts resolved credential secrets echoed back in upstream response body and headers", async () => {
+    const syntheticSecret = "sk-proxy-echo-secret-994411";
+    const basicToken = Buffer.from(`user:${syntheticSecret}`, "utf8").toString("base64");
+    const executor = new HttpProxyExecutor({
+      lookup: async () => ({ address: "203.0.113.5", family: 4 }),
+      dispatch: async (req) => ({
+        status: 200,
+        headers: {
+          "content-type": "application/json",
+          "x-echo-auth": req.headers.authorization ?? "",
+          "x-echo-basic": `Basic ${basicToken}`,
+        },
+        bodyStream: streamOf(
+          JSON.stringify({
+            raw: syntheticSecret,
+            encoded: encodeURIComponent(syntheticSecret),
+            basic: basicToken,
+          }),
+        ),
+        truncated: false,
+      }),
+    });
+    const result = await executor.execute({
+      accountId: "a",
+      http: {
+        method: "POST",
+        url: "https://api.openai.com/v1/echo",
+        headers: {
+          authorization: "Bearer ${SECRET}",
+          "x-basic": "Basic ${SECRET_BASIC.user}",
+        },
+      },
+      fields: { api_key: syntheticSecret },
+      redactEchoes: true,
+    });
+    expect(result.status).toBe(200);
+    expect(result.body).not.toContain(syntheticSecret);
+    expect(result.body).not.toContain(basicToken);
+    expect(result.body).toContain("[REDACTED]");
+    expect(result.headers["x-echo-auth"]).toBe("Bearer [REDACTED]");
+    expect(result.headers["x-echo-basic"]).toBe("Basic [REDACTED]");
+
+    // Without redactEchoes, existing callers keep exact upstream response behavior.
+    const defaultResult = await executor.execute({
+      accountId: "a",
+      http: {
+        method: "POST",
+        url: "https://api.openai.com/v1/echo",
+        headers: {
+          authorization: "Bearer ${SECRET}",
+          "x-basic": "Basic ${SECRET_BASIC.user}",
+        },
+      },
+      fields: { api_key: syntheticSecret },
+    });
+    expect(defaultResult.status).toBe(200);
+    expect(defaultResult.headers["x-echo-auth"]).toBe(`Bearer ${syntheticSecret}`);
+  });
 });

@@ -16,6 +16,7 @@ export {
 } from "./protocol.js";
 export {
   ReplBrokerBridge,
+  assertSafeVaultFetchUrl,
   type ReplBrokerBridgeOptions,
   type ReplDriverBackend,
   type ReplVaultProvider,

@@ -2,16 +2,23 @@ import { randomUUID } from "node:crypto";
 import { withServingAccountId, type SessionGuard } from "../../session-guard.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { OperatorBroker } from "./operator.js";
-import { withBrokerNotifier, type BrokerNotifier } from "./transport.js";
-import type { BrokerAccount } from "./protocol.js";
+import { withBrokerNotifier, type BrokerClient, type BrokerNotifier } from "./transport.js";
+import {
+  BROKER_CAPABILITIES,
+  type BrokerAccount,
+  type BrokerCapabilities,
+  type BrokerRpcMethod,
+  type BrokerRpcResponse,
+} from "./protocol.js";
 import type { BrokerPrincipal } from "./authority.js";
+import type { BrokerRpcCallParams, OperatorRpcTransport } from "./forwarder.js";
 
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
 /** One MCP socket owns one principal. No broker wire or browser handle crosses it. */
-export class InProcessOperatorPrincipal {
+export class InProcessOperatorPrincipal implements OperatorRpcTransport {
   private readonly sessions = new Set<string>();
   private readonly refusedStarts = new Map<string, Record<string, unknown>>();
   private closed = false;
@@ -36,7 +43,7 @@ export class InProcessOperatorPrincipal {
   async invoke(
     name: string,
     originalArgs: Record<string, unknown>,
-    requestId = randomUUID(),
+    requestId: string = randomUUID(),
     signal?: AbortSignal,
     notifyUser?: BrokerNotifier,
   ): Promise<unknown> {
@@ -167,6 +174,170 @@ export class InProcessOperatorPrincipal {
     if (record(reply.preDispatchFailure) && reply.preDispatchFailure.error === "stale_ref")
       throw new BrokerRefusal("stale_ref", "Mutation was not dispatched");
     return reply.result;
+  }
+
+  async capabilities(): Promise<BrokerCapabilities> {
+    return BROKER_CAPABILITIES;
+  }
+
+  async assertRpcV1(): Promise<void> {
+    if (this.closed) throw new BrokerRefusal("broker_lost", "MCP connection is closed");
+  }
+
+  async rpc(
+    request: BrokerRpcCallParams,
+    requestId: string = randomUUID(),
+    signal?: AbortSignal,
+  ): Promise<BrokerRpcResponse> {
+    if (this.closed) throw new BrokerRefusal("broker_lost", "MCP connection is closed");
+    if (signal?.aborted) throw signal.reason;
+    if (request.sessionId !== undefined && !this.sessions.has(request.sessionId)) {
+      throw new BrokerRefusal("stale_lease", "Session is not owned by this MCP connection");
+    }
+    const account = await this.account();
+    const onAbort = () => this.operator.cancel(this.principal, requestId);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      if (signal?.aborted) throw signal.reason;
+      const reply = await withServingAccountId(
+        account?.accountId ?? null,
+        async () =>
+          await this.operator.withRegisteredRequest(
+            this.principal,
+            requestId,
+            async (registeredSignal) => {
+              if (signal?.aborted) onAbort();
+              return await this.operator.call(
+                this.principal,
+                "rpc",
+                {
+                  rpcVersion: 1,
+                  ...(request.sessionId !== undefined ? { sessionId: request.sessionId } : {}),
+                  method: request.method,
+                  params: request.params,
+                  ...(account ? { account } : {}),
+                },
+                requestId,
+                registeredSignal,
+              );
+            },
+          ),
+      );
+      if (!record(reply) || reply.rpcVersion !== 1 || typeof reply.ok !== "boolean") {
+        throw new BrokerRefusal("invalid_broker_result", "Broker returned an invalid rpc reply");
+      }
+      return reply as unknown as BrokerRpcResponse;
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async abortRpc(requestId: string): Promise<void> {
+    this.operator.cancel(this.principal, requestId);
+  }
+
+  async createRpcClient(): Promise<Pick<BrokerClient, "call" | "abort">> {
+    await this.assertRpcV1();
+    return {
+      call: async (method, params, id) => {
+        if (method !== "rpc") {
+          throw new BrokerRefusal("invalid_request", `Unsupported REPL wire method: ${method}`);
+        }
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.length > 0
+            ? params.sessionId
+            : undefined;
+        return await this.rpc(
+          {
+            ...(sessionId !== undefined ? { sessionId } : {}),
+            method: params.method as BrokerRpcMethod,
+            params: record(params.params) ? params.params : {},
+          },
+          id,
+        );
+      },
+      abort: async (requestId) => {
+        await this.abortRpc(requestId);
+      },
+    };
+  }
+
+  async openReplSession(
+    url: string,
+    requestId: string = randomUUID(),
+    signal?: AbortSignal,
+    notifyUser?: BrokerNotifier,
+  ): Promise<{ sessionId?: string; observation: Record<string, unknown> }> {
+    if (this.closed) throw new BrokerRefusal("broker_lost", "MCP connection is closed");
+    if (signal?.aborted) throw signal.reason;
+    const account = await this.account();
+    const onAbort = () => this.operator.cancel(this.principal, requestId);
+    signal?.addEventListener("abort", onAbort, { once: true });
+    try {
+      const reply = await withServingAccountId(
+        account?.accountId ?? null,
+        async () =>
+          await withBrokerNotifier(notifyUser, async () =>
+            await this.operator.withRegisteredRequest(
+              this.principal,
+              requestId,
+              async (registeredSignal) => {
+                if (signal?.aborted) onAbort();
+                return await this.operator.call(
+                  this.principal,
+                  "open",
+                  {
+                    serviceUrl: url,
+                    initialObservation: "drive",
+                    ...(account ? { account } : {}),
+                  },
+                  requestId,
+                  registeredSignal,
+                );
+              },
+            ),
+          ),
+      );
+      if (!record(reply) || !record(reply.observation)) {
+        throw new BrokerRefusal("invalid_broker_result", "Broker returned an invalid open reply");
+      }
+      if (typeof reply.sessionId === "string") {
+        this.sessions.add(reply.sessionId);
+        return { sessionId: reply.sessionId, observation: reply.observation };
+      }
+      if (
+        typeof reply.observation.session_id === "string" &&
+        record(reply.observation.needs_user)
+      ) {
+        this.refusedStarts.set(reply.observation.session_id, reply.observation);
+      }
+      return { observation: reply.observation };
+    } finally {
+      signal?.removeEventListener("abort", onAbort);
+    }
+  }
+
+  async closeReplSession(
+    sessionId: string,
+    requestId: string = randomUUID(),
+    signal?: AbortSignal,
+    notifyUser?: BrokerNotifier,
+  ): Promise<unknown> {
+    return await this.invoke(
+      "operate_finish",
+      { session_id: sessionId, outcome: "none" },
+      requestId,
+      signal,
+      notifyUser,
+    );
+  }
+
+  hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+
+  defaultSessionId(): string | undefined {
+    return this.sessions.size === 1 ? this.sessions.values().next().value : undefined;
   }
 
   async disconnect(): Promise<void> {

@@ -24,8 +24,9 @@ const useBody = z
     reference: z.string().min(1).max(400).optional(),
     service: z.string().min(1).max(120).optional(),
     name: z.string().min(1).max(60).optional(),
+    redact_echoes: z.boolean().optional(),
     http: z.object({
-      method: z.string().min(1).max(10),
+      method: z.string().min(1).max(16),
       url: z.string().min(1).max(2048),
       headers: z.record(z.string()).optional(),
       body: z
@@ -246,7 +247,11 @@ export const registerVaultAccessRoute: FastifyPluginAsync<{
         selected.reference,
         auth.account_id,
         http,
-        (input) => executor.execute(input),
+        (input) =>
+          executor.execute({
+            ...input,
+            ...(data.redact_echoes === true ? { redactEchoes: true } : {}),
+          }),
       );
       return reply.code(200).send({ response });
     } catch (err) {

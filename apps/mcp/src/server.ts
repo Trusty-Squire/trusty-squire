@@ -19,6 +19,12 @@ import {
 } from "./bot/request-cancellation.js";
 import { buildToolRegistry, findTool } from "./tools/index.js";
 import { inputJsonSchema } from "./tools/input-json-schema.js";
+import {
+  ReplToolRuntime,
+  type ReplCapableForwarder,
+  type ReplToolInput,
+} from "./tools/repl.js";
+import type { WireReplWorkerHostOptions } from "./bot/repl/worker-host.js";
 import { createSessionGuard, withServingAccountId, type SessionGuard } from "./session-guard.js";
 import { VERSION } from "./version.js";
 
@@ -48,10 +54,9 @@ export function shutdownDeadlineMs(): number {
 // the routing between store / use / request so the agent reaches for
 // the right credential tool without the user spelling it out.
 export const SERVER_INSTRUCTIONS = `Trusty Squire drives signup, provisioning, and checkout in a real browser
-(\`operate_start\`/\`operate_observe\`/\`operate_click\`/\`operate_type\`/\`operate_upload\`/
-\`inject_card\`/\`operate_finish\`) with a write-only credential vault.
-Secrets live encrypted in the vault;
-they are NOT in the conversation context. Reading one back is possible but
+(\`repl\` for JS \`browser\`/\`page\`/\`vault\` scripts, or \`operate_*\`/\`inject_card\`)
+with a write-only vault. Same-origin \`page.evaluate\` works; cross-origin \`frame.evaluate\` is blocked.
+Secrets live encrypted in the vault, NOT in context. Reading one back is
 costly — see fetch_credential below.
 For inject_card, amount_cents is in the currency's smallest unit: USD $12.34 -> 1234;
 JPY ¥65,800 -> 65800 (do not multiply by 100); KRW works like JPY.
@@ -62,21 +67,18 @@ Vault routing:
 - User refers to a saved credential by name or service ('my OpenAI key',
   'the Stripe token') → call list_credentials to resolve the reference.
 - User wants an authenticated API call → call use_credential with the
-  service/reference + the HTTP request, using \${SECRET} (single-field)
-  or \${SECRET.<field>} (multi-field) placeholders. The server injects
-  the secret and returns only the upstream response; you never see the
-  value. The target host must be on the credential's allowed_hosts.
-- User wants to change allowed_hosts/login_hosts/name without changing the
-  secret → call edit_credential. User wants a saved credential removed → call
-  delete_credential. Both return a Telegram/passkey approval link first; resume
-  with action="resume" and the returned approval_id only after the user signs the exact mutation.
-- Rotating a secret value = call store_credential again with the new value (it
-  overwrites). edit_credential cannot read or change secret fields.
-- The raw value reaches you ONLY via fetch_credential, and only after the
-  user signs a passkey approval. It then lives in your transcript forever,
-  so use it only when the plaintext must land somewhere you control (a
-  GitHub Actions secret, a .env, a config file) with no server-side
-  injection path. For calling an API, use_credential is always the answer.`;
+  service/reference + HTTP request, using \${SECRET} or \${SECRET.<field>}
+  placeholders. The server injects the secret and returns only the upstream
+  response. The target host must be on the credential's allowed_hosts.
+- Change allowed_hosts/login_hosts/name → edit_credential; remove a saved
+  credential → delete_credential. Both return a passkey approval link first;
+  resume with action="resume" and the approval_id after the user signs.
+- Rotate a secret → call store_credential again (overwrites). edit_credential
+  cannot read or change secret fields.
+- Raw values reach you ONLY via fetch_credential after passkey approval, and
+  then live in your transcript forever. Use it only when plaintext must land
+  somewhere you control (GitHub Actions secret, .env, config) with no proxy
+  path. For calling an API, use_credential is always the answer.`;
 
 export interface ServerCallLifecycle {
   started(): boolean;
@@ -152,16 +154,18 @@ export async function buildServer(
   callLifecycle?: ServerCallLifecycle,
   loadPublishedAccountSession?: AccountSessionLoader,
   sessionGuard?: SessionGuard,
-  operatorForwarder: Pick<OperatorForwarder, "invoke"> = new OperatorForwarder(
+  operatorForwarder: ReplCapableForwarder = new OperatorForwarder(
     resolveBrokerSocket(),
     sessionGuard ?? createSessionGuard(),
   ),
   requestingAgent?: string,
   connectionSignal?: AbortSignal,
   approvalClaims?: ApprovalDecisionClaims,
+  replHostOptions?: WireReplWorkerHostOptions,
 ): Promise<Server> {
   let activeApi = api;
   const tools = buildToolRegistry();
+  const replRuntime = new ReplToolRuntime(operatorForwarder, replHostOptions);
   const advertisedTools = tools.map((t) => ({
     name: t.name,
     description: t.description,
@@ -173,6 +177,18 @@ export async function buildServer(
   const server = new Server(
     { name: SERVER_NAME, version: VERSION },
     { capabilities: { tools: {}, logging: {} }, instructions: SERVER_INSTRUCTIONS },
+  );
+  const origClose = server.close.bind(server);
+  server.close = async () => {
+    await replRuntime.closeAll();
+    return await origClose();
+  };
+  connectionSignal?.addEventListener(
+    "abort",
+    () => {
+      void replRuntime.closeAll();
+    },
+    { once: true },
   );
   const approvalNotifier = new ApprovalDecidedNotifier(server, connectionSignal, approvalClaims);
 
@@ -275,15 +291,22 @@ export async function buildServer(
       // admission gate and drain calls that already entered before it snapshots
       // eligible state and closes the browser. `operate_finish*` owns that transition.
       const forwarded = tool.name.startsWith("operate_") || tool.name === "inject_card";
-      const work = forwarded
-        ? operatorForwarder.invoke(
-            tool.name,
-            parsed.data,
-            String(extra.requestId),
-            composed.signal,
-            notifyUser,
-          )
-        : invoke();
+      const work =
+        tool.name === "repl"
+          ? replRuntime.execute(parsed.data as ReplToolInput, {
+              requestId: String(extra.requestId),
+              signal: composed.signal,
+              notifyUser,
+            })
+          : forwarded
+            ? operatorForwarder.invoke(
+                tool.name,
+                parsed.data,
+                String(extra.requestId),
+                composed.signal,
+                notifyUser,
+              )
+            : invoke();
       lifecycleHeldByWork = true;
       const trackedWork = work.finally(() => callLifecycle?.finished());
       const result = await awaitOperatorSettlement(

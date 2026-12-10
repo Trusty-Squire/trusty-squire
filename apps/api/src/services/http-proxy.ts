@@ -182,6 +182,205 @@ function substituteAll(s: string, fields: Record<string, string>): string {
   );
 }
 
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+/**
+ * Collect exact secret spellings (raw, JSON-escaped, URL-encoded, and any
+ * Basic-auth base64 tokens) for credential values actually substituted into
+ * the outbound HTTP request so upstream responses cannot echo injected
+ * credentials back to `vault.fetch` / `mcp fetch` callers without dropping
+ * successful upstream replies.
+ */
+export function collectProxyRedactionNeedles(
+  http: ProxyHttpRequest,
+  fields: Record<string, string>,
+  opts: { bodyVerbatim?: boolean } = {},
+): string[] {
+  const needles = new Set<string>();
+  const addSecretVariants = (raw: string): void => {
+    if (raw.length === 0) return;
+    needles.add(raw);
+    const escaped = jsonEscapeSecret(raw);
+    if (escaped.length > 0) needles.add(escaped);
+    try {
+      const encoded = encodeURIComponent(raw);
+      if (encoded.length > 0) {
+        needles.add(encoded);
+        if (encoded !== raw) {
+          needles.add(encoded.toLowerCase());
+        }
+      }
+    } catch {
+      // Ignore malformed surrogate sequences.
+    }
+  };
+  const scanTemplate = (source: string | undefined): void => {
+    if (source === undefined) return;
+    const re = new RegExp(TOKEN_SRC, "g");
+    let match: RegExpExecArray | null;
+    while ((match = re.exec(source)) !== null) {
+      try {
+        if (match[1] === "_BASIC") {
+          const secret = resolveField(fields, undefined);
+          addSecretVariants(secret);
+          const userpass = match[2] !== undefined ? `${match[2]}:${secret}` : `${secret}:`;
+          needles.add(Buffer.from(userpass, "utf8").toString("base64"));
+        } else {
+          const value = resolveField(fields, match[2]);
+          addSecretVariants(value);
+        }
+      } catch {
+        // Resolution errors are handled in substituteSecret.
+      }
+    }
+  };
+  for (const value of Object.values(http.headers ?? {})) scanTemplate(value);
+  for (const value of Object.values(http.query ?? {})) scanTemplate(value);
+  if (opts.bodyVerbatim !== true) scanTemplate(http.body);
+  return [...needles].sort((a, b) => b.length - a.length);
+}
+
+function redactCaseInsensitive(text: string, needles: readonly string[], replacement: string): string {
+  if (text.length === 0 || needles.length === 0) return text;
+  let scrubbed = text;
+  for (const needle of needles) {
+    const pattern = new RegExp(escapeRegExp(needle), "gi");
+    if (pattern.test(scrubbed)) {
+      scrubbed = scrubbed.replace(pattern, replacement);
+    }
+  }
+  return scrubbed;
+}
+
+export function redactProxyText(text: string, needles: readonly string[]): string {
+  if (text.length === 0 || needles.length === 0) return text;
+  let scrubbed = text;
+  for (const needle of needles) {
+    if (scrubbed.includes(needle)) {
+      scrubbed = scrubbed.split(needle).join("[REDACTED]");
+    }
+  }
+  return scrubbed;
+}
+
+const JSON_TOKEN_RE =
+  /\s+|[{}\[\]:,]|"(?:\\.|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/gy;
+
+const EXACT_DECIMAL_RE = /^([+-])?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+
+/**
+ * Canonicalize any exact decimal literal to `(sign)(significantDigits)e(exp10)`
+ * using arbitrary-precision string + BigInt math (zero IEEE-754 float rounding).
+ */
+export function canonicalDecimalValue(raw: string): string | null {
+  const match = EXACT_DECIMAL_RE.exec(raw);
+  if (match === null) return null;
+  const sign = match[1] === "-" ? "-" : "";
+  const intPart = match[2]!;
+  const fracPart = match[3] ?? "";
+  const expRaw = match[4] !== undefined ? BigInt(match[4]) : 0n;
+  const digits = intPart + fracPart;
+  let firstNonZero = -1;
+  for (let i = 0; i < digits.length; i += 1) {
+    if (digits.charCodeAt(i) !== 48 /* '0' */) {
+      firstNonZero = i;
+      break;
+    }
+  }
+  if (firstNonZero === -1) return "0";
+  let lastNonZero = digits.length - 1;
+  while (lastNonZero > firstNonZero && digits.charCodeAt(lastNonZero) === 48) {
+    lastNonZero -= 1;
+  }
+  const sig = digits.slice(firstNonZero, lastNonZero + 1);
+  const normalizedExp = expRaw + BigInt(intPart.length - firstNonZero - 1);
+  return `${sign}${sig}e${normalizedExp.toString()}`;
+}
+
+function redactValidJsonTokens(body: string, needles: readonly string[]): string | null {
+  const numericNeedleSet = new Set<string>();
+  for (const needle of needles) {
+    const canonical = canonicalDecimalValue(needle);
+    if (canonical !== null) numericNeedleSet.add(canonical);
+  }
+  JSON_TOKEN_RE.lastIndex = 0;
+  const parts: string[] = [];
+  let consumed = 0;
+  let match: RegExpExecArray | null;
+  while ((match = JSON_TOKEN_RE.exec(body)) !== null) {
+    consumed = JSON_TOKEN_RE.lastIndex;
+    const token = match[0];
+    const first = token.charCodeAt(0);
+    if (first === 34 /* " */) {
+      const decoded = JSON.parse(token) as string;
+      const scrubbed = redactProxyText(decoded, needles);
+      parts.push(scrubbed === decoded ? token : JSON.stringify(scrubbed));
+    } else if (
+      (first >= 48 && first <= 57) /* 0-9 */ ||
+      first === 45 /* - */
+    ) {
+      const canonical = canonicalDecimalValue(token);
+      parts.push(canonical !== null && numericNeedleSet.has(canonical) ? '"[REDACTED]"' : token);
+    } else if (token === "true" || token === "false" || token === "null") {
+      parts.push(needles.includes(token) ? '"[REDACTED]"' : token);
+    } else {
+      parts.push(token);
+    }
+  }
+  if (consumed !== body.length) return null;
+  return parts.join("");
+}
+
+/**
+ * Redact echoed secret values in an upstream response body while preserving
+ * valid JSON and unrelated scalar values (strings, keys, numbers of any
+ * precision, booleans, null).
+ */
+export function redactProxyBody(
+  body: string,
+  needles: readonly string[],
+  contentType?: string,
+): string {
+  if (body.length === 0 || needles.length === 0) return body;
+  const trimmed = body.trimStart();
+  const isJsonLike =
+    (contentType !== undefined && /json/i.test(contentType)) ||
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    trimmed.startsWith('"');
+  if (isJsonLike) {
+    try {
+      JSON.parse(body);
+      const scrubbed = redactValidJsonTokens(body, needles);
+      if (scrubbed !== null) return scrubbed;
+    } catch {
+      // Fall back to text scrubbing when body is not valid JSON.
+    }
+  }
+  return redactProxyText(body, needles);
+}
+
+const VALID_HTTP_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
+export function redactProxyHeaders(
+  headers: Record<string, string>,
+  needles: readonly string[],
+): Record<string, string> {
+  if (needles.length === 0) return headers;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    const safeKey = redactCaseInsensitive(k, needles, "redacted");
+    if (!VALID_HTTP_HEADER_NAME.test(safeKey)) {
+      continue;
+    }
+    const safeVal = redactProxyText(v, needles);
+    out[safeKey] = out[safeKey] !== undefined ? `${out[safeKey]}, ${safeVal}` : safeVal;
+  }
+  return out;
+}
+
 export function substituteSecret(
   http: ProxyHttpRequest,
   fields: Record<string, string>,
@@ -347,6 +546,9 @@ export class HttpProxyExecutor {
     // ${SECRET} template — it must reach upstream byte-for-byte, never
     // scanned or substituted. use_credential leaves this unset.
     bodyVerbatim?: boolean;
+    // Opt-in for the new `vault.fetch` / `mcp fetch` path so existing
+    // `use_credential` callers keep their exact upstream response behavior.
+    redactEchoes?: boolean;
   }): Promise<ProxyResult> {
     const dispatchInput = await this.buildDispatchInput(input);
     const dispatched = await this.dispatch(dispatchInput);
@@ -361,7 +563,20 @@ export class HttpProxyExecutor {
       const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
       const piped = pipeResponseBody(dispatched.bodyStream, headers, this.maxResponseBytes);
       const body = await readBodyStream(piped.body);
-      return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
+      if (input.redactEchoes !== true) {
+        return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
+      }
+      const needles = collectProxyRedactionNeedles(input.http, input.fields, {
+        ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
+      });
+      const safeHeaders = redactProxyHeaders(headers, needles);
+      const safeBody = redactProxyBody(body, needles, headers["content-type"]);
+      return {
+        status: dispatched.status,
+        headers: safeHeaders,
+        body: safeBody,
+        truncated: dispatched.truncated,
+      };
     } catch (err) {
       dispatched.bodyStream.destroy();
       throw err;

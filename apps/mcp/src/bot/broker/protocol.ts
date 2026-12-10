@@ -29,7 +29,7 @@
 import type { Observation } from "../provision-session.js";
 import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
 
-/** The wire methods: legacy Contract B operations plus versioned `rpc` for vNext REPL. */
+/** The wire methods: legacy Contract B operations plus versioned `rpc` and session handoff/resume for vNext REPL. */
 export type BrokerWireMethod =
   | "connect"
   | "open"
@@ -37,14 +37,41 @@ export type BrokerWireMethod =
   | "close"
   | "status"
   | "ceremony"
-  | "rpc";
+  | "rpc"
+  | "handoff"
+  | "resume";
 
-/** Versioned `rpc` wire request routed to a session's `ReplBrokerBridge`. */
+/** Detach an owned session so another authorized invocation of the same user/agent can resume it. */
+export interface HandoffRequest {
+  readonly sessionId: string;
+  readonly account?: BrokerAccount;
+}
+
+export interface HandoffResult {
+  readonly sessionId: string;
+  readonly resumeToken: string;
+  readonly handedOff: true;
+}
+
+/** Claim a previously handed-off session on a new broker wire connection. */
+export interface ResumeRequest {
+  readonly sessionId: string;
+  readonly resumeToken: string;
+  readonly account?: BrokerAccount;
+}
+
+export interface ResumeResult {
+  readonly sessionId: string;
+  readonly resumed: true;
+}
+
+/** Versioned `rpc` wire request routed to a session's `ReplBrokerBridge` (or sessionless vault RPC). */
 export interface BrokerRpcRequest {
   readonly rpcVersion: 1;
-  readonly sessionId: string;
+  readonly sessionId?: string;
   readonly method: BrokerRpcMethod;
   readonly params: Record<string, unknown>;
+  readonly account?: BrokerAccount;
 }
 
 /** Versioned `rpc` wire reply carrying the structured per-call receipt. */
@@ -130,9 +157,23 @@ export interface ConnectRequest {
    */
   probe?: boolean;
 }
+/** Additive broker capability flags advertised in `ConnectResult`. */
+export interface BrokerCapabilities {
+  readonly rpcV1?: boolean;
+}
+
+export const BROKER_CAPABILITIES: Readonly<BrokerCapabilities> = Object.freeze({
+  rpcV1: true,
+});
+
+export function supportsBrokerRpcV1(welcome: ConnectResult | undefined): boolean {
+  return welcome?.capabilities?.rpcV1 === true;
+}
+
 export interface ConnectResult {
   version: 1;
   clientId: string;
+  capabilities?: BrokerCapabilities;
 }
 
 /** open: start one operator session on the shared browser. */

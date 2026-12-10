@@ -414,7 +414,7 @@ export async function runBrokerDaemon(): Promise<void> {
       if (shutdown?.closing()) throw new BrokerRefusal("broker_lost", "Broker is shutting down");
       const probe = params.probe === true;
       clients.admit(principal.clientId, probe);
-      if (probe) return;
+      return operator.connected();
     },
     call: async (principal, method, params, id) => {
       const execute = async (registeredSignal?: AbortSignal): Promise<unknown> => {
