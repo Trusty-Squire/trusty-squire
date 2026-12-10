@@ -265,35 +265,70 @@ export function redactProxyText(text: string, needles: readonly string[]): strin
   return scrubbed;
 }
 
-function redactJsonValue(value: unknown, needles: readonly string[]): unknown {
-  if (typeof value === "string") {
-    return redactProxyText(value, needles);
+const JSON_TOKEN_RE =
+  /\s+|[{}\[\]:,]|"(?:\\.|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/gy;
+
+function shouldRedactJsonNumber(token: string, needles: readonly string[]): boolean {
+  const numericValue = Number(token);
+  const canonical = Number.isFinite(numericValue) ? String(numericValue) : null;
+  for (const needle of needles) {
+    if (needle === token) return true;
+    if (canonical !== null && needle === canonical) return true;
+    if (needle.length >= 4 && token.includes(needle)) return true;
   }
-  if (Array.isArray(value)) {
-    return value.map((item) => redactJsonValue(item, needles));
-  }
-  if (value !== null && typeof value === "object") {
-    const out: Record<string, unknown> = {};
-    for (const [k, v] of Object.entries(value as Record<string, unknown>)) {
-      out[redactProxyText(k, needles)] = redactJsonValue(v, needles);
+  return false;
+}
+
+function redactValidJsonTokens(body: string, needles: readonly string[]): string | null {
+  JSON_TOKEN_RE.lastIndex = 0;
+  const parts: string[] = [];
+  let consumed = 0;
+  let match: RegExpExecArray | null;
+  while ((match = JSON_TOKEN_RE.exec(body)) !== null) {
+    consumed = JSON_TOKEN_RE.lastIndex;
+    const token = match[0];
+    const first = token.charCodeAt(0);
+    if (first === 34 /* " */) {
+      const decoded = JSON.parse(token) as string;
+      const scrubbed = redactProxyText(decoded, needles);
+      parts.push(scrubbed === decoded ? token : JSON.stringify(scrubbed));
+    } else if (
+      (first >= 48 && first <= 57) /* 0-9 */ ||
+      first === 45 /* - */
+    ) {
+      parts.push(shouldRedactJsonNumber(token, needles) ? '"[REDACTED]"' : token);
+    } else if (token === "true" || token === "false" || token === "null") {
+      parts.push(needles.includes(token) ? '"[REDACTED]"' : token);
+    } else {
+      parts.push(token);
     }
-    return out;
   }
-  return value;
+  if (consumed !== body.length) return null;
+  return parts.join("");
 }
 
 /**
  * Redact echoed secret values in an upstream response body while preserving
- * JSON syntax and non-string primitives (booleans, numbers, null) so short
- * secrets cannot break JSON parsing.
+ * valid JSON and unrelated scalar values (strings, keys, numbers of any
+ * precision, booleans, null).
  */
-export function redactProxyBody(body: string, needles: readonly string[]): string {
+export function redactProxyBody(
+  body: string,
+  needles: readonly string[],
+  contentType?: string,
+): string {
   if (body.length === 0 || needles.length === 0) return body;
   const trimmed = body.trimStart();
-  if (trimmed.startsWith("{") || trimmed.startsWith("[") || trimmed.startsWith('"')) {
+  const isJsonLike =
+    (contentType !== undefined && /json/i.test(contentType)) ||
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    trimmed.startsWith('"');
+  if (isJsonLike) {
     try {
-      const parsed: unknown = JSON.parse(body);
-      return JSON.stringify(redactJsonValue(parsed, needles));
+      JSON.parse(body);
+      const scrubbed = redactValidJsonTokens(body, needles);
+      if (scrubbed !== null) return scrubbed;
     } catch {
       // Fall back to text scrubbing when body is not valid JSON.
     }
@@ -509,7 +544,7 @@ export class HttpProxyExecutor {
         ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
       });
       const safeHeaders = redactProxyHeaders(headers, needles);
-      const safeBody = redactProxyBody(body, needles);
+      const safeBody = redactProxyBody(body, needles, headers["content-type"]);
       return {
         status: dispatched.status,
         headers: safeHeaders,

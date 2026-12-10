@@ -556,6 +556,103 @@ describe("POST /v1/vault/use", () => {
       await shortServer.close();
     }
   });
+
+  it("redacts numeric injected credentials echoed as JSON numbers while preserving valid JSON and unrelated values", async () => {
+    let responseBody = "";
+    const numDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+    const numServer = await buildServer({
+      deps: numDeps,
+      proxyExecutor: new HttpProxyExecutor({
+        lookup: async () => ({ address: "203.0.113.9", family: 4 }),
+        dispatch: async () => ({
+          status: 200,
+          headers: { "content-type": "application/json" },
+          bodyStream: streamOf(responseBody),
+          truncated: false,
+        }),
+      }),
+    });
+    try {
+      const account = await numDeps.accountStore.createAccount("num@example.test", "Num");
+      const cookie = await webCookie(numDeps, account.id);
+      const token = await agentToken(numDeps, account.id);
+
+      const storeAndUse = async (
+        secretValue: string,
+        rawJson: string,
+        expectAbsentInRaw = true,
+      ) => {
+        const stored = await numServer.inject({
+          method: "POST",
+          url: "/v1/vault/credentials/manual",
+          headers: { cookie, "content-type": "application/json" },
+          payload: { service: "OpenAI", value: secretValue, type: "api_key" },
+        });
+        expect([200, 201]).toContain(stored.statusCode);
+        const { reference } = stored.json() as { reference: string };
+        responseBody = rawJson;
+        const res = await numServer.inject({
+          method: "POST",
+          url: "/v1/vault/use",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          payload: {
+            reference,
+            redact_echoes: true,
+            http: {
+              method: "GET",
+              url: "https://api.openai.com/v1/numeric-echo",
+              headers: { authorization: "Bearer ${SECRET}" },
+            },
+          },
+        });
+        expect(res.statusCode).toBe(200);
+        if (expectAbsentInRaw) {
+          expect(res.body).not.toContain(secretValue);
+        }
+        return JSON.parse((res.json() as { response: { body: string } }).response.body) as unknown;
+      };
+
+      // 1. Standard numeric credential echoed as JSON integer + float + array item.
+      expect(
+        await storeAndUse(
+          "847291",
+          '{"echoed":847291,"floatEcho":847291.0,"items":[847291,12],"count":42,"ok":true}',
+        ),
+      ).toEqual({
+        echoed: "[REDACTED]",
+        floatEcho: "[REDACTED]",
+        items: ["[REDACTED]", 12],
+        count: 42,
+        ok: true,
+      });
+
+      // 2. Short numeric credential redacts exact numeric match without corrupting unrelated numbers.
+      expect(
+        await storeAndUse("42", '{"code":42,"other":142,"count":7,"ok":true}', false),
+      ).toEqual({
+        code: "[REDACTED]",
+        other: 142,
+        count: 7,
+        ok: true,
+      });
+
+      // 3. >15-digit numeric credential redacted before IEEE-754 float precision loss.
+      expect(
+        await storeAndUse(
+          "12345678901234567890",
+          '{"token":12345678901234567890,"count":5}',
+        ),
+      ).toEqual({
+        token: "[REDACTED]",
+        count: 5,
+      });
+
+      // 4. Bare top-level JSON number response stays valid JSON and scrubs the secret.
+      expect(await storeAndUse("847291", "847291")).toBe("[REDACTED]");
+    } finally {
+      await numServer.close();
+    }
+  });
 });
 
 describe("POST /v1/vault/browser-fill", () => {
