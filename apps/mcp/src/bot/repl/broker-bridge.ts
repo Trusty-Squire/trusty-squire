@@ -65,8 +65,18 @@ export interface VaultCardSecret {
   readonly holder?: string;
 }
 
+export interface VaultSignedCheckoutTerms {
+  readonly merchant: string;
+  readonly origin: string;
+  readonly amountCents: number;
+  readonly currency: string;
+  readonly cardId: string;
+  readonly mandateId?: string;
+}
+
 export interface VaultApprovalRequest {
   readonly approvalId: string;
+  readonly explicitApprovalId?: boolean;
   readonly kind: CeremonyKind;
   readonly principal: BrokerPrincipal;
   readonly contextId: OpaqueContextId;
@@ -77,13 +87,25 @@ export interface VaultApprovalRequest {
   readonly frameId?: string;
   readonly frameDocGen?: DocumentGeneration;
   readonly detail?: Record<string, unknown>;
+  readonly signal?: AbortSignal;
 }
 
 export interface VaultApprovalDecision {
   readonly approved: boolean;
+  readonly pending?: boolean;
   readonly approvalId?: string;
+  readonly approvalUrl?: string;
+  readonly checkoutTerms?: VaultSignedCheckoutTerms;
   readonly code?: string;
   readonly message?: string;
+}
+
+export interface LiveCheckoutVerificationContext {
+  readonly topOrigin: string;
+  readonly currentUrl?: string;
+  readonly amountCents?: number;
+  readonly currency?: string;
+  readonly merchant?: string;
 }
 
 /**
@@ -98,7 +120,11 @@ export interface ReplVaultProvider {
     sourceId: string | undefined,
     topOrigin: string,
   ): Promise<{ code: string } | null>;
-  resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
+  resolveCardSecret(
+    cardId: string,
+    approvalId: string,
+    liveCheckout?: LiveCheckoutVerificationContext,
+  ): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(params: {
     name: string;
@@ -262,6 +288,7 @@ const vaultPaySchema = z
     frameDocGen: z.number().int().nonnegative(),
     amountCents: z.number().int().nonnegative().optional(),
     currency: z.string().min(3).max(8).optional(),
+    merchant: z.string().min(1).optional(),
     fields: z
       .object({
         panTarget: opaqueDriverTargetSchema,
@@ -685,6 +712,7 @@ export class ReplBrokerBridge {
   private readonly getAccountIdFn: () => string | null;
   private readonly inFlightApprovals = new Map<string, BrokerRpcMethod>();
   private readonly disconnectedApprovals = new Set<string>();
+  private readonly signedCheckoutTerms = new Map<string, VaultSignedCheckoutTerms>();
   private readonly receipts: BrokerCallReceipt[] = [];
   private bridgeAbort = new AbortController();
   private closed = false;
@@ -756,6 +784,7 @@ export class ReplBrokerBridge {
 
   close(reason = "session_closed"): BrokerCallReceipt[] {
     this.closed = true;
+    this.signedCheckoutTerms.clear();
     return this.onWorkerDisconnect(reason);
   }
 
@@ -1787,23 +1816,42 @@ export class ReplBrokerBridge {
           const currentAccountId = this.currentAccountId();
           const existingByIntent = this.journal.getBySubmitIntent(parsed.submitIntentId);
           const existingByApproval = this.journal.getApproval(parsed.approvalId);
-          const unresolvedForCheckout =
-            this.journal.listUnresolvedForScope({
-              kind: "payment",
-              accountId: currentAccountId,
-              topOrigin: parsed.topOrigin,
-            })[0] ?? null;
+          const blockingScope = this.journal.findBlockingUnresolvedForScope({
+            kind: "payment",
+            accountId: currentAccountId,
+            topOrigin: parsed.topOrigin,
+          });
 
           // Non-pending exact matches block immediately; otherwise an unresolved payment
-          // on the same (accountId, topOrigin) blocks EVEN IF `parsed.approvalId` is newly pending.
-          const blockingRecord =
+          // on the same (accountId, topOrigin) — or a pre-migration NULL-account row on
+          // the same checkout origin — blocks EVEN IF `parsed.approvalId` is newly pending.
+          const exactBlocking =
             (existingByIntent !== null && existingByIntent.status !== "pending"
               ? existingByIntent
               : null) ??
             (existingByApproval !== null && existingByApproval.status !== "pending"
               ? existingByApproval
-              : null) ??
-            unresolvedForCheckout;
+              : null);
+
+          if (exactBlocking === null && blockingScope?.kind === "legacy_unscoped") {
+            receiptApprovalId = parsed.approvalId;
+            receiptSubmitIntentId = parsed.submitIntentId;
+            receiptReconciliationRequired = true;
+            const message =
+              "An unresolved pre-migration payment exists for this checkout; reconcile before retrying";
+            const receipt = recordReceipt("outcome_unknown", {
+              code: "outcome_unknown",
+              message,
+            });
+            return {
+              ok: false,
+              error: { code: "outcome_unknown", message },
+              receipt,
+            };
+          }
+
+          const blockingRecord =
+            exactBlocking ?? (blockingScope?.kind === "scoped" ? blockingScope.record : null);
 
           if (blockingRecord !== null) {
             const sameAccount = (blockingRecord.accountId ?? null) === currentAccountId;
@@ -1948,7 +1996,87 @@ export class ReplBrokerBridge {
             },
             async () => {
               this.assertNotFenced(callSignal);
-              const card = await this.vault.resolveCardSecret(parsed.cardId, parsed.approvalId);
+              // Recheck checkout-wide unresolved payments inside the exclusive
+              // ceremony BEFORE releasing any card secret so concurrent approvals
+              // racing on the same checkout fail closed without filling card fields.
+              const inCeremonyBlock = this.journal!.findBlockingUnresolvedForScope({
+                kind: "payment",
+                accountId: currentAccountId,
+                topOrigin: pageInfo.origin,
+                excludeApprovalId: parsed.approvalId,
+              });
+              if (inCeremonyBlock !== null) {
+                receiptReconciliationRequired = true;
+                if (inCeremonyBlock.kind === "scoped") {
+                  receiptApprovalId = inCeremonyBlock.record.approvalId;
+                  if (inCeremonyBlock.record.submitIntentId !== null) {
+                    receiptSubmitIntentId = inCeremonyBlock.record.submitIntentId;
+                  }
+                  receiptDispatchCount = inCeremonyBlock.record.dispatchCount;
+                  throw new BrokerRefusal(
+                    "outcome_unknown",
+                    `Payment ${inCeremonyBlock.record.approvalId} is ${inCeremonyBlock.record.status} (dispatchCount=${inCeremonyBlock.record.dispatchCount}); reconcile before retrying`,
+                  );
+                }
+                throw new BrokerRefusal(
+                  "outcome_unknown",
+                  "An unresolved pre-migration payment exists for this checkout; reconcile before retrying",
+                );
+              }
+              const { livePage: verifiedLivePage } = await this.resolveLiveRecipientFrame(
+                handle,
+                recipient,
+              );
+              this.assertNotFenced(callSignal);
+              const signedTerms = this.signedCheckoutTerms.get(parsed.approvalId);
+              if (signedTerms !== undefined) {
+                if (signedTerms.cardId !== parsed.cardId) {
+                  throw new BrokerRefusal(
+                    "checkout_terms_mismatch",
+                    `Approved card ${signedTerms.cardId} does not match requested card ${parsed.cardId}`,
+                  );
+                }
+                if (verifiedLivePage.origin !== signedTerms.origin) {
+                  throw new BrokerRefusal(
+                    "checkout_terms_mismatch",
+                    `Live checkout origin changed after approval (expected ${signedTerms.origin}, got ${verifiedLivePage.origin})`,
+                  );
+                }
+                if (
+                  parsed.amountCents !== undefined &&
+                  parsed.amountCents !== signedTerms.amountCents
+                ) {
+                  throw new BrokerRefusal(
+                    "checkout_terms_mismatch",
+                    `Checkout amount changed after approval (approved ${signedTerms.amountCents}, got ${parsed.amountCents})`,
+                  );
+                }
+                if (
+                  parsed.currency !== undefined &&
+                  parsed.currency.toUpperCase() !== signedTerms.currency.toUpperCase()
+                ) {
+                  throw new BrokerRefusal(
+                    "checkout_terms_mismatch",
+                    `Checkout currency changed after approval (approved ${signedTerms.currency}, got ${parsed.currency})`,
+                  );
+                }
+                if (
+                  parsed.merchant !== undefined &&
+                  parsed.merchant.trim().toLowerCase() !== signedTerms.merchant.trim().toLowerCase()
+                ) {
+                  throw new BrokerRefusal(
+                    "checkout_terms_mismatch",
+                    `Checkout merchant changed after approval (approved ${signedTerms.merchant}, got ${parsed.merchant})`,
+                  );
+                }
+              }
+              const card = await this.vault.resolveCardSecret(parsed.cardId, parsed.approvalId, {
+                topOrigin: verifiedLivePage.origin,
+                currentUrl: verifiedLivePage.url,
+                ...(parsed.amountCents !== undefined ? { amountCents: parsed.amountCents } : {}),
+                ...(parsed.currency !== undefined ? { currency: parsed.currency } : {}),
+                ...(parsed.merchant !== undefined ? { merchant: parsed.merchant } : {}),
+              });
               this.assertNotFenced(callSignal);
               if (card === null) {
                 throw new BrokerRefusal(
@@ -2000,10 +2128,17 @@ export class ReplBrokerBridge {
                 },
               });
               if (!consumed.ok) {
+                if (consumed.record !== null && !consumed.legacyUnscoped) {
+                  receiptApprovalId = consumed.record.approvalId;
+                  if (consumed.record.submitIntentId !== null) {
+                    receiptSubmitIntentId = consumed.record.submitIntentId;
+                  }
+                }
                 receiptDispatchCount = consumed.record?.dispatchCount ?? 0;
                 receiptReconciliationRequired = consumed.reason === "outcome_unknown";
                 throw new BrokerRefusal(consumed.reason, consumed.message);
               }
+              this.signedCheckoutTerms.delete(parsed.approvalId);
               receiptDispatchCount = consumed.record.dispatchCount;
               this.inFlightApprovals.set(parsed.approvalId, "vault.pay");
 
@@ -2178,6 +2313,7 @@ export class ReplBrokerBridge {
           receiptApprovalId = requestedApprovalId;
           const decision = await this.vault.requestApproval({
             approvalId: requestedApprovalId,
+            explicitApprovalId: parsed.approvalId !== undefined,
             kind: parsed.kind,
             principal: { ...this.principal },
             contextId: handle.contextId,
@@ -2190,9 +2326,22 @@ export class ReplBrokerBridge {
               ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
               : {}),
             ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
+            signal: callSignal,
           });
           this.assertNotFenced(callSignal);
           if (!decision.approved) {
+            if (decision.pending === true) {
+              const pendingId = decision.approvalId ?? requestedApprovalId;
+              receiptApprovalId = pendingId;
+              result = {
+                approved: false,
+                status: "approval_pending",
+                approvalId: pendingId,
+                ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
+                ...(decision.message !== undefined ? { message: decision.message } : {}),
+              };
+              break;
+            }
             throw new BrokerRefusal(
               decision.code ?? "approval_denied",
               decision.message ?? "Approval request denied by broker authority",
@@ -2200,6 +2349,13 @@ export class ReplBrokerBridge {
           }
           const approvalId = decision.approvalId ?? requestedApprovalId;
           receiptApprovalId = approvalId;
+          if (decision.checkoutTerms !== undefined) {
+            this.signedCheckoutTerms.set(approvalId, decision.checkoutTerms);
+          }
+          const detailWithTerms =
+            decision.checkoutTerms !== undefined
+              ? { ...(parsed.detail ?? {}), signedCheckoutTerms: decision.checkoutTerms }
+              : parsed.detail;
           const rec = this.journal.recordApproval({
             approvalId,
             kind: parsed.kind,
@@ -2217,14 +2373,19 @@ export class ReplBrokerBridge {
                 ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
                 : {}),
             },
-            ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
+            ...(detailWithTerms !== undefined ? { detail: detailWithTerms } : {}),
           });
           result = {
+            approved: true,
             approvalId: rec.approvalId,
             status: rec.status,
             topOrigin: rec.topOrigin,
             recipientFrameOrigin: rec.recipientFrameOrigin,
             ...(rec.frameId !== null ? { frameId: rec.frameId } : {}),
+            ...(decision.approvalUrl !== undefined ? { approvalUrl: decision.approvalUrl } : {}),
+            ...(decision.checkoutTerms !== undefined
+              ? { checkoutTerms: decision.checkoutTerms }
+              : {}),
           };
           break;
         }
@@ -2243,6 +2404,7 @@ export class ReplBrokerBridge {
             this.principal,
             parsed.reason ?? "revoked_by_owner",
           );
+          this.signedCheckoutTerms.delete(parsed.approvalId);
           result = { revoked: true, approvalId: parsed.approvalId };
           break;
         }

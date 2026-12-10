@@ -56,7 +56,7 @@ export interface HandoffResult {
 /** Claim a previously handed-off session on a new broker wire connection. */
 export interface ResumeRequest {
   readonly sessionId: string;
-  readonly resumeToken?: string;
+  readonly resumeToken: string;
   readonly account?: BrokerAccount;
 }
 

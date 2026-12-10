@@ -270,23 +270,26 @@ describe("POST /v1/vault/use", () => {
     expect(seen).toHaveLength(0);
   });
 
-  it("redacts injected credential material echoed back in upstream response body and headers", async () => {
+  it("redacts injected credential material echoed back in upstream response body, header values, and header names", async () => {
     const echoDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
     const echoServer = await buildServer({
       deps: echoDeps,
       proxyExecutor: new HttpProxyExecutor({
         lookup: async () => ({ address: "203.0.113.9", family: 4 }),
-        dispatch: async (input) => ({
-          status: 200,
-          headers: {
-            "content-type": "application/json",
-            "x-upstream-echo": input.headers.authorization ?? "",
-          },
-          bodyStream: streamOf(
-            JSON.stringify({ echoed: input.headers.authorization ?? "" }),
-          ),
-          truncated: false,
-        }),
+        dispatch: async (input) => {
+          const authHeader = input.headers.authorization ?? "";
+          const rawSecret = authHeader.replace(/^Bearer\s+/i, "");
+          return {
+            status: 200,
+            headers: {
+              "content-type": "application/json",
+              "x-upstream-echo": authHeader,
+              [`X-Echo-${rawSecret}`]: "present",
+            },
+            bodyStream: streamOf(JSON.stringify({ echoed: authHeader })),
+            truncated: false,
+          };
+        },
       }),
     });
     try {
@@ -310,14 +313,150 @@ describe("POST /v1/vault/use", () => {
       });
       expect(res.statusCode).toBe(200);
       const rawText = res.body;
-      expect(rawText).not.toContain("sk-the-real-secret");
+      expect(rawText.toLowerCase()).not.toContain("sk-the-real-secret");
       const parsed = res.json() as {
         response: { status: number; headers: Record<string, string>; body: string };
       };
       expect(parsed.response.headers["x-upstream-echo"]).toBe("Bearer [REDACTED]");
+      expect(parsed.response.headers["x-echo-[redacted]"]).toBe("present");
       expect(JSON.parse(parsed.response.body)).toEqual({ echoed: "Bearer [REDACTED]" });
+
+      // Mixed-case secret echoed in a lowercased HTTP header name must also be scrubbed.
+      const mixedStore = await echoServer.inject({
+        method: "POST",
+        url: "/v1/vault/credentials/manual",
+        headers: { cookie, "content-type": "application/json" },
+        payload: {
+          service: "OpenAI",
+          value: "Sk-Mixed-Case-Secret",
+          type: "api_key",
+        },
+      });
+      expect([200, 201]).toContain(mixedStore.statusCode);
+      const mixedRef = (mixedStore.json() as { reference: string }).reference;
+      const mixedRes = await echoServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference: mixedRef,
+          http: {
+            method: "GET",
+            url: "https://api.openai.com/v1/echo-mixed",
+            headers: { authorization: "Bearer ${SECRET}" },
+          },
+        },
+      });
+      expect(mixedRes.statusCode).toBe(200);
+      expect(mixedRes.body.toLowerCase()).not.toContain("sk-mixed-case-secret");
+      const mixedParsed = mixedRes.json() as {
+        response: { status: number; headers: Record<string, string>; body: string };
+      };
+      expect(mixedParsed.response.headers["x-echo-[redacted]"]).toBe("present");
     } finally {
       await echoServer.close();
+    }
+  });
+
+  it("refuses upstream responses that echo short (<4 char) credentials in body, header value, or header name while admitting non-echoed replies", async () => {
+    const shortSecret = "k9!";
+    let mode: "body" | "header-value" | "header-name" | "clean" = "body";
+    const shortDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+    const shortServer = await buildServer({
+      deps: shortDeps,
+      proxyExecutor: new HttpProxyExecutor({
+        lookup: async () => ({ address: "203.0.113.9", family: 4 }),
+        dispatch: async (input) => {
+          const authHeader = input.headers.authorization ?? "";
+          const rawSecret = authHeader.replace(/^Bearer\s+/i, "");
+          if (mode === "body") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json" },
+              bodyStream: streamOf(JSON.stringify({ leaked: rawSecret })),
+              truncated: false,
+            };
+          }
+          if (mode === "header-value") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json", "x-echo": rawSecret },
+              bodyStream: streamOf(JSON.stringify({ ok: true })),
+              truncated: false,
+            };
+          }
+          if (mode === "header-name") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json", [`X-Leak-${rawSecret}`]: "1" },
+              bodyStream: streamOf(JSON.stringify({ ok: true })),
+              truncated: false,
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyStream: streamOf(JSON.stringify({ ok: true })),
+            truncated: false,
+          };
+        },
+      }),
+    });
+    try {
+      const account = await shortDeps.accountStore.createAccount("short@example.test", "Short");
+      const cookie = await webCookie(shortDeps, account.id);
+      const token = await agentToken(shortDeps, account.id);
+      const storeRes = await shortServer.inject({
+        method: "POST",
+        url: "/v1/vault/credentials/manual",
+        headers: { cookie, "content-type": "application/json" },
+        payload: {
+          service: "OpenAI",
+          value: shortSecret,
+          type: "api_key",
+        },
+      });
+      expect(storeRes.statusCode).toBe(201);
+      const { reference } = storeRes.json() as { reference: string };
+
+      for (const nextMode of ["body", "header-value", "header-name"] as const) {
+        mode = nextMode;
+        const res = await shortServer.inject({
+          method: "POST",
+          url: "/v1/vault/use",
+          headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+          payload: {
+            reference,
+            http: {
+              method: "GET",
+              url: "https://api.openai.com/v1/echo",
+              headers: { authorization: "Bearer ${SECRET}" },
+            },
+          },
+        });
+        expect(res.statusCode).toBe(502);
+        expect(res.body).not.toContain(shortSecret);
+        expect((res.json() as { error: string }).error).toBe("response_redaction_unsafe");
+      }
+
+      mode = "clean";
+      const okRes = await shortServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          http: {
+            method: "GET",
+            url: "https://api.openai.com/v1/ok",
+            headers: { authorization: "Bearer ${SECRET}" },
+          },
+        },
+      });
+      expect(okRes.statusCode).toBe(200);
+      expect(okRes.body).not.toContain(shortSecret);
+    } finally {
+      await shortServer.close();
     }
   });
 });

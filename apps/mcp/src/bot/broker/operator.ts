@@ -254,6 +254,45 @@ function safeOriginFromUrl(rawUrl: string | null | undefined): string | null {
   }
 }
 
+function normalizeCheckoutUrl(rawUrl: string | null | undefined): string | null {
+  if (!rawUrl) return null;
+  try {
+    const parsed = new URL(rawUrl);
+    return `${parsed.origin}${parsed.pathname}${parsed.search}`;
+  } catch {
+    return null;
+  }
+}
+
+const LOGIN_IDENTIFIER_FIELD_PRIORITY = [
+  "login",
+  "username",
+  "email",
+  "user",
+  "identifier",
+] as const;
+
+export function selectLoginBrowserFillFields(fieldNames?: readonly string[]): string[] {
+  if (fieldNames === undefined || fieldNames.length === 0) {
+    return ["login", "password"];
+  }
+  const available = new Set(fieldNames);
+  const selected: string[] = [];
+  const identifier = LOGIN_IDENTIFIER_FIELD_PRIORITY.find((name) => available.has(name));
+  if (identifier !== undefined) {
+    selected.push(identifier);
+  }
+  if (available.has("password")) {
+    selected.push("password");
+  }
+  if (selected.length > 0) {
+    return selected;
+  }
+  return ["login", "password"];
+}
+
+const DEFAULT_REPL_APPROVAL_POLL_BUDGET_MS = 15_000;
+
 export type CardReleaseOverrides = Parameters<typeof executeCardReleaseApproval>[3];
 
 function createBrokerApiVaultProvider(
@@ -266,19 +305,33 @@ function createBrokerApiVaultProvider(
   const pendingPaymentWaits = new Map<string, PendingApprovalWait>();
   const releasedCards = new Map<
     string,
-    { cardId: string; secret: VaultCardSecret; expiresAt: number }
+    {
+      cardId: string;
+      checkout: ReleasedCardApproval["checkout"];
+      grantUrl: string | null;
+      mandateId?: string;
+      secret: VaultCardSecret;
+      expiresAt: number;
+    }
   >();
 
   const resolveCredentialSelector = async (
     api: ApiClient,
     credentialId: string,
-  ): Promise<{ reference?: string; service?: string; allowedHosts?: readonly string[] }> => {
+  ): Promise<{
+    reference?: string;
+    service?: string;
+    allowedHosts?: readonly string[];
+    fieldNames?: readonly string[];
+  }> => {
     if (credentialId.startsWith("vault://")) {
       const listed = await api.listCredentials().catch(() => null);
       const matched = listed?.credentials.find((c) => c.reference === credentialId);
       return {
         reference: credentialId,
-        ...(matched !== undefined ? { allowedHosts: matched.allowed_hosts } : {}),
+        ...(matched !== undefined
+          ? { allowedHosts: matched.allowed_hosts, fieldNames: matched.field_names }
+          : {}),
       };
     }
     const listed = await api.listCredentials().catch(() => null);
@@ -292,7 +345,11 @@ function createBrokerApiVaultProvider(
           (c.service !== null && c.service.toLowerCase() === needle),
       );
       if (matched !== undefined) {
-        return { reference: matched.reference, allowedHosts: matched.allowed_hosts };
+        return {
+          reference: matched.reference,
+          allowedHosts: matched.allowed_hosts,
+          fieldNames: matched.field_names,
+        };
       }
     }
     return { service: credentialId };
@@ -349,19 +406,49 @@ function createBrokerApiVaultProvider(
         );
       }
       const selector = await resolveCredentialSelector(api, credentialId);
+      const requestedFields = selectLoginBrowserFillFields(selector.fieldNames);
       const { publicKey, privateKey } = generateKeyPairSync("rsa", {
         modulusLength: 2048,
         publicKeyEncoding: { type: "spki", format: "pem" },
         privateKeyEncoding: { type: "pkcs8", format: "pem" },
       });
-      try {
-        const response = await api.browserFillCredential({
+      const requestBrowserFill = async (fields: string[]) =>
+        await api.browserFillCredential({
           ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
           ...(selector.service !== undefined ? { service: selector.service } : {}),
           current_host: topOrigin,
-          fields: ["login", "password"],
+          fields,
           encrypted_response_public_key: publicKey,
         });
+      try {
+        let response: { reference: string; encrypted_fields: Record<string, string> };
+        try {
+          response = await requestBrowserFill(requestedFields);
+        } catch (firstErr) {
+          // Only fall back when field_names was unavailable from listCredentials()
+          // and the server reported missing_fields for the guessed identifier name.
+          if (
+            selector.fieldNames !== undefined ||
+            !(firstErr instanceof ApiCallError) ||
+            firstErr.code !== "missing_fields"
+          ) {
+            throw firstErr;
+          }
+          let recovered: { reference: string; encrypted_fields: Record<string, string> } | null =
+            null;
+          for (const fallbackId of ["username", "email", "user", "identifier"]) {
+            try {
+              recovered = await requestBrowserFill([fallbackId, "password"]);
+              break;
+            } catch (retryErr) {
+              if (!(retryErr instanceof ApiCallError) || retryErr.code !== "missing_fields") {
+                throw retryErr;
+              }
+            }
+          }
+          if (recovered === null) throw firstErr;
+          response = recovered;
+        }
         const decrypted: Record<string, string> = {};
         for (const [field, encrypted] of Object.entries(response.encrypted_fields)) {
           decrypted[field] = privateDecrypt(
@@ -377,7 +464,13 @@ function createBrokerApiVaultProvider(
         if (typeof password !== "string" || password.length === 0) {
           return null;
         }
-        const username = decrypted.login ?? decrypted.username ?? decrypted.email ?? "";
+        const username =
+          decrypted.login ??
+          decrypted.username ??
+          decrypted.email ??
+          decrypted.user ??
+          decrypted.identifier ??
+          "";
         return { username, password };
       } catch (err) {
         if (err instanceof ApiCallError) {
@@ -407,34 +500,43 @@ function createBrokerApiVaultProvider(
         );
       }
       const detail = request.detail ?? {};
+      const resumeFrom = pendingPaymentWaits.get(request.approvalId);
+      if (request.explicitApprovalId === true && resumeFrom === undefined) {
+        throw new BrokerRefusal(
+          "approval_not_found",
+          `No pending payment approval ${request.approvalId} is active in this session`,
+        );
+      }
       const merchant =
         typeof detail.merchant === "string" && detail.merchant.trim().length > 0
           ? detail.merchant.trim()
-          : new URL(request.topOrigin).hostname;
+          : resumeFrom !== undefined
+            ? resumeFrom.checkout.merchant
+            : new URL(request.topOrigin).hostname;
       const rawAmount =
         typeof detail.amountCents === "number"
           ? detail.amountCents
           : typeof detail.amount_cents === "number"
             ? detail.amount_cents
-            : undefined;
+            : resumeFrom?.checkout.amount_cents;
       const currency =
         typeof detail.currency === "string" && /^[A-Za-z]{3}$/.test(detail.currency)
           ? detail.currency.toUpperCase()
-          : undefined;
+          : resumeFrom?.checkout.currency;
       const cardRef =
         typeof detail.cardId === "string" && detail.cardId.trim().length > 0
           ? detail.cardId.trim()
           : typeof detail.card_ref === "string" && detail.card_ref.trim().length > 0
             ? detail.card_ref.trim()
-            : undefined;
+            : (resumeFrom?.cardRef ?? resumeFrom?.boundCardRef ?? undefined);
       const item =
         typeof detail.item === "string" && detail.item.trim().length > 0
           ? detail.item.trim()
-          : undefined;
+          : resumeFrom?.item;
       const reason =
         typeof detail.reason === "string" && detail.reason.trim().length > 0
           ? detail.reason.trim()
-          : undefined;
+          : resumeFrom?.reason;
       if (
         rawAmount === undefined ||
         !Number.isInteger(rawAmount) ||
@@ -449,55 +551,65 @@ function createBrokerApiVaultProvider(
           "Payment vault.grant requires detail: { merchant, amountCents, currency, cardId, item, reason }",
         );
       }
-      const resumeFrom = pendingPaymentWaits.get(request.approvalId);
       const notifyUser = brokerNotifier();
       let releasedCard: CheckoutCard | null = null;
       let filledApproval: ReleasedCardApproval | null = null;
       const pollBudgetMs =
         typeof detail.pollBudgetMs === "number" && detail.pollBudgetMs >= 0
           ? detail.pollBudgetMs
-          : undefined;
+          : DEFAULT_REPL_APPROVAL_POLL_BUDGET_MS;
 
-      const releaseResult = await executeCardReleaseApproval(
-        {
-          merchant,
-          amount_cents: rawAmount,
-          currency,
-          card_ref: cardRef,
-          item,
-          reason,
-        },
-        api,
-        {
-          injectCardFields: async (card) => {
-            releasedCard = { ...card, billing: { ...card.billing } };
+      let releaseResult: Record<string, unknown>;
+      try {
+        releaseResult = await executeCardReleaseApproval(
+          {
+            merchant,
+            amount_cents: rawAmount,
+            currency,
+            card_ref: cardRef,
+            item,
+            reason,
           },
-          currentUrl: () => options.getCurrentUrl?.() ?? request.topOrigin,
-        },
-        {
-          ...(options.cardReleaseOverrides ?? {}),
-          ...(resumeFrom !== undefined
-            ? { resumeFrom, requiredApprovalId: resumeFrom.approval_id }
-            : {}),
-          ...(pollBudgetMs !== undefined ? { pollBudgetMs } : {}),
-          surfaceApprovalUrl: async (url) => {
-            await notifyUser?.(`Approve this purchase on your phone: ${url}`, {
-              approval_url: url,
-            });
+          api,
+          {
+            injectCardFields: async (card) => {
+              releasedCard = { ...card, billing: { ...card.billing } };
+            },
+            currentUrl: () => options.getCurrentUrl?.() ?? request.topOrigin,
           },
-          onApprovalPending: (state) => {
-            pendingPaymentWaits.set(state.approval_id, state);
+          {
+            ...(options.cardReleaseOverrides ?? {}),
+            ...(request.signal !== undefined ? { signal: request.signal } : {}),
+            ...(resumeFrom !== undefined
+              ? { resumeFrom, requiredApprovalId: resumeFrom.approval_id }
+              : {}),
+            pollBudgetMs,
+            surfaceApprovalUrl: async (url) => {
+              await notifyUser?.(`Approve this purchase on your phone: ${url}`, {
+                approval_url: url,
+              });
+            },
+            onApprovalPending: (state) => {
+              pendingPaymentWaits.set(state.approval_id, state);
+            },
+            onApprovalTerminal: () => {
+              if (resumeFrom !== undefined) {
+                pendingPaymentWaits.delete(resumeFrom.approval_id);
+              }
+            },
+            onCardFilled: (pending) => {
+              filledApproval = pending;
+            },
           },
-          onApprovalTerminal: () => {
-            if (resumeFrom !== undefined) {
-              pendingPaymentWaits.delete(resumeFrom.approval_id);
-            }
-          },
-          onCardFilled: (pending) => {
-            filledApproval = pending;
-          },
-        },
-      );
+        );
+      } catch (err) {
+        if (err instanceof BrokerRefusal) throw err;
+        const msg = err instanceof Error ? err.message : String(err);
+        if (msg.includes("purchase terms do not match")) {
+          throw new BrokerRefusal("checkout_terms_mismatch", msg);
+        }
+        throw err;
+      }
 
       if (releasedCard === null || filledApproval === null) {
         const status =
@@ -506,13 +618,16 @@ function createBrokerApiVaultProvider(
           typeof releaseResult.approval_url === "string" ? releaseResult.approval_url : undefined;
         const pendingId =
           typeof releaseResult.approval_id === "string" ? releaseResult.approval_id : undefined;
+        const isPending = status === "approval_pending";
         const message =
-          status === "approval_pending" && approvalUrl !== undefined
+          isPending && approvalUrl !== undefined
             ? `Payment approval pending (${pendingId ?? request.approvalId}): ${approvalUrl}`
             : `Payment approval did not complete (${status})`;
         return {
           approved: false,
+          ...(isPending ? { pending: true } : {}),
           ...(pendingId !== undefined ? { approvalId: pendingId } : {}),
+          ...(approvalUrl !== undefined ? { approvalUrl } : {}),
           code: status,
           message,
         };
@@ -521,8 +636,12 @@ function createBrokerApiVaultProvider(
       const card = releasedCard as CheckoutCard;
       const approved = filledApproval as ReleasedCardApproval;
       pendingPaymentWaits.delete(approved.approval_id);
+      const grantUrl = normalizeCheckoutUrl(options.getCurrentUrl?.() ?? request.topOrigin);
       releasedCards.set(approved.approval_id, {
         cardId: approved.card_ref,
+        checkout: { ...approved.checkout },
+        grantUrl,
+        ...(approved.mandate_id !== undefined ? { mandateId: approved.mandate_id } : {}),
         secret: {
           pan: card.pan,
           cvv: card.cvv,
@@ -535,14 +654,90 @@ function createBrokerApiVaultProvider(
       return {
         approved: true,
         approvalId: approved.approval_id,
+        approvalUrl: approved.approval_url,
+        checkoutTerms: {
+          merchant: approved.checkout.merchant,
+          origin: approved.checkout.checkout_origin,
+          amountCents: approved.checkout.amount_cents,
+          currency: approved.checkout.currency,
+          cardId: approved.card_ref,
+          ...(approved.mandate_id !== undefined ? { mandateId: approved.mandate_id } : {}),
+        },
       };
     },
-    resolveCardSecret: async (cardId, approvalId) => {
+    resolveCardSecret: async (cardId, approvalId, liveCheckout) => {
       const entry = releasedCards.get(approvalId);
       if (entry === undefined) return null;
-      if (entry.cardId !== cardId || Date.now() >= entry.expiresAt) {
+      if (Date.now() >= entry.expiresAt) {
         releasedCards.delete(approvalId);
         return null;
+      }
+      if (entry.cardId !== cardId) {
+        releasedCards.delete(approvalId);
+        throw new BrokerRefusal(
+          "checkout_terms_mismatch",
+          `Approved card ${entry.cardId} does not match requested card ${cardId}`,
+        );
+      }
+      const signedOrigin =
+        safeOriginFromUrl(entry.checkout.checkout_origin) ?? entry.checkout.checkout_origin;
+      const liveTopOrigin =
+        liveCheckout?.topOrigin !== undefined
+          ? (safeOriginFromUrl(liveCheckout.topOrigin) ?? liveCheckout.topOrigin)
+          : null;
+      const liveBrowserUrl = options.getCurrentUrl?.();
+      const liveBrowserOrigin = safeOriginFromUrl(liveBrowserUrl);
+      if (
+        (liveTopOrigin !== null && liveTopOrigin !== signedOrigin) ||
+        (liveBrowserOrigin !== null && liveBrowserOrigin !== signedOrigin)
+      ) {
+        releasedCards.delete(approvalId);
+        throw new BrokerRefusal(
+          "checkout_terms_mismatch",
+          `Live checkout origin changed after approval (expected ${signedOrigin})`,
+        );
+      }
+      const normalizedLiveUrl = normalizeCheckoutUrl(liveCheckout?.currentUrl ?? liveBrowserUrl);
+      if (
+        entry.grantUrl !== null &&
+        normalizedLiveUrl !== null &&
+        normalizedLiveUrl !== entry.grantUrl
+      ) {
+        releasedCards.delete(approvalId);
+        throw new BrokerRefusal(
+          "checkout_terms_mismatch",
+          `Live checkout URL changed after approval (expected ${entry.grantUrl}, got ${normalizedLiveUrl})`,
+        );
+      }
+      if (
+        liveCheckout?.amountCents !== undefined &&
+        liveCheckout.amountCents !== entry.checkout.amount_cents
+      ) {
+        releasedCards.delete(approvalId);
+        throw new BrokerRefusal(
+          "checkout_terms_mismatch",
+          `Checkout amount changed after approval (approved ${entry.checkout.amount_cents}, got ${liveCheckout.amountCents})`,
+        );
+      }
+      if (
+        liveCheckout?.currency !== undefined &&
+        liveCheckout.currency.toUpperCase() !== entry.checkout.currency.toUpperCase()
+      ) {
+        releasedCards.delete(approvalId);
+        throw new BrokerRefusal(
+          "checkout_terms_mismatch",
+          `Checkout currency changed after approval (approved ${entry.checkout.currency}, got ${liveCheckout.currency})`,
+        );
+      }
+      if (
+        liveCheckout?.merchant !== undefined &&
+        liveCheckout.merchant.trim().toLowerCase() !== entry.checkout.merchant.trim().toLowerCase()
+      ) {
+        releasedCards.delete(approvalId);
+        throw new BrokerRefusal(
+          "checkout_terms_mismatch",
+          `Checkout merchant changed after approval (approved ${entry.checkout.merchant}, got ${liveCheckout.merchant})`,
+        );
       }
       // Single-use delivery: remove from broker memory once handed to the ceremony fill.
       releasedCards.delete(approvalId);
@@ -800,13 +995,22 @@ export class OperatorBroker implements BrokerTransportPort {
     principal: BrokerPrincipal,
     options: {
       driver: ReplDriverBackend;
-      vault: ReplVaultProvider;
+      vault?: ReplVaultProvider;
       accountId?: string | null;
       targetId?: string;
       cleanup?: () => void;
     },
   ): Promise<string> {
     let sessionAccountId: string | null = options.accountId ?? null;
+    let sessionApi: ApiClient | null = null;
+    const defaultVault =
+      options.vault === undefined
+        ? createBrokerApiVaultProvider(() => sessionApi, {
+            ...(this.config.cardReleaseOverrides !== undefined
+              ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
+              : {}),
+          })
+        : null;
     const sessionId = await this.authority.open(principal, async () => ({
       targetId: options.targetId ?? "repl-opaque-target",
       invoke: async () => ({ ok: true }),
@@ -826,7 +1030,7 @@ export class OperatorBroker implements BrokerTransportPort {
       sessionId,
       principal,
       driver: options.driver,
-      vault: options.vault,
+      vault: options.vault ?? defaultVault!,
       getAccountId: () => sessionAccountId,
       ...(this.authority.ceremonyJournal !== undefined
         ? { journal: this.authority.ceremonyJournal }
@@ -839,6 +1043,9 @@ export class OperatorBroker implements BrokerTransportPort {
       setAccountId: (next) => {
         sessionAccountId = next;
       },
+      setApi: (nextApi) => {
+        sessionApi = nextApi;
+      },
       getTopOrigin: async () => {
         try {
           const current = await options.driver.currentPage();
@@ -847,7 +1054,10 @@ export class OperatorBroker implements BrokerTransportPort {
           return null;
         }
       },
-      ...(options.cleanup !== undefined ? { cleanup: options.cleanup } : {}),
+      cleanup: () => {
+        defaultVault?.cleanup();
+        options.cleanup?.();
+      },
     });
     return sessionId;
   }
@@ -1384,19 +1594,35 @@ export class OperatorBroker implements BrokerTransportPort {
           );
         }
 
-        const scopedUnresolved =
+        const blockingScope =
           checkoutOrigin !== null
-            ? (journal.listUnresolvedForScope({
+            ? journal.findBlockingUnresolvedForScope({
                 kind: "payment",
                 accountId: callerAccountId,
                 topOrigin: checkoutOrigin,
-              })[0] ?? null)
+              })
             : null;
 
-        const matched =
-          (exactRecord !== null && exactRecord.kind === "payment" && exactRecord.status !== "pending"
+        const exactNonPending =
+          exactRecord !== null && exactRecord.kind === "payment" && exactRecord.status !== "pending"
             ? exactRecord
-            : null) ?? scopedUnresolved;
+            : null;
+
+        if (exactNonPending === null && blockingScope?.kind === "legacy_unscoped") {
+          return {
+            result: {
+              status: "outcome_unknown",
+              code: "outcome_unknown",
+              reconciliationRequired: true,
+              topOrigin: blockingScope.topOrigin,
+              message:
+                "An unresolved pre-migration payment exists for this checkout; reconcile before retrying",
+            },
+          };
+        }
+
+        const matched =
+          exactNonPending ?? (blockingScope?.kind === "scoped" ? blockingScope.record : null);
 
         if (matched !== null && matched.kind === "payment" && matched.status !== "pending") {
           const isUnknown =

@@ -115,6 +115,10 @@ export interface ConsumeIntentInput {
   detail?: Record<string, unknown>;
 }
 
+export type ScopedUnresolvedMatch =
+  | { kind: "scoped"; record: CeremonyJournalRecord }
+  | { kind: "legacy_unscoped"; topOrigin: string; count: number };
+
 export type ConsumeIntentResult =
   | { ok: true; record: CeremonyJournalRecord }
   | {
@@ -127,6 +131,7 @@ export type ConsumeIntentResult =
         | "outcome_unknown";
       message: string;
       record: CeremonyJournalRecord | null;
+      legacyUnscoped?: boolean;
     };
 
 interface ApprovalRow {
@@ -548,6 +553,35 @@ export class CeremonyJournal {
       });
       if (!verified.ok) return verified;
 
+      // Atomically recheck checkout-wide unresolved ceremonies INSIDE the
+      // IMMEDIATE transaction so two concurrent approvals for the same checkout
+      // cannot both slip past pre-ceremony checks, and pre-migration NULL-account
+      // rows still block without exposing cross-account details.
+      const blocking = this.findBlockingUnresolvedForScope({
+        kind: input.kind,
+        accountId: input.binding.accountId ?? null,
+        topOrigin: input.binding.topOrigin,
+        excludeApprovalId: input.approvalId,
+      });
+      if (blocking !== null) {
+        if (blocking.kind === "legacy_unscoped") {
+          return {
+            ok: false,
+            reason: "outcome_unknown",
+            legacyUnscoped: true,
+            message:
+              "An unresolved pre-migration ceremony exists for this checkout; reconcile before retrying",
+            record: null,
+          };
+        }
+        return {
+          ok: false,
+          reason: "outcome_unknown",
+          message: `Payment ${blocking.record.approvalId} is ${blocking.record.status} (dispatchCount=${blocking.record.dispatchCount}); reconcile before retrying`,
+          record: blocking.record,
+        };
+      }
+
       const row = this.db
         .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
         .get(input.approvalId) as ApprovalRow;
@@ -555,6 +589,7 @@ export class CeremonyJournal {
       const receipt: CeremonyJournalReceipt = {
         approvalId: row.approval_id,
         submitIntentId: input.submitIntentId,
+        ...(row.account_id !== null ? { accountId: row.account_id } : {}),
         kind: row.kind,
         status: "dispatched",
         dispatchCount: nextDispatchCount,
@@ -621,7 +656,7 @@ export class CeremonyJournal {
         .get(row.approval_id) as ApprovalRow;
       return { ok: true, record: rowToRecord(updated) };
     });
-    return tx();
+    return tx.immediate();
   }
 
   /**
@@ -944,6 +979,101 @@ export class CeremonyJournal {
       )
       .all(...params) as ApprovalRow[];
     return rows.map(rowToRecord);
+  }
+
+  /**
+   * Check whether an unresolved ceremony blocks a new attempt on `(kind, accountId, topOrigin)`.
+   * Exact-account matches return full record metadata for the caller; pre-migration
+   * rows with `account_id IS NULL` return a redacted `{ kind: "legacy_unscoped" }`
+   * sentinel when queried by a named account so reconciliation is preserved without
+   * exposing legacy approval IDs or submit intents across accounts.
+   */
+  findBlockingUnresolvedForScope(scope: {
+    kind?: CeremonyKind;
+    accountId?: string | null;
+    topOrigin: string;
+    excludeApprovalId?: string;
+  }): ScopedUnresolvedMatch | null {
+    const exact = this.listUnresolvedForScope({
+      ...(scope.kind !== undefined ? { kind: scope.kind } : {}),
+      accountId: scope.accountId ?? null,
+      topOrigin: scope.topOrigin,
+    }).find((rec) => scope.excludeApprovalId === undefined || rec.approvalId !== scope.excludeApprovalId);
+    if (exact !== undefined) {
+      return { kind: "scoped", record: exact };
+    }
+    if (scope.accountId != null && scope.accountId.length > 0) {
+      const legacy = this.listUnresolvedForScope({
+        ...(scope.kind !== undefined ? { kind: scope.kind } : {}),
+        accountId: null,
+        topOrigin: scope.topOrigin,
+      }).filter((rec) => scope.excludeApprovalId === undefined || rec.approvalId !== scope.excludeApprovalId);
+      if (legacy.length > 0) {
+        return { kind: "legacy_unscoped", topOrigin: scope.topOrigin, count: legacy.length };
+      }
+    }
+    return null;
+  }
+
+  /**
+   * Reconcile pre-migration (`account_id IS NULL`) unresolved rows for a given
+   * `(kind, topOrigin)` once the operator/cardholder has verified the outcome.
+   */
+  reconcileLegacyUnscopedForOrigin(
+    kind: CeremonyKind,
+    topOrigin: string,
+    resolvedStatus: "succeeded" | "failed" | "aborted",
+    note?: string,
+  ): number {
+    const now = Date.now();
+    const tx = this.db.transaction((): number => {
+      const rows = this.db
+        .prepare(
+          `SELECT * FROM ceremony_approvals
+           WHERE account_id IS NULL
+             AND kind = ?
+             AND top_origin = ?
+             AND status IN ('consumed', 'dispatched', 'outcome_unknown')`,
+        )
+        .all(kind, topOrigin) as ApprovalRow[];
+      for (const row of rows) {
+        const receipt: CeremonyJournalReceipt = {
+          approvalId: row.approval_id,
+          submitIntentId: row.submit_intent_id,
+          kind: row.kind,
+          status: resolvedStatus,
+          dispatchCount: row.dispatch_count,
+          reconciliationRequired: false,
+          topOrigin: row.top_origin,
+          recipientFrameOrigin: row.recipient_frame_origin,
+          ...(row.frame_doc_gen !== null
+            ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+            : {}),
+          authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
+          reason: note ?? "reconciled_legacy_unscoped",
+          updatedAt: now,
+        };
+        this.db
+          .prepare(
+            `UPDATE ceremony_approvals
+             SET status = ?, receipt_json = ?, updated_at = ?
+             WHERE approval_id = ?`,
+          )
+          .run(resolvedStatus, JSON.stringify(receipt), now, row.approval_id);
+        this.appendEvent(
+          row.approval_id,
+          "reconciled",
+          {
+            resolvedStatus,
+            legacyUnscoped: true,
+            ...(note !== undefined ? { note } : {}),
+          },
+          now,
+        );
+      }
+      return rows.length;
+    });
+    return tx.immediate();
   }
 
   listEvents(approvalId: string): CeremonyJournalEvent[] {

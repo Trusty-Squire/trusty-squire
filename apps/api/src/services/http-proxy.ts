@@ -85,6 +85,7 @@ export type ProxyErrorCode =
   | "response_too_large"
   | "request_too_large"
   | "unsupported_response_type"
+  | "response_redaction_unsafe"
   | "upstream_error"
   | "timeout";
 
@@ -184,27 +185,47 @@ function substituteAll(s: string, fields: Record<string, string>): string {
 
 const MIN_REDACTED_SECRET_LENGTH = 4;
 
+export interface ProxyRedactionSpec {
+  readonly redactable: readonly string[];
+  readonly shortSecrets: readonly string[];
+}
+
+function escapeRegExp(literal: string): string {
+  return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
 /**
  * Collect exact secret spellings (raw, JSON-escaped, URL-encoded, and any
- * Basic-auth base64 tokens emitted during substitution) so upstream responses
- * that echo injected credentials cannot leak them back to the caller.
+ * Basic-auth base64 tokens emitted during substitution) for every non-empty
+ * credential field so upstream responses cannot echo injected credentials back
+ * to the caller. Values shorter than 4 chars are tracked separately so any
+ * appearance in response headers or body fails closed rather than silently
+ * skipping redaction or corrupting normal prose.
  */
-export function collectProxyRedactionNeedles(
+export function collectProxyRedactionSpec(
   http: ProxyHttpRequest,
   fields: Record<string, string>,
   opts: { bodyVerbatim?: boolean } = {},
-): string[] {
-  const needles = new Set<string>();
-  const addNeedle = (candidate: string): void => {
+): ProxyRedactionSpec {
+  const redactable = new Set<string>();
+  const shortSecrets = new Set<string>();
+  const addCandidate = (candidate: string): void => {
+    if (candidate.length === 0) return;
     if (candidate.length >= MIN_REDACTED_SECRET_LENGTH) {
-      needles.add(candidate);
+      redactable.add(candidate);
+    } else {
+      shortSecrets.add(candidate);
     }
   };
   for (const raw of Object.values(fields)) {
-    addNeedle(raw);
-    addNeedle(jsonEscapeSecret(raw));
+    addCandidate(raw);
+    addCandidate(jsonEscapeSecret(raw));
     try {
-      addNeedle(encodeURIComponent(raw));
+      const encoded = encodeURIComponent(raw);
+      addCandidate(encoded);
+      if (encoded !== raw) {
+        addCandidate(encoded.toLowerCase());
+      }
     } catch {
       // Ignore malformed surrogate sequences.
     }
@@ -218,7 +239,7 @@ export function collectProxyRedactionNeedles(
         try {
           const secret = resolveField(fields, undefined);
           const userpass = match[2] !== undefined ? `${match[2]}:${secret}` : `${secret}:`;
-          addNeedle(Buffer.from(userpass, "utf8").toString("base64"));
+          addCandidate(Buffer.from(userpass, "utf8").toString("base64"));
         } catch {
           // Resolution errors are handled in substituteSecret.
         }
@@ -228,7 +249,31 @@ export function collectProxyRedactionNeedles(
   for (const value of Object.values(http.headers ?? {})) scanBasic(value);
   for (const value of Object.values(http.query ?? {})) scanBasic(value);
   if (opts.bodyVerbatim !== true) scanBasic(http.body);
-  return [...needles].sort((a, b) => b.length - a.length);
+  return {
+    redactable: [...redactable].sort((a, b) => b.length - a.length),
+    shortSecrets: [...shortSecrets].sort((a, b) => b.length - a.length),
+  };
+}
+
+export function collectProxyRedactionNeedles(
+  http: ProxyHttpRequest,
+  fields: Record<string, string>,
+  opts: { bodyVerbatim?: boolean } = {},
+): string[] {
+  const spec = collectProxyRedactionSpec(http, fields, opts);
+  return [...spec.redactable, ...spec.shortSecrets];
+}
+
+function redactCaseInsensitive(text: string, needles: readonly string[], replacement: string): string {
+  if (text.length === 0 || needles.length === 0) return text;
+  let scrubbed = text;
+  for (const needle of needles) {
+    const pattern = new RegExp(escapeRegExp(needle), "gi");
+    if (pattern.test(scrubbed)) {
+      scrubbed = scrubbed.replace(pattern, replacement);
+    }
+  }
+  return scrubbed;
 }
 
 export function redactProxyText(text: string, needles: readonly string[]): string {
@@ -249,9 +294,38 @@ export function redactProxyHeaders(
   if (needles.length === 0) return headers;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
-    out[k] = redactProxyText(v, needles);
+    // HTTP header names are case-insensitive (and lowercased by Node's parser),
+    // so scrub header names case-insensitively as well as header values.
+    const safeKey = redactCaseInsensitive(k, needles, "[redacted]");
+    const safeVal = redactProxyText(v, needles);
+    out[safeKey] = out[safeKey] !== undefined ? `${out[safeKey]}, ${safeVal}` : safeVal;
   }
   return out;
+}
+
+function assertNoShortSecretLeak(
+  headers: Record<string, string>,
+  body: string | undefined,
+  shortSecrets: readonly string[],
+): void {
+  if (shortSecrets.length === 0) return;
+  for (const needle of shortSecrets) {
+    const lowerNeedle = needle.toLowerCase();
+    for (const [k, v] of Object.entries(headers)) {
+      if (k.toLowerCase().includes(lowerNeedle) || v.includes(needle)) {
+        throw new ProxyError(
+          "response_redaction_unsafe",
+          "upstream response contains a short credential value that cannot be safely redacted",
+        );
+      }
+    }
+    if (body !== undefined && body.includes(needle)) {
+      throw new ProxyError(
+        "response_redaction_unsafe",
+        "upstream response contains a short credential value that cannot be safely redacted",
+      );
+    }
+  }
 }
 
 export function substituteSecret(
@@ -421,7 +495,7 @@ export class HttpProxyExecutor {
     bodyVerbatim?: boolean;
   }): Promise<ProxyResult> {
     const dispatchInput = await this.buildDispatchInput(input);
-    const redactionNeedles = collectProxyRedactionNeedles(input.http, input.fields, {
+    const redactionSpec = collectProxyRedactionSpec(input.http, input.fields, {
       ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
     });
     const dispatched = await this.dispatch(dispatchInput);
@@ -436,8 +510,9 @@ export class HttpProxyExecutor {
       const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
       const piped = pipeResponseBody(dispatched.bodyStream, headers, this.maxResponseBytes);
       const rawBody = await readBodyStream(piped.body);
-      const safeHeaders = redactProxyHeaders(headers, redactionNeedles);
-      const safeBody = redactProxyText(rawBody, redactionNeedles);
+      const safeHeaders = redactProxyHeaders(headers, redactionSpec.redactable);
+      const safeBody = redactProxyText(rawBody, redactionSpec.redactable);
+      assertNoShortSecretLeak(safeHeaders, safeBody, redactionSpec.shortSecrets);
       return {
         status: dispatched.status,
         headers: safeHeaders,
@@ -465,7 +540,7 @@ export class HttpProxyExecutor {
     maxRequestBytes?: number;
   }): Promise<StreamedProxyResult> {
     const dispatchInput = await this.buildDispatchInput(input);
-    const redactionNeedles = collectProxyRedactionNeedles(input.http, input.fields, {
+    const redactionSpec = collectProxyRedactionSpec(input.http, input.fields, {
       ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
     });
     const dispatched = await this.dispatch(dispatchInput);
@@ -473,10 +548,12 @@ export class HttpProxyExecutor {
       const headers = this.headersForStream(dispatched.headers, {
         canHaveBody: responseCanHaveBody(dispatchInput.method, dispatched),
       });
+      const safeHeaders = redactProxyHeaders(headers, redactionSpec.redactable);
+      assertNoShortSecretLeak(safeHeaders, undefined, redactionSpec.shortSecrets);
       const piped = pipeResponseBody(dispatched.bodyStream, headers, Number.POSITIVE_INFINITY);
       return {
         status: dispatched.status,
-        headers: redactProxyHeaders(headers, redactionNeedles),
+        headers: safeHeaders,
         body: piped.body,
         truncated: dispatched.truncated,
         bodyComplete: piped.bodyComplete,

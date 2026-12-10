@@ -1,7 +1,10 @@
 import { execFileSync, spawn } from "node:child_process";
+import { constants, publicEncrypt } from "node:crypto";
 import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -25,6 +28,7 @@ import { OperatorForwarder } from "../../broker/forwarder.js";
 import { hostAllowedByCredential, OperatorBroker } from "../../broker/operator.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
+import { loadBetterSqlite3 } from "../../sqlite-native.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
@@ -709,6 +713,75 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
           r.status === "outcome_unknown" && r.reconciliationRequired === true,
       ),
     ).toBe(true);
+
+    // 7. If `handoff` fails after a turn produces an `outcome_unknown` receipt, `exec` MUST
+    //    preserve the receipt and return CLI_EXIT_OUTCOME_UNKNOWN (5), reporting handoffError separately!
+    const handoffSpy = vi
+      .spyOn(broker2, "handoffSession")
+      .mockRejectedValueOnce(new BrokerRefusal("broker_lost", "Handoff rejected during test"));
+    try {
+      const handoffFailExec = await captureCli(
+        [
+          "exec",
+          "--session",
+          sameCheckoutSession,
+          "--resume-token",
+          swallowedJson.resumeToken,
+          "-e",
+          `
+            try {
+              await vault.pay({
+                approvalId: "appr_fresh_same_checkout",
+                cardId: "card_4242",
+                submitIntentId: "intent_swallowed_handoff_fail",
+                contextId: "ctx_m1",
+                pageId: "page_m1",
+                docGen: 1,
+                topOrigin: "https://shop.m1.example",
+                recipientFrameOrigin: "https://pci.m1.example",
+                frameId: "frame_pci_1",
+                framePath: "iframe[name=pci]",
+                frameDocGen: 1,
+                fields: {
+                  panTarget: { kind: "selector", selector: "#pan" },
+                  cvvTarget: { kind: "selector", selector: "#cvv" },
+                  submitTarget: { kind: "selector", selector: "#pay" },
+                },
+              });
+              return { caught: false };
+            } catch (e) {
+              return { caught: true, code: e.code };
+            }
+          `,
+          "--json",
+          "--socket",
+          sock2,
+        ],
+        { guardOverride: makeGuard("acct_m1") },
+      );
+      expect(handoffFailExec.exitCode, handoffFailExec.stderr || handoffFailExec.stdout).toBe(
+        CLI_EXIT_OUTCOME_UNKNOWN,
+      );
+      const handoffFailJson = JSON.parse(handoffFailExec.stdout) as {
+        ok: boolean;
+        value: { caught: boolean; code: string };
+        handoffError?: { code: string; message: string };
+        receipts: Array<{ status?: string; reconciliationRequired?: boolean }>;
+      };
+      expect(handoffFailJson.ok).toBe(true);
+      expect(handoffFailJson.value).toEqual({ caught: true, code: "outcome_unknown" });
+      expect(
+        handoffFailJson.receipts.some(
+          (r) => r.status === "outcome_unknown" && r.reconciliationRequired === true,
+        ),
+      ).toBe(true);
+      expect(handoffFailJson.handoffError).toMatchObject({
+        code: "broker_lost",
+        message: "Handoff rejected during test",
+      });
+    } finally {
+      handoffSpy.mockRestore();
+    }
   });
 
   it("serializes concurrent MCP repl turns to one worker, reports broker close refusals, and fails unconfigured vault.capture explicitly", async () => {
@@ -808,6 +881,52 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(incompleteClose.ok).toBe(true);
     expect(incompleteClose.closed).toBe(false);
     expect(incompleteClose.closeError?.code).toBe("session_close_incomplete");
+
+    // 5. An overlapping turn arriving while `close: true` teardown is pending MUST NOT
+    //    spawn a second worker — keep the closing entry in place until teardown settles.
+    let closeCreateCalls = 0;
+    let notifyCloseStarted!: () => void;
+    const closeStarted = new Promise<void>((r) => {
+      notifyCloseStarted = r;
+    });
+    let releaseClose!: (value: { closed: boolean }) => void;
+    const closeGate = new Promise<{ closed: boolean }>((r) => {
+      releaseClose = r;
+    });
+    const pendingCloseRuntime = new ReplToolRuntime({
+      ...delayedTransport,
+      createRpcClient: async (signal?: AbortSignal) => {
+        closeCreateCalls += 1;
+        return await forwarder.createRpcClient(signal);
+      },
+      closeReplSession: async () => {
+        notifyCloseStarted();
+        return await closeGate;
+      },
+    });
+    cleanups.push(() => pendingCloseRuntime.closeAll());
+
+    const closingTurnPromise = pendingCloseRuntime.execute({
+      sessionId: "sess_closing_race",
+      code: "return 'closing';",
+      close: true,
+    });
+    await closeStarted;
+    expect(closeCreateCalls).toBe(1);
+
+    await expect(
+      pendingCloseRuntime.execute({
+        sessionId: "sess_closing_race",
+        code: "return 'should_not_spawn_worker';",
+      }),
+    ).rejects.toMatchObject({ code: "session_closing" });
+    expect(closeCreateCalls).toBe(1);
+
+    releaseClose({ closed: true });
+    const closingTurn = await closingTurnPromise;
+    expect(closingTurn.ok).toBe(true);
+    expect(closingTurn.closed).toBe(true);
+    expect(closeCreateCalls).toBe(1);
   });
 
   it("enforces timeout, crash recovery, and output truncation via the repl MCP tool", async () => {
@@ -1022,4 +1141,665 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       expect(denied.stderr).not.toContain(SYNTHETIC_SECRET);
     }
   });
+
+  it("blocks concurrent racing payment approvals atomically and preserves pre-migration NULL-account WAL reconciliation without cross-account leaks", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m1-wal-race-"));
+    tempDirs.push(dir);
+    const dbPath = join(dir, "ceremony.sqlite");
+    const sockPath = join(dir, "broker.sock");
+
+    // Part A: Two distinct pending payment approvals racing concurrently into `vault.pay`
+    // on the same checkout MUST atomically serialize and allow at most ONE submit dispatch.
+    let submitCount = 0;
+    const broker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      ceremonyJournalPath: dbPath,
+      replVaultProviderFactory: () => ({
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => null,
+        resolveCardSecret: async (cardId) =>
+          cardId === "card_4242"
+            ? { pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV, expMonth: "12", expYear: "2029" }
+            : null,
+        requestApproval: async () => ({ approved: true }),
+      }),
+    });
+    const listener = await listenBroker(sockPath, broker);
+    cleanups.push(async () => {
+      await listener.close();
+      await broker.shutdown();
+    });
+
+    const synthRace = makeSyntheticDriver("https://shop.m1.example");
+    const driver: ReplDriverBackend = {
+      ...synthRace.driver,
+      submitPayment: async () => {
+        submitCount += 1;
+        await new Promise((r) => setTimeout(r, 80));
+        // Simulate abrupt post-submit interruption so WAL records `outcome_unknown`.
+        throw new Error("network_drop_after_submit");
+      },
+    };
+    const clientA = await BrokerClient.connect(sockPath, { handshakeTimeoutMs: 5_000 });
+    const clientB = await BrokerClient.connect(sockPath, { handshakeTimeoutMs: 5_000 });
+    cleanups.push(() => clientA.close());
+    cleanups.push(() => clientB.close());
+
+    const agentId = process.env.TRUSTY_SQUIRE_AGENT_IDENTITY ?? "local-agent";
+    const principalA = { clientId: clientA.welcome!.clientId, agentId };
+    const principalB = { clientId: clientB.welcome!.clientId, agentId };
+    const raceVault = makeSyntheticVault();
+    const sessA = await broker.openReplSession(principalA, {
+      driver,
+      vault: raceVault,
+      accountId: "acct_race",
+    });
+    const sessB = await broker.openReplSession(principalB, {
+      driver,
+      vault: raceVault,
+      accountId: "acct_race",
+    });
+
+    const acctRace = {
+      accountId: "acct_race",
+      agentSessionToken: "t_race",
+      apiBaseUrl: "https://api.invalid",
+    };
+
+    const gA = (await clientA.call("rpc", {
+      rpcVersion: 1,
+      sessionId: sessA,
+      method: "vault.grant",
+      account: acctRace,
+      params: {
+        approvalId: "appr_race_a",
+        kind: "payment",
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        topOrigin: "https://shop.m1.example",
+        recipientFrameOrigin: "https://pci.m1.example",
+        frameId: "frame_pci_1",
+        frameDocGen: 1,
+      },
+    })) as { ok: boolean };
+    const gB = (await clientB.call("rpc", {
+      rpcVersion: 1,
+      sessionId: sessB,
+      method: "vault.grant",
+      account: acctRace,
+      params: {
+        approvalId: "appr_race_b",
+        kind: "payment",
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        topOrigin: "https://shop.m1.example",
+        recipientFrameOrigin: "https://pci.m1.example",
+        frameId: "frame_pci_1",
+        frameDocGen: 1,
+      },
+    })) as { ok: boolean };
+    expect(gA.ok).toBe(true);
+    expect(gB.ok).toBe(true);
+
+    const makePayParams = (approvalId: string, submitIntentId: string) => {
+      const pciFrame = {
+        frameId: "frame_pci_1",
+        framePath: "iframe[name=pci]",
+        frameOrigin: "https://pci.m1.example",
+        frameUrl: "https://pci.m1.example/card",
+        frameDocGen: 1,
+      };
+      return {
+        approvalId,
+        cardId: "card_4242",
+        submitIntentId,
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        topOrigin: "https://shop.m1.example",
+        recipientFrameOrigin: "https://pci.m1.example",
+        frameId: "frame_pci_1",
+        framePath: "iframe[name=pci]",
+        frameDocGen: 1,
+        fields: {
+          panTarget: { kind: "frame", frame: pciFrame, selector: "#pan" },
+          cvvTarget: { kind: "frame", frame: pciFrame, selector: "#cvv" },
+          submitTarget: { kind: "frame", frame: pciFrame, selector: "#pay" },
+        },
+      };
+    };
+
+    const payResults = (await Promise.all([
+      clientA.call("rpc", {
+        rpcVersion: 1,
+        sessionId: sessA,
+        method: "vault.pay",
+        account: acctRace,
+        params: makePayParams("appr_race_a", "intent_race_a"),
+      }),
+      clientB.call("rpc", {
+        rpcVersion: 1,
+        sessionId: sessB,
+        method: "vault.pay",
+        account: acctRace,
+        params: makePayParams("appr_race_b", "intent_race_b"),
+      }),
+    ])) as [
+      { ok: boolean; error?: { code: string }; receipt: { status: string; reconciliationRequired?: boolean } },
+      { ok: boolean; error?: { code: string }; receipt: { status: string; reconciliationRequired?: boolean } },
+    ];
+    const [payA, payB] = payResults;
+
+    // Only ONE submit left the broker; BOTH callers receive `outcome_unknown` reconciliation.
+    expect(submitCount).toBe(1);
+    expect(payA.ok).toBe(false);
+    expect(payB.ok).toBe(false);
+    expect(payA.error?.code).toBe("outcome_unknown");
+    expect(payB.error?.code).toBe("outcome_unknown");
+    expect(payA.receipt.reconciliationRequired).toBe(true);
+    expect(payB.receipt.reconciliationRequired).toBe(true);
+
+    // Direct transactional check: even bypassing runExclusiveCeremony, CeremonyJournal's
+    // IMMEDIATE transaction rechecks checkout-wide unresolved rows atomically!
+    const txJournal = broker.authority.ceremonyJournal!;
+    const txBinding = {
+      principal: principalA,
+      accountId: "acct_tx_direct",
+      contextId: asOpaqueContextId("ctx_tx"),
+      pageId: asOpaquePageId("page_tx"),
+      docGen: asDocumentGeneration(1),
+      topOrigin: "https://tx-shop.m1.example",
+      recipientFrameOrigin: "https://pci.m1.example",
+      frameId: "frame_tx",
+      frameDocGen: asDocumentGeneration(1),
+    };
+    txJournal.recordApproval({
+      approvalId: "appr_tx_1",
+      kind: "payment",
+      authorizedBy: "broker_authority",
+      binding: txBinding,
+    });
+    txJournal.recordApproval({
+      approvalId: "appr_tx_2",
+      kind: "payment",
+      authorizedBy: "broker_authority",
+      binding: txBinding,
+    });
+    const firstConsume = txJournal.consumeApprovalAndRecordIntent({
+      approvalId: "appr_tx_1",
+      kind: "payment",
+      submitIntentId: "intent_tx_1",
+      binding: txBinding,
+    });
+    expect(firstConsume.ok).toBe(true);
+    const secondConsume = txJournal.consumeApprovalAndRecordIntent({
+      approvalId: "appr_tx_2",
+      kind: "payment",
+      submitIntentId: "intent_tx_2",
+      binding: txBinding,
+    });
+    expect(secondConsume.ok).toBe(false);
+    if (!secondConsume.ok) {
+      expect(secondConsume.reason).toBe("outcome_unknown");
+      expect(secondConsume.record?.approvalId).toBe("appr_tx_1");
+    }
+
+    // Part B: Pre-migration SQLite WAL DB (created WITHOUT `account_id` column) containing an
+    // unresolved row MUST still block named-account retries on that checkout WITHOUT leaking
+    // legacy approval/intent IDs, and MUST support explicit reconciliation to unblock.
+    const legacyDbPath = join(dir, "pre-migration.sqlite");
+    const Sqlite = loadBetterSqlite3();
+    const preDb = new Sqlite(legacyDbPath);
+    preDb.exec(`
+      CREATE TABLE ceremony_approvals (
+        approval_id TEXT PRIMARY KEY,
+        kind TEXT NOT NULL,
+        principal_client_id TEXT NOT NULL,
+        principal_agent_id TEXT NOT NULL,
+        context_id TEXT NOT NULL,
+        page_id TEXT NOT NULL,
+        doc_gen INTEGER NOT NULL,
+        top_origin TEXT NOT NULL,
+        recipient_frame_origin TEXT NOT NULL,
+        frame_id TEXT,
+        frame_doc_gen INTEGER,
+        authorized_by TEXT NOT NULL DEFAULT 'broker_authority',
+        status TEXT NOT NULL,
+        dispatch_count INTEGER NOT NULL DEFAULT 0,
+        submit_intent_id TEXT UNIQUE,
+        receipt_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+      CREATE TABLE ceremony_events (
+        seq INTEGER PRIMARY KEY AUTOINCREMENT,
+        approval_id TEXT NOT NULL,
+        event_type TEXT NOT NULL,
+        detail_json TEXT NOT NULL,
+        created_at INTEGER NOT NULL
+      );
+    `);
+    const now = Date.now();
+    preDb
+      .prepare(
+        `INSERT INTO ceremony_approvals (
+          approval_id, kind, principal_client_id, principal_agent_id,
+          context_id, page_id, doc_gen, top_origin, recipient_frame_origin,
+          frame_id, frame_doc_gen, authorized_by, status, dispatch_count,
+          submit_intent_id, receipt_json, created_at, updated_at
+        ) VALUES (?, 'payment', 'old_client', 'old_agent', 'ctx_old', 'page_old', 1,
+          'https://shop.m1.example', 'https://pci.m1.example', 'frame_old', 1,
+          'broker_authority', 'dispatched', 1, 'intent_legacy_secret_99', ?, ?, ?)`,
+      )
+      .run(
+        "appr_legacy_secret_99",
+        JSON.stringify({
+          approvalId: "appr_legacy_secret_99",
+          submitIntentId: "intent_legacy_secret_99",
+          kind: "payment",
+          status: "dispatched",
+          dispatchCount: 1,
+          reconciliationRequired: false,
+          topOrigin: "https://shop.m1.example",
+          recipientFrameOrigin: "https://pci.m1.example",
+          authorizedBy: "broker_authority",
+          updatedAt: now,
+        }),
+        now,
+        now,
+      );
+    preDb.close();
+
+    const sockLegacy = join(dir, "broker-legacy.sock");
+    const migratedBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      ceremonyJournalPath: legacyDbPath,
+      replVaultProviderFactory: () => makeSyntheticVault(),
+    });
+    const stubInjectCardTool: Tool = {
+      name: "inject_card",
+      description: "test legacy inject_card",
+      inputSchema: z.object({ session_id: z.string(), approval_id: z.string().optional() }).passthrough(),
+      handler: async () => ({ status: "card_released" }),
+    } as unknown as Tool;
+    Object.defineProperty(migratedBroker, "tools", { value: [stubInjectCardTool] });
+    const migratedListener = await listenBroker(sockLegacy, migratedBroker);
+    cleanups.push(async () => {
+      await migratedListener.close();
+      await migratedBroker.shutdown();
+    });
+
+    const namedClient = await BrokerClient.connect(sockLegacy, { handshakeTimeoutMs: 5_000 });
+    cleanups.push(() => namedClient.close());
+    const namedPrincipal = { clientId: namedClient.welcome!.clientId, agentId };
+    const acctNamed = {
+      accountId: "acct_named_after_migration",
+      agentSessionToken: "t_named",
+      apiBaseUrl: "https://api.invalid",
+    };
+
+    const namedSameShopSess = await migratedBroker.openReplSession(namedPrincipal, {
+      driver: makeSyntheticDriver("https://shop.m1.example").driver,
+      vault: makeSyntheticVault(),
+      accountId: "acct_named_after_migration",
+    });
+    const namedOtherShopSess = await migratedBroker.openReplSession(namedPrincipal, {
+      driver: makeSyntheticDriver("https://other.m1.example").driver,
+      vault: makeSyntheticVault(),
+      accountId: "acct_named_after_migration",
+    });
+
+    await namedClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId: namedSameShopSess,
+      method: "vault.grant",
+      account: acctNamed,
+      params: {
+        approvalId: "appr_named_fresh",
+        kind: "payment",
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        topOrigin: "https://shop.m1.example",
+        recipientFrameOrigin: "https://pci.m1.example",
+        frameId: "frame_pci_1",
+        frameDocGen: 1,
+      },
+    });
+
+    // Named account `vault.pay` on migrated checkout MUST block WITHOUT leaking legacy IDs.
+    const blockedRpc = (await namedClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId: namedSameShopSess,
+      method: "vault.pay",
+      account: acctNamed,
+      params: makePayParams("appr_named_fresh", "intent_named_fresh"),
+    })) as {
+      ok: boolean;
+      error?: { code: string; message: string };
+      receipt: { status: string; reconciliationRequired?: boolean };
+    };
+    expect(blockedRpc.ok).toBe(false);
+    expect(blockedRpc.error?.code).toBe("outcome_unknown");
+    expect(blockedRpc.receipt.reconciliationRequired).toBe(true);
+    expect(JSON.stringify(blockedRpc)).not.toContain("appr_legacy_secret_99");
+    expect(JSON.stringify(blockedRpc)).not.toContain("intent_legacy_secret_99");
+
+    // Legacy `inject_card` on migrated checkout ALSO blocks WITHOUT leaking legacy IDs.
+    const blockedLegacy = (await namedClient.call("command", {
+      sessionId: namedSameShopSess,
+      name: "inject_card",
+      args: { session_id: namedSameShopSess },
+      account: acctNamed,
+    })) as { result: { status: string; reconciliationRequired?: boolean } };
+    expect(blockedLegacy.result.status).toBe("outcome_unknown");
+    expect(blockedLegacy.result.reconciliationRequired).toBe(true);
+    expect(JSON.stringify(blockedLegacy)).not.toContain("appr_legacy_secret_99");
+    expect(JSON.stringify(blockedLegacy)).not.toContain("intent_legacy_secret_99");
+
+    // Unrelated merchant checkout is NOT blocked by the pre-migration row.
+    const allowedOther = (await namedClient.call("command", {
+      sessionId: namedOtherShopSess,
+      name: "inject_card",
+      args: { session_id: namedOtherShopSess },
+      account: acctNamed,
+    })) as { result: { ok?: boolean } };
+    expect(allowedOther.result.ok).toBe(true);
+
+    // Explicit reconciliation of pre-migration rows for that origin unblocks `acct_named`.
+    const reconciledCount = migratedBroker.authority.ceremonyJournal!.reconcileLegacyUnscopedForOrigin(
+      "payment",
+      "https://shop.m1.example",
+      "aborted",
+      "verified_no_charge",
+    );
+    expect(reconciledCount).toBe(1);
+
+    const unblockedAfterReconcile = (await namedClient.call("command", {
+      sessionId: namedSameShopSess,
+      name: "inject_card",
+      args: { session_id: namedSameShopSess },
+      account: acctNamed,
+    })) as { result: { ok?: boolean } };
+    expect(unblockedAfterReconcile.result.ok).toBe(true);
+  });
+
+  it("resolves both login and username credential shapes through the default broker against the real /v1/vault/browser-fill route", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m1-browser-fill-"));
+    tempDirs.push(dir);
+    const sockPath = join(dir, "broker.sock");
+
+    // Start the REAL apps/api Fastify server (with real /v1/vault/credentials + /v1/vault/browser-fill
+    // routes, CredentialVault, and LocalKmsProvider) when apps/api deps are installed; fall back to
+    // an identical strict missing_fields HTTP server only in filtered MCP-only release jobs.
+    const apiDir = resolve(MCP_PKG_ROOT, "../api");
+    const apiTsxBin = join(apiDir, "node_modules", ".bin", "tsx");
+    const hasRealApi = existsSync(join(apiDir, "node_modules", "fastify")) && existsSync(apiTsxBin);
+
+    let apiBaseUrl = "";
+    let accountId = "acct_bf_test";
+    let agentToken = "tok_bf_test";
+    let loginRef = "";
+    let usernameRef = "";
+
+    if (hasRealApi) {
+      const bootScriptPath = join(dir, "boot-real-api.mts");
+      const bootScript = `
+        import { pathToFileURL } from "node:url";
+        import { join } from "node:path";
+        const apiSrc = ${JSON.stringify(join(apiDir, "src"))};
+        const { buildServer } = await import(pathToFileURL(join(apiSrc, "server.ts")).href);
+        const { buildInMemoryDeps } = await import(pathToFileURL(join(apiSrc, "services/deps.ts")).href);
+        const { issueSession, signSessionJwt, SESSION_COOKIE_NAME } = await import(pathToFileURL(join(apiSrc, "auth/session.ts")).href);
+        const { issueAgentSession } = await import(pathToFileURL(join(apiSrc, "auth/agent.ts")).href);
+
+        const SESSION_SECRET = "bf-real-route-test-secret-32-bytes!!";
+        const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+        const server = await buildServer({ deps });
+        const account = await deps.accountStore.createAccount("bf@example.test", "BF");
+        const { record: sRec, jwt } = issueSession({ account_id: account.id, ip: null, user_agent: null, now: new Date() });
+        await deps.sessionStore.insert(sRec);
+        const cookie = SESSION_COOKIE_NAME + "=" + signSessionJwt(jwt, SESSION_SECRET);
+        const { raw_token, record: aRec } = issueAgentSession({
+          account_id: account.id,
+          agent_identity: "default",
+          agent_version: "test",
+          now: new Date(),
+        });
+        await deps.agentSessionStore.insert(aRec);
+
+        const store = async (service: string, fields: Record<string, string>) => {
+          const res = await server.inject({
+            method: "POST",
+            url: "/v1/vault/credentials/manual",
+            headers: { cookie, "content-type": "application/json" },
+            payload: {
+              service,
+              fields,
+              type: "username_password",
+              auth_strategy: "username_password",
+              login_hosts: ["app.example.com"],
+            },
+          });
+          if (res.statusCode !== 201) throw new Error("store_failed: " + res.statusCode + " " + res.body);
+          return JSON.parse(res.body).reference as string;
+        };
+
+        const loginRef = await store("LoginShapeSvc", { login: "ada@login.test", password: "pw-login-shape-1" });
+        const usernameRef = await store("UsernameShapeSvc", { username: "bob_user", password: "pw-username-shape-2" });
+        const address = await server.listen({ host: "127.0.0.1", port: 0 });
+        process.stdout.write(JSON.stringify({ apiBaseUrl: address, accountId: account.id, agentToken: raw_token, loginRef, usernameRef }) + "\\n");
+        process.on("SIGTERM", async () => { await server.close(); process.exit(0); });
+      `;
+      writeFileSync(bootScriptPath, bootScript, "utf8");
+      const child = spawn(apiTsxBin, [bootScriptPath], {
+        cwd: apiDir,
+        env: { ...process.env, LOCAL_KMS_KEY: "0123456789abcdef".repeat(4) },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      cleanups.push(async () => {
+        if (child.exitCode === null && !child.killed) {
+          child.kill("SIGTERM");
+          await new Promise((r) => child.once("exit", r));
+        }
+      });
+      const ready = await new Promise<{
+        apiBaseUrl: string;
+        accountId: string;
+        agentToken: string;
+        loginRef: string;
+        usernameRef: string;
+      }>((resolveReady, rejectReady) => {
+        let out = "";
+        let err = "";
+        const timer = setTimeout(
+          () => rejectReady(new Error(`Real API server startup timed out: ${err}`)),
+          20_000,
+        );
+        child.stdout.on("data", (chunk: Buffer) => {
+          out += chunk.toString("utf8");
+          const nl = out.indexOf("\n");
+          if (nl !== -1) {
+            clearTimeout(timer);
+            try {
+              resolveReady(JSON.parse(out.slice(0, nl)));
+            } catch (parseErr) {
+              rejectReady(parseErr);
+            }
+          }
+        });
+        child.stderr.on("data", (chunk: Buffer) => {
+          err += chunk.toString("utf8");
+        });
+        child.once("exit", (code) => {
+          clearTimeout(timer);
+          rejectReady(new Error(`Real API server exited early (code=${code}): ${err}`));
+        });
+      });
+      apiBaseUrl = ready.apiBaseUrl;
+      accountId = ready.accountId;
+      agentToken = ready.agentToken;
+      loginRef = ready.loginRef;
+      usernameRef = ready.usernameRef;
+    } else {
+      const creds = new Map<string, { id: string; service: string; fields: Record<string, string> }>([
+        ["vault://acct_bf_test/c1", { id: "c1", service: "LoginShapeSvc", fields: { login: "ada@login.test", password: "pw-login-shape-1" } }],
+        ["vault://acct_bf_test/c2", { id: "c2", service: "UsernameShapeSvc", fields: { username: "bob_user", password: "pw-username-shape-2" } }],
+      ]);
+      const srv = createServer((req, res) => {
+        if (req.url === "/v1/vault/credentials" && req.method === "GET") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              credentials: [...creds.entries()].map(([reference, c]) => ({
+                id: c.id,
+                reference,
+                service: c.service,
+                label: c.service,
+                type: "username_password",
+                field_names: Object.keys(c.fields),
+                allowed_hosts: [],
+                login_hosts: ["app.example.com"],
+                auth_strategy: "username_password",
+                signin_url: null,
+                created_at: new Date().toISOString(),
+              })),
+            }),
+          );
+          return;
+        }
+        if (req.url === "/v1/vault/browser-fill" && req.method === "POST") {
+          let raw = "";
+          req.on("data", (c: Buffer) => {
+            raw += c.toString("utf8");
+          });
+          req.on("end", () => {
+            const body = JSON.parse(raw) as {
+              reference: string;
+              fields: string[];
+              encrypted_response_public_key: string;
+            };
+            const c = creds.get(body.reference);
+            if (!c) {
+              res.writeHead(404, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "credential_not_found" }));
+              return;
+            }
+            const missing = body.fields.filter((f) => c.fields[f] === undefined);
+            if (missing.length > 0) {
+              res.writeHead(400, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: "missing_fields", fields: missing }));
+              return;
+            }
+            const encrypted_fields: Record<string, string> = {};
+            for (const f of body.fields) {
+              encrypted_fields[f] = publicEncrypt(
+                {
+                  key: body.encrypted_response_public_key,
+                  padding: constants.RSA_PKCS1_OAEP_PADDING,
+                  oaepHash: "sha256",
+                },
+                Buffer.from(c.fields[f]!, "utf8"),
+              ).toString("base64");
+            }
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(JSON.stringify({ reference: body.reference, encrypted_fields }));
+          });
+          return;
+        }
+        res.writeHead(404).end();
+      });
+      await new Promise<void>((r) => srv.listen(0, "127.0.0.1", () => r()));
+      cleanups.push(() => new Promise<void>((r) => srv.close(() => r())));
+      apiBaseUrl = `http://127.0.0.1:${(srv.address() as AddressInfo).port}`;
+      loginRef = "vault://acct_bf_test/c1";
+      usernameRef = "vault://acct_bf_test/c2";
+    }
+
+    // Default shipped OperatorBroker (NO replVaultProviderFactory override!).
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.invalid" });
+    const listener = await listenBroker(sockPath, broker);
+    cleanups.push(async () => {
+      await listener.close();
+      await broker.shutdown();
+    });
+
+    const typedValues: Array<{ selector: string; text: string; sealed: boolean }> = [];
+    const baseDriver = makeSyntheticDriver("https://app.example.com").driver;
+    const recordingDriver: ReplDriverBackend = {
+      ...baseDriver,
+      type: async (target, text, sealed) => {
+        typedValues.push({
+          selector: target.kind === "selector" ? target.selector : target.kind,
+          text,
+          sealed: sealed === true,
+        });
+      },
+    };
+
+    const client = await BrokerClient.connect(sockPath, { handshakeTimeoutMs: 5_000 });
+    cleanups.push(() => client.close());
+    const principal = {
+      clientId: client.welcome!.clientId,
+      agentId: process.env.TRUSTY_SQUIRE_AGENT_IDENTITY ?? "local-agent",
+    };
+    const sessionId = await broker.openReplSession(principal, {
+      driver: recordingDriver,
+      accountId,
+    });
+    const account = { accountId, agentSessionToken: agentToken, apiBaseUrl };
+
+    // 1. Login with `{ login, password }` credential shape through real /v1/vault/browser-fill.
+    const loginShapeRes = (await client.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.login",
+      account,
+      params: {
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        credentialId: loginRef,
+        topOrigin: "https://app.example.com",
+        fields: {
+          usernameTarget: { kind: "selector", selector: "#user" },
+          passwordTarget: { kind: "selector", selector: "#pass" },
+        },
+      },
+    })) as { ok: boolean; error?: { code: string; message: string } };
+    expect(loginShapeRes.ok, JSON.stringify(loginShapeRes.error)).toBe(true);
+    expect(JSON.stringify(loginShapeRes)).not.toContain("pw-login-shape-1");
+
+    // 2. Login with `{ username, password }` credential shape through real /v1/vault/browser-fill.
+    const usernameShapeRes = (await client.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.login",
+      account,
+      params: {
+        contextId: "ctx_m1",
+        pageId: "page_m1",
+        docGen: 1,
+        credentialId: usernameRef,
+        topOrigin: "https://app.example.com",
+        fields: {
+          usernameTarget: { kind: "selector", selector: "#user" },
+          passwordTarget: { kind: "selector", selector: "#pass" },
+        },
+      },
+    })) as { ok: boolean; error?: { code: string; message: string } };
+    expect(usernameShapeRes.ok, JSON.stringify(usernameShapeRes.error)).toBe(true);
+    expect(JSON.stringify(usernameShapeRes)).not.toContain("pw-username-shape-2");
+
+    expect(typedValues).toEqual([
+      { selector: "#user", text: "ada@login.test", sealed: false },
+      { selector: "#pass", text: "pw-login-shape-1", sealed: true },
+      { selector: "#user", text: "bob_user", sealed: false },
+      { selector: "#pass", text: "pw-username-shape-2", sealed: true },
+    ]);
+  }, 30_000);
 });

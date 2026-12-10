@@ -402,7 +402,12 @@ function writeTurnOutput(
   jsonMode: boolean,
   stdout: Writable,
   stderr: Writable,
-  meta: { resumeToken?: string; closed?: boolean } = {},
+  meta: {
+    resumeToken?: string;
+    closed?: boolean;
+    handoffError?: { code: string; message: string };
+    closeError?: { code: string; message: string };
+  } = {},
 ): void {
   if (jsonMode) {
     const payload = {
@@ -410,6 +415,8 @@ function writeTurnOutput(
       ...(sessionId.length > 0 ? { sessionId } : {}),
       ...(meta.resumeToken !== undefined ? { resumeToken: meta.resumeToken } : {}),
       ...(meta.closed !== undefined ? { closed: meta.closed } : {}),
+      ...(meta.handoffError !== undefined ? { handoffError: meta.handoffError } : {}),
+      ...(meta.closeError !== undefined ? { closeError: meta.closeError } : {}),
       ...(turn.ok && turn.value !== undefined ? { value: turn.value } : {}),
       ...(turn.error !== undefined ? { error: turn.error } : {}),
       output: turn.output,
@@ -430,6 +437,12 @@ function writeTurnOutput(
   }
   if (!turn.ok && turn.error !== undefined) {
     stderr.write(`[${turn.error.code}] ${turn.error.message}\n`);
+  }
+  if (meta.handoffError !== undefined) {
+    stderr.write(`[${meta.handoffError.code}] ${meta.handoffError.message}\n`);
+  }
+  if (meta.closeError !== undefined) {
+    stderr.write(`[${meta.closeError.code}] ${meta.closeError.message}\n`);
   }
 }
 
@@ -580,27 +593,61 @@ async function executeScriptAgainstBroker(params: {
     );
     await host.close().catch(() => undefined);
     host = undefined;
+    let handoffError: { code: string; message: string } | undefined;
+    let closeError: { code: string; message: string } | undefined;
     if (ownsSession && sessionId.length > 0 && client.isConnected()) {
       if (params.closeOnExit) {
-        const closeReply = await client
-          .call("close", {
+        try {
+          const closeReply = await client.call("close", {
             sessionId,
             args: { outcome: "none" },
             ...(account !== undefined ? { account } : {}),
-          })
-          .catch(() => null);
-        sessionClosed = isRecord(closeReply) && closeReply.closed === true;
-        ownsSession = false;
+          });
+          sessionClosed = isRecord(closeReply) && closeReply.closed === true;
+          if (!sessionClosed) {
+            closeError = {
+              code: "session_close_incomplete",
+              message: `Broker did not confirm closure of session ${sessionId}`,
+            };
+          }
+        } catch (err) {
+          closeError = {
+            code: err instanceof BrokerRefusal ? err.code : "session_close_failed",
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          ownsSession = false;
+        }
       } else {
-        nextResumeToken = await handoffBrokerSessionForCli(client, sessionId, account);
-        ownsSession = false;
+        try {
+          nextResumeToken = await handoffBrokerSessionForCli(client, sessionId, account);
+        } catch (err) {
+          handoffError = {
+            code: err instanceof BrokerRefusal ? err.code : "handoff_failed",
+            message: err instanceof Error ? err.message : String(err),
+          };
+        } finally {
+          ownsSession = false;
+        }
       }
     }
     writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr, {
       ...(nextResumeToken !== undefined ? { resumeToken: nextResumeToken } : {}),
       ...(sessionId.length > 0 ? { closed: sessionClosed } : {}),
+      ...(handoffError !== undefined ? { handoffError } : {}),
+      ...(closeError !== undefined ? { closeError } : {}),
     });
-    return exitCodeForTurnResult(turn);
+    const turnExit = exitCodeForTurnResult(turn);
+    if (turnExit === CLI_EXIT_OUTCOME_UNKNOWN) {
+      return CLI_EXIT_OUTCOME_UNKNOWN;
+    }
+    if (turnExit !== CLI_EXIT_OK) {
+      return turnExit;
+    }
+    if (handoffError !== undefined) {
+      return exitCodeForError(new BrokerRefusal(handoffError.code, handoffError.message));
+    }
+    return CLI_EXIT_OK;
   } catch (err) {
     const code = err instanceof BrokerRefusal ? err.code : "repl_execution_failed";
     const message = err instanceof Error ? err.message : String(err);

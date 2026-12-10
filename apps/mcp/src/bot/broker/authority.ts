@@ -300,7 +300,7 @@ export class BrokerAuthority {
 
   /**
    * Transfer ownership of a previously handed-off session to `newPrincipal` after
-   * verifying agent, account, and optional resume-token authorization.
+   * verifying agent, account, and the single-use handoff resume token.
    */
   resume(
     newPrincipal: BrokerPrincipal,
@@ -318,13 +318,18 @@ export class BrokerAuthority {
         "Caller is not authorized to resume this session",
       );
     }
-    if (options.resumeToken !== undefined) {
-      const a = Buffer.from(options.resumeToken, "utf8");
-      const b = Buffer.from(grant.resumeToken, "utf8");
-      if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) {
-        throw new BrokerRefusal("unauthorized_principal", "Invalid session resume token");
-      }
+    if (typeof options.resumeToken !== "string" || options.resumeToken.length === 0) {
+      throw new BrokerRefusal(
+        "unauthorized_principal",
+        "A valid single-use session resume token is required to resume this session",
+      );
     }
+    const a = Buffer.from(options.resumeToken, "utf8");
+    const b = Buffer.from(grant.resumeToken, "utf8");
+    if (a.byteLength !== b.byteLength || !timingSafeEqual(a, b)) {
+      throw new BrokerRefusal("unauthorized_principal", "Invalid session resume token");
+    }
+    // Single-use: consume the handoff grant immediately upon authorization.
     this.handedOff.delete(sessionId);
     actor.principal = { ...newPrincipal };
     const bindings = this.sessionBindings.get(sessionId);

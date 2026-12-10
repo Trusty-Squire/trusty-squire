@@ -145,6 +145,7 @@ async function createDefaultBrokerApiHarness(merchantOrigin: string) {
       agent: string;
       expires_at: string;
       confirmed: boolean;
+      pollCount: number;
       candidate?: { jws: string; sealed_card: string };
     }
   >();
@@ -236,19 +237,21 @@ async function createDefaultBrokerApiHarness(merchantOrigin: string) {
       if (entry.login_hosts.length > 0 && !entry.login_hosts.includes(currentHost)) {
         return Response.json({ error: "host_not_allowed" }, { status: 403 });
       }
+      const missing = body.fields.filter((field) => entry.fields[field] === undefined);
+      if (missing.length > 0) {
+        return Response.json({ error: "missing_fields", fields: missing }, { status: 400 });
+      }
       const encrypted_fields: Record<string, string> = {};
       for (const field of body.fields) {
-        const val = entry.fields[field];
-        if (val !== undefined) {
-          encrypted_fields[field] = publicEncrypt(
-            {
-              key: body.encrypted_response_public_key,
-              padding: constants.RSA_PKCS1_OAEP_PADDING,
-              oaepHash: "sha256",
-            },
-            Buffer.from(val, "utf8"),
-          ).toString("base64");
-        }
+        const val = entry.fields[field]!;
+        encrypted_fields[field] = publicEncrypt(
+          {
+            key: body.encrypted_response_public_key,
+            padding: constants.RSA_PKCS1_OAEP_PADDING,
+            oaepHash: "sha256",
+          },
+          Buffer.from(val, "utf8"),
+        ).toString("base64");
       }
       return Response.json({ reference: entry.reference, encrypted_fields });
     }
@@ -289,6 +292,7 @@ async function createDefaultBrokerApiHarness(merchantOrigin: string) {
         agent,
         expires_at,
         confirmed: false,
+        pollCount: 0,
       });
       return Response.json({ id, nonce, agent, account_binding, expires_at }, { status: 201 });
     }
@@ -296,6 +300,26 @@ async function createDefaultBrokerApiHarness(merchantOrigin: string) {
     if (getMatch !== null && method === "GET") {
       const rec = approvals.get(decodeURIComponent(getMatch[1]!));
       if (!rec) return Response.json({ error: "not_found" }, { status: 404 });
+      rec.pollCount += 1;
+      // Simulate a delayed human passkey approval: the first resumed poll is still
+      // pending with no JWS/sealed card, and the second poll delivers the signed release.
+      if (rec.pollCount < 2 && !rec.confirmed) {
+        return Response.json({
+          id: rec.id,
+          status: "pending",
+          merchant: rec.merchant,
+          checkout_origin: rec.checkout_origin,
+          amount_cents: rec.amount_cents,
+          currency: rec.currency,
+          nonce: rec.nonce,
+          card_ref: rec.card_ref,
+          operator_pubkey: rec.operator_pubkey,
+          account_binding: rec.account_binding,
+          jws: null,
+          sealed_card: null,
+          expires_at: rec.expires_at,
+        });
+      }
       if (!rec.candidate) {
         const pubkeyHash = createHash("sha256")
           .update(Buffer.from(rec.operator_pubkey, "base64url"))
@@ -754,7 +778,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
               }
 
               const cards = await vault.cards();
-              const grant = await vault.grant({
+              const baseGrantArgs = {
                 kind: "payment",
                 contextId: p.contextId,
                 pageId: p.pageId,
@@ -770,40 +794,152 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
                   cardId: cards[0].cardId,
                   item: "M1 Test Order",
                   reason: "Milestone 1 default provider checkout",
+                  pollBudgetMs: 5000,
                 },
-              });
+              };
+              const payFields = {
+                panTarget: {
+                  kind: "frame",
+                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                  selector: "#pan",
+                },
+                cvvTarget: {
+                  kind: "frame",
+                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                  selector: "#cvv",
+                },
+                submitTarget: {
+                  kind: "frame",
+                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                  selector: "#pay",
+                },
+              };
+
+              // A. Delayed passkey approval: first vault.grant returns pending link immediately
+              //    without blocking, then resumed vault.grant waits boundedly for approval.
+              const pending1 = await vault.grant(baseGrantArgs);
+              if (pending1.approved !== false || pending1.status !== "approval_pending" || !pending1.approvalUrl) {
+                throw new Error("expected_immediate_pending_link: " + JSON.stringify(pending1));
+              }
+              const granted1 = await vault.grant({ ...baseGrantArgs, approvalId: pending1.approvalId });
+
+              // B. Checkout amount change between grant and pay MUST refuse before card release!
+              let amountDriftCode = null;
+              try {
+                await vault.pay({
+                  approvalId: granted1.approvalId,
+                  cardId: cards[0].cardId,
+                  submitIntentId: "intent_m1_amount_drift",
+                  contextId: p.contextId,
+                  pageId: p.pageId,
+                  docGen: p.docGen,
+                  topOrigin: ${JSON.stringify(merchant.origin)},
+                  recipientFrameOrigin: pci.frameOrigin,
+                  frameId: pci.frameId,
+                  framePath: pci.framePath,
+                  frameDocGen: pci.frameDocGen,
+                  amountCents: 2999,
+                  currency: "USD",
+                  fields: payFields,
+                });
+              } catch (e) {
+                amountDriftCode = e.code;
+              }
+
+              // C. Live checkout URL change between grant and pay MUST refuse before card release!
+              const pending2 = await vault.grant(baseGrantArgs);
+              const granted2 = await vault.grant({ ...baseGrantArgs, approvalId: pending2.approvalId });
+              await page.navigate(${JSON.stringify(`${merchant.origin}/checkout?order=tampered`)});
+              let urlDriftCode = null;
+              try {
+                await vault.pay({
+                  approvalId: granted2.approvalId,
+                  cardId: cards[0].cardId,
+                  submitIntentId: "intent_m1_url_drift",
+                  contextId: p.contextId,
+                  pageId: p.pageId,
+                  docGen: p.docGen,
+                  topOrigin: ${JSON.stringify(merchant.origin)},
+                  recipientFrameOrigin: pci.frameOrigin,
+                  frameId: pci.frameId,
+                  framePath: pci.framePath,
+                  frameDocGen: pci.frameDocGen,
+                  amountCents: 1999,
+                  currency: "USD",
+                  fields: payFields,
+                });
+              } catch (e) {
+                urlDriftCode = e.code;
+              }
+              await page.navigate(${JSON.stringify(`${merchant.origin}/checkout`)});
+
+              // D. Valid checkout with matching signed terms succeeds through default provider!
+              const pFinal = await page.handle();
+              let pciFinal = null;
+              for (let i = 0; i < 30; i += 1) {
+                const finalFrames = await page.frames();
+                pciFinal = finalFrames.find((f) => f.framePath !== "main" && f.frameOrigin === ${JSON.stringify(pci.origin)});
+                if (pciFinal) break;
+                await new Promise((r) => setTimeout(r, 100));
+              }
+              if (!pciFinal) throw new Error("missing_pci_frame_after_restore");
+              const finalGrantArgs = {
+                ...baseGrantArgs,
+                contextId: pFinal.contextId,
+                pageId: pFinal.pageId,
+                docGen: pFinal.docGen,
+                recipientFrameOrigin: pciFinal.frameOrigin,
+                frameId: pciFinal.frameId,
+                frameDocGen: pciFinal.frameDocGen,
+              };
+              const finalPayFields = {
+                panTarget: {
+                  kind: "frame",
+                  frame: { frameId: pciFinal.frameId, framePath: pciFinal.framePath, frameOrigin: pciFinal.frameOrigin, frameUrl: pciFinal.frameUrl, frameDocGen: pciFinal.frameDocGen },
+                  selector: "#pan",
+                },
+                cvvTarget: {
+                  kind: "frame",
+                  frame: { frameId: pciFinal.frameId, framePath: pciFinal.framePath, frameOrigin: pciFinal.frameOrigin, frameUrl: pciFinal.frameUrl, frameDocGen: pciFinal.frameDocGen },
+                  selector: "#cvv",
+                },
+                submitTarget: {
+                  kind: "frame",
+                  frame: { frameId: pciFinal.frameId, framePath: pciFinal.framePath, frameOrigin: pciFinal.frameOrigin, frameUrl: pciFinal.frameUrl, frameDocGen: pciFinal.frameDocGen },
+                  selector: "#pay",
+                },
+              };
+              const pending3 = await vault.grant(finalGrantArgs);
+              const grant = await vault.grant({ ...finalGrantArgs, approvalId: pending3.approvalId });
               const paid = await vault.pay({
                 approvalId: grant.approvalId,
                 cardId: cards[0].cardId,
                 submitIntentId: "intent_m1_default_checkout",
-                contextId: p.contextId,
-                pageId: p.pageId,
-                docGen: p.docGen,
+                contextId: pFinal.contextId,
+                pageId: pFinal.pageId,
+                docGen: pFinal.docGen,
                 topOrigin: ${JSON.stringify(merchant.origin)},
-                recipientFrameOrigin: pci.frameOrigin,
-                frameId: pci.frameId,
-                framePath: pci.framePath,
-                frameDocGen: pci.frameDocGen,
-                fields: {
-                  panTarget: {
-                    kind: "frame",
-                    frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                    selector: "#pan",
-                  },
-                  cvvTarget: {
-                    kind: "frame",
-                    frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                    selector: "#cvv",
-                  },
-                  submitTarget: {
-                    kind: "frame",
-                    frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
-                    selector: "#pay",
-                  },
-                },
+                recipientFrameOrigin: pciFinal.frameOrigin,
+                frameId: pciFinal.frameId,
+                framePath: pciFinal.framePath,
+                frameDocGen: pciFinal.frameDocGen,
+                amountCents: 1999,
+                currency: "USD",
+                fields: finalPayFields,
               });
               const shot = await page.screenshot();
-              return { heading, summaryTotal, xoErrCode, approvalId: grant.approvalId, paid, shotBase64: shot.image };
+              return {
+                heading,
+                summaryTotal,
+                xoErrCode,
+                pending1,
+                checkoutTerms: grant.checkoutTerms,
+                amountDriftCode,
+                urlDriftCode,
+                approvalId: grant.approvalId,
+                paid,
+                shotBase64: shot.image,
+              };
             `,
           },
         }),
@@ -814,6 +950,16 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         heading: string;
         summaryTotal: string;
         xoErrCode: string;
+        pending1: { approved: boolean; status: string; approvalId: string; approvalUrl: string };
+        checkoutTerms: {
+          merchant: string;
+          origin: string;
+          amountCents: number;
+          currency: string;
+          cardId: string;
+        };
+        amountDriftCode: string;
+        urlDriftCode: string;
         approvalId: string;
         paid: { submitted: boolean; approvalId: string; dispatchCount: number };
         shotBase64: string;
@@ -822,6 +968,10 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         heading: val.heading,
         summaryTotal: val.summaryTotal,
         xoErrCode: val.xoErrCode,
+        pending1: val.pending1,
+        checkoutTerms: val.checkoutTerms,
+        amountDriftCode: val.amountDriftCode,
+        urlDriftCode: val.urlDriftCode,
         approvalId: val.approvalId,
         paid: val.paid,
         output: turn2.output,
@@ -833,6 +983,18 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       expect(val.heading).toBe("Checkout Ready");
       expect(val.summaryTotal).toBe("$19.99");
       expect(val.xoErrCode).toBe("cross_origin_frame_evaluate_blocked");
+      expect(val.pending1.approved).toBe(false);
+      expect(val.pending1.status).toBe("approval_pending");
+      expect(val.pending1.approvalUrl).toContain(val.pending1.approvalId);
+      expect(val.checkoutTerms).toMatchObject({
+        merchant: "M1 Shop",
+        origin: merchant.origin,
+        amountCents: 1999,
+        currency: "USD",
+        cardId: "card_m1_visa",
+      });
+      expect(val.amountDriftCode).toBe("checkout_terms_mismatch");
+      expect(["checkout_terms_mismatch", "stale_doc_gen"]).toContain(val.urlDriftCode);
       expect(val.approvalId).toMatch(/^appr_real_default_/);
       expect(val.paid).toMatchObject({
         submitted: true,
@@ -921,12 +1083,50 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       expect(cli1Json.sessionId).toBeTruthy();
       expect(cli1Json.resumeToken).toBeTruthy();
 
-      // Unauthorized caller (different agent identity) MUST be refused resume!
+      // Same agent & account WITHOUT `--resume-token` MUST be refused!
+      const missingTokenResume = await spawnCompiledCli(
+        [
+          "repl",
+          "--session",
+          cli1Json.sessionId,
+          "-e",
+          "return 1;",
+          "--json",
+          "--socket",
+          sockPath,
+        ],
+        cliEnv,
+      );
+      expect(missingTokenResume.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+      expect(JSON.parse(missingTokenResume.stdout).error.code).toBe("unauthorized_principal");
+
+      // Same agent & account WITH INVALID `--resume-token` MUST be refused!
+      const invalidTokenResume = await spawnCompiledCli(
+        [
+          "repl",
+          "--session",
+          cli1Json.sessionId,
+          "--resume-token",
+          "invalid-resume-token",
+          "-e",
+          "return 1;",
+          "--json",
+          "--socket",
+          sockPath,
+        ],
+        cliEnv,
+      );
+      expect(invalidTokenResume.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+      expect(JSON.parse(invalidTokenResume.stdout).error.code).toBe("unauthorized_principal");
+
+      // Unauthorized caller (different agent identity, even with valid token) MUST be refused!
       const unauthorizedResume = await spawnCompiledCli(
         [
           "repl",
           "--session",
           cli1Json.sessionId,
+          "--resume-token",
+          cli1Json.resumeToken,
           "-e",
           "return 1;",
           "--json",
