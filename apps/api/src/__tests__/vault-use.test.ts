@@ -612,16 +612,20 @@ describe("POST /v1/vault/use", () => {
         return JSON.parse((res.json() as { response: { body: string } }).response.body) as unknown;
       };
 
-      // 1. Standard numeric credential echoed as JSON integer + float + array item.
+      // 1. Standard numeric credential echoed as JSON integer + float + scientific + array item,
+      //    while an unrelated number containing the credential's digits as a substring stays intact.
       expect(
         await storeAndUse(
           "847291",
-          '{"echoed":847291,"floatEcho":847291.0,"items":[847291,12],"count":42,"ok":true}',
+          '{"echoed":847291,"floatEcho":847291.0,"sciEcho":8.47291e5,"items":[847291,12],"unrelatedSuperstring":9984729100,"count":42,"ok":true}',
+          false,
         ),
       ).toEqual({
         echoed: "[REDACTED]",
         floatEcho: "[REDACTED]",
+        sciEcho: "[REDACTED]",
         items: ["[REDACTED]", 12],
+        unrelatedSuperstring: 9984729100,
         count: 42,
         ok: true,
       });
@@ -636,14 +640,18 @@ describe("POST /v1/vault/use", () => {
         ok: true,
       });
 
-      // 3. >15-digit numeric credential redacted before IEEE-754 float precision loss.
+      // 3. >15-digit numeric credential echoed in BOTH plain and scientific notation is redacted
+      //    by exact decimal value without IEEE-754 float rounding, while a nearby +1 value survives!
       expect(
         await storeAndUse(
-          "12345678901234567890",
-          '{"token":12345678901234567890,"count":5}',
+          "12345678901234567891",
+          '{"plain":12345678901234567891,"sci":1.2345678901234567891e19,"scaled":123456789012345678910e-1,"neighbor":12345678901234567892,"count":5}',
         ),
       ).toEqual({
-        token: "[REDACTED]",
+        plain: "[REDACTED]",
+        sci: "[REDACTED]",
+        scaled: "[REDACTED]",
+        neighbor: 12345678901234567892,
         count: 5,
       });
 

@@ -268,18 +268,43 @@ export function redactProxyText(text: string, needles: readonly string[]): strin
 const JSON_TOKEN_RE =
   /\s+|[{}\[\]:,]|"(?:\\.|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/gy;
 
-function shouldRedactJsonNumber(token: string, needles: readonly string[]): boolean {
-  const numericValue = Number(token);
-  const canonical = Number.isFinite(numericValue) ? String(numericValue) : null;
-  for (const needle of needles) {
-    if (needle === token) return true;
-    if (canonical !== null && needle === canonical) return true;
-    if (needle.length >= 4 && token.includes(needle)) return true;
+const EXACT_DECIMAL_RE = /^([+-])?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
+
+/**
+ * Canonicalize any exact decimal literal to `(sign)(significantDigits)e(exp10)`
+ * using arbitrary-precision string + BigInt math (zero IEEE-754 float rounding).
+ */
+export function canonicalDecimalValue(raw: string): string | null {
+  const match = EXACT_DECIMAL_RE.exec(raw);
+  if (match === null) return null;
+  const sign = match[1] === "-" ? "-" : "";
+  const intPart = match[2]!;
+  const fracPart = match[3] ?? "";
+  const expRaw = match[4] !== undefined ? BigInt(match[4]) : 0n;
+  const digits = intPart + fracPart;
+  let firstNonZero = -1;
+  for (let i = 0; i < digits.length; i += 1) {
+    if (digits.charCodeAt(i) !== 48 /* '0' */) {
+      firstNonZero = i;
+      break;
+    }
   }
-  return false;
+  if (firstNonZero === -1) return "0";
+  let lastNonZero = digits.length - 1;
+  while (lastNonZero > firstNonZero && digits.charCodeAt(lastNonZero) === 48) {
+    lastNonZero -= 1;
+  }
+  const sig = digits.slice(firstNonZero, lastNonZero + 1);
+  const normalizedExp = expRaw + BigInt(intPart.length - firstNonZero - 1);
+  return `${sign}${sig}e${normalizedExp.toString()}`;
 }
 
 function redactValidJsonTokens(body: string, needles: readonly string[]): string | null {
+  const numericNeedleSet = new Set<string>();
+  for (const needle of needles) {
+    const canonical = canonicalDecimalValue(needle);
+    if (canonical !== null) numericNeedleSet.add(canonical);
+  }
   JSON_TOKEN_RE.lastIndex = 0;
   const parts: string[] = [];
   let consumed = 0;
@@ -296,7 +321,8 @@ function redactValidJsonTokens(body: string, needles: readonly string[]): string
       (first >= 48 && first <= 57) /* 0-9 */ ||
       first === 45 /* - */
     ) {
-      parts.push(shouldRedactJsonNumber(token, needles) ? '"[REDACTED]"' : token);
+      const canonical = canonicalDecimalValue(token);
+      parts.push(canonical !== null && numericNeedleSet.has(canonical) ? '"[REDACTED]"' : token);
     } else if (token === "true" || token === "false" || token === "null") {
       parts.push(needles.includes(token) ? '"[REDACTED]"' : token);
     } else {
