@@ -11,6 +11,7 @@ import {
   acquireProfileOperationGuard,
   CHROME_PROFILE_DIR,
   findMarkedProfileProcesses,
+  markedProfileProcessIdentity,
   processBirthIdentity,
   processBirthIdentityState,
   processHasOperatorMarker,
@@ -25,6 +26,7 @@ import {
   signalProfileProcess,
   type LockHolder,
   type ProcessIdentityState,
+  type ProcessInspectionDeps,
   type ProcessStartTimeRead,
   type ProfileOperationLease,
   type ProfileProcessIdentity,
@@ -59,6 +61,7 @@ export interface StaleProfileFenceDeps {
   hasLaunchMarker?: (pid: number, marker: string) => ProcessIdentityState;
   identityForPid?: (pid: number, profileDir: string) => ProfileProcessIdentity | null;
   findMarkedProcesses?: (profileDir: string, marker: string) => ProfileProcessIdentity[];
+  processInspection?: ProcessInspectionDeps;
   kill?: (pid: number, signal: NodeJS.Signals) => unknown;
   nowHost?: string;
   currentPid?: number;
@@ -156,11 +159,19 @@ export async function fenceStaleProfileOwner(
       // and wait for proven exit before reopening the profile.
       const orphanCandidates = new Map<number, ProfileProcessIdentity>();
       if (parsed.chrome !== undefined) {
-        orphanCandidates.set(parsed.chrome.pid, parsed.chrome);
+        const chromeWithMarker =
+          parsed.launch_marker !== undefined && parsed.chrome.process_marker === undefined
+            ? { ...parsed.chrome, process_marker: parsed.launch_marker }
+            : parsed.chrome;
+        orphanCandidates.set(chromeWithMarker.pid, chromeWithMarker);
       }
       if (parsed.launch_marker !== undefined) {
         const marker = parsed.launch_marker;
-        if (deps.identityState === undefined && linuxBrowserUsesScope()) {
+        if (
+          deps.identityState === undefined &&
+          deps.processInspection === undefined &&
+          linuxBrowserUsesScope()
+        ) {
           await stopBrowserScope(profileDir).catch(() => undefined);
         }
         const liveHolder = readHolder(profileDir);
@@ -169,35 +180,53 @@ export async function fenceStaleProfileOwner(
           !liveHolder.stale &&
           !orphanCandidates.has(liveHolder.pid)
         ) {
-          const markerState =
-            deps.hasLaunchMarker?.(liveHolder.pid, marker) ??
-            processHasOperatorMarker(liveHolder.pid, marker);
-          if (markerState === "matching") {
-            const holderIdentity =
-              deps.identityForPid?.(liveHolder.pid, profileDir) ??
-              profileProcessIdentity(liveHolder.pid, profileDir);
-            if (holderIdentity !== null) {
-              orphanCandidates.set(
-                holderIdentity.pid,
-                typeof holderIdentity.process_group_id === "number"
-                  ? { ...holderIdentity, process_marker: marker }
-                  : holderIdentity,
+          if (deps.hasLaunchMarker === undefined && deps.identityForPid === undefined) {
+            const bound = markedProfileProcessIdentity(
+              liveHolder.pid,
+              profileDir,
+              marker,
+              deps.processInspection,
+            );
+            if (bound.state === "matching") {
+              orphanCandidates.set(bound.identity.pid, bound.identity);
+            } else if (bound.state === "unknown" && parsed.chrome === undefined) {
+              throw new BrokerRefusal(
+                "profile_busy",
+                "Cannot verify whether the live Chrome on this profile belonged to the crashed broker",
               );
             }
-          } else if (markerState === "unknown" && parsed.chrome === undefined) {
-            throw new BrokerRefusal(
-              "profile_busy",
-              "Cannot verify whether the live Chrome on this profile belonged to the crashed broker",
-            );
+          } else {
+            const markerState =
+              deps.hasLaunchMarker?.(liveHolder.pid, marker) ??
+              processHasOperatorMarker(liveHolder.pid, marker, deps.processInspection);
+            if (markerState === "matching") {
+              const holderIdentity =
+                deps.identityForPid?.(liveHolder.pid, profileDir) ??
+                profileProcessIdentity(liveHolder.pid, profileDir, deps.processInspection);
+              if (holderIdentity !== null) {
+                orphanCandidates.set(holderIdentity.pid, {
+                  ...holderIdentity,
+                  process_marker: marker,
+                });
+              }
+            } else if (markerState === "unknown" && parsed.chrome === undefined) {
+              throw new BrokerRefusal(
+                "profile_busy",
+                "Cannot verify whether the live Chrome on this profile belonged to the crashed broker",
+              );
+            }
           }
         }
-        const markedProcs = (deps.findMarkedProcesses ?? findMarkedProfileProcesses)(
-          profileDir,
-          marker,
-        );
+        const markedProcs =
+          deps.findMarkedProcesses !== undefined
+            ? deps.findMarkedProcesses(profileDir, marker)
+            : findMarkedProfileProcesses(profileDir, marker, deps.processInspection);
         for (const proc of markedProcs) {
           if (!orphanCandidates.has(proc.pid)) {
-            orphanCandidates.set(proc.pid, proc);
+            orphanCandidates.set(
+              proc.pid,
+              proc.process_marker === undefined ? { ...proc, process_marker: marker } : proc,
+            );
           }
         }
       }
@@ -205,7 +234,7 @@ export async function fenceStaleProfileOwner(
       for (const chromeIdentity of orphanCandidates.values()) {
         const checkChromeState = (): ProcessIdentityState =>
           deps.identityState?.(chromeIdentity, profileDir) ??
-          profileProcessIdentityState(chromeIdentity, profileDir);
+          profileProcessIdentityState(chromeIdentity, profileDir, {}, deps.processInspection);
         const isOrphanExited = (): boolean => {
           const state = checkChromeState();
           if (state !== "stale") return false;
@@ -226,7 +255,13 @@ export async function fenceStaleProfileOwner(
               return false;
             }
           }
-          return signalProfileProcess(chromeIdentity, profileDir, signal, deps.kill);
+          return signalProfileProcess(
+            chromeIdentity,
+            profileDir,
+            signal,
+            deps.kill,
+            deps.processInspection,
+          );
         };
 
         const initialChromeState = checkChromeState();
@@ -237,7 +272,11 @@ export async function fenceStaleProfileOwner(
           );
         }
         if (initialChromeState === "matching") {
-          if (deps.identityState === undefined && linuxBrowserUsesScope()) {
+          if (
+            deps.identityState === undefined &&
+            deps.processInspection === undefined &&
+            linuxBrowserUsesScope()
+          ) {
             await stopBrowserScope(profileDir).catch(() => undefined);
           }
           signalledOrphanChrome = sendChromeSignal("SIGINT") || signalledOrphanChrome;

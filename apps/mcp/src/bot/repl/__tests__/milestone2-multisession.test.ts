@@ -51,10 +51,13 @@ import {
   findMarkedProfileProcesses,
   isSystemChromeDefaultProfileDir,
   OPERATOR_BROWSER_MARKER_FLAG,
+  parseWindowsCommandLine,
   processHasOperatorMarker,
   processProfileState,
   profileDeviceIdentity,
+  profileProcessIdentityState,
   resolveNamedProfileDir,
+  signalProfileProcess,
   validateNamedProfileSlug,
 } from "../../profile.js";
 import {
@@ -858,73 +861,142 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(await custody.close()).toBe(true);
   });
 
-  it("identifies startup-crash Chrome survivors via launch_marker on macOS (darwin) and Windows (win32) while ignoring unmarked foreign Chrome", async () => {
+  it("identifies startup-crash Chrome survivors via launch_marker on macOS (darwin) and Windows (win32) with whole-argument and value-only quoting while ignoring unmarked foreign Chrome", async () => {
     const marker = "m2-marker-uuid-1234";
 
-    // macOS (`darwin`): `ps` output with both marked survivor and unmarked foreign Chrome.
+    // Windows command-line parser handles whole-argument quoting, value-only quoting,
+    // spaces in paths, and trailing escaped backslashes before quotes.
+    expect(
+      parseWindowsCommandLine(
+        `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=C:\\Users\\Alice Smith\\.trusty-squire\\profiles\\work" "${OPERATOR_BROWSER_MARKER_FLAG}${marker}" --headless=new`,
+      ),
+    ).toEqual([
+      "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+      "--user-data-dir=C:\\Users\\Alice Smith\\.trusty-squire\\profiles\\work",
+      `${OPERATOR_BROWSER_MARKER_FLAG}${marker}`,
+      "--headless=new",
+    ]);
+    expect(
+      parseWindowsCommandLine(
+        `"C:\\Program Files\\Chrome\\chrome.exe" --user-data-dir="C:\\Users\\Alice Smith\\work\\\\" ${OPERATOR_BROWSER_MARKER_FLAG}${marker}`,
+      ),
+    ).toEqual([
+      "C:\\Program Files\\Chrome\\chrome.exe",
+      "--user-data-dir=C:\\Users\\Alice Smith\\work\\",
+      `${OPERATOR_BROWSER_MARKER_FLAG}${marker}`,
+    ]);
+
+    // macOS (`darwin`): single `ps -o lstart=,args=` / `-axo pid=,lstart=,args=` snapshot
+    // binds pid, start_time, profile path, and launch_marker to one process instance.
     const darwinProfile = join(profilesDir, "mac-profile");
     mkdirSync(darwinProfile, { recursive: true });
-    const darwinPsAll = [
-      `  4101 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`,
-      `  4102 /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} about:blank`,
-    ].join("\n");
+    const darwinLstart4101 = "Thu Dec 10 17:45:12 2026";
+    const darwinLstart4102 = "Thu Dec 10 17:46:00 2026";
+    let darwin4101Alive = true;
     const darwinExec = (_cmd: string, args: readonly string[]): string => {
-      if (args.includes("-axo")) return darwinPsAll;
+      if (args.includes("-axo")) {
+        const lines = [
+          ...(darwin4101Alive
+            ? [
+                `  4101 ${darwinLstart4101} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`,
+              ]
+            : []),
+          `  4102 ${darwinLstart4102} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} about:blank`,
+        ];
+        return lines.join("\n");
+      }
       if (args.includes("4101")) {
-        return `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`;
+        return darwin4101Alive
+          ? `${darwinLstart4101} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`
+          : "";
       }
       if (args.includes("4102")) {
-        return `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} about:blank`;
+        return `${darwinLstart4102} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${darwinProfile} about:blank`;
       }
       return "";
     };
+    const darwinReadStartTime = vi.fn(() => {
+      throw new Error("darwin snapshot discovery must not invoke a separate readStartTime()");
+    });
     const darwinDeps = {
       platform: "darwin" as const,
       exec: darwinExec,
-      readStartTime: (pid: number) => ({ state: "present" as const, startTime: `darwin:t_${pid}` }),
+      readStartTime: darwinReadStartTime,
+      existsState: (pid: number) =>
+        pid === 4101 && !darwin4101Alive
+          ? { state: "missing" as const }
+          : { state: "unknown" as const },
     };
     expect(processHasOperatorMarker(4101, marker, darwinDeps)).toBe("matching");
     expect(processHasOperatorMarker(4102, marker, darwinDeps)).toBe("stale");
     expect(processProfileState(4101, darwinProfile, darwinDeps)).toBe("matching");
     const darwinFound = findMarkedProfileProcesses(darwinProfile, marker, darwinDeps);
+    expect(darwinReadStartTime).not.toHaveBeenCalled();
     expect(darwinFound).toHaveLength(1);
     expect(darwinFound[0]).toMatchObject({
       pid: 4101,
-      start_time: "darwin:t_4101",
+      start_time: `darwin:${darwinLstart4101}`,
+      process_marker: marker,
     });
 
-    // Windows (`win32`): `Get-CimInstance Win32_Process` output with quoted backslash path.
+    // Windows (`win32`): `Get-CimInstance Win32_Process` single-object output with spaces in profile path,
+    // covering BOTH whole-argument quoting (`"--user-data-dir=C:\Users\Alice Smith\..."`)
+    // AND value-only quoting (`--user-data-dir="C:\Users\Alice Smith\..."`).
     const winProfile = "C:\\Users\\Alice Smith\\.trusty-squire\\profiles\\work";
+    const winTs5201 = "2026-12-10T17:45:12.1234567Z";
+    const winTs5202 = "2026-12-10T17:45:13.0000000Z";
+    const winTs5203 = "2026-12-10T17:45:14.0000000Z";
+    const winCmdWholeQuoted = `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=${winProfile}" "${OPERATOR_BROWSER_MARKER_FLAG}${marker}" --headless=new about:blank`;
+    const winCmdValueQuoted = `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`;
+    const winCmdForeign = `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=${winProfile}" about:blank`;
     const winPsAll = [
-      `5201\t"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`,
-      `5202\t"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" about:blank`,
+      `5201\t${winTs5201}\t${winCmdWholeQuoted}`,
+      `5202\t${winTs5202}\t${winCmdValueQuoted}`,
+      `5203\t${winTs5203}\t${winCmdForeign}`,
     ].join("\r\n");
     const winExec = (_cmd: string, args: readonly string[]): string => {
       const script = args[args.length - 1] ?? "";
-      if (script.includes("ProcessId = 5201")) {
-        return `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new about:blank`;
-      }
-      if (script.includes("ProcessId = 5202")) {
-        return `"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" --user-data-dir="${winProfile}" about:blank`;
-      }
+      if (script.includes("ProcessId = 5201")) return `${winTs5201}\t${winCmdWholeQuoted}`;
+      if (script.includes("ProcessId = 5202")) return `${winTs5202}\t${winCmdValueQuoted}`;
+      if (script.includes("ProcessId = 5203")) return `${winTs5203}\t${winCmdForeign}`;
       return winPsAll;
     };
+    const winReadStartTime = vi.fn(() => {
+      throw new Error("win32 snapshot discovery must not invoke a separate readStartTime()");
+    });
     const winDeps = {
       platform: "win32" as const,
       exec: winExec,
-      readStartTime: (pid: number) => ({ state: "present" as const, startTime: `win32:t_${pid}` }),
+      readStartTime: winReadStartTime,
     };
+    // Whole-argument quoting: `"--user-data-dir=C:\Users\Alice Smith\..."`
     expect(processHasOperatorMarker(5201, marker, winDeps)).toBe("matching");
-    expect(processHasOperatorMarker(5202, marker, winDeps)).toBe("stale");
     expect(processProfileState(5201, winProfile, winDeps)).toBe("matching");
+    // Value-only quoting: `--user-data-dir="C:\Users\Alice Smith\..."`
+    expect(processHasOperatorMarker(5202, marker, winDeps)).toBe("matching");
+    expect(processProfileState(5202, winProfile, winDeps)).toBe("matching");
+    // Unmarked foreign Chrome with whole-argument quoting: profile matches, marker is stale.
+    expect(processProfileState(5203, winProfile, winDeps)).toBe("matching");
+    expect(processHasOperatorMarker(5203, marker, winDeps)).toBe("stale");
+
     const winFound = findMarkedProfileProcesses(winProfile, marker, winDeps);
-    expect(winFound).toHaveLength(1);
+    expect(winReadStartTime).not.toHaveBeenCalled();
+    expect(winFound).toHaveLength(2);
     expect(winFound[0]).toMatchObject({
       pid: 5201,
-      start_time: "win32:t_5201",
+      start_time: `win32:${winTs5201}`,
+      process_marker: marker,
     });
+    expect(winFound[1]).toMatchObject({
+      pid: 5202,
+      start_time: `win32:${winTs5202}`,
+      process_marker: marker,
+    });
+    expect(profileProcessIdentityState(winFound[0]!, winProfile, {}, winDeps)).toBe("matching");
+    expect(profileProcessIdentityState(winFound[1]!, winProfile, {}, winDeps)).toBe("matching");
 
-    // End-to-end fenceStaleProfileOwner using macOS discovery: fences 4101, refuses live unmarked foreign 4102.
+    // End-to-end fenceStaleProfileOwner using macOS atomic discovery + revalidation:
+    // fences 4101 via real profileProcessIdentityState & signalProfileProcess, refuses unmarked foreign 4102.
     writeFileSync(
       join(darwinProfile, PROFILE_BROKER_OWNER_FILE),
       JSON.stringify({
@@ -936,16 +1008,13 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
         updated_at: new Date().toISOString(),
       }),
     );
-    let survivorAlive = true;
     const fencedDarwin = await fenceStaleProfileOwner(darwinProfile, {
       readStartTime: () => ({ state: "missing" }),
       readLockHolder: () =>
-        survivorAlive ? { host: hostname(), pid: 4101, stale: false } : null,
-      hasLaunchMarker: (pid, m) => processHasOperatorMarker(pid, m, darwinDeps),
-      findMarkedProcesses: (dir, m) => findMarkedProfileProcesses(dir, m, darwinDeps),
-      identityState: (id) => (id.pid === 4101 && survivorAlive ? "matching" : "stale"),
+        darwin4101Alive ? { host: hostname(), pid: 4101, stale: false } : null,
+      processInspection: darwinDeps,
       kill: (pid) => {
-        if (pid === 4101) survivorAlive = false;
+        if (pid === 4101) darwin4101Alive = false;
       },
       gracefulExitTimeoutMs: 50,
       pollIntervalMs: 5,
@@ -958,14 +1027,110 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     await expect(
       fenceStaleProfileOwner(darwinProfile, {
         readLockHolder: () => ({ host: hostname(), pid: 4102, stale: false }),
-        hasLaunchMarker: (pid, m) => processHasOperatorMarker(pid, m, darwinDeps),
-        findMarkedProcesses: (dir, m) => findMarkedProfileProcesses(dir, m, darwinDeps),
+        processInspection: darwinDeps,
         kill: (pid) => {
           foreignKills.push(pid);
         },
       }),
     ).rejects.toMatchObject({ code: "profile_busy" });
     expect(foreignKills).toEqual([]);
+  });
+
+  it("rejects and refuses to signal a recycled PID whose process identity changes between enumeration and verification on macOS and Windows", async () => {
+    const marker = "m2-pid-reuse-marker";
+
+    // 1. Windows PID recycling: PID 6101 is enumerated as the marked survivor, then exits
+    //    and is reused by an unmarked foreign Chrome on the SAME profile (new CreationDate).
+    const winProfile = "C:\\Users\\Alice Smith\\.trusty-squire\\profiles\\reuse";
+    const oldWinTs = "2026-12-10T18:00:00.0000000Z";
+    const newWinTs = "2026-12-10T18:00:01.0000000Z";
+    let winRecycled = false;
+    const winReuseDeps = {
+      platform: "win32" as const,
+      exec: (_cmd: string, args: readonly string[]): string => {
+        const script = args[args.length - 1] ?? "";
+        if (script.includes("ProcessId = 6101")) {
+          return winRecycled
+            ? `${newWinTs}\t"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=${winProfile}" about:blank`
+            : `${oldWinTs}\t"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=${winProfile}" "${OPERATOR_BROWSER_MARKER_FLAG}${marker}" --headless=new`;
+        }
+        // Process-list enumeration snapshot captures the original marked survivor before PID reuse.
+        return `6101\t${oldWinTs}\t"C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe" "--user-data-dir=${winProfile}" "${OPERATOR_BROWSER_MARKER_FLAG}${marker}" --headless=new`;
+      },
+    };
+    const winCandidates = findMarkedProfileProcesses(winProfile, marker, winReuseDeps);
+    expect(winCandidates).toHaveLength(1);
+    expect(winCandidates[0]!.start_time).toBe(`win32:${oldWinTs}`);
+    expect(winCandidates[0]!.process_marker).toBe(marker);
+
+    // PID 6101 is now recycled to an unmarked foreign Chrome using the SAME profile path.
+    winRecycled = true;
+    const winKills: number[] = [];
+    expect(profileProcessIdentityState(winCandidates[0]!, winProfile, {}, winReuseDeps)).toBe(
+      "stale",
+    );
+    expect(
+      signalProfileProcess(
+        winCandidates[0]!,
+        winProfile,
+        "SIGINT",
+        (pid) => winKills.push(pid),
+        winReuseDeps,
+      ),
+    ).toBe(false);
+    expect(winKills).toEqual([]);
+
+    // 2. macOS same-second PID recycling: even if a replacement unmarked foreign Chrome on the
+    //    same profile reuses PID 6201 within the same `lstart` second, revalidation checks
+    //    `process_marker` and refuses to signal it; `fenceStaleProfileOwner` refuses `profile_busy`.
+    const macProfile = join(profilesDir, "mac-pid-reuse");
+    mkdirSync(macProfile, { recursive: true });
+    const sharedSecond = "Thu Dec 10 18:05:00 2026";
+    let macRecycled = false;
+    const macReuseDeps = {
+      platform: "darwin" as const,
+      exec: (_cmd: string, args: readonly string[]): string => {
+        if (args.includes("-axo")) {
+          // Enumeration observes the marked survivor, then PID 6201 is immediately recycled
+          // before verification/signaling runs.
+          const line = `  6201 ${sharedSecond} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new`;
+          macRecycled = true;
+          return line;
+        }
+        if (args.includes("6201")) {
+          return macRecycled
+            ? `${sharedSecond} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} about:blank`
+            : `${sharedSecond} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new`;
+        }
+        return "";
+      },
+    };
+
+    writeFileSync(
+      join(macProfile, PROFILE_BROKER_OWNER_FILE),
+      JSON.stringify({
+        version: 1,
+        host: hostname(),
+        pid: 2147483641,
+        start_time: "99999999",
+        launch_marker: marker,
+        updated_at: new Date().toISOString(),
+      }),
+    );
+    const macKills: number[] = [];
+    // Simulate a live replacement Chrome holding SingletonLock after enumeration observed the old survivor.
+    await expect(
+      fenceStaleProfileOwner(macProfile, {
+        readStartTime: () => ({ state: "missing" }),
+        readLockHolder: () => (macRecycled ? { host: hostname(), pid: 6201, stale: false } : null),
+        processInspection: macReuseDeps,
+        kill: (pid) => {
+          macKills.push(pid);
+        },
+      }),
+    ).rejects.toMatchObject({ code: "profile_busy" });
+    expect(macRecycled).toBe(true);
+    expect(macKills).toEqual([]);
   });
 
   it("defers ephemeral idle reaping during active page.share or ceremony pins and reaps deterministically after both clear", async () => {
