@@ -1384,22 +1384,26 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       );
     `);
     const now = Date.now();
-    preDb
-      .prepare(
-        `INSERT INTO ceremony_approvals (
-          approval_id, kind, principal_client_id, principal_agent_id,
-          context_id, page_id, doc_gen, top_origin, recipient_frame_origin,
-          frame_id, frame_doc_gen, authorized_by, status, dispatch_count,
-          submit_intent_id, receipt_json, created_at, updated_at
-        ) VALUES (?, 'payment', 'old_client', 'old_agent', 'ctx_old', 'page_old', 1,
-          'https://shop.m1.example', 'https://pci.m1.example', 'frame_old', 1,
-          'broker_authority', 'dispatched', 1, 'intent_legacy_secret_99', ?, ?, ?)`,
-      )
-      .run(
-        "appr_legacy_secret_99",
+    const insertLegacyRow = preDb.prepare(
+      `INSERT INTO ceremony_approvals (
+        approval_id, kind, principal_client_id, principal_agent_id,
+        context_id, page_id, doc_gen, top_origin, recipient_frame_origin,
+        frame_id, frame_doc_gen, authorized_by, status, dispatch_count,
+        submit_intent_id, receipt_json, created_at, updated_at
+      ) VALUES (?, 'payment', 'old_client', 'old_agent', 'ctx_old', 'page_old', 1,
+        'https://shop.m1.example', 'https://pci.m1.example', 'frame_old', 1,
+        'broker_authority', 'dispatched', 1, ?, ?, ?, ?)`,
+    );
+    for (const [legacyAppr, legacyIntent] of [
+      ["appr_legacy_secret_99", "intent_legacy_secret_99"],
+      ["appr_legacy_secret_100", "intent_legacy_secret_100"],
+    ] as const) {
+      insertLegacyRow.run(
+        legacyAppr,
+        legacyIntent,
         JSON.stringify({
-          approvalId: "appr_legacy_secret_99",
-          submitIntentId: "intent_legacy_secret_99",
+          approvalId: legacyAppr,
+          submitIntentId: legacyIntent,
           kind: "payment",
           status: "dispatched",
           dispatchCount: 1,
@@ -1412,6 +1416,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         now,
         now,
       );
+    }
     preDb.close();
 
     const sockLegacy = join(dir, "broker-legacy.sock");
@@ -1471,6 +1476,33 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       },
     });
 
+    // Also seed an unresolved payment belonging to a DIFFERENT named account (on its own checkout
+    // so it commits cleanly as `dispatched` without being blocked by the pre-migration rows).
+    const otherAcctBinding = {
+      principal: { clientId: "other_client", agentId: "other_agent" },
+      accountId: "acct_other_owner",
+      contextId: asOpaqueContextId("ctx_other"),
+      pageId: asOpaquePageId("page_other"),
+      docGen: asDocumentGeneration(1),
+      topOrigin: "https://other-owner.m1.example",
+      recipientFrameOrigin: "https://pci.m1.example",
+      frameId: "frame_other",
+      frameDocGen: asDocumentGeneration(1),
+    };
+    migratedBroker.authority.ceremonyJournal!.recordApproval({
+      approvalId: "appr_other_acct_owned",
+      kind: "payment",
+      authorizedBy: "broker_authority",
+      binding: otherAcctBinding,
+    });
+    const otherConsumed = migratedBroker.authority.ceremonyJournal!.consumeApprovalAndRecordIntent({
+      approvalId: "appr_other_acct_owned",
+      kind: "payment",
+      submitIntentId: "intent_other_acct_owned",
+      binding: otherAcctBinding,
+    });
+    expect(otherConsumed.ok).toBe(true);
+
     // Named account `vault.pay` on migrated checkout MUST block WITHOUT leaking legacy IDs.
     const blockedRpc = (await namedClient.call("rpc", {
       rpcVersion: 1,
@@ -1488,6 +1520,8 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(blockedRpc.receipt.reconciliationRequired).toBe(true);
     expect(JSON.stringify(blockedRpc)).not.toContain("appr_legacy_secret_99");
     expect(JSON.stringify(blockedRpc)).not.toContain("intent_legacy_secret_99");
+    expect(JSON.stringify(blockedRpc)).not.toContain("appr_legacy_secret_100");
+    expect(JSON.stringify(blockedRpc)).not.toContain("appr_other_acct_owned");
 
     // Legacy `inject_card` on migrated checkout ALSO blocks WITHOUT leaking legacy IDs.
     const blockedLegacy = (await namedClient.call("command", {
@@ -1500,8 +1534,9 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(blockedLegacy.result.reconciliationRequired).toBe(true);
     expect(JSON.stringify(blockedLegacy)).not.toContain("appr_legacy_secret_99");
     expect(JSON.stringify(blockedLegacy)).not.toContain("intent_legacy_secret_99");
+    expect(JSON.stringify(blockedLegacy)).not.toContain("appr_legacy_secret_100");
 
-    // Unrelated merchant checkout is NOT blocked by the pre-migration row.
+    // Unrelated merchant checkout is NOT blocked by the pre-migration rows.
     const allowedOther = (await namedClient.call("command", {
       sessionId: namedOtherShopSess,
       name: "inject_card",
@@ -1510,14 +1545,136 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     })) as { result: { ok?: boolean } };
     expect(allowedOther.result.ok).toBe(true);
 
-    // Explicit reconciliation of pre-migration rows for that origin unblocks `acct_named`.
-    const reconciledCount = migratedBroker.authority.ceremonyJournal!.reconcileLegacyUnscopedForOrigin(
-      "payment",
-      "https://shop.m1.example",
-      "aborted",
-      "verified_no_charge",
+    // Cross-account reconciliation of another named account's payment MUST be refused!
+    const crossAcctReconcile = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_other_acct_owned",
+        "--origin",
+        "https://other-owner.m1.example",
+        "--status",
+        "aborted",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeGuard("acct_named_after_migration") },
     );
-    expect(reconciledCount).toBe(1);
+    expect(crossAcctReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(crossAcctReconcile.stdout).error.code).toBe("unauthorized_principal");
+
+    // Reconciling a pre-migration row without matching --origin MUST be refused!
+    const missingOriginReconcile = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_legacy_secret_99",
+        "--status",
+        "aborted",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeGuard("acct_named_after_migration") },
+    );
+    expect(missingOriginReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(missingOriginReconcile.stdout).error.code).toBe("invalid_arguments");
+
+    const wrongOriginReconcile = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_legacy_secret_99",
+        "--origin",
+        "https://wrong.m1.example",
+        "--status",
+        "aborted",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeGuard("acct_named_after_migration") },
+    );
+    expect(wrongOriginReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(wrongOriginReconcile.stdout).error.code).toBe("binding_mismatch");
+
+    // Operational individual reconciliation of the FIRST legacy payment via `mcp reconcile`:
+    // settles ONLY `appr_legacy_secret_99` while preserving `appr_legacy_secret_100` as unresolved!
+    const reconcileFirst = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_legacy_secret_99",
+        "--origin",
+        "https://shop.m1.example",
+        "--status",
+        "aborted",
+        "--note",
+        "verified_no_charge_1",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeGuard("acct_named_after_migration") },
+    );
+    expect(reconcileFirst.exitCode, reconcileFirst.stderr || reconcileFirst.stdout).toBe(CLI_EXIT_OK);
+    expect(JSON.parse(reconcileFirst.stdout)).toMatchObject({
+      ok: true,
+      reconciled: true,
+      approvalId: "appr_legacy_secret_99",
+      status: "aborted",
+      topOrigin: "https://shop.m1.example",
+      remainingUnresolvedForOrigin: 1,
+    });
+    expect(migratedBroker.authority.ceremonyJournal!.getApproval("appr_legacy_secret_99")?.status).toBe(
+      "aborted",
+    );
+    expect(
+      migratedBroker.authority.ceremonyJournal!.getApproval("appr_legacy_secret_100")?.status,
+    ).toBe("outcome_unknown");
+
+    // Because `appr_legacy_secret_100` is STILL unresolved, checkout MUST remain blocked without leaking its ID!
+    const stillBlocked = (await namedClient.call("command", {
+      sessionId: namedSameShopSess,
+      name: "inject_card",
+      args: { session_id: namedSameShopSess },
+      account: acctNamed,
+    })) as { result: { status: string; reconciliationRequired?: boolean } };
+    expect(stillBlocked.result.status).toBe("outcome_unknown");
+    expect(stillBlocked.result.reconciliationRequired).toBe(true);
+    expect(JSON.stringify(stillBlocked)).not.toContain("appr_legacy_secret_100");
+
+    // Individually reconcile the SECOND legacy payment by its submit intent ID -> now unblocks!
+    const reconcileSecond = await captureCli(
+      [
+        "reconcile",
+        "--intent",
+        "intent_legacy_secret_100",
+        "--origin",
+        "https://shop.m1.example",
+        "--status",
+        "succeeded",
+        "--note",
+        "verified_charged_2",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeGuard("acct_named_after_migration") },
+    );
+    expect(reconcileSecond.exitCode, reconcileSecond.stderr || reconcileSecond.stdout).toBe(
+      CLI_EXIT_OK,
+    );
+    expect(JSON.parse(reconcileSecond.stdout)).toMatchObject({
+      ok: true,
+      reconciled: true,
+      approvalId: "appr_legacy_secret_100",
+      submitIntentId: "intent_legacy_secret_100",
+      status: "succeeded",
+      topOrigin: "https://shop.m1.example",
+      remainingUnresolvedForOrigin: 0,
+    });
 
     const unblockedAfterReconcile = (await namedClient.call("command", {
       sessionId: namedSameShopSess,
@@ -1526,6 +1683,10 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       account: acctNamed,
     })) as { result: { ok?: boolean } };
     expect(unblockedAfterReconcile.result.ok).toBe(true);
+    // Other named account's unresolved row stays untouched!
+    expect(
+      migratedBroker.authority.ceremonyJournal!.getApproval("appr_other_acct_owned")?.status,
+    ).toBe("dispatched");
   });
 
   it("resolves both login and username credential shapes through the default broker against the real /v1/vault/browser-fill route", async () => {

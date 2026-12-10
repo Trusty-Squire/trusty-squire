@@ -67,20 +67,25 @@ async function listenHttpServer(
 function spawnCompiledCli(
   args: string[],
   env: NodeJS.ProcessEnv = {},
+  stdinInput?: string,
 ): Promise<{ exitCode: number | null; stdout: string; stderr: string }> {
   return new Promise((resolve) => {
     const child = spawn(process.execPath, [DIST_BIN, ...args], {
       env: { ...process.env, ...env },
-      stdio: ["ignore", "pipe", "pipe"],
+      stdio: [stdinInput !== undefined ? "pipe" : "ignore", "pipe", "pipe"],
     });
     let stdout = "";
     let stderr = "";
-    child.stdout.on("data", (c: Buffer) => {
+    child.stdout?.on("data", (c: Buffer) => {
       stdout += c.toString("utf8");
     });
-    child.stderr.on("data", (c: Buffer) => {
+    child.stderr?.on("data", (c: Buffer) => {
       stderr += c.toString("utf8");
     });
+    if (stdinInput !== undefined && child.stdin !== null) {
+      child.stdin.write(stdinInput);
+      child.stdin.end();
+    }
     child.once("exit", (exitCode) => resolve({ exitCode, stdout, stderr }));
   });
 }
@@ -823,13 +828,18 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
               }
               const granted1 = await vault.grant({ ...baseGrantArgs, approvalId: pending1.approvalId });
 
-              // B. Checkout amount change between grant and pay MUST refuse before card release!
-              let amountDriftCode = null;
+              // B. Live checkout order total changes on the SAME page ($19.99 -> $29.99)
+              //    between grant and pay while caller keeps the ORIGINAL RPC arguments
+              //    (amountCents: 1999, currency: "USD"). Broker MUST observe the live
+              //    checkout and refuse BEFORE releasing the card or filling any fields!
+              await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
+                .evaluate('document.getElementById("total").textContent = "$29.99"');
+              let liveTotalDriftCode = null;
               try {
                 await vault.pay({
                   approvalId: granted1.approvalId,
                   cardId: cards[0].cardId,
-                  submitIntentId: "intent_m1_amount_drift",
+                  submitIntentId: "intent_m1_live_total_drift",
                   contextId: p.contextId,
                   pageId: p.pageId,
                   docGen: p.docGen,
@@ -838,13 +848,116 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
                   frameId: pci.frameId,
                   framePath: pci.framePath,
                   frameDocGen: pci.frameDocGen,
-                  amountCents: 2999,
+                  amountCents: 1999,
                   currency: "USD",
                   fields: payFields,
                 });
               } catch (e) {
-                amountDriftCode = e.code;
+                liveTotalDriftCode = e.code;
               }
+              return {
+                heading,
+                summaryTotal,
+                xoErrCode,
+                pending1,
+                checkoutTerms: granted1.checkoutTerms,
+                liveTotalDriftCode,
+              };
+            `,
+          },
+        }),
+      );
+      expect(turn2.ok, JSON.stringify(turn2.error)).toBe(true);
+      expect(JSON.stringify(turn2)).not.toContain(SYNTHETIC_PAN);
+      const val2a = turn2.value as {
+        heading: string;
+        summaryTotal: string;
+        xoErrCode: string;
+        pending1: { approved: boolean; status: string; approvalId: string; approvalUrl: string };
+        checkoutTerms: {
+          merchant: string;
+          origin: string;
+          amountCents: number;
+          currency: string;
+          cardId: string;
+        };
+        liveTotalDriftCode: string;
+      };
+      expect(val2a.heading).toBe("Checkout Ready");
+      expect(val2a.summaryTotal).toBe("$19.99");
+      expect(val2a.xoErrCode).toBe("cross_origin_frame_evaluate_blocked");
+      expect(val2a.pending1.approved).toBe(false);
+      expect(val2a.pending1.status).toBe("approval_pending");
+      expect(val2a.pending1.approvalUrl).toContain(val2a.pending1.approvalId);
+      expect(val2a.checkoutTerms).toMatchObject({
+        merchant: "M1 Shop",
+        origin: merchant.origin,
+        amountCents: 1999,
+        currency: "USD",
+        cardId: "card_m1_visa",
+      });
+      expect(val2a.liveTotalDriftCode).toBe("checkout_terms_mismatch");
+
+      // Directly inspect the live Chromium PCI iframe DOM: NO card fields were written and NO submit occurred!
+      const livePciFrameAfterDrift = latestRealPage
+        .frames()
+        .find((f) => f.url().startsWith(pci.origin));
+      expect(livePciFrameAfterDrift).toBeDefined();
+      expect(await livePciFrameAfterDrift!.locator("#pan").inputValue()).toBe("");
+      expect(await livePciFrameAfterDrift!.locator("#cvv").inputValue()).toBe("");
+      expect(pciSubmissions).toHaveLength(0);
+
+      // 4b. Restore live checkout total ($19.99), verify URL drift refusal, then complete valid payment.
+      const turn2b = parseRepl(
+        await mcpClient.callTool({
+          name: "repl",
+          arguments: {
+            sessionId: turn1.sessionId!,
+            code: `
+              const p = await browser.currentPage();
+              const frames = await page.frames();
+              const summary = frames.find((f) => f.frameUrl.includes("/summary"));
+              const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
+              if (!summary || !pci) throw new Error("expected_frames_missing");
+              await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
+                .evaluate('document.getElementById("total").textContent = "$19.99"');
+              const cards = await vault.cards();
+              const baseGrantArgs = {
+                kind: "payment",
+                contextId: p.contextId,
+                pageId: p.pageId,
+                docGen: p.docGen,
+                topOrigin: ${JSON.stringify(merchant.origin)},
+                recipientFrameOrigin: pci.frameOrigin,
+                frameId: pci.frameId,
+                frameDocGen: pci.frameDocGen,
+                detail: {
+                  merchant: "M1 Shop",
+                  amountCents: 1999,
+                  currency: "USD",
+                  cardId: cards[0].cardId,
+                  item: "M1 Test Order",
+                  reason: "Milestone 1 default provider checkout",
+                  pollBudgetMs: 5000,
+                },
+              };
+              const payFields = {
+                panTarget: {
+                  kind: "frame",
+                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                  selector: "#pan",
+                },
+                cvvTarget: {
+                  kind: "frame",
+                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                  selector: "#cvv",
+                },
+                submitTarget: {
+                  kind: "frame",
+                  frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                  selector: "#pay",
+                },
+              };
 
               // C. Live checkout URL change between grant and pay MUST refuse before card release!
               const pending2 = await vault.grant(baseGrantArgs);
@@ -929,12 +1042,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
               });
               const shot = await page.screenshot();
               return {
-                heading,
-                summaryTotal,
-                xoErrCode,
-                pending1,
                 checkoutTerms: grant.checkoutTerms,
-                amountDriftCode,
                 urlDriftCode,
                 approvalId: grant.approvalId,
                 paid,
@@ -944,13 +1052,9 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
           },
         }),
       );
-      expect(turn2.ok, JSON.stringify(turn2.error)).toBe(true);
-      expect(JSON.stringify(turn2)).not.toContain(SYNTHETIC_PAN);
-      const val = turn2.value as {
-        heading: string;
-        summaryTotal: string;
-        xoErrCode: string;
-        pending1: { approved: boolean; status: string; approvalId: string; approvalUrl: string };
+      expect(turn2b.ok, JSON.stringify(turn2b.error)).toBe(true);
+      expect(JSON.stringify(turn2b)).not.toContain(SYNTHETIC_PAN);
+      const val = turn2b.value as {
         checkoutTerms: {
           merchant: string;
           origin: string;
@@ -958,42 +1062,27 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
           currency: string;
           cardId: string;
         };
-        amountDriftCode: string;
         urlDriftCode: string;
         approvalId: string;
         paid: { submitted: boolean; approvalId: string; dispatchCount: number };
         shotBase64: string;
       };
       const nonImageText = JSON.stringify({
-        heading: val.heading,
-        summaryTotal: val.summaryTotal,
-        xoErrCode: val.xoErrCode,
-        pending1: val.pending1,
+        heading: val2a.heading,
+        summaryTotal: val2a.summaryTotal,
+        xoErrCode: val2a.xoErrCode,
+        pending1: val2a.pending1,
         checkoutTerms: val.checkoutTerms,
-        amountDriftCode: val.amountDriftCode,
+        liveTotalDriftCode: val2a.liveTotalDriftCode,
         urlDriftCode: val.urlDriftCode,
         approvalId: val.approvalId,
         paid: val.paid,
-        output: turn2.output,
-        error: turn2.error,
-        receiptMessages: turn2.receipts.map((r) => (r as { message?: string }).message ?? ""),
+        output: turn2b.output,
+        error: turn2b.error,
+        receiptMessages: turn2b.receipts.map((r) => (r as { message?: string }).message ?? ""),
       });
       expect(nonImageText).not.toContain(SYNTHETIC_PAN);
       expect(nonImageText).not.toContain(SYNTHETIC_CVV);
-      expect(val.heading).toBe("Checkout Ready");
-      expect(val.summaryTotal).toBe("$19.99");
-      expect(val.xoErrCode).toBe("cross_origin_frame_evaluate_blocked");
-      expect(val.pending1.approved).toBe(false);
-      expect(val.pending1.status).toBe("approval_pending");
-      expect(val.pending1.approvalUrl).toContain(val.pending1.approvalId);
-      expect(val.checkoutTerms).toMatchObject({
-        merchant: "M1 Shop",
-        origin: merchant.origin,
-        amountCents: 1999,
-        currency: "USD",
-        cardId: "card_m1_visa",
-      });
-      expect(val.amountDriftCode).toBe("checkout_terms_mismatch");
       expect(["checkout_terms_mismatch", "stale_doc_gen"]).toContain(val.urlDriftCode);
       expect(val.approvalId).toMatch(/^appr_real_default_/);
       expect(val.paid).toMatchObject({
@@ -1179,6 +1268,82 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       );
       expect(cli3.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
       expect(JSON.parse(cli3.stdout).error.code).toBe("stale_lease");
+
+      // 6. Plain-text and interactive compiled `dist/bin.js` CLI sessions emit usable handoff
+      //    details (`--session` + `--resume-token`) that a subsequent invocation can resume!
+      const plain1 = await spawnCompiledCli(
+        [
+          "repl",
+          "--url",
+          `${merchant.origin}/checkout`,
+          "-e",
+          `
+            await page.evaluate('window.__m1PlainMarker = "plain-then-interactive"');
+            return "plain-step-1";
+          `,
+          "--socket",
+          sockPath,
+        ],
+        cliEnv,
+      );
+      expect(plain1.exitCode, plain1.stderr || plain1.stdout).toBe(CLI_EXIT_OK);
+      expect(plain1.stdout.trim()).toBe("plain-step-1");
+      const plainMatch = plain1.stderr.match(/--session\s+(\S+)\s+--resume-token\s+(\S+)/);
+      expect(plainMatch, `Expected plain-text handoff details in stderr: ${plain1.stderr}`).not.toBeNull();
+      const plainSessionId = plainMatch![1]!;
+      const plainResumeToken = plainMatch![2]!;
+
+      // Resume in interactive compiled `dist/bin.js repl -i` (plain-text interactive mode),
+      // read/update the live page marker, exit cleanly, and parse the NEW handoff token!
+      const interactive1 = await spawnCompiledCli(
+        [
+          "repl",
+          "-i",
+          "--session",
+          plainSessionId,
+          "--resume-token",
+          plainResumeToken,
+          "--socket",
+          sockPath,
+        ],
+        cliEnv,
+        `await page.evaluate('window.__m1PlainMarker += ":interactive-ok"')\nreturn await page.evaluate('window.__m1PlainMarker')\n.exit\n`,
+      );
+      expect(interactive1.exitCode, interactive1.stderr || interactive1.stdout).toBe(CLI_EXIT_OK);
+      expect(interactive1.stdout).toContain("plain-then-interactive:interactive-ok");
+      const interactiveMatch = interactive1.stderr.match(
+        /--session\s+(\S+)\s+--resume-token\s+(\S+)/,
+      );
+      expect(
+        interactiveMatch,
+        `Expected interactive handoff details in stderr: ${interactive1.stderr}`,
+      ).not.toBeNull();
+      const interactiveSessionId = interactiveMatch![1]!;
+      const interactiveResumeToken = interactiveMatch![2]!;
+      expect(interactiveSessionId).toBe(plainSessionId);
+      expect(interactiveResumeToken).not.toBe(plainResumeToken);
+
+      // Final compiled invocation resumes using the interactive handoff details and closes!
+      const afterInteractive = await spawnCompiledCli(
+        [
+          "repl",
+          "--session",
+          interactiveSessionId,
+          "--resume-token",
+          interactiveResumeToken,
+          "-e",
+          `return await page.evaluate('window.__m1PlainMarker');`,
+          "--close",
+          "--socket",
+          sockPath,
+        ],
+        cliEnv,
+      );
+      expect(
+        afterInteractive.exitCode,
+        afterInteractive.stderr || afterInteractive.stdout,
+      ).toBe(CLI_EXIT_OK);
+      expect(afterInteractive.stdout.trim()).toBe("plain-then-interactive:interactive-ok");
     },
     60_000,
   );

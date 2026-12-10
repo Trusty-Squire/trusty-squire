@@ -115,6 +115,33 @@ export interface ConsumeIntentInput {
   detail?: Record<string, unknown>;
 }
 
+export interface ReconcileVerifiedPaymentInput {
+  readonly approvalId?: string;
+  readonly submitIntentId?: string;
+  readonly accountId: string | null;
+  readonly callerAgentId?: string;
+  readonly topOrigin?: string;
+  readonly resolvedStatus: "succeeded" | "failed" | "aborted";
+  readonly note?: string;
+}
+
+export type ReconcileVerifiedPaymentResult =
+  | {
+      readonly ok: true;
+      readonly record: CeremonyJournalRecord;
+      readonly remainingUnresolvedForOrigin: number;
+    }
+  | {
+      readonly ok: false;
+      readonly code:
+        | "invalid_arguments"
+        | "approval_not_found"
+        | "unauthorized_principal"
+        | "already_reconciled"
+        | "binding_mismatch";
+      readonly message: string;
+    };
+
 export type ScopedUnresolvedMatch =
   | { kind: "scoped"; record: CeremonyJournalRecord }
   | { kind: "legacy_unscoped"; topOrigin: string; count: number };
@@ -1016,62 +1043,171 @@ export class CeremonyJournal {
   }
 
   /**
-   * Reconcile pre-migration (`account_id IS NULL`) unresolved rows for a given
-   * `(kind, topOrigin)` once the operator/cardholder has verified the outcome.
+   * Reconcile a single individually verified unresolved ceremony (either owned
+   * by the caller's account or a pre-migration `account_id IS NULL` row matched
+   * by its exact identifier + checkout origin) without affecting other unresolved
+   * rows on the same checkout.
    */
-  reconcileLegacyUnscopedForOrigin(
-    kind: CeremonyKind,
-    topOrigin: string,
-    resolvedStatus: "succeeded" | "failed" | "aborted",
-    note?: string,
-  ): number {
+  reconcileVerifiedPayment(input: ReconcileVerifiedPaymentInput): ReconcileVerifiedPaymentResult {
+    const hasApprovalId = typeof input.approvalId === "string" && input.approvalId.length > 0;
+    const hasIntentId = typeof input.submitIntentId === "string" && input.submitIntentId.length > 0;
+    if (!hasApprovalId && !hasIntentId) {
+      return {
+        ok: false,
+        code: "invalid_arguments",
+        message: "Reconciliation requires an individual approvalId or submitIntentId",
+      };
+    }
     const now = Date.now();
-    const tx = this.db.transaction((): number => {
-      const rows = this.db
-        .prepare(
-          `SELECT * FROM ceremony_approvals
-           WHERE account_id IS NULL
-             AND kind = ?
-             AND top_origin = ?
-             AND status IN ('consumed', 'dispatched', 'outcome_unknown')`,
-        )
-        .all(kind, topOrigin) as ApprovalRow[];
-      for (const row of rows) {
-        const receipt: CeremonyJournalReceipt = {
-          approvalId: row.approval_id,
-          submitIntentId: row.submit_intent_id,
-          kind: row.kind,
-          status: resolvedStatus,
-          dispatchCount: row.dispatch_count,
-          reconciliationRequired: false,
-          topOrigin: row.top_origin,
-          recipientFrameOrigin: row.recipient_frame_origin,
-          ...(row.frame_doc_gen !== null
-            ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
-            : {}),
-          authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
-          reason: note ?? "reconciled_legacy_unscoped",
-          updatedAt: now,
-        };
-        this.db
-          .prepare(
-            `UPDATE ceremony_approvals
-             SET status = ?, receipt_json = ?, updated_at = ?
-             WHERE approval_id = ?`,
-          )
-          .run(resolvedStatus, JSON.stringify(receipt), now, row.approval_id);
-        this.appendEvent(
-          row.approval_id,
-          "reconciled",
-          {
-            resolvedStatus,
-            legacyUnscoped: true,
-            ...(note !== undefined ? { note } : {}),
-          },
-          now,
-        );
+    const tx = this.db.transaction((): ReconcileVerifiedPaymentResult => {
+      const rowByApproval = hasApprovalId
+        ? (this.db
+            .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
+            .get(input.approvalId!) as ApprovalRow | undefined)
+        : undefined;
+      const rowByIntent = hasIntentId
+        ? (this.db
+            .prepare(`SELECT * FROM ceremony_approvals WHERE submit_intent_id = ?`)
+            .get(input.submitIntentId!) as ApprovalRow | undefined)
+        : undefined;
+      if (hasApprovalId && hasIntentId) {
+        if (
+          rowByApproval === undefined ||
+          rowByIntent === undefined ||
+          rowByApproval.approval_id !== rowByIntent.approval_id
+        ) {
+          return {
+            ok: false,
+            code: "approval_not_found",
+            message: "No matching payment record found for the supplied identifiers",
+          };
+        }
       }
-      return rows.length;
+      const row = rowByApproval ?? rowByIntent;
+      if (row === undefined) {
+        return {
+          ok: false,
+          code: "approval_not_found",
+          message: "No matching payment record found",
+        };
+      }
+
+      if (row.account_id !== null) {
+        if (input.accountId === null || row.account_id !== input.accountId) {
+          return {
+            ok: false,
+            code: "unauthorized_principal",
+            message: "Caller is not authorized to reconcile this payment",
+          };
+        }
+        if (input.topOrigin !== undefined && input.topOrigin !== row.top_origin) {
+          return {
+            ok: false,
+            code: "binding_mismatch",
+            message: "Checkout origin does not match the specified payment record",
+          };
+        }
+      } else {
+        // Pre-migration NULL-account row: require an authenticated caller plus
+        // exact checkout origin alongside the individual payment identifier.
+        const hasAccountAuth = input.accountId !== null && input.accountId.length > 0;
+        const hasAgentAuth =
+          typeof input.callerAgentId === "string" &&
+          input.callerAgentId.length > 0 &&
+          input.callerAgentId === row.principal_agent_id;
+        if (!hasAccountAuth && !hasAgentAuth) {
+          return {
+            ok: false,
+            code: "unauthorized_principal",
+            message:
+              "An authenticated account or matching agent principal is required to reconcile a pre-migration payment",
+          };
+        }
+        if (input.topOrigin === undefined || input.topOrigin.length === 0) {
+          return {
+            ok: false,
+            code: "invalid_arguments",
+            message: "Reconciling a pre-migration payment requires topOrigin matching the checkout",
+          };
+        }
+        if (input.topOrigin !== row.top_origin) {
+          return {
+            ok: false,
+            code: "binding_mismatch",
+            message: "Checkout origin does not match the specified pre-migration payment record",
+          };
+        }
+      }
+
+      if (
+        row.status !== "consumed" &&
+        row.status !== "dispatched" &&
+        row.status !== "outcome_unknown"
+      ) {
+        return {
+          ok: false,
+          code: "already_reconciled",
+          message: `Payment ${row.approval_id} is already in terminal status ${row.status}`,
+        };
+      }
+
+      const receipt: CeremonyJournalReceipt = {
+        approvalId: row.approval_id,
+        submitIntentId: row.submit_intent_id,
+        ...(row.account_id !== null ? { accountId: row.account_id } : {}),
+        kind: row.kind,
+        status: input.resolvedStatus,
+        dispatchCount: row.dispatch_count,
+        reconciliationRequired: false,
+        topOrigin: row.top_origin,
+        recipientFrameOrigin: row.recipient_frame_origin,
+        ...(row.frame_id !== null ? { frameId: row.frame_id } : {}),
+        ...(row.frame_doc_gen !== null
+          ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+          : {}),
+        authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
+        reason: input.note ?? "reconciled_verified_payment",
+        updatedAt: now,
+      };
+      this.db
+        .prepare(
+          `UPDATE ceremony_approvals
+           SET status = ?, receipt_json = ?, updated_at = ?
+           WHERE approval_id = ?`,
+        )
+        .run(input.resolvedStatus, JSON.stringify(receipt), now, row.approval_id);
+      this.appendEvent(
+        row.approval_id,
+        "reconciled",
+        {
+          resolvedStatus: input.resolvedStatus,
+          legacyUnscoped: row.account_id === null,
+          ...(input.accountId !== null ? { reconciledByAccountId: input.accountId } : {}),
+          ...(input.note !== undefined ? { note: input.note } : {}),
+        },
+        now,
+      );
+      const updated = this.db
+        .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
+        .get(row.approval_id) as ApprovalRow;
+      const scopedRemaining = this.listUnresolvedForScope({
+        kind: row.kind,
+        accountId: input.accountId,
+        topOrigin: row.top_origin,
+      }).length;
+      const legacyRemaining =
+        input.accountId !== null && input.accountId.length > 0
+          ? this.listUnresolvedForScope({
+              kind: row.kind,
+              accountId: null,
+              topOrigin: row.top_origin,
+            }).length
+          : 0;
+      return {
+        ok: true,
+        record: rowToRecord(updated),
+        remainingUnresolvedForOrigin: scopedRemaining + legacyRemaining,
+      };
     });
     return tx.immediate();
   }

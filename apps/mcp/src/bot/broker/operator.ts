@@ -51,6 +51,7 @@ import {
   type CommandResult,
   type HandoffResult,
   type OpenResult,
+  type ReconcileResult,
   type ResumeResult,
 } from "./protocol.js";
 
@@ -151,6 +152,23 @@ const resumeWireSchema = z
   .object({
     sessionId: z.string().min(1),
     resumeToken: z.string().min(1).optional(),
+    account: z
+      .object({
+        accountId: z.string().min(1),
+        agentSessionToken: z.string().min(1),
+        apiBaseUrl: z.string().min(1),
+      })
+      .optional(),
+  })
+  .strict();
+
+const reconcileWireSchema = z
+  .object({
+    approvalId: z.string().min(1).optional(),
+    submitIntentId: z.string().min(1).optional(),
+    topOrigin: z.string().min(1).optional(),
+    status: z.enum(["succeeded", "failed", "aborted"]),
+    note: z.string().min(1).max(500).optional(),
     account: z
       .object({
         accountId: z.string().min(1),
@@ -1107,6 +1125,7 @@ export class OperatorBroker implements BrokerTransportPort {
       if (method === "rpc") return await this.rpc(principal, params, requestId, signal);
       if (method === "handoff") return await this.handoffSession(principal, params);
       if (method === "resume") return await this.resumeSession(principal, params);
+      if (method === "reconcile") return await this.reconcilePayment(principal, params);
       throw new BrokerRefusal("unknown_method", "Unknown broker method");
     };
     if (
@@ -1172,6 +1191,50 @@ export class OperatorBroker implements BrokerTransportPort {
     return {
       sessionId: input.sessionId,
       resumed: true,
+    };
+  }
+
+  /** reconcile: settle one individually verified unresolved ceremony record in durable WAL. */
+  async reconcilePayment(
+    principal: BrokerPrincipal,
+    params: Record<string, unknown>,
+  ): Promise<ReconcileResult> {
+    const parsed = reconcileWireSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid reconcile payload: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+    const journal = this.authority.ceremonyJournal;
+    if (journal === undefined) {
+      throw new BrokerRefusal(
+        "journal_unavailable",
+        "Durable ceremony WAL journal is not configured on this broker",
+      );
+    }
+    const input = parsed.data;
+    const outcome = journal.reconcileVerifiedPayment({
+      ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
+      ...(input.submitIntentId !== undefined ? { submitIntentId: input.submitIntentId } : {}),
+      ...(input.topOrigin !== undefined ? { topOrigin: input.topOrigin } : {}),
+      accountId: input.account?.accountId ?? null,
+      callerAgentId: principal.agentId,
+      resolvedStatus: input.status,
+      ...(input.note !== undefined ? { note: input.note } : {}),
+    });
+    if (!outcome.ok) {
+      throw new BrokerRefusal(outcome.code, outcome.message);
+    }
+    return {
+      reconciled: true,
+      approvalId: outcome.record.approvalId,
+      ...(outcome.record.submitIntentId !== null
+        ? { submitIntentId: outcome.record.submitIntentId }
+        : {}),
+      status: input.status,
+      topOrigin: outcome.record.topOrigin,
+      remainingUnresolvedForOrigin: outcome.remainingUnresolvedForOrigin,
     };
   }
 

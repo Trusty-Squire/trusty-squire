@@ -92,6 +92,16 @@ export class OpaqueBrowserDriverAdapter implements ReplDriverBackend {
     );
   }
 
+  async readSameOriginCheckoutDom(
+    page: PageHandle,
+    expression: string,
+  ): Promise<Array<{ frameOrigin: string; value: unknown }>> {
+    return await this.controller.readSameOriginCheckoutDom(
+      assertExplicitPageHandle(page),
+      expression,
+    );
+  }
+
   async navigate(url: string, page: PageHandle): Promise<void> {
     return await this.controller.navigate(url, assertExplicitPageHandle(page));
   }

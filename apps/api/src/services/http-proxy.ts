@@ -287,6 +287,8 @@ export function redactProxyText(text: string, needles: readonly string[]): strin
   return scrubbed;
 }
 
+const VALID_HTTP_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
+
 export function redactProxyHeaders(
   headers: Record<string, string>,
   needles: readonly string[],
@@ -294,9 +296,13 @@ export function redactProxyHeaders(
   if (needles.length === 0) return headers;
   const out: Record<string, string> = {};
   for (const [k, v] of Object.entries(headers)) {
-    // HTTP header names are case-insensitive (and lowercased by Node's parser),
-    // so scrub header names case-insensitively as well as header values.
-    const safeKey = redactCaseInsensitive(k, needles, "[redacted]");
+    // HTTP header names are case-insensitive (and lowercased by Node's parser)
+    // and must remain valid RFC 7230 tokens so streaming egress can forward
+    // them via reply.header() without throwing ERR_INVALID_HTTP_TOKEN.
+    const safeKey = redactCaseInsensitive(k, needles, "redacted");
+    if (!VALID_HTTP_HEADER_NAME.test(safeKey)) {
+      continue;
+    }
     const safeVal = redactProxyText(v, needles);
     out[safeKey] = out[safeKey] !== undefined ? `${out[safeKey]}, ${safeVal}` : safeVal;
   }

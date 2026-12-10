@@ -318,7 +318,7 @@ describe("POST /v1/vault/use", () => {
         response: { status: number; headers: Record<string, string>; body: string };
       };
       expect(parsed.response.headers["x-upstream-echo"]).toBe("Bearer [REDACTED]");
-      expect(parsed.response.headers["x-echo-[redacted]"]).toBe("present");
+      expect(parsed.response.headers["x-echo-redacted"]).toBe("present");
       expect(JSON.parse(parsed.response.body)).toEqual({ echoed: "Bearer [REDACTED]" });
 
       // Mixed-case secret echoed in a lowercased HTTP header name must also be scrubbed.
@@ -352,7 +352,7 @@ describe("POST /v1/vault/use", () => {
       const mixedParsed = mixedRes.json() as {
         response: { status: number; headers: Record<string, string>; body: string };
       };
-      expect(mixedParsed.response.headers["x-echo-[redacted]"]).toBe("present");
+      expect(mixedParsed.response.headers["x-echo-redacted"]).toBe("present");
     } finally {
       await echoServer.close();
     }

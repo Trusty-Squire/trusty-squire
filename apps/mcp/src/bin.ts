@@ -32,7 +32,11 @@ const isServer = argv[0] === "server";
 const isBroker = argv[0] === "broker";
 const isRelay = argv[0] === "relay";
 const isDownload = argv[0] === "download";
-const isReplCli = argv[0] === "repl" || argv[0] === "exec" || argv[0] === "fetch";
+const isReplCli =
+  argv[0] === "repl" ||
+  argv[0] === "exec" ||
+  argv[0] === "fetch" ||
+  argv[0] === "reconcile";
 // NB: the `housekeeper` subcommand moved to its own operator-only package
 // (@trusty-squire/housekeeper, the `ts-housekeeper` bin). `mcp housekeeper`
 // no longer exists here; the systemd timer invokes ts-housekeeper directly.
