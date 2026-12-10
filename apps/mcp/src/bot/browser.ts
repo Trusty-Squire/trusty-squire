@@ -11,7 +11,23 @@ import {
   frameOriginOf,
   type BrowserUseCapture,
 } from "./browser-use-capture.js";
-import type { BrowserDriver, ClickMethod, DriverTarget, FrameTarget } from "./driver/types.js";
+import {
+  asDocumentGeneration,
+  asOpaqueContextId,
+  asOpaquePageId,
+  asOpaqueTargetRef,
+  isPageHandle,
+  type BrowserDriver,
+  type ClickMethod,
+  type ContextHandle,
+  type DocumentGeneration,
+  type FrameTarget,
+  type OpaqueContextId,
+  type OpaqueDriverTarget,
+  type OpaquePageId,
+  type OpaqueTargetRef,
+  type PageHandle,
+} from "./driver/types.js";
 import {
   CardValueOutputMask,
   compositePngCardMasks,
@@ -100,7 +116,19 @@ export async function openOwnedContextPage(context: BrowserContext): Promise<Pag
   return await context.newPage();
 }
 
-export type { FrameTarget };
+export type { FrameTarget, OpaqueDriverTarget, PageHandle, ContextHandle };
+
+/**
+ * Legacy internal driver target union accepted by `BrowserController` so
+ * pre-existing `1.2.xx` call sites that still hold a Playwright `ElementHandle`
+ * continue working while the public `BrowserDriver` contract stays 100% opaque.
+ */
+export type LegacyDriverTarget =
+  | OpaqueDriverTarget
+  | { kind: "handle"; handle: ElementHandle<Element> };
+
+/** Legacy or opaque page argument accepted by `BrowserController` verbs. */
+export type LegacyPageArg = PageHandle | Page | null | undefined;
 
 export type InjectCardField = "pan" | "cvv";
 export type InjectCardFieldResult =
@@ -512,6 +540,145 @@ const TOUCHED_CONTROLS_SYMBOL_KEY = "ts.touchedControls";
 export class BrowserController implements BrowserDriver {
   private readonly touchedRunToken = randomUUID();
   private ceremonyWindowRestore: (() => Promise<void>) | null = null;
+  private readonly opaqueContextId: OpaqueContextId = asOpaqueContextId(`ctx_${randomUUID()}`);
+  private readonly opaquePageMeta = new WeakMap<
+    Page,
+    { pageId: OpaquePageId; docGen: DocumentGeneration }
+  >();
+  private readonly opaquePagesById = new Map<
+    OpaquePageId,
+    { page: Page; docGen: DocumentGeneration }
+  >();
+  private readonly opaqueTargetRefs = new Map<
+    OpaqueTargetRef,
+    {
+      pageId: OpaquePageId;
+      docGen: DocumentGeneration;
+      selector: string;
+      frame?: FrameTarget;
+    }
+  >();
+
+  /** Opaque handle for this controller's browser context. */
+  contextHandle(): ContextHandle {
+    return { contextId: this.opaqueContextId };
+  }
+
+  /**
+   * Return or mint an opaque `PageHandle` for a live Playwright `Page`,
+   * binding a monotonic `DocumentGeneration` that bumps on main-frame navigation.
+   */
+  pageHandle(page: Page | null = this.page): PageHandle & { readonly docGen: DocumentGeneration } {
+    if (!page) throw new Error("Browser not started");
+    let meta = this.opaquePageMeta.get(page);
+    if (meta === undefined) {
+      const pageId = asOpaquePageId(`page_${randomUUID()}`);
+      meta = { pageId, docGen: asDocumentGeneration(1) };
+      this.opaquePageMeta.set(page, meta);
+      this.opaquePagesById.set(pageId, { page, docGen: meta.docGen });
+      if (typeof page.on === "function") {
+        page.on("framenavigated", (frame) => {
+          if (typeof page.mainFrame === "function" && frame === page.mainFrame()) {
+            const entry = this.opaquePagesById.get(pageId);
+            if (entry !== undefined) {
+              const nextGen = asDocumentGeneration(entry.docGen + 1);
+              entry.docGen = nextGen;
+              meta!.docGen = nextGen;
+            }
+          }
+        });
+        page.on("close", () => {
+          this.opaquePagesById.delete(pageId);
+          for (const [ref, record] of this.opaqueTargetRefs) {
+            if (record.pageId === pageId) this.opaqueTargetRefs.delete(ref);
+          }
+        });
+      }
+    }
+    return {
+      contextId: this.opaqueContextId,
+      pageId: meta.pageId,
+      docGen: meta.docGen,
+    };
+  }
+
+  /** Manually advance a page's `DocumentGeneration` (e.g. after in-place navigation). */
+  bumpDocumentGeneration(page: PageHandle | Page | null = this.page): DocumentGeneration {
+    const resolved = this.resolvePageArg(page);
+    if (!resolved) throw new Error("Browser not started");
+    const current = this.pageHandle(resolved);
+    const entry = this.opaquePagesById.get(current.pageId)!;
+    const meta = this.opaquePageMeta.get(resolved)!;
+    const nextGen = asDocumentGeneration(entry.docGen + 1);
+    entry.docGen = nextGen;
+    meta.docGen = nextGen;
+    return nextGen;
+  }
+
+  /** Mint an opaque target ref bound to the page's current document generation. */
+  registerTargetRef(
+    page: PageHandle | Page,
+    target: { selector: string; frame?: FrameTarget },
+  ): OpaqueTargetRef {
+    const resolved = this.resolvePageArg(page);
+    if (!resolved) throw new Error("Browser not started");
+    const handle = this.pageHandle(resolved);
+    const ref = asOpaqueTargetRef(`ref_${randomUUID()}`);
+    this.opaqueTargetRefs.set(ref, {
+      pageId: handle.pageId,
+      docGen: handle.docGen,
+      selector: target.selector,
+      ...(target.frame !== undefined ? { frame: target.frame } : {}),
+    });
+    return ref;
+  }
+
+  /** Resolve a `PageHandle` (strictly validating contextId/pageId/docGen) or legacy `Page`. */
+  resolvePageArg(page?: LegacyPageArg): Page | null {
+    if (isPageHandle(page)) {
+      if (page.contextId !== this.opaqueContextId) {
+        throw new Error("stale_page_handle: contextId mismatch");
+      }
+      const entry = this.opaquePagesById.get(page.pageId);
+      if (entry === undefined) {
+        throw new Error("stale_page_handle: unknown or closed pageId");
+      }
+      if (typeof entry.page.isClosed === "function" && entry.page.isClosed()) {
+        this.opaquePagesById.delete(page.pageId);
+        throw new Error("stale_page_handle: page closed");
+      }
+      if (page.docGen !== undefined && page.docGen !== entry.docGen) {
+        throw new Error(
+          `stale_doc_gen: expected ${String(page.docGen)}, live ${String(entry.docGen)}`,
+        );
+      }
+      return entry.page;
+    }
+    return page === undefined ? this.page : page;
+  }
+
+  private resolveTargetArg(
+    target: LegacyDriverTarget,
+    page: Page | null,
+  ):
+    | { kind: "selector"; selector: string }
+    | { kind: "frame"; frame: FrameTarget; selector: string }
+    | { kind: "handle"; handle: ElementHandle<Element> } {
+    if (target.kind !== "ref") return target;
+    const record = this.opaqueTargetRefs.get(target.ref);
+    if (record === undefined) throw new Error("stale_ref");
+    if (page !== null) {
+      const meta = this.opaquePageMeta.get(page);
+      if (meta === undefined || meta.pageId !== record.pageId || meta.docGen !== record.docGen) {
+        throw new Error("stale_ref");
+      }
+    }
+    const frame = target.frame ?? record.frame;
+    if (frame !== undefined) {
+      return { kind: "frame", frame, selector: record.selector };
+    }
+    return { kind: "selector", selector: record.selector };
+  }
 
   async showPhoneCeremonyWindow(): Promise<CeremonyDisplayClip> {
     if (this.page === null) throw new Error("ceremony tab is closed");
@@ -1050,18 +1217,19 @@ export class BrowserController implements BrowserDriver {
     return await this.processOwner.start();
   }
 
-  // ---- Contract C driver surface (PR 3) ----------------------------------
-  // The frozen browser-driver interface (`driver/types.ts`): seven verbs plus
-  // one observe hook. `click`, `type` and `screenshot` already carry the
-  // contract names and signatures; the five below are one-line delegations to
-  // today's implementations so `implements BrowserDriver` holds with zero
-  // behaviour change and no caller changes.
-  async navigate(url: string, page?: Page): Promise<void> {
-    return await this.goto(url, page);
+  // ---- Contract C driver surface (Milestone 0 opaque + legacy compat) ----
+  // Every verb accepts an opaque `PageHandle` (satisfying `BrowserDriver`) as
+  // well as legacy `Page | null | undefined` for `1.2.xx` call sites.
+  async navigate(url: string, page?: PageHandle | Page): Promise<void> {
+    const resolved = page === undefined ? undefined : (this.resolvePageArg(page) ?? undefined);
+    await this.goto(url, resolved);
+    if (resolved !== undefined && this.opaquePageMeta.has(resolved)) {
+      this.bumpDocumentGeneration(resolved);
+    }
   }
 
-  async press(key: string, page?: Page | null): Promise<void> {
-    const target = page === undefined ? this.page : page;
+  async press(key: string, page?: LegacyPageArg): Promise<void> {
+    const target = this.resolvePageArg(page);
     if (!target) return;
     await markOperatorMutationDispatchAttempted();
     await this.nativeDialogs.interrupt(() => target.keyboard.press(key).catch(() => {}));
@@ -1069,24 +1237,25 @@ export class BrowserController implements BrowserDriver {
 
   async scroll(
     direction: "up" | "down" | "top" | "bottom",
-    page?: Page | null,
-    element?: DriverTarget,
+    page?: LegacyPageArg,
+    element?: LegacyDriverTarget,
   ): Promise<void> {
-    const target = page === undefined ? this.page : page;
+    const target = this.resolvePageArg(page);
     if (!target) throw new Error("Browser not started");
     if (element !== undefined) {
+      const resolvedElement = this.resolveTargetArg(element, target);
       const handle: ElementHandle<Element> | null =
-        element.kind === "handle"
-          ? element.handle
-          : element.kind === "frame"
+        resolvedElement.kind === "handle"
+          ? resolvedElement.handle
+          : resolvedElement.kind === "frame"
             ? await this.resolveFrameElementInFrame(
-                this.resolveFrame(element.frame, target),
-                element.frame,
-                element.selector,
+                this.resolveFrame(resolvedElement.frame, target),
+                resolvedElement.frame,
+                resolvedElement.selector,
                 0,
                 target,
               )
-            : await target.$(element.selector);
+            : await target.$(resolvedElement.selector);
       if (handle === null) throw new Error("stale_ref");
       try {
         const result = await handle.evaluate((node, dir) => {
@@ -1122,7 +1291,7 @@ export class BrowserController implements BrowserDriver {
         }, direction);
         if (result !== "scrolled") throw new Error(result);
       } finally {
-        if (element.kind !== "handle") await handle.dispose().catch(() => undefined);
+        if (resolvedElement.kind !== "handle") await handle.dispose().catch(() => undefined);
       }
       return;
     }
@@ -1457,8 +1626,9 @@ export class BrowserController implements BrowserDriver {
     }
   }
 
-  async observe(page?: Page | null, settlePage?: boolean): Promise<BrowserUseCapture> {
-    return await this.extractBrowserUseObservation(page, settlePage);
+  async observe(page?: LegacyPageArg, settlePage?: boolean): Promise<BrowserUseCapture> {
+    const resolved = page === undefined ? undefined : this.resolvePageArg(page);
+    return await this.extractBrowserUseObservation(resolved, settlePage);
   }
 
   async reload(): Promise<void> {
@@ -1740,23 +1910,30 @@ export class BrowserController implements BrowserDriver {
 
   // Contract C `type` verb: the driver owns the handle/frame/page dispatch.
   async type(
-    target: DriverTarget,
+    target: LegacyDriverTarget,
     text: string,
     sealed = false,
-    page?: Page | null,
+    page?: LegacyPageArg,
   ): Promise<void> {
-    const p = page ?? undefined;
-    if (target.kind === "handle") {
-      await this.typeHandle(target.handle, text, sealed);
+    const resolvedPage = page === undefined ? undefined : (this.resolvePageArg(page) ?? undefined);
+    const resolvedTarget = this.resolveTargetArg(target, resolvedPage ?? this.page);
+    if (resolvedTarget.kind === "handle") {
+      await this.typeHandle(resolvedTarget.handle, text, sealed);
       return;
     }
-    if (target.kind === "frame") {
-      await this.typeInFrame(target.frame, target.selector, text, sealed, p);
+    if (resolvedTarget.kind === "frame") {
+      await this.typeInFrame(
+        resolvedTarget.frame,
+        resolvedTarget.selector,
+        text,
+        sealed,
+        resolvedPage,
+      );
       return;
     }
-    const active = p ?? this.page;
+    const active = resolvedPage ?? this.page;
     if (!active) throw new Error("Browser not started");
-    await this.typeOnPage(active, target.selector, text, sealed);
+    await this.typeOnPage(active, resolvedTarget.selector, text, sealed);
   }
 
   private async typeOnPage(
@@ -2418,67 +2595,79 @@ export class BrowserController implements BrowserDriver {
   // and the tracked-vs-plain choice. Ordinary clicks on the active page run
   // through dispatch tracking; js_click never does; an action page that is
   // not the active page is dispatched untracked (pre-existing semantics).
-  async click(target: DriverTarget & { method: ClickMethod }, page?: Page | null): Promise<void> {
+  async click(
+    target: LegacyDriverTarget & { method: ClickMethod },
+    page?: LegacyPageArg,
+  ): Promise<void> {
     await this.nativeDialogs.interrupt(() => this.clickDispatch(target, page));
   }
 
   private async clickDispatch(
-    target: DriverTarget & { method: ClickMethod },
-    page?: Page | null,
+    target: LegacyDriverTarget & { method: ClickMethod },
+    page?: LegacyPageArg,
   ): Promise<void> {
-    const p = page ?? undefined;
+    const p = page === undefined ? undefined : (this.resolvePageArg(page) ?? undefined);
+    const resolvedTarget = this.resolveTargetArg(target, p ?? this.page);
     if (this.pointerButtonPressed || this.pointerReleasePromise !== null) {
       await this.ensurePointerReleased(p ?? this.page);
     }
     const tracked = target.method === "click" && (p === undefined || this.isActivePage(p));
-    if (target.kind === "handle") {
+    if (resolvedTarget.kind === "handle") {
       if (tracked) {
         await this.clickWithDispatchTracking({
           kind: "handle",
-          handle: target.handle,
+          handle: resolvedTarget.handle,
           method: "click",
         });
       } else if (target.method === "click") {
-        await this.clickHandle(target.handle);
+        await this.clickHandle(resolvedTarget.handle);
       } else {
-        await this.jsClickHandle(target.handle);
+        await this.jsClickHandle(resolvedTarget.handle);
       }
       return;
     }
     if (tracked) {
       await this.clickWithDispatchTracking(
-        target.kind === "frame"
-          ? { kind: "frame", frame: target.frame, selector: target.selector, method: "click" }
-          : { kind: "selector", selector: target.selector, method: "click" },
+        resolvedTarget.kind === "frame"
+          ? {
+              kind: "frame",
+              frame: resolvedTarget.frame,
+              selector: resolvedTarget.selector,
+              method: "click",
+            }
+          : { kind: "selector", selector: resolvedTarget.selector, method: "click" },
         undefined,
         async () => {
-          if (target.kind === "frame") await this.clickInFrame(target.frame, target.selector, p);
-          else if (p !== undefined) await this.clickOnPage(p, target.selector);
-          else await this.clickActivePageSelector(target.selector);
+          if (resolvedTarget.kind === "frame")
+            await this.clickInFrame(resolvedTarget.frame, resolvedTarget.selector, p);
+          else if (p !== undefined) await this.clickOnPage(p, resolvedTarget.selector);
+          else await this.clickActivePageSelector(resolvedTarget.selector);
         },
       );
       return;
     }
-    if (target.kind === "frame") {
+    if (resolvedTarget.kind === "frame") {
       if (target.method === "click") {
-        await this.clickInFrame(target.frame, target.selector, p);
+        await this.clickInFrame(resolvedTarget.frame, resolvedTarget.selector, p);
       } else {
-        await this.clickViaJsInFrame(target.frame, target.selector, 0, p);
+        await this.clickViaJsInFrame(resolvedTarget.frame, resolvedTarget.selector, 0, p);
       }
       return;
     }
     if (target.method === "click") {
       if (p !== undefined) {
-        await this.clickOnPage(p, target.selector);
+        await this.clickOnPage(p, resolvedTarget.selector);
       } else {
-        await this.clickActivePageSelector(target.selector);
+        await this.clickActivePageSelector(resolvedTarget.selector);
       }
       return;
     }
     if (p !== undefined) {
-      await p.locator(target.selector).evaluate((element) => (element as HTMLElement).click());
+      await p
+        .locator(resolvedTarget.selector)
+        .evaluate((element) => (element as HTMLElement).click());
     } else {
-      await this.clickViaJs(target.selector);
+      await this.clickViaJs(resolvedTarget.selector);
     }
   }
 
@@ -3675,17 +3864,27 @@ export class BrowserController implements BrowserDriver {
   // first option — preserves the existing behavior for native
   // selects whose contents are interchangeable (country pickers).
   // Contract C `select` verb: the driver owns the frame/page dispatch.
-  async select(target: DriverTarget, optionMatcher?: string, page?: Page | null): Promise<string> {
-    const p = page ?? undefined;
-    if (target.kind === "frame") {
-      return await this.selectInFrame(target.frame, target.selector, optionMatcher, p);
+  async select(
+    target: LegacyDriverTarget,
+    optionMatcher?: string,
+    page?: LegacyPageArg,
+  ): Promise<string> {
+    const p = page === undefined ? undefined : (this.resolvePageArg(page) ?? undefined);
+    const resolvedTarget = this.resolveTargetArg(target, p ?? this.page);
+    if (resolvedTarget.kind === "frame") {
+      return await this.selectInFrame(
+        resolvedTarget.frame,
+        resolvedTarget.selector,
+        optionMatcher,
+        p,
+      );
     }
-    if (target.kind !== "selector") {
+    if (resolvedTarget.kind !== "selector") {
       throw new Error("select: handle targets are not supported");
     }
     const active = p ?? this.page;
     if (!active) throw new Error("Browser not started");
-    return await this.selectOptionOnPage(active, target.selector, optionMatcher);
+    return await this.selectOptionOnPage(active, resolvedTarget.selector, optionMatcher);
   }
 
   async selectOptionOnPage(page: Page, selector: string, optionMatcher?: string): Promise<string> {
@@ -4962,14 +5161,15 @@ export class BrowserController implements BrowserDriver {
     await this.sleep(seconds * 1000);
   }
 
-  async screenshot(): Promise<string> {
-    if (!this.page) throw new Error("Browser not started");
+  async screenshot(page?: LegacyPageArg): Promise<string> {
+    const target = this.resolvePageArg(page);
+    if (!target) throw new Error("Browser not started");
     // PERF: JPEG quality=70 yields ~250-400KB vs PNG's 1-3MB, with
     // no loss of legibility for the planner (Claude reads button
     // labels, not pixel detail). Smaller upload + faster Claude
     // tokenization saves ~300-500ms per planner round, and there
     // are 8-15 rounds per signup.
-    const buffer = await this.page.screenshot({
+    const buffer = await target.screenshot({
       fullPage: false,
       type: "jpeg",
       quality: 70,

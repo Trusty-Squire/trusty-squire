@@ -38,7 +38,8 @@ import {
   OAuthOnboardingRequiredError,
 } from "../oauth-login.js";
 import { markCaptchaDocumentEngaged } from "../captcha-solve.js";
-import type { ClickMethod, DriverTarget } from "../driver/types.js";
+import type { ClickMethod, OpaqueDriverTarget } from "../driver/types.js";
+import type { LegacyDriverTarget } from "../browser.js";
 import { compactV2AuditUrl, safeStageV2 } from "../compact-observation-v2.js";
 import { ProvenPreDispatchMutationError } from "../mutation-dispatch-evidence.js";
 import type { OAuthProviderId } from "../oauth-providers.js";
@@ -803,7 +804,7 @@ export async function act(
 // dispatch; executeAct only resolves a fresh observation element to a
 // DriverTarget and picks the verb.
 
-function actDriverTarget(el: InteractiveElement): DriverTarget {
+function actDriverTarget(el: InteractiveElement): OpaqueDriverTarget {
   const frame = frameTargetFor(el);
   if (frame !== null) return { kind: "frame", frame, selector: el.selector };
   return { kind: "selector", selector: el.selector };
@@ -1156,10 +1157,16 @@ async function executeAct(
   // An action page that is NOT the active page is dispatched untracked
   // (pre-existing semantics); the active page keeps dispatch tracking for
   // ordinary clicks and js_click never tracks.
-  const actType = async (target: DriverTarget, text: string, sealed: boolean): Promise<void> => {
+  const actType = async (
+    target: LegacyDriverTarget,
+    text: string,
+    sealed: boolean,
+  ): Promise<void> => {
     await browser.type(target, text, sealed, compactV2ActionPage);
   };
-  const actClick = async (target: DriverTarget & { method: ClickMethod }): Promise<void> => {
+  const actClick = async (
+    target: LegacyDriverTarget & { method: ClickMethod },
+  ): Promise<void> => {
     const dispatchPage =
       compactV2ActionPage !== undefined && !browser.isActivePage(compactV2ActionPage)
         ? compactV2ActionPage
@@ -1201,7 +1208,7 @@ async function executeAct(
         break;
       }
       case "scroll": {
-        let target: DriverTarget | undefined;
+        let target: OpaqueDriverTarget | undefined;
         if (action.target !== undefined) {
           timing?.enter("target_resolution");
           const { el } = await resolveFreshActTarget(

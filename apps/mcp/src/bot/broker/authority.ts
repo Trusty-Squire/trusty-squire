@@ -1,7 +1,39 @@
 import { composeOperatorSignals } from "../request-cancellation.js";
 import { randomUUID } from "node:crypto";
+import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { BrokerAccount } from "./protocol.js";
+import {
+  CeremonyGate,
+  assertHandleBinding,
+  type CeremonyLease,
+  type CeremonyLeaseRequest,
+  type HandleBinding,
+} from "./ceremony-gate.js";
+import type { CeremonyJournal } from "./ceremony-journal.js";
+
+/** Bounded per-session resource limits enforced across broker + REPL workers. */
+export interface SessionResourceLimits {
+  readonly maxFrameBytes: number;
+  readonly maxPendingPerSession: number;
+  readonly turnCpuTimeoutMs: number;
+  readonly turnWallTimeoutMs: number;
+  readonly maxOutputBytes: number;
+}
+
+export const DEFAULT_SESSION_RESOURCE_LIMITS: SessionResourceLimits = {
+  maxFrameBytes: 256 * 1024,
+  maxPendingPerSession: 32,
+  turnCpuTimeoutMs: 5_000,
+  turnWallTimeoutMs: 15_000,
+  maxOutputBytes: 64 * 1024,
+};
+
+export interface BrokerAuthorityOptions {
+  ceremonyGate?: CeremonyGate;
+  ceremonyJournal?: CeremonyJournal;
+  limits?: Partial<SessionResourceLimits>;
+}
 
 /**
  * Who is calling. Deliberately NOT an account: the connection proves only that
@@ -58,6 +90,113 @@ export class BrokerAuthority {
   private readonly actors = new Map<string, Actor>();
   private readonly admissions = new Map<string, Admission>();
   private readonly pendingGraceCloses = new Set<string>();
+  private readonly sessionBindings = new Map<string, Map<OpaquePageId, HandleBinding>>();
+  readonly ceremonyGate: CeremonyGate;
+  readonly ceremonyJournal?: CeremonyJournal;
+  readonly limits: SessionResourceLimits;
+
+  constructor(options?: BrokerAuthorityOptions) {
+    this.ceremonyGate = options?.ceremonyGate ?? new CeremonyGate();
+    if (options?.ceremonyJournal !== undefined) {
+      this.ceremonyJournal = options.ceremonyJournal;
+    }
+    this.limits = {
+      ...DEFAULT_SESSION_RESOURCE_LIMITS,
+      ...(options?.limits ?? {}),
+    };
+  }
+
+  /** Register or update an opaque `(principal, contextId, pageId, docGen)` binding for a session. */
+  bindSessionHandle(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    handle: {
+      contextId: OpaqueContextId;
+      pageId: OpaquePageId;
+      docGen: DocumentGeneration;
+      topOrigin?: string;
+    },
+  ): HandleBinding {
+    const actor = this.resolve(principal, sessionId);
+    const binding: HandleBinding = {
+      principal: { ...actor.principal },
+      contextId: handle.contextId,
+      pageId: handle.pageId,
+      docGen: handle.docGen,
+      ...(handle.topOrigin !== undefined ? { topOrigin: handle.topOrigin } : {}),
+    };
+    let pages = this.sessionBindings.get(sessionId);
+    if (pages === undefined) {
+      pages = new Map();
+      this.sessionBindings.set(sessionId, pages);
+    }
+    pages.set(handle.pageId, binding);
+    return binding;
+  }
+
+  /** Update the live `docGen` / `topOrigin` when a bound page navigates. */
+  updateHandleGeneration(
+    sessionId: string,
+    pageId: OpaquePageId,
+    docGen: DocumentGeneration,
+    topOrigin?: string,
+  ): HandleBinding | undefined {
+    const pages = this.sessionBindings.get(sessionId);
+    const current = pages?.get(pageId);
+    if (current === undefined) return undefined;
+    const next: HandleBinding = {
+      ...current,
+      docGen,
+      ...(topOrigin !== undefined
+        ? { topOrigin }
+        : current.topOrigin !== undefined
+          ? { topOrigin: current.topOrigin }
+          : {}),
+    };
+    pages!.set(pageId, next);
+    return next;
+  }
+
+  /**
+   * Revalidate `(principal, contextId, pageId, docGen[, topOrigin])` at
+   * dispatch and delivery boundaries. Throws `BrokerRefusal` on any mismatch.
+   */
+  revalidateHandle(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    expected: {
+      contextId: OpaqueContextId;
+      pageId: OpaquePageId;
+      docGen: DocumentGeneration;
+      topOrigin?: string;
+    },
+  ): HandleBinding {
+    this.resolve(principal, sessionId);
+    const live = this.sessionBindings.get(sessionId)?.get(expected.pageId);
+    if (live === undefined) {
+      throw new BrokerRefusal("stale_lease", "Opaque page handle is not registered on this session");
+    }
+    assertHandleBinding(
+      {
+        principal,
+        contextId: expected.contextId,
+        pageId: expected.pageId,
+        docGen: expected.docGen,
+        ...(expected.topOrigin !== undefined ? { topOrigin: expected.topOrigin } : {}),
+      },
+      live,
+    );
+    return live;
+  }
+
+  /** Run a login/payment/OTP ceremony under an exclusive broker-wide lease. */
+  async runExclusiveCeremony<T>(
+    request: CeremonyLeaseRequest,
+    work: (lease: CeremonyLease) => Promise<T>,
+  ): Promise<T> {
+    this.resolve(request.principal, request.sessionId);
+    return await this.ceremonyGate.runExclusive(request, work);
+  }
 
   private resolve(principal: BrokerPrincipal, sessionId: string): Actor {
     const actor = this.actors.get(sessionId);
@@ -139,7 +278,14 @@ export class BrokerAuthority {
     account?: BrokerAccount,
     deliverCredentials = false,
   ): Promise<unknown> {
+    this.ceremonyGate.assertNoConflictingCeremony(principal, sessionId);
     const actor = this.resolve(principal, sessionId);
+    if (actor.pending >= this.limits.maxPendingPerSession) {
+      throw new BrokerRefusal(
+        "resource_limit_exceeded",
+        `Pending call limit exceeded (${this.limits.maxPendingPerSession})`,
+      );
+    }
     if (deliverCredentials && actor.port.deliverCredentials !== true)
       throw new BrokerRefusal(
         "invalid_arguments",
@@ -231,8 +377,10 @@ export class BrokerAuthority {
   /** Terminal cleanup already removed the session; drop its broker bookkeeping. */
   retire(principal: BrokerPrincipal, sessionId: string): void {
     const actor = this.actors.get(sessionId);
-    if (actor !== undefined && actor.principal.clientId === principal.clientId)
+    if (actor !== undefined && actor.principal.clientId === principal.clientId) {
       this.actors.delete(sessionId);
+      this.sessionBindings.delete(sessionId);
+    }
   }
 
   async close(
@@ -253,7 +401,10 @@ export class BrokerAuthority {
     actor.closePromise = (async () => {
       await actor.tail.catch(() => undefined);
       const proven = await actor.port.close(reason).catch(() => false);
-      if (proven) this.actors.delete(actor.sessionId);
+      if (proven) {
+        this.actors.delete(actor.sessionId);
+        this.sessionBindings.delete(actor.sessionId);
+      }
       return proven;
     })();
     return actor.closePromise;
@@ -268,6 +419,10 @@ export class BrokerAuthority {
   }
 
   async disconnect(principal: BrokerPrincipal, explicit = false): Promise<void> {
+    this.ceremonyJournal?.markPrincipalInFlightUnknown(
+      principal.clientId,
+      explicit ? "client_disconnected_explicitly" : "client_disconnected_post_submit",
+    );
     for (const admission of this.admissions.values())
       if (admission.clientId === principal.clientId) admission.abort.abort();
     if (explicit || this.actors.size === 0) {
