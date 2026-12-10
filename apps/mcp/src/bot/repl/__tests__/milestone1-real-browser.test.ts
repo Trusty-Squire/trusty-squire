@@ -523,7 +523,9 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         }
         if (req.url === "/summary") {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
-          res.end(`<!doctype html><html><body><div id="total">$19.99</div></body></html>`);
+          res.end(
+            `<!doctype html><html><body><div id="promo-price">Member credit value: $19.99</div><div id="total">$19.99</div></body></html>`,
+          );
           return;
         }
         if (req.url === "/checkout") {
@@ -828,18 +830,16 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
               }
               const granted1 = await vault.grant({ ...baseGrantArgs, approvalId: pending1.approvalId });
 
-              // B. Live checkout order total changes on the SAME page ($19.99 -> $29.99)
-              //    between grant and pay while caller keeps the ORIGINAL RPC arguments
-              //    (amountCents: 1999, currency: "USD"). Broker MUST observe the live
-              //    checkout and refuse BEFORE releasing the card or filling any fields!
+              // B1. Unreadable live payable total on the SAME page ("Calculating...") alongside
+              //     an unrelated matching price ($19.99 in #promo-price) MUST refuse BEFORE card fill!
               await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
-                .evaluate('document.getElementById("total").textContent = "$29.99"');
-              let liveTotalDriftCode = null;
+                .evaluate('document.getElementById("total").textContent = "Calculating..."');
+              let unreadableTotalCode = null;
               try {
                 await vault.pay({
                   approvalId: granted1.approvalId,
                   cardId: cards[0].cardId,
-                  submitIntentId: "intent_m1_live_total_drift",
+                  submitIntentId: "intent_m1_unreadable_total",
                   contextId: p.contextId,
                   pageId: p.pageId,
                   docGen: p.docGen,
@@ -853,7 +853,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
                   fields: payFields,
                 });
               } catch (e) {
-                liveTotalDriftCode = e.code;
+                unreadableTotalCode = e.code;
               }
               return {
                 heading,
@@ -861,7 +861,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
                 xoErrCode,
                 pending1,
                 checkoutTerms: granted1.checkoutTerms,
-                liveTotalDriftCode,
+                unreadableTotalCode,
               };
             `,
           },
@@ -881,7 +881,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
           currency: string;
           cardId: string;
         };
-        liveTotalDriftCode: string;
+        unreadableTotalCode: string;
       };
       expect(val2a.heading).toBe("Checkout Ready");
       expect(val2a.summaryTotal).toBe("$19.99");
@@ -896,9 +896,105 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         currency: "USD",
         cardId: "card_m1_visa",
       });
-      expect(val2a.liveTotalDriftCode).toBe("checkout_terms_mismatch");
+      expect(val2a.unreadableTotalCode).toBe("checkout_terms_mismatch");
 
-      // Directly inspect the live Chromium PCI iframe DOM: NO card fields were written and NO submit occurred!
+      // Directly inspect the live Chromium PCI iframe DOM after unreadable total:
+      // NO card fields were written and NO submit occurred!
+      const livePciFrameAfterUnreadable = latestRealPage
+        .frames()
+        .find((f) => f.url().startsWith(pci.origin));
+      expect(livePciFrameAfterUnreadable).toBeDefined();
+      expect(await livePciFrameAfterUnreadable!.locator("#pan").inputValue()).toBe("");
+      expect(await livePciFrameAfterUnreadable!.locator("#cvv").inputValue()).toBe("");
+      expect(pciSubmissions).toHaveLength(0);
+
+      // 4a-2. B2: Changed live payable total ($29.99) alongside an unrelated matching price
+      //       ($19.99 in #promo-price) while keeping original RPC arguments (1999 USD)
+      //       MUST refuse BEFORE card fill or submit!
+      const turn2ChangedTotal = parseRepl(
+        await mcpClient.callTool({
+          name: "repl",
+          arguments: {
+            sessionId: turn1.sessionId!,
+            code: `
+              const p = await browser.currentPage();
+              const frames = await page.frames();
+              const summary = frames.find((f) => f.frameUrl.includes("/summary"));
+              const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
+              if (!summary || !pci) throw new Error("expected_frames_missing");
+              await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
+                .evaluate('document.getElementById("total").textContent = "$19.99"');
+              const cards = await vault.cards();
+              const grantArgs = {
+                kind: "payment",
+                contextId: p.contextId,
+                pageId: p.pageId,
+                docGen: p.docGen,
+                topOrigin: ${JSON.stringify(merchant.origin)},
+                recipientFrameOrigin: pci.frameOrigin,
+                frameId: pci.frameId,
+                frameDocGen: pci.frameDocGen,
+                detail: {
+                  merchant: "M1 Shop",
+                  amountCents: 1999,
+                  currency: "USD",
+                  cardId: cards[0].cardId,
+                  item: "M1 Test Order",
+                  reason: "Milestone 1 changed total with unrelated matching price",
+                  pollBudgetMs: 5000,
+                },
+              };
+              const pending = await vault.grant(grantArgs);
+              const granted = await vault.grant({ ...grantArgs, approvalId: pending.approvalId });
+              // Mutate payable total to $29.99 while #promo-price still shows "$19.99".
+              await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
+                .evaluate('document.getElementById("total").textContent = "$29.99"');
+              let changedTotalCode = null;
+              try {
+                await vault.pay({
+                  approvalId: granted.approvalId,
+                  cardId: cards[0].cardId,
+                  submitIntentId: "intent_m1_changed_total_with_promo",
+                  contextId: p.contextId,
+                  pageId: p.pageId,
+                  docGen: p.docGen,
+                  topOrigin: ${JSON.stringify(merchant.origin)},
+                  recipientFrameOrigin: pci.frameOrigin,
+                  frameId: pci.frameId,
+                  framePath: pci.framePath,
+                  frameDocGen: pci.frameDocGen,
+                  amountCents: 1999,
+                  currency: "USD",
+                  fields: {
+                    panTarget: {
+                      kind: "frame",
+                      frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                      selector: "#pan",
+                    },
+                    cvvTarget: {
+                      kind: "frame",
+                      frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                      selector: "#cvv",
+                    },
+                    submitTarget: {
+                      kind: "frame",
+                      frame: { frameId: pci.frameId, framePath: pci.framePath, frameOrigin: pci.frameOrigin, frameUrl: pci.frameUrl, frameDocGen: pci.frameDocGen },
+                      selector: "#pay",
+                    },
+                  },
+                });
+              } catch (e) {
+                changedTotalCode = e.code;
+              }
+              return { changedTotalCode };
+            `,
+          },
+        }),
+      );
+      expect(turn2ChangedTotal.ok, JSON.stringify(turn2ChangedTotal.error)).toBe(true);
+      expect((turn2ChangedTotal.value as { changedTotalCode: string }).changedTotalCode).toBe(
+        "checkout_terms_mismatch",
+      );
       const livePciFrameAfterDrift = latestRealPage
         .frames()
         .find((f) => f.url().startsWith(pci.origin));
@@ -1073,7 +1169,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         xoErrCode: val2a.xoErrCode,
         pending1: val2a.pending1,
         checkoutTerms: val.checkoutTerms,
-        liveTotalDriftCode: val2a.liveTotalDriftCode,
+        unreadableTotalCode: val2a.unreadableTotalCode,
         urlDriftCode: val.urlDriftCode,
         approvalId: val.approvalId,
         paid: val.paid,

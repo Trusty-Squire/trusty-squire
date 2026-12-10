@@ -73,6 +73,7 @@ export interface ReconcileRequest {
   readonly topOrigin?: string;
   readonly status: "succeeded" | "failed" | "aborted";
   readonly note?: string;
+  readonly operatorToken?: string;
   readonly account?: BrokerAccount;
 }
 

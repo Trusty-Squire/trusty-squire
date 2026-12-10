@@ -125,8 +125,9 @@ const DOLLAR_CURRENCIES = new Set([
 const CHECKOUT_OBSERVE_EXPRESSION = `(() => {
   const totalTexts = [];
   const seen = new Set();
+  const excludedMeta = /(?:sub[-_]?total|discount|promo|saving|original|tax|shipping|delivery|item|unit)/i;
   const nodes = document.querySelectorAll(
-    '[id*="total" i], [class*="total" i], [data-testid*="total" i], [aria-label*="total" i], [id*="amount" i], [data-testid*="amount" i], [id*="due" i]'
+    '[id*="total" i], [class*="total" i], [data-testid*="total" i], [aria-label*="total" i], [id*="amount-due" i], [id*="amount_due" i], [data-testid*="amount-due" i], [data-testid*="amount_due" i], [id*="payable" i], [data-testid*="payable" i]'
   );
   for (const el of nodes) {
     const meta = [
@@ -134,8 +135,8 @@ const CHECKOUT_OBSERVE_EXPRESSION = `(() => {
       typeof el.className === "string" ? el.className : "",
       el.getAttribute("data-testid") || "",
       el.getAttribute("aria-label") || "",
-    ].join(" ").toLowerCase();
-    if (meta.includes("subtotal") || meta.includes("sub-total") || meta.includes("sub_total")) continue;
+    ].join(" ");
+    if (excludedMeta.test(meta)) continue;
     const text = (el.innerText || el.textContent || "").replace(/\\s+/g, " ").trim();
     if (text.length > 0 && text.length <= 160 && !seen.has(text)) {
       seen.add(text);
@@ -273,13 +274,10 @@ function assertLiveCheckoutMatchesSignedTerms(
   liveSnapshot: ObservedCheckoutSnapshot | null,
 ): void {
   if (liveSnapshot === null) {
-    if (grantSnapshot !== null) {
-      throw new BrokerRefusal(
-        "checkout_terms_mismatch",
-        `Unable to verify live checkout terms before card release (expected ${signed.amountCents} ${signed.currency})`,
-      );
-    }
-    return;
+    throw new BrokerRefusal(
+      "checkout_terms_mismatch",
+      `Unable to observe live checkout terms before card release (expected ${signed.amountCents} ${signed.currency})`,
+    );
   }
   if (liveSnapshot.origin !== signed.origin) {
     throw new BrokerRefusal(
@@ -297,31 +295,21 @@ function assertLiveCheckoutMatchesSignedTerms(
       `Live checkout URL changed after approval (expected ${grantSnapshot.url}, got ${liveSnapshot.url})`,
     );
   }
-  const matches = (amt: ObservedCheckoutAmount) => observedAmountMatchesSignedTerms(amt, signed);
-  if (liveSnapshot.strictTotalAmounts.length > 0) {
-    const conflicting = liveSnapshot.strictTotalAmounts.find((amt) => !matches(amt));
-    if (conflicting !== undefined || !liveSnapshot.strictTotalAmounts.some(matches)) {
-      const sample = conflicting ?? liveSnapshot.strictTotalAmounts[0]!;
-      throw new BrokerRefusal(
-        "checkout_terms_mismatch",
-        `Live checkout total (${sample.raw} -> ${sample.amountCents} ${sample.currency ?? sample.symbol ?? ""}) does not match approved terms (${signed.amountCents} ${signed.currency})`,
-      );
-    }
-  } else if (liveSnapshot.allAmounts.length > 0) {
-    if (!liveSnapshot.allAmounts.some(matches)) {
-      const sample = liveSnapshot.allAmounts[0]!;
-      throw new BrokerRefusal(
-        "checkout_terms_mismatch",
-        `Live checkout amounts (e.g. ${sample.raw}) do not match approved terms (${signed.amountCents} ${signed.currency})`,
-      );
-    }
-  } else if (
-    grantSnapshot !== null &&
-    (grantSnapshot.strictTotalAmounts.length > 0 || grantSnapshot.allAmounts.length > 0)
-  ) {
+  // Require an unambiguous broker-observed payable order total and currency.
+  // Never fall back to unrelated prices elsewhere on the page.
+  if (liveSnapshot.strictTotalAmounts.length === 0) {
     throw new BrokerRefusal(
       "checkout_terms_mismatch",
-      `Live checkout total disappeared after approval (expected ${signed.amountCents} ${signed.currency})`,
+      `Unable to verify an unambiguous live payable order total and currency before card release (expected ${signed.amountCents} ${signed.currency})`,
+    );
+  }
+  const matches = (amt: ObservedCheckoutAmount) => observedAmountMatchesSignedTerms(amt, signed);
+  const conflicting = liveSnapshot.strictTotalAmounts.find((amt) => !matches(amt));
+  if (conflicting !== undefined || !liveSnapshot.strictTotalAmounts.some(matches)) {
+    const sample = conflicting ?? liveSnapshot.strictTotalAmounts[0]!;
+    throw new BrokerRefusal(
+      "checkout_terms_mismatch",
+      `Live checkout total (${sample.raw} -> ${sample.amountCents} ${sample.currency ?? sample.symbol ?? ""}) does not match approved terms (${signed.amountCents} ${signed.currency})`,
     );
   }
   const merchantLower = signed.merchant.trim().toLowerCase();
@@ -1141,8 +1129,12 @@ export class ReplBrokerBridge {
       }
       for (const line of obs.bodyText.split(/\r?\n/)) {
         if (
-          /\b(?:grand\s+total|order\s+total|amount\s+due|total\s+due|total)\b/i.test(line) &&
-          !/\bsub[-_\s]?total\b/i.test(line)
+          /\b(?:grand\s+total|order\s+total|checkout\s+total|total\s+due|amount\s+due|total\s+payable|total)\b/i.test(
+            line,
+          ) &&
+          !/\b(?:sub[-_\s]?total|discount|promo|saving|original|tax|shipping|delivery|item)\b/i.test(
+            line,
+          )
         ) {
           strictTotalAmounts.push(...parseObservedMonetaryAmounts(line, targetCurrency));
         }

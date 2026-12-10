@@ -25,7 +25,11 @@ import {
   runReplCli,
 } from "../../../cli/repl-cli.js";
 import { OperatorForwarder } from "../../broker/forwarder.js";
-import { hostAllowedByCredential, OperatorBroker } from "../../broker/operator.js";
+import {
+  hostAllowedByCredential,
+  OperatorBroker,
+  paymentAccountBindingForId,
+} from "../../broker/operator.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
 import { loadBetterSqlite3 } from "../../sqlite-native.js";
@@ -1419,10 +1423,93 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     }
     preDb.close();
 
+    // Trusted API server verifying Bearer tokens for GET /v1/pay/approvals/:id
+    // (maps real tokens -> server-verified account_id, never trusting client labels!).
+    const tokenToAccount = new Map<string, string>([
+      ["tok_owner_verified", "acct_other_owner"],
+      ["tok_named_verified", "acct_named_after_migration"],
+      ["tok_unrelated_verified", "acct_unrelated_caller"],
+    ]);
+    const apiApprovals = new Map<
+      string,
+      { ownerAccountId: string; checkoutOrigin: string }
+    >([
+      [
+        "appr_legacy_secret_99",
+        { ownerAccountId: "acct_named_after_migration", checkoutOrigin: "https://shop.m1.example" },
+      ],
+      [
+        "appr_other_acct_owned",
+        { ownerAccountId: "acct_other_owner", checkoutOrigin: "https://other-owner.m1.example" },
+      ],
+    ]);
+    const reconcileApiServer = createServer((req, res) => {
+      const m = req.url?.match(/^\/v1\/pay\/approvals\/([^/?]+)/);
+      if (m && req.method === "GET") {
+        const authHeader = req.headers.authorization ?? "";
+        const bearer = authHeader.startsWith("Bearer ") ? authHeader.slice("Bearer ".length) : "";
+        const verifiedAccountId = tokenToAccount.get(bearer);
+        if (verifiedAccountId === undefined) {
+          res.writeHead(401, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "unauthorized" }));
+          return;
+        }
+        const id = decodeURIComponent(m[1]!);
+        const rec = apiApprovals.get(id);
+        if (rec === undefined || rec.ownerAccountId !== verifiedAccountId) {
+          res.writeHead(404, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "payment_approval_not_found" }));
+          return;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            id,
+            status: "approved",
+            merchant: "Shop M1",
+            checkout_origin: rec.checkoutOrigin,
+            amount_cents: 1999,
+            currency: "USD",
+            nonce: "n1",
+            card_ref: "card_1",
+            operator_pubkey: "pub_1",
+            account_binding: paymentAccountBindingForId(rec.ownerAccountId),
+            jws: null,
+            sealed_card: null,
+            expires_at: new Date(Date.now() + 60_000).toISOString(),
+          }),
+        );
+        return;
+      }
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((r) => reconcileApiServer.listen(0, "127.0.0.1", () => r()));
+    cleanups.push(() => new Promise<void>((r) => reconcileApiServer.close(() => r())));
+    const trustedReconcileApiBase = `http://127.0.0.1:${(reconcileApiServer.address() as AddressInfo).port}`;
+    const OPERATOR_RECONCILE_SECRET = "op_secret_reconcile_token_m1";
+
+    const makeAuthGuard = (
+      accountId: string,
+      token: string,
+      apiBaseUrl = trustedReconcileApiBase,
+    ): SessionGuard =>
+      ({
+        bind: async () => ({
+          account_id: accountId,
+          agent_session_token: token,
+          api_base_url: apiBaseUrl,
+          saved_at: new Date().toISOString(),
+        }),
+        inspect: async () => ({ problem: null }),
+        boundAccountId: () => accountId,
+      }) as unknown as SessionGuard;
+
     const sockLegacy = join(dir, "broker-legacy.sock");
     const migratedBroker = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: legacyDbPath,
+      trustedApiBaseUrl: trustedReconcileApiBase,
+      operatorReconcileToken: OPERATOR_RECONCILE_SECRET,
       replVaultProviderFactory: () => makeSyntheticVault(),
     });
     const stubInjectCardTool: Tool = {
@@ -1545,8 +1632,52 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     })) as { result: { ok?: boolean } };
     expect(allowedOther.result.ok).toBe(true);
 
-    // Cross-account reconciliation of another named account's payment MUST be refused!
-    const crossAcctReconcile = await captureCli(
+    // Also seed a non-payment (`kind: "login"`) record so we verify reconcile rejects non-payment rows!
+    const loginNonPaymentBinding = {
+      principal: { clientId: "login_client", agentId: "old_agent" },
+      accountId: "acct_named_after_migration",
+      contextId: asOpaqueContextId("ctx_login"),
+      pageId: asOpaquePageId("page_login"),
+      docGen: asDocumentGeneration(1),
+      topOrigin: "https://shop.m1.example",
+      recipientFrameOrigin: "https://shop.m1.example",
+    };
+    migratedBroker.authority.ceremonyJournal!.recordApproval({
+      approvalId: "appr_login_non_payment",
+      kind: "login",
+      authorizedBy: "broker_authority",
+      binding: loginNonPaymentBinding,
+    });
+    migratedBroker.authority.ceremonyJournal!.consumeApprovalAndRecordIntent({
+      approvalId: "appr_login_non_payment",
+      kind: "login",
+      submitIntentId: "intent_login_non_payment",
+      binding: loginNonPaymentBinding,
+    });
+
+    // Non-payment ceremony record MUST be rejected even with operator token or valid session!
+    const nonPaymentReconcile = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_login_non_payment",
+        "--origin",
+        "https://shop.m1.example",
+        "--status",
+        "aborted",
+        "--operator-token",
+        OPERATOR_RECONCILE_SECRET,
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
+    );
+    expect(nonPaymentReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(nonPaymentReconcile.stdout).error.code).toBe("invalid_arguments");
+
+    // Spoofed accountId label (`acct_other_owner`) with an unrelated/forged token MUST be refused!
+    const spoofedLabelScoped = await captureCli(
       [
         "reconcile",
         "--approval",
@@ -1559,10 +1690,104 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         "--socket",
         sockLegacy,
       ],
-      { guardOverride: makeGuard("acct_named_after_migration") },
+      { guardOverride: makeAuthGuard("acct_other_owner", "tok_unrelated_verified") },
     );
-    expect(crossAcctReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
-    expect(JSON.parse(crossAcctReconcile.stdout).error.code).toBe("unauthorized_principal");
+    expect(spoofedLabelScoped.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(spoofedLabelScoped.stdout).error.code).toBe("unauthorized_principal");
+
+    // Spoofed untrusted apiBaseUrl MUST be refused!
+    const spoofedApiBase = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_other_acct_owned",
+        "--origin",
+        "https://other-owner.m1.example",
+        "--status",
+        "aborted",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeAuthGuard("acct_other_owner", "tok_owner_verified", "http://127.0.0.1:9") },
+    );
+    expect(spoofedApiBase.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(spoofedApiBase.stdout).error.code).toBe("unauthorized_principal");
+
+    // Unrelated caller (valid token for a different account, OR matching `old_agent` label without
+    // verified API ownership or operator token) CANNOT clear a pre-migration retry block!
+    const unrelatedMigrated = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_legacy_secret_99",
+        "--origin",
+        "https://shop.m1.example",
+        "--status",
+        "aborted",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeAuthGuard("acct_unrelated_caller", "tok_unrelated_verified") },
+    );
+    expect(unrelatedMigrated.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(unrelatedMigrated.stdout).error.code).toBe("unauthorized_principal");
+
+    const spoofedAgentMigrated = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_legacy_secret_99",
+        "--origin",
+        "https://shop.m1.example",
+        "--status",
+        "aborted",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      {
+        guardOverride: {
+          bind: async () => null,
+          inspect: async () => ({ problem: null }),
+          boundAccountId: () => null,
+        } as unknown as SessionGuard,
+        env: { ...process.env, TRUSTY_SQUIRE_AGENT_IDENTITY: "old_agent" },
+      },
+    );
+    expect(spoofedAgentMigrated.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(spoofedAgentMigrated.stdout).error.code).toBe("unauthorized_principal");
+
+    const badOpTokenMigrated = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_legacy_secret_100",
+        "--origin",
+        "https://shop.m1.example",
+        "--status",
+        "aborted",
+        "--operator-token",
+        "wrong-operator-token",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeAuthGuard("acct_unrelated_caller", "tok_unrelated_verified") },
+    );
+    expect(badOpTokenMigrated.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+    expect(JSON.parse(badOpTokenMigrated.stdout).error.code).toBe("unauthorized_principal");
+
+    // Retry block MUST still stand after all unauthorized reconcile attempts!
+    const stillBlockedAfterUnauthorized = (await namedClient.call("command", {
+      sessionId: namedSameShopSess,
+      name: "inject_card",
+      args: { session_id: namedSameShopSess },
+      account: acctNamed,
+    })) as { result: { status: string; reconciliationRequired?: boolean } };
+    expect(stillBlockedAfterUnauthorized.result.status).toBe("outcome_unknown");
+    expect(stillBlockedAfterUnauthorized.result.reconciliationRequired).toBe(true);
 
     // Reconciling a pre-migration row without matching --origin MUST be refused!
     const missingOriginReconcile = await captureCli(
@@ -1576,7 +1801,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         "--socket",
         sockLegacy,
       ],
-      { guardOverride: makeGuard("acct_named_after_migration") },
+      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
     );
     expect(missingOriginReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
     expect(JSON.parse(missingOriginReconcile.stdout).error.code).toBe("invalid_arguments");
@@ -1594,13 +1819,13 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         "--socket",
         sockLegacy,
       ],
-      { guardOverride: makeGuard("acct_named_after_migration") },
+      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
     );
     expect(wrongOriginReconcile.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
     expect(JSON.parse(wrongOriginReconcile.stdout).error.code).toBe("binding_mismatch");
 
-    // Operational individual reconciliation of the FIRST legacy payment via `mcp reconcile`:
-    // settles ONLY `appr_legacy_secret_99` while preserving `appr_legacy_secret_100` as unresolved!
+    // Operational individual reconciliation of the FIRST legacy payment via API-verified account
+    // ownership: settles ONLY `appr_legacy_secret_99` while preserving `appr_legacy_secret_100`!
     const reconcileFirst = await captureCli(
       [
         "reconcile",
@@ -1616,7 +1841,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         "--socket",
         sockLegacy,
       ],
-      { guardOverride: makeGuard("acct_named_after_migration") },
+      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
     );
     expect(reconcileFirst.exitCode, reconcileFirst.stderr || reconcileFirst.stdout).toBe(CLI_EXIT_OK);
     expect(JSON.parse(reconcileFirst.stdout)).toMatchObject({
@@ -1645,7 +1870,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(stillBlocked.result.reconciliationRequired).toBe(true);
     expect(JSON.stringify(stillBlocked)).not.toContain("appr_legacy_secret_100");
 
-    // Individually reconcile the SECOND legacy payment by its submit intent ID -> now unblocks!
+    // Individually reconcile the SECOND legacy payment via explicit operator authorization!
     const reconcileSecond = await captureCli(
       [
         "reconcile",
@@ -1657,11 +1882,13 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         "succeeded",
         "--note",
         "verified_charged_2",
+        "--operator-token",
+        OPERATOR_RECONCILE_SECRET,
         "--json",
         "--socket",
         sockLegacy,
       ],
-      { guardOverride: makeGuard("acct_named_after_migration") },
+      { guardOverride: makeAuthGuard("acct_named_after_migration", "tok_named_verified") },
     );
     expect(reconcileSecond.exitCode, reconcileSecond.stderr || reconcileSecond.stdout).toBe(
       CLI_EXIT_OK,
@@ -1683,10 +1910,36 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       account: acctNamed,
     })) as { result: { ok?: boolean } };
     expect(unblockedAfterReconcile.result.ok).toBe(true);
-    // Other named account's unresolved row stays untouched!
+    // Other named account's unresolved row stays untouched until its verified owner reconciles it!
     expect(
       migratedBroker.authority.ceremonyJournal!.getApproval("appr_other_acct_owned")?.status,
     ).toBe("dispatched");
+
+    // Verified owner of `appr_other_acct_owned` CAN reconcile their own scoped payment via trusted API!
+    const verifiedOwnerReconcile = await captureCli(
+      [
+        "reconcile",
+        "--approval",
+        "appr_other_acct_owned",
+        "--origin",
+        "https://other-owner.m1.example",
+        "--status",
+        "failed",
+        "--note",
+        "verified_declined",
+        "--json",
+        "--socket",
+        sockLegacy,
+      ],
+      { guardOverride: makeAuthGuard("acct_other_owner", "tok_owner_verified") },
+    );
+    expect(
+      verifiedOwnerReconcile.exitCode,
+      verifiedOwnerReconcile.stderr || verifiedOwnerReconcile.stdout,
+    ).toBe(CLI_EXIT_OK);
+    expect(
+      migratedBroker.authority.ceremonyJournal!.getApproval("appr_other_acct_owned")?.status,
+    ).toBe("failed");
   });
 
   it("resolves both login and username credential shapes through the default broker against the real /v1/vault/browser-fill route", async () => {

@@ -115,11 +115,14 @@ export interface ConsumeIntentInput {
   detail?: Record<string, unknown>;
 }
 
+export type ReconcileAuthorization =
+  | { readonly kind: "verified_account"; readonly accountId: string }
+  | { readonly kind: "verified_operator" };
+
 export interface ReconcileVerifiedPaymentInput {
   readonly approvalId?: string;
   readonly submitIntentId?: string;
-  readonly accountId: string | null;
-  readonly callerAgentId?: string;
+  readonly authorization: ReconcileAuthorization;
   readonly topOrigin?: string;
   readonly resolvedStatus: "succeeded" | "failed" | "aborted";
   readonly note?: string;
@@ -1043,10 +1046,45 @@ export class CeremonyJournal {
   }
 
   /**
-   * Reconcile a single individually verified unresolved ceremony (either owned
-   * by the caller's account or a pre-migration `account_id IS NULL` row matched
-   * by its exact identifier + checkout origin) without affecting other unresolved
-   * rows on the same checkout.
+   * Look up a single ceremony record by approvalId and/or submitIntentId for
+   * pre-reconciliation inspection (validates both identifiers refer to the same
+   * row when both are supplied).
+   */
+  lookupForReconciliation(selector: {
+    approvalId?: string;
+    submitIntentId?: string;
+  }): CeremonyJournalRecord | null {
+    const hasApprovalId = typeof selector.approvalId === "string" && selector.approvalId.length > 0;
+    const hasIntentId =
+      typeof selector.submitIntentId === "string" && selector.submitIntentId.length > 0;
+    if (!hasApprovalId && !hasIntentId) return null;
+    const rowByApproval = hasApprovalId
+      ? (this.db
+          .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
+          .get(selector.approvalId!) as ApprovalRow | undefined)
+      : undefined;
+    const rowByIntent = hasIntentId
+      ? (this.db
+          .prepare(`SELECT * FROM ceremony_approvals WHERE submit_intent_id = ?`)
+          .get(selector.submitIntentId!) as ApprovalRow | undefined)
+      : undefined;
+    if (hasApprovalId && hasIntentId) {
+      if (
+        rowByApproval === undefined ||
+        rowByIntent === undefined ||
+        rowByApproval.approval_id !== rowByIntent.approval_id
+      ) {
+        return null;
+      }
+    }
+    const row = rowByApproval ?? rowByIntent;
+    return row === undefined ? null : rowToRecord(row);
+  }
+
+  /**
+   * Reconcile a single individually verified unresolved PAYMENT ceremony once
+   * the broker has independently authenticated account ownership or explicit
+   * operator authorization for a pre-migration (`account_id IS NULL`) record.
    */
   reconcileVerifiedPayment(input: ReconcileVerifiedPaymentInput): ReconcileVerifiedPaymentResult {
     const hasApprovalId = typeof input.approvalId === "string" && input.approvalId.length > 0;
@@ -1092,8 +1130,22 @@ export class CeremonyJournal {
         };
       }
 
+      if (row.kind !== "payment") {
+        return {
+          ok: false,
+          code: "invalid_arguments",
+          message: `Only payment ceremonies can be reconciled (got ${row.kind})`,
+        };
+      }
+
+      const verifiedAccountId =
+        input.authorization.kind === "verified_account" ? input.authorization.accountId : null;
+
       if (row.account_id !== null) {
-        if (input.accountId === null || row.account_id !== input.accountId) {
+        if (
+          input.authorization.kind !== "verified_account" ||
+          row.account_id !== input.authorization.accountId
+        ) {
           return {
             ok: false,
             code: "unauthorized_principal",
@@ -1108,21 +1160,8 @@ export class CeremonyJournal {
           };
         }
       } else {
-        // Pre-migration NULL-account row: require an authenticated caller plus
-        // exact checkout origin alongside the individual payment identifier.
-        const hasAccountAuth = input.accountId !== null && input.accountId.length > 0;
-        const hasAgentAuth =
-          typeof input.callerAgentId === "string" &&
-          input.callerAgentId.length > 0 &&
-          input.callerAgentId === row.principal_agent_id;
-        if (!hasAccountAuth && !hasAgentAuth) {
-          return {
-            ok: false,
-            code: "unauthorized_principal",
-            message:
-              "An authenticated account or matching agent principal is required to reconcile a pre-migration payment",
-          };
-        }
+        // Pre-migration NULL-account row: requires exact checkout origin plus
+        // broker-verified account ownership or explicit operator authorization.
         if (input.topOrigin === undefined || input.topOrigin.length === 0) {
           return {
             ok: false,
@@ -1182,7 +1221,8 @@ export class CeremonyJournal {
         {
           resolvedStatus: input.resolvedStatus,
           legacyUnscoped: row.account_id === null,
-          ...(input.accountId !== null ? { reconciledByAccountId: input.accountId } : {}),
+          authorizationKind: input.authorization.kind,
+          ...(verifiedAccountId !== null ? { reconciledByAccountId: verifiedAccountId } : {}),
           ...(input.note !== undefined ? { note: input.note } : {}),
         },
         now,
@@ -1190,19 +1230,19 @@ export class CeremonyJournal {
       const updated = this.db
         .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
         .get(row.approval_id) as ApprovalRow;
-      const scopedRemaining = this.listUnresolvedForScope({
-        kind: row.kind,
-        accountId: input.accountId,
-        topOrigin: row.top_origin,
-      }).length;
-      const legacyRemaining =
-        input.accountId !== null && input.accountId.length > 0
+      const scopedRemaining =
+        verifiedAccountId !== null
           ? this.listUnresolvedForScope({
               kind: row.kind,
-              accountId: null,
+              accountId: verifiedAccountId,
               topOrigin: row.top_origin,
             }).length
           : 0;
+      const legacyRemaining = this.listUnresolvedForScope({
+        kind: row.kind,
+        accountId: null,
+        topOrigin: row.top_origin,
+      }).length;
       return {
         ok: true,
         record: rowToRecord(updated),

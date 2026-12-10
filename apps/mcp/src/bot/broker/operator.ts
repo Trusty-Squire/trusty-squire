@@ -1,4 +1,10 @@
-import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
+import {
+  constants,
+  createHash,
+  generateKeyPairSync,
+  privateDecrypt,
+  timingSafeEqual,
+} from "node:crypto";
 import { getDomain } from "tldts";
 import { brokerNotifier } from "./transport.js";
 import { withBrokerAdmission } from "./admission-context.js";
@@ -21,7 +27,7 @@ import {
 } from "../provision-session.js";
 import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
 import type { CeremonyGate } from "./ceremony-gate.js";
-import { CeremonyJournal } from "./ceremony-journal.js";
+import { CeremonyJournal, type ReconcileAuthorization } from "./ceremony-journal.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
@@ -169,6 +175,7 @@ const reconcileWireSchema = z
     topOrigin: z.string().min(1).optional(),
     status: z.enum(["succeeded", "failed", "aborted"]),
     note: z.string().min(1).max(500).optional(),
+    operatorToken: z.string().min(1).optional(),
     account: z
       .object({
         accountId: z.string().min(1),
@@ -178,6 +185,15 @@ const reconcileWireSchema = z
       .optional(),
   })
   .strict();
+
+const DEFAULT_TRUSTED_API_BASE_URL = "https://api.trustysquire.com";
+
+export function paymentAccountBindingForId(accountId: string): string {
+  return createHash("sha256")
+    .update("trusty-squire/payment/account/v1\n")
+    .update(accountId)
+    .digest("base64url");
+}
 
 const SESSIONLESS_VAULT_RPC_METHODS = new Set<BrokerRpcMethod>([
   "vault.list",
@@ -981,6 +997,10 @@ export class OperatorBroker implements BrokerTransportPort {
       ceremonyJournalPath?: string;
       ceremonyJournal?: CeremonyJournal;
       ceremonyGate?: CeremonyGate;
+      /** Trusted API base URL used to authenticate payment reconciliation ownership. */
+      trustedApiBaseUrl?: string;
+      /** Explicit broker-owned operator token authorizing reconciliation of pre-migration WAL rows. */
+      operatorReconcileToken?: string;
       cardReleaseOverrides?: Partial<CardReleaseOverrides>;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
@@ -1194,7 +1214,7 @@ export class OperatorBroker implements BrokerTransportPort {
     };
   }
 
-  /** reconcile: settle one individually verified unresolved ceremony record in durable WAL. */
+  /** reconcile: settle one individually verified unresolved payment ceremony in durable WAL. */
   async reconcilePayment(
     principal: BrokerPrincipal,
     params: Record<string, unknown>,
@@ -1214,12 +1234,149 @@ export class OperatorBroker implements BrokerTransportPort {
       );
     }
     const input = parsed.data;
+    if (input.approvalId === undefined && input.submitIntentId === undefined) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "Reconciliation requires an individual approvalId or submitIntentId",
+      );
+    }
+    const candidate = journal.lookupForReconciliation({
+      ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
+      ...(input.submitIntentId !== undefined ? { submitIntentId: input.submitIntentId } : {}),
+    });
+    if (candidate === null) {
+      throw new BrokerRefusal("approval_not_found", "No matching payment record found");
+    }
+    if (candidate.kind !== "payment") {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Only payment ceremonies can be reconciled (got ${candidate.kind})`,
+      );
+    }
+    if (candidate.accountId === null) {
+      if (input.topOrigin === undefined || input.topOrigin.length === 0) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          "Reconciling a pre-migration payment requires topOrigin matching the checkout",
+        );
+      }
+      if (input.topOrigin !== candidate.topOrigin) {
+        throw new BrokerRefusal(
+          "binding_mismatch",
+          "Checkout origin does not match the specified pre-migration payment record",
+        );
+      }
+    } else if (input.topOrigin !== undefined && input.topOrigin !== candidate.topOrigin) {
+      throw new BrokerRefusal(
+        "binding_mismatch",
+        "Checkout origin does not match the specified payment record",
+      );
+    }
+
+    const verifyTrustedApiOwnership = async (): Promise<ReconcileAuthorization> => {
+      if (input.account === undefined) {
+        throw new BrokerRefusal(
+          "unauthorized_principal",
+          "Authenticated account session is required to reconcile this payment",
+        );
+      }
+      // Enforce trusted API origin so callers cannot point reconciliation at an attacker server.
+      const configuredTrustedBase =
+        this.config.trustedApiBaseUrl ??
+        (this.config.apiFactory === undefined
+          ? (process.env.TRUSTY_SQUIRE_API_URL?.trim() || DEFAULT_TRUSTED_API_BASE_URL)
+          : undefined);
+      if (configuredTrustedBase !== undefined) {
+        const expectedOrigin = safeOriginFromUrl(configuredTrustedBase);
+        const suppliedOrigin = safeOriginFromUrl(input.account.apiBaseUrl);
+        if (expectedOrigin === null || suppliedOrigin !== expectedOrigin) {
+          throw new BrokerRefusal(
+            "unauthorized_principal",
+            "Account API endpoint does not match trusted broker API origin",
+          );
+        }
+      }
+      const api = this.apiFor(principal, input.account);
+      if (api === null) {
+        throw new BrokerRefusal(
+          "unauthorized_principal",
+          "Authenticated API client is required to verify payment ownership",
+        );
+      }
+      let remoteApproval;
+      try {
+        remoteApproval = await api.getPaymentApproval(candidate.approvalId, "immediate");
+      } catch {
+        throw new BrokerRefusal(
+          "unauthorized_principal",
+          "Caller could not prove account ownership of this payment approval",
+        );
+      }
+      if (
+        remoteApproval.id !== candidate.approvalId ||
+        remoteApproval.checkout_origin !== candidate.topOrigin
+      ) {
+        throw new BrokerRefusal(
+          "unauthorized_principal",
+          "API payment approval metadata does not match this checkout record",
+        );
+      }
+      if (candidate.accountId !== null) {
+        const expectedBinding = paymentAccountBindingForId(candidate.accountId);
+        if (remoteApproval.account_binding !== expectedBinding) {
+          throw new BrokerRefusal(
+            "unauthorized_principal",
+            "Authenticated account does not own this payment record",
+          );
+        }
+        return { kind: "verified_account", accountId: candidate.accountId };
+      }
+      return { kind: "verified_account", accountId: input.account.accountId };
+    };
+
+    const verifyOperatorToken = (): boolean => {
+      const expected = this.config.operatorReconcileToken;
+      const supplied = input.operatorToken;
+      if (
+        typeof expected !== "string" ||
+        expected.length === 0 ||
+        typeof supplied !== "string" ||
+        supplied.length === 0
+      ) {
+        return false;
+      }
+      const a = Buffer.from(supplied, "utf8");
+      const b = Buffer.from(expected, "utf8");
+      return a.byteLength === b.byteLength && timingSafeEqual(a, b);
+    };
+
+    let authorization: ReconcileAuthorization;
+    if (candidate.accountId !== null) {
+      // Account-scoped records ALWAYS require cryptographically verified API account ownership.
+      authorization = await verifyTrustedApiOwnership();
+    } else if (input.operatorToken !== undefined) {
+      if (!verifyOperatorToken()) {
+        throw new BrokerRefusal(
+          "unauthorized_principal",
+          "Invalid or unauthorized operator reconciliation token",
+        );
+      }
+      authorization = { kind: "verified_operator" };
+    } else if (input.account !== undefined) {
+      // Pre-migration record without an operator token still requires verified API approval ownership.
+      authorization = await verifyTrustedApiOwnership();
+    } else {
+      throw new BrokerRefusal(
+        "unauthorized_principal",
+        "Reconciling a pre-migration payment requires verified account ownership or explicit operator authorization",
+      );
+    }
+
     const outcome = journal.reconcileVerifiedPayment({
       ...(input.approvalId !== undefined ? { approvalId: input.approvalId } : {}),
       ...(input.submitIntentId !== undefined ? { submitIntentId: input.submitIntentId } : {}),
       ...(input.topOrigin !== undefined ? { topOrigin: input.topOrigin } : {}),
-      accountId: input.account?.accountId ?? null,
-      callerAgentId: principal.agentId,
+      authorization,
       resolvedStatus: input.status,
       ...(input.note !== undefined ? { note: input.note } : {}),
     });

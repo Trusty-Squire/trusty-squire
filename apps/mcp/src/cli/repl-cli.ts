@@ -65,6 +65,7 @@ interface ParsedReconcileArgs {
   topOrigin?: string;
   status?: "succeeded" | "failed" | "aborted";
   note?: string;
+  operatorToken?: string;
   json: boolean;
   socketPath?: string;
   help: boolean;
@@ -348,6 +349,11 @@ export function parseReconcileArgs(args: readonly string[]): ParsedReconcileArgs
       i += 1;
     } else if (arg.startsWith("--note=")) {
       out.note = arg.slice("--note=".length);
+    } else if (arg === "--operator-token") {
+      out.operatorToken = readNextFlagValue(args, i, arg);
+      i += 1;
+    } else if (arg.startsWith("--operator-token=")) {
+      out.operatorToken = arg.slice("--operator-token=".length);
     } else if (arg === "--socket") {
       out.socketPath = readNextFlagValue(args, i, arg);
       i += 1;
@@ -580,7 +586,7 @@ function fetchUsage(): string {
 
 function reconcileUsage(): string {
   return [
-    "usage: mcp reconcile (--approval <id> | --intent <id>) --status <succeeded|failed|aborted> [--origin <origin>] [--note <text>] [--json]",
+    "usage: mcp reconcile (--approval <id> | --intent <id>) --status <succeeded|failed|aborted> [--origin <origin>] [--note <text>] [--operator-token <token>] [--json]",
     "",
     "Reconcile a single individually verified unresolved payment record in the broker WAL journal.",
   ].join("\n") + "\n";
@@ -1082,6 +1088,8 @@ async function runReconcileSubcommand(
   }
 
   try {
+    const operatorToken =
+      parsed.operatorToken ?? io.env.TRUSTY_SQUIRE_OPERATOR_RECONCILE_TOKEN?.trim() ?? undefined;
     const raw = (await client.call(
       "reconcile",
       {
@@ -1090,6 +1098,7 @@ async function runReconcileSubcommand(
         ...(parsed.topOrigin !== undefined ? { topOrigin: parsed.topOrigin } : {}),
         status: parsed.status,
         ...(parsed.note !== undefined ? { note: parsed.note } : {}),
+        ...(operatorToken !== undefined && operatorToken.length > 0 ? { operatorToken } : {}),
         ...(account !== undefined ? { account } : {}),
       },
       `cli:reconcile:${randomUUID()}`,
