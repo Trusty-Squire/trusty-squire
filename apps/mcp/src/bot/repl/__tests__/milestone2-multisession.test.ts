@@ -38,9 +38,11 @@ import { BROKER_CAPABILITIES } from "../../broker/protocol.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import {
   EphemeralIdleReaper,
+  MAX_EPHEMERAL_IDLE_TTL_MS,
   MultiProfileBrokerCustody,
   PROFILE_BROKER_OWNER_FILE,
   fenceStaleProfileOwner,
+  type ProfileBrokerOwnerMetadata,
 } from "../../broker/runtime.js";
 import { listenBroker } from "../../broker/transport.js";
 import { asDocumentGeneration, asOpaqueContextId, asOpaquePageId } from "../../driver/types.js";
@@ -560,7 +562,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(await custody.close()).toBe(true);
   });
 
-  it("routes ephemeral idle reaping through broker teardown, releasing the session slot and fencing subsequent RPCs", async () => {
+  it("routes ephemeral idle reaping through broker teardown, fencing new RPCs and commands BEFORE delayed browser close completes", async () => {
     const mockPage = {
       isClosed: () => false,
       url: () => "https://shop.example/",
@@ -568,26 +570,41 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       frames: () => [],
       context: () => ({ pages: () => [mockPage] }),
     };
+    let closeCount = 0;
+    let notifyFirstCloseStarted!: () => void;
+    const firstCloseStarted = new Promise<void>((r) => {
+      notifyFirstCloseStarted = r;
+    });
+    let releaseFirstClose!: () => void;
+    const firstCloseGate = new Promise<void>((r) => {
+      releaseFirstClose = r;
+    });
+
     vi.spyOn(BrowserController.prototype, "start").mockResolvedValue(undefined);
     vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
     vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
     vi.spyOn(BrowserController, "attachEphemeralContext").mockImplementation(
-      async () =>
-        ({
+      async () => {
+        const myIndex = (closeCount += 1);
+        return {
           page: mockPage,
           isConnected: () => true,
-          brokerTargetId: async () => "target_eph",
+          brokerTargetId: async () => `target_eph_${myIndex}`,
           currentUrl: () => "https://shop.example/",
           goto: async () => undefined,
           navigate: async () => undefined,
-          nativeDialogs: { blocked: false, subscribe: () => () => undefined, timeoutNotices: () => [] },
+          nativeDialogs: {
+            blocked: false,
+            subscribe: () => () => undefined,
+            timeoutNotices: () => [],
+          },
           dismissConsentBanner: async () => null,
           maskOperatorOutput: <T,>(v: T) => v,
           listOpaquePages: async () => [
             {
               handle: {
-                contextId: asOpaqueContextId("ctx_eph"),
-                pageId: asOpaquePageId("page_eph"),
+                contextId: asOpaqueContextId(`ctx_eph_${myIndex}`),
+                pageId: asOpaquePageId(`page_eph_${myIndex}`),
                 docGen: asDocumentGeneration(1),
               },
               url: "https://shop.example/",
@@ -596,16 +613,23 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
           ],
           currentOpaquePage: async () => ({
             handle: {
-              contextId: asOpaqueContextId("ctx_eph"),
-              pageId: asOpaquePageId("page_eph"),
+              contextId: asOpaqueContextId(`ctx_eph_${myIndex}`),
+              pageId: asOpaquePageId(`page_eph_${myIndex}`),
               docGen: asDocumentGeneration(1),
             },
             url: "https://shop.example/",
             origin: "https://shop.example",
           }),
-          closeOwnPagesOnly: vi.fn(async () => "closed" as const),
+          closeOwnPagesOnly: vi.fn(async () => {
+            if (myIndex === 1) {
+              notifyFirstCloseStarted();
+              await firstCloseGate;
+            }
+            return "closed" as const;
+          }),
           ownedProcessIdentity: () => null,
-        }) as unknown as BrowserController,
+        } as unknown as BrowserController;
+      },
     );
 
     const custody = new MultiProfileBrokerCustody({
@@ -626,7 +650,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
           serviceUrl: "https://shop.example/",
           initialObservation: "drive",
           ephemeral: true,
-          ephemeralIdleTtlMs: 40,
+          ephemeralIdleTtlMs: 30,
           background: true,
         },
         "req_open_1",
@@ -634,18 +658,36 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       expect(opened.sessionId).toBeTruthy();
       expect(broker.authority.inventory().sessions).toBe(1);
 
-      // Wait for idle expiry to fire and complete broker teardown.
-      await new Promise((r) => setTimeout(r, 150));
-      expect(broker.authority.inventory().sessions).toBe(0);
+      // Wait until the deliberately delayed browser close has started (still pending!).
+      await firstCloseStarted;
 
-      // Subsequent RPC on the reaped sessionId MUST be fenced with `stale_lease`.
+      // WHILE browser close is STILL pending, both new RPCs AND commands MUST already be fenced!
       await expect(
         broker.rpc(
           principal,
           { rpcVersion: 1, sessionId: opened.sessionId!, method: "browser.pages", params: {} },
-          "req_rpc_after_reap",
+          "req_rpc_during_close",
         ),
       ).rejects.toMatchObject({ code: "stale_lease" });
+      await expect(
+        broker.command(
+          principal,
+          {
+            sessionId: opened.sessionId!,
+            name: "operate_observe",
+            args: { session_id: opened.sessionId! },
+          },
+          "req_cmd_during_close",
+        ),
+      ).rejects.toMatchObject({ code: "stale_lease" });
+
+      // Release the delayed browser close -> actor slot finishes retiring cleanly.
+      releaseFirstClose();
+      const deadline = Date.now() + 2_000;
+      while (broker.authority.inventory().sessions > 0 && Date.now() < deadline) {
+        await new Promise((r) => setTimeout(r, 10));
+      }
+      expect(broker.authority.inventory().sessions).toBe(0);
 
       // Another session can immediately open and use the released slot.
       const opened2 = await broker.open(
@@ -663,10 +705,153 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       expect(opened2.sessionId).not.toBe(opened.sessionId);
       expect(broker.authority.inventory().sessions).toBe(1);
     } finally {
+      releaseFirstClose();
       await broker.shutdown();
       await custody.close();
       resetBrokerBrowserCustodyForTest(undefined);
     }
+  });
+
+  it("rejects overflow and non-positive ephemeral idle TTLs in openSchema, newContext, and EphemeralIdleReaper", async () => {
+    const reaper = new EphemeralIdleReaper();
+    for (const badTtl of [0, -1, 2_147_483_648, MAX_EPHEMERAL_IDLE_TTL_MS + 1, Number.MAX_SAFE_INTEGER]) {
+      expect(() =>
+        reaper.register(`bad_${badTtl}`, { idleTtlMs: badTtl, onReap: async () => undefined }),
+      ).toThrow(/Ephemeral idle TTL/);
+    }
+
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.m2.test" });
+    const principal = { agentId: "agent_ttl", clientId: "client_ttl" };
+    try {
+      for (const badTtl of [0, -10, 2_147_483_648, Number.MAX_SAFE_INTEGER]) {
+        await expect(
+          broker.open(
+            principal,
+            {
+              serviceUrl: "https://shop.example/",
+              ephemeral: true,
+              ephemeralIdleTtlMs: badTtl,
+            },
+            `req_bad_ttl_${badTtl}`,
+          ),
+        ).rejects.toThrow();
+      }
+    } finally {
+      await broker.shutdown();
+    }
+
+    const authority = new BrokerAuthority();
+    const sid = await authority.open(principal, async () => ({
+      targetId: "t_ttl",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId: sid,
+      principal,
+      driver: {
+        listPages: async () => [],
+        currentPage: async () => {
+          throw new Error("none");
+        },
+        newPage: async () => {
+          throw new Error("none");
+        },
+        closePage: async () => undefined,
+        newContext: async () => {
+          throw new Error("should not reach driver");
+        },
+        listFrames: async () => [],
+        resolveFrameInfo: async () => null,
+        evaluate: async () => null,
+        evaluateInFrame: async () => null,
+        navigate: async () => undefined,
+        click: async () => undefined,
+        type: async () => undefined,
+        select: async () => "",
+        press: async () => undefined,
+        scroll: async () => undefined,
+        screenshot: async () => "",
+        observe: async () => ({}) as never,
+      },
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => null,
+        resolveCardSecret: async () => null,
+      },
+    });
+    for (const badTtl of [0, -5, 2_147_483_648, Number.MAX_SAFE_INTEGER]) {
+      const res = await bridge.dispatch(`c_bad_${badTtl}`, "browser.newContext", {
+        ephemeral: true,
+        idleTtlMs: badTtl,
+      });
+      expect(res.ok).toBe(false);
+    }
+    bridge.close("done");
+  });
+
+  it("persists launch_marker atomically BEFORE Chrome starts and records spawned Chrome identity BEFORE start() completes", async () => {
+    const workDir = join(profilesDir, "early-meta");
+    let markerSeenBeforeStart: string | undefined;
+    let chromeSeenDuringStart: ProfileBrokerOwnerMetadata["chrome"] | undefined;
+    const spawnedIdentity = {
+      host: hostname(),
+      pid: 515151,
+      start_time: "888888",
+      user_data_dir: workDir,
+    };
+
+    vi.spyOn(BrowserController.prototype, "start").mockImplementation(async function (
+      this: BrowserController,
+    ) {
+      // At the very start of `start()` (before Chrome finishes launching), launch_marker MUST already be persisted!
+      const preMeta = JSON.parse(
+        readFileSync(join(workDir, PROFILE_BROKER_OWNER_FILE), "utf8"),
+      ) as ProfileBrokerOwnerMetadata;
+      markerSeenBeforeStart = preMeta.launch_marker;
+
+      // Simulate `onChromeSpawned` firing right after `spawn()` BEFORE `start()` resolves!
+      const owner = (
+        this as unknown as {
+          processOwner: {
+            onChromeSpawned: ((id: typeof spawnedIdentity) => Promise<void> | void) | null;
+          };
+        }
+      ).processOwner;
+      await owner.onChromeSpawned?.({
+        ...spawnedIdentity,
+        ...(markerSeenBeforeStart !== undefined ? { process_marker: markerSeenBeforeStart } : {}),
+      });
+      const midMeta = JSON.parse(
+        readFileSync(join(workDir, PROFILE_BROKER_OWNER_FILE), "utf8"),
+      ) as ProfileBrokerOwnerMetadata;
+      chromeSeenDuringStart = midMeta.chrome;
+    });
+    vi.spyOn(BrowserController, "attachSessionPage").mockImplementation(
+      async () =>
+        ({
+          closeOwnPagesOnly: vi.fn(async () => "closed" as const),
+          ownedProcessIdentity: () => spawnedIdentity,
+        }) as unknown as BrowserController,
+    );
+    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
+    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
+
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+    });
+    const acquired = await custody.acquire({ profile: "early-meta", background: true });
+    expect(typeof markerSeenBeforeStart).toBe("string");
+    expect(markerSeenBeforeStart!.length).toBeGreaterThan(0);
+    expect(chromeSeenDuringStart?.pid).toBe(515151);
+
+    await custody.release(acquired.browser);
+    expect(await custody.close()).toBe(true);
   });
 
   it("defers ephemeral idle reaping during active page.share or ceremony pins and reaps deterministically after both clear", async () => {
@@ -1183,7 +1368,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
             expiresAt: new Date(Date.now() + 60_000).toISOString(),
             control: "agent",
             ...(foreground === true
-              ? { foreground: { focused: true, mode: "headed" as const } }
+              ? { foreground: { tabActivated: true, focused: true, mode: "headed" as const } }
               : {}),
           };
         },
@@ -1203,7 +1388,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       expect(foregroundRequested).toBe(true);
       expect(fgShare.result).toMatchObject({
         status: "needs_owner_action",
-        foreground: { focused: true, mode: "headed" },
+        foreground: { tabActivated: true, focused: true, mode: "headed" },
       });
       await bridge.dispatch("c_fg_stop", "page.stopShare", {});
 
@@ -1268,30 +1453,41 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     }
   });
 
-  it("reports bringToForeground focused: true only when tab activation and headed onscreen window bounds are verified, and cleans up sessionless vault bridges", async () => {
-    // 1. Verify real `BrowserController.bringToForeground` behavior across headed success, CDP failure, and headless mode.
+  it("reports bringToForeground focused: true ONLY with verified platform focus evidence (never bounds alone), and cleans up sessionless vault bridges", async () => {
     const makeController = (opts: {
       mode: "headed" | "headless";
       bringToFrontThrows?: boolean;
-      setBoundsThrows?: boolean;
-      verifiedBounds?: { windowState?: string; left?: number; top?: number };
+      bounds?: { windowState?: string; left?: number; top?: number };
     }) => {
       const controller = new BrowserController({ humanize: false });
-      (controller as unknown as { processOwner: { launchMode: string; browser: unknown } }).processOwner = {
+      (
+        controller as unknown as {
+          processOwner: {
+            launchMode: string;
+            browser: unknown;
+            ownedProcessIdentity: () => {
+              host: string;
+              pid: number;
+              start_time: string;
+              user_data_dir: string;
+            };
+          };
+        }
+      ).processOwner = {
         launchMode: opts.mode,
+        ownedProcessIdentity: () => ({
+          host: hostname(),
+          pid: 12345,
+          start_time: "1",
+          user_data_dir: defaultDir,
+        }),
         browser: {
           newBrowserCDPSession: async () => ({
             send: async (method: string) => {
               if (method === "Browser.getWindowForTarget") {
-                return { windowId: 7, bounds: { windowState: "minimized", left: -32000, top: -32000 } };
-              }
-              if (method === "Browser.setWindowBounds") {
-                if (opts.setBoundsThrows) throw new Error("window bounds failed");
-                return {};
-              }
-              if (method === "Browser.getWindowBounds") {
                 return {
-                  bounds: opts.verifiedBounds ?? { windowState: "normal", left: 80, top: 80 },
+                  windowId: 7,
+                  bounds: opts.bounds ?? { windowState: "normal", left: 99999, top: 99999 },
                 };
               }
               return {};
@@ -1317,35 +1513,53 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       return { controller, fakePage: fakePage as never };
     };
 
-    const okHeaded = makeController({ mode: "headed" });
-    expect(await okHeaded.controller.bringToForeground(okHeaded.fakePage)).toEqual({
+    // Normal window positioned beyond right/bottom of displays without platform focus proof -> focused: false, tabActivated: true!
+    const offscreenRightBottom = makeController({
+      mode: "headed",
+      bounds: { windowState: "normal", left: 99999, top: 99999 },
+    });
+    expect(
+      await offscreenRightBottom.controller.bringToForeground(offscreenRightBottom.fakePage, {
+        verifyPlatformFocus: async () => false,
+      }),
+    ).toEqual({
+      tabActivated: true,
+      focused: false,
+      mode: "headed",
+    });
+
+    // Verified platform focus evidence -> focused: true, tabActivated: true.
+    const verifiedFocus = makeController({ mode: "headed" });
+    expect(
+      await verifiedFocus.controller.bringToForeground(verifiedFocus.fakePage, {
+        verifyPlatformFocus: async () => true,
+      }),
+    ).toEqual({
+      tabActivated: true,
       focused: true,
       mode: "headed",
     });
 
+    // Tab activation failure -> tabActivated: false, focused: false.
     const failedTab = makeController({ mode: "headed", bringToFrontThrows: true });
-    expect(await failedTab.controller.bringToForeground(failedTab.fakePage)).toEqual({
+    expect(
+      await failedTab.controller.bringToForeground(failedTab.fakePage, {
+        verifyPlatformFocus: async () => true,
+      }),
+    ).toEqual({
+      tabActivated: false,
       focused: false,
       mode: "headed",
     });
 
-    const failedWindow = makeController({ mode: "headed", setBoundsThrows: true });
-    expect(await failedWindow.controller.bringToForeground(failedWindow.fakePage)).toEqual({
-      focused: false,
-      mode: "headed",
-    });
-
-    const stillMinimized = makeController({
-      mode: "headed",
-      verifiedBounds: { windowState: "minimized", left: 80, top: 80 },
-    });
-    expect(await stillMinimized.controller.bringToForeground(stillMinimized.fakePage)).toEqual({
-      focused: false,
-      mode: "headed",
-    });
-
+    // Headless mode -> tabActivated: true, focused: false.
     const headless = makeController({ mode: "headless" });
-    expect(await headless.controller.bringToForeground(headless.fakePage)).toEqual({
+    expect(
+      await headless.controller.bringToForeground(headless.fakePage, {
+        verifyPlatformFocus: async () => true,
+      }),
+    ).toEqual({
+      tabActivated: true,
       focused: false,
       mode: "headless",
     });
@@ -1613,6 +1827,98 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
       expect(JSON.parse(outEph.read()).error.code).toBe("broker_upgrade_required");
     } finally {
       await forwarder.close().catch(() => undefined);
+      await listener.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("honors explicit repl --close in interactive mode even when a live share is active", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m2-repl-close-"));
+    const sock = join(dir, "broker.sock");
+    let closedCalled = false;
+    let handoffCalled = false;
+    const listener = await listenBroker(sock, {
+      connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+      call: async (_principal, method, params) => {
+        if (method === "open") {
+          return { sessionId: "sess_ic", observation: { session_id: "sess_ic" } };
+        }
+        if (method === "rpc") {
+          if (params.method === "page.share") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: {
+                status: "needs_owner_action",
+                reason: "Interactive share",
+                shareUrl: "https://share.test/s/ic/",
+                receiptId: "r_share",
+              },
+              receipt: {
+                version: 1,
+                callId: "r_share",
+                method: "page.share",
+                status: "needs_owner_action",
+                reason: "Interactive share",
+                shareUrl: "https://share.test/s/ic/",
+                principal: { agentId: "a", clientId: "c" },
+                startedAt: Date.now(),
+                finishedAt: Date.now(),
+              },
+            };
+          }
+          if (params.method === "page.shareStatus") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: { active: true },
+              receipt: {
+                version: 1,
+                callId: "r_status",
+                method: "page.shareStatus",
+                status: "ok",
+                principal: { agentId: "a", clientId: "c" },
+                startedAt: Date.now(),
+                finishedAt: Date.now(),
+              },
+            };
+          }
+        }
+        if (method === "close") {
+          closedCalled = true;
+          return { closed: true, result: { closed: true } };
+        }
+        if (method === "handoff") {
+          handoffCalled = true;
+          return { sessionId: "sess_ic", resumeToken: "tok", handedOff: true };
+        }
+        throw new BrokerRefusal("unknown_method", method);
+      },
+      abort: () => false,
+      disconnect: async () => undefined,
+    });
+    try {
+      const stdin = new PassThrough();
+      const out = captureStream();
+      const err = captureStream();
+      stdin.end(`await page.share({ reason: "Interactive share" })\n.exit\n`);
+      const exitCode = await runReplCli(
+        ["repl", "-i", "--close", "--socket", sock, "--url", "https://example.com", "--json"],
+        { stdin, stdout: out.stream, stderr: err.stream, isTTY: false, guard: testGuard },
+      );
+      expect(exitCode).toBe(0);
+      expect(closedCalled).toBe(true);
+      expect(handoffCalled).toBe(false);
+      const lines = out
+        .read()
+        .trim()
+        .split("\n")
+        .map((line) => JSON.parse(line) as Record<string, unknown>);
+      const finalEvent = lines[lines.length - 1]!;
+      expect(finalEvent.event).toBe("session_closed");
+      expect(finalEvent.closed).toBe(true);
+      expect(finalEvent.resumeToken).toBeUndefined();
+    } finally {
       await listener.close();
       rmSync(dir, { recursive: true, force: true });
     }

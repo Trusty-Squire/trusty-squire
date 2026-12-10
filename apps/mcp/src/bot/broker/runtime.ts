@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
+import { mkdir, readFile, rename, rm, writeFile } from "node:fs/promises";
 import { hostname } from "node:os";
 import { join } from "node:path";
 import { brokerAccountBindingPath } from "./account-binding.js";
@@ -10,12 +10,15 @@ import { IdentityRuntime } from "../identity-runtime.js";
 import {
   acquireProfileOperationGuard,
   CHROME_PROFILE_DIR,
+  findMarkedProfileProcesses,
   processBirthIdentity,
   processBirthIdentityState,
+  processHasOperatorMarker,
   PROFILE_BUSY_MESSAGE,
   ProfileBusyError,
   profileDeviceIdentity,
   profilePathIdentity,
+  profileProcessIdentity,
   profileProcessIdentityState,
   readLockHolder,
   resolveNamedProfileDir,
@@ -34,6 +37,8 @@ import type {
 import { BrokerRefusal } from "./refusal.js";
 
 export const DEFAULT_EPHEMERAL_IDLE_TTL_MS = 10 * 60_000;
+/** Upper bound strictly under Node's 32-bit signed `setTimeout` overflow limit (2^31 - 1 ms). */
+export const MAX_EPHEMERAL_IDLE_TTL_MS = 24 * 60 * 60 * 1000;
 export const PROFILE_BROKER_OWNER_FILE = ".trusty-squire-broker-owner.json";
 
 export interface ProfileBrokerOwnerMetadata {
@@ -41,6 +46,8 @@ export interface ProfileBrokerOwnerMetadata {
   host: string;
   pid: number;
   start_time: string;
+  /** Unique launch marker written atomically BEFORE Chrome spawns so a crash during startup is recoverable. */
+  launch_marker?: string;
   chrome?: ProfileProcessIdentity;
   updated_at: string;
 }
@@ -49,6 +56,9 @@ export interface StaleProfileFenceDeps {
   readStartTime?: (pid: number) => ProcessStartTimeRead;
   readLockHolder?: (profileDir: string) => LockHolder | null;
   identityState?: (identity: ProfileProcessIdentity, profileDir: string) => ProcessIdentityState;
+  hasLaunchMarker?: (pid: number, marker: string) => ProcessIdentityState;
+  identityForPid?: (pid: number, profileDir: string) => ProfileProcessIdentity | null;
+  findMarkedProcesses?: (profileDir: string, marker: string) => ProfileProcessIdentity[];
   kill?: (pid: number, signal: NodeJS.Signals) => unknown;
   nowHost?: string;
   currentPid?: number;
@@ -142,9 +152,57 @@ export async function fenceStaleProfileOwner(
         );
       }
       // Confirmed stale (dead/recycled) prior broker: fence its orphaned Chrome
-      // if proven ours and wait for proven exit before reopening the profile.
+      // (either recorded by identity or proved via its pre-spawn `launch_marker`)
+      // and wait for proven exit before reopening the profile.
+      const orphanCandidates = new Map<number, ProfileProcessIdentity>();
       if (parsed.chrome !== undefined) {
-        const chromeIdentity = parsed.chrome;
+        orphanCandidates.set(parsed.chrome.pid, parsed.chrome);
+      }
+      if (parsed.launch_marker !== undefined) {
+        const marker = parsed.launch_marker;
+        if (deps.identityState === undefined && linuxBrowserUsesScope()) {
+          await stopBrowserScope(profileDir).catch(() => undefined);
+        }
+        const liveHolder = readHolder(profileDir);
+        if (
+          liveHolder !== null &&
+          !liveHolder.stale &&
+          !orphanCandidates.has(liveHolder.pid)
+        ) {
+          const markerState =
+            deps.hasLaunchMarker?.(liveHolder.pid, marker) ??
+            processHasOperatorMarker(liveHolder.pid, marker);
+          if (markerState === "matching") {
+            const holderIdentity =
+              deps.identityForPid?.(liveHolder.pid, profileDir) ??
+              profileProcessIdentity(liveHolder.pid, profileDir);
+            if (holderIdentity !== null) {
+              orphanCandidates.set(
+                holderIdentity.pid,
+                typeof holderIdentity.process_group_id === "number"
+                  ? { ...holderIdentity, process_marker: marker }
+                  : holderIdentity,
+              );
+            }
+          } else if (markerState === "unknown" && parsed.chrome === undefined) {
+            throw new BrokerRefusal(
+              "profile_busy",
+              "Cannot verify whether the live Chrome on this profile belonged to the crashed broker",
+            );
+          }
+        }
+        const markedProcs = (deps.findMarkedProcesses ?? findMarkedProfileProcesses)(
+          profileDir,
+          marker,
+        );
+        for (const proc of markedProcs) {
+          if (!orphanCandidates.has(proc.pid)) {
+            orphanCandidates.set(proc.pid, proc);
+          }
+        }
+      }
+
+      for (const chromeIdentity of orphanCandidates.values()) {
         const checkChromeState = (): ProcessIdentityState =>
           deps.identityState?.(chromeIdentity, profileDir) ??
           profileProcessIdentityState(chromeIdentity, profileDir);
@@ -227,22 +285,36 @@ export async function fenceStaleProfileOwner(
 
 export async function writeProfileBrokerOwnerMetadata(
   profileDir: string,
-  chrome?: ProfileProcessIdentity,
+  opts?: ProfileProcessIdentity | { chrome?: ProfileProcessIdentity; launchMarker?: string },
 ): Promise<void> {
   const birth = processBirthIdentity(process.pid);
   if (birth === null) return;
+  const chrome =
+    opts !== undefined && "pid" in opts ? opts : (opts?.chrome ?? undefined);
+  const launchMarker =
+    opts !== undefined && !("pid" in opts) ? opts.launchMarker : chrome?.process_marker;
   await mkdir(profileDir, { recursive: true, mode: 0o700 });
   const payload: ProfileBrokerOwnerMetadata = {
     version: 1,
     host: hostname(),
     pid: birth.pid,
     start_time: birth.start_time,
+    ...(launchMarker !== undefined ? { launch_marker: launchMarker } : {}),
     ...(chrome !== undefined ? { chrome } : {}),
     updated_at: new Date().toISOString(),
   };
-  await writeFile(join(profileDir, PROFILE_BROKER_OWNER_FILE), JSON.stringify(payload), {
-    mode: 0o600,
-  });
+  const ownerFile = join(profileDir, PROFILE_BROKER_OWNER_FILE);
+  const tmpFile = join(
+    profileDir,
+    `${PROFILE_BROKER_OWNER_FILE}.tmp.${process.pid}.${randomUUID()}`,
+  );
+  try {
+    await writeFile(tmpFile, JSON.stringify(payload), { mode: 0o600 });
+    await rename(tmpFile, ownerFile);
+  } catch (error) {
+    await rm(tmpFile, { force: true }).catch(() => undefined);
+    throw error;
+  }
 }
 
 interface EphemeralReapEntry {
@@ -271,7 +343,14 @@ export class EphemeralIdleReaper {
     opts: { idleTtlMs?: number; onReap: () => Promise<void> },
   ): void {
     this.unregister(id);
-    const idleTtlMs = Math.max(1, opts.idleTtlMs ?? DEFAULT_EPHEMERAL_IDLE_TTL_MS);
+    const rawTtl = opts.idleTtlMs ?? DEFAULT_EPHEMERAL_IDLE_TTL_MS;
+    if (!Number.isFinite(rawTtl) || rawTtl < 1 || rawTtl > MAX_EPHEMERAL_IDLE_TTL_MS) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Ephemeral idle TTL must be between 1 and ${MAX_EPHEMERAL_IDLE_TTL_MS} ms`,
+      );
+    }
+    const idleTtlMs = Math.floor(rawTtl);
     const entry: EphemeralReapEntry = {
       id,
       idleTtlMs,
@@ -294,10 +373,11 @@ export class EphemeralIdleReaper {
       entry.timer = null;
     }
     if (entry.reaped) return;
+    const boundedDelay = Math.min(MAX_EPHEMERAL_IDLE_TTL_MS, Math.max(1, delayMs));
     const timer = setTimeout(() => {
       entry.timer = null;
       void this.tryReap(entry.id);
-    }, Math.max(1, delayMs));
+    }, boundedDelay);
     timer.unref?.();
     entry.timer = timer;
   }
@@ -416,6 +496,12 @@ function launchModeCompatible(live: Settings, requested: Settings): boolean {
 }
 
 export interface BrokerRuntimeOptions {
+  onBrowserLaunching?: (profileDir: string, owner: BrowserController) => Promise<void> | void;
+  onChromeSpawned?: (
+    profileDir: string,
+    identity: ProfileProcessIdentity,
+    launchMarker?: string,
+  ) => Promise<void> | void;
   onBrowserStarted?: (profileDir: string, owner: BrowserController) => Promise<void> | void;
 }
 
@@ -426,6 +512,15 @@ export interface BrokerRuntimeOptions {
  * from the account a call names (see bindAccount), so a broker can serve the
  * enrollment ceremony before any account exists. */
 export class BrokerRuntime implements BrokerBrowserCustody {
+  private readonly onBrowserLaunching?: (
+    profileDir: string,
+    owner: BrowserController,
+  ) => Promise<void> | void;
+  private readonly onChromeSpawned?: (
+    profileDir: string,
+    identity: ProfileProcessIdentity,
+    launchMarker?: string,
+  ) => Promise<void> | void;
   private readonly onBrowserStarted?: (
     profileDir: string,
     owner: BrowserController,
@@ -451,6 +546,12 @@ export class BrokerRuntime implements BrokerBrowserCustody {
   private pending = 0;
 
   constructor(options: BrokerRuntimeOptions = {}) {
+    if (options.onBrowserLaunching !== undefined) {
+      this.onBrowserLaunching = options.onBrowserLaunching;
+    }
+    if (options.onChromeSpawned !== undefined) {
+      this.onChromeSpawned = options.onChromeSpawned;
+    }
     if (options.onBrowserStarted !== undefined) {
       this.onBrowserStarted = options.onBrowserStarted;
     }
@@ -550,6 +651,19 @@ export class BrokerRuntime implements BrokerBrowserCustody {
           await mkdir(settings.profileDir, { recursive: true, mode: 0o700 });
           const owner = new BrowserController(settings);
           this.owner = owner;
+          if (typeof owner.setOnChromeSpawned === "function" && this.onChromeSpawned !== undefined) {
+            const onSpawned = this.onChromeSpawned;
+            owner.setOnChromeSpawned(async (identity) => {
+              await onSpawned(
+                settings.profileDir,
+                identity,
+                typeof owner.operatorBrowserMarker === "function"
+                  ? owner.operatorBrowserMarker()
+                  : identity.process_marker,
+              );
+            });
+          }
+          await this.onBrowserLaunching?.(settings.profileDir, owner);
           let timer: ReturnType<typeof setTimeout> | undefined;
           try {
             await Promise.race([
@@ -599,8 +713,13 @@ export class BrokerRuntime implements BrokerBrowserCustody {
             : {}),
           onReap: async () => {
             this.ephemeralIds.delete(browser);
+            // Fence the broker actor & REPL bridge and drain/abort admitted work
+            // BEFORE closing the browser context so no RPC can be admitted while
+            // teardown is pending.
+            if (options.onEphemeralReaped !== undefined) {
+              await options.onEphemeralReaped();
+            }
             await this.release(browser).catch(() => undefined);
-            await options.onEphemeralReaped?.();
           },
         });
       }
@@ -905,6 +1024,12 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
       options.createRuntime ??
       (() =>
         new BrokerRuntime({
+          onBrowserLaunching: async (dir, owner) => {
+            await this.recordLaunchMarkerMetadata(dir, owner);
+          },
+          onChromeSpawned: async (dir, identity, launchMarker) => {
+            await this.recordSpawnedChromeMetadata(dir, identity, launchMarker);
+          },
           onBrowserStarted: async (dir, owner) => {
             await this.recordChromeOwnerMetadata(dir, owner);
           },
@@ -915,6 +1040,36 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     // behave identically to a single-profile `BrokerRuntime`.
     const defaultCell = this.getOrCreateCell(this.defaultProfileDir);
     defaultCell.runtime.claimProfile(this.defaultProfileDir);
+  }
+
+  private async recordLaunchMarkerMetadata(
+    profileDir: string,
+    owner: BrowserController,
+  ): Promise<void> {
+    const cell = this.cells.get(profileDeviceIdentity(profileDir));
+    if (cell === undefined || (cell.lease === null && !cell.preAcquired)) return;
+    const launchMarker =
+      typeof owner.operatorBrowserMarker === "function" ? owner.operatorBrowserMarker() : undefined;
+    await writeProfileBrokerOwnerMetadata(
+      cell.profileDir,
+      launchMarker !== undefined ? { launchMarker } : undefined,
+    );
+    cell.recordedChromePid = null;
+  }
+
+  private async recordSpawnedChromeMetadata(
+    profileDir: string,
+    identity: ProfileProcessIdentity,
+    launchMarker?: string,
+  ): Promise<void> {
+    const cell = this.cells.get(profileDeviceIdentity(profileDir));
+    if (cell === undefined || (cell.lease === null && !cell.preAcquired)) return;
+    const marker = launchMarker ?? identity.process_marker;
+    await writeProfileBrokerOwnerMetadata(cell.profileDir, {
+      chrome: identity,
+      ...(marker !== undefined ? { launchMarker: marker } : {}),
+    });
+    cell.recordedChromePid = identity.pid;
   }
 
   private async recordChromeOwnerMetadata(
@@ -929,7 +1084,15 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         : null;
     if (chromeIdentity === null) return;
     if (cell.recordedChromePid === chromeIdentity.pid) return;
-    await writeProfileBrokerOwnerMetadata(cell.profileDir, chromeIdentity).catch(() => undefined);
+    const launchMarker =
+      chromeIdentity.process_marker ??
+      (typeof browser.operatorBrowserMarker === "function"
+        ? browser.operatorBrowserMarker()
+        : undefined);
+    await writeProfileBrokerOwnerMetadata(cell.profileDir, {
+      chrome: chromeIdentity,
+      ...(launchMarker !== undefined ? { launchMarker } : {}),
+    });
     cell.recordedChromePid = chromeIdentity.pid;
   }
 
@@ -1013,7 +1176,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
           cell.lease = acquiredLease;
         }
         await this.fenceStaleOwner(cell.profileDir);
-        await writeProfileBrokerOwnerMetadata(cell.profileDir).catch(() => undefined);
+        await writeProfileBrokerOwnerMetadata(cell.profileDir);
         cell.recordedChromePid = null;
         cell.runtime.claimProfile(cell.profileDir);
         cell.prepared = true;

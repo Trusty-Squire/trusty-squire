@@ -66,6 +66,7 @@ import { OperatorEvidenceCollector } from "./operator-evidence.js";
 
 import { type StealthProfile } from "./browser-process-runtime.js";
 
+import { execFile } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync, statSync } from "node:fs";
 import type { BrowserContext, ElementHandle, FileChooser, Frame, Locator, Page } from "playwright";
@@ -87,7 +88,11 @@ import { resizeCeremonyWindow, type CeremonyDisplayClip } from "./ceremony-windo
 import { PageDriver } from "./page-driver.js";
 import { waitForPageReady } from "./page-ready.js";
 import type { ActiveOAuthAttempt } from "./oauth-login.js";
-import { type ProfileCloseState, type ProfileProcessIdentity } from "./profile.js";
+import {
+  processProfileState,
+  type ProfileCloseState,
+  type ProfileProcessIdentity,
+} from "./profile.js";
 
 export type ContextInitScriptId = "evaluate-name-shim" | "navigator-webdriver" | "webgl-spoof";
 
@@ -1153,73 +1158,85 @@ export class BrowserController implements BrowserDriver {
   }
 
   /**
-   * Surface the active browser tab (and restore a minimized/offscreen headed
-   * Chrome window via CDP `Browser.setWindowBounds`) for owner handback such
-   * as native OS passkey or OAuth prompts. Reports `focused: true` ONLY when
-   * both tab activation and headed onscreen normal window bounds are verified.
+   * Surface the active browser tab (and attempt to restore a minimized headed
+   * Chrome window via CDP) for owner handback such as native OS passkey or
+   * OAuth prompts. Reports `focused: true` ONLY when platform OS focus evidence
+   * confirms our Chrome process owns the active foreground window; window
+   * bounds alone never establish OS focus. Always reports verified
+   * `tabActivated` so callers can keep `page.share` available when OS focus is
+   * unproven.
    */
   async bringToForeground(
     targetPage?: Page,
-  ): Promise<{ focused: boolean; mode: "headed" | "headless" | "remote" | "unknown" }> {
+    deps?: {
+      verifyPlatformFocus?: (identity: ProfileProcessIdentity | null) => Promise<boolean>;
+    },
+  ): Promise<{
+    tabActivated: boolean;
+    focused: boolean;
+    mode: "headed" | "headless" | "remote" | "unknown";
+  }> {
     const page = targetPage ?? this.page;
     const mode = this.launchMode;
     if (page === null || page.isClosed()) {
-      return { focused: false, mode };
+      return { tabActivated: false, focused: false, mode };
     }
     try {
       await page.bringToFront();
     } catch {
-      return { focused: false, mode };
+      return { tabActivated: false, focused: false, mode };
     }
     if (mode !== "headed") {
-      return { focused: false, mode };
+      return { tabActivated: true, focused: false, mode };
     }
     const browser = page.context().browser() ?? this.processOwner.browser;
-    if (browser === null) {
-      return { focused: false, mode };
-    }
-    let targetCdp: Awaited<ReturnType<BrowserContext["newCDPSession"]>> | null = null;
-    let browserCdp: Awaited<ReturnType<NonNullable<typeof browser>["newBrowserCDPSession"]>> | null =
-      null;
-    try {
-      targetCdp = await page.context().newCDPSession(page);
-      const { targetInfo } = await targetCdp.send("Target.getTargetInfo");
-      browserCdp = await browser.newBrowserCDPSession();
-      const { windowId, bounds } = await browserCdp.send("Browser.getWindowForTarget", {
-        targetId: targetInfo.targetId,
-      });
-      if (bounds.windowState !== undefined && bounds.windowState !== "normal") {
-        await browserCdp.send("Browser.setWindowBounds", {
-          windowId,
-          bounds: { windowState: "normal" },
+    if (browser !== null) {
+      let targetCdp: Awaited<ReturnType<BrowserContext["newCDPSession"]>> | null = null;
+      let browserCdp:
+        | Awaited<ReturnType<NonNullable<typeof browser>["newBrowserCDPSession"]>>
+        | null = null;
+      try {
+        targetCdp = await page.context().newCDPSession(page);
+        const { targetInfo } = await targetCdp.send("Target.getTargetInfo");
+        browserCdp = await browser.newBrowserCDPSession();
+        const { windowId, bounds } = await browserCdp.send("Browser.getWindowForTarget", {
+          targetId: targetInfo.targetId,
         });
+        if (bounds.windowState !== undefined && bounds.windowState !== "normal") {
+          await browserCdp.send("Browser.setWindowBounds", {
+            windowId,
+            bounds: { windowState: "normal" },
+          });
+        }
+        if (
+          (typeof bounds.left === "number" && bounds.left < -10_000) ||
+          (typeof bounds.top === "number" && bounds.top < -10_000)
+        ) {
+          await browserCdp.send("Browser.setWindowBounds", {
+            windowId,
+            bounds: { windowState: "normal", left: 80, top: 80 },
+          });
+        }
+      } catch {
+        // Best-effort window restore; OS focus is still verified independently below.
+      } finally {
+        await browserCdp?.detach().catch(() => undefined);
+        await targetCdp?.detach().catch(() => undefined);
       }
-      if (
-        (typeof bounds.left === "number" && bounds.left < -10_000) ||
-        (typeof bounds.top === "number" && bounds.top < -10_000)
-      ) {
-        await browserCdp.send("Browser.setWindowBounds", {
-          windowId,
-          bounds: { windowState: "normal", left: 80, top: 80 },
-        });
-      }
-      const verified = (await browserCdp.send("Browser.getWindowBounds", { windowId })).bounds;
-      const isNormal =
-        verified.windowState === undefined || verified.windowState === "normal";
-      const isOnscreen =
-        (typeof verified.left !== "number" || verified.left >= -10_000) &&
-        (typeof verified.top !== "number" || verified.top >= -10_000);
-      return { focused: isNormal && isOnscreen, mode };
-    } catch {
-      return { focused: false, mode };
-    } finally {
-      await browserCdp?.detach().catch(() => undefined);
-      await targetCdp?.detach().catch(() => undefined);
     }
+    const verifyFocus = deps?.verifyPlatformFocus ?? verifyPlatformBrowserFocus;
+    const focused = await verifyFocus(this.ownedProcessIdentity()).catch(() => false);
+    return { tabActivated: true, focused, mode };
   }
 
   ownedProcessIdentity(): ProfileProcessIdentity | null {
     return this.processOwner.ownedProcessIdentity();
+  }
+
+  setOnChromeSpawned(
+    listener: ((identity: ProfileProcessIdentity) => Promise<void> | void) | null,
+  ): void {
+    this.processOwner.setOnChromeSpawned(listener);
   }
   private readonly processOwner: BrowserProcessOwner;
   private readonly pageDriver: PageDriver;
@@ -8645,6 +8662,59 @@ export function assignCardRadioGroups(
     });
   }
   return result;
+}
+
+function execFocusProbe(command: string, args: readonly string[]): Promise<string | null> {
+  return new Promise((resolve) => {
+    execFile(command, args, { timeout: 1_000, encoding: "utf8" }, (err, stdout) => {
+      if (err !== null) {
+        resolve(null);
+        return;
+      }
+      resolve(stdout.trim());
+    });
+  });
+}
+
+/**
+ * Query OS-level foreground window ownership to establish platform focus
+ * evidence for `identity`. Never infers focus from Chrome window bounds alone.
+ */
+export async function verifyPlatformBrowserFocus(
+  identity: ProfileProcessIdentity | null,
+): Promise<boolean> {
+  if (identity === null) return false;
+  if (process.platform === "darwin") {
+    const out = await execFocusProbe("osascript", [
+      "-e",
+      'tell application "System Events" to get unix id of first process whose frontmost is true',
+    ]);
+    const pid = out !== null ? Number(out) : Number.NaN;
+    return Number.isInteger(pid) && pid === identity.pid;
+  }
+  if (process.platform === "linux") {
+    if ((process.env.DISPLAY ?? "").trim().length === 0) return false;
+    const activeWin = await execFocusProbe("xprop", ["-root", "_NET_ACTIVE_WINDOW"]);
+    const winMatch = activeWin?.match(/0x[0-9a-fA-F]+/);
+    if (winMatch === null || winMatch === undefined || winMatch[0] === "0x0") return false;
+    const pidOut = await execFocusProbe("xprop", ["-id", winMatch[0], "_NET_WM_PID"]);
+    const pidMatch = pidOut?.match(/=\s*(\d+)/);
+    if (pidMatch === null || pidMatch === undefined) return false;
+    const activePid = Number(pidMatch[1]);
+    if (!Number.isInteger(activePid)) return false;
+    if (activePid === identity.pid) return true;
+    return processProfileState(activePid, identity.user_data_dir) === "matching";
+  }
+  if (process.platform === "win32") {
+    const out = await execFocusProbe("powershell", [
+      "-NoProfile",
+      "-Command",
+      "Add-Type -MemberDefinition '[DllImport(\"user32.dll\")] public static extern IntPtr GetForegroundWindow(); [DllImport(\"user32.dll\")] public static extern uint GetWindowThreadProcessId(IntPtr hWnd, out uint lpdwProcessId);' -Name Win32Focus -Namespace TrustySquire; $h=[TrustySquire.Win32Focus]::GetForegroundWindow(); $p=0; [void][TrustySquire.Win32Focus]::GetWindowThreadProcessId($h, [ref]$p); Write-Output $p",
+    ]);
+    const pid = out !== null ? Number(out) : Number.NaN;
+    return Number.isInteger(pid) && pid === identity.pid;
+  }
+  return false;
 }
 
 export {

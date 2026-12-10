@@ -618,9 +618,11 @@ export async function startProvisionSession(
           onEphemeralReaped: async () => {
             if (createdSession !== undefined) {
               createdSession.closing = true;
-              deregisterProvisionSession(createdSession);
             }
             await opts.onEphemeralReaped?.();
+            if (createdSession !== undefined) {
+              deregisterProvisionSession(createdSession);
+            }
           },
         }
       : {}),

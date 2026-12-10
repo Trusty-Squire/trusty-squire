@@ -4,6 +4,7 @@ import { join } from "node:path";
 import { type ChildProcess } from "node:child_process";
 import {
   closeProfileWithProof,
+  OPERATOR_BROWSER_MARKER_FLAG,
   ProfileBusyError,
   PROFILE_BUSY_MESSAGE,
   readLockHolder,
@@ -99,6 +100,9 @@ export class BrowserProcessOwner {
 
   private operatorProcessMarker: string | null = null;
 
+  private onChromeSpawned: ((identity: ProfileProcessIdentity) => Promise<void> | void) | null =
+    null;
+
   private ownerLaunchTracked = false;
 
   private cdpBrowser: Browser | null = null;
@@ -187,14 +191,28 @@ export class BrowserProcessOwner {
     return this.cdpBrowser ?? this.context?.browser() ?? null;
   }
 
+  /** Register a hook invoked as soon as local Chrome is spawned (before CDP/page readiness). */
+  setOnChromeSpawned(
+    listener: ((identity: ProfileProcessIdentity) => Promise<void> | void) | null,
+  ): void {
+    this.onChromeSpawned = listener;
+  }
+
   /** Verified local Chrome process identity owned by this controller, when known. */
   ownedProcessIdentity(): ProfileProcessIdentity | null {
-    if (this.childChromeIdentity !== null) return this.childChromeIdentity;
-    if (this.launchedProfileHolderIdentity !== null) return this.launchedProfileHolderIdentity;
-    if (this.profileDir.length === 0) return null;
-    const pid = this.childChrome?.pid ?? currentProfileHolderPid(this.profileDir);
-    if (pid === null) return null;
-    return profileProcessIdentity(pid, this.profileDir);
+    const base =
+      this.childChromeIdentity ??
+      this.launchedProfileHolderIdentity ??
+      (() => {
+        if (this.profileDir.length === 0) return null;
+        const pid = this.childChrome?.pid ?? currentProfileHolderPid(this.profileDir);
+        if (pid === null) return null;
+        return profileProcessIdentity(pid, this.profileDir);
+      })();
+    if (base === null) return null;
+    return this.operatorProcessMarker !== null && typeof base.process_group_id === "number"
+      ? { ...base, process_marker: this.operatorProcessMarker }
+      : base;
   }
 
   private resolveRemoteCdpEndpoint(): string {
@@ -368,6 +386,7 @@ export class BrowserProcessOwner {
         "--remote-debugging-port=0",
         "--remote-debugging-address=127.0.0.1",
         `--user-data-dir=${this.profileDir}`,
+        `${OPERATOR_BROWSER_MARKER_FLAG}${this.operatorBrowserMarker()}`,
         "--no-first-run",
         "--no-default-browser-check",
         ...(process.platform === "darwin" ? [] : ["--password-store=basic"]),
@@ -397,6 +416,11 @@ export class BrowserProcessOwner {
         : registerSelfManagedChrome(child, this.profileDir, this.childChromeProcessGroup);
       if (this.childChromeIdentity !== null) {
         this.adoptOwnedChromeProcessTree(this.childChromeIdentity, this.childChromeProcessGroup);
+        await this.onChromeSpawned?.(
+          typeof this.childChromeIdentity.process_group_id === "number"
+            ? { ...this.childChromeIdentity, process_marker: this.operatorBrowserMarker() }
+            : this.childChromeIdentity,
+        );
       }
       let chromeStderr = "";
       let chromeExit = "";
@@ -762,7 +786,10 @@ export class BrowserProcessOwner {
                   ? { channel }
                   : {}),
               ...persistentProxyOptions(proxy),
-              args: [...launchArgs],
+              args: [
+                ...launchArgs,
+                `${OPERATOR_BROWSER_MARKER_FLAG}${this.operatorBrowserMarker()}`,
+              ],
               viewport: null,
               locale: "en-US",
               timezoneId: geo?.timezoneId ?? "America/New_York",
@@ -1065,6 +1092,13 @@ export class BrowserProcessOwner {
           try {
             this.adoptOwnedChromeProcessTree(identity, false);
           } catch {}
+          await Promise.resolve(
+            this.onChromeSpawned?.(
+              typeof identity.process_group_id === "number"
+                ? { ...identity, process_marker: this.operatorBrowserMarker() }
+                : identity,
+            ),
+          ).catch(() => undefined);
           return;
         }
         await new Promise<void>((resolveWait) => {

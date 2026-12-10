@@ -103,6 +103,7 @@ export type BrokerRpcMethod =
   | "page.frame.evaluate"
   | "page.share"
   | "page.stopShare"
+  | "page.shareStatus"
   | "vault.list"
   | "vault.cards"
   | "vault.login"

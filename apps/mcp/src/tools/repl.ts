@@ -402,7 +402,31 @@ export class ReplToolRuntime {
       }
     }
 
-    const needsOwnerAction = extractNeedsOwnerAction(turn.value, turn.receipts);
+    let needsOwnerAction = extractNeedsOwnerAction(turn.value, turn.receipts);
+    if (
+      !closed &&
+      needsOwnerAction !== undefined &&
+      needsOwnerAction.shareUrl !== undefined &&
+      sessionId.length > 0 &&
+      this.transport.rpc !== undefined
+    ) {
+      try {
+        const statusReply = await this.transport.rpc(
+          { sessionId, method: "page.shareStatus", params: {} },
+          `${requestId}:share-status`,
+          ctx.signal,
+        );
+        if (
+          statusReply.ok &&
+          isRecord(statusReply.result) &&
+          statusReply.result.active === false
+        ) {
+          needsOwnerAction = undefined;
+        }
+      } catch {
+        // Older broker or closing session — retain receipt state.
+      }
+    }
     return {
       ok: turn.ok,
       ...(needsOwnerAction !== undefined

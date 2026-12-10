@@ -27,8 +27,10 @@ import {
 } from "../../broker/runtime.js";
 import { listenBroker } from "../../broker/transport.js";
 import { stopOperateShareGateway } from "../../live-share.js";
+import { createOperatorBrowserMarker, OPERATOR_BROWSER_MARKER_ENV } from "../../browser-launch-marker.js";
 import {
   acquireProfileOperationGuard,
+  OPERATOR_BROWSER_MARKER_FLAG,
   readLockHolder,
   type ProfileOperationLease,
 } from "../../profile.js";
@@ -685,6 +687,63 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
             setTimeout(resolveExit, 2_000);
           });
         }
+
+        // 4. Crash DURING Chrome startup BEFORE `chrome` PID was recorded (only `launch_marker` persisted):
+        //    fresh custody MUST recognize the marked Chrome via its launch marker, fence it, and reopen cleanly.
+        const startupCrashDir = join(profilesRootDir, "startup-crash");
+        mkdirSync(startupCrashDir, { recursive: true });
+        const crashMarker = createOperatorBrowserMarker();
+        writeFileSync(
+          join(startupCrashDir, PROFILE_BROKER_OWNER_FILE),
+          JSON.stringify({
+            version: 1,
+            host: hostname(),
+            pid: 2147483640,
+            start_time: "99999999",
+            launch_marker: crashMarker,
+            updated_at: new Date().toISOString(),
+          }),
+        );
+        const midStartChrome = spawn(
+          CHROMIUM_EXECUTABLE!,
+          [
+            `--user-data-dir=${startupCrashDir}`,
+            `${OPERATOR_BROWSER_MARKER_FLAG}${crashMarker}`,
+            "--headless=new",
+            "--no-sandbox",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "about:blank",
+          ],
+          {
+            env: { ...process.env, [OPERATOR_BROWSER_MARKER_ENV]: crashMarker },
+            stdio: "ignore",
+          },
+        );
+        try {
+          const lockDeadline = Date.now() + 10_000;
+          let lockHolder = readLockHolder(startupCrashDir);
+          while ((lockHolder === null || lockHolder.stale) && Date.now() < lockDeadline) {
+            await new Promise((r) => setTimeout(r, 50));
+            lockHolder = readLockHolder(startupCrashDir);
+          }
+          expect(lockHolder).not.toBeNull();
+          expect(lockHolder!.stale).toBe(false);
+
+          const recoveredMidStart = await custody.acquire({
+            profile: "startup-crash",
+            background: true,
+          });
+          expect(recoveredMidStart.browser.isConnected()).toBe(true);
+          await custody.release(recoveredMidStart.browser);
+        } finally {
+          try {
+            midStartChrome.kill("SIGKILL");
+          } catch {
+            // Already fenced and exited.
+          }
+        }
       },
       60_000,
     );
@@ -826,8 +885,66 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         }
         expect(currentBroker.authority.inventory().sessions).toBe(0);
 
-        // 3. Compiled CLI preserves broker typed owner-action refusal on open (`google_session`, NOT generic `needs_user`).
+        // 3. Compiled CLI: tunnel dies BEFORE turn completes -> exec MUST NOT report needs_owner_action,
+        //    MUST NOT return a resumeToken, and MUST close the session cleanly!
         if (existsSync(DIST_BIN)) {
+          const dyingTunnelSocket = join(workRoot, "broker-dying-tunnel.sock");
+          let dyingTunnelAlive = true;
+          const dyingBroker = new OperatorBroker({
+            registryBaseUrl: "https://registry.m2.test",
+            profilesRootDir,
+            shareTunnelFactory: async (port) => {
+              dyingTunnelAlive = true;
+              setTimeout(() => {
+                dyingTunnelAlive = false;
+              }, 80);
+              return {
+                url: `http://127.0.0.1:${port}`,
+                alive: () => dyingTunnelAlive,
+                close: async () => undefined,
+              };
+            },
+          });
+          const dyingListener = await listenBroker(dyingTunnelSocket, {
+            connected: () => dyingBroker.connected(),
+            call: (p, m, params, id) => dyingBroker.call(p, m, params, id),
+            abort: (p, id) => dyingBroker.cancel(p, id),
+            disconnect: (p, explicit) => dyingBroker.disconnect(p, explicit),
+          });
+          try {
+            const endedShareCli = await spawnCompiledCli([
+              "exec",
+              "--socket",
+              dyingTunnelSocket,
+              "--ephemeral",
+              "--url",
+              `${fixtureOrigin}/set`,
+              "--json",
+              "-e",
+              `await page.share({ reason: "Tunnel dies mid-turn" }); await new Promise((r) => setTimeout(r, 250)); return "finished";`,
+            ]);
+            expect(endedShareCli.exitCode).toBe(CLI_EXIT_OK);
+            const endedPayload = JSON.parse(endedShareCli.stdout) as {
+              ok: boolean;
+              value: string;
+              status?: string;
+              resumeToken?: string;
+              closed: boolean;
+              needsOwnerAction?: unknown;
+            };
+            expect(endedPayload.ok).toBe(true);
+            expect(endedPayload.value).toBe("finished");
+            expect(endedPayload.closed).toBe(true);
+            expect(endedPayload.status).toBeUndefined();
+            expect(endedPayload.resumeToken).toBeUndefined();
+            expect(endedPayload.needsOwnerAction).toBeUndefined();
+            expect(dyingBroker.authority.inventory().sessions).toBe(0);
+          } finally {
+            await dyingListener.close();
+            await dyingBroker.shutdown();
+          }
+
+          // 4. Compiled CLI preserves broker typed owner-action refusal on open (`google_session`, NOT generic `needs_user`).
           const wallSocket = join(workRoot, "broker-wall.sock");
           const wallListener = await listenBroker(wallSocket, {
             connected: () => ({ capabilities: BROKER_CAPABILITIES }),

@@ -403,6 +403,9 @@ export class BrokerAuthority {
   ): Promise<T> {
     this.ceremonyGate.assertNoActiveCeremony("Broker RPC");
     const actor = this.resolve(principal, sessionId);
+    if (actor.closePromise !== undefined || actor.abort.signal.aborted) {
+      throw new BrokerRefusal("stale_lease", "Session is closing or expired");
+    }
     if (actor.pending >= this.limits.maxPendingPerSession) {
       throw new BrokerRefusal(
         "resource_limit_exceeded",
@@ -554,6 +557,9 @@ export class BrokerAuthority {
   ): Promise<unknown> {
     this.ceremonyGate.assertNoActiveCeremony(`Command ${name}`);
     const actor = this.resolve(principal, sessionId);
+    if (actor.closePromise !== undefined || actor.abort.signal.aborted) {
+      throw new BrokerRefusal("stale_lease", "Session is closing or expired");
+    }
     if (actor.pending >= this.limits.maxPendingPerSession) {
       throw new BrokerRefusal(
         "resource_limit_exceeded",

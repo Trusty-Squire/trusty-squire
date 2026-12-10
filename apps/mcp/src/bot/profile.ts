@@ -236,16 +236,77 @@ interface ProfileProcessIdentityReaders {
   readGroupMarkerState?: (identity: ProfileProcessIdentity) => ProcessIdentityState;
 }
 
-function linuxOperatorMarkerState(pid: number, marker: string): ProcessIdentityState {
+export const OPERATOR_BROWSER_MARKER_FLAG = "--trusty-squire-launch-marker=";
+
+function linuxOperatorMarkerCmdlineState(pid: number, marker: string): ProcessIdentityState {
   try {
-    const entries = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
-    return entries.includes(`TRUSTY_SQUIRE_OPERATOR_BROWSER_MARKER=${marker}`)
-      ? "matching"
-      : "stale";
+    const raw = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+    const expected = `${OPERATOR_BROWSER_MARKER_FLAG}${marker}`;
+    const tokens = raw.split("\0").filter((entry) => entry.length > 0);
+    if (tokens.includes(expected)) return "matching";
+    if (
+      tokens.length === 1 &&
+      new RegExp(`(?:^|\\s)${expected.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}(?=\\s|$)`).test(
+        tokens[0]!,
+      )
+    ) {
+      return "matching";
+    }
+    return "stale";
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
     return code === "ENOENT" || code === "ESRCH" ? "stale" : "unknown";
   }
+}
+
+function linuxOperatorMarkerState(pid: number, marker: string): ProcessIdentityState {
+  const cmdState = linuxOperatorMarkerCmdlineState(pid, marker);
+  if (cmdState === "matching") return "matching";
+  try {
+    const entries = readFileSync(`/proc/${pid}/environ`, "utf8").split("\0");
+    if (entries.includes(`TRUSTY_SQUIRE_OPERATOR_BROWSER_MARKER=${marker}`)) {
+      return "matching";
+    }
+    return cmdState === "unknown" ? "unknown" : "stale";
+  } catch (error) {
+    const code = (error as NodeJS.ErrnoException).code;
+    if (code === "ENOENT" || code === "ESRCH") return "stale";
+    return cmdState === "stale" ? "stale" : "unknown";
+  }
+}
+
+/** Check whether a live process carries a specific broker launch marker in its cmdline or environment. */
+export function processHasOperatorMarker(pid: number, marker: string): ProcessIdentityState {
+  if (process.platform !== "linux") return "unknown";
+  return linuxOperatorMarkerState(pid, marker);
+}
+
+/** Find live Chrome processes carrying BOTH `marker` and `--user-data-dir=<profileDir>`. */
+export function findMarkedProfileProcesses(
+  profileDir: string,
+  marker: string,
+): ProfileProcessIdentity[] {
+  if (process.platform !== "linux") return [];
+  const found: ProfileProcessIdentity[] = [];
+  try {
+    for (const entry of readdirSync("/proc")) {
+      if (!/^\d+$/.test(entry)) continue;
+      const pid = Number(entry);
+      if (linuxOperatorMarkerState(pid, marker) !== "matching") continue;
+      if (processProfileState(pid, profileDir) !== "matching") continue;
+      const identity = profileProcessIdentity(pid, profileDir);
+      if (identity !== null) {
+        found.push(
+          typeof identity.process_group_id === "number"
+            ? { ...identity, process_marker: marker }
+            : identity,
+        );
+      }
+    }
+  } catch {
+    return found;
+  }
+  return found;
 }
 
 function linuxProcessUidState(pid: number): ProcessIdentityState {

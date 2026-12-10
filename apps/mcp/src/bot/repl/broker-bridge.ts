@@ -21,7 +21,7 @@ import {
 import type { BrokerAuthority, BrokerPrincipal } from "../broker/authority.js";
 import type { SessionReapPinKind } from "../broker/custody.js";
 import type { BrokerCallReceipt, BrokerRpcMethod } from "../broker/protocol.js";
-import { EphemeralIdleReaper } from "../broker/runtime.js";
+import { EphemeralIdleReaper, MAX_EPHEMERAL_IDLE_TTL_MS } from "../broker/runtime.js";
 import {
   assertFrameTargetBinding,
   assertSameOriginEvaluate,
@@ -157,11 +157,17 @@ export interface ReplLiveShareProvider {
     url: string;
     expiresAt: string;
     control: "agent" | "human";
-    foreground?: { focused: boolean; mode: "headed" | "headless" | "remote" | "unknown" };
+    foreground?: {
+      tabActivated: boolean;
+      focused: boolean;
+      mode: "headed" | "headless" | "remote" | "unknown";
+    };
   }>;
   stopShare(params?: {
     handle?: PageHandle & { readonly docGen: DocumentGeneration };
   }): Promise<{ stopped: boolean }>;
+  /** Synchronously report whether the underlying live share & tunnel are still active. */
+  isShareLive?: () => boolean;
 }
 
 export interface ReplBrokerBridgeOptions {
@@ -254,7 +260,7 @@ const newContextSchema = z
   .object({
     ephemeral: z.boolean().optional(),
     url: z.string().min(1).optional(),
-    idleTtlMs: z.number().int().positive().optional(),
+    idleTtlMs: z.number().int().min(1).max(MAX_EPHEMERAL_IDLE_TTL_MS).optional(),
   })
   .strict();
 
@@ -1308,7 +1314,7 @@ export class ReplBrokerBridge {
 
     try {
       this.assertNotFenced(callSignal);
-      if (method !== "page.stopShare") {
+      if (method !== "page.stopShare" && method !== "page.shareStatus") {
         this.onTouchSession?.();
       }
 
@@ -1882,6 +1888,7 @@ export class ReplBrokerBridge {
                   expiresAt: string;
                   control: "agent" | "human";
                   foreground?: {
+                    tabActivated: boolean;
                     focused: boolean;
                     mode: "headed" | "headless" | "remote" | "unknown";
                   };
@@ -2010,6 +2017,18 @@ export class ReplBrokerBridge {
             },
             { serialize: true, signal: callSignal },
           );
+          break;
+        }
+
+        case "page.shareStatus": {
+          const live =
+            this.liveShare?.isShareLive !== undefined
+              ? this.liveShare.isShareLive()
+              : this.shareActive;
+          if (!live && (this.shareActive || this.activeSharePins.size > 0)) {
+            this.releaseAllSharePins();
+          }
+          result = { active: live };
           break;
         }
 

@@ -23,9 +23,11 @@ import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
 import type { CeremonyGate } from "./ceremony-gate.js";
 import { CeremonyJournal } from "./ceremony-journal.js";
 import { BrokerRefusal } from "./refusal.js";
+import { MAX_EPHEMERAL_IDLE_TTL_MS } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
 import {
+  hasActiveOperateShare,
   shareOperateSession,
   stopOperateShare,
   stopOperateShareAndWait,
@@ -101,7 +103,7 @@ const openSchema = z
     proxy: z.string().optional(),
     profile: z.string().optional(),
     ephemeral: z.boolean().optional(),
-    ephemeralIdleTtlMs: z.number().int().positive().optional(),
+    ephemeralIdleTtlMs: z.number().int().min(1).max(MAX_EPHEMERAL_IDLE_TTL_MS).optional(),
     background: z.boolean().optional(),
     initialObservation: z.literal("drive").optional(),
     ceremony: z.boolean().optional(),
@@ -1419,6 +1421,7 @@ export class OperatorBroker implements BrokerTransportPort {
             await stopOperateShareAndWait(session);
             return { stopped: true };
           },
+          isShareLive: () => hasActiveOperateShare(session),
         };
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,

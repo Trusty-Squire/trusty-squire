@@ -758,6 +758,46 @@ async function resumeBrokerSessionForCli(
   }
 }
 
+async function isBrokerShareStillLive(
+  client: BrokerClient,
+  sessionId: string,
+  account: BrokerAccount | undefined,
+): Promise<boolean | undefined> {
+  if (sessionId.length === 0 || !client.isConnected()) return undefined;
+  try {
+    const raw = (await client.call(
+      "rpc",
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "page.shareStatus",
+        params: {},
+        ...(account !== undefined ? { account } : {}),
+      },
+      `cli:share-status:${randomUUID()}`,
+    )) as BrokerRpcResponse;
+    if (raw.ok && isRecord(raw.result) && typeof raw.result.active === "boolean") {
+      return raw.result.active;
+    }
+  } catch {
+    // Older broker or already-closed session — fall back to receipt state.
+  }
+  return undefined;
+}
+
+async function resolveLiveOwnerActionForCli(
+  candidate: NeedsOwnerActionStatus | undefined,
+  client: BrokerClient,
+  sessionId: string,
+  account: BrokerAccount | undefined,
+): Promise<NeedsOwnerActionStatus | undefined> {
+  if (candidate === undefined) return undefined;
+  // Only share-backed owner actions depend on live share/tunnel liveness.
+  if (candidate.shareUrl === undefined) return candidate;
+  const live = await isBrokerShareStillLive(client, sessionId, account);
+  return live === false ? undefined : candidate;
+}
+
 async function handoffBrokerSessionForCli(
   client: BrokerClient,
   sessionId: string,
@@ -858,7 +898,12 @@ async function executeScriptAgainstBroker(params: {
     );
     await host.close().catch(() => undefined);
     host = undefined;
-    const needsOwnerAction = turnNeedsOwnerAction(turn);
+    const needsOwnerAction = await resolveLiveOwnerActionForCli(
+      turnNeedsOwnerAction(turn),
+      client,
+      sessionId,
+      account,
+    );
     keepAliveForPendingApproval =
       turnHasPendingApproval(turn) || needsOwnerAction !== undefined;
     const shouldClose =
@@ -955,6 +1000,7 @@ async function runInteractiveRepl(params: {
   ephemeral?: boolean | undefined;
   timeoutMs?: number | undefined;
   closeOnExit: boolean;
+  explicitClose?: boolean | undefined;
   json: boolean;
   socketPath?: string | undefined;
   io: Required<Pick<ReplCliIo, "stdin" | "stdout" | "stderr" | "env" | "guard">> &
@@ -1058,7 +1104,12 @@ async function runInteractiveRepl(params: {
       if (lastExitCode === CLI_EXIT_OUTCOME_UNKNOWN) {
         hasOutcomeUnknown = true;
       }
-      activeOwnerAction = turnNeedsOwnerAction(turn, activeOwnerAction);
+      activeOwnerAction = await resolveLiveOwnerActionForCli(
+        turnNeedsOwnerAction(turn, activeOwnerAction),
+        client,
+        sessionId,
+        account,
+      );
       writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr, {
         ...(activeOwnerAction !== undefined ? { needsOwnerAction: activeOwnerAction } : {}),
       });
@@ -1067,9 +1118,16 @@ async function runInteractiveRepl(params: {
     await host.close().catch(() => undefined);
     host = undefined;
 
+    activeOwnerAction = await resolveLiveOwnerActionForCli(
+      activeOwnerAction,
+      client,
+      sessionId,
+      account,
+    );
     let handoffError: { code: string; message: string } | undefined;
     let closeError: { code: string; message: string } | undefined;
-    const shouldCloseInteractive = params.closeOnExit && activeOwnerAction === undefined;
+    const shouldCloseInteractive =
+      params.closeOnExit && (params.explicitClose === true || activeOwnerAction === undefined);
     if (ownsSession && sessionId.length > 0 && client.isConnected()) {
       if (shouldCloseInteractive) {
         try {
@@ -1326,6 +1384,7 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
         ephemeral: parsed.ephemeral,
         timeoutMs: parsed.timeoutMs,
         closeOnExit,
+        explicitClose: parsed.close,
         json: parsed.json,
         socketPath: parsed.socketPath,
         io,
