@@ -141,7 +141,7 @@ class SyntheticTrustDriver implements ReplDriverBackend {
   onAfterType?: ((target: OpaqueDriverTarget, text: string) => void) | undefined;
   onEvaluate?: ((expression: string) => void) | undefined;
   onObserve?: (() => Promise<void> | void) | undefined;
-  onSubmitDispatched?: ((record: SyntheticSubmitRecord) => void) | undefined;
+  onSubmitDispatched?: ((record: SyntheticSubmitRecord) => Promise<void> | void) | undefined;
   realPngBase64 = "";
 
   constructor(
@@ -405,7 +405,7 @@ class SyntheticTrustDriver implements ReplDriverBackend {
     this.submits.push(record);
     this.emitRawTelemetry(SYNTHETIC_PAN, "payment_submit_pan");
     this.emitRawTelemetry(SYNTHETIC_CVV, "payment_submit_cvv");
-    this.onSubmitDispatched?.(record);
+    await this.onSubmitDispatched?.(record);
     return { submitted: true };
   }
 }
@@ -1021,12 +1021,9 @@ describe("Milestone 0 trust-contract harness", () => {
       vault: createSyntheticVault(),
     });
 
-    // Attach ReplWorkerHost directly to the broker wire `rpc` method via the first-class helper!
-    const host = createWireReplWorkerHost(client, sessionId, {
-      onDisconnect: () => {
-        void operator.disconnect(clientPrincipal, false);
-      },
-    });
+    // Attach ReplWorkerHost directly to the broker wire `rpc` method via the first-class helper
+    // with NO custom onDisconnect callback (exercising the default wire abort + WAL receipt path!).
+    const host = createWireReplWorkerHost(client, sessionId);
     openHosts.push(host);
 
     const turn = await host.eval(`
@@ -1093,6 +1090,125 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(operator.authority.ceremonyJournal?.getApproval("appr_wire_1")?.status).toBe(
       "succeeded",
     );
+
+    // Wire post-submit worker-death crash & retry via `createWireReplWorkerHost` (NO custom onDisconnect!):
+    // When the worker dies while `vault.pay` is in-flight over the Unix socket, the wire helper cancels
+    // that exact tracked wire request ID and returns the durable WAL `outcome_unknown` receipt directly!
+    driver.onSubmitDispatched = async () => {
+      host.killWorker("SIGKILL");
+      // Hold submit open slightly to mirror an in-flight browser/network submit while worker dies.
+      await new Promise((r) => setTimeout(r, 250));
+    };
+    const wireCrashTurn = await host.eval(`
+      const p = await browser.currentPage();
+      await vault.grant({
+        approvalId: "appr_wire_crash_1",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameId: "frame_pci",
+        frameDocGen: 1,
+      });
+      return await vault.pay({
+        approvalId: "appr_wire_crash_1",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_wire_crash_1",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameId: "frame_pci",
+        framePath: "iframe[name=pci-card]",
+        frameDocGen: 1,
+        fields: {
+          panTarget: {
+            kind: "frame",
+            frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            selector: "#pan",
+          },
+          cvvTarget: {
+            kind: "frame",
+            frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            selector: "#cvv",
+          },
+          submitTarget: {
+            kind: "frame",
+            frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            selector: "#pay",
+          },
+        },
+      });
+    `);
+    driver.onSubmitDispatched = undefined;
+    expect(wireCrashTurn.ok).toBe(false);
+    expect(wireCrashTurn.error?.code).toBe("outcome_unknown");
+    expect(
+      wireCrashTurn.receipts.some(
+        (r) =>
+          r.approvalId === "appr_wire_crash_1" &&
+          r.status === "outcome_unknown" &&
+          r.reconciliationRequired === true &&
+          r.dispatchCount === 1,
+      ),
+    ).toBe(true);
+    expect(operator.authority.ceremonyJournal?.getApproval("appr_wire_crash_1")?.status).toBe(
+      "outcome_unknown",
+    );
+
+    // Respawned wire worker retries the interrupted payment -> still `outcome_unknown` and ZERO duplicate submit!
+    const wireRetryTurn = await host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.pay({
+          approvalId: "appr_wire_crash_1",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_wire_crash_1",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+          frameId: "frame_pci",
+          framePath: "iframe[name=pci-card]",
+          frameDocGen: 1,
+          fields: {
+            panTarget: {
+              kind: "frame",
+              frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pan",
+            },
+            cvvTarget: {
+              kind: "frame",
+              frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#cvv",
+            },
+            submitTarget: {
+              kind: "frame",
+              frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pay",
+            },
+          },
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code, receipt: e.receipt };
+      }
+    `);
+    expect(wireRetryTurn.ok).toBe(true);
+    expect(wireRetryTurn.value).toMatchObject({
+      code: "outcome_unknown",
+      receipt: {
+        approvalId: "appr_wire_crash_1",
+        status: "outcome_unknown",
+        reconciliationRequired: true,
+        dispatchCount: 1,
+      },
+    });
+    expect(driver.submits.filter((s) => s.approvalId === "appr_wire_crash_1")).toHaveLength(1);
 
     // Verify request cancellation propagates through OperatorBroker.rpc() and halts BEFORE browser writes!
     let resolveLookupGate!: () => void;
@@ -1233,14 +1349,18 @@ describe("Milestone 0 trust-contract harness", () => {
       importDenied: true,
     });
 
-    // 4. Combined output + return value byte cap truncation.
+    // 4. Combined output + return value + receipts byte cap strictly obeys configured maxOutputBytes (512).
     const loud = await host.eval(`
       console.log("X".repeat(2048));
       return "Y".repeat(2048);
     `);
     expect(loud.ok).toBe(true);
     expect(loud.outputTruncated).toBe(true);
-    expect(Buffer.byteLength(loud.output, "utf8")).toBeLessThanOrEqual(530);
+    const loudTotalBytes =
+      Buffer.byteLength(loud.output, "utf8") +
+      (loud.value === undefined ? 0 : Buffer.byteLength(JSON.stringify(loud.value), "utf8")) +
+      Buffer.byteLength(JSON.stringify(loud.receipts), "utf8");
+    expect(loudTotalBytes).toBeLessThanOrEqual(512);
 
     // 5. Oversized IPC payload rejected cleanly without breaking the broker.
     const bigPayload = await host.eval(`
@@ -1364,7 +1484,7 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(parsePsCpuTimeMs("01:02:03")).toBe(3723000);
     expect(parsePsCpuTimeMs("1-00:02:03")).toBe(86523000);
 
-    // 14. Aggregate output budget caps combined `output` + `value` + `receipts` bytes!
+    // 14. Aggregate output budget strictly caps combined `output` + `value` + `receipts` bytes to configured limit!
     const receiptBudgetHarness = await buildHarness(undefined, {
       maxOutputBytes: 420,
     });
@@ -1378,9 +1498,46 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(manyReceiptsTurn.outputTruncated).toBe(true);
     const totalSerializedBytes =
       Buffer.byteLength(manyReceiptsTurn.output, "utf8") +
-      Buffer.byteLength(JSON.stringify(manyReceiptsTurn.value ?? null), "utf8") +
+      (manyReceiptsTurn.value === undefined
+        ? 0
+        : Buffer.byteLength(JSON.stringify(manyReceiptsTurn.value), "utf8")) +
       Buffer.byteLength(JSON.stringify(manyReceiptsTurn.receipts), "utf8");
-    expect(totalSerializedBytes).toBeLessThanOrEqual(700);
+    expect(totalSerializedBytes).toBeLessThanOrEqual(420);
+
+    // 15. Tight configured cap (64 bytes, smaller than a single receipt!) holds on BOTH normal AND interrupted exits!
+    const tinyCapHarness = await buildHarness(undefined, {
+      maxOutputBytes: 64,
+    });
+    const tinyOkTurn = await tinyCapHarness.host.eval(`
+      await browser.pages();
+      return "ok";
+    `);
+    expect(tinyOkTurn.ok).toBe(true);
+    expect(tinyOkTurn.outputTruncated).toBe(true);
+    expect(tinyOkTurn.receipts).toHaveLength(0);
+    const tinyOkBytes =
+      Buffer.byteLength(tinyOkTurn.output, "utf8") +
+      (tinyOkTurn.value === undefined
+        ? 0
+        : Buffer.byteLength(JSON.stringify(tinyOkTurn.value), "utf8")) +
+      Buffer.byteLength(JSON.stringify(tinyOkTurn.receipts), "utf8");
+    expect(tinyOkBytes).toBeLessThanOrEqual(64);
+
+    const tinyInterruptedTurn = await tinyCapHarness.host.eval(
+      `
+      await browser.pages();
+      await new Promise(() => {});
+    `,
+      { wallTimeoutMs: 150 },
+    );
+    expect(tinyInterruptedTurn.ok).toBe(false);
+    expect(tinyInterruptedTurn.error?.code).toBe("turn_timeout");
+    expect(tinyInterruptedTurn.outputTruncated).toBe(true);
+    expect(tinyInterruptedTurn.receipts).toHaveLength(0);
+    const tinyInterruptedBytes =
+      Buffer.byteLength(tinyInterruptedTurn.output, "utf8") +
+      Buffer.byteLength(JSON.stringify(tinyInterruptedTurn.receipts), "utf8");
+    expect(tinyInterruptedBytes).toBeLessThanOrEqual(64);
   });
 
   it("unconditionally blocks cross-origin frame.evaluate, revalidates live document on delivery, and sanitizes errors/receipts", async () => {
@@ -1506,6 +1663,101 @@ describe("Milestone 0 trust-contract harness", () => {
       },
     );
     expect(clientBDispatchedDuringCeremony).toBe(false);
+
+    // Already-dispatched mutation that does NOT stop immediately upon abort MUST be drained
+    // to settlement BEFORE `runExclusiveCeremony` begins secret work!
+    let slowMutationEntered!: () => void;
+    const slowMutationEnteredPromise = new Promise<void>((r) => {
+      slowMutationEntered = r;
+    });
+    let slowMutationSawAbort = false;
+    let slowMutationFinishedAt = 0;
+    let ceremonyWorkStartedAt = 0;
+    const sessSlow = await authority.open(clientB, async () => ({
+      targetId: "slow-mut-target",
+      invoke: async (name, _args, signal) => {
+        if (name === "operate_type") {
+          slowMutationEntered();
+          // Intentionally ignore the abort signal for 90ms to simulate an already-dispatched
+          // driver mutation finishing its current browser operation before settling.
+          await new Promise((r) => setTimeout(r, 90));
+          slowMutationSawAbort = signal.aborted;
+          slowMutationFinishedAt = performance.now();
+          return { typed: true };
+        }
+        return {};
+      },
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+
+    const slowMutationPromise = authority.invoke(
+      clientB,
+      sessSlow,
+      "req_slow_mut",
+      "operate_type",
+      {},
+    );
+    await slowMutationEnteredPromise;
+    await authority.runExclusiveCeremony(
+      {
+        principal: clientA,
+        sessionId: sessA,
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        kind: "payment",
+      },
+      async () => {
+        ceremonyWorkStartedAt = performance.now();
+      },
+    );
+    await expect(slowMutationPromise).rejects.toThrow(/ceremony/);
+    expect(slowMutationSawAbort).toBe(true);
+    expect(slowMutationFinishedAt).toBeGreaterThan(0);
+    expect(ceremonyWorkStartedAt).toBeGreaterThanOrEqual(slowMutationFinishedAt);
+
+    // A wedged dispatched mutation that never settles fails the ceremony CLOSED before any secret work!
+    let releaseWedged!: () => void;
+    const wedgedGate = new Promise<void>((r) => {
+      releaseWedged = r;
+    });
+    let wedgedEntered!: () => void;
+    const wedgedEnteredPromise = new Promise<void>((r) => {
+      wedgedEntered = r;
+    });
+    const sessWedged = await authority.open(clientB, async () => ({
+      targetId: "wedged-mut-target",
+      invoke: async () => {
+        wedgedEntered();
+        await wedgedGate;
+        return {};
+      },
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const wedgedMutation = authority.invoke(clientB, sessWedged, "req_wedged", "operate_click", {});
+    await wedgedEnteredPromise;
+    let ceremonyRanDespiteWedge = false;
+    await expect(
+      authority.runExclusiveCeremony(
+        {
+          principal: clientA,
+          sessionId: sessA,
+          contextId: driver.contextId,
+          pageId: driver.pageId,
+          docGen: driver.docGen,
+          kind: "payment",
+        },
+        async () => {
+          ceremonyRanDespiteWedge = true;
+        },
+        { mutationDrainTimeoutMs: 60 },
+      ),
+    ).rejects.toThrow(/did not settle/);
+    expect(ceremonyRanDespiteWedge).toBe(false);
+    releaseWedged();
+    await expect(wedgedMutation).rejects.toThrow(/ceremony/);
 
     // Overlapping read started BEFORE a ceremony and finishing AFTER the ceremony releases
     // MUST fail delivery via `ceremonyEpoch` check!

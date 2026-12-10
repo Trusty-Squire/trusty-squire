@@ -81,6 +81,23 @@ interface Actor {
   closePromise?: Promise<boolean>;
 }
 
+const READ_ONLY_OPERATOR_COMMANDS = new Set([
+  "operate_observe",
+  "operate_screenshot",
+  "operate_network",
+  "operate_fetch_text",
+  "operate_share",
+  "operate_download",
+]);
+
+interface InFlightCommand {
+  principal: BrokerPrincipal;
+  sessionId: string;
+  abort: AbortController;
+  isMutation: boolean;
+  settled: Promise<void>;
+}
+
 /** This object lives only in the broker. No Page, Browser or CDP handle crosses
  * the transport. A principal is established by connection setup, which takes
  * no credential and names no account. A session is named by a plain session id
@@ -91,11 +108,7 @@ export class BrokerAuthority {
   private readonly admissions = new Map<string, Admission>();
   private readonly pendingGraceCloses = new Set<string>();
   private readonly sessionBindings = new Map<string, Map<OpaquePageId, HandleBinding>>();
-  private readonly inFlightCommands = new Set<{
-    principal: BrokerPrincipal;
-    sessionId: string;
-    abort: AbortController;
-  }>();
+  private readonly inFlightCommands = new Set<InFlightCommand>();
   readonly ceremonyGate: CeremonyGate;
   readonly ceremonyJournal?: CeremonyJournal;
   readonly limits: SessionResourceLimits;
@@ -199,14 +212,18 @@ export class BrokerAuthority {
 
   /** Run a login/payment/OTP ceremony under an exclusive broker-wide lease.
    * Immediately fences and aborts ALL queued or in-flight non-ceremony commands
-   * (including commands from the same client) so nothing races with the ceremony. */
+   * (including commands from the same client), then drains any already-dispatched
+   * browser mutations to settlement before starting secret work. */
   async runExclusiveCeremony<T>(
     request: CeremonyLeaseRequest,
     work: (lease: CeremonyLease) => Promise<T>,
+    options?: { mutationDrainTimeoutMs?: number },
   ): Promise<T> {
     this.resolve(request.principal, request.sessionId);
+    const drainTimeoutMs = options?.mutationDrainTimeoutMs ?? 5_000;
     return await this.ceremonyGate.runExclusive(request, async (lease) => {
-      for (const entry of this.inFlightCommands) {
+      const snapshot = [...this.inFlightCommands];
+      for (const entry of snapshot) {
         if (!entry.abort.signal.aborted) {
           entry.abort.abort(
             new BrokerRefusal(
@@ -214,6 +231,29 @@ export class BrokerAuthority {
               `Command fenced by exclusive ${lease.kind} ceremony`,
             ),
           );
+        }
+      }
+      const mutationDrains = snapshot
+        .filter((entry) => entry.isMutation)
+        .map((entry) => entry.settled);
+      if (mutationDrains.length > 0) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        try {
+          await Promise.race([
+            Promise.all(mutationDrains),
+            new Promise<never>((_resolve, reject) => {
+              timer = setTimeout(() => {
+                reject(
+                  new BrokerRefusal(
+                    "ceremony_drain_timeout",
+                    `Dispatched browser mutation did not settle within ${drainTimeoutMs}ms before ${lease.kind} ceremony`,
+                  ),
+                );
+              }, drainTimeoutMs);
+            }),
+          ]);
+        } finally {
+          if (timer !== null) clearTimeout(timer);
         }
       }
       return await work(lease);
@@ -241,7 +281,18 @@ export class BrokerAuthority {
     }
     const epochBefore = this.ceremonyGate.ceremonyEpoch;
     const ceremonyFence = new AbortController();
-    const flightEntry = { principal: { ...principal }, sessionId, abort: ceremonyFence };
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((r) => {
+      resolveSettled = r;
+    });
+    const isMutation = options?.serialize !== false;
+    const flightEntry: InFlightCommand = {
+      principal: { ...principal },
+      sessionId,
+      abort: ceremonyFence,
+      isMutation,
+      settled,
+    };
     this.inFlightCommands.add(flightEntry);
     const composed = composeOperatorSignals([
       actor.abort.signal,
@@ -265,10 +316,11 @@ export class BrokerAuthority {
       return result;
     };
 
-    if (options?.serialize === false) {
+    if (!isMutation) {
       return run().finally(() => {
         this.inFlightCommands.delete(flightEntry);
         composed.dispose();
+        resolveSettled();
       });
     }
 
@@ -284,6 +336,7 @@ export class BrokerAuthority {
         this.inFlightCommands.delete(flightEntry);
         actor.pending -= 1;
         composed.dispose();
+        resolveSettled();
       });
     return resultPromise;
   }
@@ -396,7 +449,17 @@ export class BrokerAuthority {
     const epochBefore = this.ceremonyGate.ceremonyEpoch;
     const invocationLease = actor.abort;
     const ceremonyFence = new AbortController();
-    const flightEntry = { principal: { ...principal }, sessionId, abort: ceremonyFence };
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((r) => {
+      resolveSettled = r;
+    });
+    const flightEntry: InFlightCommand = {
+      principal: { ...principal },
+      sessionId,
+      abort: ceremonyFence,
+      isMutation: !READ_ONLY_OPERATOR_COMMANDS.has(name),
+      settled,
+    };
     this.inFlightCommands.add(flightEntry);
     const composed = composeOperatorSignals([
       invocationLease.signal,
@@ -460,6 +523,7 @@ export class BrokerAuthority {
         this.inFlightCommands.delete(flightEntry);
         actor.pending -= 1;
         composed.dispose();
+        resolveSettled();
       });
     return result;
   }

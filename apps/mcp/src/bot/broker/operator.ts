@@ -341,12 +341,20 @@ export class OperatorBroker implements BrokerTransportPort {
     requestId: string,
     requestSignal?: AbortSignal,
   ): Promise<unknown> {
-    if (method === "open") return await this.open(principal, params, requestId, requestSignal);
-    if (method === "command")
-      return await this.command(principal, params, requestId, requestSignal);
-    if (method === "close") return await this.closeSession(principal, params, requestId);
-    if (method === "rpc") return await this.rpc(principal, params, requestId, requestSignal);
-    throw new BrokerRefusal("unknown_method", "Unknown broker method");
+    const dispatch = async (signal?: AbortSignal): Promise<unknown> => {
+      if (method === "open") return await this.open(principal, params, requestId, signal);
+      if (method === "command") return await this.command(principal, params, requestId, signal);
+      if (method === "close") return await this.closeSession(principal, params, requestId);
+      if (method === "rpc") return await this.rpc(principal, params, requestId, signal);
+      throw new BrokerRefusal("unknown_method", "Unknown broker method");
+    };
+    if (
+      requestSignal === undefined &&
+      (method === "open" || method === "command" || method === "rpc")
+    ) {
+      return await this.withRegisteredRequest(principal, requestId, (signal) => dispatch(signal));
+    }
+    return await dispatch(requestSignal);
   }
 
   /** rpc: versioned broker RPC routed to a session's `ReplBrokerBridge`. */
@@ -414,6 +422,11 @@ export class OperatorBroker implements BrokerTransportPort {
     if (active === undefined) return false;
     active.controller.abort(new BrokerRefusal("cancelled", "Caller cancelled the request"));
     return true;
+  }
+
+  /** TransportPort abort hook forwarding wire `abort` frames directly to `cancel`. */
+  abort(principal: BrokerPrincipal, requestId: string): boolean {
+    return this.cancel(principal, requestId);
   }
 
   /** open: start one operator session on the shared browser. */

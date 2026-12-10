@@ -241,12 +241,26 @@ export function truncateUtf8(
   input: string,
   maxBytes: number,
 ): { text: string; truncated: boolean } {
+  const limit = Math.max(0, Math.floor(maxBytes));
   const buf = Buffer.from(input, "utf8");
-  if (buf.byteLength <= maxBytes) return { text: input, truncated: false };
+  if (buf.byteLength <= limit) return { text: input, truncated: false };
+  if (limit === 0) return { text: "", truncated: true };
   const suffix = "...[truncated]";
-  const budget = Math.max(0, maxBytes - Buffer.byteLength(suffix, "utf8"));
+  const suffixBytes = Buffer.byteLength(suffix, "utf8");
+  if (limit <= suffixBytes) {
+    let slice = buf.subarray(0, limit).toString("utf8");
+    while (slice.length > 0 && Buffer.byteLength(slice, "utf8") > limit) {
+      slice = slice.slice(0, -1);
+    }
+    return { text: slice, truncated: true };
+  }
+  const budget = limit - suffixBytes;
+  let prefix = buf.subarray(0, budget).toString("utf8");
+  while (prefix.length > 0 && Buffer.byteLength(prefix, "utf8") > budget) {
+    prefix = prefix.slice(0, -1);
+  }
   return {
-    text: buf.subarray(0, budget).toString("utf8") + suffix,
+    text: prefix + suffix,
     truncated: true,
   };
 }

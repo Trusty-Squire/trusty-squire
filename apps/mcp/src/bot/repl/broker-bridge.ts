@@ -1825,15 +1825,49 @@ export class ReplBrokerBridge {
               receiptDispatchCount = consumed.record.dispatchCount;
               this.inFlightApprovals.set(parsed.approvalId, "vault.pay");
 
-              try {
-                if (this.driver.submitPayment !== undefined) {
-                  await this.driver.submitPayment(handle, pinnedSubmit, {
-                    approvalId: parsed.approvalId,
-                    submitIntentId: parsed.submitIntentId,
-                  });
-                } else {
-                  await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
+              let onSubmitAbort: (() => void) | undefined;
+              const abortWhileSubmitting = new Promise<never>((_resolve, reject) => {
+                onSubmitAbort = () => {
+                  this.disconnectedApprovals.add(parsed.approvalId);
+                  this.journal!.markWorkerDisconnected(
+                    parsed.approvalId,
+                    "worker_disconnected_post_submit",
+                  );
+                  reject(
+                    new BrokerRefusal(
+                      "outcome_unknown",
+                      `Worker disconnected after submit dispatch for ${parsed.approvalId}`,
+                    ),
+                  );
+                };
+                if (callSignal.aborted) {
+                  onSubmitAbort();
+                  return;
                 }
+                callSignal.addEventListener("abort", onSubmitAbort, { once: true });
+              });
+
+              const submitPromise = (
+                this.driver.submitPayment !== undefined
+                  ? this.driver.submitPayment(handle, pinnedSubmit, {
+                      approvalId: parsed.approvalId,
+                      submitIntentId: parsed.submitIntentId,
+                    })
+                  : this.driver.click({ ...pinnedSubmit, method: "click" }, handle)
+              ).then(
+                () => undefined,
+                (err: unknown) => {
+                  if (callSignal.aborted || this.disconnectedApprovals.has(parsed.approvalId)) {
+                    return undefined;
+                  }
+                  throw err;
+                },
+              );
+              // Prevent unhandled rejection if abort wins the race and submit fails later.
+              void submitPromise.catch(() => undefined);
+
+              try {
+                await Promise.race([submitPromise, abortWhileSubmitting]);
               } catch (submitError) {
                 this.inFlightApprovals.delete(parsed.approvalId);
                 this.journal!.markWorkerDisconnected(
@@ -1845,6 +1879,10 @@ export class ReplBrokerBridge {
                   "outcome_unknown",
                   `Payment submit interrupted after WAL commit for ${parsed.approvalId}`,
                 );
+              } finally {
+                if (onSubmitAbort !== undefined) {
+                  callSignal.removeEventListener("abort", onSubmitAbort);
+                }
               }
 
               this.inFlightApprovals.delete(parsed.approvalId);

@@ -48,9 +48,11 @@ export interface ReplWorkerHostOptions {
   ) => Promise<RpcDispatchResult>;
   /**
    * Invoked when the worker dies, times out, or violates protocol.
-   * May return durable WAL `outcome_unknown` receipts for interrupted submits.
+   * May return (sync or async) durable WAL `outcome_unknown` receipts for interrupted submits.
    */
-  onDisconnect?: (reason: string) => BrokerCallReceipt[] | void;
+  onDisconnect?: (
+    reason: string,
+  ) => BrokerCallReceipt[] | void | Promise<BrokerCallReceipt[] | void>;
   limits?: Partial<ReplResourceLimits>;
   /** Override worker entry script path (defaults to sibling worker-entry.js/.ts). */
   workerEntryPath?: string;
@@ -62,7 +64,9 @@ interface ActiveTurn {
   readonly turnId: string;
   timer: ReturnType<typeof setTimeout> | null;
   cpuPoll: ReturnType<typeof setInterval> | null;
-  readonly receipts: BrokerCallReceipt[];
+  receipts: BrokerCallReceipt[];
+  receiptsTruncated: boolean;
+  settling: boolean;
   settled: boolean;
   resolve: (result: ReplTurnResult) => void;
 }
@@ -362,15 +366,50 @@ function readProcessCpuMs(pid: number): number | null {
 }
 
 /**
- * Enforce an aggregate byte cap across `output`, `value`, AND `receipts`
- * combined so huge receipt bursts cannot bypass `maxOutputBytes`.
+ * Fit a list of receipts strictly inside `maxReceiptBytes` (UTF-8 serialized JSON bytes).
+ * Preserves critical `outcome_unknown` / `aborted` receipts ahead of ordinary `ok` receipts,
+ * and drops even the last receipt when a single receipt exceeds the configured cap.
+ */
+function fitReceiptsToBudget(
+  inputReceipts: readonly BrokerCallReceipt[],
+  maxReceiptBytes: number,
+): { receipts: BrokerCallReceipt[]; truncated: boolean; bytes: number } {
+  const cap = Math.max(2, Math.floor(maxReceiptBytes));
+  let receipts = [...inputReceipts];
+  let receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
+  if (receiptsBytes <= cap) {
+    return { receipts, truncated: false, bytes: receiptsBytes };
+  }
+  // Compact verbose message fields first while keeping status/code/approvalId/dispatchCount.
+  receipts = receipts.map((r) => {
+    if (r.message !== undefined && r.message.length > 48) {
+      const clipped = truncateUtf8(r.message, 48);
+      return { ...r, message: clipped.text, outputTruncated: true };
+    }
+    return r;
+  });
+  receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
+  while (receipts.length > 0 && receiptsBytes > cap) {
+    // Drop oldest non-critical receipt first so outcome_unknown / aborted receipts survive longest.
+    const dropIdx = receipts.findIndex(
+      (r) => r.status !== "outcome_unknown" && r.status !== "aborted",
+    );
+    receipts.splice(dropIdx >= 0 ? dropIdx : 0, 1);
+    receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
+  }
+  return { receipts, truncated: true, bytes: receiptsBytes };
+}
+
+/**
+ * Enforce an exact aggregate byte cap across `output`, `value`, AND `receipts`
+ * combined on EVERY turn exit path so serialized bytes never exceed `maxBytes`.
  */
 function applyAggregateOutputBudget(
   input: {
     output: string;
     value: unknown;
     hasValue: boolean;
-    receipts: BrokerCallReceipt[];
+    receipts: readonly BrokerCallReceipt[];
     alreadyTruncated: boolean;
   },
   maxBytes: number,
@@ -380,48 +419,48 @@ function applyAggregateOutputBudget(
   receipts: BrokerCallReceipt[];
   outputTruncated: boolean;
 } {
+  const cap = Math.max(2, Math.floor(maxBytes));
   let truncated = input.alreadyTruncated;
 
-  // 1. Fit receipts first (preserving critical outcome_unknown / aborted receipts),
-  // compacting verbose messages or dropping oldest ok receipts if receipts alone exceed budget.
-  let receipts = [...input.receipts];
-  let receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
-  const receiptCap = Math.max(256, Math.floor(maxBytes * 0.75));
-  if (receiptsBytes > receiptCap) {
-    truncated = true;
-    // Strip verbose message text on receipts if needed, keeping status/code/approval/dispatchCount.
-    receipts = receipts.map((r) => {
-      if (r.message !== undefined && r.message.length > 64) {
-        const clipped = truncateUtf8(r.message, 64);
-        return { ...r, message: clipped.text, outputTruncated: true };
-      }
-      return r;
-    });
-    receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
-    while (receipts.length > 1 && receiptsBytes > receiptCap) {
-      // Drop the oldest non-critical receipt first so outcome_unknown/aborted receipts survive.
-      const dropIdx = receipts.findIndex(
-        (r) => r.status !== "outcome_unknown" && r.status !== "aborted",
-      );
-      receipts.splice(dropIdx >= 0 ? dropIdx : 0, 1);
-      receiptsBytes = Buffer.byteLength(JSON.stringify(receipts), "utf8");
-    }
-  }
+  // 1. Fit receipts strictly inside budget (reserving room for return value / output when present,
+  // and dropping even the last receipt when a single receipt exceeds the cap).
+  const hasPayload = input.output.length > 0 || (input.hasValue && input.value !== undefined);
+  const receiptCap = hasPayload ? Math.max(2, Math.floor(cap * 0.65)) : cap;
+  const fittedReceipts = fitReceiptsToBudget(input.receipts, receiptCap);
+  if (fittedReceipts.truncated) truncated = true;
+  const receipts = fittedReceipts.receipts;
+  const receiptsBytes = fittedReceipts.bytes;
 
-  // 2. Fit `output` into the remaining budget after receipts.
-  const remainingAfterReceipts = Math.max(0, maxBytes - receiptsBytes);
+  // 2. Fit `output` strictly inside the remaining budget after receipts.
+  const remainingAfterReceipts = Math.max(0, cap - receiptsBytes);
   const boundedOutput = truncateUtf8(input.output, remainingAfterReceipts);
   if (boundedOutput.truncated) truncated = true;
   const outputBytes = Buffer.byteLength(boundedOutput.text, "utf8");
 
-  // 3. Fit `value` into the remaining budget after receipts + output.
+  // 3. Fit `value` strictly inside the remaining budget after receipts + output.
   let finalValue = input.value;
   if (input.hasValue && finalValue !== undefined) {
-    const remainingForValue = Math.max(32, maxBytes - receiptsBytes - outputBytes);
+    const remainingForValue = Math.max(0, cap - receiptsBytes - outputBytes);
     const serialized = JSON.stringify(finalValue);
     if (serialized !== undefined && Buffer.byteLength(serialized, "utf8") > remainingForValue) {
-      finalValue = truncateUtf8(serialized, remainingForValue).text;
       truncated = true;
+      if (remainingForValue < 2) {
+        finalValue = undefined;
+      } else {
+        let candidateBudget = Math.max(0, remainingForValue - 2);
+        let candidate = truncateUtf8(serialized, candidateBudget).text;
+        while (
+          candidate.length > 0 &&
+          Buffer.byteLength(JSON.stringify(candidate), "utf8") > remainingForValue
+        ) {
+          candidateBudget = Math.max(0, candidateBudget - 4);
+          candidate = truncateUtf8(serialized, candidateBudget).text;
+        }
+        finalValue =
+          Buffer.byteLength(JSON.stringify(candidate), "utf8") <= remainingForValue
+            ? candidate
+            : undefined;
+      }
     }
   }
 
@@ -443,7 +482,10 @@ export class ReplWorkerHost {
     method: BrokerRpcMethod,
     params: Record<string, unknown>,
   ) => Promise<RpcDispatchResult>;
-  private readonly onDisconnectFn: (reason: string) => BrokerCallReceipt[] | void;
+  private readonly onDisconnectFn: (
+    reason: string,
+  ) => BrokerCallReceipt[] | void | Promise<BrokerCallReceipt[] | void>;
+  private readonly disconnectedChildren = new WeakMap<ChildProcess, Promise<BrokerCallReceipt[]>>();
   private readonly workerEntryPath: string | undefined;
   private readonly sandboxDetector: () => OsSandboxKind | null;
   private readonly privateEntryDirs = new Set<string>();
@@ -706,6 +748,9 @@ export class ReplWorkerHost {
       const dispatched = await this.dispatchRpcFn(callId, method, params);
       if (this.activeTurn === turn && !turn.settled) {
         turn.receipts.push(dispatched.receipt);
+        const bounded = fitReceiptsToBudget(turn.receipts, this.limits.maxOutputBytes);
+        turn.receipts = bounded.receipts;
+        if (bounded.truncated) turn.receiptsTruncated = true;
       }
       if (this.child !== child || child.killed || child.exitCode !== null) return;
       if (this.activeTurn !== turn || turn.settled) return;
@@ -750,7 +795,7 @@ export class ReplWorkerHost {
     receipts: Array<Record<string, unknown>>;
   }): void {
     const turn = this.activeTurn;
-    if (turn === null || turn.turnId !== msg.turnId || turn.settled) return;
+    if (turn === null || turn.turnId !== msg.turnId || turn.settled || turn.settling) return;
     turn.settled = true;
     this.clearTurnTimers(turn);
     this.activeTurn = null;
@@ -762,14 +807,14 @@ export class ReplWorkerHost {
         value: msg.value,
         hasValue: msg.ok,
         receipts: turn.receipts,
-        alreadyTruncated: msg.outputTruncated,
+        alreadyTruncated: msg.outputTruncated || turn.receiptsTruncated,
       },
       this.limits.maxOutputBytes,
     );
 
     turn.resolve({
       ok: msg.ok,
-      ...(msg.ok ? { value: budgeted.value } : {}),
+      ...(msg.ok && budgeted.value !== undefined ? { value: budgeted.value } : {}),
       ...(msg.error !== undefined ? { error: msg.error } : {}),
       output: budgeted.output,
       outputTruncated: budgeted.outputTruncated,
@@ -777,19 +822,55 @@ export class ReplWorkerHost {
     });
   }
 
+  private notifyDisconnectForChild(
+    child: ChildProcess | null,
+    reason: string,
+  ): Promise<BrokerCallReceipt[]> {
+    if (child !== null) {
+      const existing = this.disconnectedChildren.get(child);
+      if (existing !== undefined) return existing;
+    }
+    let promise: Promise<BrokerCallReceipt[]>;
+    try {
+      const result = this.onDisconnectFn(reason);
+      promise = Promise.resolve(result).then(
+        (receipts) => (Array.isArray(receipts) ? receipts : []),
+        () => [] as BrokerCallReceipt[],
+      );
+    } catch {
+      promise = Promise.resolve([]);
+    }
+    if (child !== null) {
+      this.disconnectedChildren.set(child, promise);
+    }
+    return promise;
+  }
+
   private settleInterruptedTurn(
+    turn: ActiveTurn,
     code: string,
     message: string,
     disconnectReceipts: BrokerCallReceipt[] | void,
   ): void {
-    const turn = this.activeTurn;
-    if (turn === null || turn.settled) return;
+    if (turn.settled) return;
     turn.settled = true;
     this.clearTurnTimers(turn);
-    this.activeTurn = null;
+    if (this.activeTurn === turn) {
+      this.activeTurn = null;
+    }
     this.turnReserved = false;
     const mergedReceipts = this.mergeReceipts(turn.receipts, disconnectReceipts);
     const hasUnknown = mergedReceipts.some((r) => r.status === "outcome_unknown");
+    const budgeted = applyAggregateOutputBudget(
+      {
+        output: "",
+        value: undefined,
+        hasValue: false,
+        receipts: mergedReceipts,
+        alreadyTruncated: turn.receiptsTruncated,
+      },
+      this.limits.maxOutputBytes,
+    );
     turn.resolve({
       ok: false,
       error: hasUnknown
@@ -798,10 +879,26 @@ export class ReplWorkerHost {
             message: `${message}; durable WAL recorded outcome_unknown (reconciliation required)`,
           }
         : { code, message },
-      output: "",
-      outputTruncated: false,
-      receipts: mergedReceipts,
+      output: budgeted.output,
+      outputTruncated: budgeted.outputTruncated,
+      receipts: budgeted.receipts,
       workerRespawned: true,
+    });
+  }
+
+  private beginInterruptedSettlement(
+    child: ChildProcess | null,
+    code: string,
+    message: string,
+    disconnectReason: string,
+  ): void {
+    const disconnectPromise = this.notifyDisconnectForChild(child, disconnectReason);
+    const turn = this.activeTurn;
+    if (turn === null || turn.settled || turn.settling) return;
+    turn.settling = true;
+    this.clearTurnTimers(turn);
+    void disconnectPromise.then((disconnectReceipts) => {
+      this.settleInterruptedTurn(turn, code, message, disconnectReceipts);
     });
   }
 
@@ -811,8 +908,7 @@ export class ReplWorkerHost {
       this.readyPromise = null;
       this.reportedWorkerPid = null;
     }
-    const disconnectReceipts = this.onDisconnectFn(`${code}: ${message}`);
-    this.settleInterruptedTurn(code, message, disconnectReceipts);
+    this.beginInterruptedSettlement(child, code, message, `${code}: ${message}`);
   }
 
   private terminateWorker(code: string, message: string, child: ChildProcess): void {
@@ -821,31 +917,20 @@ export class ReplWorkerHost {
       this.readyPromise = null;
       this.reportedWorkerPid = null;
     }
+    // Kick off disconnect fencing (e.g. wire abort) before SIGKILL so in-flight broker RPCs cancel promptly.
+    this.beginInterruptedSettlement(child, code, message, `${code}: ${message}`);
     try {
       child.kill("SIGKILL");
     } catch {
       // Already exited.
     }
-    const disconnectReceipts = this.onDisconnectFn(`${code}: ${message}`);
-    this.settleInterruptedTurn(code, message, disconnectReceipts);
   }
 
   /** Force-kill the running worker child (e.g., to simulate post-submit crash/disconnect). */
   killWorker(signal: NodeJS.Signals = "SIGKILL"): void {
     const child = this.child;
     if (child === null) return;
-    const disconnectReceipts = this.onDisconnectFn(`worker_killed_${signal}`);
-    if (this.activeTurn !== null && !this.activeTurn.settled) {
-      for (const r of disconnectReceipts ?? []) {
-        if (
-          !this.activeTurn.receipts.some(
-            (existing) => existing.approvalId === r.approvalId && existing.status === r.status,
-          )
-        ) {
-          this.activeTurn.receipts.push(r);
-        }
-      }
-    }
+    void this.notifyDisconnectForChild(child, `worker_killed_${signal}`);
     try {
       child.kill(signal);
     } catch {
@@ -921,6 +1006,8 @@ export class ReplWorkerHost {
         timer: null,
         cpuPoll: null,
         receipts: [],
+        receiptsTruncated: false,
+        settling: false,
         settled: false,
         resolve,
       };
@@ -977,9 +1064,17 @@ export class ReplWorkerHost {
     this.child = null;
     this.readyPromise = null;
     this.reportedWorkerPid = null;
-    if (this.activeTurn !== null && !this.activeTurn.settled) {
-      const disconnectReceipts = this.onDisconnectFn("host_closed");
-      this.settleInterruptedTurn("host_closed", "REPL worker host closed", disconnectReceipts);
+    const turn = this.activeTurn;
+    if (turn !== null && !turn.settled && !turn.settling) {
+      turn.settling = true;
+      this.clearTurnTimers(turn);
+      const disconnectReceipts = await this.notifyDisconnectForChild(child, "host_closed");
+      this.settleInterruptedTurn(
+        turn,
+        "host_closed",
+        "REPL worker host closed",
+        disconnectReceipts,
+      );
     }
     if (child !== null && child.exitCode === null && !child.killed) {
       try {
@@ -1009,27 +1104,79 @@ export class ReplWorkerHost {
 /**
  * First-class helper connecting an OS-confined `ReplWorkerHost` directly to a
  * live `BrokerClient` over the broker's versioned `"rpc"` wire method.
+ *
+ * Tracks each in-flight worker call by its wire request ID (`repl:<sessionId>:<callId>`).
+ * When the worker dies or times out, automatically sends wire `abort` frames to fence
+ * every in-flight broker RPC and collects the broker's durable WAL `outcome_unknown`
+ * receipts so the interrupted caller receives them directly.
  */
 export function createWireReplWorkerHost(
   client: BrokerClient,
   sessionId: string,
   options?: Omit<ReplWorkerHostOptions, "bridge" | "dispatchRpc">,
 ): ReplWorkerHost {
+  const inFlightWireCalls = new Map<
+    string,
+    { wireRequestId: string; settledReply: Promise<BrokerRpcResponse | null> }
+  >();
+  const callerOnDisconnect = options?.onDisconnect;
+
   return new ReplWorkerHost({
     ...options,
-    dispatchRpc: async (_callId, method, params) => {
-      const reply = (await client.call("rpc", {
-        rpcVersion: 1,
-        sessionId,
-        method,
-        params,
-      })) as BrokerRpcResponse;
-      return {
-        ok: reply.ok,
-        ...(reply.ok ? { result: reply.result } : {}),
-        ...(reply.error !== undefined ? { error: reply.error } : {}),
-        receipt: reply.receipt,
-      };
+    dispatchRpc: async (callId, method, params) => {
+      const wireRequestId = `repl:${sessionId}:${callId}`;
+      const rawPromise = client.call(
+        "rpc",
+        {
+          rpcVersion: 1,
+          sessionId,
+          method,
+          params,
+        },
+        wireRequestId,
+      ) as Promise<BrokerRpcResponse>;
+      const settledReply = rawPromise.catch(() => null);
+      inFlightWireCalls.set(callId, { wireRequestId, settledReply });
+      try {
+        const reply = await rawPromise;
+        return {
+          ok: reply.ok,
+          ...(reply.ok ? { result: reply.result } : {}),
+          ...(reply.error !== undefined ? { error: reply.error } : {}),
+          receipt: reply.receipt,
+        };
+      } finally {
+        inFlightWireCalls.delete(callId);
+      }
+    },
+    onDisconnect: async (reason) => {
+      const active = [...inFlightWireCalls.values()];
+      // Fence every in-flight broker RPC on the wire immediately so post-commit
+      // payment submits transition to durable WAL `outcome_unknown` and reply.
+      await Promise.all(active.map((entry) => client.abort(entry.wireRequestId)));
+      const collected: BrokerCallReceipt[] = [];
+      if (active.length > 0) {
+        let timer: ReturnType<typeof setTimeout> | null = null;
+        const replies = await Promise.race([
+          Promise.all(active.map((entry) => entry.settledReply)),
+          new Promise<Array<BrokerRpcResponse | null>>((resolve) => {
+            timer = setTimeout(() => resolve([]), 2_000);
+          }),
+        ]);
+        if (timer !== null) clearTimeout(timer);
+        for (const reply of replies) {
+          if (reply !== null && reply.receipt !== undefined) {
+            collected.push(reply.receipt);
+          }
+        }
+      }
+      if (callerOnDisconnect !== undefined) {
+        const extra = await Promise.resolve(callerOnDisconnect(reason)).catch(() => undefined);
+        if (Array.isArray(extra)) {
+          collected.push(...extra);
+        }
+      }
+      return collected;
     },
   });
 }
