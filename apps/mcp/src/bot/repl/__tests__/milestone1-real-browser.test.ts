@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { constants, createHash, generateKeyPairSync, publicEncrypt } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, type RequestListener, type Server } from "node:http";
@@ -29,7 +29,8 @@ const SYNTHETIC_LOGIN_USER = "alex@m1.example";
 const SYNTHETIC_LOGIN_PASS = "SuperSecretLogin!2026";
 const SYNTHETIC_PAN = "4111111111114242";
 const SYNTHETIC_CVV = "739";
-const DIST_BIN = fileURLToPath(new URL("../../../../dist/bin.js", import.meta.url));
+const MCP_PKG_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
+const DIST_BIN = join(MCP_PKG_ROOT, "dist", "bin.js");
 
 function resolveLocalChromiumExecutable(): string | undefined {
   try {
@@ -400,6 +401,10 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
   const tempDirs: string[] = [];
 
   beforeAll(async () => {
+    execFileSync("pnpm", ["build"], { cwd: MCP_PKG_ROOT, stdio: "pipe" });
+    if (!existsSync(DIST_BIN)) {
+      throw new Error(`build did not produce ${DIST_BIN}`);
+    }
     if (CHROMIUM_EXECUTABLE !== undefined) {
       sharedBrowser = await chromium.launch({
         headless: true,
@@ -407,7 +412,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         args: ["--no-sandbox"],
       });
     }
-  });
+  }, 120_000);
 
   afterEach(async () => {
     while (cleanups.length > 0) {

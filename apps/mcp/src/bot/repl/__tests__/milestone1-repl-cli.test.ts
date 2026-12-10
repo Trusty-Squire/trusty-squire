@@ -1,12 +1,12 @@
-import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { execFileSync, spawn } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
-import { afterEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiCallError, type ApiClient } from "../../../api-client.js";
 import { buildServer } from "../../../server.js";
 import type { SessionGuard } from "../../../session-guard.js";
@@ -39,7 +39,8 @@ import { createWireReplWorkerHost, type ReplVaultProvider, type ReplWorkerHost }
 const SYNTHETIC_SECRET = "sk-live-super-secret-value-998877";
 const SYNTHETIC_PAN = "4111111111114242";
 const SYNTHETIC_CVV = "739";
-const DIST_BIN = fileURLToPath(new URL("../../../../dist/bin.js", import.meta.url));
+const MCP_PKG_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
+const DIST_BIN = join(MCP_PKG_ROOT, "dist", "bin.js");
 
 function makeGuard(accountId = "acct_m1"): SessionGuard {
   return {
@@ -282,6 +283,13 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
   const cleanups: Array<() => Promise<void>> = [];
   const tempDirs: string[] = [];
   const hosts: ReplWorkerHost[] = [];
+
+  beforeAll(() => {
+    execFileSync("pnpm", ["build"], { cwd: MCP_PKG_ROOT, stdio: "pipe" });
+    if (!existsSync(DIST_BIN)) {
+      throw new Error(`build did not produce ${DIST_BIN}`);
+    }
+  }, 120_000);
 
   afterEach(async () => {
     while (hosts.length > 0) {
