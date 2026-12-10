@@ -1,4 +1,12 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { homedir, hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
@@ -11,12 +19,19 @@ import {
   runReplCli,
 } from "../../../cli/repl-cli.js";
 import type { SessionGuard } from "../../../session-guard.js";
+import { ReplToolRuntime } from "../../../tools/repl.js";
 import {
   BrowserController,
   buildBackgroundBrowserLaunchArgs,
   buildBackgroundBrowserSpawnOptions,
 } from "../../browser.js";
 import { BrokerAuthority } from "../../broker/authority.js";
+import {
+  installBrokerBrowserCustody,
+  resetBrokerBrowserCustodyForTest,
+} from "../../broker/custody.js";
+import { OperatorBroker } from "../../broker/operator.js";
+import { BROKER_CAPABILITIES } from "../../broker/protocol.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import {
   EphemeralIdleReaper,
@@ -24,10 +39,12 @@ import {
   PROFILE_BROKER_OWNER_FILE,
   fenceStaleProfileOwner,
 } from "../../broker/runtime.js";
+import { listenBroker } from "../../broker/transport.js";
 import { asDocumentGeneration, asOpaqueContextId, asOpaquePageId } from "../../driver/types.js";
 import {
   acquireProfileOperationGuard,
   isSystemChromeDefaultProfileDir,
+  profileDeviceIdentity,
   resolveNamedProfileDir,
   validateNamedProfileSlug,
 } from "../../profile.js";
@@ -109,7 +126,7 @@ describe("Milestone 2: named profile validation & path safety", () => {
     expect(existsSync(join(root, "work"))).toBe(false);
   });
 
-  it("rejects symlinks planted inside profiles root that escape the root directory", () => {
+  it("rejects symlinks planted inside profiles root that escape the root directory or alias another named profile", () => {
     const outside = mkdtempSync(join(tmpdir(), "ts-m2-outside-"));
     try {
       symlinkSync(outside, join(root, "escape"));
@@ -121,6 +138,28 @@ describe("Milestone 2: named profile validation & path safety", () => {
       }
       expect(caught).toBeInstanceOf(BrokerRefusal);
       expect((caught as BrokerRefusal).code).toBe("invalid_profile");
+
+      // Alias between two managed profile names (`work -> personal`) MUST also be rejected.
+      const personalDir = join(root, "personal");
+      mkdirSync(personalDir, { recursive: true });
+      symlinkSync(personalDir, join(root, "work"));
+      let aliasErr: unknown;
+      try {
+        resolveNamedProfileDir("work", { profilesRootDir: root });
+      } catch (err) {
+        aliasErr = err;
+      }
+      expect(aliasErr).toBeInstanceOf(BrokerRefusal);
+      expect((aliasErr as BrokerRefusal).code).toBe("invalid_profile");
+
+      // Distinct valid names resolve to distinct physical device identities.
+      rmSync(join(root, "work"), { force: true });
+      const resolvedPersonal = resolveNamedProfileDir("personal", { profilesRootDir: root });
+      const resolvedWork = resolveNamedProfileDir("work", { profilesRootDir: root });
+      expect(resolvedPersonal).not.toBe(resolvedWork);
+      expect(profileDeviceIdentity(resolvedPersonal)).not.toBe(
+        profileDeviceIdentity(resolvedWork),
+      );
     } finally {
       rmSync(outside, { recursive: true, force: true });
     }
@@ -269,7 +308,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     });
 
     const p1 = custody.acquire({ profile: "work", background: true });
-    const p2 = custody.acquire({ profile: "work" });
+    const p2 = custody.acquire({ profile: "work", background: true });
     setTimeout(resolveStart, 20);
     const [a, b] = await Promise.all([p1, p2]);
 
@@ -329,20 +368,294 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       code: "profile_busy",
     });
 
-    // 3. Competing live broker holding OS SQLite lock -> must refuse with `profile_busy`.
+    // 3. Competing live broker holding OS SQLite lock -> must refuse with `profile_busy`,
+    //    must retry lease acquisition (not stick on a cached rejected promise), must NOT
+    //    delete the competing owner's metadata on close, and must recover once released.
     rmSync(join(workDir, "SingletonLock"), { force: true });
+    const competingOwnerFile = join(workDir, PROFILE_BROKER_OWNER_FILE);
+    const competingMetadata = JSON.stringify({
+      version: 1,
+      host: hostname(),
+      pid: process.pid,
+      start_time: "12345",
+      updated_at: new Date().toISOString(),
+    });
+    writeFileSync(competingOwnerFile, competingMetadata);
+
+    vi.spyOn(BrowserController.prototype, "start").mockResolvedValue(undefined);
+    vi.spyOn(BrowserController, "attachSessionPage").mockImplementation(
+      async () =>
+        ({
+          closeOwnPagesOnly: vi.fn(async () => "closed" as const),
+          ownedProcessIdentity: () => null,
+        }) as unknown as BrowserController,
+    );
+    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
+    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
+
     const competingLease = acquireProfileOperationGuard(workDir);
+    let leaseAttempts = 0;
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+      acquireProfileLease: (dir) => {
+        leaseAttempts += 1;
+        return acquireProfileOperationGuard(dir);
+      },
+    });
     try {
-      const custody = new MultiProfileBrokerCustody({
+      await expect(custody.acquire({ profile: "work", background: true })).rejects.toMatchObject({
+        code: "profile_busy",
+      });
+      await expect(custody.acquire({ profile: "work", background: true })).rejects.toMatchObject({
+        code: "profile_busy",
+      });
+      expect(leaseAttempts).toBe(2);
+
+      // Closing a custody that NEVER acquired the lease must NOT remove the competing owner's metadata!
+      const nonOwnerCustody = new MultiProfileBrokerCustody({
         defaultProfileDir: defaultDir,
         profilesRootDir: profilesDir,
       });
-      await expect(custody.acquire({ profile: "work" })).rejects.toMatchObject({
-        code: "profile_busy",
-      });
-      expect(await custody.close()).toBe(true);
+      await expect(
+        nonOwnerCustody.acquire({ profile: "work", background: true }),
+      ).rejects.toMatchObject({ code: "profile_busy" });
+      expect(await nonOwnerCustody.close()).toBe(true);
+      expect(existsSync(competingOwnerFile)).toBe(true);
+      expect(readFileSync(competingOwnerFile, "utf8")).toBe(competingMetadata);
     } finally {
       competingLease.release();
+    }
+
+    // Now that the competing lease is released, retrying on the SAME custody instance MUST succeed.
+    const recovered = await custody.acquire({ profile: "work", background: true });
+    expect(leaseAttempts).toBe(3);
+    expect(recovered.profile).toBe("work");
+    await custody.release(recovered.browser);
+    expect(await custody.close()).toBe(true);
+    expect(existsSync(competingOwnerFile)).toBe(false);
+  });
+
+  it("waits for proven orphan Chrome exit (escalating SIGINT -> SIGKILL) and refuses reopen if orphan never exits", async () => {
+    const workDir = join(profilesDir, "crash-recovery");
+    mkdirSync(workDir, { recursive: true });
+    const writeDeadBrokerMeta = (): void => {
+      writeFileSync(
+        join(workDir, PROFILE_BROKER_OWNER_FILE),
+        JSON.stringify({
+          version: 1,
+          host: hostname(),
+          pid: 2147483640,
+          start_time: "99999999",
+          chrome: {
+            host: hostname(),
+            pid: 424242,
+            start_time: "77777777",
+            user_data_dir: workDir,
+          },
+          updated_at: new Date().toISOString(),
+        }),
+      );
+    };
+
+    // Case 1: Orphaned Chrome ignores SIGINT, exits after SIGKILL -> proven exit, metadata removed.
+    writeDeadBrokerMeta();
+    const signalsSent: NodeJS.Signals[] = [];
+    let chromeAlive = true;
+    const fenced = await fenceStaleProfileOwner(workDir, {
+      readStartTime: () => ({ state: "missing" }),
+      identityState: () => (chromeAlive ? "matching" : "stale"),
+      readLockHolder: () =>
+        chromeAlive ? { host: hostname(), pid: 424242, stale: false } : null,
+      kill: (_pid, sig) => {
+        signalsSent.push(sig);
+        if (sig === "SIGKILL") chromeAlive = false;
+      },
+      gracefulExitTimeoutMs: 25,
+      forceExitTimeoutMs: 50,
+      pollIntervalMs: 5,
+    });
+    expect(signalsSent).toEqual(["SIGINT", "SIGKILL"]);
+    expect(fenced.signalledOrphanChrome).toBe(true);
+    expect(fenced.fencedStaleMetadata).toBe(true);
+    expect(existsSync(join(workDir, PROFILE_BROKER_OWNER_FILE))).toBe(false);
+
+    // Case 2: Orphaned Chrome refuses to exit even after SIGKILL -> fail closed with profile_busy and retain metadata.
+    writeDeadBrokerMeta();
+    const stuckSignals: NodeJS.Signals[] = [];
+    await expect(
+      fenceStaleProfileOwner(workDir, {
+        readStartTime: () => ({ state: "missing" }),
+        identityState: () => "matching",
+        readLockHolder: () => ({ host: hostname(), pid: 424242, stale: false }),
+        kill: (_pid, sig) => {
+          stuckSignals.push(sig);
+        },
+        gracefulExitTimeoutMs: 15,
+        forceExitTimeoutMs: 15,
+        pollIntervalMs: 5,
+      }),
+    ).rejects.toMatchObject({ code: "profile_busy" });
+    expect(stuckSignals).toEqual(["SIGINT", "SIGKILL"]);
+    expect(existsSync(join(workDir, PROFILE_BROKER_OWNER_FILE))).toBe(true);
+  });
+
+  it("never reuses a warm legacy headed Chrome for a background REPL open (refuses while active, recycles when idle)", async () => {
+    const startedModes: Array<boolean | undefined> = [];
+    const closeSpy = vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
+    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
+    vi.spyOn(BrowserController.prototype, "start").mockImplementation(async function (
+      this: BrowserController,
+    ) {
+      startedModes.push(
+        (this as unknown as { processOwner?: { backgroundLaunch?: boolean } }).processOwner
+          ?.backgroundLaunch,
+      );
+    });
+    const attachSpy = vi
+      .spyOn(BrowserController, "attachSessionPage")
+      .mockImplementation(
+        async () =>
+          ({
+            closeOwnPagesOnly: vi.fn(async () => "closed" as const),
+            ownedProcessIdentity: () => null,
+          }) as unknown as BrowserController,
+      );
+
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+      preAcquiredProfiles: [defaultDir],
+    });
+
+    // 1. Legacy headed open (`background` omitted -> headed).
+    const headed = await custody.acquire({ profileDir: defaultDir });
+    expect(startedModes).toEqual([false]);
+    expect(attachSpy).toHaveBeenCalledTimes(1);
+
+    // 2. While headed session is live, a background REPL open MUST NOT attach a tab to headed Chrome.
+    await expect(
+      custody.acquire({ profileDir: defaultDir, background: true }),
+    ).rejects.toMatchObject({ code: "incompatible_runtime" });
+    expect(attachSpy).toHaveBeenCalledTimes(1);
+
+    // 3. After legacy headed session closes, background REPL open recycles headed Chrome into background mode.
+    await custody.release(headed.browser);
+    const bg = await custody.acquire({ profileDir: defaultDir, background: true });
+    expect(closeSpy).toHaveBeenCalledTimes(1);
+    expect(startedModes).toEqual([false, true]);
+    expect(attachSpy).toHaveBeenCalledTimes(2);
+
+    await custody.release(bg.browser);
+    expect(await custody.close()).toBe(true);
+  });
+
+  it("routes ephemeral idle reaping through broker teardown, releasing the session slot and fencing subsequent RPCs", async () => {
+    const mockPage = {
+      isClosed: () => false,
+      url: () => "https://shop.example/",
+      mainFrame: () => ({}),
+      frames: () => [],
+      context: () => ({ pages: () => [mockPage] }),
+    };
+    vi.spyOn(BrowserController.prototype, "start").mockResolvedValue(undefined);
+    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
+    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
+    vi.spyOn(BrowserController, "attachEphemeralContext").mockImplementation(
+      async () =>
+        ({
+          page: mockPage,
+          isConnected: () => true,
+          brokerTargetId: async () => "target_eph",
+          currentUrl: () => "https://shop.example/",
+          goto: async () => undefined,
+          navigate: async () => undefined,
+          nativeDialogs: { blocked: false, subscribe: () => () => undefined, timeoutNotices: () => [] },
+          dismissConsentBanner: async () => null,
+          maskOperatorOutput: <T,>(v: T) => v,
+          listOpaquePages: async () => [
+            {
+              handle: {
+                contextId: asOpaqueContextId("ctx_eph"),
+                pageId: asOpaquePageId("page_eph"),
+                docGen: asDocumentGeneration(1),
+              },
+              url: "https://shop.example/",
+              origin: "https://shop.example",
+            },
+          ],
+          currentOpaquePage: async () => ({
+            handle: {
+              contextId: asOpaqueContextId("ctx_eph"),
+              pageId: asOpaquePageId("page_eph"),
+              docGen: asDocumentGeneration(1),
+            },
+            url: "https://shop.example/",
+            origin: "https://shop.example",
+          }),
+          closeOwnPagesOnly: vi.fn(async () => "closed" as const),
+          ownedProcessIdentity: () => null,
+        }) as unknown as BrowserController,
+    );
+
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+      preAcquiredProfiles: [defaultDir],
+    });
+    installBrokerBrowserCustody(custody);
+    const broker = new OperatorBroker({
+      registryBaseUrl: "https://registry.m2.test",
+      profilesRootDir: profilesDir,
+    });
+    const principal = { agentId: "agent_reap", clientId: "client_reap" };
+    try {
+      const opened = await broker.open(
+        principal,
+        {
+          serviceUrl: "https://shop.example/",
+          initialObservation: "drive",
+          ephemeral: true,
+          ephemeralIdleTtlMs: 40,
+          background: true,
+        },
+        "req_open_1",
+      );
+      expect(opened.sessionId).toBeTruthy();
+      expect(broker.authority.inventory().sessions).toBe(1);
+
+      // Wait for idle expiry to fire and complete broker teardown.
+      await new Promise((r) => setTimeout(r, 150));
+      expect(broker.authority.inventory().sessions).toBe(0);
+
+      // Subsequent RPC on the reaped sessionId MUST be fenced with `stale_lease`.
+      await expect(
+        broker.rpc(
+          principal,
+          { rpcVersion: 1, sessionId: opened.sessionId!, method: "browser.pages", params: {} },
+          "req_rpc_after_reap",
+        ),
+      ).rejects.toMatchObject({ code: "stale_lease" });
+
+      // Another session can immediately open and use the released slot.
+      const opened2 = await broker.open(
+        principal,
+        {
+          serviceUrl: "https://shop.example/",
+          initialObservation: "drive",
+          ephemeral: true,
+          ephemeralIdleTtlMs: 5_000,
+          background: true,
+        },
+        "req_open_2",
+      );
+      expect(opened2.sessionId).toBeTruthy();
+      expect(opened2.sessionId).not.toBe(opened.sessionId);
+      expect(broker.authority.inventory().sessions).toBe(1);
+    } finally {
+      await broker.shutdown();
+      await custody.close();
+      resetBrokerBrowserCustodyForTest(undefined);
     }
   });
 
@@ -521,6 +834,215 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
 
     bridge.close("test_done");
   });
+
+  it("pins before slow page.share startup, rolls back on cancellation, releases pin on tunnel loss, and ends active share before secret fill", async () => {
+    vi.useFakeTimers();
+    const authority = new BrokerAuthority();
+    const principal = { agentId: "agent_share_life", clientId: "client_share_life" };
+    const ctx1 = asOpaqueContextId("ctx_s1");
+    const page1 = asOpaquePageId("page_s1");
+    const ephCtx = asOpaqueContextId("ctx_s_eph");
+    const ephPage = asOpaquePageId("page_s_eph");
+    let ephClosed = false;
+    const events: string[] = [];
+
+    const pages = [
+      {
+        handle: { contextId: ctx1, pageId: page1, docGen: asDocumentGeneration(1) },
+        url: "https://shop.example/login",
+        origin: "https://shop.example",
+      },
+    ];
+    const driver: ReplDriverBackend = {
+      listPages: async () => [...pages],
+      currentPage: async () => pages[0]!,
+      newPage: async () => pages[0]!,
+      closePage: async () => undefined,
+      newContext: async ({ url } = {}) => {
+        ephClosed = false;
+        const created = {
+          handle: { contextId: ephCtx, pageId: ephPage, docGen: asDocumentGeneration(1) },
+          url: url ?? "https://shop.example/eph",
+          origin: "https://shop.example",
+        };
+        pages.push(created);
+        return created;
+      },
+      closeContext: async (contextId) => {
+        if (contextId === ephCtx) {
+          ephClosed = true;
+          const idx = pages.findIndex((p) => p.handle.contextId === ephCtx);
+          if (idx >= 0) pages.splice(idx, 1);
+          return true;
+        }
+        return false;
+      },
+      listFrames: async () => [],
+      resolveFrameInfo: async () => null,
+      evaluate: async () => null,
+      evaluateInFrame: async () => null,
+      navigate: async () => undefined,
+      click: async () => undefined,
+      type: async (_target, _text, sealed) => {
+        events.push(sealed ? "secret_fill" : "plain_fill");
+      },
+      select: async () => "",
+      press: async () => undefined,
+      scroll: async () => undefined,
+      screenshot: async () => "",
+      observe: async () =>
+        ({ url: "https://shop.example/login", title: "Login", elements: [] }) as never,
+    };
+
+    const vault: ReplVaultProvider = {
+      list: async () => [],
+      cards: async () => [],
+      resolveLoginSecret: async () => ({ username: "alice", password: "s3cret-password" }),
+      resolveOtpSecret: async () => null,
+      resolveCardSecret: async () => null,
+    };
+
+    let resolveSlowStart!: (v: { url: string; expiresAt: string; control: "agent" }) => void;
+    let notifyStartEntered: (() => void) | null = null;
+    let startEntered = new Promise<void>((r) => {
+      notifyStartEntered = r;
+    });
+    const resetStartGate = (): void => {
+      startEntered = new Promise<void>((r) => {
+        notifyStartEntered = r;
+      });
+    };
+    let lastOnEnded: (() => void) | undefined;
+    let stopShareCalls = 0;
+
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "t_share_life",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver,
+      vault,
+      defaultEphemeralIdleTtlMs: 300,
+      liveShare: {
+        startShare: async ({ onEnded }) => {
+          lastOnEnded = onEnded;
+          return await new Promise((resolve) => {
+            resolveSlowStart = resolve;
+            notifyStartEntered?.();
+          });
+        },
+        stopShare: async () => {
+          stopShareCalls += 1;
+          events.push("stop_share");
+          return { stopped: true };
+        },
+      },
+    });
+
+    // 1. Slow startup: pin MUST be acquired BEFORE tunnel startup so idle TTL cannot reap mid-startup.
+    await bridge.dispatch("c_eph1", "browser.newContext", {
+      ephemeral: true,
+      url: "https://shop.example/eph",
+    });
+    resetStartGate();
+    const slowSharePromise = bridge.dispatch("c_slow_share", "page.share", {
+      contextId: ephCtx,
+      pageId: ephPage,
+      reason: "Slow tunnel startup",
+    });
+    await startEntered;
+    await vi.advanceTimersByTimeAsync(1_000);
+    expect(ephClosed).toBe(false);
+    expect(bridge.isEphemeralContextTracked(ephCtx)).toBe(true);
+
+    resolveSlowStart({
+      url: "https://share.test/s/slow/",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      control: "agent",
+    });
+    const slowShareRes = await slowSharePromise;
+    expect(slowShareRes.ok).toBe(true);
+    expect(bridge.isShareActive()).toBe(true);
+
+    // 2. Tunnel loss (`onEnded`) MUST release the share pin and let the overdue ephemeral context reap.
+    lastOnEnded?.();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(bridge.isShareActive()).toBe(false);
+    expect(ephClosed).toBe(true);
+
+    // 3. Cancellation mid-startup MUST release the pin immediately and roll back when slow start completes.
+    await bridge.dispatch("c_eph2", "browser.newContext", {
+      ephemeral: true,
+      url: "https://shop.example/eph",
+    });
+    resetStartGate();
+    const abortController = new AbortController();
+    const cancelledSharePromise = bridge.dispatch(
+      "c_cancel_share",
+      "page.share",
+      { contextId: ephCtx, pageId: ephPage, reason: "Will cancel" },
+      abortController.signal,
+    );
+    await startEntered;
+    await vi.advanceTimersByTimeAsync(400);
+    expect(ephClosed).toBe(false);
+    abortController.abort(new BrokerRefusal("cancelled", "User cancelled share"));
+    const cancelledRes = await cancelledSharePromise;
+    expect(cancelledRes.ok).toBe(false);
+    expect(cancelledRes.error?.code).toBe("cancelled");
+    const stopsBeforeLateResolve = stopShareCalls;
+    resolveSlowStart({
+      url: "https://share.test/s/late/",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      control: "agent",
+    });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(stopShareCalls).toBeGreaterThan(stopsBeforeLateResolve);
+    expect(ephClosed).toBe(true);
+
+    // 4. Ceremony starting AFTER sharing MUST stop the active viewer before secret fill.
+    resetStartGate();
+    const shareBeforeLoginPromise = bridge.dispatch("c_share_before_login", "page.share", {
+      contextId: ctx1,
+      pageId: page1,
+      reason: "Human viewed page before login",
+    });
+    await startEntered;
+    resolveSlowStart({
+      url: "https://share.test/s/prelogin/",
+      expiresAt: new Date(Date.now() + 60_000).toISOString(),
+      control: "agent",
+    });
+    expect((await shareBeforeLoginPromise).ok).toBe(true);
+    expect(bridge.isShareActive()).toBe(true);
+    events.length = 0;
+
+    const loginRes = await bridge.dispatch("c_login", "vault.login", {
+      contextId: ctx1,
+      pageId: page1,
+      docGen: 1,
+      credentialId: "cred_1",
+      topOrigin: "https://shop.example",
+      fields: {
+        usernameTarget: { kind: "selector", selector: "#user" },
+        passwordTarget: { kind: "selector", selector: "#pass" },
+      },
+    });
+    expect(loginRes.ok).toBe(true);
+    expect(bridge.isShareActive()).toBe(false);
+    const stopIndex = events.indexOf("stop_share");
+    const secretIndex = events.indexOf("secret_fill");
+    expect(stopIndex).toBeGreaterThanOrEqual(0);
+    expect(secretIndex).toBeGreaterThan(stopIndex);
+
+    bridge.close("test_done");
+  });
 });
 
 describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
@@ -563,5 +1085,76 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
     );
     expect(code2).toBe(CLI_EXIT_RUNTIME_ERROR);
     expect(JSON.parse(out2.read()).error.code).toBe("invalid_profile");
+  });
+
+  it("preserves broker typed owner-action refusal on open in both CLI and MCP ReplToolRuntime", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m2-open-wall-"));
+    const sock = join(dir, "broker.sock");
+    const wall = {
+      wall: "google_session",
+      message: "Reconnect Google before starting",
+      resume: "connect",
+    };
+    const listener = await listenBroker(sock, {
+      connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+      call: async (_principal, method) => {
+        if (method === "open") {
+          return {
+            observation: {
+              session_id: "sess_wall_1",
+              needs_user: wall,
+            },
+          };
+        }
+        throw new BrokerRefusal("unknown_method", method);
+      },
+      abort: () => false,
+      disconnect: async () => undefined,
+    });
+    try {
+      const out = captureStream();
+      const err = captureStream();
+      const code = await runReplCli(
+        ["exec", "--socket", sock, "--url", "https://example.com", "-e", "return 1", "--json"],
+        { stdout: out.stream, stderr: err.stream, isTTY: false, guard: testGuard },
+      );
+      expect(code).toBe(CLI_EXIT_RUNTIME_ERROR);
+      const parsed = JSON.parse(out.read()) as {
+        ok: boolean;
+        status: string;
+        error: { code: string; message: string };
+        needsOwnerAction: { status: string; reason: string; receiptId: string };
+      };
+      expect(parsed.ok).toBe(false);
+      expect(parsed.status).toBe("needs_owner_action");
+      expect(parsed.error).toEqual({
+        code: "google_session",
+        message: "Reconnect Google before starting",
+      });
+      expect(parsed.needsOwnerAction).toEqual({
+        status: "needs_owner_action",
+        reason: "Reconnect Google before starting",
+        receiptId: "sess_wall_1",
+      });
+
+      const runtime = new ReplToolRuntime({
+        invoke: async () => ({}),
+        assertRpcV1: async () => undefined,
+        createRpcClient: async () => ({ call: async () => ({}), abort: async () => undefined }),
+        openReplSession: async () => ({
+          observation: { session_id: "sess_wall_1", needs_user: wall } as never,
+        }),
+      });
+      const mcpRes = await runtime.execute({ url: "https://example.com", code: "return 1" });
+      expect(mcpRes.ok).toBe(false);
+      expect(mcpRes.status).toBe("needs_owner_action");
+      expect(mcpRes.error).toEqual({
+        code: "google_session",
+        message: "Reconnect Google before starting",
+      });
+    } finally {
+      await listener.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -534,11 +534,27 @@ function fetchUsage(): string {
   ].join("\n") + "\n";
 }
 
-function turnNeedsOwnerAction(turn: ReplTurnResult): NeedsOwnerActionStatus | undefined {
-  for (let i = turn.receipts.length - 1; i >= 0; i -= 1) {
-    const r = turn.receipts[i]!;
-    if (r.status === "needs_owner_action") {
-      return {
+function turnNeedsOwnerAction(
+  turn: ReplTurnResult,
+  priorOwnerAction?: NeedsOwnerActionStatus,
+): NeedsOwnerActionStatus | undefined {
+  let activeShareOwnerAction: NeedsOwnerActionStatus | undefined = priorOwnerAction;
+  let otherOwnerAction: NeedsOwnerActionStatus | undefined;
+  let sawShareLifecycleReceipt = false;
+  for (const r of turn.receipts) {
+    if (r.method === "page.share" && r.status === "needs_owner_action") {
+      sawShareLifecycleReceipt = true;
+      activeShareOwnerAction = {
+        status: "needs_owner_action",
+        reason: r.reason ?? r.message ?? "owner_action_required",
+        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
+        receiptId: r.callId,
+      };
+    } else if (r.method === "page.stopShare" && r.status === "ok") {
+      sawShareLifecycleReceipt = true;
+      activeShareOwnerAction = undefined;
+    } else if (r.status === "needs_owner_action") {
+      otherOwnerAction = {
         status: "needs_owner_action",
         reason: r.reason ?? r.message ?? "owner_action_required",
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
@@ -546,7 +562,14 @@ function turnNeedsOwnerAction(turn: ReplTurnResult): NeedsOwnerActionStatus | un
       };
     }
   }
-  if (turn.ok && isRecord(turn.value) && turn.value.status === "needs_owner_action") {
+  if (activeShareOwnerAction !== undefined) return activeShareOwnerAction;
+  if (otherOwnerAction !== undefined) return otherOwnerAction;
+  if (
+    !sawShareLifecycleReceipt &&
+    turn.ok &&
+    isRecord(turn.value) &&
+    turn.value.status === "needs_owner_action"
+  ) {
     return {
       status: "needs_owner_action",
       reason: typeof turn.value.reason === "string" ? turn.value.reason : "owner_action_required",
@@ -573,12 +596,122 @@ function turnHasPendingApproval(turn: ReplTurnResult): boolean {
   return turn.ok && isRecord(turn.value) && turn.value.status === "approval_pending";
 }
 
+type CliOpenSessionResult =
+  | { readonly ok: true; readonly sessionId: string }
+  | {
+      readonly ok: false;
+      readonly code: string;
+      readonly needsOwnerAction: NeedsOwnerActionStatus;
+      readonly observation?: unknown;
+    };
+
+function extractOpenOwnerAction(raw: unknown): {
+  code: string;
+  needsOwnerAction: NeedsOwnerActionStatus;
+  observation?: unknown;
+} {
+  const rec = isRecord(raw) ? raw : {};
+  const obs = isRecord(rec.observation) ? rec.observation : rec;
+  const directOwnerAction = isRecord(rec.needsOwnerAction)
+    ? rec.needsOwnerAction
+    : isRecord(obs.needsOwnerAction)
+      ? obs.needsOwnerAction
+      : undefined;
+  const needsUser = isRecord(obs.needs_user) ? obs.needs_user : undefined;
+
+  const code =
+    (typeof needsUser?.wall === "string" && needsUser.wall.length > 0
+      ? needsUser.wall
+      : undefined) ??
+    (typeof needsUser?.code === "string" && needsUser.code.length > 0
+      ? needsUser.code
+      : undefined) ??
+    (typeof obs.code === "string" && obs.code.length > 0 ? obs.code : undefined) ??
+    (typeof rec.code === "string" && rec.code.length > 0 ? rec.code : undefined) ??
+    "needs_owner_action";
+
+  const reason =
+    (typeof directOwnerAction?.reason === "string" && directOwnerAction.reason.length > 0
+      ? directOwnerAction.reason
+      : undefined) ??
+    (typeof needsUser?.reason === "string" && needsUser.reason.length > 0
+      ? needsUser.reason
+      : undefined) ??
+    (typeof needsUser?.message === "string" && needsUser.message.length > 0
+      ? needsUser.message
+      : undefined) ??
+    (typeof needsUser?.wall === "string" && needsUser.wall.length > 0
+      ? needsUser.wall
+      : undefined) ??
+    (typeof obs.reason === "string" && obs.reason.length > 0 ? obs.reason : undefined) ??
+    (typeof obs.message === "string" && obs.message.length > 0 ? obs.message : undefined) ??
+    "Browser session requires owner action before execution";
+
+  const shareUrl =
+    (typeof directOwnerAction?.shareUrl === "string" && directOwnerAction.shareUrl.length > 0
+      ? directOwnerAction.shareUrl
+      : undefined) ??
+    (typeof needsUser?.shareUrl === "string" && needsUser.shareUrl.length > 0
+      ? needsUser.shareUrl
+      : undefined) ??
+    (typeof needsUser?.share_url === "string" && needsUser.share_url.length > 0
+      ? needsUser.share_url
+      : undefined) ??
+    (typeof obs.shareUrl === "string" && obs.shareUrl.length > 0 ? obs.shareUrl : undefined) ??
+    (typeof obs.share_url === "string" && obs.share_url.length > 0 ? obs.share_url : undefined);
+
+  const receiptId =
+    (typeof directOwnerAction?.receiptId === "string" && directOwnerAction.receiptId.length > 0
+      ? directOwnerAction.receiptId
+      : undefined) ??
+    (typeof obs.session_id === "string" && obs.session_id.length > 0 ? obs.session_id : "cli_open");
+
+  return {
+    code,
+    needsOwnerAction: {
+      status: "needs_owner_action",
+      reason,
+      ...(shareUrl !== undefined ? { shareUrl } : {}),
+      receiptId,
+    },
+    ...(rec.observation !== undefined ? { observation: rec.observation } : {}),
+  };
+}
+
+function writeOpenOwnerActionOutput(
+  opened: Extract<CliOpenSessionResult, { ok: false }>,
+  jsonMode: boolean,
+  stdout: Writable,
+  stderr: Writable,
+): void {
+  if (jsonMode) {
+    stdout.write(
+      `${JSON.stringify({
+        ok: false,
+        status: "needs_owner_action" as const,
+        needsOwnerAction: opened.needsOwnerAction,
+        error: { code: opened.code, message: opened.needsOwnerAction.reason },
+        ...(opened.observation !== undefined ? { value: opened.observation } : {}),
+        output: "",
+        outputTruncated: false,
+        receipts: [],
+        closed: false,
+      })}\n`,
+    );
+    return;
+  }
+  stderr.write(`[${opened.code}] ${opened.needsOwnerAction.reason}\n`);
+  if (opened.needsOwnerAction.shareUrl !== undefined) {
+    stderr.write(`Share URL: ${opened.needsOwnerAction.shareUrl}\n`);
+  }
+}
+
 async function openBrokerSessionForCli(
   client: BrokerClient,
   url: string,
   account: BrokerAccount | undefined,
   opts?: { profile?: string | undefined; ephemeral?: boolean | undefined },
-): Promise<string> {
+): Promise<CliOpenSessionResult> {
   const raw = await client.call("open", {
     serviceUrl: url,
     initialObservation: "drive",
@@ -588,12 +721,15 @@ async function openBrokerSessionForCli(
     ...(account !== undefined ? { account } : {}),
   });
   if (!isRecord(raw) || typeof raw.sessionId !== "string" || raw.sessionId.length === 0) {
-    throw new BrokerRefusal(
-      "needs_user",
-      "Broker did not open a live browser session for the requested URL",
-    );
+    const ownerAction = extractOpenOwnerAction(raw);
+    return {
+      ok: false,
+      code: ownerAction.code,
+      needsOwnerAction: ownerAction.needsOwnerAction,
+      ...(ownerAction.observation !== undefined ? { observation: ownerAction.observation } : {}),
+    };
   }
-  return raw.sessionId;
+  return { ok: true, sessionId: raw.sessionId };
 }
 
 async function resumeBrokerSessionForCli(
@@ -685,10 +821,15 @@ async function executeScriptAgainstBroker(params: {
       params.profile !== undefined ||
       params.ephemeral === true
     ) {
-      sessionId = await openBrokerSessionForCli(client, params.url ?? "about:blank", account, {
+      const opened = await openBrokerSessionForCli(client, params.url ?? "about:blank", account, {
         profile: params.profile,
         ephemeral: params.ephemeral,
       });
+      if (!opened.ok) {
+        writeOpenOwnerActionOutput(opened, params.json, params.io.stdout, params.io.stderr);
+        return CLI_EXIT_RUNTIME_ERROR;
+      }
+      sessionId = opened.sessionId;
       ownsSession = true;
     }
     host = createWireReplWorkerHost(
@@ -847,6 +988,7 @@ async function runInteractiveRepl(params: {
   let hasOutcomeUnknown = false;
   let sessionClosed = false;
   let nextResumeToken: string | undefined;
+  let activeOwnerAction: NeedsOwnerActionStatus | undefined;
   try {
     if (sessionId.length > 0) {
       await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
@@ -856,10 +998,15 @@ async function runInteractiveRepl(params: {
       params.profile !== undefined ||
       params.ephemeral === true
     ) {
-      sessionId = await openBrokerSessionForCli(client, params.url ?? "about:blank", account, {
+      const opened = await openBrokerSessionForCli(client, params.url ?? "about:blank", account, {
         profile: params.profile,
         ephemeral: params.ephemeral,
       });
+      if (!opened.ok) {
+        writeOpenOwnerActionOutput(opened, params.json, params.io.stdout, params.io.stderr);
+        return CLI_EXIT_RUNTIME_ERROR;
+      }
+      sessionId = opened.sessionId;
       ownsSession = true;
     }
     host = createWireReplWorkerHost(
@@ -901,7 +1048,10 @@ async function runInteractiveRepl(params: {
       if (lastExitCode === CLI_EXIT_OUTCOME_UNKNOWN) {
         hasOutcomeUnknown = true;
       }
-      writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr);
+      activeOwnerAction = turnNeedsOwnerAction(turn, activeOwnerAction);
+      writeTurnOutput(turn, sessionId, params.json, params.io.stdout, params.io.stderr, {
+        ...(activeOwnerAction !== undefined ? { needsOwnerAction: activeOwnerAction } : {}),
+      });
       if (!params.json && !rlClosed) rl.prompt();
     }
     await host.close().catch(() => undefined);
@@ -909,8 +1059,9 @@ async function runInteractiveRepl(params: {
 
     let handoffError: { code: string; message: string } | undefined;
     let closeError: { code: string; message: string } | undefined;
+    const shouldCloseInteractive = params.closeOnExit && activeOwnerAction === undefined;
     if (ownsSession && sessionId.length > 0 && client.isConnected()) {
-      if (params.closeOnExit) {
+      if (shouldCloseInteractive) {
         try {
           const closeReply = await client.call("close", {
             sessionId,
@@ -949,9 +1100,10 @@ async function runInteractiveRepl(params: {
         params.io.stdout.write(
           `${JSON.stringify({
             ok: handoffError === undefined && closeError === undefined,
-            event: params.closeOnExit ? "session_closed" : "session_handoff",
+            event: shouldCloseInteractive ? "session_closed" : "session_handoff",
             sessionId,
             ...(nextResumeToken !== undefined ? { resumeToken: nextResumeToken } : {}),
+            ...(activeOwnerAction !== undefined ? { needsOwnerAction: activeOwnerAction } : {}),
             closed: sessionClosed,
             ...(handoffError !== undefined ? { handoffError } : {}),
             ...(closeError !== undefined ? { closeError } : {}),

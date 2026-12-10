@@ -51,12 +51,32 @@ export interface StaleProfileFenceDeps {
   kill?: (pid: number, signal: NodeJS.Signals) => unknown;
   nowHost?: string;
   currentPid?: number;
+  gracefulExitTimeoutMs?: number;
+  forceExitTimeoutMs?: number;
+  pollIntervalMs?: number;
 }
 
 export interface StaleProfileFenceResult {
   fencedStaleMetadata: boolean;
   fencedStaleSingletonLock: boolean;
   signalledOrphanChrome: boolean;
+}
+
+async function waitForOrphanChromeExit(
+  checkExited: () => boolean,
+  timeoutMs: number,
+  pollIntervalMs: number,
+): Promise<boolean> {
+  if (checkExited()) return true;
+  const deadline = Date.now() + Math.max(0, timeoutMs);
+  while (Date.now() < deadline) {
+    await new Promise<void>((resolveWait) => {
+      const timer = setTimeout(resolveWait, Math.max(1, pollIntervalMs));
+      timer.unref?.();
+    });
+    if (checkExited()) return true;
+  }
+  return checkExited();
 }
 
 /**
@@ -71,6 +91,10 @@ export async function fenceStaleProfileOwner(
 ): Promise<StaleProfileFenceResult> {
   const host = deps.nowHost ?? hostname();
   const currentPid = deps.currentPid ?? process.pid;
+  const readHolder = deps.readLockHolder ?? readLockHolder;
+  const gracefulTimeoutMs = deps.gracefulExitTimeoutMs ?? 5_000;
+  const forceTimeoutMs = deps.forceExitTimeoutMs ?? 3_000;
+  const pollIntervalMs = deps.pollIntervalMs ?? 50;
   const ownerFile = join(profileDir, PROFILE_BROKER_OWNER_FILE);
   let fencedStaleMetadata = false;
   let signalledOrphanChrome = false;
@@ -116,18 +140,64 @@ export async function fenceStaleProfileOwner(
           "Cannot prove previous broker owner exited; refusing to take over profile",
         );
       }
-      // Confirmed stale (dead/recycled) prior broker: fence its orphaned Chrome if proven ours.
+      // Confirmed stale (dead/recycled) prior broker: fence its orphaned Chrome
+      // if proven ours and wait for proven exit before reopening the profile.
       if (parsed.chrome !== undefined) {
-        const chromeState =
-          deps.identityState?.(parsed.chrome, profileDir) ??
-          profileProcessIdentityState(parsed.chrome, profileDir);
-        if (chromeState === "matching") {
-          signalledOrphanChrome = signalProfileProcess(
-            parsed.chrome,
-            profileDir,
-            "SIGINT",
-            deps.kill,
+        const chromeIdentity = parsed.chrome;
+        const checkChromeState = (): ProcessIdentityState =>
+          deps.identityState?.(chromeIdentity, profileDir) ??
+          profileProcessIdentityState(chromeIdentity, profileDir);
+        const isOrphanExited = (): boolean => {
+          const state = checkChromeState();
+          if (state !== "stale") return false;
+          const lockHolder = readHolder(profileDir);
+          return (
+            lockHolder === null ||
+            lockHolder.stale ||
+            lockHolder.pid !== chromeIdentity.pid
           );
+        };
+        const sendChromeSignal = (signal: NodeJS.Signals): boolean => {
+          if (deps.identityState !== undefined && deps.kill !== undefined) {
+            if (checkChromeState() !== "matching") return false;
+            try {
+              deps.kill(chromeIdentity.pid, signal);
+              return true;
+            } catch {
+              return false;
+            }
+          }
+          return signalProfileProcess(chromeIdentity, profileDir, signal, deps.kill);
+        };
+
+        const initialChromeState = checkChromeState();
+        if (initialChromeState === "unknown") {
+          throw new BrokerRefusal(
+            "profile_busy",
+            "Cannot prove orphaned Chrome from crashed broker exited; refusing to reopen profile",
+          );
+        }
+        if (initialChromeState === "matching") {
+          signalledOrphanChrome = sendChromeSignal("SIGINT") || signalledOrphanChrome;
+          let exited = await waitForOrphanChromeExit(
+            isOrphanExited,
+            gracefulTimeoutMs,
+            pollIntervalMs,
+          );
+          if (!exited) {
+            signalledOrphanChrome = sendChromeSignal("SIGKILL") || signalledOrphanChrome;
+            exited = await waitForOrphanChromeExit(
+              isOrphanExited,
+              forceTimeoutMs,
+              pollIntervalMs,
+            );
+          }
+          if (!exited) {
+            throw new BrokerRefusal(
+              "profile_busy",
+              "Orphaned Chrome from crashed broker did not exit; refusing to reopen profile",
+            );
+          }
         }
       }
       await rm(ownerFile, { force: true }).catch(() => undefined);
@@ -138,7 +208,7 @@ export async function fenceStaleProfileOwner(
     if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
   }
 
-  const holder = (deps.readLockHolder ?? readLockHolder)(profileDir);
+  const holder = readHolder(profileDir);
   if (holder !== null && !holder.stale) {
     throw new BrokerRefusal("profile_busy", PROFILE_BUSY_MESSAGE);
   }
@@ -331,6 +401,14 @@ interface Settings {
   background?: boolean;
 }
 
+function effectiveLaunchMode(settings: Settings): "background" | "headed" {
+  return settings.background === true ? "background" : "headed";
+}
+
+export interface BrokerRuntimeOptions {
+  onBrowserStarted?: (profileDir: string, owner: BrowserController) => Promise<void> | void;
+}
+
 /** Physical custody belongs to the broker. The otherwise-unused root controller
  * configures the context once and never becomes an operate session.
  *
@@ -338,13 +416,15 @@ interface Settings {
  * from the account a call names (see bindAccount), so a broker can serve the
  * enrollment ceremony before any account exists. */
 export class BrokerRuntime implements BrokerBrowserCustody {
+  private readonly onBrowserStarted?: (
+    profileDir: string,
+    owner: BrowserController,
+  ) => Promise<void> | void;
   private readonly runtimeIdentity = new IdentityRuntime<BrowserController, Settings>({
     settingsCompatible: (live, requested) =>
       live.profileDir === requested.profileDir &&
       live.proxyUrl === requested.proxyUrl &&
-      (requested.background === undefined ||
-        live.background === undefined ||
-        live.background === requested.background),
+      effectiveLaunchMode(live) === effectiveLaunchMode(requested),
   });
   private readonly sessions = new Map<BrowserController, () => void>();
   private readonly admissionIds = new Map<BrowserController, string>();
@@ -359,6 +439,12 @@ export class BrokerRuntime implements BrokerBrowserCustody {
   private closing = false;
   private recycling = false;
   private pending = 0;
+
+  constructor(options: BrokerRuntimeOptions = {}) {
+    if (options.onBrowserStarted !== undefined) {
+      this.onBrowserStarted = options.onBrowserStarted;
+    }
+  }
 
   claimProfile(profileDir = CHROME_PROFILE_DIR): void {
     const identity = profilePathIdentity(profileDir);
@@ -469,6 +555,7 @@ export class BrokerRuntime implements BrokerBrowserCustody {
           } finally {
             if (timer !== undefined) clearTimeout(timer);
           }
+          await this.onBrowserStarted?.(settings.profileDir, owner);
           return owner;
         } catch (error) {
           const closed =
@@ -766,6 +853,7 @@ interface ProfileCell {
   lease: ProfileOperationLease | null;
   prepared: boolean;
   preparePromise: Promise<void> | null;
+  recordedChromePid: number | null;
 }
 
 /**
@@ -803,13 +891,36 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     if (options.defaultEphemeralIdleTtlMs !== undefined) {
       this.defaultEphemeralIdleTtlMs = options.defaultEphemeralIdleTtlMs;
     }
-    this.createRuntime = options.createRuntime ?? (() => new BrokerRuntime());
+    this.createRuntime =
+      options.createRuntime ??
+      (() =>
+        new BrokerRuntime({
+          onBrowserStarted: async (dir, owner) => {
+            await this.recordChromeOwnerMetadata(dir, owner);
+          },
+        }));
     this.acquireProfileLease = options.acquireProfileLease ?? acquireProfileOperationGuard;
     this.fenceStaleOwner = options.fenceStaleOwner ?? ((dir) => fenceStaleProfileOwner(dir));
     // Pre-create the default cell so `status`, `claimProfile`, and `liveProxyUrl`
     // behave identically to a single-profile `BrokerRuntime`.
     const defaultCell = this.getOrCreateCell(this.defaultProfileDir);
     defaultCell.runtime.claimProfile(this.defaultProfileDir);
+  }
+
+  private async recordChromeOwnerMetadata(
+    profileDir: string,
+    browser: BrowserController,
+  ): Promise<void> {
+    const cell = this.cells.get(profileDeviceIdentity(profileDir));
+    if (cell === undefined || (cell.lease === null && !cell.preAcquired)) return;
+    const chromeIdentity =
+      typeof browser.ownedProcessIdentity === "function"
+        ? browser.ownedProcessIdentity()
+        : null;
+    if (chromeIdentity === null) return;
+    if (cell.recordedChromePid === chromeIdentity.pid) return;
+    await writeProfileBrokerOwnerMetadata(cell.profileDir, chromeIdentity).catch(() => undefined);
+    cell.recordedChromePid = chromeIdentity.pid;
   }
 
   claimProfile(profileDir = this.defaultProfileDir): void {
@@ -842,7 +953,15 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
   private getOrCreateCell(profileDir: string, profileName?: string): ProfileCell {
     const key = profileDeviceIdentity(profileDir);
     const existing = this.cells.get(key);
-    if (existing !== undefined) return existing;
+    if (existing !== undefined) {
+      if (profileName !== undefined && existing.profileName !== profileName) {
+        throw new BrokerRefusal(
+          "invalid_profile",
+          `Named profile "${profileName}" aliases an existing managed profile directory`,
+        );
+      }
+      return existing;
+    }
     const preAcquired = this.preAcquiredKeys.has(key);
     const runtime = this.createRuntime(profileDir);
     const cell: ProfileCell = {
@@ -854,6 +973,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
       lease: null,
       prepared: preAcquired,
       preparePromise: null,
+      recordedChromePid: null,
     };
     this.cells.set(key, cell);
     return cell;
@@ -866,6 +986,9 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     }
     let preparing: Promise<void> | null = null;
     preparing = (async () => {
+      // Yield one microtask so `cell.preparePromise` is assigned before any
+      // synchronous lease refusal executes the `finally` cleanup block.
+      await Promise.resolve();
       let acquiredLease: ProfileOperationLease | null = null;
       try {
         if (!cell.preAcquired && cell.lease === null) {
@@ -881,6 +1004,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         }
         await this.fenceStaleOwner(cell.profileDir);
         await writeProfileBrokerOwnerMetadata(cell.profileDir).catch(() => undefined);
+        cell.recordedChromePid = null;
         cell.runtime.claimProfile(cell.profileDir);
         cell.prepared = true;
       } catch (error) {
@@ -900,7 +1024,13 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
       }
     })();
     cell.preparePromise = preparing;
-    await preparing;
+    try {
+      await preparing;
+    } finally {
+      if (cell.preparePromise === preparing) {
+        cell.preparePromise = null;
+      }
+    }
   }
 
   async acquire(
@@ -928,6 +1058,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
       },
       accountId,
     );
+    await this.recordChromeOwnerMetadata(profileDir, acquired.browser);
     this.browserCells.set(acquired.browser, cell);
     return {
       ...acquired,
@@ -1039,6 +1170,12 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         allClosed = false;
         continue;
       }
+      if (cell.lease !== null || cell.preAcquired) {
+        await rm(join(cell.profileDir, PROFILE_BROKER_OWNER_FILE), { force: true }).catch(
+          () => undefined,
+        );
+        cell.recordedChromePid = null;
+      }
       if (cell.lease !== null) {
         try {
           cell.lease.release();
@@ -1048,9 +1185,6 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         cell.lease = null;
         cell.prepared = cell.preAcquired;
       }
-      await rm(join(cell.profileDir, PROFILE_BROKER_OWNER_FILE), { force: true }).catch(
-        () => undefined,
-      );
     }
     if (!allClosed) {
       this.closing = priorClosing;

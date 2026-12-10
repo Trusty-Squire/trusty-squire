@@ -187,6 +187,16 @@ export class BrowserProcessOwner {
     return this.cdpBrowser ?? this.context?.browser() ?? null;
   }
 
+  /** Verified local Chrome process identity owned by this controller, when known. */
+  ownedProcessIdentity(): ProfileProcessIdentity | null {
+    if (this.childChromeIdentity !== null) return this.childChromeIdentity;
+    if (this.launchedProfileHolderIdentity !== null) return this.launchedProfileHolderIdentity;
+    if (this.profileDir.length === 0) return null;
+    const pid = this.childChrome?.pid ?? currentProfileHolderPid(this.profileDir);
+    if (pid === null) return null;
+    return profileProcessIdentity(pid, this.profileDir);
+  }
+
   private resolveRemoteCdpEndpoint(): string {
     return this.cdpEndpointOverride ?? (process.env.BOT_CDP_ENDPOINT ?? "").trim();
   }

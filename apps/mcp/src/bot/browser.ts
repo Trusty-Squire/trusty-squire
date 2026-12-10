@@ -87,7 +87,7 @@ import { resizeCeremonyWindow, type CeremonyDisplayClip } from "./ceremony-windo
 import { PageDriver } from "./page-driver.js";
 import { waitForPageReady } from "./page-ready.js";
 import type { ActiveOAuthAttempt } from "./oauth-login.js";
-import { type ProfileCloseState } from "./profile.js";
+import { type ProfileCloseState, type ProfileProcessIdentity } from "./profile.js";
 
 export type ContextInitScriptId = "evaluate-name-shim" | "navigator-webdriver" | "webgl-spoof";
 
@@ -1150,6 +1150,10 @@ export class BrowserController implements BrowserDriver {
 
   get launchMode(): "headed" | "headless" | "remote" | "unknown" {
     return this.processOwner.launchMode;
+  }
+
+  ownedProcessIdentity(): ProfileProcessIdentity | null {
+    return this.processOwner.ownedProcessIdentity();
   }
   private readonly processOwner: BrowserProcessOwner;
   private readonly pageDriver: PageDriver;

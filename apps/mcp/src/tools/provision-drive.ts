@@ -218,6 +218,9 @@ export const provisionStartTool: Tool<z.infer<typeof startSchema>> = {
       ...(context?.ephemeralIdleTtlMs === undefined
         ? {}
         : { ephemeralIdleTtlMs: context.ephemeralIdleTtlMs }),
+      ...(context?.onEphemeralReaped === undefined
+        ? {}
+        : { onEphemeralReaped: context.onEphemeralReaped }),
       ...(context?.background === undefined ? {} : { background: context.background }),
       consentInboxRead,
       ...(args.proxy !== undefined ? { proxyUrl: args.proxy } : {}),

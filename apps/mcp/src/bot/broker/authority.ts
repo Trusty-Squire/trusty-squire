@@ -699,6 +699,32 @@ export class BrokerAuthority {
     return await this.closeActor(this.resolve(principal, sessionId), "finish");
   }
 
+  /** Tear down an expired session (e.g., idle-reaped ephemeral session),
+   * aborting in-flight work and releasing its actor slot and opaque bindings. */
+  async expireSession(sessionId: string): Promise<boolean> {
+    const actor = this.actors.get(sessionId);
+    if (actor === undefined) {
+      this.handedOff.delete(sessionId);
+      this.sessionBindings.delete(sessionId);
+      return true;
+    }
+    if (actor.closePromise !== undefined) return await actor.closePromise;
+    actor.abort.abort(
+      new BrokerRefusal("stale_lease", "Ephemeral session expired due to idle timeout"),
+    );
+    actor.closePromise = (async () => {
+      await actor.tail.catch(() => undefined);
+      const proven = await actor.port.close("expiry").catch(() => false);
+      if (proven) {
+        this.actors.delete(actor.sessionId);
+        this.handedOff.delete(actor.sessionId);
+        this.sessionBindings.delete(actor.sessionId);
+      }
+      return proven;
+    })();
+    return await actor.closePromise;
+  }
+
   private closeActor(
     actor: Actor,
     reason: "finish" | "disconnect" = "disconnect",

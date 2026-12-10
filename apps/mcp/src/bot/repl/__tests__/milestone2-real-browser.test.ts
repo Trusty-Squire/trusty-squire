@@ -1,14 +1,15 @@
 import { spawn } from "node:child_process";
 import { createServer, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { chromium } from "playwright";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { CLI_EXIT_OK, runReplCli } from "../../../cli/repl-cli.js";
+import { WebSocket } from "ws";
+import { CLI_EXIT_OK, CLI_EXIT_RUNTIME_ERROR, runReplCli } from "../../../cli/repl-cli.js";
 import type { SessionGuard } from "../../../session-guard.js";
 import { ReplToolRuntime } from "../../../tools/repl.js";
 import {
@@ -17,9 +18,20 @@ import {
 } from "../../broker/custody.js";
 import { OperatorForwarder } from "../../broker/forwarder.js";
 import { OperatorBroker } from "../../broker/operator.js";
-import { MultiProfileBrokerCustody } from "../../broker/runtime.js";
+import { BROKER_CAPABILITIES } from "../../broker/protocol.js";
+import { BrokerRefusal } from "../../broker/refusal.js";
+import {
+  MultiProfileBrokerCustody,
+  PROFILE_BROKER_OWNER_FILE,
+  type ProfileBrokerOwnerMetadata,
+} from "../../broker/runtime.js";
 import { listenBroker } from "../../broker/transport.js";
 import { stopOperateShareGateway } from "../../live-share.js";
+import {
+  acquireProfileOperationGuard,
+  readLockHolder,
+  type ProfileOperationLease,
+} from "../../profile.js";
 
 const MCP_PKG_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 const DIST_BIN = join(MCP_PKG_ROOT, "dist", "bin.js");
@@ -53,6 +65,14 @@ async function listenTestServer(): Promise<{ server: Server; origin: string }> {
         "<!doctype html><html><head><title>Isolation Fixture</title></head>" +
           "<body><h1 id='heading'>Milestone 2 Fixture</h1>" +
           "<button id='btn'>OK</button></body></html>",
+      );
+      return;
+    }
+    if (path === "/login") {
+      res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+      res.end(
+        "<!doctype html><html><head><title>Login Fixture</title></head>" +
+          "<body><form><input id='user' name='user' /><input id='pass' name='pass' type='password' /></form></body></html>",
       );
       return;
     }
@@ -417,6 +437,87 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           ]);
           expect(builtEph.exitCode).toBe(CLI_EXIT_OK);
           expect(JSON.parse(builtEph.stdout).value).toEqual({ cookie: "", ls: null });
+
+          // Compiled CLI: resumable owner-action flow (page.share -> resume -> page.stopShare).
+          const builtShare = await spawnCompiledCli([
+            "exec",
+            "--socket",
+            socketPath,
+            "--ephemeral",
+            "--url",
+            fixtureUrl,
+            "--json",
+            "-e",
+            `return await page.share({ reason: "Compiled CLI owner handoff" });`,
+          ]);
+          expect(builtShare.exitCode).toBe(CLI_EXIT_OK);
+          const builtSharePayload = JSON.parse(builtShare.stdout) as {
+            ok: boolean;
+            status: string;
+            sessionId: string;
+            resumeToken?: string;
+            closed: boolean;
+            needsOwnerAction?: { status: string; reason: string; shareUrl?: string };
+          };
+          expect(builtSharePayload.ok).toBe(true);
+          expect(builtSharePayload.status).toBe("needs_owner_action");
+          expect(builtSharePayload.closed).toBe(false);
+          expect(builtSharePayload.resumeToken).toBeTruthy();
+          expect(builtSharePayload.needsOwnerAction?.reason).toBe("Compiled CLI owner handoff");
+          expect((await fetch(builtSharePayload.needsOwnerAction!.shareUrl!)).status).toBe(200);
+
+          const builtResumeStop = await spawnCompiledCli([
+            "exec",
+            "--socket",
+            socketPath,
+            "--session",
+            builtSharePayload.sessionId,
+            "--resume-token",
+            builtSharePayload.resumeToken!,
+            "--close",
+            "--json",
+            "-e",
+            `return await page.stopShare();`,
+          ]);
+          expect(builtResumeStop.exitCode).toBe(CLI_EXIT_OK);
+          const builtResumePayload = JSON.parse(builtResumeStop.stdout) as {
+            ok: boolean;
+            status?: string;
+            resumeToken?: string;
+            closed: boolean;
+            needsOwnerAction?: unknown;
+          };
+          expect(builtResumePayload.ok).toBe(true);
+          expect(builtResumePayload.closed).toBe(true);
+          expect(builtResumePayload.status).toBeUndefined();
+          expect(builtResumePayload.resumeToken).toBeUndefined();
+          expect(builtResumePayload.needsOwnerAction).toBeUndefined();
+
+          // Compiled CLI: share-then-stop in one turn MUST NOT trigger handoff from the earlier share receipt.
+          const builtShareThenStop = await spawnCompiledCli([
+            "exec",
+            "--socket",
+            socketPath,
+            "--ephemeral",
+            "--url",
+            fixtureUrl,
+            "--json",
+            "-e",
+            `const s = await page.share({ reason: "Temporary share" }); await page.stopShare(); return s;`,
+          ]);
+          expect(builtShareThenStop.exitCode).toBe(CLI_EXIT_OK);
+          const builtShareStopPayload = JSON.parse(builtShareThenStop.stdout) as {
+            ok: boolean;
+            status?: string;
+            resumeToken?: string;
+            closed: boolean;
+            needsOwnerAction?: unknown;
+          };
+          expect(builtShareStopPayload.ok).toBe(true);
+          expect(builtShareStopPayload.closed).toBe(true);
+          expect(builtShareStopPayload.status).toBeUndefined();
+          expect(builtShareStopPayload.resumeToken).toBeUndefined();
+          expect(builtShareStopPayload.needsOwnerAction).toBeUndefined();
         }
 
         // 6. Close remaining sessions & shut down custody, then verify durable `personal` profile survives broker restart.
@@ -482,6 +583,307 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         expect(freshEphemeral.value).toEqual({ cookie: "", ls: null });
       },
       120_000,
+    );
+
+    it(
+      "recovers a named profile after a simulated broker crash with live Chrome, while refusing a live foreign Chrome with profile_busy",
+      async () => {
+        const defaultProfileDir = join(workRoot, "default-profile");
+        const profilesRootDir = join(workRoot, "profiles");
+        const capturedLeases: ProfileOperationLease[] = [];
+
+        // 1. Launch real Chrome on `crash-recovery` through MultiProfileBrokerCustody.
+        const crashedCustody = new MultiProfileBrokerCustody({
+          defaultProfileDir,
+          profilesRootDir,
+          acquireProfileLease: (dir) => {
+            const lease = acquireProfileOperationGuard(dir);
+            capturedLeases.push(lease);
+            return lease;
+          },
+        });
+        const first = await crashedCustody.acquire({
+          profile: "crash-recovery",
+          background: true,
+        });
+        const crashProfileDir = first.profileDir;
+        const ownerFile = join(crashProfileDir, PROFILE_BROKER_OWNER_FILE);
+        expect(existsSync(ownerFile)).toBe(true);
+        const recorded = JSON.parse(readFileSync(ownerFile, "utf8")) as ProfileBrokerOwnerMetadata;
+        expect(recorded.chrome).toBeDefined();
+        expect(typeof recorded.chrome?.pid).toBe("number");
+        expect(recorded.chrome!.pid).toBeGreaterThan(0);
+
+        // Simulate broker crash with Chrome STILL ALIVE:
+        // Release the SQLite OS lease (as the OS kernel does on broker crash) without closing Chrome,
+        // and stamp a dead broker PID in owner metadata while preserving Chrome's verified live identity.
+        for (const lease of capturedLeases) lease.release();
+        writeFileSync(
+          ownerFile,
+          JSON.stringify({
+            ...recorded,
+            host: hostname(),
+            pid: 2147483640,
+            start_time: "99999999",
+          }),
+        );
+
+        // 2. Fresh custody reopens `crash-recovery`: MUST fence surviving Chrome, wait for exit, and reopen cleanly.
+        custody = new MultiProfileBrokerCustody({
+          defaultProfileDir,
+          profilesRootDir,
+        });
+        const recovered = await custody.acquire({
+          profile: "crash-recovery",
+          background: true,
+        });
+        expect(recovered.browser.isConnected()).toBe(true);
+        await recovered.browser.goto(`${fixtureOrigin}/set`);
+        expect(recovered.browser.currentUrl()).toContain("/set");
+        const recoveredMeta = JSON.parse(
+          readFileSync(ownerFile, "utf8"),
+        ) as ProfileBrokerOwnerMetadata;
+        expect(recoveredMeta.chrome?.pid).toBeDefined();
+        expect(recoveredMeta.chrome!.pid).not.toBe(recorded.chrome!.pid);
+        await custody.release(recovered.browser);
+
+        // 3. Live foreign Chrome (no matching stale broker metadata) MUST be refused with `profile_busy`.
+        const foreignDir = join(profilesRootDir, "foreign-live");
+        mkdirSync(foreignDir, { recursive: true });
+        const foreignBrowser = spawn(
+          CHROMIUM_EXECUTABLE!,
+          [
+            `--user-data-dir=${foreignDir}`,
+            "--headless=new",
+            "--no-sandbox",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "about:blank",
+          ],
+          { stdio: "ignore" },
+        );
+        try {
+          // Wait until Chrome writes SingletonLock on the foreign profile (`SingletonLock` is a
+          // symlink to `<host>-<pid>`, so use `readLockHolder` rather than `existsSync`).
+          const deadline = Date.now() + 10_000;
+          let holder = readLockHolder(foreignDir);
+          while ((holder === null || holder.stale) && Date.now() < deadline) {
+            await new Promise((r) => setTimeout(r, 50));
+            holder = readLockHolder(foreignDir);
+          }
+          expect(holder).not.toBeNull();
+          expect(holder!.stale).toBe(false);
+
+          await expect(
+            custody.acquire({ profile: "foreign-live", background: true }),
+          ).rejects.toMatchObject({ code: "profile_busy" });
+        } finally {
+          foreignBrowser.kill("SIGKILL");
+          await new Promise<void>((resolveExit) => {
+            foreignBrowser.once("exit", () => resolveExit());
+            setTimeout(resolveExit, 2_000);
+          });
+        }
+      },
+      60_000,
+    );
+
+    it(
+      "ends an active live-share viewer before ceremony secret fill, releases pins on tunnel loss, and preserves broker open owner-action refusal in compiled CLI",
+      async () => {
+        const defaultProfileDir = join(workRoot, "default-profile");
+        const profilesRootDir = join(workRoot, "profiles");
+        const socketPath = join(workRoot, "broker-share.sock");
+
+        let tunnelAlive = true;
+        custody = new MultiProfileBrokerCustody({
+          defaultProfileDir,
+          profilesRootDir,
+        });
+        installBrokerBrowserCustody(custody);
+
+        broker = new OperatorBroker({
+          registryBaseUrl: "https://registry.m2.test",
+          profilesRootDir,
+          shareTunnelFactory: async (port) => ({
+            url: `http://127.0.0.1:${port}`,
+            alive: () => tunnelAlive,
+            close: async () => undefined,
+          }),
+          replVaultProviderFactory: () => ({
+            list: async () => [],
+            cards: async () => [],
+            resolveLoginSecret: async () => ({
+              username: "alice@example.com",
+              password: "super-secret-password",
+            }),
+            resolveOtpSecret: async () => null,
+            resolveCardSecret: async () => null,
+          }),
+        });
+        const currentBroker = broker;
+        listener = await listenBroker(socketPath, {
+          connected: () => currentBroker.connected(),
+          call: (principal, method, params, id) => currentBroker.call(principal, method, params, id),
+          abort: (principal, id) => currentBroker.cancel(principal, id),
+          disconnect: (principal, explicit) => currentBroker.disconnect(principal, explicit),
+        });
+
+        forwarder = new OperatorForwarder(socketPath, testGuard);
+        replRuntime = new ReplToolRuntime(forwarder);
+
+        // 1. Open session on /login, start page.share, connect real WebSocket viewer, then run vault.login.
+        const loginUrl = `${fixtureOrigin}/login`;
+        const opened = await replRuntime.execute({
+          ephemeral: true,
+          url: loginUrl,
+          code: `return await page.share({ reason: "Viewer connected before login ceremony" });`,
+        });
+        expect(opened.ok).toBe(true);
+        const shareUrl = opened.needsOwnerAction!.shareUrl!;
+        const wsUrl = shareUrl.replace(/^http:/, "ws:") + "stream";
+
+        const viewer = new WebSocket(wsUrl);
+        let viewerClosed = false;
+        const viewerClosedPromise = new Promise<void>((resolveClose) => {
+          viewer.once("close", () => {
+            viewerClosed = true;
+            resolveClose();
+          });
+        });
+        await new Promise<void>((resolveOpen, rejectOpen) => {
+          viewer.once("open", () => resolveOpen());
+          viewer.once("error", rejectOpen);
+        });
+        // Wait for initial control message from LiveShare.
+        await new Promise<void>((resolveMsg) => {
+          viewer.once("message", () => resolveMsg());
+        });
+
+        // Start a secret-bearing vault.login ceremony: active viewer MUST be ended before fill!
+        const loginTurn = await replRuntime.execute({
+          sessionId: opened.sessionId!,
+          code: `
+            const h = await page.handle();
+            const res = await vault.login({
+              contextId: h.contextId,
+              pageId: h.pageId,
+              docGen: h.docGen,
+              credentialId: "cred_login",
+              topOrigin: ${JSON.stringify(fixtureOrigin)},
+              fields: {
+                usernameTarget: { kind: "selector", selector: "#user" },
+                passwordTarget: { kind: "selector", selector: "#pass" },
+              },
+            });
+            return res;
+          `,
+          close: true,
+        });
+        expect(loginTurn.ok).toBe(true);
+        await Promise.race([
+          viewerClosedPromise,
+          new Promise<void>((r) => setTimeout(r, 3_000)),
+        ]);
+        expect(viewerClosed).toBe(true);
+
+        // 2. Tunnel loss on an ephemeral session releases the share pin so idle expiry reaps the broker session.
+        tunnelAlive = true;
+        const principal = { agentId: "agent_tunnel_loss", clientId: "client_tunnel_loss" };
+        const ephOpen = await currentBroker.open(
+          principal,
+          {
+            serviceUrl: `${fixtureOrigin}/set`,
+            initialObservation: "drive",
+            ephemeral: true,
+            ephemeralIdleTtlMs: 250,
+            background: true,
+          },
+          "req_tunnel_open",
+        );
+        expect(ephOpen.sessionId).toBeTruthy();
+        const shareRpc = await currentBroker.rpc(
+          principal,
+          {
+            rpcVersion: 1,
+            sessionId: ephOpen.sessionId!,
+            method: "page.share",
+            params: { reason: "Tunnel loss test" },
+          },
+          "req_tunnel_share",
+        );
+        expect(shareRpc.ok).toBe(true);
+        // Wait past idle TTL while tunnel is alive -> session MUST remain open!
+        await new Promise((r) => setTimeout(r, 450));
+        expect(currentBroker.authority.inventory().sessions).toBe(1);
+
+        // Simulate tunnel loss -> LiveShare detects dead tunnel (250ms poll), stops, unpins, and reaper tears down session!
+        tunnelAlive = false;
+        const reapDeadline = Date.now() + 3_000;
+        while (currentBroker.authority.inventory().sessions > 0 && Date.now() < reapDeadline) {
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        expect(currentBroker.authority.inventory().sessions).toBe(0);
+
+        // 3. Compiled CLI preserves broker typed owner-action refusal on open (`google_session`, NOT generic `needs_user`).
+        if (existsSync(DIST_BIN)) {
+          const wallSocket = join(workRoot, "broker-wall.sock");
+          const wallListener = await listenBroker(wallSocket, {
+            connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+            call: async (_p, method) => {
+              if (method === "open") {
+                return {
+                  observation: {
+                    session_id: "sess_google_wall",
+                    needs_user: {
+                      wall: "google_session",
+                      message: "Sign in to Google to continue",
+                      resume: "connect",
+                    },
+                  },
+                };
+              }
+              throw new BrokerRefusal("unknown_method", method);
+            },
+            abort: () => false,
+            disconnect: async () => undefined,
+          });
+          try {
+            const wallOut = await spawnCompiledCli([
+              "exec",
+              "--socket",
+              wallSocket,
+              "--url",
+              "https://example.com",
+              "--json",
+              "-e",
+              "return 1;",
+            ]);
+            expect(wallOut.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+            const wallPayload = JSON.parse(wallOut.stdout) as {
+              ok: boolean;
+              status: string;
+              error: { code: string; message: string };
+              needsOwnerAction: { status: string; reason: string; receiptId: string };
+            };
+            expect(wallPayload.ok).toBe(false);
+            expect(wallPayload.status).toBe("needs_owner_action");
+            expect(wallPayload.error).toEqual({
+              code: "google_session",
+              message: "Sign in to Google to continue",
+            });
+            expect(wallPayload.needsOwnerAction).toEqual({
+              status: "needs_owner_action",
+              reason: "Sign in to Google to continue",
+              receiptId: "sess_google_wall",
+            });
+          } finally {
+            await wallListener.close();
+          }
+        }
+      },
+      60_000,
     );
   },
 );

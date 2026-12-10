@@ -150,6 +150,8 @@ export interface ReplLiveShareProvider {
   startShare(params: {
     handle: PageHandle & { readonly docGen: DocumentGeneration };
     reason?: string;
+    signal?: AbortSignal;
+    onEnded?: () => void;
   }): Promise<{ url: string; expiresAt: string; control: "agent" | "human" }>;
   stopShare(params?: {
     handle?: PageHandle & { readonly docGen: DocumentGeneration };
@@ -756,9 +758,11 @@ export class ReplBrokerBridge {
   private readonly disconnectedApprovals = new Set<string>();
   private readonly recordedApprovalIds = new Set<string>();
   private readonly ephemeralContextReaper = new EphemeralIdleReaper();
-  private readonly activeShareUnpins = new Set<() => void>();
+  private readonly activeSharePins = new Map<string, () => void>();
   private readonly pendingApprovalUnpins = new Map<string, () => void>();
   private shareActive = false;
+  private activeShareStopPromise: Promise<void> | null = null;
+  private readonly unregisterCeremonySilencer: () => void;
   private readonly receipts: BrokerCallReceipt[] = [];
   private bridgeAbort = new AbortController();
   private closed = false;
@@ -780,6 +784,29 @@ export class ReplBrokerBridge {
     if (journal !== undefined) {
       this.journal = journal;
     }
+    // End any active viewer stream and release share pins the instant an
+    // exclusive ceremony begins, so no already-open viewer can observe secret
+    // fill or send input during a ceremony.
+    this.unregisterCeremonySilencer = this.authority.ceremonyGate.registerProducerSilencer({
+      onSilence: () => {
+        if (this.shareActive || this.activeSharePins.size > 0) {
+          this.shareActive = false;
+          const stopOp = Promise.resolve(this.liveShare?.stopShare())
+            .then(
+              () => undefined,
+              () => undefined,
+            )
+            .finally(() => {
+              if (this.activeShareStopPromise === stopOp) {
+                this.activeShareStopPromise = null;
+              }
+            });
+          this.activeShareStopPromise = stopOp;
+          this.releaseAllSharePins();
+        }
+      },
+      onResume: () => undefined,
+    });
   }
 
   private pinAll(
@@ -801,12 +828,39 @@ export class ReplBrokerBridge {
     };
   }
 
-  private releaseAllSharePins(): void {
-    this.shareActive = false;
-    for (const unpin of [...this.activeShareUnpins]) {
+  private releaseSharePin(sharePinId: string): void {
+    const unpin = this.activeSharePins.get(sharePinId);
+    if (unpin !== undefined) {
+      this.activeSharePins.delete(sharePinId);
       unpin();
     }
-    this.activeShareUnpins.clear();
+    if (this.activeSharePins.size === 0) {
+      this.shareActive = false;
+    }
+  }
+
+  private releaseAllSharePins(): void {
+    this.shareActive = false;
+    const entries = [...this.activeSharePins.values()];
+    this.activeSharePins.clear();
+    for (const unpin of entries) {
+      unpin();
+    }
+  }
+
+  private async stopActiveShareForCeremony(): Promise<void> {
+    if (this.activeShareStopPromise !== null) {
+      await this.activeShareStopPromise;
+    }
+    if (!this.shareActive && this.activeSharePins.size === 0) return;
+    this.shareActive = false;
+    try {
+      await this.liveShare?.stopShare();
+    } catch {
+      // Best-effort share teardown before secret fill.
+    } finally {
+      this.releaseAllSharePins();
+    }
   }
 
   isShareActive(): boolean {
@@ -879,8 +933,9 @@ export class ReplBrokerBridge {
 
   close(reason = "session_closed"): BrokerCallReceipt[] {
     this.closed = true;
+    this.unregisterCeremonySilencer();
     this.recordedApprovalIds.clear();
-    if (this.shareActive) {
+    if (this.shareActive || this.activeSharePins.size > 0) {
       void this.liveShare?.stopShare().catch(() => undefined);
     }
     this.releaseAllSharePins();
@@ -1695,6 +1750,7 @@ export class ReplBrokerBridge {
             this.principal,
             this.sessionId,
             async (signal) => {
+              const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.authority.ceremonyGate.assertNoActiveCeremony("page.share");
               this.assertNotFenced(signal);
               const { handle } = await this.resolveAndBindPage(parsed);
@@ -1702,16 +1758,95 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              const shared = await this.liveShare!.startShare({
-                handle,
-                ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
-              });
-              this.assertNotFenced(signal);
-              this.authority.ceremonyGate.assertNoActiveCeremony("page.share");
-              const unpinShare = this.pinAll("share", handle.contextId, `share:${handle.pageId}`);
-              this.activeShareUnpins.add(unpinShare);
-              this.shareActive = true;
-              return { handle, shared };
+
+              // Pin BEFORE tunnel/share startup so idle reaping cannot close an
+              // ephemeral session or context while startup is in progress.
+              const sharePinId = `share:${handle.pageId}:${callId}`;
+              const unpinShare = this.pinAll("share", handle.contextId, sharePinId);
+              this.activeSharePins.set(sharePinId, unpinShare);
+
+              let endedExternally = false;
+              let rolledBack = false;
+              const rollbackShare = async (): Promise<void> => {
+                if (rolledBack) return;
+                rolledBack = true;
+                this.releaseSharePin(sharePinId);
+                await this.liveShare!.stopShare({ handle }).catch(() => undefined);
+              };
+
+              try {
+                const startPromise = this.liveShare!.startShare({
+                  handle,
+                  ...(parsed.reason !== undefined ? { reason: parsed.reason } : {}),
+                  signal,
+                  onEnded: () => {
+                    endedExternally = true;
+                    this.releaseSharePin(sharePinId);
+                  },
+                });
+                const shared = await new Promise<{
+                  url: string;
+                  expiresAt: string;
+                  control: "agent" | "human";
+                }>((resolveShare, rejectShare) => {
+                  const onAbort = (): void => {
+                    // Release the pin immediately and roll back the share both
+                    // now and if `startPromise` resolves after cancellation.
+                    void rollbackShare();
+                    void startPromise.then(
+                      () => this.liveShare!.stopShare({ handle }).catch(() => undefined),
+                      () => undefined,
+                    );
+                    const reason = signal.reason;
+                    rejectShare(
+                      reason instanceof BrokerRefusal
+                        ? reason
+                        : new BrokerRefusal("cancelled", "page.share cancelled during startup"),
+                    );
+                  };
+                  if (signal.aborted) {
+                    onAbort();
+                    return;
+                  }
+                  signal.addEventListener("abort", onAbort, { once: true });
+                  startPromise.then(
+                    (res) => {
+                      signal.removeEventListener("abort", onAbort);
+                      resolveShare(res);
+                    },
+                    (err: unknown) => {
+                      signal.removeEventListener("abort", onAbort);
+                      rejectShare(err);
+                    },
+                  );
+                });
+
+                if (
+                  signal.aborted ||
+                  this.closed ||
+                  this.authority.ceremonyGate.isCeremonyActive() ||
+                  this.authority.ceremonyGate.ceremonyEpoch !== epochBefore
+                ) {
+                  await rollbackShare();
+                  this.authority.ceremonyGate.assertCeremonyEpochUnchanged(
+                    epochBefore,
+                    "page.share",
+                  );
+                  this.assertNotFenced(signal);
+                }
+                if (endedExternally) {
+                  this.releaseSharePin(sharePinId);
+                  throw new BrokerRefusal(
+                    "live_share_ended",
+                    "Live share ended before startup completed",
+                  );
+                }
+                this.shareActive = true;
+                return { handle, shared };
+              } catch (error) {
+                this.releaseSharePin(sharePinId);
+                throw error;
+              }
             },
             { serialize: true, signal: callSignal },
           );
@@ -1860,6 +1995,8 @@ export class ReplBrokerBridge {
                 ...(parsed.approvalId !== undefined ? { approvalId: parsed.approvalId } : {}),
               },
               async () => {
+              this.assertNotFenced(callSignal);
+              await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
               const secret = await this.vault.resolveLoginSecret(
                 parsed.credentialId,
@@ -2037,6 +2174,8 @@ export class ReplBrokerBridge {
                 kind: "otp",
               },
               async () => {
+              this.assertNotFenced(callSignal);
+              await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
               const otp = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin);
               this.assertNotFenced(callSignal);
@@ -2252,6 +2391,8 @@ export class ReplBrokerBridge {
                 approvalId: parsed.approvalId,
               },
               async () => {
+              this.assertNotFenced(callSignal);
+              await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
               // Re-verify the exact approval/submit intent inside the exclusive ceremony
               // before resolving card secrets so concurrent retries of the same submit fail closed.

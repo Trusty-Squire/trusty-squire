@@ -25,7 +25,12 @@ import { CeremonyJournal } from "./ceremony-journal.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
-import { shareOperateSession, stopOperateShare, withAgentShareControl } from "../live-share.js";
+import {
+  shareOperateSession,
+  stopOperateShare,
+  stopOperateShareAndWait,
+  withAgentShareControl,
+} from "../live-share.js";
 import { resolveNamedProfileDir } from "../profile.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import { createOpaqueBrowserDriver } from "../driver/adapter.js";
@@ -1308,6 +1313,7 @@ export class OperatorBroker implements BrokerTransportPort {
     let observation: unknown;
     let internalId = "";
     let targetId = "no-page";
+    let reapedDuringOpen = false;
     const sessionId = await this.authority.open(
       principal,
       async (id, signal) => {
@@ -1325,7 +1331,21 @@ export class OperatorBroker implements BrokerTransportPort {
                     ? {}
                     : { initialObservation: input.initialObservation }),
                   ...(input.profile === undefined ? {} : { profile: input.profile }),
-                  ...(input.ephemeral === true ? { ephemeral: true } : {}),
+                  ...(input.ephemeral === true
+                    ? {
+                        ephemeral: true,
+                        onEphemeralReaped: async () => {
+                          reapedDuringOpen = true;
+                          const bridgeEntry = this.replBridges.get(id);
+                          if (bridgeEntry !== undefined) {
+                            bridgeEntry.bridge.close("ephemeral_idle_reaped");
+                            bridgeEntry.cleanup?.();
+                            this.replBridges.delete(id);
+                          }
+                          await this.authority.expireSession(id);
+                        },
+                      }
+                    : {}),
                   ...(input.ephemeralIdleTtlMs === undefined
                     ? {}
                     : { ephemeralIdleTtlMs: input.ephemeralIdleTtlMs }),
@@ -1368,12 +1388,16 @@ export class OperatorBroker implements BrokerTransportPort {
             api: pinnedApi,
           }) ?? defaultVault;
         const liveShareProvider: ReplLiveShareProvider = {
-          startShare: async ({ handle }) => {
+          startShare: async ({ handle, signal: shareSignal, onEnded }) => {
             const targetPage = session.browser.resolvePageArg(handle) ?? undefined;
             const details = await shareOperateSession(
               session,
               this.config.shareTunnelFactory,
               targetPage,
+              {
+                ...(shareSignal !== undefined ? { signal: shareSignal } : {}),
+                ...(onEnded !== undefined ? { onEnded } : {}),
+              },
             );
             return {
               url: details.url,
@@ -1382,7 +1406,7 @@ export class OperatorBroker implements BrokerTransportPort {
             };
           },
           stopShare: async () => {
-            stopOperateShare(session);
+            await stopOperateShareAndWait(session);
             return { stopped: true };
           },
         };
@@ -1553,6 +1577,10 @@ export class OperatorBroker implements BrokerTransportPort {
       },
       requestSignal,
     );
+    if (reapedDuringOpen) {
+      await this.authority.expireSession(sessionId);
+      throw new BrokerRefusal("stale_lease", "Ephemeral session expired during startup");
+    }
     if (targetId === "no-page") {
       await this.authority.close(principal, sessionId);
       return {

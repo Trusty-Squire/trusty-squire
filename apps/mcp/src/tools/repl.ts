@@ -105,10 +105,23 @@ function extractNeedsOwnerAction(
   value: unknown,
   receipts: readonly BrokerCallReceipt[],
 ): NeedsOwnerActionStatus | undefined {
-  for (let i = receipts.length - 1; i >= 0; i -= 1) {
-    const r = receipts[i]!;
-    if (r.status === "needs_owner_action") {
-      return {
+  let activeShareOwnerAction: NeedsOwnerActionStatus | undefined;
+  let otherOwnerAction: NeedsOwnerActionStatus | undefined;
+  let sawShareLifecycleReceipt = false;
+  for (const r of receipts) {
+    if (r.method === "page.share" && r.status === "needs_owner_action") {
+      sawShareLifecycleReceipt = true;
+      activeShareOwnerAction = {
+        status: "needs_owner_action",
+        reason: r.reason ?? r.message ?? "owner_action_required",
+        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
+        receiptId: r.callId,
+      };
+    } else if (r.method === "page.stopShare" && r.status === "ok") {
+      sawShareLifecycleReceipt = true;
+      activeShareOwnerAction = undefined;
+    } else if (r.status === "needs_owner_action") {
+      otherOwnerAction = {
         status: "needs_owner_action",
         reason: r.reason ?? r.message ?? "owner_action_required",
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
@@ -116,7 +129,9 @@ function extractNeedsOwnerAction(
       };
     }
   }
-  if (isRecord(value) && value.status === "needs_owner_action") {
+  if (activeShareOwnerAction !== undefined) return activeShareOwnerAction;
+  if (otherOwnerAction !== undefined) return otherOwnerAction;
+  if (!sawShareLifecycleReceipt && isRecord(value) && value.status === "needs_owner_action") {
     return {
       status: "needs_owner_action",
       reason: typeof value.reason === "string" ? value.reason : "owner_action_required",
@@ -262,13 +277,36 @@ export class ReplToolRuntime {
         const needsUser = isRecord(opened.observation.needs_user)
           ? opened.observation.needs_user
           : undefined;
+        const code =
+          (typeof needsUser?.wall === "string" && needsUser.wall.length > 0
+            ? needsUser.wall
+            : undefined) ??
+          (typeof needsUser?.code === "string" && needsUser.code.length > 0
+            ? needsUser.code
+            : undefined) ??
+          "needs_owner_action";
         const reason =
-          typeof needsUser?.message === "string"
+          (typeof needsUser?.reason === "string" && needsUser.reason.length > 0
+            ? needsUser.reason
+            : undefined) ??
+          (typeof needsUser?.message === "string" && needsUser.message.length > 0
             ? needsUser.message
-            : "Browser session requires human attention before REPL execution";
+            : undefined) ??
+          (typeof needsUser?.wall === "string" && needsUser.wall.length > 0
+            ? needsUser.wall
+            : undefined) ??
+          "Browser session requires human attention before REPL execution";
+        const shareUrl =
+          (typeof needsUser?.shareUrl === "string" && needsUser.shareUrl.length > 0
+            ? needsUser.shareUrl
+            : undefined) ??
+          (typeof needsUser?.share_url === "string" && needsUser.share_url.length > 0
+            ? needsUser.share_url
+            : undefined);
         const needsOwnerAction: NeedsOwnerActionStatus = {
           status: "needs_owner_action",
           reason,
+          ...(shareUrl !== undefined ? { shareUrl } : {}),
           receiptId: `${requestId}:open`,
         };
         return {
@@ -277,7 +315,7 @@ export class ReplToolRuntime {
           needsOwnerAction,
           value: opened.observation,
           error: {
-            code: "needs_user",
+            code,
             message: reason,
           },
           output: "",

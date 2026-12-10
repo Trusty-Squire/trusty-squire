@@ -1,4 +1,4 @@
-import { mkdirSync, realpathSync, statSync } from "node:fs";
+import { lstatSync, mkdirSync, realpathSync, statSync } from "node:fs";
 import { homedir } from "node:os";
 import { basename, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import { BrokerRefusal } from "./broker/refusal.js";
@@ -116,11 +116,22 @@ export function resolveNamedProfileDir(
       `Profile "${slug}" resolves outside the managed profiles root`,
     );
   }
+  try {
+    if (lstatSync(candidate).isSymbolicLink()) {
+      throw new BrokerRefusal(
+        "invalid_profile",
+        `Profile "${slug}" must not be a symbolic link or alias to another profile`,
+      );
+    }
+  } catch (error) {
+    if (error instanceof BrokerRefusal) throw error;
+    if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+  }
   const canonicalRoot = profilePathIdentity(root);
   const canonicalCandidate = profilePathIdentity(candidate);
   const canonicalRel = relative(canonicalRoot, canonicalCandidate);
   if (
-    canonicalRel.length === 0 ||
+    canonicalRel !== slug ||
     canonicalRel.startsWith("..") ||
     canonicalRel.includes("/") ||
     canonicalRel.includes("\\") ||
@@ -128,7 +139,7 @@ export function resolveNamedProfileDir(
   ) {
     throw new BrokerRefusal(
       "invalid_profile",
-      `Profile "${slug}" resolves outside the canonical managed profiles root`,
+      `Profile "${slug}" resolves to an aliased or out-of-root directory`,
     );
   }
   if (isSystemChromeDefaultProfileDir(canonicalCandidate)) {
