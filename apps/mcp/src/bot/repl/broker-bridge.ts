@@ -5,7 +5,6 @@ import {
   asOpaqueContextId,
   asOpaquePageId,
   asOpaqueTargetRef,
-  type BrowserDriver,
   type ClickMethod,
   type DocumentGeneration,
   type FrameTarget,
@@ -15,6 +14,7 @@ import {
   type OpaquePageId,
   type OpaquePageInfo,
   type PageHandle,
+  type ReplDriverBackend,
 } from "../driver/types.js";
 import type { BrokerAuthority, BrokerPrincipal } from "../broker/authority.js";
 import type { BrokerCallReceipt, BrokerRpcMethod } from "../broker/protocol.js";
@@ -23,33 +23,11 @@ import {
   assertSameOriginEvaluate,
   type FrameBindingActual,
 } from "../broker/ceremony-gate.js";
-import type { CeremonyJournal } from "../broker/ceremony-journal.js";
+import type { CeremonyJournal, CeremonyKind } from "../broker/ceremony-journal.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 import { containsForbiddenCardToken, opaqueDriverTargetSchema } from "./protocol.js";
 
-/**
- * Opaque browser backend consumed by `ReplBrokerBridge`.
- * Extends `BrowserDriver` with opaque multi-page, frame inspection, and
- * same-origin evaluation capabilities — never leaking Playwright handles.
- */
-export interface ReplDriverBackend extends BrowserDriver {
-  listPages(): Promise<OpaquePageInfo[]>;
-  currentPage(): Promise<OpaquePageInfo>;
-  newPage(opts?: { url?: string }): Promise<OpaquePageInfo>;
-  closePage(page: PageHandle): Promise<void>;
-  listFrames(page: PageHandle): Promise<OpaqueFrameInfo[]>;
-  resolveFrameInfo(
-    page: PageHandle,
-    frameRef: { frameId?: string; framePath?: string },
-  ): Promise<OpaqueFrameInfo | null>;
-  evaluate(page: PageHandle, expression: string): Promise<unknown>;
-  evaluateInFrame(page: PageHandle, frame: OpaqueFrameInfo, expression: string): Promise<unknown>;
-  submitPayment?(
-    page: PageHandle,
-    target: OpaqueDriverTarget,
-    meta: { approvalId: string; submitIntentId: string },
-  ): Promise<unknown>;
-}
+export type { ReplDriverBackend };
 
 export interface VaultEntrySummary {
   readonly id: string;
@@ -81,9 +59,28 @@ export interface VaultCardSecret {
   readonly holder?: string;
 }
 
+export interface VaultApprovalRequest {
+  readonly approvalId: string;
+  readonly kind: CeremonyKind;
+  readonly principal: BrokerPrincipal;
+  readonly contextId: OpaqueContextId;
+  readonly pageId: OpaquePageId;
+  readonly docGen: DocumentGeneration;
+  readonly topOrigin: string;
+  readonly recipientFrameOrigin: string;
+  readonly frameDocGen?: DocumentGeneration;
+  readonly detail?: Record<string, unknown>;
+}
+
+export interface VaultApprovalDecision {
+  readonly approved: boolean;
+  readonly code?: string;
+  readonly message?: string;
+}
+
 /**
- * Broker-side vault provider. Secret resolution methods are invoked ONLY inside
- * the privileged broker process and never serialized across the REPL IPC bridge.
+ * Broker-side vault provider. Secret resolution and approval authorization run
+ * ONLY inside the privileged broker process and never cross the REPL IPC bridge.
  */
 export interface ReplVaultProvider {
   list(filter?: { service?: string; origin?: string }): Promise<VaultEntrySummary[]>;
@@ -94,6 +91,12 @@ export interface ReplVaultProvider {
     topOrigin: string,
   ): Promise<{ code: string } | null>;
   resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
+  /**
+   * Privileged broker/human approval authority. Untrusted REPL `vault.grant()`
+   * calls MUST pass through this authority; if omitted or denied, `vault.grant`
+   * fails closed and records no approval.
+   */
+  requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(params: {
     name: string;
     origin: string;
@@ -198,7 +201,9 @@ const vaultListSchema = z
 
 const vaultLoginSchema = z
   .object({
-    ...pageScopedBase,
+    contextId: z.string().min(1),
+    pageId: z.string().min(1),
+    docGen: z.number().int().nonnegative(),
     credentialId: z.string().min(1),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
@@ -218,7 +223,9 @@ const vaultLoginSchema = z
 
 const vaultOtpSchema = z
   .object({
-    ...pageScopedBase,
+    contextId: z.string().min(1),
+    pageId: z.string().min(1),
+    docGen: z.number().int().nonnegative(),
     sourceId: z.string().min(1).optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
@@ -231,14 +238,16 @@ const vaultOtpSchema = z
 
 const vaultPaySchema = z
   .object({
-    ...pageScopedBase,
+    contextId: z.string().min(1),
+    pageId: z.string().min(1),
+    docGen: z.number().int().nonnegative(),
     approvalId: z.string().min(1),
     cardId: z.string().min(1),
     submitIntentId: z.string().min(1),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1),
-    framePath: z.string().min(1).optional(),
-    frameDocGen: z.number().int().nonnegative().optional(),
+    framePath: z.string().min(1),
+    frameDocGen: z.number().int().nonnegative(),
     amountCents: z.number().int().nonnegative().optional(),
     currency: z.string().min(3).max(8).optional(),
     fields: z
@@ -275,11 +284,14 @@ const vaultFetchSchema = z
 
 const vaultGrantSchema = z
   .object({
-    ...pageScopedBase,
+    contextId: z.string().min(1),
+    pageId: z.string().min(1),
+    docGen: z.number().int().nonnegative(),
     approvalId: z.string().min(1).optional(),
     kind: z.enum(["payment", "login", "otp", "submit"]),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1),
+    frameDocGen: z.number().int().nonnegative().optional(),
     detail: z.record(z.unknown()).optional(),
   })
   .strict();
@@ -303,6 +315,7 @@ function normalizeTarget(raw: z.infer<typeof opaqueDriverTargetSchema>): OpaqueD
   if (raw.kind === "selector") return { kind: "selector", selector: raw.selector };
   if (raw.kind === "frame") {
     const frame: FrameTarget = {
+      ...(raw.frame.frameId !== undefined ? { frameId: raw.frame.frameId } : {}),
       framePath: raw.frame.framePath,
       frameOrigin: raw.frame.frameOrigin,
       frameUrl: raw.frame.frameUrl,
@@ -315,6 +328,7 @@ function normalizeTarget(raw: z.infer<typeof opaqueDriverTargetSchema>): OpaqueD
   const ref = asOpaqueTargetRef(raw.ref);
   if (raw.frame !== undefined) {
     const frame: FrameTarget = {
+      ...(raw.frame.frameId !== undefined ? { frameId: raw.frame.frameId } : {}),
       framePath: raw.frame.framePath,
       frameOrigin: raw.frame.frameOrigin,
       frameUrl: raw.frame.frameUrl,
@@ -327,18 +341,137 @@ function normalizeTarget(raw: z.infer<typeof opaqueDriverTargetSchema>): OpaqueD
   return { kind: "ref", ref };
 }
 
+interface PinnedRecipientSpec {
+  readonly topOrigin: string;
+  readonly recipientFrameOrigin: string;
+  readonly framePath: string;
+  readonly frameDocGen: DocumentGeneration;
+  readonly isMainFrame: boolean;
+}
+
+/**
+ * Validate that a field/submit target supplied to `vault.login`, `vault.otp`,
+ * or `vault.pay` matches the exact pinned recipient frame, origin, and
+ * generation before any write is allowed to start.
+ */
+function assertTargetMatchesRecipient(
+  label: string,
+  target: OpaqueDriverTarget,
+  recipient: PinnedRecipientSpec,
+): void {
+  if (recipient.isMainFrame) {
+    if (target.kind === "selector") return;
+    if (target.kind === "ref" && target.frame === undefined) return;
+    const frame = target.kind === "frame" ? target.frame : target.frame;
+    if (
+      frame === undefined ||
+      frame.framePath !== "main" ||
+      frame.frameOrigin !== recipient.recipientFrameOrigin ||
+      (frame.frameDocGen !== undefined && frame.frameDocGen !== recipient.frameDocGen)
+    ) {
+      throw new BrokerRefusal(
+        "target_binding_mismatch",
+        `Field target ${label} does not match pinned main-frame recipient (${recipient.recipientFrameOrigin})`,
+      );
+    }
+    return;
+  }
+
+  // Child-frame recipient: EVERY field/submit target MUST explicitly target
+  // that exact child frame (same framePath, frameOrigin, URL origin, and frameDocGen).
+  const frame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  if (frame === undefined) {
+    throw new BrokerRefusal(
+      "target_binding_mismatch",
+      `Field target ${label} must target pinned child frame ${recipient.framePath} (${recipient.recipientFrameOrigin}), not main document`,
+    );
+  }
+  if (frame.framePath !== recipient.framePath) {
+    throw new BrokerRefusal(
+      "target_binding_mismatch",
+      `Field target ${label} framePath (${frame.framePath}) does not match pinned recipient (${recipient.framePath})`,
+    );
+  }
+  if (frame.frameOrigin !== recipient.recipientFrameOrigin) {
+    throw new BrokerRefusal(
+      "target_binding_mismatch",
+      `Field target ${label} frameOrigin (${frame.frameOrigin}) does not match pinned recipient (${recipient.recipientFrameOrigin})`,
+    );
+  }
+  let urlOrigin = "";
+  try {
+    urlOrigin = new URL(frame.frameUrl).origin;
+  } catch {
+    urlOrigin = "";
+  }
+  if (urlOrigin !== recipient.recipientFrameOrigin) {
+    throw new BrokerRefusal(
+      "target_binding_mismatch",
+      `Field target ${label} frameUrl origin (${urlOrigin}) does not match pinned recipient (${recipient.recipientFrameOrigin})`,
+    );
+  }
+  if (frame.frameDocGen === undefined || frame.frameDocGen !== recipient.frameDocGen) {
+    throw new BrokerRefusal(
+      "target_binding_mismatch",
+      `Field target ${label} frameDocGen (${String(frame.frameDocGen)}) must match pinned recipient frameDocGen (${String(recipient.frameDocGen)})`,
+    );
+  }
+}
+
+/**
+ * Construct a driver target strictly pinned to the verified live frame's
+ * `(frameId, framePath, frameOrigin, frameUrl, frameDocGen)` right before dispatch.
+ */
+function pinTargetToLiveFrame(
+  target: OpaqueDriverTarget,
+  liveFrame: OpaqueFrameInfo | null,
+  recipient: PinnedRecipientSpec,
+): OpaqueDriverTarget {
+  if (recipient.isMainFrame) {
+    if (target.kind === "selector") return target;
+    if (target.kind === "ref") return { kind: "ref", ref: target.ref };
+    return { kind: "selector", selector: target.selector };
+  }
+  if (liveFrame === null) {
+    throw new BrokerRefusal(
+      "frame_replaced_mid_fill",
+      `Pinned recipient frame ${recipient.framePath} is detached or missing`,
+    );
+  }
+  const pinnedFrame: FrameTarget = {
+    frameId: liveFrame.frameId,
+    framePath: liveFrame.framePath,
+    frameOrigin: liveFrame.frameOrigin,
+    frameUrl: liveFrame.frameUrl,
+    frameDocGen: liveFrame.frameDocGen,
+  };
+  if (target.kind === "ref") {
+    return { kind: "ref", ref: target.ref, frame: pinnedFrame };
+  }
+  if (target.kind === "frame") {
+    return { kind: "frame", frame: pinnedFrame, selector: target.selector };
+  }
+  throw new BrokerRefusal(
+    "target_binding_mismatch",
+    "Child-frame secret target must not be a bare main-frame selector",
+  );
+}
+
 /**
  * Privileged broker-side RPC dispatcher for an unprivileged REPL worker.
  *
  * Enforces:
  * - Versioned, schema-validated `browser.*`, `page.*`, and `vault.*` RPCs
- * - `(principal, contextId, pageId, docGen)` handle revalidation at dispatch & delivery
+ * - Live `(principal, contextId, pageId, docGen)` revalidation at dispatch AND delivery
  * - Exclusive ceremony leases with production-side event suppression & buffer drainage
- * - Mid-fill frame/origin/docGen revalidation (zero fill on replaced frame)
+ * - Exact per-field target pinning (`pageId`, `docGen`, `framePath`, `frameOrigin`, `frameDocGen`)
  * - Unconditional cross-origin `frame.evaluate` refusal
  * - No per-digit `{{pan:N}}` tokens in `page.type` or `vault.pay`
- * - Durable WAL approval consumption + submission intent journaling (`outcome_unknown` on disconnect/restart)
- * - Structured per-call `BrokerCallReceipt` for every RPC invocation
+ * - Durable SQLite WAL approval verification BEFORE fill + intent commit BEFORE submit
+ * - Trusted broker approval authority (`vault.grant` never self-authorizes) & principal-checked `vault.revoke`
+ * - Disconnect/close fencing preserving `outcome_unknown` receipts without late overwrites
+ * - Scrubbing of results, error messages, AND receipts via `CeremonyGate`
  */
 export class ReplBrokerBridge {
   private readonly authority: BrokerAuthority;
@@ -350,6 +483,8 @@ export class ReplBrokerBridge {
   private readonly inFlightApprovals = new Set<string>();
   private readonly disconnectedApprovals = new Set<string>();
   private readonly receipts: BrokerCallReceipt[] = [];
+  private bridgeAbort = new AbortController();
+  private closed = false;
 
   constructor(options: ReplBrokerBridgeOptions) {
     this.authority = options.authority;
@@ -368,16 +503,41 @@ export class ReplBrokerBridge {
   }
 
   /**
-   * Called by `ReplWorkerHost` when the child worker crashes or disconnects.
-   * Any in-flight journaled submit immediately becomes `outcome_unknown` in WAL
-   * so no retry can trigger a duplicate submit until reconciled.
+   * Called by `ReplWorkerHost` or `OperatorBroker` when the child worker or
+   * client connection crashes/disconnects. Fences any in-flight ceremony work
+   * and marks in-flight journaled approvals as `outcome_unknown` in WAL.
    */
   onWorkerDisconnect(reason = "worker_disconnected_post_submit"): void {
+    const abortReason = new BrokerRefusal("worker_disconnected", reason);
+    if (!this.bridgeAbort.signal.aborted) {
+      this.bridgeAbort.abort(abortReason);
+    }
     for (const approvalId of this.inFlightApprovals) {
       this.disconnectedApprovals.add(approvalId);
       this.journal?.markWorkerDisconnected(approvalId, reason);
     }
     this.journal?.markPrincipalInFlightUnknown(this.principal.clientId, reason);
+    // Reset abort controller for a cleanly respawned worker (unless permanently closed).
+    if (!this.closed) {
+      this.bridgeAbort = new AbortController();
+    }
+  }
+
+  /** Permanently close this bridge (session closed or broker shutting down). */
+  close(reason = "session_closed"): void {
+    this.closed = true;
+    this.onWorkerDisconnect(reason);
+  }
+
+  private assertNotFenced(signal?: AbortSignal): void {
+    if (this.closed) {
+      throw new BrokerRefusal("stale_lease", "REPL session bridge is closed");
+    }
+    if (signal?.aborted) {
+      const reason = signal.reason;
+      if (reason instanceof BrokerRefusal) throw reason;
+      throw new BrokerRefusal("cancelled", "Operation fenced by disconnect or close");
+    }
   }
 
   private async resolveAndBindPage(scoped: {
@@ -405,13 +565,12 @@ export class ReplBrokerBridge {
     const expectedDocGen =
       scoped.docGen !== undefined ? asDocumentGeneration(scoped.docGen) : liveInfo.handle.docGen;
 
-    // Synchronize broker binding table with live page state if not yet registered,
-    // then strictly revalidate the caller's (principal, contextId, pageId, docGen).
     try {
       this.authority.revalidateHandle(this.principal, this.sessionId, {
         contextId: liveInfo.handle.contextId,
         pageId: liveInfo.handle.pageId,
         docGen: liveInfo.handle.docGen,
+        topOrigin: liveInfo.origin,
       });
     } catch (err) {
       if (err instanceof BrokerRefusal && err.code === "stale_lease") {
@@ -421,7 +580,10 @@ export class ReplBrokerBridge {
           docGen: liveInfo.handle.docGen,
           topOrigin: liveInfo.origin,
         });
-      } else if (err instanceof BrokerRefusal && err.code === "stale_doc_gen") {
+      } else if (
+        err instanceof BrokerRefusal &&
+        (err.code === "stale_doc_gen" || err.code === "binding_mismatch")
+      ) {
         this.authority.updateHandleGeneration(
           this.sessionId,
           liveInfo.handle.pageId,
@@ -442,35 +604,136 @@ export class ReplBrokerBridge {
     return { pageInfo: liveInfo, handle: liveInfo.handle };
   }
 
-  private async resolveLiveFrameBinding(
-    handle: PageHandle,
-    livePage: OpaquePageInfo,
-    framePath?: string,
-  ): Promise<FrameBindingActual | null> {
-    if (framePath === undefined || framePath === "main") {
-      return {
+  /**
+   * Re-read the LIVE page from the driver before delivering a result back to
+   * the untrusted REPL worker so mid-call navigation, origin change, or close
+   * never slips past a cached binding table.
+   */
+  private async revalidateLiveDelivery(
+    handle: PageHandle & { readonly docGen: DocumentGeneration },
+    expectedOrigin?: string,
+  ): Promise<OpaquePageInfo> {
+    this.authority.ceremonyGate.assertNoConflictingCeremony(this.principal, this.sessionId);
+    const live = (await this.driver.listPages()).find((p) => p.handle.pageId === handle.pageId);
+    if (live === undefined) {
+      throw new BrokerRefusal("stale_lease", "Page closed before result delivery");
+    }
+    if (live.handle.contextId !== handle.contextId) {
+      throw new BrokerRefusal("binding_mismatch", "Page context changed before result delivery");
+    }
+    if (live.handle.docGen !== handle.docGen) {
+      this.authority.updateHandleGeneration(
+        this.sessionId,
+        live.handle.pageId,
+        live.handle.docGen,
+        live.origin,
+      );
+      throw new BrokerRefusal(
+        "stale_doc_gen",
+        `Document generation changed before delivery (expected ${String(handle.docGen)}, live ${String(live.handle.docGen)})`,
+      );
+    }
+    if (expectedOrigin !== undefined && live.origin !== expectedOrigin) {
+      throw new BrokerRefusal(
+        "binding_mismatch",
+        `Page origin changed before delivery (expected ${expectedOrigin}, live ${live.origin})`,
+      );
+    }
+    this.authority.revalidateHandle(this.principal, this.sessionId, {
+      contextId: handle.contextId,
+      pageId: handle.pageId,
+      docGen: handle.docGen,
+      ...(expectedOrigin !== undefined ? { topOrigin: expectedOrigin } : {}),
+    });
+    return live;
+  }
+
+  private async resolveLiveRecipientFrame(
+    handle: PageHandle & { readonly docGen: DocumentGeneration },
+    recipient: PinnedRecipientSpec,
+  ): Promise<{ livePage: OpaquePageInfo; liveFrame: OpaqueFrameInfo | null }> {
+    const livePage = await this.revalidateLiveDelivery(handle, recipient.topOrigin);
+    if (recipient.isMainFrame) {
+      const actual: FrameBindingActual = {
         topOrigin: livePage.origin,
         frameOrigin: livePage.origin,
         framePath: "main",
         frameDocGen: livePage.handle.docGen,
       };
+      assertFrameTargetBinding(
+        {
+          topOrigin: recipient.topOrigin,
+          recipientFrameOrigin: recipient.recipientFrameOrigin,
+          framePath: "main",
+          frameDocGen: recipient.frameDocGen,
+        },
+        actual,
+      );
+      return { livePage, liveFrame: null };
     }
-    const info = await this.driver.resolveFrameInfo(handle, { framePath });
-    if (info === null) return null;
-    return {
-      topOrigin: livePage.origin,
-      frameOrigin: info.frameOrigin,
-      framePath: info.framePath,
-      frameDocGen: info.frameDocGen,
-    };
+
+    const info = await this.driver.resolveFrameInfo(livePage.handle, {
+      framePath: recipient.framePath,
+    });
+    const actual: FrameBindingActual | null =
+      info === null
+        ? null
+        : {
+            topOrigin: livePage.origin,
+            frameOrigin: info.frameOrigin,
+            framePath: info.framePath,
+            frameDocGen: info.frameDocGen,
+          };
+    assertFrameTargetBinding(
+      {
+        topOrigin: recipient.topOrigin,
+        recipientFrameOrigin: recipient.recipientFrameOrigin,
+        framePath: recipient.framePath,
+        frameDocGen: recipient.frameDocGen,
+      },
+      actual,
+    );
+    return { livePage, liveFrame: info };
   }
 
-  private revalidateDelivery(handle: PageHandle & { readonly docGen: DocumentGeneration }): void {
-    this.authority.revalidateHandle(this.principal, this.sessionId, {
-      contextId: handle.contextId,
-      pageId: handle.pageId,
-      docGen: handle.docGen,
-    });
+  private buildRecipientSpec(params: {
+    topOrigin: string;
+    recipientFrameOrigin?: string | undefined;
+    framePath?: string | undefined;
+    frameDocGen?: number | undefined;
+    pageDocGen: DocumentGeneration;
+  }): PinnedRecipientSpec {
+    const framePath = params.framePath ?? "main";
+    const isMainFrame = framePath === "main";
+    const recipientFrameOrigin = params.recipientFrameOrigin ?? params.topOrigin;
+    if (isMainFrame) {
+      if (recipientFrameOrigin !== params.topOrigin) {
+        throw new BrokerRefusal(
+          "target_binding_mismatch",
+          `Main-frame recipient origin (${recipientFrameOrigin}) must equal topOrigin (${params.topOrigin})`,
+        );
+      }
+      return {
+        topOrigin: params.topOrigin,
+        recipientFrameOrigin,
+        framePath: "main",
+        frameDocGen: params.pageDocGen,
+        isMainFrame: true,
+      };
+    }
+    if (params.frameDocGen === undefined) {
+      throw new BrokerRefusal(
+        "target_binding_mismatch",
+        `Child-frame secret target (${framePath}) requires an explicit frameDocGen`,
+      );
+    }
+    return {
+      topOrigin: params.topOrigin,
+      recipientFrameOrigin,
+      framePath,
+      frameDocGen: asDocumentGeneration(params.frameDocGen),
+      isMainFrame: false,
+    };
   }
 
   async dispatch(
@@ -479,6 +742,7 @@ export class ReplBrokerBridge {
     rawParams: Record<string, unknown>,
   ): Promise<RpcDispatchResult> {
     const startedAt = Date.now();
+    const callSignal = this.bridgeAbort.signal;
     let receiptContextId: OpaqueContextId | undefined;
     let receiptPageId: OpaquePageId | undefined;
     let receiptDocGen: DocumentGeneration | undefined;
@@ -491,6 +755,12 @@ export class ReplBrokerBridge {
       status: BrokerCallReceipt["status"],
       extra?: { code?: string; message?: string },
     ): BrokerCallReceipt => {
+      const scrubbedCode =
+        extra?.code !== undefined ? this.authority.ceremonyGate.scrubValue(extra.code) : undefined;
+      const scrubbedMessage =
+        extra?.message !== undefined
+          ? this.authority.ceremonyGate.scrubValue(extra.message)
+          : undefined;
       const receipt: BrokerCallReceipt = {
         version: 1,
         callId,
@@ -508,15 +778,15 @@ export class ReplBrokerBridge {
         ...(receiptReconciliationRequired !== undefined
           ? { reconciliationRequired: receiptReconciliationRequired }
           : {}),
-        ...(extra?.code !== undefined ? { code: extra.code } : {}),
-        ...(extra?.message !== undefined ? { message: extra.message } : {}),
+        ...(scrubbedCode !== undefined ? { code: scrubbedCode } : {}),
+        ...(scrubbedMessage !== undefined ? { message: scrubbedMessage } : {}),
       };
       this.receipts.push(receipt);
       return receipt;
     };
 
     try {
-      // Ensure no conflicting ceremony held by another client is active.
+      this.assertNotFenced(callSignal);
       this.authority.ceremonyGate.assertNoConflictingCeremony(this.principal, this.sessionId);
 
       let result: unknown;
@@ -629,13 +899,13 @@ export class ReplBrokerBridge {
 
         case "page.click": {
           const parsed = clickSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
           const target = normalizeTarget(parsed.target);
           await this.driver.click({ ...target, method: parsed.method as ClickMethod }, handle);
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = { clicked: true };
           break;
         }
@@ -648,20 +918,20 @@ export class ReplBrokerBridge {
               "Per-digit and raw card tokens ({{pan:N}}, {{cvv:N}}) are disallowed in vNext REPL; use vault.pay()",
             );
           }
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
           const target = normalizeTarget(parsed.target);
           await this.driver.type(target, parsed.text, parsed.sealed, handle);
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = { typed: true };
           break;
         }
 
         case "page.select": {
           const parsed = selectSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
@@ -670,26 +940,26 @@ export class ReplBrokerBridge {
             parsed.optionMatcher,
             handle,
           );
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = { selected: this.authority.ceremonyGate.scrubValue(selected) };
           break;
         }
 
         case "page.press": {
           const parsed = pressSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
           await this.driver.press(parsed.key, handle);
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = { pressed: parsed.key };
           break;
         }
 
         case "page.scroll": {
           const parsed = scrollSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
@@ -698,7 +968,7 @@ export class ReplBrokerBridge {
             handle,
             parsed.target !== undefined ? normalizeTarget(parsed.target) : undefined,
           );
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = { scrolled: parsed.direction };
           break;
         }
@@ -708,12 +978,12 @@ export class ReplBrokerBridge {
             throw new BrokerRefusal("ceremony_active", "Screenshots are silenced during ceremony");
           }
           const parsed = screenshotSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
           const image = await this.driver.screenshot(handle);
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = { image: this.authority.ceremonyGate.scrubValue(image) };
           break;
         }
@@ -723,24 +993,24 @@ export class ReplBrokerBridge {
             throw new BrokerRefusal("ceremony_active", "Observations are silenced during ceremony");
           }
           const parsed = observeSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
           const capture = await this.driver.observe(handle, parsed.settlePage);
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = this.authority.ceremonyGate.scrubValue(capture);
           break;
         }
 
         case "page.frames": {
           const parsed = framesSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
           const frames = await this.driver.listFrames(handle);
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = frames;
           break;
         }
@@ -750,12 +1020,12 @@ export class ReplBrokerBridge {
             throw new BrokerRefusal("ceremony_active", "Evaluation is blocked during ceremony");
           }
           const parsed = evaluateSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
           const evalResult = await this.driver.evaluate(handle, parsed.expression);
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = this.authority.ceremonyGate.scrubValue(evalResult);
           break;
         }
@@ -779,7 +1049,6 @@ export class ReplBrokerBridge {
           if (frameInfo === null) {
             throw new BrokerRefusal("frame_not_found", "Target frame is detached or unknown");
           }
-          // Unconditionally hard-block cross-origin frame.evaluate().
           assertSameOriginEvaluate(pageInfo.origin, frameInfo.frameOrigin);
           if (frameInfo.isCrossOrigin) {
             throw new BrokerRefusal(
@@ -792,18 +1061,17 @@ export class ReplBrokerBridge {
             frameInfo,
             parsed.expression,
           );
-          this.revalidateDelivery(handle);
+          await this.revalidateLiveDelivery(handle, pageInfo.origin);
           result = this.authority.ceremonyGate.scrubValue(evalResult);
           break;
         }
 
         case "vault.list": {
           const parsed = vaultListSchema.parse(rawParams);
-          const entries = await this.vault.list({
+          result = await this.vault.list({
             ...(parsed.service !== undefined ? { service: parsed.service } : {}),
             ...(parsed.origin !== undefined ? { origin: parsed.origin } : {}),
           });
-          result = entries;
           break;
         }
 
@@ -821,8 +1089,34 @@ export class ReplBrokerBridge {
           if (parsed.approvalId !== undefined) receiptApprovalId = parsed.approvalId;
           if (parsed.submitIntentId !== undefined) receiptSubmitIntentId = parsed.submitIntentId;
 
-          const recipientOrigin = parsed.recipientFrameOrigin ?? parsed.topOrigin;
-          const loginResult = await this.authority.runExclusiveCeremony(
+          const recipient = this.buildRecipientSpec({
+            topOrigin: parsed.topOrigin,
+            recipientFrameOrigin: parsed.recipientFrameOrigin,
+            framePath: parsed.framePath,
+            frameDocGen: parsed.frameDocGen,
+            pageDocGen: handle.docGen,
+          });
+
+          const usernameTarget =
+            parsed.fields.usernameTarget !== undefined
+              ? normalizeTarget(parsed.fields.usernameTarget)
+              : undefined;
+          const passwordTarget = normalizeTarget(parsed.fields.passwordTarget);
+          const submitTarget =
+            parsed.fields.submitTarget !== undefined
+              ? normalizeTarget(parsed.fields.submitTarget)
+              : undefined;
+
+          // Validate EVERY field/submit target matches the pinned recipient BEFORE filling anything.
+          if (usernameTarget !== undefined) {
+            assertTargetMatchesRecipient("usernameTarget", usernameTarget, recipient);
+          }
+          assertTargetMatchesRecipient("passwordTarget", passwordTarget, recipient);
+          if (submitTarget !== undefined) {
+            assertTargetMatchesRecipient("submitTarget", submitTarget, recipient);
+          }
+
+          result = await this.authority.runExclusiveCeremony(
             {
               principal: this.principal,
               sessionId: this.sessionId,
@@ -833,6 +1127,7 @@ export class ReplBrokerBridge {
               ...(parsed.approvalId !== undefined ? { approvalId: parsed.approvalId } : {}),
             },
             async () => {
+              this.assertNotFenced(callSignal);
               const secret = await this.vault.resolveLoginSecret(
                 parsed.credentialId,
                 parsed.topOrigin,
@@ -845,59 +1140,59 @@ export class ReplBrokerBridge {
               }
               this.authority.ceremonyGate.registerSecretMarker(secret.password);
 
-              const verifyFrame = async () => {
-                const live = (await this.driver.listPages()).find(
-                  (p) => p.handle.pageId === handle.pageId,
-                );
-                if (live === undefined) {
-                  throw new BrokerRefusal("frame_replaced_mid_fill", "Page closed mid-login");
-                }
-                const frameActual = await this.resolveLiveFrameBinding(
-                  handle,
-                  live,
-                  parsed.framePath,
-                );
-                assertFrameTargetBinding(
-                  {
-                    topOrigin: parsed.topOrigin,
-                    recipientFrameOrigin: recipientOrigin,
-                    ...(parsed.framePath !== undefined ? { framePath: parsed.framePath } : {}),
-                    ...(parsed.frameDocGen !== undefined
-                      ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
-                      : {}),
+              // If an approvalId is supplied, verify it BEFORE filling any field.
+              if (this.journal !== undefined && parsed.approvalId !== undefined) {
+                const verified = this.journal.verifyPendingApproval({
+                  approvalId: parsed.approvalId,
+                  kind: "login",
+                  ...(parsed.submitIntentId !== undefined
+                    ? { submitIntentId: parsed.submitIntentId }
+                    : {}),
+                  binding: {
+                    principal: this.principal,
+                    contextId: handle.contextId,
+                    pageId: handle.pageId,
+                    docGen: handle.docGen,
+                    topOrigin: pageInfo.origin,
+                    recipientFrameOrigin: recipient.recipientFrameOrigin,
+                    frameDocGen: recipient.frameDocGen,
                   },
-                  frameActual,
-                );
-              };
-
-              await verifyFrame();
-              let fieldsFilled = 0;
-              if (parsed.fields.usernameTarget !== undefined) {
-                await this.driver.type(
-                  normalizeTarget(parsed.fields.usernameTarget),
-                  secret.username,
-                  false,
-                  handle,
-                );
-                fieldsFilled += 1;
-                await verifyFrame();
+                });
+                if (!verified.ok) {
+                  receiptDispatchCount = verified.record?.dispatchCount ?? 0;
+                  receiptReconciliationRequired = verified.reason === "outcome_unknown";
+                  throw new BrokerRefusal(verified.reason, verified.message);
+                }
               }
-              await this.driver.type(
-                normalizeTarget(parsed.fields.passwordTarget),
-                secret.password,
-                true,
-                handle,
-              );
-              fieldsFilled += 1;
+
+              let fieldsFilled = 0;
+              if (usernameTarget !== undefined) {
+                this.assertNotFenced(callSignal);
+                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                const pinnedUsername = pinTargetToLiveFrame(usernameTarget, liveFrame, recipient);
+                await this.driver.type(pinnedUsername, secret.username, false, handle);
+                fieldsFilled += 1;
+              }
+
+              this.assertNotFenced(callSignal);
+              {
+                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                const pinnedPassword = pinTargetToLiveFrame(passwordTarget, liveFrame, recipient);
+                await this.driver.type(pinnedPassword, secret.password, true, handle);
+                fieldsFilled += 1;
+              }
 
               let submitted = false;
-              if (parsed.fields.submitTarget !== undefined) {
-                await verifyFrame();
+              if (submitTarget !== undefined) {
+                this.assertNotFenced(callSignal);
+                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                const pinnedSubmit = pinTargetToLiveFrame(submitTarget, liveFrame, recipient);
                 if (this.journal !== undefined && parsed.approvalId !== undefined) {
                   const submitIntentId = parsed.submitIntentId ?? `login_${randomUUID()}`;
                   receiptSubmitIntentId = submitIntentId;
                   const consumed = this.journal.consumeApprovalAndRecordIntent({
                     approvalId: parsed.approvalId,
+                    kind: "login",
                     submitIntentId,
                     binding: {
                       principal: this.principal,
@@ -905,7 +1200,8 @@ export class ReplBrokerBridge {
                       pageId: handle.pageId,
                       docGen: handle.docGen,
                       topOrigin: pageInfo.origin,
-                      recipientFrameOrigin: recipientOrigin,
+                      recipientFrameOrigin: recipient.recipientFrameOrigin,
+                      frameDocGen: recipient.frameDocGen,
                     },
                   });
                   if (!consumed.ok) {
@@ -916,35 +1212,33 @@ export class ReplBrokerBridge {
                   receiptDispatchCount = consumed.record.dispatchCount;
                   this.inFlightApprovals.add(parsed.approvalId);
                 }
-                await this.driver.click(
-                  { ...normalizeTarget(parsed.fields.submitTarget), method: "click" },
-                  handle,
-                );
+                await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
                 submitted = true;
-                if (
-                  this.journal !== undefined &&
-                  parsed.approvalId !== undefined &&
-                  !this.disconnectedApprovals.has(parsed.approvalId)
-                ) {
+                if (parsed.approvalId !== undefined && this.journal !== undefined) {
+                  this.inFlightApprovals.delete(parsed.approvalId);
+                  if (this.disconnectedApprovals.has(parsed.approvalId) || callSignal.aborted) {
+                    this.journal.markWorkerDisconnected(parsed.approvalId);
+                    receiptReconciliationRequired = true;
+                    throw new BrokerRefusal(
+                      "outcome_unknown",
+                      `Worker disconnected after login submit for ${parsed.approvalId}`,
+                    );
+                  }
                   this.journal.markSettled(parsed.approvalId, "succeeded", {
                     fieldsFilled,
                     submitted: true,
                   });
                 }
-                if (parsed.approvalId !== undefined) {
-                  this.inFlightApprovals.delete(parsed.approvalId);
-                }
               }
 
               return {
                 authenticated: true,
-                recipientOrigin,
+                recipientOrigin: recipient.recipientFrameOrigin,
                 fieldsFilled,
                 submitted,
               };
             },
           );
-          result = loginResult;
           break;
         }
 
@@ -954,7 +1248,21 @@ export class ReplBrokerBridge {
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
-          const recipientOrigin = parsed.recipientFrameOrigin ?? parsed.topOrigin;
+
+          const recipient = this.buildRecipientSpec({
+            topOrigin: parsed.topOrigin,
+            recipientFrameOrigin: parsed.recipientFrameOrigin,
+            framePath: parsed.framePath,
+            frameDocGen: parsed.frameDocGen,
+            pageDocGen: handle.docGen,
+          });
+          const otpTarget = normalizeTarget(parsed.target);
+          const submitTarget =
+            parsed.submitTarget !== undefined ? normalizeTarget(parsed.submitTarget) : undefined;
+          assertTargetMatchesRecipient("target", otpTarget, recipient);
+          if (submitTarget !== undefined) {
+            assertTargetMatchesRecipient("submitTarget", submitTarget, recipient);
+          }
 
           result = await this.authority.runExclusiveCeremony(
             {
@@ -966,38 +1274,26 @@ export class ReplBrokerBridge {
               kind: "otp",
             },
             async () => {
+              this.assertNotFenced(callSignal);
               const otp = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin);
               if (otp === null) {
                 throw new BrokerRefusal("otp_unavailable", "No OTP code available for origin");
               }
-              // Register OTP in the session scrubber and inject directly via broker;
-              // NEVER return the raw OTP code across the RPC bridge.
               this.authority.ceremonyGate.registerSecretMarker(otp.code);
-              const live = (await this.driver.listPages()).find(
-                (p) => p.handle.pageId === handle.pageId,
-              );
-              const frameActual =
-                live === undefined
-                  ? null
-                  : await this.resolveLiveFrameBinding(handle, live, parsed.framePath);
-              assertFrameTargetBinding(
-                {
-                  topOrigin: parsed.topOrigin,
-                  recipientFrameOrigin: recipientOrigin,
-                  ...(parsed.framePath !== undefined ? { framePath: parsed.framePath } : {}),
-                  ...(parsed.frameDocGen !== undefined
-                    ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
-                    : {}),
-                },
-                frameActual,
-              );
-              await this.driver.type(normalizeTarget(parsed.target), otp.code, true, handle);
+
+              const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+              const pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
+              await this.driver.type(pinnedOtpTarget, otp.code, true, handle);
+
               let submitted = false;
-              if (parsed.submitTarget !== undefined) {
-                await this.driver.click(
-                  { ...normalizeTarget(parsed.submitTarget), method: "click" },
+              if (submitTarget !== undefined) {
+                this.assertNotFenced(callSignal);
+                const { liveFrame: submitFrame } = await this.resolveLiveRecipientFrame(
                   handle,
+                  recipient,
                 );
+                const pinnedSubmit = pinTargetToLiveFrame(submitTarget, submitFrame, recipient);
+                await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
                 submitted = true;
               }
               return {
@@ -1021,38 +1317,105 @@ export class ReplBrokerBridge {
           receiptApprovalId = parsed.approvalId;
           receiptSubmitIntentId = parsed.submitIntentId;
 
-          // Check durable WAL journal BEFORE touching the browser: if this approval
-          // or submitIntentId is already outcome_unknown or dispatched, refuse
-          // duplicate submission immediately with zero fill and zero dispatch.
-          if (this.journal !== undefined) {
-            const existingByIntent = this.journal.getBySubmitIntent(parsed.submitIntentId);
-            const existingByApproval = this.journal.getApproval(parsed.approvalId);
-            const existing = existingByIntent ?? existingByApproval;
-            if (existing !== null && existing.status !== "pending") {
-              receiptDispatchCount = existing.dispatchCount;
-              receiptReconciliationRequired = existing.status === "outcome_unknown";
-              const status = existing.status === "outcome_unknown" ? "outcome_unknown" : "refused";
-              const code =
-                existing.status === "outcome_unknown"
-                  ? "outcome_unknown"
-                  : "duplicate_submit_blocked";
-              const message =
-                existing.status === "outcome_unknown"
-                  ? `Payment ${parsed.approvalId} has outcome_unknown (dispatchCount=${existing.dispatchCount}); reconcile before retrying`
-                  : `Payment ${parsed.approvalId} already finalized/dispatched (${existing.status}, dispatchCount=${existing.dispatchCount})`;
-              const receipt = recordReceipt(status, { code, message });
-              return {
-                ok: false,
-                error: { code, message },
-                receipt,
-              };
-            }
+          // Durable SQLite WAL journal is mandatory for vault.pay.
+          if (this.journal === undefined) {
+            throw new BrokerRefusal(
+              "journal_unavailable",
+              "Durable ceremony WAL journal is required for vault.pay",
+            );
+          }
+
+          // Check durable WAL journal BEFORE touching the browser or filling any field!
+          const existingByIntent = this.journal.getBySubmitIntent(parsed.submitIntentId);
+          const existingByApproval = this.journal.getApproval(parsed.approvalId);
+          const existing = existingByIntent ?? existingByApproval;
+          if (existing !== null && existing.status !== "pending") {
+            receiptDispatchCount = existing.dispatchCount;
+            receiptReconciliationRequired = existing.status === "outcome_unknown";
+            const status = existing.status === "outcome_unknown" ? "outcome_unknown" : "refused";
+            const code =
+              existing.status === "outcome_unknown"
+                ? "outcome_unknown"
+                : "duplicate_submit_blocked";
+            const message =
+              existing.status === "outcome_unknown"
+                ? `Payment ${parsed.approvalId} has outcome_unknown (dispatchCount=${existing.dispatchCount}); reconcile before retrying`
+                : `Payment ${parsed.approvalId} already finalized/dispatched (${existing.status}, dispatchCount=${existing.dispatchCount})`;
+            const receipt = recordReceipt(status, { code, message });
+            return {
+              ok: false,
+              error: { code, message },
+              receipt,
+            };
           }
 
           const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
+
+          const recipient = this.buildRecipientSpec({
+            topOrigin: parsed.topOrigin,
+            recipientFrameOrigin: parsed.recipientFrameOrigin,
+            framePath: parsed.framePath,
+            frameDocGen: parsed.frameDocGen,
+            pageDocGen: handle.docGen,
+          });
+
+          // Validate EVERY field and submit target matches the pinned recipient BEFORE filling.
+          const panTarget = normalizeTarget(parsed.fields.panTarget);
+          const cvvTarget = normalizeTarget(parsed.fields.cvvTarget);
+          const expMonthTarget =
+            parsed.fields.expMonthTarget !== undefined
+              ? normalizeTarget(parsed.fields.expMonthTarget)
+              : undefined;
+          const expYearTarget =
+            parsed.fields.expYearTarget !== undefined
+              ? normalizeTarget(parsed.fields.expYearTarget)
+              : undefined;
+          const holderTarget =
+            parsed.fields.holderTarget !== undefined
+              ? normalizeTarget(parsed.fields.holderTarget)
+              : undefined;
+          const submitTarget = normalizeTarget(parsed.fields.submitTarget);
+
+          assertTargetMatchesRecipient("panTarget", panTarget, recipient);
+          assertTargetMatchesRecipient("cvvTarget", cvvTarget, recipient);
+          if (expMonthTarget !== undefined) {
+            assertTargetMatchesRecipient("expMonthTarget", expMonthTarget, recipient);
+          }
+          if (expYearTarget !== undefined) {
+            assertTargetMatchesRecipient("expYearTarget", expYearTarget, recipient);
+          }
+          if (holderTarget !== undefined) {
+            assertTargetMatchesRecipient("holderTarget", holderTarget, recipient);
+          }
+          assertTargetMatchesRecipient("submitTarget", submitTarget, recipient);
+
+          const approvalBinding = {
+            principal: this.principal,
+            contextId: handle.contextId,
+            pageId: handle.pageId,
+            docGen: handle.docGen,
+            topOrigin: pageInfo.origin,
+            recipientFrameOrigin: recipient.recipientFrameOrigin,
+            frameDocGen: recipient.frameDocGen,
+          };
+
+          // Require a valid trusted pending approval bound to this exact
+          // (principal, kind="payment", page, docGen, origin, frameDocGen)
+          // BEFORE filling ANY card field!
+          const preCheck = this.journal.verifyPendingApproval({
+            approvalId: parsed.approvalId,
+            kind: "payment",
+            submitIntentId: parsed.submitIntentId,
+            binding: approvalBinding,
+          });
+          if (!preCheck.ok) {
+            receiptDispatchCount = preCheck.record?.dispatchCount ?? 0;
+            receiptReconciliationRequired = preCheck.reason === "outcome_unknown";
+            throw new BrokerRefusal(preCheck.reason, preCheck.message);
+          }
 
           result = await this.authority.runExclusiveCeremony(
             {
@@ -1065,6 +1428,7 @@ export class ReplBrokerBridge {
               approvalId: parsed.approvalId,
             },
             async () => {
+              this.assertNotFenced(callSignal);
               const card = await this.vault.resolveCardSecret(parsed.cardId, parsed.approvalId);
               if (card === null) {
                 throw new BrokerRefusal(
@@ -1075,123 +1439,84 @@ export class ReplBrokerBridge {
               // Install session-persistent output mask BEFORE any keystroke touches the page.
               this.authority.ceremonyGate.registerCardMask({ pan: card.pan, cvv: card.cvv });
 
-              const verifyTargetFrame = async () => {
-                const live = (await this.driver.listPages()).find(
-                  (p) => p.handle.pageId === handle.pageId,
-                );
-                if (live === undefined) {
-                  throw new BrokerRefusal("frame_replaced_mid_fill", "Page closed mid-payment");
-                }
-                const frameActual = await this.resolveLiveFrameBinding(
-                  handle,
-                  live,
-                  parsed.framePath,
-                );
-                assertFrameTargetBinding(
-                  {
-                    topOrigin: parsed.topOrigin,
-                    recipientFrameOrigin: parsed.recipientFrameOrigin,
-                    ...(parsed.framePath !== undefined ? { framePath: parsed.framePath } : {}),
-                    ...(parsed.frameDocGen !== undefined
-                      ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
-                      : {}),
-                  },
-                  frameActual,
-                );
+              const fillPinned = async (
+                target: OpaqueDriverTarget,
+                value: string,
+                sealed: boolean,
+              ): Promise<void> => {
+                this.assertNotFenced(callSignal);
+                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                const pinned = pinTargetToLiveFrame(target, liveFrame, recipient);
+                await this.driver.type(pinned, value, sealed, handle);
               };
 
-              // Revalidate BEFORE any card field write.
-              await verifyTargetFrame();
-              await this.driver.type(
-                normalizeTarget(parsed.fields.panTarget),
-                card.pan,
-                true,
+              await fillPinned(panTarget, card.pan, true);
+              await fillPinned(cvvTarget, card.cvv, true);
+              if (expMonthTarget !== undefined && card.expMonth !== undefined) {
+                await fillPinned(expMonthTarget, card.expMonth, false);
+              }
+              if (expYearTarget !== undefined && card.expYear !== undefined) {
+                await fillPinned(expYearTarget, card.expYear, false);
+              }
+              if (holderTarget !== undefined && card.holder !== undefined) {
+                await fillPinned(holderTarget, card.holder, false);
+              }
+
+              // Final live-frame verification before write-ahead commit + submit dispatch.
+              this.assertNotFenced(callSignal);
+              const { liveFrame: submitFrame } = await this.resolveLiveRecipientFrame(
                 handle,
+                recipient,
               );
+              const pinnedSubmit = pinTargetToLiveFrame(submitTarget, submitFrame, recipient);
 
-              // Revalidate AGAIN before CVV write so mid-fill frame replacement aborts cleanly.
-              await verifyTargetFrame();
-              await this.driver.type(
-                normalizeTarget(parsed.fields.cvvTarget),
-                card.cvv,
-                true,
-                handle,
-              );
-
-              if (parsed.fields.expMonthTarget !== undefined && card.expMonth !== undefined) {
-                await verifyTargetFrame();
-                await this.driver.type(
-                  normalizeTarget(parsed.fields.expMonthTarget),
-                  card.expMonth,
-                  false,
-                  handle,
-                );
+              const consumed = this.journal!.consumeApprovalAndRecordIntent({
+                approvalId: parsed.approvalId,
+                kind: "payment",
+                submitIntentId: parsed.submitIntentId,
+                binding: approvalBinding,
+                detail: {
+                  cardId: parsed.cardId,
+                  ...(parsed.amountCents !== undefined ? { amountCents: parsed.amountCents } : {}),
+                  ...(parsed.currency !== undefined ? { currency: parsed.currency } : {}),
+                },
+              });
+              if (!consumed.ok) {
+                receiptDispatchCount = consumed.record?.dispatchCount ?? 0;
+                receiptReconciliationRequired = consumed.reason === "outcome_unknown";
+                throw new BrokerRefusal(consumed.reason, consumed.message);
               }
-              if (parsed.fields.expYearTarget !== undefined && card.expYear !== undefined) {
-                await verifyTargetFrame();
-                await this.driver.type(
-                  normalizeTarget(parsed.fields.expYearTarget),
-                  card.expYear,
-                  false,
-                  handle,
-                );
-              }
-              if (parsed.fields.holderTarget !== undefined && card.holder !== undefined) {
-                await verifyTargetFrame();
-                await this.driver.type(
-                  normalizeTarget(parsed.fields.holderTarget),
-                  card.holder,
-                  false,
-                  handle,
-                );
-              }
+              receiptDispatchCount = consumed.record.dispatchCount;
+              this.inFlightApprovals.add(parsed.approvalId);
 
-              // Final revalidation before write-ahead commit + submit dispatch.
-              await verifyTargetFrame();
-
-              if (this.journal !== undefined) {
-                const consumed = this.journal.consumeApprovalAndRecordIntent({
-                  approvalId: parsed.approvalId,
-                  submitIntentId: parsed.submitIntentId,
-                  binding: {
-                    principal: this.principal,
-                    contextId: handle.contextId,
-                    pageId: handle.pageId,
-                    docGen: handle.docGen,
-                    topOrigin: pageInfo.origin,
-                    recipientFrameOrigin: parsed.recipientFrameOrigin,
-                  },
-                  detail: {
-                    cardId: parsed.cardId,
-                    ...(parsed.amountCents !== undefined
-                      ? { amountCents: parsed.amountCents }
-                      : {}),
-                    ...(parsed.currency !== undefined ? { currency: parsed.currency } : {}),
-                  },
-                });
-                if (!consumed.ok) {
-                  receiptDispatchCount = consumed.record?.dispatchCount ?? 0;
-                  receiptReconciliationRequired = consumed.reason === "outcome_unknown";
-                  throw new BrokerRefusal(consumed.reason, consumed.message);
+              try {
+                if (this.driver.submitPayment !== undefined) {
+                  await this.driver.submitPayment(handle, pinnedSubmit, {
+                    approvalId: parsed.approvalId,
+                    submitIntentId: parsed.submitIntentId,
+                  });
+                } else {
+                  await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
                 }
-                receiptDispatchCount = consumed.record.dispatchCount;
-                this.inFlightApprovals.add(parsed.approvalId);
-              } else {
-                receiptDispatchCount = 1;
-              }
-
-              const submitTarget = normalizeTarget(parsed.fields.submitTarget);
-              if (this.driver.submitPayment !== undefined) {
-                await this.driver.submitPayment(handle, submitTarget, {
-                  approvalId: parsed.approvalId,
-                  submitIntentId: parsed.submitIntentId,
-                });
-              } else {
-                await this.driver.click({ ...submitTarget, method: "click" }, handle);
-              }
-
-              if (this.disconnectedApprovals.has(parsed.approvalId)) {
+              } catch (submitError) {
                 this.inFlightApprovals.delete(parsed.approvalId);
+                this.journal!.markWorkerDisconnected(
+                  parsed.approvalId,
+                  submitError instanceof Error ? submitError.message : "submit_interrupted",
+                );
+                receiptReconciliationRequired = true;
+                throw new BrokerRefusal(
+                  "outcome_unknown",
+                  `Payment submit interrupted after WAL commit for ${parsed.approvalId}`,
+                );
+              }
+
+              this.inFlightApprovals.delete(parsed.approvalId);
+              if (this.disconnectedApprovals.has(parsed.approvalId) || callSignal.aborted) {
+                this.journal!.markWorkerDisconnected(
+                  parsed.approvalId,
+                  "worker_disconnected_post_submit",
+                );
                 receiptReconciliationRequired = true;
                 throw new BrokerRefusal(
                   "outcome_unknown",
@@ -1199,17 +1524,24 @@ export class ReplBrokerBridge {
                 );
               }
 
-              this.journal?.markSettled(parsed.approvalId, "succeeded", {
+              const settled = this.journal!.markSettled(parsed.approvalId, "succeeded", {
                 submitIntentId: parsed.submitIntentId,
-                recipientFrameOrigin: parsed.recipientFrameOrigin,
+                recipientFrameOrigin: recipient.recipientFrameOrigin,
               });
-              this.inFlightApprovals.delete(parsed.approvalId);
+              // Preserve outcome_unknown if a concurrent disconnect beat settlement.
+              if (settled?.status === "outcome_unknown") {
+                receiptReconciliationRequired = true;
+                throw new BrokerRefusal(
+                  "outcome_unknown",
+                  `Payment ${parsed.approvalId} transitioned to outcome_unknown before settlement`,
+                );
+              }
 
               return {
                 submitted: true,
                 approvalId: parsed.approvalId,
                 submitIntentId: parsed.submitIntentId,
-                recipientFrameOrigin: parsed.recipientFrameOrigin,
+                recipientFrameOrigin: recipient.recipientFrameOrigin,
                 dispatchCount: receiptDispatchCount ?? 1,
               };
             },
@@ -1263,60 +1595,82 @@ export class ReplBrokerBridge {
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
           receiptDocGen = handle.docGen;
+          if (this.journal === undefined) {
+            throw new BrokerRefusal(
+              "journal_unavailable",
+              "Durable ceremony WAL journal is required for vault.grant",
+            );
+          }
+          // Untrusted worker input can NEVER self-mint a trusted approval:
+          // `vault.grant` must be authorized by the privileged broker approval authority.
+          if (this.vault.requestApproval === undefined) {
+            throw new BrokerRefusal(
+              "approval_denied",
+              "Approval requests require a privileged broker approval authority",
+            );
+          }
           const approvalId = parsed.approvalId ?? `appr_${randomUUID()}`;
           receiptApprovalId = approvalId;
-          if (this.journal !== undefined) {
-            const rec = this.journal.recordApproval({
-              approvalId,
-              kind: parsed.kind,
-              binding: {
-                principal: this.principal,
-                contextId: handle.contextId,
-                pageId: handle.pageId,
-                docGen: handle.docGen,
-                topOrigin: parsed.topOrigin,
-                recipientFrameOrigin: parsed.recipientFrameOrigin,
-              },
-              ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
-            });
-            result = {
-              approvalId: rec.approvalId,
-              status: rec.status,
-              topOrigin: rec.topOrigin,
-              recipientFrameOrigin: rec.recipientFrameOrigin,
-            };
-          } else {
-            result = {
-              approvalId,
-              status: "pending",
+          const decision = await this.vault.requestApproval({
+            approvalId,
+            kind: parsed.kind,
+            principal: { ...this.principal },
+            contextId: handle.contextId,
+            pageId: handle.pageId,
+            docGen: handle.docGen,
+            topOrigin: parsed.topOrigin,
+            recipientFrameOrigin: parsed.recipientFrameOrigin,
+            ...(parsed.frameDocGen !== undefined
+              ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
+              : {}),
+            ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
+          });
+          if (!decision.approved) {
+            throw new BrokerRefusal(
+              decision.code ?? "approval_denied",
+              decision.message ?? "Approval request denied by broker authority",
+            );
+          }
+          const rec = this.journal.recordApproval({
+            approvalId,
+            kind: parsed.kind,
+            authorizedBy: "broker_authority",
+            binding: {
+              principal: this.principal,
+              contextId: handle.contextId,
+              pageId: handle.pageId,
+              docGen: handle.docGen,
               topOrigin: parsed.topOrigin,
               recipientFrameOrigin: parsed.recipientFrameOrigin,
-            };
-          }
+              ...(parsed.frameDocGen !== undefined
+                ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
+                : {}),
+            },
+            ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
+          });
+          result = {
+            approvalId: rec.approvalId,
+            status: rec.status,
+            topOrigin: rec.topOrigin,
+            recipientFrameOrigin: rec.recipientFrameOrigin,
+          };
           break;
         }
 
         case "vault.revoke": {
           const parsed = vaultRevokeSchema.parse(rawParams);
           receiptApprovalId = parsed.approvalId;
-          if (this.journal !== undefined) {
-            const existing = this.journal.getApproval(parsed.approvalId);
-            if (existing === null) {
-              throw new BrokerRefusal("not_found", `Unknown approval ${parsed.approvalId}`);
-            }
-            if (existing.status !== "pending") {
-              throw new BrokerRefusal(
-                "cannot_revoke",
-                `Approval ${parsed.approvalId} is ${existing.status} and cannot be revoked`,
-              );
-            }
-            this.journal.markSettled(
-              parsed.approvalId,
-              "aborted",
-              { revoked: true },
-              parsed.reason ?? "revoked_by_caller",
+          if (this.journal === undefined) {
+            throw new BrokerRefusal(
+              "journal_unavailable",
+              "Durable ceremony WAL journal is required for vault.revoke",
             );
           }
+          this.journal.revokeApproval(
+            parsed.approvalId,
+            this.principal,
+            parsed.reason ?? "revoked_by_owner",
+          );
           result = { revoked: true, approvalId: parsed.approvalId };
           break;
         }
@@ -1351,7 +1705,9 @@ export class ReplBrokerBridge {
       return { ok: true, result: scrubbedResult, receipt };
     } catch (error) {
       if (error instanceof z.ZodError) {
-        const message = `Invalid RPC arguments for ${method}: ${error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`;
+        const message = this.authority.ceremonyGate.scrubValue(
+          `Invalid RPC arguments for ${method}: ${error.issues.map((i) => `${i.path.join(".")}: ${i.message}`).join("; ")}`,
+        );
         const receipt = recordReceipt("refused", { code: "invalid_arguments", message });
         return { ok: false, error: { code: "invalid_arguments", message }, receipt };
       }
@@ -1365,10 +1721,13 @@ export class ReplBrokerBridge {
         if (error.code === "outcome_unknown") {
           receiptReconciliationRequired = true;
         }
-        const receipt = recordReceipt(status, { code: error.code, message: error.message });
-        return { ok: false, error: { code: error.code, message: error.message }, receipt };
+        const scrubbedMessage = this.authority.ceremonyGate.scrubValue(error.message);
+        const receipt = recordReceipt(status, { code: error.code, message: scrubbedMessage });
+        return { ok: false, error: { code: error.code, message: scrubbedMessage }, receipt };
       }
-      const message = error instanceof Error ? error.message : String(error);
+      const message = this.authority.ceremonyGate.scrubValue(
+        error instanceof Error ? error.message : String(error),
+      );
       const receipt = recordReceipt("refused", { code: "broker_execution_failed", message });
       return { ok: false, error: { code: "broker_execution_failed", message }, receipt };
     }

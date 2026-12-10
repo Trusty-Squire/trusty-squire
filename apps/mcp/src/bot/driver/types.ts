@@ -81,8 +81,9 @@ export function isPageHandle(value: unknown): value is PageHandle {
   return true;
 }
 
-/** Frame identity (origin + path + optional generation) captured from a fresh observation. */
+/** Frame identity (origin + path + optional id/generation) captured from a fresh observation. */
 export interface FrameTarget {
+  frameId?: string;
   framePath: string;
   frameOrigin: string;
   frameUrl: string;
@@ -158,4 +159,28 @@ export interface BrowserDriver {
   screenshot(page: PageHandle): Promise<DriverScreenshot>;
   // the ONE hook into the serializer: raw capture only, never a formatted observation
   observe(page: PageHandle, settlePage?: boolean): Promise<PageCapture>;
+}
+
+/**
+ * Extended opaque browser backend consumed by the broker's REPL bridge.
+ * Adds multi-page management, opaque frame inspection, and same-origin
+ * evaluation without ever leaking Playwright `Page` or `ElementHandle` types.
+ */
+export interface ReplDriverBackend extends BrowserDriver {
+  listPages(): Promise<OpaquePageInfo[]>;
+  currentPage(): Promise<OpaquePageInfo>;
+  newPage(opts?: { url?: string }): Promise<OpaquePageInfo>;
+  closePage(page: PageHandle): Promise<void>;
+  listFrames(page: PageHandle): Promise<OpaqueFrameInfo[]>;
+  resolveFrameInfo(
+    page: PageHandle,
+    frameRef: { frameId?: string; framePath?: string },
+  ): Promise<OpaqueFrameInfo | null>;
+  evaluate(page: PageHandle, expression: string): Promise<unknown>;
+  evaluateInFrame(page: PageHandle, frame: OpaqueFrameInfo, expression: string): Promise<unknown>;
+  submitPayment?(
+    page: PageHandle,
+    target: OpaqueDriverTarget,
+    meta: { approvalId: string; submitIntentId: string },
+  ): Promise<unknown>;
 }

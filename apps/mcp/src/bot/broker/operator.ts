@@ -18,12 +18,24 @@ import {
   type PreparedOAuthLoginTarget,
 } from "../provision-session.js";
 import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
+import type { CeremonyGate } from "./ceremony-gate.js";
+import { CeremonyJournal } from "./ceremony-journal.js";
 import { BrokerRefusal } from "./refusal.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
 import { withAgentShareControl } from "../live-share.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
-import type { BrokerAccount, CloseResult, CommandResult, OpenResult } from "./protocol.js";
+import { createOpaqueBrowserDriver } from "../driver/adapter.js";
+import type { ReplDriverBackend } from "../driver/types.js";
+import { ReplBrokerBridge, type ReplVaultProvider } from "../repl/broker-bridge.js";
+import { replRpcMethodSchema } from "../repl/protocol.js";
+import type {
+  BrokerAccount,
+  BrokerRpcResponse,
+  CloseResult,
+  CommandResult,
+  OpenResult,
+} from "./protocol.js";
 
 class DeliveredPreDispatchFailure {
   constructor(readonly error: "stale_ref") {}
@@ -88,6 +100,25 @@ const closeSchema = z
       .optional(),
   })
   .strict();
+
+const rpcWireSchema = z
+  .object({
+    rpcVersion: z.literal(1),
+    sessionId: z.string().min(1),
+    method: replRpcMethodSchema,
+    params: z.record(z.unknown()),
+  })
+  .strict();
+
+function createDefaultVaultProvider(): ReplVaultProvider {
+  return {
+    list: async () => [],
+    cards: async () => [],
+    resolveLoginSecret: async () => null,
+    resolveOtpSecret: async () => null,
+    resolveCardSecret: async () => null,
+  };
+}
 
 function remapSession(value: unknown, from: string, to: string): unknown {
   if (Array.isArray(value)) return value.map((item) => remapSession(item, from, to));
@@ -154,8 +185,13 @@ function closedResult(value: unknown): boolean {
  * the shared browser. */
 export class OperatorBroker implements BrokerTransportPort {
   readonly authority: BrokerAuthority;
+  private readonly ownedJournal?: CeremonyJournal;
   private readonly apis = new Map<string, Map<string, ApiClient>>();
   private readonly tools = buildBrokerToolRegistry();
+  private readonly replBridges = new Map<
+    string,
+    { principal: BrokerPrincipal; bridge: ReplBrokerBridge; cleanup?: () => void }
+  >();
   private readonly requestControllers = new Map<
     string,
     { principalId: string; controller: AbortController }
@@ -167,9 +203,71 @@ export class OperatorBroker implements BrokerTransportPort {
        * The default is a real `ApiClient`; a caller-owned browser/session
        * harness supplies its own. */
       apiFactory?: (config: ApiClientConfig) => ApiClient;
+      /** Optional durable SQLite WAL path for ceremony approval/submit journaling. */
+      ceremonyJournalPath?: string;
+      ceremonyJournal?: CeremonyJournal;
+      ceremonyGate?: CeremonyGate;
+      replVaultProviderFactory?: (ctx: {
+        principal: BrokerPrincipal;
+        sessionId: string;
+        api: ApiClient | null;
+      }) => ReplVaultProvider;
     },
   ) {
-    this.authority = new BrokerAuthority();
+    let journal = config.ceremonyJournal;
+    if (journal === undefined && config.ceremonyJournalPath !== undefined) {
+      journal = new CeremonyJournal(config.ceremonyJournalPath);
+      this.ownedJournal = journal;
+    }
+    this.authority = new BrokerAuthority({
+      ...(config.ceremonyGate !== undefined ? { ceremonyGate: config.ceremonyGate } : {}),
+      ...(journal !== undefined ? { ceremonyJournal: journal } : {}),
+    });
+  }
+
+  /**
+   * Register an opaque REPL session directly on this broker (e.g. for
+   * headless/adapter-backed REPL sessions routed over the `rpc` wire method).
+   */
+  async openReplSession(
+    principal: BrokerPrincipal,
+    options: {
+      driver: ReplDriverBackend;
+      vault: ReplVaultProvider;
+      targetId?: string;
+      cleanup?: () => void;
+    },
+  ): Promise<string> {
+    const sessionId = await this.authority.open(principal, async () => ({
+      targetId: options.targetId ?? "repl-opaque-target",
+      invoke: async () => ({ ok: true }),
+      close: async () => {
+        const entry = this.replBridges.get(sessionId);
+        if (entry !== undefined) {
+          entry.bridge.close("session_closed");
+          entry.cleanup?.();
+          this.replBridges.delete(sessionId);
+        }
+        return true;
+      },
+      orphan: async () => undefined,
+    }));
+    const bridge = new ReplBrokerBridge({
+      authority: this.authority,
+      sessionId,
+      principal,
+      driver: options.driver,
+      vault: options.vault,
+      ...(this.authority.ceremonyJournal !== undefined
+        ? { journal: this.authority.ceremonyJournal }
+        : {}),
+    });
+    this.replBridges.set(sessionId, {
+      principal: { ...principal },
+      bridge,
+      ...(options.cleanup !== undefined ? { cleanup: options.cleanup } : {}),
+    });
+    return sessionId;
   }
 
   /**
@@ -214,7 +312,40 @@ export class OperatorBroker implements BrokerTransportPort {
     if (method === "command")
       return await this.command(principal, params, requestId, requestSignal);
     if (method === "close") return await this.closeSession(principal, params, requestId);
+    if (method === "rpc") return await this.rpc(principal, params, requestId);
     throw new BrokerRefusal("unknown_method", "Unknown broker method");
+  }
+
+  /** rpc: versioned broker RPC routed to a session's `ReplBrokerBridge`. */
+  async rpc(
+    principal: BrokerPrincipal,
+    params: Record<string, unknown>,
+    requestId: string,
+  ): Promise<BrokerRpcResponse> {
+    const parsed = rpcWireSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid broker rpc payload: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+    const input = parsed.data;
+    const entry = this.replBridges.get(input.sessionId);
+    if (
+      entry === undefined ||
+      entry.principal.clientId !== principal.clientId ||
+      entry.principal.agentId !== principal.agentId
+    ) {
+      throw new BrokerRefusal("stale_lease", "Session does not name an owned live REPL session");
+    }
+    const dispatched = await entry.bridge.dispatch(requestId, input.method, input.params);
+    return {
+      rpcVersion: 1,
+      ok: dispatched.ok,
+      ...(dispatched.ok ? { result: dispatched.result } : {}),
+      ...(dispatched.error !== undefined ? { error: dispatched.error } : {}),
+      receipt: dispatched.receipt,
+    };
   }
 
   async withRegisteredRequest<T>(
@@ -309,6 +440,32 @@ export class OperatorBroker implements BrokerTransportPort {
           };
         }
         targetId = await session.browser.brokerTargetId();
+        const unbindGate =
+          typeof session.browser.bindCeremonyGate === "function"
+            ? session.browser.bindCeremonyGate(this.authority.ceremonyGate)
+            : undefined;
+        const opaqueBackend = createOpaqueBrowserDriver(session.browser);
+        const vaultProvider =
+          this.config.replVaultProviderFactory?.({
+            principal,
+            sessionId: id,
+            api: pinnedApi,
+          }) ?? createDefaultVaultProvider();
+        const replBridge = new ReplBrokerBridge({
+          authority: this.authority,
+          sessionId: id,
+          principal,
+          driver: opaqueBackend,
+          vault: vaultProvider,
+          ...(this.authority.ceremonyJournal !== undefined
+            ? { journal: this.authority.ceremonyJournal }
+            : {}),
+        });
+        this.replBridges.set(id, {
+          principal: { ...principal },
+          bridge: replBridge,
+          ...(unbindGate !== undefined ? { cleanup: unbindGate } : {}),
+        });
         return {
           targetId,
           deliverCredentials: input.deliverCredentials === true,
@@ -404,6 +561,12 @@ export class OperatorBroker implements BrokerTransportPort {
             }
           },
           close: async (reason) => {
+            const bridgeEntry = this.replBridges.get(id);
+            if (bridgeEntry !== undefined) {
+              bridgeEntry.bridge.close(`session_close_${reason ?? "finish"}`);
+              bridgeEntry.cleanup?.();
+              this.replBridges.delete(id);
+            }
             if (sessionForCall(internalId) === undefined) {
               await brokerBrowserCustody()?.release(session.browser);
               return true;
@@ -535,6 +698,13 @@ export class OperatorBroker implements BrokerTransportPort {
   }
 
   async disconnect(principal: BrokerPrincipal, explicit = false): Promise<void> {
+    for (const entry of this.replBridges.values()) {
+      if (entry.principal.clientId === principal.clientId) {
+        entry.bridge.onWorkerDisconnect(
+          explicit ? "client_disconnected_explicitly" : "client_disconnected_post_submit",
+        );
+      }
+    }
     for (const [key, request] of this.requestControllers) {
       if (request.principalId !== principal.clientId) continue;
       request.controller.abort(new BrokerRefusal("cancelled", "Connection retired"));
@@ -545,8 +715,14 @@ export class OperatorBroker implements BrokerTransportPort {
   }
 
   async shutdown(): Promise<void> {
+    for (const entry of this.replBridges.values()) {
+      entry.bridge.close("broker_shutdown");
+      entry.cleanup?.();
+    }
+    this.replBridges.clear();
     for (const request of this.requestControllers.values())
       request.controller.abort(new BrokerRefusal("broker_lost", "Broker is shutting down"));
     await this.authority.shutdown();
+    this.ownedJournal?.close();
   }
 }

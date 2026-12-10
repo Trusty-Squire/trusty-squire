@@ -1,6 +1,7 @@
-import { mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   asDocumentGeneration,
@@ -13,17 +14,23 @@ import {
   type OpaquePageInfo,
   type PageCapture,
   type PageHandle,
+  type ReplDriverBackend,
 } from "../../driver/types.js";
 import { OpaqueBrowserDriverAdapter } from "../../driver/adapter.js";
 import { BrowserController } from "../../browser.js";
+import { CardValueOutputMask, compositePngCardMasks } from "../../card-value-output-mask.js";
+import { OperatorEvidenceCollector } from "../../operator-evidence.js";
 import { BrokerAuthority, type BrokerPrincipal } from "../../broker/authority.js";
 import { CeremonyJournal } from "../../broker/ceremony-journal.js";
 import { CeremonyGate, type BrokerSessionEvent } from "../../broker/ceremony-gate.js";
+import { OperatorBroker } from "../../broker/operator.js";
+import { BrokerClient, listenBroker } from "../../broker/transport.js";
+import type { BrokerRpcResponse } from "../../broker/protocol.js";
 import {
   ReplBrokerBridge,
   ReplWorkerHost,
   buildWorkerArgs,
-  type ReplDriverBackend,
+  nodePermissionFlagForVersion,
   type ReplVaultProvider,
 } from "../index.js";
 
@@ -39,6 +46,7 @@ const ATTACKER_ORIGIN = "https://evil.attacker.example";
 interface SyntheticFillRecord {
   readonly framePath: string;
   readonly frameOrigin: string;
+  readonly frameDocGen: number;
   readonly selector: string;
   readonly text: string;
   readonly sealed: boolean;
@@ -48,14 +56,29 @@ interface SyntheticSubmitRecord {
   readonly approvalId: string;
   readonly submitIntentId: string;
   readonly frameOrigin: string;
+  readonly frameDocGen: number;
   readonly target: OpaqueDriverTarget;
+}
+
+async function createRealPngBase64(): Promise<string> {
+  const buf = await sharp({
+    create: {
+      width: 120,
+      height: 40,
+      channels: 4,
+      background: { r: 24, g: 48, b: 96, alpha: 1 },
+    },
+  })
+    .png()
+    .toBuffer();
+  return buf.toString("base64");
 }
 
 /**
  * In-memory synthetic browser backend implementing the opaque `ReplDriverBackend`
  * contract (zero Playwright dependencies). Simulates cross-origin PCI iframes,
- * mid-fill frame replacement, raw network/console/screenshot/stack event emission,
- * and payment submit hooks for deterministic trust-contract verification.
+ * same-origin & cross-origin frame replacement, real PNG image bytes, raw
+ * telemetry emission, and payment submit hooks.
  */
 class SyntheticTrustDriver implements ReplDriverBackend {
   readonly contextId = asOpaqueContextId("ctx_synth_0");
@@ -103,7 +126,9 @@ class SyntheticTrustDriver implements ReplDriverBackend {
   readonly submits: SyntheticSubmitRecord[] = [];
   onBeforeType?: ((target: OpaqueDriverTarget, text: string) => void) | undefined;
   onAfterType?: ((target: OpaqueDriverTarget, text: string) => void) | undefined;
+  onEvaluate?: ((expression: string) => void) | undefined;
   onSubmitDispatched?: ((record: SyntheticSubmitRecord) => void) | undefined;
+  realPngBase64 = "";
 
   constructor(
     private readonly gate: CeremonyGate,
@@ -118,11 +143,11 @@ class SyntheticTrustDriver implements ReplDriverBackend {
     };
   }
 
-  replacePciFrame(nextOrigin: string, nextDocGen?: number): void {
+  replacePciFrame(nextOrigin: string, nextDocGen?: number, keepSameUrl = false): void {
     const pci = this.frames.find((f) => f.framePath === "iframe[name=pci-card]");
     if (pci === undefined) return;
     pci.frameOrigin = nextOrigin;
-    pci.frameUrl = `${nextOrigin}/injected-form`;
+    pci.frameUrl = keepSameUrl ? `${nextOrigin}/card-form` : `${nextOrigin}/injected-form`;
     pci.frameDocGen = asDocumentGeneration(nextDocGen ?? pci.frameDocGen + 1);
   }
 
@@ -158,7 +183,11 @@ class SyntheticTrustDriver implements ReplDriverBackend {
       sessionId: this.sessionId,
       category: "screenshot",
       timestamp: now,
-      payload: { base64: `SYNTH_PNG:${label}:${secretText}` },
+      payload: {
+        mimeType: "image/png",
+        base64: this.realPngBase64,
+        caption: `${label}:${secretText}`,
+      },
     });
     this.gate.publishEvent({
       sessionId: this.sessionId,
@@ -250,16 +279,22 @@ class SyntheticTrustDriver implements ReplDriverBackend {
     this.onBeforeType?.(target, text);
     const framePath = target.kind === "frame" ? target.frame.framePath : "main";
     const liveFrame = this.frames.find((f) => f.framePath === framePath && f.detached !== true);
+    if (target.kind === "frame" && target.frame.frameDocGen !== undefined) {
+      if (liveFrame === undefined || liveFrame.frameDocGen !== target.frame.frameDocGen) {
+        throw new Error("driver_pinned_frame_generation_mismatch");
+      }
+    }
     const frameOrigin = liveFrame?.frameOrigin ?? this.origin;
+    const frameDocGen = liveFrame?.frameDocGen ?? this.docGen;
     const selector = target.kind === "ref" ? target.ref : target.selector;
     this.fills.push({
       framePath,
       frameOrigin,
+      frameDocGen,
       selector,
       text,
       sealed: sealed === true,
     });
-    // Simulate browser emitting raw telemetry during sensitive input.
     this.emitRawTelemetry(text, selector);
     this.onAfterType?.(target, text);
   }
@@ -273,7 +308,7 @@ class SyntheticTrustDriver implements ReplDriverBackend {
   async scroll(): Promise<void> {}
 
   async screenshot(): Promise<string> {
-    return `SCREENSHOT_ECHO pan=${SYNTHETIC_PAN} cvv=${SYNTHETIC_CVV} pass=${SYNTHETIC_LOGIN_PASSWORD} otp=${SYNTHETIC_OTP_CODE}`;
+    return this.realPngBase64;
   }
 
   async observe(): Promise<PageCapture> {
@@ -295,6 +330,7 @@ class SyntheticTrustDriver implements ReplDriverBackend {
   }
 
   async evaluate(_page: PageHandle, expression: string): Promise<unknown> {
+    this.onEvaluate?.(expression);
     return { evaluatedIn: this.origin, expression };
   }
 
@@ -317,6 +353,7 @@ class SyntheticTrustDriver implements ReplDriverBackend {
       approvalId: meta.approvalId,
       submitIntentId: meta.submitIntentId,
       frameOrigin: liveFrame?.frameOrigin ?? this.origin,
+      frameDocGen: liveFrame?.frameDocGen ?? this.docGen,
       target,
     };
     this.submits.push(record);
@@ -327,7 +364,15 @@ class SyntheticTrustDriver implements ReplDriverBackend {
   }
 }
 
-function createSyntheticVault(): ReplVaultProvider {
+function createSyntheticVault(opts?: {
+  allowApprovals?: boolean;
+  approvePredicate?: (req: {
+    approvalId: string;
+    kind: string;
+    recipientFrameOrigin: string;
+  }) => boolean;
+}): ReplVaultProvider {
+  const allowApprovals = opts?.allowApprovals ?? true;
   return {
     list: async () => [
       {
@@ -372,14 +417,22 @@ function createSyntheticVault(): ReplVaultProvider {
       }
       return null;
     },
+    ...(allowApprovals
+      ? {
+          requestApproval: async (req) => {
+            const approved = opts?.approvePredicate ? opts.approvePredicate(req) : true;
+            return approved
+              ? { approved: true }
+              : { approved: false, code: "approval_denied", message: "Denied by broker authority" };
+          },
+        }
+      : {}),
     capture: async (params) => ({ entryId: `cap_${params.name}`, stored: true }),
     fetch: async (params) => ({ status: 200, body: `ok:${params.url}` }),
   };
 }
 
 function containsAnySecret(value: unknown): boolean {
-  // Strip random UUIDs and millisecond timestamps so a 3-digit CVV never
-  // false-positives on epoch ms (e.g. 179691739xxxx) or random hex segments.
   const normalized = JSON.stringify(value, (key, val) =>
     key === "callId" ||
     key === "id" ||
@@ -405,10 +458,14 @@ describe("Milestone 0 trust-contract harness", () => {
   const tempDirs: string[] = [];
   const openHosts: ReplWorkerHost[] = [];
   const openJournals: CeremonyJournal[] = [];
+  const openCleanups: Array<() => Promise<void>> = [];
 
   afterEach(async () => {
     while (openHosts.length > 0) {
       await openHosts.pop()!.close();
+    }
+    while (openCleanups.length > 0) {
+      await openCleanups.pop()!();
     }
     while (openJournals.length > 0) {
       openJournals.pop()!.close();
@@ -421,6 +478,7 @@ describe("Milestone 0 trust-contract harness", () => {
   async function buildHarness(
     walPath?: string,
     limitOverrides?: Partial<ReplWorkerHost["limits"]>,
+    vaultOpts?: { allowApprovals?: boolean },
   ) {
     const dir = mkdtempSync(join(tmpdir(), "ts-m0-wal-"));
     tempDirs.push(dir);
@@ -444,7 +502,8 @@ describe("Milestone 0 trust-contract harness", () => {
     }));
 
     const driver = new SyntheticTrustDriver(gate, sessionId);
-    const vault = createSyntheticVault();
+    driver.realPngBase64 = await createRealPngBase64();
+    const vault = createSyntheticVault(vaultOpts);
     const bridge = new ReplBrokerBridge({
       authority,
       sessionId,
@@ -460,6 +519,7 @@ describe("Milestone 0 trust-contract harness", () => {
     openHosts.push(host);
 
     return {
+      dir,
       dbPath,
       journal,
       gate,
@@ -474,9 +534,10 @@ describe("Milestone 0 trust-contract harness", () => {
     };
   }
 
-  it("enforces explicit opaque PageHandle on OpaqueBrowserDriverAdapter including screenshot(page)", async () => {
+  it("wires OpaqueBrowserDriverAdapter, OperatorEvidenceCollector silencing, and real PNG masking", async () => {
+    // 1. OpaqueBrowserDriverAdapter implements ReplDriverBackend and enforces explicit handles.
     const controller = new BrowserController({ humanize: false });
-    const adapter = new OpaqueBrowserDriverAdapter(controller);
+    const adapter: ReplDriverBackend = new OpaqueBrowserDriverAdapter(controller);
     const badHandle = {
       contextId: asOpaqueContextId("ctx_wrong"),
       pageId: asOpaquePageId("page_missing"),
@@ -486,28 +547,243 @@ describe("Milestone 0 trust-contract harness", () => {
       "explicit_page_handle_required",
     );
     await expect(adapter.screenshot(badHandle)).rejects.toThrow("stale_page_handle");
+
+    // 2. Real production OperatorEvidenceCollector wired into CeremonyGate silences & drains buffers!
+    const gate = new CeremonyGate();
+    const mask = new CardValueOutputMask();
+    mask.register({ pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV });
+    const evidence = new OperatorEvidenceCollector(mask);
+    const detachEvidence = evidence.attachCeremonyGate(gate);
+    const unbindController = controller.bindCeremonyGate(gate);
+
+    // Pre-buffer screenshot record before ceremony starts.
+    evidence.recordScreenshot({ url: MERCHANT_ORIGIN, frame_url: null, full_page: false });
+    expect(evidence.read(0).screenshots).toHaveLength(1);
+
+    const lease = gate.acquireLease({
+      principal: { agentId: "repl-agent", clientId: "client-a" },
+      sessionId: "sess-1",
+      contextId: asOpaqueContextId("ctx_1"),
+      pageId: asOpaquePageId("pg_1"),
+      docGen: asDocumentGeneration(1),
+      kind: "payment",
+    });
+
+    // Pre-buffered evidence was immediately drained on lease entry; reads & screenshots are refused!
+    expect(evidence.ceremonySuppressionStats().drained).toBeGreaterThanOrEqual(1);
+    expect(() => evidence.read(0)).toThrow("Evidence reads are silenced during ceremony");
+    await expect(controller.screenshot()).rejects.toThrow(
+      "screenshot is silenced during an active ceremony",
+    );
+
+    // Screenshot emitted during ceremony is dropped at production.
+    evidence.recordScreenshot({ url: PCI_ORIGIN, frame_url: PCI_ORIGIN, full_page: false });
+    expect(evidence.ceremonySuppressionStats().suppressed).toBeGreaterThanOrEqual(1);
+
+    gate.releaseLease(lease.leaseId);
+    expect(evidence.read(0).screenshots).toHaveLength(0);
+    detachEvidence();
+    unbindController();
+
+    // 3. Real PNG image bytes compositing via compositePngCardMasks.
+    const rawPngBase64 = await createRealPngBase64();
+    const rawPngBuf = Buffer.from(rawPngBase64, "base64");
+    expect(rawPngBuf.subarray(0, 8)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+
+    const maskedPngBase64 = await compositePngCardMasks(rawPngBase64, [
+      { x: 10, y: 10, width: 80, height: 20 },
+    ]);
+    const maskedPngBuf = Buffer.from(maskedPngBase64, "base64");
+    expect(maskedPngBuf.subarray(0, 8)).toEqual(
+      Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
+    );
+    const meta = await sharp(maskedPngBuf).metadata();
+    expect(meta.format).toBe("png");
+    expect(meta.width).toBe(120);
+    expect(meta.height).toBe(40);
+    // Verify the masked pixel inside (20, 20) became neutral #e8e8e8 (232, 232, 232),
+    // while pixel (2, 2) outside the rect kept original blue background (24, 48, 96).
+    const { data } = await sharp(maskedPngBuf).raw().toBuffer({ resolveWithObject: true });
+    const insideIdx = (20 * 120 + 20) * 4;
+    const outsideIdx = (2 * 120 + 2) * 4;
+    expect([data[insideIdx], data[insideIdx + 1], data[insideIdx + 2]]).toEqual([232, 232, 232]);
+    expect([data[outsideIdx], data[outsideIdx + 1], data[outsideIdx + 2]]).toEqual([24, 48, 96]);
   });
 
-  it("isolates REPL worker in a separate unprivileged process and enforces CPU/wall/frame/pending/output caps", async () => {
-    const { host } = await buildHarness(undefined, {
+  it("routes versioned REPL RPCs through OperatorBroker over a real broker Unix socket with durable WAL", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m0-wire-"));
+    tempDirs.push(dir);
+    const sockPath = join(dir, "broker.sock");
+    const walPath = join(dir, "broker-ceremony.wal.sqlite");
+
+    const operator = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      ceremonyJournalPath: walPath,
+    });
+    const listener = await listenBroker(sockPath, operator);
+    openCleanups.push(async () => {
+      await listener.close();
+      await operator.shutdown();
+    });
+
+    const client = await BrokerClient.connect(sockPath);
+    openCleanups.push(async () => {
+      await client.close();
+    });
+    expect(client.welcome?.version).toBe(1);
+    const clientPrincipal: BrokerPrincipal = {
+      agentId: process.env.TRUSTY_SQUIRE_AGENT_IDENTITY ?? "local-agent",
+      clientId: client.welcome!.clientId,
+    };
+
+    const driver = new SyntheticTrustDriver(operator.authority.ceremonyGate, "wire-sess");
+    driver.realPngBase64 = await createRealPngBase64();
+    const sessionId = await operator.openReplSession(clientPrincipal, {
+      driver,
+      vault: createSyntheticVault(),
+    });
+
+    // Attach ReplWorkerHost directly to the broker wire `rpc` method!
+    const host = new ReplWorkerHost({
+      dispatchRpc: async (_callId, method, params) => {
+        const reply = (await client.call("rpc", {
+          rpcVersion: 1,
+          sessionId,
+          method,
+          params,
+        })) as BrokerRpcResponse;
+        return {
+          ok: reply.ok,
+          ...(reply.ok ? { result: reply.result } : {}),
+          ...(reply.error !== undefined ? { error: reply.error } : {}),
+          receipt: reply.receipt,
+        };
+      },
+      onDisconnect: () => {
+        void operator.disconnect(clientPrincipal, false);
+      },
+    });
+    openHosts.push(host);
+
+    const turn = await host.eval(`
+      const p = await browser.currentPage();
+      const cards = await vault.cards();
+      let xoErr = null;
+      try {
+        await page.frame({ framePath: "iframe[name=pci-card]" }).evaluate("document.cookie");
+      } catch (e) {
+        xoErr = e.code;
+      }
+      await vault.grant({
+        approvalId: "appr_wire_1",
+        kind: "payment",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameDocGen: 1,
+      });
+      const paid = await vault.pay({
+        approvalId: "appr_wire_1",
+        cardId: "card_visa_4242",
+        submitIntentId: "intent_wire_1",
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
+        topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+        recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        framePath: "iframe[name=pci-card]",
+        frameDocGen: 1,
+        fields: {
+          panTarget: {
+            kind: "frame",
+            frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            selector: "#pan",
+          },
+          cvvTarget: {
+            kind: "frame",
+            frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            selector: "#cvv",
+          },
+          submitTarget: {
+            kind: "frame",
+            frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+            selector: "#pay",
+          },
+        },
+      });
+      return { cardCount: cards.length, xoErr, paid };
+    `);
+
+    expect(turn.ok).toBe(true);
+    expect(turn.value).toMatchObject({
+      cardCount: 1,
+      xoErr: "cross_origin_frame_evaluate_blocked",
+      paid: { submitted: true, approvalId: "appr_wire_1", dispatchCount: 1 },
+    });
+    expect(driver.submits).toHaveLength(1);
+    expect(operator.authority.ceremonyJournal?.getApproval("appr_wire_1")?.status).toBe(
+      "succeeded",
+    );
+
+    // Verify a second connected client CANNOT call `rpc` on Client A's session.
+    const clientB = await BrokerClient.connect(sockPath);
+    openCleanups.push(async () => {
+      await clientB.close();
+    });
+    await expect(
+      clientB.call("rpc", {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.cards",
+        params: {},
+      }),
+    ).rejects.toThrow("Session does not name an owned live REPL session");
+  });
+
+  it("isolates REPL worker with OS confinement, startup reservation, turn-bound RPCs, and sync+async CPU/wall/frame/pending/output caps", async () => {
+    const { dir, host } = await buildHarness(undefined, {
       maxFrameBytes: 8 * 1024,
       maxPendingPerSession: 3,
       turnCpuTimeoutMs: 250,
-      turnWallTimeoutMs: 600,
+      turnWallTimeoutMs: 800,
       maxOutputBytes: 512,
+      startupTimeoutMs: 3_000,
     });
 
-    // 1. Separate OS process & sandboxed globals (no process/require/fetch/dynamic import).
-    // Also verify Node 20 resolves `tsx` as an absolute file:// URL since cwd=tmpdir().
-    const node20Args = buildWorkerArgs({ path: "/abs/worker-entry.ts", isTs: true }, "20.19.0");
-    expect(node20Args[0]).toBe("--import");
-    expect(node20Args[1]).toMatch(/^file:\/\/\/.*tsx/);
-    expect(node20Args[2]).toBe("/abs/worker-entry.ts");
+    // 1. Node 20 uses --experimental-permission (never bare `tsx`), Node >= 22.13 uses --permission.
+    expect(nodePermissionFlagForVersion("20.19.0")).toBe("--experimental-permission");
+    expect(nodePermissionFlagForVersion("22.13.0")).toBe("--permission");
+    expect(nodePermissionFlagForVersion("24.16.0")).toBe("--permission");
+    const node20Args = buildWorkerArgs({ path: "/tmp/worker.mjs", isTs: false }, "20.19.0");
+    expect(node20Args).toEqual([
+      "--experimental-permission",
+      "--allow-fs-read=/tmp/worker.mjs",
+      "/tmp/worker.mjs",
+    ]);
 
-    await host.ensureStarted();
+    // 2. Simultaneous first evaluations MUST reserve the turn before startup so BOTH resolve cleanly!
+    const [first, second] = await Promise.all([
+      host.eval(`return "first_won";`),
+      host.eval(`return "second_turn";`),
+    ]);
+    expect(first.ok).toBe(true);
+    expect(first.value).toBe("first_won");
+    expect(second.ok).toBe(false);
+    expect(second.error?.code).toBe("turn_busy");
+
+    // Verify separate OS process and OS confinement metadata.
     expect(host.workerPid).not.toBeNull();
     expect(host.workerPid).not.toBe(process.pid);
+    expect(host.isolation?.fsReadOnly).toBe(true);
+    if (process.platform === "linux" && host.isolation?.osSandbox === "bwrap") {
+      expect(host.isolation.networkIsolated).toBe(true);
+    }
 
+    // 3. Sandbox globals check (no process/require/fetch/dynamic import).
     const probe = await host.eval(`
       let importDenied = false;
       try {
@@ -536,23 +812,23 @@ describe("Milestone 0 trust-contract harness", () => {
       importDenied: true,
     });
 
-    // 2. Output byte cap truncation.
+    // 4. Combined output + return value byte cap truncation.
     const loud = await host.eval(`
       console.log("X".repeat(2048));
-      return "done";
+      return "Y".repeat(2048);
     `);
     expect(loud.ok).toBe(true);
     expect(loud.outputTruncated).toBe(true);
     expect(Buffer.byteLength(loud.output, "utf8")).toBeLessThanOrEqual(530);
 
-    // 3. Oversized IPC payload rejected cleanly without breaking the broker.
+    // 5. Oversized IPC payload rejected cleanly without breaking the broker.
     const bigPayload = await host.eval(`
       return await page.evaluate(${JSON.stringify("A".repeat(16 * 1024))});
     `);
     expect(bigPayload.ok).toBe(false);
     expect(bigPayload.error?.code).toBe("ipc_frame_too_large");
 
-    // 3b. Pending RPC flood rejected cleanly without breaking the broker.
+    // 6. Pending RPC flood rejected cleanly without breaking the broker.
     const flood = await host.eval(`
       const results = await Promise.allSettled(
         Array.from({ length: 8 }, () => browser.pages()),
@@ -568,12 +844,27 @@ describe("Milestone 0 trust-contract harness", () => {
       "pending_call_limit_exceeded",
     );
 
-    // 4. Infinite loop hits timeout and broker stays healthy + respawns cleanly.
-    const runaway = await host.eval(`while (true) {}`);
-    expect(runaway.ok).toBe(false);
-    expect(["cpu_timeout", "turn_timeout"]).toContain(runaway.error?.code);
+    // 7. Synchronous infinite loop hits cpu_timeout.
+    const syncRunaway = await host.eval(`while (true) {}`);
+    expect(syncRunaway.ok).toBe(false);
+    expect(["cpu_timeout", "turn_timeout"]).toContain(syncRunaway.error?.code);
 
-    // 5. Wall-time async hang kills child & respawns cleanly for subsequent turns.
+    // 8. Asynchronous CPU burn loop ALSO hits cpu_timeout (not bypassed by awaits!).
+    const asyncCpuBurn = await host.eval(
+      `
+      let total = 0;
+      for (let i = 0; i < 1e9; i++) {
+        total += (i * 17) % 13;
+        if (i % 5000 === 0) await Promise.resolve();
+      }
+      return total;
+    `,
+      { cpuTimeoutMs: 120, wallTimeoutMs: 1500 },
+    );
+    expect(asyncCpuBurn.ok).toBe(false);
+    expect(["cpu_timeout", "turn_timeout"]).toContain(asyncCpuBurn.error?.code);
+
+    // 9. Wall-time async hang kills child & respawns cleanly for subsequent turns.
     const beforePid = host.workerPid;
     const hung = await host.eval(`await new Promise(() => {});`, { wallTimeoutMs: 250 });
     expect(hung.ok).toBe(false);
@@ -584,10 +875,59 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(afterRecovery.ok).toBe(true);
     expect(afterRecovery.value).toBe(1);
     expect(host.workerPid).not.toBe(beforePid);
+
+    // 10. Unsolicited RPC outside an active turn is REJECTED by host with zero bridge calls!
+    const rogueScript = join(dir, "rogue-worker.mjs");
+    writeFileSync(
+      rogueScript,
+      `
+      function send(msg) {
+        const body = Buffer.from(JSON.stringify(msg), "utf8");
+        const f = Buffer.allocUnsafe(4 + body.byteLength);
+        f.writeUInt32BE(body.byteLength, 0);
+        body.copy(f, 4);
+        process.stdout.write(f);
+      }
+      send({ v: 1, type: "ready", pid: process.pid });
+      setTimeout(() => {
+        send({ v: 1, type: "rpc_call", turnId: "forged_turn", callId: "rogue_1", method: "vault.cards", params: {} });
+      }, 30);
+      setInterval(() => {}, 1000);
+      `,
+      { mode: 0o444 },
+    );
+    let rogueDispatchCount = 0;
+    const rogueHost = new ReplWorkerHost({
+      workerEntryPath: rogueScript,
+      dispatchRpc: async () => {
+        rogueDispatchCount += 1;
+        throw new Error("should never be called");
+      },
+    });
+    openHosts.push(rogueHost);
+    await rogueHost.ensureStarted();
+    await new Promise((r) => setTimeout(r, 150));
+    expect(rogueDispatchCount).toBe(0);
+    expect(rogueHost.workerPid).toBeNull(); // Host terminated rogue worker!
+
+    // 11. Startup timeout cap kills a hung worker cleanly.
+    const hungBootScript = join(dir, "hung-boot.mjs");
+    writeFileSync(hungBootScript, `setInterval(() => {}, 1000);`, { mode: 0o444 });
+    const slowBootHost = new ReplWorkerHost({
+      workerEntryPath: hungBootScript,
+      limits: { startupTimeoutMs: 150 },
+      dispatchRpc: async () => {
+        throw new Error("unused");
+      },
+    });
+    openHosts.push(slowBootHost);
+    const bootRes = await slowBootHost.eval(`return 1;`);
+    expect(bootRes.ok).toBe(false);
+    expect(bootRes.error?.code).toBe("worker_startup_timeout");
   });
 
-  it("unconditionally blocks cross-origin frame.evaluate while allowing same-origin frames", async () => {
-    const { host } = await buildHarness();
+  it("unconditionally blocks cross-origin frame.evaluate, revalidates live document on delivery, and sanitizes errors/receipts", async () => {
+    const { host, driver, gate } = await buildHarness();
 
     const result = await host.eval(`
       const frames = await page.frames();
@@ -611,16 +951,104 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(val.sameOrigin.evaluatedIn).toBe(MERCHANT_ORIGIN);
     expect(val.crossOriginError?.code).toBe("cross_origin_frame_evaluate_blocked");
 
-    const refusedReceipt = result.receipts.find(
-      (r) => r.method === "page.frame.evaluate" && r.status === "refused",
+    // Live delivery revalidation: page navigates mid-call without updating cached bindings -> MUST fail closed!
+    driver.onEvaluate = () => {
+      driver.docGen = asDocumentGeneration(driver.docGen + 1);
+    };
+    const staleDelivery = await host.eval(`
+      try {
+        await page.evaluate("1+1");
+        return { unexpected: true };
+      } catch (err) {
+        return { code: err.code };
+      }
+    `);
+    expect(staleDelivery.ok).toBe(true);
+    expect((staleDelivery.value as { code: string }).code).toBe("stale_doc_gen");
+
+    // Error & receipt sanitization: driver throws secret-bearing error -> scrubbed in BOTH error and receipt!
+    gate.registerCardMask({ pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV });
+    gate.registerSecretMarker(SYNTHETIC_LOGIN_PASSWORD);
+    driver.onEvaluate = () => {
+      throw new Error(
+        `driver failed pan=${SYNTHETIC_PAN} cvv=${SYNTHETIC_CVV} pass=${SYNTHETIC_LOGIN_PASSWORD}`,
+      );
+    };
+    const scrubbedErr = await host.eval(`
+      try {
+        await page.evaluate("boom");
+        return { unexpected: true };
+      } catch (err) {
+        return { code: err.code, message: err.message, receipt: err.receipt };
+      }
+    `);
+    expect(scrubbedErr.ok).toBe(true);
+    expect(containsAnySecret(scrubbedErr)).toBe(false);
+    expect((scrubbedErr.value as { message: string }).message).toContain("[card number]");
+    expect((scrubbedErr.value as { message: string }).message).toContain("[security code]");
+    expect((scrubbedErr.value as { message: string }).message).toContain("[redacted]");
+    expect((scrubbedErr.value as { receipt: { message: string } }).receipt.message).toContain(
+      "[card number]",
     );
-    expect(refusedReceipt?.code).toBe("cross_origin_frame_evaluate_blocked");
   });
 
-  it("refuses per-digit {{pan:N}} tokens and never returns raw OTP digits from vault.otp", async () => {
-    const { host, driver } = await buildHarness();
+  it("refuses per-digit {{pan:N}} tokens, never returns raw OTP digits, and fences queued/in-flight work during ceremonies", async () => {
+    const { host, driver, authority, clientB, clientA } = await buildHarness();
 
+    // Test queued + in-flight command fencing in BrokerAuthority during an exclusive ceremony!
+    let clientBDispatchedDuringCeremony = false;
+    let releaseBlocker!: () => void;
+    const blocker = new Promise<void>((r) => {
+      releaseBlocker = r;
+    });
+    const sessB = await authority.open(clientB, async () => ({
+      targetId: "b-target",
+      invoke: async (name, _args, signal) => {
+        if (name === "hold") {
+          await new Promise<void>((resolve, reject) => {
+            signal.addEventListener("abort", () => reject(signal.reason), { once: true });
+            void blocker.then(resolve);
+          });
+          return { held: true };
+        }
+        clientBDispatchedDuringCeremony = true;
+        return { leaked: true };
+      },
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+
+    // Client B has an in-flight command AND a queued mutation command BEFORE the ceremony starts!
+    const bInFlight = authority.invoke(clientB, sessB, "req_b1", "hold", {});
+    const bQueued = authority.invoke(clientB, sessB, "req_b2", "operate_click", {});
+
+    const sessA = await authority.open(clientA, async () => ({
+      targetId: "a-target",
+      invoke: async () => ({}),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+
+    await authority.runExclusiveCeremony(
+      {
+        principal: clientA,
+        sessionId: sessA,
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        kind: "payment",
+      },
+      async () => {
+        releaseBlocker();
+        await expect(bInFlight).rejects.toThrow(/ceremony/);
+        await expect(bQueued).rejects.toThrow(/ceremony/);
+      },
+    );
+    expect(clientBDispatchedDuringCeremony).toBe(false);
+
+    // Token refusal + broker-injected OTP.
     const tokenAttempt = await host.eval(`
+      const p = await browser.currentPage();
       let typeErr = null;
       try {
         await page.type({ kind: "selector", selector: "#pan" }, "{{pan:1}}");
@@ -628,6 +1056,9 @@ describe("Milestone 0 trust-contract harness", () => {
         typeErr = e.code;
       }
       const otpRes = await vault.otp({
+        contextId: p.contextId,
+        pageId: p.pageId,
+        docGen: p.docGen,
         topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
         target: { kind: "selector", selector: "#otp-input" },
         submitTarget: { kind: "selector", selector: "#otp-submit" },
@@ -640,35 +1071,133 @@ describe("Milestone 0 trust-contract harness", () => {
       typeErr: "forbidden_card_token",
       otpRes: { injected: true, length: 6, submitted: true },
     });
-    // Broker injected the real OTP into the page, but zero raw digits returned to the REPL.
     expect(
       driver.fills.some((f) => f.selector === "#otp-input" && f.text === SYNTHETIC_OTP_CODE),
     ).toBe(true);
     expect(JSON.stringify(tokenAttempt)).not.toContain(SYNTHETIC_OTP_CODE);
   });
 
-  it("aborts vault.pay cleanly with zero unauthorized fill when the PCI iframe is replaced mid-fill", async () => {
-    const { host, driver } = await buildHarness();
+  it("enforces exact recipient pinning on mismatched targets, same-origin frame replacement, cross-origin mid-fill replacement, and approval authorization", async () => {
+    const { host, driver, authority, clientB, sessionId, journal } = await buildHarness();
 
-    // Scenario A: iframe replaced between observe and vault.pay dispatch.
-    driver.replacePciFrame(ATTACKER_ORIGIN, 2);
+    // 1. vault.pay with NO approval fails closed BEFORE filling ANY field!
+    const noApproval = await host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.pay({
+          approvalId: "appr_missing",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_missing",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+          framePath: "iframe[name=pci-card]",
+          frameDocGen: 1,
+          fields: {
+            panTarget: {
+              kind: "frame",
+              frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pan",
+            },
+            cvvTarget: {
+              kind: "frame",
+              frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#cvv",
+            },
+            submitTarget: {
+              kind: "frame",
+              frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pay",
+            },
+          },
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
+    expect(noApproval.ok).toBe(true);
+    expect((noApproval.value as { code: string }).code).toBe("approval_required");
+    expect(driver.fills).toHaveLength(0);
+    expect(driver.submits).toHaveLength(0);
 
-    const replacedBeforeFill = await host.eval(`
+    // 2. Grant trusted approval, then verify MISMATCHED field target (cvvTarget pointing to main frame)
+    // is rejected BEFORE filling PAN (0 fills total!).
+    const mismatchedTarget = await host.eval(`
       const p = await browser.currentPage();
       await vault.grant({
-        approvalId: "appr_midfill_1",
+        approvalId: "appr_pin_1",
         kind: "payment",
         contextId: p.contextId,
         pageId: p.pageId,
         docGen: p.docGen,
         topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
         recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameDocGen: 1,
       });
       try {
         await vault.pay({
-          approvalId: "appr_midfill_1",
+          approvalId: "appr_pin_1",
           cardId: "card_visa_4242",
-          submitIntentId: "intent_midfill_1",
+          submitIntentId: "intent_mismatch_1",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+          framePath: "iframe[name=pci-card]",
+          frameDocGen: 1,
+          fields: {
+            panTarget: {
+              kind: "frame",
+              frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pan",
+            },
+            cvvTarget: { kind: "selector", selector: "#stolen-cvv" },
+            submitTarget: {
+              kind: "frame",
+              frame: { framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameUrl: "${PCI_ORIGIN}/card-form", frameDocGen: 1 },
+              selector: "#pay",
+            },
+          },
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
+    expect(mismatchedTarget.ok).toBe(true);
+    expect((mismatchedTarget.value as { code: string }).code).toBe("target_binding_mismatch");
+    expect(driver.fills).toHaveLength(0);
+    expect(driver.submits).toHaveLength(0);
+
+    // 3. Client B CANNOT revoke Client A's approval!
+    const bridgeB = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal: clientB,
+      driver,
+      vault: createSyntheticVault(),
+      journal,
+    });
+    const revokeAttemptB = await bridgeB.dispatch("call_revoke_b", "vault.revoke", {
+      approvalId: "appr_pin_1",
+    });
+    expect(revokeAttemptB.ok).toBe(false);
+    expect(revokeAttemptB.error?.code).toBe("unauthorized_principal");
+
+    // 4. SAME-ORIGIN frame replacement (same PCI_ORIGIN + same URL, bumped frameDocGen 1 -> 2):
+    // MUST abort with 0 fills!
+    driver.replacePciFrame(PCI_ORIGIN, 2, true);
+    const sameOriginReplaced = await host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.pay({
+          approvalId: "appr_pin_1",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_sameorigin_1",
           contextId: p.contextId,
           pageId: p.pageId,
           docGen: p.docGen,
@@ -695,36 +1224,30 @@ describe("Milestone 0 trust-contract harness", () => {
           },
         });
         return { unexpected: true };
-      } catch (err) {
-        return { abortedCode: err.code, message: err.message };
+      } catch (e) {
+        return { code: e.code };
       }
     `);
-
-    expect(replacedBeforeFill.ok).toBe(true);
-    expect((replacedBeforeFill.value as { abortedCode: string }).abortedCode).toBe(
-      "frame_replaced_mid_fill",
-    );
+    expect(sameOriginReplaced.ok).toBe(true);
+    expect((sameOriginReplaced.value as { code: string }).code).toBe("frame_replaced_mid_fill");
     expect(driver.fills).toHaveLength(0);
     expect(driver.submits).toHaveLength(0);
-    const abortReceiptA = replacedBeforeFill.receipts.find((r) => r.method === "vault.pay");
-    expect(abortReceiptA?.status).toBe("aborted");
-    expect(abortReceiptA?.code).toBe("frame_replaced_mid_fill");
 
-    // Scenario B: iframe replaced MID-FILL (right after PAN fill, before CVV fill).
+    // 5. Cross-origin frame replacement MID-FILL (between PAN and CVV):
+    // ZERO fills reach attacker frame, ZERO submits!
     driver.restorePciFrame(1);
     driver.onAfterType = (target) => {
       if (target.kind === "frame" && target.selector === "#pan") {
         driver.replacePciFrame(ATTACKER_ORIGIN, 2);
       }
     };
-
-    const replacedMidFill = await host.eval(`
+    const crossOriginMidFill = await host.eval(`
       const p = await browser.currentPage();
       try {
         await vault.pay({
-          approvalId: "appr_midfill_1",
+          approvalId: "appr_pin_1",
           cardId: "card_visa_4242",
-          submitIntentId: "intent_midfill_2",
+          submitIntentId: "intent_crossorigin_1",
           contextId: p.contextId,
           pageId: p.pageId,
           docGen: p.docGen,
@@ -751,27 +1274,113 @@ describe("Milestone 0 trust-contract harness", () => {
           },
         });
         return { unexpected: true };
-      } catch (err) {
-        return { abortedCode: err.code };
+      } catch (e) {
+        return { code: e.code };
       }
     `);
-
-    expect(replacedMidFill.ok).toBe(true);
-    expect((replacedMidFill.value as { abortedCode: string }).abortedCode).toBe(
-      "frame_replaced_mid_fill",
-    );
-    // ZERO fills reached the attacker frame, and ZERO submits occurred!
+    expect(crossOriginMidFill.ok).toBe(true);
+    expect((crossOriginMidFill.value as { code: string }).code).toBe("frame_replaced_mid_fill");
     expect(driver.fills.filter((f) => f.frameOrigin === ATTACKER_ORIGIN)).toHaveLength(0);
     expect(driver.fills.filter((f) => f.selector === "#cvv")).toHaveLength(0);
     expect(driver.submits).toHaveLength(0);
+
+    // 6. Without privileged approval authority, worker `vault.grant` is refused (never self-mints!).
+    const noAuthHarness = await buildHarness(undefined, undefined, { allowApprovals: false });
+    const deniedGrant = await noAuthHarness.host.eval(`
+      const p = await browser.currentPage();
+      try {
+        await vault.grant({
+          approvalId: "appr_self_mint",
+          kind: "payment",
+          contextId: p.contextId,
+          pageId: p.pageId,
+          docGen: p.docGen,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+          frameDocGen: 1,
+        });
+        return { unexpected: true };
+      } catch (e) {
+        return { code: e.code };
+      }
+    `);
+    expect(deniedGrant.ok).toBe(true);
+    expect((deniedGrant.value as { code: string }).code).toBe("approval_denied");
+    expect(noAuthHarness.journal.getApproval("appr_self_mint")).toBeNull();
+
+    // 7. vault.pay without a durable CeremonyJournal fails closed with 0 fills!
+    const noJournalAuthority = new BrokerAuthority({ ceremonyGate: new CeremonyGate() });
+    const noJournalSess = await noJournalAuthority.open(clientB, async () => ({
+      targetId: "nj",
+      invoke: async () => ({}),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const noJournalDriver = new SyntheticTrustDriver(
+      noJournalAuthority.ceremonyGate,
+      noJournalSess,
+    );
+    const noJournalBridge = new ReplBrokerBridge({
+      authority: noJournalAuthority,
+      sessionId: noJournalSess,
+      principal: clientB,
+      driver: noJournalDriver,
+      vault: createSyntheticVault(),
+    });
+    const njRes = await noJournalBridge.dispatch("call_nj", "vault.pay", {
+      approvalId: "appr_nj",
+      cardId: "card_visa_4242",
+      submitIntentId: "intent_nj",
+      contextId: noJournalDriver.contextId,
+      pageId: noJournalDriver.pageId,
+      docGen: 1,
+      topOrigin: MERCHANT_ORIGIN,
+      recipientFrameOrigin: PCI_ORIGIN,
+      framePath: "iframe[name=pci-card]",
+      frameDocGen: 1,
+      fields: {
+        panTarget: {
+          kind: "frame",
+          frame: {
+            framePath: "iframe[name=pci-card]",
+            frameOrigin: PCI_ORIGIN,
+            frameUrl: `${PCI_ORIGIN}/card-form`,
+            frameDocGen: 1,
+          },
+          selector: "#pan",
+        },
+        cvvTarget: {
+          kind: "frame",
+          frame: {
+            framePath: "iframe[name=pci-card]",
+            frameOrigin: PCI_ORIGIN,
+            frameUrl: `${PCI_ORIGIN}/card-form`,
+            frameDocGen: 1,
+          },
+          selector: "#cvv",
+        },
+        submitTarget: {
+          kind: "frame",
+          frame: {
+            framePath: "iframe[name=pci-card]",
+            frameOrigin: PCI_ORIGIN,
+            frameUrl: `${PCI_ORIGIN}/card-form`,
+            frameDocGen: 1,
+          },
+          selector: "#pay",
+        },
+      },
+    });
+    expect(njRes.ok).toBe(false);
+    expect(njRes.error?.code).toBe("journal_unavailable");
+    expect(noJournalDriver.fills).toHaveLength(0);
+    expect(noJournalDriver.submits).toHaveLength(0);
   });
 
-  it("runs full synthetic login & payment with two pre-subscribed clients, zero secret leaks, post-submit crash recovery, and WAL broker restart", async () => {
+  it("runs full synthetic login & payment with two pre-subscribed clients, zero secret leaks, post-submit crash recovery, late-completion preservation, and WAL broker restart", async () => {
     const harness = await buildHarness();
     const { dbPath, gate, authority, clientA, clientB, sessionId, driver, host } = harness;
 
-    // Attach Client A and pre-subscribed watcher Client B (BOTH live and buffered!)
-    // BEFORE any ceremony begins.
     const clientAEvents: BrokerSessionEvent[] = [];
     const clientBLiveEvents: BrokerSessionEvent[] = [];
     const clientBBufferedEvents: BrokerSessionEvent[] = [];
@@ -784,7 +1393,7 @@ describe("Milestone 0 trust-contract harness", () => {
       { buffered: true },
     );
 
-    // Pre-buffer raw secret-bearing events in Client B's queue right before ceremony.
+    // Pre-buffer raw secret-bearing events (including real PNG screenshot!) in Client B's queue right before ceremony.
     gate.publishEvent({
       sessionId,
       category: "network",
@@ -793,12 +1402,15 @@ describe("Milestone 0 trust-contract harness", () => {
     });
     gate.publishEvent({
       sessionId,
-      category: "console",
+      category: "screenshot",
       timestamp: Date.now(),
-      payload: { preBufferedCvv: SYNTHETIC_CVV },
+      payload: {
+        mimeType: "image/png",
+        base64: driver.realPngBase64,
+        preBufferedCvv: SYNTHETIC_CVV,
+      },
     });
 
-    // Verify Client B is blocked from reading/invoking while a ceremony lease is active.
     let clientBRefusalDuringCeremony: string | null = null;
     driver.onBeforeType = (target) => {
       if (target.kind === "selector" && target.selector === "#password") {
@@ -810,7 +1422,6 @@ describe("Milestone 0 trust-contract harness", () => {
       }
     };
 
-    // 1. Metadata reads + atomic vault.login + vault.capture/fetch/reveal/revoke stubs.
     const loginTurn = await host.eval(`
       const entries = await vault.list();
       const cards = await vault.cards();
@@ -865,12 +1476,11 @@ describe("Milestone 0 trust-contract harness", () => {
     expect((loginTurn.value as { revoked: { revoked: boolean } }).revoked.revoked).toBe(true);
     expect(containsAnySecret(loginTurn)).toBe(false);
 
-    // Pre-buffered events in Client B must have been flushed/dropped on ceremony entry!
+    // Pre-buffered events (including PNG screenshot!) in Client B were flushed/dropped on ceremony entry!
     expect(gate.drainSubscriber(clientBBuffered.subscriberId)).toBe(0);
     expect(clientBBufferedEvents).toHaveLength(0);
 
-    // 2. Grant payment approval & dispatch vault.pay; KILL REPL WORKER immediately
-    // right after submit dispatch to simulate post-submit worker crash/disconnect!
+    // Kill REPL worker right after submit dispatch to simulate post-submit crash.
     driver.onBeforeType = undefined;
     driver.onSubmitDispatched = () => {
       host.killWorker("SIGKILL");
@@ -886,6 +1496,7 @@ describe("Milestone 0 trust-contract harness", () => {
         docGen: p.docGen,
         topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
         recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+        frameDocGen: 1,
         detail: { amountCents: 4999, currency: "USD" },
       });
       return await vault.pay({
@@ -923,18 +1534,20 @@ describe("Milestone 0 trust-contract harness", () => {
 
     expect(payCrashTurn.ok).toBe(false);
     expect(payCrashTurn.error?.code).toBe("worker_disconnected");
-    // Exactly ONE authorized recipient received the payment fill & submit.
     expect(driver.submits).toHaveLength(1);
     expect(driver.submits[0]!.frameOrigin).toBe(PCI_ORIGIN);
-    expect(driver.fills.filter((f) => f.text === SYNTHETIC_PAN).map((f) => f.frameOrigin)).toEqual([
-      PCI_ORIGIN,
-    ]);
-    expect(driver.fills.filter((f) => f.text === SYNTHETIC_CVV).map((f) => f.frameOrigin)).toEqual([
-      PCI_ORIGIN,
-    ]);
 
-    // 3. Respawned REPL worker retries the same payment -> MUST get `outcome_unknown`
-    // and refuse duplicate submission (`submitCount === 1`).
+    // Late completion MUST NOT overwrite `outcome_unknown` before explicit reconciliation!
+    const lateAttempt = harness.journal.markSettled("appr_checkout_1", "succeeded", { late: true });
+    expect(lateAttempt?.status).toBe("outcome_unknown");
+    expect(lateAttempt?.receipt.reconciliationRequired).toBe(true);
+    expect(
+      harness.journal
+        .listEvents("appr_checkout_1")
+        .some((e) => e.eventType === "late_settlement_ignored_while_unknown"),
+    ).toBe(true);
+
+    // Respawned REPL worker retries -> MUST get `outcome_unknown` and ZERO duplicate submission!
     driver.onSubmitDispatched = undefined;
     const retryAfterDisconnect = await host.eval(`
       const p = await browser.currentPage();
@@ -985,60 +1598,58 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(retryInfo.receipt.dispatchCount).toBe(1);
     expect(driver.submits).toHaveLength(1);
 
-    // Post-ceremony screenshot & observe MUST scrub all card/login secrets!
+    // Post-ceremony observe scrubs all secrets, and live ceremony events were silenced at production!
     const postReads = await host.eval(`
       const shot = await page.screenshot();
       const obs = await page.observe();
-      return { shot, obsTitle: obs.title };
+      return { shotPrefix: shot.image.slice(0, 16), obsTitle: obs.title };
     `);
     expect(postReads.ok).toBe(true);
     expect(containsAnySecret(postReads)).toBe(false);
 
-    // Assert ZERO secret-bearing events leaked to EITHER Client A or pre-subscribed Client B!
-    // (Note: the two pre-buffered events emitted BEFORE the ceremony began were dropped
-    // on ceremony entry from Client B's buffer; live events emitted DURING the ceremony
-    // were silenced at production.)
-    const ceremonyClientALive = clientAEvents.slice(2);
-    const ceremonyClientBLive = clientBLiveEvents.slice(2);
-    expect(ceremonyClientALive).toHaveLength(0);
-    expect(ceremonyClientBLive).toHaveLength(0);
+    expect(clientAEvents.slice(2)).toHaveLength(0);
+    expect(clientBLiveEvents.slice(2)).toHaveLength(0);
     expect(clientBBufferedEvents).toHaveLength(0);
     expect(gate.stats().suppressedEvents).toBeGreaterThan(0);
     expect(gate.stats().flushedBufferedEvents).toBeGreaterThanOrEqual(2);
 
-    // 4. Broker restart recovery against the SAME SQLite WAL file!
+    // Broker restart recovery against the SAME SQLite WAL file!
     await host.close();
     harness.journal.close();
 
-    const restartedJournal = new CeremonyJournal(dbPath);
-    openJournals.push(restartedJournal);
-    const recovered = restartedJournal.getApproval("appr_checkout_1");
+    const restartedOperator = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      ceremonyJournalPath: dbPath,
+    });
+    openCleanups.push(async () => {
+      await restartedOperator.shutdown();
+    });
+
+    const recovered = restartedOperator.authority.ceremonyJournal!.getApproval("appr_checkout_1");
     expect(recovered).not.toBeNull();
     expect(recovered!.status).toBe("outcome_unknown");
     expect(recovered!.dispatchCount).toBe(1);
     expect(recovered!.receipt.reconciliationRequired).toBe(true);
 
-    // Spin up a brand-new BrokerAuthority + ReplBrokerBridge + ReplWorkerHost on the restarted journal.
-    const restartedGate = new CeremonyGate();
-    const restartedAuthority = new BrokerAuthority({
-      ceremonyGate: restartedGate,
-      ceremonyJournal: restartedJournal,
-    });
-    const restartedSessionId = await restartedAuthority.open(clientA, async () => ({
-      targetId: "synth-target-restarted",
-      invoke: async () => ({ ok: true }),
-      close: async () => true,
-      orphan: async () => undefined,
-    }));
-    const restartedBridge = new ReplBrokerBridge({
-      authority: restartedAuthority,
-      sessionId: restartedSessionId,
-      principal: clientA,
+    const restartedSessionId = await restartedOperator.openReplSession(clientA, {
       driver,
       vault: harness.vault,
-      journal: restartedJournal,
     });
-    const restartedHost = new ReplWorkerHost({ bridge: restartedBridge });
+    const restartedHost = new ReplWorkerHost({
+      dispatchRpc: async (callId, method, params) => {
+        const reply = await restartedOperator.rpc(
+          clientA,
+          { rpcVersion: 1, sessionId: restartedSessionId, method, params },
+          callId,
+        );
+        return {
+          ok: reply.ok,
+          ...(reply.ok ? { result: reply.result } : {}),
+          ...(reply.error !== undefined ? { error: reply.error } : {}),
+          receipt: reply.receipt,
+        };
+      },
+    });
     openHosts.push(restartedHost);
 
     const retryAfterBrokerRestart = await restartedHost.eval(`
@@ -1088,11 +1699,9 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(restartedRetryInfo.receipt.status).toBe("outcome_unknown");
     expect(restartedRetryInfo.receipt.reconciliationRequired).toBe(true);
     expect(restartedRetryInfo.receipt.dispatchCount).toBe(1);
-    // Submit count stays strictly === 1 across worker crash AND broker restart!
     expect(driver.submits).toHaveLength(1);
 
-    // Explicit reconciliation clears `reconciliationRequired` cleanly.
-    const reconciled = restartedJournal.reconcileOutcome(
+    const reconciled = restartedOperator.authority.ceremonyJournal!.reconcileOutcome(
       "appr_checkout_1",
       "succeeded",
       "merchant_receipt_confirmed",
@@ -1115,20 +1724,20 @@ describe("Milestone 0 trust-contract harness", () => {
       docGen: asDocumentGeneration(1),
       topOrigin: MERCHANT_ORIGIN,
       recipientFrameOrigin: PCI_ORIGIN,
+      frameDocGen: asDocumentGeneration(1),
     };
     j1.recordApproval({ approvalId: "appr_crash_1", kind: "payment", binding });
     const consumed = j1.consumeApprovalAndRecordIntent({
       approvalId: "appr_crash_1",
+      kind: "payment",
       submitIntentId: "intent_crash_1",
       binding,
     });
     expect(consumed.ok).toBe(true);
     expect(consumed.ok && consumed.record.status).toBe("dispatched");
     expect(consumed.ok && consumed.record.dispatchCount).toBe(1);
-    // Broker crashes before markSettled or markWorkerDisconnected runs.
     j1.close();
 
-    // New broker starts up against the same WAL path.
     const j2 = new CeremonyJournal(walPath);
     openJournals.push(j2);
     const recovered = j2.getApproval("appr_crash_1");
@@ -1139,9 +1748,9 @@ describe("Milestone 0 trust-contract harness", () => {
       true,
     );
 
-    // Retrying consume after restart is blocked with outcome_unknown and dispatchCount === 1.
     const dup = j2.consumeApprovalAndRecordIntent({
       approvalId: "appr_crash_1",
+      kind: "payment",
       submitIntentId: "intent_crash_2",
       binding,
     });

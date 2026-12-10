@@ -29,8 +29,32 @@
 import type { Observation } from "../provision-session.js";
 import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
 
-/** The four operations the wire expresses, plus the read that answers for them. */
-export type BrokerWireMethod = "connect" | "open" | "command" | "close" | "status" | "ceremony";
+/** The wire methods: legacy Contract B operations plus versioned `rpc` for vNext REPL. */
+export type BrokerWireMethod =
+  | "connect"
+  | "open"
+  | "command"
+  | "close"
+  | "status"
+  | "ceremony"
+  | "rpc";
+
+/** Versioned `rpc` wire request routed to a session's `ReplBrokerBridge`. */
+export interface BrokerRpcRequest {
+  readonly rpcVersion: 1;
+  readonly sessionId: string;
+  readonly method: BrokerRpcMethod;
+  readonly params: Record<string, unknown>;
+}
+
+/** Versioned `rpc` wire reply carrying the structured per-call receipt. */
+export interface BrokerRpcResponse {
+  readonly rpcVersion: 1;
+  readonly ok: boolean;
+  readonly result?: unknown;
+  readonly error?: { readonly code: string; readonly message: string };
+  readonly receipt: BrokerCallReceipt;
+}
 
 /** Versioned vNext broker RPC methods exposed to the unprivileged REPL worker. */
 export type BrokerRpcMethod =

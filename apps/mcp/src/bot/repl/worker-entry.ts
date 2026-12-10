@@ -1,14 +1,17 @@
 // Unprivileged JS REPL worker child process.
 //
-// Runs in a separate OS process spawned by `ReplWorkerHost` with:
+// Runs inside an OS-confined child process (`bwrap`/`unshare`/`sandbox-exec` +
+// Node `--permission`/`--experimental-permission`) with:
 // - stripped `env` (no broker paths, no vault keys, no tokens)
 // - ONLY FDs 0/1/2 (`stdin`/`stdout`/`stderr` pipes, zero inherited extra FDs)
 // - framed binary IPC over private stdio references
+// - turn-bound RPC calls (`turnId` required on every call & reply)
 // - isolated `node:vm` context exposing ONLY `browser`, `page`, and `vault`
-//   versioned broker RPC stubs plus bounded `console` and timers.
+//   versioned broker RPC stubs plus bounded `console` and timers
+// - CPU-budget tracking via `process.cpuUsage()` across async turns in addition
+//   to synchronous `vm.Script` timeout, plus combined output byte caps.
 //
-// Uses ONLY Node built-ins so it executes directly under Node (both compiled
-// `dist/bot/repl/worker-entry.js` and source `src/bot/repl/worker-entry.ts`).
+// Uses ONLY Node built-ins so it executes directly under Node without external loaders.
 
 import * as vm from "node:vm";
 import { randomUUID } from "node:crypto";
@@ -18,10 +21,11 @@ const DEFAULT_MAX_FRAME_BYTES = 256 * 1024;
 const DEFAULT_MAX_PENDING_CALLS = 16;
 const DEFAULT_MAX_OUTPUT_BYTES = 64 * 1024;
 
-// Capture private IPC transport handles BEFORE executing any untrusted code.
+// Capture private IPC transport & runtime handles BEFORE executing any untrusted code.
 const rawStdoutWrite = process.stdout.write.bind(process.stdout);
 const rawStdin = process.stdin;
 const rawExit = process.exit.bind(process);
+const rawCpuUsage = process.cpuUsage.bind(process);
 const workerPid = process.pid;
 
 let activeMaxFrameBytes = DEFAULT_MAX_FRAME_BYTES;
@@ -29,11 +33,16 @@ let activeMaxPendingCalls = DEFAULT_MAX_PENDING_CALLS;
 let activeMaxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES;
 
 interface PendingRpc {
+  turnId: string;
   resolve: (value: unknown) => void;
   reject: (error: Error) => void;
 }
 
 const pendingRpcs = new Map<string, PendingRpc>();
+let activeTurnId: string | null = null;
+let activeTurnCpuStart: NodeJS.CpuUsage | null = null;
+let activeTurnCpuCapUs = 5_000_000;
+let activeTurnAbortReject: ((err: Error) => void) | null = null;
 let activeTurnReceipts: Array<Record<string, unknown>> = [];
 let activeOutputChunks: string[] = [];
 let activeOutputBytes = 0;
@@ -53,7 +62,28 @@ function sendFrame(payload: unknown): void {
   rawStdoutWrite(frame);
 }
 
+function makeCodedError(code: string, message: string): Error {
+  const err = new Error(message);
+  (err as Error & { code?: string }).code = code;
+  return err;
+}
+
+function checkCpuBudget(): void {
+  if (activeTurnCpuStart === null) return;
+  const usage = rawCpuUsage(activeTurnCpuStart);
+  const usedUs = usage.user + usage.system;
+  if (usedUs > activeTurnCpuCapUs) {
+    const err = makeCodedError(
+      "cpu_timeout",
+      `REPL turn exceeded CPU cap (${Math.round(usedUs / 1000)}ms > ${Math.round(activeTurnCpuCapUs / 1000)}ms)`,
+    );
+    activeTurnAbortReject?.(err);
+    throw err;
+  }
+}
+
 function appendOutput(text: string): void {
+  checkCpuBudget();
   if (activeOutputTruncated) return;
   const bytes = Buffer.byteLength(text, "utf8");
   if (activeOutputBytes + bytes <= activeMaxOutputBytes) {
@@ -85,31 +115,45 @@ function formatConsoleArgs(args: unknown[]): string {
 }
 
 function rpcCall(method: string, params: Record<string, unknown> = {}): Promise<unknown> {
-  if (pendingRpcs.size >= activeMaxPendingCalls) {
-    const err = new Error(
-      `pending_call_limit_exceeded: pending RPC count reached cap (${activeMaxPendingCalls})`,
+  if (activeTurnId === null) {
+    return Promise.reject(
+      makeCodedError("no_active_turn", "Broker RPC called outside active turn"),
     );
-    (err as Error & { code?: string }).code = "pending_call_limit_exceeded";
+  }
+  try {
+    checkCpuBudget();
+  } catch (err) {
     return Promise.reject(err);
   }
+  if (pendingRpcs.size >= activeMaxPendingCalls) {
+    return Promise.reject(
+      makeCodedError(
+        "pending_call_limit_exceeded",
+        `pending_call_limit_exceeded: pending RPC count reached cap (${activeMaxPendingCalls})`,
+      ),
+    );
+  }
+  const turnId = activeTurnId;
   const callId = `rpc_${randomUUID()}`;
   const framePayload = {
     v: PROTOCOL_VERSION,
     type: "rpc_call",
+    turnId,
     callId,
     method,
     params,
   };
   const bodyBytes = Buffer.byteLength(JSON.stringify(framePayload), "utf8");
   if (bodyBytes > activeMaxFrameBytes) {
-    const err = new Error(
-      `ipc_frame_too_large: RPC payload ${bodyBytes} bytes exceeds cap ${activeMaxFrameBytes}`,
+    return Promise.reject(
+      makeCodedError(
+        "ipc_frame_too_large",
+        `ipc_frame_too_large: RPC payload ${bodyBytes} bytes exceeds cap ${activeMaxFrameBytes}`,
+      ),
     );
-    (err as Error & { code?: string }).code = "ipc_frame_too_large";
-    return Promise.reject(err);
   }
   return new Promise((resolve, reject) => {
-    pendingRpcs.set(callId, { resolve, reject });
+    pendingRpcs.set(callId, { turnId, resolve, reject });
     try {
       sendFrame(framePayload);
     } catch (error) {
@@ -188,10 +232,17 @@ function createSandboxContext(): vm.Context {
   });
 
   const safeSetTimeout = (fn: () => void, ms = 0): number => {
+    checkCpuBudget();
     const clamped = Math.max(0, Math.min(Number(ms) || 0, 60_000));
     const handle = setTimeout(() => {
       activeTurnTimers.delete(handle);
-      fn();
+      if (activeTurnId === null) return;
+      try {
+        checkCpuBudget();
+        fn();
+      } catch {
+        // Cpu timeout already signaled via activeTurnAbortReject.
+      }
     }, clamped);
     activeTurnTimers.add(handle);
     return Number(handle);
@@ -238,7 +289,19 @@ function clearTurnTimers(): void {
   activeTurnTimers = new Set();
 }
 
-function sanitizeReturnValue(value: unknown): { value: unknown; truncated: boolean } {
+function rejectPendingForTurn(turnId: string, err: Error): void {
+  for (const [callId, entry] of pendingRpcs) {
+    if (entry.turnId === turnId) {
+      pendingRpcs.delete(callId);
+      entry.reject(err);
+    }
+  }
+}
+
+function sanitizeReturnValue(
+  value: unknown,
+  remainingOutputBudget: number,
+): { value: unknown; truncated: boolean } {
   if (value === undefined) return { value: null, truncated: false };
   let serialized: string;
   try {
@@ -248,7 +311,10 @@ function sanitizeReturnValue(value: unknown): { value: unknown; truncated: boole
   }
   if (serialized === undefined) return { value: null, truncated: false };
   const byteLength = Buffer.byteLength(serialized, "utf8");
-  const maxValueBytes = Math.min(activeMaxOutputBytes, Math.max(1024, activeMaxFrameBytes - 4096));
+  const maxValueBytes = Math.min(
+    Math.max(128, remainingOutputBudget),
+    Math.max(512, activeMaxFrameBytes - 4096),
+  );
   if (byteLength <= maxValueBytes) {
     return { value: JSON.parse(serialized), truncated: false };
   }
@@ -269,10 +335,24 @@ async function handleEval(message: {
   activeMaxFrameBytes = message.maxFrameBytes || DEFAULT_MAX_FRAME_BYTES;
   activeMaxPendingCalls = message.maxPendingRpcCalls || DEFAULT_MAX_PENDING_CALLS;
   activeMaxOutputBytes = message.maxOutputBytes || DEFAULT_MAX_OUTPUT_BYTES;
+  activeTurnId = message.turnId;
+  activeTurnCpuStart = rawCpuUsage();
+  activeTurnCpuCapUs = Math.max(50, message.cpuTimeoutMs || 5_000) * 1000;
   activeTurnReceipts = [];
   activeOutputChunks = [];
   activeOutputBytes = 0;
   activeOutputTruncated = false;
+
+  const cpuAbortPromise = new Promise<never>((_resolve, reject) => {
+    activeTurnAbortReject = reject;
+  });
+  const cpuCheckInterval = setInterval(() => {
+    try {
+      checkCpuBudget();
+    } catch {
+      // Rejection delivered via activeTurnAbortReject.
+    }
+  }, 20);
 
   try {
     const wrapped = `(async () => {\n${message.code}\n})()`;
@@ -286,15 +366,22 @@ async function handleEval(message: {
       timeout: Math.max(50, message.cpuTimeoutMs || 5_000),
       breakOnSigint: true,
     });
-    const rawResult = await maybePromise;
+    const rawResult = await Promise.race([Promise.resolve(maybePromise), cpuAbortPromise]);
+    checkCpuBudget();
+    clearInterval(cpuCheckInterval);
     clearTurnTimers();
-    const sanitized = sanitizeReturnValue(rawResult);
+    const remainingBudget = Math.max(0, activeMaxOutputBytes - activeOutputBytes);
+    const sanitized = sanitizeReturnValue(rawResult, remainingBudget);
     const output = activeOutputChunks.join("");
     const outputTruncated = activeOutputTruncated || sanitized.truncated;
+    const finishedTurnId = activeTurnId;
+    activeTurnId = null;
+    activeTurnCpuStart = null;
+    activeTurnAbortReject = null;
     sendFrame({
       v: PROTOCOL_VERSION,
       type: "eval_result",
-      turnId: message.turnId,
+      turnId: finishedTurnId,
       ok: true,
       value: sanitized.value,
       output,
@@ -302,7 +389,12 @@ async function handleEval(message: {
       receipts: activeTurnReceipts,
     });
   } catch (err) {
+    clearInterval(cpuCheckInterval);
     clearTurnTimers();
+    const finishedTurnId = activeTurnId ?? message.turnId;
+    activeTurnId = null;
+    activeTurnCpuStart = null;
+    activeTurnAbortReject = null;
     const errorObj = err as Error & { code?: string };
     const code =
       errorObj?.code === "ERR_SCRIPT_EXECUTION_TIMEOUT" ||
@@ -311,11 +403,12 @@ async function handleEval(message: {
         : typeof errorObj?.code === "string"
           ? errorObj.code
           : "repl_eval_error";
+    rejectPendingForTurn(finishedTurnId, makeCodedError(code, "Turn ended"));
     const output = activeOutputChunks.join("");
     sendFrame({
       v: PROTOCOL_VERSION,
       type: "eval_result",
-      turnId: message.turnId,
+      turnId: finishedTurnId,
       ok: false,
       error: {
         code,
@@ -341,8 +434,9 @@ function handleMessage(raw: unknown): void {
 
   if (msg.type === "rpc_reply") {
     const callId = String(msg.callId ?? "");
+    const turnId = String(msg.turnId ?? "");
     const pending = pendingRpcs.get(callId);
-    if (pending === undefined) return;
+    if (pending === undefined || pending.turnId !== turnId || activeTurnId !== turnId) return;
     pendingRpcs.delete(callId);
     if (msg.receipt && typeof msg.receipt === "object") {
       activeTurnReceipts.push(msg.receipt as Record<string, unknown>);

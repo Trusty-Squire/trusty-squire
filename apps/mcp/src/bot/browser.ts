@@ -24,10 +24,14 @@ import {
   type FrameTarget,
   type OpaqueContextId,
   type OpaqueDriverTarget,
+  type OpaqueFrameInfo,
   type OpaquePageId,
+  type OpaquePageInfo,
   type OpaqueTargetRef,
   type PageHandle,
 } from "./driver/types.js";
+import { BrokerRefusal } from "./broker/refusal.js";
+import { assertSameOriginEvaluate, type CeremonyGate } from "./broker/ceremony-gate.js";
 import {
   CardValueOutputMask,
   compositePngCardMasks,
@@ -558,6 +562,62 @@ export class BrowserController implements BrowserDriver {
       frame?: FrameTarget;
     }
   >();
+  private readonly opaqueFrameMeta = new WeakMap<
+    Frame,
+    { frameId: string; frameDocGen: DocumentGeneration }
+  >();
+  private ceremonyGate: CeremonyGate | null = null;
+  private unbindCeremonyGate: (() => void) | null = null;
+
+  /**
+   * Bind this controller and its evidence collector to the broker's
+   * `CeremonyGate` so raw telemetry, screenshots, and observations are
+   * suppressed at production during active ceremonies.
+   */
+  bindCeremonyGate(gate: CeremonyGate): () => void {
+    this.unbindCeremonyGate?.();
+    this.ceremonyGate = gate;
+    const unsubEvidence = this.operatorEvidence.attachCeremonyGate(gate);
+    this.unbindCeremonyGate = () => {
+      unsubEvidence();
+      if (this.ceremonyGate === gate) this.ceremonyGate = null;
+      this.unbindCeremonyGate = null;
+    };
+    return this.unbindCeremonyGate;
+  }
+
+  private frameMetaFor(frame: Frame): { frameId: string; frameDocGen: DocumentGeneration } {
+    let meta = this.opaqueFrameMeta.get(frame);
+    if (meta === undefined) {
+      meta = {
+        frameId: `frame_${randomUUID()}`,
+        frameDocGen: asDocumentGeneration(1),
+      };
+      this.opaqueFrameMeta.set(frame, meta);
+    }
+    return meta;
+  }
+
+  private framePathFor(page: Page, target: Frame): string {
+    if (target === page.mainFrame()) return "main";
+    const segments: string[] = [];
+    let cursor: Frame | null = target;
+    while (cursor !== null && cursor !== page.mainFrame()) {
+      const parent = cursor.parentFrame();
+      if (parent === null) break;
+      const idx = parent.childFrames().indexOf(cursor);
+      if (idx < 0) return "";
+      segments.unshift(String(idx));
+      cursor = parent;
+    }
+    return segments.join("/");
+  }
+
+  private assertNotCeremonySilenced(surface: string): void {
+    if (this.ceremonyGate?.isCeremonyActive() === true) {
+      throw new BrokerRefusal("ceremony_active", `${surface} is silenced during an active ceremony`);
+    }
+  }
 
   /** Opaque handle for this controller's browser context. */
   contextHandle(): ContextHandle {
@@ -578,6 +638,8 @@ export class BrowserController implements BrowserDriver {
       this.opaquePagesById.set(pageId, { page, docGen: meta.docGen });
       if (typeof page.on === "function") {
         page.on("framenavigated", (frame) => {
+          const frameMeta = this.frameMetaFor(frame);
+          frameMeta.frameDocGen = asDocumentGeneration(frameMeta.frameDocGen + 1);
           if (typeof page.mainFrame === "function" && frame === page.mainFrame()) {
             const entry = this.opaquePagesById.get(pageId);
             if (entry !== undefined) {
@@ -655,6 +717,129 @@ export class BrowserController implements BrowserDriver {
       return entry.page;
     }
     return page === undefined ? this.page : page;
+  }
+
+  listOpaquePages(): OpaquePageInfo[] {
+    const pages: Page[] = [];
+    if (this.page !== null && !this.page.isClosed()) pages.push(this.page);
+    for (const owned of this.ownedPages.live()) {
+      if (!owned.isClosed() && !pages.includes(owned)) pages.push(owned);
+    }
+    for (const { page } of this.opaquePagesById.values()) {
+      if (!page.isClosed() && !pages.includes(page)) pages.push(page);
+    }
+    return pages.map((p) => this.opaquePageInfo(p));
+  }
+
+  opaquePageInfo(page: LegacyPageArg = this.page): OpaquePageInfo {
+    const resolved = this.resolvePageArg(page);
+    if (!resolved) throw new Error("Browser not started");
+    const handle = this.pageHandle(resolved);
+    const url = resolved.url();
+    let origin = "";
+    try {
+      origin = new URL(url).origin;
+    } catch {
+      origin = "";
+    }
+    return { handle, url, origin };
+  }
+
+  async openOpaquePage(opts?: { url?: string }): Promise<OpaquePageInfo> {
+    if (this.context === null) throw new Error("Browser not started");
+    const created = await this.context.newPage();
+    this.ownedPages.register(created);
+    await this.operatorEvidence.attach(created).catch(() => undefined);
+    const handle = this.pageHandle(created);
+    if (opts?.url !== undefined) {
+      await this.navigate(opts.url, handle);
+    }
+    return this.opaquePageInfo(created);
+  }
+
+  async closeOpaquePage(page: PageHandle): Promise<void> {
+    const resolved = this.resolvePageArg(page);
+    if (!resolved) throw new Error("stale_page_handle: unknown page");
+    this.opaquePagesById.delete(page.pageId);
+    if (!resolved.isClosed()) {
+      await resolved.close();
+    }
+  }
+
+  listOpaqueFrames(page: LegacyPageArg = this.page): OpaqueFrameInfo[] {
+    const resolved = this.resolvePageArg(page);
+    if (!resolved) throw new Error("Browser not started");
+    const main = resolved.mainFrame();
+    const topOrigin = this.frameOrigin(main);
+    const out: OpaqueFrameInfo[] = [];
+    for (const frame of resolved.frames()) {
+      if (frame.isDetached()) continue;
+      const meta = this.frameMetaFor(frame);
+      const frameOrigin = this.frameOrigin(frame);
+      const framePath = this.framePathFor(resolved, frame);
+      if (framePath === "") continue;
+      out.push({
+        frameId: meta.frameId,
+        framePath,
+        frameOrigin,
+        frameUrl: frame.url(),
+        frameDocGen: meta.frameDocGen,
+        isMainFrame: frame === main,
+        isCrossOrigin: frameOrigin !== topOrigin,
+      });
+    }
+    return out;
+  }
+
+  resolveOpaqueFrameInfo(
+    page: LegacyPageArg,
+    frameRef: { frameId?: string; framePath?: string },
+  ): OpaqueFrameInfo | null {
+    const frames = this.listOpaqueFrames(page);
+    return (
+      frames.find(
+        (f) =>
+          (frameRef.frameId !== undefined && f.frameId === frameRef.frameId) ||
+          (frameRef.framePath !== undefined && f.framePath === frameRef.framePath),
+      ) ?? null
+    );
+  }
+
+  async evaluateOnPage(page: PageHandle, expression: string): Promise<unknown> {
+    this.assertNotCeremonySilenced("page.evaluate");
+    const resolved = this.resolvePageArg(page);
+    if (!resolved) throw new Error("Browser not started");
+    return await resolved.evaluate(
+      (expr: string) => (0, eval)(expr) as unknown,
+      expression,
+    );
+  }
+
+  async evaluateInPinnedFrame(
+    page: PageHandle,
+    frameInfo: OpaqueFrameInfo,
+    expression: string,
+  ): Promise<unknown> {
+    this.assertNotCeremonySilenced("page.frame.evaluate");
+    const resolved = this.resolvePageArg(page);
+    if (!resolved) throw new Error("Browser not started");
+    const topOrigin = this.frameOrigin(resolved.mainFrame());
+    assertSameOriginEvaluate(topOrigin, frameInfo.frameOrigin);
+    const live = resolved.frames().find((f) => {
+      if (f.isDetached()) return false;
+      const meta = this.opaqueFrameMeta.get(f);
+      if (meta === undefined) return false;
+      return (
+        meta.frameId === frameInfo.frameId &&
+        meta.frameDocGen === frameInfo.frameDocGen &&
+        this.frameOrigin(f) === frameInfo.frameOrigin
+      );
+    });
+    if (live === undefined) {
+      throw new BrokerRefusal("frame_replaced_mid_fill", "Pinned frame detached or replaced");
+    }
+    assertSameOriginEvaluate(topOrigin, this.frameOrigin(live));
+    return await live.evaluate((expr: string) => (0, eval)(expr) as unknown, expression);
   }
 
   private resolveTargetArg(
@@ -1627,6 +1812,7 @@ export class BrowserController implements BrowserDriver {
   }
 
   async observe(page?: LegacyPageArg, settlePage?: boolean): Promise<BrowserUseCapture> {
+    this.assertNotCeremonySilenced("observe");
     const resolved = page === undefined ? undefined : this.resolvePageArg(page);
     return await this.extractBrowserUseObservation(resolved, settlePage);
   }
@@ -5162,6 +5348,7 @@ export class BrowserController implements BrowserDriver {
   }
 
   async screenshot(page?: LegacyPageArg): Promise<string> {
+    this.assertNotCeremonySilenced("screenshot");
     const target = this.resolvePageArg(page);
     if (!target) throw new Error("Browser not started");
     // PERF: JPEG quality=70 yields ~250-400KB vs PNG's 1-3MB, with
@@ -5356,6 +5543,7 @@ export class BrowserController implements BrowserDriver {
     frameCount: number;
     clickBinding?: ScreenshotBinding;
   }> {
+    this.assertNotCeremonySilenced("operate_screenshot");
     const abort = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const deadline = new Promise<never>((_, reject) => {
@@ -6982,14 +7170,34 @@ export class BrowserController implements BrowserDriver {
   // silent wrong-frame action.
   private resolveFrame(target: FrameTarget, page: Page | null = this.page): Frame | null {
     if (page === null) return null;
-    let frame = page.mainFrame();
-    for (const part of target.framePath.split("/")) {
-      if (!/^\d+$/.test(part)) return null;
-      const child = frame.childFrames()[Number.parseInt(part, 10)];
-      if (child === undefined) return null;
-      frame = child;
+    const pinned = target.frameDocGen !== undefined || target.frameId !== undefined;
+    let frame: Frame | null = null;
+    if (target.framePath === "main") {
+      frame = page.mainFrame();
+    } else {
+      let current = page.mainFrame();
+      let ok = true;
+      for (const part of target.framePath.split("/")) {
+        if (!/^\d+$/.test(part)) {
+          ok = false;
+          break;
+        }
+        const child = current.childFrames()[Number.parseInt(part, 10)];
+        if (child === undefined) {
+          ok = false;
+          break;
+        }
+        current = child;
+      }
+      frame = ok ? current : null;
     }
-    if (frame.isDetached()) return null;
+    if (frame === null || frame.isDetached()) return null;
+    if (pinned) {
+      const meta = this.frameMetaFor(frame);
+      if (target.frameId !== undefined && meta.frameId !== target.frameId) return null;
+      if (target.frameDocGen !== undefined && meta.frameDocGen !== target.frameDocGen) return null;
+      if (this.frameOrigin(frame) !== target.frameOrigin) return null;
+    }
     return frame;
   }
 
@@ -7009,6 +7217,9 @@ export class BrowserController implements BrowserDriver {
       opts.allowCaptchaCheckboxFrame === true,
     );
     if (handle !== null) return handle;
+    // Pinned ceremony/opaque targets carrying an explicit frameDocGen or frameId
+    // must NEVER silently fall back to re-resolving a replaced frame by URL.
+    if (target.frameDocGen !== undefined || target.frameId !== undefined) return null;
     // Hosted-field providers (Braintree, PayPal, Stripe Elements) remount
     // their card <iframe>s after the first input; Playwright then appends the
     // replacement to the parent's childFrames() list, so the positional path

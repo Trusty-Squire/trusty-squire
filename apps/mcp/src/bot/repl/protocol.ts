@@ -4,7 +4,9 @@ import type { SessionResourceLimits } from "../broker/authority.js";
 
 export const REPL_PROTOCOL_VERSION = 1 as const;
 
-export type ReplResourceLimits = SessionResourceLimits;
+export interface ReplResourceLimits extends SessionResourceLimits {
+  readonly startupTimeoutMs: number;
+}
 
 export const DEFAULT_REPL_RESOURCE_LIMITS: ReplResourceLimits = {
   maxFrameBytes: 256 * 1024,
@@ -12,6 +14,7 @@ export const DEFAULT_REPL_RESOURCE_LIMITS: ReplResourceLimits = {
   turnCpuTimeoutMs: 5_000,
   turnWallTimeoutMs: 15_000,
   maxOutputBytes: 64 * 1024,
+  startupTimeoutMs: 5_000,
 };
 
 /**
@@ -78,6 +81,7 @@ export const opaquePageHandleSchema = z
 
 export const frameTargetSchema = z
   .object({
+    frameId: z.string().min(1).optional(),
     framePath: z.string().min(1),
     frameOrigin: z.string().min(1),
     frameUrl: z.string().min(1),
@@ -148,6 +152,7 @@ export const workerInboundMessageSchema = z.discriminatedUnion("type", [
     .object({
       v: z.literal(REPL_PROTOCOL_VERSION),
       type: z.literal("rpc_call"),
+      turnId: z.string().min(1).max(128),
       callId: z.string().min(1).max(128),
       method: replRpcMethodSchema,
       params: z.record(z.unknown()),
@@ -190,6 +195,7 @@ export type HostToWorkerMessage =
   | {
       v: typeof REPL_PROTOCOL_VERSION;
       type: "rpc_reply";
+      turnId: string;
       callId: string;
       ok: true;
       result: unknown;
@@ -198,6 +204,7 @@ export type HostToWorkerMessage =
   | {
       v: typeof REPL_PROTOCOL_VERSION;
       type: "rpc_reply";
+      turnId: string;
       callId: string;
       ok: false;
       error: { code: string; message: string };

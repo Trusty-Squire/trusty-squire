@@ -91,6 +91,11 @@ export class BrokerAuthority {
   private readonly admissions = new Map<string, Admission>();
   private readonly pendingGraceCloses = new Set<string>();
   private readonly sessionBindings = new Map<string, Map<OpaquePageId, HandleBinding>>();
+  private readonly inFlightCommands = new Set<{
+    principal: BrokerPrincipal;
+    sessionId: string;
+    abort: AbortController;
+  }>();
   readonly ceremonyGate: CeremonyGate;
   readonly ceremonyJournal?: CeremonyJournal;
   readonly limits: SessionResourceLimits;
@@ -189,13 +194,31 @@ export class BrokerAuthority {
     return live;
   }
 
-  /** Run a login/payment/OTP ceremony under an exclusive broker-wide lease. */
+  /** Run a login/payment/OTP ceremony under an exclusive broker-wide lease.
+   * Immediately fences and aborts any queued or in-flight commands owned by
+   * other clients/sessions so nothing races with the ceremony. */
   async runExclusiveCeremony<T>(
     request: CeremonyLeaseRequest,
     work: (lease: CeremonyLease) => Promise<T>,
   ): Promise<T> {
     this.resolve(request.principal, request.sessionId);
-    return await this.ceremonyGate.runExclusive(request, work);
+    return await this.ceremonyGate.runExclusive(request, async (lease) => {
+      for (const entry of this.inFlightCommands) {
+        const sameHolder =
+          entry.principal.clientId === lease.principal.clientId &&
+          entry.principal.agentId === lease.principal.agentId &&
+          entry.sessionId === lease.sessionId;
+        if (!sameHolder && !entry.abort.signal.aborted) {
+          entry.abort.abort(
+            new BrokerRefusal(
+              "ceremony_active",
+              `Command fenced by exclusive ${lease.kind} ceremony`,
+            ),
+          );
+        }
+      }
+      return await work(lease);
+    });
   }
 
   private resolve(principal: BrokerPrincipal, sessionId: string): Actor {
@@ -256,6 +279,7 @@ export class BrokerAuthority {
     principal: BrokerPrincipal,
     sessionId: string,
   ): Record<string, unknown> | undefined {
+    this.ceremonyGate.assertNoConflictingCeremony(principal, sessionId);
     const actor = this.resolve(principal, sessionId);
     if (actor.pending === 0) return undefined;
     return {
@@ -303,8 +327,12 @@ export class BrokerAuthority {
         closed: false,
       });
     const invocationLease = actor.abort;
+    const ceremonyFence = new AbortController();
+    const flightEntry = { principal: { ...principal }, sessionId, abort: ceremonyFence };
+    this.inFlightCommands.add(flightEntry);
     const composed = composeOperatorSignals([
       invocationLease.signal,
+      ceremonyFence.signal,
       ...(requestSignal ? [requestSignal] : []),
     ]);
     const signal = composed.signal;
@@ -313,13 +341,18 @@ export class BrokerAuthority {
       actor.port.prepare === undefined
         ? undefined
         : Promise.resolve().then(() => {
-            if (signal.aborted) throw new BrokerRefusal("cancelled", "Preparation cancelled");
+            this.ceremonyGate.assertNoConflictingCeremony(principal, sessionId);
+            if (signal.aborted) throw signal.reason ?? new BrokerRefusal("cancelled", "Preparation cancelled");
             return actor.port.prepare!(name, args);
           });
     actor.pending += 1;
     const invokePrepared = async (prepared: unknown): Promise<unknown> => {
-      if (signal.aborted) throw new BrokerRefusal("cancelled", "Command fenced before dispatch");
-      return await actor.port.invoke(
+      // Fence queued commands right at dispatch before touching the browser port.
+      this.ceremonyGate.assertNoConflictingCeremony(principal, sessionId);
+      if (signal.aborted) {
+        throw signal.reason ?? new BrokerRefusal("cancelled", "Command fenced before dispatch");
+      }
+      const value = await actor.port.invoke(
         name,
         args,
         signal,
@@ -329,6 +362,13 @@ export class BrokerAuthority {
         principal,
         actor.port.deliverCredentials === true,
       );
+      // Fence delivery as well so a command that finished during a ceremony
+      // cannot deliver unmasked/raw data to a non-holder client.
+      this.ceremonyGate.assertNoConflictingCeremony(principal, sessionId);
+      if (ceremonyFence.signal.aborted) {
+        throw ceremonyFence.signal.reason ?? new BrokerRefusal("ceremony_active", "Delivery fenced by ceremony");
+      }
+      return value;
     };
     const result =
       preparation === undefined
@@ -346,6 +386,7 @@ export class BrokerAuthority {
         () => undefined,
       )
       .finally(() => {
+        this.inFlightCommands.delete(flightEntry);
         actor.pending -= 1;
         composed.dispose();
       });

@@ -20,9 +20,17 @@ export {
   type ReplDriverBackend,
   type ReplVaultProvider,
   type RpcDispatchResult,
+  type VaultApprovalDecision,
+  type VaultApprovalRequest,
   type VaultCardSecret,
   type VaultCardSummary,
   type VaultEntrySummary,
   type VaultLoginSecret,
 } from "./broker-bridge.js";
-export { ReplWorkerHost, buildWorkerArgs, type ReplWorkerHostOptions } from "./worker-host.js";
+export {
+  ReplWorkerHost,
+  buildWorkerArgs,
+  nodePermissionFlagForVersion,
+  type ReplWorkerHostOptions,
+  type WorkerIsolationInfo,
+} from "./worker-host.js";

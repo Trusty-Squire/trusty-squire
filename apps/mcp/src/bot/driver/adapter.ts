@@ -1,13 +1,15 @@
 import type { BrowserController } from "../browser.js";
 import {
   isPageHandle,
-  type BrowserDriver,
   type ClickMethod,
   type ContextHandle,
   type DriverScreenshot,
   type OpaqueDriverTarget,
+  type OpaqueFrameInfo,
+  type OpaquePageInfo,
   type PageCapture,
   type PageHandle,
+  type ReplDriverBackend,
 } from "./types.js";
 
 function assertExplicitPageHandle(page: PageHandle): PageHandle {
@@ -18,14 +20,16 @@ function assertExplicitPageHandle(page: PageHandle): PageHandle {
 }
 
 /**
- * Strict opaque adapter over `BrowserController`.
+ * Strict opaque adapter over `BrowserController` implementing the full
+ * `ReplDriverBackend` (and `BrowserDriver`) contract.
  *
  * Guarantees that:
  * - No Playwright `Page` or `ElementHandle` ever crosses the driver boundary.
  * - Every verb — including `screenshot(page)` — requires an explicit, valid `PageHandle`.
- * - Every `PageHandle` is revalidated against contextId/pageId/docGen on dispatch.
+ * - Every `PageHandle` and pinned `FrameTarget` is revalidated against live
+ *   `contextId`, `pageId`, `docGen`, `frameOrigin`, and `frameDocGen` on dispatch.
  */
-export class OpaqueBrowserDriverAdapter implements BrowserDriver {
+export class OpaqueBrowserDriverAdapter implements ReplDriverBackend {
   constructor(private readonly controller: BrowserController) {}
 
   contextHandle(): ContextHandle {
@@ -34,6 +38,49 @@ export class OpaqueBrowserDriverAdapter implements BrowserDriver {
 
   activePageHandle(): PageHandle {
     return this.controller.pageHandle();
+  }
+
+  async listPages(): Promise<OpaquePageInfo[]> {
+    return this.controller.listOpaquePages();
+  }
+
+  async currentPage(): Promise<OpaquePageInfo> {
+    return this.controller.opaquePageInfo();
+  }
+
+  async newPage(opts?: { url?: string }): Promise<OpaquePageInfo> {
+    return await this.controller.openOpaquePage(opts);
+  }
+
+  async closePage(page: PageHandle): Promise<void> {
+    return await this.controller.closeOpaquePage(assertExplicitPageHandle(page));
+  }
+
+  async listFrames(page: PageHandle): Promise<OpaqueFrameInfo[]> {
+    return this.controller.listOpaqueFrames(assertExplicitPageHandle(page));
+  }
+
+  async resolveFrameInfo(
+    page: PageHandle,
+    frameRef: { frameId?: string; framePath?: string },
+  ): Promise<OpaqueFrameInfo | null> {
+    return this.controller.resolveOpaqueFrameInfo(assertExplicitPageHandle(page), frameRef);
+  }
+
+  async evaluate(page: PageHandle, expression: string): Promise<unknown> {
+    return await this.controller.evaluateOnPage(assertExplicitPageHandle(page), expression);
+  }
+
+  async evaluateInFrame(
+    page: PageHandle,
+    frame: OpaqueFrameInfo,
+    expression: string,
+  ): Promise<unknown> {
+    return await this.controller.evaluateInPinnedFrame(
+      assertExplicitPageHandle(page),
+      frame,
+      expression,
+    );
   }
 
   async navigate(url: string, page: PageHandle): Promise<void> {

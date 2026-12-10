@@ -4,6 +4,7 @@ import type Database from "better-sqlite3";
 import { loadBetterSqlite3 } from "../sqlite-native.js";
 import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
 import type { BrokerPrincipal } from "./authority.js";
+import { BrokerRefusal } from "./refusal.js";
 
 export type CeremonyKind = "payment" | "login" | "otp" | "submit";
 
@@ -16,6 +17,8 @@ export type CeremonyApprovalStatus =
   | "aborted"
   | "outcome_unknown";
 
+export type ApprovalAuthoritySource = "broker_authority";
+
 export interface CeremonyBinding {
   principal: BrokerPrincipal;
   contextId: OpaqueContextId;
@@ -23,6 +26,7 @@ export interface CeremonyBinding {
   docGen: DocumentGeneration;
   topOrigin: string;
   recipientFrameOrigin: string;
+  frameDocGen?: DocumentGeneration;
 }
 
 export interface CeremonyJournalReceipt {
@@ -34,6 +38,8 @@ export interface CeremonyJournalReceipt {
   reconciliationRequired: boolean;
   topOrigin: string;
   recipientFrameOrigin: string;
+  frameDocGen?: DocumentGeneration;
+  authorizedBy: ApprovalAuthoritySource;
   reason?: string;
   detail?: Record<string, unknown>;
   updatedAt: number;
@@ -48,6 +54,8 @@ export interface CeremonyJournalRecord {
   docGen: DocumentGeneration;
   topOrigin: string;
   recipientFrameOrigin: string;
+  frameDocGen: DocumentGeneration | null;
+  authorizedBy: ApprovalAuthoritySource;
   status: CeremonyApprovalStatus;
   dispatchCount: number;
   submitIntentId: string | null;
@@ -68,11 +76,34 @@ export interface RecordApprovalInput {
   approvalId: string;
   kind: CeremonyKind;
   binding: CeremonyBinding;
+  authorizedBy?: ApprovalAuthoritySource;
   detail?: Record<string, unknown>;
 }
 
+export interface VerifyApprovalInput {
+  approvalId: string;
+  kind: CeremonyKind;
+  submitIntentId?: string;
+  binding: CeremonyBinding;
+}
+
+export type VerifyApprovalResult =
+  | { ok: true; record: CeremonyJournalRecord }
+  | {
+      ok: false;
+      reason:
+        | "approval_required"
+        | "untrusted_approval"
+        | "binding_mismatch"
+        | "duplicate_submit_blocked"
+        | "outcome_unknown";
+      message: string;
+      record: CeremonyJournalRecord | null;
+    };
+
 export interface ConsumeIntentInput {
   approvalId: string;
+  kind: CeremonyKind;
   submitIntentId: string;
   binding: CeremonyBinding;
   detail?: Record<string, unknown>;
@@ -82,7 +113,12 @@ export type ConsumeIntentResult =
   | { ok: true; record: CeremonyJournalRecord }
   | {
       ok: false;
-      reason: "not_found" | "binding_mismatch" | "duplicate_blocked" | "outcome_unknown";
+      reason:
+        | "approval_required"
+        | "untrusted_approval"
+        | "binding_mismatch"
+        | "duplicate_submit_blocked"
+        | "outcome_unknown";
       message: string;
       record: CeremonyJournalRecord | null;
     };
@@ -97,6 +133,8 @@ interface ApprovalRow {
   doc_gen: number;
   top_origin: string;
   recipient_frame_origin: string;
+  frame_doc_gen: number | null;
+  authorized_by: string;
   status: CeremonyApprovalStatus;
   dispatch_count: number;
   submit_intent_id: string | null;
@@ -114,6 +152,7 @@ interface EventRow {
 }
 
 function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
+  const authorizedBy = (row.authorized_by || "broker_authority") as ApprovalAuthoritySource;
   let receipt: CeremonyJournalReceipt;
   try {
     receipt = JSON.parse(row.receipt_json) as CeremonyJournalReceipt;
@@ -127,6 +166,10 @@ function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
       reconciliationRequired: row.status === "outcome_unknown",
       topOrigin: row.top_origin,
       recipientFrameOrigin: row.recipient_frame_origin,
+      ...(row.frame_doc_gen !== null
+        ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+        : {}),
+      authorizedBy,
       updatedAt: row.updated_at,
     };
   }
@@ -142,6 +185,8 @@ function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
     docGen: row.doc_gen as DocumentGeneration,
     topOrigin: row.top_origin,
     recipientFrameOrigin: row.recipient_frame_origin,
+    frameDocGen: row.frame_doc_gen === null ? null : (row.frame_doc_gen as DocumentGeneration),
+    authorizedBy,
     status: row.status,
     dispatchCount: row.dispatch_count,
     submitIntentId: row.submit_intent_id,
@@ -152,15 +197,21 @@ function rowToRecord(row: ApprovalRow): CeremonyJournalRecord {
 }
 
 function bindingsEqual(row: ApprovalRow, binding: CeremonyBinding): boolean {
-  return (
-    row.principal_client_id === binding.principal.clientId &&
-    row.principal_agent_id === binding.principal.agentId &&
-    row.context_id === binding.contextId &&
-    row.page_id === binding.pageId &&
-    row.doc_gen === binding.docGen &&
-    row.top_origin === binding.topOrigin &&
-    row.recipient_frame_origin === binding.recipientFrameOrigin
-  );
+  if (
+    row.principal_client_id !== binding.principal.clientId ||
+    row.principal_agent_id !== binding.principal.agentId ||
+    row.context_id !== binding.contextId ||
+    row.page_id !== binding.pageId ||
+    row.doc_gen !== binding.docGen ||
+    row.top_origin !== binding.topOrigin ||
+    row.recipient_frame_origin !== binding.recipientFrameOrigin
+  ) {
+    return false;
+  }
+  if (row.frame_doc_gen !== null || binding.frameDocGen !== undefined) {
+    return row.frame_doc_gen === (binding.frameDocGen ?? null);
+  }
+  return true;
 }
 
 /**
@@ -168,11 +219,15 @@ function bindingsEqual(row: ApprovalRow, binding: CeremonyBinding): boolean {
  * and submission intent.
  *
  * Guarantees:
+ * - Only trusted broker-authorized approvals bound to `(principal, kind,
+ *   contextId, pageId, docGen, topOrigin, recipientFrameOrigin, frameDocGen)`
+ *   can be consumed.
  * - Approval consumption + submit intent are durably committed in WAL BEFORE
  *   any payment/submit dispatch leaves the broker.
  * - Worker crash/disconnect or broker restart transitions any in-flight
  *   `consumed`/`dispatched` record to `outcome_unknown` with `dispatchCount === 1`,
- *   blocking duplicate submission until explicitly reconciled.
+ *   blocking duplicate submission and ignoring late completions until explicitly
+ *   reconciled.
  * - Never stores raw PAN, CVV, password, or OTP values.
  */
 export class CeremonyJournal {
@@ -204,6 +259,8 @@ export class CeremonyJournal {
         doc_gen INTEGER NOT NULL,
         top_origin TEXT NOT NULL,
         recipient_frame_origin TEXT NOT NULL,
+        frame_doc_gen INTEGER,
+        authorized_by TEXT NOT NULL DEFAULT 'broker_authority',
         status TEXT NOT NULL,
         dispatch_count INTEGER NOT NULL DEFAULT 0,
         submit_intent_id TEXT UNIQUE,
@@ -223,14 +280,21 @@ export class CeremonyJournal {
       CREATE INDEX IF NOT EXISTS idx_ceremony_events_approval
         ON ceremony_events(approval_id, seq);
     `);
+
+    const cols = this.db.prepare(`PRAGMA table_info(ceremony_approvals)`).all() as Array<{
+      name: string;
+    }>;
+    const names = new Set(cols.map((c) => c.name));
+    if (!names.has("frame_doc_gen")) {
+      this.db.exec(`ALTER TABLE ceremony_approvals ADD COLUMN frame_doc_gen INTEGER`);
+    }
+    if (!names.has("authorized_by")) {
+      this.db.exec(
+        `ALTER TABLE ceremony_approvals ADD COLUMN authorized_by TEXT NOT NULL DEFAULT 'broker_authority'`,
+      );
+    }
   }
 
-  /**
-   * On broker startup against an existing WAL path, any row that was already
-   * consumed/dispatched without reaching a terminal outcome becomes
-   * `outcome_unknown` so callers can inspect the durable receipt and cannot
-   * trigger a duplicate submit.
-   */
   private recoverInFlightOnStartup(): void {
     const now = Date.now();
     const tx = this.db.transaction(() => {
@@ -247,6 +311,10 @@ export class CeremonyJournal {
           reconciliationRequired: true,
           topOrigin: row.top_origin,
           recipientFrameOrigin: row.recipient_frame_origin,
+          ...(row.frame_doc_gen !== null
+            ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+            : {}),
+          authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
           reason: "broker_restarted_in_flight",
           updatedAt: now,
         };
@@ -288,14 +356,16 @@ export class CeremonyJournal {
 
   recordApproval(input: RecordApprovalInput): CeremonyJournalRecord {
     const now = Date.now();
+    const authorizedBy: ApprovalAuthoritySource = input.authorizedBy ?? "broker_authority";
     const tx = this.db.transaction((): CeremonyJournalRecord => {
       const existing = this.db
         .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
         .get(input.approvalId) as ApprovalRow | undefined;
       if (existing !== undefined) {
-        if (!bindingsEqual(existing, input.binding)) {
-          throw new Error(
-            `ceremony_approval_binding_conflict: approval ${input.approvalId} already exists with different binding`,
+        if (existing.kind !== input.kind || !bindingsEqual(existing, input.binding)) {
+          throw new BrokerRefusal(
+            "binding_mismatch",
+            `Approval ${input.approvalId} already exists with different binding`,
           );
         }
         return rowToRecord(existing);
@@ -309,6 +379,10 @@ export class CeremonyJournal {
         reconciliationRequired: false,
         topOrigin: input.binding.topOrigin,
         recipientFrameOrigin: input.binding.recipientFrameOrigin,
+        ...(input.binding.frameDocGen !== undefined
+          ? { frameDocGen: input.binding.frameDocGen }
+          : {}),
+        authorizedBy,
         ...(input.detail !== undefined ? { detail: input.detail } : {}),
         updatedAt: now,
       };
@@ -317,8 +391,9 @@ export class CeremonyJournal {
           `INSERT INTO ceremony_approvals (
             approval_id, kind, principal_client_id, principal_agent_id,
             context_id, page_id, doc_gen, top_origin, recipient_frame_origin,
+            frame_doc_gen, authorized_by,
             status, dispatch_count, submit_intent_id, receipt_json, created_at, updated_at
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'pending', 0, NULL, ?, ?, ?)`,
         )
         .run(
           input.approvalId,
@@ -330,6 +405,8 @@ export class CeremonyJournal {
           input.binding.docGen,
           input.binding.topOrigin,
           input.binding.recipientFrameOrigin,
+          input.binding.frameDocGen ?? null,
+          authorizedBy,
           JSON.stringify(receipt),
           now,
           now,
@@ -339,9 +416,13 @@ export class CeremonyJournal {
         "approval_recorded",
         {
           kind: input.kind,
+          authorizedBy,
           topOrigin: input.binding.topOrigin,
           recipientFrameOrigin: input.binding.recipientFrameOrigin,
           docGen: input.binding.docGen,
+          ...(input.binding.frameDocGen !== undefined
+            ? { frameDocGen: input.binding.frameDocGen }
+            : {}),
         },
         now,
       );
@@ -354,14 +435,13 @@ export class CeremonyJournal {
   }
 
   /**
-   * Atomically consume a pending approval and record its submission intent in
-   * the WAL before dispatching to the browser driver. Any retry against an
-   * already-consumed, dispatched, settled, or `outcome_unknown` approval (or
-   * duplicate `submitIntentId`) is refused with zero duplicate dispatch.
+   * Read-only pre-fill verification: proves that a trusted pending approval
+   * exists for this exact `(principal, kind, contextId, pageId, docGen,
+   * topOrigin, recipientFrameOrigin, frameDocGen)` and that neither the
+   * approval nor `submitIntentId` is already consumed or `outcome_unknown`.
    */
-  consumeApprovalAndRecordIntent(input: ConsumeIntentInput): ConsumeIntentResult {
-    const now = Date.now();
-    const tx = this.db.transaction((): ConsumeIntentResult => {
+  verifyPendingApproval(input: VerifyApprovalInput): VerifyApprovalResult {
+    if (input.submitIntentId !== undefined) {
       const byIntent = this.db
         .prepare(`SELECT * FROM ceremony_approvals WHERE submit_intent_id = ?`)
         .get(input.submitIntentId) as ApprovalRow | undefined;
@@ -369,47 +449,79 @@ export class CeremonyJournal {
         const record = rowToRecord(byIntent);
         return {
           ok: false,
-          reason: record.status === "outcome_unknown" ? "outcome_unknown" : "duplicate_blocked",
+          reason:
+            record.status === "outcome_unknown" ? "outcome_unknown" : "duplicate_submit_blocked",
           message:
             record.status === "outcome_unknown"
-              ? `Submit intent ${input.submitIntentId} has outcome_unknown and requires reconciliation before any retry`
-              : `Submit intent ${input.submitIntentId} was already dispatched (${record.status})`,
+              ? `Submit intent ${input.submitIntentId} has outcome_unknown (dispatchCount=${record.dispatchCount}); reconcile before retrying`
+              : `Submit intent ${input.submitIntentId} was already dispatched (${record.status}, dispatchCount=${record.dispatchCount})`,
           record,
         };
       }
+    }
+
+    const row = this.db
+      .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
+      .get(input.approvalId) as ApprovalRow | undefined;
+    if (row === undefined) {
+      return {
+        ok: false,
+        reason: "approval_required",
+        message: `Trusted approval ${input.approvalId} is required before filling`,
+        record: null,
+      };
+    }
+
+    const record = rowToRecord(row);
+    if (row.authorized_by !== "broker_authority") {
+      return {
+        ok: false,
+        reason: "untrusted_approval",
+        message: `Approval ${input.approvalId} was not issued by a trusted broker authority`,
+        record,
+      };
+    }
+    if (row.status !== "pending") {
+      return {
+        ok: false,
+        reason:
+          record.status === "outcome_unknown" ? "outcome_unknown" : "duplicate_submit_blocked",
+        message:
+          record.status === "outcome_unknown"
+            ? `Approval ${input.approvalId} is outcome_unknown (dispatchCount=${record.dispatchCount}); reconcile before retrying`
+            : `Approval ${input.approvalId} already finalized/consumed (${record.status}, dispatchCount=${record.dispatchCount})`,
+        record,
+      };
+    }
+    if (row.kind !== input.kind || !bindingsEqual(row, input.binding)) {
+      return {
+        ok: false,
+        reason: "binding_mismatch",
+        message: `Approval ${input.approvalId} does not match current (principal, kind, page, docGen, frame, origin) binding`,
+        record,
+      };
+    }
+    return { ok: true, record };
+  }
+
+  /**
+   * Atomically consume a pending trusted approval and record its submission
+   * intent in WAL before dispatching to the browser driver.
+   */
+  consumeApprovalAndRecordIntent(input: ConsumeIntentInput): ConsumeIntentResult {
+    const now = Date.now();
+    const tx = this.db.transaction((): ConsumeIntentResult => {
+      const verified = this.verifyPendingApproval({
+        approvalId: input.approvalId,
+        kind: input.kind,
+        submitIntentId: input.submitIntentId,
+        binding: input.binding,
+      });
+      if (!verified.ok) return verified;
 
       const row = this.db
         .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
-        .get(input.approvalId) as ApprovalRow | undefined;
-      if (row === undefined) {
-        return {
-          ok: false,
-          reason: "not_found",
-          message: `Unknown approval ${input.approvalId}`,
-          record: null,
-        };
-      }
-      if (!bindingsEqual(row, input.binding)) {
-        return {
-          ok: false,
-          reason: "binding_mismatch",
-          message: `Approval ${input.approvalId} does not match current (principal, contextId, pageId, docGen, origin) binding`,
-          record: rowToRecord(row),
-        };
-      }
-      if (row.status !== "pending") {
-        const record = rowToRecord(row);
-        return {
-          ok: false,
-          reason: record.status === "outcome_unknown" ? "outcome_unknown" : "duplicate_blocked",
-          message:
-            record.status === "outcome_unknown"
-              ? `Approval ${input.approvalId} is outcome_unknown (dispatchCount=${record.dispatchCount}); reconcile before retrying`
-              : `Approval ${input.approvalId} already consumed (${record.status}, dispatchCount=${record.dispatchCount})`,
-          record,
-        };
-      }
-
+        .get(input.approvalId) as ApprovalRow;
       const nextDispatchCount = row.dispatch_count + 1;
       const receipt: CeremonyJournalReceipt = {
         approvalId: row.approval_id,
@@ -420,10 +532,14 @@ export class CeremonyJournal {
         reconciliationRequired: false,
         topOrigin: row.top_origin,
         recipientFrameOrigin: row.recipient_frame_origin,
+        ...(row.frame_doc_gen !== null
+          ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+          : {}),
+        authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
         ...(input.detail !== undefined ? { detail: input.detail } : {}),
         updatedAt: now,
       };
-      this.db
+      const changed = this.db
         .prepare(
           `UPDATE ceremony_approvals
            SET status = 'dispatched',
@@ -440,6 +556,21 @@ export class CeremonyJournal {
           now,
           row.approval_id,
         );
+      if (changed.changes !== 1) {
+        const current = this.db
+          .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
+          .get(row.approval_id) as ApprovalRow;
+        const currentRec = rowToRecord(current);
+        return {
+          ok: false,
+          reason:
+            currentRec.status === "outcome_unknown"
+              ? "outcome_unknown"
+              : "duplicate_submit_blocked",
+          message: `Approval ${input.approvalId} transitioned concurrently (${currentRec.status})`,
+          record: currentRec,
+        };
+      }
       this.appendEvent(
         row.approval_id,
         "approval_consumed",
@@ -465,8 +596,72 @@ export class CeremonyJournal {
   }
 
   /**
-   * Mark an in-flight approval as `outcome_unknown` when the REPL worker dies
-   * or disconnects after submit dispatch before settlement completes.
+   * Revoke a pending approval only when owned by the calling principal.
+   */
+  revokeApproval(
+    approvalId: string,
+    principal: BrokerPrincipal,
+    reason = "revoked_by_owner",
+  ): CeremonyJournalRecord {
+    const now = Date.now();
+    const tx = this.db.transaction((): CeremonyJournalRecord => {
+      const row = this.db
+        .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
+        .get(approvalId) as ApprovalRow | undefined;
+      if (row === undefined) {
+        throw new BrokerRefusal("not_found", `Unknown approval ${approvalId}`);
+      }
+      if (
+        row.principal_client_id !== principal.clientId ||
+        row.principal_agent_id !== principal.agentId
+      ) {
+        throw new BrokerRefusal(
+          "unauthorized_principal",
+          `Principal ${principal.clientId} does not own approval ${approvalId}`,
+        );
+      }
+      if (row.status !== "pending") {
+        throw new BrokerRefusal(
+          "cannot_revoke",
+          `Approval ${approvalId} is ${row.status} and cannot be revoked`,
+        );
+      }
+      const receipt: CeremonyJournalReceipt = {
+        approvalId: row.approval_id,
+        submitIntentId: row.submit_intent_id,
+        kind: row.kind,
+        status: "aborted",
+        dispatchCount: row.dispatch_count,
+        reconciliationRequired: false,
+        topOrigin: row.top_origin,
+        recipientFrameOrigin: row.recipient_frame_origin,
+        ...(row.frame_doc_gen !== null
+          ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+          : {}),
+        authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
+        reason,
+        detail: { revoked: true },
+        updatedAt: now,
+      };
+      this.db
+        .prepare(
+          `UPDATE ceremony_approvals
+           SET status = 'aborted', receipt_json = ?, updated_at = ?
+           WHERE approval_id = ? AND status = 'pending'`,
+        )
+        .run(JSON.stringify(receipt), now, approvalId);
+      this.appendEvent(approvalId, "revoked", { reason, clientId: principal.clientId }, now);
+      const updated = this.db
+        .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
+        .get(approvalId) as ApprovalRow;
+      return rowToRecord(updated);
+    });
+    return tx();
+  }
+
+  /**
+   * Mark an in-flight approval as `outcome_unknown` when the REPL worker or
+   * client disconnects/closes after submit dispatch before settlement completes.
    */
   markWorkerDisconnected(
     approvalId: string,
@@ -490,6 +685,10 @@ export class CeremonyJournal {
         reconciliationRequired: true,
         topOrigin: row.top_origin,
         recipientFrameOrigin: row.recipient_frame_origin,
+        ...(row.frame_doc_gen !== null
+          ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+          : {}),
+        authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
         reason,
         updatedAt: now,
       };
@@ -497,7 +696,7 @@ export class CeremonyJournal {
         .prepare(
           `UPDATE ceremony_approvals
            SET status = 'outcome_unknown', receipt_json = ?, updated_at = ?
-           WHERE approval_id = ?`,
+           WHERE approval_id = ? AND status IN ('consumed', 'dispatched')`,
         )
         .run(JSON.stringify(receipt), now, approvalId);
       this.appendEvent(
@@ -514,7 +713,6 @@ export class CeremonyJournal {
     return tx();
   }
 
-  /** Mark all in-flight approvals owned by a principal as `outcome_unknown`. */
   markPrincipalInFlightUnknown(
     principalClientId: string,
     reason = "worker_disconnected_post_submit",
@@ -533,6 +731,11 @@ export class CeremonyJournal {
     return updated;
   }
 
+  /**
+   * Settle an in-flight approval. NEVER overwrites `outcome_unknown`: once an
+   * approval becomes `outcome_unknown`, late driver completions are ignored and
+   * logged until explicit `reconcileOutcome()` is invoked.
+   */
   markSettled(
     approvalId: string,
     outcome: "succeeded" | "failed" | "aborted",
@@ -545,6 +748,22 @@ export class CeremonyJournal {
         .prepare(`SELECT * FROM ceremony_approvals WHERE approval_id = ?`)
         .get(approvalId) as ApprovalRow | undefined;
       if (row === undefined) return null;
+      if (row.status === "outcome_unknown") {
+        this.appendEvent(
+          approvalId,
+          "late_settlement_ignored_while_unknown",
+          { attemptedOutcome: outcome, ...(reason !== undefined ? { reason } : {}) },
+          now,
+        );
+        return rowToRecord(row);
+      }
+      if (
+        row.status !== "consumed" &&
+        row.status !== "dispatched" &&
+        !(row.status === "pending" && outcome === "aborted")
+      ) {
+        return rowToRecord(row);
+      }
       const receipt: CeremonyJournalReceipt = {
         approvalId: row.approval_id,
         submitIntentId: row.submit_intent_id,
@@ -554,6 +773,10 @@ export class CeremonyJournal {
         reconciliationRequired: false,
         topOrigin: row.top_origin,
         recipientFrameOrigin: row.recipient_frame_origin,
+        ...(row.frame_doc_gen !== null
+          ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+          : {}),
+        authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
         ...(reason !== undefined ? { reason } : {}),
         ...(detail !== undefined ? { detail } : {}),
         updatedAt: now,
@@ -562,7 +785,7 @@ export class CeremonyJournal {
         .prepare(
           `UPDATE ceremony_approvals
            SET status = ?, receipt_json = ?, updated_at = ?
-           WHERE approval_id = ?`,
+           WHERE approval_id = ? AND status IN ('pending', 'consumed', 'dispatched')`,
         )
         .run(outcome, JSON.stringify(receipt), now, approvalId);
       this.appendEvent(
@@ -606,6 +829,10 @@ export class CeremonyJournal {
         reconciliationRequired: false,
         topOrigin: row.top_origin,
         recipientFrameOrigin: row.recipient_frame_origin,
+        ...(row.frame_doc_gen !== null
+          ? { frameDocGen: row.frame_doc_gen as DocumentGeneration }
+          : {}),
+        authorizedBy: (row.authorized_by || "broker_authority") as ApprovalAuthoritySource,
         ...(note !== undefined ? { reason: note } : {}),
         updatedAt: now,
       };
