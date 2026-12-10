@@ -1,0 +1,249 @@
+import { randomUUID } from "node:crypto";
+import { z } from "zod";
+import type { BrokerCallReceipt } from "../bot/broker/protocol.js";
+import type { OperatorForwarder, OperatorRpcTransport } from "../bot/broker/forwarder.js";
+import { BrokerRefusal } from "../bot/broker/refusal.js";
+import type { BrokerNotifier } from "../bot/broker/transport.js";
+import {
+  createWireReplWorkerHost,
+  type ReplWorkerHost,
+  type WireReplWorkerHostOptions,
+} from "../bot/repl/worker-host.js";
+import type { Tool } from "./index.js";
+
+export const replInputSchema = z
+  .object({
+    sessionId: z
+      .string()
+      .min(1)
+      .max(128)
+      .optional()
+      .describe("Owned browser session ID to reuse across turns."),
+    url: z
+      .string()
+      .url()
+      .optional()
+      .describe(
+        "URL to open a new browser session at when sessionId is omitted, or to navigate an existing sessionId to.",
+      ),
+    code: z
+      .string()
+      .min(1)
+      .max(200 * 1024)
+      .describe(
+        "Async JavaScript body executed inside the unprivileged REPL worker with `browser`, `page`, and `vault` globals.",
+      ),
+    timeoutMs: z
+      .number()
+      .int()
+      .min(100)
+      .max(120_000)
+      .optional()
+      .describe("Optional wall-time cap in milliseconds for this REPL turn."),
+    close: z
+      .boolean()
+      .optional()
+      .describe("When true, close the REPL worker and browser session after this turn."),
+  })
+  .strict();
+
+export type ReplToolInput = z.infer<typeof replInputSchema>;
+
+export interface ReplToolResult {
+  readonly ok: boolean;
+  readonly sessionId?: string;
+  readonly value?: unknown;
+  readonly error?: { readonly code: string; readonly message: string };
+  readonly output: string;
+  readonly outputTruncated: boolean;
+  readonly receipts: readonly BrokerCallReceipt[];
+  readonly workerRespawned?: boolean;
+  readonly closed: boolean;
+}
+
+export type ReplCapableForwarder = Pick<OperatorForwarder, "invoke"> &
+  Partial<OperatorRpcTransport>;
+
+export interface ReplExecutionContext {
+  readonly requestId?: string;
+  readonly signal?: AbortSignal;
+  readonly notifyUser?: BrokerNotifier;
+}
+
+const DESCRIPTION = `Execute an async JavaScript snippet inside Trusty Squire's OS-confined, unprivileged REPL worker over the versioned broker RPC channel.
+
+The worker exposes only \`browser\`, \`page\`, and \`vault\` globals (plus bounded \`console\` and timers) with zero direct filesystem, network, env, or secret access:
+- \`browser\`: \`pages()\`, \`currentPage()\`, \`newPage({ url? })\`, \`closePage(pageId)\`
+- \`page\`: \`handle()\`, \`navigate(url)\`, \`observe()\`, \`frames()\`, \`click(target)\`, \`type(target, text)\`, \`select(target, option?)\`, \`press(key)\`, \`scroll(dir)\`, \`screenshot()\`, \`evaluate(expr)\`, \`frame(ref).evaluate(expr)\`
+- \`vault\`: \`list(filter?)\`, \`cards()\`, \`login(params)\`, \`otp(params)\`, \`pay(params)\`, \`capture(params)\`, \`fetch(params)\`, \`grant(params)\`, \`revoke(params)\`, \`reveal(params)\`
+
+Same-origin \`page.evaluate()\` is permitted; cross-origin \`frame.evaluate()\` is hard-refused. Secrets stay inside the privileged broker; payments and sensitive credential actions require approval and durable WAL journaling. Pass \`url\` to start a browser session, \`sessionId\` to continue one, or omit both for sessionless vault calls. Pass \`close: true\` when done. Returns bounded output and structured \`receipts\`.`;
+
+/**
+ * Per-MCP-connection controller owning persistent OS-confined `ReplWorkerHost`
+ * instances keyed by broker `sessionId`.
+ */
+export class ReplToolRuntime {
+  private readonly hosts = new Map<string, ReplWorkerHost>();
+  private closed = false;
+
+  constructor(
+    private readonly transport: ReplCapableForwarder,
+    private readonly hostOptions?: WireReplWorkerHostOptions,
+  ) {}
+
+  private async getOrCreateHost(
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<ReplWorkerHost> {
+    const existing = this.hosts.get(sessionId);
+    if (existing !== undefined) return existing;
+    if (this.transport.createRpcClient === undefined) {
+      throw new BrokerRefusal(
+        "broker_upgrade_required",
+        "Connected broker does not support rpcV1; upgrade and restart the broker service to use repl",
+      );
+    }
+    const rpcClient = await this.transport.createRpcClient(signal);
+    const host = createWireReplWorkerHost(rpcClient, sessionId, this.hostOptions);
+    this.hosts.set(sessionId, host);
+    return host;
+  }
+
+  async execute(args: ReplToolInput, ctx: ReplExecutionContext = {}): Promise<ReplToolResult> {
+    if (this.closed) {
+      throw new BrokerRefusal("broker_lost", "REPL runtime is closed");
+    }
+    const requestId = ctx.requestId ?? randomUUID();
+
+    // 1. Negotiate `rpcV1` capability BEFORE opening a session or spawning a worker.
+    if (this.transport.assertRpcV1 === undefined || this.transport.createRpcClient === undefined) {
+      throw new BrokerRefusal(
+        "broker_upgrade_required",
+        "Connected broker does not support rpcV1; upgrade and restart the broker service to use repl",
+      );
+    }
+    await this.transport.assertRpcV1(ctx.signal);
+
+    // 2. Resolve or open broker session.
+    let sessionId = "";
+    if (args.sessionId !== undefined) {
+      if (this.transport.hasSession !== undefined && !this.transport.hasSession(args.sessionId)) {
+        throw new BrokerRefusal("stale_lease", "Session is not owned by this MCP connection");
+      }
+      sessionId = args.sessionId;
+      if (args.url !== undefined && this.transport.rpc !== undefined) {
+        const navReply = await this.transport.rpc(
+          { sessionId, method: "page.navigate", params: { url: args.url } },
+          `${requestId}:nav`,
+          ctx.signal,
+        );
+        if (!navReply.ok) {
+          throw new BrokerRefusal(
+            navReply.error?.code ?? "navigation_failed",
+            navReply.error?.message ?? `Failed to navigate session ${sessionId} to ${args.url}`,
+          );
+        }
+      }
+    } else if (args.url !== undefined) {
+      if (this.transport.openReplSession === undefined) {
+        throw new BrokerRefusal(
+          "broker_upgrade_required",
+          "Connected broker transport cannot open REPL sessions",
+        );
+      }
+      const opened = await this.transport.openReplSession(
+        args.url,
+        `${requestId}:open`,
+        ctx.signal,
+        ctx.notifyUser,
+      );
+      if (opened.sessionId === undefined) {
+        return {
+          ok: false,
+          value: opened.observation,
+          error: {
+            code: "needs_user",
+            message: "Browser session requires human attention before REPL execution",
+          },
+          output: "",
+          outputTruncated: false,
+          receipts: [],
+          closed: false,
+        };
+      }
+      sessionId = opened.sessionId;
+    } else {
+      sessionId = this.transport.defaultSessionId?.() ?? "";
+    }
+
+    // 3. Run the turn in the OS-confined REPL worker over broker wire `rpc`.
+    const host = await this.getOrCreateHost(sessionId, ctx.signal);
+    const onAbort = (): void => {
+      host.killWorker("SIGKILL");
+    };
+    ctx.signal?.addEventListener("abort", onAbort, { once: true });
+    let turn;
+    try {
+      if (ctx.signal?.aborted) {
+        throw ctx.signal.reason ?? new BrokerRefusal("cancelled", "REPL turn cancelled");
+      }
+      turn = await host.eval(
+        args.code,
+        args.timeoutMs !== undefined
+          ? {
+              wallTimeoutMs: args.timeoutMs,
+              cpuTimeoutMs: Math.min(args.timeoutMs, host.limits.turnCpuTimeoutMs),
+            }
+          : undefined,
+      );
+    } finally {
+      ctx.signal?.removeEventListener("abort", onAbort);
+    }
+
+    // 4. Optional teardown when caller passed `close: true`.
+    let closed = false;
+    if (args.close === true) {
+      this.hosts.delete(sessionId);
+      await host.close().catch(() => undefined);
+      if (sessionId.length > 0 && this.transport.closeReplSession !== undefined) {
+        await this.transport
+          .closeReplSession(sessionId, `${requestId}:close`, undefined, ctx.notifyUser)
+          .catch(() => undefined);
+      }
+      closed = true;
+    }
+
+    return {
+      ok: turn.ok,
+      ...(sessionId.length > 0 ? { sessionId } : {}),
+      ...(turn.ok && turn.value !== undefined ? { value: turn.value } : {}),
+      ...(turn.error !== undefined ? { error: turn.error } : {}),
+      output: turn.output,
+      outputTruncated: turn.outputTruncated,
+      receipts: turn.receipts,
+      ...(turn.workerRespawned === true ? { workerRespawned: true } : {}),
+      closed,
+    };
+  }
+
+  async closeAll(): Promise<void> {
+    this.closed = true;
+    const entries = [...this.hosts.values()];
+    this.hosts.clear();
+    await Promise.allSettled(entries.map((host) => host.close()));
+  }
+}
+
+export const replTool: Tool<ReplToolInput> = {
+  name: "repl",
+  description: DESCRIPTION,
+  inputSchema: replInputSchema,
+  annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  async handler(_args, _api, _context) {
+    throw new BrokerRefusal(
+      "broker_required",
+      "The repl tool must execute through the MCP server broker runtime",
+    );
+  },
+};

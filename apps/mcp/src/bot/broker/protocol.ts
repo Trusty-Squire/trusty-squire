@@ -39,12 +39,13 @@ export type BrokerWireMethod =
   | "ceremony"
   | "rpc";
 
-/** Versioned `rpc` wire request routed to a session's `ReplBrokerBridge`. */
+/** Versioned `rpc` wire request routed to a session's `ReplBrokerBridge` (or sessionless vault RPC). */
 export interface BrokerRpcRequest {
   readonly rpcVersion: 1;
-  readonly sessionId: string;
+  readonly sessionId?: string;
   readonly method: BrokerRpcMethod;
   readonly params: Record<string, unknown>;
+  readonly account?: BrokerAccount;
 }
 
 /** Versioned `rpc` wire reply carrying the structured per-call receipt. */
@@ -130,9 +131,23 @@ export interface ConnectRequest {
    */
   probe?: boolean;
 }
+/** Additive broker capability flags advertised in `ConnectResult`. */
+export interface BrokerCapabilities {
+  readonly rpcV1?: boolean;
+}
+
+export const BROKER_CAPABILITIES: Readonly<BrokerCapabilities> = Object.freeze({
+  rpcV1: true,
+});
+
+export function supportsBrokerRpcV1(welcome: ConnectResult | undefined): boolean {
+  return welcome?.capabilities?.rpcV1 === true;
+}
+
 export interface ConnectResult {
   version: 1;
   clientId: string;
+  capabilities?: BrokerCapabilities;
 }
 
 /** open: start one operator session on the shared browser. */

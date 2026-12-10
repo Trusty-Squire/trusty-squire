@@ -2,7 +2,7 @@ import { brokerNotifier } from "./transport.js";
 import { withBrokerAdmission } from "./admission-context.js";
 import { brokerBrowserCustody } from "./custody.js";
 import { z } from "zod";
-import { ApiClient, type ApiClientConfig } from "../../api-client.js";
+import { ApiCallError, ApiClient, type ApiClientConfig } from "../../api-client.js";
 import { setServingAccountId } from "../../session-guard.js";
 import { buildBrokerToolRegistry, findTool } from "../../tools/index.js";
 import {
@@ -27,14 +27,20 @@ import { withAgentShareControl } from "../live-share.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import { createOpaqueBrowserDriver } from "../driver/adapter.js";
 import type { ReplDriverBackend } from "../driver/types.js";
-import { ReplBrokerBridge, type ReplVaultProvider } from "../repl/broker-bridge.js";
+import {
+  ReplBrokerBridge,
+  assertSafeVaultFetchUrl,
+  type ReplVaultProvider,
+} from "../repl/broker-bridge.js";
 import { replRpcMethodSchema } from "../repl/protocol.js";
-import type {
-  BrokerAccount,
-  BrokerRpcResponse,
-  CloseResult,
-  CommandResult,
-  OpenResult,
+import {
+  BROKER_CAPABILITIES,
+  type BrokerAccount,
+  type BrokerRpcMethod,
+  type BrokerRpcResponse,
+  type CloseResult,
+  type CommandResult,
+  type OpenResult,
 } from "./protocol.js";
 
 class DeliveredPreDispatchFailure {
@@ -104,15 +110,98 @@ const closeSchema = z
 const rpcWireSchema = z
   .object({
     rpcVersion: z.literal(1),
-    sessionId: z.string().min(1),
+    sessionId: z.string().min(1).optional(),
     method: replRpcMethodSchema,
     params: z.record(z.unknown()),
+    account: z
+      .object({
+        accountId: z.string().min(1),
+        agentSessionToken: z.string().min(1),
+        apiBaseUrl: z.string().min(1),
+      })
+      .optional(),
   })
   .strict();
 
-function createBrokerApiVaultProvider(api: ApiClient | null): ReplVaultProvider {
+const SESSIONLESS_VAULT_RPC_METHODS = new Set<BrokerRpcMethod>([
+  "vault.list",
+  "vault.cards",
+  "vault.fetch",
+  "vault.capture",
+  "vault.reveal",
+]);
+
+function hostAllowedByCredential(targetHost: string, allowedHosts: readonly string[]): boolean {
+  const normalizedTarget = targetHost.toLowerCase().replace(/\.$/, "");
+  for (const rawEntry of allowedHosts) {
+    const entry = rawEntry.trim().toLowerCase().replace(/\.$/, "");
+    if (entry.length === 0) continue;
+    if (entry === normalizedTarget) return true;
+    if (entry.startsWith("*.")) {
+      const suffix = entry.slice(1);
+      if (normalizedTarget.endsWith(suffix) && normalizedTarget.length > suffix.length) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+const SESSIONLESS_STUB_DRIVER: ReplDriverBackend = {
+  listPages: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  currentPage: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  newPage: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  closePage: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  navigate: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  click: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  type: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  select: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  press: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  scroll: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  screenshot: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  observe: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  listFrames: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  resolveFrameInfo: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  evaluate: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+  evaluateInFrame: async () => {
+    throw new BrokerRefusal("stale_lease", "A browser session is required for page operations");
+  },
+};
+
+function createBrokerApiVaultProvider(getApi: () => ApiClient | null): ReplVaultProvider {
   return {
     list: async (filter) => {
+      const api = getApi();
       if (api === null) return [];
       const res = await api.listCredentials().catch(() => ({ credentials: [] }));
       return res.credentials
@@ -136,6 +225,7 @@ function createBrokerApiVaultProvider(api: ApiClient | null): ReplVaultProvider 
         }));
     },
     cards: async () => {
+      const api = getApi();
       if (api === null) return [];
       const cards = await api.listPaymentCards().catch(() => []);
       return cards.map((card) => ({
@@ -150,6 +240,66 @@ function createBrokerApiVaultProvider(api: ApiClient | null): ReplVaultProvider 
     resolveLoginSecret: async () => null,
     resolveOtpSecret: async () => null,
     resolveCardSecret: async () => null,
+    fetch: async (params) => {
+      const parsedUrl = assertSafeVaultFetchUrl(params.url);
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required for vault.fetch",
+        );
+      }
+      const listed = await api.listCredentials().catch(() => null);
+      let selector: { reference?: string; service?: string } = params.credentialId.startsWith(
+        "vault://",
+      )
+        ? { reference: params.credentialId }
+        : { service: params.credentialId };
+      if (listed !== null) {
+        const needle = params.credentialId.toLowerCase();
+        const matched = listed.credentials.find(
+          (c) =>
+            c.reference === params.credentialId ||
+            c.id === params.credentialId ||
+            c.label.toLowerCase() === needle ||
+            (c.service !== null && c.service.toLowerCase() === needle),
+        );
+        if (matched !== undefined) {
+          if (
+            matched.allowed_hosts.length === 0 ||
+            !hostAllowedByCredential(parsedUrl.hostname, matched.allowed_hosts)
+          ) {
+            throw new BrokerRefusal(
+              "host_not_allowed",
+              `Target host ${parsedUrl.hostname} is not on credential ${matched.reference} allowed_hosts`,
+            );
+          }
+          selector = { reference: matched.reference };
+        }
+      }
+      try {
+        const res = await api.useCredential({
+          ...selector,
+          http: {
+            method: params.method ?? "GET",
+            url: params.url,
+            ...(params.headers !== undefined ? { headers: params.headers } : {}),
+            ...(params.body !== undefined ? { body: params.body } : {}),
+          },
+        });
+        return {
+          status: res.response.status,
+          headers: res.response.headers,
+          body: res.response.body,
+          truncated: res.response.truncated,
+        };
+      } catch (err) {
+        if (err instanceof ApiCallError) {
+          throw new BrokerRefusal(err.code || "vault_fetch_failed", err.message);
+        }
+        throw err;
+      }
+    },
   };
 }
 
@@ -223,7 +373,12 @@ export class OperatorBroker implements BrokerTransportPort {
   private readonly tools = buildBrokerToolRegistry();
   private readonly replBridges = new Map<
     string,
-    { principal: BrokerPrincipal; bridge: ReplBrokerBridge; cleanup?: () => void }
+    {
+      principal: BrokerPrincipal;
+      bridge: ReplBrokerBridge;
+      setApi?: (api: ApiClient | null) => void;
+      cleanup?: () => void;
+    }
   >();
   private readonly requestControllers = new Map<
     string,
@@ -256,6 +411,11 @@ export class OperatorBroker implements BrokerTransportPort {
       ...(config.ceremonyGate !== undefined ? { ceremonyGate: config.ceremonyGate } : {}),
       ...(journal !== undefined ? { ceremonyJournal: journal } : {}),
     });
+  }
+
+  /** Advertise additive broker capability flags in `ConnectResult`. */
+  connected(): Record<string, unknown> {
+    return { capabilities: BROKER_CAPABILITIES };
   }
 
   /**
@@ -357,7 +517,7 @@ export class OperatorBroker implements BrokerTransportPort {
     return await dispatch(requestSignal);
   }
 
-  /** rpc: versioned broker RPC routed to a session's `ReplBrokerBridge`. */
+  /** rpc: versioned broker RPC routed to a session's `ReplBrokerBridge` (or sessionless vault RPC). */
   async rpc(
     principal: BrokerPrincipal,
     params: Record<string, unknown>,
@@ -372,6 +532,44 @@ export class OperatorBroker implements BrokerTransportPort {
       );
     }
     const input = parsed.data;
+    if (input.sessionId === undefined) {
+      if (!SESSIONLESS_VAULT_RPC_METHODS.has(input.method)) {
+        throw new BrokerRefusal("stale_lease", "Session does not name an owned live REPL session");
+      }
+      const api = this.apiFor(principal, input.account);
+      if (input.account !== undefined) {
+        setServingAccountId(input.account.accountId);
+      }
+      const vaultProvider =
+        this.config.replVaultProviderFactory?.({
+          principal,
+          sessionId: "",
+          api,
+        }) ?? createBrokerApiVaultProvider(() => api);
+      const bridge = new ReplBrokerBridge({
+        authority: this.authority,
+        sessionId: "",
+        principal,
+        driver: SESSIONLESS_STUB_DRIVER,
+        vault: vaultProvider,
+        ...(this.authority.ceremonyJournal !== undefined
+          ? { journal: this.authority.ceremonyJournal }
+          : {}),
+      });
+      const dispatched = await bridge.dispatch(
+        requestId,
+        input.method,
+        input.params,
+        requestSignal,
+      );
+      return {
+        rpcVersion: 1,
+        ok: dispatched.ok,
+        ...(dispatched.ok ? { result: dispatched.result } : {}),
+        ...(dispatched.error !== undefined ? { error: dispatched.error } : {}),
+        receipt: dispatched.receipt,
+      };
+    }
     const entry = this.replBridges.get(input.sessionId);
     if (
       entry === undefined ||
@@ -379,6 +577,10 @@ export class OperatorBroker implements BrokerTransportPort {
       entry.principal.agentId !== principal.agentId
     ) {
       throw new BrokerRefusal("stale_lease", "Session does not name an owned live REPL session");
+    }
+    if (input.account !== undefined) {
+      setServingAccountId(input.account.accountId);
+      entry.setApi?.(this.apiFor(principal, input.account));
     }
     const dispatched = await entry.bridge.dispatch(
       requestId,
@@ -497,12 +699,13 @@ export class OperatorBroker implements BrokerTransportPort {
             ? session.browser.bindCeremonyGate(this.authority.ceremonyGate)
             : undefined;
         const opaqueBackend = createOpaqueBrowserDriver(session.browser);
+        let sessionApi: ApiClient | null = pinnedApi;
         const vaultProvider =
           this.config.replVaultProviderFactory?.({
             principal,
             sessionId: id,
             api: pinnedApi,
-          }) ?? createBrokerApiVaultProvider(pinnedApi);
+          }) ?? createBrokerApiVaultProvider(() => sessionApi);
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,
@@ -516,6 +719,9 @@ export class OperatorBroker implements BrokerTransportPort {
         this.replBridges.set(id, {
           principal: { ...principal },
           bridge: replBridge,
+          setApi: (nextApi) => {
+            sessionApi = nextApi;
+          },
           ...(unbindGate !== undefined ? { cleanup: unbindGate } : {}),
         });
         return {
@@ -689,6 +895,45 @@ export class OperatorBroker implements BrokerTransportPort {
       const args = tool.inputSchema.parse(input.args) as Record<string, unknown>;
       if (args.session_id !== input.sessionId)
         throw new BrokerRefusal("stale_lease", "An owned session is required");
+      if (tool.name === "inject_card" && this.authority.ceremonyJournal !== undefined) {
+        this.authority.assertOwnedSession(principal, input.sessionId);
+        const journal = this.authority.ceremonyJournal;
+        const requestedApprovalId =
+          typeof args.approval_id === "string" ? args.approval_id : undefined;
+        const matched =
+          (requestedApprovalId !== undefined ? journal.getApproval(requestedApprovalId) : null) ??
+          journal.listUnresolved().find((record) => record.kind === "payment") ??
+          null;
+        if (matched !== null && matched.kind === "payment" && matched.status !== "pending") {
+          const isUnknown =
+            matched.status === "outcome_unknown" ||
+            matched.status === "consumed" ||
+            matched.status === "dispatched";
+          if (isUnknown) {
+            return {
+              result: {
+                status: "outcome_unknown",
+                code: "outcome_unknown",
+                reconciliationRequired: true,
+                approval_id: matched.approvalId,
+                approvalId: matched.approvalId,
+                ...(matched.submitIntentId !== null
+                  ? { submitIntentId: matched.submitIntentId }
+                  : {}),
+                dispatchCount: matched.dispatchCount,
+                topOrigin: matched.topOrigin,
+                message: `Payment ${matched.approvalId} is ${matched.status} in durable WAL (dispatchCount=${matched.dispatchCount}); reconcile before retrying`,
+              },
+            };
+          }
+          if (requestedApprovalId !== undefined) {
+            throw new BrokerRefusal(
+              "duplicate_submit_blocked",
+              `Payment approval ${matched.approvalId} was already finalized (${matched.status}, dispatchCount=${matched.dispatchCount})`,
+            );
+          }
+        }
+      }
       const result = await this.authority.invoke(
         principal,
         input.sessionId,

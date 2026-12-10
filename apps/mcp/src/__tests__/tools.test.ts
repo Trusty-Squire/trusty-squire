@@ -341,6 +341,7 @@ describe("TOOLS registry", () => {
       "operate_share",
       "operate_dialog",
       "inject_card",
+      "repl",
       "list_credentials",
       "list_payment_cards",
       "edit_payment_card",
@@ -356,7 +357,7 @@ describe("TOOLS registry", () => {
       "store_credential",
       "use_credential",
     ];
-    expect(target).toHaveLength(25);
+    expect(target).toHaveLength(26);
     expect(TOOLS.map((tool) => tool.name).sort()).toEqual([...target, ...unchanged].sort());
     const assertNoKind = (schema: unknown): void => {
       if (typeof schema !== "object" || schema === null) return;
@@ -378,14 +379,14 @@ describe("TOOLS registry", () => {
       const tools = buildToolRegistry(
         disabled === undefined ? {} : { TRUSTY_SQUIRE_DIAGNOSTICS: disabled },
       );
-      expect(tools).toHaveLength(34);
+      expect(tools).toHaveLength(35);
       expect(tools.map((tool) => tool.name)).not.toEqual(
         expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
       );
     }
 
     const tools = buildToolRegistry({ TRUSTY_SQUIRE_DIAGNOSTICS: "1" });
-    expect(tools).toHaveLength(36);
+    expect(tools).toHaveLength(37);
     expect(tools.map((tool) => tool.name)).toEqual(
       expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
     );

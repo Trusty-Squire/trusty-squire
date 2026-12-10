@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { isIP } from "node:net";
 import { z } from "zod";
 import { composeOperatorSignals } from "../request-cancellation.js";
 import {
@@ -110,7 +111,12 @@ export interface ReplVaultProvider {
     method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
     headers?: Record<string, string>;
     body?: string;
-  }): Promise<{ status: number; body: string }>;
+  }): Promise<{
+    status: number;
+    headers?: Record<string, string>;
+    body: string;
+    truncated?: boolean;
+  }>;
   reveal?(params: {
     credentialId: string;
     approvalId?: string;
@@ -275,6 +281,137 @@ const vaultCaptureSchema = z
     fields: z.record(z.string()).optional(),
   })
   .strict();
+
+const SECRET_PLACEHOLDER_IN_URL = /\$\{SECRET(?:_JSON|_BASIC)?(?:\.[^}]+)?\}/i;
+
+function isBlockedIpv4(ip: string): boolean {
+  const parts = ip.split(".").map((n) => Number(n));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
+  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
+  if (a >= 224) return true; // multicast & reserved
+  return false;
+}
+
+function parseMappedIpv4(hexOrDotted: string): string | null {
+  if (isIP(hexOrDotted) === 4) return hexOrDotted;
+  const groups = hexOrDotted.split(":");
+  if (groups.length === 2) {
+    const hi = parseInt(groups[0]!, 16);
+    const lo = parseInt(groups[1]!, 16);
+    if (
+      Number.isInteger(hi) &&
+      Number.isInteger(lo) &&
+      hi >= 0 &&
+      hi <= 0xffff &&
+      lo >= 0 &&
+      lo <= 0xffff
+    ) {
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  return null;
+}
+
+function isBlockedIpv6(rawIp: string): boolean {
+  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (ip === "::" || ip === "::1" || ip === "0:0:0:0:0:0:0:0" || ip === "0:0:0:0:0:0:0:1") {
+    return true;
+  }
+  if (ip.startsWith("::ffff:")) {
+    const mapped = parseMappedIpv4(ip.slice("::ffff:".length));
+    return mapped === null ? true : isBlockedIpv4(mapped);
+  }
+  if (ip.startsWith("64:ff9b::")) {
+    const mapped = parseMappedIpv4(ip.slice("64:ff9b::".length));
+    return mapped === null ? true : isBlockedIpv4(mapped);
+  }
+  const firstGroup = parseInt(ip.split(":")[0] || "0", 16);
+  if (!Number.isInteger(firstGroup)) return true;
+  if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  return false;
+}
+
+/**
+ * Broker-edge SSRF & transport guard for `vault.fetch`:
+ * requires HTTPS, rejects secret placeholders and userinfo in the URL, and
+ * refuses localhost, internal suffixes, and private/loopback/link-local/metadata IPs.
+ */
+export function assertSafeVaultFetchUrl(rawUrl: string): URL {
+  if (SECRET_PLACEHOLDER_IN_URL.test(rawUrl)) {
+    throw new BrokerRefusal("secret_in_url", "Secret placeholders are not allowed in vault.fetch URLs");
+  }
+  let decoded = rawUrl;
+  try {
+    decoded = decodeURIComponent(rawUrl);
+  } catch {
+    // Keep rawUrl if not valid percent-encoding; URL parser validates syntax below.
+  }
+  if (SECRET_PLACEHOLDER_IN_URL.test(decoded)) {
+    throw new BrokerRefusal("secret_in_url", "Secret placeholders are not allowed in vault.fetch URLs");
+  }
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    throw new BrokerRefusal("invalid_url", `Invalid vault.fetch URL: ${rawUrl}`);
+  }
+  if (parsed.protocol !== "https:") {
+    throw new BrokerRefusal(
+      "not_https",
+      `vault.fetch requires an https:// URL (got ${parsed.protocol})`,
+    );
+  }
+  if (parsed.username.length > 0 || parsed.password.length > 0) {
+    throw new BrokerRefusal("invalid_url", "vault.fetch URLs must not contain embedded credentials");
+  }
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  if (host.length === 0) {
+    throw new BrokerRefusal("invalid_url", "vault.fetch URL must include a hostname");
+  }
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata" ||
+    host === "metadata.google.internal"
+  ) {
+    throw new BrokerRefusal(
+      "blocked_address",
+      `vault.fetch refuses private or local target host: ${host}`,
+    );
+  }
+  const ipKind = isIP(host);
+  if (ipKind === 4 && isBlockedIpv4(host)) {
+    throw new BrokerRefusal(
+      "blocked_address",
+      `vault.fetch refuses private, loopback, or metadata IPv4 address: ${host}`,
+    );
+  }
+  if (ipKind === 6 && isBlockedIpv6(host)) {
+    throw new BrokerRefusal(
+      "blocked_address",
+      `vault.fetch refuses private, loopback, or link-local IPv6 address: ${host}`,
+    );
+  }
+  return parsed;
+}
 
 const vaultFetchSchema = z
   .object({
@@ -1634,19 +1771,24 @@ export class ReplBrokerBridge {
 
           const existingByIntent = this.journal.getBySubmitIntent(parsed.submitIntentId);
           const existingByApproval = this.journal.getApproval(parsed.approvalId);
-          const existing = existingByIntent ?? existingByApproval;
+          const unresolvedSameOrigin = this.journal
+            .listUnresolved()
+            .find((rec) => rec.kind === "payment" && rec.topOrigin === parsed.topOrigin);
+          const existing = existingByIntent ?? existingByApproval ?? unresolvedSameOrigin ?? null;
           if (existing !== null && existing.status !== "pending") {
+            const isUnknown =
+              existing.status === "outcome_unknown" ||
+              existing.status === "consumed" ||
+              existing.status === "dispatched";
+            receiptApprovalId = existing.approvalId;
+            if (existing.submitIntentId !== null) receiptSubmitIntentId = existing.submitIntentId;
             receiptDispatchCount = existing.dispatchCount;
-            receiptReconciliationRequired = existing.status === "outcome_unknown";
-            const status = existing.status === "outcome_unknown" ? "outcome_unknown" : "refused";
-            const code =
-              existing.status === "outcome_unknown"
-                ? "outcome_unknown"
-                : "duplicate_submit_blocked";
-            const message =
-              existing.status === "outcome_unknown"
-                ? `Payment ${parsed.approvalId} has outcome_unknown (dispatchCount=${existing.dispatchCount}); reconcile before retrying`
-                : `Payment ${parsed.approvalId} already finalized/dispatched (${existing.status}, dispatchCount=${existing.dispatchCount})`;
+            receiptReconciliationRequired = isUnknown;
+            const status = isUnknown ? "outcome_unknown" : "refused";
+            const code = isUnknown ? "outcome_unknown" : "duplicate_submit_blocked";
+            const message = isUnknown
+              ? `Payment ${existing.approvalId} has outcome_unknown (dispatchCount=${existing.dispatchCount}); reconcile before retrying`
+              : `Payment ${existing.approvalId} already finalized/dispatched (${existing.status}, dispatchCount=${existing.dispatchCount})`;
             const receipt = recordReceipt(status, { code, message });
             return {
               ok: false,
@@ -1959,10 +2101,11 @@ export class ReplBrokerBridge {
 
         case "vault.fetch": {
           const parsed = vaultFetchSchema.parse(rawParams);
+          assertSafeVaultFetchUrl(parsed.url);
           if (this.vault.fetch === undefined) {
             throw new BrokerRefusal(
               "vault_fetch_not_configured",
-              "Broker vault.fetch provider is not configured in Milestone 0",
+              "Broker vault.fetch provider is not configured",
             );
           }
           const fetched = await this.vault.fetch({

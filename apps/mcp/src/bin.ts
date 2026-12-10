@@ -32,6 +32,7 @@ const isServer = argv[0] === "server";
 const isBroker = argv[0] === "broker";
 const isRelay = argv[0] === "relay";
 const isDownload = argv[0] === "download";
+const isReplCli = argv[0] === "repl" || argv[0] === "exec" || argv[0] === "fetch";
 // NB: the `housekeeper` subcommand moved to its own operator-only package
 // (@trusty-squire/housekeeper, the `ts-housekeeper` bin). `mcp housekeeper`
 // no longer exists here; the systemd timer invokes ts-housekeeper directly.
@@ -55,6 +56,10 @@ async function dispatch(): Promise<number> {
     const fetched = await fetchDownloadHandle(socketPath, handle, resolve(destDir));
     process.stdout.write(`${JSON.stringify(fetched)}\n`);
     return 0;
+  }
+  if (isReplCli) {
+    const { runReplCli } = await import("./cli/repl-cli.js");
+    return await runReplCli(argv);
   }
   if (isServer || isRelay) {
     const { runRelay } = await import("./relay.js");

@@ -5,13 +5,57 @@ import type { SessionGuard } from "../../session-guard.js";
 import type { BrokerClient, BrokerNotifier } from "./transport.js";
 import { BrokerRefusal } from "./refusal.js";
 import { ProvenPreDispatchMutationError } from "../mutation-dispatch-evidence.js";
-import type {
-  BrokerAccount,
-  BrokerWireMethod,
-  CloseRequest,
-  CommandRequest,
-  OpenRequest,
+import {
+  supportsBrokerRpcV1,
+  type BrokerAccount,
+  type BrokerCapabilities,
+  type BrokerRpcMethod,
+  type BrokerRpcResponse,
+  type BrokerWireMethod,
+  type CloseRequest,
+  type CommandRequest,
+  type OpenRequest,
 } from "./protocol.js";
+
+export interface BrokerRpcCallParams {
+  readonly sessionId?: string;
+  readonly method: BrokerRpcMethod;
+  readonly params: Record<string, unknown>;
+}
+
+/** Shared transport contract implemented by `OperatorForwarder` and `InProcessOperatorPrincipal`. */
+export interface OperatorRpcTransport {
+  invoke(
+    name: string,
+    originalArgs: Record<string, unknown>,
+    requestId?: string,
+    signal?: AbortSignal,
+    notifyUser?: BrokerNotifier,
+  ): Promise<unknown>;
+  capabilities(signal?: AbortSignal): Promise<BrokerCapabilities>;
+  assertRpcV1(signal?: AbortSignal): Promise<void>;
+  rpc(
+    request: BrokerRpcCallParams,
+    requestId?: string,
+    signal?: AbortSignal,
+  ): Promise<BrokerRpcResponse>;
+  abortRpc(requestId: string): Promise<void>;
+  createRpcClient(signal?: AbortSignal): Promise<Pick<BrokerClient, "call" | "abort">>;
+  openReplSession(
+    url: string,
+    requestId?: string,
+    signal?: AbortSignal,
+    notifyUser?: BrokerNotifier,
+  ): Promise<{ sessionId?: string; observation: Record<string, unknown> }>;
+  closeReplSession(
+    sessionId: string,
+    requestId?: string,
+    signal?: AbortSignal,
+    notifyUser?: BrokerNotifier,
+  ): Promise<unknown>;
+  hasSession(sessionId: string): boolean;
+  defaultSessionId(): string | undefined;
+}
 
 export class ForwardedResultError extends BrokerRefusal {
   constructor(
@@ -76,7 +120,7 @@ function parseOpenReply(raw: unknown): {
 /** The MCP process holds only plain session ids. Never reconnect/replay a
  * dispatched request after transport loss: its side effect may have happened.
  * The wire is Contract B: connect / open / command / close. */
-export class OperatorForwarder {
+export class OperatorForwarder implements OperatorRpcTransport {
   private connection: Promise<BrokerClient> | undefined;
   private client: BrokerClient | undefined;
   private connecting = false;
@@ -104,6 +148,209 @@ export class OperatorForwarder {
       });
     }
     return this.connection;
+  }
+
+  private async ensureClient(signal?: AbortSignal): Promise<BrokerClient> {
+    if (signal?.aborted) {
+      throw signal.reason ?? new BrokerRefusal("cancelled", "Request cancelled before dispatch");
+    }
+    let reconnecting = false;
+    if (this.connection !== undefined) {
+      const existing = await awaitOperatorPreparation(
+        this.connection.catch(() => undefined),
+        signal,
+      );
+      if (signal?.aborted) {
+        throw signal.reason ?? new BrokerRefusal("cancelled", "Request cancelled before dispatch");
+      }
+      if (existing === undefined || !existing.isConnected()) {
+        this.connection = undefined;
+        this.client = undefined;
+        reconnecting = true;
+      }
+    }
+    const client = await awaitOperatorPreparation(this.connect(), signal);
+    if (signal?.aborted) {
+      throw signal.reason ?? new BrokerRefusal("cancelled", "Request cancelled before dispatch");
+    }
+    // A fresh connection owns no sessions: its ids belong to the lost socket
+    // and the broker refuses them.
+    if (reconnecting) this.sessions.clear();
+    return client;
+  }
+
+  /** Inspect additive broker capabilities negotiated during `connect`. */
+  async capabilities(signal?: AbortSignal): Promise<BrokerCapabilities> {
+    const client = await this.ensureClient(signal);
+    return client.welcome?.capabilities ?? {};
+  }
+
+  /** Return the currently cached broker capabilities if connected. */
+  brokerCapabilities(): BrokerCapabilities | undefined {
+    return this.client?.welcome?.capabilities;
+  }
+
+  /** Verify the connected broker advertises `rpcV1` before starting REPL work. */
+  async assertRpcV1(signal?: AbortSignal): Promise<void> {
+    const client = await this.ensureClient(signal);
+    if (!supportsBrokerRpcV1(client.welcome)) {
+      throw new BrokerRefusal(
+        "broker_upgrade_required",
+        "Connected broker does not support rpcV1; upgrade and restart the broker service to use repl/exec/fetch",
+      );
+    }
+  }
+
+  /** Dispatch one versioned `rpc` request over the broker socket. */
+  async rpc(
+    request: BrokerRpcCallParams,
+    requestId: string = randomUUID(),
+    signal?: AbortSignal,
+  ): Promise<BrokerRpcResponse> {
+    const client = await this.ensureClient(signal);
+    if (!supportsBrokerRpcV1(client.welcome)) {
+      throw new BrokerRefusal(
+        "broker_upgrade_required",
+        "Connected broker does not support rpcV1; upgrade and restart the broker service to use repl/exec/fetch",
+      );
+    }
+    if (request.sessionId !== undefined && !this.sessions.has(request.sessionId)) {
+      throw new BrokerRefusal("stale_lease", "Session is not owned by this MCP connection");
+    }
+    const account = await this.callAccount();
+    if (signal?.aborted) {
+      throw signal.reason ?? new BrokerRefusal("cancelled", "Request cancelled before dispatch");
+    }
+    const abortDispatched = (): void => {
+      void client.abort(requestId);
+    };
+    signal?.addEventListener("abort", abortDispatched, { once: true });
+    try {
+      const raw = await client.call(
+        "rpc",
+        {
+          rpcVersion: 1,
+          ...(request.sessionId !== undefined ? { sessionId: request.sessionId } : {}),
+          method: request.method,
+          params: request.params,
+          ...(account === undefined ? {} : { account }),
+        },
+        requestId,
+      );
+      if (!isRecord(raw) || raw.rpcVersion !== 1 || typeof raw.ok !== "boolean" || !isRecord(raw.receipt)) {
+        throw new ForwardedResultError("Broker returned an invalid rpc reply", {
+          cleanup: "unknown",
+          closed: false,
+        });
+      }
+      return raw as unknown as BrokerRpcResponse;
+    } finally {
+      signal?.removeEventListener("abort", abortDispatched);
+    }
+  }
+
+  async abortRpc(requestId: string): Promise<void> {
+    await this.client?.abort(requestId);
+  }
+
+  /** Return a `BrokerClient`-compatible adapter suitable for `createWireReplWorkerHost`. */
+  async createRpcClient(signal?: AbortSignal): Promise<Pick<BrokerClient, "call" | "abort">> {
+    await this.assertRpcV1(signal);
+    return {
+      call: async (method, params, id) => {
+        if (method !== "rpc") {
+          throw new BrokerRefusal("invalid_request", `Unsupported REPL wire method: ${method}`);
+        }
+        const sessionId =
+          typeof params.sessionId === "string" && params.sessionId.length > 0
+            ? params.sessionId
+            : undefined;
+        return await this.rpc(
+          {
+            ...(sessionId !== undefined ? { sessionId } : {}),
+            method: params.method as BrokerRpcMethod,
+            params: isRecord(params.params) ? params.params : {},
+          },
+          id,
+        );
+      },
+      abort: async (requestId) => {
+        await this.abortRpc(requestId);
+      },
+    };
+  }
+
+  /** Open a browser session for REPL use after verifying `rpcV1` capability. */
+  async openReplSession(
+    url: string,
+    requestId: string = randomUUID(),
+    signal?: AbortSignal,
+    notifyUser?: BrokerNotifier,
+  ): Promise<{ sessionId?: string; observation: Record<string, unknown> }> {
+    const client = await this.ensureClient(signal);
+    if (!supportsBrokerRpcV1(client.welcome)) {
+      throw new BrokerRefusal(
+        "broker_upgrade_required",
+        "Connected broker does not support rpcV1; upgrade and restart the broker service to use repl/exec/fetch",
+      );
+    }
+    const account = await this.callAccount();
+    if (signal?.aborted) {
+      throw signal.reason ?? new BrokerRefusal("cancelled", "Request cancelled before dispatch");
+    }
+    const abortDispatched = (): void => {
+      void client.abort(requestId);
+    };
+    signal?.addEventListener("abort", abortDispatched, { once: true });
+    try {
+      const opened = parseOpenReply(
+        await client.call(
+          "open",
+          {
+            serviceUrl: url,
+            initialObservation: "drive",
+            ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
+            ...(account === undefined ? {} : { account }),
+          },
+          requestId,
+          notifyUser,
+        ),
+      );
+      if (opened.owned && opened.sessionId !== undefined) {
+        this.sessions.add(opened.sessionId);
+        return { sessionId: opened.sessionId, observation: opened.observation };
+      }
+      const refusedStartId = opened.observation.session_id;
+      if (typeof refusedStartId === "string") {
+        this.refusedStarts.set(refusedStartId, opened.observation);
+      }
+      return { observation: opened.observation };
+    } finally {
+      signal?.removeEventListener("abort", abortDispatched);
+    }
+  }
+
+  async closeReplSession(
+    sessionId: string,
+    requestId: string = randomUUID(),
+    signal?: AbortSignal,
+    notifyUser?: BrokerNotifier,
+  ): Promise<unknown> {
+    return await this.invoke(
+      "operate_finish",
+      { session_id: sessionId, outcome: "none" },
+      requestId,
+      signal,
+      notifyUser,
+    );
+  }
+
+  hasSession(sessionId: string): boolean {
+    return this.sessions.has(sessionId);
+  }
+
+  defaultSessionId(): string | undefined {
+    return this.sessions.size === 1 ? this.sessions.values().next().value : undefined;
   }
 
   /**
@@ -150,24 +397,8 @@ export class OperatorForwarder {
         return refused;
       }
     }
-    let reconnecting = false;
-    if (this.connection !== undefined) {
-      const existing = await awaitOperatorPreparation(
-        this.connection.catch(() => undefined),
-        signal,
-      );
-      checkCancelled();
-      if (existing === undefined || !existing.isConnected()) {
-        this.connection = undefined;
-        this.client = undefined;
-        reconnecting = true;
-      }
-    }
-    const client = await awaitOperatorPreparation(this.connect(), signal);
+    const client = await this.ensureClient(signal);
     checkCancelled();
-    // A fresh connection owns no sessions: its ids belong to the lost socket
-    // and the broker refuses them.
-    if (reconnecting) this.sessions.clear();
     const account = await this.callAccount();
     let args = originalArgs;
     if (

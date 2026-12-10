@@ -1120,7 +1120,7 @@ export interface WireReplWorkerHostOptions extends Omit<
  * nor discards durable WAL receipts returned by other calls.
  */
 export function createWireReplWorkerHost(
-  client: BrokerClient,
+  client: Pick<BrokerClient, "call" | "abort">,
   sessionId: string,
   options?: WireReplWorkerHostOptions,
 ): ReplWorkerHost {
@@ -1137,12 +1137,12 @@ export function createWireReplWorkerHost(
   return new ReplWorkerHost({
     ...hostOptions,
     dispatchRpc: async (callId, method, params) => {
-      const wireRequestId = `repl:${sessionId}:${callId}`;
+      const wireRequestId = `repl:${sessionId || "vault"}:${callId}`;
       const rawPromise = client.call(
         "rpc",
         {
           rpcVersion: 1,
-          sessionId,
+          ...(sessionId.length > 0 ? { sessionId } : {}),
           method,
           params,
         },

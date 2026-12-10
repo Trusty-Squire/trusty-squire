@@ -257,6 +257,11 @@ export class BrokerAuthority {
     }
   }
 
+  /** Verify that `principal` currently owns `sessionId`, throwing `stale_lease` otherwise. */
+  assertOwnedSession(principal: BrokerPrincipal, sessionId: string): void {
+    this.resolve(principal, sessionId);
+  }
+
   /** Run a login/payment/OTP ceremony under an exclusive broker-wide lease.
    * Immediately fences and aborts ALL queued or in-flight non-ceremony commands
    * (including commands from the same client), then drains any already-dispatched
