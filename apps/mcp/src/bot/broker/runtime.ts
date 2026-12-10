@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { brokerAccountBindingPath } from "./account-binding.js";
 import { brokerAdmissionId } from "./admission-context.js";
 import { BrowserController } from "../browser.js";
+import { linuxBrowserUsesScope, stopBrowserScope } from "../browser-scope.js";
 import { IdentityRuntime } from "../identity-runtime.js";
 import {
   acquireProfileOperationGuard,
@@ -178,6 +179,9 @@ export async function fenceStaleProfileOwner(
           );
         }
         if (initialChromeState === "matching") {
+          if (deps.identityState === undefined && linuxBrowserUsesScope()) {
+            await stopBrowserScope(profileDir).catch(() => undefined);
+          }
           signalledOrphanChrome = sendChromeSignal("SIGINT") || signalledOrphanChrome;
           let exited = await waitForOrphanChromeExit(
             isOrphanExited,

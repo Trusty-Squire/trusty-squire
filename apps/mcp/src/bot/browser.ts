@@ -1152,6 +1152,61 @@ export class BrowserController implements BrowserDriver {
     return this.processOwner.launchMode;
   }
 
+  /**
+   * Surface the active browser tab (and restore a minimized/offscreen headed
+   * Chrome window via CDP `Browser.setWindowBounds`) for owner handback such
+   * as native OS passkey or OAuth prompts.
+   */
+  async bringToForeground(
+    targetPage?: Page,
+  ): Promise<{ focused: boolean; mode: "headed" | "headless" | "remote" | "unknown" }> {
+    const page = targetPage ?? this.page;
+    const mode = this.launchMode;
+    if (page === null || page.isClosed()) {
+      return { focused: false, mode };
+    }
+    await page.bringToFront().catch(() => undefined);
+    if (mode !== "headed") {
+      return { focused: false, mode };
+    }
+    const browser = page.context().browser() ?? this.processOwner.browser;
+    if (browser === null) {
+      return { focused: true, mode };
+    }
+    let targetCdp: Awaited<ReturnType<BrowserContext["newCDPSession"]>> | null = null;
+    let browserCdp: Awaited<ReturnType<NonNullable<typeof browser>["newBrowserCDPSession"]>> | null =
+      null;
+    try {
+      targetCdp = await page.context().newCDPSession(page);
+      const { targetInfo } = await targetCdp.send("Target.getTargetInfo");
+      browserCdp = await browser.newBrowserCDPSession();
+      const { windowId, bounds } = await browserCdp.send("Browser.getWindowForTarget", {
+        targetId: targetInfo.targetId,
+      });
+      if (bounds.windowState !== undefined && bounds.windowState !== "normal") {
+        await browserCdp.send("Browser.setWindowBounds", {
+          windowId,
+          bounds: { windowState: "normal" },
+        });
+      }
+      if (
+        (typeof bounds.left === "number" && bounds.left < -10_000) ||
+        (typeof bounds.top === "number" && bounds.top < -10_000)
+      ) {
+        await browserCdp.send("Browser.setWindowBounds", {
+          windowId,
+          bounds: { windowState: "normal", left: 80, top: 80 },
+        });
+      }
+      return { focused: true, mode };
+    } catch {
+      return { focused: true, mode };
+    } finally {
+      await browserCdp?.detach().catch(() => undefined);
+      await targetCdp?.detach().catch(() => undefined);
+    }
+  }
+
   ownedProcessIdentity(): ProfileProcessIdentity | null {
     return this.processOwner.ownedProcessIdentity();
   }

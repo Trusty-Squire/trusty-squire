@@ -6,6 +6,7 @@ import type { BrokerClient, BrokerNotifier } from "./transport.js";
 import { BrokerRefusal } from "./refusal.js";
 import { ProvenPreDispatchMutationError } from "../mutation-dispatch-evidence.js";
 import {
+  supportsBrokerMultiSessionV1,
   supportsBrokerRpcV1,
   type BrokerAccount,
   type BrokerCapabilities,
@@ -303,6 +304,17 @@ export class OperatorForwarder implements OperatorRpcTransport {
         "Connected broker does not support rpcV1; upgrade and restart the broker service to use repl/exec/fetch",
       );
     }
+    const supportsMultiSession = supportsBrokerMultiSessionV1(client.welcome);
+    const requiresMultiSession =
+      options?.profile !== undefined ||
+      options?.ephemeral === true ||
+      options?.ephemeralIdleTtlMs !== undefined;
+    if (requiresMultiSession && !supportsMultiSession) {
+      throw new BrokerRefusal(
+        "broker_upgrade_required",
+        "Connected broker does not support named profiles or ephemeral sessions; upgrade and restart the broker service",
+      );
+    }
     const account = await this.callAccount();
     if (signal?.aborted) {
       throw signal.reason ?? new BrokerRefusal("cancelled", "Request cancelled before dispatch");
@@ -318,12 +330,16 @@ export class OperatorForwarder implements OperatorRpcTransport {
           {
             serviceUrl: url,
             initialObservation: "drive",
-            ...(options?.profile !== undefined ? { profile: options.profile } : {}),
-            ...(options?.ephemeral === true ? { ephemeral: true } : {}),
-            ...(options?.ephemeralIdleTtlMs !== undefined
+            ...(supportsMultiSession && options?.profile !== undefined
+              ? { profile: options.profile }
+              : {}),
+            ...(supportsMultiSession && options?.ephemeral === true ? { ephemeral: true } : {}),
+            ...(supportsMultiSession && options?.ephemeralIdleTtlMs !== undefined
               ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }
               : {}),
-            ...(options?.background !== undefined ? { background: options.background } : {}),
+            ...(supportsMultiSession && options?.background !== undefined
+              ? { background: options.background }
+              : {}),
             ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
             ...(account === undefined ? {} : { account }),
           },

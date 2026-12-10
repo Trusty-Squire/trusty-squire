@@ -173,14 +173,21 @@ export interface ConnectRequest {
 /** Additive broker capability flags advertised in `ConnectResult`. */
 export interface BrokerCapabilities {
   readonly rpcV1?: boolean;
+  /** Supports Milestone 2 multi-profile/ephemeral/background `open` options and `browser.newContext` / `page.share`. */
+  readonly multiSessionV1?: boolean;
 }
 
 export const BROKER_CAPABILITIES: Readonly<BrokerCapabilities> = Object.freeze({
   rpcV1: true,
+  multiSessionV1: true,
 });
 
 export function supportsBrokerRpcV1(welcome: ConnectResult | undefined): boolean {
   return welcome?.capabilities?.rpcV1 === true;
+}
+
+export function supportsBrokerMultiSessionV1(welcome: ConnectResult | undefined): boolean {
+  return welcome?.capabilities?.multiSessionV1 === true;
 }
 
 export interface ConnectResult {

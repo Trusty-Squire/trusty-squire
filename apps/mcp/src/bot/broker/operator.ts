@@ -101,7 +101,7 @@ const openSchema = z
     proxy: z.string().optional(),
     profile: z.string().optional(),
     ephemeral: z.boolean().optional(),
-    ephemeralIdleTtlMs: z.number().int().min(10).max(24 * 60 * 60 * 1000).optional(),
+    ephemeralIdleTtlMs: z.number().int().positive().optional(),
     background: z.boolean().optional(),
     initialObservation: z.literal("drive").optional(),
     ceremony: z.boolean().optional(),
@@ -1388,8 +1388,12 @@ export class OperatorBroker implements BrokerTransportPort {
             api: pinnedApi,
           }) ?? defaultVault;
         const liveShareProvider: ReplLiveShareProvider = {
-          startShare: async ({ handle, signal: shareSignal, onEnded }) => {
+          startShare: async ({ handle, foreground, signal: shareSignal, onEnded }) => {
             const targetPage = session.browser.resolvePageArg(handle) ?? undefined;
+            const fg =
+              foreground === true
+                ? await session.browser.bringToForeground(targetPage)
+                : undefined;
             const details = await shareOperateSession(
               session,
               this.config.shareTunnelFactory,
@@ -1403,6 +1407,7 @@ export class OperatorBroker implements BrokerTransportPort {
               url: details.url,
               expiresAt: details.expires_at,
               control: details.control,
+              ...(fg !== undefined ? { foreground: fg } : {}),
             };
           },
           stopShare: async () => {
@@ -1417,6 +1422,8 @@ export class OperatorBroker implements BrokerTransportPort {
           driver: opaqueBackend,
           vault: vaultProvider,
           liveShare: liveShareProvider,
+          withAgentAction: (action, actionSignal) =>
+            withAgentShareControl(session, action, actionSignal),
           onPinSession: (kind, pinId) =>
             brokerBrowserCustody()?.pinSession?.(session.browser, kind, pinId) ?? (() => undefined),
           onTouchSession: () => {

@@ -5,6 +5,7 @@ import type { Readable, Writable } from "node:stream";
 import { randomUUID } from "node:crypto";
 import { connectBroker, resolveBrokerSocket } from "../bot/broker/discovery.js";
 import {
+  supportsBrokerMultiSessionV1,
   supportsBrokerRpcV1,
   type BrokerAccount,
   type BrokerCallReceipt,
@@ -712,12 +713,21 @@ async function openBrokerSessionForCli(
   account: BrokerAccount | undefined,
   opts?: { profile?: string | undefined; ephemeral?: boolean | undefined },
 ): Promise<CliOpenSessionResult> {
+  const supportsMultiSession = supportsBrokerMultiSessionV1(client.welcome);
+  if ((opts?.profile !== undefined || opts?.ephemeral === true) && !supportsMultiSession) {
+    throw new BrokerRefusal(
+      "broker_upgrade_required",
+      "Connected broker does not support --profile or --ephemeral; upgrade and restart the broker service",
+    );
+  }
   const raw = await client.call("open", {
     serviceUrl: url,
     initialObservation: "drive",
-    ...(process.env.TRUSTY_SQUIRE_BACKGROUND_CHROME === "0" ? {} : { background: true }),
-    ...(opts?.profile !== undefined ? { profile: opts.profile } : {}),
-    ...(opts?.ephemeral === true ? { ephemeral: true } : {}),
+    ...(supportsMultiSession && process.env.TRUSTY_SQUIRE_BACKGROUND_CHROME !== "0"
+      ? { background: true }
+      : {}),
+    ...(supportsMultiSession && opts?.profile !== undefined ? { profile: opts.profile } : {}),
+    ...(supportsMultiSession && opts?.ephemeral === true ? { ephemeral: true } : {}),
     ...(account !== undefined ? { account } : {}),
   });
   if (!isRecord(raw) || typeof raw.sessionId !== "string" || raw.sessionId.length === 0) {

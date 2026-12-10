@@ -30,6 +30,9 @@ import {
   installBrokerBrowserCustody,
   resetBrokerBrowserCustodyForTest,
 } from "../../broker/custody.js";
+import { CeremonyJournal } from "../../broker/ceremony-journal.js";
+import { drainStaleNamedProfilesAtStartup } from "../../broker/daemon.js";
+import { OperatorForwarder } from "../../broker/forwarder.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { BROKER_CAPABILITIES } from "../../broker/protocol.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
@@ -1043,6 +1046,221 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
 
     bridge.close("test_done");
   });
+
+  it("arbitrates REPL page mutations with human share control, expires abandoned approval pins, and forwards foreground handback", async () => {
+    vi.useFakeTimers();
+    const authority = new BrokerAuthority();
+    const principal = { agentId: "agent_arb", clientId: "client_arb" };
+    const ctx1 = asOpaqueContextId("ctx_arb");
+    const page1 = asOpaquePageId("page_arb");
+    const ephCtx = asOpaqueContextId("ctx_arb_eph");
+    const ephPage = asOpaquePageId("page_arb_eph");
+    let ephClosed = false;
+    let clicked = false;
+    let foregroundRequested = false;
+
+    const pages = [
+      {
+        handle: { contextId: ctx1, pageId: page1, docGen: asDocumentGeneration(1) },
+        url: "https://shop.example/",
+        origin: "https://shop.example",
+      },
+    ];
+    const driver: ReplDriverBackend = {
+      listPages: async () => [...pages],
+      currentPage: async () => pages[0]!,
+      newPage: async () => pages[0]!,
+      closePage: async () => undefined,
+      newContext: async ({ url } = {}) => {
+        ephClosed = false;
+        const created = {
+          handle: { contextId: ephCtx, pageId: ephPage, docGen: asDocumentGeneration(1) },
+          url: url ?? "https://shop.example/eph",
+          origin: "https://shop.example",
+        };
+        pages.push(created);
+        return created;
+      },
+      closeContext: async (contextId) => {
+        if (contextId === ephCtx) {
+          ephClosed = true;
+          const idx = pages.findIndex((p) => p.handle.contextId === ephCtx);
+          if (idx >= 0) pages.splice(idx, 1);
+          return true;
+        }
+        return false;
+      },
+      listFrames: async () => [],
+      resolveFrameInfo: async () => null,
+      evaluate: async () => null,
+      evaluateInFrame: async () => null,
+      navigate: async () => undefined,
+      click: async () => {
+        clicked = true;
+      },
+      type: async () => undefined,
+      select: async () => "",
+      press: async () => undefined,
+      scroll: async () => undefined,
+      screenshot: async () => "",
+      observe: async () =>
+        ({ url: "https://shop.example/", title: "Shop", elements: [] }) as never,
+    };
+
+    const journal = new CeremonyJournal(join(root, "approval-ttl.wal.sqlite"));
+    const vault: ReplVaultProvider = {
+      list: async () => [],
+      cards: async () => [],
+      resolveLoginSecret: async () => null,
+      resolveOtpSecret: async () => null,
+      resolveCardSecret: async () => null,
+      requestApproval: async (req) => ({
+        approved: false,
+        pending: true,
+        approvalId: req.approvalId,
+        approvalUrl: "https://approve.test/a1",
+      }),
+    };
+
+    let releaseHumanControl!: () => void;
+    let humanControlActive = true;
+    const humanControlWait = new Promise<void>((r) => {
+      releaseHumanControl = () => {
+        humanControlActive = false;
+        r();
+      };
+    });
+
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "t_arb",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver,
+      vault,
+      journal,
+      defaultEphemeralIdleTtlMs: 200,
+      pendingApprovalPinTtlMs: 500,
+      withAgentAction: async (action) => {
+        if (humanControlActive) await humanControlWait;
+        return await action();
+      },
+      liveShare: {
+        startShare: async ({ foreground }) => {
+          foregroundRequested = foreground === true;
+          return {
+            url: "https://share.test/s/fg/",
+            expiresAt: new Date(Date.now() + 60_000).toISOString(),
+            control: "agent",
+            ...(foreground === true
+              ? { foreground: { focused: true, mode: "headed" as const } }
+              : {}),
+          };
+        },
+        stopShare: async () => ({ stopped: true }),
+      },
+    });
+
+    try {
+      // 1. Foreground handback flag propagates cleanly through `page.share({ foreground: true })`.
+      const fgShare = await bridge.dispatch("c_fg", "page.share", {
+        contextId: ctx1,
+        pageId: page1,
+        reason: "Native OS passkey prompt",
+        foreground: true,
+      });
+      expect(fgShare.ok).toBe(true);
+      expect(foregroundRequested).toBe(true);
+      expect(fgShare.result).toMatchObject({
+        status: "needs_owner_action",
+        foreground: { focused: true, mode: "headed" },
+      });
+      await bridge.dispatch("c_fg_stop", "page.stopShare", {});
+
+      // 2. While human has control, `page.click` yields until human releases control, while `page.observe` proceeds.
+      const clickPromise = bridge.dispatch("c_click", "page.click", {
+        contextId: ctx1,
+        pageId: page1,
+        target: { kind: "selector", selector: "#buy" },
+      });
+      const obsRes = await bridge.dispatch("c_obs", "page.observe", {
+        contextId: ctx1,
+        pageId: page1,
+      });
+      expect(obsRes.ok).toBe(true);
+      expect(clicked).toBe(false);
+      releaseHumanControl();
+      expect((await clickPromise).ok).toBe(true);
+      expect(clicked).toBe(true);
+
+      // 3. Abandoned pending approval pin protects ephemeral context up to TTL, then expires so reaper reaps.
+      await bridge.dispatch("c_eph_appr", "browser.newContext", {
+        ephemeral: true,
+        url: "https://shop.example/eph",
+      });
+      const pending = await bridge.dispatch("c_grant_pending", "vault.grant", {
+        contextId: ephCtx,
+        pageId: ephPage,
+        docGen: 1,
+        kind: "payment",
+        topOrigin: "https://shop.example",
+        recipientFrameOrigin: "https://shop.example",
+        approvalId: "appr_abandoned_1",
+      });
+      expect(pending.ok).toBe(true);
+      await vi.advanceTimersByTimeAsync(350);
+      expect(ephClosed).toBe(false);
+
+      // Advance past `pendingApprovalPinTtlMs` (500ms) -> abandoned approval unpins and overdue context reaps.
+      await vi.advanceTimersByTimeAsync(200);
+      expect(ephClosed).toBe(true);
+    } finally {
+      bridge.close("test_done");
+      journal.close();
+    }
+  });
+
+  it("drains stale named profiles at daemon startup without disturbing live-leased profiles", async () => {
+    const staleDir = join(profilesDir, "stale-startup");
+    const liveDir = join(profilesDir, "live-startup");
+    mkdirSync(staleDir, { recursive: true });
+    mkdirSync(liveDir, { recursive: true });
+    writeFileSync(
+      join(staleDir, PROFILE_BROKER_OWNER_FILE),
+      JSON.stringify({
+        version: 1,
+        host: hostname(),
+        pid: 2147483640,
+        start_time: "99999999",
+        updated_at: new Date().toISOString(),
+      }),
+    );
+    writeFileSync(
+      join(liveDir, PROFILE_BROKER_OWNER_FILE),
+      JSON.stringify({
+        version: 1,
+        host: hostname(),
+        pid: process.pid,
+        start_time: "12345",
+        updated_at: new Date().toISOString(),
+      }),
+    );
+    const liveLease = acquireProfileOperationGuard(liveDir);
+    try {
+      const drained = await drainStaleNamedProfilesAtStartup(profilesDir);
+      expect(drained).toEqual(["stale-startup"]);
+      expect(existsSync(join(staleDir, PROFILE_BROKER_OWNER_FILE))).toBe(false);
+      expect(existsSync(join(liveDir, PROFILE_BROKER_OWNER_FILE))).toBe(true);
+    } finally {
+      liveLease.release();
+    }
+  });
 });
 
 describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
@@ -1153,6 +1371,102 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
         message: "Reconnect Google before starting",
       });
     } finally {
+      await listener.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("omits Milestone 2 open keys against a Milestone 1 (rpcV1-only) broker and refuses --profile/--ephemeral with broker_upgrade_required", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m2-m1-compat-"));
+    const sock = join(dir, "broker.sock");
+    const m1AllowedOpenKeys = new Set([
+      "serviceUrl",
+      "deliverCredentials",
+      "format",
+      "proxy",
+      "initialObservation",
+      "ceremony",
+      "account",
+    ]);
+    const receivedOpenPayloads: Array<Record<string, unknown>> = [];
+    const listener = await listenBroker(sock, {
+      // Simulate a Milestone 1 broker: advertises `rpcV1: true` ONLY (no `multiSessionV1`).
+      connected: () => ({ capabilities: { rpcV1: true } }),
+      call: async (_principal, method, params) => {
+        if (method === "open") {
+          receivedOpenPayloads.push(params);
+          for (const key of Object.keys(params)) {
+            if (!m1AllowedOpenKeys.has(key)) {
+              throw new BrokerRefusal("invalid_arguments", `Unrecognized key(s) in object: '${key}'`);
+            }
+          }
+          return {
+            sessionId: "m1_sess_1",
+            observation: { session_id: "m1_sess_1", url: params.serviceUrl },
+          };
+        }
+        if (method === "close") {
+          return { closed: true, result: { closed: true } };
+        }
+        throw new BrokerRefusal("unknown_method", method);
+      },
+      abort: () => false,
+      disconnect: async () => undefined,
+    });
+    const forwarder = new OperatorForwarder(sock, testGuard);
+    try {
+      // 1. Default REPL open via OperatorForwarder omits `background` so strict M1 open schema accepts it!
+      const opened = await forwarder.openReplSession(
+        "https://example.com",
+        "req_m1_default",
+        undefined,
+        undefined,
+        { background: true },
+      );
+      expect(opened.sessionId).toBe("m1_sess_1");
+      expect(receivedOpenPayloads[0]).not.toHaveProperty("background");
+      expect(receivedOpenPayloads[0]).not.toHaveProperty("profile");
+      expect(receivedOpenPayloads[0]).not.toHaveProperty("ephemeral");
+
+      // 2. Named profile or ephemeral via OperatorForwarder against M1 broker fails cleanly with `broker_upgrade_required`.
+      await expect(
+        forwarder.openReplSession("https://example.com", "req_m1_profile", undefined, undefined, {
+          profile: "work",
+        }),
+      ).rejects.toMatchObject({ code: "broker_upgrade_required" });
+
+      // 3. Default CLI exec against M1 broker omits `background` and succeeds!
+      const outOk = captureStream();
+      const errOk = captureStream();
+      const codeOk = await runReplCli(
+        ["exec", "--socket", sock, "--url", "https://example.com", "-e", "return 42;", "--json"],
+        { stdout: outOk.stream, stderr: errOk.stream, isTTY: false, guard: testGuard },
+      );
+      expect(codeOk).toBe(0);
+      expect(JSON.parse(outOk.read()).value).toBe(42);
+      expect(receivedOpenPayloads[receivedOpenPayloads.length - 1]).not.toHaveProperty("background");
+
+      // 4. CLI `--ephemeral` against M1 broker fails cleanly with `broker_upgrade_required`.
+      const outEph = captureStream();
+      const errEph = captureStream();
+      const codeEph = await runReplCli(
+        [
+          "exec",
+          "--socket",
+          sock,
+          "--ephemeral",
+          "--url",
+          "https://example.com",
+          "-e",
+          "return 1;",
+          "--json",
+        ],
+        { stdout: outEph.stream, stderr: errEph.stream, isTTY: false, guard: testGuard },
+      );
+      expect(codeEph).toBe(4);
+      expect(JSON.parse(outEph.read()).error.code).toBe("broker_upgrade_required");
+    } finally {
+      await forwarder.close().catch(() => undefined);
       await listener.close();
       rmSync(dir, { recursive: true, force: true });
     }
