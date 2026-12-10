@@ -25,4 +25,4 @@ export {
   type VaultEntrySummary,
   type VaultLoginSecret,
 } from "./broker-bridge.js";
-export { ReplWorkerHost, type ReplWorkerHostOptions } from "./worker-host.js";
+export { ReplWorkerHost, buildWorkerArgs, type ReplWorkerHostOptions } from "./worker-host.js";

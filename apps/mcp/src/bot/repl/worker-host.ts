@@ -1,8 +1,9 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import { existsSync } from "node:fs";
+import { createRequire } from "node:module";
 import { tmpdir } from "node:os";
-import { fileURLToPath } from "node:url";
+import { fileURLToPath, pathToFileURL } from "node:url";
 import type { BrokerCallReceipt } from "../broker/protocol.js";
 import type { ReplBrokerBridge } from "./broker-bridge.js";
 import {
@@ -46,24 +47,38 @@ function resolveWorkerEntryPath(override?: string): { path: string; isTs: boolea
   return { path: tsPath, isTs: true };
 }
 
-function nodeSupportsPermissionFlag(): boolean {
-  const parts = process.versions.node.split(".").map((n) => Number(n));
-  const major = parts[0] ?? 0;
-  const minor = parts[1] ?? 0;
+function parseNodeVersion(version = process.versions.node): { major: number; minor: number } {
+  const parts = version.split(".").map((n) => Number(n));
+  return { major: parts[0] ?? 0, minor: parts[1] ?? 0 };
+}
+
+function nodeSupportsPermissionFlag(version = process.versions.node): boolean {
+  const { major, minor } = parseNodeVersion(version);
   return major > 22 || (major === 22 && minor >= 13);
 }
 
-function buildWorkerArgs(entry: { path: string; isTs: boolean }): string[] {
+function resolveTsxLoaderUrl(): string {
+  const requireFromHere = createRequire(import.meta.url);
+  return pathToFileURL(requireFromHere.resolve("tsx")).href;
+}
+
+export function buildWorkerArgs(
+  entry: { path: string; isTs: boolean },
+  nodeVersion = process.versions.node,
+): string[] {
   const args: string[] = [];
-  if (nodeSupportsPermissionFlag()) {
+  const { major, minor } = parseNodeVersion(nodeVersion);
+  const needsTsxLoader = entry.isTs && (major < 22 || (major === 22 && minor < 6));
+  if (nodeSupportsPermissionFlag(nodeVersion) && !needsTsxLoader) {
     args.push("--permission", `--allow-fs-read=${entry.path}`);
   }
   if (entry.isTs) {
-    const major = Number(process.versions.node.split(".")[0] ?? 0);
-    if (major >= 22 && major < 24) {
+    if (major === 23 || (major === 22 && minor >= 6)) {
       args.push("--experimental-strip-types");
-    } else if (major < 22) {
-      args.push("--import", "tsx");
+    } else if (needsTsxLoader) {
+      // Child runs with cwd=tmpdir(), so resolve `tsx` from the package's own
+      // module graph as an absolute file:// URL rather than a bare specifier.
+      args.push("--import", resolveTsxLoaderUrl());
     }
   }
   args.push(entry.path);

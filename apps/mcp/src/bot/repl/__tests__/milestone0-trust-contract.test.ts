@@ -22,6 +22,7 @@ import { CeremonyGate, type BrokerSessionEvent } from "../../broker/ceremony-gat
 import {
   ReplBrokerBridge,
   ReplWorkerHost,
+  buildWorkerArgs,
   type ReplDriverBackend,
   type ReplVaultProvider,
 } from "../index.js";
@@ -376,15 +377,28 @@ function createSyntheticVault(): ReplVaultProvider {
   };
 }
 
-function containsAnySecret(blob: string): boolean {
-  const markers = [
+function containsAnySecret(value: unknown): boolean {
+  // Strip random UUIDs and millisecond timestamps so a 3-digit CVV never
+  // false-positives on epoch ms (e.g. 179691739xxxx) or random hex segments.
+  const normalized = JSON.stringify(value, (key, val) =>
+    key === "callId" ||
+    key === "id" ||
+    key === "startedAt" ||
+    key === "finishedAt" ||
+    key === "timestamp"
+      ? undefined
+      : val,
+  );
+  const literalMarkers = [
     SYNTHETIC_LOGIN_PASSWORD,
     SYNTHETIC_OTP_CODE,
     SYNTHETIC_PAN,
     "4111 1111 1111 4242",
-    SYNTHETIC_CVV,
   ];
-  return markers.some((marker) => blob.includes(marker));
+  if (literalMarkers.some((marker) => normalized.includes(marker))) {
+    return true;
+  }
+  return new RegExp(`(?<!\\d)${SYNTHETIC_CVV}(?!\\d)`).test(normalized);
 }
 
 describe("Milestone 0 trust-contract harness", () => {
@@ -484,6 +498,12 @@ describe("Milestone 0 trust-contract harness", () => {
     });
 
     // 1. Separate OS process & sandboxed globals (no process/require/fetch/dynamic import).
+    // Also verify Node 20 resolves `tsx` as an absolute file:// URL since cwd=tmpdir().
+    const node20Args = buildWorkerArgs({ path: "/abs/worker-entry.ts", isTs: true }, "20.19.0");
+    expect(node20Args[0]).toBe("--import");
+    expect(node20Args[1]).toMatch(/^file:\/\/\/.*tsx/);
+    expect(node20Args[2]).toBe("/abs/worker-entry.ts");
+
     await host.ensureStarted();
     expect(host.workerPid).not.toBeNull();
     expect(host.workerPid).not.toBe(process.pid);
@@ -843,7 +863,7 @@ describe("Milestone 0 trust-contract harness", () => {
     );
     expect((loginTurn.value as { revealCode: string }).revealCode).toBe("reveal_requires_approval");
     expect((loginTurn.value as { revoked: { revoked: boolean } }).revoked.revoked).toBe(true);
-    expect(containsAnySecret(JSON.stringify(loginTurn))).toBe(false);
+    expect(containsAnySecret(loginTurn)).toBe(false);
 
     // Pre-buffered events in Client B must have been flushed/dropped on ceremony entry!
     expect(gate.drainSubscriber(clientBBuffered.subscriberId)).toBe(0);
@@ -972,7 +992,7 @@ describe("Milestone 0 trust-contract harness", () => {
       return { shot, obsTitle: obs.title };
     `);
     expect(postReads.ok).toBe(true);
-    expect(containsAnySecret(JSON.stringify(postReads))).toBe(false);
+    expect(containsAnySecret(postReads)).toBe(false);
 
     // Assert ZERO secret-bearing events leaked to EITHER Client A or pre-subscribed Client B!
     // (Note: the two pre-buffered events emitted BEFORE the ceremony began were dropped
