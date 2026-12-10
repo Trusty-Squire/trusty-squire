@@ -1135,47 +1135,65 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(macKills).toEqual([]);
   });
 
-  it("forces stable C locale and UTC timezone on every macOS ps read when inheriting a non-default locale", async () => {
+  it("pins LC_TIME=C, TZ=UTC, and LC_CTYPE=UTF-8 without LC_ALL on every macOS ps read, preserving non-ASCII profile paths", async () => {
     const marker = "m2-darwin-locale-marker";
-    const macProfile = join(profilesDir, "mac-locale-recovery");
+    const macProfile = join(profilesDir, "Café", "work");
     mkdirSync(macProfile, { recursive: true });
 
     const inheritedEnv: NodeJS.ProcessEnv = {
       PATH: "/usr/bin:/bin",
       LC_ALL: "ja_JP.UTF-8",
       LC_TIME: "ja_JP.UTF-8",
+      LC_CTYPE: "C",
       LANG: "ja_JP.UTF-8",
       TZ: "Asia/Tokyo",
     };
-    expect(darwinPsEnv(inheritedEnv)).toMatchObject({
+    const psEnv = darwinPsEnv(inheritedEnv);
+    expect(psEnv.LC_ALL).toBeUndefined();
+    expect(psEnv).toMatchObject({
       PATH: "/usr/bin:/bin",
-      LC_ALL: "C",
       LC_TIME: "C",
-      LANG: "C",
+      LC_CTYPE: "UTF-8",
       TZ: "UTC",
     });
 
     const canonicalBrokerTs = "Thu Dec 10 08:40:00 2026";
     const canonicalChromeTs = "Thu Dec 10 08:45:12 2026";
-    // Simulated Apple `ps` behavior: honors LC_ALL/LC_TIME/LANG/TZ from options.env,
-    // emitting a year-first localized timestamp if non-C locale or non-UTC TZ leaked through.
+    // Simulated Apple `ps` behavior:
+    // - `lstart` follows LC_ALL > LC_TIME > LANG and TZ; non-C locale emits year-first timestamp.
+    // - `args` follows LC_ALL > LC_CTYPE > LANG via vis(3); C ctype escapes non-ASCII UTF-8 bytes.
+    const effectiveTimeLocale = (env: NodeJS.ProcessEnv | undefined): string =>
+      env?.LC_ALL || env?.LC_TIME || env?.LANG || "C";
+    const effectiveCtypeLocale = (env: NodeJS.ProcessEnv | undefined): string =>
+      env?.LC_ALL || env?.LC_CTYPE || env?.LANG || "C";
     const formatAppleLstart = (
       canonical: string,
       env: NodeJS.ProcessEnv | undefined,
     ): string => {
-      if (
-        env?.LC_ALL === "C" &&
-        env?.LC_TIME === "C" &&
-        env?.LANG === "C" &&
-        env?.TZ === "UTC"
-      ) {
+      if (effectiveTimeLocale(env) === "C" && env?.TZ === "UTC") {
         return canonical;
       }
       return "2026 12月 10 17:45:12";
     };
+    const renderAppleArgs = (
+      raw: string,
+      env: NodeJS.ProcessEnv | undefined,
+    ): string => {
+      const ctype = effectiveCtypeLocale(env);
+      if (/utf-?8/i.test(ctype)) {
+        return raw;
+      }
+      // Escape non-ASCII bytes the way BSD vis(3) does under LC_CTYPE=C / LC_ALL=C.
+      return raw.replace(/[^\x20-\x7e]/g, (ch) =>
+        Array.from(Buffer.from(ch, "utf8"))
+          .map((b) => `\\M-${String.fromCharCode(b & 0x7f)}`)
+          .join(""),
+      );
+    };
 
     const observedEnvs: Array<NodeJS.ProcessEnv | undefined> = [];
     let chromeAlive = true;
+    const rawChromeArgs = `/Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new`;
     const darwinLocaleDeps = {
       platform: "darwin" as const,
       env: inheritedEnv,
@@ -1187,18 +1205,15 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
         observedEnvs.push(options?.env);
         const brokerTs = formatAppleLstart(canonicalBrokerTs, options?.env);
         const chromeTs = formatAppleLstart(canonicalChromeTs, options?.env);
+        const renderedArgs = renderAppleArgs(rawChromeArgs, options?.env);
         if (args.includes("-axo")) {
-          return chromeAlive
-            ? `  7101 ${chromeTs} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new`
-            : "";
+          return chromeAlive ? `  7101 ${chromeTs} ${renderedArgs}` : "";
         }
         if (args.includes("7100") && args.includes("lstart=")) {
           return `${brokerTs}\n`;
         }
         if (args.includes("7101") && args.includes("lstart=,args=")) {
-          return chromeAlive
-            ? `${chromeTs} /Applications/Google Chrome.app/Contents/MacOS/Google Chrome --user-data-dir=${macProfile} ${OPERATOR_BROWSER_MARKER_FLAG}${marker} --headless=new`
-            : "";
+          return chromeAlive ? `${chromeTs} ${renderedArgs}` : "";
         }
         return "";
       },
@@ -1217,7 +1232,8 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       start_time: `darwin:${canonicalBrokerTs}`,
     });
 
-    // 2. Survivor discovery & verification succeed under inherited non-default locale.
+    // 2. Non-ASCII profile path (`Café/work`) is preserved unescaped and matched during discovery & verification.
+    expect(processProfileState(7101, macProfile, darwinLocaleDeps)).toBe("matching");
     const found = findMarkedProfileProcesses(macProfile, marker, darwinLocaleDeps);
     expect(found).toHaveLength(1);
     expect(found[0]).toMatchObject({
@@ -1229,7 +1245,7 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       "matching",
     );
 
-    // 3. End-to-end crash recovery fences the survivor cleanly using the same non-default inherited locale.
+    // 3. End-to-end crash recovery fences the survivor on the non-ASCII path cleanly.
     writeFileSync(
       join(macProfile, PROFILE_BROKER_OWNER_FILE),
       JSON.stringify({
@@ -1254,10 +1270,10 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(fenced.fencedStaleMetadata).toBe(true);
     expect(observedEnvs.length).toBeGreaterThanOrEqual(4);
     for (const env of observedEnvs) {
+      expect(env?.LC_ALL).toBeUndefined();
       expect(env).toMatchObject({
-        LC_ALL: "C",
         LC_TIME: "C",
-        LANG: "C",
+        LC_CTYPE: "UTF-8",
         TZ: "UTC",
       });
     }
