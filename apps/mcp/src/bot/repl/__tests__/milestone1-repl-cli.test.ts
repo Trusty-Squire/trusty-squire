@@ -35,6 +35,7 @@ import {
   type ReplDriverBackend,
 } from "../../driver/types.js";
 import { createWireReplWorkerHost, type ReplVaultProvider, type ReplWorkerHost } from "../index.js";
+import { preparePrivateRunnableWorkerEntry } from "../worker-host.js";
 
 const SYNTHETIC_SECRET = "sk-live-super-secret-value-998877";
 const SYNTHETIC_PAN = "4111111111114242";
@@ -643,6 +644,19 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
         saved_at: new Date().toISOString(),
       }),
     );
+
+    const stagedDistEntry = preparePrivateRunnableWorkerEntry(
+      { path: join(MCP_PKG_ROOT, "dist", "bot", "repl", "worker-entry.js"), isTs: false },
+      "20.11.0",
+    );
+    try {
+      expect(stagedDistEntry.path.endsWith(".mjs")).toBe(true);
+      expect(stagedDistEntry.privateDir).toBeDefined();
+    } finally {
+      if (stagedDistEntry.privateDir !== undefined) {
+        rmSync(stagedDistEntry.privateDir, { recursive: true, force: true });
+      }
+    }
 
     const swallowedExec = await spawnCompiledCli(
       [

@@ -98,17 +98,32 @@ function resolveRawWorkerEntryPath(override?: string): { path: string; isTs: boo
 }
 
 /**
- * On Node < 22.6 when running directly from `.ts` source (Vitest/dev), transpile
- * `worker-entry.ts` into an exclusively created file (`flag: "wx"`, mode 0400)
- * inside a fresh private `0700` directory so shared `/tmp` paths are never trusted.
+ * Ensure the REPL worker entry always executes as an explicit ES module (`.mjs`)
+ * when parent `package.json` files are outside `--allow-fs-read` / `bwrap`:
+ * - Compiled `.js` entries (e.g. `dist/bot/repl/worker-entry.js`) are copied into
+ *   an exclusively created `.mjs` file (`flag: "wx"`, mode 0400) inside a fresh
+ *   private `0700` directory so Node 20 does not fall back to CommonJS.
+ * - On Node < 22.12 when running directly from `.ts` source (Vitest/dev),
+ *   transpile `worker-entry.ts` into that same private `.mjs` file.
  */
-function preparePrivateRunnableWorkerEntry(
+export function preparePrivateRunnableWorkerEntry(
   raw: { path: string; isTs: boolean },
   nodeVersion = process.versions.node,
 ): { path: string; isTs: boolean; privateDir?: string } {
-  if (!raw.isTs) return raw;
+  const writePrivateMjs = (content: string): { path: string; isTs: boolean; privateDir: string } => {
+    const privateDir = mkdtempSync(join(tmpdir(), "ts-repl-entry-"));
+    chmodSync(privateDir, 0o700);
+    const outPath = join(privateDir, "worker-entry.mjs");
+    writeFileSync(outPath, content, { flag: "wx", mode: 0o400 });
+    return { path: realpathSync(outPath), isTs: false, privateDir };
+  };
+
+  if (!raw.isTs) {
+    if (raw.path.endsWith(".mjs")) return raw;
+    return writePrivateMjs(readFileSync(raw.path, "utf8"));
+  }
   const { major, minor } = parseNodeVersion(nodeVersion);
-  if (major >= 24 || major === 23 || (major === 22 && minor >= 6)) {
+  if (major >= 24 || major === 23 || (major === 22 && minor >= 12)) {
     return raw;
   }
   const source = readFileSync(raw.path, "utf8");
@@ -128,11 +143,7 @@ function preparePrivateRunnableWorkerEntry(
     },
     fileName: raw.path,
   });
-  const privateDir = mkdtempSync(join(tmpdir(), "ts-repl-entry-"));
-  chmodSync(privateDir, 0o700);
-  const outPath = join(privateDir, "worker-entry.mjs");
-  writeFileSync(outPath, output.outputText, { flag: "wx", mode: 0o400 });
-  return { path: realpathSync(outPath), isTs: false, privateDir };
+  return writePrivateMjs(output.outputText);
 }
 
 export function buildWorkerArgs(
