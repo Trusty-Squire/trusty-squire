@@ -1101,28 +1101,41 @@ export class ReplWorkerHost {
   }
 }
 
+export interface WireReplWorkerHostOptions extends Omit<
+  ReplWorkerHostOptions,
+  "bridge" | "dispatchRpc"
+> {
+  /** Total deadline (ms) across wire abort + in-flight receipt collection on disconnect (default 2000ms). */
+  disconnectRecoveryTimeoutMs?: number;
+}
+
 /**
  * First-class helper connecting an OS-confined `ReplWorkerHost` directly to a
  * live `BrokerClient` over the broker's versioned `"rpc"` wire method.
  *
  * Tracks each in-flight worker call by its wire request ID (`repl:<sessionId>:<callId>`).
- * When the worker dies or times out, automatically sends wire `abort` frames to fence
- * every in-flight broker RPC and collects the broker's durable WAL `outcome_unknown`
- * receipts so the interrupted caller receives them directly.
+ * When the worker dies or times out, sends wire `abort` frames and collects every
+ * in-flight broker RPC receipt independently under ONE shared recovery deadline so
+ * a stalled abort acknowledgement or stalled sibling reply neither hangs the turn
+ * nor discards durable WAL receipts returned by other calls.
  */
 export function createWireReplWorkerHost(
   client: BrokerClient,
   sessionId: string,
-  options?: Omit<ReplWorkerHostOptions, "bridge" | "dispatchRpc">,
+  options?: WireReplWorkerHostOptions,
 ): ReplWorkerHost {
   const inFlightWireCalls = new Map<
     string,
     { wireRequestId: string; settledReply: Promise<BrokerRpcResponse | null> }
   >();
-  const callerOnDisconnect = options?.onDisconnect;
+  const {
+    disconnectRecoveryTimeoutMs = 2_000,
+    onDisconnect: callerOnDisconnect,
+    ...hostOptions
+  } = options ?? {};
 
   return new ReplWorkerHost({
-    ...options,
+    ...hostOptions,
     dispatchRpc: async (callId, method, params) => {
       const wireRequestId = `repl:${sessionId}:${callId}`;
       const rawPromise = client.call(
@@ -1151,29 +1164,44 @@ export function createWireReplWorkerHost(
     },
     onDisconnect: async (reason) => {
       const active = [...inFlightWireCalls.values()];
-      // Fence every in-flight broker RPC on the wire immediately so post-commit
-      // payment submits transition to durable WAL `outcome_unknown` and reply.
-      await Promise.all(active.map((entry) => client.abort(entry.wireRequestId)));
       const collected: BrokerCallReceipt[] = [];
+      const pushReceipt = (receipt: BrokerCallReceipt | undefined): void => {
+        if (receipt === undefined) return;
+        const dup = collected.some(
+          (existing) =>
+            existing.callId === receipt.callId ||
+            (receipt.approvalId !== undefined &&
+              existing.approvalId === receipt.approvalId &&
+              existing.status === receipt.status),
+        );
+        if (!dup) collected.push(receipt);
+      };
+
       if (active.length > 0) {
         let timer: ReturnType<typeof setTimeout> | null = null;
-        const replies = await Promise.race([
-          Promise.all(active.map((entry) => entry.settledReply)),
-          new Promise<Array<BrokerRpcResponse | null>>((resolve) => {
-            timer = setTimeout(() => resolve([]), 2_000);
-          }),
-        ]);
-        if (timer !== null) clearTimeout(timer);
-        for (const reply of replies) {
-          if (reply !== null && reply.receipt !== undefined) {
-            collected.push(reply.receipt);
+        const deadline = new Promise<void>((resolve) => {
+          timer = setTimeout(resolve, disconnectRecoveryTimeoutMs);
+        });
+
+        // Apply ONE shared deadline across abort + receipt collection, and retain
+        // each RPC's receipt immediately as it arrives regardless of sibling stalls.
+        const perCallRecovery = active.map(async (entry) => {
+          const abortAck = client.abort(entry.wireRequestId).catch(() => undefined);
+          const reply = await entry.settledReply;
+          if (reply !== null) {
+            pushReceipt(reply.receipt);
           }
-        }
+          await abortAck;
+        });
+
+        await Promise.race([Promise.allSettled(perCallRecovery).then(() => undefined), deadline]);
+        if (timer !== null) clearTimeout(timer);
       }
+
       if (callerOnDisconnect !== undefined) {
         const extra = await Promise.resolve(callerOnDisconnect(reason)).catch(() => undefined);
         if (Array.isArray(extra)) {
-          collected.push(...extra);
+          for (const receipt of extra) pushReceipt(receipt);
         }
       }
       return collected;

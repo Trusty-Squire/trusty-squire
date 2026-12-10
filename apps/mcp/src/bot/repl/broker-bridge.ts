@@ -1847,6 +1847,7 @@ export class ReplBrokerBridge {
                 callSignal.addEventListener("abort", onSubmitAbort, { once: true });
               });
 
+              let submitSettled = false;
               const submitPromise = (
                 this.driver.submitPayment !== undefined
                   ? this.driver.submitPayment(handle, pinnedSubmit, {
@@ -1854,15 +1855,19 @@ export class ReplBrokerBridge {
                       submitIntentId: parsed.submitIntentId,
                     })
                   : this.driver.click({ ...pinnedSubmit, method: "click" }, handle)
-              ).then(
-                () => undefined,
-                (err: unknown) => {
-                  if (callSignal.aborted || this.disconnectedApprovals.has(parsed.approvalId)) {
-                    return undefined;
-                  }
-                  throw err;
-                },
-              );
+              )
+                .then(
+                  () => undefined,
+                  (err: unknown) => {
+                    if (callSignal.aborted || this.disconnectedApprovals.has(parsed.approvalId)) {
+                      return undefined;
+                    }
+                    throw err;
+                  },
+                )
+                .finally(() => {
+                  submitSettled = true;
+                });
               // Prevent unhandled rejection if abort wins the race and submit fails later.
               void submitPromise.catch(() => undefined);
 
@@ -1870,6 +1875,15 @@ export class ReplBrokerBridge {
                 await Promise.race([submitPromise, abortWhileSubmitting]);
               } catch (submitError) {
                 this.inFlightApprovals.delete(parsed.approvalId);
+                if (!submitSettled) {
+                  // Keep the underlying browser submit fenced as an active mutation until it
+                  // settles so no second ceremony can start secret work while it is still running.
+                  this.authority.trackDetachedMutation(
+                    this.principal,
+                    this.sessionId,
+                    submitPromise,
+                  );
+                }
                 this.journal!.markWorkerDisconnected(
                   parsed.approvalId,
                   submitError instanceof Error ? submitError.message : "submit_interrupted",

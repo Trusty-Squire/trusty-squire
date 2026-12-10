@@ -210,6 +210,53 @@ export class BrokerAuthority {
     return live;
   }
 
+  /**
+   * Keep an already-dispatched browser mutation (such as an interrupted payment
+   * submit whose caller disconnected while the browser operation is still
+   * running) fenced as an active mutation until it settles.
+   * Subsequent ceremonies drain this promise before starting secret work (or
+   * fail closed on drain timeout), and serialized session mutations queue behind it.
+   */
+  trackDetachedMutation(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    operation: Promise<unknown>,
+  ): void {
+    let resolveSettled!: () => void;
+    const settled = new Promise<void>((r) => {
+      resolveSettled = r;
+    });
+    const entry: InFlightCommand = {
+      principal: { ...principal },
+      sessionId,
+      abort: new AbortController(),
+      isMutation: true,
+      settled,
+    };
+    this.inFlightCommands.add(entry);
+
+    const actor = this.actors.get(sessionId);
+    const done = operation.then(
+      () => undefined,
+      () => undefined,
+    );
+    if (actor !== undefined) {
+      actor.pending += 1;
+      actor.tail = actor.tail
+        .then(() => done)
+        .finally(() => {
+          this.inFlightCommands.delete(entry);
+          actor.pending = Math.max(0, actor.pending - 1);
+          resolveSettled();
+        });
+    } else {
+      void done.finally(() => {
+        this.inFlightCommands.delete(entry);
+        resolveSettled();
+      });
+    }
+  }
+
   /** Run a login/payment/OTP ceremony under an exclusive broker-wide lease.
    * Immediately fences and aborts ALL queued or in-flight non-ceremony commands
    * (including commands from the same client), then drains any already-dispatched

@@ -1092,12 +1092,20 @@ describe("Milestone 0 trust-contract harness", () => {
     );
 
     // Wire post-submit worker-death crash & retry via `createWireReplWorkerHost` (NO custom onDisconnect!):
-    // When the worker dies while `vault.pay` is in-flight over the Unix socket, the wire helper cancels
-    // that exact tracked wire request ID and returns the durable WAL `outcome_unknown` receipt directly!
+    // Hold the underlying browser submit open across the crash:
+    // 1. The interrupted caller receives the durable WAL `outcome_unknown` receipt PROMPTLY while the
+    //    browser submit is still running.
+    // 2. While the interrupted submit remains unsettled, NO second ceremony can start secret work!
+    // 3. Once the held submit settles, subsequent ceremonies proceed cleanly and retries still submit 0 times.
+    let releaseHeldSubmit!: () => void;
+    const heldSubmitGate = new Promise<void>((r) => {
+      releaseHeldSubmit = r;
+    });
+    let heldSubmitSettledAt = 0;
     driver.onSubmitDispatched = async () => {
       host.killWorker("SIGKILL");
-      // Hold submit open slightly to mirror an in-flight browser/network submit while worker dies.
-      await new Promise((r) => setTimeout(r, 250));
+      await heldSubmitGate;
+      heldSubmitSettledAt = performance.now();
     };
     const wireCrashTurn = await host.eval(`
       const p = await browser.currentPage();
@@ -1144,6 +1152,8 @@ describe("Milestone 0 trust-contract harness", () => {
       });
     `);
     driver.onSubmitDispatched = undefined;
+    // Prompt return while the browser submit is STILL held open!
+    expect(heldSubmitSettledAt).toBe(0);
     expect(wireCrashTurn.ok).toBe(false);
     expect(wireCrashTurn.error?.code).toBe("outcome_unknown");
     expect(
@@ -1158,6 +1168,51 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(operator.authority.ceremonyJournal?.getApproval("appr_wire_crash_1")?.status).toBe(
       "outcome_unknown",
     );
+
+    // While the interrupted browser submit is STILL open, a second ceremony CANNOT start secret work:
+    // (a) Short drain timeout fails closed with `ceremony_drain_timeout` and 0 secret work.
+    let blockedCeremonyRan = false;
+    await expect(
+      operator.authority.runExclusiveCeremony(
+        {
+          principal: clientPrincipal,
+          sessionId,
+          contextId: driver.contextId,
+          pageId: driver.pageId,
+          docGen: driver.docGen,
+          kind: "login",
+        },
+        async () => {
+          blockedCeremonyRan = true;
+        },
+        { mutationDrainTimeoutMs: 70 },
+      ),
+    ).rejects.toThrow(/did not settle/);
+    expect(blockedCeremonyRan).toBe(false);
+
+    // (b) A live second ceremony (`vault.login` over RPC) waits until the held submit settles!
+    const fillsBeforeSecondCeremony = driver.fills.length;
+    let secondCeremonyStartedAt = 0;
+    const secondCeremonyPromise = operator.authority.runExclusiveCeremony(
+      {
+        principal: clientPrincipal,
+        sessionId,
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        kind: "login",
+      },
+      async () => {
+        secondCeremonyStartedAt = performance.now();
+      },
+    );
+    await new Promise((r) => setTimeout(r, 60));
+    expect(secondCeremonyStartedAt).toBe(0);
+    expect(driver.fills).toHaveLength(fillsBeforeSecondCeremony);
+    releaseHeldSubmit();
+    await secondCeremonyPromise;
+    expect(heldSubmitSettledAt).toBeGreaterThan(0);
+    expect(secondCeremonyStartedAt).toBeGreaterThanOrEqual(heldSubmitSettledAt);
 
     // Respawned wire worker retries the interrupted payment -> still `outcome_unknown` and ZERO duplicate submit!
     const wireRetryTurn = await host.eval(`
@@ -1209,6 +1264,117 @@ describe("Milestone 0 trust-contract harness", () => {
       },
     });
     expect(driver.submits.filter((s) => s.approvalId === "appr_wire_crash_1")).toHaveLength(1);
+
+    // Wire disconnect recovery edge cases (single shared deadline + independent receipt retention):
+    // (a) Stalled `abort` acknowledgement MUST NOT hang the interrupted turn after its wall timer clears!
+    const stalledAbortClient = {
+      call: async () => await new Promise(() => {}),
+      abort: async () => await new Promise(() => {}),
+    } as unknown as BrokerClient;
+    const stalledAbortHost = createWireReplWorkerHost(stalledAbortClient, "sess_stalled_abort", {
+      disconnectRecoveryTimeoutMs: 120,
+    });
+    openHosts.push(stalledAbortHost);
+    const stalledAbortStart = performance.now();
+    const stalledAbortTurn = await stalledAbortHost.eval(`await browser.pages();`, {
+      wallTimeoutMs: 100,
+    });
+    const stalledAbortElapsed = performance.now() - stalledAbortStart;
+    expect(stalledAbortTurn.ok).toBe(false);
+    expect(stalledAbortTurn.error?.code).toBe("turn_timeout");
+    expect(stalledAbortElapsed).toBeLessThan(2_000);
+
+    // (b) When ONE sibling RPC reply stalls forever during disconnect recovery, durable WAL receipts
+    //     returned by OTHER calls MUST still be preserved!
+    let resolveFastPay!: (reply: unknown) => void;
+    let bothInFlight!: () => void;
+    const bothInFlightPromise = new Promise<void>((r) => {
+      bothInFlight = r;
+    });
+    let seenCalls = 0;
+    let fastPayCallId = "";
+    const partialStallClient = {
+      call: async (_method: string, params: Record<string, unknown>, id: string) => {
+        seenCalls += 1;
+        if (seenCalls === 2) bothInFlight();
+        if (params.method === "vault.pay") {
+          fastPayCallId = id;
+          return await new Promise((resolve) => {
+            resolveFastPay = resolve;
+          });
+        }
+        // Sibling RPC stalls forever!
+        return await new Promise(() => {});
+      },
+      abort: async (requestId: string) => {
+        if (requestId === fastPayCallId) {
+          resolveFastPay({
+            rpcVersion: 1,
+            ok: false,
+            error: { code: "outcome_unknown", message: "Interrupted after WAL commit" },
+            receipt: {
+              version: 1,
+              callId: requestId,
+              method: "vault.pay",
+              status: "outcome_unknown",
+              code: "outcome_unknown",
+              message: "Interrupted after WAL commit",
+              principal: clientPrincipal,
+              approvalId: "appr_sibling_stall_1",
+              submitIntentId: "intent_sibling_stall_1",
+              dispatchCount: 1,
+              reconciliationRequired: true,
+              startedAt: Date.now(),
+              finishedAt: Date.now(),
+            },
+          });
+          return;
+        }
+        // Sibling abort acknowledgement ALSO stalls forever!
+        await new Promise(() => {});
+      },
+    } as unknown as BrokerClient;
+    const partialStallHost = createWireReplWorkerHost(partialStallClient, "sess_partial_stall", {
+      disconnectRecoveryTimeoutMs: 120,
+    });
+    openHosts.push(partialStallHost);
+    const partialStallEval = partialStallHost.eval(`
+      await Promise.all([
+        page.evaluate("stalled"),
+        vault.pay({
+          approvalId: "appr_sibling_stall_1",
+          cardId: "card_visa_4242",
+          submitIntentId: "intent_sibling_stall_1",
+          contextId: "ctx_1",
+          pageId: "pg_1",
+          docGen: 1,
+          topOrigin: ${JSON.stringify(MERCHANT_ORIGIN)},
+          recipientFrameOrigin: ${JSON.stringify(PCI_ORIGIN)},
+          frameId: "frame_pci",
+          framePath: "iframe[name=pci-card]",
+          frameDocGen: 1,
+          fields: {
+            panTarget: { kind: "frame", frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameDocGen: 1 }, selector: "#pan" },
+            cvvTarget: { kind: "frame", frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameDocGen: 1 }, selector: "#cvv" },
+            submitTarget: { kind: "frame", frame: { frameId: "frame_pci", framePath: "iframe[name=pci-card]", frameOrigin: ${JSON.stringify(PCI_ORIGIN)}, frameDocGen: 1 }, selector: "#pay" },
+          },
+        }),
+      ]);
+    `);
+    await bothInFlightPromise;
+    partialStallHost.killWorker("SIGKILL");
+    const partialStallTurn = await partialStallEval;
+    expect(partialStallTurn.ok).toBe(false);
+    expect(partialStallTurn.error?.code).toBe("outcome_unknown");
+    expect(
+      partialStallTurn.receipts.some(
+        (r) =>
+          r.approvalId === "appr_sibling_stall_1" &&
+          r.status === "outcome_unknown" &&
+          r.reconciliationRequired === true &&
+          r.dispatchCount === 1,
+      ),
+    ).toBe(true);
 
     // Verify request cancellation propagates through OperatorBroker.rpc() and halts BEFORE browser writes!
     let resolveLookupGate!: () => void;

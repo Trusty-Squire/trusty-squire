@@ -36,5 +36,6 @@ export {
   parsePsCpuTimeMs,
   type OsSandboxKind,
   type ReplWorkerHostOptions,
+  type WireReplWorkerHostOptions,
   type WorkerIsolationInfo,
 } from "./worker-host.js";
