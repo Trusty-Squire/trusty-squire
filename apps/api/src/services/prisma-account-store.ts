@@ -74,7 +74,7 @@ export class PrismaAccountStore implements AccountStore {
     });
   }
 
-  async setTelegramChatId(accountId: string, chatId: string): Promise<void> {
+  async setTelegramChatId(accountId: string, chatId: string | null): Promise<void> {
     await this.prisma.account.update({
       where: { id: accountId },
       data: { telegram_chat_id: chatId },

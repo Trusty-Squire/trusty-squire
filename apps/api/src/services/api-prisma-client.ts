@@ -565,7 +565,11 @@ export interface ApiPrismaClient {
       create: Record<string, unknown>;
       update: Record<string, unknown>;
     }): Promise<VouchflowDeviceRow>;
-    findMany(args: { where: Record<string, unknown> }): Promise<VouchflowDeviceRow[]>;
+    findMany(args: {
+      where: Record<string, unknown>;
+      orderBy?: Record<string, unknown> | Array<Record<string, unknown>>;
+    }): Promise<VouchflowDeviceRow[]>;
+    deleteMany(args: { where: Record<string, unknown> }): Promise<{ count: number }>;
   };
   sealedApprovalClaim: {
     createMany(args: {

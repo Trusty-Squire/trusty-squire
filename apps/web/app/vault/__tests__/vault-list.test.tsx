@@ -873,7 +873,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(api.apiPost).not.toHaveBeenCalled();
   });
 
-  it("keeps out-of-scope routes (/agents, /vault/card) on the original shell and provides mobile Sign out on /vault", async () => {
+  it("keeps out-of-scope routes (/agents, /billing) on the original shell and provides mobile Sign out on /vault", async () => {
     mockLists([FULL_CARD]);
     nav.pathname = "/agents";
     const { container, unmount } = render(

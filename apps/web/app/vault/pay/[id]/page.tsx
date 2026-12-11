@@ -24,6 +24,7 @@ import {
   isFramePasskeyFailure,
   passkeysAllowedHere,
 } from "../../../lib/approval-embed";
+import styles from "../../../daylight.module.css";
 
 interface CeremonyCard {
   blob: string;
@@ -402,47 +403,57 @@ export default function PaymentApprovalPage() {
       approvalId={id}
       status={pageStatus === undefined ? null : hostStatus("payment", pageStatus)}
     >
-      <div className="app-head">
-        <div>
-          <h1 className="app-title">{needsCard ? "Add a card to pay" : "Approve payment"}</h1>
-          <p className="app-sub">
-            {needsCard
-              ? "Sign in to add a payment card, then confirm with your passkey."
-              : "Use your passkey to privately review this payment request."}
-          </p>
-        </div>
+      <div className={styles.approvalHead}>
+        <h1 className={styles.approvalTitle}>{needsCard ? "Add a card to pay" : "Approve payment"}</h1>
+        <p className={styles.approvalSub}>
+          {needsCard
+            ? "Sign in to add a payment card, then confirm with your passkey."
+            : "Use your passkey to privately review this payment request."}
+        </p>
       </div>
 
       {error === WRONG_ACCOUNT_DEVICE_MESSAGE ? (
         <WrongAccountNotice approvalPath={`/vault/pay/${encodeURIComponent(id)}`} />
       ) : error !== null ? (
-        <div className="app-banner err">{error}</div>
+        <div className={`app-banner err ${styles.banner} ${styles.bannerErr}`} role="alert">
+          {error}
+        </div>
       ) : null}
-      {ceremony === null && error === null && <p className="app-sub">Loading…</p>}
-      {submitted && <div className="app-banner ok">Approval sent — operator verifying.</div>}
+      {ceremony === null && error === null && <p className={styles.approvalSub}>Loading…</p>}
+      {submitted && (
+        <div className={`${styles.banner} ${styles.bannerOk}`} role="status">
+          Approval sent — operator verifying.
+        </div>
+      )}
       {ceremony !== null && currentStatus !== "pending" && (
-        <div className={`app-banner ${currentStatus === "approved" ? "ok" : ""}`}>
+        <div
+          className={`${styles.banner}${currentStatus === "approved" ? ` ${styles.bannerOk}` : ""}`}
+        >
           {terminalMessage}
         </div>
       )}
 
       {!submitted && needsCard && (
-        <section aria-labelledby="add-card-heading">
-          <h2 className="sect-label" id="add-card-heading">
+        <section className={styles.approvalCard} aria-labelledby="add-card-heading">
+          <h2 className={styles.sectionHeading} id="add-card-heading">
             Card
           </h2>
           {binding ? (
-            <p className="app-sub">Attaching card…</p>
+            <p className={styles.approvalSub}>Attaching card…</p>
           ) : savedCardId !== null ? (
             <div>
-              <p className="app-sub">Your card is saved, but it still needs to be attached.</p>
-              <button
-                className="btn-primary"
-                type="button"
-                onClick={() => void bindCard(savedCardId)}
-              >
-                Retry attaching card
-              </button>
+              <p className={styles.approvalSub}>
+                Your card is saved, but it still needs to be attached.
+              </p>
+              <div className={styles.actions}>
+                <button
+                  className={`${styles.btn} ${styles.btnPay}`}
+                  type="button"
+                  onClick={() => void bindCard(savedCardId)}
+                >
+                  Retry attaching card
+                </button>
+              </div>
             </div>
           ) : (
             <CardEntry
@@ -453,59 +464,54 @@ export default function PaymentApprovalPage() {
       )}
 
       {!submitted && approval?.status === "pending" && (
-        <section className="app-card" aria-labelledby="payment-merchant">
-          <h2 className="app-title" id="payment-merchant" style={{ fontSize: "18px" }}>
-            {approval.merchant}
-          </h2>
-          <p className="app-sub" style={{ marginTop: "12px" }}>
-            Paying at{" "}
-            <span className="mono" style={{ overflowWrap: "anywhere" }}>
-              {approval.checkout_origin}
-            </span>
+        <section className={styles.approvalCard} aria-labelledby="payment-merchant">
+          <div className={styles.approvalCardHead}>
+            <h2 className={styles.approvalTarget} id="payment-merchant">
+              {approval.merchant}
+            </h2>
+            <span className={`${styles.tag} ${styles.tagPay}`}>Payment</span>
+          </div>
+          <p className={styles.approvalMetaLine}>
+            Paying at <span className={styles.codeInline}>{approval.checkout_origin}</span>
           </p>
-          <dl className="app-sub" style={{ margin: "16px 0 0" }}>
+          <dl className={styles.kvList}>
             {[
               ["Item", approval.item || "—"],
               ["Requested by", approval.agent],
               ["Reason", approval.reason || "—"],
             ].map(([label, value]) => (
-              <div
-                key={label}
-                style={{
-                  display: "grid",
-                  gridTemplateColumns: "max-content minmax(0, 1fr)",
-                  gap: "8px",
-                  marginTop: "8px",
-                }}
-              >
-                <dt>{label}</dt>
-                <dd className="mono" style={{ margin: 0, overflowWrap: "anywhere" }}>
-                  {value}
-                </dd>
+              <div key={label} className={styles.kvRow}>
+                <dt className={styles.kvKey}>{label}</dt>
+                <dd className={styles.kvVal}>{value}</dd>
               </div>
             ))}
           </dl>
-          <p className="pay-anchor">
-            Pay with <span className="mono">{cardLine}</span> · {amountLabel} to {approval.merchant}
+          <p className={styles.payAnchor}>
+            Pay with <span className={styles.payAnchorStrong}>{cardLine}</span> · {amountLabel} to{" "}
+            {approval.merchant}
           </p>
           {!needsCard && jitReviewBlocked && (
-            <div className="app-banner err">
+            <div className={`app-banner err ${styles.banner} ${styles.bannerErr}`} role="alert">
               {jitBindingMismatch
                 ? "This payment was attached to a different card than the one you added."
                 : (cardMetadataError ?? "We couldn't load the saved card for this payment.")}
               {!jitBindingMismatch && (
-                <button className="linkbtn" type="button" onClick={() => void refreshCeremony()}>
+                <button
+                  className={`linkbtn ${styles.bannerInlineAction}`}
+                  type="button"
+                  onClick={() => void refreshCeremony()}
+                >
                   Retry
                 </button>
               )}
             </div>
           )}
-          <div className="approval-actions">
+          <div className={styles.actions}>
             {needsCard || jitReviewBlocked ? null : needsPasskeySetup ? (
               <PasskeySetup onSetup={setUpPasskey} busy={busy} cardName={cardLine} />
             ) : (
               <button
-                className="btn-primary"
+                className={`${styles.btn} ${styles.btnPay}`}
                 type="button"
                 onClick={() => void prepareApproval()}
                 disabled={busy}
@@ -514,7 +520,7 @@ export default function PaymentApprovalPage() {
               </button>
             )}
             <button
-              className="btn-secondary"
+              className={`${styles.btn} ${styles.btnDangerOutline}`}
               type="button"
               onClick={() => void denyApproval()}
               disabled={busy}

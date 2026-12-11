@@ -48,8 +48,9 @@ export interface AccountStore {
   findAccountByStripeCustomerId(customerId: string): Promise<AccountRecord | null>;
   setSubscription(accountId: string, patch: SubscriptionPatch): Promise<void>;
   // Telegram linking — the webhook sets this once the /start deep link
-  // is consumed. Idempotent: setting the same id again is a no-op re-set.
-  setTelegramChatId(accountId: string, chatId: string): Promise<void>;
+  // is consumed; DELETE /v1/telegram/link clears it back to null.
+  // Idempotent: setting the same value (including null) is a no-op re-set.
+  setTelegramChatId(accountId: string, chatId: string | null): Promise<void>;
   // Irreversibly delete the account identity. In Postgres this cascades to
   // OAuth identities and web/agent sessions (FK onDelete: Cascade).
   // Idempotent — deleting a missing account is a no-op.
@@ -113,7 +114,7 @@ export class InMemoryAccountStore implements AccountStore {
     if (patch.cancel_at !== undefined) acc.cancel_at = patch.cancel_at;
   }
 
-  async setTelegramChatId(accountId: string, chatId: string): Promise<void> {
+  async setTelegramChatId(accountId: string, chatId: string | null): Promise<void> {
     const acc = this.accounts.get(accountId);
     if (acc === undefined) return;
     acc.telegram_chat_id = chatId;

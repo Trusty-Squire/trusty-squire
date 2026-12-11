@@ -22,6 +22,7 @@ import {
   passkeysAllowedHere,
 } from "../../../lib/approval-embed";
 import { consequenceLine, revealQuestion } from "./copy";
+import styles from "../../../daylight.module.css";
 
 interface FetchCeremony {
   approval_id: string;
@@ -204,48 +205,56 @@ export default function CredentialFetchApprovalPage() {
       status={ceremony === null ? null : hostStatus("credential_fetch", ceremony.status)}
     >
       {pending && question !== null && (
-        <div className="app-head">
-          <div>
-            <h1 className="app-title approval-question" id="credential-target">
-              {question}
-            </h1>
-          </div>
+        <div className={styles.approvalHead}>
+          <h1
+            className={`${styles.approvalTitle} ${styles.approvalQuestion}`}
+            id="credential-target"
+          >
+            {question}
+          </h1>
         </div>
       )}
 
       {error === WRONG_ACCOUNT_DEVICE_MESSAGE ? (
         <WrongAccountNotice approvalPath={`/vault/fetch/${encodeURIComponent(id)}`} />
       ) : error !== null ? (
-        <div className="app-banner err">{error}</div>
+        <div className={`app-banner err ${styles.banner} ${styles.bannerErr}`} role="alert">
+          {error}
+        </div>
       ) : null}
-      {ceremony === null && error === null && <p className="app-sub">Loading…</p>}
+      {ceremony === null && error === null && <p className={styles.approvalSub}>Loading…</p>}
       {terminal !== null && (
-        <h1 className={`app-banner ${ceremony?.status === "approved" ? "ok" : ""}`}>{terminal}</h1>
+        <h1
+          className={`${styles.banner} ${styles.bannerHeading}${ceremony?.status === "approved" ? ` ${styles.bannerOk}` : ""}`}
+        >
+          {terminal}
+        </h1>
       )}
 
       {pending && ceremony !== null && (
-        <section className="app-card" aria-labelledby="credential-target">
-          <p className="app-sub" style={{ marginTop: 0, overflowWrap: "anywhere" }}>
-            Requested by {ceremony.agent}
-          </p>
+        <section className={styles.approvalCard} aria-labelledby="credential-target">
+          <div className={styles.approvalCardHead}>
+            <p className={styles.approvalMetaLine}>Requested by {ceremony.agent}</p>
+            <span className={`${styles.tag} ${styles.tagAuth}`}>Credential reveal</span>
+          </div>
           {ceremony.reason !== null && (
-            <dl className="app-sub" style={{ margin: "var(--s-3) 0 0" }}>
-              <dt>Reason given</dt>
-              <dd className="mono" style={{ margin: "var(--s-2) 0 0", overflowWrap: "anywhere" }}>
-                “{ceremony.reason}”
-              </dd>
+            <dl className={styles.reasonBox}>
+              <dt className={styles.reasonLabel}>Reason given</dt>
+              <dd className={styles.reasonText}>“{ceremony.reason}”</dd>
             </dl>
           )}
-          <p className="app-sub" style={{ marginTop: "var(--s-3)" }}>
+          <p className={styles.consequenceText}>
             {consequenceLine(ceremony.expires_at, Date.now(), releasedFieldCount)}
           </p>
 
           {needsPasskeySetup ? (
-            <PasskeySetup onSetup={setUpPasskey} busy={busy} />
+            <div className={styles.actions}>
+              <PasskeySetup onSetup={setUpPasskey} busy={busy} />
+            </div>
           ) : (
-            <div className="approval-actions">
+            <div className={styles.actions}>
               <button
-                className="btn-primary"
+                className={`btn-primary ${styles.btn} ${styles.btnAuth}`}
                 type="button"
                 onClick={() => void approve()}
                 disabled={busy}
@@ -253,7 +262,7 @@ export default function CredentialFetchApprovalPage() {
                 {busy ? "Approving…" : "Approve reveal"}
               </button>
               <button
-                className="btn-deny"
+                className={`btn-deny ${styles.btn} ${styles.btnDangerOutline}`}
                 type="button"
                 onClick={() => void deny()}
                 disabled={busy}

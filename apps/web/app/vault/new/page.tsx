@@ -1,5 +1,6 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
@@ -7,6 +8,7 @@ import { CardEntry } from "../../components/CardEntry";
 import { CredentialFields, type FieldsResult } from "../../components/CredentialFields";
 import { deriveLoginTarget, parseHostList } from "../../lib/hosts";
 import { ApiError, apiPost } from "../../lib/api";
+import styles from "../console.module.css";
 
 type Kind = "api_key" | "login" | "card";
 
@@ -97,16 +99,21 @@ export default function NewCredentialPage() {
 
   return (
     <AppShell>
-      <div className="app-head">
+      <div className={styles.pageHead}>
         <div>
-          <h1 className="app-title">New credential</h1>
-          <p className="app-sub">
+          <h1 className={styles.pageTitle}>New credential</h1>
+          <p className={styles.pageSub}>
             {kind === "login"
               ? "Encrypted; filled into sign-in pages for you, never shown to an agent."
               : kind === "card"
                 ? "Save a card so your agents can pay on your behalf."
                 : "Encrypted, used only via the proxy, never shown to an agent."}
           </p>
+        </div>
+        <div className={styles.headActions}>
+          <Link className={`${styles.btn} ${styles.btnSm}`} href="/vault">
+            Back to Vault
+          </Link>
         </div>
       </div>
 

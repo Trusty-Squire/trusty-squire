@@ -9,6 +9,7 @@
 // In-memory for tests/local dev; Postgres-backed when AUTH_DATABASE_URL is
 // set. Same interface+both-impls-in-one-file shape as oauth-identity-store.
 
+import { createHash } from "node:crypto";
 import type { ApiPrismaClient } from "./api-prisma-client.js";
 
 export interface VouchflowDeviceRecord {
@@ -16,6 +17,23 @@ export interface VouchflowDeviceRecord {
   account_id: string;
   first_seen_at: Date;
   last_seen_at: Date;
+}
+
+export type RemoveVouchflowDeviceResult = "removed" | "not_found" | "last_device";
+
+/** Deterministic hex digest exposed to the web console in place of raw signing tokens. */
+export function hashVouchflowDeviceToken(deviceToken: string): string {
+  return createHash("sha256").update(deviceToken, "utf8").digest("hex");
+}
+
+function sortRecords(records: VouchflowDeviceRecord[]): VouchflowDeviceRecord[] {
+  return [...records].sort((a, b) => {
+    const lastDiff = b.last_seen_at.getTime() - a.last_seen_at.getTime();
+    if (lastDiff !== 0) return lastDiff;
+    const firstDiff = b.first_seen_at.getTime() - a.first_seen_at.getTime();
+    if (firstDiff !== 0) return firstDiff;
+    return a.device_token.localeCompare(b.device_token);
+  });
 }
 
 export interface VouchflowDeviceStore {
@@ -26,6 +44,10 @@ export interface VouchflowDeviceStore {
   // which would refuse that account's next approval for no reason a human did.
   register(accountId: string, deviceToken: string, now: Date): Promise<void>;
   listTokensByAccount(accountId: string): Promise<string[]>;
+  listRecordsByAccount(accountId: string): Promise<VouchflowDeviceRecord[]>;
+  // Atomically remove the account's matching device if and only if at least one
+  // other device remains enrolled for that account.
+  removeIfNotLast(accountId: string, deviceIdHash: string): Promise<RemoveVouchflowDeviceResult>;
 }
 
 export class InMemoryVouchflowDeviceStore implements VouchflowDeviceStore {
@@ -53,6 +75,25 @@ export class InMemoryVouchflowDeviceStore implements VouchflowDeviceStore {
       .filter((row) => row.account_id === accountId)
       .map((row) => row.device_token);
   }
+
+  async listRecordsByAccount(accountId: string): Promise<VouchflowDeviceRecord[]> {
+    const owned = [...this.rows.values()]
+      .filter((row) => row.account_id === accountId)
+      .map((row) => ({ ...row }));
+    return sortRecords(owned);
+  }
+
+  async removeIfNotLast(
+    accountId: string,
+    deviceIdHash: string,
+  ): Promise<RemoveVouchflowDeviceResult> {
+    const owned = [...this.rows.values()].filter((row) => row.account_id === accountId);
+    const target = owned.find((row) => hashVouchflowDeviceToken(row.device_token) === deviceIdHash);
+    if (target === undefined) return "not_found";
+    if (owned.length <= 1) return "last_device";
+    this.rows.delete(`${accountId}:${target.device_token}`);
+    return "removed";
+  }
 }
 
 export class PrismaVouchflowDeviceStore implements VouchflowDeviceStore {
@@ -76,5 +117,38 @@ export class PrismaVouchflowDeviceStore implements VouchflowDeviceStore {
       where: { account_id: accountId },
     });
     return rows.map((row) => row.device_token);
+  }
+
+  async listRecordsByAccount(accountId: string): Promise<VouchflowDeviceRecord[]> {
+    const rows = await this.prisma.vouchflowDevice.findMany({
+      where: { account_id: accountId },
+      orderBy: [{ last_seen_at: "desc" }, { first_seen_at: "desc" }],
+    });
+    return sortRecords(rows);
+  }
+
+  async removeIfNotLast(
+    accountId: string,
+    deviceIdHash: string,
+  ): Promise<RemoveVouchflowDeviceResult> {
+    return this.prisma.$transaction(async (tx) => {
+      // Lock all device rows belonging to this account so concurrent DELETE
+      // requests serialize and cannot race an account down to zero devices.
+      const rows = await tx.$queryRaw<VouchflowDeviceRecord[]>`
+        SELECT device_token, account_id, first_seen_at, last_seen_at
+        FROM vouchflow_devices
+        WHERE account_id = ${accountId}
+        FOR UPDATE
+      `;
+      const target = rows.find(
+        (row) => hashVouchflowDeviceToken(row.device_token) === deviceIdHash,
+      );
+      if (target === undefined) return "not_found";
+      if (rows.length <= 1) return "last_device";
+      await tx.vouchflowDevice.deleteMany({
+        where: { account_id: accountId, device_token: target.device_token },
+      });
+      return "removed";
+    });
   }
 }

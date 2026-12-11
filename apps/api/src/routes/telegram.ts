@@ -1,8 +1,9 @@
 // Telegram account linking + the bot webhook.
 //
-//   POST /v1/telegram/link     (web)    mint a one-time /start deep link
-//   GET  /v1/telegram/status   (any)    { connected }
-//   POST /v1/telegram/webhook  (public) Telegram's Bot API callback
+//   POST   /v1/telegram/link     (web)    mint a one-time /start deep link
+//   DELETE /v1/telegram/link     (web)    unlink Telegram chat id (idempotent)
+//   GET    /v1/telegram/status   (any)    { connected }
+//   POST   /v1/telegram/webhook  (public) Telegram's Bot API callback
 //
 // The webhook is public — Telegram, not our auth, calls it — so it's
 // trusted only via the `x-telegram-bot-api-secret-token` header Telegram
@@ -30,6 +31,13 @@ export const registerTelegramRoute: FastifyPluginAsync<{
     await opts.deps.telegramLinkTokenStore.create(auth.account_id, token, expiresAt);
     const username = process.env.TELEGRAM_BOT_USERNAME ?? "trusty_squire_bot";
     return reply.code(201).send({ url: `https://t.me/${username}?start=${token}` });
+  });
+
+  fastify.delete("/v1/telegram/link", { preHandler: opts.requireWeb }, async (req, reply) => {
+    const auth = req.auth!;
+    if (auth.kind !== "web") return;
+    await opts.deps.accountStore.setTelegramChatId(auth.account_id, null);
+    return reply.code(204).send();
   });
 
   fastify.get("/v1/telegram/status", { preHandler: opts.requireAny }, async (req, reply) => {

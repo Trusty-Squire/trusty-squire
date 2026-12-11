@@ -14,6 +14,7 @@ import { isUnlinkedSigningDevice, WRONG_ACCOUNT_DEVICE_MESSAGE } from "../../../
 import { getVouchflow } from "../../../lib/vouchflow";
 import { hostStatus, isFramePasskeyFailure, passkeysAllowedHere } from "../../../lib/approval-embed";
 import { CARD_TRUST_COPY, cardLast4, detectCardBrand } from "../../../lib/wallet";
+import styles from "../../../daylight.module.css";
 
 // edit_payment_card's human half. The ceremony endpoint hands this page the
 // card's sealed blob; the card is decrypted HERE (passkey PRF), edited HERE,
@@ -485,53 +486,62 @@ export default function CardMutationApprovalPage() {
       approvalId={id}
       status={ceremony === null ? null : hostStatus("card_mutation", ceremony.status)}
     >
-      <div className="app-head">
-        <div>
-          <h1 className="app-title">{isDelete ? "Approve card deletion" : "Edit saved card"}</h1>
-          <p className="app-sub">
-            {isDelete
-              ? "Review the card below, then confirm with your passkey to permanently remove it from your vault. Your card details are never decrypted."
-              : "The card opens here in your browser, decrypted with your passkey. Edit the fields and confirm — your card details are re-encrypted locally and our servers never see them."}
-          </p>
-        </div>
+      <div className={styles.approvalHead}>
+        <h1 className={styles.approvalTitle}>
+          {isDelete ? "Approve card deletion" : "Edit saved card"}
+        </h1>
+        <p className={styles.approvalSub}>
+          {isDelete
+            ? "Review the card below, then confirm with your passkey to permanently remove it from your vault. Your card details are never decrypted."
+            : "The card opens here in your browser, decrypted with your passkey. Edit the fields and confirm — your card details are re-encrypted locally and our servers never see them."}
+        </p>
       </div>
 
       {error === WRONG_ACCOUNT_DEVICE_MESSAGE ? (
         <WrongAccountNotice approvalPath={`/vault/mutate-card/${encodeURIComponent(id)}`} />
       ) : error !== null ? (
-        <div className="app-banner err">{error}</div>
+        <div className={`${styles.banner} ${styles.bannerErr}`} role="alert">
+          {error}
+        </div>
       ) : null}
-      {ceremony === null && error === null && <p className="app-sub">Loading…</p>}
+      {ceremony === null && error === null && <p className={styles.approvalSub}>Loading…</p>}
       {terminal !== null && (
-        <div className={`app-banner ${ceremony?.status === "approved" ? "ok" : ""}`}>
+        <div
+          className={`${styles.banner}${ceremony?.status === "approved" ? ` ${styles.bannerOk}` : ""}`}
+        >
           {terminal}
         </div>
       )}
 
       {ceremony !== null && (
-        <section className="app-card" aria-labelledby="card-target">
-          <h2 className="app-title" id="card-target" style={{ fontSize: "var(--t-lg)" }}>
-            {ceremony.card.label}
-          </h2>
-          <p className="mono app-sub" style={{ marginTop: "var(--s-3)" }}>
+        <section className={styles.approvalCard} aria-labelledby="card-target">
+          <div className={styles.approvalCardHead}>
+            <h2 className={styles.approvalTarget} id="card-target">
+              {ceremony.card.label}
+            </h2>
+            <span className={`${styles.tag} ${isDelete ? styles.tagDanger : styles.tagPay}`}>
+              {isDelete ? "Delete card" : "Payment card"}
+            </span>
+          </div>
+          <p className={`${styles.approvalMetaLine} ${styles.mono}`}>
             {mask}
             {ceremony.card.brand !== null ? ` · ${ceremony.card.brand}` : ""}
           </p>
 
           {isDelete && (
-            <div className="app-banner err" style={{ marginTop: "var(--s-6)" }}>
+            <div className={`${styles.banner} ${styles.bannerErr}`}>
               This permanently removes this payment card from your vault. The card number is never
               decrypted or shown.
             </div>
           )}
 
           {ceremony.status === "pending" && decrypted === null && (
-            <div className="approval-actions">
+            <div className={styles.actions}>
               {needsPasskeySetup ? (
                 <PasskeySetup onSetup={setUpPasskey} busy={busy} cardName={ceremony.card.label} />
               ) : isDelete ? (
                 <button
-                  className="btn-primary"
+                  className={`${styles.btn} ${styles.btnDangerSolid}`}
                   type="button"
                   onClick={() => void approveDelete()}
                   disabled={busy}
@@ -540,7 +550,7 @@ export default function CardMutationApprovalPage() {
                 </button>
               ) : (
                 <button
-                  className="btn-primary"
+                  className={`${styles.btn} ${styles.btnPay}`}
                   type="button"
                   onClick={() => void startEditing()}
                   disabled={busy}
@@ -549,7 +559,7 @@ export default function CardMutationApprovalPage() {
                 </button>
               )}
               <button
-                className="btn-secondary"
+                className={styles.btn}
                 type="button"
                 onClick={() => {
                   if (!leave("pending")) router.push("/");
@@ -674,12 +684,12 @@ export default function CardMutationApprovalPage() {
 
               <p className="trust-copy">{CARD_TRUST_COPY}</p>
 
-              <div className="approval-actions">
-                <button className="btn-primary" type="submit" disabled={busy}>
+              <div className={styles.actions}>
+                <button className={`${styles.btn} ${styles.btnPay}`} type="submit" disabled={busy}>
                   {busy ? "Approving…" : "Save and confirm"}
                 </button>
                 <button
-                  className="btn-secondary"
+                  className={styles.btn}
                   type="button"
                   onClick={() => {
                     if (!leave("pending")) router.push("/");
@@ -692,7 +702,7 @@ export default function CardMutationApprovalPage() {
             </form>
           )}
           {ceremony.status === "pending" && (
-            <p className="app-sub">Cancel leaves this request pending until it expires.</p>
+            <p className={styles.cancelNote}>Cancel leaves this request pending until it expires.</p>
           )}
         </section>
       )}
