@@ -990,37 +990,45 @@ export async function performType(
           resolved.cdpFrameId,
           resolved.backendNodeId,
           `function(chunk, clearBefore, emitChange, expectedOrigin) {
-            if (!this || !this.isConnected || this.ownerDocument !== document) {
-              return { ok: false, reason: "frame_replaced_mid_fill" };
-            }
-            if (expectedOrigin && window.location && window.location.origin !== expectedOrigin) {
-              return { ok: false, reason: "frame_replaced_mid_fill" };
-            }
-            let node = this;
-            while (node) {
-              const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
-              if (!root || root.activeElement !== node) {
-                return { ok: false, reason: "focus_redirected" };
-              }
-              if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) {
-                node = root.host;
-              } else {
-                break;
-              }
-            }
-            if (this.disabled === true) {
-              return { ok: false, reason: "target_disabled" };
-            }
             const isFormControl = typeof this.value === "string";
-            if (isFormControl) {
-              if (
-                this.readOnly === true ||
-                (typeof this.hasAttribute === "function" && this.hasAttribute("readonly"))
-              ) {
-                return { ok: false, reason: "target_readonly" };
+            const checkRecipientAndEditable = () => {
+              if (!this || !this.isConnected || this.ownerDocument !== document) {
+                return "frame_replaced_mid_fill";
               }
-            } else if (!this.isContentEditable) {
-              return { ok: false, reason: "target_not_editable" };
+              if (expectedOrigin && window.location && window.location.origin !== expectedOrigin) {
+                return "frame_replaced_mid_fill";
+              }
+              let node = this;
+              while (node) {
+                const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+                if (!root || root.activeElement !== node) {
+                  return "focus_redirected";
+                }
+                if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) {
+                  node = root.host;
+                } else {
+                  break;
+                }
+              }
+              if (this.disabled === true) {
+                return "target_disabled";
+              }
+              if (isFormControl) {
+                if (
+                  this.readOnly === true ||
+                  (typeof this.hasAttribute === "function" && this.hasAttribute("readonly"))
+                ) {
+                  return "target_readonly";
+                }
+              } else if (!this.isContentEditable) {
+                return "target_not_editable";
+              }
+              return null;
+            };
+
+            const preErr = checkRecipientAndEditable();
+            if (preErr !== null) {
+              return { ok: false, reason: preErr };
             }
 
             const dispatchBeforeInput = (data, inputType) => {
@@ -1071,52 +1079,78 @@ export async function performType(
 
             let mutated = false;
             if (isFormControl) {
-              if (clearBefore && this.value.length > 0) {
-                if (!dispatchBeforeInput(null, "deleteContentBackward")) {
-                  return { ok: true, mutated: false };
-                }
-                setFormValue("");
-                mutated = true;
-                if (chunk.length === 0) {
+              if (chunk.length === 0) {
+                if (clearBefore && this.value.length > 0) {
+                  if (!dispatchBeforeInput(null, "deleteContentBackward")) {
+                    return { ok: true, mutated: false };
+                  }
+                  const postErr = checkRecipientAndEditable();
+                  if (postErr !== null) {
+                    return { ok: false, reason: postErr };
+                  }
+                  setFormValue("");
+                  mutated = true;
                   dispatchInput(null, "deleteContentBackward");
                 }
-              }
-              if (chunk.length > 0) {
+              } else {
                 const maxLen = typeof this.maxLength === "number" ? this.maxLength : -1;
+                const baseLen = clearBefore ? 0 : this.value.length;
                 let allowedChunk = chunk;
                 if (maxLen >= 0) {
-                  const remaining = maxLen - this.value.length;
+                  const remaining = maxLen - baseLen;
                   if (remaining <= 0) {
-                    if (emitChange && mutated) {
-                      this.dispatchEvent(new Event("change", { bubbles: true }));
-                    }
-                    return { ok: true, mutated };
+                    return { ok: true, mutated: false };
                   }
                   allowedChunk = chunk.slice(0, remaining);
                 }
+                // Check cancellation BEFORE changing or clearing any existing value.
                 if (!dispatchBeforeInput(allowedChunk, "insertText")) {
-                  return { ok: true, mutated };
-                }
-                setFormValue(this.value + allowedChunk);
-                mutated = true;
-                dispatchInput(allowedChunk, "insertText");
-              }
-            } else {
-              if (clearBefore && (this.textContent || "").length > 0) {
-                if (!dispatchBeforeInput(null, "deleteContentBackward")) {
                   return { ok: true, mutated: false };
                 }
-                this.textContent = "";
+                // Revalidate recipient identity and editability AFTER the event handler runs.
+                const postErr = checkRecipientAndEditable();
+                if (postErr !== null) {
+                  return { ok: false, reason: postErr };
+                }
+                const postMaxLen = typeof this.maxLength === "number" ? this.maxLength : -1;
+                const postBase = clearBefore ? "" : this.value;
+                let finalChunk = allowedChunk;
+                if (postMaxLen >= 0) {
+                  const postRem = postMaxLen - postBase.length;
+                  if (postRem <= 0) {
+                    return { ok: true, mutated: false };
+                  }
+                  finalChunk = allowedChunk.slice(0, postRem);
+                }
+                setFormValue(postBase + finalChunk);
                 mutated = true;
-                if (chunk.length === 0) {
+                dispatchInput(finalChunk, "insertText");
+              }
+            } else {
+              if (chunk.length === 0) {
+                if (clearBefore && (this.textContent || "").length > 0) {
+                  if (!dispatchBeforeInput(null, "deleteContentBackward")) {
+                    return { ok: true, mutated: false };
+                  }
+                  const postErr = checkRecipientAndEditable();
+                  if (postErr !== null) {
+                    return { ok: false, reason: postErr };
+                  }
+                  this.textContent = "";
+                  mutated = true;
                   dispatchInput(null, "deleteContentBackward");
                 }
-              }
-              if (chunk.length > 0) {
+              } else {
+                // Check cancellation BEFORE changing or clearing any existing text.
                 if (!dispatchBeforeInput(chunk, "insertText")) {
-                  return { ok: true, mutated };
+                  return { ok: true, mutated: false };
                 }
-                this.textContent = (this.textContent || "") + chunk;
+                // Revalidate recipient identity and editability AFTER the event handler runs.
+                const postErr = checkRecipientAndEditable();
+                if (postErr !== null) {
+                  return { ok: false, reason: postErr };
+                }
+                this.textContent = clearBefore ? chunk : (this.textContent || "") + chunk;
                 mutated = true;
                 dispatchInput(chunk, "insertText");
               }
@@ -1146,6 +1180,7 @@ export async function performType(
         await writeSealedChunk("", true, true);
       } else {
         let anyMutated = false;
+        let pendingReplace = true;
         for (let i = 0; i < chars.length; i++) {
           if (i > 0 && ctx.humanize) {
             const delayMs = delays[i] ?? 0;
@@ -1167,8 +1202,11 @@ export async function performType(
               });
             }
           }
-          const mutated = await writeSealedChunk(chars[i]!, i === 0, false);
-          if (mutated) anyMutated = true;
+          const mutated = await writeSealedChunk(chars[i]!, pendingReplace, false);
+          if (mutated) {
+            anyMutated = true;
+            pendingReplace = false;
+          }
         }
         if (anyMutated) {
           await callFunctionOnBackendNodeIsolated(

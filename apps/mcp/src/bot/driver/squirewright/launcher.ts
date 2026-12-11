@@ -36,7 +36,11 @@ import {
   type EgressGeoWithLocale,
   type ProxySettings,
 } from "../../browser-process-runtime.js";
-import { readLockHolder } from "../../profile.js";
+import {
+  acquireProfileOperationGuard,
+  readLockHolder,
+  type ProfileOperationLease,
+} from "../../profile.js";
 import {
   connectWebSocketTransport,
   PipeCdpTransport,
@@ -288,53 +292,65 @@ export function buildAcceptLanguagesHeader(locale: string): string {
  * align with the resolved egress locale across Linux/macOS/Windows without JS spoofing.
  *
  * Safety invariants:
- * - Only writes under exclusive profile custody (skips if a live Chrome holds SingletonLock).
+ * - Requires exclusive profile custody via `acquireProfileOperationGuard(profileDir)`
+ *   AND refuses if a live Chrome already holds `SingletonLock` (covers both pre-spawn
+ *   competing owners and already-running Chrome instances).
  * - Never discards or overwrites an unreadable or non-JSON/non-object existing Preferences file.
  * - Uses atomic write-to-temp + rename so readers never observe a half-written file.
  */
 export function writeProfilePreferredLanguages(profileDir: string, locale: string): boolean {
-  const holder = readLockHolder(profileDir);
-  if (holder !== null && !holder.stale) {
+  let lease: ProfileOperationLease;
+  try {
+    lease = acquireProfileOperationGuard(profileDir);
+  } catch {
     return false;
   }
-  const acceptLang = buildAcceptLanguagesHeader(locale);
-  const defaultDir = join(profileDir, "Default");
-  const prefsPath = join(defaultDir, "Preferences");
-  let tmpPath: string | null = null;
   try {
-    mkdirSync(defaultDir, { recursive: true });
-    let prefs: Record<string, unknown> = {};
-    if (existsSync(prefsPath)) {
-      const raw = readFileSync(prefsPath, "utf8");
-      const parsed = JSON.parse(raw) as unknown;
-      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
-        return false;
-      }
-      prefs = parsed as Record<string, unknown>;
+    const holder = readLockHolder(profileDir);
+    if (holder !== null && !holder.stale) {
+      return false;
     }
-    const existingIntl =
-      prefs.intl !== null && typeof prefs.intl === "object" && !Array.isArray(prefs.intl)
-        ? (prefs.intl as Record<string, unknown>)
-        : {};
-    prefs.intl = {
-      ...existingIntl,
-      accept_languages: acceptLang,
-      selected_languages: acceptLang,
-    };
-    tmpPath = `${prefsPath}.tmp-${process.pid}-${randomUUID()}`;
-    writeFileSync(tmpPath, JSON.stringify(prefs), { encoding: "utf8", mode: 0o600 });
-    renameSync(tmpPath, prefsPath);
-    tmpPath = null;
-    return true;
-  } catch {
-    if (tmpPath !== null) {
-      try {
-        unlinkSync(tmpPath);
-      } catch {
-        // Ignore cleanup failure.
+    const acceptLang = buildAcceptLanguagesHeader(locale);
+    const defaultDir = join(profileDir, "Default");
+    const prefsPath = join(defaultDir, "Preferences");
+    let tmpPath: string | null = null;
+    try {
+      mkdirSync(defaultDir, { recursive: true });
+      let prefs: Record<string, unknown> = {};
+      if (existsSync(prefsPath)) {
+        const raw = readFileSync(prefsPath, "utf8");
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return false;
+        }
+        prefs = parsed as Record<string, unknown>;
       }
+      const existingIntl =
+        prefs.intl !== null && typeof prefs.intl === "object" && !Array.isArray(prefs.intl)
+          ? (prefs.intl as Record<string, unknown>)
+          : {};
+      prefs.intl = {
+        ...existingIntl,
+        accept_languages: acceptLang,
+        selected_languages: acceptLang,
+      };
+      tmpPath = `${prefsPath}.tmp-${process.pid}-${randomUUID()}`;
+      writeFileSync(tmpPath, JSON.stringify(prefs), { encoding: "utf8", mode: 0o600 });
+      renameSync(tmpPath, prefsPath);
+      tmpPath = null;
+      return true;
+    } catch {
+      if (tmpPath !== null) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup failure.
+        }
+      }
+      return false;
     }
-    return false;
+  } finally {
+    lease.release();
   }
 }
 
@@ -443,9 +459,13 @@ export async function launchSquirewrightChrome(
     throw new Error("squirewright_chrome_not_found: unable to locate Chrome/Chromium executable");
   }
 
-  const ephemeralProfile = options.profileDir === undefined;
+  const ephemeralRoot =
+    options.profileDir === undefined
+      ? mkdtempSync(join(tmpdir(), "squirewright-profile-"))
+      : null;
+  const ephemeralProfile = ephemeralRoot !== null;
   const profileDir =
-    options.profileDir ?? mkdtempSync(join(tmpdir(), "squirewright-profile-"));
+    options.profileDir ?? join(ephemeralRoot!, "profile");
   mkdirSync(profileDir, { recursive: true });
 
   const proxy = ephemeralProfile
@@ -499,7 +519,7 @@ export async function launchSquirewrightChrome(
   const pipeRead = child.stdio[4] as Readable | null;
   if (pipeWrite === null || pipeRead === null) {
     child.kill("SIGKILL");
-    if (ephemeralProfile) rmSync(profileDir, { recursive: true, force: true });
+    if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
     throw new Error("squirewright_pipe_unavailable: Chrome stdio FDs 3/4 were not opened");
   }
 
@@ -543,8 +563,8 @@ export async function launchSquirewrightChrome(
           });
         });
       }
-      if (ephemeralProfile) {
-        rmSync(profileDir, { recursive: true, force: true });
+      if (ephemeralRoot !== null) {
+        rmSync(ephemeralRoot, { recursive: true, force: true });
       }
     }
   };

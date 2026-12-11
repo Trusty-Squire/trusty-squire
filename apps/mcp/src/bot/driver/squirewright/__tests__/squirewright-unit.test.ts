@@ -15,6 +15,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertProfileAccountBinding, BrokerRuntime } from "../../../broker/runtime.js";
 import { brokerAccountBindingPath } from "../../../broker/account-binding.js";
+import { acquireProfileOperationGuard } from "../../../profile.js";
 import {
   buildEgressGeoEnvironment,
   deriveLocaleForEgressGeo,
@@ -300,19 +301,43 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       );
     });
 
-    it("preserves unreadable Preferences, refuses writes under active SingletonLock, and atomically merges valid Preferences", () => {
+    it("preserves unreadable Preferences, refuses writes under competing custody guard or SingletonLock, and atomically merges valid Preferences", () => {
+      const root = mkdtempSync(join(tmpdir(), "ts-sw-prefs-root-"));
+      tempDirs.push(root);
+
       // 1. Corrupt / non-JSON Preferences must NEVER be overwritten or discarded.
-      const corruptDir = mkdtempSync(join(tmpdir(), "ts-sw-prefs-corrupt-"));
-      tempDirs.push(corruptDir);
+      const corruptDir = join(root, "corrupt");
       mkdirSync(join(corruptDir, "Default"), { recursive: true });
       const corruptPath = join(corruptDir, "Default", "Preferences");
       writeFileSync(corruptPath, "{not-valid-json", "utf8");
       expect(writeProfilePreferredLanguages(corruptDir, "ja-JP")).toBe(false);
       expect(readFileSync(corruptPath, "utf8")).toBe("{not-valid-json");
 
-      // 2. Active SingletonLock (live PID) skips writing Preferences cleanly.
-      const lockedDir = mkdtempSync(join(tmpdir(), "ts-sw-prefs-locked-"));
-      tempDirs.push(lockedDir);
+      // 2. Competing owner holding the repository's profile operation guard (before Chrome
+      //    even spawns a SingletonLock) MUST block writes and leave Preferences untouched.
+      const guardedDir = join(root, "guarded");
+      mkdirSync(join(guardedDir, "Default"), { recursive: true });
+      const guardedPath = join(guardedDir, "Default", "Preferences");
+      const guardedOrig = JSON.stringify({ profile: { name: "Guarded" } });
+      writeFileSync(guardedPath, guardedOrig, "utf8");
+      const competingLease = acquireProfileOperationGuard(guardedDir);
+      try {
+        expect(writeProfilePreferredLanguages(guardedDir, "ja-JP")).toBe(false);
+        expect(readFileSync(guardedPath, "utf8")).toBe(guardedOrig);
+      } finally {
+        competingLease.release();
+      }
+      // Once the competing owner releases custody, the write succeeds cleanly.
+      expect(writeProfilePreferredLanguages(guardedDir, "ja-JP")).toBe(true);
+      const afterRelease = JSON.parse(readFileSync(guardedPath, "utf8")) as {
+        profile: { name: string };
+        intl: { accept_languages: string; selected_languages: string };
+      };
+      expect(afterRelease.profile.name).toBe("Guarded");
+      expect(afterRelease.intl.accept_languages).toBe("ja-JP,ja");
+
+      // 3. Active SingletonLock (live PID) skips writing Preferences cleanly.
+      const lockedDir = join(root, "locked");
       mkdirSync(join(lockedDir, "Default"), { recursive: true });
       const lockedPath = join(lockedDir, "Default", "Preferences");
       const origPrefs = JSON.stringify({ profile: { name: "Locked" } });
@@ -321,9 +346,8 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(writeProfilePreferredLanguages(lockedDir, "ja-JP")).toBe(false);
       expect(readFileSync(lockedPath, "utf8")).toBe(origPrefs);
 
-      // 3. Valid Preferences with exclusive custody merges intl atomically without leaving temp files.
-      const validDir = mkdtempSync(join(tmpdir(), "ts-sw-prefs-valid-"));
-      tempDirs.push(validDir);
+      // 4. Valid Preferences with exclusive custody merges intl atomically without leaving temp files.
+      const validDir = join(root, "valid");
       mkdirSync(join(validDir, "Default"), { recursive: true });
       const validPath = join(validDir, "Default", "Preferences");
       writeFileSync(

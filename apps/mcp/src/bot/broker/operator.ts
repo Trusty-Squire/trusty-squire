@@ -2704,9 +2704,6 @@ export class OperatorBroker implements BrokerTransportPort {
         let sessionAccountId: string | null = account?.accountId ?? null;
         const defaultVault = createBrokerApiVaultProvider(() => sessionApi, {
           getCurrentUrl: () => currentUrl,
-          resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
-          otpApprovalHandler:
-            this.config.otpApprovalHandler ?? ((req) => this.handleBuiltInOtpApproval(req)),
           ...(this.config.cardReleaseOverrides !== undefined
             ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
             : {}),

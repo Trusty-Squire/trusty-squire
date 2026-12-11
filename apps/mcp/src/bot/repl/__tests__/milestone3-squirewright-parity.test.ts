@@ -709,28 +709,34 @@ describe.runIf(CHROME_BINARY !== null)(
           ).toBe("OK");
         });
 
-        it("9. sealed typing honors readonly, canceled beforeinput, and maxlength form constraints", async () => {
+        it("9. sealed typing honors readonly, canceled beforeinput (empty & prefilled), and maxlength form constraints", async () => {
           const srv = await startServer((_req, res) => {
             res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
               <html><body>
                 <input id="ro-in" value="fixed" readonly style="width:160px;height:28px;display:block;margin-bottom:8px" />
                 <input id="cancel-in" value="" style="width:160px;height:28px;display:block;margin-bottom:8px" />
+                <input id="prefilled-cancel" value="original" style="width:160px;height:28px;display:block;margin-bottom:8px" />
                 <input id="max-in" value="" maxlength="4" style="width:160px;height:28px;display:block" />
                 <script>
                   document.body.dataset.beforeInputCount = "0";
+                  document.body.dataset.prefilledCancelCount = "0";
                   document.getElementById("cancel-in").addEventListener("beforeinput", (e) => {
                     document.body.dataset.beforeInputCount = String(Number(document.body.dataset.beforeInputCount) + 1);
                     e.preventDefault();
+                  });
+                  document.getElementById("prefilled-cancel").addEventListener("beforeinput", (e) => {
+                    if (e.inputType === "insertText") {
+                      document.body.dataset.prefilledCancelCount = String(Number(document.body.dataset.prefilledCancelCount) + 1);
+                      e.preventDefault();
+                    }
                   });
                 </script>
               </body></html>`);
           });
           cleanups.push(() => srv.close());
 
-          // Use humanize=true on patchright so real keyboard input fires `beforeinput`
-          // and native maxlength; test fast-path node-bound sealed typing on squirewright.
           const h = await createHarness(backendKind, {
-            humanize: backendKind === "patchright",
+            humanize: false,
             actionTimeoutMs: 2_000,
           });
           const p0 = await h.driver.currentPage();
@@ -753,7 +759,7 @@ describe.runIf(CHROME_BINARY !== null)(
             "fixed",
           );
 
-          // 2. Canceled `beforeinput` MUST prevent mutation!
+          // 2. Canceled `beforeinput` MUST prevent mutation on empty fields!
           await h.driver.type(
             { kind: "selector", selector: "#cancel-in" },
             "blocked",
@@ -767,7 +773,21 @@ describe.runIf(CHROME_BINARY !== null)(
             await h.driver.evaluate(p1.handle, 'document.getElementById("cancel-in").value'),
           ).toBe("");
 
-          // 3. `maxlength="4"` MUST cap sealed input at 4 characters!
+          // 3. Canceled `insertText` on a prefilled field MUST preserve `"original"`!
+          await h.driver.type(
+            { kind: "selector", selector: "#prefilled-cancel" },
+            "blocked",
+            true,
+            p1.handle,
+          );
+          expect(
+            await h.driver.evaluate(p1.handle, "Number(document.body.dataset.prefilledCancelCount)"),
+          ).toBeGreaterThanOrEqual(1);
+          expect(
+            await h.driver.evaluate(p1.handle, 'document.getElementById("prefilled-cancel").value'),
+          ).toBe("original");
+
+          // 4. `maxlength="4"` MUST cap sealed input at 4 characters!
           await h.driver.type(
             { kind: "selector", selector: "#max-in" },
             "123456",
@@ -888,6 +908,44 @@ describe.runIf(CHROME_BINARY !== null)(
         sw1.type({ kind: "selector", selector: "#target" }, "4111111111114242", true, p1.handle),
       ).rejects.toThrow(/focus_redirected/);
       expect(await sw1.evaluate(p1.handle, 'document.getElementById("decoy").value')).toBe("");
+
+      // Case 1b: beforeinput handler allows the event (does not call preventDefault),
+      //          but redirects focus or flips readOnly inside beforeinput -> MUST
+      //          revalidate recipient & editability after handler runs and write ZERO chars.
+      const beforeInputMutateSrv = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <input id="bi-focus" value="original" style="width:200px;height:30px;display:block;margin-bottom:8px" />
+            <input id="bi-readonly" value="original" style="width:200px;height:30px;display:block;margin-bottom:8px" />
+            <input id="bi-decoy" value="" style="width:200px;height:30px;display:block" />
+            <script>
+              document.getElementById("bi-focus").addEventListener("beforeinput", () => {
+                document.getElementById("bi-decoy").focus();
+              });
+              document.getElementById("bi-readonly").addEventListener("beforeinput", (e) => {
+                e.target.readOnly = true;
+              });
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => beforeInputMutateSrv.close());
+
+      await sw1.navigate(beforeInputMutateSrv.origin, p1.handle);
+      const p1b = await sw1.currentPage();
+      await expect(
+        sw1.type({ kind: "selector", selector: "#bi-focus" }, "secret", true, p1b.handle),
+      ).rejects.toThrow(/focus_redirected/);
+      expect(await sw1.evaluate(p1b.handle, 'document.getElementById("bi-focus").value')).toBe(
+        "original",
+      );
+      expect(await sw1.evaluate(p1b.handle, 'document.getElementById("bi-decoy").value')).toBe("");
+
+      await expect(
+        sw1.type({ kind: "selector", selector: "#bi-readonly" }, "secret", true, p1b.handle),
+      ).rejects.toThrow(/target_readonly/);
+      expect(await sw1.evaluate(p1b.handle, 'document.getElementById("bi-readonly").value')).toBe(
+        "original",
+      );
 
       // Case 2: frame swaps AFTER target resolution / during typing (triggered on focus).
       const stolenWrites: string[] = [];
