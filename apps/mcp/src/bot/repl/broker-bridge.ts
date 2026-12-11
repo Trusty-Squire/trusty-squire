@@ -33,12 +33,18 @@ import type {
   CeremonyKind,
 } from "../broker/ceremony-journal.js";
 import { BrokerRefusal } from "../broker/refusal.js";
+import {
+  assertVaultProviderId,
+  resolveTargetProvider,
+  type VaultProviderId,
+} from "../vault/types.js";
 import { containsForbiddenCardToken, opaqueDriverTargetSchema } from "./protocol.js";
 
 export type { ReplDriverBackend };
 
 export interface VaultEntrySummary {
   readonly id: string;
+  readonly provider?: VaultProviderId;
   readonly service: string;
   readonly kind: "login" | "api_key" | "otp" | "note";
   readonly usernameHint?: string;
@@ -80,6 +86,8 @@ export interface VaultApprovalRequest {
   readonly approvalId: string;
   readonly explicitApprovalId?: boolean;
   readonly kind: CeremonyKind;
+  readonly provider?: string;
+  readonly account?: string;
   readonly principal: BrokerPrincipal;
   readonly contextId: OpaqueContextId;
   readonly pageId: OpaquePageId;
@@ -107,9 +115,19 @@ export interface VaultApprovalDecision {
  * ONLY inside the privileged broker process and never cross the REPL IPC bridge.
  */
 export interface ReplVaultProvider {
-  list(filter?: { service?: string; origin?: string }): Promise<VaultEntrySummary[]>;
+  list(filter?: {
+    service?: string;
+    origin?: string;
+    provider?: string;
+    account?: string;
+    signal?: AbortSignal;
+  }): Promise<VaultEntrySummary[]>;
   cards(): Promise<VaultCardSummary[]>;
-  resolveLoginSecret(credentialId: string, topOrigin: string): Promise<VaultLoginSecret | null>;
+  resolveLoginSecret(
+    credentialId: string,
+    topOrigin: string,
+    options?: { provider?: string; account?: string; signal?: AbortSignal },
+  ): Promise<VaultLoginSecret | null>;
   resolveOtpSecret(
     sourceId: string | undefined,
     topOrigin: string,
@@ -121,13 +139,19 @@ export interface ReplVaultProvider {
     origin: string;
     kind: "login" | "api_key" | "note";
     fields?: Record<string, string>;
-  }): Promise<{ entryId: string; stored: true }>;
+    provider?: string;
+    account?: string;
+    signal?: AbortSignal;
+  }): Promise<{ entryId: string; stored: true; provider?: VaultProviderId }>;
   fetch?(params: {
     credentialId: string;
     url: string;
     method?: string;
     headers?: Record<string, string>;
     body?: string;
+    provider?: string;
+    account?: string;
+    signal?: AbortSignal;
   }): Promise<{
     status: number;
     headers?: Record<string, string>;
@@ -139,6 +163,9 @@ export interface ReplVaultProvider {
     field?: string;
     approvalId?: string;
     reason: string;
+    provider?: string;
+    account?: string;
+    signal?: AbortSignal;
   }): Promise<
     | { status: "approval_pending"; approvalId: string; approvalUrl: string }
     | { status: "revealed"; value: string }
@@ -278,6 +305,8 @@ const vaultListSchema = z
   .object({
     service: z.string().min(1).optional(),
     origin: z.string().min(1).optional(),
+    provider: z.string().min(1).optional(),
+    account: z.string().min(1).optional(),
   })
   .strict();
 
@@ -287,6 +316,8 @@ const vaultLoginSchema = z
     pageId: z.string().min(1),
     docGen: z.number().int().nonnegative(),
     credentialId: z.string().min(1),
+    provider: z.string().min(1).optional(),
+    account: z.string().min(1).optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
     frameId: z.string().min(1).optional(),
@@ -355,12 +386,14 @@ const vaultCaptureSchema = z
     origin: z.string().min(1),
     kind: z.enum(["login", "api_key", "note"]).default("note"),
     fields: z.record(z.string()).optional(),
+    provider: z.string().min(1).optional(),
+    account: z.string().min(1).optional(),
   })
   .strict();
 
 const SECRET_PLACEHOLDER_IN_URL = /\$\{SECRET(?:_JSON|_BASIC)?(?:\.[^}]+)?\}/i;
 
-function isBlockedIpv4(ip: string): boolean {
+export function isBlockedIpv4(ip: string): boolean {
   const parts = ip.split(".").map((n) => Number(n));
   if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
     return true;
@@ -402,7 +435,7 @@ function parseMappedIpv4(hexOrDotted: string): string | null {
   return null;
 }
 
-function isBlockedIpv6(rawIp: string): boolean {
+export function isBlockedIpv6(rawIp: string): boolean {
   const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
   if (ip === "::" || ip === "::1" || ip === "0:0:0:0:0:0:0:0" || ip === "0:0:0:0:0:0:0:1") {
     return true;
@@ -503,6 +536,8 @@ const vaultFetchSchema = z
       .optional(),
     headers: z.record(z.string()).optional(),
     body: z.string().optional(),
+    provider: z.string().min(1).optional(),
+    account: z.string().min(1).optional(),
   })
   .strict();
 
@@ -513,6 +548,8 @@ const vaultGrantSchema = z
     docGen: z.number().int().nonnegative(),
     approvalId: z.string().min(1).optional(),
     kind: z.enum(["payment", "login", "otp", "submit"]),
+    provider: z.string().min(1).optional(),
+    account: z.string().min(1).optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1),
     frameId: z.string().min(1).optional(),
@@ -535,6 +572,8 @@ const vaultRevealSchema = z
     field: z.string().min(1).optional(),
     approvalId: z.string().min(1).optional(),
     reason: z.string().min(1),
+    provider: z.string().min(1).optional(),
+    account: z.string().min(1).optional(),
   })
   .strict()
   .refine((v) => v.ref !== undefined || v.credentialId !== undefined, {
@@ -2031,9 +2070,15 @@ export class ReplBrokerBridge {
 
         case "vault.list": {
           const parsed = vaultListSchema.parse(rawParams);
+          if (parsed.provider !== undefined) {
+            assertVaultProviderId(parsed.provider);
+          }
           result = await this.vault.list({
             ...(parsed.service !== undefined ? { service: parsed.service } : {}),
             ...(parsed.origin !== undefined ? { origin: parsed.origin } : {}),
+            ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+            ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+            signal: callSignal,
           });
           break;
         }
@@ -2045,6 +2090,10 @@ export class ReplBrokerBridge {
 
         case "vault.login": {
           const parsed = vaultLoginSchema.parse(rawParams);
+          resolveTargetProvider({
+            provider: parsed.provider,
+            ref: parsed.credentialId,
+          });
           const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           this.assertNotFenced(callSignal);
           receiptContextId = handle.contextId;
@@ -2121,6 +2170,11 @@ export class ReplBrokerBridge {
               const secret = await this.vault.resolveLoginSecret(
                 parsed.credentialId,
                 parsed.topOrigin,
+                {
+                  ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+                  ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+                  signal: callSignal,
+                },
               );
               this.assertNotFenced(callSignal);
               if (secret === null) {
@@ -2712,6 +2766,9 @@ export class ReplBrokerBridge {
 
         case "vault.capture": {
           const parsed = vaultCaptureSchema.parse(rawParams);
+          if (parsed.provider !== undefined) {
+            assertVaultProviderId(parsed.provider);
+          }
           if (this.vault.capture === undefined) {
             throw new BrokerRefusal(
               "vault_capture_not_configured",
@@ -2723,12 +2780,19 @@ export class ReplBrokerBridge {
             origin: parsed.origin,
             kind: parsed.kind,
             ...(parsed.fields !== undefined ? { fields: parsed.fields } : {}),
+            ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+            ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+            signal: callSignal,
           });
           break;
         }
 
         case "vault.fetch": {
           const parsed = vaultFetchSchema.parse(rawParams);
+          resolveTargetProvider({
+            provider: parsed.provider,
+            ref: parsed.credentialId,
+          });
           assertSafeVaultFetchUrl(parsed.url);
           if (this.vault.fetch === undefined) {
             throw new BrokerRefusal(
@@ -2742,6 +2806,9 @@ export class ReplBrokerBridge {
             ...(parsed.method !== undefined ? { method: parsed.method } : {}),
             ...(parsed.headers !== undefined ? { headers: parsed.headers } : {}),
             ...(parsed.body !== undefined ? { body: parsed.body } : {}),
+            ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+            ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+            signal: callSignal,
           });
           result = this.authority.ceremonyGate.scrubValue(fetched);
           break;
@@ -2749,6 +2816,9 @@ export class ReplBrokerBridge {
 
         case "vault.grant": {
           const parsed = vaultGrantSchema.parse(rawParams);
+          if (parsed.provider !== undefined) {
+            assertVaultProviderId(parsed.provider);
+          }
           const { handle } = await this.resolveAndBindPage(parsed);
           this.assertNotFenced(callSignal);
           receiptContextId = handle.contextId;
@@ -2776,6 +2846,8 @@ export class ReplBrokerBridge {
               approvalId: requestedApprovalId,
               explicitApprovalId: parsed.approvalId !== undefined,
               kind: parsed.kind,
+              ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+              ...(parsed.account !== undefined ? { account: parsed.account } : {}),
               principal: { ...this.principal },
               contextId: handle.contextId,
               pageId: handle.pageId,
@@ -2891,6 +2963,10 @@ export class ReplBrokerBridge {
         case "vault.reveal": {
           const parsed = vaultRevealSchema.parse(rawParams);
           const ref = parsed.ref ?? parsed.credentialId!;
+          resolveTargetProvider({
+            provider: parsed.provider,
+            ref,
+          });
           if (parsed.approvalId !== undefined) receiptApprovalId = parsed.approvalId;
           if (this.vault.reveal === undefined) {
             throw new BrokerRefusal(
@@ -2903,6 +2979,9 @@ export class ReplBrokerBridge {
             reason: parsed.reason,
             ...(parsed.field !== undefined ? { field: parsed.field } : {}),
             ...(parsed.approvalId !== undefined ? { approvalId: parsed.approvalId } : {}),
+            ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+            ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+            signal: callSignal,
           });
           if (revealed.status === "approval_pending") {
             receiptApprovalId = revealed.approvalId;
