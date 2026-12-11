@@ -50,6 +50,14 @@ import {
   type ReplVaultProvider,
   type VaultCardSecret,
 } from "../repl/broker-bridge.js";
+import {
+  MACOS_MESSAGES_OTP_DB_PATH_ENV,
+  MacOsMessagesOtpError,
+  MacOsMessagesOtpHelper,
+  defaultMacOsMessagesDbPath,
+  isMacOsMessagesOtpEnvEnabled,
+  type MacOsMessagesOtpConfig,
+} from "../otp/index.js";
 import { replRpcMethodSchema } from "../repl/protocol.js";
 import {
   BROKER_CAPABILITIES,
@@ -297,6 +305,7 @@ function createBrokerApiVaultProvider(
   options: {
     getCurrentUrl?: () => string;
     cardReleaseOverrides?: Partial<CardReleaseOverrides>;
+    resolveMacOsMessagesOtpHelper?: () => MacOsMessagesOtpHelper | null;
   } = {},
 ): ReplVaultProvider & { cleanup(): void } {
   const pendingPaymentWaits = new Map<string, PendingApprovalWait>();
@@ -475,7 +484,47 @@ function createBrokerApiVaultProvider(
         throw err;
       }
     },
-    resolveOtpSecret: async () => {
+    resolveOtpSecret: async (sourceId, topOrigin, context) => {
+      const requestedChannel = context?.channel;
+      if (requestedChannel === "email" || requestedChannel === "totp") {
+        throw new BrokerRefusal(
+          "vault_otp_not_supported",
+          `OTP channel "${requestedChannel}" is not supported by the default broker vault provider`,
+        );
+      }
+
+      const helper = options.resolveMacOsMessagesOtpHelper?.() ?? null;
+      if (helper !== null) {
+        const match = await helper.resolveOtp({
+          origin: topOrigin,
+          ...(sourceId !== undefined ? { sourceId } : {}),
+          ...(context?.accountId !== undefined ? { accountId: context.accountId } : {}),
+          ...(context?.accountHint !== undefined ? { accountHint: context.accountHint } : {}),
+          ...(context?.service !== undefined ? { service: context.service } : {}),
+          ...(context?.challengeStart !== undefined
+            ? { challengeStart: context.challengeStart }
+            : {}),
+          ...(context?.timeoutMs !== undefined ? { timeoutMs: context.timeoutMs } : {}),
+          ...(context?.signal !== undefined ? { signal: context.signal } : {}),
+        });
+        return {
+          code: match.code,
+          messageId: match.messageId,
+          senderLabel: match.senderLabel,
+          receivedAtMs: match.receivedAtMs,
+        };
+      }
+
+      if (
+        !isMacOsMessagesOtpEnvEnabled() &&
+        (requestedChannel === "macos_messages" || sourceId === "macos_messages")
+      ) {
+        throw new MacOsMessagesOtpError(
+          "otp_opt_in_required",
+          "macOS Messages OTP reading is disabled by default. Opt in explicitly via TRUSTY_SQUIRE_MACOS_MESSAGES_OTP=1 (or broker config) and grant macOS Full Disk Access.",
+        );
+      }
+
       throw new BrokerRefusal(
         "vault_otp_not_supported",
         "vault.otp is not supported by the default broker vault provider",
@@ -898,6 +947,9 @@ function closedResult(value: unknown): boolean {
 export class OperatorBroker implements BrokerTransportPort {
   readonly authority: BrokerAuthority;
   private readonly ownedJournal?: CeremonyJournal;
+  private readonly configuredOtpHelper?: MacOsMessagesOtpHelper;
+  private readonly ownsConfiguredOtpHelper: boolean = false;
+  private envOtpHelper: { dbPath: string; helper: MacOsMessagesOtpHelper } | undefined;
   private readonly apis = new Map<string, Map<string, ApiClient>>();
   private readonly tools = buildBrokerToolRegistry();
   private readonly replBridges = new Map<
@@ -932,6 +984,8 @@ export class OperatorBroker implements BrokerTransportPort {
       shareTunnelFactory?: Parameters<typeof shareOperateSession>[1];
       /** Optional custom profiles root dir used for named profile validation/resolution. */
       profilesRootDir?: string;
+      /** Optional opt-in macOS Messages OTP helper or config for `vault.otp`. */
+      macosMessagesOtp?: MacOsMessagesOtpConfig | MacOsMessagesOtpHelper;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -944,10 +998,45 @@ export class OperatorBroker implements BrokerTransportPort {
       journal = new CeremonyJournal(config.ceremonyJournalPath);
       this.ownedJournal = journal;
     }
+    if (config.macosMessagesOtp instanceof MacOsMessagesOtpHelper) {
+      this.configuredOtpHelper = config.macosMessagesOtp;
+      this.ownsConfiguredOtpHelper = false;
+    } else if (config.macosMessagesOtp !== undefined) {
+      this.configuredOtpHelper = new MacOsMessagesOtpHelper(config.macosMessagesOtp);
+      this.ownsConfiguredOtpHelper = true;
+    }
     this.authority = new BrokerAuthority({
       ...(config.ceremonyGate !== undefined ? { ceremonyGate: config.ceremonyGate } : {}),
       ...(journal !== undefined ? { ceremonyJournal: journal } : {}),
     });
+  }
+
+  private resolveMacOsMessagesOtpHelper(): MacOsMessagesOtpHelper | null {
+    if (this.configuredOtpHelper !== undefined) {
+      return this.configuredOtpHelper;
+    }
+    if (!isMacOsMessagesOtpEnvEnabled()) {
+      return null;
+    }
+    const explicitEnvDbPath = process.env[MACOS_MESSAGES_OTP_DB_PATH_ENV]?.trim();
+    if (process.platform !== "darwin" && (!explicitEnvDbPath || explicitEnvDbPath.length === 0)) {
+      return null;
+    }
+    const resolvedPath =
+      explicitEnvDbPath !== undefined && explicitEnvDbPath.length > 0
+        ? explicitEnvDbPath
+        : defaultMacOsMessagesDbPath();
+    if (this.envOtpHelper === undefined || this.envOtpHelper.dbPath !== resolvedPath) {
+      this.envOtpHelper?.helper.close();
+      this.envOtpHelper = {
+        dbPath: resolvedPath,
+        helper: new MacOsMessagesOtpHelper({
+          enabled: true,
+          dbPath: resolvedPath,
+        }),
+      };
+    }
+    return this.envOtpHelper.helper;
   }
 
   /** Advertise additive broker capability flags in `ConnectResult`. */
@@ -978,6 +1067,7 @@ export class OperatorBroker implements BrokerTransportPort {
     const defaultVault =
       options.vault === undefined
         ? createBrokerApiVaultProvider(() => sessionApi, {
+            resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
             ...(this.config.cardReleaseOverrides !== undefined
               ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
               : {}),
@@ -1174,6 +1264,7 @@ export class OperatorBroker implements BrokerTransportPort {
         setServingAccountId(input.account.accountId);
       }
       const defaultVault = createBrokerApiVaultProvider(() => api, {
+        resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
         ...(this.config.cardReleaseOverrides !== undefined
           ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
           : {}),
@@ -1384,6 +1475,7 @@ export class OperatorBroker implements BrokerTransportPort {
         let sessionAccountId: string | null = account?.accountId ?? null;
         const defaultVault = createBrokerApiVaultProvider(() => sessionApi, {
           getCurrentUrl: () => session.browser.currentUrl(),
+          resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
           ...(this.config.cardReleaseOverrides !== undefined
             ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
             : {}),
@@ -1769,6 +1861,11 @@ export class OperatorBroker implements BrokerTransportPort {
     for (const request of this.requestControllers.values())
       request.controller.abort(new BrokerRefusal("broker_lost", "Broker is shutting down"));
     await this.authority.shutdown();
+    if (this.ownsConfiguredOtpHelper) {
+      this.configuredOtpHelper?.close();
+    }
+    this.envOtpHelper?.helper.close();
+    this.envOtpHelper = undefined;
     this.ownedJournal?.close();
   }
 }

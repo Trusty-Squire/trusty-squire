@@ -102,6 +102,25 @@ export interface VaultApprovalDecision {
   readonly message?: string;
 }
 
+export type VaultOtpChannel = "macos_messages" | "sms" | "email" | "totp" | "auto";
+
+export interface VaultOtpResolveContext {
+  readonly accountId?: string | null;
+  readonly accountHint?: string;
+  readonly service?: string;
+  readonly channel?: VaultOtpChannel;
+  readonly timeoutMs?: number;
+  readonly challengeStart?: number;
+  readonly signal?: AbortSignal;
+}
+
+export interface VaultOtpSecret {
+  readonly code: string;
+  readonly messageId?: string;
+  readonly senderLabel?: string;
+  readonly receivedAtMs?: number;
+}
+
 /**
  * Broker-side vault provider. Secret resolution and approval authorization run
  * ONLY inside the privileged broker process and never cross the REPL IPC bridge.
@@ -113,7 +132,8 @@ export interface ReplVaultProvider {
   resolveOtpSecret(
     sourceId: string | undefined,
     topOrigin: string,
-  ): Promise<{ code: string } | null>;
+    context?: VaultOtpResolveContext,
+  ): Promise<VaultOtpSecret | null>;
   resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(params: {
@@ -310,6 +330,11 @@ const vaultOtpSchema = z
     pageId: z.string().min(1),
     docGen: z.number().int().nonnegative(),
     sourceId: z.string().min(1).optional(),
+    service: z.string().min(1).max(128).optional(),
+    channel: z.enum(["macos_messages", "sms", "email", "totp", "auto"]).optional(),
+    timeoutMs: z.number().int().min(0).max(120_000).optional(),
+    challengeStart: z.number().int().nonnegative().optional(),
+    accountHint: z.string().min(1).max(128).optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
     frameId: z.string().min(1).optional(),
@@ -2297,12 +2322,22 @@ export class ReplBrokerBridge {
               this.assertNotFenced(callSignal);
               await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
-              const otp = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin);
-              this.assertNotFenced(callSignal);
+              const otp = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin, {
+                accountId: this.currentAccountId(),
+                ...(parsed.accountHint !== undefined ? { accountHint: parsed.accountHint } : {}),
+                ...(parsed.service !== undefined ? { service: parsed.service } : {}),
+                ...(parsed.channel !== undefined ? { channel: parsed.channel } : {}),
+                ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+                ...(parsed.challengeStart !== undefined
+                  ? { challengeStart: parsed.challengeStart }
+                  : {}),
+                signal: callSignal,
+              });
               if (otp === null) {
                 throw new BrokerRefusal("otp_unavailable", "No OTP code available for origin");
               }
               this.authority.ceremonyGate.registerSecretMarker(otp.code);
+              this.assertNotFenced(callSignal);
 
               const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
               this.assertNotFenced(callSignal);
