@@ -817,6 +817,14 @@ describe.runIf(CHROME_BINARY !== null)(
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
           res.end(`<!doctype html><html><body>
             <button id="noop-b">No-op B</button>
+            <button id="freeze-receiver">Copy and freeze clipboard</button>
+            <script>
+              document.getElementById("freeze-receiver").onclick = () => {
+                Object.freeze(Object.getPrototypeOf(navigator.clipboard));
+                Object.freeze(navigator.clipboard);
+                navigator.clipboard.writeText("freeze fixture").catch(() => {});
+              };
+            </script>
           </body></html>`);
           return;
         }
@@ -929,6 +937,7 @@ describe.runIf(CHROME_BINARY !== null)(
         url: `${server.origin}/page-b`,
         ephemeral: true,
         transport: transportB,
+        captureDestination: { kind: "caller_sink", sinkId: "iso-b", sink },
       });
       cleanups.push(() => sessionB.close());
 
@@ -1029,6 +1038,33 @@ describe.runIf(CHROME_BINARY !== null)(
         operationId: "op_copy_frozen",
       });
       expect(frozen.ok, JSON.stringify(frozen.error)).toBe(true);
+      const pageB = (await sessionB.currentPage()).result!;
+      const scopeB = {
+        contextId: pageB.contextId as string,
+        pageId: pageB.pageId as string,
+        docGen: pageB.docGen as number,
+      };
+      const freezeReceiverRef = obsB.result!.elements.find((e) => e.id === "freeze-receiver")!.ref!;
+      const failedCleanup = await sessionB.vaultCaptureFromPage({
+        ...scopeB,
+        expectedOrigin: server.origin,
+        elementRef: freezeReceiverRef,
+        strategy: "copy_click",
+        name: "freeze-receiver",
+        operationId: "op_freeze_receiver",
+      });
+      expect(failedCleanup.error?.code).toBe("capture_unavailable");
+      expect(failedCleanup.error?.message).toContain("restore");
+      const passthrough = await sessionB.rpc<boolean>("page.evaluate", {
+        ...scopeB,
+        expression: `(() => {
+          if (navigator.clipboard.writeText !== Clipboard.prototype.writeText) return false;
+          const updated = () => "page result";
+          Clipboard.prototype.writeText = updated;
+          return navigator.clipboard.writeText === updated && navigator.clipboard.writeText() === "page result";
+        })()`,
+      });
+      expect(passthrough.result).toBe(true);
       expect(stored.map((s) => s.value)).toEqual([
         COPY_EXEC_SECRET, COPY_WRITE_SECRET, COPY_ITEM_SECRET, COPY_WHITESPACE, COPY_WRITE_SECRET, COPY_EXEC_SECRET,
       ]);

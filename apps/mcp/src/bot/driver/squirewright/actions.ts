@@ -927,7 +927,7 @@ const createClipboardWriteCapture = `function() {
   const root = target.getRootNode();
   const listenerTarget = root === target.ownerDocument ? view : root;
   const arm = event => {
-    if (event.isTrusted && event.composedPath().includes(target)) active = true;
+    if (installed && event.isTrusted && event.composedPath().includes(target)) active = true;
   };
   let captured = null;
   let active = false;
@@ -976,7 +976,7 @@ const createClipboardWriteCapture = `function() {
         Object.defineProperty(temporaryPrototype, name, {
           enumerable: desc.enumerable,
           configurable: true,
-          get() { return installed ? value : original; },
+          get() { return installed ? value : Reflect.get(originalPrototype, name, this); },
         });
       }
       if (Reflect.ownKeys(temporaryPrototype).length > 0) {
@@ -986,13 +986,13 @@ const createClipboardWriteCapture = `function() {
     },
     read() { return captured; },
     cleanup() {
+      const wasInstalled = installed;
+      installed = false;
       active = false;
       captured = null;
       listenerTarget.removeEventListener("pointerdown", arm, true);
       listenerTarget.removeEventListener("click", arm, true);
-      if (!installed) return true;
-      installed = false;
-      if (Object.getPrototypeOf(clipboard) === temporaryPrototype) {
+      if (wasInstalled && Object.getPrototypeOf(clipboard) === temporaryPrototype) {
         setPrototype(clipboard, originalPrototype);
       }
       return true;
