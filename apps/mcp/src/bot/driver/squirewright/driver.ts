@@ -172,6 +172,7 @@ interface InternalPageState {
   windowName: string | null;
   triggeringActionId: string | null;
   pendingWindowOpenResolution: boolean;
+  pendingWindowOpenUrl: string | null;
   createdAt: number;
   attachedActionIds: ReadonlySet<string>;
   attachedWindowOpenSeq: number;
@@ -854,6 +855,22 @@ export class SquirewrightDriver implements ReplDriverBackend {
         queue.push({ url, windowName, userGesture, actionId, seq, ts: now });
         if (queue.length > 32) queue.splice(0, queue.length - 32);
         this.pendingWindowOpensByOpener.set(openerPage.pageId, queue);
+        // If Chrome delivered Target.attachedToTarget / Target.targetInfoChanged on the
+        // browser session slightly before this opener-session Page.windowOpen event,
+        // correlate that unique waiting popup now (still bound to attachedActionIds).
+        if (userGesture && actionId !== null && url.length > 0 && url !== "about:blank") {
+          const waiting = [...this.pages.values()].filter(
+            (p) =>
+              !p.closed &&
+              p.openerPageId === openerPage.pageId &&
+              p.pendingWindowOpenResolution &&
+              p.pendingWindowOpenUrl === url &&
+              p.attachedActionIds.has(actionId),
+          );
+          if (waiting.length === 1) {
+            this.correlatePendingWindowOpen(waiting[0]!, url);
+          }
+        }
       }),
     );
 
@@ -1350,6 +1367,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       windowName: null,
       triggeringActionId: null,
       pendingWindowOpenResolution: openerPageId !== null,
+      pendingWindowOpenUrl: null,
       createdAt: Date.now(),
       attachedActionIds,
       attachedWindowOpenSeq,
@@ -1581,14 +1599,21 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const POPUP_CORRELATION_WINDOW_MS = 1_500;
     const MAX_EVENT_BEFORE_ATTACH_MS = 2_000;
 
-    page.pendingWindowOpenResolution = false;
-
     if (now - page.createdAt > POPUP_CORRELATION_WINDOW_MS) {
       // Creation window elapsed: this navigation belongs to an older blank popup, not
       // its initial creation. Keep unattributed and leave queued events untouched.
+      page.pendingWindowOpenResolution = false;
+      page.pendingWindowOpenUrl = null;
       page.triggeringActionId = null;
       this.retainLifecycleOpened(this.toLineageEntry(page));
       return;
+    }
+
+    // Latch the popup's first non-blank URL so a subsequent navigation cannot
+    // overwrite the initial URL while waiting for an out-of-order Page.windowOpen.
+    const candidateUrl = page.pendingWindowOpenUrl ?? resolvedUrl;
+    if (page.pendingWindowOpenUrl === null) {
+      page.pendingWindowOpenUrl = candidateUrl;
     }
 
     const queue = (this.pendingWindowOpensByOpener.get(page.openerPageId) ?? []).filter(
@@ -1606,14 +1631,31 @@ export class SquirewrightDriver implements ReplDriverBackend {
             page.createdAt - entry.ts <= MAX_EVENT_BEFORE_ATTACH_MS
           : entry.seq <= page.attachedWindowOpenSeq &&
             page.createdAt - entry.ts <= MAX_EVENT_BEFORE_ATTACH_MS;
-      if (entry.url === resolvedUrl && boundToAttach) {
+      if (entry.url === candidateUrl && boundToAttach) {
         matchingIndices.push(i);
       }
     }
 
-    if (matchingIndices.length !== 1) {
-      // Unmatched (0) or ambiguous (>1 competing events for the same URL): leave
-      // completely unattributed and do NOT consume any queued event.
+    if (matchingIndices.length === 0) {
+      // No matching Page.windowOpen has arrived yet; keep pendingWindowOpenResolution true
+      // with the latched initial URL in case Page.windowOpen arrives slightly after
+      // Target.attachedToTarget / Target.targetInfoChanged for the same active action.
+      if (queue.length > 0) {
+        this.pendingWindowOpensByOpener.set(page.openerPageId, queue);
+      } else {
+        this.pendingWindowOpensByOpener.delete(page.openerPageId);
+      }
+      page.triggeringActionId = null;
+      this.retainLifecycleOpened(this.toLineageEntry(page));
+      return;
+    }
+
+    page.pendingWindowOpenResolution = false;
+    page.pendingWindowOpenUrl = null;
+
+    if (matchingIndices.length > 1) {
+      // Ambiguous (>1 competing events for the same URL): leave completely
+      // unattributed and do NOT consume any queued event.
       if (queue.length > 0) {
         this.pendingWindowOpensByOpener.set(page.openerPageId, queue);
       } else {
@@ -1821,6 +1863,42 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.retainedLifecycleClosed.delete(pid);
     }
     return { openedPages, closedPages };
+  }
+
+  async waitForPendingActionLineage(actionId: string, maxWaitMs = 250): Promise<void> {
+    const deadline = Date.now() + maxWaitMs;
+    while (Date.now() < deadline) {
+      let hasPending = false;
+      for (const queue of this.pendingWindowOpensByOpener.values()) {
+        if (
+          queue.some(
+            (e) =>
+              e.userGesture &&
+              e.actionId === actionId &&
+              e.url.length > 0 &&
+              e.url !== "about:blank",
+          )
+        ) {
+          hasPending = true;
+          break;
+        }
+      }
+      if (!hasPending) {
+        for (const p of this.pages.values()) {
+          if (
+            !p.closed &&
+            p.pendingWindowOpenResolution &&
+            p.pendingWindowOpenUrl !== null &&
+            p.attachedActionIds.has(actionId)
+          ) {
+            hasPending = true;
+            break;
+          }
+        }
+      }
+      if (!hasPending) return;
+      await new Promise<void>((r) => setTimeout(r, 10));
+    }
   }
 
   beginActionLineage(

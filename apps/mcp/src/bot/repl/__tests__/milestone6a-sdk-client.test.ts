@@ -1776,17 +1776,22 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(acctOverride.error?.code).toBe("destination_override_rejected");
 
     // 5. Verified OTP group fill: drivers WITHOUT `fillOtpGroup` (e.g. Patchright) return the
-    //    brief's typed `unavailable` (`otp_unavailable`) outcome for split-box OTP!
+    //    brief's typed `unavailable` (`otp_unavailable`) outcome BEFORE OTP lookup or length
+    //    validation (never `otp_length_mismatch` even if vault would return a mismatched code)!
     const noGroupDriver: ReplDriverBackend = { ...mock.driver };
     delete noGroupDriver.fillOtpGroup;
-    let otpCode = "123456";
+    let otpCode = "1234"; // Intentionally mismatched length vs 6 targets!
+    let resolveOtpCalls = 0;
     const rollbackVault: ReplVaultProvider = {
       list: async () => [],
       cards: async () => [],
       resolveLoginSecret: async () => {
         throw new Error("unused");
       },
-      resolveOtpSecret: async () => ({ status: "available", code: otpCode }),
+      resolveOtpSecret: async () => {
+        resolveOtpCalls += 1;
+        return { status: "available", code: otpCode };
+      },
       requestApproval: async () => {
         throw new Error("Vouchflow must not be called");
       },
@@ -1818,6 +1823,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       status: "unavailable",
       code: "otp_unavailable",
     });
+    expect(resolveOtpCalls).toBe(0);
 
     // And >16 split-box targets (20 boxes) are accepted when verified `fillOtpGroup` is supported!
     const otpSessionId = await broker.openReplSession(principal, {
@@ -2389,7 +2395,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(delimSink2Writes).toEqual(["b:c"]);
 
     // 11. Driver without `fillOtpGroup` (Patchright override): single-field OTP succeeds while
-    //     split-box OTP groups return typed `unavailable` (`otp_unavailable`)!
+    //     split-box OTP groups return typed `unavailable` (`otp_unavailable`) before OTP lookup/length check!
     const singleFieldTyped: string[] = [];
     const { fillOtpGroup: _omitFillOtpGroup, ...driverWithoutOtpGroup } = mock.driver;
     void _omitFillOtpGroup;
@@ -2400,6 +2406,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         singleFieldTyped.push(text);
       },
     };
+    let prOtpResolveCalls = 0;
+    let prOtpCode = "739152";
     const prOtpSessId = await broker.openReplSession(principal, {
       driver: patchrightLikeDriver,
       vault: {
@@ -2407,7 +2415,10 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         cards: async () => [],
         resolveLoginSecret: async () => null,
         resolveCardSecret: async () => null,
-        resolveOtpSecret: async () => ({ status: "available", code: "739152" }),
+        resolveOtpSecret: async () => {
+          prOtpResolveCalls += 1;
+          return { status: "available", code: prOtpCode };
+        },
       },
     });
     const prSingleOtp = await broker.rpc(
@@ -2429,7 +2440,11 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(prSingleOtp.ok).toBe(true);
     expect(prSingleOtp.result).toMatchObject({ injected: true, length: 6 });
     expect(singleFieldTyped).toEqual(["739152"]);
+    expect(prOtpResolveCalls).toBe(1);
 
+    // Even when vault would return a mismatched-length code (4 digits for 6 boxes), driver capability
+    // check runs first so split-box OTP returns typed `unavailable` without touching the vault!
+    prOtpCode = "9999";
     const prSplitOtp = await broker.rpc(
       principal,
       {
@@ -2452,6 +2467,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       status: "unavailable",
       code: "otp_unavailable",
     });
+    expect(prOtpResolveCalls).toBe(1);
 
     // 12. Child-frame wire caller_sink capture with `frameId` supplied ONLY on `target.frame`:
     //     broker issues the canonical fingerprint on delivery and SDK echoes it back cleanly!
