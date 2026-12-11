@@ -135,13 +135,8 @@ export function AppShell({
       // Same merged first page the Activity page shows, so successful daily
       // proxy usage counts too.
       fetchFirstActivity()
-        .then(({ audit, daily }) => {
-          if (!stopped) {
-            setFetchedActivityCount(
-              mergeActivity(audit.events, daily.totals, audit.next_before, daily.next_before)
-                .length,
-            );
-          }
+        .then(({ events, totals }) => {
+          if (!stopped) setFetchedActivityCount(mergeActivity(events, totals).length);
         })
         .catch(() => {
           /* best-effort inactive tab badge */

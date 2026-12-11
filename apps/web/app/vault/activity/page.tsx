@@ -276,30 +276,65 @@ function dotClass(tone: EventTone): string {
   }
 }
 
+type PageStart = { before?: string } | null;
+
+function startAfter(nextBefore: string | null): PageStart {
+  return nextBefore === null ? null : { before: nextBefore };
+}
+
+function isUnauthorized(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+function isNotFound(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
+}
+
 export default function ActivityPage() {
   const router = useRouter();
   const [events, setEvents] = useState<AuditEvent[] | null>(null);
   const [totals, setTotals] = useState<ProxyDailyTotal[]>([]);
-  const [auditCursor, setAuditCursor] = useState<string | null>(null);
-  const [dailyCursor, setDailyCursor] = useState<string | null>(null);
+  // Where each stream's next page starts; null once the stream is exhausted.
+  const [auditNext, setAuditNext] = useState<PageStart>(null);
+  const [dailyNext, setDailyNext] = useState<PageStart>(null);
   const [filter, setFilter] = useState<EventFilter>("all");
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState(false);
   const [error, setError] = useState<string | null>(null);
+
+  const toLogin = useCallback(() => router.replace("/login?next=/vault/activity"), [router]);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
+      // Daily totals settle separately so their failure never hides the trail.
+      const dailyPromise = fetchDailyPage().then(
+        (page) => ({ ok: true as const, page }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
       try {
-        const [audit, daily] = await Promise.all([fetchAuditPage(), fetchDailyPage()]);
+        const audit = await fetchAuditPage();
+        const daily = await dailyPromise;
         if (cancelled) return;
+        if (!daily.ok && isUnauthorized(daily.err)) {
+          toLogin();
+          return;
+        }
         setEvents(audit.events);
-        setAuditCursor(audit.next_before);
-        setTotals(daily.totals);
-        setDailyCursor(daily.next_before);
+        setAuditNext(startAfter(audit.next_before));
+        if (daily.ok) {
+          setTotals(daily.page.totals);
+          setDailyNext(startAfter(daily.page.next_before));
+        } else {
+          // An older API without the route (404) has no rollups; any other
+          // failure is retried from the start by Load more.
+          setDailyNext(isNotFound(daily.err) ? null : {});
+          setMoreError(!isNotFound(daily.err));
+        }
       } catch (err) {
         if (cancelled) return;
-        if (err instanceof ApiError && err.status === 401) {
-          router.replace("/login?next=/vault/activity");
+        if (isUnauthorized(err)) {
+          toLogin();
           return;
         }
         setError(err instanceof Error ? err.message : "Failed to load activity.");
@@ -308,37 +343,47 @@ export default function ActivityPage() {
     return () => {
       cancelled = true;
     };
-  }, [router]);
+  }, [toLogin]);
 
-  // Advance whichever stream is holding the merged feed back (the one whose
-  // oldest fetched row is newest); the other stream's rows past that point
-  // are already buffered.
+  // Fetch the next page of every stream that has one. A failed stream keeps
+  // its cursor so Load more can retry it.
   const more = useCallback(async () => {
-    if (auditCursor === null && dailyCursor === null) return;
-    const advanceAudit =
-      auditCursor !== null &&
-      (dailyCursor === null || Date.parse(auditCursor) >= Date.parse(dailyCursor));
+    if (auditNext === null && dailyNext === null) return;
     setLoadingMore(true);
-    try {
-      if (advanceAudit) {
-        const page = await fetchAuditPage(auditCursor);
-        setEvents((prev) => [...(prev ?? []), ...page.events]);
-        setAuditCursor(page.next_before);
-      } else if (dailyCursor !== null) {
-        const page = await fetchDailyPage(dailyCursor);
-        setTotals((prev) => [...prev, ...page.totals]);
-        setDailyCursor(page.next_before);
-      }
-    } catch {
-      /* keep what we have */
-    } finally {
-      setLoadingMore(false);
+    setMoreError(false);
+    const [audit, daily] = await Promise.allSettled([
+      auditNext !== null ? fetchAuditPage(auditNext.before) : Promise.resolve(null),
+      dailyNext !== null ? fetchDailyPage(dailyNext.before) : Promise.resolve(null),
+    ]);
+    setLoadingMore(false);
+    if (
+      (audit.status === "rejected" && isUnauthorized(audit.reason)) ||
+      (daily.status === "rejected" && isUnauthorized(daily.reason))
+    ) {
+      toLogin();
+      return;
     }
-  }, [auditCursor, dailyCursor]);
+    if (audit.status === "fulfilled" && audit.value !== null) {
+      const page = audit.value;
+      setEvents((prev) => [...(prev ?? []), ...page.events]);
+      setAuditNext(startAfter(page.next_before));
+    }
+    // Retrying the first daily page against an API without the route.
+    const dailyMissing =
+      daily.status === "rejected" && dailyNext?.before === undefined && isNotFound(daily.reason);
+    if (daily.status === "fulfilled" && daily.value !== null) {
+      const page = daily.value;
+      setTotals((prev) => [...prev, ...page.totals]);
+      setDailyNext(startAfter(page.next_before));
+    } else if (dailyMissing) {
+      setDailyNext(null);
+    }
+    setMoreError(audit.status === "rejected" || (daily.status === "rejected" && !dailyMissing));
+  }, [auditNext, dailyNext, toLogin]);
 
-  const items = events === null ? null : mergeActivity(events, totals, auditCursor, dailyCursor);
+  const items = events === null ? null : mergeActivity(events, totals);
   const allItems = items ?? [];
-  const hasMore = auditCursor !== null || dailyCursor !== null;
+  const hasMore = auditNext !== null || dailyNext !== null;
   const authCount = allItems.filter((i) => !isPaymentItem(i)).length;
   const payCount = allItems.filter((i) => isPaymentItem(i)).length;
   const visible = allItems.filter((i) => {
@@ -477,6 +522,11 @@ export default function ActivityPage() {
               >
                 {loadingMore ? "Loading…" : "Load more"}
               </button>
+              {moreError && !loadingMore && (
+                <p className={styles.blockNote} role="status">
+                  Some activity couldn&apos;t load. Try again.
+                </p>
+              )}
             </div>
           )}
         </>

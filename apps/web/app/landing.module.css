@@ -144,6 +144,22 @@
   color: #ffffff;
 }
 
+/* The single-row header needs ~970px; below that, stack it: wordmark +
+   Sign in, then tagline, then nav + install. */
+@media (max-width: 1023px) {
+  .topbar {
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "wordmark signin"
+      "tagline tagline"
+      "actions actions";
+    row-gap: 6px;
+  }
+  .topActions {
+    margin-top: 8px;
+  }
+}
+
 .install {
   appearance: none;
   border: 1px solid var(--l-ink);
