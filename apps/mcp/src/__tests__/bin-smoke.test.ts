@@ -34,7 +34,7 @@ const packageDescription =
   "Trusty Squire gives coding agents the ability to provision, ship, and pay — without your keys or card ever leaving the vault.";
 const registryDescription =
   "Provision, ship, and pay from your coding agent — keys and cards never leave the vault.";
-const readmeTagline = "Empower agents with auth and payments.";
+const readmeTagline = "The zero-touch browser runtime for agents.";
 
 let tmpDir: string;
 
