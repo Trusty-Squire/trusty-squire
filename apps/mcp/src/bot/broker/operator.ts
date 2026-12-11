@@ -2005,7 +2005,10 @@ export class OperatorBroker implements BrokerTransportPort {
           }) ?? defaultVault;
 
         // Ephemeral session idle reaping (matching legacy BrowserCustody TTL + pin semantics).
-        const idleTtlMs = input.ephemeralIdleTtlMs ?? DEFAULT_EPHEMERAL_IDLE_TTL_MS;
+        const idleTtlMs =
+          input.ephemeralIdleTtlMs ??
+          brokerBrowserCustody()?.defaultEphemeralIdleTtlMs ??
+          DEFAULT_EPHEMERAL_IDLE_TTL_MS;
         const activePins = new Set<string>();
         let idleTimer: ReturnType<typeof setTimeout> | null = null;
         let cleanedUp = false;

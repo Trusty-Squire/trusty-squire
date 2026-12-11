@@ -127,6 +127,8 @@ export interface BrokerBrowserCustody {
    * releases `acquireProfileOperationGuard(profileDir)` otherwise (throwing
    * `ProfileBusyError` if a competing owner holds the guard). */
   withProfileOperationLease?<T>(profileDir: string, fn: () => T): T;
+  /** Default idle TTL (ms) for ephemeral sessions when callers omit an override. */
+  readonly defaultEphemeralIdleTtlMs?: number;
   /** Pin an ephemeral session against idle reaping while a ceremony or `page.share` handoff is active. Returns an idempotent unpin function. */
   pinSession?(
     browser: BrowserController,

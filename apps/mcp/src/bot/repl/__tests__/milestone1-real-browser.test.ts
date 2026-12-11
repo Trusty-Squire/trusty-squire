@@ -599,6 +599,10 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
 
       const broker = new OperatorBroker({
         registryBaseUrl: "https://registry.m1.test",
+        // This M1 harness mocks Patchright's `startHarnessProvisionSession` to
+        // inspect Playwright `Page`/`Frame` handles directly; pin Patchright
+        // explicitly now that the default REPL driver is Squirewright.
+        driverBackend: "patchright",
         ceremonyJournalPath: walPath,
         apiFactory: () => apiHarness.makeApi(),
         cardReleaseOverrides: apiHarness.cardReleaseOverrides,

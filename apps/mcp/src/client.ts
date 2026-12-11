@@ -32,6 +32,7 @@ import {
 import { BrokerRefusal } from "./bot/broker/refusal.js";
 import type { BrokerNotifier } from "./bot/broker/transport.js";
 import type {
+  FrameTarget,
   ObserveMode,
   ObserveOptions,
   OpaqueContextId,
@@ -63,6 +64,7 @@ export type {
   BrokerRpcMethod,
   BrokerRpcResponse,
   CallerCaptureSink,
+  FrameTarget,
   NeedsOwnerActionStatus,
   ObserveMode,
   ObserveOptions,
@@ -165,6 +167,10 @@ export interface ClickParams extends PageScopeParams {
   readonly preRevealFence?: boolean;
 }
 
+export type ClientDriverTarget =
+  | OpaqueDriverTarget
+  | { readonly kind: "ref"; readonly ref: string; readonly frame?: FrameTarget };
+
 export interface CaptureFromPageParams {
   readonly contextId: string;
   readonly pageId: string;
@@ -174,7 +180,7 @@ export interface CaptureFromPageParams {
   readonly frameId?: string;
   readonly framePath?: string;
   readonly frameDocGen?: number;
-  readonly target?: OpaqueDriverTarget;
+  readonly target?: ClientDriverTarget;
   readonly elementRef?: string;
   readonly strategy?: "element" | "copy_click";
   readonly name: string;
@@ -207,9 +213,9 @@ export interface VaultOtpParams {
   readonly frameId?: string;
   readonly framePath?: string;
   readonly frameDocGen?: number;
-  readonly target?: OpaqueDriverTarget;
-  readonly targets?: readonly OpaqueDriverTarget[];
-  readonly submitTarget?: OpaqueDriverTarget;
+  readonly target?: ClientDriverTarget;
+  readonly targets?: readonly ClientDriverTarget[];
+  readonly submitTarget?: ClientDriverTarget;
 }
 
 export type VaultOtpResult =
@@ -244,9 +250,9 @@ export interface VaultLoginParams {
   readonly approvalId?: string;
   readonly submitIntentId?: string;
   readonly fields: {
-    readonly usernameTarget?: OpaqueDriverTarget;
-    readonly passwordTarget: OpaqueDriverTarget;
-    readonly submitTarget?: OpaqueDriverTarget;
+    readonly usernameTarget?: ClientDriverTarget;
+    readonly passwordTarget: ClientDriverTarget;
+    readonly submitTarget?: ClientDriverTarget;
   };
 }
 
@@ -285,18 +291,18 @@ export interface SquireClientSession {
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<PageCapture>>;
   click(
-    target: OpaqueDriverTarget,
+    target: ClientDriverTarget,
     params?: ClickParams,
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<Record<string, unknown>>>;
   type(
-    target: OpaqueDriverTarget,
+    target: ClientDriverTarget,
     text: string,
     params?: PageScopeParams & { readonly sealed?: boolean },
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<{ readonly typed: true }>>;
   select(
-    target: OpaqueDriverTarget,
+    target: ClientDriverTarget,
     optionMatcher?: string,
     params?: PageScopeParams,
     options?: ClientRpcCallOptions,
@@ -308,7 +314,7 @@ export interface SquireClientSession {
   ): Promise<ClientRpcReply<{ readonly pressed: string }>>;
   scroll(
     direction: "up" | "down" | "top" | "bottom",
-    params?: PageScopeParams & { readonly target?: OpaqueDriverTarget },
+    params?: PageScopeParams & { readonly target?: ClientDriverTarget },
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<{ readonly scrolled: string }>>;
   screenshot(
@@ -572,9 +578,31 @@ export async function openSession(
       }
 
       // Wire-mode caller_sink idempotency reconciliation BEFORE re-running captureFromPage
-      // (protects against dropped sink ack after commit).
+      // (protects against dropped sink ack after commit). Never short-circuit if
+      // params include any destination-override fields so the broker refuses them.
+      const hasForbiddenCaptureArg =
+        method === "vault.captureFromPage" &&
+        Object.keys(params).some((k) =>
+          [
+            "captureDestination",
+            "destination",
+            "sink",
+            "sinkId",
+            "sinkPath",
+            "deliverCredentials",
+            "callback",
+            "callbackUrl",
+            "outputPath",
+            "filePath",
+            "targetSink",
+            "redirectTo",
+            "provider",
+            "account",
+          ].includes(k),
+        );
       if (
         method === "vault.captureFromPage" &&
+        !hasForbiddenCaptureArg &&
         localCallerSink !== undefined &&
         typeof params.operationId === "string" &&
         params.operationId.length > 0
@@ -611,7 +639,11 @@ export async function openSession(
         }
         if (localCallerSink.reconcile !== undefined) {
           const reconciled = await localCallerSink.reconcile(opId);
-          if (reconciled !== null) {
+          if (
+            reconciled !== null &&
+            typeof reconciled.entryId === "string" &&
+            reconciled.entryId.length > 0
+          ) {
             const origin = typeof params.expectedOrigin === "string" ? params.expectedOrigin : "";
             const fieldName = typeof params.fieldName === "string" ? params.fieldName : "api_key";
             localCommittedOps.set(opId, {
