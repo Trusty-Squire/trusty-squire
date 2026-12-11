@@ -5,7 +5,6 @@ import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
 import {
   BitwardenIcon,
-  ChromeIcon,
   GitHubIcon,
   GoogleIcon,
   OnePasswordIcon,
@@ -56,8 +55,10 @@ async function sha256Hex(value: string): Promise<string | null> {
   }
 }
 
-type PmKey = "onepassword" | "bitwarden" | "google-passwords";
+type PmKey = "onepassword" | "bitwarden";
 
+const DEVICE_LOAD_ERROR = "Couldn't load enrolled devices.";
+const LAST_DEVICE_HINT = "Enroll another device before removing your last enrolled device.";
 const TG_POLL_INTERVAL_MS = 3000;
 const TG_POLL_TIMEOUT_MS = 30000;
 
@@ -73,14 +74,11 @@ export default function SettingsPage() {
   const [tgError, setTgError] = useState<string | null>(null);
   const tgPollRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  // Browser biometric passkey & enrolled devices
-  const browserLabel = useSyncExternalStore(
-    noopSubscribe,
-    detectBrowserLabel,
-    () => "This browser",
+  // Local passkey state and account-wide enrolled devices
+  const browserLabel = useSyncExternalStore(noopSubscribe, detectBrowserLabel, () => null);
+  const [localDevice, setLocalDevice] = useState<{ enrolled: boolean; hash: string | null } | null>(
+    null,
   );
-  const [passkeyEnrolled, setPasskeyEnrolled] = useState<boolean | null>(null);
-  const [localDeviceHash, setLocalDeviceHash] = useState<string | null>(null);
   const [devices, setDevices] = useState<VouchflowDeviceItem[] | null>(null);
   const [devicesError, setDevicesError] = useState<string | null>(null);
   const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
@@ -94,7 +92,6 @@ export default function SettingsPage() {
   const openDrawers: Record<PmKey, boolean> = {
     onepassword: drawerOverrides.onepassword ?? initialPm === "onepassword",
     bitwarden: drawerOverrides.bitwarden ?? initialPm === "bitwarden",
-    "google-passwords": drawerOverrides["google-passwords"] ?? initialPm === "google-passwords",
   };
 
   // Account & OAuth identities
@@ -119,11 +116,7 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    if (
-      initialPm === "onepassword" ||
-      initialPm === "bitwarden" ||
-      initialPm === "google-passwords"
-    ) {
+    if (initialPm === "onepassword" || initialPm === "bitwarden") {
       const target = document.getElementById(`pm-${initialPm}`);
       if (target !== null && typeof target.scrollIntoView === "function") {
         target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -176,9 +169,7 @@ export default function SettingsPage() {
           router.replace("/login?next=/vault/settings");
           return;
         }
-        setDevicesError(
-          err instanceof Error ? err.message : "Failed to load enrolled biometric devices.",
-        );
+        setDevicesError(errorText(err, DEVICE_LOAD_ERROR));
       }
     })();
 
@@ -193,14 +184,12 @@ export default function SettingsPage() {
     void getPairingState()
       .then(async (state) => {
         if (cancelled) return;
-        setPasskeyEnrolled(state.enrolled);
         const hash = state.deviceId !== null ? await sha256Hex(state.deviceId) : null;
-        if (!cancelled) setLocalDeviceHash(hash);
+        if (!cancelled) setLocalDevice({ enrolled: state.enrolled, hash });
       })
       .catch(() => {
         if (!cancelled) {
-          setPasskeyEnrolled(false);
-          setLocalDeviceHash(null);
+          setLocalDevice({ enrolled: false, hash: null });
         }
       });
 
@@ -258,7 +247,7 @@ export default function SettingsPage() {
     }
   }, [checkTelegramStatus, router, showToast]);
 
-  const enrollThisBrowser = useCallback(
+  const enrollThisDevice = useCallback(
     async (forceNew = false) => {
       setPasskeyBusy(true);
       setPasskeyError(null);
@@ -266,18 +255,17 @@ export default function SettingsPage() {
         await pairDevice({ forceNew });
         const claimed = await registerEnrolledDevice();
         if (!claimed) {
-          throw new Error("Couldn't claim this browser's passkey for your account.");
+          throw new Error("Couldn't enroll this device on your account.");
         }
-        setPasskeyEnrolled(true);
         setShowPasskeyRecovery(false);
         const state = await getPairingState().catch(() => ({ enrolled: true, deviceId: null }));
-        if (state.deviceId !== null) {
-          setLocalDeviceHash(await sha256Hex(state.deviceId));
-        }
-        await loadDevices().catch(() => {
-          /* keep enrollment success visible even if list refresh fails */
+        const hash = state.deviceId !== null ? await sha256Hex(state.deviceId) : null;
+        setLocalDevice({ enrolled: state.enrolled, hash });
+        await loadDevices().catch((err: unknown) => {
+          setDevices(null);
+          setDevicesError(errorText(err, DEVICE_LOAD_ERROR));
         });
-        showToast("Passkey enrolled and claimed for this browser.");
+        showToast("Device enrolled.");
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           router.replace("/login?next=/vault/settings");
@@ -287,7 +275,7 @@ export default function SettingsPage() {
           setShowPasskeyRecovery(true);
           setPasskeyError("We couldn't recover your existing passkey. Choose how to continue.");
         } else {
-          setPasskeyError(errorText(err, "Failed to enroll this browser."));
+          setPasskeyError(errorText(err, "Couldn't enroll this device."));
         }
       } finally {
         setPasskeyBusy(false);
@@ -303,17 +291,15 @@ export default function SettingsPage() {
       try {
         await apiDelete(`/v1/vouchflow/devices/${encodeURIComponent(deviceId)}`);
         setDevices((prev) => (prev === null ? prev : prev.filter((d) => d.id !== deviceId)));
-        showToast("Passkey device removed.");
+        showToast("Device removed.");
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           router.replace("/login?next=/vault/settings");
           return;
         }
         if (err instanceof ApiError && err.status === 409) {
-          setDevicesError(
-            "You can't remove your last enrolled passkey device. Enroll another browser first.",
-          );
-          void loadDevices().catch(() => {});
+          await loadDevices().catch(() => {});
+          setDevicesError(LAST_DEVICE_HINT);
           return;
         }
         setDevicesError(errorText(err, "Failed to remove passkey device."));
@@ -337,6 +323,13 @@ export default function SettingsPage() {
   const identities = whoami?.identities ?? [];
   const googleLinked = identities.includes("google");
   const githubLinked = identities.includes("github");
+  const localDeviceHash = localDevice?.enrolled === true ? localDevice.hash : null;
+  const isCurrentDeviceEnrolled =
+    localDeviceHash !== null && devices !== null && devices.some((d) => d.id === localDeviceHash);
+  const canEnroll =
+    devices !== null &&
+    (localDevice?.enrolled === false || localDeviceHash !== null) &&
+    !isCurrentDeviceEnrolled;
 
   return (
     <AppShell>
@@ -355,7 +348,7 @@ export default function SettingsPage() {
 
       <div className={styles.pageHead}>
         <div>
-          <h1 className={styles.pageTitle}>Connections &amp; Settings</h1>
+          <h1 className={styles.pageTitle}>Settings</h1>
           <p className={styles.pageSub}>
             Alerts, biometric approval, external password manager routing, and account identities.
           </p>
@@ -423,7 +416,7 @@ export default function SettingsPage() {
             {tgError !== null && <div className={styles.inlineAlert}>{tgError}</div>}
           </div>
 
-          <div className={styles.rowStack} id="biometric-approval">
+          <section className={styles.rowStack} id="biometric-approval" aria-labelledby="biometric-heading">
             <div className={styles.rowTop}>
               <div className={styles.rowMain}>
                 <span className={styles.icoSvg}>
@@ -431,53 +424,52 @@ export default function SettingsPage() {
                 </span>
                 <div className={styles.rowCopy}>
                   <div className={styles.rowTitle}>
-                    <span>{browserLabel}</span>
-                    {passkeyEnrolled === true && (
-                      <span className={`${styles.tag} ${styles.tagPay}`}>Passkey enrolled</span>
+                    <h3 id="biometric-heading">Vouchflow Biometric Approval</h3>
+                    {isCurrentDeviceEnrolled && (
+                      <span className={`${styles.tag} ${styles.tagPay}`}>Enrolled</span>
                     )}
-                    {passkeyEnrolled === false && (
+                    {canEnroll && (
                       <span className={`${styles.tag} ${styles.tagMuted}`}>Not enrolled</span>
                     )}
                   </div>
                   <div className={styles.rowSub}>
-                    Signs Vouchflow approvals for spends, reveals, edits, and deletes. Sign in on
-                    another phone or laptop with the same synced passkey (iCloud / Google) to
-                    approve from there too.
+                    Uses a hardware-backed passkey to approve spending, credential reveals, edits,
+                    and deletions.
                   </div>
                 </div>
               </div>
-              <div className={styles.rowEnd}>
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnSm}`}
-                  onClick={() => void enrollThisBrowser(false)}
-                  disabled={passkeyBusy}
-                >
-                  {passkeyBusy ? "Enrolling…" : "Enroll this browser"}
-                </button>
-              </div>
+              {canEnroll && !showPasskeyRecovery && (
+                <div className={styles.rowEnd}>
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnSm}`}
+                    onClick={() => void enrollThisDevice()}
+                    disabled={passkeyBusy || removingDeviceId !== null}
+                  >
+                    {passkeyBusy ? "Enrolling…" : "Enroll this device"}
+                  </button>
+                </div>
+              )}
             </div>
             {passkeyError !== null && <div className={styles.inlineAlert}>{passkeyError}</div>}
             {showPasskeyRecovery && (
               <div className={styles.inlineBox}>
                 <PasskeySetup
-                  onSetup={enrollThisBrowser}
+                  onSetup={enrollThisDevice}
                   busy={passkeyBusy}
                   label="Recover or create passkey"
                 />
               </div>
             )}
 
-            <div className={styles.devicePanel} aria-label="Enrolled biometric devices">
-              <div className={styles.devicePanelHead}>
-                <span className={styles.devicePanelTitle}>
-                  Enrolled biometric devices{devices !== null ? ` (${devices.length})` : ""}
-                </span>
-                {devices !== null && devices.length === 1 && (
-                  <span className={styles.devicePanelHint}>
-                    Enroll another browser before removing your last passkey device.
-                  </span>
-                )}
+            <div className={styles.devicePanel}>
+              <div>
+                <h4 className={styles.devicePanelTitle} id="enrolled-devices-heading">
+                  Enrolled devices{devices !== null ? ` (${devices.length})` : ""}
+                </h4>
+                <p className={styles.devicePanelHint}>
+                  Sign in on another phone or laptop and enroll it here with your synced passkey.
+                </p>
               </div>
 
               {devicesError !== null && (
@@ -487,32 +479,28 @@ export default function SettingsPage() {
               )}
 
               {devices === null && devicesError === null && (
-                <span className={styles.devicePanelHint}>Loading enrolled devices…</span>
+                <p className={styles.devicePanelHint}>Loading enrolled devices…</p>
               )}
 
               {devices !== null && devices.length === 0 && (
-                <span className={styles.devicePanelHint}>
-                  No passkey devices are claimed on your account yet. Enroll this browser above to
-                  approve spends and vault changes.
-                </span>
+                <p className={styles.devicePanelHint}>No devices enrolled yet.</p>
               )}
 
               {devices !== null && devices.length > 0 && (
-                <div className={styles.deviceList}>
+                <ul className={styles.deviceList} aria-labelledby="enrolled-devices-heading">
                   {devices.map((device) => {
-                    const isThisBrowser =
-                      localDeviceHash !== null && device.id === localDeviceHash;
+                    const isThisDevice = device.id === localDeviceHash;
                     const isLastDevice = devices.length <= 1;
                     const isRemoving = removingDeviceId === device.id;
                     return (
-                      <div className={styles.deviceRow} key={device.id}>
+                      <li className={styles.deviceRow} key={device.id}>
                         <div className={styles.deviceMeta}>
                           <div className={styles.deviceName}>
-                            <span>Passkey device</span>
+                            <span>{(isThisDevice && browserLabel) || "Passkey device"}</span>
                             <span className={styles.codeInline}>···{device.token_suffix}</span>
-                            {isThisBrowser && (
+                            {isThisDevice && (
                               <span className={`${styles.tag} ${styles.tagAuth}`}>
-                                This browser
+                                This device
                               </span>
                             )}
                           </div>
@@ -524,24 +512,23 @@ export default function SettingsPage() {
                         <button
                           type="button"
                           className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
-                          disabled={isLastDevice || removingDeviceId !== null}
-                          title={
-                            isLastDevice
-                              ? "Enroll another browser before removing your last passkey device."
-                              : undefined
-                          }
+                          disabled={isLastDevice || removingDeviceId !== null || passkeyBusy}
+                          title={isLastDevice ? LAST_DEVICE_HINT : undefined}
                           aria-label={`Remove device ending in ${device.token_suffix}`}
                           onClick={() => void removeDevice(device.id)}
                         >
                           {isRemoving ? "Removing…" : "Remove"}
                         </button>
-                      </div>
+                      </li>
                     );
                   })}
-                </div>
+                </ul>
+              )}
+              {devices?.length === 1 && devicesError !== LAST_DEVICE_HINT && (
+                <p className={styles.devicePanelHint}>{LAST_DEVICE_HINT}</p>
               )}
             </div>
-          </div>
+          </section>
         </div>
       </section>
 
@@ -675,55 +662,6 @@ export default function SettingsPage() {
             )}
           </div>
 
-          <div className={styles.rowStack} id="pm-google-passwords">
-            <div className={styles.rowTop}>
-              <div className={styles.rowMain}>
-                <span className={styles.ico}>
-                  <ChromeIcon size={20} />
-                </span>
-                <div className={styles.rowCopy}>
-                  <div className={styles.rowTitle}>
-                    <span>Google Password Manager</span>
-                    <span className={`${styles.tag} ${styles.tagMuted}`}>
-                      Chrome profile autofill
-                    </span>
-                  </div>
-                  <div className={styles.rowSub}>
-                    Google Passwords has no public read API. Passwords synced to Chrome work via
-                    browser autofill when your broker attaches to a signed-in Chrome profile.
-                  </div>
-                </div>
-              </div>
-              <div className={styles.rowEnd}>
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnSm}`}
-                  aria-expanded={openDrawers["google-passwords"]}
-                  onClick={() => toggleDrawer("google-passwords")}
-                >
-                  How it works
-                </button>
-              </div>
-            </div>
-            {openDrawers["google-passwords"] && (
-              <div className={styles.setupDrawer}>
-                <pre className={styles.cliBlock}>
-                  <code>
-                    <span className={styles.cliDim}>
-                      # Connect Squire to a signed-in Chrome profile on your desktop host:
-                    </span>
-                    {"\n$ npx @trusty-squire/mcp connect\n"}
-                    <span className={styles.cliOk}>✓</span>
-                    {" Chrome fills saved credentials directly on matching origins\n"}
-                    <span className={styles.cliDim}>
-                      # For headless Linux servers without Chrome sync, store credentials in Squire
-                      Vault.
-                    </span>
-                  </code>
-                </pre>
-              </div>
-            )}
-          </div>
         </div>
       </section>
 

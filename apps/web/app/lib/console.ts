@@ -14,7 +14,7 @@ export const CLIPBOARD_CLEAR_MS = 30_000;
 export class PasskeyNotEnrolledError extends Error {
   constructor() {
     super(
-      "This browser doesn't have a claimed passkey yet. Enroll this browser in Connections & Settings to approve vault actions.",
+      "Enroll this device in Settings to approve vault actions with your passkey.",
     );
     this.name = "PasskeyNotEnrolledError";
   }
@@ -36,10 +36,9 @@ function isBiometricCancelled(error: unknown): boolean {
 }
 
 /**
- * Dynamic browser/OS label from navigator.userAgent so desktop browsers are
- * never misidentified as mobile OSes. Falls back cleanly to "This browser".
+ * Compact browser and OS hint for the current device.
  */
-export function detectBrowserLabel(userAgent?: string): string {
+export function detectBrowserLabel(userAgent?: string): string | null {
   const ua =
     userAgent ??
     (typeof navigator !== "undefined" && typeof navigator.userAgent === "string"
@@ -59,8 +58,8 @@ export function detectBrowserLabel(userAgent?: string): string {
   else if (/Linux/.test(ua)) os = "Linux";
   else if (/Windows/.test(ua)) os = "Windows";
 
-  if (browser === null && os === null) return "This browser";
-  return `${browser ?? "Browser"} · ${os ?? "This device"} (This browser)`;
+  if (browser === null || os === null) return browser ?? os;
+  return `${browser} · ${os}`;
 }
 
 /**

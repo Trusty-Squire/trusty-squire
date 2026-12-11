@@ -29,6 +29,8 @@ const CONSOLE_V4_ROUTES = new Set([
   "/vault/settings",
   "/vault/new",
   "/vault/card",
+  "/agents",
+  "/billing",
 ]);
 
 function isPro(status: PlanStatus | null): boolean {
@@ -154,9 +156,6 @@ export function AppShell({
     router.push("/");
   }
 
-  // Strictly scope Console v4 to authenticated vault routes (/vault, /vault/activity,
-  // /vault/settings, /vault/new, /vault/card). Out-of-scope routes (/agents, /billing)
-  // keep the original shell. Approval routes use ApprovalFrame's daylight layout.
   if (!isConsoleV4) {
     return (
       <div className="app-shell">
@@ -326,11 +325,11 @@ export function AppShell({
             )}
           </Link>
           <Link
-            className={`${styles.navBtn} ${styles.navBtnWide}${onSettings ? ` ${styles.navBtnActive}` : ""}`}
+            className={`${styles.navBtn}${onSettings ? ` ${styles.navBtnActive}` : ""}`}
             href="/vault/settings"
             aria-current={onSettings ? "page" : undefined}
           >
-            <span>Connections &amp; Settings</span>
+            <span>Settings</span>
           </Link>
         </nav>
 
@@ -340,14 +339,14 @@ export function AppShell({
             <div className={styles.acctSub}>{account.email}</div>
           )}
           <div className={styles.acctLinks}>
-            <Link className={styles.acctLink} href="/agents">
+            <Link className={styles.acctLink} href="/agents" aria-current={pathname === "/agents" ? "page" : undefined}>
               Agents
             </Link>
             <Link className={styles.acctLink} href="/services">
               Services
             </Link>
             {billingEnabled && (
-              <Link className={styles.acctLink} href="/billing">
+              <Link className={styles.acctLink} href="/billing" aria-current={pathname === "/billing" ? "page" : undefined}>
                 Billing
               </Link>
             )}
@@ -362,14 +361,14 @@ export function AppShell({
         {children}
         <footer className={styles.mobileFoot} aria-label="Account links">
           <div className={styles.acctLinks}>
-            <Link className={styles.acctLink} href="/agents">
+            <Link className={styles.acctLink} href="/agents" aria-current={pathname === "/agents" ? "page" : undefined}>
               Agents
             </Link>
             <Link className={styles.acctLink} href="/services">
               Services
             </Link>
             {billingEnabled && (
-              <Link className={styles.acctLink} href="/billing">
+              <Link className={styles.acctLink} href="/billing" aria-current={pathname === "/billing" ? "page" : undefined}>
                 Billing
               </Link>
             )}

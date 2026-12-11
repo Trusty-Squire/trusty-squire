@@ -161,7 +161,21 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
       const navEl = screen.getByRole("navigation", { name: "Console sections" });
       expect(within(navEl).getByText("Vault").parentElement?.textContent).toContain("2");
       expect(within(navEl).getByText("Activity").parentElement?.textContent).toContain("2");
+      expect(within(navEl).getByRole("link", { name: "Settings" }).getAttribute("href"))
+        .toBe("/vault/settings");
     });
+  });
+
+  it("links only to the host-local password manager setup guides", async () => {
+    mockLists([]);
+    render(<VaultPage />);
+    expect(await screen.findByText(/without copying secrets to Squire Cloud/)).toBeTruthy();
+    expect(screen.getByRole("link", { name: "1Password · op://" }).getAttribute("href"))
+      .toBe("/vault/settings?pm=onepassword#pm-onepassword");
+    expect(screen.getByRole("link", { name: "Bitwarden · bw://" }).getAttribute("href"))
+      .toBe("/vault/settings?pm=bitwarden#pm-bitwarden");
+    expect(screen.queryByRole("link", { name: /Google Passwords|Google Password Manager/i })).toBeNull();
+    expect(screen.queryByText(/Chrome profile autofill/i)).toBeNull();
   });
 
   it("renders honest empty-spend copy when no payment audit exists for a card", async () => {
@@ -801,7 +815,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(screen.queryByText("sk_live_secret_123")).toBeNull();
   });
 
-  it("shows Enroll this browser recovery error and leaves secret masked when passkey is not enrolled", async () => {
+  it("links to device enrollment and leaves the secret masked when a passkey is not enrolled", async () => {
     mandate.getPairingState.mockResolvedValue({ enrolled: false, deviceId: null });
     mockLists([], [SAMPLE_CRED]);
     render(<VaultPage />);
@@ -811,7 +825,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await user.click(screen.getByRole("button", { name: "Show" }));
 
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
-    const enrollLink = screen.getByRole("link", { name: "Enroll this browser" });
+    const enrollLink = screen.getByRole("link", { name: "Enroll this device" });
     expect(enrollLink.getAttribute("href")).toBe("/vault/settings#biometric-approval");
     expect(api.apiPost).not.toHaveBeenCalled();
   });
@@ -877,28 +891,26 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(api.apiPost).not.toHaveBeenCalled();
   });
 
-  it("keeps out-of-scope routes (/agents, /billing) on the original shell and provides mobile Sign out on /vault", async () => {
-    mockLists([FULL_CARD]);
-    nav.pathname = "/agents";
-    const { container, unmount } = render(
+  it.each(["/vault", "/agents", "/billing"])("renders %s with the daylight console and account links", async (path) => {
+    api.apiGet.mockResolvedValue({ billing_enabled: true });
+    nav.pathname = path;
+    const { container } = render(
       <AppShell>
-        <div>Agents content</div>
+        <div>Console content</div>
       </AppShell>,
     );
-    expect(container.querySelector(".app-shell")).toBeTruthy();
-    expect(screen.getByRole("button", { name: /Account/ })).toBeTruthy();
-    unmount();
-
-    nav.pathname = "/vault";
-    render(
-      <AppShell>
-        <div>Vault content</div>
-      </AppShell>,
-    );
+    expect(container.querySelector(".app-shell")).toBeNull();
+    expect(screen.getByRole("navigation", { name: "Console sections" })).toBeTruthy();
     const signOutButtons = screen.getAllByRole("button", { name: "Sign out" });
     expect(signOutButtons.length).toBeGreaterThanOrEqual(2);
-    expect(screen.getAllByRole("link", { name: "Agents" }).length).toBeGreaterThanOrEqual(1);
-    expect(screen.getAllByRole("link", { name: "Services" }).length).toBeGreaterThanOrEqual(1);
+    const footer = screen.getByRole("contentinfo", { name: "Account links" });
+    const agents = within(footer).getByRole("link", { name: "Agents" });
+    const billing = await within(footer).findByRole("link", { name: "Billing" });
+    expect(agents.getAttribute("href")).toBe("/agents");
+    expect(agents.getAttribute("aria-current")).toBe(path === "/agents" ? "page" : null);
+    expect(billing.getAttribute("href")).toBe("/billing");
+    expect(billing.getAttribute("aria-current")).toBe(path === "/billing" ? "page" : null);
+    expect(within(footer).getByRole("link", { name: "Services" })).toBeTruthy();
   });
 
   it("keeps a removed browser unclaimed when saving a credential metadata edit from /vault", async () => {
@@ -926,7 +938,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await user.click(screen.getByRole("button", { name: "Save changes" }));
 
     expect(
-      await screen.findByText(/enroll it in connections & settings before editing/i),
+      await screen.findByText(/enroll this device in settings before editing/i),
     ).toBeTruthy();
     expect(mandate.registerEnrolledDevice).toHaveBeenCalledWith({ auto: true });
     expect(claimedTokens.has("removed_browser")).toBe(false);

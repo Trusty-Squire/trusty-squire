@@ -4,6 +4,7 @@ import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../components/AppShell";
 import { ApiError, apiGet, apiPost, timeAgo } from "../lib/api";
+import styles from "../vault/console.module.css";
 
 type AgentStatus = "active" | "expired" | "revoked";
 
@@ -54,43 +55,43 @@ export default function AgentsPage() {
 
   return (
     <AppShell>
-      <div className="app-head">
+      <div className={styles.pageHead}>
         <div>
-          <h1 className="app-title">Connected agents</h1>
-          <p className="app-sub">CLIs paired to your account.</p>
+          <h1 className={styles.pageTitle}>Connected agents</h1>
+          <p className={styles.pageSub}>CLIs paired to your account.</p>
         </div>
         {sessions !== null && (
-          <span className="app-count">{sessions.length}</span>
+          <span className={styles.pageCount}>{sessions.length} paired</span>
         )}
       </div>
 
       {error !== null && (
-        <div className="app-state">
-          <div className="big">Couldn&apos;t load your agents</div>
-          <p className="hint">{error}</p>
+        <div className={`${styles.inlineAlert} ${styles.pageNotice}`} role="alert">
+          <p>Couldn&apos;t load your agents. {error}</p>
         </div>
       )}
 
       {error === null && sessions === null && (
-        <div className="app-state">
-          <p className="hint">Loading…</p>
-        </div>
+        <p className={styles.stateSub} role="status">Loading agents…</p>
       )}
 
       {sessions !== null && sessions.length === 0 && (
-        <div className="app-state">
-          <div className="big">No agents paired</div>
-          <p className="hint">
-            Run <code>npx @trusty-squire/mcp connect</code> in your terminal to
+        <div className={styles.stateBox}>
+          <h2 className={styles.stateTitle}>No agents paired</h2>
+          <p className={styles.stateSub}>
+            Run <code className={styles.codeInline}>npx @trusty-squire/mcp connect</code> in your terminal to
             connect a coding agent to this account.
           </p>
         </div>
       )}
 
-      {sessions !== null &&
-        sessions.map((session) => (
-          <AgentRow key={session.id} session={session} onRevoke={revoke} />
-        ))}
+      {sessions !== null && sessions.length > 0 && (
+        <div className={styles.list}>
+          {sessions.map((session) => (
+            <AgentRow key={session.id} session={session} onRevoke={revoke} />
+          ))}
+        </div>
+      )}
     </AppShell>
   );
 }
@@ -116,43 +117,33 @@ function AgentRow({
   }, [onRevoke, session.id]);
 
   return (
-    <div className="row">
-      <div className="row-glyph">
-        <TerminalGlyph />
-      </div>
-      <div className="row-main">
-        <div className="row-title">
-          {session.agent_identity ?? "Coding agent"}
-        </div>
-        <div className="row-meta">
-          <span className={`sdot ${session.status}`} />
-          <span>{session.status}</span>
-          {session.agent_version !== null && (
-            <>
-              <span className="sep">·</span>
-              <span>v{session.agent_version}</span>
-            </>
-          )}
-          {session.last_used_at !== null && (
-            <>
-              <span className="sep">·</span>
-              <span>last used {timeAgo(session.last_used_at)}</span>
-            </>
-          )}
+    <div className={styles.row}>
+      <div className={styles.rowMain}>
+        <span className={styles.icoSvg}><TerminalGlyph /></span>
+        <div className={styles.rowCopy}>
+          <div className={styles.rowTitle}>
+            <span>{session.agent_identity ?? "Coding agent"}</span>
+            <span className={`${styles.tag} ${styles.tagMuted}`}>{session.status}</span>
+          </div>
+          <div className={styles.rowSub}>
+            {session.agent_version !== null && <span>v{session.agent_version}</span>}
+            {session.agent_version !== null && session.last_used_at !== null && " · "}
+            {session.last_used_at !== null && <span>Last used {timeAgo(session.last_used_at)}</span>}
+          </div>
         </div>
       </div>
-      <div className="row-action">
-        {session.status === "active" && (
+      {session.status === "active" && (
+        <div className={styles.rowEnd}>
           <button
-            className="pill-btn danger"
+            className={`${styles.btn} ${styles.btnSm} ${styles.btnDanger}`}
             type="button"
             onClick={revoke}
             disabled={busy}
           >
-            {busy ? "…" : "Revoke"}
+            {busy ? "Revoking…" : "Revoke"}
           </button>
-        )}
-      </div>
+        </div>
+      )}
     </div>
   );
 }
@@ -161,6 +152,8 @@ function TerminalGlyph() {
   return (
     <svg
       viewBox="0 0 24 24"
+      width="20"
+      height="20"
       fill="none"
       stroke="currentColor"
       strokeWidth="2"

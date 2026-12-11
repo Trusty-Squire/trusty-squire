@@ -5,6 +5,7 @@ import { useRouter } from "next/navigation";
 import { AppShell } from "../components/AppShell";
 import { ApiError, apiGet, apiPost } from "../lib/api";
 import { useQueryParam } from "../lib/use-query-param";
+import styles from "../vault/console.module.css";
 
 interface BillingStatus {
   subscription_status: string;
@@ -115,42 +116,46 @@ export default function BillingPage() {
 
   return (
     <AppShell>
-      <div className="app-head">
+      <div className={styles.pageHead}>
         <div>
-          <h1 className="app-title">Billing</h1>
-          <p className="app-sub">Your Trusty Squire plan.</p>
+          <h1 className={styles.pageTitle}>Billing</h1>
+          <p className={styles.pageSub}>Your Trusty Squire plan.</p>
         </div>
       </div>
 
       {cancelled && !active && (
-        <div className="app-banner">Checkout cancelled — no charge was made.</div>
+        <p className={`${styles.emptyBox} ${styles.emptyCopy} ${styles.pageNotice}`} role="status">
+          Checkout cancelled — no charge was made.
+        </p>
       )}
-      {error !== null && <div className="app-banner err">{error}</div>}
+      {error !== null && (
+        <p className={`${styles.inlineAlert} ${styles.pageNotice}`} role="alert">{error}</p>
+      )}
 
       {/* First load on a normal visit (not a post-checkout return). */}
       {status === null && !awaitingActivation && error === null && (
-        <p className="app-sub">Loading…</p>
+        <p className={styles.stateSub} role="status">Loading billing…</p>
       )}
 
       {/* Active subscription — the only place the success banner appears. */}
       {active && (
-        <div className="app-card">
+        <section className={`${styles.emptyBox} ${styles.billingCard}`}>
           {justPaid && (
-            <div className="app-banner ok" style={{ marginTop: 0, marginBottom: 16 }}>
+            <p className={styles.billingSuccess} role="status">
               You&apos;re on Pro — thanks! Egress grants and the extended audit
               trail are unlocked.
-            </div>
+            </p>
           )}
-          <h2 className="app-title" style={{ fontSize: "18px" }}>
+          <h2 className={styles.blockTitle}>
             {status?.cancel_at != null ? "Pro plan — cancels soon" : "Pro plan — active"}
           </h2>
           {status?.cancel_at != null ? (
-            <p className="app-sub">
+            <p className={styles.pageSub}>
               Pro until {fmtDate(status.cancel_at)}. Your plan is set to cancel
               then — reopen Manage to resume it before the date.
             </p>
           ) : (
-            <p className="app-sub">
+            <p className={styles.pageSub}>
               Egress grants and a 365-day audit trail.
               {status?.current_period_end != null
                 ? ` Renews ${fmtDate(status.current_period_end)}.`
@@ -159,60 +164,60 @@ export default function BillingPage() {
           )}
           <button
             type="button"
-            className="btn-secondary"
+            className={styles.btn}
             disabled={busy}
             onClick={() => go("/v1/billing/portal")}
           >
             {busy ? "Opening…" : "Manage subscription"}
           </button>
-        </div>
+        </section>
       )}
 
       {/* Just paid, waiting on the webhook to confirm. No Upgrade button. */}
       {awaitingActivation && finalizing && (
-        <div className="app-card">
-          <h2 className="app-title" style={{ fontSize: "18px" }}>
+        <section className={`${styles.emptyBox} ${styles.billingCard}`} role="status">
+          <h2 className={styles.blockTitle}>
             Finalizing your subscription…
           </h2>
-          <p className="app-sub">
+          <p className={styles.pageSub}>
             Payment received. Confirming with Stripe — this usually takes a few seconds.
           </p>
-        </div>
+        </section>
       )}
 
       {/* Paid, but activation didn't land in the poll window. Still no Upgrade. */}
       {awaitingActivation && !finalizing && (
-        <div className="app-card">
-          <h2 className="app-title" style={{ fontSize: "18px" }}>
+        <section className={`${styles.emptyBox} ${styles.billingCard}`}>
+          <h2 className={styles.blockTitle}>
             Payment received
           </h2>
-          <p className="app-sub">
+          <p className={styles.pageSub}>
             Your subscription is taking a moment to activate. Refresh shortly — if it still
             doesn&apos;t update, reach out and we&apos;ll sort it.
           </p>
           <button
             type="button"
-            className="btn-secondary"
+            className={styles.btn}
             onClick={() => window.location.assign("/billing")}
           >
             Refresh
           </button>
-        </div>
+        </section>
       )}
 
       {/* Genuinely on the free plan. Billing is off during beta — everything
           is unlocked for everyone, so there's no checkout button to hit. */}
       {status !== null && !active && !awaitingActivation && (
-        <div className="app-card">
-          <h2 className="app-title" style={{ fontSize: "18px" }}>
+        <section className={`${styles.emptyBox} ${styles.billingCard}`}>
+          <h2 className={styles.blockTitle}>
             Free while in beta
           </h2>
-          <p className="app-sub">
+          <p className={styles.pageSub}>
             Everything&apos;s unlocked — provisioning, the vault, egress grants,
             and the audit trail — no card, no charge. Pro ($20/mo: egress,
             365-day audit, automated rotation) starts billing once we leave beta.
           </p>
-        </div>
+        </section>
       )}
     </AppShell>
   );

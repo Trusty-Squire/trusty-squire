@@ -19,32 +19,35 @@ describe("detectBrowserLabel", () => {
   it("detects Chrome on Linux accurately without misidentifying as iOS", () => {
     const ua =
       "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36";
-    expect(detectBrowserLabel(ua)).toBe("Chrome · Linux (This browser)");
+    expect(detectBrowserLabel(ua)).toBe("Chrome · Linux");
+    const androidUa =
+      "Mozilla/5.0 (Linux; Android 14; Pixel 7) AppleWebKit/537.36 Chrome/126.0.0.0 Mobile Safari/537.36";
+    expect(detectBrowserLabel(androidUa)).toBe("Chrome · Android");
   });
 
   it("detects Safari on macOS and iOS accurately", () => {
     const macUa =
       "Mozilla/5.0 (Macintosh; Intel Mac OS X 14_5) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Safari/605.1.15";
-    expect(detectBrowserLabel(macUa)).toBe("Safari · macOS (This browser)");
+    expect(detectBrowserLabel(macUa)).toBe("Safari · macOS");
 
     const iosUa =
       "Mozilla/5.0 (iPhone; CPU iPhone OS 17_5 like Mac OS X) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.5 Mobile/15E148 Safari/604.1";
-    expect(detectBrowserLabel(iosUa)).toBe("Safari · iOS (This browser)");
+    expect(detectBrowserLabel(iosUa)).toBe("Safari · iOS");
   });
 
   it("detects Edge and Firefox on Windows", () => {
     const edgeUa =
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0";
-    expect(detectBrowserLabel(edgeUa)).toBe("Edge · Windows (This browser)");
+    expect(detectBrowserLabel(edgeUa)).toBe("Edge · Windows");
 
     const ffUa =
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0";
-    expect(detectBrowserLabel(ffUa)).toBe("Firefox · Windows (This browser)");
+    expect(detectBrowserLabel(ffUa)).toBe("Firefox · Windows");
   });
 
-  it("falls back to 'This browser' when userAgent is empty or unknown", () => {
-    expect(detectBrowserLabel("")).toBe("This browser");
-    expect(detectBrowserLabel("custom-agent/1.0")).toBe("This browser");
+  it("omits the hint when userAgent is empty or unknown", () => {
+    expect(detectBrowserLabel("")).toBeNull();
+    expect(detectBrowserLabel("custom-agent/1.0")).toBeNull();
   });
 });
 
