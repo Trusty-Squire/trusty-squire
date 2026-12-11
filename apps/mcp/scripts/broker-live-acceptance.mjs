@@ -25,9 +25,6 @@ import { runNativeLaunchDiagnostic } from "./native-launch-diagnostics.mjs";
 const script = fileURLToPath(import.meta.url);
 const bin = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const EXECUTION_STATES = new Set(["completed", "cancelled", "pending", "unknown"]);
-const MUTATION_STATES = new Set(["not_dispatched", "dispatched", "unknown"]);
-const CLEANUP_STATES = new Set(["open", "closing", "closed", "already_closed", "unknown"]);
 
 // One small record, written beside the profile, that proves a real-auth
 // acceptance run reached the point of recording evidence and names the three
@@ -99,17 +96,11 @@ export async function abandonBrokerQualification(profileDir, accountId, runId) {
 
 export function validateClosureReceipt(receipt, sessionId) {
   assert.ok(receipt && typeof receipt === "object", "Finish closure receipt missing");
-  assert.equal(receipt.session_id, sessionId, "Finish receipt session identity mismatch");
-  assert.equal(typeof receipt.operation_id, "string", "Finish receipt operation identity missing");
-  assert.ok(EXECUTION_STATES.has(receipt.execution), "Finish receipt execution state invalid");
-  assert.ok(MUTATION_STATES.has(receipt.mutation), "Finish receipt mutation state invalid");
-  assert.ok(CLEANUP_STATES.has(receipt.cleanup), "Finish receipt cleanup state invalid");
+  assert.equal(receipt.sessionId, sessionId, "Finish receipt session identity mismatch");
   assert.equal(typeof receipt.closed, "boolean", "Finish receipt closed flag missing");
-  assert.equal(
-    receipt.closed,
-    receipt.cleanup === "closed" || receipt.cleanup === "already_closed",
-    "Finish receipt closed flag contradicts cleanup state",
-  );
+  assert.equal(receipt.closed, true, "Finish receipt did not confirm session closure");
+  assert.equal(receipt.closeError, undefined, "Finish receipt reported a close error");
+  assert.ok(Array.isArray(receipt.receipts), "Finish receipt broker receipts missing");
   return receipt;
 }
 
@@ -129,9 +120,8 @@ export function validateConfiguredNativeConnectionEvidence(evidence, releaseVers
     "Configured host did not initialize the release",
   );
   assert.ok(
-    Array.isArray(evidence.tools_list?.names) &&
-      evidence.tools_list.names.includes("operate_start"),
-    "Configured host tools/list evidence missing operate_start",
+    Array.isArray(evidence.tools_list?.names) && evidence.tools_list.names.includes("repl"),
+    "Configured host tools/list evidence missing repl",
   );
   assert.equal(
     evidence.read_only_probe?.name,
@@ -191,29 +181,56 @@ async function runClient(configPath, index) {
         throw error;
       }
     };
+    const observePage = async () => {
+      const reply = await call(
+        "repl",
+        {
+          sessionId,
+          code: [
+            "const info = await page.handle();",
+            "const capture = await page.observe({ mode: 'full' });",
+            'const text = await page.evaluate("document.body?.innerText ?? \\"\\"");',
+            "return { url: info.url, handle: info.handle, capture, text };",
+          ].join("\n"),
+        },
+        20_000,
+      );
+      assert.equal(reply.ok, true, `Observe repl turn failed: ${JSON.stringify(reply)}`);
+      return reply.value ?? {};
+    };
     process.send({ event: "starting", at: Date.now() });
-    const initial = await call(
-      "operate_start",
+    const initialReply = await call(
+      "repl",
       {
-        service_url: service.url,
-        allowed_hosts: service.allowedHosts ?? [],
+        url: service.url,
+        code: "const info = await page.handle(); return { handle: info.handle, url: info.url };",
       },
       35_000,
     );
     assert.equal(
-      initial.needs_user,
+      initialReply.ok,
+      true,
+      `Initial repl session open failed: ${JSON.stringify(initialReply)}`,
+    );
+    assert.equal(
+      initialReply.needsOwnerAction,
       undefined,
       "Enrolled test Google identity is required; no admission bypass is permitted",
     );
-    sessionId = initial.session_id;
+    sessionId = initialReply.sessionId;
     assert.equal(typeof sessionId, "string");
+    const initial = {
+      sessionId,
+      url: initialReply.value?.url ?? service.url,
+      handle: initialReply.value?.handle ?? null,
+    };
     process.send({
       event: "ready",
       at: Date.now(),
       pid: process.pid,
       mcpPid: transport.pid,
       sessionId,
-      broker: initial.broker,
+      broker: { targetId: initial.handle?.pageId ?? null },
     });
     await new Promise((r) => process.once("message", r));
     const start = Date.now();
@@ -272,8 +289,11 @@ async function runClient(configPath, index) {
       evidence,
       vaultCredentials: vaultAfter.credentials ?? [],
     });
-    const observed = await call("operate_observe", { session_id: sessionId });
-    const rendered = observed.dom ?? observed.text ?? "";
+    const observed = await observePage();
+    const rendered =
+      typeof observed.text === "string" && observed.text.length > 0
+        ? observed.text
+        : JSON.stringify(observed.capture ?? "");
     assert.match(
       rendered,
       new RegExp(service.authPattern),
@@ -317,12 +337,12 @@ async function runClient(configPath, index) {
       initial_auth_state: providerBaseline.initial_auth_state,
       document_lineage: {
         initial: {
-          target_id: initial.broker?.targetId ?? null,
+          target_id: initial.handle?.pageId ?? null,
           url: initial.url ?? null,
         },
         provisioned: {
-          document_id: observed.document_id ?? observed.document?.id ?? null,
-          target_id: observed.target_id ?? initial.broker?.targetId ?? null,
+          document_id: observed.handle?.docGen ?? null,
+          target_id: observed.handle?.pageId ?? initial.handle?.pageId ?? null,
           url: observed.url,
         },
       },
@@ -351,21 +371,33 @@ async function runClient(configPath, index) {
       },
     });
     await new Promise((r) => process.once("message", r));
-    const after = await call("operate_observe", { session_id: sessionId });
+    const after = await observePage();
     assert.equal(
       new URL(after.url).hostname,
       new URL(observed.url).hostname,
       "Cross-tab adoption after sibling teardown",
     );
-    assert.match(after.dom ?? after.text ?? "", new RegExp(service.authPattern));
-    const finish = await call("operate_finish", { session_id: sessionId }, 5_000);
+    const afterRendered =
+      typeof after.text === "string" && after.text.length > 0
+        ? after.text
+        : JSON.stringify(after.capture ?? "");
+    assert.match(afterRendered, new RegExp(service.authPattern));
+    const finish = await call(
+      "repl",
+      {
+        sessionId,
+        code: "return await page.handle();",
+        close: true,
+      },
+      10_000,
+    );
     validateClosureReceipt(finish, sessionId);
     process.send({ event: "closed", pid: process.pid, sessionId, receipt: finish, calls });
     sessionId = undefined;
   } finally {
     if (sessionId !== undefined && call !== undefined) {
       try {
-        await call("operate_finish", { session_id: sessionId }, 5_000);
+        await call("repl", { sessionId, code: "return true;", close: true }, 10_000);
       } catch (error) {
         process.stderr.write(
           `[broker-live-acceptance] bounded cleanup failed for session ${sessionId}: ${

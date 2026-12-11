@@ -11,15 +11,25 @@ describe("bounded credential driver", () => {
   it("runs one reusable declarative driver and resolves observed evidence", async () => {
     const call = vi
       .fn()
-      .mockResolvedValueOnce({ dom: "account acct-1 old-key" })
-      .mockResolvedValueOnce({ stored_credential: { reference: "vault://new" } })
+      .mockResolvedValueOnce({ ok: true, value: { text: "account acct-1 old-key" } })
+      .mockResolvedValueOnce({ ok: true, value: { entryId: "vault://new" } })
       .mockResolvedValueOnce({
-        dom: "trusty-squire-run-0 id=new-key created=2026-09-09T20:00:00Z",
+        ok: true,
+        value: { text: "trusty-squire-run-0 id=new-key created=2026-09-09T20:00:00Z" },
       });
     const service = {
       driverEvidence: {
         baseline: {
-          steps: [{ id: "page", tool: "operate_observe", require_pattern: "acct-1" }],
+          steps: [
+            {
+              id: "page",
+              tool: "repl",
+              arguments: {
+                code: 'return { text: await page.evaluate("document.body?.innerText ?? \\"\\"") };',
+              },
+              require_pattern: "acct-1",
+            },
+          ],
           evidence: {
             account_id: { literal: "acct-1" },
             provider_credential_ids: [{ literal: "old-key" }],
@@ -28,20 +38,31 @@ describe("bounded credential driver", () => {
         },
         provision: {
           steps: [
-            { id: "capture", tool: "operate_click", arguments: { ref: "@create" } },
-            { id: "row", tool: "operate_observe", require_pattern: "$RUN_LABEL" },
+            {
+              id: "capture",
+              tool: "repl",
+              arguments: { code: "return await vault.captureFromPage({ name: '$RUN_LABEL' });" },
+            },
+            {
+              id: "row",
+              tool: "repl",
+              arguments: {
+                code: 'return { text: await page.evaluate("document.body?.innerText ?? \\"\\"") };',
+              },
+              require_pattern: "$RUN_LABEL",
+            },
           ],
           evidence: {
-            provider_id: { step: "row", path: "dom", pattern: "id=(?<value>[^ ]+)" },
+            provider_id: { step: "row", path: "value.text", pattern: "id=(?<value>[^ ]+)" },
             label: { literal: "$RUN_LABEL" },
             account_id: { literal: "acct-1" },
             created_at: {
               step: "row",
-              path: "dom",
+              path: "value.text",
               pattern: "created=(?<value>[^ ]+)",
               as: "timestamp",
             },
-            vault_reference: { step: "capture", path: "stored_credential.reference" },
+            vault_reference: { step: "capture", path: "value.entryId" },
           },
         },
       },
@@ -64,7 +85,14 @@ describe("bounded credential driver", () => {
       },
       vault_reference: "vault://new",
     });
-    expect(call).toHaveBeenCalledWith("operate_observe", { session_id: "session-1" }, 20_000);
+    expect(call).toHaveBeenCalledWith(
+      "repl",
+      {
+        code: 'return { text: await page.evaluate("document.body?.innerText ?? \\"\\"") };',
+        sessionId: "session-1",
+      },
+      20_000,
+    );
   });
 
   it("returns observed revocation metadata for the supplied new credential", async () => {
@@ -73,20 +101,30 @@ describe("bounded credential driver", () => {
       driverEvidence: {
         revoke: {
           steps: [
-            { id: "remove", tool: "operate_click", arguments: { ref: "$CREDENTIAL_ID" } },
-            { id: "evidence", tool: "operate_observe" },
+            {
+              id: "remove",
+              tool: "repl",
+              arguments: {
+                code: "await page.click({ kind: 'selector', selector: '[data-key=\"$CREDENTIAL_ID\"]' });",
+              },
+            },
+            {
+              id: "evidence",
+              tool: "repl",
+              arguments: { code: "return { id: '$CREDENTIAL_ID', status: 'revoked' };" },
+            },
           ],
           evidence: {
-            provider_credential_id: { step: "evidence", path: "id" },
-            status: { step: "evidence", path: "status" },
+            provider_credential_id: { step: "evidence", path: "value.id" },
+            status: { step: "evidence", path: "value.status" },
           },
         },
       },
     };
     const call = vi
       .fn()
-      .mockResolvedValueOnce({})
-      .mockResolvedValueOnce({ id: "new-key", status: "revoked" });
+      .mockResolvedValueOnce({ ok: true })
+      .mockResolvedValueOnce({ ok: true, value: { id: "new-key", status: "revoked" } });
     const receipt = await revokeCredential({
       call,
       sessionId: "session",
@@ -101,11 +139,14 @@ describe("bounded credential driver", () => {
       completed_at: expect.any(Number),
     });
     expect(call).toHaveBeenCalledWith(
-      "operate_click",
-      { ref: "new-key", session_id: "session" },
+      "repl",
+      {
+        code: "await page.click({ kind: 'selector', selector: '[data-key=\"new-key\"]' });",
+        sessionId: "session",
+      },
       20000,
     );
-    call.mockResolvedValue({ id: "other-key", status: "revoked" });
+    call.mockResolvedValue({ ok: true, value: { id: "other-key", status: "revoked" } });
     await expect(
       revokeCredential({
         call,
@@ -117,7 +158,7 @@ describe("bounded credential driver", () => {
     ).rejects.toThrow(/credential mismatch/);
   });
 
-  it("rejects unbounded or unreviewed driver calls", async () => {
+  it("rejects unbounded, retired v1, or unreviewed driver calls", async () => {
     await expect(
       captureCredentialBaseline({
         call: vi.fn(),
@@ -126,6 +167,18 @@ describe("bounded credential driver", () => {
         service: {
           driverEvidence: {
             baseline: { steps: [{ id: "bad", tool: "use_credential" }], evidence: {} },
+          },
+        },
+      }),
+    ).rejects.toThrow(/Unreviewed driver tool/);
+    await expect(
+      captureCredentialBaseline({
+        call: vi.fn(),
+        sessionId: "session-1",
+        run,
+        service: {
+          driverEvidence: {
+            baseline: { steps: [{ id: "legacy", tool: "operate_observe" }], evidence: {} },
           },
         },
       }),

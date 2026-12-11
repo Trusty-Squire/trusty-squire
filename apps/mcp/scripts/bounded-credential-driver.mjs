@@ -1,13 +1,6 @@
 import assert from "node:assert/strict";
 
-const ALLOWED_TOOLS = new Set([
-  "operate_navigate",
-  "operate_observe",
-  "operate_click",
-  "operate_type",
-  "operate_select",
-  "operate_extract",
-]);
+const ALLOWED_TOOLS = new Set(["repl"]);
 
 function interpolate(value, bindings, results) {
   if (typeof value === "string") {
@@ -65,19 +58,28 @@ async function execute(stage, call, sessionId, run, providerCredential) {
       const actual = atPath(results.get(step.when.step), step.when.path);
       if (actual !== step.when.equals) continue;
     }
-    const args = interpolate(
-      { ...(step.arguments ?? {}), session_id: sessionId },
+    const rawArgs = interpolate(
+      { ...(step.arguments ?? {}), sessionId },
       { run, sessionId, providerCredential },
       results,
     );
+    assert.notEqual(rawArgs.close, true, "Driver steps cannot close the owned acceptance session");
     let result;
     try {
-      result = await call(step.tool, args, step.timeout_ms ?? 20_000);
+      result = await call(step.tool, rawArgs, step.timeout_ms ?? 20_000);
     } catch (error) {
       if (!step.continue_on_error || !error?.toolResult) throw error;
       result = error.toolResult;
     }
-    const rendered = result.dom ?? result.text ?? JSON.stringify(result);
+    const rendered =
+      typeof result?.value === "string"
+        ? result.value
+        : (result?.value?.text ??
+          result?.value?.dom ??
+          result?.dom ??
+          result?.text ??
+          result?.output ??
+          JSON.stringify(result));
     if (step.require_pattern)
       assert.match(
         rendered,

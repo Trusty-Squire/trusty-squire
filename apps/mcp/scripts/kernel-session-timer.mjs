@@ -28,12 +28,12 @@ const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 function chromePid() {
   const lines = execFileSync('ps', ['-eo', 'pid,args'], { encoding: 'utf8' }).split('\n');
   const rootLine = lines.find(line => line.includes(`--user-data-dir=${profile}`) &&
-    line.includes('--remote-debugging-port=0') && !line.includes('--type='));
+    !line.includes('--type='));
   assert(rootLine, 'shared Chrome root missing');
   return Number(rootLine.trim().split(/\s+/)[0]);
 }
 async function observe(client, sessionId) {
-  return await client.call('command', { sessionId, name: 'operate_observe', args: { session_id: sessionId } });
+  return await client.call('rpc', { sessionId, method: 'page.observe', params: { mode: 'ax' } });
 }
 let client;
 try {
@@ -43,15 +43,15 @@ try {
     catch { await sleep(50); }
   }
   assert(client, `broker did not attach: ${stderr}`);
-  const first = await client.call('open', { serviceUrl: url, ceremony: true });
+  const first = await client.call('open', { serviceUrl: url, ceremony: true, repl: true });
   const originalPid = chromePid();
   await sleep(4200);
-  const second = await client.call('open', { serviceUrl: url, ceremony: true });
+  const second = await client.call('open', { serviceUrl: url, ceremony: true, repl: true });
   assert.equal(chromePid(), originalPid, 'sibling session launched another Chrome');
   await sleep(2300);
   await assert.rejects(observe(client, first.sessionId));
   assert(await observe(client, second.sessionId), 'sibling session stopped working');
-  const third = await client.call('open', { serviceUrl: url, ceremony: true });
+  const third = await client.call('open', { serviceUrl: url, ceremony: true, repl: true });
   assert(typeof third.sessionId === 'string');
   assert.equal(chromePid(), originalPid, 'timer restarted shared Chrome');
   console.log('timed-out tab closed; sibling and next session worked on the original Chrome');

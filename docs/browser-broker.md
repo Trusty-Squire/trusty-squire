@@ -757,27 +757,23 @@ its cookies into the harness.
    insufficient. Choose flows without unapproved purchases or destructive
    account changes.
 
-   Credential creation follows the core
-   [capture and extraction-only recovery contract](operator-tool-surface.md#credential-capture-and-retrieval).
-   The final `operate_finish` result is validated against core's lifecycle-owned
-   additive receipt; the acceptance harness does not persist separate closure
-   truth.
+   Credential creation runs through `repl` (`page.observe`, `page.click`,
+   `page.type`, `page.evaluate`, and `vault.captureFromPage`). The final
+   `repl({ sessionId, close: true })` result is validated against the broker's
+   closure confirmation (`closed: true`, no `closeError`, and `receipts`); the
+   acceptance harness does not persist separate closure truth.
    Its `driverEvidence.baseline` and `driverEvidence.provision` stages contain
-   at most 12 ordered MCP calls. Allowed calls are `operate_navigate`,
-   `operate_observe`, `operate_click`, `operate_type`, `operate_select`, and
-   `operate_extract`; every call has an `id`, `tool`, and `arguments`, and may
-   have `require_pattern` and `timeout_ms`. `$RUN_LABEL` and `$SESSION_ID` are
-   substituted in arguments. Use `format:"full"` for provider-rendered evidence
-   read from `dom`; control queries intentionally omit non-control page text. A capture step may set `continue_on_error: true`
-   to retain core's metadata-only error result. A following `operate_extract`
-   recovery step uses `{ "$from": { "step": "capture-step", "path":
-   "write_id" } }` in its arguments and may be gated with `{ "when": {
-   "step": "capture-step", "path": "storage", "equals": "unknown"
-   } }`. This is extraction/storage recovery only; the scaffold never loops or
-   repeats a mutation step. Evidence fields are either `{ "literal": ... }`
-   or `{ "step": "step-id", "path": "result.path" }`; string evidence may
-   additionally use a named `(?<value>...)` `pattern` (`as: "timestamp"`
-   converts an observed ISO time).
+   at most 12 ordered `repl` MCP calls; every call has an `id`, `tool: "repl"`,
+   and `arguments` (`code`, optional `timeoutMs`), and may have
+   `require_pattern` and `timeout_ms`. `$RUN_LABEL` and `$SESSION_ID` are
+   substituted in arguments. A capture step may set `continue_on_error: true`
+   to retain the metadata-only error result. Follow-up steps may bind prior
+   outputs via `{ "$from": { "step": "capture-step", "path": "..." } }` and gate
+   execution with `{ "when": { "step": "capture-step", "path": "...", "equals":
+   "..." } }`. The scaffold never loops or repeats a mutation step. Evidence
+   fields are either `{ "literal": ... }` or `{ "step": "step-id", "path":
+   "value.path" }`; string evidence may additionally use a named
+   `(?<value>...)` `pattern` (`as: "timestamp"` converts an observed ISO time).
 
    Before filling a live manifest, observe and record these facts from each
    provider page: the authenticated account identifier; the complete pre-run
@@ -820,7 +816,7 @@ its cookies into the harness.
    does not prove that the configured native host selected or connected to that
    command. From the actual configured native host connection, record the
    initialize server version, host connection/session ID, a tools/list result
-   containing `operate_start`, and one completed read-only `list_credentials`
+   containing `repl`, and one completed read-only `list_credentials`
    call in the shape shown by
    `apps/mcp/scripts/configured-native-evidence.example.json`. Save it beside
    the ignored manifest and set `configuredNativeEvidence` to its relative
@@ -852,10 +848,10 @@ JS
 
 `chrome-devtools-axi run` executes scripts against its browser `page` object;
 it is not a Node module runner for the SDK harness. Obtain configured native MCP
-proof from the actual host connection. Use `operate_screenshot` on the relevant
-Squire session to record visual transitions. Preserve missing provider account,
-key ID, creation-time, and native-host evidence as missing; do not fill templates
-with inferred success.
+proof from the actual host connection. Use `page.screenshot()` inside `repl` on
+the relevant Squire session to record visual transitions. Preserve missing
+provider account, key ID, creation-time, and native-host evidence as missing;
+do not fill templates with inferred success.
 
 The installed-command arm performs only MCP initialization and records the
 selected command, expected and initialized versions, connection epoch, bounded
