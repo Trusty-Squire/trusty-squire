@@ -3,7 +3,7 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
-import { ApprovalFrame, useApprovalEmbed } from "../../../components/ApprovalFrame";
+import { ApprovalFrame, ApprovalRows, useApprovalEmbed } from "../../../components/ApprovalFrame";
 import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { errorText } from "../../../lib/error-text";
@@ -23,7 +23,7 @@ import {
   isFramePasskeyFailure,
   passkeysAllowedHere,
 } from "../../../lib/approval-embed";
-import { consequenceLine, revealQuestion } from "./copy";
+import { formatExpiryRemaining, revealEffect, revealTarget } from "./copy";
 import styles from "../../../daylight.module.css";
 
 interface FetchCeremony {
@@ -33,9 +33,9 @@ interface FetchCeremony {
   field: string | null;
   field_names: string[];
   agent: string;
+  requested_by?: string;
   reason: string | null;
   expires_at: string;
-  error?: string;
   payload: unknown;
   payload_sha256: string;
 }
@@ -45,6 +45,7 @@ export default function CredentialFetchApprovalPage() {
   const router = useRouter();
   const [ceremony, setCeremony] = useState<FetchCeremony | null>(null);
   const [busy, setBusy] = useState(false);
+  const [denying, setDenying] = useState(false);
   const [needsPasskeySetup, setNeedsPasskeySetup] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -196,7 +197,7 @@ export default function CredentialFetchApprovalPage() {
 
   const deny = useCallback(async () => {
     if (ceremony === null || ceremony.status !== "pending") return;
-    setBusy(true);
+    setDenying(true);
     setError(null);
     try {
       await apiPost(
@@ -207,7 +208,7 @@ export default function CredentialFetchApprovalPage() {
     } catch (caught) {
       setError(errorText(caught, "Denial failed."));
     } finally {
-      setBusy(false);
+      setDenying(false);
     }
   }, [ceremony, fetchCeremony]);
 
@@ -241,21 +242,17 @@ export default function CredentialFetchApprovalPage() {
     ceremony === null ? 1 : ceremony.field === null ? ceremony.field_names.length : 1;
   const terminal =
     ceremony?.status === "approved"
-      ? `Approved — the agent can now read ${releasedFieldCount === 1 ? "this secret" : "these secrets"} once. You can return to your agent session.`
+      ? `Approved — the agent can now read ${releasedFieldCount > 1 ? "these secrets" : "this secret"} once. You can return to your agent.`
       : ceremony?.status === "consumed"
-        ? `The agent has read ${releasedFieldCount === 1 ? "this secret" : "these secrets"}. This approval is spent and cannot be used again.`
+        ? `The agent has read ${releasedFieldCount > 1 ? "these secrets" : "this secret"}.`
         : ceremony?.status === "denied"
           ? "Denied — no value was released."
           : ceremony?.status === "expired"
-            ? "This fetch approval has expired. No value was released."
+            ? "This reveal approval has expired."
             : ceremony?.status === "failed"
-              ? `The vault refused this fetch${ceremony.error ? `: ${ceremony.error}` : "."}`
+              ? "The vault could not release this secret."
               : null;
   const pending = ceremony?.status === "pending";
-  const question =
-    ceremony === null
-      ? null
-      : revealQuestion(ceremony.credential, ceremony.field, ceremony.field_names);
 
   return (
     <ApprovalFrame
@@ -263,16 +260,10 @@ export default function CredentialFetchApprovalPage() {
       approvalId={id}
       status={ceremony === null ? null : hostStatus("credential_fetch", ceremony.status)}
     >
-      {pending && question !== null && (
-        <div className={styles.approvalHead}>
-          <h1
-            className={`${styles.approvalTitle} ${styles.approvalQuestion}`}
-            id="credential-target"
-          >
-            {question}
-          </h1>
-        </div>
-      )}
+      <div className={styles.approvalHead}>
+        <h1 className={styles.approvalTitle}>Approve secret reveal</h1>
+        {pending && <p className={styles.approvalSub}>{revealEffect(releasedFieldCount)}</p>}
+      </div>
 
       {error === WRONG_ACCOUNT_DEVICE_MESSAGE ? (
         <WrongAccountNotice approvalPath={`/vault/fetch/${encodeURIComponent(id)}`} />
@@ -283,53 +274,52 @@ export default function CredentialFetchApprovalPage() {
       ) : null}
       {ceremony === null && error === null && <p className={styles.approvalSub}>Loading…</p>}
       {terminal !== null && (
-        <h1
-          className={`${styles.banner} ${styles.bannerHeading}${ceremony?.status === "approved" ? ` ${styles.bannerOk}` : ""}`}
+        <div
+          className={`${styles.banner}${ceremony?.status === "approved" ? ` ${styles.bannerOk}` : ""}`}
+          role="status"
         >
           {terminal}
-        </h1>
+        </div>
       )}
 
       {pending && ceremony !== null && (
         <section className={styles.approvalCard} aria-labelledby="credential-target">
           <div className={styles.approvalCardHead}>
-            <p className={styles.approvalMetaLine}>Requested by {ceremony.agent}</p>
-            <span className={`${styles.tag} ${styles.tagAuth}`}>Credential reveal</span>
+            <h2 className={styles.approvalTarget} id="credential-target">
+              {revealTarget(ceremony.credential, ceremony.field, ceremony.field_names)}
+            </h2>
+            <span className={`${styles.tag} ${styles.tagAuth}`}>Reveal</span>
           </div>
-          {ceremony.reason !== null && (
-            <dl className={styles.reasonBox}>
-              <dt className={styles.reasonLabel}>Reason given</dt>
-              <dd className={styles.reasonText}>“{ceremony.reason}”</dd>
-            </dl>
-          )}
-          <p className={styles.consequenceText}>
-            {consequenceLine(ceremony.expires_at, Date.now(), releasedFieldCount)}
-          </p>
+          <ApprovalRows
+            rows={[
+              { label: "Requested by", value: ceremony.requested_by ?? ceremony.agent },
+              ...(ceremony.reason !== null ? [{ label: "Reason", value: `“${ceremony.reason}”` }] : []),
+              { label: "Expires", value: `In ${formatExpiryRemaining(ceremony.expires_at)}` },
+            ]}
+          />
 
-          {needsPasskeySetup ? (
-            <div className={styles.actions}>
-              <PasskeySetup onSetup={setUpPasskey} busy={busy} />
-            </div>
-          ) : (
-            <div className={styles.actions}>
+          <div className={styles.actions}>
+            {needsPasskeySetup ? (
+              <PasskeySetup onSetup={setUpPasskey} busy={busy || denying} />
+            ) : (
               <button
                 className={`btn-primary ${styles.btn} ${styles.btnAuth}`}
                 type="button"
                 onClick={() => void approve()}
-                disabled={busy}
+                disabled={busy || denying}
               >
                 {busy ? "Approving…" : "Approve reveal"}
               </button>
-              <button
-                className={`btn-deny ${styles.btn} ${styles.btnDangerOutline}`}
-                type="button"
-                onClick={() => void deny()}
-                disabled={busy}
-              >
-                Deny
-              </button>
-            </div>
-          )}
+            )}
+            <button
+              className={`btn-deny ${styles.btn} ${styles.btnDangerOutline}`}
+              type="button"
+              onClick={() => void deny()}
+              disabled={busy || denying}
+            >
+              {denying ? "Denying…" : "Deny"}
+            </button>
+          </div>
         </section>
       )}
     </ApprovalFrame>

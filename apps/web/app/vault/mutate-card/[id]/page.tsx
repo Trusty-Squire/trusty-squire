@@ -4,7 +4,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { decryptCard, encryptCard, type E2EBlob } from "@trusty-squire/vault/e2e";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
-import { ApprovalFrame, useApprovalEmbed } from "../../../components/ApprovalFrame";
+import { ApprovalFrame, ApprovalRows, useApprovalEmbed } from "../../../components/ApprovalFrame";
 import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { cardUnlockError, errorText } from "../../../lib/error-text";
@@ -19,7 +19,7 @@ import {
 import { evaluatePrf } from "../../../lib/passkey";
 import { getVouchflow } from "../../../lib/vouchflow";
 import { hostStatus, isFramePasskeyFailure, passkeysAllowedHere } from "../../../lib/approval-embed";
-import { CARD_TRUST_COPY, cardLast4, detectCardBrand } from "../../../lib/wallet";
+import { CARD_TRUST_COPY, cardLast4, detectCardBrand, formatCardIdentity } from "../../../lib/wallet";
 import styles from "../../../daylight.module.css";
 
 // edit_payment_card's human half. The ceremony endpoint hands this page the
@@ -45,10 +45,10 @@ interface CardMutationCeremony {
   status: "pending" | "approved" | "failed" | "denied" | "expired";
   operation: "edit_card" | "delete_card";
   card: { id: string; label: string; brand: string | null; last4: string | null };
+  requested_by?: string;
   before: CardMetadata;
   after: CardMetadata | null;
   expires_at: string;
-  error?: string;
   blob: string | null;
   payload: unknown;
   payload_sha256: string;
@@ -92,6 +92,7 @@ export default function CardMutationApprovalPage() {
   const [ceremony, setCeremony] = useState<CardMutationCeremony | null>(null);
   const [decrypted, setDecrypted] = useState<DecryptedCard | null>(null);
   const [busy, setBusy] = useState(false);
+  const [denying, setDenying] = useState(false);
   const [needsPasskeySetup, setNeedsPasskeySetup] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -119,7 +120,7 @@ export default function CardMutationApprovalPage() {
     id,
     useCallback(async () => setCeremony(await fetchCeremony()), [fetchCeremony]),
   );
-  const { embed, requireWindow, loginUrl, leave } = embedState;
+  const { embed, requireWindow, loginUrl } = embedState;
   const inSheet = embed?.mode === "sheet";
 
   // Card edits need a signed-in session, which another app's sheet cannot
@@ -290,7 +291,7 @@ export default function CardMutationApprovalPage() {
         } else {
           setNeedsPasskeySetup(true);
           setError(
-            "Couldn't verify this browser's passkey for your account. Set up or recover your passkey to continue.",
+            "Couldn't verify this device's passkey for your account. Set up or recover your passkey to continue.",
           );
         }
         return;
@@ -325,6 +326,24 @@ export default function CardMutationApprovalPage() {
     }
   }, [ceremony, ensureDeviceClaimed, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
 
+  const deny = useCallback(async () => {
+    setDenying(true);
+    setError(null);
+    try {
+      await apiPost(`/v1/approvals/${encodeURIComponent(id)}/deny`, {});
+      setDecrypted(null);
+      setCeremony((current) => current === null ? null : { ...current, status: "denied" });
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        redirectToLogin();
+        return;
+      }
+      setError(errorText(caught, "Failed to deny approval."));
+    } finally {
+      setDenying(false);
+    }
+  }, [id, redirectToLogin]);
+
   const setUpPasskey = useCallback(async (forceNew: boolean) => {
     setBusy(true);
     setError(null);
@@ -334,7 +353,7 @@ export default function CardMutationApprovalPage() {
       claimPromiseRef.current = Promise.resolve(claimed);
       if (!claimed) {
         throw new Error(
-          "Couldn't verify this browser's passkey for your account. Try setting up your passkey again.",
+          "Couldn't verify this device's passkey for your account. Try setting up your passkey again.",
         );
       }
       setNeedsPasskeySetup(false);
@@ -434,7 +453,7 @@ export default function CardMutationApprovalPage() {
               setDecrypted(null);
               setNeedsPasskeySetup(true);
               setError(
-                "Couldn't verify this browser's passkey for your account. Set up or recover your passkey to continue.",
+                "Couldn't verify this device's passkey for your account. Set up or recover your passkey to continue.",
               );
             }
             return;
@@ -478,22 +497,19 @@ export default function CardMutationApprovalPage() {
   );
 
   const isDelete = ceremony?.operation === "delete_card";
-  const mask = ceremony?.card.last4 !== null && ceremony?.card.last4 !== undefined && ceremony?.card.last4 !== ""
-    ? `•••• •••• •••• ${ceremony.card.last4}`
-    : "•••• •••• •••• ••••";
   const terminal =
     ceremony?.status === "approved"
       ? isDelete
-        ? "Approved — the card has been removed from your vault."
-        : "Approved — the card is updated. You can return to your agent session."
+        ? "Approved — card removed. You can return to your agent."
+        : "Approved — card updated. You can return to your agent."
       : ceremony?.status === "denied"
-        ? "Denied — no change was made."
+        ? "Denied — no change made."
         : ceremony?.status === "expired"
           ? isDelete
             ? "This card deletion approval has expired."
             : "This card edit approval has expired."
           : ceremony?.status === "failed"
-            ? `The vault refused this ${isDelete ? "deletion" : "edit"}${ceremony.error ? `: ${ceremony.error}` : "."}`
+            ? "The vault could not change this card."
             : null;
 
   return (
@@ -504,12 +520,12 @@ export default function CardMutationApprovalPage() {
     >
       <div className={styles.approvalHead}>
         <h1 className={styles.approvalTitle}>
-          {isDelete ? "Approve card deletion" : "Edit saved card"}
+          {isDelete ? "Approve card delete" : "Approve card edit"}
         </h1>
         <p className={styles.approvalSub}>
           {isDelete
-            ? "Review the card below, then confirm with your passkey to permanently remove it from your vault. Your card details are never decrypted."
-            : "The card opens here in your browser, decrypted with your passkey. Edit the fields and confirm — your card details are re-encrypted locally and our servers never see them."}
+            ? "Permanently removes this saved card from your vault."
+            : "Decrypt and re-encrypt this card locally with your passkey."}
         </p>
       </div>
 
@@ -524,6 +540,7 @@ export default function CardMutationApprovalPage() {
       {terminal !== null && (
         <div
           className={`${styles.banner}${ceremony?.status === "approved" ? ` ${styles.bannerOk}` : ""}`}
+          role="status"
         >
           {terminal}
         </div>
@@ -533,56 +550,59 @@ export default function CardMutationApprovalPage() {
         <section className={styles.approvalCard} aria-labelledby="card-target">
           <div className={styles.approvalCardHead}>
             <h2 className={styles.approvalTarget} id="card-target">
-              {ceremony.card.label}
+              {formatCardIdentity(ceremony.card)}
             </h2>
             <span className={`${styles.tag} ${isDelete ? styles.tagDanger : styles.tagPay}`}>
-              {isDelete ? "Delete card" : "Payment card"}
+              {isDelete ? "Delete card" : "Edit card"}
             </span>
           </div>
-          <p className={`${styles.approvalMetaLine} ${styles.mono}`}>
-            {mask}
-            {ceremony.card.brand !== null ? ` · ${ceremony.card.brand}` : ""}
-          </p>
-
-          {isDelete && (
-            <div className={`${styles.banner} ${styles.bannerErr}`}>
-              This permanently removes this payment card from your vault. The card number is never
-              decrypted or shown.
-            </div>
-          )}
+          <ApprovalRows
+            rows={[
+              {
+                label: "Card",
+                value: formatCardIdentity({
+                  label: ceremony.card.brand ?? "Saved card",
+                  last4: ceremony.card.last4,
+                }),
+              },
+              ...(ceremony.requested_by ? [{ label: "Requested by", value: ceremony.requested_by }] : []),
+            ]}
+          />
 
           {ceremony.status === "pending" && decrypted === null && (
             <div className={styles.actions}>
               {needsPasskeySetup ? (
-                <PasskeySetup onSetup={setUpPasskey} busy={busy} cardName={ceremony.card.label} />
+                <PasskeySetup
+                  onSetup={setUpPasskey}
+                  busy={busy || denying}
+                  cardName={ceremony.card.label}
+                />
               ) : isDelete ? (
                 <button
                   className={`${styles.btn} ${styles.btnDangerSolid}`}
                   type="button"
                   onClick={() => void approveDelete()}
-                  disabled={busy}
+                  disabled={busy || denying}
                 >
-                  {busy ? "Deleting…" : "Approve deletion"}
+                  {busy ? "Deleting…" : "Approve delete"}
                 </button>
               ) : (
                 <button
                   className={`${styles.btn} ${styles.btnPay}`}
                   type="button"
                   onClick={() => void startEditing()}
-                  disabled={busy}
+                  disabled={busy || denying}
                 >
-                  {busy ? "Opening…" : "Edit card details"}
+                  {busy ? "Opening…" : "Unlock & edit"}
                 </button>
               )}
               <button
-                className={styles.btn}
+                className={`${styles.btn} ${styles.btnDangerOutline}`}
                 type="button"
-                onClick={() => {
-                  if (!leave("pending")) router.push("/");
-                }}
-                disabled={busy}
+                onClick={() => void deny()}
+                disabled={busy || denying}
               >
-                Cancel
+                {denying ? "Denying…" : "Deny"}
               </button>
             </div>
           )}
@@ -701,24 +721,19 @@ export default function CardMutationApprovalPage() {
               <p className="trust-copy">{CARD_TRUST_COPY}</p>
 
               <div className={styles.actions}>
-                <button className={`${styles.btn} ${styles.btnPay}`} type="submit" disabled={busy}>
+                <button className={`${styles.btn} ${styles.btnPay}`} type="submit" disabled={busy || denying}>
                   {busy ? "Approving…" : "Save and confirm"}
                 </button>
                 <button
-                  className={styles.btn}
+                  className={`${styles.btn} ${styles.btnDangerOutline}`}
                   type="button"
-                  onClick={() => {
-                    if (!leave("pending")) router.push("/");
-                  }}
-                  disabled={busy}
+                  onClick={() => void deny()}
+                  disabled={busy || denying}
                 >
-                  Cancel
+                  {denying ? "Denying…" : "Deny"}
                 </button>
               </div>
             </form>
-          )}
-          {ceremony.status === "pending" && (
-            <p className={styles.cancelNote}>Cancel leaves this request pending until it expires.</p>
           )}
         </section>
       )}

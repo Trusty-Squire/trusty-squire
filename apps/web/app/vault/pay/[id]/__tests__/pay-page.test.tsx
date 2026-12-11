@@ -254,8 +254,9 @@ describe("pay page — JIT add-card ceremony", () => {
     expect(screen.getByTestId("card-entry")).toBeTruthy();
     // The card is impossible to tap past — no approve action exists yet.
     expect(screen.queryByRole("button", { name: /Approve payment/ })).toBeNull();
-    expect(screen.getByRole("button", { name: "Deny payment" })).toBeTruthy();
-    expect(screen.getByText(/Pay with/).textContent).toContain("6,600");
+    expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ }).textContent).toContain("6,600");
+    expect(screen.getByText("Card entered at checkout")).toBeTruthy();
     expect(screen.queryByText("We couldn't load the saved card for this payment.")).toBeNull();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
@@ -275,14 +276,14 @@ describe("pay page — JIT add-card ceremony", () => {
     );
 
     const approve = await screen.findByRole("button", { name: /Approve payment/ });
-    expect(screen.getByText("CASETiFY")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Deny payment" })).toBeTruthy();
-    expect(screen.getByText("https://casetify.com")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
+    expect(screen.getByText("casetify.com")).toBeTruthy();
     expect(screen.getByText("phone case")).toBeTruthy();
     expect(screen.getByText("gift")).toBeTruthy();
-    expect(screen.getByText(/Pay with/).textContent).toContain("$60.00");
-    const boundLine = screen.getByText(/Pay with/);
-    expect(boundLine.textContent).toContain("Personal •••• 4242");
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ }).textContent).toContain("$60.00");
+    const boundLine = screen.getByText("Personal ··4242");
+    expect(boundLine.textContent).toContain("Personal ··4242");
     expect(boundLine.textContent).not.toContain("4242424242424242");
     expect(approve.hasAttribute("disabled")).toBe(false);
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
@@ -301,11 +302,11 @@ describe("pay page — JIT add-card ceremony", () => {
     render(<PaymentApprovalPage />);
     await screen.findByRole("button", { name: /Approve payment/ });
     expect(router.replace).not.toHaveBeenCalled();
-    expect(screen.getByText("CASETiFY")).toBeTruthy();
-    expect(screen.getByText("https://casetify.com")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ })).toBeTruthy();
+    expect(screen.getByText("casetify.com")).toBeTruthy();
     expect(screen.getByText("phone case")).toBeTruthy();
     expect(screen.getByText("gift")).toBeTruthy();
-    expect(screen.getByText(/Pay with/).textContent).toContain("$60.00");
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ }).textContent).toContain("$60.00");
     expect(api.apiGet).not.toHaveBeenCalledWith("/v1/pay/approvals/appr_1");
     expect(api.apiGet).not.toHaveBeenCalledWith("/v1/vault/e2e");
     expect(api.apiGet).not.toHaveBeenCalledWith("/v1/vault/e2e/card_new");
@@ -333,14 +334,14 @@ describe("pay page — JIT add-card ceremony", () => {
   it("lets the human deny and makes the page terminal without a passkey", async () => {
     bound = true;
     render(<PaymentApprovalPage />);
-    const deny = await screen.findByRole("button", { name: "Deny payment" });
+    const deny = await screen.findByRole("button", { name: "Deny" });
 
     await userEvent.setup().click(deny);
 
     await waitFor(() =>
       expect(api.apiPost).toHaveBeenCalledWith("/v1/pay/approvals/appr_1/deny", {}),
     );
-    expect(screen.getByText("Payment denied — you can return to your session.")).toBeTruthy();
+    expect(screen.getByText("Denied — no payment made.")).toBeTruthy();
     expect(screen.queryByRole("button", { name: /Approve payment/ })).toBeNull();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
   });
@@ -361,7 +362,7 @@ describe("pay page — JIT add-card ceremony", () => {
     api.apiPost.mockRejectedValue(new api.ApiError("web_session_required", 401));
     render(<PaymentApprovalPage />);
 
-    await userEvent.setup().click(await screen.findByRole("button", { name: "Deny payment" }));
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
 
     await waitFor(() =>
       expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/pay/appr_1"),
@@ -375,7 +376,7 @@ describe("pay page — JIT add-card ceremony", () => {
     render(<PaymentApprovalPage />);
     await screen.findByRole("button", { name: /Approve payment/ });
 
-    const paymentLine = screen.getByText(/Pay with/);
+    const paymentLine = screen.getByRole("heading", { level: 2, name: /to CASETiFY/ });
     expect(paymentLine.textContent).toContain("$0.00");
   });
 
@@ -387,7 +388,7 @@ describe("pay page — JIT add-card ceremony", () => {
     render(<PaymentApprovalPage />);
     await screen.findByRole("button", { name: /Approve payment/ });
 
-    const paymentLine = screen.getByText(/Pay with/);
+    const paymentLine = screen.getByRole("heading", { level: 2, name: /to CASETiFY/ });
     expect(paymentLine.textContent).toContain("total not readable");
     expect(paymentLine.textContent).not.toContain("$0.00");
     expect(screen.getByText("buy the case Dana asked for")).toBeTruthy();
@@ -403,8 +404,8 @@ describe("pay page — JIT add-card ceremony", () => {
 
     await screen.findByRole("button", { name: "Retry" });
     expect(screen.queryByRole("button", { name: /Approve payment/ })).toBeNull();
-    expect(screen.getByText(/Personal •••• 4242/i)).toBeTruthy();
-    expect(screen.getByText("CASETiFY")).toBeTruthy();
+    expect(screen.getByText(/Personal ··4242/i)).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ })).toBeTruthy();
     expect(screen.getByText("card unavailable")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Retry" })).toBeTruthy();
     expect(
@@ -419,7 +420,7 @@ describe("pay page — JIT add-card ceremony", () => {
 
     const approve = await screen.findByRole("button", { name: /Approve payment/ });
     expect(approve.hasAttribute("disabled")).toBe(false);
-    expect(screen.getByText(/Pay with/).textContent).toContain("Personal");
+    expect(screen.getByText("Personal")).toBeTruthy();
     expect(screen.queryByRole("button", { name: "Retry" })).toBeNull();
   });
 
@@ -433,13 +434,13 @@ describe("pay page — JIT add-card ceremony", () => {
 
     expect(screen.queryByRole("button", { name: /Approve payment/ })).toBeNull();
     expect(screen.queryByTestId("card-entry")).toBeNull();
-    expect(screen.getByText(/Personal •••• 4242/i)).toBeTruthy();
+    expect(screen.getByText(/Personal ··4242/i)).toBeTruthy();
     expect(screen.getByText("card unavailable")).toBeTruthy();
 
     await user.click(screen.getByRole("button", { name: "Retry" }));
     const approve = await screen.findByRole("button", { name: /Approve payment/ });
     expect(approve.hasAttribute("disabled")).toBe(false);
-    expect(screen.getByText("CASETiFY")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ })).toBeTruthy();
     expect(
       api.apiPost.mock.calls.filter(([path]) => path === "/v1/pay/approvals/appr_1/bind-card"),
     ).toHaveLength(1);
@@ -473,7 +474,7 @@ describe("pay page — JIT add-card ceremony", () => {
 
     await user.click(retry);
     await screen.findByRole("button", { name: /Approve payment/ });
-    expect(screen.getByText("CASETiFY")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ })).toBeTruthy();
     expect(screen.queryByTestId("card-entry")).toBeNull();
 
     const bindCalls = api.apiPost.mock.calls.filter(
@@ -494,7 +495,7 @@ describe("pay page — JIT add-card ceremony", () => {
     await user.click(screen.getByTestId("card-entry"));
 
     await screen.findByRole("button", { name: /Approve payment/ });
-    expect(screen.getByText("CASETiFY")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ })).toBeTruthy();
     expect(screen.queryByTestId("card-entry")).toBeNull();
     expect(screen.queryByText("bind response lost")).toBeNull();
     expect(
@@ -518,9 +519,9 @@ describe("pay page — JIT add-card ceremony", () => {
     expect(
       screen.getByText("This payment was attached to a different card than the one you added."),
     ).toBeTruthy();
-    expect(screen.getByText(/Pay with/).textContent).toContain("Work •••• 1111");
-    expect(screen.getByText("CASETiFY")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Deny payment" })).toBeTruthy();
+    expect(screen.getByText("Work ··1111")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
   });
 });
 
@@ -531,7 +532,7 @@ describe("pay page — single payment authorization", () => {
     approvalCurrency = "JPY";
     render(<PaymentApprovalPage />);
 
-    const paymentLine = await screen.findByText(/Pay with/);
+    const paymentLine = await screen.findByRole("heading", { level: 2, name: /to CASETiFY/ });
     expect(paymentLine.textContent).toContain("9,845");
     expect(paymentLine.textContent).not.toMatch(/9,845\.00/);
   });
@@ -540,15 +541,15 @@ describe("pay page — single payment authorization", () => {
     bound = true;
     render(<PaymentApprovalPage />);
     await screen.findByRole("button", { name: /Approve payment/ });
-    expect(screen.getByText("CASETiFY")).toBeTruthy();
-    expect(screen.getByText("https://casetify.com")).toBeTruthy();
+    expect(screen.getByRole("heading", { level: 2, name: /to CASETiFY/ })).toBeTruthy();
+    expect(screen.getByText("casetify.com")).toBeTruthy();
     expect(screen.getByText("phone case")).toBeTruthy();
     expect(screen.getByText("gift")).toBeTruthy();
-    const namedLine = screen.getByText(/Pay with/);
-    expect(namedLine.textContent).toContain("$60.00");
+    expect(screen.getByRole("heading", { level: 2, name: "$60.00 to CASETiFY" })).toBeTruthy();
+    const namedLine = screen.getByText("Personal ··4242");
     // The bound card is named by non-secret label + last4; the sealed PAN
     // never appears in rendered text.
-    expect(namedLine.textContent).toContain("Personal •••• 4242");
+    expect(namedLine.textContent).toContain("Personal ··4242");
     expect(namedLine.textContent).not.toContain("4242424242424242");
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
   });
@@ -592,8 +593,8 @@ describe("pay page — single payment authorization", () => {
     expect(
       api.apiPost.mock.calls.filter(([path]) => path === "/v1/pay/approvals/appr_1/approve"),
     ).toHaveLength(1);
-    expect(await screen.findByText("Approval sent — operator verifying.")).toBeTruthy();
-    expect(screen.queryByText(/Approved —/)).toBeNull();
+    expect(await screen.findByText("Approved — completing checkout.")).toBeTruthy();
+    expect(screen.queryByText(/payment (?:confirmed|completed)|checkout complete\b/i)).toBeNull();
     expect(router.replace).not.toHaveBeenCalled();
     expect(router.push).not.toHaveBeenCalled();
   });
@@ -605,7 +606,7 @@ describe("pay page — single payment authorization", () => {
     const user = userEvent.setup();
     await user.click(await screen.findByRole("button", { name: /Approve payment/ }));
     const setup = await screen.findByRole("button", { name: /Sign in and set up passkey/ });
-    expect(screen.getByRole("button", { name: "Deny payment" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Deny" })).toBeTruthy();
     await user.click(setup);
     await waitFor(() => expect(pairing.pairDevice).toHaveBeenCalledTimes(1));
     expect(pairing.registerEnrolledDevice).toHaveBeenCalledTimes(1);

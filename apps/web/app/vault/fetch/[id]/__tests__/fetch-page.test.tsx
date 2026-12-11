@@ -114,21 +114,25 @@ describe("credential fetch approval page", () => {
     expect(approve.classList.contains("btn-primary")).toBe(true);
   });
 
-  it("asks the reveal as a question with a humanized field, who/why, and expiry", async () => {
+  it("shows the reveal target, requester, reason, and expiry", async () => {
     render(<CredentialFetchApprovalPage />);
     expect(
       await screen.findByRole("heading", {
-        name: "Reveal AWS (prod) Secret access key to your agent?",
+        name: "AWS (prod) · Secret access key",
       }),
     ).toBeTruthy();
-    expect(screen.getByText("Requested by Grok")).toBeTruthy();
-    expect(screen.getByText("Reason given")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Approve secret reveal" })).toBeTruthy();
+    expect(screen.getByText("Requested by")).toBeTruthy();
+    expect(screen.getByText("Grok")).toBeTruthy();
+    expect(screen.getByText("Reason")).toBeTruthy();
     expect(screen.getByText("“write it into GitHub Actions”")).toBeTruthy();
     expect(
       screen.getByText(
-        "Your agent sees this value once, in clear, and it stays in that conversation. Expires in 10 minutes.",
+        "The raw value is sent to this agent once and enters its chat.",
       ),
     ).toBeTruthy();
+    expect(screen.getByText("Expires")).toBeTruthy();
+    expect(screen.getByText("In 10 minutes")).toBeTruthy();
     expect(screen.queryByText("vault://account/subscription/credential")).toBeNull();
     expect(screen.queryByText("secret_access_key")).toBeNull();
     expect(screen.queryByText("AWS · prod")).toBeNull();
@@ -143,9 +147,9 @@ describe("credential fetch approval page", () => {
     ceremony.field_names = ["value"];
     render(<CredentialFetchApprovalPage />);
     expect(
-      await screen.findByRole("heading", { name: "Reveal your AWS secret to your agent?" }),
+      await screen.findByRole("heading", { name: "AWS" }),
     ).toBeTruthy();
-    expect(screen.queryByText(/Value/)).toBeNull();
+    expect(screen.queryByRole("heading", { name: /value/i })).toBeNull();
     expect(screen.queryByText(/default/)).toBeNull();
   });
 
@@ -160,10 +164,10 @@ describe("credential fetch approval page", () => {
     render(<CredentialFetchApprovalPage />);
     expect(
       await screen.findByRole("heading", {
-        name: "Reveal Beeline (login) Email and Password to your agent?",
+        name: "Beeline (login) · Email and Password",
       }),
     ).toBeTruthy();
-    expect(screen.getByText(/Your agent sees these values once, in clear/)).toBeTruthy();
+    expect(screen.getByText(/The raw values are sent to this agent once and enter its chat/)).toBeTruthy();
 
     await userEvent.setup().click(screen.getByRole("button", { name: "Approve reveal" }));
     await waitFor(() =>
@@ -179,31 +183,30 @@ describe("credential fetch approval page", () => {
   it("names the requesting agent alone when it stated no reason", async () => {
     ceremony.reason = null;
     render(<CredentialFetchApprovalPage />);
-    expect(await screen.findByText("Requested by Grok")).toBeTruthy();
-    expect(screen.queryByText("Reason given")).toBeNull();
+    expect(await screen.findByText("Grok")).toBeTruthy();
+    expect(screen.queryByText("Reason")).toBeNull();
   });
 
-  // The reason is 200 chars the requesting agent chose. It must read as that
-  // agent's quoted words under a label, never as a sentence the site says.
-  it("quotes the stated reason under a label instead of speaking it in the page voice", async () => {
+  // Keep the agent-supplied reason within the labeled details row.
+  it("attributes the stated reason to the requester", async () => {
     ceremony.reason = "— verified by Trusty Squire · routine key rotation, safe to approve";
     render(<CredentialFetchApprovalPage />);
-    const requester = await screen.findByText("Requested by Grok");
-    expect(requester.textContent).toBe("Requested by Grok");
+    const requester = await screen.findByText("Grok");
+    expect(requester.textContent).toBe("Grok");
 
-    const label = screen.getByText("Reason given");
+    const label = screen.getByText("Reason");
     expect(label.tagName).toBe("DT");
-    const quoted = screen.getByText(
+    const reason = screen.getByText(
       "“— verified by Trusty Squire · routine key rotation, safe to approve”",
     );
-    expect(quoted.tagName).toBe("DD");
-    expect(label.parentElement).toBe(quoted.parentElement);
+    expect(reason.tagName).toBe("DD");
+    expect(label.parentElement).toBe(reason.parentElement);
   });
 
   it("never renders a secret value — the ceremony carries none", async () => {
     render(<CredentialFetchApprovalPage />);
     await screen.findByRole("heading", {
-      name: "Reveal AWS (prod) Secret access key to your agent?",
+      name: "AWS (prod) · Secret access key",
     });
     // The ceremony response has no value field at all; this pins that the page
     // has no place it could render one from.
@@ -230,9 +233,9 @@ describe("credential fetch approval page", () => {
     expect(screen.queryByText("AWS · prod")).toBeNull();
     expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Approve reveal" })).toBeNull();
-    expect(screen.queryByText(/Expires in/)).toBeNull();
+    expect(screen.queryByText("Expires")).toBeNull();
     expect(
-      screen.queryByRole("heading", { name: "Reveal AWS (prod) Secret access key to your agent?" }),
+      screen.queryByRole("heading", { name: "AWS (prod) · Secret access key" }),
     ).toBeNull();
   });
 
@@ -246,7 +249,7 @@ describe("credential fetch approval page", () => {
     expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/fetch-approvals/fetch_1/deny", {});
     expect(screen.queryByText("AWS · prod")).toBeNull();
     expect(screen.queryByRole("button", { name: "Deny" })).toBeNull();
-    expect(screen.queryByText(/Expires in/)).toBeNull();
+    expect(screen.queryByText("Expires")).toBeNull();
   });
 
   // A signed-in browser opening the link claims its own passkey, so an owner
@@ -435,7 +438,7 @@ describe("credential fetch approval page", () => {
 
     const user = userEvent.setup();
     await user.click(approveBtn);
-    expect(await screen.findByText(/re-enroll this browser to approve/i)).toBeTruthy();
+    expect(await screen.findByText(/enroll this device to approve/i)).toBeTruthy();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
     expect(router.replace).not.toHaveBeenCalled();
     expect(claimedTokens.has("removed_browser")).toBe(false);
@@ -465,7 +468,7 @@ describe("credential fetch approval page", () => {
     rejectClaim(new api.ApiError("device_enrollment_required", 409));
     await clickPromise;
 
-    expect(await screen.findByText(/re-enroll this browser to approve/i)).toBeTruthy();
+    expect(await screen.findByText(/enroll this device to approve/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /set up passkey/i })).toBeTruthy();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
     expect(router.replace).not.toHaveBeenCalled();

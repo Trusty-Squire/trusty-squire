@@ -3,9 +3,10 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
-import { ApprovalFrame, useApprovalEmbed } from "../../../components/ApprovalFrame";
+import { ApprovalFrame, ApprovalRows, useApprovalEmbed } from "../../../components/ApprovalFrame";
 import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
+import { credentialDisplayName } from "../../../lib/approval-display";
 import { errorText } from "../../../lib/error-text";
 import {
   approvalErrorMessage,
@@ -37,30 +38,32 @@ interface MutationCeremony {
   status: "pending" | "approved" | "failed" | "denied" | "expired";
   operation: "edit" | "delete";
   credential: { reference: string; service: string | null; name: string };
+  requested_by?: string;
   before: EditableMetadata;
   after: EditableMetadata | null;
   expires_at: string;
-  error?: string;
   payload: unknown;
   payload_sha256: string;
 }
 
-function Metadata({ value }: { value: EditableMetadata }) {
-  return (
-    <dl className={styles.kvList}>
-      {[
-        ["Name", value.label],
-        ["Allowed hosts", value.allowed_hosts.join(", ") || "—"],
-        ["Login hosts", value.login_hosts.join(", ") || "—"],
-        ["Authentication", value.auth_strategy ?? "—"],
-      ].map(([label, content]) => (
-        <div key={label} className={styles.kvRow}>
-          <dt className={styles.kvKey}>{label}</dt>
-          <dd className={styles.kvValMono}>{content}</dd>
-        </div>
-      ))}
-    </dl>
+function metadataRows({ label, allowed_hosts, login_hosts, auth_strategy }: EditableMetadata) {
+  return [
+    { label: "Name", value: label === "default" ? "—" : label },
+    { label: "Allowed hosts", value: allowed_hosts.join(", ") || "None", mono: true },
+    { label: "Login hosts", value: login_hosts.join(", ") || "None", mono: true },
+    { label: "Authentication", value: auth_strategy?.replaceAll("_", " ") ?? "—" },
+  ];
+}
+
+function metadataChanges({ before, after }: MutationCeremony) {
+  const current = metadataRows(before);
+  const visible = current.filter((row) => row.label !== "Name" || before.label !== "default");
+  if (after === null) return visible;
+  const next = metadataRows(after);
+  const changes = current.flatMap((row, index) =>
+    row.value === next[index].value ? [] : [{ ...row, value: `${row.value} → ${next[index].value}` }],
   );
+  return changes.length > 0 ? changes : visible;
 }
 
 export default function CredentialMutationApprovalPage() {
@@ -68,6 +71,7 @@ export default function CredentialMutationApprovalPage() {
   const router = useRouter();
   const [ceremony, setCeremony] = useState<MutationCeremony | null>(null);
   const [busy, setBusy] = useState(false);
+  const [denying, setDenying] = useState(false);
   const [needsPasskeySetup, setNeedsPasskeySetup] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -80,7 +84,7 @@ export default function CredentialMutationApprovalPage() {
     id,
     useCallback(async () => setCeremony(await fetchCeremony()), [fetchCeremony]),
   );
-  const { embed, requireWindow, loginUrl, leave } = embedState;
+  const { embed, requireWindow, loginUrl } = embedState;
   const inSheet = embed?.mode === "sheet";
 
   // Sign-in cannot complete inside another app's sheet; a window of our own can.
@@ -218,6 +222,23 @@ export default function CredentialMutationApprovalPage() {
     requireWindow,
   ]);
 
+  const deny = useCallback(async () => {
+    setDenying(true);
+    setError(null);
+    try {
+      await apiPost(`/v1/approvals/${encodeURIComponent(id)}/deny`, {});
+      setCeremony((current) => current === null ? null : { ...current, status: "denied" });
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        redirectToLogin();
+        return;
+      }
+      setError(errorText(caught, "Failed to deny approval."));
+    } finally {
+      setDenying(false);
+    }
+  }, [id, redirectToLogin]);
+
   const setUpPasskey = useCallback(async (forceNew: boolean) => {
     setBusy(true);
     setError(null);
@@ -244,17 +265,18 @@ export default function CredentialMutationApprovalPage() {
     }
   }, [redirectToLogin]);
 
-  const title =
-    ceremony?.operation === "delete" ? "Approve credential deletion" : "Approve credential edit";
+  const isDelete = ceremony?.operation === "delete";
   const terminal =
     ceremony?.status === "approved"
-      ? "Approved — the vault mutation is complete. You can return to your agent session."
+      ? isDelete
+        ? "Approved — credential deleted. You can return to your agent."
+        : "Approved — credential updated. You can return to your agent."
       : ceremony?.status === "denied"
-        ? "Denied — no change was made."
+        ? "Denied — no change made."
         : ceremony?.status === "expired"
         ? "This credential mutation approval has expired."
         : ceremony?.status === "failed"
-          ? `The vault refused this mutation${ceremony.error ? `: ${ceremony.error}` : "."}`
+          ? "The vault could not change this credential."
           : null;
 
   return (
@@ -264,9 +286,13 @@ export default function CredentialMutationApprovalPage() {
       status={ceremony === null ? null : hostStatus("credential_mutation", ceremony.status)}
     >
       <div className={styles.approvalHead}>
-        <h1 className={styles.approvalTitle}>{title}</h1>
+        <h1 className={styles.approvalTitle}>
+          {isDelete ? "Approve credential delete" : "Approve credential edit"}
+        </h1>
         <p className={styles.approvalSub}>
-          Review the exact target and metadata change, then confirm with your passkey.
+          {isDelete
+            ? "Confirm with your passkey to remove this credential from agent use."
+            : "Confirm with your passkey to update this credential."}
         </p>
       </div>
 
@@ -281,6 +307,7 @@ export default function CredentialMutationApprovalPage() {
       {terminal !== null && (
         <div
           className={`${styles.banner}${ceremony?.status === "approved" ? ` ${styles.bannerOk}` : ""}`}
+          role="status"
         >
           {terminal}
         </div>
@@ -290,66 +317,49 @@ export default function CredentialMutationApprovalPage() {
         <section className={styles.approvalCard} aria-labelledby="credential-target">
           <div className={styles.approvalCardHead}>
             <h2 className={styles.approvalTarget} id="credential-target">
-              {ceremony.credential.service ?? "Credential"} · {ceremony.credential.name}
+              {credentialDisplayName(ceremony.credential)}
             </h2>
             <span
-              className={`${styles.tag} ${ceremony.operation === "delete" ? styles.tagDanger : styles.tagAuth}`}
+              className={`${styles.tag} ${isDelete ? styles.tagDanger : styles.tagAuth}`}
             >
-              {ceremony.operation === "delete" ? "Delete" : "Edit"}
+              {isDelete ? "Delete" : "Edit"}
             </span>
           </div>
-          <p className={styles.approvalMetaLine}>
-            <span className={styles.codeInline}>{ceremony.credential.reference}</span>
-          </p>
-
-          <div className={styles.diffBlock}>
-            <p className={styles.diffHeading}>Before</p>
-            <Metadata value={ceremony.before} />
-          </div>
-          {ceremony.after !== null && (
-            <div className={styles.diffBlock}>
-              <p className={styles.diffHeading}>After</p>
-              <Metadata value={ceremony.after} />
-            </div>
-          )}
-          {ceremony.operation === "delete" && (
+          <ApprovalRows
+            rows={[
+              ...(isDelete ? [] : metadataChanges(ceremony)),
+              ...(ceremony.requested_by ? [{ label: "Requested by", value: ceremony.requested_by }] : []),
+            ]}
+          />
+          {isDelete && ceremony.status === "pending" && (
             <div className={`${styles.banner} ${styles.bannerErr}`}>
-              This removes the credential from agent use. The secret value is never shown.
+              Removes this credential from agent use.
             </div>
           )}
 
           {ceremony.status === "pending" && (
-            <>
-              <div className={styles.actions}>
-                {needsPasskeySetup ? (
-                  <PasskeySetup onSetup={setUpPasskey} busy={busy} />
-                ) : (
-                  <button
-                    className={`${styles.btn} ${ceremony.operation === "delete" ? styles.btnDangerSolid : styles.btnAuth}`}
-                    type="button"
-                    onClick={() => void approve()}
-                    disabled={busy}
-                  >
-                    {busy
-                      ? "Approving…"
-                      : ceremony.operation === "delete"
-                        ? "Approve deletion"
-                        : "Approve edit"}
-                  </button>
-                )}
+            <div className={styles.actions}>
+              {needsPasskeySetup ? (
+                <PasskeySetup onSetup={setUpPasskey} busy={busy || denying} />
+              ) : (
                 <button
-                  className={styles.btn}
+                  className={`${styles.btn} ${isDelete ? styles.btnDangerSolid : styles.btnAuth}`}
                   type="button"
-                  onClick={() => {
-                    if (!leave("pending")) router.push("/");
-                  }}
-                  disabled={busy}
+                  onClick={() => void approve()}
+                  disabled={busy || denying}
                 >
-                  Cancel
+                  {busy ? "Approving…" : isDelete ? "Approve delete" : "Approve edit"}
                 </button>
-              </div>
-              <p className={styles.cancelNote}>Cancel leaves this request pending until it expires.</p>
-            </>
+              )}
+              <button
+                className={`${styles.btn} ${styles.btnDangerOutline}`}
+                type="button"
+                onClick={() => void deny()}
+                disabled={busy || denying}
+              >
+                {denying ? "Denying…" : "Deny"}
+              </button>
+            </div>
           )}
         </section>
       )}

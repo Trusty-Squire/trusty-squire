@@ -1252,8 +1252,11 @@ describe("payment approval relay", () => {
     expect(url).toBe("https://api.telegram.org/botsynthetic-bot-token/sendMessage");
     const body = JSON.parse((init as RequestInit).body as string);
     expect(body.chat_id).toBe("555000111");
-    expect(body.text).toContain("USD 25.99");
-    expect(body.text).toContain(`/vault/pay/${created.id}`);
+    expect(body.text.split("\n")).toEqual([
+      "Approve payment · USD 25.99 to Synthetic Books",
+      "Saved card · By synthetic-payment-test-agent",
+      `https://trustysquire.ai/vault/pay/${created.id}`,
+    ]);
   });
 
   it("never shows 0.00 for an unreadable checkout total, on the approval or the 3-D Secure prompt", async () => {
@@ -1282,7 +1285,7 @@ describe("payment approval relay", () => {
     const approvalBody = JSON.parse(
       (fetchMock.mock.calls[0]![1] as RequestInit).body as string,
     ) as { text: string };
-    expect(approvalBody.text).toContain("approve total not readable to Whitejade");
+    expect(approvalBody.text).toContain("Approve payment · total not readable to Whitejade");
     expect(approvalBody.text).not.toContain("0.00");
 
     fetchMock.mockClear();
@@ -1342,11 +1345,11 @@ describe("payment approval relay", () => {
       ((init as RequestInit).body?.toString() ?? "").includes(`/vault/pay/${created.id}`),
     );
     const body = JSON.parse((approvalCall![1] as RequestInit).body as string);
-    expect(body.text).toContain("A card will be entered during checkout.");
+    expect(body.text).toContain("Card entered at checkout · By synthetic-payment-test-agent");
     expect(body.text).not.toContain("your saved card");
   });
 
-  it("names the bound card (label + last4) in the Telegram approval prompt, with no secret fields", async () => {
+  it("identifies the bound card (brand + last4) in the Telegram approval prompt, with no secret fields", async () => {
     const fetchMock = vi.fn().mockResolvedValue({ ok: true });
     vi.stubGlobal("fetch", fetchMock);
     vi.stubEnv("TELEGRAM_BOT_TOKEN", "synthetic-bot-token");
@@ -1365,7 +1368,7 @@ describe("payment approval relay", () => {
     expect(approvalCall).toBeTruthy();
     const body = JSON.parse((approvalCall![1] as RequestInit).body as string);
     expect(body.chat_id).toBe("555000111");
-    expect(body.text).toContain("Synthetic Visa •••• 9192");
+    expect(body.text).toContain("Visa ··9192 · By synthetic-payment-test-agent");
     expect(body.text).toContain(`/vault/pay/${created.id}`);
     // The sealed blob and the raw PAN never render.
     expect(body.text).not.toContain("synthetic-sealed-card");

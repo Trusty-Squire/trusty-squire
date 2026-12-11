@@ -13,7 +13,9 @@ import {
   paymentApprovalCard,
   readApprovalCard,
 } from "../services/approval-card.js";
-import { sendTelegramMessage } from "../services/telegram.js";
+import { approvalPageUrl } from "../services/approval-ceremony.js";
+import { cardName, requesterName } from "../services/approval-display.js";
+import { sendTelegramMessage, telegramApprovalPrompt } from "../services/telegram.js";
 import {
   PAYMENT_VOUCH_CONTEXT,
   VouchMandateVerificationError,
@@ -27,15 +29,6 @@ import { waitForApprovalStatus } from "./approval-status-wait.js";
 import { recordPaymentApprovalExpiry } from "../services/payment-approval-expiry-audit.js";
 import { isRecipientPublicKey } from "../services/sealed-claims.js";
 import { recordPaymentExecution } from "../services/payment-execution-audit.js";
-
-// Web base for the approval link sent to Telegram. Reuses PWA_BASE_URL
-// (the same override server.ts's defaultPwaBaseUrl() reads) if set, else
-// the Telegram-specific override, else the production default.
-function webBaseUrl(): string {
-  return (
-    process.env.PWA_BASE_URL ?? process.env.TRUSTY_SQUIRE_WEB_BASE ?? "https://trustysquire.ai"
-  );
-}
 
 const createBody = z.object({
   merchant: z.string().min(1).max(256),
@@ -170,7 +163,7 @@ function submissionBinding(
   });
 }
 
-// The same display metadata as approvalCardName, shaped for the approval card.
+// The saved card’s display metadata.
 async function approvalCardDisplay(
   cardRef: string | null,
   deps: Pick<ApiDeps, "e2eCredentialStore">,
@@ -181,28 +174,6 @@ async function approvalCardDisplay(
     const card = await deps.e2eCredentialStore.getByIdForAccount(cardRef, accountId);
     return card === null ? null : { label: card.label, brand: card.brand, last4: card.last4 };
   } catch {
-    return null;
-  }
-}
-
-// Display-only identity for the card an approval releases: "Label •••• 1234"
-// (or the label alone for legacy cards stored before the last4 metadata
-// existed). Resolved from the non-secret label/brand/last4 metadata the vault
-// stores; never PAN/expiry/CVV. Returns null when the cardless approval binds
-// no card or the bound card can't be resolved, so the caller falls back to a
-// generic phrase instead of "your saved card".
-async function approvalCardName(
-  cardRef: string | null,
-  deps: Pick<ApiDeps, "e2eCredentialStore">,
-  accountId: string,
-): Promise<string | null> {
-  if (cardRef === null) return null;
-  try {
-    const card = await deps.e2eCredentialStore.getByIdForAccount(cardRef, accountId);
-    if (card === null) return null;
-    return card.last4 !== null ? `${card.label} •••• ${card.last4}` : card.label;
-  } catch {
-    // Display metadata is best-effort; never fail the approval over it.
     return null;
   }
 }
@@ -428,21 +399,22 @@ export const registerPayApprovalsRoute: FastifyPluginAsync<{
         parsed.data.currency,
         parsed.data.item,
       );
-      const cardName = await approvalCardName(
+      const card = await approvalCardDisplay(
         parsed.data.card_ref ?? null,
         opts.deps,
         auth.account_id,
       );
-      const text =
-        `Trusty Squire — approve ${amount} to ${parsed.data.merchant}\n` +
-        `${
-          cardName !== null
-            ? `Using ${cardName}.\n`
-            : parsed.data.card_ref == null
-              ? "A card will be entered during checkout.\n"
-              : "Using this payment's card.\n"
-        }` +
-        `${webBaseUrl()}/vault/pay/${id}`;
+      const cardSummary = card !== null
+        ? cardName({ label: card.brand?.replace(/^./, (letter) => letter.toUpperCase()) ?? card.label, last4: card.last4 })
+        : parsed.data.card_ref == null
+          ? "Card entered at checkout"
+          : "Saved card";
+      const text = telegramApprovalPrompt(
+        `Approve payment · ${amount} to ${parsed.data.merchant}`,
+        requesterName(agent),
+        approvalPageUrl("pay", id),
+        { context: cardSummary },
+      );
       const sent = await sendTelegramMessage(account.telegram_chat_id, text);
       if (!sent) {
         await opts.deps.vaultAuditStore.record({
@@ -512,8 +484,8 @@ export const registerPayApprovalsRoute: FastifyPluginAsync<{
         const amount = approvalAmountLabel(record.amountCents, record.currency, record.item);
         const text =
           parsed.data.mode === "detected_challenge"
-            ? `🔐 3-D Secure required — approve the ${amount} payment to ${record.merchant} in your bank app to finish checkout.`
-            : `🔐 Authentication may be happening out of band for the ${amount} payment to ${record.merchant}. Check your bank app for an approval request to finish checkout.`;
+            ? `3-D Secure required — approve the ${amount} payment to ${record.merchant} in your bank app to finish checkout.`
+            : `Authentication may be happening out of band for the ${amount} payment to ${record.merchant}. Check your bank app for an approval request to finish checkout.`;
         sent = await sendTelegramMessage(account.telegram_chat_id, text);
       }
       return reply.code(200).send({ sent });
@@ -823,6 +795,7 @@ export const registerPayApprovalsRoute: FastifyPluginAsync<{
         agent: record.agent,
         expires_at: record.expiresAt.toISOString(),
         approval_payload_sha256: payloadHash?.toString("base64url") ?? null,
+        requested_by: requesterName(record.agent),
         card: card === null ? null : { blob: card.blob, label: card.label, last4: card.last4 },
       });
     },

@@ -543,7 +543,7 @@ describe("vouch-gated credential mutations", () => {
     expect(await deps.credentialStore.findActive(reference)).toBeNull();
   });
 
-  it("sends delete approval metadata and an explicit deleted after-state to Telegram", async () => {
+  it("sends a three-line delete approval to Telegram", async () => {
     const reference = await storeCredential("Resend");
     const messages = await captureTelegramMessages();
 
@@ -551,16 +551,15 @@ describe("vouch-gated credential mutations", () => {
 
     expect(created.statusCode).toBe(201);
     expect(messages).toHaveLength(1);
-    expect(messages[0]).toContain("approve credential deletion");
-    expect(messages[0]).toContain("Before: name=default");
-    expect(messages[0]).toContain("allowed_hosts=[api.resend.com]");
-    expect(messages[0]).toContain("After: deleted");
-    expect(messages[0]).toContain(
-      `/vault/mutate/${(created.json() as { approval_id: string }).approval_id}`,
-    );
+    expect(messages[0]!.split("\n")).toEqual([
+      "Approve credential delete · Resend",
+      "By codex",
+      `https://trustysquire.ai/vault/mutate/${created.json().approval_id}`,
+    ]);
+    expect(messages[0]).not.toContain(reference);
   });
 
-  it("summarizes large metadata within Telegram's limit and preserves the approval link", async () => {
+  it("summarizes only changed hosts within Telegram's limit and preserves the final URL", async () => {
     const reference = await storeCredential();
     const messages = await captureTelegramMessages();
     const hosts = Array.from(
@@ -578,10 +577,15 @@ describe("vouch-gated credential mutations", () => {
     expect(created.statusCode).toBe(201);
     expect(messages).toHaveLength(1);
     expect(messages[0]!.length).toBeLessThanOrEqual(4096);
-    expect(messages[0]).toContain("more)");
-    expect(messages[0]).toContain(
-      `Review exact details: https://trustysquire.ai/vault/mutate/${(created.json() as { approval_id: string }).approval_id}`,
-    );
+    const [heading, context, url, ...extra] = messages[0]!.split("\n");
+    expect(heading).toBe("Approve credential edit · OpenAI");
+    expect(context).toMatch(/^Hosts: api\.openai\.com → .+more\) · By codex$/);
+    expect(url).toBe(`https://trustysquire.ai/vault/mutate/${created.json().approval_id}`);
+    expect(extra).toEqual([]);
+    expect(messages[0]).not.toContain(reference);
+    expect(messages[0]).not.toContain("Login hosts");
+    expect(messages[0]).not.toContain("Authentication");
+    expect(messages[0]).not.toContain("Name");
   });
 
   it("fails closed after expiry and when signed metadata drifts before execution", async () => {
