@@ -3089,6 +3089,65 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(cap.ok, JSON.stringify(cap.error)).toBe(true);
   });
 
+  it("withholds the full URL and title when a reveal fence is armed while the observe metadata refresh is pending", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const mock = makeMinimalMockDriver("https://service.example");
+    Object.assign(mock.pageInfo, {
+      url: "https://service.example/keys?token=SECRET_QUERY#SECRET_HASH",
+      title: "Key SECRET_TITLE",
+    });
+    let refreshStarted!: () => void;
+    const started = new Promise<void>((resolve) => {
+      refreshStarted = resolve;
+    });
+    let releaseRefresh!: () => void;
+    const released = new Promise<void>((resolve) => {
+      releaseRefresh = resolve;
+    });
+    let pauseRefresh = true;
+    const driver: ReplDriverBackend = {
+      ...mock.driver,
+      refreshPageInfo: async () => {
+        if (pauseRefresh) {
+          pauseRefresh = false;
+          refreshStarted();
+          await released;
+        }
+        return mock.pageInfo;
+      },
+    };
+    const principal = { clientId: "client_fence_race", agentId: "grunt-fence-race" };
+    const sessionId = await broker.openReplSession(principal, {
+      driver,
+      captureDestination: { kind: "caller_sink", sinkId: "fence-race-sink" },
+      callerCaptureSink: {
+        store: async () => ({ entryId: "unused", stored: true, created: true }),
+      },
+    });
+    const observe = (params: Record<string, unknown>, id: string) =>
+      broker.rpc(principal, { rpcVersion: 1, sessionId, method: "page.observe", params }, id);
+
+    const plain = observe({ mode: "ax" }, "req_fence_race_plain");
+    await started;
+    const arm = await observe(
+      { mode: "ax", preRevealFence: { operationId: "op_fence_race", targetRef: "ref_key_1" } },
+      "req_fence_race_arm",
+    );
+    expect(arm.ok, JSON.stringify(arm.error)).toBe(true);
+    releaseRefresh();
+    const res = await plain;
+    const serialized = JSON.stringify(res);
+    for (const secret of ["SECRET_QUERY", "SECRET_HASH", "SECRET_TITLE"]) {
+      expect(serialized).not.toContain(secret);
+    }
+    expect(res.ok, JSON.stringify(res.error)).toBe(true);
+    const r = res.result as Record<string, unknown>;
+    expect(r.url).toBe("https://service.example");
+    expect(r.pageId).toBe(mock.pageInfo.handle.pageId);
+    expect("title" in r).toBe(false);
+  });
+
   it("captures labeled keys with authShape, keys the name lock and replay fingerprint on them, and validates both", async () => {
     const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
     cleanups.push(() => broker.shutdown());

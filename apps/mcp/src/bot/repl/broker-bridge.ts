@@ -2881,21 +2881,12 @@ export class ReplBrokerBridge {
                 ? await this.driver.observe(handle, observeOpts)
                 : await this.driver.observe(handle, parsed.settlePage, effectiveMode);
               this.assertNotFenced(signal);
-              await this.revalidateLiveDelivery(handle, pageInfo.origin, {
-                ceremonyEpochBefore: epochBefore,
-              });
-              const finalRestricted = effectiveRestricted || this.restrictedFenceActive;
-              const capture = finalRestricted ? stripRestrictedCapture(rawCapture) : rawCapture;
-              if (capture.truncated === true) {
-                receiptOutputTruncated = true;
-              }
-              // Page scope metadata so callers can pass it straight to
-              // vault.captureFromPage without a separate page.handle() call.
-              // Restricted observes never expose the full URL or the title.
-              // URL and title are re-read live; a refresh that reports another
-              // origin or document is ignored so the scope stays consistent.
+              // URL and title are re-read live so callers see the current document
+              // title and full URL. The refresh runs BEFORE the final delivery
+              // validation: a fence armed or a navigation committed while it is
+              // pending is caught below, and nothing after that point awaits.
               let liveInfo = pageInfo;
-              if (!finalRestricted && typeof this.driver.refreshPageInfo === "function") {
+              if (!effectiveRestricted && typeof this.driver.refreshPageInfo === "function") {
                 const refreshed = await this.driver.refreshPageInfo(handle).catch(() => null);
                 this.assertNotFenced(signal);
                 if (
@@ -2906,6 +2897,18 @@ export class ReplBrokerBridge {
                   liveInfo = refreshed;
                 }
               }
+              await this.revalidateLiveDelivery(handle, pageInfo.origin, {
+                ceremonyEpochBefore: epochBefore,
+              });
+              const finalRestricted = effectiveRestricted || this.restrictedFenceActive;
+              const capture = finalRestricted ? stripRestrictedCapture(rawCapture) : rawCapture;
+              if (capture.truncated === true) {
+                receiptOutputTruncated = true;
+              }
+              // Page scope metadata so callers can pass it straight to
+              // vault.captureFromPage without a separate page.handle() call.
+              // Restricted observes (including a fence armed mid-call) never
+              // expose the full URL or the title.
               const pageMeta = {
                 contextId: handle.contextId,
                 pageId: handle.pageId,
