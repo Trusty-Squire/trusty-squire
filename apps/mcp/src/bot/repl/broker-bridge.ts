@@ -2851,6 +2851,20 @@ export class ReplBrokerBridge {
               // Page scope metadata so callers can pass it straight to
               // vault.captureFromPage without a separate page.handle() call.
               // Restricted observes never expose the full URL or the title.
+              // URL and title are re-read live; a refresh that reports another
+              // origin or document is ignored so the scope stays consistent.
+              let liveInfo = pageInfo;
+              if (!finalRestricted && typeof this.driver.refreshPageInfo === "function") {
+                const refreshed = await this.driver.refreshPageInfo(handle).catch(() => null);
+                this.assertNotFenced(signal);
+                if (
+                  refreshed !== null &&
+                  refreshed.origin === pageInfo.origin &&
+                  refreshed.handle.docGen === handle.docGen
+                ) {
+                  liveInfo = refreshed;
+                }
+              }
               const pageMeta = {
                 contextId: handle.contextId,
                 pageId: handle.pageId,
@@ -2859,8 +2873,8 @@ export class ReplBrokerBridge {
                 ...(finalRestricted
                   ? { url: pageInfo.origin }
                   : {
-                      url: pageInfo.url,
-                      ...(pageInfo.title !== undefined ? { title: pageInfo.title } : {}),
+                      url: liveInfo.url,
+                      ...(liveInfo.title !== undefined ? { title: liveInfo.title } : {}),
                     }),
               };
               const scrubbed = this.authority.ceremonyGate.scrubValue({ ...capture, ...pageMeta });

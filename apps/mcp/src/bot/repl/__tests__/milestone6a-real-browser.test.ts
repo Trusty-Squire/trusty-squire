@@ -1606,5 +1606,68 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(attributedReal).toHaveLength(1);
       expect(attributedReal[0]!.pageId).not.toBe(oldBlankRetained!.pageId);
     });
+
+    it("returns the live document title and full URL on page.observe, and only the origin when restricted", async () => {
+      const server = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><head><title>Token page</title></head><body>
+          <h1>API token</h1></body></html>`);
+      });
+      cleanups.push(() => server.close());
+      const broker = new OperatorBroker({
+        registryBaseUrl: "https://registry.trustysquire.test",
+        squirewrightHeadless: true,
+      });
+      cleanups.push(() => broker.shutdown());
+      const transport = new InProcessOperatorPrincipal(
+        { clientId: "client_observe_meta", agentId: "grunt-observe-meta" },
+        broker,
+        makeFakeGuard(),
+      );
+      cleanups.push(() => transport.disconnect());
+      const session = await openSession({
+        url: `${server.origin}/start`,
+        ephemeral: true,
+        transport,
+      });
+      cleanups.push(() => session.close());
+
+      const nav = await session.navigate(`${server.origin}/account/token?session=abc#keys`);
+      expect(nav.ok, JSON.stringify(nav.error)).toBe(true);
+      const live = async () => {
+        const res = await session.rpc("page.evaluate", {
+          expression: "JSON.stringify([document.title, location.href])",
+        });
+        expect(res.ok, JSON.stringify(res.error)).toBe(true);
+        return JSON.parse(String(res.result)) as [string, string];
+      };
+
+      const [title, href] = await live();
+      expect(title).toBe("Token page");
+      expect(href).toBe(`${server.origin}/account/token?session=abc#keys`);
+      const obs = await session.observe({ mode: "ax" });
+      expect(obs.ok, JSON.stringify(obs.error)).toBe(true);
+      expect(obs.result).toMatchObject({ origin: server.origin, url: href, title });
+
+      // Same-document changes made by the page itself are picked up too.
+      await session.rpc("page.evaluate", {
+        expression: "document.title = 'Renamed'; history.pushState({}, '', '/account/token#moved'); 1",
+      });
+      const [title2, href2] = await live();
+      expect(title2).toBe("Renamed");
+      const obs2 = await session.observe({ mode: "ax" });
+      expect(obs2.ok, JSON.stringify(obs2.error)).toBe(true);
+      expect(obs2.result).toMatchObject({ url: href2, title: title2 });
+
+      const restricted = await session.observe({ mode: "ax", restricted: true });
+      expect(restricted.ok, JSON.stringify(restricted.error)).toBe(true);
+      const r = restricted.result as unknown as Record<string, unknown>;
+      expect(r.url).toBe(server.origin);
+      expect(r.origin).toBe(server.origin);
+      expect(r.pageId).toBe(obs2.result!.pageId);
+      expect("title" in r).toBe(false);
+      expect(JSON.stringify(r)).not.toContain("Renamed");
+      expect(JSON.stringify(r)).not.toContain("#moved");
+    });
   },
 );

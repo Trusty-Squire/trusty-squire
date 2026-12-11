@@ -89,6 +89,7 @@ describe("v2.0 repl and payment guidance survives cleanup", () => {
       /`captureFromPage\(\{ contextId, pageId, docGen, expectedOrigin, target, strategy\?, name, label\?, kind\?, fieldName\?, authShape\?, operationId \}\)`/,
     );
     expect(description).toContain("`page.observe()` returns `contextId`, `pageId`, `docGen`, `origin`");
+    expect(description).toContain("return `url` as the origin only and omit `title`");
     expect(description).not.toMatch(/operate_start|operate_drive|inject_card/);
   });
 });

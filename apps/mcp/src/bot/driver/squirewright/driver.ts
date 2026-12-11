@@ -2394,6 +2394,34 @@ export class SquirewrightDriver implements ReplDriverBackend {
       .map((p) => this.toOpaquePageInfo(p));
   }
 
+  async refreshPageInfo(handle: PageHandle): Promise<OpaquePageInfo> {
+    const page = this.resolvePageHandle(handle);
+    // Navigation history reads the committed entry from the browser process,
+    // without running script in the page.
+    const history = await this.client
+      .send<{
+        currentIndex: number;
+        entries: Array<{ url?: string; title?: string }>;
+      }>("Page.getNavigationHistory", undefined, {
+        sessionId: page.cdpSessionId,
+        timeoutMs: this.actionTimeoutMs,
+      })
+      .catch(() => null);
+    const entry = history?.entries[history.currentIndex];
+    // Only same-origin updates (fragment, pushState, title) are applied here; a
+    // cross-document navigation is owned by Page.frameNavigated, which bumps docGen.
+    if (
+      entry !== undefined &&
+      typeof entry.url === "string" &&
+      entry.url.length > 0 &&
+      safeOriginFromUrl(entry.url) === page.origin
+    ) {
+      page.url = entry.url;
+      if (typeof entry.title === "string") page.title = entry.title;
+    }
+    return this.toOpaquePageInfo(page);
+  }
+
   async currentPage(): Promise<OpaquePageInfo> {
     if (this.activePageId !== null) {
       const active = this.pages.get(this.activePageId);
@@ -2782,7 +2810,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     if (treeRes !== null) {
       page.mainCdpFrameId = treeRes.frameTree.frame.id;
-      page.url = treeRes.frameTree.frame.url || url;
+      page.url = treeRes.frameTree.frame.url
+        ? `${treeRes.frameTree.frame.url}${treeRes.frameTree.frame.urlFragment ?? ""}`
+        : url;
       page.origin = safeOriginFromUrl(page.url);
       this.syncFrameTree(page, treeRes.frameTree, page.cdpSessionId, null);
     } else {
