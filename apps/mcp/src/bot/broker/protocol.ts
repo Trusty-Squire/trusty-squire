@@ -106,6 +106,8 @@ export interface BrokerCallerSinkDelivery {
   readonly kind: "api_key" | "login" | "note";
   readonly apiHosts?: readonly string[];
   readonly fields: Record<string, string>;
+  readonly label?: string;
+  readonly authShape?: string;
   readonly createOnly: true;
   readonly sinkId?: string;
 }
@@ -161,6 +163,18 @@ export function encodeCaptureOpScopeKey(parts: {
   ]);
 }
 
+/**
+ * Normalize an optional capture credential label. Omitted, blank, and `"default"`
+ * all mean the default label and normalize to `undefined`, so keys and
+ * fingerprints for unlabeled captures keep their pre-label shape.
+ */
+export function normalizeCaptureLabel(label: unknown): string | undefined {
+  if (typeof label !== "string") return undefined;
+  const trimmed = label.trim();
+  if (trimmed.length === 0 || trimmed === "default") return undefined;
+  return trimmed;
+}
+
 /** Encode a create-only capture name lock scope key as a collision-proof structured JSON tuple. */
 export function encodeCaptureNameScopeKey(parts: {
   readonly destinationIdentity: string;
@@ -168,7 +182,9 @@ export function encodeCaptureNameScopeKey(parts: {
   readonly origin: string;
   readonly kind: string;
   readonly name: string;
+  readonly label?: string;
 }): string {
+  const label = normalizeCaptureLabel(parts.label);
   return JSON.stringify([
     "capture_name",
     parts.destinationIdentity,
@@ -176,6 +192,7 @@ export function encodeCaptureNameScopeKey(parts: {
     parts.origin,
     parts.kind,
     parts.name,
+    ...(label !== undefined ? [label] : []),
   ]);
 }
 
@@ -291,6 +308,8 @@ export function computeCanonicalCaptureFingerprint(
     typeof params.recipientFrameOrigin === "string"
       ? params.recipientFrameOrigin
       : (extracted.targetFrame?.frameOrigin ?? params.expectedOrigin);
+  const label = normalizeCaptureLabel(params.label);
+  const authShape = typeof params.authShape === "string" ? params.authShape : undefined;
 
   return JSON.stringify([
     "capture_intent_v2",
@@ -309,6 +328,10 @@ export function computeCanonicalCaptureFingerprint(
     typeof params.strategy === "string" ? params.strategy : "element",
     extracted.targetRef,
     ...(Array.isArray(params.apiHosts) && params.apiHosts.length ? [params.apiHosts] : []),
+    // Appended only when set so unlabeled captures keep their original fingerprint.
+    ...(label !== undefined || authShape !== undefined
+      ? [{ ...(label !== undefined ? { label } : {}), ...(authShape !== undefined ? { authShape } : {}) }]
+      : []),
   ]);
 }
 

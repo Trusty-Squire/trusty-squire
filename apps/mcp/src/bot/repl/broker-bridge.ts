@@ -38,6 +38,7 @@ import {
   type TabLineageEntry,
 } from "../broker/protocol.js";
 import { storableCredentials } from "../vault/storable-credentials.js";
+import { credentialLabelSchema } from "../../tools/credential-label.js";
 import { EphemeralIdleReaper, MAX_EPHEMERAL_IDLE_TTL_MS } from "../broker/runtime.js";
 import {
   assertFrameTargetBinding,
@@ -464,6 +465,24 @@ const vaultPaySchema = z
   })
   .strict();
 
+/** Same format `store_credential` accepts for `auth_shape`. */
+const captureAuthShapeSchema = z
+  .string()
+  .max(120)
+  .regex(/^(bearer|header:.+|query:.+)$/, "authShape must be bearer|header:<name>|query:<param>");
+
+/** Logins are injected as username/password, never through an egress auth shape. */
+function authShapeAllowedForKind(v: {
+  readonly kind: string;
+  readonly authShape?: string | undefined;
+}): boolean {
+  return !(v.kind === "login" && v.authShape !== undefined);
+}
+const AUTH_SHAPE_LOGIN_ERROR = {
+  message: 'authShape is not allowed with kind "login"',
+  path: ["authShape"],
+};
+
 const vaultCaptureSchema = z
   .object({
     apiHosts: z.array(z.string()).max(10).optional(),
@@ -473,8 +492,11 @@ const vaultCaptureSchema = z
     fields: z.record(z.string()).optional(),
     provider: z.string().min(1).optional(),
     account: z.string().min(1).optional(),
+    label: credentialLabelSchema.optional(),
+    authShape: captureAuthShapeSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine(authShapeAllowedForKind, AUTH_SHAPE_LOGIN_ERROR);
 
 const vaultCaptureFromPageSchema = z
   .object({
@@ -491,14 +513,17 @@ const vaultCaptureFromPageSchema = z
     elementRef: z.string().min(1).optional(),
     strategy: z.enum(["element", "copy_click"]).default("element"),
     name: z.string().min(1),
+    label: credentialLabelSchema.optional(),
     kind: z.enum(["api_key", "login", "note"]).default("api_key"),
     fieldName: z.string().min(1).default("api_key"),
+    authShape: captureAuthShapeSchema.optional(),
     operationId: z.string().min(1),
   })
   .strict()
   .refine((v) => (v.target !== undefined) !== (v.elementRef !== undefined), {
     message: "Provide exactly one of target or elementRef (not both)",
-  });
+  })
+  .refine(authShapeAllowedForKind, AUTH_SHAPE_LOGIN_ERROR);
 
 const FORBIDDEN_CAPTURE_DESTINATION_KEYS = new Set([
   "captureDestination",
@@ -2856,6 +2881,22 @@ export class ReplBrokerBridge {
                 ? await this.driver.observe(handle, observeOpts)
                 : await this.driver.observe(handle, parsed.settlePage, effectiveMode);
               this.assertNotFenced(signal);
+              // URL and title are re-read live so callers see the current document
+              // title and full URL. The refresh runs BEFORE the final delivery
+              // validation: a fence armed or a navigation committed while it is
+              // pending is caught below, and nothing after that point awaits.
+              let liveInfo = pageInfo;
+              if (!effectiveRestricted && typeof this.driver.refreshPageInfo === "function") {
+                const refreshed = await this.driver.refreshPageInfo(handle).catch(() => null);
+                this.assertNotFenced(signal);
+                if (
+                  refreshed !== null &&
+                  refreshed.origin === pageInfo.origin &&
+                  refreshed.handle.docGen === handle.docGen
+                ) {
+                  liveInfo = refreshed;
+                }
+              }
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
@@ -2864,7 +2905,23 @@ export class ReplBrokerBridge {
               if (capture.truncated === true) {
                 receiptOutputTruncated = true;
               }
-              const scrubbed = this.authority.ceremonyGate.scrubValue(capture);
+              // Page scope metadata so callers can pass it straight to
+              // vault.captureFromPage without a separate page.handle() call.
+              // Restricted observes (including a fence armed mid-call) never
+              // expose the full URL or the title.
+              const pageMeta = {
+                contextId: handle.contextId,
+                pageId: handle.pageId,
+                docGen: handle.docGen,
+                origin: pageInfo.origin,
+                ...(finalRestricted
+                  ? { url: pageInfo.origin }
+                  : {
+                      url: liveInfo.url,
+                      ...(liveInfo.title !== undefined ? { title: liveInfo.title } : {}),
+                    }),
+              };
+              const scrubbed = this.authority.ceremonyGate.scrubValue({ ...capture, ...pageMeta });
               if (effectiveMode === "ax") {
                 const budget = parsed.maxTotalBytes ?? DEFAULT_AX_MAX_TOTAL_BYTES_RPC;
                 const serializedBytes = Buffer.byteLength(JSON.stringify(scrubbed), "utf8");
@@ -4105,12 +4162,15 @@ export class ReplBrokerBridge {
                 kind: parsed.kind,
                 ...hints,
                 fields: parsed.fields,
+                ...(parsed.label !== undefined ? { label: parsed.label } : {}),
+                ...(parsed.authShape !== undefined ? { authShape: parsed.authShape } : {}),
                 createOnly: true,
               });
               result = {
                 entryId: stored.entryId,
                 stored: true,
                 destination: "caller_sink",
+                ...(parsed.label !== undefined ? { label: parsed.label } : {}),
               };
               break;
             }
@@ -4148,6 +4208,8 @@ export class ReplBrokerBridge {
             ...(parsed.fields !== undefined ? { fields: parsed.fields } : {}),
             ...(effectiveProvider !== undefined ? { provider: effectiveProvider } : {}),
             ...(effectiveAccount !== undefined ? { account: effectiveAccount } : {}),
+            ...(parsed.label !== undefined ? { label: parsed.label } : {}),
+            ...(parsed.authShape !== undefined ? { authShape: parsed.authShape } : {}),
             signal: callSignal,
           });
           break;
@@ -4374,6 +4436,7 @@ export class ReplBrokerBridge {
               origin: parsed.expectedOrigin,
               kind: parsed.kind,
               name: parsed.name,
+              ...(parsed.label !== undefined ? { label: parsed.label } : {}),
             });
             const paramsFingerprint = computeCanonicalCaptureFingerprint(destinationIdentity, {
               contextId: handle.contextId,
@@ -4394,6 +4457,8 @@ export class ReplBrokerBridge {
               kind: parsed.kind,
               ...hints,
               fieldName: parsed.fieldName,
+              label: parsed.label,
+              authShape: parsed.authShape,
             });
             if (paramsFingerprint === null) {
               throw new BrokerRefusal(
@@ -4401,6 +4466,12 @@ export class ReplBrokerBridge {
                 "Unable to compute canonical capture intent fingerprint",
               );
             }
+            const captureLabelResult =
+              parsed.label !== undefined ? { label: parsed.label } : {};
+            const captureMeta = {
+              ...captureLabelResult,
+              ...(parsed.authShape !== undefined ? { authShape: parsed.authShape } : {}),
+            };
             const providerIdempotencyKey = deriveProviderCaptureIdempotencyKey({
               destinationIdentity,
               operationId: parsed.operationId,
@@ -4468,6 +4539,7 @@ export class ReplBrokerBridge {
                 captureCommittedFenceEpoch = priorEpoch;
                 result = {
                   captured: true,
+                  ...captureLabelResult,
                   stored: true,
                   created: false,
                   reconciled: true,
@@ -4522,6 +4594,7 @@ export class ReplBrokerBridge {
                   captureCommittedFenceEpoch = cachedOp.fenceEpoch;
                   result = {
                     captured: true,
+                    ...captureLabelResult,
                     stored: true,
                     created: false,
                     reconciled: true,
@@ -4609,6 +4682,7 @@ export class ReplBrokerBridge {
                   captureCommittedFenceEpoch = priorEpoch;
                   result = {
                     captured: true,
+                    ...captureLabelResult,
                     stored: true,
                     created: false,
                     reconciled: true,
@@ -4669,6 +4743,7 @@ export class ReplBrokerBridge {
                   captureCommittedFenceEpoch = priorEpoch;
                   result = {
                     captured: true,
+                    ...captureLabelResult,
                     stored: true,
                     created: false,
                     reconciled: true,
@@ -4715,6 +4790,7 @@ export class ReplBrokerBridge {
                 };
                 result = {
                   captured: true,
+                  ...captureLabelResult,
                   stored: false,
                   pendingCallerSinkReconcile: true,
                   created: false,
@@ -4837,6 +4913,7 @@ export class ReplBrokerBridge {
                           kind: parsed.kind,
                           ...hints,
                           fields: storable,
+                          ...captureMeta,
                           createOnly: true,
                         });
                         this.captureOperations.set(opScopeKey, {
@@ -4863,6 +4940,7 @@ export class ReplBrokerBridge {
                         captureCommittedFenceEpoch = effectiveCaptureFenceEpoch;
                         return {
                           captured: true,
+                          ...captureLabelResult,
                           stored: true,
                           created: stored.created ?? true,
                           reconciled: false,
@@ -4933,11 +5011,13 @@ export class ReplBrokerBridge {
                       kind: parsed.kind,
                       ...hints,
                       fields: storable,
+                      ...captureMeta,
                       createOnly: true,
                       ...(dest.sinkId !== undefined ? { sinkId: dest.sinkId } : {}),
                     };
                     return {
                       captured: true,
+                      ...captureLabelResult,
                       stored: false,
                       pendingCallerSink: true,
                       created: false,
@@ -4963,6 +5043,7 @@ export class ReplBrokerBridge {
                       kind: parsed.kind,
                       ...hints,
                       fields: storable,
+                      ...captureMeta,
                       provider: dest.provider,
                       ...(dest.account !== undefined ? { account: dest.account } : {}),
                       createOnly: true,
@@ -4993,6 +5074,7 @@ export class ReplBrokerBridge {
                     captureCommittedFenceEpoch = effectiveCaptureFenceEpoch;
                     return {
                       captured: true,
+                      ...captureLabelResult,
                       stored: true,
                       created: stored.created ?? true,
                       ...(stored.allowedHosts ? { allowedHosts: stored.allowedHosts } : {}),

@@ -116,6 +116,10 @@ export interface VaultCaptureParams {
   readonly fields?: Record<string, string>;
   readonly provider?: string;
   readonly account?: string;
+  /** Distinguishes multiple credentials stored under the same name. Omitted means "default". */
+  readonly label?: string;
+  /** Egress auth injection shape (`bearer`, `header:<name>`, `query:<param>`). Not valid for logins. */
+  readonly authShape?: string;
   /** When true, refuse to overwrite an existing credential with the same name/origin. */
   readonly createOnly?: boolean;
   /** Idempotency key for dropped-ack reconciliation before minting/creating a duplicate secret. */
@@ -129,6 +133,7 @@ export interface VaultCaptureResult {
   readonly provider?: VaultProviderId;
   readonly created?: boolean;
   readonly allowedHosts?: readonly string[];
+  readonly label?: string;
 }
 
 export type VaultOtpOutcome =
@@ -148,6 +153,8 @@ export interface CallerCaptureSink {
     readonly kind: "api_key" | "login" | "note";
     readonly apiHosts?: readonly string[];
     readonly fields: Record<string, string>;
+    readonly label?: string;
+    readonly authShape?: string;
     readonly createOnly: true;
   }): Promise<{ readonly entryId: string; readonly stored: true; readonly created?: boolean }>;
   reconcile?(

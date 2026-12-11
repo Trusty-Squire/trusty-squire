@@ -215,9 +215,13 @@ export interface CaptureFromPageParams {
   readonly elementRef?: string;
   readonly strategy?: "element" | "copy_click";
   readonly name: string;
+  /** Distinguishes multiple keys stored under the same name (1–60 chars). */
+  readonly label?: string;
   readonly kind?: "api_key" | "login" | "note";
   readonly apiHosts?: readonly string[];
   readonly fieldName?: string;
+  /** Egress auth injection shape: `bearer`, `header:<name>`, or `query:<param>`. Not allowed with `kind: "login"`. */
+  readonly authShape?: string;
   readonly operationId: string;
 }
 
@@ -232,7 +236,22 @@ export interface CaptureFromPageResult {
   readonly destination: string;
   readonly fieldNames: readonly string[];
   readonly origin: string;
+  readonly label?: string;
 }
+
+/** Page scope metadata attached to every `page.observe()` result. */
+export interface ObservedPageMeta {
+  readonly contextId: string;
+  readonly pageId: string;
+  readonly docGen: number;
+  readonly origin: string;
+  /** Full URL, or only the origin when the observe ran restricted. */
+  readonly url: string;
+  /** Omitted when the observe ran restricted. */
+  readonly title?: string;
+}
+
+export type ObservedPageCapture = PageCapture & ObservedPageMeta;
 
 export interface VaultOtpParams {
   readonly contextId: string;
@@ -322,7 +341,7 @@ export interface SquireClientSession {
   observe(
     params?: ObserveParams,
     options?: ClientRpcCallOptions,
-  ): Promise<ClientRpcReply<PageCapture>>;
+  ): Promise<ClientRpcReply<ObservedPageCapture>>;
   click(
     target: ClientDriverTarget,
     params?: ClickParams,
@@ -834,6 +853,10 @@ export async function openSession(
             kind: callerSinkDelivery.kind,
             ...(callerSinkDelivery.apiHosts ? { apiHosts: callerSinkDelivery.apiHosts } : {}),
             fields: callerSinkDelivery.fields,
+            ...(callerSinkDelivery.label !== undefined ? { label: callerSinkDelivery.label } : {}),
+            ...(callerSinkDelivery.authShape !== undefined
+              ? { authShape: callerSinkDelivery.authShape }
+              : {}),
             createOnly: true,
           });
           const fieldNames = Object.keys(callerSinkDelivery.fields);

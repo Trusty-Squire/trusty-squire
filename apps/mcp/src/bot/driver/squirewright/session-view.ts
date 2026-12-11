@@ -152,6 +152,11 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     return await this.driver.closeContext(contextId);
   }
 
+  async refreshPageInfo(page: PageHandle): Promise<OpaquePageInfo> {
+    await this.assertOwnedPage(page);
+    return await this.driver.refreshPageInfo(page);
+  }
+
   async listFrames(page: PageHandle): Promise<OpaqueFrameInfo[]> {
     await this.assertOwnedPage(page);
     return await this.driver.listFrames(page);

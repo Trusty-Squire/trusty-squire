@@ -2,6 +2,7 @@ import type { CeremonyGate } from "../broker/ceremony-gate.js";
 import type { CeremonyJournal } from "../broker/ceremony-journal.js";
 import { captureHostHints } from "./capture-hosts.js";
 import { BrokerRefusal } from "../broker/refusal.js";
+import { normalizeCaptureLabel } from "../broker/protocol.js";
 import type {
   ReplVaultProvider,
   VaultApprovalDecision,
@@ -275,6 +276,8 @@ export class VaultProviderRouter implements ReplVaultProvider {
       params.operationId !== undefined
         ? JSON.stringify(["router_op", adapter.id, params.account ?? "", params.operationId])
         : undefined;
+    // Omitted and "default" labels share the original (label-free) key shape.
+    const captureLabel = normalizeCaptureLabel(params.label);
     const nameKey = JSON.stringify([
       "router_name",
       adapter.id,
@@ -282,6 +285,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
       params.origin,
       params.kind,
       params.name,
+      ...(captureLabel !== undefined ? [captureLabel] : []),
     ]);
     const hints = captureHostHints(params.origin, params.kind, params.apiHosts);
     const paramsFingerprint = JSON.stringify({
@@ -290,6 +294,8 @@ export class VaultProviderRouter implements ReplVaultProvider {
       origin: params.origin,
       kind: params.kind,
       name: params.name,
+      ...(captureLabel !== undefined ? { label: captureLabel } : {}),
+      ...(params.authShape !== undefined ? { authShape: params.authShape } : {}),
     });
     let reservedAmbiguous = false;
     if (opKey !== undefined && params.operationId !== undefined && this.journal !== undefined) {
