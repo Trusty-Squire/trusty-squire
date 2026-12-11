@@ -465,6 +465,11 @@ export interface SquirewrightLaunchOptions {
   withProfileLease?: <T>(profileDir: string, fn: () => T) => T;
   /** Optional launch marker attached to Chrome argv (`--trusty-squire-launch-marker=<marker>`) for crash-recovery fencing. */
   launchMarker?: string;
+  /** Optional hook invoked synchronously right after spawn with an OS process exit/close handle. */
+  onProcessSpawned?: (handle: {
+    isProcessExited: () => boolean;
+    closeProcess: () => Promise<void>;
+  }) => void;
   /** Optional hook invoked right after spawn with Chrome's OS process identity. */
   onChromeSpawned?: (identity: ProfileProcessIdentity) => void | Promise<void>;
   proxy?: ProxySettings | string | null;
@@ -656,6 +661,14 @@ export async function launchSquirewrightChrome(
     closePromise = runClose;
     return runClose;
   };
+
+  // Register the OS process exit/close handle immediately after spawn so
+  // custody retains the profile lock and recovery metadata even if handshake
+  // and shutdown fail before Chrome's process identity can be read.
+  options.onProcessSpawned?.({
+    isProcessExited,
+    closeProcess: close,
+  });
 
   let spawnedNotified = false;
   const notifyChromeSpawned = async (): Promise<void> => {

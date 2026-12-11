@@ -40,6 +40,7 @@ import type {
   ExternalBrowserCellAcquireOptions,
   ExternalBrowserCellHandle,
   ExternalBrowserCellLiveHandle,
+  ExternalBrowserProcessHandle,
   SessionReapPinKind,
 } from "./custody.js";
 import { BrokerRefusal } from "./refusal.js";
@@ -1133,6 +1134,7 @@ interface ExternalCellState {
   launchPromise: Promise<ExternalBrowserCellLiveHandle<unknown>>;
   live: ExternalBrowserCellLiveHandle<unknown> | null;
   spawnAttempted: boolean;
+  spawnedProcess: ExternalBrowserProcessHandle | null;
   spawnedChrome: ProfileProcessIdentity | null;
   closeUnproven: boolean;
   refCount: number;
@@ -1424,11 +1426,19 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     return cell.legacyReservations > 0 || cell.runtime.hasActiveUsage();
   }
 
+  private isLiveProcessExited(live: ExternalBrowserCellLiveHandle<unknown>): boolean {
+    return live.isProcessExited !== undefined ? live.isProcessExited() : live.isClosed();
+  }
+
   private isExternalCellActive(cell: ProfileCell): boolean {
     if (cell.externalClosingPromise !== null) return true;
     if (cell.externalCell === null) return false;
     if (cell.externalCell.closeUnproven) return true;
-    if (cell.externalCell.live !== null && cell.externalCell.live.isClosed()) {
+    if (
+      cell.externalCell.live !== null &&
+      cell.externalCell.live.isClosed() &&
+      this.isLiveProcessExited(cell.externalCell.live)
+    ) {
       return false;
     }
     return true;
@@ -1438,6 +1448,9 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     cell: ProfileCell,
     target: ExternalCellState,
   ): boolean {
+    if (target.spawnedProcess !== null && !target.spawnedProcess.isProcessExited()) {
+      return false;
+    }
     if (target.spawnedChrome !== null) {
       const state = profileProcessIdentityState(target.spawnedChrome, cell.profileDir);
       if (state !== "stale") return false;
@@ -1497,7 +1510,16 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         } catch {
           closedCleanly = false;
         }
-        if (closedCleanly && !live.isClosed()) {
+        if (closedCleanly && !this.isLiveProcessExited(live)) {
+          closedCleanly = false;
+        }
+      } else if (target.spawnedProcess !== null && !target.spawnedProcess.isProcessExited()) {
+        try {
+          await target.spawnedProcess.closeProcess();
+        } catch {
+          closedCleanly = false;
+        }
+        if (closedCleanly && !target.spawnedProcess.isProcessExited()) {
           closedCleanly = false;
         }
       }
@@ -1615,6 +1637,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         launchPromise: null as unknown as Promise<ExternalBrowserCellLiveHandle<unknown>>,
         live: null,
         spawnAttempted: false,
+        spawnedProcess: null,
         spawnedChrome: null,
         closeUnproven: false,
         refCount: 1,
@@ -1646,6 +1669,9 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
           signal: launchAbort.signal,
           withProfileLease: <T>(dir: string, fn: () => T): T =>
             this.withProfileOperationLease(dir, fn),
+          onProcessSpawned: (handle) => {
+            createdCell.spawnedProcess = handle;
+          },
           onSpawned: async (chrome) => {
             const withMarker =
               chrome.process_marker === undefined

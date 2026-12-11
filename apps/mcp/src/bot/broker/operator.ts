@@ -1768,6 +1768,7 @@ export class OperatorBroker implements BrokerTransportPort {
               launchMarker,
               signal: launchSignal,
               withProfileLease,
+              onProcessSpawned,
               onSpawned,
             }) => {
               const launched = await SquirewrightDriver.launch({
@@ -1777,6 +1778,7 @@ export class OperatorBroker implements BrokerTransportPort {
                   : {}),
                 profileDir: cellProfileDir,
                 launchMarker,
+                onProcessSpawned,
                 onChromeSpawned: onSpawned,
                 ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
                 ...(this.config.squirewrightProbeEgressGeo !== undefined
@@ -1791,7 +1793,8 @@ export class OperatorBroker implements BrokerTransportPort {
               return {
                 driver: launched,
                 proxyKey: launched.effectiveProxyUrl,
-                isClosed: () => launched.client.isClosed && launched.isProcessExited,
+                isClosed: () => launched.client.isClosed,
+                isProcessExited: () => launched.isProcessExited,
                 chromeIdentity: () => launched.chromeIdentity,
                 close: () => launched.close(),
               };

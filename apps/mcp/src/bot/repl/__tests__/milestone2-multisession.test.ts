@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { ChildProcess, spawn } from "node:child_process";
 import { createServer } from "node:http";
 import type { AddressInfo } from "node:net";
 import {
@@ -931,6 +931,223 @@ setInterval(() => {}, 1000);
     expect(await custody.close()).toBe(true);
     expect(profileOperationIsLocked(survivorDir)).toBe(false);
     expect(existsSync(survivorOwnerFile)).toBe(false);
+
+    // 4. Handshake + shutdown timeout WITHOUT any recorded Chrome identity (nor
+    //    cmdline/environ marker or SingletonLock): custody MUST still preserve the
+    //    SQLite lock and owner metadata via the immediate `onProcessSpawned` handle
+    //    until the OS process actually exits!
+    const noIdDir = join(profilesDir, "sw-no-id-timeout");
+    mkdirSync(noIdDir, { recursive: true });
+    const noIdOwnerFile = join(noIdDir, PROFILE_BROKER_OWNER_FILE);
+    const silentNoIdChrome = join(root, "silent-no-id-chrome.sh");
+    writeFileSync(
+      silentNoIdChrome,
+      `#!/bin/sh\nexec env -u TRUSTY_SQUIRE_OPERATOR_BROWSER_MARKER "${process.execPath}" -e "setInterval(() => {}, 1000);"\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(silentNoIdChrome, 0o755);
+
+    const noIdCustody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+    });
+    const spawnedChildren: ChildProcess[] = [];
+    const origProtoKill = ChildProcess.prototype.kill;
+    const killSpy = vi
+      .spyOn(ChildProcess.prototype, "kill")
+      .mockImplementation(function (this: ChildProcess) {
+        if (!spawnedChildren.includes(this)) spawnedChildren.push(this);
+        return true;
+      });
+    try {
+      await expect(
+        noIdCustody.acquireExternalCell({
+          profileDir: noIdDir,
+          background: true,
+          launch: async ({ profileDir, launchMarker, onProcessSpawned }) => {
+            const launchedNoId = await launchSquirewrightChrome({
+              executablePath: silentNoIdChrome,
+              profileDir,
+              launchMarker,
+              launchTimeoutMs: 120,
+              gracefulQuitTimeoutMs: 40,
+              forceKillTimeoutMs: 40,
+              // Deliberately omit `onChromeSpawned` to simulate a handshake +
+              // shutdown timeout occurring before Chrome identity can be recorded.
+              onProcessSpawned,
+            });
+            return {
+              driver: launchedNoId,
+              proxyKey: null,
+              isClosed: () => launchedNoId.client.isClosed,
+              isProcessExited: () => launchedNoId.isProcessExited(),
+              close: () => launchedNoId.close(),
+            };
+          },
+        }),
+      ).rejects.toThrow(/squirewright_close_unproven/);
+
+      expect(spawnedChildren.length).toBeGreaterThanOrEqual(1);
+      const liveNoIdChild = spawnedChildren[0]!;
+      expect(isPidAlive(liveNoIdChild.pid!)).toBe(true);
+      expect(profileOperationIsLocked(noIdDir)).toBe(true);
+      expect(existsSync(noIdOwnerFile)).toBe(true);
+      const noIdMeta = JSON.parse(
+        readFileSync(noIdOwnerFile, "utf8"),
+      ) as ProfileBrokerOwnerMetadata;
+      expect(noIdMeta.chrome).toBeUndefined();
+      expect(noIdMeta.launch_marker).toBeTruthy();
+      expect(findMarkedProfileProcesses(noIdDir, noIdMeta.launch_marker!)).toEqual([]);
+      expect(await noIdCustody.close()).toBe(false);
+      await expect(
+        noIdCustody.acquireExternalCell({
+          profileDir: noIdDir,
+          launch: async () => {
+            throw new Error("must not reopen over live unexited process");
+          },
+        }),
+      ).rejects.toMatchObject({ code: "cleanup_unknown" });
+    } finally {
+      killSpy.mockRestore();
+      for (const proc of spawnedChildren) {
+        if (proc.exitCode === null && proc.signalCode === null) {
+          origProtoKill.call(proc, "SIGKILL");
+          await new Promise<void>((resolve) => {
+            if (proc.exitCode !== null || proc.signalCode !== null) {
+              resolve();
+              return;
+            }
+            proc.once("exit", () => resolve());
+          });
+        }
+      }
+    }
+
+    expect(await noIdCustody.close()).toBe(true);
+    expect(profileOperationIsLocked(noIdDir)).toBe(false);
+    expect(existsSync(noIdOwnerFile)).toBe(false);
+  });
+
+  it("never hands a disconnected Squirewright driver to a new session while Chrome is still alive, draining cleanly or retaining the lock if exit is unproven", async () => {
+    const dirA = join(profilesDir, "sw-disconnect-drain");
+    mkdirSync(dirA, { recursive: true });
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+    });
+
+    // 1. Disconnected CDP pipe while Chrome process is still alive (drainable):
+    //    next compatible open MUST NOT reuse driver 1 — it drains driver 1's process
+    //    and launches a fresh driver 2.
+    let launchCount = 0;
+    let driver1TransportClosed = false;
+    let driver1ProcessExited = false;
+    let driver1CloseCalls = 0;
+    let driver2Closed = false;
+
+    const h1 = await custody.acquireExternalCell({
+      profileDir: dirA,
+      background: true,
+      launch: async () => {
+        launchCount += 1;
+        return {
+          driver: { id: "driver-1" },
+          proxyKey: null,
+          isClosed: () => driver1TransportClosed,
+          isProcessExited: () => driver1ProcessExited,
+          close: async () => {
+            driver1CloseCalls += 1;
+            driver1TransportClosed = true;
+            driver1ProcessExited = true;
+          },
+        };
+      },
+    });
+    expect(h1.driver).toEqual({ id: "driver-1" });
+    expect(profileOperationIsLocked(dirA)).toBe(true);
+
+    // Pipe dies while OS process is still alive!
+    driver1TransportClosed = true;
+    expect(driver1ProcessExited).toBe(false);
+    expect(custody.hasActiveExternalProfile(dirA)).toBe(true);
+
+    const h2 = await custody.acquireExternalCell({
+      profileDir: dirA,
+      background: true,
+      launch: async () => {
+        launchCount += 1;
+        return {
+          driver: { id: "driver-2" },
+          proxyKey: null,
+          isClosed: () => driver2Closed,
+          isProcessExited: () => driver2Closed,
+          close: async () => {
+            driver2Closed = true;
+          },
+        };
+      },
+    });
+    expect(launchCount).toBe(2);
+    expect(driver1CloseCalls).toBe(1);
+    expect(driver1ProcessExited).toBe(true);
+    expect(h2.driver).toEqual({ id: "driver-2" });
+    expect(h2.driver).not.toBe(h1.driver);
+
+    await h1.release(); // Stale release from replaced cell is a safe no-op.
+    expect(driver2Closed).toBe(false);
+    await h2.release();
+    expect(driver2Closed).toBe(true);
+    expect(profileOperationIsLocked(dirA)).toBe(false);
+
+    // 2. Disconnected CDP pipe while Chrome refuses to exit (unproven drain):
+    //    next compatible open MUST NOT reuse the dead driver, rejects with
+    //    `cleanup_unknown`, and keeps the SQLite lock + owner metadata until exit!
+    const dirB = join(profilesDir, "sw-disconnect-unproven");
+    mkdirSync(dirB, { recursive: true });
+    const ownerFileB = join(dirB, PROFILE_BROKER_OWNER_FILE);
+    let bTransportClosed = false;
+    let bProcessExited = false;
+    let bCanExit = false;
+
+    const hb1 = await custody.acquireExternalCell({
+      profileDir: dirB,
+      background: true,
+      launch: async () => ({
+        driver: { id: "driver-b-dead-pipe" },
+        proxyKey: null,
+        isClosed: () => bTransportClosed,
+        isProcessExited: () => bProcessExited,
+        close: async () => {
+          bTransportClosed = true;
+          if (!bCanExit) {
+            throw new Error("squirewright_close_unproven");
+          }
+          bProcessExited = true;
+        },
+      }),
+    });
+    bTransportClosed = true;
+    await expect(
+      custody.acquireExternalCell({
+        profileDir: dirB,
+        background: true,
+        launch: async () => {
+          throw new Error("must not launch while unproven process is alive");
+        },
+      }),
+    ).rejects.toMatchObject({ code: "cleanup_unknown" });
+    expect(profileOperationIsLocked(dirB)).toBe(true);
+    expect(existsSync(ownerFileB)).toBe(true);
+    await hb1.release();
+    expect(profileOperationIsLocked(dirB)).toBe(true);
+    expect(existsSync(ownerFileB)).toBe(true);
+    expect(await custody.close()).toBe(false);
+
+    // Once the stuck process can exit, custody.close() confirms exit and releases the lock!
+    bCanExit = true;
+    expect(await custody.close()).toBe(true);
+    expect(profileOperationIsLocked(dirB)).toBe(false);
+    expect(existsSync(ownerFileB)).toBe(false);
   });
 
   it("reserves profile custody before async Patchright account binding so concurrent Squirewright open cannot race in, and releases reservation on failure", async () => {

@@ -18,10 +18,23 @@ export interface BrokerAcquireOptions {
 
 export type SessionReapPinKind = "ceremony" | "share";
 
+export interface ExternalBrowserProcessHandle {
+  /** True only once the spawned OS browser process has confirmed exit. */
+  readonly isProcessExited: () => boolean;
+  /** Attempt to terminate the spawned OS browser process; rejects if exit is unproven. */
+  readonly closeProcess: () => Promise<void>;
+}
+
 export interface ExternalBrowserCellLiveHandle<TDriver = unknown> {
   readonly driver: TDriver;
   readonly proxyKey: string | null;
+  /** True when the driver's transport is disconnected/unusable and must never be reused. */
   readonly isClosed: () => boolean;
+  /**
+   * True only once the owned OS browser process has confirmed exit.
+   * Defaults to `isClosed()` for drivers without a separate local child process.
+   */
+  readonly isProcessExited?: () => boolean;
   readonly chromeIdentity?: () => ProfileProcessIdentity | null;
   readonly close: () => Promise<void>;
 }
@@ -32,6 +45,8 @@ export interface ExternalBrowserCellLaunchContext {
   readonly launchMarker: string;
   readonly signal: AbortSignal;
   readonly withProfileLease: <T>(dir: string, fn: () => T) => T;
+  /** Registered synchronously right after spawn before handshake or identity lookup. */
+  readonly onProcessSpawned: (handle: ExternalBrowserProcessHandle) => void;
   readonly onSpawned: (chrome: ProfileProcessIdentity) => Promise<void>;
 }
 
