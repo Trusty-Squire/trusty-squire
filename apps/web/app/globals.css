@@ -115,21 +115,75 @@ html:has([data-public-read]) {
     border-color: var(--line2);
   }
 
+  /* Primary links read as ink, not muted third-tier text. */
+  .site-nav .nav-r a:not(.pill) {
+    color: var(--fg);
+    font-weight: 500;
+    text-underline-offset: 4px;
+  }
+
+  .site-nav .nav-r a:not(.pill):hover {
+    text-decoration: underline;
+  }
+
+  /* Sign in: outlined pill pinned to the nav's top-right corner. */
+  .site-nav .nav-in {
+    gap: 12px;
+  }
+
+  .site-nav .nav-r {
+    margin-left: auto;
+  }
+
+  .site-nav a.signin {
+    order: 2;
+    display: inline-flex;
+    align-items: center;
+    border: 1.5px solid var(--fg);
+    background: var(--surface);
+    color: var(--fg);
+    border-radius: 999px;
+    padding: 6px 15px;
+    font-size: 13.5px;
+    font-weight: 600;
+    line-height: 1.2;
+    white-space: nowrap;
+    transition: background 0.12s, color 0.12s;
+  }
+
+  .site-nav a.signin:hover {
+    background: var(--fg);
+    color: var(--bg);
+  }
+
   @media (max-width: 780px) {
     .site-nav .nav-in {
       height: auto;
       flex-wrap: wrap;
       gap: 4px 16px;
-      padding-block: 8px;
+      padding-block: 10px 8px;
+    }
+    /* Row 1: wordmark + Sign in. Row 2: links + Install. */
+    .site-nav a.signin {
+      order: 1;
+      margin-left: auto;
+      padding: 5px 13px;
+      font-size: 13px;
     }
     .site-nav .nav-r {
+      order: 3;
+      width: 100%;
+      margin-left: 0;
       flex-wrap: wrap;
-      gap: 2px;
+      gap: 2px 4px;
     }
     .site-nav .nav-r > a {
       display: inline-flex;
       padding: 6px;
-      font-size: 13px;
+      font-size: 14px;
+    }
+    .site-nav .nav-r > a:first-child {
+      padding-left: 0;
     }
     .foot-l {
       justify-content: flex-start;

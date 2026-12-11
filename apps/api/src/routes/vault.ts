@@ -229,6 +229,9 @@ export const registerVaultRoute: FastifyPluginAsync<{
       ...(q.reference !== undefined ? { reference: q.reference } : {}),
     });
     const last = events.at(-1);
+    // The trail changes on every vault use; never let a browser or proxy
+    // serve a stale copy.
+    reply.header("cache-control", "no-store, private");
     return reply.code(200).send({
       events: events.map((e) => ({
         id: e.id,
@@ -264,6 +267,7 @@ export const registerVaultRoute: FastifyPluginAsync<{
     });
     return reply
       .code(200)
+      .header("cache-control", "no-store, private")
       .send({
         totals,
         next_before: totals.length === (q.limit ?? 200) ? (totals.at(-1)?.last_at ?? null) : null,

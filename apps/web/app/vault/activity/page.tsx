@@ -3,35 +3,19 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
-import { ApiError, apiGet, timeAgo } from "../../lib/api";
+import { ApiError, timeAgo } from "../../lib/api";
+import {
+  type ActivityItem,
+  type AuditEvent,
+  type ProxyDailyTotal,
+  fetchAuditPage,
+  fetchDailyPage,
+  mergeActivity,
+} from "../../lib/activity-feed";
 import styles from "../console.module.css";
-
-interface AuditEvent {
-  id: string;
-  type: string;
-  emitted_at: string;
-  reference?: string;
-  requester?: string;
-  purpose?: string;
-  outcome?: string;
-  service?: string;
-  label?: string;
-  target_host?: string;
-  response_status?: number;
-  brand?: string;
-  last4?: string;
-  merchant?: string;
-  amount_cents?: number;
-  currency?: string;
-  payment_status?: string;
-  item?: string;
-  grant_id?: string;
-}
 
 type EventFilter = "all" | "auth" | "payment";
 type EventTone = "auth" | "payment" | "warn" | "err" | "neutral";
-
-const PAGE = 50;
 
 function formatAmount(amountCents: number, currency: string): string {
   try {
@@ -246,6 +230,37 @@ function describeEvent(e: AuditEvent): {
   }
 }
 
+function statusSummary(breakdown: Record<string, number>): string | null {
+  const parts = Object.entries(breakdown)
+    .filter(([, n]) => typeof n === "number" && n > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([status, n]) => `HTTP ${status} ×${n}`);
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
+// One row per host/requester/day of successful proxied calls.
+function describeDaily(t: ProxyDailyTotal): ReturnType<typeof describeEvent> {
+  const sub = [`${t.calls} ${t.calls === 1 ? "call" : "calls"}`];
+  if (t.requester !== "") sub.push(t.requester);
+  const statuses = statusSummary(t.status_breakdown ?? {});
+  if (statuses !== null) sub.push(statuses);
+  return {
+    category: "auth",
+    tone: "auth",
+    label: "Used",
+    detail: t.target_host !== "" ? t.target_host : refTail(t.reference),
+    sub,
+  };
+}
+
+function describeItem(i: ActivityItem): ReturnType<typeof describeEvent> {
+  return i.kind === "event" ? describeEvent(i.event) : describeDaily(i.total);
+}
+
+function isPaymentItem(i: ActivityItem): boolean {
+  return i.kind === "event" && isPaymentEvent(i.event);
+}
+
 function dotClass(tone: EventTone): string {
   switch (tone) {
     case "payment":
@@ -261,33 +276,65 @@ function dotClass(tone: EventTone): string {
   }
 }
 
+type PageStart = { before?: string } | null;
+
+function startAfter(nextBefore: string | null): PageStart {
+  return nextBefore === null ? null : { before: nextBefore };
+}
+
+function isUnauthorized(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 401;
+}
+
+function isNotFound(err: unknown): boolean {
+  return err instanceof ApiError && err.status === 404;
+}
+
 export default function ActivityPage() {
   const router = useRouter();
   const [events, setEvents] = useState<AuditEvent[] | null>(null);
-  const [cursor, setCursor] = useState<string | null>(null);
+  const [totals, setTotals] = useState<ProxyDailyTotal[]>([]);
+  // Where each stream's next page starts; null once the stream is exhausted.
+  const [auditNext, setAuditNext] = useState<PageStart>(null);
+  const [dailyNext, setDailyNext] = useState<PageStart>(null);
   const [filter, setFilter] = useState<EventFilter>("all");
   const [loadingMore, setLoadingMore] = useState(false);
+  const [moreError, setMoreError] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  const fetchPage = useCallback(async (before?: string): Promise<void> => {
-    const qs = new URLSearchParams({ limit: String(PAGE) });
-    if (before !== undefined) qs.set("before", before);
-    const res = await apiGet<{ events: AuditEvent[]; next_before: string | null }>(
-      `/v1/vault/audit?${qs.toString()}`,
-    );
-    setEvents((prev) => (before === undefined ? res.events : [...(prev ?? []), ...res.events]));
-    setCursor(res.next_before);
-  }, []);
+  const toLogin = useCallback(() => router.replace("/login?next=/vault/activity"), [router]);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
+      // Daily totals settle separately so their failure never hides the trail.
+      const dailyPromise = fetchDailyPage().then(
+        (page) => ({ ok: true as const, page }),
+        (err: unknown) => ({ ok: false as const, err }),
+      );
       try {
-        await fetchPage();
+        const audit = await fetchAuditPage();
+        const daily = await dailyPromise;
+        if (cancelled) return;
+        if (!daily.ok && isUnauthorized(daily.err)) {
+          toLogin();
+          return;
+        }
+        setEvents(audit.events);
+        setAuditNext(startAfter(audit.next_before));
+        if (daily.ok) {
+          setTotals(daily.page.totals);
+          setDailyNext(startAfter(daily.page.next_before));
+        } else {
+          // An older API without the route (404) has no rollups; any other
+          // failure is retried from the start by Load more.
+          setDailyNext(isNotFound(daily.err) ? null : {});
+          setMoreError(!isNotFound(daily.err));
+        }
       } catch (err) {
         if (cancelled) return;
-        if (err instanceof ApiError && err.status === 401) {
-          router.replace("/login?next=/vault/activity");
+        if (isUnauthorized(err)) {
+          toLogin();
           return;
         }
         setError(err instanceof Error ? err.message : "Failed to load activity.");
@@ -296,30 +343,56 @@ export default function ActivityPage() {
     return () => {
       cancelled = true;
     };
-  }, [router, fetchPage]);
+  }, [toLogin]);
 
+  // Fetch the next page of every stream that has one. A failed stream keeps
+  // its cursor so Load more can retry it.
   const more = useCallback(async () => {
-    if (cursor === null) return;
+    if (auditNext === null && dailyNext === null) return;
     setLoadingMore(true);
-    try {
-      await fetchPage(cursor);
-    } catch {
-      /* keep what we have */
-    } finally {
-      setLoadingMore(false);
+    setMoreError(false);
+    const [audit, daily] = await Promise.allSettled([
+      auditNext !== null ? fetchAuditPage(auditNext.before) : Promise.resolve(null),
+      dailyNext !== null ? fetchDailyPage(dailyNext.before) : Promise.resolve(null),
+    ]);
+    setLoadingMore(false);
+    if (
+      (audit.status === "rejected" && isUnauthorized(audit.reason)) ||
+      (daily.status === "rejected" && isUnauthorized(daily.reason))
+    ) {
+      toLogin();
+      return;
     }
-  }, [cursor, fetchPage]);
+    if (audit.status === "fulfilled" && audit.value !== null) {
+      const page = audit.value;
+      setEvents((prev) => [...(prev ?? []), ...page.events]);
+      setAuditNext(startAfter(page.next_before));
+    }
+    // Retrying the first daily page against an API without the route.
+    const dailyMissing =
+      daily.status === "rejected" && dailyNext?.before === undefined && isNotFound(daily.reason);
+    if (daily.status === "fulfilled" && daily.value !== null) {
+      const page = daily.value;
+      setTotals((prev) => [...prev, ...page.totals]);
+      setDailyNext(startAfter(page.next_before));
+    } else if (dailyMissing) {
+      setDailyNext(null);
+    }
+    setMoreError(audit.status === "rejected" || (daily.status === "rejected" && !dailyMissing));
+  }, [auditNext, dailyNext, toLogin]);
 
-  const allEvents = events ?? [];
-  const authCount = allEvents.filter((e) => !isPaymentEvent(e)).length;
-  const payCount = allEvents.filter((e) => isPaymentEvent(e)).length;
-  const visible = allEvents.filter((e) => {
+  const items = events === null ? null : mergeActivity(events, totals);
+  const allItems = items ?? [];
+  const hasMore = auditNext !== null || dailyNext !== null;
+  const authCount = allItems.filter((i) => !isPaymentItem(i)).length;
+  const payCount = allItems.filter((i) => isPaymentItem(i)).length;
+  const visible = allItems.filter((i) => {
     if (filter === "all") return true;
-    return filter === "payment" ? isPaymentEvent(e) : !isPaymentEvent(e);
+    return filter === "payment" ? isPaymentItem(i) : !isPaymentItem(i);
   });
 
   return (
-    <AppShell activityCount={events !== null ? events.length : undefined}>
+    <AppShell activityCount={items !== null ? items.length : undefined}>
       <div className={styles.pageHead}>
         <div>
           <h1 className={styles.pageTitle}>Activity</h1>
@@ -348,7 +421,7 @@ export default function ActivityPage() {
         </div>
       )}
 
-      {events !== null && events.length === 0 && (
+      {items !== null && items.length === 0 && !hasMore && (
         <div className={styles.emptyBox}>
           <p className={styles.emptyCopy}>
             Nothing yet — activity shows up here as your squire stores, reveals, or spends.
@@ -356,7 +429,7 @@ export default function ActivityPage() {
         </div>
       )}
 
-      {events !== null && events.length > 0 && (
+      {items !== null && items.length > 0 && (
         <>
           <div className={styles.filterBar} role="group" aria-label="Filter activity events">
             <button
@@ -365,7 +438,7 @@ export default function ActivityPage() {
               aria-pressed={filter === "all"}
               onClick={() => setFilter("all")}
             >
-              All ({events.length})
+              All ({items.length})
             </button>
             <button
               type="button"
@@ -391,10 +464,15 @@ export default function ActivityPage() {
             </div>
           ) : (
             <div className={styles.list}>
-              {visible.map((e) => {
-                const d = describeEvent(e);
+              {visible.map((item) => {
+                const d = describeItem(item);
                 return (
-                  <div className={styles.row} key={e.id} data-tone={d.tone}>
+                  <div
+                    className={styles.row}
+                    key={item.key}
+                    data-tone={d.tone}
+                    data-kind={item.kind}
+                  >
                     <div className={styles.rowMain}>
                       <span className={dotClass(d.tone)} data-dot-tone={d.tone} aria-hidden="true" />
                       <div className={styles.rowCopy}>
@@ -422,10 +500,10 @@ export default function ActivityPage() {
                     <div className={styles.rowEnd}>
                       <time
                         className={styles.blockNote}
-                        dateTime={e.emitted_at}
-                        title={new Date(e.emitted_at).toLocaleString()}
+                        dateTime={item.at}
+                        title={new Date(item.at).toLocaleString()}
                       >
-                        {timeAgo(e.emitted_at)}
+                        {timeAgo(item.at)}
                       </time>
                     </div>
                   </div>
@@ -434,19 +512,26 @@ export default function ActivityPage() {
             </div>
           )}
 
-          {cursor !== null && (
-            <div className={styles.loadMoreWrap}>
-              <button
-                className={`${styles.btn} ${styles.btnSm}`}
-                type="button"
-                onClick={() => void more()}
-                disabled={loadingMore}
-              >
-                {loadingMore ? "Loading…" : "Load more"}
-              </button>
-            </div>
-          )}
         </>
+      )}
+
+      {/* Outside the list so an empty first page can still retry or page on. */}
+      {items !== null && hasMore && (
+        <div className={styles.loadMoreWrap}>
+          <button
+            className={`${styles.btn} ${styles.btnSm}`}
+            type="button"
+            onClick={() => void more()}
+            disabled={loadingMore}
+          >
+            {loadingMore ? "Loading…" : "Load more"}
+          </button>
+          {moreError && !loadingMore && (
+            <p className={styles.blockNote} role="status">
+              Some activity couldn&apos;t load. Try again.
+            </p>
+          )}
+        </div>
       )}
     </AppShell>
   );

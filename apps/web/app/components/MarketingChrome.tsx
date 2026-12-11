@@ -18,13 +18,13 @@ export function MarketingNav() {
           <Link href="/guides">Guides</Link>
           <Link href="/integrations">Agents</Link>
           <a href={DOCS_URL}>Docs</a>
-          <Link className="signin" href="/login">
-            Sign in
-          </Link>
           <Link className="pill" href="/start">
             Install
           </Link>
         </div>
+        <Link className="signin" href="/login">
+          Sign in
+        </Link>
       </div>
     </nav>
   );
