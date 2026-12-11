@@ -1211,19 +1211,26 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       }),
     ).rejects.toMatchObject({ code: "host_not_allowed" });
 
-    // Host-only `allowedHosts` without an explicit route scope fails closed (`route_not_allowed`).
+    // Host-only `allowedHosts` works on the allowlisted host (preserving Milestone 1 compatibility)
+    // and still rejects off-allowlist hosts (`host_not_allowed`).
     const opHostOnly = createOnePasswordVaultProvider({
       runner: opRunner,
       fetchPolicy,
       fetchPolicyConfig: { allowedHosts: ["api.direct.example"] },
       ceremonyGate: gate,
     });
+    const hostOnlyRes = await opHostOnly.fetch!({
+      credentialId: "op://Work/DirectOnly/api_key",
+      url: "https://api.direct.example/v1/data",
+    });
+    expect(hostOnlyRes.status).toBe(200);
+    expect(hostOnlyRes.body).not.toContain(DIRECT_TOKEN);
     await expect(
       opHostOnly.fetch!({
         credentialId: "op://Work/DirectOnly/api_key",
-        url: "https://api.direct.example/v1/data",
+        url: "https://other.direct.example/v1/data",
       }),
-    ).rejects.toMatchObject({ code: "route_not_allowed" });
+    ).rejects.toMatchObject({ code: "host_not_allowed" });
 
     // With explicit `fetchPolicyConfig.routes`, direct `op read` succeeds & scrubs secret.
     const opWithHosts = createOnePasswordVaultProvider({
@@ -2256,7 +2263,9 @@ process.exit(1);
           },
         ],
       }),
-      fetchWithVaultProxy: vi.fn(),
+      fetchWithVaultProxy: vi.fn(async () => ({
+        response: { status: 200, headers: { "content-type": "application/json" }, body: '{"ok":true}', truncated: false },
+      })),
     } as unknown as ApiClient;
     const squireHostOnly = createSquireVaultProvider(() => hostOnlyCloudApi, {
       getAccountId: () => "acct_1",
@@ -2264,16 +2273,23 @@ process.exit(1);
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
       }),
     });
+    // Host-only Squire credentials with no route config remain compatible with Milestone 1 on allowlisted hosts,
+    // while off-allowlist hosts are still refused before dispatch.
+    const hostOnlyCloudRes = await squireHostOnly.fetch!({
+      credentialId: "vault://acct_1/cred_host_only",
+      url: "https://api.hostonly.example/v1/anything",
+    });
+    expect(hostOnlyCloudRes.status).toBe(200);
     await expect(
       squireHostOnly.fetch!({
         credentialId: "vault://acct_1/cred_host_only",
-        url: "https://api.hostonly.example/v1/anything",
+        url: "https://evil.hostonly.example/v1/anything",
       }),
-    ).rejects.toMatchObject({ code: "route_not_allowed" });
+    ).rejects.toMatchObject({ code: "host_not_allowed" });
     expect(
       (hostOnlyCloudApi as unknown as { fetchWithVaultProxy: ReturnType<typeof vi.fn> })
         .fetchWithVaultProxy,
-    ).not.toHaveBeenCalled();
+    ).toHaveBeenCalledTimes(1);
 
     // 2. Canonical hostname & resolved-address parity matrix (including PSL wildcards and NAT64):
     //    local `LocalVaultFetchPolicy` rejects every public-suffix wildcard and every NAT64/private/
@@ -2805,7 +2821,9 @@ process.exit(1);
       process.env["PATH"] = origPath;
     }
 
-    // 3. Policy files naming the removed `keychain` provider fail closed (`invalid_vault_fetch_policy`).
+    // 3. Policy files naming the removed `keychain` provider (or malformed JSON) MUST NOT crash
+    //    OperatorBroker construction: non-fetch operations (like `vault.list`) stay usable while
+    //    `vault.fetch` returns a typed `invalid_vault_fetch_policy` refusal without hitting upstream.
     const badProviderPolicyFile = join(tempDir, "bad-keychain-policy.json");
     writeFileSync(
       badProviderPolicyFile,
@@ -2818,7 +2836,132 @@ process.exit(1);
       loadBrokerVaultFetchPolicyConfig({ policyPath: badProviderPolicyFile }),
     ).toThrow(BrokerRefusal);
 
-    // 3. Env-var shorthand (`TRUSTY_SQUIRE_VAULT_FETCH_ROUTES`) works and malformed JSON fails closed.
+    const badPolicyFetchSpy = vi.fn();
+    const badPolicyBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      vaultFetchPolicyPath: badProviderPolicyFile,
+      apiFactory: () =>
+        ({
+          listCredentials: async () => ({
+            credentials: [
+              {
+                reference: "vault://acct_1/api_cred",
+                service: "SquireAPI",
+                credential_type: "api_key",
+                allowed_hosts: ["api.squire.test"],
+                login_hosts: [],
+                fields: ["api_key"],
+              },
+            ],
+          }),
+          fetchWithVaultProxy: badPolicyFetchSpy,
+        }) as unknown as ApiClient,
+    });
+    cleanups.push(() => badPolicyBroker.shutdown());
+    const badPolicySid = await badPolicyBroker.openReplSession(principal, {
+      driver,
+      accountId: account.accountId,
+    });
+    const listUnderBadPolicy = await badPolicyBroker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: badPolicySid, account, method: "vault.list", params: {} },
+      "req_bad_pol_list",
+    );
+    expect(listUnderBadPolicy.ok).toBe(true);
+    const fetchUnderBadPolicy = await badPolicyBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: badPolicySid,
+        account,
+        method: "vault.fetch",
+        params: {
+          credentialId: "vault://acct_1/api_cred",
+          url: "https://api.squire.test/v1/items",
+          method: "GET",
+        },
+      },
+      "req_bad_pol_fetch",
+    );
+    expect(fetchUnderBadPolicy.ok).toBe(false);
+    expect(fetchUnderBadPolicy.error?.code).toBe("invalid_vault_fetch_policy");
+    expect(badPolicyFetchSpy).not.toHaveBeenCalled();
+
+    // 4. Default OperatorBroker with NO route policy file still allows Milestone 1 host-only
+    //    Squire Cloud credentials on their allowlisted host while refusing off-allowlist hosts.
+    const hostOnlyHits: string[] = [];
+    const defaultNoPolicyBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      vaultFetchPolicyPath: join(tempDir, "nonexistent-policy.json"),
+      apiFactory: () =>
+        ({
+          listCredentials: async () => ({
+            credentials: [
+              {
+                reference: "vault://acct_1/api_cred",
+                service: "SquireAPI",
+                credential_type: "api_key",
+                allowed_hosts: ["api.squire.test"],
+                login_hosts: [],
+                fields: ["api_key"],
+              },
+            ],
+          }),
+          fetchWithVaultProxy: async (input: { http: { method: string; url: string } }) => {
+            hostOnlyHits.push(`${input.http.method} ${input.http.url}`);
+            return {
+              response: {
+                status: 200,
+                headers: { "content-type": "application/json" },
+                body: '{"ok":true}',
+                truncated: false,
+              },
+            };
+          },
+        }) as unknown as ApiClient,
+    });
+    cleanups.push(() => defaultNoPolicyBroker.shutdown());
+    const noPolSid = await defaultNoPolicyBroker.openReplSession(principal, {
+      driver,
+      accountId: account.accountId,
+    });
+    const hostOnlyAllowed = await defaultNoPolicyBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: noPolSid,
+        account,
+        method: "vault.fetch",
+        params: {
+          credentialId: "vault://acct_1/api_cred",
+          url: "https://api.squire.test/any/path",
+          method: "GET",
+        },
+      },
+      "req_host_only_ok",
+    );
+    expect(hostOnlyAllowed.ok).toBe(true);
+    expect(hostOnlyHits).toEqual(["GET https://api.squire.test/any/path"]);
+    const hostOnlyOffAllowlist = await defaultNoPolicyBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: noPolSid,
+        account,
+        method: "vault.fetch",
+        params: {
+          credentialId: "vault://acct_1/api_cred",
+          url: "https://evil.other.test/any/path",
+          method: "GET",
+        },
+      },
+      "req_host_only_denied",
+    );
+    expect(hostOnlyOffAllowlist.ok).toBe(false);
+    expect(hostOnlyOffAllowlist.error?.code).toBe("host_not_allowed");
+    expect(hostOnlyHits).toEqual(["GET https://api.squire.test/any/path"]);
+
+    // 5. Env-var shorthand (`TRUSTY_SQUIRE_VAULT_FETCH_ROUTES`) works and malformed JSON fails closed.
     const envLoaded = loadBrokerVaultFetchPolicyConfig({
       env: {
         [VAULT_FETCH_ROUTES_ENV]: JSON.stringify([

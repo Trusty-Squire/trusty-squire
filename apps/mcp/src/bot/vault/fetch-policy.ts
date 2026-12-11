@@ -142,6 +142,8 @@ export interface LocalVaultFetchPolicyOptions {
    * egress). Local broker-executed `executeFetch` ALWAYS enforces DNS resolution.
    */
   readonly resolveDnsOnCloud?: boolean;
+  /** Optional deferred policy-load error surfaced as a typed refusal on `vault.fetch()`. */
+  readonly configError?: BrokerRefusal;
 }
 
 export interface ExecuteLocalVaultFetchParams {
@@ -928,6 +930,7 @@ export class LocalVaultFetchPolicy {
   private readonly defaultPolicy?: VaultFetchPolicyConfig;
   private readonly tlsCa?: string | Buffer | readonly (string | Buffer)[];
   private readonly resolveDnsOnCloud: boolean;
+  private readonly configError?: BrokerRefusal;
 
   constructor(options: LocalVaultFetchPolicyOptions = {}) {
     this.dnsLookup = options.dnsLookup ?? defaultDnsLookup;
@@ -936,6 +939,14 @@ export class LocalVaultFetchPolicy {
     if (options.defaultPolicy !== undefined) this.defaultPolicy = options.defaultPolicy;
     if (options.tlsCa !== undefined) this.tlsCa = options.tlsCa;
     this.resolveDnsOnCloud = options.resolveDnsOnCloud ?? options.dnsLookup !== undefined;
+    if (options.configError !== undefined) this.configError = options.configError;
+  }
+
+  /** Throw the deferred broker policy-load refusal when the fetch-policy file/env is invalid. */
+  assertConfigValid(): void {
+    if (this.configError !== undefined) {
+      throw this.configError;
+    }
   }
 
   /**
@@ -1018,6 +1029,7 @@ export class LocalVaultFetchPolicy {
     policy?: VaultFetchPolicyConfig | readonly VaultFetchPolicyConfig[],
     options: { readonly mode?: "local" | "cloud"; readonly resolveDns?: boolean } = {},
   ): Promise<ValidatedVaultFetchTarget> {
+    this.assertConfigValid();
     const parsedUrl = assertSafeVaultFetchUrl(input.url);
     const method = (input.method ?? "GET").trim().toUpperCase();
     if (!RFC7230_METHOD_TOKEN.test(method)) {
@@ -1044,17 +1056,11 @@ export class LocalVaultFetchPolicy {
 
     // Enforce BOTH broker-wide defaultPolicy AND every per-credential policy layer monotonically:
     // a credential rule can narrow permissions but can never weaken broker policy.
-    let matchedExplicitRouteScope = enforceSinglePolicyLayer(parsedUrl, method, this.defaultPolicy);
+    // When no layer configures explicit `routes`, host-only credentials remain allowed on
+    // their allowlisted hosts (preserving Milestone 1 `vault.fetch` compatibility).
+    enforceSinglePolicyLayer(parsedUrl, method, this.defaultPolicy);
     for (const layer of extraLayers) {
-      if (enforceSinglePolicyLayer(parsedUrl, method, layer)) {
-        matchedExplicitRouteScope = true;
-      }
-    }
-    if (!matchedExplicitRouteScope) {
-      throw new BrokerRefusal(
-        "route_not_allowed",
-        "vault.fetch requires an explicit route allowlist (paths or pathPrefixes)",
-      );
+      enforceSinglePolicyLayer(parsedUrl, method, layer);
     }
 
     const mode = options.mode ?? "local";
@@ -1130,6 +1136,7 @@ export class LocalVaultFetchPolicy {
    * redirect loop while also passing the strict policy down to cloud egress.
    */
   async executeCloudFetch(params: ExecuteCloudVaultFetchParams): Promise<VaultFetchResult> {
+    this.assertConfigValid();
     const policyLayers = normalizePolicyLayers(params.policy);
     const { maxRedirects, crossOriginRedirectPolicy } = resolveTransportLimits(
       this.defaultPolicy,
@@ -1244,6 +1251,7 @@ export class LocalVaultFetchPolicy {
    * - Scrubs response body, headers (names + values), and errors including short secrets
    */
   async executeFetch(params: ExecuteLocalVaultFetchParams): Promise<VaultFetchResult> {
+    this.assertConfigValid();
     const primarySecret = pickPrimarySecret(params);
     const basicValue =
       params.username !== undefined && params.password !== undefined

@@ -39,6 +39,8 @@ export interface VaultProviderRouterOptions {
    * when a broker shares one coordinator across sessions).
    */
   readonly ownUnlockCoordinator?: boolean;
+  /** Optional deferred broker fetch-policy config error surfaced strictly on `vault.fetch()`. */
+  readonly fetchPolicyError?: BrokerRefusal;
 }
 
 /**
@@ -60,6 +62,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
   private readonly unlockCoordinator?: UnlockCoordinator;
   private readonly ceremonyGate?: CeremonyGate;
   private readonly ownUnlockCoordinator: boolean;
+  private readonly fetchPolicyError?: BrokerRefusal;
 
   constructor(options: VaultProviderRouterOptions) {
     this.providers = { ...options.providers };
@@ -72,6 +75,9 @@ export class VaultProviderRouter implements ReplVaultProvider {
       this.ceremonyGate = options.ceremonyGate;
     }
     this.ownUnlockCoordinator = options.ownUnlockCoordinator === true;
+    if (options.fetchPolicyError !== undefined) {
+      this.fetchPolicyError = options.fetchPolicyError;
+    }
   }
 
   getDefaultProvider(): VaultProviderId {
@@ -216,6 +222,9 @@ export class VaultProviderRouter implements ReplVaultProvider {
   }
 
   async fetch(params: VaultFetchParams): Promise<VaultFetchResult> {
+    if (this.fetchPolicyError !== undefined) {
+      throw this.fetchPolicyError;
+    }
     const adapter = this.pickProvider({
       provider: params.provider,
       ref: params.credentialId,

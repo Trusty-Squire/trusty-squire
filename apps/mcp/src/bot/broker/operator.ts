@@ -626,6 +626,7 @@ export class OperatorBroker implements BrokerTransportPort {
   private readonly ownsUnlockCoordinator: boolean;
   private readonly vaultFetchPolicy: LocalVaultFetchPolicy;
   private readonly vaultProviderFetchPolicies: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>>;
+  private readonly vaultFetchPolicyLoadError?: BrokerRefusal;
   private readonly configuredOtpHelper?: MacOsMessagesOtpHelper;
   private readonly ownsConfiguredOtpHelper: boolean = false;
   private envOtpHelper: { cacheKey: string; helper: MacOsMessagesOtpHelper } | undefined;
@@ -780,11 +781,22 @@ export class OperatorBroker implements BrokerTransportPort {
     });
     this.ownsUnlockCoordinator = config.vaultUnlockCoordinator === undefined;
     this.vaultUnlockCoordinator = config.vaultUnlockCoordinator ?? new UnlockCoordinator();
-    const loadedPolicies = loadBrokerVaultFetchPolicyConfig({
-      ...(config.vaultFetchPolicyPath !== undefined
-        ? { policyPath: config.vaultFetchPolicyPath }
-        : {}),
-    });
+    let loadedPolicies: ReturnType<typeof loadBrokerVaultFetchPolicyConfig> = {};
+    try {
+      loadedPolicies = loadBrokerVaultFetchPolicyConfig({
+        ...(config.vaultFetchPolicyPath !== undefined
+          ? { policyPath: config.vaultFetchPolicyPath }
+          : {}),
+      });
+    } catch (err) {
+      this.vaultFetchPolicyLoadError =
+        err instanceof BrokerRefusal
+          ? err
+          : new BrokerRefusal(
+              "invalid_vault_fetch_policy",
+              err instanceof Error ? err.message : String(err),
+            );
+    }
     const mergedDefaultPolicy: VaultFetchPolicyConfig | undefined =
       loadedPolicies.defaultPolicy !== undefined || config.vaultFetchPolicyConfig !== undefined
         ? {
@@ -843,6 +855,9 @@ export class OperatorBroker implements BrokerTransportPort {
       new LocalVaultFetchPolicy({
         ceremonyGate: this.authority.ceremonyGate,
         ...(hasSharedTransportDefaults ? { defaultPolicy: sharedTransportDefaults } : {}),
+        ...(this.vaultFetchPolicyLoadError !== undefined
+          ? { configError: this.vaultFetchPolicyLoadError }
+          : {}),
       });
     if (
       config.ownerApprovalTokenPath !== undefined &&
@@ -925,6 +940,9 @@ export class OperatorBroker implements BrokerTransportPort {
       unlockCoordinator: this.vaultUnlockCoordinator,
       ceremonyGate: this.authority.ceremonyGate,
       ownUnlockCoordinator: false,
+      ...(this.vaultFetchPolicyLoadError !== undefined
+        ? { fetchPolicyError: this.vaultFetchPolicyLoadError }
+        : {}),
     });
   }
 

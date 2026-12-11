@@ -944,10 +944,9 @@ export class HttpProxyExecutor {
         }
       }
 
-      // Enforce every route layer monotonically (intersection across layers) and require
-      // an explicit path scope (`paths` or `pathPrefixes`) so host-only credentials cannot
-      // reach arbitrary paths on the target host.
-      let matchedExplicitRouteScope = false;
+      // Enforce every configured route layer monotonically (intersection across layers).
+      // When no route layers are configured, host-only credentials continue to work on
+      // their allowlisted hosts (preserving Milestone 1 / main compatibility).
       for (const layerRoutes of routeLayers) {
         const hostMatches = layerRoutes.filter((r) =>
           isVaultFetchHostAllowed(url.hostname, [r.host], isRegistrableDomain),
@@ -976,21 +975,6 @@ export class HttpProxyExecutor {
         if (methodMatches.length === 0) {
           throw new ProxyError("method_not_allowed", `HTTP method ${method} is not permitted for ${url.pathname}`);
         }
-        if (
-          methodMatches.some(
-            (r) =>
-              (r.paths !== undefined && r.paths.length > 0) ||
-              (r.pathPrefixes !== undefined && r.pathPrefixes.length > 0),
-          )
-        ) {
-          matchedExplicitRouteScope = true;
-        }
-      }
-      if (!matchedExplicitRouteScope) {
-        throw new ProxyError(
-          "route_not_allowed",
-          "vault.fetch requires an explicit route allowlist (paths or pathPrefixes)",
-        );
       }
     }
 

@@ -417,11 +417,23 @@ describe("HttpProxyExecutor.execute guards", () => {
         }),
       ),
     ).toBe("method_not_allowed");
+    // Host-only credentials without configured routes remain allowed on their allowlisted host
+    // (preserving Milestone 1 compatibility), while off-allowlist hosts are still refused.
+    const hostOnlyOk = await policyExecutor.execute({
+      accountId: "a",
+      http: { method: "GET", url: "https://api.example.com/v1/x" },
+      fields: ONE,
+      policy: {
+        allowedHosts: ["api.example.com"],
+        strictAddressBlocking: true,
+      },
+    });
+    expect(hostOnlyOk.status).toBe(200);
     expect(
       await asyncCode(
         policyExecutor.execute({
           accountId: "a",
-          http: { method: "GET", url: "https://api.example.com/v1/x" },
+          http: { method: "GET", url: "https://other.example.com/v1/x" },
           fields: ONE,
           policy: {
             allowedHosts: ["api.example.com"],
@@ -429,7 +441,7 @@ describe("HttpProxyExecutor.execute guards", () => {
           },
         }),
       ),
-    ).toBe("route_not_allowed");
+    ).toBe("host_not_allowed");
     for (const badWildcard of ["*.com.tw", "*.s3.amazonaws.com", "*.co.uk"]) {
       const probeHost = `evil.${badWildcard.slice(2)}`;
       expect(
