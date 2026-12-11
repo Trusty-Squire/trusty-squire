@@ -3039,12 +3039,18 @@ export class ReplBrokerBridge {
             ? "outcome_unknown"
             : error.code === "frame_replaced_mid_fill"
               ? "aborted"
-              : "refused";
+              : error.code === "vault_locked"
+                ? "needs_owner_action"
+                : "refused";
         if (error.code === "outcome_unknown") {
           receiptReconciliationRequired = true;
         }
         const scrubbedMessage = this.authority.ceremonyGate.scrubValue(error.message);
-        const receipt = recordReceipt(status, { code: error.code, message: scrubbedMessage });
+        const receipt = recordReceipt(status, {
+          code: error.code,
+          message: scrubbedMessage,
+          ...(status === "needs_owner_action" ? { reason: error.code } : {}),
+        });
         return { ok: false, error: { code: error.code, message: scrubbedMessage }, receipt };
       }
       const message = this.authority.ceremonyGate.scrubValue(

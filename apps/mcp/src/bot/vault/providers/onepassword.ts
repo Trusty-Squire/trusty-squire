@@ -13,6 +13,8 @@ import {
   type CommandRunResult,
   type CommandRunner,
   type VaultProvider,
+  type VaultRevealApprover,
+  type VaultUnlockPromptHook,
   type VaultUnlockResult,
 } from "../types.js";
 import { UnlockCoordinator } from "../unlock.js";
@@ -24,6 +26,8 @@ export interface OnePasswordProviderOptions {
   readonly defaultVault?: string;
   readonly unlockCoordinator?: UnlockCoordinator;
   readonly unlockTtlMs?: number;
+  readonly onUnlockPrompt?: VaultUnlockPromptHook;
+  readonly revealApprover?: VaultRevealApprover;
   readonly fetchPolicy?: LocalVaultFetchPolicy;
   readonly fetchPolicyConfig?: VaultFetchPolicyConfig;
   readonly ceremonyGate?: CeremonyGate;
@@ -371,7 +375,12 @@ export function createOnePasswordVaultProvider(
       throw probeErr;
     }
 
-    // Vault is locked / not signed in: try interactive `op signin --raw`.
+    // Vault is locked / not signed in: surface foreground/owner handback before triggering interactive `op signin --raw`.
+    await options.onUnlockPrompt?.({
+      provider: "1password",
+      ...(account !== undefined ? { account } : {}),
+      reason: "1Password interactive unlock required",
+    });
     const signin = await runOp(["signin", "--raw"], { account, signal });
     if (signin.exitCode !== 0) {
       throw classifyOpFailure(signin);
@@ -776,10 +785,87 @@ export function createOnePasswordVaultProvider(
       }
     },
 
-    reveal: async () => ({
-      status: "denied",
-      code: "reveal_requires_approval",
-      message: "Direct secret reveal from 1Password requires explicit human approval",
-    }),
+    reveal: async (params) => {
+      if (options.revealApprover === undefined) {
+        return {
+          status: "denied",
+          code: "reveal_requires_approval",
+          message: "Direct secret reveal from 1Password requires explicit human approval",
+        };
+      }
+      const account = effectiveAccount(params.account);
+      const ref = parseOnePasswordRef(params.ref, options.defaultVault);
+      const approvalCtx = {
+        provider: "1password" as const,
+        ref: params.ref,
+        ...(params.field !== undefined ? { field: params.field } : {}),
+        ...(account !== undefined ? { account } : {}),
+        reason: params.reason,
+      };
+      if (params.approvalId === undefined) {
+        const started = await options.revealApprover.requestApproval(approvalCtx);
+        return {
+          status: "approval_pending",
+          approvalId: started.approvalId,
+          approvalUrl: started.approvalUrl,
+        };
+      }
+      const verification = await options.revealApprover.verifyApproval(params.approvalId, approvalCtx);
+      if (!verification.approved) {
+        if (verification.pending === true) {
+          return {
+            status: "approval_pending",
+            approvalId: verification.approvalId,
+            approvalUrl: verification.approvalUrl,
+          };
+        }
+        return {
+          status: "denied",
+          code: verification.code ?? "reveal_requires_approval",
+          message: verification.message ?? "1Password reveal approval denied",
+        };
+      }
+
+      const sessionToken = await ensureUnlocked(account, params.signal);
+      const targetField = params.field ?? ref.field;
+      if (ref.fullRef !== undefined && params.field === undefined) {
+        const readRes = await runOp(["read"], {
+          account,
+          sessionToken,
+          signal: params.signal,
+          positionalArgs: [ref.fullRef],
+        });
+        if (readRes.exitCode !== 0) {
+          throw classifyOpFailure(readRes);
+        }
+        return { status: "revealed", value: readRes.stdout.replace(/\r?\n$/, "") };
+      }
+
+      const item = await fetchItemJson(ref, account, sessionToken, params.signal);
+      const fields = (item.fields ?? []).filter(
+        (f): f is OpItemField & { value: string } => typeof f.value === "string" && f.value.length > 0,
+      );
+      if (targetField !== undefined) {
+        const matched = fields.find(
+          (f) =>
+            f.id?.toLowerCase() === targetField.toLowerCase() ||
+            f.label?.toLowerCase() === targetField.toLowerCase(),
+        );
+        if (matched === undefined) {
+          throw new BrokerRefusal(
+            "field_not_found",
+            `1Password credential does not contain field "${targetField}"`,
+          );
+        }
+        return { status: "revealed", value: matched.value };
+      }
+      if (fields.length === 1) {
+        return { status: "revealed", value: fields[0]!.value };
+      }
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "vault.reveal requires `field` when a 1Password item has multiple fields",
+      );
+    },
   };
 }

@@ -25,6 +25,7 @@ const proxyPolicySchema = z
       .array(
         z.object({
           host: z.string().min(1).max(255),
+          paths: z.array(z.string().min(1).max(512)).optional(),
           path_prefixes: z.array(z.string().min(1).max(512)).optional(),
           methods: z.array(z.string().min(1).max(16)).optional(),
         }),
@@ -274,6 +275,7 @@ export const registerVaultAccessRoute: FastifyPluginAsync<{
               ? {
                   routes: data.policy.routes.map((r) => ({
                     host: r.host,
+                    ...(r.paths !== undefined ? { paths: r.paths } : {}),
                     ...(r.path_prefixes !== undefined ? { pathPrefixes: r.path_prefixes } : {}),
                     ...(r.methods !== undefined ? { methods: r.methods } : {}),
                   })),

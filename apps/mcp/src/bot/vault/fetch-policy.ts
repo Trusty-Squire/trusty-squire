@@ -14,7 +14,6 @@ import type { VaultFetchResult } from "./types.js";
 
 const RFC7230_METHOD_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,16}$/;
 const VALID_HTTP_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
-const UNCONDITIONALLY_BLOCKED_METHODS: ReadonlySet<string> = new Set(["TRACE", "CONNECT"]);
 export const DEFAULT_VAULT_FETCH_ALLOWED_METHODS = [
   "GET",
   "HEAD",
@@ -40,7 +39,7 @@ const JSON_TOKEN_RE =
 const EXACT_DECIMAL_RE = /^([+-])?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
 
 export const DEFAULT_VAULT_FETCH_MAX_REDIRECTS = 5;
-export const DEFAULT_VAULT_FETCH_MAX_RESPONSE_BYTES = 1024 * 1024;
+export const DEFAULT_VAULT_FETCH_MAX_RESPONSE_BYTES = 2 * 1024 * 1024;
 export const DEFAULT_VAULT_FETCH_TIMEOUT_MS = 30_000;
 
 export interface DnsResolvedAddress {
@@ -53,6 +52,8 @@ export type DnsLookupFn = (hostname: string) => Promise<readonly DnsResolvedAddr
 export interface VaultFetchRouteRule {
   /** Allowed host or `*.domain` wildcard (same rules as `hostAllowedByCredential`). */
   readonly host: string;
+  /** Optional exact allowed URL pathnames (e.g. `["/v1/charges"]`). */
+  readonly paths?: readonly string[];
   /** Optional allowed URL path prefixes (e.g. `["/v1/", "/api/user"]`). */
   readonly pathPrefixes?: readonly string[];
   /** Optional allowed HTTP methods for this route (uppercase normalized). */
@@ -79,6 +80,7 @@ export interface VaultFetchPolicyConfig {
 export interface WireCloudVaultFetchPolicy {
   readonly routes?: ReadonlyArray<{
     readonly host: string;
+    readonly paths?: readonly string[];
     readonly path_prefixes?: readonly string[];
     readonly methods?: readonly string[];
   }>;
@@ -549,12 +551,15 @@ function enforceSinglePolicyLayer(
         `Target host ${parsedUrl.hostname} is not permitted by vault.fetch route allowlist`,
       );
     }
-    const pathMatches = hostMatches.filter(
-      (rule) =>
-        rule.pathPrefixes === undefined ||
-        rule.pathPrefixes.length === 0 ||
-        rule.pathPrefixes.some((prefix) => matchesRoutePrefix(parsedUrl.pathname, prefix)),
-    );
+    const pathMatches = hostMatches.filter((rule) => {
+      const hasExact = rule.paths !== undefined && rule.paths.length > 0;
+      const hasPrefixes = rule.pathPrefixes !== undefined && rule.pathPrefixes.length > 0;
+      if (!hasExact && !hasPrefixes) return true;
+      const exactMatch = hasExact && rule.paths!.some((p) => parsedUrl.pathname === p.trim());
+      const prefixMatch =
+        hasPrefixes && rule.pathPrefixes!.some((prefix) => matchesRoutePrefix(parsedUrl.pathname, prefix));
+      return exactMatch || prefixMatch;
+    });
     if (pathMatches.length === 0) {
       throw new BrokerRefusal(
         "route_not_allowed",
@@ -764,6 +769,7 @@ export class LocalVaultFetchPolicy {
 
     const routes: Array<{
       host: string;
+      paths?: readonly string[];
       path_prefixes?: readonly string[];
       methods?: readonly string[];
     }> = [];
@@ -771,6 +777,7 @@ export class LocalVaultFetchPolicy {
       for (const r of layer.routes ?? []) {
         routes.push({
           host: r.host,
+          ...(r.paths !== undefined ? { paths: r.paths } : {}),
           ...(r.pathPrefixes !== undefined ? { path_prefixes: r.pathPrefixes } : {}),
           ...(r.methods !== undefined ? { methods: r.methods } : {}),
         });
@@ -801,10 +808,10 @@ export class LocalVaultFetchPolicy {
   ): Promise<ValidatedVaultFetchTarget> {
     const parsedUrl = assertSafeVaultFetchUrl(input.url);
     const method = (input.method ?? "GET").trim().toUpperCase();
-    if (!RFC7230_METHOD_TOKEN.test(method) || UNCONDITIONALLY_BLOCKED_METHODS.has(method)) {
+    if (!RFC7230_METHOD_TOKEN.test(method)) {
       throw new BrokerRefusal(
         "method_not_allowed",
-        `vault.fetch refuses HTTP method ${method}`,
+        `vault.fetch refuses invalid HTTP method ${method}`,
       );
     }
 

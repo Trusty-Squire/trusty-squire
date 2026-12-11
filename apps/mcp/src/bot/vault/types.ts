@@ -165,6 +165,41 @@ export interface VaultUnlockResult {
   readonly verifiedAccount?: string;
 }
 
+export interface VaultUnlockPromptEvent {
+  readonly provider: VaultProviderId;
+  readonly account?: string;
+  readonly reason: string;
+}
+
+export type VaultUnlockPromptHook = (event: VaultUnlockPromptEvent) => Promise<void> | void;
+
+export interface VaultRevealApprovalContext {
+  readonly provider: VaultProviderId;
+  readonly ref: string;
+  readonly field?: string;
+  readonly account?: string;
+  readonly reason: string;
+}
+
+/**
+ * Broker-side approval authority for local 3rd-party `vault.reveal` calls.
+ * Never trusts an unverified caller-supplied `approvalId`; requires explicit
+ * human approval before releasing a field value.
+ */
+export interface VaultRevealApprover {
+  requestApproval(
+    context: VaultRevealApprovalContext,
+  ): Promise<{ readonly approvalId: string; readonly approvalUrl: string }>;
+  verifyApproval(
+    approvalId: string,
+    context: VaultRevealApprovalContext,
+  ): Promise<
+    | { readonly approved: true }
+    | { readonly approved: false; readonly pending: true; readonly approvalId: string; readonly approvalUrl: string }
+    | { readonly approved: false; readonly pending?: false; readonly code?: string; readonly message?: string }
+  >;
+}
+
 /**
  * Pluggable broker-side vault provider contract.
  * All secret material stays strictly inside the privileged broker process.

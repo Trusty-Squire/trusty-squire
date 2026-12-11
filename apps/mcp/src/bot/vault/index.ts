@@ -18,8 +18,12 @@ export {
   type VaultProvider,
   type VaultProviderId,
   type VaultProviderStatus,
+  type VaultRevealApprovalContext,
+  type VaultRevealApprover,
   type VaultRevealParams,
   type VaultRevealResult,
+  type VaultUnlockPromptEvent,
+  type VaultUnlockPromptHook,
   type VaultUnlockResult,
 } from "./types.js";
 export {

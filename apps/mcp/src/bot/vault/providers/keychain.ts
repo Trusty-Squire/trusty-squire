@@ -12,6 +12,8 @@ import {
   type CommandRunResult,
   type CommandRunner,
   type VaultProvider,
+  type VaultRevealApprover,
+  type VaultUnlockPromptHook,
   type VaultUnlockResult,
 } from "../types.js";
 import { UnlockCoordinator } from "../unlock.js";
@@ -25,6 +27,8 @@ export interface KeychainProviderOptions {
   readonly defaultAccount?: string;
   readonly unlockCoordinator?: UnlockCoordinator;
   readonly unlockTtlMs?: number;
+  readonly onUnlockPrompt?: VaultUnlockPromptHook;
+  readonly revealApprover?: VaultRevealApprover;
   readonly fetchPolicy?: LocalVaultFetchPolicy;
   readonly fetchPolicyConfig?: VaultFetchPolicyConfig;
   readonly ceremonyGate?: CeremonyGate;
@@ -261,6 +265,10 @@ export function createKeychainVaultProvider(
       if (err.code !== "vault_locked") {
         throw err;
       }
+      await options.onUnlockPrompt?.({
+        provider: "keychain",
+        reason: "OS keychain interactive unlock required",
+      });
       const unlockArgs = ["unlock-keychain"];
       if (options.keychainPath !== undefined) unlockArgs.push(assertSafeCliArg("keychainPath", options.keychainPath));
       const unlocked = await runBackend(unlockArgs, { signal });
@@ -519,10 +527,54 @@ export function createKeychainVaultProvider(
       });
     },
 
-    reveal: async () => ({
-      status: "denied",
-      code: "reveal_requires_approval",
-      message: "Direct secret reveal from OS keychain requires explicit human approval",
-    }),
+    reveal: async (params) => {
+      if (options.revealApprover === undefined) {
+        return {
+          status: "denied",
+          code: "reveal_requires_approval",
+          message: "Direct secret reveal from OS keychain requires explicit human approval",
+        };
+      }
+      const ref = parseKeychainRef(params.ref, params.account, options.defaultAccount);
+      const approvalCtx = {
+        provider: "keychain" as const,
+        ref: params.ref,
+        ...(params.field !== undefined ? { field: params.field } : {}),
+        ...(ref.account !== undefined ? { account: ref.account } : {}),
+        reason: params.reason,
+      };
+      if (params.approvalId === undefined) {
+        const started = await options.revealApprover.requestApproval(approvalCtx);
+        return {
+          status: "approval_pending",
+          approvalId: started.approvalId,
+          approvalUrl: started.approvalUrl,
+        };
+      }
+      const verification = await options.revealApprover.verifyApproval(params.approvalId, approvalCtx);
+      if (!verification.approved) {
+        if (verification.pending === true) {
+          return {
+            status: "approval_pending",
+            approvalId: verification.approvalId,
+            approvalUrl: verification.approvalUrl,
+          };
+        }
+        return {
+          status: "denied",
+          code: verification.code ?? "reveal_requires_approval",
+          message: verification.message ?? "OS keychain reveal approval denied",
+        };
+      }
+      await ensureUnlocked(ref.account, params.signal);
+      const secret = await readSecret(ref, params.signal);
+      if (secret === null) {
+        throw new BrokerRefusal(
+          "credential_not_found",
+          `Keychain credential ${params.ref} was not found`,
+        );
+      }
+      return { status: "revealed", value: secret };
+    },
   };
 }

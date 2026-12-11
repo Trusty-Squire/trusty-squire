@@ -410,6 +410,7 @@ export class ApiClient extends SdkApiClient {
       policy?: {
         routes?: ReadonlyArray<{
           host: string;
+          paths?: readonly string[];
           path_prefixes?: readonly string[];
           methods?: readonly string[];
         }>;

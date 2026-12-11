@@ -1787,4 +1787,165 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     expect(explicitOpGrant.ok).toBe(false);
     expect(explicitOpGrant.error?.code).toBe("approval_kind_not_supported");
   });
+
+  it("wires unlock needs_owner_action handback, approved local vault.reveal, and exact path route rules", async () => {
+    // 1. Interactive 1Password unlock triggers `onUnlockPrompt` foreground handback,
+    //    and a locked vault emits a `needs_owner_action` receipt on ReplBrokerBridge!
+    const unlockPromptEvents: Array<{ provider: string; account?: string; reason: string }> = [];
+    const lockedOp = createOnePasswordVaultProvider({
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "whoami") {
+          return { exitCode: 1, stdout: "", stderr: "account is not signed in" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "vault is locked" };
+      },
+      onUnlockPrompt: (evt) => {
+        unlockPromptEvents.push({
+          provider: evt.provider,
+          ...(evt.account !== undefined ? { account: evt.account } : {}),
+          reason: evt.reason,
+        });
+      },
+    });
+    const handbackBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      vaultProviders: { "1password": lockedOp },
+    });
+    cleanups.push(() => handbackBroker.shutdown());
+
+    const lockedRpc = await handbackBroker.rpc(
+      { clientId: "c_hb", agentId: "a_hb" },
+      { rpcVersion: 1, method: "vault.list", params: { provider: "1password", account: "work" } },
+      "req_locked_hb",
+    );
+    expect(lockedRpc.ok).toBe(false);
+    expect(lockedRpc.error?.code).toBe("vault_locked");
+    expect(lockedRpc.receipt.status).toBe("needs_owner_action");
+    expect(lockedRpc.receipt.reason).toBe("vault_locked");
+    expect(unlockPromptEvents).toHaveLength(1);
+    expect(unlockPromptEvents[0]).toMatchObject({ provider: "1password", account: "work" });
+
+    // 2. Approved local `vault.reveal` works for 1Password, Keychain, and Bitwarden when authorized,
+    //    while forged/unapproved approvalIds stay denied!
+    const approvedIds = new Set<string>();
+    let seq = 0;
+    const approver = {
+      requestApproval: async () => {
+        seq += 1;
+        const approvalId = `appr_local_${seq}`;
+        return { approvalId, approvalUrl: `https://app.squire.test/approve/${approvalId}` };
+      },
+      verifyApproval: async (approvalId: string) =>
+        approvedIds.has(approvalId)
+          ? ({ approved: true } as const)
+          : ({ approved: false, code: "approval_denied", message: "Not approved" } as const),
+    };
+
+    const revealOp = createOnePasswordVaultProvider({
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+        if (opts.args[0] === "item" && opts.args[1] === "get") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: "rev_1",
+              fields: [{ id: "api_key", label: "api_key", value: "op-revealed-value-111" }],
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "not found" };
+      },
+      revealApprover: approver,
+    });
+    const revealKc = createKeychainVaultProvider({
+      platform: "darwin",
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "show-keychain-info") return { exitCode: 0, stdout: "", stderr: "" };
+        if (opts.args[0] === "find-generic-password") {
+          return { exitCode: 0, stdout: "kc-revealed-value-222\n", stderr: "" };
+        }
+        return { exitCode: 44, stdout: "", stderr: "not found" };
+      },
+      revealApprover: approver,
+    });
+    const revealBw = createBitwardenVaultProvider({
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "status") {
+          return { exitCode: 0, stdout: JSON.stringify({ status: "unlocked" }), stderr: "" };
+        }
+        if (opts.args[0] === "get" && opts.args[1] === "item") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: "bw_rev",
+              login: { username: "u", password: "bw-revealed-value-333" },
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "not found" };
+      },
+      revealApprover: approver,
+    });
+
+    const revealCases: Array<{
+      provider: VaultProvider;
+      ref: string;
+      field?: string;
+      expected: string;
+    }> = [
+      { provider: revealOp, ref: "op://Work/rev_1", field: "api_key", expected: "op-revealed-value-111" },
+      { provider: revealKc, ref: "keychain://api.example.com/alice", expected: "kc-revealed-value-222" },
+      { provider: revealBw, ref: "bw://bw_rev", field: "password", expected: "bw-revealed-value-333" },
+    ];
+    for (const tc of revealCases) {
+      const pending = await tc.provider.reveal!({
+        ref: tc.ref,
+        ...(tc.field !== undefined ? { field: tc.field } : {}),
+        reason: "user approved reveal",
+      });
+      expect(pending.status).toBe("approval_pending");
+      if (pending.status !== "approval_pending") continue;
+
+      const forged = await tc.provider.reveal!({
+        ref: tc.ref,
+        ...(tc.field !== undefined ? { field: tc.field } : {}),
+        reason: "forged attempt",
+        approvalId: "appr_forged_999",
+      });
+      expect(forged.status).toBe("denied");
+
+      approvedIds.add(pending.approvalId);
+      const revealed = await tc.provider.reveal!({
+        ref: tc.ref,
+        ...(tc.field !== undefined ? { field: tc.field } : {}),
+        reason: "user approved reveal",
+        approvalId: pending.approvalId,
+      });
+      expect(revealed).toEqual({ status: "revealed", value: tc.expected });
+    }
+
+    // 3. Exact `paths` route allowlist admits ONLY the exact path (rejecting subpaths!).
+    const exactPolicy = new LocalVaultFetchPolicy({
+      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      httpExecutor: async () => ({ status: 200, headers: {}, body: "ok", truncated: false }),
+      defaultPolicy: {
+        routes: [{ host: "api.exact.example", paths: ["/v1/charges"], methods: ["POST"] }],
+      },
+    });
+    const exactOk = await exactPolicy.executeFetch({
+      url: "https://api.exact.example/v1/charges",
+      method: "POST",
+      secrets: { value: "tok" },
+    });
+    expect(exactOk.status).toBe(200);
+    await expect(
+      exactPolicy.executeFetch({
+        url: "https://api.exact.example/v1/charges/subpath",
+        method: "POST",
+        secrets: { value: "tok" },
+      }),
+    ).rejects.toMatchObject({ code: "route_not_allowed" });
+  });
 });

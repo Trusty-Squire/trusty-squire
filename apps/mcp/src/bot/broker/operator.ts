@@ -54,6 +54,8 @@ import {
   type CardReleaseOverrides,
   type VaultProvider,
   type VaultProviderId,
+  type VaultRevealApprover,
+  type VaultUnlockPromptHook,
 } from "../vault/index.js";
 import {
   BROKER_CAPABILITIES,
@@ -350,6 +352,10 @@ export class OperatorBroker implements BrokerTransportPort {
       vaultFetchPolicy?: LocalVaultFetchPolicy;
       /** Optional custom provider adapters merged into the broker's `VaultProviderRouter`. */
       vaultProviders?: Partial<Record<VaultProviderId, VaultProvider>>;
+      /** Optional unlock prompt / foreground handback hook for interactive local vault unlocks. */
+      onVaultUnlockPrompt?: VaultUnlockPromptHook;
+      /** Optional broker-side reveal approval authority for local 3rd-party vault providers. */
+      vaultRevealApprover?: VaultRevealApprover;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -377,7 +383,20 @@ export class OperatorBroker implements BrokerTransportPort {
     getApi: () => ApiClient | null,
     getAccountId: () => string | null,
     getCurrentUrl?: () => string,
+    bringToForeground?: () => Promise<unknown>,
   ): VaultProviderRouter {
+    const onUnlockPrompt: VaultUnlockPromptHook = async (event) => {
+      const notifyUser = brokerNotifier();
+      await notifyUser?.(
+        `Action required: unlock ${event.provider}${event.account ? ` (${event.account})` : ""} to continue.`,
+        { status: "needs_owner_action", provider: event.provider, reason: event.reason },
+      );
+      if (bringToForeground !== undefined) {
+        await bringToForeground().catch(() => undefined);
+      }
+      await this.config.onVaultUnlockPrompt?.(event);
+    };
+
     const squireProvider =
       this.config.vaultProviders?.squire ??
       createSquireVaultProvider(getApi, {
@@ -395,6 +414,10 @@ export class OperatorBroker implements BrokerTransportPort {
         unlockCoordinator: this.vaultUnlockCoordinator,
         fetchPolicy: this.vaultFetchPolicy,
         ceremonyGate: this.authority.ceremonyGate,
+        onUnlockPrompt,
+        ...(this.config.vaultRevealApprover !== undefined
+          ? { revealApprover: this.config.vaultRevealApprover }
+          : {}),
       });
     const keychainProvider =
       this.config.vaultProviders?.keychain ??
@@ -402,6 +425,10 @@ export class OperatorBroker implements BrokerTransportPort {
         unlockCoordinator: this.vaultUnlockCoordinator,
         fetchPolicy: this.vaultFetchPolicy,
         ceremonyGate: this.authority.ceremonyGate,
+        onUnlockPrompt,
+        ...(this.config.vaultRevealApprover !== undefined
+          ? { revealApprover: this.config.vaultRevealApprover }
+          : {}),
       });
     const bitwardenProvider =
       this.config.vaultProviders?.bitwarden ??
@@ -409,6 +436,10 @@ export class OperatorBroker implements BrokerTransportPort {
         unlockCoordinator: this.vaultUnlockCoordinator,
         fetchPolicy: this.vaultFetchPolicy,
         ceremonyGate: this.authority.ceremonyGate,
+        onUnlockPrompt,
+        ...(this.config.vaultRevealApprover !== undefined
+          ? { revealApprover: this.config.vaultRevealApprover }
+          : {}),
       });
 
     return new VaultProviderRouter({
@@ -859,6 +890,7 @@ export class OperatorBroker implements BrokerTransportPort {
           () => sessionApi,
           () => sessionAccountId,
           () => session.browser.currentUrl(),
+          () => session.browser.bringToForeground(),
         );
         const vaultProvider =
           this.config.replVaultProviderFactory?.({

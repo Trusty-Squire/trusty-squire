@@ -95,6 +95,7 @@ export type ProxyErrorCode =
 
 export interface ProxyRouteRule {
   readonly host: string;
+  readonly paths?: readonly string[];
   readonly pathPrefixes?: readonly string[];
   readonly methods?: readonly string[];
 }
@@ -474,7 +475,6 @@ const DEFAULT_STRICT_ALLOWED_METHODS: ReadonlySet<string> = new Set([
   "DELETE",
   "OPTIONS",
 ]);
-const UNCONDITIONALLY_BLOCKED_METHODS: ReadonlySet<string> = new Set(["TRACE", "CONNECT"]);
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 const SENSITIVE_REDIRECT_HEADERS: ReadonlySet<string> = new Set([
   "authorization",
@@ -906,9 +906,6 @@ export class HttpProxyExecutor {
     });
 
     const method = resolved.method.trim().toUpperCase();
-    if (UNCONDITIONALLY_BLOCKED_METHODS.has(method)) {
-      throw new ProxyError("method_not_allowed", `HTTP method ${method} is not permitted`);
-    }
 
     let url: URL;
     try {
@@ -951,12 +948,15 @@ export class HttpProxyExecutor {
         if (hostMatches.length === 0) {
           throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not permitted by route allowlist`);
         }
-        const pathMatches = hostMatches.filter(
-          (r) =>
-            r.pathPrefixes === undefined ||
-            r.pathPrefixes.length === 0 ||
-            r.pathPrefixes.some((p) => matchesProxyRoutePrefix(url.pathname, p)),
-        );
+        const pathMatches = hostMatches.filter((r) => {
+          const hasExact = r.paths !== undefined && r.paths.length > 0;
+          const hasPrefixes = r.pathPrefixes !== undefined && r.pathPrefixes.length > 0;
+          if (!hasExact && !hasPrefixes) return true;
+          const exactMatch = hasExact && r.paths!.some((p) => url.pathname === p.trim());
+          const prefixMatch =
+            hasPrefixes && r.pathPrefixes!.some((p) => matchesProxyRoutePrefix(url.pathname, p));
+          return exactMatch || prefixMatch;
+        });
         if (pathMatches.length === 0) {
           throw new ProxyError("route_not_allowed", `target path ${url.pathname} is not permitted by route allowlist`);
         }
