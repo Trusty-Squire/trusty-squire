@@ -561,7 +561,7 @@ export async function launchSquirewrightChrome(
   ) {
     ownedDisplayRig = createXvfbDisplayRig(options.windowSize ?? DEFAULT_WINDOW_SIZE);
     try {
-      await startRemoteLoginDisplay(ownedDisplayRig);
+      await startRemoteLoginDisplay(ownedDisplayRig, profileDir);
       const displayEnv = remoteLoginEnvironment(ownedDisplayRig, baseEnv);
       effectiveBaseEnv =
         !displayEnv.DBUS_SESSION_BUS_ADDRESS

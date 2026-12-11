@@ -89,8 +89,10 @@ function createRemoteLoginXauthority(privateDir: string): string {
   return authFile;
 }
 
-function createRemoteLoginSecrets(rig: RemoteLoginRig): void {
-  const privateDir = mkdtempSync(join(tmpdir(), "tsq-login-"));
+function createRemoteLoginSecrets(rig: RemoteLoginRig, profileDir: string): void {
+  // A broker can outlive the OS cleanup window for /tmp. Later clients still
+  // need the original Xauthority to attach to its running Xvfb.
+  const privateDir = mkdtempSync(join(profileDir, "tsq-login-"));
   chmodSync(privateDir, 0o700);
   rig.privateDir = privateDir;
   try {
@@ -659,9 +661,12 @@ export function createRemoteLoginRig(
   };
 }
 
-export async function startRemoteLoginDisplay(rig: RemoteLoginRig): Promise<string> {
+export async function startRemoteLoginDisplay(
+  rig: RemoteLoginRig,
+  profileDir: string,
+): Promise<string> {
   try {
-    createRemoteLoginSecrets(rig);
+    createRemoteLoginSecrets(rig, profileDir);
     const authFile = rig.authFile!;
     const xvfb = captureHelperStderr(
       spawnOwnerTrackedHelper(
