@@ -657,11 +657,18 @@ export async function launchSquirewrightChrome(
     return runClose;
   };
 
+  let spawnedNotified = false;
+  const notifyChromeSpawned = async (): Promise<void> => {
+    if (spawnedNotified || options.onChromeSpawned === undefined) return;
+    const identity = readChromeIdentity();
+    if (identity === null) return;
+    chromeIdentity = identity;
+    spawnedNotified = true;
+    await options.onChromeSpawned(identity);
+  };
+
   try {
-    chromeIdentity = readChromeIdentity();
-    if (chromeIdentity !== null && options.onChromeSpawned !== undefined) {
-      await options.onChromeSpawned(chromeIdentity);
-    }
+    await notifyChromeSpawned();
 
     const pipeWrite = child.stdio[3] as Writable | null;
     const pipeRead = child.stdio[4] as Readable | null;
@@ -678,6 +685,9 @@ export async function launchSquirewrightChrome(
       timeoutMs: options.launchTimeoutMs ?? 15_000,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
+
+    chromeIdentity = readChromeIdentity() ?? chromeIdentity;
+    await notifyChromeSpawned();
   } catch (err) {
     let closeErr: unknown;
     try {
@@ -694,8 +704,6 @@ export async function launchSquirewrightChrome(
       `squirewright_launch_failed: ${detail}${closeDetail}${stderrTail ? `\nstderr: ${stderrTail}` : ""}`,
     );
   }
-
-  chromeIdentity = readChromeIdentity() ?? chromeIdentity;
 
   return {
     client,

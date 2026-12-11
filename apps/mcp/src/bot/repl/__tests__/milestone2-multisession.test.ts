@@ -880,7 +880,11 @@ setInterval(() => {}, 1000);
               ],
               { stdio: "ignore" },
             );
-            const id = profileProcessIdentity(survivorChild.pid!, profileDir);
+            let id = profileProcessIdentity(survivorChild.pid!, profileDir);
+            for (let i = 0; i < 50 && id === null; i += 1) {
+              await new Promise((r) => setTimeout(r, 10));
+              id = profileProcessIdentity(survivorChild.pid!, profileDir);
+            }
             expect(id).not.toBeNull();
             await onSpawned({ ...id!, process_marker: launchMarker });
             throw new Error("simulated_post_spawn_crash_with_live_child");
