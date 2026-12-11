@@ -27,7 +27,7 @@ import { request as httpRequest } from "node:http";
 import { isIP } from "node:net";
 import { PassThrough, Transform, pipeline } from "node:stream";
 import type { Readable } from "node:stream";
-import type { ProxyBodyOutcome } from "@trusty-squire/vault";
+import { hostAllowedByCredential, type ProxyBodyOutcome } from "@trusty-squire/vault";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 // node:https/node:http send no User-Agent by default, and some providers
@@ -102,7 +102,9 @@ export interface ProxyRouteRule {
 
 export interface ProxyDestinationPolicy {
   readonly allowedHosts?: readonly string[];
+  readonly allowedHostLayers?: readonly (readonly string[])[];
   readonly routes?: readonly ProxyRouteRule[];
+  readonly routeLayers?: readonly (readonly ProxyRouteRule[])[];
   readonly allowedMethods?: readonly string[];
   readonly maxRedirects?: number;
   readonly crossOriginRedirectPolicy?: "refuse" | "strip_auth";
@@ -482,50 +484,6 @@ const SENSITIVE_REDIRECT_HEADERS: ReadonlySet<string> = new Set([
   "cookie",
   "x-api-key",
 ]);
-const TWO_LABEL_PUBLIC_SUFFIXES: ReadonlySet<string> = new Set([
-  "co.uk",
-  "org.uk",
-  "gov.uk",
-  "ac.uk",
-  "com.au",
-  "net.au",
-  "org.au",
-  "co.jp",
-  "co.nz",
-  "co.in",
-  "com.br",
-  "co.za",
-  "com.cn",
-  "github.io",
-  "web.app",
-  "firebaseapp.com",
-  "pages.dev",
-  "workers.dev",
-  "vercel.app",
-  "netlify.app",
-  "herokuapp.com",
-]);
-
-function proxyHostAllowed(targetHost: string, allowedHosts: readonly string[]): boolean {
-  const normalizedTarget = targetHost.toLowerCase().replace(/\.$/, "");
-  return allowedHosts.some((rawEntry) => {
-    const entry = rawEntry.trim().toLowerCase().replace(/\.$/, "");
-    if (entry.length === 0) return false;
-    if (entry === normalizedTarget) return true;
-    if (entry.startsWith("*.")) {
-      const suffix = entry.slice(2);
-      const labels = suffix.split(".");
-      return (
-        labels.length >= 2 &&
-        labels.every((l) => l.length > 0) &&
-        !TWO_LABEL_PUBLIC_SUFFIXES.has(suffix) &&
-        (normalizedTarget === suffix || normalizedTarget.endsWith(`.${suffix}`))
-      );
-    }
-    return false;
-  });
-}
-
 function matchesProxyRoutePrefix(pathname: string, rawPrefix: string): boolean {
   const prefix = rawPrefix.trim();
   if (prefix.length === 0 || !prefix.startsWith("/")) return false;
@@ -578,24 +536,31 @@ function isBlockedIpv4(ip: string, strict = false): boolean {
   return false;
 }
 
-function parseMappedIpv4(hexOrDotted: string): string | null {
-  if (isIP(hexOrDotted) === 4) return hexOrDotted;
-  const groups = hexOrDotted.split(":");
-  if (groups.length === 2) {
-    const hi = parseInt(groups[0]!, 16);
-    const lo = parseInt(groups[1]!, 16);
-    if (
-      Number.isInteger(hi) &&
-      Number.isInteger(lo) &&
-      hi >= 0 &&
-      hi <= 0xffff &&
-      lo >= 0 &&
-      lo <= 0xffff
-    ) {
-      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    }
+function parseIpv6Groups(raw: string): readonly number[] | null {
+  const normalized = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (isIP(normalized) !== 6) return null;
+  let working = normalized;
+  const lastColon = working.lastIndexOf(":");
+  const tail = lastColon >= 0 ? working.slice(lastColon + 1) : "";
+  if (tail.includes(".")) {
+    const v4 = ipv4ToParts(tail);
+    if (v4 === null) return null;
+    const hi = ((v4[0]! << 8) | v4[1]!).toString(16);
+    const lo = ((v4[2]! << 8) | v4[3]!).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
   }
-  return null;
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0]!.length > 0 ? halves[0]!.split(":") : [];
+  const right = halves.length === 2 && halves[1]!.length > 0 ? halves[1]!.split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const parts = [...left, ...Array<string>(missing).fill("0"), ...right];
+  const groups = parts.map((p) => parseInt(p, 16));
+  if (groups.length !== 8 || groups.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) {
+    return null;
+  }
+  return groups;
 }
 
 export function isBlockedAddress(addr: string, opts: { strict?: boolean } = {}): boolean {
@@ -621,21 +586,27 @@ export function isBlockedAddress(addr: string, opts: { strict?: boolean } = {}):
   const kind = isIP(normalized);
   if (kind === 4) return isBlockedIpv4(normalized, true);
   if (kind !== 6) return true;
-  if (
-    normalized === "::1" ||
-    normalized === "::" ||
-    normalized === "0:0:0:0:0:0:0:0" ||
-    normalized === "0:0:0:0:0:0:0:1"
-  ) {
-    return true;
+  const groups = parseIpv6Groups(normalized);
+  if (groups === null) return true;
+  const allZeroPrefix =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0;
+  if (allZeroPrefix && groups[5] === 0 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) {
+    return true; // :: and ::1
   }
-  if (normalized.startsWith("::ffff:")) {
-    const mapped = parseMappedIpv4(normalized.slice("::ffff:".length));
-    return mapped === null ? true : isBlockedIpv4(mapped, true);
+  if (allZeroPrefix && groups[5] === 0xffff) {
+    const hi = groups[6]!;
+    const lo = groups[7]!;
+    const mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isBlockedIpv4(mappedV4, true);
   }
-  if (normalized.startsWith("64:ff9b:")) return true;
-  const firstGroup = parseInt(normalized.split(":")[0] || "0", 16);
-  if (!Number.isInteger(firstGroup)) return true;
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
+    return true; // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
+  }
+  const firstGroup = groups[0]!;
   if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
   if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
@@ -953,10 +924,18 @@ export class HttpProxyExecutor {
         throw new ProxyError("blocked_address", `target host ${url.hostname} is in a blocked range`);
       }
 
+      const routeLayers: Array<readonly ProxyRouteRule[]> = [
+        ...(policy.routes !== undefined && policy.routes.length > 0 ? [policy.routes] : []),
+        ...(policy.routeLayers !== undefined
+          ? policy.routeLayers.filter((layer) => layer.length > 0)
+          : []),
+      ];
+
       const hasExplicitMethods =
         (policy.allowedMethods !== undefined && policy.allowedMethods.length > 0) ||
-        (policy.routes !== undefined &&
-          policy.routes.some((r) => r.methods !== undefined && r.methods.length > 0));
+        routeLayers.some((layer) =>
+          layer.some((r) => r.methods !== undefined && r.methods.length > 0),
+        );
       if (policy.allowedMethods !== undefined && policy.allowedMethods.length > 0) {
         const allowed = new Set(policy.allowedMethods.map((m) => m.trim().toUpperCase()));
         if (!allowed.has(method)) {
@@ -966,13 +945,22 @@ export class HttpProxyExecutor {
         throw new ProxyError("method_not_allowed", `HTTP method ${method} is not allowed by default policy`);
       }
 
-      if (policy.allowedHosts !== undefined) {
-        if (policy.allowedHosts.length === 0 || !proxyHostAllowed(url.hostname, policy.allowedHosts)) {
+      const hostLayers: Array<readonly string[]> = [
+        ...(policy.allowedHosts !== undefined ? [policy.allowedHosts] : []),
+        ...(policy.allowedHostLayers !== undefined ? policy.allowedHostLayers : []),
+      ];
+      for (const hosts of hostLayers) {
+        if (hosts.length === 0 || !hostAllowedByCredential(url.hostname, hosts)) {
           throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not allowed`);
         }
       }
-      if (policy.routes !== undefined && policy.routes.length > 0) {
-        const hostMatches = policy.routes.filter((r) => proxyHostAllowed(url.hostname, [r.host]));
+
+      // Enforce every route layer monotonically (intersection across layers) and require
+      // an explicit path scope (`paths` or `pathPrefixes`) so host-only credentials cannot
+      // reach arbitrary paths on the target host.
+      let matchedExplicitRouteScope = false;
+      for (const layerRoutes of routeLayers) {
+        const hostMatches = layerRoutes.filter((r) => hostAllowedByCredential(url.hostname, [r.host]));
         if (hostMatches.length === 0) {
           throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not permitted by route allowlist`);
         }
@@ -997,6 +985,21 @@ export class HttpProxyExecutor {
         if (methodMatches.length === 0) {
           throw new ProxyError("method_not_allowed", `HTTP method ${method} is not permitted for ${url.pathname}`);
         }
+        if (
+          methodMatches.some(
+            (r) =>
+              (r.paths !== undefined && r.paths.length > 0) ||
+              (r.pathPrefixes !== undefined && r.pathPrefixes.length > 0),
+          )
+        ) {
+          matchedExplicitRouteScope = true;
+        }
+      }
+      if (!matchedExplicitRouteScope) {
+        throw new ProxyError(
+          "route_not_allowed",
+          "vault.fetch requires an explicit route allowlist (paths or pathPrefixes)",
+        );
       }
     }
 

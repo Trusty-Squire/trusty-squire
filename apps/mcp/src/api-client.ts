@@ -424,6 +424,15 @@ export class ApiClient extends SdkApiClient {
           path_prefixes?: readonly string[];
           methods?: readonly string[];
         }>;
+        route_layers?: ReadonlyArray<
+          ReadonlyArray<{
+            host: string;
+            paths?: readonly string[];
+            path_prefixes?: readonly string[];
+            methods?: readonly string[];
+          }>
+        >;
+        allowed_host_layers?: ReadonlyArray<readonly string[]>;
         allowed_methods?: readonly string[];
         max_redirects?: number;
         cross_origin_redirect_policy?: "refuse" | "strip_auth";

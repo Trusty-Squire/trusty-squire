@@ -833,6 +833,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
               urls: [{ href: "https://api.github.com" }],
               fields: [
                 { id: "credential", label: "credential", type: "CONCEALED", value: OP_API_TOKEN },
+                { id: "allowed_routes", label: "allowed_routes", type: "STRING", value: "/user /error-echo" },
               ],
             }),
             stderr: "",
@@ -1040,6 +1041,9 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       platform: "darwin",
       runner: kcDarwinRunner,
       fetchPolicy,
+      fetchPolicyConfig: {
+        routes: [{ host: "api.keychain.example", pathPrefixes: ["/v1/"] }],
+      },
       ceremonyGate: gate,
     });
 
@@ -1258,11 +1262,28 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       }),
     ).rejects.toMatchObject({ code: "host_not_allowed" });
 
-    // With explicit `fetchPolicyConfig.allowedHosts`, direct `op read` succeeds & scrubs secret.
-    const opWithHosts = createOnePasswordVaultProvider({
+    // Host-only `allowedHosts` without an explicit route scope fails closed (`route_not_allowed`).
+    const opHostOnly = createOnePasswordVaultProvider({
       runner: opRunner,
       fetchPolicy,
       fetchPolicyConfig: { allowedHosts: ["api.direct.example"] },
+      ceremonyGate: gate,
+    });
+    await expect(
+      opHostOnly.fetch!({
+        credentialId: "op://Work/DirectOnly/api_key",
+        url: "https://api.direct.example/v1/data",
+      }),
+    ).rejects.toMatchObject({ code: "route_not_allowed" });
+
+    // With explicit `fetchPolicyConfig.routes`, direct `op read` succeeds & scrubs secret.
+    const opWithHosts = createOnePasswordVaultProvider({
+      runner: opRunner,
+      fetchPolicy,
+      fetchPolicyConfig: {
+        allowedHosts: ["api.direct.example"],
+        routes: [{ host: "api.direct.example", pathPrefixes: ["/v1/"] }],
+      },
       ceremonyGate: gate,
     });
     const directRes = await opWithHosts.fetch!({
@@ -1355,6 +1376,10 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       defaultPolicy: {
         crossOriginRedirectPolicy: "strip_auth",
         allowedHosts: ["api.allowed.example", "cdn.approved.example"],
+        routes: [
+          { host: "api.allowed.example", pathPrefixes: ["/v1/"] },
+          { host: "cdn.approved.example", pathPrefixes: ["/v1/"] },
+        ],
       },
     });
     await expect(
@@ -1828,6 +1853,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     // 2. Approved local `vault.reveal` works for 1Password, Keychain, and Bitwarden when authorized,
     //    while forged/unapproved approvalIds stay denied!
     const approvedIds = new Set<string>();
+    const consumedIds = new Set<string>();
     let seq = 0;
     const approver = {
       requestApproval: async () => {
@@ -1836,9 +1862,25 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
         return { approvalId, approvalUrl: `https://app.squire.test/approve/${approvalId}` };
       },
       verifyApproval: async (approvalId: string) =>
-        approvedIds.has(approvalId)
-          ? ({ approved: true } as const)
-          : ({ approved: false, code: "approval_denied", message: "Not approved" } as const),
+        consumedIds.has(approvalId)
+          ? ({ approved: false, code: "credential_fetch_already_delivered", message: "Already delivered" } as const)
+          : approvedIds.has(approvalId)
+            ? ({ approved: true } as const)
+            : ({ approved: false, code: "approval_denied", message: "Not approved" } as const),
+      consumeApproval: async (approvalId: string) => {
+        if (consumedIds.has(approvalId)) {
+          return {
+            approved: false,
+            code: "credential_fetch_already_delivered",
+            message: "Already delivered",
+          } as const;
+        }
+        if (!approvedIds.has(approvalId)) {
+          return { approved: false, code: "approval_denied", message: "Not approved" } as const;
+        }
+        consumedIds.add(approvalId);
+        return { approved: true } as const;
+      },
     };
 
     const revealOp = createOnePasswordVaultProvider({
@@ -2275,5 +2317,231 @@ process.exit(1);
     expect(replay.ok).toBe(false);
     expect(replay.error?.code).toBe("credential_fetch_already_delivered");
     expect(consumeCalls).toBe(1);
+  });
+
+  it("preserves layered cloud route policies, enforces canonical host/IP parity, detects Bitwarden account switch within TTL, and requires atomic local reveal consumption", async () => {
+    // 1. Multi-layer cloud policy preserves `route_layers` (never flattening layers into OR)
+    //    AND refuses host-only cloud credentials (`route_not_allowed`).
+    const cloudLayeredPolicy = new LocalVaultFetchPolicy({
+      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      defaultPolicy: {
+        routes: [{ host: "api.layered.example", pathPrefixes: ["/v1/"], methods: ["GET"] }],
+      },
+    });
+    const wire = cloudLayeredPolicy.toWireCloudPolicy([
+      {
+        allowedHosts: ["api.layered.example"],
+        routes: [{ host: "api.layered.example", pathPrefixes: ["/v1/public/"], methods: ["GET"] }],
+      },
+    ]);
+    expect(wire.routes).toBeUndefined();
+    expect(wire.route_layers).toEqual([
+      [{ host: "api.layered.example", path_prefixes: ["/v1/"], methods: ["GET"] }],
+      [{ host: "api.layered.example", path_prefixes: ["/v1/public/"], methods: ["GET"] }],
+    ]);
+    expect(wire.allowed_host_layers).toEqual([["api.layered.example"]]);
+
+    // Host-only Squire credential with no broker route allowlist is refused (`route_not_allowed`).
+    const hostOnlyCloudApi = {
+      listCredentials: async () => ({
+        credentials: [
+          {
+            id: "cred_host_only",
+            reference: "vault://acct_1/cred_host_only",
+            service: "HostOnly",
+            label: "host-only",
+            type: "api_key",
+            field_names: ["api_key"],
+            allowed_hosts: ["api.hostonly.example"],
+            login_hosts: [],
+            signin_url: null,
+            created_at: new Date().toISOString(),
+          },
+        ],
+      }),
+      fetchWithVaultProxy: vi.fn(),
+    } as unknown as ApiClient;
+    const squireHostOnly = createSquireVaultProvider(() => hostOnlyCloudApi, {
+      getAccountId: () => "acct_1",
+      fetchPolicy: new LocalVaultFetchPolicy({
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      }),
+    });
+    await expect(
+      squireHostOnly.fetch!({
+        credentialId: "vault://acct_1/cred_host_only",
+        url: "https://api.hostonly.example/v1/anything",
+      }),
+    ).rejects.toMatchObject({ code: "route_not_allowed" });
+    expect(
+      (hostOnlyCloudApi as unknown as { fetchWithVaultProxy: ReturnType<typeof vi.fn> })
+        .fetchWithVaultProxy,
+    ).not.toHaveBeenCalled();
+
+    // 2. Canonical hostname & resolved-address parity matrix (including PSL wildcards and NAT64):
+    //    local `LocalVaultFetchPolicy` rejects every public-suffix wildcard and every NAT64/private/
+    //    reserved/expanded-IPv6 address, and accepts public IPv4/IPv6 + valid wildcard domains.
+    const parityCases: Array<{
+      label: string;
+      routeHost: string;
+      urlHost: string;
+      resolvedIp: string;
+      family: 4 | 6;
+      expectedCode: string | null;
+    }> = [
+      { label: "valid wildcard subdomain", routeHost: "*.allowed.example", urlHost: "api.allowed.example", resolvedIp: "93.184.216.34", family: 4, expectedCode: null },
+      { label: "valid public IPv6", routeHost: "api.allowed.example", urlHost: "api.allowed.example", resolvedIp: "2606:2800:220:1:248:1893:25c8:1946", family: 6, expectedCode: null },
+      { label: "PSL wildcard *.com.tw", routeHost: "*.com.tw", urlHost: "evil.com.tw", resolvedIp: "93.184.216.34", family: 4, expectedCode: "host_not_allowed" },
+      { label: "PSL wildcard *.s3.amazonaws.com", routeHost: "*.s3.amazonaws.com", urlHost: "evil.s3.amazonaws.com", resolvedIp: "93.184.216.34", family: 4, expectedCode: "host_not_allowed" },
+      { label: "NAT64 public IPv4", routeHost: "api.allowed.example", urlHost: "api.allowed.example", resolvedIp: "64:ff9b::93.184.216.34", family: 6, expectedCode: "blocked_address" },
+      { label: "NAT64 local-use 64:ff9b:1::1", routeHost: "api.allowed.example", urlHost: "api.allowed.example", resolvedIp: "64:ff9b:1::1", family: 6, expectedCode: "blocked_address" },
+      { label: "expanded IPv4-mapped loopback", routeHost: "api.allowed.example", urlHost: "api.allowed.example", resolvedIp: "0:0:0:0:0:ffff:7f00:1", family: 6, expectedCode: "blocked_address" },
+      { label: "IPv6 multicast ff02::1", routeHost: "api.allowed.example", urlHost: "api.allowed.example", resolvedIp: "ff02::1", family: 6, expectedCode: "blocked_address" },
+      { label: "IPv4 benchmark 198.18.0.1", routeHost: "api.allowed.example", urlHost: "api.allowed.example", resolvedIp: "198.18.0.1", family: 4, expectedCode: "blocked_address" },
+    ];
+    for (const tc of parityCases) {
+      const p = new LocalVaultFetchPolicy({
+        dnsLookup: async () => [{ address: tc.resolvedIp, family: tc.family }],
+        httpExecutor: async () => ({ status: 200, headers: {}, body: "ok", truncated: false }),
+        defaultPolicy: { routes: [{ host: tc.routeHost, pathPrefixes: ["/v1/"] }] },
+      });
+      if (tc.expectedCode === null) {
+        const res = await p.executeFetch({
+          url: `https://${tc.urlHost}/v1/ping`,
+          secrets: { value: "tok" },
+        });
+        expect(res.status, tc.label).toBe(200);
+      } else {
+        await expect(
+          p.executeFetch({
+            url: `https://${tc.urlHost}/v1/ping`,
+            secrets: { value: "tok" },
+          }),
+          tc.label,
+        ).rejects.toMatchObject({ code: tc.expectedCode });
+      }
+    }
+
+    // 3. Bitwarden detects an ambient CLI account switch between calls within the unlock TTL
+    //    (even when the initial `bw status` was already unlocked without a session token!).
+    let activeBwEmail = "alice@work.test";
+    const bwDataCalls: string[] = [];
+    const bwSwitchProvider = createBitwardenVaultProvider({
+      unlockCoordinator: new UnlockCoordinator({ defaultTtlMs: 60_000 }),
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "status") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ status: "unlocked", userEmail: activeBwEmail }),
+            stderr: "",
+          };
+        }
+        bwDataCalls.push(`${activeBwEmail}:${opts.args.join(" ")}`);
+        if (opts.args[0] === "list") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { id: "bw_a", name: "Alice Item", type: 1, login: { username: "alice", uris: [] } },
+            ]),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const firstList = await bwSwitchProvider.list({ account: "alice@work.test" });
+    expect(firstList).toHaveLength(1);
+    expect(bwDataCalls).toEqual(["alice@work.test:list items"]);
+
+    // Ambient CLI switches to bob@personal.test inside the 60s unlock TTL!
+    activeBwEmail = "bob@personal.test";
+    await expect(
+      bwSwitchProvider.list({ account: "alice@work.test" }),
+    ).rejects.toMatchObject({ code: "account_mismatch" });
+    // `bw list items` MUST NOT have run against Bob's account!
+    expect(bwDataCalls).toEqual(["alice@work.test:list items"]);
+
+    // 4. Concurrent local `vault.reveal` resumes with the same `approvalId` yield EXACTLY ONE
+    //    delivery, and a runtime approver missing `consumeApproval` fails closed without revealing.
+    let consumed = false;
+    let consumeAttempts = 0;
+    const atomicApprover = {
+      requestApproval: async () => ({
+        approvalId: "appr_race_1",
+        approvalUrl: "https://app.squire.test/approve/appr_race_1",
+      }),
+      verifyApproval: async () =>
+        consumed
+          ? ({ approved: false, code: "credential_fetch_already_delivered", message: "Consumed" } as const)
+          : ({ approved: true } as const),
+      consumeApproval: async () => {
+        consumeAttempts += 1;
+        // Simulate network latency before atomic compare-and-swap on the server.
+        await new Promise((r) => setTimeout(r, 15));
+        if (consumed) {
+          return {
+            approved: false,
+            code: "credential_fetch_already_delivered",
+            message: "Already delivered",
+          } as const;
+        }
+        consumed = true;
+        return { approved: true } as const;
+      },
+    };
+    const raceOp = createOnePasswordVaultProvider({
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+        if (opts.args[0] === "item" && opts.args[1] === "get") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: "race_item",
+              fields: [{ id: "tok", label: "tok", value: "single-delivery-secret-42" }],
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+      revealApprover: atomicApprover,
+    });
+    const concurrentResults = await Promise.all([
+      raceOp.reveal!({ ref: "op://Work/race_item", field: "tok", reason: "race", approvalId: "appr_race_1" }),
+      raceOp.reveal!({ ref: "op://Work/race_item", field: "tok", reason: "race", approvalId: "appr_race_1" }),
+      raceOp.reveal!({ ref: "op://Work/race_item", field: "tok", reason: "race", approvalId: "appr_race_1" }),
+    ]);
+    const revealedList = concurrentResults.filter((r) => r.status === "revealed");
+    const deniedList = concurrentResults.filter((r) => r.status === "denied");
+    expect(revealedList).toHaveLength(1);
+    expect(revealedList[0]).toEqual({ status: "revealed", value: "single-delivery-secret-42" });
+    expect(deniedList).toHaveLength(2);
+    expect(consumeAttempts).toBe(3);
+
+    // Runtime approver missing `consumeApproval` fails closed without revealing.
+    const brokenApproverOp = createOnePasswordVaultProvider({
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: "race_item",
+            fields: [{ id: "tok", label: "tok", value: "must-not-leak" }],
+          }),
+          stderr: "",
+        };
+      },
+      revealApprover: {
+        requestApproval: async () => ({ approvalId: "a", approvalUrl: "https://x.test/a" }),
+        verifyApproval: async () => ({ approved: true }),
+      } as unknown as NonNullable<NonNullable<Parameters<typeof createOnePasswordVaultProvider>[0]>["revealApprover"]>,
+    });
+    const brokenRes = await brokenApproverOp.reveal!({
+      ref: "op://Work/race_item",
+      field: "tok",
+      reason: "broken approver",
+      approvalId: "a",
+    });
+    expect(brokenRes.status).toBe("denied");
   });
 });

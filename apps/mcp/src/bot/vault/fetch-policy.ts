@@ -77,13 +77,17 @@ export interface VaultFetchPolicyConfig {
   readonly timeoutMs?: number;
 }
 
+export interface WireCloudVaultFetchRouteRule {
+  readonly host: string;
+  readonly paths?: readonly string[];
+  readonly path_prefixes?: readonly string[];
+  readonly methods?: readonly string[];
+}
+
 export interface WireCloudVaultFetchPolicy {
-  readonly routes?: ReadonlyArray<{
-    readonly host: string;
-    readonly paths?: readonly string[];
-    readonly path_prefixes?: readonly string[];
-    readonly methods?: readonly string[];
-  }>;
+  readonly routes?: ReadonlyArray<WireCloudVaultFetchRouteRule>;
+  readonly route_layers?: ReadonlyArray<ReadonlyArray<WireCloudVaultFetchRouteRule>>;
+  readonly allowed_host_layers?: ReadonlyArray<readonly string[]>;
   readonly allowed_methods?: readonly string[];
   readonly max_redirects?: number;
   readonly cross_origin_redirect_policy?: "refuse" | "strip_auth";
@@ -516,8 +520,8 @@ function enforceSinglePolicyLayer(
   parsedUrl: URL,
   method: string,
   layer: VaultFetchPolicyConfig | undefined,
-): void {
-  if (layer === undefined) return;
+): boolean {
+  if (layer === undefined) return false;
 
   if (layer.allowedMethods !== undefined && layer.allowedMethods.length > 0) {
     const allowed = new Set(layer.allowedMethods.map((m) => m.trim().toUpperCase()));
@@ -578,7 +582,13 @@ function enforceSinglePolicyLayer(
         `HTTP method ${method} is not permitted for ${parsedUrl.hostname}${parsedUrl.pathname}`,
       );
     }
+    return methodMatches.some(
+      (rule) =>
+        (rule.paths !== undefined && rule.paths.length > 0) ||
+        (rule.pathPrefixes !== undefined && rule.pathPrefixes.length > 0),
+    );
   }
+  return false;
 }
 
 function normalizePolicyLayers(
@@ -767,25 +777,27 @@ export class LocalVaultFetchPolicy {
       }
     }
 
-    const routes: Array<{
-      host: string;
-      paths?: readonly string[];
-      path_prefixes?: readonly string[];
-      methods?: readonly string[];
-    }> = [];
+    const routeLayers: WireCloudVaultFetchRouteRule[][] = [];
+    const allowedHostLayers: Array<readonly string[]> = [];
     for (const layer of layers) {
-      for (const r of layer.routes ?? []) {
-        routes.push({
-          host: r.host,
-          ...(r.paths !== undefined ? { paths: r.paths } : {}),
-          ...(r.pathPrefixes !== undefined ? { path_prefixes: r.pathPrefixes } : {}),
-          ...(r.methods !== undefined ? { methods: r.methods } : {}),
-        });
+      if (layer.allowedHosts !== undefined) {
+        allowedHostLayers.push([...layer.allowedHosts]);
+      }
+      if (layer.routes !== undefined && layer.routes.length > 0) {
+        routeLayers.push(
+          layer.routes.map((r) => ({
+            host: r.host,
+            ...(r.paths !== undefined ? { paths: r.paths } : {}),
+            ...(r.pathPrefixes !== undefined ? { path_prefixes: r.pathPrefixes } : {}),
+            ...(r.methods !== undefined ? { methods: r.methods } : {}),
+          })),
+        );
       }
     }
 
     return {
-      ...(routes.length > 0 ? { routes } : {}),
+      ...(routeLayers.length > 0 ? { route_layers: routeLayers } : {}),
+      ...(allowedHostLayers.length > 0 ? { allowed_host_layers: allowedHostLayers } : {}),
       ...(intersectedMethods !== undefined
         ? { allowed_methods: [...intersectedMethods] }
         : !hasExplicitMethodPolicy(layers)
@@ -832,9 +844,17 @@ export class LocalVaultFetchPolicy {
 
     // Enforce BOTH broker-wide defaultPolicy AND every per-credential policy layer monotonically:
     // a credential rule can narrow permissions but can never weaken broker policy.
-    enforceSinglePolicyLayer(parsedUrl, method, this.defaultPolicy);
+    let matchedExplicitRouteScope = enforceSinglePolicyLayer(parsedUrl, method, this.defaultPolicy);
     for (const layer of extraLayers) {
-      enforceSinglePolicyLayer(parsedUrl, method, layer);
+      if (enforceSinglePolicyLayer(parsedUrl, method, layer)) {
+        matchedExplicitRouteScope = true;
+      }
+    }
+    if (!matchedExplicitRouteScope) {
+      throw new BrokerRefusal(
+        "route_not_allowed",
+        "vault.fetch requires an explicit route allowlist (paths or pathPrefixes)",
+      );
     }
 
     const mode = options.mode ?? "local";

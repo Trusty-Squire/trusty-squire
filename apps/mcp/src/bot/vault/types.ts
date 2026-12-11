@@ -203,7 +203,7 @@ export interface VaultRevealApprover {
     approvalId: string,
     context: VaultRevealApprovalContext,
   ): Promise<VaultRevealApprovalDecision>;
-  consumeApproval?(
+  consumeApproval(
     approvalId: string,
     context: VaultRevealApprovalContext,
   ): Promise<VaultRevealApprovalDecision>;

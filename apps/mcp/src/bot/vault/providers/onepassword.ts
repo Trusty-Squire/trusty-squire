@@ -161,9 +161,9 @@ function extractOriginsAndHosts(urls?: readonly OpItemUrl[]): {
 
   const urlRoutes: VaultFetchRouteRule[] = [];
   for (const [host, prefixes] of hostPathPrefixes.entries()) {
-    const hasExplicitSubpath = [...prefixes].some((p) => p !== "/");
-    if (hasExplicitSubpath) {
-      urlRoutes.push({ host, pathPrefixes: [...prefixes] });
+    const explicitSubpaths = [...prefixes].filter((p) => p !== "/");
+    if (explicitSubpaths.length > 0) {
+      urlRoutes.push({ host, pathPrefixes: explicitSubpaths });
     }
   }
   return { origins, hosts, urlRoutes };
@@ -868,22 +868,27 @@ export function createOnePasswordVaultProvider(
         }
       }
 
-      if (options.revealApprover.consumeApproval !== undefined) {
-        const consumed = await options.revealApprover.consumeApproval(params.approvalId, approvalCtx);
-        if (!consumed.approved) {
-          if (consumed.pending === true) {
-            return {
-              status: "approval_pending",
-              approvalId: consumed.approvalId,
-              approvalUrl: consumed.approvalUrl,
-            };
-          }
+      if (typeof options.revealApprover.consumeApproval !== "function") {
+        return {
+          status: "denied",
+          code: "reveal_requires_approval",
+          message: "1Password reveal approver does not implement atomic approval consumption",
+        };
+      }
+      const consumed = await options.revealApprover.consumeApproval(params.approvalId, approvalCtx);
+      if (!consumed.approved) {
+        if (consumed.pending === true) {
           return {
-            status: "denied",
-            code: consumed.code ?? "reveal_requires_approval",
-            message: consumed.message ?? "1Password reveal approval denied",
+            status: "approval_pending",
+            approvalId: consumed.approvalId,
+            approvalUrl: consumed.approvalUrl,
           };
         }
+        return {
+          status: "denied",
+          code: consumed.code ?? "reveal_requires_approval",
+          message: consumed.message ?? "1Password reveal approval denied",
+        };
       }
       return { status: "revealed", value: revealedValue };
     },

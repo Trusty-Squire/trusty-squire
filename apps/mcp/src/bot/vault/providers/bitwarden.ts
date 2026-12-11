@@ -130,8 +130,9 @@ function extractBwOriginsAndHosts(uris?: readonly BwItemUri[]): {
 
   const urlRoutes: VaultFetchRouteRule[] = [];
   for (const [host, prefixes] of hostPathPrefixes.entries()) {
-    if ([...prefixes].some((p) => p !== "/")) {
-      urlRoutes.push({ host, pathPrefixes: [...prefixes] });
+    const explicitSubpaths = [...prefixes].filter((p) => p !== "/");
+    if (explicitSubpaths.length > 0) {
+      urlRoutes.push({ host, pathPrefixes: explicitSubpaths });
     }
   }
   return { origins, hosts, urlRoutes };
@@ -280,20 +281,26 @@ export function createBitwardenVaultProvider(
       : undefined;
   };
 
+  const readLiveBwStatus = async (
+    sessionToken: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<BwStatusRecord> => {
+    const statusRes = await runBw(["status"], { sessionToken, signal });
+    if (statusRes.exitCode !== 0) {
+      throw classifyBwFailure(statusRes);
+    }
+    try {
+      return JSON.parse(statusRes.stdout) as BwStatusRecord;
+    } catch {
+      throw new BrokerRefusal("vault_provider_error", "Bitwarden CLI returned malformed status JSON");
+    }
+  };
+
   const performUnlock = async (
     requestedAccount: string | undefined,
     signal?: AbortSignal,
   ): Promise<VaultUnlockResult> => {
-    const statusRes = await runBw(["status"], { signal });
-    if (statusRes.exitCode !== 0) {
-      throw classifyBwFailure(statusRes);
-    }
-    let statusObj: BwStatusRecord;
-    try {
-      statusObj = JSON.parse(statusRes.stdout) as BwStatusRecord;
-    } catch {
-      throw new BrokerRefusal("vault_provider_error", "Bitwarden CLI returned malformed status JSON");
-    }
+    const statusObj = await readLiveBwStatus(undefined, signal);
     if (statusObj.status === "unauthenticated") {
       throw new BrokerRefusal("vault_locked", "Bitwarden CLI is not logged in");
     }
@@ -340,10 +347,14 @@ export function createBitwardenVaultProvider(
     signal?: AbortSignal,
   ): Promise<string | undefined> => {
     const resolvedAccount = effectiveAccount(account);
+    let verifiedDuringThisCall = false;
     const state = await unlockCoordinator.ensureUnlocked(
       "bitwarden",
       resolvedAccount,
-      (unlockSignal) => performUnlock(resolvedAccount, unlockSignal),
+      async (unlockSignal) => {
+        verifiedDuringThisCall = true;
+        return await performUnlock(resolvedAccount, unlockSignal);
+      },
       {
         ...(signal !== undefined ? { signal } : {}),
         ...(options.unlockTtlMs !== undefined ? { ttlMs: options.unlockTtlMs } : {}),
@@ -359,6 +370,52 @@ export function createBitwardenVaultProvider(
         "account_mismatch",
         `Bitwarden CLI active account does not match requested account "${resolvedAccount}"`,
       );
+    }
+
+    // Bitwarden CLI has no per-command account flag and always operates against
+    // the ambient CLI profile. On cached unlock hits within TTL, re-verify live
+    // `bw status` when an explicit account is requested (or when no session token
+    // was bound) so an ambient account switch between calls can never leak across accounts.
+    if (!verifiedDuringThisCall && (resolvedAccount !== undefined || state.sessionToken === undefined)) {
+      const liveStatus = await readLiveBwStatus(state.sessionToken, signal);
+      if (liveStatus.status === "unauthenticated") {
+        unlockCoordinator.invalidate("bitwarden", resolvedAccount);
+        throw new BrokerRefusal("vault_locked", "Bitwarden CLI is not logged in");
+      }
+      const liveEmail =
+        typeof liveStatus.userEmail === "string" ? liveStatus.userEmail.trim() : "";
+      if (resolvedAccount !== undefined) {
+        if (liveEmail.length === 0 || liveEmail.toLowerCase() !== resolvedAccount.toLowerCase()) {
+          unlockCoordinator.invalidate("bitwarden", resolvedAccount);
+          throw new BrokerRefusal(
+            "account_mismatch",
+            `Bitwarden CLI active account does not match requested account "${resolvedAccount}"`,
+          );
+        }
+      } else if (
+        state.verifiedAccount !== undefined &&
+        liveEmail.length > 0 &&
+        liveEmail.toLowerCase() !== state.verifiedAccount.toLowerCase()
+      ) {
+        unlockCoordinator.invalidate("bitwarden", resolvedAccount);
+        throw new BrokerRefusal(
+          "account_mismatch",
+          "Bitwarden CLI active account changed after unlock; re-authenticate explicitly",
+        );
+      }
+      if (liveStatus.status !== "unlocked") {
+        unlockCoordinator.invalidate("bitwarden", resolvedAccount);
+        const reunlocked = await unlockCoordinator.ensureUnlocked(
+          "bitwarden",
+          resolvedAccount,
+          (unlockSignal) => performUnlock(resolvedAccount, unlockSignal),
+          {
+            ...(signal !== undefined ? { signal } : {}),
+            ...(options.unlockTtlMs !== undefined ? { ttlMs: options.unlockTtlMs } : {}),
+          },
+        );
+        return reunlocked.sessionToken;
+      }
     }
     return state.sessionToken;
   };
@@ -673,22 +730,27 @@ export function createBitwardenVaultProvider(
           );
         }
       }
-      if (options.revealApprover.consumeApproval !== undefined) {
-        const consumed = await options.revealApprover.consumeApproval(params.approvalId, approvalCtx);
-        if (!consumed.approved) {
-          if (consumed.pending === true) {
-            return {
-              status: "approval_pending",
-              approvalId: consumed.approvalId,
-              approvalUrl: consumed.approvalUrl,
-            };
-          }
+      if (typeof options.revealApprover.consumeApproval !== "function") {
+        return {
+          status: "denied",
+          code: "reveal_requires_approval",
+          message: "Bitwarden reveal approver does not implement atomic approval consumption",
+        };
+      }
+      const consumed = await options.revealApprover.consumeApproval(params.approvalId, approvalCtx);
+      if (!consumed.approved) {
+        if (consumed.pending === true) {
           return {
-            status: "denied",
-            code: consumed.code ?? "reveal_requires_approval",
-            message: consumed.message ?? "Bitwarden reveal approval denied",
+            status: "approval_pending",
+            approvalId: consumed.approvalId,
+            approvalUrl: consumed.approvalUrl,
           };
         }
+        return {
+          status: "denied",
+          code: consumed.code ?? "reveal_requires_approval",
+          message: consumed.message ?? "Bitwarden reveal approval denied",
+        };
       }
       return { status: "revealed", value: revealedValue };
     },

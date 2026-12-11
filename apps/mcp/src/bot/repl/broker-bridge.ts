@@ -416,41 +416,63 @@ export function isBlockedIpv4(ip: string): boolean {
   return false;
 }
 
-function parseMappedIpv4(hexOrDotted: string): string | null {
-  if (isIP(hexOrDotted) === 4) return hexOrDotted;
-  const groups = hexOrDotted.split(":");
-  if (groups.length === 2) {
-    const hi = parseInt(groups[0]!, 16);
-    const lo = parseInt(groups[1]!, 16);
-    if (
-      Number.isInteger(hi) &&
-      Number.isInteger(lo) &&
-      hi >= 0 &&
-      hi <= 0xffff &&
-      lo >= 0 &&
-      lo <= 0xffff
-    ) {
-      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    }
+function parseIpv4Parts(ip: string): number[] | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  const nums = parts.map((p) => Number(p));
+  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return nums;
+}
+
+function parseIpv6Groups(raw: string): readonly number[] | null {
+  const normalized = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  if (isIP(normalized) !== 6) return null;
+  let working = normalized;
+  const lastColon = working.lastIndexOf(":");
+  const tail = lastColon >= 0 ? working.slice(lastColon + 1) : "";
+  if (tail.includes(".")) {
+    const v4 = parseIpv4Parts(tail);
+    if (v4 === null) return null;
+    const hi = ((v4[0]! << 8) | v4[1]!).toString(16);
+    const lo = ((v4[2]! << 8) | v4[3]!).toString(16);
+    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
   }
-  return null;
+  const halves = working.split("::");
+  if (halves.length > 2) return null;
+  const left = halves[0]!.length > 0 ? halves[0]!.split(":") : [];
+  const right = halves.length === 2 && halves[1]!.length > 0 ? halves[1]!.split(":") : [];
+  const missing = 8 - (left.length + right.length);
+  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
+  const parts = [...left, ...Array<string>(missing).fill("0"), ...right];
+  const groups = parts.map((p) => parseInt(p, 16));
+  if (groups.length !== 8 || groups.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) {
+    return null;
+  }
+  return groups;
 }
 
 export function isBlockedIpv6(rawIp: string): boolean {
-  const ip = rawIp.toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-  if (ip === "::" || ip === "::1" || ip === "0:0:0:0:0:0:0:0" || ip === "0:0:0:0:0:0:0:1") {
-    return true;
+  const groups = parseIpv6Groups(rawIp);
+  if (groups === null) return true;
+  const allZeroPrefix =
+    groups[0] === 0 &&
+    groups[1] === 0 &&
+    groups[2] === 0 &&
+    groups[3] === 0 &&
+    groups[4] === 0;
+  if (allZeroPrefix && groups[5] === 0 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) {
+    return true; // :: and ::1
   }
-  if (ip.startsWith("::ffff:")) {
-    const mapped = parseMappedIpv4(ip.slice("::ffff:".length));
-    return mapped === null ? true : isBlockedIpv4(mapped);
+  if (allZeroPrefix && groups[5] === 0xffff) {
+    const hi = groups[6]!;
+    const lo = groups[7]!;
+    const mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return isBlockedIpv4(mappedV4);
   }
-  if (ip.startsWith("64:ff9b::")) {
-    const mapped = parseMappedIpv4(ip.slice("64:ff9b::".length));
-    return mapped === null ? true : isBlockedIpv4(mapped);
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
+    return true; // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
   }
-  const firstGroup = parseInt(ip.split(":")[0] || "0", 16);
-  if (!Number.isInteger(firstGroup)) return true;
+  const firstGroup = groups[0]!;
   if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
   if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
   if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast

@@ -29,6 +29,7 @@ import {
   hostAllowedByCredential,
   OperatorBroker,
 } from "../../broker/operator.js";
+import { LocalVaultFetchPolicy } from "../../vault/index.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
 import {
@@ -1144,6 +1145,11 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     const broker = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
       apiFactory: () => mockApi,
+      vaultFetchPolicy: new LocalVaultFetchPolicy({
+        defaultPolicy: {
+          routes: [{ host: "*.allowed.example", pathPrefixes: ["/v1/"] }],
+        },
+      }),
     });
     const listener = await listenBroker(sockPath, broker);
     cleanups.push(async () => {
