@@ -393,6 +393,8 @@ export interface BrokerCallReceipt {
   readonly pageId?: OpaquePageId;
   readonly docGen?: DocumentGeneration;
   readonly approvalId?: string;
+  readonly approvalKind?: "payment" | "credential_fetch" | "credential_mutation" | "card_mutation";
+  readonly approvalExpiresAt?: string;
   readonly submitIntentId?: string;
   readonly dispatchCount?: number;
   readonly reconciliationRequired?: boolean;

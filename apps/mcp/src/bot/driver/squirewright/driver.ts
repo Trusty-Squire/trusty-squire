@@ -298,6 +298,24 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private readonly pendingClosedPopupCandidates = new Map<OpaquePageId, InternalPageState>();
 
   private activePageId: OpaquePageId | null = null;
+  // Serializes foreground-tab input (bringToFront + click/type/select/press/scroll)
+  // across concurrent sessions sharing one Chrome so a sibling's Page.bringToFront
+  // cannot background a tab mid-Input.dispatchMouseEvent/dispatchKeyEvent and hang it.
+  private inputQueue: Promise<void> = Promise.resolve();
+
+  private async withInputLock<T>(work: () => Promise<T>): Promise<T> {
+    const previous = this.inputQueue;
+    let release!: () => void;
+    this.inputQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
   private readonly dialogHistory: SquirewrightDialogRecord[] = [];
   private readonly pendingDialogsById = new Map<
     string,
@@ -2636,9 +2654,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performFillOtpGroup(ctx, targets, values, expectedOrigin);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performFillOtpGroup(ctx, targets, values, expectedOrigin);
+    });
   }
 
   async captureDocumentCopyWrite(
@@ -2782,9 +2802,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
       for (const s of scopesForPage) s.acceptWindowOpen = true;
     };
     try {
-      await this.ensureTabActiveForInput(page);
-      const ctx = this.buildActionContext(page, handle);
-      await performClick(ctx, target, { onBeforeClickDispatch: resumeScopes });
+      await this.withInputLock(async () => {
+        await this.ensureTabActiveForInput(page);
+        const ctx = this.buildActionContext(page, handle);
+        await performClick(ctx, target, { onBeforeClickDispatch: resumeScopes });
+      });
     } finally {
       resumeScopes();
     }
@@ -2798,9 +2820,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performType(ctx, target, text, sealed === true);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performType(ctx, target, text, sealed === true);
+    });
   }
 
   async select(
@@ -2810,17 +2834,21 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<string> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    return await performSelect(ctx, target, optionMatcher);
+    return await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      return await performSelect(ctx, target, optionMatcher);
+    });
   }
 
   async press(key: string, handle: PageHandle): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performPress(ctx, key);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performPress(ctx, key);
+    });
   }
 
   async scroll(
@@ -2830,9 +2858,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performScroll(ctx, direction, element);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performScroll(ctx, direction, element);
+    });
   }
 
   async screenshot(handle: PageHandle): Promise<DriverScreenshot> {

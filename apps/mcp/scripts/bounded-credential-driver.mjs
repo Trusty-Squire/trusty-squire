@@ -65,11 +65,29 @@ async function execute(stage, call, sessionId, run, providerCredential) {
     );
     assert.notEqual(rawArgs.close, true, "Driver steps cannot close the owned acceptance session");
     let result;
-    try {
-      result = await call(step.tool, rawArgs, step.timeout_ms ?? 20_000);
-    } catch (error) {
-      if (!step.continue_on_error || !error?.toolResult) throw error;
-      result = error.toolResult;
+    const maxAttempts = step.tool === "repl" && !step.continue_on_error ? 6 : 1;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      try {
+        result = await call(step.tool, rawArgs, step.timeout_ms ?? 20_000);
+      } catch (error) {
+        if (!step.continue_on_error || !error?.toolResult) throw error;
+        result = error.toolResult;
+      }
+      const errCode = result?.error?.code;
+      const errMsg = String(result?.error?.message ?? "");
+      const ceremonyFenced =
+        step.tool === "repl" &&
+        result?.ok === false &&
+        (errCode === "ceremony_active" ||
+          errCode === "ceremony_drain_timeout" ||
+          /fenced by exclusive|did not settle/i.test(errMsg));
+      if (!ceremonyFenced || attempt + 1 >= maxAttempts) break;
+      await new Promise((r) => setTimeout(r, 300));
+    }
+    if (step.tool === "repl" && result?.ok === false && !step.continue_on_error) {
+      throw new Error(
+        `Driver step "${step.id}" failed: ${JSON.stringify(result.error ?? result)}`,
+      );
     }
     const rendered =
       typeof result?.value === "string"

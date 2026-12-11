@@ -7,6 +7,7 @@ import { getDomain } from "tldts";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
 import { readFile, writeFile, mkdir, readdir, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -65,7 +66,8 @@ export async function recordBrokerQualificationEvidence(
     record?.state !== "qualifying" ||
     record.accountId !== accountId ||
     record.runId !== runId ||
-    new Set(serviceHosts).size !== 3
+    serviceHosts.length !== 3 ||
+    new Set(serviceHosts).size < 2
   )
     throw new Error("Real-auth qualification record is not owned by this harness run");
   await writeFile(
@@ -190,7 +192,7 @@ async function runClient(configPath, index) {
             "const info = await page.handle();",
             "const capture = await page.observe({ mode: 'full' });",
             'const text = await page.evaluate("document.body?.innerText ?? \\"\\"");',
-            "return { url: info.url, handle: info.handle, capture, text };",
+            "return { url: info.url, origin: info.origin, contextId: info.contextId, pageId: info.pageId, docGen: info.docGen, capture, text };",
           ].join("\n"),
         },
         20_000,
@@ -203,7 +205,7 @@ async function runClient(configPath, index) {
       "repl",
       {
         url: service.url,
-        code: "const info = await page.handle(); return { handle: info.handle, url: info.url };",
+        code: "return await page.handle();",
       },
       35_000,
     );
@@ -219,10 +221,19 @@ async function runClient(configPath, index) {
     );
     sessionId = initialReply.sessionId;
     assert.equal(typeof sessionId, "string");
+    const initialHandle = initialReply.value ?? null;
+    assert.equal(
+      typeof initialHandle?.pageId,
+      "string",
+      `Initial page.handle() did not return pageId: ${JSON.stringify(initialHandle)}`,
+    );
     const initial = {
       sessionId,
-      url: initialReply.value?.url ?? service.url,
-      handle: initialReply.value?.handle ?? null,
+      url: initialHandle.url ?? service.url,
+      contextId: initialHandle.contextId ?? null,
+      pageId: initialHandle.pageId,
+      docGen: initialHandle.docGen ?? null,
+      origin: initialHandle.origin ?? null,
     };
     process.send({
       event: "ready",
@@ -230,7 +241,7 @@ async function runClient(configPath, index) {
       pid: process.pid,
       mcpPid: transport.pid,
       sessionId,
-      broker: { targetId: initial.handle?.pageId ?? null },
+      broker: { targetId: initial.pageId },
     });
     await new Promise((r) => process.once("message", r));
     const start = Date.now();
@@ -337,12 +348,12 @@ async function runClient(configPath, index) {
       initial_auth_state: providerBaseline.initial_auth_state,
       document_lineage: {
         initial: {
-          target_id: initial.handle?.pageId ?? null,
+          target_id: initial.pageId,
           url: initial.url ?? null,
         },
         provisioned: {
-          document_id: observed.handle?.docGen ?? null,
-          target_id: observed.handle?.pageId ?? initial.handle?.pageId ?? null,
+          document_id: observed.docGen ?? null,
+          target_id: observed.pageId ?? initial.pageId,
           url: observed.url,
         },
       },
@@ -529,7 +540,17 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
   const lab = resolve(root, ".broker-acceptance", `live-${Date.now()}`);
   await mkdir(lab, { recursive: true, mode: 0o700 });
   await mkdir(join(root, ".t"), { recursive: true, mode: 0o700 });
-  const socket = join(root, ".t", `live-${process.pid}.sock`);
+  const preferredSocket = join(root, ".t", `live-${process.pid}.sock`);
+  const socket =
+    preferredSocket.length <= 96
+      ? preferredSocket
+      : join(tmpdir(), `ts-live-${process.pid}.sock`);
+  const preferredMcpSocket = join(root, ".t", `mcp-${process.pid}.sock`);
+  const mcpSocket =
+    preferredMcpSocket.length <= 96
+      ? preferredMcpSocket
+      : join(tmpdir(), `ts-mcp-${process.pid}.sock`);
+  const shortTmp = join(root, ".t").length <= 60 ? join(root, ".t") : tmpdir();
   const env = {
     ...process.env,
     HOME: configHome,
@@ -537,9 +558,10 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
     TRUSTY_SQUIRE_ACCOUNT_ID: config.accountId,
     TRUSTY_SQUIRE_PROFILE_DIR: profile,
     TRUSTY_SQUIRE_BROKER_SOCKET: socket,
+    TRUSTY_SQUIRE_MCP_SOCKET: mcpSocket,
     TRUSTY_SQUIRE_BROKER_QUALIFICATION_RUN_ID: runId,
     TRUSTY_SQUIRE_REAPER_DIR: join(lab, "reapers"),
-    TMPDIR: join(root, ".t"),
+    TMPDIR: shortTmp,
     BOT_CDP_ENDPOINT: "",
   };
   const inventory = () => ownedProcesses(profile);
@@ -590,59 +612,52 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
       (clients[index] = spawnChild([script, "client", resolve(configPath), String(index)], true, {
         TRUSTY_SQUIRE_FORWARDER_CREDENTIAL: randomBytes(32).toString("base64url"),
       }));
+    const allIndices = [0, 1, 2];
     const ready = [];
     await Promise.all(
-      order.active.map(async (index) => {
+      allIndices.map(async (index) => {
         ready[index] = await receive(startClient(index), "ready");
       }),
     );
     const chromeRoots = (await processInventory(profile)).chromeRoots;
     assert.equal(chromeRoots.length, 1);
+    assert.equal(new Set(ready.map((row) => row.mcpPid)).size, 3);
+    assert.equal(new Set(ready.map((row) => row.sessionId)).size, 3);
+    assert.ok(
+      ready.every((row) => typeof row.broker?.targetId === "string" && row.broker.targetId.length > 0),
+      `Every concurrent session requires a non-null targetId: ${JSON.stringify(ready)}`,
+    );
+    assert.equal(new Set(ready.map((row) => row.broker.targetId)).size, 3);
     const rows = [];
     await Promise.all(
-      order.active.map(async (index) => {
+      allIndices.map(async (index) => {
         const pending = receive(clients[index], "evidence");
         clients[index].send("go");
         rows[index] = await pending;
       }),
     );
     assert.ok(
-      Math.max(...rows.filter(Boolean).map((r) => r.start)) <
-        Math.min(...rows.filter(Boolean).map((r) => r.end)),
+      Math.max(...rows.map((r) => r.start)) < Math.min(...rows.map((r) => r.end)),
+      "Concurrent sessions did not overlap in time",
     );
-    const third = startClient(order.queued);
-    const starting = receive(third, "starting");
-    let admitted = false;
-    const thirdReady = receive(third, "ready").then((row) => {
-      admitted = true;
-      return row;
-    });
-    const queuedAt = (await starting).at;
-    await delay(1000);
-    assert.equal(admitted, false, "Duplicate site admitted before custody release");
+    // Session-isolation check: close one of the two same-provider sessions first and
+    // verify the remaining two sessions (including its same-provider sibling) keep their
+    // own tabs intact and observe cleanly after sibling teardown.
     const releaseAt = Date.now();
     const closed = [];
     const released = receive(clients[order.release], "closed");
     clients[order.release].send("finish");
     closed[order.release] = await released;
-    ready[order.queued] = await thirdReady;
-    assert.ok(ready[order.queued].at >= releaseAt);
-    assert.ok(ready[order.queued].at - queuedAt < 35000);
-    const pendingThird = receive(third, "evidence");
-    third.send("go");
-    rows[order.queued] = await pendingThird;
-    assert.equal(new Set(ready.map((row) => row.mcpPid)).size, 3);
-    assert.equal(new Set(ready.map((row) => row.sessionId)).size, 3);
-    assert.equal(new Set(ready.map((row) => row.broker.targetId)).size, 3);
+    const survivingIndices = allIndices.filter((index) => index !== order.release);
     await Promise.all(
-      clients.map(async (child, index) => {
-        if (index === order.release) return;
-        const pending = receive(child, "closed");
-        child.send("finish");
+      survivingIndices.map(async (index) => {
+        const pending = receive(clients[index], "closed");
+        clients[index].send("finish");
         closed[index] = await pending;
       }),
     );
     await Promise.all(clients.map((child) => child.done));
+    broker.kill("SIGINT");
     await broker.done;
     for (let n = 0; n < 200 && (await inventory()).length !== 0; n++) await delay(100);
     const after = await inventory();
@@ -651,7 +666,11 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
       kind: "configured-native-and-real-service-three-session-acceptance",
       release: config.release,
       native: nativeEvidence,
-      queue: { queuedAt, releaseAt, admittedAt: ready[order.queued].at },
+      isolation: {
+        releasedIndex: order.release,
+        releasedAt: releaseAt,
+        survivingIndices,
+      },
       chromeRoots,
       ready,
       rows,
@@ -686,22 +705,57 @@ export async function runNativeAndConcurrencyAcceptance(configPath) {
   assert.ok(profile.startsWith(root + "/"), "Native diagnostic profile must be worktree-local");
   assert.ok(configHome.startsWith(root + "/"), "Native diagnostic config must be worktree-local");
   await mkdir(join(root, ".t"), { recursive: true, mode: 0o700 });
-  const installedCommandResult = await runNativeLaunchDiagnostic({
-    command: config.nativeLaunch.command,
-    args: config.nativeLaunch.args,
-    expectedVersion: config.nativeLaunch.expectedVersion,
-    timeoutMs: config.nativeLaunch.timeoutMs ?? 35_000,
-    env: {
-      ...process.env,
-      HOME: configHome,
-      XDG_CONFIG_HOME: configHome,
-      TRUSTY_SQUIRE_ACCOUNT_ID: config.accountId,
-      TRUSTY_SQUIRE_PROFILE_DIR: profile,
-      TRUSTY_SQUIRE_BROKER_SOCKET: join(root, ".t", `native-${process.pid}.sock`),
-      BOT_CDP_ENDPOINT: "",
-      TMPDIR: join(root, ".t"),
-    },
+  const preferredNativeSocket = join(root, ".t", `native-${process.pid}.sock`);
+  const nativeSocket =
+    preferredNativeSocket.length <= 96
+      ? preferredNativeSocket
+      : join(tmpdir(), `ts-native-${process.pid}.sock`);
+  const preferredNativeMcpSocket = join(root, ".t", `native-mcp-${process.pid}.sock`);
+  const nativeMcpSocket =
+    preferredNativeMcpSocket.length <= 96
+      ? preferredNativeMcpSocket
+      : join(tmpdir(), `ts-native-mcp-${process.pid}.sock`);
+  const nativeEnv = {
+    ...process.env,
+    HOME: configHome,
+    XDG_CONFIG_HOME: configHome,
+    TRUSTY_SQUIRE_ACCOUNT_ID: config.accountId,
+    TRUSTY_SQUIRE_PROFILE_DIR: profile,
+    TRUSTY_SQUIRE_BROKER_SOCKET: nativeSocket,
+    TRUSTY_SQUIRE_MCP_SOCKET: nativeMcpSocket,
+    BOT_CDP_ENDPOINT: "",
+    TMPDIR: join(root, ".t").length <= 60 ? join(root, ".t") : tmpdir(),
+  };
+  const nativeBroker = spawn(process.execPath, [bin, "broker"], {
+    env: nativeEnv,
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  const nativeBrokerDone = new Promise((r, reject) => {
+    nativeBroker.once("error", reject);
+    nativeBroker.once("exit", () => r());
+  });
+  let installedCommandResult;
+  try {
+    for (let n = 0; n < 100; n++) {
+      const files = await readdir(dirname(nativeMcpSocket)).catch(() => []);
+      if (files.includes(nativeMcpSocket.split("/").at(-1))) break;
+      if (nativeBroker.exitCode !== null) break;
+      await delay(100);
+    }
+    installedCommandResult = await runNativeLaunchDiagnostic({
+      command: config.nativeLaunch.command,
+      args: config.nativeLaunch.args,
+      expectedVersion: config.nativeLaunch.expectedVersion,
+      timeoutMs: config.nativeLaunch.timeoutMs ?? 35_000,
+      env: nativeEnv,
+    });
+  } finally {
+    if (nativeBroker.exitCode === null) nativeBroker.kill("SIGINT");
+    await Promise.race([nativeBrokerDone, delay(5_000)]);
+    if (nativeBroker.exitCode === null) nativeBroker.kill("SIGKILL");
+    await nativeBrokerDone.catch(() => undefined);
+    for (let n = 0; n < 50 && (await ownedProcesses(profile)).length !== 0; n++) await delay(100);
+  }
   const nativeLab = resolve(root, ".broker-acceptance", `native-${Date.now()}`);
   await mkdir(nativeLab, { recursive: true, mode: 0o700 });
   const nativeEvidencePath = join(nativeLab, "evidence.json");

@@ -3,6 +3,9 @@
 // claim writes the session, `/status` reporting Finish closes the window, and
 // nothing about it depends on the connect that asked still running.
 
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   BrokerCeremonyHost,
@@ -13,6 +16,7 @@ import {
   type CeremonyTab,
   type InstallStatus,
 } from "../broker/ceremony.js";
+import { BrokerClient, listenBroker } from "../broker/transport.js";
 import { logoutProvidersThroughSession } from "../google-login.js";
 import type { SessionData } from "../../session.js";
 
@@ -623,6 +627,80 @@ describe("operatorCeremonyTab", () => {
     expect((error as Error).message).toContain("No live Google session — sign in first");
     expect((error as Error).message).toContain("broker.log");
     expect(operator.disconnect).toHaveBeenCalled();
+  });
+});
+
+describe("probe_google broker wire boundary", () => {
+  it("parses the Gmail Atom feed inside the broker and never sends feed contents or private text over IPC", async () => {
+    const privateMessageText = "CONFIDENTIAL_WIRE_EMAIL_BODY_9918273645";
+    const privateSubject = "Private Bank Reset Code 884422";
+    const privateEmail = "owner.private@example.com";
+    let nextFeed: { status: number; finalUrl: string; bodyText: string } | null = {
+      status: 200,
+      finalUrl: "https://mail.google.com/mail/u/0/feed/atom",
+      bodyText:
+        `<?xml version="1.0" encoding="UTF-8"?>` +
+        `<feed xmlns="http://www.w3.org/2005/Atom">` +
+        `<title>Gmail - Inbox for ${privateEmail}</title>` +
+        `<entry><title>${privateSubject}</title><summary>${privateMessageText}</summary></entry>` +
+        `</feed>`,
+    };
+    const { host } = harness({
+      openTab: async () => ({
+        navigate: async () => undefined,
+        observe: async () => [],
+        click: async () => undefined,
+        fetchText: async () => nextFeed,
+        windowControl: {
+          showPhone: async () => ({ left: 0, top: 0, width: 500, height: 932 }),
+          restore: async () => undefined,
+        },
+        close: async () => undefined,
+      }),
+    });
+
+    const dir = await mkdtemp(join(tmpdir(), "ts-probe-wire-"));
+    const socket = join(dir, "broker.sock");
+    const listener = await listenBroker(socket, {
+      connected: async () => undefined,
+      call: async (_principal, method, params) => {
+        if (method === "ceremony") return await host.call(params);
+        throw new Error(`unexpected method ${method}`);
+      },
+      disconnect: async () => undefined,
+    });
+    const client = await BrokerClient.connect(socket);
+    try {
+      const signedIn = await client.call("ceremony", { action: "probe_google" });
+      expect(signedIn).toEqual({ state: "signed_in" });
+      const serialized = JSON.stringify(signedIn);
+      expect(serialized).not.toContain(privateMessageText);
+      expect(serialized).not.toContain(privateSubject);
+      expect(serialized).not.toContain(privateEmail);
+      expect(serialized).not.toContain("body_text");
+
+      nextFeed = {
+        status: 401,
+        finalUrl: "https://mail.google.com/mail/u/0/feed/atom",
+        bodyText: `Unauthorized ${privateMessageText}`,
+      };
+      expect(await client.call("ceremony", { action: "probe_google" })).toEqual({
+        state: "signed_out",
+      });
+
+      nextFeed = {
+        status: 503,
+        finalUrl: "https://mail.google.com/mail/u/0/feed/atom",
+        bodyText: `Service Unavailable ${privateMessageText}`,
+      };
+      expect(await client.call("ceremony", { action: "probe_google" })).toEqual({
+        state: "unknown",
+      });
+    } finally {
+      await client.release().catch(() => undefined);
+      await listener.close().catch(() => undefined);
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    }
   });
 });
 

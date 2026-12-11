@@ -20,6 +20,7 @@ import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import type { InteractiveElement } from "../driver/types.js";
 import {
   GMAIL_FEED_URL,
+  googleSessionFromFeed,
   type CeremonyBrowserPlacement,
   type SharedCeremonyExposure,
 } from "../google-login.js";
@@ -89,11 +90,11 @@ export type CeremonyView =
   // The tab opened but nothing here can show it to anyone.
   | { state: "unshowable"; confirm_url: string; reason: string };
 
-/** What a `probe_google` ceremony call answers. */
+/** What a `probe_google` ceremony call answers (feed body never leaves the broker). */
+export type CeremonyGoogleProbeState = "signed_in" | "signed_out" | "unknown";
+
 export interface CeremonyGoogleProbeResult {
-  status: number | null;
-  final_url: string | null;
-  body_text: string | null;
+  state: CeremonyGoogleProbeState;
 }
 
 /** The `/status` answers the ceremony acts on. */
@@ -228,20 +229,20 @@ export class BrokerCeremonyHost {
     return await this.start(request);
   }
 
-  /** Probe Google's server-side session through the broker's shared Chrome cookie jar. */
+  /** Probe Google's server-side session through the broker's shared Chrome cookie jar.
+   * Parses the Gmail Atom feed inside the broker so inbox contents never cross IPC. */
   async probeGoogle(): Promise<CeremonyGoogleProbeResult> {
     let tab: CeremonyTab | null = null;
     try {
       tab = await this.deps.openTab("about:blank");
       const fetched = await tab.fetchText(GMAIL_FEED_URL);
-      if (fetched === null) return { status: null, final_url: null, body_text: null };
-      return {
-        status: fetched.status,
-        final_url: fetched.finalUrl,
-        body_text: fetched.bodyText,
-      };
+      if (fetched === null) return { state: "unknown" };
+      const live = googleSessionFromFeed(fetched.status, fetched.bodyText);
+      if (live === true) return { state: "signed_in" };
+      if (live === false) return { state: "signed_out" };
+      return { state: "unknown" };
     } catch {
-      return { status: null, final_url: null, body_text: null };
+      return { state: "unknown" };
     } finally {
       await tab?.close().catch(() => undefined);
     }

@@ -707,6 +707,8 @@ export function createSquireVaultProvider(
           typeof releaseResult.approval_url === "string" ? releaseResult.approval_url : undefined;
         const pendingId =
           typeof releaseResult.approval_id === "string" ? releaseResult.approval_id : undefined;
+        const expiresAt =
+          typeof releaseResult.expires_at === "string" ? releaseResult.expires_at : undefined;
         const isPending = status === "approval_pending";
         const message =
           isPending && approvalUrl !== undefined
@@ -717,6 +719,7 @@ export function createSquireVaultProvider(
           ...(isPending ? { pending: true } : {}),
           ...(pendingId !== undefined ? { approvalId: pendingId } : {}),
           ...(approvalUrl !== undefined ? { approvalUrl } : {}),
+          ...(expiresAt !== undefined ? { expiresAt } : {}),
           code: status,
           message,
         };
@@ -939,6 +942,7 @@ export function createSquireVaultProvider(
             status: "approval_pending",
             approvalId: started.approval_id,
             approvalUrl: started.approval_url,
+            ...(typeof started.expires_at === "string" ? { expiresAt: started.expires_at } : {}),
           };
         }
         const approval = await api.getCredentialFetchApproval(params.approvalId);
@@ -947,6 +951,7 @@ export function createSquireVaultProvider(
             status: "approval_pending",
             approvalId: approval.approval_id,
             approvalUrl: approval.approval_url,
+            ...(typeof approval.expires_at === "string" ? { expiresAt: approval.expires_at } : {}),
           };
         }
         if (approval.status === "consumed" && approval.fields !== undefined) {

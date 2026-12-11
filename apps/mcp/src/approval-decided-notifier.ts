@@ -10,12 +10,38 @@ function approvalKind(tool: string): ApprovalKind | null {
   if (tool === "fetch_credential") return "credential_fetch";
   if (tool === "edit_credential" || tool === "delete_credential") return "credential_mutation";
   if (tool === "edit_payment_card") return "card_mutation";
-  if (tool === "repl") return "payment";
   return null;
+}
+
+function pendingApprovalsFromReplReceipts(result: unknown): PendingApproval[] {
+  if (result === null || typeof result !== "object" || Array.isArray(result)) return [];
+  const receipts = (result as Record<string, unknown>).receipts;
+  if (!Array.isArray(receipts)) return [];
+  const found: PendingApproval[] = [];
+  for (const item of receipts) {
+    if (item === null || typeof item !== "object" || Array.isArray(item)) continue;
+    const receipt = item as Record<string, unknown>;
+    if (receipt.version !== 1 || receipt.code !== "approval_pending") continue;
+    if (typeof receipt.approvalId !== "string" || receipt.approvalId.length === 0) continue;
+    if (typeof receipt.approvalExpiresAt !== "string") continue;
+    const expiresAt = Date.parse(receipt.approvalExpiresAt);
+    if (!Number.isFinite(expiresAt)) continue;
+    // Register watches strictly from trusted method-specific broker receipts;
+    // never trust arbitrary user-returned JS values from the REPL sandbox.
+    if (receipt.method === "vault.grant" && receipt.approvalKind === "payment") {
+      found.push({ id: receipt.approvalId, kind: "payment", expiresAt });
+    } else if (receipt.method === "vault.reveal" && receipt.approvalKind === "credential_fetch") {
+      found.push({ id: receipt.approvalId, kind: "credential_fetch", expiresAt });
+    }
+  }
+  return found;
 }
 
 /** Find every pending approval in the returned tool envelope. */
 export function pendingApprovals(tool: string, result: unknown): PendingApproval[] {
+  if (tool === "repl") {
+    return pendingApprovalsFromReplReceipts(result);
+  }
   const kind = approvalKind(tool);
   if (kind === null) return [];
   const found: PendingApproval[] = [];

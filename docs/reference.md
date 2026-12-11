@@ -31,18 +31,30 @@ state with `page.observe()` and `page.screenshot()`, then uses `page.click()`,
 the purchase. A spinner is evidence; the operator does not translate it into a
 payment stage.
 
-When card fields are ready, call `list_payment_cards` (or `vault.cards()` inside
-`repl`) and then `vault.pay(...)` with the purchase terms, the selected
-`cardRef`, and the observed field targets to fill. `vault.pay` uses the
-existing single Vouchflow passkey approval for that purchase, verifies the
-signed release, and opens the card only inside the privileged broker. A pending
-approval is resumed with the returned `approvalId`; retries may supply updated
-field targets under that same still-valid approval. The primitive fills only
-the named card fields and returns per-field fill results alongside non-secret
-metadata (`expMonth`, `expYear`, `name`, `last4`, and any stored billing) so
-the agent fills non-secret fields with `page.type()` / `page.select()`. It
-never searches for a provider, chooses a saved-card UI, rereads the total,
-submits, clears fields, or diagnoses the checkout.
+When card fields and the final checkout submit control are ready:
+
+1. List saved cards with `list_payment_cards` (or `vault.cards()` inside `repl`)
+   to pick the `cardId` / `card_ref`.
+2. Request a Vouchflow payment approval via `vault.grant({ kind: "payment", ... })`
+   (or `session.vaultGrant(...)`), binding the page handle, origin, card, and
+   purchase terms. If approval has not been granted yet, `vault.grant` returns
+   `status: "approval_pending"` with an `approvalId` and `approvalUrl` (and the
+   server watches the decision to emit `notifications/approval_decided`). After
+   the cardholder signs with their passkey, resume by calling `vault.grant`
+   again with that `approvalId`; the broker records the approved, page-bound
+   grant in its durable ceremony WAL.
+3. Call `vault.pay({ approvalId, submitIntentId, cardId, ..., fields: { panTarget, cvvTarget, expMonthTarget?, expYearTarget?, holderTarget?, submitTarget } })`
+   (or `session.vaultPay(...)`). `vault.pay` requires the WAL-recorded approval
+   from `vault.grant`, registers the released PAN/CVV in the session output
+   mask, fills the named card fields inside the privileged broker, consumes the
+   approval atomically with `submitIntentId` to prevent duplicate charges, and
+   dispatches the bound `submitTarget`. Do not click Place Order separately.
+
+After `vault.pay` dispatches submit, keep observing the live page with
+`page.observe()` and `page.screenshot()` for merchant confirmation, validation
+errors, or a 3-D Secure challenge. `vault.pay` never searches for a provider,
+chooses a saved-card UI, rereads the total, clears fields, or diagnoses the
+checkout outcome.
 
 Hosted-field providers can render decoy autofill or focus-helper inputs beside
 the actual field (notably Braintree and Stripe). Choose the ref for the visible
@@ -67,10 +79,11 @@ attribute/subtree reads, network headers and bodies, errors, console evidence,
 and screenshots replace or cover complete values and ordinary PAN prefixes of
 at least eight digits. Merchant last4, brand, name, expiry, billing address,
 amounts, currency/DCC, HTTP errors, API keys, and 3-D Secure controls remain
-visible. The agent re-observes partial fills, retries targets if needed, selects
-currency, clicks place order, and follows 3-D Secure from the same generic
-evidence stream. There is no operator-owned submit or payment-outcome state
-machine.
+visible. The agent fills non-card checkout fields, selects currency/shipping, obtains
+the payment approval via `vault.grant`, invokes `vault.pay` with the card
+fields and bound `submitTarget`, and follows post-submit confirmation or 3-D
+Secure from the same generic observation stream. There is no operator-owned
+payment-outcome state machine.
 
 This is a narrow ordinary-checkout boundary, not hostile-page information-flow
 containment. It is designed for ordinary forms and reachable hosted fields;
@@ -317,14 +330,16 @@ environment to opt into the diagnostics profile.
   | `operate_share` / `operate_dialog` | `await page.share()` / `stopShare()` | `await session.share()` / `stopShare()` / `dialogs()` / `answerDialog()` |
   | `operate_login` / `operate_read_inbox` | `await vault.login(...)` / `await vault.otp(...)` | `await session.vaultLogin(...)` / `await session.vaultOtp(...)` |
   | `operate_extract` / `operate_drive` + `./signup` | `await vault.capture(...)` | `openSession({ captureDestination: { kind: "caller_sink", sink } })` + `await session.vaultCaptureFromPage(...)` |
-  | `inject_card` | `await vault.pay(...)` | `await session.vaultPay(...)` |
+  | `inject_card` | `await vault.grant({ kind: "payment", ... })` (resume with `approvalId`) → `await vault.pay({ approvalId, submitIntentId, fields: { ..., submitTarget } })` | `await session.vaultGrant(...)` → `await session.vaultPay(...)` |
 
 - `list_payment_cards` returns saved-card labels and opaque references (`card_ref`),
   and `edit_payment_card` updates non-secret card metadata with passkey approval.
-  Inside `repl` or `@trusty-squire/mcp/client`, pass the selected reference and
-  observed field targets to `vault.pay(...)` / `session.vaultPay(...)` to create
-  or resume the single purchase approval and fill only the named card fields; it
-  never returns PAN/CVV or submits.
+  Inside `repl` or `@trusty-squire/mcp/client`, request and resume the single
+  Vouchflow payment approval via `vault.grant` / `session.vaultGrant`, then pass
+  the approved `approvalId`, `submitIntentId`, card reference, card field
+  targets, and bound `submitTarget` to `vault.pay` / `session.vaultPay`. It
+  fills the named card fields, dispatches the bound submit action, and never
+  returns plaintext PAN/CVV.
 - `list_credentials` and `use_credential` find saved credentials and make authenticated API calls without returning raw values.
   Before provisioning, call `list_credentials` with
   `{"service":["exa","groq","cartesia"],"fields":"summary"}` to check for

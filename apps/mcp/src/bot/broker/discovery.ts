@@ -412,7 +412,7 @@ async function maybeStartOnDemandBroker(
   if (options.signal !== undefined) startOptions.signal = options.signal;
   await ensureOnDemandBroker(
     profileDir,
-    { wire: brokerSocketPath(profileDir), mcp: sharedMcpSocketPath(homedir(), profileDir) },
+    { wire: brokerSocketPath(profileDir), mcp: sharedMcpSocketPath(undefined, profileDir) },
     startOptions,
   );
 }

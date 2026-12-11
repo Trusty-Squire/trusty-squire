@@ -174,7 +174,12 @@ export interface VaultRevealParams {
 }
 
 export type VaultRevealResult =
-  | { readonly status: "approval_pending"; readonly approvalId: string; readonly approvalUrl: string }
+  | {
+      readonly status: "approval_pending";
+      readonly approvalId: string;
+      readonly approvalUrl: string;
+      readonly expiresAt?: string;
+    }
   | { readonly status: "revealed"; readonly value: string }
   | { readonly status: "denied"; readonly code?: string; readonly message?: string };
 

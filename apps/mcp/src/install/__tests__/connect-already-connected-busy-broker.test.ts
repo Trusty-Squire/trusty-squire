@@ -32,6 +32,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { captureMachineChannel } from "../../__tests__/machine-channel.js";
 import { connect } from "../cli.js";
 import { listenBroker } from "../../bot/broker/transport.js";
+import { googleSessionFromFeed } from "../../bot/google-login.js";
 import {
   acquireProfileOperationGuard,
   profilePathIdentity,
@@ -121,9 +122,11 @@ async function listenIdentityBroker(
     call: async (_principal, method, params) => {
       calls.push({ method, params });
       if (method === "ceremony" && params.action === "probe_google") {
-        return feed === null
-          ? { status: null, final_url: null, body_text: null }
-          : { status: feed.status, final_url: GMAIL_FEED_URL, body_text: feed.body };
+        if (feed === null) return { state: "unknown" };
+        const live = googleSessionFromFeed(feed.status, feed.body);
+        return {
+          state: live === true ? "signed_in" : live === false ? "signed_out" : "unknown",
+        };
       }
       if (method === "open")
         return { sessionId: "probe-session", observation: { url: signInPage } };
@@ -135,7 +138,6 @@ async function listenIdentityBroker(
   return calls;
 }
 
-const GMAIL_FEED_URL = "https://mail.google.com/mail/u/0/feed/atom";
 function gmailFeedFor(email: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Gmail - Inbox for ${email}</title></feed>`;
 }

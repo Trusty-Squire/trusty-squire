@@ -162,9 +162,9 @@ export async function probeGoogleSessionInBroker(profileDir: string): Promise<bo
       action: "probe_google",
     })) as CeremonyGoogleProbeResult | null;
     if (fetched === null || typeof fetched !== "object") return null;
-    const status = typeof fetched.status === "number" ? fetched.status : null;
-    const body = typeof fetched.body_text === "string" ? fetched.body_text : null;
-    return googleSessionFromFeed(status, body);
+    if (fetched.state === "signed_in") return true;
+    if (fetched.state === "signed_out") return false;
+    return null;
   } catch {
     return null;
   } finally {

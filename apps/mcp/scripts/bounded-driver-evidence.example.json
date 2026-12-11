@@ -44,7 +44,7 @@
         "id": "create-and-capture",
         "tool": "repl",
         "arguments": {
-          "code": "await page.click({ kind: 'selector', selector: 'observed-final-create-selector' }); const info = await page.handle(); return await vault.captureFromPage({ contextId: info.handle.contextId, pageId: info.handle.pageId, docGen: info.handle.docGen, expectedOrigin: info.origin, target: { kind: 'selector', selector: 'observed-new-key-output-selector' }, name: '$RUN_LABEL', kind: 'api_key', operationId: '$RUN_LABEL' });"
+          "code": "await page.click({ kind: 'selector', selector: 'observed-final-create-selector' }); const info = await page.handle(); const obs = await page.observe({ mode: 'ax' }); const keyEl = obs.elements.find((e) => e.role === 'textbox' && /observed-new-key-output-name/i.test(e.labelText ?? e.ariaLabel ?? e.name ?? '')); if (!keyEl?.ref) throw new Error('missing observed key ref'); return await vault.captureFromPage({ contextId: info.contextId, pageId: info.pageId, docGen: info.docGen, expectedOrigin: info.origin, target: { kind: 'ref', ref: keyEl.ref }, name: '$RUN_LABEL', kind: 'api_key', operationId: '$RUN_LABEL' });"
         }
       },
       {

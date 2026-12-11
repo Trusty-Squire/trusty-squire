@@ -8,7 +8,20 @@ import { afterEach, expect, it, vi } from "vitest";
 import type { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import type { ApiClient } from "../api-client.js";
 import { OperatorBroker } from "../bot/broker/operator.js";
+import { BrokerAuthority } from "../bot/broker/authority.js";
+import { CeremonyJournal } from "../bot/broker/ceremony-journal.js";
 import { listenSharedMcp } from "../bot/broker/mcp-socket.js";
+import {
+  asDocumentGeneration,
+  asOpaqueContextId,
+  asOpaquePageId,
+} from "../bot/driver/types.js";
+import {
+  ReplBrokerBridge,
+  type ReplDriverBackend,
+  type ReplVaultProvider,
+} from "../bot/repl/broker-bridge.js";
+import { ReplToolRuntime } from "../tools/repl.js";
 import type { SessionGuard } from "../session-guard.js";
 import type { SessionData } from "../session.js";
 import { ApprovalDecidedNotifier, pendingApprovals } from "../approval-decided-notifier.js";
@@ -30,11 +43,10 @@ afterEach(async () => {
   cleanup.length = 0;
 });
 
-it("recognizes every pending approval result shape, including a drive handoff", () => {
+it("recognizes every pending approval result shape and reads REPL watches strictly from trusted broker receipts", () => {
   const expires_at = new Date(Date.now() + 60_000).toISOString();
   const pending = { status: "approval_pending", approval_id: "approval_1", expires_at };
   for (const [tool, kind] of [
-    ["repl", "payment"],
     ["fetch_credential", "credential_fetch"],
     ["edit_credential", "credential_mutation"],
     ["delete_credential", "credential_mutation"],
@@ -48,12 +60,58 @@ it("recognizes every pending approval result shape, including a drive handoff", 
       },
     ]);
   }
+  // Untrusted REPL return values without a trusted broker receipt must NEVER register watches.
   expect(
     pendingApprovals("repl", {
-      status: "pending_approval",
-      payment: pending,
+      ok: true,
+      value: pending,
+      receipts: [],
+      output: "",
+      outputTruncated: false,
+      closed: false,
     }),
-  ).toEqual([{ id: "approval_1", kind: "payment", expiresAt: Date.parse(expires_at) }]);
+  ).toEqual([]);
+  // Trusted broker receipts for vault.grant (payment) and vault.reveal (credential_fetch) register watches.
+  expect(
+    pendingApprovals("repl", {
+      ok: true,
+      value: { approved: false, status: "approval_pending", approvalId: "pay_receipt_1" },
+      receipts: [
+        {
+          version: 1,
+          callId: "c1",
+          method: "vault.grant",
+          status: "ok",
+          code: "approval_pending",
+          approvalId: "pay_receipt_1",
+          approvalKind: "payment",
+          approvalExpiresAt: expires_at,
+          principal: { agentId: "test", clientId: "c1" },
+          startedAt: Date.now(),
+          finishedAt: Date.now(),
+        },
+        {
+          version: 1,
+          callId: "c2",
+          method: "vault.reveal",
+          status: "ok",
+          code: "approval_pending",
+          approvalId: "rev_receipt_1",
+          approvalKind: "credential_fetch",
+          approvalExpiresAt: expires_at,
+          principal: { agentId: "test", clientId: "c1" },
+          startedAt: Date.now(),
+          finishedAt: Date.now(),
+        },
+      ],
+      output: "",
+      outputTruncated: false,
+      closed: false,
+    }),
+  ).toEqual([
+    { id: "pay_receipt_1", kind: "payment", expiresAt: Date.parse(expires_at) },
+    { id: "rev_receipt_1", kind: "credential_fetch", expiresAt: Date.parse(expires_at) },
+  ]);
   expect(
     pendingApprovals("fetch_credential", {
       ...pending,
@@ -62,7 +120,141 @@ it("recognizes every pending approval result shape, including a drive handoff", 
   ).toEqual([]);
 });
 
-it("keeps one non-consuming payment wait outstanding and reissues after a held pending result", async () => {
+it("wires real ReplToolRuntime + ReplBrokerBridge pending vault.grant and vault.reveal results to ApprovalDecidedNotifier", async () => {
+  const expiresAt = new Date(Date.now() + 60_000).toISOString();
+  const authority = new BrokerAuthority();
+  const journal = new CeremonyJournal(":memory:");
+  const principal = { agentId: "notify-test", clientId: "client-1" };
+  const handle = {
+    contextId: asOpaqueContextId("ctx_1"),
+    pageId: asOpaquePageId("page_1"),
+    docGen: asDocumentGeneration(1),
+  };
+  const pageInfo = {
+    handle,
+    url: "https://shop.example.test/checkout",
+    origin: "https://shop.example.test",
+    title: "Checkout",
+  };
+  const driver = {
+    listPages: async () => [pageInfo],
+    currentPage: async () => pageInfo,
+    listFrames: async () => [
+      {
+        frameId: "main",
+        framePath: "main",
+        frameOrigin: "https://shop.example.test",
+        frameUrl: "https://shop.example.test/checkout",
+        frameDocGen: handle.docGen,
+        isMainFrame: true,
+        isCrossOrigin: false,
+      },
+    ],
+  } as unknown as ReplDriverBackend;
+  const vault: ReplVaultProvider = {
+    list: async () => [],
+    cards: async () => [],
+    resolveLoginSecret: async () => null,
+    resolveOtpSecret: async () => ({ status: "unavailable", reason: "none" }),
+    resolveCardSecret: async () => null,
+    requestApproval: async () => ({
+      approved: false,
+      pending: true,
+      approvalId: "pay_real_1",
+      approvalUrl: "https://app.trustysquire.ai/approve/pay_real_1",
+      expiresAt,
+      message: "Payment approval pending",
+    }),
+    reveal: async () => ({
+      status: "approval_pending",
+      approvalId: "rev_real_1",
+      approvalUrl: "https://app.trustysquire.ai/approve/rev_real_1",
+      expiresAt,
+    }),
+  };
+  const sessionId = await authority.open(principal, async () => ({
+    invoke: async () => ({}),
+    close: async () => true,
+    orphan: async () => undefined,
+    targetId: "page_1",
+  }));
+  const bridge = new ReplBrokerBridge({
+    authority,
+    sessionId,
+    principal,
+    driver,
+    vault,
+    journal,
+  });
+  const dispatchRpc = async (
+    req: {
+      sessionId?: string;
+      method: Parameters<ReplBrokerBridge["dispatch"]>[1];
+      params: Record<string, unknown>;
+    },
+    callId: string,
+    signal?: AbortSignal,
+  ) => {
+    const dispatched = await bridge.dispatch(callId, req.method, req.params, signal);
+    return {
+      rpcVersion: 1 as const,
+      ok: dispatched.ok,
+      ...(dispatched.result !== undefined ? { result: dispatched.result } : {}),
+      ...(dispatched.error !== undefined ? { error: dispatched.error } : {}),
+      receipt: dispatched.receipt,
+    };
+  };
+  const runtime = new ReplToolRuntime({
+    assertRpcV1: async () => undefined,
+    openReplSession: async () => ({ sessionId, observation: {} }),
+    rpc: dispatchRpc,
+    createRpcClient: async () =>
+      ({
+        call: async (
+          _wireMethod: string,
+          wireParams: Record<string, unknown>,
+          callId?: string,
+          signal?: AbortSignal,
+        ) =>
+          await dispatchRpc(
+            {
+              sessionId,
+              method: wireParams.method as Parameters<ReplBrokerBridge["dispatch"]>[1],
+              params: wireParams.params as Record<string, unknown>,
+            },
+            callId ?? "rpc-1",
+            signal,
+          ),
+        release: async () => undefined,
+      }) as never,
+    closeReplSession: async () => ({ closed: true }),
+  });
+  cleanup.push(async () => {
+    await runtime.closeAll();
+    bridge.close("test_cleanup");
+    journal.close();
+  });
+
+  const grantReplResult = await runtime.execute({
+    sessionId,
+    code: `const info = await page.handle();
+    return await vault.grant({
+      kind: "payment",
+      contextId: info.contextId,
+      pageId: info.pageId,
+      docGen: info.docGen,
+      topOrigin: info.origin,
+      recipientFrameOrigin: info.origin,
+    });`,
+  });
+  expect(grantReplResult.ok, JSON.stringify(grantReplResult)).toBe(true);
+  expect(grantReplResult.value).toMatchObject({
+    approved: false,
+    status: "approval_pending",
+    approvalId: "pay_real_1",
+    expiresAt,
+  });
+
   let releaseFirst!: (value: { status: string }) => void;
   const first = new Promise<{ status: string }>((resolve) => {
     releaseFirst = resolve;
@@ -71,20 +263,21 @@ it("keeps one non-consuming payment wait outstanding and reissues after a held p
     .fn()
     .mockImplementationOnce(async () => await first)
     .mockResolvedValueOnce({ status: "approved" });
+  const getCredentialFetchApprovalStatus = vi.fn().mockResolvedValueOnce({ status: "denied" });
   const notification = vi.fn(async (_message: unknown) => {});
   const notifier = new ApprovalDecidedNotifier({ notification } as unknown as Server);
+  cleanup.push(async () => {
+    notifier.close();
+  });
+
   notifier.watch(
     "repl",
-    {
-      status: "approval_pending",
-      approval_id: "pay_1",
-      expires_at: new Date(Date.now() + 60_000).toISOString(),
-    },
-    { getPaymentApproval } as unknown as ApiClient,
+    grantReplResult,
+    { getPaymentApproval, getCredentialFetchApprovalStatus } as unknown as ApiClient,
   );
   await vi.waitFor(() => expect(getPaymentApproval).toHaveBeenCalledTimes(1));
   expect(getPaymentApproval.mock.calls[0]?.slice(0, 3)).toEqual([
-    "pay_1",
+    "pay_real_1",
     "wait-decision-peek",
     15_000,
   ]);
@@ -95,9 +288,25 @@ it("keeps one non-consuming payment wait outstanding and reissues after a held p
   await vi.waitFor(() => expect(notification).toHaveBeenCalledTimes(1));
   expect(notification.mock.calls[0]?.[0]).toMatchObject({
     method: "notifications/approval_decided",
-    params: { approval_id: "pay_1", status: "approved" },
+    params: { approval_id: "pay_real_1", status: "approved" },
   });
-  notifier.close();
+
+  const revealReplResult = await runtime.execute({
+    sessionId,
+    code: `return await vault.reveal({ ref: "vault://svc/key", reason: "export to .env" });`,
+  });
+  expect(revealReplResult.ok).toBe(true);
+  notifier.watch(
+    "repl",
+    revealReplResult,
+    { getPaymentApproval, getCredentialFetchApprovalStatus } as unknown as ApiClient,
+  );
+  await vi.waitFor(() => expect(getCredentialFetchApprovalStatus).toHaveBeenCalledTimes(1));
+  await vi.waitFor(() => expect(notification).toHaveBeenCalledTimes(2));
+  expect(notification.mock.calls[1]?.[0]).toMatchObject({
+    method: "notifications/approval_decided",
+    params: { approval_id: "rev_real_1", status: "denied" },
+  });
 });
 
 async function relay(root: string, identity: string) {
