@@ -364,15 +364,19 @@ export default function Page() {
           <pre className={styles.codeBlock}>
             <code>
               <span className={styles.codeDim}>
-                {"// Point at any local or remote Chrome — one page + vault runtime"}
+                {"// Call an API with a vaulted key — Squire injects it; your app never sees it"}
               </span>
               {"\n"}
-              {'import { createSquire } from "@trusty-squire/sdk";\n\n'}
-              {'const squire = await createSquire({ profile: "work" });\n'}
-              {'await squire.vault.login({ service: "shopify" });\n'}
-              {
-                'await squire.vault.fetch({ service: "shopify", url: "https://api.shopify.com/v1/shop" });'
-              }
+              {'import { Squire } from "@trusty-squire/sdk";\n\n'}
+              {'const squire = new Squire({ token: userSquireToken, agentName: "My App" });\n'}
+              {"await squire.credentials.use({\n"}
+              {'  service: "shopify",\n'}
+              {"  http: {\n"}
+              {'    method: "GET",\n'}
+              {'    url: "https://api.shopify.com/v1/shop",\n'}
+              {'    headers: { authorization: "Bearer ${SECRET}" },\n'}
+              {"  },\n"}
+              {"});"}
             </code>
           </pre>
         </section>
@@ -459,7 +463,7 @@ export default function Page() {
                 the model for every click and form field.
               </p>
               <ul className={styles.pillarFacts}>
-                <li>Pruned AX-first observe cuts payload by 98%</li>
+                <li>Pruned AX-first observe cuts payload by 99%</li>
                 <li>
                   Direct <code className={styles.inlineCode}>backendNodeId</code> targeting
                   (pierces closed shadow DOM)
@@ -486,7 +490,7 @@ export default function Page() {
             <div className={styles.benchHead}>
               <span className={styles.benchTitle}>Measured on local stock Chrome</span>
               <span className={styles.benchNote}>
-                610-node checkout fixture · 20-run median · Linux headless-new
+                797-node checkout fixture · 20-run median · Chrome 148 Linux headless-new
               </span>
             </div>
             <div className={styles.benchTableWrap}>
@@ -495,27 +499,27 @@ export default function Page() {
                   <tr>
                     <th>Operation</th>
                     <th className={styles.num}>Legacy full capture</th>
-                    <th className={styles.num}>Squire REPL + raw CDP</th>
+                    <th className={styles.num}>Squire raw-CDP AX observe</th>
                     <th className={styles.num}>Delta</th>
                   </tr>
                 </thead>
                 <tbody>
                   <tr>
                     <td>Observe latency (median)</td>
-                    <td className={styles.num}>48.9 ms</td>
-                    <td className={`${styles.num} ${styles.valStrong}`}>28.0 ms</td>
-                    <td className={`${styles.num} ${styles.valStrong}`}>1.8× faster</td>
+                    <td className={styles.num}>25.9 ms</td>
+                    <td className={`${styles.num} ${styles.valStrong}`}>16.0 ms</td>
+                    <td className={`${styles.num} ${styles.valStrong}`}>1.6× faster</td>
                   </tr>
                   <tr>
                     <td>Observe payload size</td>
-                    <td className={styles.num}>1,130.0 KB</td>
-                    <td className={`${styles.num} ${styles.valStrong}`}>17.8 KB</td>
-                    <td className={`${styles.num} ${styles.valStrong}`}>98% smaller</td>
+                    <td className={styles.num}>703.5 KB</td>
+                    <td className={`${styles.num} ${styles.valStrong}`}>5.7 KB</td>
+                    <td className={`${styles.num} ${styles.valStrong}`}>99% smaller</td>
                   </tr>
                   <tr>
-                    <td>2-field form batch (1 REPL turn)</td>
+                    <td>2-field form batch (1 local turn)</td>
                     <td className={styles.num}>2 tool round-trips</td>
-                    <td className={`${styles.num} ${styles.valStrong}`}>2.4 ms local</td>
+                    <td className={`${styles.num} ${styles.valStrong}`}>1.9 ms local</td>
                     <td className={`${styles.num} ${styles.valStrong}`}>1 turn</td>
                   </tr>
                   <tr>

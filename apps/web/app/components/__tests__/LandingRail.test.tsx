@@ -152,7 +152,7 @@ describe("LandingCopyButton", () => {
     expect(btn.textContent).not.toContain("Copied");
   });
 
-  it("handles clipboard rejection silently without throwing", async () => {
+  it("returns silently without showing Copied when clipboard access is denied", async () => {
     const writeText = vi.fn().mockRejectedValue(new Error("Permission denied"));
     Object.defineProperty(navigator, "clipboard", {
       writable: true,
@@ -169,6 +169,6 @@ describe("LandingCopyButton", () => {
     });
 
     expect(writeText).toHaveBeenCalledTimes(1);
-    expect(btn.textContent).toContain("Copied");
+    expect(btn.textContent).not.toContain("Copied");
   });
 });

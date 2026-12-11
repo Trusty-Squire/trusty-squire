@@ -27,7 +27,8 @@ export function LandingCopyButton({
     try {
       await navigator.clipboard.writeText(INSTALL_CMD);
     } catch {
-      // Clipboard may be denied in non-HTTPS or restricted contexts; ignore silently.
+      // Clipboard may be denied in non-HTTPS or restricted contexts; fail silently without false confirmation.
+      return;
     }
     setCopied(true);
     if (timerRef.current !== null) {
