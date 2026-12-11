@@ -83,19 +83,23 @@ export interface MacOsMessagesOtpMatch {
   /** Message received timestamp normalized to Unix epoch ms. */
   readonly receivedAtMs: number;
   /**
-   * Permanently finalize consumption of this reserved OTP right before
-   * dispatching keystrokes to the validated recipient field.
+   * Record that delivery (`driver.type`) is starting so a broker crash during
+   * or after typing is treated as consumed on startup rather than replayed.
+   */
+  readonly markDelivering: () => void;
+  /**
+   * Permanently finalize consumption of this OTP after `driver.type` succeeds.
    */
   readonly commit: () => void;
   /**
-   * Release the atomic reservation ONLY after a confirmed pre-injection failure
-   * (e.g. mid-poll frame replacement or cancellation before typing) so a valid
-   * retry can still use the code. No-op once `commit()` has been called.
+   * Release an uncommitted reservation after a caught pre-injection or fill
+   * failure so a valid retry can still use the code. No-op once `commit()` has
+   * been called.
    */
   readonly release: () => void;
 }
 
-export type OtpLedgerEntryStatus = "reserved" | "consumed";
+export type OtpLedgerEntryStatus = "reserved" | "delivering" | "consumed";
 
 export interface OtpConsumptionRecord {
   readonly messageRowId: number;
@@ -122,14 +126,21 @@ export interface OtpConsumptionLedger {
   /**
    * Atomically reserve `(messageRowId, sha256(code))` for an in-flight
    * injection so concurrent callers cannot reuse it. Returns `false` if already
-   * reserved or consumed.
+   * reserved, delivering, or consumed.
    */
   reserve(entry: OtpLedgerClaimInput): boolean;
-  /** Permanently transition a reserved `(messageRowId, sha256(code))` entry to consumed. */
+  /**
+   * Transition a `reserved` `(messageRowId, sha256(code))` entry to
+   * `delivering` immediately before typing. If the broker crashes in this
+   * state, startup recovery promotes it to `consumed` so it cannot be replayed.
+   */
+  markDelivering(messageRowId: number, code: string): void;
+  /** Permanently transition a `reserved` or `delivering` entry to `consumed`. */
   commit(messageRowId: number, code: string): void;
   /**
-   * Release a reserved `(messageRowId, sha256(code))` entry after a confirmed
-   * pre-injection failure. Never removes an already-committed `consumed` entry.
+   * Release an uncommitted `reserved` or `delivering` entry after a caught
+   * failure in the live process. Never removes an already-committed `consumed`
+   * entry.
    */
   release(messageRowId: number, code: string): void;
   /**

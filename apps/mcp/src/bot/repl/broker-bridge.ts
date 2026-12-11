@@ -123,6 +123,7 @@ export interface VaultOtpSecret {
   readonly messageId?: string;
   readonly senderLabel?: string;
   readonly receivedAtMs?: number;
+  readonly markDelivering?: () => void;
   readonly commit?: () => void;
   readonly release?: () => void;
 }
@@ -2392,15 +2393,18 @@ export class ReplBrokerBridge {
               }
               this.authority.ceremonyGate.registerSecretMarker(otp.code);
 
-              // Revalidate live recipient after polling and type while holding the
-              // atomic reservation. Commit consumption ONLY after `driver.type`
-              // succeeds; any frame swap or failed fill releases the reservation so
-              // a good code is never burned while concurrent reuse stays blocked.
+              // Revalidate live recipient after polling, record durable `delivering`
+              // state immediately before typing (so a broker crash during/after
+              // delivery is treated as consumed on startup), and commit after
+              // `driver.type` completes. Any caught frame swap or failed fill
+              // releases the reservation so a good code is never stranded while
+              // concurrent reuse stays blocked.
               try {
                 this.assertNotFenced(callSignal);
                 const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
                 this.assertNotFenced(callSignal);
                 const pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
+                otp.markDelivering?.();
                 await this.driver.type(pinnedOtpTarget, otp.code, true, handle);
               } catch (fillErr) {
                 otp.release?.();

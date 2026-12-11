@@ -514,6 +514,7 @@ function createBrokerApiVaultProvider(
             messageId: match.messageId,
             senderLabel: match.senderLabel,
             receivedAtMs: match.receivedAtMs,
+            markDelivering: match.markDelivering,
             commit: match.commit,
             release: match.release,
           };

@@ -107,11 +107,23 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
     return this.claim(entry, "reserved");
   }
 
-  commit(messageRowId: number, code: string): void {
+  markDelivering(messageRowId: number, code: string): void {
     const codeHash = hashOtpCode(code);
     const key = ledgerKey(messageRowId, codeHash);
     const existing = this.entries.get(key);
     if (existing !== undefined && existing.status === "reserved") {
+      this.entries.set(key, { ...existing, status: "delivering" });
+    }
+  }
+
+  commit(messageRowId: number, code: string): void {
+    const codeHash = hashOtpCode(code);
+    const key = ledgerKey(messageRowId, codeHash);
+    const existing = this.entries.get(key);
+    if (
+      existing !== undefined &&
+      (existing.status === "reserved" || existing.status === "delivering")
+    ) {
       this.entries.set(key, { ...existing, status: "consumed" });
     }
   }
@@ -120,7 +132,10 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
     const codeHash = hashOtpCode(code);
     const key = ledgerKey(messageRowId, codeHash);
     const existing = this.entries.get(key);
-    if (existing !== undefined && existing.status === "reserved") {
+    if (
+      existing !== undefined &&
+      (existing.status === "reserved" || existing.status === "delivering")
+    ) {
       this.entries.delete(key);
     }
   }
@@ -134,25 +149,43 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
   }
 }
 
+function isPidAlive(pid: number): boolean {
+  if (!Number.isInteger(pid) || pid <= 0) return false;
+  try {
+    process.kill(pid, 0);
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    return code === "EPERM";
+  }
+}
+
 /**
  * Durable SQLite-backed single-use OTP consumption ledger keyed by
  * `(message_row_id, code_hash)` so consumed SMS codes cannot be replayed
- * across broker restarts. Supports atomic `reserve` -> `commit` / `release`
- * and stores ONLY `sha256(code)` — never plaintext digits.
+ * across broker restarts. Supports atomic `reserve` -> `markDelivering` ->
+ * `commit` / `release` with PID-aware startup recovery, and stores ONLY
+ * `sha256(code)` — never plaintext digits.
  */
 export class SqliteOtpLedger implements OtpConsumptionLedger {
   private readonly db: Database.Database;
+  private readonly ownerPid: number;
   private readonly checkStmt: Database.Statement<[number, string], { found: number }>;
   private readonly insertStmt: Database.Statement<
-    [number, string, string, string | null, string | null, string, number]
+    [number, string, string, number, string | null, string | null, string, number]
   >;
+  private readonly deliveringStmt: Database.Statement<[number, string]>;
   private readonly commitStmt: Database.Statement<[number, string]>;
   private readonly releaseStmt: Database.Statement<[number, string]>;
 
   constructor(
     ledgerPath: string,
-    options?: { readonly recoverStaleReservations?: boolean },
+    options?: {
+      readonly recoverStaleReservations?: boolean;
+      readonly ownerPid?: number;
+    },
   ) {
+    this.ownerPid = options?.ownerPid ?? process.pid;
     if (ledgerPath !== ":memory:") {
       mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
     }
@@ -166,6 +199,7 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
         message_row_id INTEGER NOT NULL,
         code_hash TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'consumed',
+        owner_pid INTEGER,
         account_id TEXT,
         service TEXT,
         origin TEXT NOT NULL,
@@ -181,25 +215,66 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
         "ALTER TABLE otp_consumed_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'consumed'",
       );
     }
-    // Release any uncommitted reservations stranded by a prior crashed broker
-    // process at startup so good codes that never completed fill are not lost,
-    // while permanently retaining all committed `consumed` entries.
+    if (!columns.some((col) => col.name === "owner_pid")) {
+      this.db.exec("ALTER TABLE otp_consumed_ledger ADD COLUMN owner_pid INTEGER");
+    }
+    // PID-aware startup recovery:
+    // - Leave entries owned by another live broker process untouched.
+    // - Promote dead `delivering` entries to `consumed` so a crash during or
+    //   after `driver.type` can never replay a delivered code.
+    // - Delete dead `reserved` entries that never started typing so an
+    //   undelivered code is never stranded by a crash.
     if (options?.recoverStaleReservations !== false) {
-      this.db.exec("DELETE FROM otp_consumed_ledger WHERE status = 'reserved'");
+      const recoverTx = this.db.transaction(() => {
+        const pending = this.db
+          .prepare(
+            "SELECT message_row_id, code_hash, status, owner_pid FROM otp_consumed_ledger WHERE status IN ('reserved', 'delivering')",
+          )
+          .all() as Array<{
+          message_row_id: number;
+          code_hash: string;
+          status: string;
+          owner_pid: number | null;
+        }>;
+        const promoteStmt = this.db.prepare(
+          "UPDATE otp_consumed_ledger SET status = 'consumed' WHERE message_row_id = ? AND code_hash = ? AND status = 'delivering'",
+        );
+        const deleteStmt = this.db.prepare(
+          "DELETE FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
+        );
+        for (const row of pending) {
+          if (
+            row.owner_pid !== null &&
+            row.owner_pid !== this.ownerPid &&
+            isPidAlive(row.owner_pid)
+          ) {
+            continue;
+          }
+          if (row.status === "delivering") {
+            promoteStmt.run(row.message_row_id, row.code_hash);
+          } else if (row.status === "reserved") {
+            deleteStmt.run(row.message_row_id, row.code_hash);
+          }
+        }
+      });
+      recoverTx();
     }
     this.checkStmt = this.db.prepare(
       "SELECT 1 AS found FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? LIMIT 1",
     );
     this.insertStmt = this.db.prepare(
       `INSERT OR IGNORE INTO otp_consumed_ledger
-        (message_row_id, code_hash, status, account_id, service, origin, consumed_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?)`,
+        (message_row_id, code_hash, status, owner_pid, account_id, service, origin, consumed_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    );
+    this.deliveringStmt = this.db.prepare(
+      "UPDATE otp_consumed_ledger SET status = 'delivering' WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
     );
     this.commitStmt = this.db.prepare(
-      "UPDATE otp_consumed_ledger SET status = 'consumed' WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
+      "UPDATE otp_consumed_ledger SET status = 'consumed' WHERE message_row_id = ? AND code_hash = ? AND status IN ('reserved', 'delivering')",
     );
     this.releaseStmt = this.db.prepare(
-      "DELETE FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
+      "DELETE FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? AND status IN ('reserved', 'delivering')",
     );
   }
 
@@ -219,6 +294,7 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
       entry.messageRowId,
       codeHash,
       status,
+      this.ownerPid,
       entry.accountId ?? null,
       entry.service ?? null,
       entry.origin,
@@ -229,6 +305,11 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
 
   reserve(entry: OtpLedgerClaimInput): boolean {
     return this.claim(entry, "reserved");
+  }
+
+  markDelivering(messageRowId: number, code: string): void {
+    const codeHash = hashOtpCode(code);
+    this.deliveringStmt.run(messageRowId, codeHash);
   }
 
   commit(messageRowId: number, code: string): void {

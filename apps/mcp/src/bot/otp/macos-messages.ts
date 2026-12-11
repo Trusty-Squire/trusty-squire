@@ -577,6 +577,9 @@ export class MacOsMessagesOtpHelper {
             messageRowId: rowId,
             senderLabel: sanitizeSenderLabel(chosen.row, forbidden),
             receivedAtMs: chosen.receivedAtMs,
+            markDelivering: () => {
+              this.ledger.markDelivering(rowId, code);
+            },
             commit: () => {
               this.ledger.commit(rowId, code);
             },

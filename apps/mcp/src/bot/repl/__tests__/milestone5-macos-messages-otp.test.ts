@@ -1209,28 +1209,140 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
 
     // Broker #2 restarts against the same `ceremonyJournalPath`:
     // 1. Committed `secretCode` MUST NOT replay!
-    // 2. An uncommitted reservation stranded by a simulated broker crash IS
-    //    automatically released at startup so the good code is not lost!
-    const crashCode = "602214";
-    const crashRowId = fixture.insertMessage({
+    // 2. A `delivering` row left by a crash AFTER `driver.type` delivered the
+    //    code (before `commit()`) MUST be promoted to `consumed` so it cannot
+    //    be delivered a second time!
+    // 3. A `reserved` row owned by another LIVE broker PID sharing the ledger
+    //    MUST be left untouched!
+    // 4. An undelivered `reserved` row from a crashed broker IS released at
+    //    startup so the good code is not stranded!
+    const crashUndeliveredCode = "602214";
+    const crashUndeliveredRowId = fixture.insertMessage({
       sender: "Acme Cloud",
       displayName: "Acme Cloud",
-      text: `Your Acme Cloud verification code is ${crashCode}`,
+      text: `Your Acme Cloud verification code is ${crashUndeliveredCode}`,
       receivedAtMs: challengeStart + 500,
     });
+    const crashAfterDeliveryCode = "719403";
+    const crashAfterDeliveryRowId = fixture.insertMessage({
+      sender: "Acme Cloud",
+      displayName: "Acme Cloud",
+      text: `Your Acme Cloud verification code is ${crashAfterDeliveryCode}`,
+      receivedAtMs: challengeStart + 600,
+    });
+    const livePeerCode = "830512";
+    const livePeerRowId = fixture.insertMessage({
+      sender: "Acme Cloud",
+      displayName: "Acme Cloud",
+      text: `Your Acme Cloud verification code is ${livePeerCode}`,
+      receivedAtMs: challengeStart + 700,
+    });
+
     const ledgerPath = join(fixture.dir, "otp-ledger.wal.sqlite");
     const preCrashLedger = new SqliteOtpLedger(ledgerPath, { recoverStaleReservations: false });
+    // Undelivered crash: reserved, never reached `markDelivering` / `driver.type`.
     expect(
       preCrashLedger.reserve({
-        messageRowId: crashRowId,
-        code: crashCode,
+        messageRowId: crashUndeliveredRowId,
+        code: crashUndeliveredCode,
         accountId: "acc_restart",
         service: "Acme Cloud",
         origin: LOGIN_ORIGIN,
       }),
     ).toBe(true);
-    // Simulate crash without calling commit() or release().
+    // Crash after delivery: reserved -> markDelivering (recorded before driver.type),
+    // crashed before `commit()`.
+    expect(
+      preCrashLedger.reserve({
+        messageRowId: crashAfterDeliveryRowId,
+        code: crashAfterDeliveryCode,
+        accountId: "acc_restart",
+        service: "Acme Cloud",
+        origin: LOGIN_ORIGIN,
+      }),
+    ).toBe(true);
+    preCrashLedger.markDelivering(crashAfterDeliveryRowId, crashAfterDeliveryCode);
     preCrashLedger.close();
+
+    // Live peer broker (distinct alive PID `process.ppid`) holding an active reservation.
+    const livePeerPid = process.ppid > 0 && process.ppid !== process.pid ? process.ppid : process.pid;
+    const livePeerLedger = new SqliteOtpLedger(ledgerPath, {
+      recoverStaleReservations: false,
+      ownerPid: livePeerPid,
+    });
+    expect(
+      livePeerLedger.reserve({
+        messageRowId: livePeerRowId,
+        code: livePeerCode,
+        accountId: "acc_restart",
+        service: "Acme Cloud",
+        origin: LOGIN_ORIGIN,
+      }),
+    ).toBe(true);
+    cleanupFns.push(() => livePeerLedger.close());
+
+    // Also verify `broker-bridge.ts` calls `markDelivering` BEFORE `driver.type` executes!
+    let statusDuringType: string | undefined;
+    const verifyDeliveringFixture = createMacOsChatDbFixture();
+    cleanupFns.push(() => verifyDeliveringFixture.close());
+    const verifyDeliveringLedgerPath = join(verifyDeliveringFixture.dir, "delivering-check.sqlite");
+    const deliveringCheckCode = "551927";
+    verifyDeliveringFixture.insertMessage({
+      sender: "Acme Cloud",
+      displayName: "Acme Cloud",
+      text: `Your Acme Cloud verification code is ${deliveringCheckCode}`,
+      receivedAtMs: challengeStart + 50,
+    });
+    const deliveringDriver = new OtpRecordingDriver(LOGIN_ORIGIN);
+    const origDeliveringType = deliveringDriver.type.bind(deliveringDriver);
+    deliveringDriver.type = async (target, text, sealed) => {
+      const Sqlite = loadBetterSqlite3();
+      const inspector = new Sqlite(verifyDeliveringLedgerPath, { readonly: true });
+      try {
+        const row = inspector
+          .prepare("SELECT status FROM otp_consumed_ledger WHERE code_hash = ?")
+          .get(hashOtpCode(deliveringCheckCode)) as { status?: string } | undefined;
+        statusDuringType = row?.status;
+      } finally {
+        inspector.close();
+      }
+      await origDeliveringType(target, text, sealed);
+    };
+    const deliveringBroker = new OperatorBroker({
+      registryBaseUrl: "http://127.0.0.1:0",
+      otpLedgerPath: verifyDeliveringLedgerPath,
+      macosMessagesOtp: {
+        enabled: true,
+        dbPath: verifyDeliveringFixture.dbPath,
+        boundAccountId: "acc_deliv",
+      },
+    });
+    cleanupFns.push(() => deliveringBroker.shutdown());
+    const deliveringSession = await deliveringBroker.openReplSession(PRINCIPAL, {
+      driver: deliveringDriver,
+      accountId: "acc_deliv",
+    });
+    const deliveringRes = await deliveringBroker.rpc(
+      PRINCIPAL,
+      {
+        rpcVersion: 1,
+        sessionId: deliveringSession,
+        method: "vault.otp",
+        params: {
+          contextId: deliveringDriver.contextId,
+          pageId: deliveringDriver.pageId,
+          docGen: deliveringDriver.docGen,
+          topOrigin: LOGIN_ORIGIN,
+          service: "Acme Cloud",
+          challengeStart,
+          timeoutMs: 0,
+          target: { kind: "selector", selector: "#otp" },
+        },
+      },
+      "req_verify_delivering_before_type",
+    );
+    expect(deliveringRes.ok, JSON.stringify(deliveringRes.error)).toBe(true);
+    expect(statusDuringType).toBe("delivering");
 
     const driver2 = new OtpRecordingDriver(LOGIN_ORIGIN);
     const broker2 = new OperatorBroker({
@@ -1248,8 +1360,10 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
       accountId: "acc_restart",
     });
 
-    // Startup recovery released the stranded reservation for `crashCode` while
-    // keeping `secretCode` permanently consumed!
+    // Startup recovery:
+    // - `crashAfterDeliveryCode` (status='delivering') was promoted to `consumed` (NOT replayed!).
+    // - `livePeerCode` (live peer PID reservation) was preserved untouched (NOT stolen!).
+    // - ONLY `crashUndeliveredCode` (dead `reserved` that never typed) was freed and injected!
     const recoveredAfterCrash = await broker2.rpc(
       PRINCIPAL,
       {
@@ -1270,9 +1384,11 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
       "req_broker2_recover_crash",
     );
     expect(recoveredAfterCrash.ok, JSON.stringify(recoveredAfterCrash.error)).toBe(true);
-    expect(driver2.typed).toEqual([{ selector: "#otp", text: crashCode, sealed: true }]);
+    expect(driver2.typed).toEqual([
+      { selector: "#otp", text: crashUndeliveredCode, sealed: true },
+    ]);
 
-    // Now both `secretCode` and `crashCode` are committed -> replay is refused!
+    // Confirm crash-after-delivery code is permanently consumed and NOT replayable!
     const afterRestartRes = await broker2.rpc(
       PRINCIPAL,
       {
@@ -1295,6 +1411,10 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
     expect(afterRestartRes.ok).toBe(false);
     expect(afterRestartRes.error?.code).toBe("no_new_code");
     expect(driver2.typed).toHaveLength(1);
+    if (livePeerPid !== process.pid) {
+      expect(livePeerLedger.isConsumed(livePeerRowId, livePeerCode)).toBe(true);
+    }
+    livePeerLedger.commit(livePeerRowId, livePeerCode);
 
     // Durable SqliteOtpLedger does NOT impose an unrequested 15-minute cap on
     // explicit caller `challengeStart` (a 30-minute-old explicit window is honored).
