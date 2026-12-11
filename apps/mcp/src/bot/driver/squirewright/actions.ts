@@ -2,7 +2,7 @@
 // dispatch engine for Squirewright.
 //
 // Zero Patchright/Playwright imports. Zero `Runtime.enable` / `Console.enable`.
-// All internal JS helpers execute strictly in ephemeral isolated worlds
+// Most internal JS helpers execute in ephemeral isolated worlds
 // (`Page.createIsolatedWorld` + `DOM.resolveNode({ executionContextId })` +
 // `Runtime.releaseObjectGroup`). Supports main documents, same-process iframes,
 // closed shadow roots, and cross-origin OOPIFs via `DOM.scrollIntoViewIfNeeded`
@@ -919,18 +919,73 @@ export async function performReadInputValue(
   return read.value;
 }
 
-/**
- * Click a Copy button while capturing ONLY a document-attributed DOM `"copy"`
- * write performed by that exact document during the click, strictly inside an
- * ephemeral isolated world (`Page.createIsolatedWorld`):
- * - Zero main-world script evaluation or patching (`navigator.clipboard.writeText`
- *   and `document.execCommand` in the page's main world are never touched).
- * - Zero `window` globals exposed to page scripts.
- * - NEVER reads the ambient OS clipboard (`navigator.clipboard.readText` is never called).
- *
- * Returns `null` if the document did not emit a copy write during the click
- * (callers surface `capture_unavailable` and prefer element-backed capture).
- */
+// Resolve the node in the default world so the wrappers are visible to the
+// clicked document. The controller itself is reachable only by its CDP handle.
+const createClipboardWriteCapture = `function() {
+  const target = this;
+  const view = target.ownerDocument.defaultView;
+  const arm = event => { if (event.isTrusted) active = true; };
+  let captured = null;
+  let active = false;
+  const saved = [];
+  const define = Object.defineProperty;
+  function record(text) {
+    if (active && typeof text === "string" && text.length > 0 && text.length <= 8192) {
+      captured = text;
+    }
+  }
+  async function recordItem(item) {
+    try {
+      const blob = await item.getType("text/plain");
+      if (active && blob.size <= 8192 * 4) record(await blob.text());
+    } catch {}
+  }
+  return {
+    install() {
+      const clipboard = view.navigator.clipboard;
+      if (!clipboard) return;
+      target.addEventListener("pointerdown", arm, true);
+      target.addEventListener("click", arm, true);
+      for (const name of ["writeText", "write"]) {
+        const owner = Object.hasOwn(clipboard, name) ? clipboard : view.Clipboard?.prototype;
+        if (!owner) continue;
+        const desc = Object.getOwnPropertyDescriptor(owner, name);
+        if (!desc?.configurable || typeof desc.value !== "function") continue;
+        const original = desc.value;
+        const value = function(...args) {
+          if (active && this === clipboard) {
+            if (name === "writeText") record(args[0]);
+            else if (Array.isArray(args[0])) {
+              try {
+                for (const item of args[0]) void recordItem(item);
+              } catch {}
+            }
+          }
+          return Reflect.apply(original, this, args);
+        };
+        try {
+          define(owner, name, { ...desc, value });
+          saved.push({ owner, name, desc });
+        } catch {}
+      }
+    },
+    read() { return captured; },
+    cleanup() {
+      active = false;
+      captured = null;
+      target.removeEventListener("pointerdown", arm, true);
+      target.removeEventListener("click", arm, true);
+      let restored = true;
+      for (const { owner, name, desc } of saved) {
+        try { define(owner, name, desc); } catch { restored = false; }
+      }
+      return restored;
+    },
+  };
+}`;
+
+/** Capture explicit copy-event and async clipboard writes in the pinned
+ * document during a click. Neither capture path reads the OS clipboard. */
 export async function performCaptureDocumentCopyWrite(
   ctx: ActionContext,
   target: OpaqueDriverTarget,
@@ -963,93 +1018,112 @@ export async function performCaptureDocumentCopyWrite(
   // populated on `ev.clipboardData` (e.g. `ev.clipboardData.setData("text/plain", ...)`
   // by the page's own copy listener). We NEVER fall back to `window.getSelection()`,
   // `document.activeElement.value`, or the ambient OS clipboard.
-  const isoInstall = await ctx.client.send<{ result?: { objectId?: string } }>(
-    "Runtime.evaluate",
-    {
-      contextId: world.executionContextId,
-      objectGroup,
-      returnByValue: false,
-      expression: `(() => {
-        let captured = null;
-        const record = (text) => {
-          if (typeof text === "string" && text.length > 0 && text.length <= 8192) {
-            captured = text;
-          }
-        };
-        const onCopy = (ev) => {
-          try {
-            if (!ev || ev.isTrusted !== true) return;
-            const cd = ev.clipboardData;
-            if (!cd) return;
-            const plain = typeof cd.getData === "function" ? cd.getData("text/plain") : "";
-            if (typeof plain === "string" && plain.length > 0) {
-              record(plain);
-              return;
-            }
-            const textFallback = typeof cd.getData === "function" ? cd.getData("text") : "";
-            if (typeof textFallback === "string" && textFallback.length > 0) {
-              record(textFallback);
-            }
-          } catch {}
-        };
-        window.addEventListener("copy", onCopy, false);
-        return {
-          read() { return captured; },
-          cleanup() {
-            try { window.removeEventListener("copy", onCopy, false); } catch {}
-          },
-        };
-      })()`,
-    },
-    sendOpts,
-  );
-  const isoHandleId = isoInstall.result?.objectId;
-  if (isoHandleId === undefined) {
-    return null;
-  }
-
+  const mainGroup = objectGroup + "-main";
+  const handles: string[] = [];
+  const cleanupOpts = { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 };
   try {
+    const isoInstall = await ctx.client.send<{ result?: { objectId?: string } }>(
+      "Runtime.evaluate",
+      {
+        contextId: world.executionContextId,
+        objectGroup,
+        returnByValue: false,
+        expression: `(() => {
+          let captured = null;
+          const record = (text) => {
+            if (typeof text === "string" && text.length > 0 && text.length <= 8192) {
+              captured = text;
+            }
+          };
+          const onCopy = (ev) => {
+            try {
+              if (!ev || ev.isTrusted !== true) return;
+              const cd = ev.clipboardData;
+              if (!cd) return;
+              const plain = typeof cd.getData === "function" ? cd.getData("text/plain") : "";
+              if (typeof plain === "string" && plain.length > 0) {
+                record(plain);
+                return;
+              }
+              const textFallback = typeof cd.getData === "function" ? cd.getData("text") : "";
+              if (typeof textFallback === "string" && textFallback.length > 0) {
+                record(textFallback);
+              }
+            } catch {}
+          };
+          window.addEventListener("copy", onCopy, false);
+          return {
+            read() { return captured; },
+            cleanup() {
+              try { window.removeEventListener("copy", onCopy, false); } catch {}
+            },
+          };
+        })()`,
+      },
+      cleanupOpts,
+    );
+    const isoHandleId = isoInstall.result?.objectId;
+    if (!isoHandleId) return null;
+    handles.push(isoHandleId);
+
+    const node = await ctx.client.send<{ object: { objectId?: string } }>(
+      "DOM.resolveNode",
+      { backendNodeId: resolved.backendNodeId, objectGroup: mainGroup },
+      sendOpts,
+    );
+    if (node.object.objectId) {
+      const controller = await ctx.client.send<{ result: { objectId?: string } }>(
+        "Runtime.callFunctionOn",
+        { objectId: node.object.objectId, functionDeclaration: createClipboardWriteCapture, objectGroup: mainGroup },
+        sendOpts,
+      );
+      const objectId = controller.result.objectId;
+      if (objectId) {
+        handles.push(objectId);
+        await ctx.client.send("Runtime.callFunctionOn", {
+          objectId,
+          functionDeclaration: "function() { this.install(); }",
+        }, sendOpts);
+      }
+    }
+    ctx.revalidate(pinnedFrame);
     await performClick(ctx, { ...target, method: "click" });
     const deadline = Date.now() + 300;
     for (;;) {
       ctx.revalidate(pinnedFrame);
-      const res = await ctx.client
-        .send<{ result?: { value?: string | null } }>(
+      for (const objectId of handles) {
+        const res = await ctx.client.send<{ result?: { value?: string | null } }>(
           "Runtime.callFunctionOn",
-          {
-            objectId: isoHandleId,
-            functionDeclaration: "function() { return this.read(); }",
-            returnByValue: true,
-          },
+          { objectId, functionDeclaration: "function() { return this.read(); }", returnByValue: true },
           sendOpts,
-        )
-        .catch(() => null);
-      const val = res?.result?.value;
-      if (typeof val === "string" && val.trim().length > 0) {
-        return { value: val.trim() };
+        );
+        ctx.revalidate(pinnedFrame);
+        const value = res.result?.value;
+        if (typeof value === "string" && value.trim()) {
+          return { value: objectId === isoHandleId ? value.trim() : value };
+        }
       }
       if (Date.now() >= deadline) return null;
       await new Promise((r) => setTimeout(r, 25));
     }
   } finally {
-    await ctx.client
-      .send(
+    let restorationFailed = false;
+    for (const objectId of handles.reverse()) {
+      const cleanup = await ctx.client.send<{ result?: { value?: boolean }; exceptionDetails?: unknown }>(
         "Runtime.callFunctionOn",
-        {
-          objectId: isoHandleId,
-          functionDeclaration: "function() { this.cleanup(); }",
-          returnByValue: true,
-        },
-        { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 },
-      )
-      .catch(() => undefined);
-    await ctx.client
-      .send(
-        "Runtime.releaseObjectGroup",
-        { objectGroup },
-        { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 },
-      )
-      .catch(() => undefined);
+        { objectId, functionDeclaration: "function() { return this.cleanup(); }", returnByValue: true },
+        cleanupOpts,
+      ).catch(() => undefined);
+      if (!cleanup || cleanup.result?.value === false || cleanup.exceptionDetails) restorationFailed = true;
+    }
+    for (const group of [mainGroup, objectGroup]) {
+      await ctx.client.send("Runtime.releaseObjectGroup", { objectGroup: group }, cleanupOpts)
+        .catch(() => undefined);
+    }
+    if (restorationFailed) {
+      ctx.revalidate(pinnedFrame);
+      throw new BrokerRefusal("capture_unavailable", "Could not restore document clipboard capture");
+    }
   }
 }
 

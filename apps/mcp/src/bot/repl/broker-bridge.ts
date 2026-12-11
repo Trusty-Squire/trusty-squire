@@ -4735,7 +4735,7 @@ export class ReplBrokerBridge {
                         "Copy control did not produce a document-attributed clipboard write; ambient OS clipboard is never read",
                       );
                     }
-                    rawValue = copied.value.trim();
+                    rawValue = copied.value;
                   } else {
                     if (typeof this.driver.readCaptureElement !== "function") {
                       throw new BrokerRefusal(
