@@ -874,6 +874,7 @@ setInterval(() => {}, 1000);
               [
                 "-e",
                 "setInterval(() => {}, 1000);",
+                "--",
                 `--user-data-dir=${profileDir}`,
                 `${OPERATOR_BROWSER_MARKER_FLAG}${launchMarker}`,
               ],
