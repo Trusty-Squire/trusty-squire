@@ -872,6 +872,54 @@ export async function performReadCaptureElement(
 }
 
 /**
+ * Read the exact untrimmed current value of a pinned input/textarea/editable
+ * target strictly inside an isolated world (used by split-OTP rollback to
+ * restore pre-existing field values instead of blanking them).
+ */
+export async function performReadInputValue(
+  ctx: ActionContext,
+  target: OpaqueDriverTarget,
+): Promise<string> {
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const resolved = await resolveDriverTarget(ctx, target);
+  ctx.revalidate(pinnedFrame);
+
+  const read = await callFunctionOnBackendNodeIsolated<{
+    connected: boolean;
+    value: string;
+  }>(
+    ctx.client,
+    resolved.cdpSessionId,
+    resolved.cdpFrameId,
+    resolved.backendNodeId,
+    `function() {
+      if (!this || this.isConnected !== true || this.ownerDocument !== document) {
+        return { connected: false, value: "" };
+      }
+      if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
+        return { connected: true, value: typeof this.value === "string" ? this.value : "" };
+      }
+      return { connected: true, value: typeof this.textContent === "string" ? this.textContent : "" };
+    }`,
+    [],
+    {
+      timeoutMs: ctx.timeoutMs,
+      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+      worldName: "squirewright-input-snapshot",
+    },
+  );
+  if (!read?.connected) {
+    throw new BrokerRefusal(
+      "target_stale",
+      "Target input element was detached or replaced before reading",
+    );
+  }
+  ctx.revalidate(pinnedFrame);
+  return read.value;
+}
+
+/**
  * Click a Copy button while capturing ONLY a document-attributed DOM `"copy"`
  * write performed by that exact document during the click, strictly inside an
  * ephemeral isolated world (`Page.createIsolatedWorld`):

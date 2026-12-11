@@ -791,16 +791,20 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       }),
     ).rejects.toMatchObject({ code: "credential_already_exists" });
 
-    // 1Password fail-closed on pre-create list failure / invalid JSON -> outcome_unknown, ZERO create calls!
+    // 1Password fail-closed on pre-create list failure / invalid JSON / empty stdout -> outcome_unknown, ZERO create calls!
     let opCreateCallsOnError = 0;
-    let opListMode: "fail" | "malformed" = "fail";
+    let opListMode: "fail" | "malformed" | "empty" = "fail";
     const failingOpProvider = createOnePasswordVaultProvider({
       runner: async (_bin, opts) => {
         if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
         if (opts.args[0] === "item" && opts.args[1] === "list") {
-          return opListMode === "fail"
-            ? { exitCode: 1, stdout: "", stderr: "transient_cli_error" }
-            : { exitCode: 0, stdout: "{not-json", stderr: "" };
+          if (opListMode === "fail") {
+            return { exitCode: 1, stdout: "", stderr: "transient_cli_error" };
+          }
+          if (opListMode === "empty") {
+            return { exitCode: 0, stdout: "   \n", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "{not-json", stderr: "" };
         }
         if (opts.args[0] === "item" && opts.args[1] === "create") {
           opCreateCallsOnError += 1;
@@ -808,30 +812,22 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         return { exitCode: 0, stdout: "{}", stderr: "" };
       },
     });
-    await expect(
-      failingOpProvider.capture!({
-        name: "op-fail-closed",
-        origin: "https://dashboard.stripe.com",
-        kind: "api_key",
-        fields: { api_key: "sk_live_op_fail" },
-        createOnly: true,
-        operationId: "op_1p_fail",
-      }),
-    ).rejects.toMatchObject({ code: "outcome_unknown" });
-    opListMode = "malformed";
-    await expect(
-      failingOpProvider.capture!({
-        name: "op-fail-closed",
-        origin: "https://dashboard.stripe.com",
-        kind: "api_key",
-        fields: { api_key: "sk_live_op_fail" },
-        createOnly: true,
-        operationId: "op_1p_fail",
-      }),
-    ).rejects.toMatchObject({ code: "outcome_unknown" });
-    await expect(failingOpProvider.reconcileCapture!("op_1p_fail")).rejects.toMatchObject({
-      code: "outcome_unknown",
-    });
+    for (const mode of ["fail", "malformed", "empty"] as const) {
+      opListMode = mode;
+      await expect(
+        failingOpProvider.capture!({
+          name: "op-fail-closed",
+          origin: "https://dashboard.stripe.com",
+          kind: "api_key",
+          fields: { api_key: "sk_live_op_fail" },
+          createOnly: true,
+          operationId: "op_1p_fail",
+        }),
+      ).rejects.toMatchObject({ code: "outcome_unknown" });
+      await expect(failingOpProvider.reconcileCapture!("op_1p_fail")).rejects.toMatchObject({
+        code: "outcome_unknown",
+      });
+    }
     expect(opCreateCallsOnError).toBe(0);
 
     // 3. Bitwarden adapter: stdin-only base64 create, reconciles via squire_operation_id, refuses collision.
@@ -886,9 +882,9 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       }),
     ).rejects.toMatchObject({ code: "credential_already_exists" });
 
-    // Bitwarden fail-closed on pre-create list failure / invalid JSON -> outcome_unknown, ZERO create calls!
+    // Bitwarden fail-closed on pre-create list failure / invalid JSON / empty stdout -> outcome_unknown, ZERO create calls!
     let bwCreateCallsOnError = 0;
-    let bwListMode: "fail" | "malformed" = "fail";
+    let bwListMode: "fail" | "malformed" | "empty" = "fail";
     const failingBwProvider = createBitwardenVaultProvider({
       runner: async (_bin, opts) => {
         if (opts.args[0] === "status") {
@@ -899,9 +895,13 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
           };
         }
         if (opts.args[0] === "list" && opts.args[1] === "items") {
-          return bwListMode === "fail"
-            ? { exitCode: 1, stdout: "", stderr: "bw_transient_error" }
-            : { exitCode: 0, stdout: "not-valid-json", stderr: "" };
+          if (bwListMode === "fail") {
+            return { exitCode: 1, stdout: "", stderr: "bw_transient_error" };
+          }
+          if (bwListMode === "empty") {
+            return { exitCode: 0, stdout: "", stderr: "" };
+          }
+          return { exitCode: 0, stdout: "not-valid-json", stderr: "" };
         }
         if (opts.args[0] === "create" && opts.args[1] === "item") {
           bwCreateCallsOnError += 1;
@@ -909,30 +909,22 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         return { exitCode: 0, stdout: "{}", stderr: "" };
       },
     });
-    await expect(
-      failingBwProvider.capture!({
-        name: "bw-fail-closed",
-        origin: "https://resend.com",
-        kind: "api_key",
-        fields: { api_key: "sk_live_bw_fail" },
-        createOnly: true,
-        operationId: "op_bw_fail",
-      }),
-    ).rejects.toMatchObject({ code: "outcome_unknown" });
-    bwListMode = "malformed";
-    await expect(
-      failingBwProvider.capture!({
-        name: "bw-fail-closed",
-        origin: "https://resend.com",
-        kind: "api_key",
-        fields: { api_key: "sk_live_bw_fail" },
-        createOnly: true,
-        operationId: "op_bw_fail",
-      }),
-    ).rejects.toMatchObject({ code: "outcome_unknown" });
-    await expect(failingBwProvider.reconcileCapture!("op_bw_fail")).rejects.toMatchObject({
-      code: "outcome_unknown",
-    });
+    for (const mode of ["fail", "malformed", "empty"] as const) {
+      bwListMode = mode;
+      await expect(
+        failingBwProvider.capture!({
+          name: "bw-fail-closed",
+          origin: "https://resend.com",
+          kind: "api_key",
+          fields: { api_key: "sk_live_bw_fail" },
+          createOnly: true,
+          operationId: "op_bw_fail",
+        }),
+      ).rejects.toMatchObject({ code: "outcome_unknown" });
+      await expect(failingBwProvider.reconcileCapture!("op_bw_fail")).rejects.toMatchObject({
+        code: "outcome_unknown",
+      });
+    }
     expect(bwCreateCallsOnError).toBe(0);
 
     // 4. Durable WAL journal persists capture operationId across router restarts.
@@ -1196,6 +1188,177 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     );
     expect(shotAfterCommitDisarm.ok).toBe(true);
 
+    // 3a. Fence ownership across multiple reveals: a delayed confirmation or replayed cached
+    //     capture from Reveal 1 MUST NOT lift a newer Reveal 2's pre-reveal fence!
+    await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "page.observe",
+        params: { mode: "ax", preRevealFence: true },
+      },
+      "req_arm_reveal_1",
+    );
+    const reveal1Cap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "reveal-1-key",
+          operationId: "op_reveal_1",
+        },
+      },
+      "req_cap_reveal_1",
+    );
+    expect(reveal1Cap.ok).toBe(true);
+    const reveal1Token = reveal1Cap.callerSinkDelivery!.confirmToken;
+
+    // Second reveal arms a brand-new fence epoch BEFORE Reveal 1's confirmation arrives!
+    await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "page.observe",
+        params: { mode: "ax", preRevealFence: true },
+      },
+      "req_arm_reveal_2",
+    );
+
+    // Delayed confirmation for Reveal 1 commits op_reveal_1, but MUST NOT disarm Reveal 2's fence!
+    const delayedReveal1Confirm = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          confirmOperationId: "op_reveal_1",
+          confirmToken: reveal1Token,
+          stored: true,
+          entryId: "sink_reveal_1",
+          outcome: "committed",
+        },
+      },
+      "req_delayed_confirm_reveal_1",
+    );
+    expect(delayedReveal1Confirm.ok).toBe(true);
+    expect(delayedReveal1Confirm.result).toMatchObject({ confirmed: true, stored: true });
+    const shotAfterDelayedReveal1 = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_after_delayed_reveal_1",
+    );
+    expect(shotAfterDelayedReveal1.ok).toBe(false);
+    expect(shotAfterDelayedReveal1.error?.code).toBe("restricted_mode_active");
+
+    // Replaying Reveal 1's cached committed capture ALSO MUST NOT disarm Reveal 2's fence!
+    const replayedReveal1Cap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "reveal-1-key",
+          operationId: "op_reveal_1",
+        },
+      },
+      "req_replay_cached_reveal_1",
+    );
+    expect(replayedReveal1Cap.ok).toBe(true);
+    expect(replayedReveal1Cap.result).toMatchObject({ stored: true, reconciled: true });
+    const shotAfterCachedReplay = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_after_cached_replay",
+    );
+    expect(shotAfterCachedReplay.ok).toBe(false);
+    expect(shotAfterCachedReplay.error?.code).toBe("restricted_mode_active");
+
+    // Replaying Reveal 1's idempotent confirmation ALSO MUST NOT disarm Reveal 2's fence!
+    const replayedReveal1Confirm = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          confirmOperationId: "op_reveal_1",
+          confirmToken: reveal1Token,
+          stored: true,
+          entryId: "sink_reveal_1",
+          outcome: "committed",
+        },
+      },
+      "req_replay_confirm_reveal_1",
+    );
+    expect(replayedReveal1Confirm.ok).toBe(true);
+    const shotAfterConfirmReplay = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_after_confirm_replay",
+    );
+    expect(shotAfterConfirmReplay.ok).toBe(false);
+    expect(shotAfterConfirmReplay.error?.code).toBe("restricted_mode_active");
+
+    // Committing & confirming Reveal 2's own capture DOES disarm Reveal 2's fence!
+    const reveal2Cap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "reveal-2-key",
+          operationId: "op_reveal_2",
+        },
+      },
+      "req_cap_reveal_2",
+    );
+    expect(reveal2Cap.ok).toBe(true);
+    const reveal2Confirm = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          confirmOperationId: "op_reveal_2",
+          confirmToken: reveal2Cap.callerSinkDelivery!.confirmToken,
+          stored: true,
+          entryId: "sink_reveal_2",
+          outcome: "committed",
+        },
+      },
+      "req_confirm_reveal_2",
+    );
+    expect(reveal2Confirm.ok).toBe(true);
+    const shotAfterReveal2Commit = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_after_reveal_2_commit",
+    );
+    expect(shotAfterReveal2Commit.ok).toBe(true);
+
     // 3b. SDK wire-mode confirmation retry & reconciliation when broker confirmation drops!
     let confirmDropCount = 3; // Fail all 3 attempts of initial confirmation so SDK returns outcome_unknown!
     let sinkStoreInvocations = 0;
@@ -1309,21 +1472,33 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(acctOverride.ok).toBe(false);
     expect(acctOverride.error?.code).toBe("destination_override_rejected");
 
-    // 5. Split-box OTP rollback includes the failing box (even if it mutated the DOM before failing),
-    //    surfaces typed `otp_partial_fill_rollback_failed` when rollback itself fails, and allows >16 boxes!
-    const boxState = new Map<string, string>();
+    // 5. Split-box OTP rollback restores each box's PREVIOUS value (including the failing box,
+    //    even if it mutated the DOM before failing), surfaces typed `otp_partial_fill_rollback_failed`
+    //    when rollback itself fails, and allows >16 boxes!
+    const boxState = new Map<string, string>([
+      ["#otp-0", "9"],
+      ["#otp-1", ""],
+      ["#otp-2", "7"],
+      ["#otp-3", "5"],
+    ]);
     let failOnSelector = "#otp-3";
     let failRollbackOnSelector: string | null = null;
+    let inRollbackPhase = false;
     const rollbackDriver: ReplDriverBackend = {
       ...mock.driver,
+      readInputValue: async (_handle, target) => {
+        const sel = "selector" in target ? target.selector : String(target.ref);
+        return boxState.get(sel) ?? "";
+      },
       type: async (target, text) => {
         const sel = "selector" in target ? target.selector : String(target.ref);
-        if (text === "" && sel === failRollbackOnSelector) {
-          throw new Error("simulated_rollback_clear_failed");
+        if (inRollbackPhase && sel === failRollbackOnSelector) {
+          throw new Error("simulated_rollback_restore_failed");
         }
-        if (text.length > 0 && sel === failOnSelector) {
+        if (!inRollbackPhase && sel === failOnSelector) {
           // Simulate partial DOM mutation on the failing box BEFORE throwing!
           boxState.set(sel, text);
+          inRollbackPhase = true;
           throw new Error("simulated_box3_mutated_then_failed");
         }
         boxState.set(sel, text);
@@ -1346,6 +1521,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       driver: rollbackDriver,
       vault: rollbackVault,
     });
+    inRollbackPhase = false;
     const failedOtp = await broker.rpc(
       principal,
       {
@@ -1363,13 +1539,14 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       "req_otp_rollback",
     );
     expect(failedOtp.ok).toBe(false);
-    // Earlier boxes 0, 1, 2 AND the failing box 3 MUST ALL be cleared back to ""!
-    expect(boxState.get("#otp-0")).toBe("");
+    // Earlier boxes 0, 1, 2 AND the failing box 3 MUST ALL be restored to their previous values!
+    expect(boxState.get("#otp-0")).toBe("9");
     expect(boxState.get("#otp-1")).toBe("");
-    expect(boxState.get("#otp-2")).toBe("");
-    expect(boxState.get("#otp-3")).toBe("");
+    expect(boxState.get("#otp-2")).toBe("7");
+    expect(boxState.get("#otp-3")).toBe("5");
 
     // When rollback itself fails, surface typed `otp_partial_fill_rollback_failed` instead of swallowing!
+    inRollbackPhase = false;
     failRollbackOnSelector = "#otp-2";
     const rollbackFailOtp = await broker.rpc(
       principal,
@@ -1390,6 +1567,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(rollbackFailOtp.ok).toBe(false);
     expect(rollbackFailOtp.error?.code).toBe("otp_partial_fill_rollback_failed");
     failRollbackOnSelector = null;
+    inRollbackPhase = false;
 
     // Also confirm >16 split-box targets (20 boxes) are accepted without an arbitrary 16-target cap!
     failOnSelector = "__none__";

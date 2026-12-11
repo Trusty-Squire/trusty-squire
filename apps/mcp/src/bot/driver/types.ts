@@ -234,6 +234,8 @@ export interface ReplDriverBackend extends BrowserDriver {
     page: PageHandle,
     target: OpaqueDriverTarget,
   ): Promise<{ value: string; tag: string }>;
+  /** Read exact untrimmed current value of an input/editable element strictly inside the broker (for rollback snapshots). */
+  readInputValue?(page: PageHandle, target: OpaqueDriverTarget): Promise<string>;
   /** Click a Copy control with an isolated document-attributed write interceptor (NEVER reads ambient OS clipboard). */
   captureDocumentCopyWrite?(
     page: PageHandle,

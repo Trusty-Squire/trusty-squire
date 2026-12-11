@@ -746,9 +746,16 @@ export function createOnePasswordVaultProvider(
           "1Password reconciliation list failed; reconcile before creating a new credential",
         );
       }
+      const rawStdout = listRes.stdout.trim();
+      if (rawStdout.length === 0) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "1Password reconciliation list returned empty output; reconcile before creating a new credential",
+        );
+      }
       let items: unknown;
       try {
-        items = JSON.parse(listRes.stdout || "[]");
+        items = JSON.parse(rawStdout);
       } catch {
         throw new BrokerRefusal(
           "outcome_unknown",
@@ -813,9 +820,16 @@ export function createOnePasswordVaultProvider(
             "1Password pre-create verification list failed; reconcile before creating a new credential",
           );
         }
+        const rawStdout = existingRes.stdout.trim();
+        if (rawStdout.length === 0) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "1Password pre-create verification list returned empty output; reconcile before creating a new credential",
+          );
+        }
         let parsedList: unknown;
         try {
-          parsedList = JSON.parse(existingRes.stdout || "[]");
+          parsedList = JSON.parse(rawStdout);
         } catch {
           throw new BrokerRefusal(
             "outcome_unknown",

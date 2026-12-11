@@ -184,6 +184,11 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     return await this.driver.readCaptureElement(page, target);
   }
 
+  async readInputValue(page: PageHandle, target: OpaqueDriverTarget): Promise<string> {
+    await this.assertOwnedPage(page);
+    return await this.driver.readInputValue(page, target);
+  }
+
   async captureDocumentCopyWrite(
     page: PageHandle,
     target: OpaqueDriverTarget,

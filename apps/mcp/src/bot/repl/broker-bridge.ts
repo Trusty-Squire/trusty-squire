@@ -1058,6 +1058,7 @@ export class ReplBrokerBridge {
   private readonly callerCaptureSink?: CallerCaptureSink;
   private readonly sessionRestrictedObserve: boolean;
   private preRevealFenceActive = false;
+  private preRevealFenceEpoch = 0;
   private preRevealFenceDoc: {
     readonly pageId: OpaquePageId;
     readonly docGen: DocumentGeneration;
@@ -1065,7 +1066,20 @@ export class ReplBrokerBridge {
   private get restrictedFenceActive(): boolean {
     return this.sessionRestrictedObserve || this.preRevealFenceActive;
   }
-  private disarmPreRevealFence(): void {
+  private armPreRevealFence(doc?: {
+    readonly pageId: OpaquePageId;
+    readonly docGen: DocumentGeneration;
+  }): number {
+    this.preRevealFenceEpoch += 1;
+    this.preRevealFenceActive = true;
+    this.preRevealFenceDoc = doc ?? null;
+    return this.preRevealFenceEpoch;
+  }
+  private disarmPreRevealFence(expectedEpoch?: number): void {
+    if (!this.preRevealFenceActive) return;
+    if (expectedEpoch !== undefined && this.preRevealFenceEpoch !== expectedEpoch) {
+      return;
+    }
     this.preRevealFenceActive = false;
     this.preRevealFenceDoc = null;
   }
@@ -1086,6 +1100,7 @@ export class ReplBrokerBridge {
       readonly fieldNames: readonly string[];
       readonly origin: string;
       readonly name: string;
+      readonly fenceEpoch: number | null;
     }
   >();
   private readonly confirmedWireCaptures = new Map<
@@ -1094,6 +1109,7 @@ export class ReplBrokerBridge {
       readonly confirmToken: string;
       readonly stored: boolean;
       readonly entryId?: string;
+      readonly fenceEpoch: number | null;
     }
   >();
   private readonly captureOperations = new Map<
@@ -1104,8 +1120,14 @@ export class ReplBrokerBridge {
         readonly destination: string;
         readonly fieldNames: readonly string[];
         readonly origin: string;
+        readonly fenceEpoch: number | null;
       }
-    | { readonly status: "ambiguous"; readonly name: string; readonly origin: string }
+    | {
+        readonly status: "ambiguous";
+        readonly name: string;
+        readonly origin: string;
+        readonly fenceEpoch: number | null;
+      }
   >();
   private readonly captureCreateOnlyNames = new Map<string, string>();
   private readonly inFlightApprovals = new Map<string, BrokerRpcMethod>();
@@ -2023,10 +2045,10 @@ export class ReplBrokerBridge {
               receiptDocGen = handle.docGen;
               receiptOpenerPageId = handle.pageId;
               receiptTriggeringActionId = callId;
-              if (parsed.preRevealFence === true) {
-                this.preRevealFenceActive = true;
-                this.preRevealFenceDoc = { pageId: handle.pageId, docGen: handle.docGen };
-              }
+              const armedFenceEpoch =
+                parsed.preRevealFence === true
+                  ? this.armPreRevealFence({ pageId: handle.pageId, docGen: handle.docGen })
+                  : null;
               const target = normalizeTarget(parsed.target);
               const pagesBefore =
                 this.driver.beginActionLineage === undefined
@@ -2098,11 +2120,13 @@ export class ReplBrokerBridge {
                     live.origin,
                   );
                   receiptDocGen = live.handle.docGen;
-                  if (parsed.preRevealFence === true) {
-                    this.preRevealFenceDoc = {
-                      pageId: live.handle.pageId,
-                      docGen: live.handle.docGen,
-                    };
+                  if (armedFenceEpoch !== null) {
+                    if (this.preRevealFenceActive && this.preRevealFenceEpoch === armedFenceEpoch) {
+                      this.preRevealFenceDoc = {
+                        pageId: live.handle.pageId,
+                        docGen: live.handle.docGen,
+                      };
+                    }
                   } else {
                     this.disarmPreRevealFenceIfDocGone(live.handle.pageId, live.handle.docGen);
                   }
@@ -2364,9 +2388,7 @@ export class ReplBrokerBridge {
 
         case "page.observe": {
           const parsed = observeSchema.parse(rawParams);
-          if (parsed.preRevealFence === true) {
-            this.preRevealFenceActive = true;
-          }
+          const armedFenceEpoch = parsed.preRevealFence === true ? this.armPreRevealFence() : null;
           const isRestricted = parsed.restricted === true || this.restrictedFenceActive;
           if (isRestricted && parsed.mode === "full") {
             throw new BrokerRefusal(
@@ -2383,7 +2405,11 @@ export class ReplBrokerBridge {
               this.assertNotFenced(signal);
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
-              if (parsed.preRevealFence === true) {
+              if (
+                armedFenceEpoch !== null &&
+                this.preRevealFenceActive &&
+                this.preRevealFenceEpoch === armedFenceEpoch
+              ) {
                 this.preRevealFenceDoc = { pageId: handle.pageId, docGen: handle.docGen };
               }
               receiptContextId = handle.contextId;
@@ -3138,7 +3164,8 @@ export class ReplBrokerBridge {
                     recipient,
                   );
                   this.assertNotFenced(callSignal);
-                  const pinnedBoxes: OpaqueDriverTarget[] = [];
+                  const pinnedBoxes: Array<{ target: OpaqueDriverTarget; previousValue: string }> =
+                    [];
                   for (let i = 0; i < validatedTargets.length; i += 1) {
                     const target = validatedTargets[i]!;
                     if (
@@ -3153,9 +3180,18 @@ export class ReplBrokerBridge {
                         );
                       }
                     }
-                    pinnedBoxes.push(pinTargetToLiveFrame(target, preflightFrame, recipient));
+                    const pinnedBox = pinTargetToLiveFrame(target, preflightFrame, recipient);
+                    const previousValue =
+                      typeof this.driver.readInputValue === "function"
+                        ? await this.driver.readInputValue(handle, pinnedBox)
+                        : "";
+                    pinnedBoxes.push({ target: pinnedBox, previousValue });
                   }
-                  const attemptedBoxes: Array<{ index: number; target: OpaqueDriverTarget }> = [];
+                  const attemptedBoxes: Array<{
+                    index: number;
+                    target: OpaqueDriverTarget;
+                    previousValue: string;
+                  }> = [];
                   try {
                     for (let i = 0; i < pinnedBoxes.length; i += 1) {
                       const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
@@ -3166,17 +3202,21 @@ export class ReplBrokerBridge {
                         recipient,
                       );
                       // Record BEFORE typing so even a failing box that mutated the DOM is rolled back.
-                      attemptedBoxes.push({ index: i, target: pinnedBox });
+                      attemptedBoxes.push({
+                        index: i,
+                        target: pinnedBox,
+                        previousValue: pinnedBoxes[i]!.previousValue,
+                      });
                       await this.driver.type(pinnedBox, chars[i]!, true, handle);
                     }
                   } catch (fillErr) {
-                    // Roll back every attempted box (including the failing box) and surface
-                    // any rollback failure as a typed refusal rather than swallowing it.
+                    // Roll back every attempted box (including the failing box) to its previous value
+                    // and surface any rollback failure as a typed refusal rather than swallowing it.
                     const rollbackFailures: number[] = [];
                     for (let j = attemptedBoxes.length - 1; j >= 0; j -= 1) {
                       const entry = attemptedBoxes[j]!;
                       try {
-                        await this.driver.type(entry.target, "", true, handle);
+                        await this.driver.type(entry.target, entry.previousValue, true, handle);
                       } catch {
                         rollbackFailures.push(entry.index);
                       }
@@ -3184,7 +3224,7 @@ export class ReplBrokerBridge {
                     if (rollbackFailures.length > 0) {
                       throw new BrokerRefusal(
                         "otp_partial_fill_rollback_failed",
-                        `Split-box OTP fill failed and rollback could not clear box indices [${rollbackFailures.join(", ")}]`,
+                        `Split-box OTP fill failed and rollback could not restore box indices [${rollbackFailures.join(", ")}]`,
                       );
                     }
                     throw fillErr;
@@ -3714,8 +3754,9 @@ export class ReplBrokerBridge {
               alreadyConfirmed.confirmToken === confirm.confirmToken
             ) {
               // Idempotent retry of a confirmation whose previous reply was dropped on the wire.
-              if (alreadyConfirmed.stored) {
-                this.disarmPreRevealFence();
+              // Only disarm if the fence still belongs to the exact reveal this capture owned.
+              if (alreadyConfirmed.stored && alreadyConfirmed.fenceEpoch !== null) {
+                this.disarmPreRevealFence(alreadyConfirmed.fenceEpoch);
               }
               result = {
                 confirmed: true,
@@ -3742,6 +3783,7 @@ export class ReplBrokerBridge {
                 destination: pending.destination,
                 fieldNames: pending.fieldNames,
                 origin: pending.origin,
+                fenceEpoch: pending.fenceEpoch,
               });
               this.captureCreateOnlyNames.set(pending.nameScopeKey, confirm.confirmOperationId);
               this.journal?.upsertCaptureOperation({
@@ -3758,8 +3800,11 @@ export class ReplBrokerBridge {
                 confirmToken: confirm.confirmToken,
                 stored: true,
                 entryId: confirm.entryId,
+                fenceEpoch: pending.fenceEpoch,
               });
-              this.disarmPreRevealFence();
+              if (pending.fenceEpoch !== null) {
+                this.disarmPreRevealFence(pending.fenceEpoch);
+              }
               result = {
                 confirmed: true,
                 stored: true,
@@ -3772,6 +3817,7 @@ export class ReplBrokerBridge {
                   status: "ambiguous",
                   name: pending.name,
                   origin: pending.origin,
+                  fenceEpoch: pending.fenceEpoch,
                 });
                 this.journal?.upsertCaptureOperation({
                   opScopeKey: pending.opScopeKey,
@@ -3790,6 +3836,7 @@ export class ReplBrokerBridge {
                 this.confirmedWireCaptures.set(confirm.confirmOperationId, {
                   confirmToken: confirm.confirmToken,
                   stored: false,
+                  fenceEpoch: pending.fenceEpoch,
                 });
               }
               // Keep preRevealFence armed on failure while the one-time value may still be on screen.
@@ -3802,7 +3849,7 @@ export class ReplBrokerBridge {
             break;
           }
 
-          let captureStoredCommitted = false;
+          let captureCommittedFenceEpoch: number | null = null;
           try {
             assertNoCaptureDestinationOverride(rawParams, true);
             const parsed = vaultCaptureFromPageSchema.parse(rawParams);
@@ -3852,7 +3899,8 @@ export class ReplBrokerBridge {
             // 1. Idempotent `operationId` reconciliation BEFORE reading/minting or writing again.
             const cachedOp = this.captureOperations.get(opScopeKey);
             if (cachedOp?.status === "committed") {
-              captureStoredCommitted = true;
+              // Only disarm if the current fence still belongs to the exact reveal this cached capture owned.
+              captureCommittedFenceEpoch = cachedOp.fenceEpoch;
               result = {
                 captured: true,
                 stored: true,
@@ -3874,15 +3922,17 @@ export class ReplBrokerBridge {
               durableOp.status === "committed" &&
               durableOp.entryId !== null
             ) {
+              const priorEpoch = cachedOp?.fenceEpoch ?? null;
               this.captureOperations.set(opScopeKey, {
                 status: "committed",
                 entryId: durableOp.entryId,
                 destination: durableOp.destination,
                 fieldNames: durableOp.fieldNames,
                 origin: durableOp.origin,
+                fenceEpoch: priorEpoch,
               });
               this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
-              captureStoredCommitted = true;
+              captureCommittedFenceEpoch = priorEpoch;
               result = {
                 captured: true,
                 stored: true,
@@ -3900,6 +3950,7 @@ export class ReplBrokerBridge {
             if (dest.kind === "caller_sink" && this.callerCaptureSink?.reconcile !== undefined) {
               const reconciled = await this.callerCaptureSink.reconcile(parsed.operationId);
               if (reconciled !== null) {
+                const priorEpoch = cachedOp?.fenceEpoch ?? null;
                 const fieldNames = [parsed.fieldName];
                 this.captureOperations.set(opScopeKey, {
                   status: "committed",
@@ -3907,6 +3958,7 @@ export class ReplBrokerBridge {
                   destination: destinationLabel,
                   fieldNames,
                   origin: parsed.expectedOrigin,
+                  fenceEpoch: priorEpoch,
                 });
                 this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
                 this.journal?.upsertCaptureOperation({
@@ -3919,7 +3971,7 @@ export class ReplBrokerBridge {
                   fieldNames,
                   origin: parsed.expectedOrigin,
                 });
-                captureStoredCommitted = true;
+                captureCommittedFenceEpoch = priorEpoch;
                 result = {
                   captured: true,
                   stored: true,
@@ -3952,6 +4004,7 @@ export class ReplBrokerBridge {
                 throw reconcileErr;
               }
               if (reconciled !== null) {
+                const priorEpoch = cachedOp?.fenceEpoch ?? null;
                 const fieldNames = [parsed.fieldName];
                 this.captureOperations.set(opScopeKey, {
                   status: "committed",
@@ -3959,6 +4012,7 @@ export class ReplBrokerBridge {
                   destination: destinationLabel,
                   fieldNames,
                   origin: parsed.expectedOrigin,
+                  fenceEpoch: priorEpoch,
                 });
                 this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
                 this.journal?.upsertCaptureOperation({
@@ -3971,7 +4025,7 @@ export class ReplBrokerBridge {
                   fieldNames,
                   origin: parsed.expectedOrigin,
                 });
-                captureStoredCommitted = true;
+                captureCommittedFenceEpoch = priorEpoch;
                 result = {
                   captured: true,
                   stored: true,
@@ -4076,6 +4130,9 @@ export class ReplBrokerBridge {
                   await this.resolveLiveRecipientFrame(handle, recipient);
                   this.assertNotFenced(callSignal);
 
+                  const captureFenceEpoch = this.preRevealFenceActive
+                    ? this.preRevealFenceEpoch
+                    : null;
                   const fieldNames = Object.keys(storable);
 
                   if (dest.kind === "caller_sink") {
@@ -4105,6 +4162,7 @@ export class ReplBrokerBridge {
                           destination: destinationLabel,
                           fieldNames,
                           origin: parsed.expectedOrigin,
+                          fenceEpoch: captureFenceEpoch,
                         });
                         this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
                         this.journal?.upsertCaptureOperation({
@@ -4117,7 +4175,7 @@ export class ReplBrokerBridge {
                           fieldNames,
                           origin: parsed.expectedOrigin,
                         });
-                        captureStoredCommitted = true;
+                        captureCommittedFenceEpoch = captureFenceEpoch;
                         return {
                           captured: true,
                           stored: true,
@@ -4141,6 +4199,7 @@ export class ReplBrokerBridge {
                           status: "ambiguous",
                           name: parsed.name,
                           origin: parsed.expectedOrigin,
+                          fenceEpoch: captureFenceEpoch,
                         });
                         this.journal?.upsertCaptureOperation({
                           opScopeKey,
@@ -4173,6 +4232,7 @@ export class ReplBrokerBridge {
                       fieldNames,
                       origin: parsed.expectedOrigin,
                       name: parsed.name,
+                      fenceEpoch: captureFenceEpoch,
                     });
                     this.journal?.upsertCaptureOperation({
                       opScopeKey,
@@ -4242,6 +4302,7 @@ export class ReplBrokerBridge {
                       destination: destinationLabel,
                       fieldNames,
                       origin: parsed.expectedOrigin,
+                      fenceEpoch: captureFenceEpoch,
                     });
                     this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
                     this.journal?.upsertCaptureOperation({
@@ -4254,7 +4315,7 @@ export class ReplBrokerBridge {
                       fieldNames,
                       origin: parsed.expectedOrigin,
                     });
-                    captureStoredCommitted = true;
+                    captureCommittedFenceEpoch = captureFenceEpoch;
                     return {
                       captured: true,
                       stored: true,
@@ -4286,6 +4347,7 @@ export class ReplBrokerBridge {
                       status: "ambiguous",
                       name: parsed.name,
                       origin: parsed.expectedOrigin,
+                      fenceEpoch: captureFenceEpoch,
                     });
                     this.journal?.upsertCaptureOperation({
                       opScopeKey,
@@ -4309,11 +4371,11 @@ export class ReplBrokerBridge {
               unpinCaptureCeremony();
             }
           } finally {
-            // Disarm one-shot pre-reveal fence ONLY when storage actually committed;
-            // keep it armed on capture failure while the one-time value remains on screen
-            // (it also disarms automatically when the page navigates away or closes).
-            if (captureStoredCommitted) {
-              this.disarmPreRevealFence();
+            // Disarm one-shot pre-reveal fence ONLY when storage committed for THIS reveal's
+            // fence epoch; never let a delayed or replayed capture from an earlier reveal lift
+            // a newer reveal's fence.
+            if (captureCommittedFenceEpoch !== null) {
+              this.disarmPreRevealFence(captureCommittedFenceEpoch);
             }
           }
           break;

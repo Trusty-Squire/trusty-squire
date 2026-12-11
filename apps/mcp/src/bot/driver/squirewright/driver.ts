@@ -56,6 +56,7 @@ import {
   performClick,
   performPress,
   performReadCaptureElement,
+  performReadInputValue,
   performScroll,
   performSelect,
   performType,
@@ -2056,6 +2057,13 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.assertNoPendingDialog(page);
     const ctx = this.buildActionContext(page, handle);
     return await performReadCaptureElement(ctx, target);
+  }
+
+  async readInputValue(handle: PageHandle, target: OpaqueDriverTarget): Promise<string> {
+    const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
+    const ctx = this.buildActionContext(page, handle);
+    return await performReadInputValue(ctx, target);
   }
 
   async captureDocumentCopyWrite(

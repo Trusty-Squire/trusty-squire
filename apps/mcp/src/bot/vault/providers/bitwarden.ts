@@ -799,9 +799,16 @@ export function createBitwardenVaultProvider(
           "Bitwarden reconciliation list failed; reconcile before creating a new credential",
         );
       }
+      const rawStdout = listRes.stdout.trim();
+      if (rawStdout.length === 0) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "Bitwarden reconciliation list returned empty output; reconcile before creating a new credential",
+        );
+      }
       let parsedList: unknown;
       try {
-        parsedList = JSON.parse(listRes.stdout || "[]");
+        parsedList = JSON.parse(rawStdout);
       } catch {
         throw new BrokerRefusal(
           "outcome_unknown",
@@ -852,9 +859,16 @@ export function createBitwardenVaultProvider(
             "Bitwarden pre-create verification list failed; reconcile before creating a new credential",
           );
         }
+        const rawStdout = listRes.stdout.trim();
+        if (rawStdout.length === 0) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "Bitwarden pre-create verification list returned empty output; reconcile before creating a new credential",
+          );
+        }
         let parsedList: unknown;
         try {
-          parsedList = JSON.parse(listRes.stdout || "[]");
+          parsedList = JSON.parse(rawStdout);
         } catch {
           throw new BrokerRefusal(
             "outcome_unknown",

@@ -900,8 +900,8 @@ describe.runIf(CHROME_BINARY !== null)(
         }
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(`<!doctype html><html><body>
-          <input id="r0" maxlength="1" style="width:32px" />
-          <input id="r1" maxlength="1" style="width:32px" />
+          <input id="r0" maxlength="1" value="9" style="width:32px" />
+          <input id="r1" maxlength="1" value="8" style="width:32px" />
           <input id="r2" maxlength="1" style="width:32px" />
           <input id="r3" maxlength="1" style="width:32px" />
           <script>
@@ -965,13 +965,13 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       expect(otpRes.ok).toBe(false);
 
-      // Verify real Chrome DOM: #r0 and #r1 were mutated and then rolled back to ""!
+      // Verify real Chrome DOM: #r0 and #r1 were mutated and then rolled back to their previous values ("9", "8")!
       const domValues = await session.rpc<string[]>("page.evaluate", {
         ...scope,
         expression: `[0,1,2,3].map((i) => document.getElementById("r" + i).value)`,
       });
       expect(domValues.ok).toBe(true);
-      expect(domValues.result).toEqual(["", "", "", ""]);
+      expect(domValues.result).toEqual(["9", "8", "", ""]);
 
       // Arm one-shot preRevealFence -> verify screenshot blocked -> navigate away -> fence disarms!
       await session.observe({ ...scope, mode: "ax", preRevealFence: true });
