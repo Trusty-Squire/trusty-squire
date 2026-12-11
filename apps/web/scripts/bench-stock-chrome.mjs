@@ -1,16 +1,22 @@
 #!/usr/bin/env node
 /**
- * Reproducible local stock-Chrome benchmark backing the landing page ledger.
+ * Reproducible local stock-Chrome fixture-level comparison of capture strategies
+ * backing the landing page benchmark table.
  *
- * Compares:
- *   1. Legacy full capture: DOM.getDocument(depth=-1, pierce=true) +
+ * Compares two capture strategies directly over raw CDP on a local 797-node
+ * checkout fixture (standalone prototype benchmark, not shipped page.observe()):
+ *   1. Full DOM + snapshot capture (4 CDP commands per capture):
+ *      DOM.getDocument(depth=-1, pierce=true) +
  *      DOMSnapshot.captureSnapshot(STYLES, includeDOMRects, includePaintOrder) +
  *      Accessibility.getFullAXTree + Page.getFrameTree
- *      (mirrors apps/mcp/src/bot/browser-use-capture.ts).
- *   2. Squire AX-first raw-CDP observe: Accessibility.getFullAXTree pruned to
- *      interactive/labeled nodes with Runtime.enable hard-blocked (0 calls).
+ *      (mirrors the CDP commands in apps/mcp/src/bot/browser-use-capture.ts).
+ *   2. AX-first raw-CDP capture (1 CDP command per capture):
+ *      Accessibility.getFullAXTree pruned to interactive/labeled nodes.
  *   3. Local 2-field form batch: DOM.focus + Input.insertText across 2 fields
  *      addressed directly by backendNodeId in one local turn.
+ *
+ * Also counts every outbound CDP method sent during the benchmark to confirm
+ * zero Runtime.enable calls are required by either raw-CDP flow.
  *
  * Usage:
  *   node apps/web/scripts/bench-stock-chrome.mjs
@@ -152,14 +158,14 @@ function median(values) {
   return sorted.length % 2 === 0 ? (sorted[mid - 1] + sorted[mid]) / 2 : sorted[mid];
 }
 
-async function createCdpClient(wsUrl, { blockRuntimeEnable = false } = {}) {
+async function createCdpClient(wsUrl) {
   const ws = new WebSocket(wsUrl);
   await new Promise((res, rej) => {
     ws.onopen = res;
     ws.onerror = rej;
   });
   let nextId = 1;
-  let runtimeEnableCalls = 0;
+  const methodCounts = new Map();
   const pending = new Map();
   const listeners = new Map();
 
@@ -177,12 +183,7 @@ async function createCdpClient(wsUrl, { blockRuntimeEnable = false } = {}) {
 
   return {
     send(method, params = {}) {
-      if (method === "Runtime.enable") {
-        if (blockRuntimeEnable) {
-          throw new Error("Blocked by raw-CDP stealth policy: Runtime.enable is forbidden");
-        }
-        runtimeEnableCalls += 1;
-      }
+      methodCounts.set(method, (methodCounts.get(method) || 0) + 1);
       const id = nextId++;
       ws.send(JSON.stringify({ id, method, params }));
       return new Promise((res, rej) => pending.set(id, { res, rej }));
@@ -191,8 +192,8 @@ async function createCdpClient(wsUrl, { blockRuntimeEnable = false } = {}) {
       if (!listeners.has(method)) listeners.set(method, []);
       listeners.get(method).push(fn);
     },
-    getRuntimeEnableCalls() {
-      return runtimeEnableCalls;
+    getRuntimeEnableCallsSent() {
+      return methodCounts.get("Runtime.enable") || 0;
     },
     close() {
       ws.close();
@@ -272,9 +273,7 @@ async function main() {
       await fetch(`http://127.0.0.1:${debugPort}/json/new?about:blank`, { method: "PUT" })
     ).json();
 
-    const cdp = await createCdpClient(target.webSocketDebuggerUrl, {
-      blockRuntimeEnable: true,
-    });
+    const cdp = await createCdpClient(target.webSocketDebuggerUrl);
 
     await cdp.send("Page.enable");
     const loaded = new Promise((res) => cdp.on("Page.loadEventFired", res));
@@ -338,29 +337,22 @@ async function main() {
       if (i >= WARMUP) batchMs.push(elapsed);
     }
 
-    // Confirm Runtime.enable guard is enforced and count stays 0
-    let runtimeEnableBlocked = false;
-    try {
-      await cdp.send("Runtime.enable");
-    } catch {
-      runtimeEnableBlocked = true;
-    }
-
     const result = {
       chrome: version.Browser,
       platform: `${os.platform()} ${os.arch()}`,
       runs: RUNS,
       domNodes,
       prunedControlCount: prunedNodes.length,
-      legacyObserveMedianMs: Number(median(legacyMs).toFixed(1)),
-      squireObserveMedianMs: Number(median(squireMs).toFixed(1)),
-      observeSpeedup: Number((median(legacyMs) / median(squireMs)).toFixed(1)),
-      legacyPayloadKB: Number((legacyBytes / 1024).toFixed(1)),
-      squirePayloadKB: Number((squireBytes / 1024).toFixed(1)),
+      fullCaptureCommands: 4,
+      axFirstCaptureCommands: 1,
+      fullCaptureMedianMs: Number(median(legacyMs).toFixed(1)),
+      axFirstMedianMs: Number(median(squireMs).toFixed(1)),
+      captureSpeedup: Number((median(legacyMs) / median(squireMs)).toFixed(1)),
+      fullCapturePayloadKB: Number((legacyBytes / 1024).toFixed(1)),
+      axFirstPayloadKB: Number((squireBytes / 1024).toFixed(1)),
       payloadReductionPct: Math.round((1 - squireBytes / legacyBytes) * 100),
       twoFieldBatchMedianMs: Number(median(batchMs).toFixed(1)),
-      runtimeEnableCalls: cdp.getRuntimeEnableCalls(),
-      runtimeEnableBlocked,
+      runtimeEnableCallsSent: cdp.getRuntimeEnableCallsSent(),
     };
 
     console.log(JSON.stringify(result, null, 2));
