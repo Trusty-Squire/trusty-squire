@@ -839,6 +839,9 @@ export class OperatorBroker implements BrokerTransportPort {
       defaultProvider: this.config.defaultVaultProvider ?? "squire",
       unlockCoordinator: this.vaultUnlockCoordinator,
       ceremonyGate: this.authority.ceremonyGate,
+      ...(this.authority.ceremonyJournal !== undefined
+        ? { journal: this.authority.ceremonyJournal }
+        : {}),
       ownUnlockCoordinator: false,
       ...(this.vaultFetchPolicyLoadError !== undefined
         ? { fetchPolicyError: this.vaultFetchPolicyLoadError }

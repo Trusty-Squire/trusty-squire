@@ -1018,7 +1018,10 @@ export async function observeSquirewrightPage(
             if (headings.length >= DEFAULT_AX_MAX_HEADINGS) {
               truncated = true;
             } else {
-              const boundedText = boundRequiredString(rawHeadingText);
+              const safeHeadingText = restricted
+                ? (sanitizeRestrictedLabel(rawHeadingText) ?? "")
+                : rawHeadingText;
+              const boundedText = boundRequiredString(safeHeadingText);
               const levelFromTag = HEADING_TAGS.has(tag) ? Number.parseInt(tag.slice(1), 10) : NaN;
               const levelFromAttr = Number.parseInt(
                 attrs["aria-level"] ?? String(axPropValue(axNode, "level") ?? ""),
@@ -1268,8 +1271,8 @@ export async function observeSquirewrightPage(
           tag,
           type: attrs.type ?? null,
           inputType,
-          id: attrs.id ?? null,
-          name: attrs.name ?? null,
+          id: restricted ? sanitizeRestrictedLabel(attrs.id ?? null) : (attrs.id ?? null),
+          name: restricted ? sanitizeRestrictedLabel(attrs.name ?? null) : (attrs.name ?? null),
           placeholder: boundField(
             restricted
               ? sanitizeRestrictedLabel(attrs.placeholder ?? null)
@@ -1279,7 +1282,7 @@ export async function observeSquirewrightPage(
           role: attrs.role ?? axRole,
           labelText: boundField(rawLabelText),
           visibleText: boundField(rawVisibleText),
-          selector,
+          selector: restricted ? (sanitizeRestrictedLabel(selector) ?? selector) : selector,
           visible: rendered,
           inViewport,
           inConsentWidget: false,
@@ -1291,13 +1294,22 @@ export async function observeSquirewrightPage(
           title: boundField(
             restricted ? sanitizeRestrictedLabel(attrs.title ?? null) : (attrs.title ?? null),
           ),
-          testId:
-            attrs["data-testid"] ??
-            attrs["data-test"] ??
-            attrs["data-cy"] ??
-            attrs["data-qa"] ??
-            null,
-          autocomplete: attrs.autocomplete ?? null,
+          testId: restricted
+            ? sanitizeRestrictedLabel(
+                attrs["data-testid"] ??
+                  attrs["data-test"] ??
+                  attrs["data-cy"] ??
+                  attrs["data-qa"] ??
+                  null,
+              )
+            : (attrs["data-testid"] ??
+                attrs["data-test"] ??
+                attrs["data-cy"] ??
+                attrs["data-qa"] ??
+                null),
+          autocomplete: restricted
+            ? sanitizeRestrictedLabel(attrs.autocomplete ?? null)
+            : (attrs.autocomplete ?? null),
           value: boundField(rawValue),
           checked: layout?.checked ?? (attrs.checked !== undefined ? true : null),
           disabled: disabledFlag,
@@ -1308,7 +1320,7 @@ export async function observeSquirewrightPage(
             ? {}
             : {
                 frameOrigin: currentFrame.frameOrigin,
-                frameUrl: currentFrame.frameUrl,
+                frameUrl: restricted ? currentFrame.frameOrigin : currentFrame.frameUrl,
                 framePath: currentFrame.framePath,
               }),
         };
@@ -1393,7 +1405,7 @@ export async function observeSquirewrightPage(
       omissions.push({
         kind: "frame_attach_failed",
         framePath: target?.framePath ?? null,
-        url: target?.frameUrl ?? "",
+        url: restricted ? (target?.frameOrigin ?? "") : (target?.frameUrl ?? ""),
       });
     }
   }

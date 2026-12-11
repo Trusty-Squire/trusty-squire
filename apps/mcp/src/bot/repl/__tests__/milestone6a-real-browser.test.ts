@@ -720,5 +720,153 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(serializedTranscript).not.toContain(OAUTH_FRAG_SECRET);
       expect(JSON.stringify(sinkWrites)).not.toContain(AMBIENT_CLIPBOARD_MARKER);
     });
+
+    it("isolates action-correlated tab lineage across concurrent sessions and captures copy_click strictly via isolated world with zero main-world globals", async () => {
+      const COPY_EXEC_SECRET = "sk_copy_exec_9988776655443322";
+      const COPY_WRITE_SECRET = "sk_copy_write_1122334455667788";
+
+      const server = await startServer((req, res) => {
+        const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+        if (parsed.pathname === "/popup-a") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body><h1>Popup A</h1><script>setTimeout(() => window.close(), 25);</script></body></html>`);
+          return;
+        }
+        if (parsed.pathname === "/page-b") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body>
+            <button id="noop-b">No-op B</button>
+          </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><body>
+          <button id="open-a">Open Popup A</button>
+          <input id="copy-src" readonly value="${COPY_EXEC_SECRET}" />
+          <button id="copy-exec-btn">Copy via execCommand</button>
+          <button id="copy-async-btn">Copy via writeText</button>
+          <script>
+            document.getElementById("open-a").addEventListener("click", () => {
+              window.open("/popup-a?topic=benign", "pop_a", "width=320,height=320");
+            });
+            document.getElementById("copy-exec-btn").addEventListener("click", () => {
+              const el = document.getElementById("copy-src");
+              el.focus();
+              el.select();
+              document.execCommand("copy");
+            });
+            document.getElementById("copy-async-btn").addEventListener("click", () => {
+              navigator.clipboard.writeText(${JSON.stringify(COPY_WRITE_SECRET)});
+            });
+          </script>
+        </body></html>`);
+      });
+      cleanups.push(() => server.close());
+
+      const broker = new OperatorBroker({
+        registryBaseUrl: "https://registry.trustysquire.test",
+        squirewrightHeadless: true,
+      });
+      cleanups.push(() => broker.shutdown());
+
+      const stored: Array<{ opId: string; value: string }> = [];
+      const sink: CallerCaptureSink = {
+        store: async (record) => {
+          stored.push({ opId: record.operationId, value: record.fields.api_key ?? "" });
+          return { entryId: `iso_${stored.length}`, stored: true, created: true };
+        },
+        reconcile: async () => null,
+      };
+
+      const transportA = new InProcessOperatorPrincipal(
+        { clientId: "client_iso_a", agentId: "agent-a" },
+        broker,
+        makeFakeGuard("acct_a"),
+      );
+      const transportB = new InProcessOperatorPrincipal(
+        { clientId: "client_iso_b", agentId: "agent-b" },
+        broker,
+        makeFakeGuard("acct_b"),
+      );
+      cleanups.push(() => transportA.disconnect());
+      cleanups.push(() => transportB.disconnect());
+
+      // Two concurrent sessions sharing the same durable profile Chrome (different tabs).
+      const sessionA = await openSession({
+        url: `${server.origin}/`,
+        ephemeral: true,
+        transport: transportA,
+        captureDestination: { kind: "caller_sink", sinkId: "iso-a", sink },
+      });
+      cleanups.push(() => sessionA.close());
+
+      const sessionB = await openSession({
+        url: `${server.origin}/page-b`,
+        ephemeral: true,
+        transport: transportB,
+      });
+      cleanups.push(() => sessionB.close());
+
+      const obsA = await sessionA.observe({ mode: "ax" });
+      const obsB = await sessionB.observe({ mode: "ax" });
+      const openARef = obsA.result!.elements.find((e) => e.id === "open-a")!.ref!;
+      const noopBRef = obsB.result!.elements.find((e) => e.id === "noop-b")!.ref!;
+
+      // Run both clicks concurrently! Popup opened & closed by A MUST NOT leak into B's lineage!
+      const [clickA, clickB] = await Promise.all([
+        sessionA.click({ kind: "ref", ref: openARef }),
+        sessionB.click({ kind: "ref", ref: noopBRef }),
+      ]);
+      expect(clickA.ok).toBe(true);
+      expect(clickB.ok).toBe(true);
+      expect((clickA.receipt.openedPages ?? []).length).toBeGreaterThanOrEqual(1);
+      // Ordinary non-callback popup query param `?topic=benign` is preserved!
+      expect(
+        (clickA.receipt.openedPages ?? []).some((p) => p.url.includes("?topic=benign") || p.url === `${server.origin}/popup-a?topic=benign`),
+      ).toBe(true);
+      expect(clickB.receipt.openedPages ?? []).toEqual([]);
+      expect(clickB.receipt.closedPages ?? []).toEqual([]);
+
+      // Isolated-world copy_click capture works for BOTH execCommand("copy") and clipboard.writeText,
+      // and leaves ZERO `__tsCopyCap_` properties on main-world `window`.
+      const pageA = (await sessionA.currentPage()).result!;
+      const scopeA = {
+        contextId: pageA.contextId as string,
+        pageId: pageA.pageId as string,
+        docGen: pageA.docGen as number,
+      };
+      const copyExecRef = obsA.result!.elements.find((e) => e.id === "copy-exec-btn")!.ref!;
+      const copyAsyncRef = obsA.result!.elements.find((e) => e.id === "copy-async-btn")!.ref!;
+
+      const execCap = await sessionA.vaultCaptureFromPage({
+        ...scopeA,
+        expectedOrigin: server.origin,
+        elementRef: copyExecRef,
+        strategy: "copy_click",
+        name: "copy-exec-key",
+        operationId: "op_copy_exec_1",
+      });
+      expect(execCap.ok, JSON.stringify(execCap.error)).toBe(true);
+      expect(execCap.result?.stored).toBe(true);
+
+      const asyncCap = await sessionA.vaultCaptureFromPage({
+        ...scopeA,
+        expectedOrigin: server.origin,
+        elementRef: copyAsyncRef,
+        strategy: "copy_click",
+        name: "copy-async-key",
+        operationId: "op_copy_async_1",
+      });
+      expect(asyncCap.ok, JSON.stringify(asyncCap.error)).toBe(true);
+      expect(asyncCap.result?.stored).toBe(true);
+
+      expect(stored.map((s) => s.value)).toEqual([COPY_EXEC_SECRET, COPY_WRITE_SECRET]);
+      const leakedGlobals = await sessionA.rpc<string[]>("page.evaluate", {
+        ...scopeA,
+        expression: `Object.getOwnPropertyNames(window).filter((k) => k.includes("__tsCopyCap"))`,
+      });
+      expect(leakedGlobals.ok).toBe(true);
+      expect(leakedGlobals.result).toEqual([]);
+    });
   },
 );

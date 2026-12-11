@@ -1,4 +1,5 @@
 import type { CeremonyGate } from "../broker/ceremony-gate.js";
+import type { CeremonyJournal } from "../broker/ceremony-journal.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 import type {
   ReplVaultProvider,
@@ -34,6 +35,8 @@ export interface VaultProviderRouterOptions {
   readonly paymentProvider?: VaultProviderId;
   readonly unlockCoordinator?: UnlockCoordinator;
   readonly ceremonyGate?: CeremonyGate;
+  /** Optional durable WAL journal for persisting capture operationId idempotency across restarts. */
+  readonly journal?: CeremonyJournal;
   /**
    * Whether `cleanup()` should also clear `unlockCoordinator` (default `false`
    * when a broker shares one coordinator across sessions).
@@ -61,6 +64,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
   private readonly paymentProvider: VaultProviderId;
   private readonly unlockCoordinator?: UnlockCoordinator;
   private readonly ceremonyGate?: CeremonyGate;
+  private readonly journal?: CeremonyJournal;
   private readonly ownUnlockCoordinator: boolean;
   private readonly fetchPolicyError?: BrokerRefusal;
   private readonly committedCaptureOps = new Map<
@@ -78,6 +82,9 @@ export class VaultProviderRouter implements ReplVaultProvider {
     }
     if (options.ceremonyGate !== undefined) {
       this.ceremonyGate = options.ceremonyGate;
+    }
+    if (options.journal !== undefined) {
+      this.journal = options.journal;
     }
     this.ownUnlockCoordinator = options.ownUnlockCoordinator === true;
     if (options.fetchPolicyError !== undefined) {
@@ -219,6 +226,16 @@ export class VaultProviderRouter implements ReplVaultProvider {
     const opKey = `${adapter.id}:${options?.account ?? ""}:${operationId}`;
     const cached = this.committedCaptureOps.get(opKey);
     if (cached !== undefined) return cached;
+    const durable = this.journal?.getCaptureOperation(opKey);
+    if (durable !== undefined && durable !== null && durable.status === "committed" && durable.entryId !== null) {
+      const entry = {
+        entryId: durable.entryId,
+        stored: true as const,
+        provider: adapter.id,
+      };
+      this.committedCaptureOps.set(opKey, entry);
+      return entry;
+    }
     if (adapter.reconcileCapture !== undefined) {
       const reconciled = await adapter.reconcileCapture(operationId, options);
       if (reconciled !== null) {
@@ -228,6 +245,16 @@ export class VaultProviderRouter implements ReplVaultProvider {
           provider: reconciled.provider ?? adapter.id,
         };
         this.committedCaptureOps.set(opKey, entry);
+        this.journal?.upsertCaptureOperation({
+          opScopeKey: opKey,
+          operationId,
+          nameScopeKey: durable?.nameScopeKey ?? opKey,
+          status: "committed",
+          entryId: entry.entryId,
+          destination: entry.provider,
+          fieldNames: durable?.fieldNames ?? [],
+          origin: durable?.origin ?? "",
+        });
         return entry;
       }
     }
@@ -248,10 +275,21 @@ export class VaultProviderRouter implements ReplVaultProvider {
       params.operationId !== undefined
         ? `${adapter.id}:${params.account ?? ""}:${params.operationId}`
         : undefined;
+    const nameKey = `${adapter.id}:${params.account ?? ""}:${params.origin}:${params.kind}:${params.name}`;
     if (opKey !== undefined) {
       const existingOp = this.committedCaptureOps.get(opKey);
       if (existingOp !== undefined) {
         return { ...existingOp, created: false };
+      }
+      const durableOp = this.journal?.getCaptureOperation(opKey);
+      if (durableOp !== undefined && durableOp !== null && durableOp.status === "committed" && durableOp.entryId !== null) {
+        const entry = {
+          entryId: durableOp.entryId,
+          stored: true as const,
+          provider: adapter.id,
+        };
+        this.committedCaptureOps.set(opKey, entry);
+        return { ...entry, created: false };
       }
       if (adapter.reconcileCapture !== undefined) {
         const reconciled = await adapter.reconcileCapture(params.operationId!, {
@@ -266,13 +304,24 @@ export class VaultProviderRouter implements ReplVaultProvider {
             provider: reconciled.provider ?? adapter.id,
           };
           this.committedCaptureOps.set(opKey, entry);
+          this.journal?.upsertCaptureOperation({
+            opScopeKey: opKey,
+            operationId: params.operationId!,
+            nameScopeKey: nameKey,
+            status: "committed",
+            entryId: entry.entryId,
+            destination: entry.provider,
+            fieldNames: Object.keys(params.fields ?? {}),
+            origin: params.origin,
+          });
           return { ...entry, created: false };
         }
       }
     }
-    const nameKey = `${adapter.id}:${params.account ?? ""}:${params.origin}:${params.kind}:${params.name}`;
     if (params.createOnly === true) {
-      const existingOwner = this.createOnlyNameIndex.get(nameKey);
+      const existingOwner =
+        this.createOnlyNameIndex.get(nameKey) ??
+        this.journal?.findCaptureByNameScope(nameKey)?.operationId;
       if (existingOwner !== undefined && existingOwner !== (params.operationId ?? "")) {
         throw new BrokerRefusal(
           "credential_already_exists",
@@ -280,17 +329,60 @@ export class VaultProviderRouter implements ReplVaultProvider {
         );
       }
     }
-    const stored = await adapter.capture(params);
+    if (opKey !== undefined && params.operationId !== undefined) {
+      this.journal?.upsertCaptureOperation({
+        opScopeKey: opKey,
+        operationId: params.operationId,
+        nameScopeKey: nameKey,
+        status: "in_flight",
+        entryId: null,
+        destination: adapter.id,
+        fieldNames: Object.keys(params.fields ?? {}),
+        origin: params.origin,
+      });
+    }
+    let stored: { entryId: string; stored: true; provider?: VaultProviderId; created?: boolean };
+    try {
+      stored = await adapter.capture(params);
+    } catch (err) {
+      if (opKey !== undefined && params.operationId !== undefined) {
+        if (err instanceof BrokerRefusal && err.code === "credential_already_exists") {
+          this.journal?.deleteCaptureOperation(opKey);
+        } else {
+          this.journal?.upsertCaptureOperation({
+            opScopeKey: opKey,
+            operationId: params.operationId,
+            nameScopeKey: nameKey,
+            status: "ambiguous",
+            entryId: null,
+            destination: adapter.id,
+            fieldNames: Object.keys(params.fields ?? {}),
+            origin: params.origin,
+          });
+        }
+      }
+      throw err;
+    }
     const result = {
       ...stored,
       provider: stored.provider ?? adapter.id,
       created: stored.created ?? true,
     };
-    if (opKey !== undefined) {
+    if (opKey !== undefined && params.operationId !== undefined) {
       this.committedCaptureOps.set(opKey, {
         entryId: result.entryId,
         stored: true,
         provider: result.provider,
+      });
+      this.journal?.upsertCaptureOperation({
+        opScopeKey: opKey,
+        operationId: params.operationId,
+        nameScopeKey: nameKey,
+        status: "committed",
+        entryId: result.entryId,
+        destination: result.provider,
+        fieldNames: Object.keys(params.fields ?? {}),
+        origin: params.origin,
       });
     }
     if (params.createOnly === true) {

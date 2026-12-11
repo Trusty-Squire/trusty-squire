@@ -684,8 +684,40 @@ export async function openSession(
       const rawResp = await transport.rpc({ sessionId, method, params }, requestId, signal);
       const { callerSinkDelivery, ...safeResp } = rawResp;
 
+      const confirmWireCapture = async (
+        operationId: string,
+        confirmToken: string,
+        payload: {
+          stored: boolean;
+          entryId?: string;
+          outcome: "committed" | "ambiguous" | "failed";
+        },
+      ): Promise<void> => {
+        await transport
+          .rpc(
+            {
+              sessionId,
+              method: "vault.captureFromPage",
+              params: {
+                confirmOperationId: operationId,
+                confirmToken,
+                stored: payload.stored,
+                ...(payload.entryId !== undefined ? { entryId: payload.entryId } : {}),
+                outcome: payload.outcome,
+              },
+            },
+            randomUUID(),
+          )
+          .catch(() => undefined);
+      };
+
       if (callerSinkDelivery !== undefined) {
         if (localCallerSink === undefined) {
+          await confirmWireCapture(
+            callerSinkDelivery.operationId,
+            callerSinkDelivery.confirmToken,
+            { stored: false, outcome: "failed" },
+          );
           const msg =
             "Session bound to caller_sink without a local sink callback or broker-side sink";
           return {
@@ -716,10 +748,16 @@ export async function openSession(
             fieldNames,
             origin: callerSinkDelivery.origin,
           });
-          const baseResult =
+          await confirmWireCapture(
+            callerSinkDelivery.operationId,
+            callerSinkDelivery.confirmToken,
+            { stored: true, entryId: stored.entryId, outcome: "committed" },
+          );
+          const baseResult: Record<string, unknown> =
             safeResp.result !== null && typeof safeResp.result === "object"
-              ? (safeResp.result as Record<string, unknown>)
+              ? { ...(safeResp.result as Record<string, unknown>) }
               : {};
+          delete baseResult.pendingCallerSink;
           return {
             rpcVersion: 1,
             ok: true,
@@ -740,7 +778,14 @@ export async function openSession(
         } catch (sinkErr) {
           const rawMsg = sinkErr instanceof Error ? sinkErr.message : String(sinkErr);
           const scrubbed = scrubLiterals(rawMsg, secretValues);
-          if (sinkErr instanceof BrokerRefusal && sinkErr.code === "credential_already_exists") {
+          const isCollision =
+            sinkErr instanceof BrokerRefusal && sinkErr.code === "credential_already_exists";
+          await confirmWireCapture(
+            callerSinkDelivery.operationId,
+            callerSinkDelivery.confirmToken,
+            { stored: false, outcome: isCollision ? "failed" : "ambiguous" },
+          );
+          if (isCollision) {
             return {
               rpcVersion: 1,
               ok: false,
@@ -767,6 +812,28 @@ export async function openSession(
             },
           };
         }
+      }
+
+      if (
+        method === "vault.captureFromPage" &&
+        safeResp.ok &&
+        safeResp.result !== null &&
+        typeof safeResp.result === "object" &&
+        (safeResp.result as { pendingCallerSink?: boolean }).pendingCallerSink === true
+      ) {
+        const msg =
+          "Broker awaited caller_sink confirmation but no delivery envelope was received";
+        return {
+          rpcVersion: 1,
+          ok: false,
+          error: { code: "capture_sink_unconfigured", message: msg },
+          receipt: {
+            ...safeResp.receipt,
+            status: "refused",
+            code: "capture_sink_unconfigured",
+            message: msg,
+          },
+        };
       }
 
       return {

@@ -1,13 +1,19 @@
 // Milestone 6a: Unit tests for hardened Option C `rpcV1` primitives and
 // `@trusty-squire/mcp/client` public SDK subpath (zero browser launches).
 
+import { createHash } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
+import { ApiCallError, type ApiClient } from "../../../api-client.js";
 import {
   CLIENT_SDK_VERSION,
   openSession,
   type CallerCaptureSink,
   type OperatorRpcTransport,
 } from "../../../client.js";
+import { CeremonyJournal } from "../../broker/ceremony-journal.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { BROKER_CAPABILITIES, type BrokerCapabilities } from "../../broker/protocol.js";
 import {
@@ -19,6 +25,13 @@ import {
   type OpaquePageInfo,
   type ReplDriverBackend,
 } from "../../driver/index.js";
+import {
+  createBitwardenVaultProvider,
+  createOnePasswordVaultProvider,
+  createSquireVaultProvider,
+  VaultProviderRouter,
+  type CommandRunner,
+} from "../../vault/index.js";
 import { scrubPlannerVisibleUrl, type ReplVaultProvider } from "../broker-bridge.js";
 
 function makeMinimalMockDriver(origin = "https://service.example"): {
@@ -224,7 +237,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(rpcCalled).toBe(false);
   });
 
-  it("scrubs OAuth callback query strings and fragments from planner-visible URLs", () => {
+  it("scrubs OAuth callback query strings and token fragments while preserving benign queries and SPA fragments", () => {
     expect(
       scrubPlannerVisibleUrl(
         "https://app.example/oauth/callback?code=SECRET_123&state=xyz#access_token=FRAG_456",
@@ -233,8 +246,14 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(scrubPlannerVisibleUrl("https://app.example/done?token=SECRET_TOK")).toBe(
       "https://app.example/done",
     );
-    expect(scrubPlannerVisibleUrl("https://popup.example/any?foo=bar#hash", true)).toBe(
-      "https://popup.example/any",
+    expect(scrubPlannerVisibleUrl("https://app.example/page#access_token=IMPLICIT_999")).toBe(
+      "https://app.example/page",
+    );
+    expect(scrubPlannerVisibleUrl("https://app.example/settings#/api-keys")).toBe(
+      "https://app.example/settings#/api-keys",
+    );
+    expect(scrubPlannerVisibleUrl("https://docs.example/help?topic=billing")).toBe(
+      "https://docs.example/help?topic=billing",
     );
     expect(scrubPlannerVisibleUrl("https://app.example/pricing?plan=pro")).toBe(
       "https://app.example/pricing?plan=pro",
@@ -661,5 +680,470 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(mock.typedCalls.map((c) => c.text)).toEqual(["8", "4", "2", "9", "1", "6"]);
     expect(mock.typedCalls.every((c) => c.sealed === true)).toBe(true);
     expect(JSON.stringify(resOk)).not.toContain("842916");
+  });
+
+  it("enforces provider-side create-only + reconciliation across Squire, 1Password, Bitwarden, and durable SQLite WAL router", async () => {
+    const tmpDir = mkdtempSync(join(tmpdir(), "ts-m6a-journal-"));
+    cleanups.push(async () => {
+      rmSync(tmpDir, { recursive: true, force: true });
+    });
+    const walPath = join(tmpDir, "capture.wal.sqlite");
+
+    // 1. Squire adapter: passes write_id (never upserts/rotates) and reconciles deterministic ref.
+    const squireStoreCalls: Array<Record<string, unknown>> = [];
+    const squireCreds: Array<{ reference: string; service: string }> = [];
+    const fakeApi = {
+      listCredentials: async () => ({ credentials: squireCreds }),
+      storeCredential: async (input: Record<string, unknown>) => {
+        squireStoreCalls.push(input);
+        if (input.write_id === undefined) {
+          throw new Error("write_id was omitted on createOnly capture");
+        }
+        const digest = createHash("sha256")
+          .update(JSON.stringify(["acct_squire_1", input.write_id]))
+          .digest("hex");
+        const reference = `vault://acct_squire_1/capture/${digest}`;
+        if (squireCreds.some((c) => c.service === input.service && c.reference !== reference)) {
+          throw new ApiCallError(
+            409,
+            "conflict",
+            "capture refuses to rotate an existing credential; choose a fresh label",
+          );
+        }
+        if (!squireCreds.some((c) => c.reference === reference)) {
+          squireCreds.push({ reference, service: String(input.service) });
+        }
+        return { reference, updated: false };
+      },
+    } as unknown as ApiClient;
+
+    const squireProvider = createSquireVaultProvider(() => fakeApi, {
+      getAccountId: () => "acct_squire_1",
+    });
+    const sqCreated = await squireProvider.capture!({
+      name: "openai-key",
+      origin: "https://platform.openai.com",
+      kind: "api_key",
+      fields: { api_key: "sk_live_squire_create_only_1" },
+      createOnly: true,
+      operationId: "op_squire_1",
+    });
+    expect(sqCreated.entryId).toMatch(/^vault:\/\/acct_squire_1\/capture\//);
+    expect(squireStoreCalls[0]?.write_id).toBe("op_squire_1");
+
+    const sqReconciled = await squireProvider.reconcileCapture!("op_squire_1");
+    expect(sqReconciled?.entryId).toBe(sqCreated.entryId);
+
+    // Different operationId targeting the same existing service name MUST refuse rotation!
+    await expect(
+      squireProvider.capture!({
+        name: "openai-key",
+        origin: "https://platform.openai.com",
+        kind: "api_key",
+        fields: { api_key: "sk_live_squire_create_only_2" },
+        createOnly: true,
+        operationId: "op_squire_collision",
+      }),
+    ).rejects.toMatchObject({ code: "credential_already_exists" });
+
+    // 2. 1Password adapter: tags with trusty-squire-op:<id>, reconciles via tags, refuses collision.
+    const opItems: Array<{ id: string; title: string; tags: string[]; vault: { name: string } }> = [];
+    const opRunner: CommandRunner = async (_bin, opts) => {
+      if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+      if (opts.args[0] === "item" && opts.args[1] === "list") {
+        const tagIdx = opts.args.indexOf("--tags");
+        const tag = tagIdx >= 0 ? opts.args[tagIdx + 1] : undefined;
+        const matched = tag ? opItems.filter((it) => it.tags.includes(tag)) : opItems;
+        return { exitCode: 0, stdout: JSON.stringify(matched), stderr: "" };
+      }
+      if (opts.args[0] === "item" && opts.args[1] === "create") {
+        const parsed = JSON.parse(opts.stdin ?? "{}") as { title: string; tags?: string[] };
+        const rec = {
+          id: `op_id_${opItems.length + 1}`,
+          title: parsed.title,
+          tags: parsed.tags ?? [],
+          vault: { name: "Private" },
+        };
+        opItems.push(rec);
+        return { exitCode: 0, stdout: JSON.stringify(rec), stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+    const opProvider = createOnePasswordVaultProvider({ runner: opRunner });
+    const opRes = await opProvider.capture!({
+      name: "stripe-key",
+      origin: "https://dashboard.stripe.com",
+      kind: "api_key",
+      fields: { api_key: "sk_live_op_1" },
+      createOnly: true,
+      operationId: "op_1p_1",
+    });
+    expect(opRes.entryId).toBe("op://Private/op_id_1");
+    expect((await opProvider.reconcileCapture!("op_1p_1"))?.entryId).toBe("op://Private/op_id_1");
+    await expect(
+      opProvider.capture!({
+        name: "stripe-key",
+        origin: "https://dashboard.stripe.com",
+        kind: "api_key",
+        fields: { api_key: "sk_live_op_2" },
+        createOnly: true,
+        operationId: "op_1p_2",
+      }),
+    ).rejects.toMatchObject({ code: "credential_already_exists" });
+
+    // 3. Bitwarden adapter: stdin-only base64 create, reconciles via squire_operation_id, refuses collision.
+    const bwItems: Array<{ id: string; name: string; fields: Array<{ name: string; value: string }> }> = [];
+    const bwRunner: CommandRunner = async (_bin, opts) => {
+      if (opts.args[0] === "status") {
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({ status: "unlocked", userEmail: "u@bw.test" }),
+          stderr: "",
+        };
+      }
+      if (opts.args[0] === "list" && opts.args[1] === "items") {
+        return { exitCode: 0, stdout: JSON.stringify(bwItems), stderr: "" };
+      }
+      if (opts.args[0] === "create" && opts.args[1] === "item") {
+        // Verify zero secrets in argv; payload arrives strictly via stdin base64!
+        expect(opts.args.join(" ")).not.toContain("sk_live_bw_1");
+        const decoded = JSON.parse(Buffer.from(opts.stdin ?? "", "base64").toString("utf8")) as {
+          name: string;
+          fields?: Array<{ name: string; value: string }>;
+        };
+        const rec = {
+          id: `bw_id_${bwItems.length + 1}`,
+          name: decoded.name,
+          fields: decoded.fields ?? [],
+        };
+        bwItems.push(rec);
+        return { exitCode: 0, stdout: JSON.stringify(rec), stderr: "" };
+      }
+      return { exitCode: 1, stdout: "", stderr: "unexpected" };
+    };
+    const bwProvider = createBitwardenVaultProvider({ runner: bwRunner });
+    const bwRes = await bwProvider.capture!({
+      name: "resend-key",
+      origin: "https://resend.com",
+      kind: "api_key",
+      fields: { api_key: "sk_live_bw_1" },
+      createOnly: true,
+      operationId: "op_bw_1",
+    });
+    expect(bwRes.entryId).toBe("bw://bw_id_1");
+    expect((await bwProvider.reconcileCapture!("op_bw_1"))?.entryId).toBe("bw://bw_id_1");
+    await expect(
+      bwProvider.capture!({
+        name: "resend-key",
+        origin: "https://resend.com",
+        kind: "api_key",
+        fields: { api_key: "sk_live_bw_2" },
+        createOnly: true,
+        operationId: "op_bw_2",
+      }),
+    ).rejects.toMatchObject({ code: "credential_already_exists" });
+
+    // 4. Durable WAL journal persists capture operationId across router restarts.
+    const journal1 = new CeremonyJournal(walPath);
+    const router1 = new VaultProviderRouter({
+      providers: { squire: squireProvider },
+      journal: journal1,
+    });
+    const firstWrite = await router1.capture({
+      name: "durable-key",
+      origin: "https://durable.example",
+      kind: "api_key",
+      fields: { api_key: "sk_durable_wal_1234567890" },
+      provider: "squire",
+      createOnly: true,
+      operationId: "op_durable_1",
+    });
+    journal1.close();
+
+    // Restart with a fresh router + fresh journal handle pointing at the same SQLite WAL!
+    const journal2 = new CeremonyJournal(walPath);
+    cleanups.push(async () => journal2.close());
+    let adapterCalledAfterRestart = false;
+    const router2 = new VaultProviderRouter({
+      providers: {
+        squire: {
+          ...squireProvider,
+          capture: async () => {
+            adapterCalledAfterRestart = true;
+            throw new Error("should not re-call adapter for committed WAL operationId");
+          },
+          reconcileCapture: async () => null,
+        },
+      },
+      journal: journal2,
+    });
+    const reconciledAfterRestart = await router2.reconcileCapture("op_durable_1", {
+      provider: "squire",
+    });
+    expect(reconciledAfterRestart?.entryId).toBe(firstWrite.entryId);
+    expect(adapterCalledAfterRestart).toBe(false);
+  });
+
+  it("reports wire caller_sink storage only after confirmation, binds plain vault.capture strictly, rolls back partial split-box OTP, and limits/disarms preRevealFence cleanly", async () => {
+    const broker = new OperatorBroker({
+      registryBaseUrl: "https://registry.trustysquire.test",
+    });
+    cleanups.push(() => broker.shutdown());
+
+    const mock = makeMinimalMockDriver("https://service.example");
+    const principal = { clientId: "client_hardened", agentId: "grunt-sdk" };
+
+    // 1. Plain vault.capture on caller_sink session (no broker-side sink) MUST refuse rather than writing to vault!
+    const wireSinkSessionId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "wire-only" },
+    });
+    const page = mock.pageInfo.handle;
+
+    const leakedVaultCapture = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.capture",
+        params: {
+          name: "should-not-hit-vault",
+          origin: "https://service.example",
+          kind: "api_key",
+          fields: { api_key: "sk_test_1234567890" },
+        },
+      },
+      "req_no_vault_from_sink",
+    );
+    expect(leakedVaultCapture.ok).toBe(false);
+    expect(leakedVaultCapture.error?.code).toBe("destination_override_rejected");
+
+    // 2. Wire-mode caller_sink MUST return stored:false + pendingCallerSink:true and keep preRevealFence armed until confirmed!
+    await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "page.observe",
+        params: { mode: "ax", preRevealFence: true },
+      },
+      "req_arm_fence",
+    );
+
+    // Owner's rule: preRevealFence does NOT block page.evaluate or page.frame.evaluate!
+    const evalUnderFence = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "page.evaluate",
+        params: { expression: "1 + 1" },
+      },
+      "req_eval_under_fence",
+    );
+    expect(evalUnderFence.ok).toBe(true);
+
+    const pendingWireRes = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "wire-key",
+          operationId: "op_wire_pending",
+        },
+      },
+      "req_wire_pending",
+    );
+    expect(pendingWireRes.ok).toBe(true);
+    expect(pendingWireRes.result).toMatchObject({
+      captured: true,
+      stored: false,
+      pendingCallerSink: true,
+    });
+    expect(pendingWireRes.callerSinkDelivery?.confirmToken).toBeTruthy();
+
+    // Fence stays armed while wire sink has NOT confirmed yet!
+    const shotWhilePending = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_pending",
+    );
+    expect(shotWhilePending.ok).toBe(false);
+    expect(shotWhilePending.error?.code).toBe("restricted_mode_active");
+
+    // Confirming failed sink write marks stored:false AND disarms one-shot preRevealFence!
+    const confirmFail = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          confirmOperationId: "op_wire_pending",
+          confirmToken: pendingWireRes.callerSinkDelivery!.confirmToken,
+          stored: false,
+          outcome: "failed",
+        },
+      },
+      "req_wire_confirm_fail",
+    );
+    expect(confirmFail.ok).toBe(true);
+    expect(confirmFail.result).toMatchObject({ confirmed: true, stored: false });
+
+    const shotAfterDisarm = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_after_disarm",
+    );
+    expect(shotAfterDisarm.ok).toBe(true);
+
+    // 3. One-shot preRevealFence ALSO disarms automatically when capture fails (e.g. capture_unavailable)!
+    await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "page.observe",
+        params: { mode: "ax", preRevealFence: true },
+      },
+      "req_arm_fence_2",
+    );
+    mock.setCopyWriteValue(null);
+    const failedCap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          strategy: "copy_click",
+          name: "wire-key-fail",
+          operationId: "op_fail_disarm",
+        },
+      },
+      "req_fail_disarm",
+    );
+    expect(failedCap.ok).toBe(false);
+    expect(failedCap.error?.code).toBe("capture_unavailable");
+
+    const shotAfterFailedCap = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_after_failed_cap",
+    );
+    expect(shotAfterFailedCap.ok).toBe(true);
+
+    // 4. Plain vault.capture on vault-bound session with omitted account MUST reject an explicit account arg!
+    const vaultSessionId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "vault", provider: "1password" },
+    });
+    const acctOverride = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: vaultSessionId,
+        method: "vault.capture",
+        params: {
+          name: "acct-override",
+          origin: "https://service.example",
+          kind: "api_key",
+          fields: { api_key: "sk_test_1234567890" },
+          account: "sneaky-account",
+        },
+      },
+      "req_acct_override",
+    );
+    expect(acctOverride.ok).toBe(false);
+    expect(acctOverride.error?.code).toBe("destination_override_rejected");
+
+    // 5. Split-box OTP rollback on mid-fill failure + >16 targets allowed (no arbitrary 16-box cap).
+    const boxState = new Map<string, string>();
+    let failOnSelector = "#otp-3";
+    const rollbackDriver: ReplDriverBackend = {
+      ...mock.driver,
+      type: async (target, text) => {
+        const sel = "selector" in target ? target.selector : String(target.ref);
+        if (text.length > 0 && sel === failOnSelector) {
+          throw new Error("simulated_box3_detached");
+        }
+        boxState.set(sel, text);
+      },
+    };
+    let otpCode = "123456";
+    const rollbackVault: ReplVaultProvider = {
+      list: async () => [],
+      cards: async () => [],
+      resolveLoginSecret: async () => {
+        throw new Error("unused");
+      },
+      resolveOtpSecret: async () => ({ status: "available", code: otpCode }),
+      requestApproval: async () => {
+        throw new Error("Vouchflow must not be called");
+      },
+      resolveCardSecret: async () => null,
+    };
+    const otpSessionId = await broker.openReplSession(principal, {
+      driver: rollbackDriver,
+      vault: rollbackVault,
+    });
+    const failedOtp = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: otpSessionId,
+        method: "vault.otp",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          topOrigin: "https://service.example",
+          targets: [0, 1, 2, 3, 4, 5].map((i) => ({ kind: "selector", selector: `#otp-${i}` })),
+        },
+      },
+      "req_otp_rollback",
+    );
+    expect(failedOtp.ok).toBe(false);
+    // Earlier boxes 0, 1, 2 MUST be cleared back to "" on partial failure!
+    expect(boxState.get("#otp-0")).toBe("");
+    expect(boxState.get("#otp-1")).toBe("");
+    expect(boxState.get("#otp-2")).toBe("");
+
+    // Also confirm >16 split-box targets (20 boxes) are accepted without an arbitrary 16-target cap!
+    failOnSelector = "__none__";
+    otpCode = "12345678901234567890";
+    const bigOtp = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: otpSessionId,
+        method: "vault.otp",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          topOrigin: "https://service.example",
+          targets: Array.from({ length: 20 }, (_, i) => ({
+            kind: "selector" as const,
+            selector: `#big-${i}`,
+          })),
+        },
+      },
+      "req_otp_20",
+    );
+    expect(bigOtp.ok).toBe(true);
+    expect(bigOtp.result).toMatchObject({ injected: true, length: 20, targetsFilled: 20 });
   });
 });

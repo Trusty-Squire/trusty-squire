@@ -1,4 +1,4 @@
-import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
+import { constants, createHash, generateKeyPairSync, privateDecrypt, randomUUID } from "node:crypto";
 import { ApiCallError, type ApiClient } from "../../../api-client.js";
 import type { CeremonyGate } from "../../broker/ceremony-gate.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
@@ -491,6 +491,30 @@ export function createSquireVaultProvider(
       releasedCards.delete(approvalId);
       return entry.secret;
     },
+    reconcileCapture: async (operationId, opts) => {
+      assertExplicitAccountMatches(opts?.account);
+      const api = getApi();
+      if (api === null) return null;
+      const accountId = opts?.account?.trim() || options.getAccountId?.() || null;
+      if (accountId === null) return null;
+      const writeId = /^[a-zA-Z0-9:_-]{1,128}$/.test(operationId)
+        ? operationId
+        : `op_${createHash("sha256").update(operationId).digest("hex").slice(0, 48)}`;
+      const digest = createHash("sha256")
+        .update(JSON.stringify([accountId, writeId]))
+        .digest("hex");
+      const expectedReference = `vault://${accountId}/capture/${digest}`;
+      try {
+        const { credentials } = await api.listCredentials();
+        const found = credentials.find((c) => c.reference === expectedReference);
+        if (found !== undefined) {
+          return { entryId: found.reference, stored: true as const, provider: "squire" as const };
+        }
+        return null;
+      } catch {
+        return null;
+      }
+    },
     capture: async (params) => {
       assertExplicitAccountMatches(params.account);
       const api = getApi();
@@ -512,8 +536,17 @@ export function createSquireVaultProvider(
       } catch {
         throw new BrokerRefusal("invalid_arguments", `Invalid capture origin: ${params.origin}`);
       }
+      const writeId =
+        params.operationId !== undefined
+          ? /^[a-zA-Z0-9:_-]{1,128}$/.test(params.operationId)
+            ? params.operationId
+            : `op_${createHash("sha256").update(params.operationId).digest("hex").slice(0, 48)}`
+          : params.createOnly === true
+            ? `cap_${randomUUID()}`
+            : undefined;
       try {
         const res = await api.storeCredential({
+          ...(writeId !== undefined ? { write_id: writeId } : {}),
           service: params.name,
           fields: params.fields,
           type: params.kind,
@@ -528,9 +561,23 @@ export function createSquireVaultProvider(
                 observed_hosts: [originHost],
               }),
         });
-        return { entryId: res.reference, stored: true, provider: "squire" as const };
+        return {
+          entryId: res.reference,
+          stored: true,
+          provider: "squire" as const,
+          ...(params.createOnly === true || params.operationId !== undefined
+            ? { created: res.updated !== true }
+            : {}),
+        };
       } catch (err) {
         if (err instanceof ApiCallError) {
+          if (
+            err.status === 409 ||
+            err.code === "credential_already_exists" ||
+            /refuses to rotate|already exists|slot conflict/i.test(err.message)
+          ) {
+            throw new BrokerRefusal("credential_already_exists", err.message);
+          }
           throw new BrokerRefusal(err.code || "vault_capture_failed", err.message);
         }
         throw err;

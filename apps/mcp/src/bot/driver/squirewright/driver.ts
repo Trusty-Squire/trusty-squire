@@ -1462,7 +1462,16 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   private recordPageOpenedForLineage(page: InternalPageState): void {
     for (const scope of this.activeLineageScopes) {
-      scope.opened.set(page.pageId, this.toLineageEntry(page));
+      // Action-correlated attribution: only record pages whose opener matches
+      // this scope's acted-on page (or already attributed to this actionId), so
+      // concurrent sessions/actions never inherit unrelated tabs.
+      if (page.openerPageId !== scope.openerPageId && page.triggeringActionId !== scope.actionId) {
+        continue;
+      }
+      if (page.triggeringActionId === null && page.openerPageId === scope.openerPageId) {
+        page.triggeringActionId = scope.actionId;
+      }
+      scope.opened.set(page.pageId, this.toLineageEntry(page, { triggeringActionId: scope.actionId }));
     }
   }
 
@@ -1522,6 +1531,14 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private recordPageClosedForLineage(page: InternalPageState): void {
     for (const scope of this.activeLineageScopes) {
       const existingOpened = scope.opened.get(page.pageId);
+      const belongsToScope =
+        existingOpened !== undefined ||
+        page.pageId === scope.openerPageId ||
+        page.openerPageId === scope.openerPageId ||
+        page.triggeringActionId === scope.actionId;
+      if (!belongsToScope) {
+        continue;
+      }
       if (existingOpened !== undefined) {
         scope.opened.set(
           page.pageId,

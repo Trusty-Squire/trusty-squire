@@ -97,6 +97,8 @@ export type TabLineageEntry = ActionTabLineageEntry;
 /** Private wire-only sink delivery envelope stripped by the trusted SDK client before returning opaque receipts. */
 export interface BrokerCallerSinkDelivery {
   readonly operationId: string;
+  /** Per-operation random token proving the trusted SDK received this envelope before confirming storage. */
+  readonly confirmToken: string;
   readonly name: string;
   readonly origin: string;
   readonly kind: "api_key" | "login" | "note";

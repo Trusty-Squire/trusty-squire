@@ -873,8 +873,16 @@ export async function performReadCaptureElement(
 
 /**
  * Click a Copy button while capturing ONLY a document-attributed clipboard write
- * performed by that exact document during the click (`navigator.clipboard.writeText`
- * or `document.execCommand("copy")` / `copy` event `clipboardData.setData`).
+ * performed by that exact document during the click inside an ephemeral isolated
+ * world (`Page.createIsolatedWorld`):
+ * - DOM `"copy"` events (including `document.execCommand("copy")`) and selection /
+ *   activeElement copies are captured strictly inside the isolated world with
+ *   zero main-world globals and zero `document.execCommand` patching.
+ * - For async `navigator.clipboard.writeText(text)` calls on top/OOPIF frames,
+ *   a closure-scoped one-shot interceptor (held strictly via a CDP RemoteObject
+ *   handle, never attached to `window`) forwards the text over a per-ceremony
+ *   random nonce channel into the isolated world without writing to the OS
+ *   clipboard.
  *
  * NEVER reads the ambient OS clipboard (`navigator.clipboard.readText` is never called).
  * Returns `null` if the document did not perform a write during the click.
@@ -888,114 +896,147 @@ export async function performCaptureDocumentCopyWrite(
   const resolved = await resolveDriverTarget(ctx, target);
   ctx.revalidate(pinnedFrame);
 
-  // Only install on main-frame or OOPIF-root sessions where Runtime.evaluate
-  // targets the resolved frame's own main world cleanly.
-  const canInstallInFrame =
-    resolved.frame.isMainFrame || resolved.cdpSessionId !== ctx.mainSessionId;
-  if (!canInstallInFrame) {
-    return null;
-  }
-
-  const slotKey = `__tsCopyCap_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
   const sendOpts = {
     sessionId: resolved.cdpSessionId,
     timeoutMs: Math.min(3_000, ctx.timeoutMs),
     ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
   };
+  const objectGroup = `sw-copycap-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+  const nonceEvent = `__ts_copy_nonce_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
 
-  const installExpr = `(() => {
-    const key = ${JSON.stringify(slotKey)};
-    const state = { value: null, origWriteText: null, origExecCommand: null, onCopy: null, clipboardObj: null };
-    const record = (text) => {
-      if (typeof text === "string" && text.length > 0 && text.length <= 8192) {
-        state.value = text;
-      }
-    };
-    try {
-      const cb = navigator.clipboard;
-      if (cb && typeof cb.writeText === "function") {
-        state.clipboardObj = cb;
-        state.origWriteText = cb.writeText.bind(cb);
-        Object.defineProperty(cb, "writeText", {
-          configurable: true,
-          writable: true,
-          value: function(text) {
-            record(String(text ?? ""));
-            return Promise.resolve();
-          },
-        });
-      }
-    } catch {}
-    try {
-      state.onCopy = (ev) => {
-        try {
-          const cd = ev.clipboardData;
-          if (cd && typeof cd.setData === "function") {
-            const origSet = cd.setData.bind(cd);
-            cd.setData = (type, data) => {
-              if (String(type).toLowerCase().startsWith("text")) record(String(data ?? ""));
-              return origSet(type, data);
-            };
+  // 1. Create an isolated world pinned to the exact target frame for capture state & DOM copy listener.
+  const world = await ctx.client.send<{ executionContextId: number }>(
+    "Page.createIsolatedWorld",
+    {
+      frameId: resolved.cdpFrameId,
+      worldName: "squirewright-copy-capture",
+      grantUniveralAccess: false,
+    },
+    sendOpts,
+  );
+
+  // Install isolated-world capture controller and return a RemoteObject handle (ZERO window globals).
+  const isoInstall = await ctx.client.send<{ result?: { objectId?: string } }>(
+    "Runtime.evaluate",
+    {
+      contextId: world.executionContextId,
+      objectGroup,
+      returnByValue: false,
+      expression: `(() => {
+        const nonce = ${JSON.stringify(nonceEvent)};
+        let captured = null;
+        const record = (text) => {
+          if (typeof text === "string" && text.length > 0 && text.length <= 8192) {
+            captured = text;
           }
-        } catch {}
-      };
-      document.addEventListener("copy", state.onCopy, true);
-    } catch {}
-    try {
-      if (typeof document.execCommand === "function") {
-        state.origExecCommand = document.execCommand.bind(document);
-        document.execCommand = function(cmd, ...rest) {
-          if (String(cmd).toLowerCase() === "copy") {
-            try {
-              const sel = window.getSelection ? String(window.getSelection() || "") : "";
-              if (sel.length > 0) record(sel);
-            } catch {}
-            try {
-              const active = document.activeElement;
-              if (
-                state.value === null &&
-                active &&
-                (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) &&
-                typeof active.value === "string" &&
-                active.value.length > 0
-              ) {
-                record(active.value);
-              }
-            } catch {}
-          }
-          return state.origExecCommand(cmd, ...rest);
         };
-      }
-    } catch {}
-    Object.defineProperty(window, key, { configurable: true, enumerable: false, value: state });
-    return true;
-  })()`;
+        const onCopy = (ev) => {
+          try {
+            const cd = ev.clipboardData;
+            if (cd && typeof cd.setData === "function") {
+              const origSet = cd.setData.bind(cd);
+              cd.setData = (type, data) => {
+                if (String(type).toLowerCase().startsWith("text")) record(String(data ?? ""));
+                return origSet(type, data);
+              };
+            }
+          } catch {}
+          try {
+            const sel = window.getSelection ? String(window.getSelection() || "") : "";
+            if (sel.length > 0) record(sel);
+          } catch {}
+          try {
+            const active = document.activeElement;
+            if (
+              captured === null &&
+              active &&
+              (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) &&
+              typeof active.value === "string" &&
+              active.value.length > 0
+            ) {
+              record(active.value);
+            }
+          } catch {}
+        };
+        const onNonce = (ev) => {
+          if (ev && typeof ev.detail === "string") {
+            record(ev.detail);
+            if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
+          }
+        };
+        document.addEventListener("copy", onCopy, true);
+        document.addEventListener(nonce, onNonce, true);
+        return {
+          read() { return captured; },
+          cleanup() {
+            try { document.removeEventListener("copy", onCopy, true); } catch {}
+            try { document.removeEventListener(nonce, onNonce, true); } catch {}
+          },
+        };
+      })()`,
+    },
+    sendOpts,
+  );
+  const isoHandleId = isoInstall.result?.objectId;
+  if (isoHandleId === undefined) {
+    return null;
+  }
 
-  const readExpr = `(() => {
-    const s = window[${JSON.stringify(slotKey)}];
-    return s && typeof s.value === "string" ? s.value : null;
-  })()`;
+  // 2. For async `navigator.clipboard.writeText`, install a closure-scoped one-shot
+  //    interceptor on main-frame / OOPIF-root sessions (ZERO `window` globals; cleaned up via RemoteObject).
+  let mainCleanupObjectId: string | undefined;
+  const canInterceptAsyncClipboard =
+    resolved.frame.isMainFrame || resolved.cdpSessionId !== ctx.mainSessionId;
+  if (canInterceptAsyncClipboard) {
+    const mainInstall = await ctx.client
+      .send<{ result?: { objectId?: string } }>(
+        "Runtime.evaluate",
+        {
+          objectGroup,
+          returnByValue: false,
+          expression: `(() => {
+            const nonce = ${JSON.stringify(nonceEvent)};
+            const cb = navigator.clipboard;
+            if (!cb || typeof cb.writeText !== "function") {
+              return { cleanup() {} };
+            }
+            const hadOwn = Object.prototype.hasOwnProperty.call(cb, "writeText");
+            const prevDesc = hadOwn ? Object.getOwnPropertyDescriptor(cb, "writeText") : null;
+            let active = true;
+            try {
+              Object.defineProperty(cb, "writeText", {
+                configurable: true,
+                writable: true,
+                value: function(text) {
+                  if (active) {
+                    active = false;
+                    try {
+                      document.dispatchEvent(new CustomEvent(nonce, { detail: String(text ?? "") }));
+                    } catch {}
+                  }
+                  return Promise.resolve();
+                },
+              });
+            } catch {
+              return { cleanup() {} };
+            }
+            return {
+              cleanup() {
+                active = false;
+                try {
+                  if (hadOwn && prevDesc) Object.defineProperty(cb, "writeText", prevDesc);
+                  else delete cb.writeText;
+                } catch {}
+              },
+            };
+          })()`,
+        },
+        sendOpts,
+      )
+      .catch(() => undefined);
+    mainCleanupObjectId = mainInstall?.result?.objectId;
+  }
 
-  const cleanupExpr = `(() => {
-    const key = ${JSON.stringify(slotKey)};
-    const s = window[key];
-    if (!s) return false;
-    try {
-      if (s.clipboardObj && s.origWriteText) {
-        delete s.clipboardObj.writeText;
-      }
-    } catch {}
-    try {
-      if (s.onCopy) document.removeEventListener("copy", s.onCopy, true);
-    } catch {}
-    try {
-      if (s.origExecCommand) document.execCommand = s.origExecCommand;
-    } catch {}
-    try { delete window[key]; } catch {}
-    return true;
-  })()`;
-
-  await ctx.client.send("Runtime.evaluate", { expression: installExpr, returnByValue: true }, sendOpts);
   try {
     await performClick(ctx, { ...target, method: "click" });
     const deadline = Date.now() + 300;
@@ -1003,8 +1044,12 @@ export async function performCaptureDocumentCopyWrite(
       ctx.revalidate(pinnedFrame);
       const res = await ctx.client
         .send<{ result?: { value?: string | null } }>(
-          "Runtime.evaluate",
-          { expression: readExpr, returnByValue: true },
+          "Runtime.callFunctionOn",
+          {
+            objectId: isoHandleId,
+            functionDeclaration: "function() { return this.read(); }",
+            returnByValue: true,
+          },
           sendOpts,
         )
         .catch(() => null);
@@ -1016,11 +1061,36 @@ export async function performCaptureDocumentCopyWrite(
       await new Promise((r) => setTimeout(r, 25));
     }
   } finally {
+    if (mainCleanupObjectId !== undefined) {
+      await ctx.client
+        .send(
+          "Runtime.callFunctionOn",
+          {
+            objectId: mainCleanupObjectId,
+            functionDeclaration: "function() { this.cleanup(); }",
+            returnByValue: true,
+          },
+          { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 },
+        )
+        .catch(() => undefined);
+    }
     await ctx.client
-      .send("Runtime.evaluate", { expression: cleanupExpr, returnByValue: true }, {
-        sessionId: resolved.cdpSessionId,
-        timeoutMs: 2_000,
-      })
+      .send(
+        "Runtime.callFunctionOn",
+        {
+          objectId: isoHandleId,
+          functionDeclaration: "function() { this.cleanup(); }",
+          returnByValue: true,
+        },
+        { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 },
+      )
+      .catch(() => undefined);
+    await ctx.client
+      .send(
+        "Runtime.releaseObjectGroup",
+        { objectGroup },
+        { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 },
+      )
       .catch(() => undefined);
   }
 }

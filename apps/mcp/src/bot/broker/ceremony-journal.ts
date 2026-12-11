@@ -8,6 +8,20 @@ import { BrokerRefusal } from "./refusal.js";
 
 export type CeremonyKind = "payment" | "login" | "otp" | "submit";
 
+export type CaptureOperationStatus = "in_flight" | "committed" | "ambiguous";
+
+export interface CaptureOperationRecord {
+  opScopeKey: string;
+  operationId: string;
+  nameScopeKey: string;
+  status: CaptureOperationStatus;
+  entryId: string | null;
+  destination: string;
+  fieldNames: string[];
+  origin: string;
+  updatedAt: number;
+}
+
 export type CeremonyApprovalStatus =
   | "pending"
   | "consumed"
@@ -297,6 +311,21 @@ export class CeremonyJournal {
 
       CREATE INDEX IF NOT EXISTS idx_ceremony_events_approval
         ON ceremony_events(approval_id, seq);
+
+      CREATE TABLE IF NOT EXISTS capture_operations (
+        op_scope_key TEXT PRIMARY KEY,
+        operation_id TEXT NOT NULL,
+        name_scope_key TEXT NOT NULL,
+        status TEXT NOT NULL,
+        entry_id TEXT,
+        destination TEXT NOT NULL,
+        field_names_json TEXT NOT NULL,
+        origin TEXT NOT NULL,
+        updated_at INTEGER NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_capture_operations_name_scope
+        ON capture_operations(name_scope_key, status);
     `);
 
     const cols = this.db.prepare(`PRAGMA table_info(ceremony_approvals)`).all() as Array<{
@@ -361,6 +390,13 @@ export class CeremonyJournal {
           now,
         );
       }
+      this.db
+        .prepare(
+          `UPDATE capture_operations
+           SET status = 'ambiguous', updated_at = ?
+           WHERE status = 'in_flight'`,
+        )
+        .run(now);
     });
     tx();
   }
@@ -983,6 +1019,104 @@ export class CeremonyJournal {
       detail: JSON.parse(row.detail_json) as Record<string, unknown>,
       createdAt: row.created_at,
     }));
+  }
+
+  getCaptureOperation(opScopeKey: string): CaptureOperationRecord | null {
+    const row = this.db
+      .prepare(`SELECT * FROM capture_operations WHERE op_scope_key = ?`)
+      .get(opScopeKey) as
+      | {
+          op_scope_key: string;
+          operation_id: string;
+          name_scope_key: string;
+          status: CaptureOperationStatus;
+          entry_id: string | null;
+          destination: string;
+          field_names_json: string;
+          origin: string;
+          updated_at: number;
+        }
+      | undefined;
+    if (row === undefined) return null;
+    return {
+      opScopeKey: row.op_scope_key,
+      operationId: row.operation_id,
+      nameScopeKey: row.name_scope_key,
+      status: row.status,
+      entryId: row.entry_id,
+      destination: row.destination,
+      fieldNames: JSON.parse(row.field_names_json) as string[],
+      origin: row.origin,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  findCaptureByNameScope(nameScopeKey: string): CaptureOperationRecord | null {
+    const row = this.db
+      .prepare(
+        `SELECT * FROM capture_operations
+         WHERE name_scope_key = ? AND status IN ('committed', 'in_flight', 'ambiguous')
+         ORDER BY updated_at DESC
+         LIMIT 1`,
+      )
+      .get(nameScopeKey) as
+      | {
+          op_scope_key: string;
+          operation_id: string;
+          name_scope_key: string;
+          status: CaptureOperationStatus;
+          entry_id: string | null;
+          destination: string;
+          field_names_json: string;
+          origin: string;
+          updated_at: number;
+        }
+      | undefined;
+    if (row === undefined) return null;
+    return {
+      opScopeKey: row.op_scope_key,
+      operationId: row.operation_id,
+      nameScopeKey: row.name_scope_key,
+      status: row.status,
+      entryId: row.entry_id,
+      destination: row.destination,
+      fieldNames: JSON.parse(row.field_names_json) as string[],
+      origin: row.origin,
+      updatedAt: row.updated_at,
+    };
+  }
+
+  upsertCaptureOperation(record: Omit<CaptureOperationRecord, "updatedAt">): void {
+    const now = Date.now();
+    this.db
+      .prepare(
+        `INSERT INTO capture_operations (
+           op_scope_key, operation_id, name_scope_key, status,
+           entry_id, destination, field_names_json, origin, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(op_scope_key) DO UPDATE SET
+           status = excluded.status,
+           entry_id = excluded.entry_id,
+           destination = excluded.destination,
+           field_names_json = excluded.field_names_json,
+           origin = excluded.origin,
+           updated_at = excluded.updated_at`,
+      )
+      .run(
+        record.opScopeKey,
+        record.operationId,
+        record.nameScopeKey,
+        record.status,
+        record.entryId,
+        record.destination,
+        JSON.stringify(record.fieldNames),
+        record.origin,
+        now,
+      );
+  }
+
+  deleteCaptureOperation(opScopeKey: string): void {
+    this.db.prepare(`DELETE FROM capture_operations WHERE op_scope_key = ?`).run(opScopeKey);
   }
 
   close(): void {

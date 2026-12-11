@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { CeremonyGate } from "../../broker/ceremony-gate.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import type { VaultEntrySummary } from "../../repl/broker-bridge.js";
@@ -61,6 +62,7 @@ interface OpItemListRecord {
   readonly id: string;
   readonly title?: string;
   readonly category?: string;
+  readonly tags?: readonly string[];
   readonly vault?: { readonly id?: string; readonly name?: string };
   readonly urls?: readonly OpItemUrl[];
   readonly additional_information?: string;
@@ -721,6 +723,41 @@ export function createOnePasswordVaultProvider(
       });
     },
 
+    reconcileCapture: async (operationId, opts) => {
+      const account = effectiveAccount(opts?.account);
+      const sessionToken = await ensureUnlocked(account, opts?.signal);
+      const opTag = `trusty-squire-op:${
+        /^[a-zA-Z0-9:_-]{1,64}$/.test(operationId)
+          ? operationId
+          : createHash("sha256").update(operationId).digest("hex").slice(0, 32)
+      }`;
+      const listArgs = ["item", "list", "--tags", assertSafeCliArg("tag", opTag), "--format", "json"];
+      if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+        listArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+      }
+      const listRes = await runOp(listArgs, {
+        account,
+        sessionToken,
+        signal: opts?.signal,
+      });
+      if (listRes.exitCode !== 0) {
+        return null;
+      }
+      try {
+        const items = JSON.parse(listRes.stdout || "[]") as OpItemListRecord[];
+        const found = items.find((it) => typeof it.id === "string" && it.id.length > 0);
+        if (found === undefined) return null;
+        const vaultRef = found.vault?.name ?? found.vault?.id ?? options.defaultVault ?? "Private";
+        return {
+          entryId: `op://${vaultRef}/${found.id}`,
+          stored: true as const,
+          provider: "1password" as const,
+        };
+      } catch {
+        return null;
+      }
+    },
+
     capture: async (params) => {
       const account = effectiveAccount(params.account);
       if (params.fields === undefined || Object.keys(params.fields).length === 0) {
@@ -736,6 +773,60 @@ export function createOnePasswordVaultProvider(
         }
       }
 
+      const opTag =
+        params.operationId !== undefined
+          ? `trusty-squire-op:${
+              /^[a-zA-Z0-9:_-]{1,64}$/.test(params.operationId)
+                ? params.operationId
+                : createHash("sha256").update(params.operationId).digest("hex").slice(0, 32)
+            }`
+          : undefined;
+
+      if (opTag !== undefined || params.createOnly === true) {
+        const listArgs = ["item", "list", "--format", "json"];
+        if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+          listArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+        }
+        const existingRes = await runOp(listArgs, {
+          account,
+          sessionToken,
+          signal: params.signal,
+        });
+        if (existingRes.exitCode === 0) {
+          let existingItems: OpItemListRecord[] = [];
+          try {
+            existingItems = JSON.parse(existingRes.stdout || "[]") as OpItemListRecord[];
+          } catch {
+            existingItems = [];
+          }
+          if (opTag !== undefined) {
+            const byOp = existingItems.find((it) => (it.tags ?? []).includes(opTag));
+            if (byOp !== undefined) {
+              const vaultRef =
+                byOp.vault?.name ?? byOp.vault?.id ?? options.defaultVault ?? "Private";
+              return {
+                entryId: `op://${vaultRef}/${byOp.id}`,
+                stored: true,
+                provider: "1password" as const,
+                created: false,
+              };
+            }
+          }
+          if (params.createOnly === true) {
+            const targetName = params.name.trim().toLowerCase();
+            const collision = existingItems.find(
+              (it) => (it.title ?? "").trim().toLowerCase() === targetName,
+            );
+            if (collision !== undefined) {
+              throw new BrokerRefusal(
+                "credential_already_exists",
+                `Create-only capture refused: 1Password item "${params.name}" already exists`,
+              );
+            }
+          }
+        }
+      }
+
       const category =
         params.kind === "login"
           ? "LOGIN"
@@ -745,6 +836,7 @@ export function createOnePasswordVaultProvider(
       const template = {
         title: params.name,
         category,
+        ...(opTag !== undefined ? { tags: [opTag] } : {}),
         urls: [{ primary: true, href: params.origin }],
         fields: Object.entries(params.fields).map(([label, value]) => ({
           id: label,
@@ -777,6 +869,9 @@ export function createOnePasswordVaultProvider(
           entryId: `op://${vaultRef}/${created.id}`,
           stored: true,
           provider: "1password" as const,
+          ...(params.createOnly === true || params.operationId !== undefined
+            ? { created: true }
+            : {}),
         };
       } catch {
         throw new BrokerRefusal(

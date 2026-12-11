@@ -298,12 +298,14 @@ export function createBitwardenVaultProvider(
     opts: {
       readonly account?: string | undefined;
       readonly sessionToken?: string | undefined;
+      readonly stdin?: string | undefined;
       readonly signal?: AbortSignal | undefined;
     } = {},
   ): Promise<CommandRunResult> => {
     return await runner(bwBin, {
       args,
       env: buildBwEnv(opts.sessionToken, opts.account),
+      ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
     });
@@ -782,6 +784,160 @@ export function createBitwardenVaultProvider(
         policy: policyLayers,
         ...(params.signal !== undefined ? { signal: params.signal } : {}),
       });
+    },
+
+    reconcileCapture: async (operationId, opts) => {
+      const sessionToken = await ensureUnlocked(opts?.account, opts?.signal);
+      const listRes = await runBw(["list", "items"], {
+        account: opts?.account,
+        sessionToken,
+        signal: opts?.signal,
+      });
+      if (listRes.exitCode !== 0) {
+        return null;
+      }
+      try {
+        const items = JSON.parse(listRes.stdout || "[]") as BwItemRecord[];
+        const found = items.find((item) =>
+          (item.fields ?? []).some(
+            (f) => f.name === "squire_operation_id" && f.value === operationId,
+          ),
+        );
+        if (found === undefined || typeof found.id !== "string" || found.id.length === 0) {
+          return null;
+        }
+        return { entryId: `bw://${found.id}`, stored: true as const, provider: "bitwarden" as const };
+      } catch {
+        return null;
+      }
+    },
+
+    capture: async (params) => {
+      if (params.fields === undefined || Object.keys(params.fields).length === 0) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          "vault.capture requires non-empty fields to persist in Bitwarden",
+        );
+      }
+      const sessionToken = await ensureUnlocked(params.account, params.signal);
+      for (const value of Object.values(params.fields)) {
+        if (value.length >= 3) {
+          options.ceremonyGate?.registerSecretMarker(value);
+        }
+      }
+
+      if (params.operationId !== undefined || params.createOnly === true) {
+        const listRes = await runBw(["list", "items"], {
+          account: params.account,
+          sessionToken,
+          signal: params.signal,
+        });
+        if (listRes.exitCode === 0) {
+          let existingItems: BwItemRecord[] = [];
+          try {
+            existingItems = JSON.parse(listRes.stdout || "[]") as BwItemRecord[];
+          } catch {
+            existingItems = [];
+          }
+          if (params.operationId !== undefined) {
+            const byOp = existingItems.find((item) =>
+              (item.fields ?? []).some(
+                (f) => f.name === "squire_operation_id" && f.value === params.operationId,
+              ),
+            );
+            if (byOp !== undefined && typeof byOp.id === "string" && byOp.id.length > 0) {
+              return {
+                entryId: `bw://${byOp.id}`,
+                stored: true,
+                provider: "bitwarden" as const,
+                created: false,
+              };
+            }
+          }
+          if (params.createOnly === true) {
+            const targetName = params.name.trim().toLowerCase();
+            const collision = existingItems.find(
+              (item) => (item.name ?? "").trim().toLowerCase() === targetName,
+            );
+            if (collision !== undefined) {
+              throw new BrokerRefusal(
+                "credential_already_exists",
+                `Create-only capture refused: Bitwarden item "${params.name}" already exists`,
+              );
+            }
+          }
+        }
+      }
+
+      const customFields: Array<{ name: string; value: string; type: number }> = [];
+      for (const [label, value] of Object.entries(params.fields)) {
+        if (params.kind === "login" && (label === "username" || label === "login" || label === "password")) {
+          continue;
+        }
+        customFields.push({
+          name: label,
+          value,
+          type: /(?:password|secret|token|key)/i.test(label) ? 1 : 0,
+        });
+      }
+      if (params.operationId !== undefined) {
+        customFields.push({
+          name: "squire_operation_id",
+          value: params.operationId,
+          type: 0,
+        });
+      }
+
+      const template =
+        params.kind === "login"
+          ? {
+              type: 1,
+              name: params.name,
+              login: {
+                username: params.fields.username ?? params.fields.login ?? null,
+                password: params.fields.password ?? null,
+                uris: [{ match: null, uri: params.origin }],
+              },
+              fields: customFields,
+            }
+          : {
+              type: 2,
+              name: params.name,
+              secureNote: { type: 0 },
+              notes: `origin: ${params.origin}`,
+              fields: customFields,
+            };
+
+      // Pass base64-encoded JSON via stdin so plaintext secrets never appear in process argv.
+      const encoded = Buffer.from(JSON.stringify(template), "utf8").toString("base64");
+      const res = await runBw(["create", "item"], {
+        account: params.account,
+        sessionToken,
+        stdin: encoded,
+        signal: params.signal,
+      });
+      if (res.exitCode !== 0) {
+        throw classifyBwFailure(res);
+      }
+      try {
+        const created = JSON.parse(res.stdout) as BwItemRecord;
+        if (typeof created.id !== "string" || created.id.length === 0) {
+          throw new Error("missing item id");
+        }
+        return {
+          entryId: `bw://${created.id}`,
+          stored: true,
+          provider: "bitwarden" as const,
+          ...(params.createOnly === true || params.operationId !== undefined
+            ? { created: true }
+            : {}),
+        };
+      } catch {
+        throw new BrokerRefusal(
+          "vault_provider_error",
+          "Bitwarden CLI returned malformed JSON after item creation",
+        );
+      }
     },
 
     reveal: async (params) => {
