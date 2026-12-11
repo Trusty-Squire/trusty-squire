@@ -548,6 +548,37 @@ export interface BrokerRuntimeOptions {
   onBrowserStarted?: (profileDir: string, owner: BrowserController) => Promise<void> | void;
 }
 
+/**
+ * Bind or verify the physical profile's durable account ownership file before
+ * opening or joining a browser on `profileDir`. Throws `BrokerRefusal("wrong_account")`
+ * if a different account already owns the profile.
+ */
+export async function assertProfileAccountBinding(
+  profileDir: string,
+  accountId: string,
+): Promise<void> {
+  await mkdir(profileDir, { recursive: true, mode: 0o700 });
+  const bindingPath = brokerAccountBindingPath(profileDir);
+  try {
+    await writeFile(bindingPath, JSON.stringify({ version: 1, accountId }), {
+      flag: "wx",
+      mode: 0o600,
+    });
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    const binding = JSON.parse(await readFile(bindingPath, "utf8")) as {
+      version: number;
+      accountId: string;
+    };
+    if (binding.accountId !== accountId) {
+      throw new BrokerRefusal(
+        "wrong_account",
+        `Browser profile is bound to account ${binding.accountId}, not ${accountId}`,
+      );
+    }
+  }
+}
+
 /** Physical custody belongs to the broker. The otherwise-unused root controller
  * configures the context once and never becomes an operate session.
  *
@@ -838,6 +869,52 @@ export class BrokerRuntime implements BrokerBrowserCustody {
       released = true;
       this.externalAttachments = Math.max(0, this.externalAttachments - 1);
     };
+  }
+
+  /**
+   * Atomically validate account binding + proxy compatibility, resolve the live
+   * CDP endpoint, and pin this runtime against in-band identity recycle so an
+   * external CDP driver (Squirewright) can join safely. Returns `null` when
+   * this runtime has no active legacy browser.
+   */
+  async joinForExternalCdp(
+    profileDir: string,
+    options: { proxyUrl?: string },
+    accountId?: string,
+  ): Promise<{ cdpEndpoint: string; profileDir: string; release: () => void } | null> {
+    if (this.closing) throw new BrokerRefusal("maintenance", "Identity cell is draining");
+    if (!this.hasActiveUsage()) return null;
+    if (accountId !== undefined) {
+      await this.bindAccount(profileDir, accountId);
+    }
+    const liveProxy = this.liveProxyUrl();
+    if (
+      options.proxyUrl !== undefined &&
+      options.proxyUrl.trim().length > 0 &&
+      options.proxyUrl !== liveProxy
+    ) {
+      throw new BrokerRefusal(
+        "incompatible_runtime",
+        "Profile already has an active legacy browser session with a different proxy configuration",
+      );
+    }
+    const cdpEndpoint = this.liveCdpEndpoint();
+    if (cdpEndpoint === undefined) {
+      throw new BrokerRefusal(
+        "incompatible_runtime",
+        "Profile already has an active legacy browser session without an attachable CDP endpoint; close it before opening a Squirewright session on the same profile",
+      );
+    }
+    const release = this.retainExternalAttachment();
+    return { cdpEndpoint, profileDir, release };
+  }
+
+  async joinProfileForExternalCdp(
+    options: { profileDir?: string; profile?: string; proxyUrl?: string },
+    accountId?: string,
+  ): Promise<{ cdpEndpoint: string; profileDir: string; release: () => void } | null> {
+    const profileDir = profilePathIdentity(options.profileDir ?? CHROME_PROFILE_DIR);
+    return await this.joinForExternalCdp(profileDir, options, accountId);
   }
 
   /** True when this profile runtime currently holds an active browser or open. */
@@ -1316,16 +1393,19 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     return this.cells.get(key)?.runtime.liveProxyUrl();
   }
 
-  liveCdpEndpoint(profileDir?: string): string | undefined {
-    const key = profileDeviceIdentity(profilePathIdentity(profileDir ?? this.defaultProfileDir));
-    return this.cells.get(key)?.runtime.liveCdpEndpoint();
-  }
-
-  retainProfile(profileDir: string): () => void {
-    const key = profileDeviceIdentity(profilePathIdentity(profileDir));
+  async joinProfileForExternalCdp(
+    options: { profileDir?: string; profile?: string; proxyUrl?: string },
+    accountId?: string,
+  ): Promise<{ cdpEndpoint: string; profileDir: string; release: () => void } | null> {
+    if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
+    const { profileDir } = this.resolveTargetProfile(options);
+    const key = profileDeviceIdentity(profileDir);
     const cell = this.cells.get(key);
-    if (cell === undefined) return () => undefined;
-    return cell.runtime.retainExternalAttachment();
+    if (cell === undefined) return null;
+    if (cell.preparePromise !== null) {
+      await cell.preparePromise;
+    }
+    return await cell.runtime.joinForExternalCdp(profileDir, options, accountId);
   }
 
   hasActiveProfile(profileDir: string): boolean {

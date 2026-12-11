@@ -1468,6 +1468,9 @@ export function buildEgressGeoEnvironment(
   if (process.platform !== "win32") {
     const posixLocale = `${locale.replace("-", "_")}.UTF-8`;
     env.LANG = posixLocale;
+    env.LANGUAGE = locale;
+    // Clear host LC_ALL so it cannot override the resolved egress locale/LANG.
+    delete env.LC_ALL;
   }
   return { env, timezoneId, locale };
 }

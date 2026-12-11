@@ -15,6 +15,7 @@ import {
   dispatchHumanClick,
   dispatchHumanType,
   dispatchKeyPress,
+  generateKeystrokeDelays,
   type PointerPoint,
   type RandomSource,
 } from "./human-input.js";
@@ -957,6 +958,149 @@ export async function performType(
     // Catches focus-redirection handlers (`focus` listener moving focus elsewhere).
     await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
 
+    if (sealed) {
+      // Atomic node-bound sealed delivery: NEVER rely on mutable `activeElement`
+      // across separate CDP commands (`assertFocusedNodeMatches` + `Input.insertText`).
+      // Every write executes directly against `resolved.backendNodeId` in an
+      // ephemeral isolated world and checks node connectivity, document identity,
+      // origin, and shadow-pierced activeElement atomically at the point of write.
+      const chars = Array.from(text);
+      const delays =
+        ctx.humanize && chars.length > 0
+          ? generateKeystrokeDelays(chars.length, {
+              humanize: true,
+              ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
+            })
+          : [];
+      const expectedOrigin = pinnedFrame?.frameOrigin ?? "";
+
+      const writeSealedChunk = async (
+        chunk: string,
+        clearBefore: boolean,
+        emitChange: boolean,
+      ): Promise<void> => {
+        throwIfMidFillAborted();
+        const res = await callFunctionOnBackendNodeIsolated<{
+          ok: boolean;
+          reason?: string;
+        }>(
+          ctx.client,
+          resolved.cdpSessionId,
+          resolved.cdpFrameId,
+          resolved.backendNodeId,
+          `function(chunk, clearBefore, emitChange, expectedOrigin) {
+            if (!this || !this.isConnected || this.ownerDocument !== document) {
+              return { ok: false, reason: "frame_replaced_mid_fill" };
+            }
+            if (expectedOrigin && window.location && window.location.origin !== expectedOrigin) {
+              return { ok: false, reason: "frame_replaced_mid_fill" };
+            }
+            let node = this;
+            while (node) {
+              const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+              if (!root || root.activeElement !== node) {
+                return { ok: false, reason: "focus_redirected" };
+              }
+              if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) {
+                node = root.host;
+              } else {
+                break;
+              }
+            }
+            if (typeof this.value === "string") {
+              const nextVal = (clearBefore ? "" : this.value) + chunk;
+              const proto =
+                this instanceof HTMLTextAreaElement
+                  ? HTMLTextAreaElement.prototype
+                  : HTMLInputElement.prototype;
+              const desc = Object.getOwnPropertyDescriptor(proto, "value");
+              if (desc && typeof desc.set === "function") {
+                desc.set.call(this, nextVal);
+              } else {
+                this.value = nextVal;
+              }
+              try {
+                if (typeof this.setSelectionRange === "function") {
+                  this.setSelectionRange(nextVal.length, nextVal.length);
+                }
+              } catch {}
+            } else if (this.isContentEditable) {
+              this.textContent = (clearBefore ? "" : (this.textContent || "")) + chunk;
+            } else {
+              return { ok: false, reason: "target_not_editable" };
+            }
+            try {
+              this.dispatchEvent(
+                new InputEvent("beforeinput", {
+                  bubbles: true,
+                  cancelable: true,
+                  data: chunk,
+                  inputType: chunk.length === 0 ? "deleteContentBackward" : "insertText",
+                }),
+              );
+            } catch {}
+            try {
+              this.dispatchEvent(
+                new InputEvent("input", {
+                  bubbles: true,
+                  cancelable: false,
+                  data: chunk,
+                  inputType: chunk.length === 0 ? "deleteContentBackward" : "insertText",
+                }),
+              );
+            } catch {
+              this.dispatchEvent(new Event("input", { bubbles: true }));
+            }
+            if (emitChange) {
+              this.dispatchEvent(new Event("change", { bubbles: true }));
+            }
+            return { ok: true };
+          }`,
+          [chunk, clearBefore, emitChange, expectedOrigin],
+          {
+            timeoutMs: ctx.timeoutMs,
+            signal: midFillAbort.signal,
+            worldName: "squirewright-sealed-write",
+          },
+        );
+        if (!res?.ok) {
+          throw new Error(
+            `${res?.reason ?? "focus_redirected"}: sealed recipient changed at write time`,
+          );
+        }
+        throwIfMidFillAborted();
+      };
+
+      if (chars.length === 0) {
+        await writeSealedChunk("", true, true);
+      } else {
+        for (let i = 0; i < chars.length; i++) {
+          if (i > 0 && ctx.humanize) {
+            const delayMs = delays[i] ?? 0;
+            if (delayMs > 0) {
+              await new Promise<void>((resolve, reject) => {
+                if (midFillAbort.signal.aborted) {
+                  reject(midFillAbort.signal.reason ?? new Error("frame_replaced_mid_fill"));
+                  return;
+                }
+                const onAbort = (): void => {
+                  clearTimeout(timer);
+                  reject(midFillAbort.signal.reason ?? new Error("frame_replaced_mid_fill"));
+                };
+                const timer = setTimeout(() => {
+                  midFillAbort.signal.removeEventListener("abort", onAbort);
+                  resolve();
+                }, delayMs);
+                midFillAbort.signal.addEventListener("abort", onAbort, { once: true });
+              });
+            }
+          }
+          await writeSealedChunk(chars[i]!, i === 0, i === chars.length - 1);
+        }
+      }
+      return;
+    }
+
     // Select any pre-existing content on `<input>`, `<textarea>`, OR `contenteditable`
     // so replacement semantics match Playwright `fill` (`"old"` -> `"new"`, never `"oldnew"`).
     const clearAction = await callFunctionOnBackendNodeIsolated<"select" | "empty">(
@@ -1005,28 +1149,15 @@ export async function performType(
     }
 
     // Verify exact recipient focus & live document generation immediately prior
-    // to delivering text. For humanized or sealed typing, verify before each
-    // character/chunk so a mid-fill redirect or frame swap aborts with zero
-    // delivery to the replacement recipient.
+    // to delivering unsealed text.
     const chars = Array.from(text);
-    if (!ctx.humanize && !sealed) {
+    if (!ctx.humanize) {
       await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
       await dispatchHumanType(ctx.client, ctx.mainSessionId, text, {
         humanize: false,
         timeoutMs: ctx.timeoutMs,
         signal: midFillAbort.signal,
       });
-    } else if (!ctx.humanize && sealed) {
-      // Sealed fast-path: verify recipient binding right before atomic insert,
-      // and verify recipient binding again after insert to fail closed if a
-      // synchronous handler redirected or detached mid-fill.
-      await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
-      await dispatchHumanType(ctx.client, ctx.mainSessionId, text, {
-        humanize: false,
-        timeoutMs: ctx.timeoutMs,
-        signal: midFillAbort.signal,
-      });
-      throwIfMidFillAborted();
     } else {
       for (const ch of chars) {
         await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);

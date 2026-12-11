@@ -259,6 +259,55 @@ export interface SquirewrightLaunchArgOptions {
   platform?: NodeJS.Platform;
 }
 
+/** Build Chrome preferred-languages list (e.g. `"ja-JP"` -> `"ja-JP,ja"`). */
+export function buildAcceptLanguagesHeader(locale: string): string {
+  const clean = locale.trim();
+  if (clean.length === 0) return "en-US,en";
+  const base = clean.split("-")[0]?.trim();
+  if (base !== undefined && base.length > 0 && base.toLowerCase() !== clean.toLowerCase()) {
+    return `${clean},${base}`;
+  }
+  return clean;
+}
+
+/**
+ * Persist Chrome's native preferred-languages settings (`intl.accept_languages`
+ * and `intl.selected_languages`) into `<profileDir>/Default/Preferences` before
+ * spawn so `navigator.language`, `navigator.languages`, and `Accept-Language`
+ * align with the resolved egress locale across Linux/macOS/Windows without JS spoofing.
+ */
+export function writeProfilePreferredLanguages(profileDir: string, locale: string): void {
+  const acceptLang = buildAcceptLanguagesHeader(locale);
+  const defaultDir = join(profileDir, "Default");
+  const prefsPath = join(defaultDir, "Preferences");
+  try {
+    mkdirSync(defaultDir, { recursive: true });
+    let prefs: Record<string, unknown> = {};
+    if (existsSync(prefsPath)) {
+      try {
+        const parsed = JSON.parse(readFileSync(prefsPath, "utf8")) as unknown;
+        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
+          prefs = parsed as Record<string, unknown>;
+        }
+      } catch {
+        prefs = {};
+      }
+    }
+    const existingIntl =
+      prefs.intl !== null && typeof prefs.intl === "object" && !Array.isArray(prefs.intl)
+        ? (prefs.intl as Record<string, unknown>)
+        : {};
+    prefs.intl = {
+      ...existingIntl,
+      accept_languages: acceptLang,
+      selected_languages: acceptLang,
+    };
+    writeFileSync(prefsPath, JSON.stringify(prefs), { encoding: "utf8", mode: 0o600 });
+  } catch {
+    // Best-effort native Preferences update.
+  }
+}
+
 /**
  * Build clean stock-Chrome launch arguments for `--remote-debugging-pipe`.
  *
@@ -310,6 +359,7 @@ export function buildSquirewrightLaunchArgs(options: SquirewrightLaunchArgOption
     ...(background ? [] : ["--window-position=0,0"]),
     `--window-size=${windowSize.width},${windowSize.height}`,
     `--lang=${locale}`,
+    `--accept-lang=${buildAcceptLanguagesHeader(locale)}`,
     ...dedupedBase,
     ...extraSafe,
     ...(options.proxy !== null && options.proxy !== undefined
@@ -387,6 +437,9 @@ export async function launchSquirewrightChrome(
 
   const geoEnv = buildEgressGeoEnvironment(effectiveGeo, options.env ?? process.env);
   const locale = options.locale ?? geoEnv.locale;
+  if (options.locale !== undefined || effectiveGeo !== null) {
+    writeProfilePreferredLanguages(profileDir, locale);
+  }
   const args = buildSquirewrightLaunchArgs({
     profileDir,
     ...(options.headless !== undefined ? { headless: options.headless } : {}),

@@ -127,6 +127,13 @@ export interface SquirewrightDriverOptions {
   downloadDir?: string;
   /** Optional Tier-1 local CAPTCHA configuration (e.g. synthetic classifier or timeout). */
   captchaOptions?: Tier1CaptchaOptions;
+  /**
+   * When true (used when joining a running legacy Chrome over CDP), never
+   * attach to or configure pre-existing tabs — only attach to tabs created by
+   * this driver and their descendant popups, and close all created tabs on
+   * disconnect or failed open.
+   */
+  attachOnlyOwned?: boolean;
 }
 
 interface InternalFrameState {
@@ -222,6 +229,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private readonly downloadDir: string;
   private readonly ownsDownloadDir: boolean;
   private readonly captchaOptions: Tier1CaptchaOptions | undefined;
+  private readonly attachOnlyOwned: boolean;
+  private readonly ownedTargetIds = new Set<string>();
+  private readonly createdTargetIds = new Set<string>();
 
   private readonly defaultContextId: OpaqueContextId = asOpaqueContextId(`ctx_${randomUUID()}`);
   private readonly extraContexts = new Map<
@@ -268,6 +278,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
     this.navigationTimeoutMs = options.navigationTimeoutMs ?? 15_000;
     this.captchaOptions = options.captchaOptions;
+    this.attachOnlyOwned = options.attachOnlyOwned === true;
     if (options.downloadDir !== undefined) {
       this.downloadDir = options.downloadDir;
       this.ownsDownloadDir = false;
@@ -556,9 +567,26 @@ export class SquirewrightDriver implements ReplDriverBackend {
           eventsEnabled: true,
         })
         .catch(() => undefined);
+    } else {
+      // Enable download event tracking on remote/joined WebSocket connections
+      // WITHOUT altering the host/legacy browser's download policy or path.
+      await this.client
+        .send("Browser.setDownloadBehavior", {
+          behavior: "default",
+          eventsEnabled: true,
+        })
+        .catch(() => undefined);
     }
 
     await this.client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
+
+    if (this.attachOnlyOwned) {
+      // Joining a running legacy Chrome: NEVER enable browser-level auto-attach
+      // and NEVER touch pre-existing legacy tabs (leaves their file-chooser
+      // behavior and CDP state completely intact).
+      return;
+    }
+
     await this.client.enableFlatAutoAttach();
 
     const targetsRes = await this.client.send<{
@@ -607,6 +635,22 @@ export class SquirewrightDriver implements ReplDriverBackend {
         if (sessionId === undefined || info?.targetId === undefined) return;
 
         if (info.type === "page") {
+          if (this.attachOnlyOwned) {
+            const isOwned = this.ownedTargetIds.has(info.targetId);
+            const isOwnedPopup =
+              info.openerId !== undefined && this.ownedTargetIds.has(info.openerId);
+            if (!isOwned && !isOwnedPopup) {
+              // Unowned legacy tab: detach immediately without sending any Page.* commands.
+              void this.client
+                .send("Target.detachFromTarget", { sessionId }, { timeoutMs: 2_000 })
+                .catch(() => undefined);
+              return;
+            }
+            if (isOwnedPopup) {
+              this.ownedTargetIds.add(info.targetId);
+              this.createdTargetIds.add(info.targetId);
+            }
+          }
           if (this.pageByTargetId.has(info.targetId)) return;
           void this.registerAttachedPageSession(
             info.targetId,
@@ -655,6 +699,39 @@ export class SquirewrightDriver implements ReplDriverBackend {
               frame.frameDocGen = asDocumentGeneration(frame.frameDocGen + 1);
             }
           }
+        }
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Target.targetCreated", (params) => {
+        if (!this.attachOnlyOwned) return;
+        const info = params.targetInfo as
+          | {
+              targetId?: string;
+              type?: string;
+              url?: string;
+              title?: string;
+              browserContextId?: string;
+              openerId?: string;
+            }
+          | undefined;
+        if (
+          info?.type === "page" &&
+          info.targetId !== undefined &&
+          info.openerId !== undefined &&
+          this.ownedTargetIds.has(info.openerId) &&
+          !this.ownedTargetIds.has(info.targetId)
+        ) {
+          this.ownedTargetIds.add(info.targetId);
+          this.createdTargetIds.add(info.targetId);
+          void this.attachPageTarget(
+            info.targetId,
+            info.browserContextId ?? null,
+            info.openerId,
+            info.url ?? "about:blank",
+            info.title ?? "",
+          ).catch(() => undefined);
         }
       }),
     );
@@ -1472,25 +1549,67 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return this.toOpaquePageInfo(first);
   }
 
+  private async closeCreatedTarget(targetId: string): Promise<void> {
+    this.ownedTargetIds.delete(targetId);
+    this.createdTargetIds.delete(targetId);
+    const page = this.pageByTargetId.get(targetId);
+    if (page !== undefined) {
+      this.markPageClosed(page);
+    }
+    if (this.client.isClosed) return;
+    const destroyed = this.client
+      .waitForEvent(
+        "Target.targetDestroyed",
+        (params) => params.targetId === targetId,
+        { timeoutMs: 1_500 },
+      )
+      .catch(() => undefined);
+    await this.client
+      .send("Target.closeTarget", { targetId }, { timeoutMs: 3_000 })
+      .catch(() => undefined);
+    await destroyed;
+  }
+
   async newPage(opts?: { url?: string }): Promise<OpaquePageInfo> {
     const created = await this.client.send<{ targetId: string }>("Target.createTarget", {
       url: "about:blank",
     });
-    const page = await this.attachPageTarget(created.targetId, null, null, "about:blank", "");
-    this.activePageId = page.pageId;
-    if (opts?.url !== undefined) {
-      await this.navigate(opts.url, this.toOpaquePageInfo(page).handle);
+    // Record ownership IMMEDIATELY before attachment or navigation so any
+    // startup failure closes the tab cleanly without leaking an orphan tab.
+    this.ownedTargetIds.add(created.targetId);
+    this.createdTargetIds.add(created.targetId);
+    try {
+      const page = await this.attachPageTarget(created.targetId, null, null, "about:blank", "");
+      this.activePageId = page.pageId;
+      if (opts?.url !== undefined) {
+        await this.navigate(opts.url, this.toOpaquePageInfo(page).handle);
+      }
+      return this.toOpaquePageInfo(page);
+    } catch (err) {
+      await this.closeCreatedTarget(created.targetId);
+      throw err;
     }
-    return this.toOpaquePageInfo(page);
   }
 
   async closePage(handle: PageHandle): Promise<void> {
     const page = this.resolvePageHandle(handle);
     const contextId = page.contextId;
+    this.ownedTargetIds.delete(page.targetId);
+    this.createdTargetIds.delete(page.targetId);
     this.markPageClosed(page);
-    await this.client
-      .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 3_000 })
-      .catch(() => undefined);
+    if (!this.client.isClosed) {
+      const destroyed = this.client
+        .waitForEvent(
+          "Target.targetDestroyed",
+          (params) => params.targetId === page.targetId,
+          { timeoutMs: 1_500 },
+        )
+        .catch(() => undefined);
+      await this.client
+        .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 3_000 })
+        .catch(() => undefined);
+      await destroyed;
+    }
 
     const extra = this.extraContexts.get(contextId);
     if (extra !== undefined && extra.ephemeral) {
@@ -1675,12 +1794,28 @@ export class SquirewrightDriver implements ReplDriverBackend {
       signal?.removeEventListener("abort", onExternalAbort);
     }
 
-    const treeRes = await this.client
-      .send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, {
+    if (signal?.aborted) {
+      throw new CdpAbortedError("Page.navigate");
+    }
+
+    let treeRes: { frameTree: CdpFrameTree } | null;
+    try {
+      treeRes = await this.client.send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, {
         sessionId: page.cdpSessionId,
         timeoutMs: this.actionTimeoutMs,
-      })
-      .catch(() => null);
+        ...(signal !== undefined ? { signal } : {}),
+      });
+    } catch (err) {
+      if (err instanceof CdpAbortedError || signal?.aborted) {
+        throw err instanceof CdpAbortedError ? err : new CdpAbortedError("Page.getFrameTree");
+      }
+      treeRes = null;
+    }
+
+    if (signal?.aborted) {
+      throw new CdpAbortedError("Page.navigate");
+    }
+
     if (treeRes !== null) {
       page.mainCdpFrameId = treeRes.frameTree.frame.id;
       page.url = treeRes.frameTree.frame.url || url;
@@ -2279,6 +2414,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
     if (this.closed) return;
     this.closed = true;
     this.unbindCeremonyGateFn?.();
+    if (this.attachOnlyOwned && this.createdTargetIds.size > 0 && !this.client.isClosed) {
+      for (const targetId of [...this.createdTargetIds]) {
+        await this.closeCreatedTarget(targetId);
+      }
+    }
     for (const unsub of this.unsubscribers) unsub();
     this.unsubscribers.length = 0;
     await this.launcher.close().catch(() => undefined);
