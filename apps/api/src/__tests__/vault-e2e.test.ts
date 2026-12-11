@@ -20,20 +20,23 @@ import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/session.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { buildServer } from "../server.js";
+import { createFetchApprovalTestSigner, type FetchApprovalTestSigner } from "./fetch-approval-helper.js";
 
 const SESSION_SECRET = "dev-test-secret-do-not-use-anywhere-else";
 
 interface Harness {
   server: FastifyInstance;
   deps: ApiDeps;
+  signer: FetchApprovalTestSigner;
 }
 
 async function setup(): Promise<Harness> {
+  const signer = await createFetchApprovalTestSigner();
   const deps = buildInMemoryDeps({
     sessionSecret: SESSION_SECRET,
   });
-  const server = await buildServer({ deps });
-  return { server, deps };
+  const server = await buildServer({ deps, vouchVerifier: signer.vouchVerifier });
+  return { server, deps, signer };
 }
 
 // Mint a web session for `accountId` and return the cookie string the
@@ -141,28 +144,26 @@ describe("E2E #1 — install → signup → vault data path", () => {
       reference: stored.reference,
     });
 
-    // ── The web user reveals the secret and gets the real value ─
-    // The reveal route is web-only (requireWeb) and audits the read.
-    const reveal = await h.server.inject({
-      method: "POST",
-      url: `/v1/vault/credentials/${encodeURIComponent(stored.reference.split("/").pop() ?? "")}/reveal`,
-      headers: { cookie: webCookie },
-    });
-    // The reveal path is keyed on the credential's `id`, not its
-    // reference — look the id up from the list response.
+    // ── Legacy cookie-only /reveal is retired (410 Gone) ─────
     const credId = webBody.credentials[0]?.id as string;
-    const reveal2 = await h.server.inject({
+    const retiredReveal = await h.server.inject({
       method: "POST",
       url: `/v1/vault/credentials/${encodeURIComponent(credId)}/reveal`,
       headers: { cookie: webCookie },
     });
-    expect(reveal2.statusCode).toBe(200);
-    const revealed = reveal2.json() as { fields: Record<string, string> };
-    expect(revealed.fields.value).toBe(captured);
+    expect(retiredReveal.statusCode).toBe(410);
+    expect(retiredReveal.json()).toEqual({
+      error: "reveal_requires_vouchflow_approval",
+      use: "/v1/vault/fetch-approvals",
+    });
 
-    // Make TS happy about the unused first attempt — left in so the
-    // log shows the id-vs-reference distinction load-bearing here.
-    void reveal;
+    // ── The web user reveals the secret via Vouchflow fetch-approval ─
+    const revealedFields = await h.signer.revealViaFetchApproval(
+      h.server,
+      webCookie,
+      stored.reference,
+    );
+    expect(revealedFields.value).toBe(captured);
   });
 
   it("a different account's web session sees an empty vault", async () => {
@@ -375,17 +376,10 @@ describe("E2E #2 — vault persistence across web sessions", () => {
       type: "api_key",
     });
 
-    // And the reveal still works post-resignin — proves the encrypted
-    // blob + KEK survived, not just the metadata row.
-    const credId = body.credentials[0]?.id as string;
-    const reveal = await h.server.inject({
-      method: "POST",
-      url: `/v1/vault/credentials/${encodeURIComponent(credId)}/reveal`,
-      headers: { cookie: secondCookie },
-    });
-    expect(reveal.statusCode).toBe(200);
-    expect((reveal.json() as { fields: Record<string, string> }).fields.value).toBe(
-      "re_pre_signout_value",
-    );
+    // And the passkey-approved reveal still works post-resignin — proves the
+    // encrypted blob + KEK survived, not just the metadata row.
+    const credRef = body.credentials[0]?.reference as string;
+    const revealed = await h.signer.revealViaFetchApproval(h.server, secondCookie, credRef);
+    expect(revealed.value).toBe("re_pre_signout_value");
   });
 });

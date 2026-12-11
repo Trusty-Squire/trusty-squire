@@ -18,6 +18,7 @@ import { buildServer } from "../server.js";
 
 const SESSION_SECRET = "card-mutation-test-session-secret";
 const AUDIENCE = "card-mutation-test-customer";
+const OWNER_DEVICE_TOKEN = "vfd_owner_card_device";
 
 type SigningKey = Awaited<ReturnType<typeof generateKeyPair>>["privateKey"];
 
@@ -59,6 +60,7 @@ describe("vouch-gated card mutations", () => {
     server = await buildServer({ deps, vouchVerifier });
     const account = await deps.accountStore.createAccount("carditor@example.test", "Carditor");
     accountId = account.id;
+    await deps.vouchflowDeviceStore.register(accountId, OWNER_DEVICE_TOKEN, new Date(nowMs));
     const session = issueAgentSession({
       account_id: account.id,
       agent_identity: "codex",
@@ -124,10 +126,11 @@ describe("vouch-gated card mutations", () => {
     });
     expect(response.statusCode, response.body).toBe(200);
     return response.json() as {
+      status: string;
       payload: unknown;
       payload_sha256: string;
-      blob: string;
-      operation: "edit_card";
+      blob: string | null;
+      operation: "edit_card" | "delete_card";
     };
   }
 
@@ -136,12 +139,14 @@ describe("vouch-gated card mutations", () => {
     context: string,
     mandateId: string,
     expiration: string | number = "10m",
+    deviceToken: string | null = OWNER_DEVICE_TOKEN,
   ): Promise<string> {
     return await new SignJWT({
       context,
       payload_sha256: hash,
       confidence: "low",
       mandate_id: mandateId,
+      ...(deviceToken !== null ? { device_token: deviceToken } : {}),
     })
       .setProtectedHeader({ alg: "ES256", kid: "card-mutation-test-key" })
       .setIssuer("https://vouchflow.dev")
@@ -429,8 +434,122 @@ describe("vouch-gated card mutations", () => {
       after: { label: "x" },
     });
     expect(unknownField.statusCode).toBe(400);
-    const badOperation = await createMutation({ operation: "delete_card", card_id: cardId });
+    const badOperation = await createMutation({ operation: "wipe_card", card_id: cardId });
     expect(badOperation.statusCode).toBe(400);
+  });
+
+  it("supports passkey-gated delete_card approvals and leaves card intact until signed", async () => {
+    const cardId = await storeCard("Travel", ORIGINAL_BLOB, "Visa", "4242");
+    const created = await server.inject({
+      method: "POST",
+      url: "/v1/vault/card-mutation-approvals",
+      headers: { cookie: webCookie, "content-type": "application/json" },
+      payload: { operation: "delete_card", card_id: cardId },
+    });
+    expect(created.statusCode).toBe(201);
+    const id = (created.json() as { approval_id: string }).approval_id;
+
+    // Still intact before passkey approval.
+    expect(await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId)).not.toBeNull();
+
+    const ceremonyRes = await cardCeremony(id);
+    const jws = await signHash(
+      ceremonyRes.payload_sha256,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_del_${id}`,
+    );
+
+    const approved = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/approve`,
+      headers: { cookie: webCookie, "content-type": "application/json" },
+      payload: { jws },
+    });
+    expect(approved.statusCode).toBe(200);
+    expect(approved.json()).toEqual({ status: "approved", operation: "delete_card" });
+    expect(await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId)).toBeNull();
+
+    // Post-approval ceremony stays readable for confirmation without returning a blob.
+    const afterCeremony = await cardCeremony(id);
+    expect(afterCeremony.status).toBe("approved");
+    expect(afterCeremony.operation).toBe("delete_card");
+    expect(afterCeremony.blob).toBeNull();
+
+    const audits = await deps.vaultAuditStore.list(accountId, {
+      type: VAULT_AUDIT_TYPES.cardDeleted,
+      reference: `card://${cardId}`,
+    });
+    expect(audits.some((entry) => entry.payload.approval_id === id)).toBe(true);
+  });
+
+  it("rejects delete_card signed by an unregistered, missing, or wrong-account device", async () => {
+    const cardId = await storeCard("Protected card", ORIGINAL_BLOB, "Visa", "4242");
+    const otherAccount = await deps.accountStore.createAccount("stranger@example.test", "Stranger");
+    const strangerDeviceToken = "vfd_stranger_device";
+    await deps.vouchflowDeviceStore.register(otherAccount.id, strangerDeviceToken, new Date(nowMs));
+
+    const created = await server.inject({
+      method: "POST",
+      url: "/v1/vault/card-mutation-approvals",
+      headers: { cookie: webCookie },
+      payload: { operation: "delete_card", card_id: cardId },
+    });
+    expect(created.statusCode).toBe(201);
+    const id = (created.json() as { approval_id: string }).approval_id;
+
+    const ceremony = await cardCeremony(id);
+    expect(ceremony.blob).toBeNull();
+
+    const missingDeviceJws = await signHash(
+      ceremony.payload_sha256,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_missing_${id}`,
+      "10m",
+      null,
+    );
+    const missingRes = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/approve`,
+      headers: { cookie: webCookie },
+      payload: { jws: missingDeviceJws },
+    });
+    expect(missingRes.statusCode).toBe(403);
+    expect(missingRes.json()).toEqual({ error: "missing_device_token" });
+
+    const unregisteredJws = await signHash(
+      ceremony.payload_sha256,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unreg_${id}`,
+      "10m",
+      "vfd_never_registered",
+    );
+    const unregisteredRes = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/approve`,
+      headers: { cookie: webCookie },
+      payload: { jws: unregisteredJws },
+    });
+    expect(unregisteredRes.statusCode).toBe(403);
+    expect(unregisteredRes.json()).toEqual({ error: "mandate_signer_not_authorized" });
+
+    const wrongAccountJws = await signHash(
+      ceremony.payload_sha256,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_wrong_${id}`,
+      "10m",
+      strangerDeviceToken,
+    );
+    const wrongAccountRes = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/approve`,
+      headers: { cookie: webCookie },
+      payload: { jws: wrongAccountJws },
+    });
+    expect(wrongAccountRes.statusCode).toBe(403);
+    expect(wrongAccountRes.json()).toEqual({ error: "mandate_signer_not_authorized" });
+
+    // Card must remain intact after all three rejected approvals.
+    expect(await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId)).not.toBeNull();
   });
 
   it("repeats an approved approval idempotently and refuses invalid retries", async () => {
@@ -608,7 +727,7 @@ describe("vouch-gated card mutations", () => {
       deps,
       vouchVerifier: async () => {
         nowMs += 11 * 60 * 1000;
-        return { mandate_id: "mandate_slow_verification" };
+        return { mandate_id: "mandate_slow_verification", device_token: OWNER_DEVICE_TOKEN };
       },
     });
     const ceremony = await cardCeremony(id);

@@ -35,7 +35,7 @@ async function makeWebSession(deps: ApiDeps, accountId: string): Promise<string>
   return `${SESSION_COOKIE_NAME}=${signSessionJwt(jwt, SESSION_SECRET)}`;
 }
 
-async function createCred(h: Harness, cookie: string): Promise<string> {
+async function createCred(h: Harness, cookie: string): Promise<{ id: string; reference: string }> {
   const res = await h.server.inject({
     method: "POST",
     url: "/v1/vault/credentials/manual",
@@ -49,7 +49,7 @@ async function createCred(h: Harness, cookie: string): Promise<string> {
     headers: { cookie },
   });
   const creds = (list.json() as { credentials: Array<{ id: string; reference: string }> }).credentials;
-  return creds.find((c) => c.reference === reference)!.id;
+  return creds.find((c) => c.reference === reference)!;
 }
 
 describe("DELETE /v1/vault/credentials/:id", () => {
@@ -61,10 +61,10 @@ describe("DELETE /v1/vault/credentials/:id", () => {
     await h.server.close();
   });
 
-  it("soft-deletes: gone from the list, reveal 404s", async () => {
+  it("soft-deletes: gone from the list, fetch-approvals 404s", async () => {
     const account = await h.deps.accountStore.createAccount("u@example.test", "U");
     const cookie = await makeWebSession(h.deps, account.id);
-    const id = await createCred(h, cookie);
+    const { id, reference } = await createCred(h, cookie);
 
     const del = await h.server.inject({
       method: "DELETE",
@@ -80,12 +80,30 @@ describe("DELETE /v1/vault/credentials/:id", () => {
     });
     expect((list.json() as { credentials: unknown[] }).credentials).toHaveLength(0);
 
+    const fetchApproval = await h.server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { cookie, "content-type": "application/json" },
+      payload: { reference },
+    });
+    expect(fetchApproval.statusCode).toBe(404);
+  });
+
+  it("retires legacy cookie-only /reveal with 410 Gone even with a valid web session", async () => {
+    const account = await h.deps.accountStore.createAccount("u@example.test", "U");
+    const cookie = await makeWebSession(h.deps, account.id);
+    const { id } = await createCred(h, cookie);
+
     const reveal = await h.server.inject({
       method: "POST",
       url: `/v1/vault/credentials/${id}/reveal`,
       headers: { cookie },
     });
-    expect(reveal.statusCode).toBe(404);
+    expect(reveal.statusCode).toBe(410);
+    expect(reveal.json()).toEqual({
+      error: "reveal_requires_vouchflow_approval",
+      use: "/v1/vault/fetch-approvals",
+    });
   });
 
   it("404s an unknown id", async () => {
@@ -104,7 +122,7 @@ describe("DELETE /v1/vault/credentials/:id", () => {
     const b = await h.deps.accountStore.createAccount("b@example.test", "B");
     const cookieA = await makeWebSession(h.deps, a.id);
     const cookieB = await makeWebSession(h.deps, b.id);
-    const idA = await createCred(h, cookieA);
+    const { id: idA } = await createCred(h, cookieA);
 
     const res = await h.server.inject({
       method: "DELETE",

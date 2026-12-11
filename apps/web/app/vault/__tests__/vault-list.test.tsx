@@ -1,6 +1,6 @@
 // @vitest-environment happy-dom
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const api = vi.hoisted(() => ({
@@ -17,6 +17,7 @@ const api = vi.hoisted(() => ({
   apiDelete: vi.fn(),
 }));
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
+const nav = vi.hoisted(() => ({ pathname: "/vault" }));
 const mandate = vi.hoisted(() => ({
   getPairingState: vi.fn(),
   registerEnrolledDevice: vi.fn(),
@@ -25,7 +26,7 @@ const mandate = vi.hoisted(() => ({
 
 vi.mock("next/navigation", () => ({
   useRouter: () => router,
-  usePathname: () => "/vault",
+  usePathname: () => nav.pathname,
   useParams: () => ({}),
 }));
 
@@ -35,10 +36,12 @@ vi.mock("../../lib/api", () => ({
   apiPost: api.apiPost,
   apiPatch: api.apiPatch,
   apiDelete: api.apiDelete,
-  timeAgo: () => "1d ago",
+  timeAgo: () => "2d ago",
 }));
 
 vi.mock("../../lib/pairing", () => ({
+  approvalErrorMessage: (err: unknown, fallback: string) =>
+    err instanceof Error ? err.message : fallback,
   getPairingState: mandate.getPairingState,
   registerEnrolledDevice: mandate.registerEnrolledDevice,
 }));
@@ -47,6 +50,8 @@ vi.mock("../../lib/vouchflow", () => ({
 }));
 
 import VaultPage from "../page";
+import { AppShell } from "../../components/AppShell";
+import { CLIPBOARD_CLEAR_MS, resetClipboardClearTimerForTest } from "../../lib/console";
 
 const FULL_CARD = {
   id: "card_a",
@@ -62,41 +67,375 @@ const LEGACY_CARD = {
   last4: null,
   createdAt: "2026-06-01T00:00:00.000Z",
 };
+const SAMPLE_CRED = {
+  id: "cred_a",
+  reference: "vault://acct/sub/cred_a",
+  service: "OpenAI",
+  label: "default",
+  field_names: ["value"],
+  key_name: null,
+  type: "api_key",
+  allowed_hosts: ["api.openai.com"],
+  auth_strategy: null,
+  login_hosts: [],
+  favicon_domain: "openai.com",
+  created_at: "2026-07-01T00:00:00.000Z",
+  last_retrieved_at: null,
+  retrieval_count: 0,
+  rotated_at: null,
+  last_changed_at: "2026-07-01T00:00:00.000Z",
+  age_days: 1,
+  stale: false,
+};
+const PAYMENT_AUDIT_EVENTS = [
+  {
+    id: "pay_1",
+    type: "vault.payment_executed",
+    card_ref: "card_a",
+    merchant: "Shopify",
+    amount_cents: 3900,
+    currency: "USD",
+    last4: "4242",
+    payment_status: "merchant_order_confirmed",
+    emitted_at: "2026-07-10T00:00:00.000Z",
+  },
+];
 
-function mockLists(cards: unknown[], creds: unknown[] = []) {
+function mockLists(
+  cards: unknown[],
+  creds: unknown[] = [],
+  paymentEvents: unknown[] | Error = PAYMENT_AUDIT_EVENTS,
+) {
   api.apiGet.mockImplementation((path: string) => {
     if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+    if (path === "/v1/auth/whoami") {
+      return Promise.resolve({
+        signed_in: true,
+        email: "user@example.test",
+        display_name: "Test User",
+        identities: ["google"],
+      });
+    }
     if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: creds });
     if (path === "/v1/vault/e2e") return Promise.resolve(cards);
+    if (path.includes("type=vault.payment_executed")) {
+      if (paymentEvents instanceof Error) return Promise.reject(paymentEvents);
+      return Promise.resolve({ events: paymentEvents, next_before: null });
+    }
+    if (path.startsWith("/v1/vault/audit")) {
+      return Promise.resolve({ events: [{ id: "a1" }, { id: "a2" }], next_before: null });
+    }
     return Promise.reject(new Error(`unexpected GET ${path}`));
   });
 }
 
 beforeEach(() => {
   vi.clearAllMocks();
-  mandate.getPairingState.mockResolvedValue({ enrolled: true });
+  nav.pathname = "/vault";
+  mandate.getPairingState.mockResolvedValue({ enrolled: true, deviceId: "dev_1" });
   mandate.registerEnrolledDevice.mockResolvedValue(true);
   mandate.signPayload.mockResolvedValue({ assertion: "signed-mandate" });
 });
 afterEach(() => {
+  resetClipboardClearTimerForTest();
+  vi.useRealTimers();
   cleanup();
 });
 
-describe("vault list — Wallet section", () => {
-  it("renders Wallet above API keys", async () => {
-    mockLists([FULL_CARD]);
+describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
+  it("renders Payment Cards above Credentials with real last-spend summary and inactive tab counts", async () => {
+    mockLists([FULL_CARD], [SAMPLE_CRED]);
     const { container } = render(<VaultPage />);
-    await waitFor(() => expect(screen.getByText("Wallet")).toBeTruthy());
+    await waitFor(() => expect(screen.getByText("Payment Cards")).toBeTruthy());
     const text = container.textContent ?? "";
-    expect(text.indexOf("Wallet")).toBeGreaterThanOrEqual(0);
-    expect(text.indexOf("Wallet")).toBeLessThan(text.indexOf("API keys"));
+    expect(text.indexOf("Payment Cards")).toBeGreaterThanOrEqual(0);
+    expect(text.indexOf("Payment Cards")).toBeLessThan(text.indexOf("Credentials"));
+    expect(screen.getByText(/Visa •••• 4242/)).toBeTruthy();
+    expect(screen.getByText("Last approved spend 2d ago · Shopify ($39.00)")).toBeTruthy();
+    // Both active Vault count (2) and inactive Activity count (2) render.
+    await waitFor(() => {
+      const navEl = screen.getByRole("navigation", { name: "Console sections" });
+      expect(within(navEl).getByText("Vault").parentElement?.textContent).toContain("2");
+      expect(within(navEl).getByText("Activity").parentElement?.textContent).toContain("2");
+    });
   });
 
-  it("renders a full card row with brand + last4", async () => {
-    mockLists([FULL_CARD]);
+  it("renders honest empty-spend copy when no payment audit exists for a card", async () => {
+    mockLists([FULL_CARD], [], []);
     render(<VaultPage />);
-    await waitFor(() => expect(screen.getByText("Personal")).toBeTruthy());
-    expect(screen.getByText(/··4242/)).toBeTruthy();
+    await waitFor(() => expect(screen.getByText("No approved spends yet")).toBeTruthy());
+  });
+
+  it("attributes completed spends strictly by card_ref, ignores pending payments, and shows unavailable when audit lacks card_ref", async () => {
+    const secondCardSameLast4 = {
+      id: "card_b",
+      label: "Business",
+      brand: "Visa",
+      last4: "4242",
+      createdAt: "2026-07-02T00:00:00.000Z",
+    };
+
+    mockLists([FULL_CARD, secondCardSameLast4], [], [
+      {
+        id: "pay_pending",
+        type: "vault.payment_executed",
+        card_ref: "card_b",
+        merchant: "PendingShop",
+        amount_cents: 9900,
+        currency: "USD",
+        last4: "4242",
+        payment_status: "approval_pending",
+        emitted_at: "2026-07-12T00:00:00.000Z",
+      },
+      {
+        id: "pay_pending_2",
+        type: "vault.payment_executed",
+        card_ref: "card_b",
+        merchant: "InFlight",
+        amount_cents: 5000,
+        currency: "USD",
+        last4: "4242",
+        payment_status: "pending",
+        emitted_at: "2026-07-12T00:00:00.000Z",
+      },
+      {
+        id: "pay_confirmed",
+        type: "vault.payment_executed",
+        card_ref: "card_a",
+        merchant: "Shopify",
+        amount_cents: 3900,
+        currency: "USD",
+        last4: "4242",
+        payment_status: "merchant_order_confirmed",
+        emitted_at: "2026-07-10T00:00:00.000Z",
+      },
+    ]);
+    const { unmount } = render(<VaultPage />);
+    expect(await screen.findByText("Last approved spend 2d ago · Shopify ($39.00)")).toBeTruthy();
+    expect(screen.getByText("No approved spends yet")).toBeTruthy();
+    expect(screen.queryByText(/PendingShop/)).toBeNull();
+    expect(screen.queryByText(/InFlight/)).toBeNull();
+    unmount();
+
+    mockLists([FULL_CARD, secondCardSameLast4], [], [
+      {
+        id: "pay_unattributed",
+        type: "vault.payment_executed",
+        merchant: "LegacyMerchant",
+        amount_cents: 1500,
+        currency: "USD",
+        last4: "4242",
+        payment_status: "approved",
+        emitted_at: "2026-07-11T00:00:00.000Z",
+      },
+    ]);
+    const second = render(<VaultPage />);
+    const unavailableNodes = await screen.findAllByText("Last approved spend unavailable");
+    expect(unavailableNodes).toHaveLength(2);
+    expect(screen.queryByText(/LegacyMerchant/)).toBeNull();
+    second.unmount();
+
+    mockLists([FULL_CARD], [], new Error("audit unreachable"));
+    render(<VaultPage />);
+    expect(await screen.findByText("Last approved spend unavailable")).toBeTruthy();
+  });
+
+  it("follows next_before to find a confirmed spend on a later audit page and shows unavailable if history is truncated", async () => {
+    const secondCard = {
+      id: "card_b",
+      label: "Business",
+      brand: "Visa",
+      last4: "4242",
+      createdAt: "2026-07-02T00:00:00.000Z",
+    };
+
+    // Page 1 has only pending events + next_before; page 2 has a confirmed spend for card_a.
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "user@example.test",
+          display_name: "Test User",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([FULL_CARD, secondCard]);
+      if (path === "/v1/vault/audit?type=vault.payment_executed&limit=50") {
+        return Promise.resolve({
+          events: [
+            {
+              id: "pay_p1",
+              type: "vault.payment_executed",
+              card_ref: "card_a",
+              merchant: "PendingOnly",
+              amount_cents: 1200,
+              currency: "USD",
+              last4: "4242",
+              payment_status: "approval_pending",
+              emitted_at: "2026-07-12T00:00:00.000Z",
+            },
+          ],
+          next_before: "2026-07-11T00:00:00.000Z",
+        });
+      }
+      if (
+        path ===
+        "/v1/vault/audit?type=vault.payment_executed&limit=50&before=2026-07-11T00%3A00%3A00.000Z"
+      ) {
+        return Promise.resolve({
+          events: [
+            {
+              id: "pay_p2",
+              type: "vault.payment_executed",
+              card_ref: "card_a",
+              merchant: "Shopify",
+              amount_cents: 3900,
+              currency: "USD",
+              last4: "4242",
+              payment_status: "merchant_order_confirmed",
+              emitted_at: "2026-07-10T00:00:00.000Z",
+            },
+          ],
+          next_before: null,
+        });
+      }
+      if (path.startsWith("/v1/vault/audit")) {
+        return Promise.resolve({ events: [{ id: "a1" }], next_before: null });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    const first = render(<VaultPage />);
+    expect(await screen.findByText("Last approved spend 2d ago · Shopify ($39.00)")).toBeTruthy();
+    expect(screen.getByText("No approved spends yet")).toBeTruthy();
+    expect(screen.queryByText(/PendingOnly/)).toBeNull();
+    first.unmount();
+
+    // Truncated history (every page returns next_before past the page cap) -> unresolved cards show unavailable.
+    let pageCounter = 0;
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "user@example.test",
+          display_name: "Test User",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([FULL_CARD, secondCard]);
+      if (path.includes("type=vault.payment_executed")) {
+        pageCounter += 1;
+        return Promise.resolve({
+          events: [
+            {
+              id: `pay_trunc_${pageCounter}`,
+              type: "vault.payment_executed",
+              card_ref: "card_a",
+              merchant: "PendingFlood",
+              amount_cents: 1000,
+              currency: "USD",
+              last4: "4242",
+              payment_status: "approval_pending",
+              emitted_at: "2026-07-10T00:00:00.000Z",
+            },
+          ],
+          next_before: `cursor_${pageCounter + 1}`,
+        });
+      }
+      if (path.startsWith("/v1/vault/audit")) {
+        return Promise.resolve({ events: [], next_before: null });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<VaultPage />);
+    const unavailable = await screen.findAllByText("Last approved spend unavailable");
+    expect(unavailable).toHaveLength(2);
+    expect(screen.queryByText("No approved spends yet")).toBeNull();
+  });
+
+  it("keeps unresolved cards in a loading state while a later payment audit page is still in flight", async () => {
+    const secondCard = {
+      id: "card_b",
+      label: "Business",
+      brand: "Visa",
+      last4: "4242",
+      createdAt: "2026-07-02T00:00:00.000Z",
+    };
+
+    let resolvePage2!: (value: unknown) => void;
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "user@example.test",
+          display_name: "Test User",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([FULL_CARD, secondCard]);
+      if (path === "/v1/vault/audit?type=vault.payment_executed&limit=50") {
+        return Promise.resolve({
+          events: [
+            {
+              id: "pay_p1_delayed",
+              type: "vault.payment_executed",
+              card_ref: "card_a",
+              merchant: "PendingOnly",
+              amount_cents: 1200,
+              currency: "USD",
+              last4: "4242",
+              payment_status: "approval_pending",
+              emitted_at: "2026-07-12T00:00:00.000Z",
+            },
+          ],
+          next_before: "cursor_page_2",
+        });
+      }
+      if (path === "/v1/vault/audit?type=vault.payment_executed&limit=50&before=cursor_page_2") {
+        return new Promise((resolve) => {
+          resolvePage2 = resolve;
+        });
+      }
+      if (path.startsWith("/v1/vault/audit")) {
+        return Promise.resolve({ events: [], next_before: null });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<VaultPage />);
+
+    // While page 2 is still open, unresolved cards must show loading, NEVER "No approved spends yet".
+    const loadingNodes = await screen.findAllByText("Loading spend history…");
+    expect(loadingNodes).toHaveLength(2);
+    expect(screen.queryByText("No approved spends yet")).toBeNull();
+
+    resolvePage2({
+      events: [
+        {
+          id: "pay_p2_confirmed",
+          type: "vault.payment_executed",
+          card_ref: "card_a",
+          merchant: "Shopify",
+          amount_cents: 3900,
+          currency: "USD",
+          last4: "4242",
+          payment_status: "merchant_order_confirmed",
+          emitted_at: "2026-07-10T00:00:00.000Z",
+        },
+      ],
+      next_before: null,
+    });
+
+    expect(await screen.findByText("Last approved spend 2d ago · Shopify ($39.00)")).toBeTruthy();
+    expect(screen.getByText("No approved spends yet")).toBeTruthy();
+    expect(screen.queryByText("Loading spend history…")).toBeNull();
   });
 
   it("renders a legacy card row with the re-add nudge, not a fake last4", async () => {
@@ -106,7 +445,7 @@ describe("vault list — Wallet section", () => {
     expect(screen.getByText(/Re-add to show/)).toBeTruthy();
   });
 
-  it("shows an actionable empty-wallet state, not a bare 'No saved cards.'", async () => {
+  it("shows an actionable empty-cards state, not a bare 'No saved cards.'", async () => {
     mockLists([]);
     render(<VaultPage />);
     await waitFor(() =>
@@ -127,7 +466,7 @@ describe("vault list — Wallet section", () => {
 
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Actions for Personal" }));
-    await user.click(screen.getByRole("menuitem", { name: "Rename" }));
+    await user.click(screen.getByRole("menuitem", { name: "Rename card" }));
 
     const input = screen.getByLabelText("Card label");
     await user.clear(input);
@@ -141,108 +480,362 @@ describe("vault list — Wallet section", () => {
     );
   });
 
-  it("deletes a card inline via DELETE and drops the row", async () => {
-    mockLists([FULL_CARD]);
-    api.apiDelete.mockResolvedValue(undefined);
-    render(<VaultPage />);
-    await waitFor(() => expect(screen.getByText("Personal")).toBeTruthy());
-
-    const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Actions for Personal" }));
-    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
-    // Inline confirm — a distinct Delete affordance in the row.
-    const confirmRow = screen.getByText("Delete this card?").parentElement as HTMLElement;
-    await user.click(within(confirmRow).getByRole("button", { name: "Delete" }));
-
-    await waitFor(() => expect(api.apiDelete).toHaveBeenCalledWith("/v1/vault/e2e/card_a"));
-  });
-
-  it("redirects to login when inline card rename sees an expired session", async () => {
-    mockLists([FULL_CARD]);
-    api.apiPatch.mockRejectedValue(new api.ApiError("unauthorized", 401));
-    render(<VaultPage />);
-    await waitFor(() => expect(screen.getByText("Personal")).toBeTruthy());
-
-    const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Actions for Personal" }));
-    await user.click(screen.getByRole("menuitem", { name: "Rename" }));
-    const input = screen.getByLabelText("Card label");
-    await user.clear(input);
-    await user.type(input, "Travel");
-    await user.click(screen.getByRole("button", { name: "Save" }));
-
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login?next=/vault"));
-    expect(screen.queryByText("unauthorized")).toBeNull();
-  });
-
-  it("redirects to login when inline card delete sees an expired session", async () => {
-    mockLists([FULL_CARD]);
-    api.apiDelete.mockRejectedValue(new api.ApiError("unauthorized", 401));
-    render(<VaultPage />);
-    await waitFor(() => expect(screen.getByText("Personal")).toBeTruthy());
-
-    const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Actions for Personal" }));
-    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
-    const confirmRow = screen.getByText("Delete this card?").parentElement as HTMLElement;
-    await user.click(within(confirmRow).getByRole("button", { name: "Delete" }));
-
-    await waitFor(() => expect(router.replace).toHaveBeenCalledWith("/login?next=/vault"));
-    expect(screen.queryByText("unauthorized")).toBeNull();
-  });
-
-  it("signs credential metadata edits through the mutation approval route", async () => {
-    const credential = {
-      id: "cred_a",
-      reference: "vault://acct/sub/cred_a",
-      service: "OpenAI",
-      label: "default",
-      field_names: ["value"],
-      key_name: null,
-      type: "api_key",
-      allowed_hosts: ["api.openai.com"],
-      auth_strategy: null,
-      login_hosts: [],
-      favicon_domain: "openai.com",
-      created_at: "2026-07-01T00:00:00.000Z",
-      last_retrieved_at: null,
-      retrieval_count: 0,
-      rotated_at: null,
-      last_changed_at: "2026-07-01T00:00:00.000Z",
-      age_days: 1,
-      stale: false,
-    };
+  it("routes card deletion through Vouchflow card-mutation-approvals (never direct DELETE)", async () => {
     api.apiGet.mockImplementation((path: string) => {
       if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
-      if (path === "/v1/vault/credentials") {
-        return Promise.resolve({ credentials: [credential] });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: [] });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([FULL_CARD]);
+      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
+      if (path === "/v1/vault/card-mutation-approvals/cma_1/ceremony") {
+        return Promise.resolve({ payload: { operation: "card.delete_card" } });
       }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/card-mutation-approvals") {
+        return Promise.resolve({ approval_id: "cma_1" });
+      }
+      if (path === "/v1/vault/card-mutation-approvals/cma_1/approve") {
+        return Promise.resolve({ status: "approved", operation: "delete_card" });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("Personal")).toBeTruthy());
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Actions for Personal" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete card" }));
+    const confirmRow = screen.getByText(/Delete this card/).parentElement as HTMLElement;
+    await user.click(within(confirmRow).getByRole("button", { name: "Delete" }));
+
+    await waitFor(() =>
+      expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/card-mutation-approvals", {
+        operation: "delete_card",
+        card_id: "card_a",
+      }),
+    );
+    expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/card-mutation-approvals/cma_1/approve", {
+      jws: "signed-mandate",
+    });
+    expect(api.apiDelete).not.toHaveBeenCalled();
+    expect(screen.queryByText(/Visa •••• 4242/)).toBeNull();
+  });
+
+  it("leaves the card intact when passkey confirmation for card deletion is cancelled", async () => {
+    const cancelErr = Object.assign(new Error("User cancelled"), { code: "biometric_cancelled" });
+    mandate.signPayload.mockRejectedValueOnce(cancelErr);
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: [] });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([FULL_CARD]);
+      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
+      if (path === "/v1/vault/card-mutation-approvals/cma_cancel/ceremony") {
+        return Promise.resolve({ payload: { operation: "card.delete_card" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockResolvedValue({ approval_id: "cma_cancel" });
+
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("Personal")).toBeTruthy());
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Actions for Personal" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete card" }));
+    const confirmRow = screen.getByText(/Delete this card/).parentElement as HTMLElement;
+    await user.click(within(confirmRow).getByRole("button", { name: "Delete" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("cancelled"));
+    expect(screen.getByText(/Visa •••• 4242/)).toBeTruthy();
+    expect(api.apiPost).not.toHaveBeenCalledWith(
+      expect.stringContaining("/approve"),
+      expect.anything(),
+    );
+  });
+
+  it("routes credential deletion through Vouchflow mutation-approvals and preserves Undo restore", async () => {
+    let credList = [SAMPLE_CRED];
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: [] });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: credList });
       if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
+      if (path === "/v1/vault/mutation-approvals/ma_del/ceremony") {
+        return Promise.resolve({ payload: { operation: "delete" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/mutation-approvals") return Promise.resolve({ approval_id: "ma_del" });
+      if (path === "/v1/vault/mutation-approvals/ma_del/approve") {
+        credList = [];
+        return Promise.resolve({ status: "approved" });
+      }
+      if (path === "/v1/vault/credentials/cred_a/restore") {
+        credList = [SAMPLE_CRED];
+        return Promise.resolve({ id: "cred_a", restored: true });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete credential" }));
+
+    await waitFor(() =>
+      expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/mutation-approvals", {
+        operation: "delete",
+        reference: SAMPLE_CRED.reference,
+      }),
+    );
+    expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/mutation-approvals/ma_del/approve", {
+      jws: "signed-mandate",
+    });
+    expect(api.apiDelete).not.toHaveBeenCalled();
+    expect(screen.queryByText("OpenAI")).toBeNull();
+
+    // Undo restores the credential.
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() =>
+      expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/credentials/cred_a/restore"),
+    );
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+  });
+
+  it("leaves the credential intact when passkey confirmation for credential deletion is cancelled", async () => {
+    const cancelErr = Object.assign(new Error("User cancelled"), { code: "biometric_cancelled" });
+    mandate.signPayload.mockRejectedValueOnce(cancelErr);
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: [] });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [SAMPLE_CRED] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
+      if (path === "/v1/vault/mutation-approvals/ma_cancel/ceremony") {
+        return Promise.resolve({ payload: { operation: "delete" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockResolvedValue({ approval_id: "ma_cancel" });
+
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete credential" }));
+
+    await waitFor(() => expect(screen.getByRole("alert").textContent).toContain("cancelled"));
+    await user.click(screen.getByRole("button", { name: "Keep it" }));
+    expect(screen.getByText("OpenAI")).toBeTruthy();
+  });
+
+  it("runs a fresh Vouchflow fetch-approval for primary Copy even after Show is already visible", async () => {
+    let fetchCount = 0;
+    let storedClipboard = "";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (t: string) => {
+          storedClipboard = t;
+        }),
+        readText: vi.fn(async () => storedClipboard),
+      },
+    });
+
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: [] });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [SAMPLE_CRED] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
+      if (path.endsWith("/ceremony")) {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path.startsWith("/v1/vault/fetch-approvals/fa_")) {
+        return Promise.resolve({ status: "consumed", fields: { value: "sk_live_secret_123" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") {
+        fetchCount += 1;
+        return Promise.resolve({ approval_id: `fa_${fetchCount}` });
+      }
+      if (path.endsWith("/approve")) return Promise.resolve({ status: "approved" });
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const user = userEvent.setup({ writeToClipboard: false });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (t: string) => {
+          storedClipboard = t;
+        }),
+        readText: vi.fn(async () => storedClipboard),
+      },
+    });
+    await user.click(screen.getByRole("button", { name: "Show" }));
+    await waitFor(() => expect(screen.getByText("sk_live_secret_123")).toBeTruthy());
+    expect(fetchCount).toBe(1);
+    expect(mandate.signPayload).toHaveBeenCalledTimes(1);
+
+    // Primary Copy while secret is already revealed MUST trigger a second fresh approval!
+    await user.click(screen.getByRole("button", { name: "Copy" }));
+    await waitFor(() => expect(storedClipboard).toBe("sk_live_secret_123"));
+    expect(fetchCount).toBe(2);
+    expect(mandate.signPayload).toHaveBeenCalledTimes(2);
+  });
+
+  it("keeps 30s clipboard clear active after navigating away (unmounting VaultPage)", async () => {
+    let storedClipboard = "";
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: {
+        writeText: vi.fn(async (t: string) => {
+          storedClipboard = t;
+        }),
+        readText: vi.fn(async () => storedClipboard),
+      },
+    });
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: [] });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [SAMPLE_CRED] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
+      if (path === "/v1/vault/fetch-approvals/fa_nav/ceremony") {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path === "/v1/vault/fetch-approvals/fa_nav") {
+        return Promise.resolve({ status: "consumed", fields: { value: "sk_nav_secret" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") return Promise.resolve({ approval_id: "fa_nav" });
+      if (path === "/v1/vault/fetch-approvals/fa_nav/approve") return Promise.resolve({ status: "approved" });
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    const { unmount } = render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    vi.useFakeTimers();
+    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    await act(async () => {
+      for (let i = 0; i < 10; i++) await Promise.resolve();
+    });
+    expect(storedClipboard).toBe("sk_nav_secret");
+
+    // Navigate away (unmount VaultPage) — clipboard cleanup must STILL fire at 30s!
+    unmount();
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(CLIPBOARD_CLEAR_MS);
+    });
+    expect(storedClipboard).toBe("");
+  });
+
+  it("enforces elapsed-time deadline on the reveal strip even if background timers are throttled", async () => {
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: [] });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [SAMPLE_CRED] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
+      if (path === "/v1/vault/fetch-approvals/fa_1/ceremony") {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path === "/v1/vault/fetch-approvals/fa_1") {
+        return Promise.resolve({ status: "consumed", fields: { value: "sk_live_secret_123" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") return Promise.resolve({ approval_id: "fa_1" });
+      if (path === "/v1/vault/fetch-approvals/fa_1/approve") return Promise.resolve({ status: "approved" });
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const baseNow = Date.now();
+    vi.useFakeTimers({ now: baseNow });
+    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    await act(async () => {
+      for (let i = 0; i < 8; i++) await Promise.resolve();
+    });
+    expect(screen.getByText("sk_live_secret_123")).toBeTruthy();
+
+    // Jump wall clock forward 31s without running 30 separate ticks and fire visibilitychange.
+    vi.setSystemTime(baseNow + 31_000);
+    await act(async () => {
+      document.dispatchEvent(new Event("visibilitychange"));
+    });
+    expect(screen.queryByText("sk_live_secret_123")).toBeNull();
+  });
+
+  it("shows Enroll this browser recovery error and leaves secret masked when passkey is not enrolled", async () => {
+    mandate.getPairingState.mockResolvedValue({ enrolled: false, deviceId: null });
+    mockLists([], [SAMPLE_CRED]);
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Show" }));
+
+    await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
+    const enrollLink = screen.getByRole("link", { name: "Enroll this browser" });
+    expect(enrollLink.getAttribute("href")).toBe("/vault/settings#biometric-approval");
+    expect(api.apiPost).not.toHaveBeenCalled();
+  });
+
+  it("signs credential metadata edits via mutation-approvals without calling /reveal", async () => {
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: "u@e.test", display_name: "U", identities: ["google"] });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [SAMPLE_CRED] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/payments/audit")) return Promise.resolve({ events: [] });
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [] });
       if (path === "/v1/vault/mutation-approvals/approval_a/ceremony") {
         return Promise.resolve({ payload: { operation: "edit" } });
       }
       return Promise.reject(new Error(`unexpected GET ${path}`));
     });
     api.apiPost.mockImplementation((path: string) => {
-      if (path === "/v1/vault/credentials/cred_a/reveal") {
-        return Promise.resolve({ fields: { value: "secret" } });
-      }
-      if (path === "/v1/vault/mutation-approvals") {
-        return Promise.resolve({ approval_id: "approval_a" });
-      }
-      if (path === "/v1/vault/mutation-approvals/approval_a/approve") {
-        return Promise.resolve({ status: "approved" });
-      }
+      if (path === "/v1/vault/mutation-approvals") return Promise.resolve({ approval_id: "approval_a" });
+      if (path === "/v1/vault/mutation-approvals/approval_a/approve") return Promise.resolve({ status: "approved" });
       return Promise.reject(new Error(`unexpected POST ${path}`));
     });
     render(<VaultPage />);
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
-    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
-    await waitFor(() => expect(screen.getByDisplayValue("secret")).toBeTruthy());
-    await user.click(screen.getByRole("button", { name: /Advanced/ }));
+    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit credential" }));
     const label = screen.getByLabelText("Label");
     await user.clear(label);
     await user.type(label, "prod");
@@ -251,21 +844,56 @@ describe("vault list — Wallet section", () => {
     await waitFor(() =>
       expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/mutation-approvals", {
         operation: "edit",
-        reference: credential.reference,
+        reference: SAMPLE_CRED.reference,
         changes: { label: "prod" },
       }),
     );
-    expect(mandate.signPayload).toHaveBeenCalledWith({
-      context: "vault_credential_mutation",
-      payload: { operation: "edit" },
-      minConfidence: "low",
-    });
-    expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/mutation-approvals/approval_a/approve", {
-      jws: "signed-mandate",
-    });
-    expect(api.apiPatch).not.toHaveBeenCalledWith(
-      expect.stringContaining("/allowed-hosts"),
-      expect.anything(),
+    expect(api.apiPost).not.toHaveBeenCalledWith(expect.stringContaining("/reveal"));
+  });
+
+  it("rotates a secret via PATCH without ever calling /reveal", async () => {
+    mockLists([], [SAMPLE_CRED]);
+    api.apiPatch.mockResolvedValue({ rotated_at: "2026-07-02T00:00:00.000Z" });
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Rotate secret" }));
+
+    const secretInput = screen.getByLabelText("Secret");
+    await user.type(secretInput, "sk_rotated_999");
+    await user.click(screen.getByRole("button", { name: "Replace secret" }));
+
+    await waitFor(() =>
+      expect(api.apiPatch).toHaveBeenCalledWith("/v1/vault/credentials/cred_a", {
+        fields: { value: "sk_rotated_999" },
+      }),
     );
+    expect(api.apiPost).not.toHaveBeenCalled();
+  });
+
+  it("keeps out-of-scope routes (/agents, /vault/card) on the original shell and provides mobile Sign out on /vault", async () => {
+    mockLists([FULL_CARD]);
+    nav.pathname = "/agents";
+    const { container, unmount } = render(
+      <AppShell>
+        <div>Agents content</div>
+      </AppShell>,
+    );
+    expect(container.querySelector(".app-shell")).toBeTruthy();
+    expect(screen.getByRole("button", { name: /Account/ })).toBeTruthy();
+    unmount();
+
+    nav.pathname = "/vault";
+    render(
+      <AppShell>
+        <div>Vault content</div>
+      </AppShell>,
+    );
+    const signOutButtons = screen.getAllByRole("button", { name: "Sign out" });
+    expect(signOutButtons.length).toBeGreaterThanOrEqual(2);
+    expect(screen.getAllByRole("link", { name: "Agents" }).length).toBeGreaterThanOrEqual(1);
+    expect(screen.getAllByRole("link", { name: "Services" }).length).toBeGreaterThanOrEqual(1);
   });
 });

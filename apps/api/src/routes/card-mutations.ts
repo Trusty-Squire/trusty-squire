@@ -11,6 +11,7 @@ import {
 import {
   approvalPageUrl,
   approvalWebBaseUrl,
+  resolveApprovalMandateSigner,
   verifyApprovalMandate,
 } from "../services/approval-ceremony.js";
 import { sendTelegramMessage } from "../services/telegram.js";
@@ -39,7 +40,7 @@ const TELEGRAM_TEXT_LIMIT = 4096;
 
 const createBody = z
   .object({
-    operation: z.literal("edit_card"),
+    operation: z.enum(["edit_card", "delete_card"]),
     card_id: z.string().min(1).max(64).optional(),
     label: z.string().min(1).max(256).optional(),
   })
@@ -47,6 +48,12 @@ const createBody = z
   .refine((value) => value.card_id !== undefined || value.label !== undefined, {
     message: "card_id or label is required",
   });
+
+const deleteApproveBody = z
+  .object({
+    jws: z.string().min(1).max(8192),
+  })
+  .strict();
 
 // Same shape and limits as the store route's e2eBody: the blob is opaque
 // ciphertext, brand holds no digits (no full PAN can hide in it), last4 is
@@ -150,9 +157,13 @@ function cardIdentity(record: CardMutationApprovalRecord): string {
 function telegramPrompt(record: CardMutationApprovalRecord): string {
   const link = `${approvalWebBaseUrl().replace(/\/+$/, "")}/vault/mutate-card/${record.id}`;
   const body =
-    `Trusty Squire — approve card edit\n` +
-    `${cardIdentity(record)}\ncard://${record.cardId}\n` +
-    `You'll review and edit the card in the browser (expiry, name, billing — the server never sees card values), then confirm with your passkey.`;
+    record.operation === "delete_card"
+      ? `Trusty Squire — approve card deletion\n` +
+        `${cardIdentity(record)}\ncard://${record.cardId}\n` +
+        `Confirm with your passkey to permanently delete this saved payment card.`
+      : `Trusty Squire — approve card edit\n` +
+        `${cardIdentity(record)}\ncard://${record.cardId}\n` +
+        `You'll review and edit the card in the browser (expiry, name, billing — the server never sees card values), then confirm with your passkey.`;
   const suffix = `\nReview exact details: ${link}`;
   if (body.length + suffix.length <= TELEGRAM_TEXT_LIMIT) return `${body}${suffix}`;
   return `${body.slice(0, Math.max(0, TELEGRAM_TEXT_LIMIT - suffix.length))}${suffix}`;
@@ -313,14 +324,16 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
         record.cardId,
         req.auth!.account_id,
       );
-      if (card === null) {
+      if (record.operation !== "delete_card" && card === null) {
         reply.code(404).send({ error: "card_not_found" });
         return;
       }
       const payload = cardMutationPayload(record, null);
+      const displayMeta = card !== null ? cardMetadataOf(card) : record.before;
       return reply.code(200).send({
-        ...approvalResponse(record, now, cardMetadataOf(card)),
-        blob: card.blob,
+        ...approvalResponse(record, now, displayMeta),
+        // Deleting a card never decrypts it, so never transmit the sealed blob.
+        blob: record.operation === "delete_card" ? null : card!.blob,
         payload,
         payload_sha256: hashVouchPayload(payload).toString("base64url"),
       });
@@ -331,11 +344,6 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
     "/v1/vault/card-mutation-approvals/:id/approve",
     { preHandler: opts.requireWeb },
     async (req, reply) => {
-      const parsed = approveBody.safeParse(req.body);
-      if (!parsed.success) {
-        reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
-        return;
-      }
       const record = await opts.deps.cardMutationApprovalStore.getByIdForAccount(
         req.params.id,
         req.auth!.account_id,
@@ -354,16 +362,36 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
         return;
       }
 
-      const after = {
-        label: parsed.data.label,
-        blob: parsed.data.blob,
-        brand: parsed.data.brand ?? null,
-        last4: parsed.data.last4 ?? null,
-      };
+      let jws: string;
+      let after: { label: string; blob: string; brand: string | null; last4: string | null } | null;
+
+      if (record.operation === "delete_card") {
+        const parsed = deleteApproveBody.safeParse(req.body);
+        if (!parsed.success) {
+          reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+          return;
+        }
+        jws = parsed.data.jws;
+        after = null;
+      } else {
+        const parsed = approveBody.safeParse(req.body);
+        if (!parsed.success) {
+          reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+          return;
+        }
+        jws = parsed.data.jws;
+        after = {
+          label: parsed.data.label,
+          blob: parsed.data.blob,
+          brand: parsed.data.brand ?? null,
+          last4: parsed.data.last4 ?? null,
+        };
+      }
+
       const claims = await verifyApprovalMandate(
         verifyVouch,
         {
-          jws: parsed.data.jws,
+          jws,
           expectedPayloadHash: hashVouchPayload(cardMutationPayload(record, after)),
           expectedContext: CREDENTIAL_MUTATION_VOUCH_CONTEXT,
           expectedAudience: vouchflowAudience,
@@ -371,6 +399,17 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
         reply,
       );
       if (claims === null) return;
+
+      // Bind the passkey assertion to a Vouchflow device registered by the
+      // card owner's account so another account's or unregistered passkey
+      // cannot settle a card edit or deletion even with a stolen session.
+      const signer = await resolveApprovalMandateSigner(
+        opts.deps.vouchflowDeviceStore,
+        claims,
+        record.accountId,
+        reply,
+      );
+      if (signer === null) return;
 
       // Idempotent retries still prove possession of a valid mandate. The
       // mutation is not repeated, but an arbitrary string must never be

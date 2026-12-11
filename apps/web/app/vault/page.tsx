@@ -5,77 +5,312 @@ import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../components/AppShell";
 import { CardDetails } from "../components/CardDetails";
-import { CardIcon } from "../components/CardIcon";
-import { Modal } from "../components/Modal";
+import {
+  BitwardenIcon,
+  ChromeIcon,
+  ConsoleServiceIcon,
+  CopyIcon,
+  DotsIcon,
+  EyeIcon,
+  OnePasswordIcon,
+} from "../components/ConsoleIcons";
 import { CredentialFields, type FieldsResult } from "../components/CredentialFields";
+import { Modal } from "../components/Modal";
+import { ApiError, apiGet, apiPatch, apiPost, timeAgo } from "../lib/api";
+import {
+  PasskeyNotEnrolledError,
+  REVEAL_TIMEOUT_MS,
+  REVEAL_TIMEOUT_SECONDS,
+  copySecretWithAutoClear,
+  deleteCardWithVouchflow,
+  deleteCredentialWithVouchflow,
+  formatCurrencyAmount,
+  formatRevealedFields,
+  revealCredentialWithVouchflow,
+} from "../lib/console";
 import { parseHostList } from "../lib/hosts";
 import { getPairingState, registerEnrolledDevice } from "../lib/pairing";
 import { getVouchflow } from "../lib/vouchflow";
 import { type CardMeta, isLegacyCard } from "../lib/wallet";
-import { ApiError, apiDelete, apiGet, apiPatch, apiPost, timeAgo } from "../lib/api";
+import styles from "./console.module.css";
 
 interface Cred {
   id: string;
   reference: string;
   service: string | null;
-  // Per-entry name within a service ("default" unless renamed). Lets the
-  // user distinguish multiple entries under one service.
   label: string;
-  // Plaintext names of the secret fields (NOT the values).
   field_names: string[];
   key_name: string | null;
   type: string;
   allowed_hosts: string[];
-  // username/password login creds: how they're stored + where they may be
-  // browser-filled. login_hosts (not allowed_hosts) is the meaningful host list
-  // for a login. Server returns these off metadata.
   auth_strategy: string | null;
   login_hosts: string[];
-  // Brand domain for the favicon, derived server-side from the service
-  // when allowed_hosts is empty (most existing creds). null = no icon.
   favicon_domain: string | null;
   created_at: string;
   last_retrieved_at: string | null;
   retrieval_count: number;
-  // Rotation-age signal (server-computed). `stale` past
-  // VAULT_ROTATION_STALE_DAYS; last_changed_at = rotated_at ?? created_at.
   rotated_at: string | null;
   last_changed_at: string;
   age_days: number;
   stale: boolean;
 }
 
-// The API's own host-validation codes. Matching on the code rather than a bare
-// 400 keeps a different 400 on this path — the device claim's `invalid_request`,
-// say — from being reported to the human as a bad hostname.
+interface PaymentAuditEvent {
+  id: string;
+  emitted_at: string;
+  merchant?: string;
+  amount_cents?: number;
+  currency?: string;
+  last4?: string;
+  payment_status?: string;
+  card_ref?: string;
+}
+
+interface CompletedCardSpend {
+  merchant: string;
+  amountCents: number;
+  currency: string;
+  emittedAt: string;
+}
+
+type CardSpendState =
+  | { kind: "loading" }
+  | { kind: "spend"; spend: CompletedCardSpend }
+  | { kind: "none" }
+  | { kind: "unavailable" };
+
+interface ToastState {
+  message: string;
+  actionLabel?: string;
+  onAction?: () => void;
+}
+
 const HOST_VALIDATION_ERRORS = new Set([
   "invalid_allowed_host",
   "invalid_login_host",
   "login_hosts_required",
 ]);
 
+// Explicit completed-payment allowlist: pending approvals, 3DS challenges,
+// place-order attempts, expired approvals, and merchant failures never appear
+// as completed spends on saved cards.
+const COMPLETED_PAYMENT_STATUSES = new Set([
+  "merchant_order_confirmed",
+  "approved",
+  "completed",
+  "succeeded",
+]);
+
+function isCompletedPaymentStatus(status: string | undefined): boolean {
+  if (typeof status !== "string") return false;
+  return COMPLETED_PAYMENT_STATUSES.has(status.trim().toLowerCase());
+}
+
+interface PaymentAuditPage {
+  events?: PaymentAuditEvent[];
+  next_before?: string | null;
+}
+
+const MAX_PAYMENT_AUDIT_PAGES = 10;
+
+function attributeCardSpends(
+  cards: CardMeta[],
+  events: PaymentAuditEvent[] | null,
+  unresolvedKind: "none" | "unavailable" | "loading" = "none",
+): Map<string, CardSpendState> {
+  const result = new Map<string, CardSpendState>();
+  if (events === null) {
+    for (const card of cards) {
+      result.set(card.id, { kind: "unavailable" });
+    }
+    return result;
+  }
+
+  const latestByCardId = new Map<string, CompletedCardSpend>();
+  const latestUnattributedByLast4 = new Map<string, number>();
+  let latestUnattributedNoLast4 = Number.NEGATIVE_INFINITY;
+
+  for (const event of events) {
+    if (!isCompletedPaymentStatus(event.payment_status)) continue;
+    const merchant = typeof event.merchant === "string" ? event.merchant.trim() : "";
+    const currency = typeof event.currency === "string" ? event.currency.trim() : "";
+    const amountCents = event.amount_cents;
+    if (
+      merchant.length === 0 ||
+      currency.length === 0 ||
+      typeof amountCents !== "number" ||
+      !Number.isFinite(amountCents)
+    ) {
+      continue;
+    }
+
+    const emittedMs = Date.parse(event.emitted_at);
+    const cardRef = typeof event.card_ref === "string" ? event.card_ref.trim() : "";
+    if (cardRef.length > 0) {
+      const existing = latestByCardId.get(cardRef);
+      if (existing === undefined || emittedMs > Date.parse(existing.emittedAt)) {
+        latestByCardId.set(cardRef, {
+          merchant,
+          amountCents,
+          currency,
+          emittedAt: event.emitted_at,
+        });
+      }
+      continue;
+    }
+
+    // Without a stable card_ref, completed audit rows cannot be reliably
+    // attributed to a specific saved card (especially when cards share last4).
+    const last4 = typeof event.last4 === "string" ? event.last4.trim() : "";
+    if (last4.length > 0) {
+      const prev = latestUnattributedByLast4.get(last4);
+      if (prev === undefined || emittedMs > prev) {
+        latestUnattributedByLast4.set(last4, emittedMs);
+      }
+    } else if (emittedMs > latestUnattributedNoLast4) {
+      latestUnattributedNoLast4 = emittedMs;
+    }
+  }
+
+  for (const card of cards) {
+    const attributed = latestByCardId.get(card.id);
+    const attributedMs =
+      attributed !== undefined ? Date.parse(attributed.emittedAt) : Number.NEGATIVE_INFINITY;
+
+    const matchingUnattributedMs =
+      card.last4 !== null
+        ? Math.max(
+            latestUnattributedByLast4.get(card.last4) ?? Number.NEGATIVE_INFINITY,
+            latestUnattributedNoLast4,
+          )
+        : Math.max(
+            latestUnattributedNoLast4,
+            ...Array.from(latestUnattributedByLast4.values()),
+          );
+
+    if (matchingUnattributedMs >= attributedMs && matchingUnattributedMs > Number.NEGATIVE_INFINITY) {
+      result.set(card.id, { kind: "unavailable" });
+    } else if (attributed !== undefined) {
+      result.set(card.id, { kind: "spend", spend: attributed });
+    } else {
+      result.set(card.id, { kind: unresolvedKind });
+    }
+  }
+
+  return result;
+}
+
+function hasUnresolvedCard(cards: CardMeta[], spends: Map<string, CardSpendState>): boolean {
+  return cards.some((card) => {
+    const state = spends.get(card.id);
+    return state === undefined || state.kind === "none" || state.kind === "loading";
+  });
+}
+
 export default function VaultPage() {
   const router = useRouter();
   const [creds, setCreds] = useState<Cred[] | null>(null);
-  // The Wallet (payment cards). Separate list/endpoint from API-key creds;
-  // fetched in parallel and rendered above the keys.
   const [cards, setCards] = useState<CardMeta[] | null>(null);
+  const [paymentSpends, setPaymentSpends] = useState<Map<string, CardSpendState>>(new Map());
   const [error, setError] = useState<string | null>(null);
-  const [undo, setUndo] = useState<Cred | null>(null);
+  const [toast, setToast] = useState<ToastState | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const showToast = useCallback((next: ToastState, durationMs = 5000) => {
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+    setToast(next);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, durationMs);
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = null;
+    setToast(null);
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+    };
+  }, []);
 
   const load = useCallback(async (): Promise<void> => {
-    // Parallel — the two lists are independent, so don't serialize them.
-    const [credRes, cardRes] = await Promise.all([
+    const [credRes, cardRes, firstPaymentPage] = await Promise.all([
       apiGet<{ credentials: Cred[] }>("/v1/vault/credentials"),
       apiGet<CardMeta[]>("/v1/vault/e2e"),
+      apiGet<PaymentAuditPage>("/v1/vault/audit?type=vault.payment_executed&limit=50").catch(
+        () => null,
+      ),
     ]);
     setCreds(credRes.credentials);
     setCards(cardRes);
+
+    if (firstPaymentPage === null) {
+      setPaymentSpends(attributeCardSpends(cardRes, null));
+      return;
+    }
+
+    const allEvents: PaymentAuditEvent[] = [...(firstPaymentPage.events ?? [])];
+    let nextBefore = firstPaymentPage.next_before ?? null;
+    let pagesRead = 1;
+    let spends = attributeCardSpends(
+      cardRes,
+      allEvents,
+      nextBefore !== null ? "loading" : "none",
+    );
+
+    if (cardRes.length > 0 && nextBefore !== null && hasUnresolvedCard(cardRes, spends)) {
+      setPaymentSpends(spends);
+    }
+
+    // Follow next_before while older pages exist and at least one saved card
+    // still has no confirmed/unattributed spend in the pages read so far.
+    while (
+      cardRes.length > 0 &&
+      nextBefore !== null &&
+      hasUnresolvedCard(cardRes, spends) &&
+      pagesRead < MAX_PAYMENT_AUDIT_PAGES
+    ) {
+      const cursor = nextBefore;
+      const page = await apiGet<PaymentAuditPage>(
+        `/v1/vault/audit?type=vault.payment_executed&limit=50&before=${encodeURIComponent(cursor)}`,
+      ).catch(() => null);
+      if (page === null) {
+        // Incomplete history: keep spends already resolved on earlier pages,
+        // and show unavailable for any card still unresolved.
+        setPaymentSpends(attributeCardSpends(cardRes, allEvents, "unavailable"));
+        return;
+      }
+      allEvents.push(...(page.events ?? []));
+      const nextCursor = page.next_before ?? null;
+      pagesRead += 1;
+      if (nextCursor === cursor) {
+        // Defensive guard against a stuck cursor looping forever.
+        setPaymentSpends(attributeCardSpends(cardRes, allEvents, "unavailable"));
+        return;
+      }
+      nextBefore = nextCursor;
+      spends = attributeCardSpends(
+        cardRes,
+        allEvents,
+        nextBefore !== null ? "loading" : "none",
+      );
+      if (nextBefore !== null && hasUnresolvedCard(cardRes, spends)) {
+        setPaymentSpends(spends);
+      }
+    }
+
+    setPaymentSpends(
+      attributeCardSpends(cardRes, allEvents, nextBefore !== null ? "unavailable" : "none"),
+    );
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    void (async () => {
       try {
         await load();
       } catch (err) {
@@ -92,117 +327,144 @@ export default function VaultPage() {
     };
   }, [router, load]);
 
-  // Optimistic delete: drop the row immediately, surface a time-boxed
-  // Undo that calls restore. The deleted credential is recoverable on the
-  // server until a GDPR purge, so Undo is honest even past the banner.
-  const onDeleted = useCallback((cred: Cred) => {
-    setCreds((prev) => prev?.filter((c) => c.id !== cred.id) ?? prev);
-    setUndo(cred);
-  }, []);
+  const onDeleted = useCallback(
+    (cred: Cred) => {
+      setCreds((prev) => prev?.filter((c) => c.id !== cred.id) ?? prev);
+      showToast(
+        {
+          message: `Deleted ${cred.service ?? "credential"}.`,
+          actionLabel: "Undo",
+          onAction: () => {
+            dismissToast();
+            void (async () => {
+              try {
+                await apiPost(`/v1/vault/credentials/${cred.id}/restore`);
+                await load();
+                showToast({ message: `Restored ${cred.service ?? "credential"}.` });
+              } catch {
+                await load().catch(() => undefined);
+              }
+            })();
+          },
+        },
+        8000,
+      );
+    },
+    [dismissToast, load, showToast],
+  );
 
-  // Card mutations are optimistic and local — a deleted card drops from the
-  // list immediately; a rename updates its label in place.
-  const onCardDeleted = useCallback((id: string) => {
-    setCards((prev) => prev?.filter((c) => c.id !== id) ?? prev);
-  }, []);
-  const onCardRenamed = useCallback((id: string, label: string) => {
-    setCards((prev) => prev?.map((c) => (c.id === id ? { ...c, label } : c)) ?? prev);
-  }, []);
+  const onCardDeleted = useCallback(
+    (id: string, label: string) => {
+      setCards((prev) => prev?.filter((c) => c.id !== id) ?? prev);
+      showToast({ message: `Face ID verified — deleted ${label}.` });
+    },
+    [showToast],
+  );
+
+  const onCardRenamed = useCallback(
+    (id: string, label: string) => {
+      setCards((prev) => prev?.map((c) => (c.id === id ? { ...c, label } : c)) ?? prev);
+      showToast({ message: `Renamed card to ${label}.` });
+    },
+    [showToast],
+  );
+
   const redirectToLogin = useCallback(() => {
     router.replace("/login?next=/vault");
   }, [router]);
 
-  const restore = useCallback(async () => {
-    if (undo === null) return;
-    const target = undo;
-    setUndo(null);
-    try {
-      await apiPost(`/v1/vault/credentials/${target.id}/restore`);
-      await load();
-    } catch {
-      // restore conflict / already gone — reload to reflect truth
-      await load().catch(() => undefined);
-    }
-  }, [undo, load]);
-
-  // Auto-dismiss the Undo banner after a short window.
-  useEffect(() => {
-    if (undo === null) return;
-    const t = setTimeout(() => setUndo(null), 8000);
-    return () => clearTimeout(t);
-  }, [undo]);
+  const totalCount =
+    creds !== null && cards !== null ? creds.length + cards.length : undefined;
 
   return (
-    <AppShell>
-      <div className="app-head">
-        <div>
-          <h1 className="app-title">Vault</h1>
-          <p className="app-sub">Cards your agents can spend and keys they can use.</p>
+    <AppShell vaultCount={totalCount}>
+      {toast !== null && (
+        <div className={styles.toast} role="status" aria-live="polite">
+          <span>{toast.message}</span>
+          <div className={styles.toastActions}>
+            {toast.actionLabel !== undefined && toast.onAction !== undefined && (
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnSm}`}
+                onClick={toast.onAction}
+              >
+                {toast.actionLabel}
+              </button>
+            )}
+            <button
+              type="button"
+              className={`${styles.btn} ${styles.btnSm}`}
+              onClick={dismissToast}
+            >
+              Dismiss
+            </button>
+          </div>
         </div>
-        <div className="app-head-actions">
-          {creds !== null && cards !== null && (
-            <span className="app-count">{creds.length + cards.length}</span>
-          )}
-          <Link className="head-btn" href="/vault/activity">
-            Activity
+      )}
+
+      <div className={styles.pageHead}>
+        <div>
+          <h1 className={styles.pageTitle}>Vault</h1>
+          <p className={styles.pageSub}>
+            Your payment cards and sealed credentials. Agents use and add silently; spending,
+            showing, copying, editing, or deleting requires live Face ID via Vouchflow.
+          </p>
+        </div>
+        <div className={styles.headActions}>
+          <Link className={`${styles.btn} ${styles.btnSm}`} href="/vault/card">
+            + Add card
           </Link>
-          <Link className="icon-btn" href="/vault/settings" aria-label="Settings" title="Settings">
-            <GearIcon />
-          </Link>
-          <Link className="add-btn" href="/vault/new" aria-label="Add key" title="Add key">
-            +
+          <Link
+            className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`}
+            href="/vault/new"
+          >
+            + Add credential
           </Link>
         </div>
       </div>
 
-      {undo !== null && (
-        <div className="undo-bar" role="status">
-          <span>
-            Deleted <b>{undo.service ?? "credential"}</b>.
-          </span>
-          <button type="button" className="linkbtn" onClick={restore}>
-            Undo
-          </button>
-        </div>
-      )}
-
       {error !== null && (
-        <div className="app-state">
-          <div className="big">Couldn&apos;t load the vault</div>
-          <p className="hint">{error}</p>
+        <div className={styles.stateBox}>
+          <div className={styles.stateTitle}>Couldn&apos;t load the vault</div>
+          <p className={styles.stateSub}>{error}</p>
         </div>
       )}
 
       {error === null && (creds === null || cards === null) && (
-        <div className="app-state">
-          <p className="hint">Loading…</p>
+        <div className={styles.stateBox}>
+          <p className={styles.stateSub}>Loading…</p>
         </div>
       )}
 
       {error === null && creds !== null && cards !== null && (
         <>
-          {/* Wallet — cards agents can spend from. Above API keys, and shown
-              first even when empty (strategy encoded in the layout). */}
-          <section className="vault-group" aria-labelledby="wallet-label">
-            <h2 className="sect-label" id="wallet-label">
-              Wallet
-            </h2>
+          {/* 1. Payment Cards */}
+          <section className={styles.block} aria-labelledby="payment-cards-heading">
+            <div className={styles.blockHead}>
+              <h2 className={styles.blockTitle} id="payment-cards-heading">
+                Payment Cards
+              </h2>
+              <span className={styles.blockNote}>
+                Passkey-sealed on your device · Face ID required on every spend
+              </span>
+            </div>
+
             {cards.length === 0 ? (
-              <div className="wallet-empty">
-                <CardIcon brand={null} />
-                <p className="wallet-empty-line">
+              <div className={styles.emptyBox}>
+                <p className={styles.emptyCopy}>
                   No card yet — add one so agents can pay on your behalf.
                 </p>
-                <Link className="add-card-btn" href="/vault/card">
+                <Link className={`${styles.btn} ${styles.btnSm}`} href="/vault/card">
                   Add card
                 </Link>
               </div>
             ) : (
-              <div className="vault-list">
+              <div className={styles.list}>
                 {cards.map((card) => (
                   <CardRow
                     key={card.id}
                     card={card}
+                    spendState={paymentSpends.get(card.id) ?? { kind: "loading" }}
                     onDeleted={onCardDeleted}
                     onRenamed={onCardRenamed}
                     onUnauthorized={redirectToLogin}
@@ -212,289 +474,155 @@ export default function VaultPage() {
             )}
           </section>
 
-          {/* API keys — what agents can use through the proxy. */}
-          <section className="vault-group" aria-labelledby="keys-label">
-            <h2 className="sect-label" id="keys-label">
-              API keys
-            </h2>
+          {/* 2. Credentials + External Password Managers Jump Bar */}
+          <section className={styles.block} aria-labelledby="credentials-heading">
+            <div className={styles.blockHead}>
+              <h2 className={styles.blockTitle} id="credentials-heading">
+                Credentials
+              </h2>
+              <span className={styles.blockNote}>
+                Stored in Squire Vault · Show or Copy verifies Face ID &amp; logs to Activity
+              </span>
+            </div>
+
+            <div className={styles.pmBar}>
+              <div className={styles.pmLeft}>
+                <span className={styles.pmLabel}>
+                  Already keep logins in another password manager?
+                </span>
+                <span className={styles.pmSub}>
+                  Use Chrome profile autofill today, or view host-side CLI setup status for
+                  1Password and Bitwarden — zero cloud mirroring.
+                </span>
+              </div>
+              <div className={styles.pmChips}>
+                <Link
+                  className={styles.pmChip}
+                  href="/vault/settings?pm=onepassword#pm-onepassword"
+                >
+                  <OnePasswordIcon size={16} />
+                  <span>1Password</span>
+                </Link>
+                <Link
+                  className={styles.pmChip}
+                  href="/vault/settings?pm=bitwarden#pm-bitwarden"
+                >
+                  <BitwardenIcon size={16} />
+                  <span>Bitwarden</span>
+                </Link>
+                <Link
+                  className={styles.pmChip}
+                  href="/vault/settings?pm=google-passwords#pm-google-passwords"
+                >
+                  <ChromeIcon size={16} />
+                  <span>Google Passwords</span>
+                </Link>
+              </div>
+            </div>
+
             {creds.length === 0 ? (
-              <p className="sect-empty">
-                No keys yet — pair a CLI and let your squire collect one, or{" "}
-                <Link href="/vault/new">add one by hand</Link>.
-              </p>
+              <div className={styles.emptyBox}>
+                <p className={styles.emptyCopy}>
+                  No credentials yet — pair a CLI and let your squire collect one, or{" "}
+                  <Link href="/vault/new">add one by hand</Link>.
+                </p>
+              </div>
             ) : (
-              <div className="vault-list">
+              <div className={styles.list}>
                 {creds.map((cred) => (
-                  <VaultRow
+                  <CredentialRow
                     key={cred.id}
                     cred={cred}
                     onDeleted={onDeleted}
                     onChanged={() => {
                       void load();
                     }}
+                    onToast={(message) => showToast({ message })}
+                    onUnauthorized={redirectToLogin}
                   />
                 ))}
               </div>
             )}
           </section>
-
-          {/* keyboard rail — static "fast" signal (no handlers wired) */}
-          <div className="kbd" aria-hidden="true">
-            <span className="key">R</span> reveal
-            <span className="key">C</span> copy
-            <span className="key">⌘K</span> search
-          </div>
         </>
       )}
     </AppShell>
   );
 }
 
-// The credential's first allowed host drives the favicon; the service
-// name's first letter is the lettermark fallback. The lettermark renders
-// behind the img and shows through when there's no host or the favicon
-// 404s (the img is hidden on error).
-function ServiceIcon({ cred }: { cred: Cred }) {
-  const [imgFailed, setImgFailed] = useState(false);
-  const domain = cred.favicon_domain;
-  const letter = (cred.service ?? cred.key_name ?? "?").charAt(0).toUpperCase();
-  const showImg = domain !== null && !imgFailed;
-  return (
-    <div className="ic">
-      <span className="lm">{letter}</span>
-      {/* Third-party favicon service; next/image's loader/domains config
-          buys nothing for a 17px throwaway icon with a lettermark
-          fallback, so a plain <img> is the right tool here. */}
-      {showImg && (
-        // eslint-disable-next-line @next/next/no-img-element
-        <img
-          src={`https://www.google.com/s2/favicons?domain=${domain}&sz=64`}
-          alt=""
-          onError={() => setImgFailed(true)}
-        />
-      )}
-    </div>
-  );
+interface RowMenuItem {
+  key: string;
+  label: string;
+  onClick: () => void;
+  danger?: boolean;
 }
 
-// One transient status chip per tile. Verify and copy share it, so their
-// labels are mutually exclusive — copying clears a prior "decrypts", and
-// verifying clears a prior "copied".
-type Status = "idle" | "checking" | "ok" | "bad" | "copied" | "copyfail";
+function OverflowMenu({ items, label }: { items: RowMenuItem[]; label: string }) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
 
-function VaultRow({
-  cred,
-  onDeleted,
-  onChanged,
-}: {
-  cred: Cred;
-  onDeleted: (cred: Cred) => void;
-  onChanged: () => void;
-}) {
-  // Revealed secret is a name→value map: a lone key is { value: "…" },
-  // AWS-style creds carry multiple named fields. null = not yet fetched.
-  const [fields, setFields] = useState<Record<string, string> | null>(null);
-  const [shown, setShown] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const [confirmDelete, setConfirmDelete] = useState(false);
-  const [editing, setEditing] = useState(false);
-  const [status, setStatus] = useState<Status>("idle");
-
-  // Fetch + cache the field map once; reveal and copy both need it.
-  const ensureFields = useCallback(async (): Promise<Record<string, string> | null> => {
-    if (fields !== null) return fields;
-    setBusy(true);
-    try {
-      const res = await apiPost<{ fields: Record<string, string> }>(
-        `/v1/vault/credentials/${cred.id}/reveal`,
-      );
-      setFields(res.fields);
-      return res.fields;
-    } catch {
-      return null;
-    } finally {
-      setBusy(false);
-    }
-  }, [cred.id, fields]);
-
-  const onReveal = useCallback(async () => {
-    if (shown) {
-      setShown(false);
-      return;
-    }
-    const f = await ensureFields();
-    if (f !== null) setShown(true);
-  }, [shown, ensureFields]);
-
-  const onCopy = useCallback(async () => {
-    // A lone key copies its value; a multi-field cred copies env-style
-    // `name=value` lines so nothing is silently dropped.
-    const buildText = async (): Promise<string> => {
-      const f = await ensureFields();
-      if (f === null) throw new Error("reveal failed");
-      const keys = Object.keys(f);
-      return keys.length === 1 ? f[keys[0]!]! : keys.map((k) => `${k}=${f[k]!}`).join("\n");
-    };
-    // `writeText` AFTER awaiting the reveal loses the click's transient user
-    // activation, so Safari/Firefox (and Chrome past the activation window)
-    // silently reject the write — that's why Copy did nothing on first use
-    // (revealing first cached the fields, masking it). The ClipboardItem
-    // Promise form registers the write synchronously in the gesture and fills
-    // it from the async reveal, so activation holds.
-    try {
-      if (typeof ClipboardItem !== "undefined") {
-        const blob = buildText().then((t) => new Blob([t], { type: "text/plain" }));
-        await navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
-      } else {
-        await navigator.clipboard.writeText(await buildText());
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent): void => {
+      if (wrapRef.current !== null && !wrapRef.current.contains(e.target as Node)) {
+        setOpen(false);
       }
-      setStatus("copied");
-      // Clear only if still "copied" — don't clobber a verify that ran
-      // in the meantime.
-      setTimeout(() => setStatus((s) => (s === "copied" ? "idle" : s)), 1400);
-    } catch {
-      // Surface the failure — the old silent catch is exactly what hid this.
-      setStatus("copyfail");
-      setTimeout(() => setStatus((s) => (s === "copyfail" ? "idle" : s)), 1800);
-    }
-  }, [ensureFields]);
-
-  const onVerify = useCallback(async () => {
-    setStatus("checking");
-    try {
-      const res = await apiPost<{ healthy: boolean }>(`/v1/vault/credentials/${cred.id}/health`);
-      setStatus(res.healthy ? "ok" : "bad");
-    } catch {
-      setStatus("bad");
-    }
-  }, [cred.id]);
-
-  const entries = fields === null ? [] : Object.entries(fields);
-  const multiField = entries.length > 1;
-
-  // mono meta: "{host} · used {ago} · added/rotated {age}d ago", host
-  // omitted when the credential has no allowed hosts.
-  const host = cred.allowed_hosts[0];
-  const usage =
-    cred.last_retrieved_at !== null ? `used ${timeAgo(cred.last_retrieved_at)}` : "never used";
-  const ageLabel = `${cred.rotated_at !== null ? "rotated" : "added"} ${cred.age_days}d ago`;
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") setOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open]);
 
   return (
-    <div className="row">
-      <ServiceIcon cred={cred} />
-      <div>
-        <div className="svc">
-          {cred.service ?? "Unknown service"}
-          {cred.label !== "default" && (
-            <span className="badge-label" title="Entry name">
-              {cred.label}
-            </span>
-          )}
-          {cred.stale && (
-            <span
-              className="badge-stale"
-              title="Older than the rotation window — consider re-storing this key."
+    <div className={styles.menuWrap} ref={wrapRef}>
+      <button
+        type="button"
+        className={`${styles.btn} ${styles.btnSm} ${styles.btnIcon}`}
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        onClick={() => setOpen((v) => !v)}
+      >
+        <DotsIcon size={15} />
+      </button>
+      {open && (
+        <div className={styles.menuPop} role="menu">
+          {items.map((it) => (
+            <button
+              key={it.key}
+              type="button"
+              role="menuitem"
+              className={`${styles.menuItem}${it.danger === true ? ` ${styles.menuItemDanger}` : ""}`}
+              onClick={() => {
+                setOpen(false);
+                it.onClick();
+              }}
             >
-              rotate
-            </span>
-          )}
+              {it.label}
+            </button>
+          ))}
         </div>
-        <div className="meta">
-          {host !== undefined && (
-            <>
-              <span>{host}</span>
-              <span className="dot">·</span>
-            </>
-          )}
-          <span>{usage}</span>
-          <span className="dot">·</span>
-          <span>{ageLabel}</span>
-        </div>
-        <div className="secret">
-          {shown && fields !== null ? (
-            <span className="vals">
-              {entries.map(([name, val]) => (
-                <span className="val-line" key={name}>
-                  {multiField && <span className="field-name">{name}</span>}
-                  <span className="val">{val}</span>
-                </span>
-              ))}
-            </span>
-          ) : (
-            <span className="mask">{busy ? "revealing…" : "••••••••••••••••"}</span>
-          )}
-          {status === "ok" && (
-            <span className="health-ok" title="Decrypts cleanly under the current master key.">
-              ✓ decrypts
-            </span>
-          )}
-          {status === "bad" && (
-            <span className="health-bad" title="The stored envelope did not decrypt.">
-              ✗ decrypt failed
-            </span>
-          )}
-          {status === "checking" && <span className="health-ok">checking…</span>}
-          {status === "copied" && <span className="health-ok">copied ✓</span>}
-          {status === "copyfail" && (
-            <span className="health-bad" title="Clipboard write was blocked by the browser.">
-              copy failed
-            </span>
-          )}
-        </div>
-      </div>
-
-      <RowMenu
-        label={`Actions for ${cred.service ?? "credential"}`}
-        items={[
-          { key: "reveal", label: shown ? "Hide" : "Reveal", onClick: onReveal },
-          { key: "copy", label: "Copy", onClick: onCopy },
-          { key: "verify", label: "Verify", onClick: onVerify },
-          { key: "edit", label: "Edit", onClick: () => setEditing(true) },
-          { key: "delete", label: "Delete", onClick: () => setConfirmDelete(true), danger: true },
-        ]}
-      />
-
-      {confirmDelete && (
-        <DeleteModal
-          cred={cred}
-          onClose={() => setConfirmDelete(false)}
-          onDeleted={() => {
-            setConfirmDelete(false);
-            onDeleted(cred);
-          }}
-        />
-      )}
-
-      {editing && (
-        <EditModal
-          cred={cred}
-          onClose={() => setEditing(false)}
-          onSaved={() => {
-            setEditing(false);
-            // Fields/label/hosts may have changed — drop the cached reveal
-            // so the next one re-fetches, and reload the list.
-            setFields(null);
-            setShown(false);
-            onChanged();
-          }}
-        />
       )}
     </div>
   );
 }
 
-// A Wallet row — a saved payment card. Reuses the `.vault-list .row` grid
-// (brand tile / main / action) and the shared kebab menu, matching the API
-// key rows exactly. Rename and delete happen inline; the raw PAN is never
-// here — only the display-only brand + last4.
 function CardRow({
   card,
+  spendState,
   onDeleted,
   onRenamed,
   onUnauthorized,
 }: {
   card: CardMeta;
-  onDeleted: (id: string) => void;
+  spendState: CardSpendState;
+  onDeleted: (id: string, label: string) => void;
   onRenamed: (id: string, label: string) => void;
   onUnauthorized: () => void;
 }) {
@@ -503,7 +631,7 @@ function CardRow({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; needsEnroll: boolean } | null>(null);
   const legacy = isLegacyCard(card);
 
   const cancelEdit = useCallback(() => {
@@ -529,7 +657,10 @@ function CardRow({
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : "Couldn't rename this card.");
+      setError({
+        message: err instanceof Error ? err.message : "Couldn't rename this card.",
+        needsEnroll: false,
+      });
     } finally {
       setBusy(false);
     }
@@ -539,45 +670,103 @@ function CardRow({
     setBusy(true);
     setError(null);
     try {
-      await apiDelete(`/v1/vault/e2e/${card.id}`);
-      onDeleted(card.id);
+      await deleteCardWithVouchflow(card.id);
+      onDeleted(card.id, card.label);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : "Couldn't delete this card.");
+      setError({
+        message: err instanceof Error ? err.message : "Couldn't delete this card.",
+        needsEnroll: err instanceof PasskeyNotEnrolledError,
+      });
       setBusy(false);
       setConfirmDelete(false);
     }
-  }, [card.id, onDeleted, onUnauthorized]);
+  }, [card.id, card.label, onDeleted, onUnauthorized]);
 
-  const meta = (
-    <div className="meta">
-      {legacy ? (
-        <span>Re-add to show ····</span>
-      ) : (
-        <>
-          {card.brand !== null && (
-            <>
-              <span>{card.brand}</span>
-              <span className="dot">·</span>
-            </>
-          )}
-          <span>··{card.last4}</span>
-        </>
-      )}
-    </div>
-  );
+  const cardDisplayTitle = legacy
+    ? card.label
+    : `${card.brand !== null ? `${card.brand} ` : ""}•••• ${card.last4}`;
+
+  const subText = legacy
+    ? "Re-add to show ••••"
+    : spendState.kind === "loading"
+      ? "Loading spend history…"
+      : spendState.kind === "spend"
+        ? `Last approved spend ${timeAgo(spendState.spend.emittedAt)} · ${spendState.spend.merchant} (${formatCurrencyAmount(spendState.spend.amountCents, spendState.spend.currency)})`
+        : spendState.kind === "unavailable"
+          ? "Last approved spend unavailable"
+          : "No approved spends yet";
 
   return (
-    <div className="row">
-      <CardIcon brand={card.brand} />
-      <div>
-        {editing ? (
-          <>
+    <div className={styles.rowStack}>
+      <div className={styles.rowTop}>
+        <div className={styles.rowMain}>
+          <span className={`${styles.tag} ${styles.tagPay}`}>Payment</span>
+          <div className={styles.rowCopy}>
+            <div className={styles.rowTitle}>
+              <button
+                type="button"
+                className={styles.rowTitleBtn}
+                aria-expanded={detailsOpen}
+                aria-label={`Details for ${card.label}`}
+                onClick={() => setDetailsOpen((v) => !v)}
+              >
+                <span>{cardDisplayTitle}</span>
+              </button>
+              {!legacy && <span className={`${styles.tag} ${styles.tagMuted}`}>{card.label}</span>}
+            </div>
+            <div className={styles.rowSub}>{subText}</div>
+          </div>
+        </div>
+        <div className={styles.rowEnd}>
+          <OverflowMenu
+            label={`Actions for ${card.label}`}
+            items={[
+              {
+                key: "details",
+                label: detailsOpen ? "Hide details" : "View details",
+                onClick: () => {
+                  setEditing(false);
+                  setDetailsOpen((v) => !v);
+                },
+              },
+              {
+                key: "rename",
+                label: "Rename card",
+                onClick: () => {
+                  setLabelDraft(card.label);
+                  setConfirmDelete(false);
+                  setEditing(true);
+                },
+              },
+              {
+                key: "delete",
+                label: "Delete card",
+                onClick: () => {
+                  setEditing(false);
+                  setConfirmDelete(true);
+                },
+                danger: true,
+              },
+            ]}
+          />
+        </div>
+      </div>
+
+      {!editing && detailsOpen && (
+        <div className={styles.inlineBox}>
+          <CardDetails card={card} />
+        </div>
+      )}
+
+      {editing && (
+        <div className={styles.inlineBox}>
+          <div className={styles.inlineFormRow}>
             <input
-              className="mono inline-edit"
+              className={styles.inlineInput}
               value={labelDraft}
               autoFocus
               maxLength={256}
@@ -588,157 +777,481 @@ function CardRow({
                 if (e.key === "Escape") cancelEdit();
               }}
             />
-            {meta}
-          </>
-        ) : (
-          // Clicking the row's head toggles the inline detail view — the
-          // wallet's equivalent of the credential rows' inline reveal.
-          <button
-            type="button"
-            className="card-head"
-            aria-expanded={detailsOpen}
-            aria-label={`Details for ${card.label}`}
-            onClick={() => setDetailsOpen((v) => !v)}
-          >
-            <div className="svc">{card.label}</div>
-            {meta}
-          </button>
-        )}
-        {!editing && detailsOpen && <CardDetails card={card} />}
-        {error !== null && <div className="form-err">{error}</div>}
-        {editing && (
-          <div className="inline-confirm">
             <button
               type="button"
-              className="linkbtn"
+              className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`}
               onClick={() => void saveLabel()}
               disabled={busy}
             >
               {busy ? "Saving…" : "Save"}
             </button>
-            <button type="button" className="linkbtn q" onClick={cancelEdit} disabled={busy}>
+            <button
+              type="button"
+              className={`${styles.btn} ${styles.btnSm}`}
+              onClick={cancelEdit}
+              disabled={busy}
+            >
               Cancel
             </button>
           </div>
-        )}
-        {confirmDelete && (
-          <div className="inline-confirm">
-            <span className="meta">Delete this card?</span>
+        </div>
+      )}
+
+      {confirmDelete && (
+        <div className={styles.inlineBox}>
+          <div className={styles.inlineFormRow}>
+            <span className={styles.rowSub}>
+              Delete this card? Verifies Face ID via Vouchflow.
+            </span>
             <button
               type="button"
-              className="linkbtn danger"
+              className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
               onClick={() => void del()}
               disabled={busy}
             >
-              {busy ? "Deleting…" : "Delete"}
+              {busy ? "Verifying…" : "Delete"}
             </button>
             <button
               type="button"
-              className="linkbtn q"
+              className={`${styles.btn} ${styles.btnSm}`}
               onClick={() => setConfirmDelete(false)}
               disabled={busy}
             >
               Cancel
             </button>
           </div>
-        )}
-      </div>
+        </div>
+      )}
 
-      <RowMenu
-        label={`Actions for ${card.label}`}
-        items={[
-          {
-            key: "details",
-            label: detailsOpen ? "Hide details" : "Details",
-            onClick: () => {
-              setEditing(false);
-              setDetailsOpen((v) => !v);
-            },
-          },
-          {
-            key: "rename",
-            label: "Rename",
-            onClick: () => {
-              setLabelDraft(card.label);
-              setConfirmDelete(false);
-              setEditing(true);
-            },
-          },
-          {
-            key: "delete",
-            label: "Delete",
-            onClick: () => {
-              setEditing(false);
-              setConfirmDelete(true);
-            },
-            danger: true,
-          },
-        ]}
-      />
+      {error !== null && (
+        <div className={styles.inlineAlert} role="alert">
+          <span>{error.message}</span>
+          {error.needsEnroll && (
+            <Link
+              className={styles.inlineAlertLink}
+              href="/vault/settings#biometric-approval"
+            >
+              Enroll this browser
+            </Link>
+          )}
+        </div>
+      )}
     </div>
   );
 }
 
-interface MenuItem {
-  key: string;
-  label: string;
-  onClick: () => void;
-  danger?: boolean;
-}
+function CredentialRow({
+  cred,
+  onDeleted,
+  onChanged,
+  onToast,
+  onUnauthorized,
+}: {
+  cred: Cred;
+  onDeleted: (cred: Cred) => void;
+  onChanged: () => void;
+  onToast: (message: string) => void;
+  onUnauthorized: () => void;
+}) {
+  const [revealedFields, setRevealedFields] = useState<Record<string, string> | null>(null);
+  const [secondsLeft, setSecondsLeft] = useState(0);
+  const [fallbackCopyNeeded, setFallbackCopyNeeded] = useState(false);
+  const [busyAction, setBusyAction] = useState<null | "show" | "copy" | "health">(null);
+  const [rowError, setRowError] = useState<{ message: string; needsEnroll: boolean } | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState(false);
+  const [editingMeta, setEditingMeta] = useState(false);
+  const [rotatingSecret, setRotatingSecret] = useState(false);
 
-// Per-tile overflow menu (kebab). Collapses reveal / copy / verify / delete
-// into one control. Closes on item click, outside click, or Escape.
-function RowMenu({ items, label }: { items: MenuItem[]; label: string }) {
-  const [open, setOpen] = useState(false);
-  const wrapRef = useRef<HTMLDivElement>(null);
+  const revealExpiresAtRef = useRef<number | null>(null);
+  const hideIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const name = cred.service ?? "Unknown service";
+
+  const hideSecret = useCallback(() => {
+    if (hideIntervalRef.current !== null) {
+      clearInterval(hideIntervalRef.current);
+      hideIntervalRef.current = null;
+    }
+    revealExpiresAtRef.current = null;
+    setRevealedFields(null);
+    setSecondsLeft(0);
+    setFallbackCopyNeeded(false);
+  }, []);
+
+  // Elapsed-time deadline check so background tab timer throttling can never
+  // extend secret visibility past 30s.
+  const syncRevealDeadline = useCallback(() => {
+    const expiresAt = revealExpiresAtRef.current;
+    if (expiresAt === null) return;
+    const remainingMs = expiresAt - Date.now();
+    if (remainingMs <= 0) {
+      hideSecret();
+    } else {
+      setSecondsLeft(Math.ceil(remainingMs / 1000));
+    }
+  }, [hideSecret]);
+
+  const startRevealCountdown = useCallback(
+    (fields: Record<string, string>, showFallbackCopy = false) => {
+      if (hideIntervalRef.current !== null) {
+        clearInterval(hideIntervalRef.current);
+      }
+      revealExpiresAtRef.current = Date.now() + REVEAL_TIMEOUT_MS;
+      setRevealedFields(fields);
+      setSecondsLeft(REVEAL_TIMEOUT_SECONDS);
+      setFallbackCopyNeeded(showFallbackCopy);
+      hideIntervalRef.current = setInterval(syncRevealDeadline, 250);
+    },
+    [syncRevealDeadline],
+  );
 
   useEffect(() => {
-    if (!open) return;
-    const onDoc = (e: MouseEvent): void => {
-      if (wrapRef.current !== null && !wrapRef.current.contains(e.target as Node)) {
-        setOpen(false);
-      }
+    const onVisibilityChange = () => {
+      syncRevealDeadline();
     };
-    const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") setOpen(false);
-    };
-    document.addEventListener("mousedown", onDoc);
-    document.addEventListener("keydown", onKey);
+    document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
-      document.removeEventListener("mousedown", onDoc);
-      document.removeEventListener("keydown", onKey);
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (hideIntervalRef.current !== null) clearInterval(hideIntervalRef.current);
     };
-  }, [open]);
+  }, [syncRevealDeadline]);
+
+  const handleAuthError = useCallback(
+    (err: unknown) => {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      if (err instanceof PasskeyNotEnrolledError) {
+        setRowError({ message: err.message, needsEnroll: true });
+        return;
+      }
+      setRowError({
+        message: err instanceof Error ? err.message : "Biometric verification failed.",
+        needsEnroll: false,
+      });
+    },
+    [onUnauthorized],
+  );
+
+  const onShow = useCallback(async () => {
+    if (revealedFields !== null) {
+      hideSecret();
+      return;
+    }
+    setBusyAction("show");
+    setRowError(null);
+    try {
+      const fields = await revealCredentialWithVouchflow(
+        cred.reference,
+        `Show ${name} in Trusty Squire web console`,
+      );
+      startRevealCountdown(fields, false);
+      onToast(
+        `Face ID verified — ${name} visible for ${REVEAL_TIMEOUT_SECONDS}s (logged to Activity).`,
+      );
+    } catch (err) {
+      handleAuthError(err);
+    } finally {
+      setBusyAction(null);
+    }
+  }, [
+    cred.reference,
+    handleAuthError,
+    hideSecret,
+    name,
+    onToast,
+    revealedFields,
+    startRevealCountdown,
+  ]);
+
+  // Primary Copy ALWAYS runs a fresh Vouchflow fetch-approval ceremony (never
+  // reuses previously revealed state) so every primary Copy is live-verified
+  // and independently audited.
+  const onCopy = useCallback(async () => {
+    setBusyAction("copy");
+    setRowError(null);
+    let freshFields: Record<string, string> | null = null;
+    try {
+      const result = await copySecretWithAutoClear(async () => {
+        freshFields = await revealCredentialWithVouchflow(
+          cred.reference,
+          `Copy ${name} in Trusty Squire web console`,
+        );
+        return formatRevealedFields(freshFields);
+      });
+      if (result.copied) {
+        onToast(
+          `Face ID verified — copied ${name} (clipboard auto-clears in 30s, logged to Activity).`,
+        );
+      } else if (freshFields !== null) {
+        // Browser expired transient user activation after Face ID (e.g. Safari).
+        // Open the 30s reveal strip with an explicit one-tap Copy now button.
+        startRevealCountdown(freshFields, true);
+        onToast(
+          `Face ID verified — click "Copy now" below to copy ${name} (visible for ${REVEAL_TIMEOUT_SECONDS}s).`,
+        );
+      }
+    } catch (err) {
+      handleAuthError(err);
+    } finally {
+      setBusyAction(null);
+    }
+  }, [cred.reference, handleAuthError, name, onToast, startRevealCountdown]);
+
+  // Fallback Copy now reuses ONLY the already-approved secret from a failed
+  // clipboard write so the user can complete the write inside a fresh gesture.
+  const onFallbackCopyNow = useCallback(async () => {
+    if (revealedFields === null) return;
+    const text = formatRevealedFields(revealedFields);
+    try {
+      const result = await copySecretWithAutoClear(async () => text);
+      if (result.copied) {
+        setFallbackCopyNeeded(false);
+        onToast(`Copied ${name} (clipboard auto-clears in 30s).`);
+      } else {
+        setRowError({
+          message:
+            "Clipboard access was blocked by the browser. Select the secret above to copy.",
+          needsEnroll: false,
+        });
+      }
+    } catch {
+      setRowError({
+        message: "Clipboard access was blocked by the browser. Select the secret above to copy.",
+        needsEnroll: false,
+      });
+    }
+  }, [name, onToast, revealedFields]);
+
+  const onCheckHealth = useCallback(async () => {
+    setBusyAction("health");
+    setRowError(null);
+    try {
+      const res = await apiPost<{ healthy: boolean }>(`/v1/vault/credentials/${cred.id}/health`);
+      if (res.healthy) {
+        onToast(`Envelope integrity check passed for ${name}.`);
+      } else {
+        setRowError({
+          message: `Envelope integrity check failed for ${name} — consider rotating this credential.`,
+          needsEnroll: false,
+        });
+      }
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setRowError({
+        message: err instanceof Error ? err.message : "Health check failed.",
+        needsEnroll: false,
+      });
+    } finally {
+      setBusyAction(null);
+    }
+  }, [cred.id, name, onToast, onUnauthorized]);
+
+  const isLogin =
+    cred.auth_strategy === "username_password" ||
+    cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
+  const primaryHost = isLogin
+    ? (cred.login_hosts[0] ?? cred.allowed_hosts[0])
+    : (cred.allowed_hosts[0] ?? cred.login_hosts[0]);
+
+  const usageSummary =
+    cred.retrieval_count > 0
+      ? `Used ${cred.retrieval_count} ${cred.retrieval_count === 1 ? "time" : "times"}`
+      : "Never used";
+  const lastUsedText =
+    cred.last_retrieved_at !== null ? `Last used ${timeAgo(cred.last_retrieved_at)}` : null;
+
+  const entries = revealedFields !== null ? Object.entries(revealedFields) : [];
+  const multiField = entries.length > 1;
 
   return (
-    <div className="menu-wrap" ref={wrapRef}>
-      <button
-        type="button"
-        className="kebab"
-        aria-label={label}
-        aria-haspopup="menu"
-        aria-expanded={open}
-        onClick={() => setOpen((v) => !v)}
-      >
-        ⋮
-      </button>
-      {open && (
-        <div className="row-menu" role="menu">
-          {items.map((it) => (
-            <button
-              key={it.key}
-              type="button"
-              role="menuitem"
-              className={it.danger === true ? "danger" : ""}
-              onClick={() => {
-                setOpen(false);
-                it.onClick();
-              }}
-            >
-              {it.label}
-            </button>
-          ))}
+    <div className={styles.rowStack}>
+      <div className={styles.rowTop}>
+        <div className={styles.rowMain}>
+          <ConsoleServiceIcon
+            service={cred.service}
+            domain={cred.favicon_domain}
+            iconClassName={styles.ico}
+            monogramClassName={styles.icoMonogram}
+          />
+          <div className={styles.rowCopy}>
+            <div className={styles.rowTitle}>
+              <span>{name}</span>
+              <span className={`${styles.tag} ${styles.tagAuth}`}>Auth</span>
+              {cred.label !== "default" && (
+                <span className={`${styles.tag} ${styles.tagMuted}`}>{cred.label}</span>
+              )}
+              {cred.stale && (
+                <span
+                  className={`${styles.tag} ${styles.tagWarn}`}
+                  title="Older than the rotation window — consider rotating this credential."
+                >
+                  Rotate
+                </span>
+              )}
+            </div>
+            <div className={styles.rowSub}>
+              {primaryHost !== undefined && (
+                <>
+                  <span className={styles.codeInline}>{primaryHost}</span>
+                  {" · "}
+                </>
+              )}
+              <span>{usageSummary}</span>
+              {lastUsedText !== null && (
+                <>
+                  {" · "}
+                  <span>{lastUsedText}</span>
+                </>
+              )}
+            </div>
+          </div>
         </div>
+
+        <div className={styles.rowEnd}>
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnSm}`}
+            disabled={busyAction !== null}
+            onClick={() => void onShow()}
+          >
+            <EyeIcon size={14} />
+            <span>
+              {busyAction === "show"
+                ? "Verifying…"
+                : revealedFields !== null
+                  ? "Hide"
+                  : "Show"}
+            </span>
+          </button>
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnSm}`}
+            disabled={busyAction !== null}
+            onClick={() => void onCopy()}
+          >
+            <CopyIcon size={14} />
+            <span>{busyAction === "copy" ? "Verifying…" : "Copy"}</span>
+          </button>
+          <OverflowMenu
+            label={`More actions for ${name}`}
+            items={[
+              {
+                key: "edit",
+                label: "Edit credential",
+                onClick: () => setEditingMeta(true),
+              },
+              {
+                key: "rotate",
+                label: "Rotate secret",
+                onClick: () => setRotatingSecret(true),
+              },
+              {
+                key: "health",
+                label: busyAction === "health" ? "Checking…" : "Check health",
+                onClick: () => void onCheckHealth(),
+              },
+              {
+                key: "delete",
+                label: "Delete",
+                onClick: () => setConfirmDelete(true),
+                danger: true,
+              },
+            ]}
+          />
+        </div>
+      </div>
+
+      {revealedFields !== null && (
+        <div
+          className={styles.revealStrip}
+          role="region"
+          aria-label={`Revealed secret for ${name}`}
+        >
+          <div className={styles.revealVals}>
+            {entries.map(([fieldName, val]) => (
+              <div className={styles.revealLine} key={fieldName}>
+                {multiField && <span className={styles.revealFieldName}>{fieldName}</span>}
+                <span className={styles.revealVal}>{val}</span>
+              </div>
+            ))}
+          </div>
+          <span className={styles.revealMeta}>
+            <span>Hides in {secondsLeft}s</span>
+            {fallbackCopyNeeded && (
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`}
+                onClick={() => void onFallbackCopyNow()}
+              >
+                Copy now
+              </button>
+            )}
+            <button
+              type="button"
+              className={`${styles.btn} ${styles.btnSm}`}
+              onClick={hideSecret}
+            >
+              Hide
+            </button>
+          </span>
+        </div>
+      )}
+
+      {rowError !== null && (
+        <div className={styles.inlineAlert} role="alert">
+          <span>{rowError.message}</span>
+          {rowError.needsEnroll && (
+            <Link
+              className={styles.inlineAlertLink}
+              href="/vault/settings#biometric-approval"
+            >
+              Enroll this browser
+            </Link>
+          )}
+        </div>
+      )}
+
+      {confirmDelete && (
+        <DeleteModal
+          cred={cred}
+          onClose={() => setConfirmDelete(false)}
+          onDeleted={() => {
+            setConfirmDelete(false);
+            hideSecret();
+            onDeleted(cred);
+          }}
+          onUnauthorized={onUnauthorized}
+        />
+      )}
+
+      {editingMeta && (
+        <EditMetadataModal
+          cred={cred}
+          onClose={() => setEditingMeta(false)}
+          onSaved={() => {
+            setEditingMeta(false);
+            onToast(`Updated metadata for ${name}.`);
+            onChanged();
+          }}
+        />
+      )}
+
+      {rotatingSecret && (
+        <RotateSecretModal
+          cred={cred}
+          onClose={() => setRotatingSecret(false)}
+          onSaved={() => {
+            setRotatingSecret(false);
+            hideSecret();
+            onToast(`Rotated secret for ${name}.`);
+            onChanged();
+          }}
+        />
       )}
     </div>
   );
@@ -748,37 +1261,53 @@ function DeleteModal({
   cred,
   onClose,
   onDeleted,
+  onUnauthorized,
 }: {
   cred: Cred;
   onClose: () => void;
   onDeleted: () => void;
+  onUnauthorized: () => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; needsEnroll: boolean } | null>(null);
 
   const del = useCallback(async () => {
     setBusy(true);
     setError(null);
     try {
-      await apiDelete(`/v1/vault/credentials/${cred.id}`);
+      await deleteCredentialWithVouchflow(cred.reference);
       onDeleted();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Delete failed.");
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError({
+        message: err instanceof Error ? err.message : "Delete failed.",
+        needsEnroll: err instanceof PasskeyNotEnrolledError,
+      });
       setBusy(false);
     }
-  }, [cred.id, onDeleted]);
+  }, [cred.reference, onDeleted, onUnauthorized]);
 
   return (
     <Modal
-      title={`Delete the ${cred.service ?? "credential"} key?`}
-      subtitle="Your squire and any agents using it lose access right away. You can undo this, or add it back later if you still have the key."
+      title={`Delete ${cred.service ?? "credential"}?`}
+      subtitle="Verifies Face ID via Vouchflow before soft-deleting. Your squire and agents lose access right away, and you can undo immediately."
       onClose={onClose}
     >
       <div className="form">
-        {error !== null && <div className="form-err">{error}</div>}
+        {error !== null && (
+          <div className="form-err" role="alert">
+            {error.message}{" "}
+            {error.needsEnroll && (
+              <Link href="/vault/settings#biometric-approval">Enroll this browser</Link>
+            )}
+          </div>
+        )}
         <div className="form-actions">
-          <button className="btn-deny" type="button" onClick={del} disabled={busy}>
-            {busy ? "Deleting…" : "Delete key"}
+          <button className="btn-deny" type="button" onClick={() => void del()} disabled={busy}>
+            {busy ? "Verifying…" : "Delete credential"}
           </button>
           <button className="btn-secondary" type="button" onClick={onClose}>
             Keep it
@@ -789,20 +1318,11 @@ function DeleteModal({
   );
 }
 
-// Shallow equality for a field name→value map (skip a needless rotate when
-// the secrets weren't actually changed).
-function sameMap(a: Record<string, string>, b: Record<string, string>): boolean {
-  const ak = Object.keys(a);
-  if (ak.length !== Object.keys(b).length) return false;
-  return ak.every((k) => b[k] === a[k]);
-}
-
-// One editor for everything mutable on a credential. Mirrors the New
-// credential page, but PRE-POPULATED: the current field name/value pairs
-// are revealed and loaded in, you add/remove fields inline, and the entry
-// name + allowed hosts live under Advanced. Replaces the old Rename /
-// Add field / Edit hosts actions. Saves only what changed.
-function EditModal({
+/**
+ * Metadata-only editor: edits label and allowed/login hosts via signed
+ * Vouchflow mutation approvals without ever calling legacy /reveal.
+ */
+function EditMetadataModal({
   cred,
   onClose,
   onSaved,
@@ -811,103 +1331,58 @@ function EditModal({
   onClose: () => void;
   onSaved: () => void;
 }) {
-  const [loading, setLoading] = useState(true);
-  const [loadError, setLoadError] = useState<string | null>(null);
-  // Field editing is delegated to the shared <CredentialFields> editor; it
-  // reports the current map up here. origMap is the revealed starting point,
-  // used both to seed the editor and to detect whether the fields changed.
-  const [origMap, setOrigMap] = useState<Record<string, string> | null>(null);
-  const [fields, setFields] = useState<FieldsResult>({ map: null, error: null });
-  // A username/password login (browser-filled on sign-in hosts) vs an API key
-  // (spent through the proxy). The host list the user cares about differs:
-  // login_hosts for a login, allowed_hosts for a key. Detect a login by its
-  // auth_strategy, or — for a plain multi-field entry stored without one (id +
-  // password, login_hosts empty) — by the presence of a password-shaped field.
   const isLogin =
     cred.auth_strategy === "username_password" ||
     cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
   const relevantHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
-  // Advanced: entry name + hosts. Auto-open when the meaningful host list is
-  // empty — that's the thing the user came to fix.
-  const [advanced, setAdvanced] = useState(relevantHosts.length === 0);
   const [label, setLabel] = useState(cred.label === "default" ? "" : cred.label);
   const [hostsText, setHostsText] = useState(relevantHosts.join("\n"));
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
-  // Reveal current values so the form opens pre-populated. Same trust as the
-  // Reveal action (the user's own vault, web-session-authed). Async, so no
-  // synchronous set-state-in-effect.
-  useEffect(() => {
-    let cancelled = false;
-    void (async () => {
-      try {
-        const res = await apiPost<{ fields: Record<string, string> }>(
-          `/v1/vault/credentials/${cred.id}/reveal`,
-        );
-        if (cancelled) return;
-        setOrigMap(res.fields);
-      } catch (err) {
-        if (!cancelled) {
-          setLoadError(err instanceof Error ? err.message : "Couldn't load this credential.");
-        }
-      } finally {
-        if (!cancelled) setLoading(false);
-      }
-    })();
-    return () => {
-      cancelled = true;
-    };
-  }, [cred.id]);
-
   const save = useCallback(async () => {
-    // Build the full field map from the shared editor. PATCH /:id REPLACES the
-    // map, so this one call covers value edits, renames, adds, and removes.
-    const map = fields.map;
-    if (map === null) {
-      setError(fields.error ?? "Add at least one field with a value.");
+    const nextLabel = label.trim() === "" ? "default" : label.trim();
+    const hosts = parseHostList(hostsText);
+    const prevHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
+    const hostsChanged =
+      hosts.length !== prevHosts.length || hosts.some((h, i) => h !== prevHosts[i]);
+    const changes: Record<string, unknown> = {};
+    if (nextLabel !== cred.label) changes.label = nextLabel;
+    if (hostsChanged) {
+      changes[isLogin ? "login_hosts" : "allowed_hosts"] = { mode: "replace", hosts };
+    }
+    if (Object.keys(changes).length === 0) {
+      onClose();
       return;
     }
+
     setBusy(true);
     setError(null);
     try {
-      const nextLabel = label.trim() === "" ? "default" : label.trim();
-      const hosts = parseHostList(hostsText);
-      const prevHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
-      const hostsChanged =
-        hosts.length !== prevHosts.length || hosts.some((h, i) => h !== prevHosts[i]);
-      const changes: Record<string, unknown> = {};
-      if (nextLabel !== cred.label) changes.label = nextLabel;
-      if (hostsChanged) {
-        changes[isLogin ? "login_hosts" : "allowed_hosts"] = { mode: "replace", hosts };
-      }
-      if (Object.keys(changes).length > 0) {
-        const pairing = await getPairingState();
-        if (!pairing.enrolled) {
-          throw new Error("Set up a passkey before changing credential metadata.");
-        }
-        await registerEnrolledDevice();
-        const approval = await apiPost<{ approval_id: string }>("/v1/vault/mutation-approvals", {
-          operation: "edit",
-          reference: cred.reference,
-          changes,
-        });
-        const ceremony = await apiGet<{ payload: unknown }>(
-          `/v1/vault/mutation-approvals/${encodeURIComponent(approval.approval_id)}/ceremony`,
-        );
-        const signed = await getVouchflow().signPayload({
-          context: "vault_credential_mutation",
-          payload: ceremony.payload,
-          minConfidence: "low",
-        });
-        await apiPost(
-          `/v1/vault/mutation-approvals/${encodeURIComponent(approval.approval_id)}/approve`,
-          { jws: signed.assertion },
+      const pairing = await getPairingState();
+      if (!pairing.enrolled) {
+        throw new Error(
+          "Enroll this browser's passkey in Connections & Settings before editing credential metadata.",
         );
       }
-      if (origMap === null || !sameMap(map, origMap)) {
-        await apiPatch(`/v1/vault/credentials/${cred.id}`, { fields: map });
-      }
+      await registerEnrolledDevice();
+      const approval = await apiPost<{ approval_id: string }>("/v1/vault/mutation-approvals", {
+        operation: "edit",
+        reference: cred.reference,
+        changes,
+      });
+      const ceremony = await apiGet<{ payload: unknown }>(
+        `/v1/vault/mutation-approvals/${encodeURIComponent(approval.approval_id)}/ceremony`,
+      );
+      const signed = await getVouchflow().signPayload({
+        context: "vault_credential_mutation",
+        payload: ceremony.payload,
+        minConfidence: "low",
+      });
+      await apiPost(
+        `/v1/vault/mutation-approvals/${encodeURIComponent(approval.approval_id)}/approve`,
+        { jws: signed.assertion },
+      );
       onSaved();
     } catch (err) {
       if (err instanceof ApiError && HOST_VALIDATION_ERRORS.has(err.message)) {
@@ -919,98 +1394,132 @@ function EditModal({
       }
       setBusy(false);
     }
-  }, [cred, fields, origMap, label, hostsText, isLogin, onSaved]);
+  }, [cred, hostsText, isLogin, label, onClose, onSaved]);
 
   return (
     <Modal
       title={`Edit ${cred.service ?? "credential"}`}
-      subtitle="The current values are loaded in — change them, add or remove fields, or edit the entry name and allowed hosts under Advanced."
+      subtitle="Update the entry label or allowed hosts. Saving verifies Face ID via Vouchflow; secret values stay sealed."
       onClose={onClose}
     >
       <div className="form">
         {error !== null && <div className="form-err">{error}</div>}
-
-        {loading && <p className="hint">Loading current values…</p>}
-        {!loading && loadError !== null && <div className="form-err">{loadError}</div>}
-        {!loading && loadError === null && (
-          <>
-            <CredentialFields
-              idPrefix={`edit-${cred.id}`}
-              initialFields={origMap}
-              onChange={setFields}
-            />
-
-            <button type="button" className="disclose" onClick={() => setAdvanced((a) => !a)}>
-              {advanced ? "▾" : "▸"} Advanced
-            </button>
-            {advanced && (
-              <>
-                <div className="field">
-                  <label htmlFor={`edit-label-${cred.id}`}>Label</label>
-                  <input
-                    id={`edit-label-${cred.id}`}
-                    className="mono"
-                    value={label}
-                    onChange={(e) => setLabel(e.target.value)}
-                    placeholder="default"
-                    maxLength={60}
-                    autoComplete="off"
-                  />
-                  <span className="field-hint">
-                    Tells entries of the same service apart (prod/dev).
-                  </span>
-                </div>
-                <div className="field">
-                  <label htmlFor={`edit-hosts-${cred.id}`}>
-                    {isLogin ? "Sign-in hosts" : "Allowed hosts"}
-                  </label>
-                  <textarea
-                    id={`edit-hosts-${cred.id}`}
-                    className="mono"
-                    value={hostsText}
-                    onChange={(e) => setHostsText(e.target.value)}
-                    placeholder={isLogin ? "clubgg.com" : "api.example.com"}
-                    rows={3}
-                    autoComplete="off"
-                  />
-                  <span className="field-hint">
-                    {isLogin
-                      ? "Sign-in pages where Trusty Squire may fill this login. One per line; empty = unusable until you add one."
-                      : "use_credential can only call these hosts. One per line; empty = unusable until you add one."}
-                  </span>
-                </div>
-              </>
-            )}
-
-            <div className="form-actions">
-              <button className="btn-primary" type="button" onClick={save} disabled={busy}>
-                {busy ? "Saving…" : "Save changes"}
-              </button>
-              <button className="btn-secondary" type="button" onClick={onClose}>
-                Cancel
-              </button>
-            </div>
-          </>
-        )}
+        <div className="field">
+          <label htmlFor={`edit-label-${cred.id}`}>Label</label>
+          <input
+            id={`edit-label-${cred.id}`}
+            className="mono"
+            value={label}
+            onChange={(e) => setLabel(e.target.value)}
+            placeholder="default"
+            maxLength={60}
+            autoComplete="off"
+          />
+          <span className="field-hint">Tells entries of the same service apart (prod/dev).</span>
+        </div>
+        <div className="field">
+          <label htmlFor={`edit-hosts-${cred.id}`}>
+            {isLogin ? "Sign-in hosts" : "Allowed hosts"}
+          </label>
+          <textarea
+            id={`edit-hosts-${cred.id}`}
+            className="mono"
+            value={hostsText}
+            onChange={(e) => setHostsText(e.target.value)}
+            placeholder={isLogin ? "example.com" : "api.example.com"}
+            rows={3}
+            autoComplete="off"
+          />
+          <span className="field-hint">
+            {isLogin
+              ? "Sign-in pages where Trusty Squire may fill this login. One per line."
+              : "Hosts where Trusty Squire may inject this credential. One per line."}
+          </span>
+        </div>
+        <div className="form-actions">
+          <button
+            className="btn-primary"
+            type="button"
+            onClick={() => void save()}
+            disabled={busy}
+          >
+            {busy ? "Verifying & saving…" : "Save changes"}
+          </button>
+          <button className="btn-secondary" type="button" onClick={onClose}>
+            Cancel
+          </button>
+        </div>
       </div>
     </Modal>
   );
 }
 
-// Settings gear — outline icon button in the header, next to the "+".
-function GearIcon() {
+/**
+ * Write-only secret rotation modal: replaces stored fields via
+ * PATCH /v1/vault/credentials/:id without ever calling /reveal.
+ */
+function RotateSecretModal({
+  cred,
+  onClose,
+  onSaved,
+}: {
+  cred: Cred;
+  onClose: () => void;
+  onSaved: () => void;
+}) {
+  const [fields, setFields] = useState<FieldsResult>({ map: null, error: null });
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<string | null>(null);
+
+  const initialEmptyMap: Record<string, string> | null =
+    cred.field_names.length > 0
+      ? Object.fromEntries(cred.field_names.map((name) => [name, ""]))
+      : null;
+
+  const rotate = useCallback(async () => {
+    const map = fields.map;
+    if (map === null) {
+      setError(fields.error ?? "Enter a replacement value for each field.");
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      await apiPatch(`/v1/vault/credentials/${cred.id}`, { fields: map });
+      onSaved();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Couldn't rotate this secret.");
+      setBusy(false);
+    }
+  }, [cred.id, fields, onSaved]);
+
   return (
-    <svg
-      viewBox="0 0 24 24"
-      fill="none"
-      stroke="currentColor"
-      strokeWidth={1.8}
-      strokeLinecap="round"
-      strokeLinejoin="round"
-      aria-hidden="true"
+    <Modal
+      title={`Rotate ${cred.service ?? "credential"}`}
+      subtitle="Enter new secret values to replace the stored ciphertext. Existing values stay write-only; use Show on the row if you need to inspect them first."
+      onClose={onClose}
     >
-      <circle cx="12" cy="12" r="3" />
-      <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z" />
-    </svg>
+      <div className="form">
+        {error !== null && <div className="form-err">{error}</div>}
+        <CredentialFields
+          idPrefix={`rotate-${cred.id}`}
+          initialFields={initialEmptyMap}
+          onChange={setFields}
+        />
+        <div className="form-actions">
+          <button
+            className="btn-primary"
+            type="button"
+            onClick={() => void rotate()}
+            disabled={busy}
+          >
+            {busy ? "Rotating…" : "Replace secret"}
+          </button>
+          <button className="btn-secondary" type="button" onClick={onClose}>
+            Cancel
+          </button>
+        </div>
+      </div>
+    </Modal>
   );
 }

@@ -19,7 +19,6 @@ import {
 } from "../service-content";
 import styles from "../services.module.css";
 
-export const dynamic = "force-static";
 export const dynamicParams = false;
 
 export function generateStaticParams() {

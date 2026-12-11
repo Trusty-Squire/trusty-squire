@@ -16,7 +16,7 @@ import type { MutationDenyResult } from "./credential-mutation-approval-store.js
 // the same reason fetch_credential's is: a signed credential-mutation (or
 // payment) mandate has nowhere to land here, and vice versa.
 
-export type CardMutationOperation = "edit_card";
+export type CardMutationOperation = "edit_card" | "delete_card";
 export type CardMutationApprovalStatus = "pending" | "approved" | "failed" | "denied";
 export type CardMutationRequesterKind = "web" | "agent";
 
@@ -74,7 +74,7 @@ export interface CardMutationApprovalStore {
   commit(
     id: string,
     mandateId: string | null,
-    applied: CardMutationApplied,
+    applied: CardMutationApplied | null,
   ): Promise<CardMutationCommitResult>;
   /** Refuse a still-live pending approval for its owning account. Changes no card. */
   deny(id: string, accountId: string, now: Date): Promise<MutationDenyResult>;
@@ -136,7 +136,7 @@ export class InMemoryCardMutationApprovalStore implements CardMutationApprovalSt
   async commit(
     id: string,
     mandateId: string | null,
-    applied: CardMutationApplied,
+    applied: CardMutationApplied | null,
   ): Promise<CardMutationCommitResult> {
     const record = this.records.get(id);
     if (record === undefined || this.committing.has(id)) return "not_pending";
@@ -154,6 +154,28 @@ export class InMemoryCardMutationApprovalStore implements CardMutationApprovalSt
       if (!sameMetadata(cardMetadataOf(card), record.before)) {
         markFailed(record, "card_changed", now);
         return "card_changed";
+      }
+      if (record.operation === "delete_card") {
+        const event = cardMutationAuditEvent(record, null);
+        const deleted =
+          this.cards.deleteForAccountWithAudit !== undefined
+            ? await this.cards.deleteForAccountWithAudit(record.cardId, record.accountId, event)
+            : await this.cards.deleteForAccount(record.cardId, record.accountId);
+        if (!deleted) {
+          markFailed(record, "card_not_found", now);
+          return "card_not_found";
+        }
+        if (this.cards.deleteForAccountWithAudit === undefined) {
+          await this.audit.record(event);
+        }
+        record.status = "approved";
+        record.after = null;
+        record.mandateId = mandateId;
+        record.executedAt = now;
+        return "approved";
+      }
+      if (applied === null) {
+        throw new Error("edit_card commit requires replacement card payload");
       }
       const event = cardMutationAuditEvent(record, applied);
       const updated = await this.cards.updateCardForAccount(record.cardId, record.accountId, applied);
@@ -211,8 +233,22 @@ function sameMetadata(left: CardMutationMetadata, right: CardMutationMetadata): 
 
 export function cardMutationAuditEvent(
   record: CardMutationApprovalRecord,
-  applied: CardMutationApplied,
+  applied: CardMutationApplied | null,
 ): VaultAuditEventInput {
+  if (record.operation === "delete_card" || applied === null) {
+    return {
+      account_id: record.accountId,
+      type: VAULT_AUDIT_TYPES.cardDeleted,
+      payload: {
+        reference: `card://${record.cardId}`,
+        requester: record.requesterKind === "web" ? "user" : "agent",
+        label: record.before.label,
+        approval_id: record.id,
+        ...(record.before.brand !== null ? { brand: record.before.brand } : {}),
+        ...(record.before.last4 !== null ? { last4: record.before.last4 } : {}),
+      },
+    };
+  }
   return {
     account_id: record.accountId,
     type: VAULT_AUDIT_TYPES.cardUpdated,

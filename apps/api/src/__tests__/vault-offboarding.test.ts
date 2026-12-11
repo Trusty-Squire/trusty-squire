@@ -7,18 +7,21 @@ import type { FastifyInstance } from "fastify";
 import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/session.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { buildServer } from "../server.js";
+import { createFetchApprovalTestSigner, type FetchApprovalTestSigner } from "./fetch-approval-helper.js";
 
 const SESSION_SECRET = "dev-test-secret-do-not-use-anywhere-else";
 
 interface Harness {
   server: FastifyInstance;
   deps: ApiDeps;
+  signer: FetchApprovalTestSigner;
 }
 
 async function setup(): Promise<Harness> {
+  const signer = await createFetchApprovalTestSigner();
   const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
-  const server = await buildServer({ deps });
-  return { server, deps };
+  const server = await buildServer({ deps, vouchVerifier: signer.vouchVerifier });
+  return { server, deps, signer };
 }
 
 async function makeWebSession(deps: ApiDeps, accountId: string): Promise<string> {
@@ -36,7 +39,7 @@ async function createCred(
   server: FastifyInstance,
   cookie: string,
   service: string,
-): Promise<string> {
+): Promise<{ id: string; reference: string }> {
   const res = await server.inject({
     method: "POST",
     url: "/v1/vault/credentials/manual",
@@ -49,8 +52,8 @@ async function createCred(
     url: "/v1/vault/credentials",
     headers: { cookie },
   });
-  const creds = (list.json() as { credentials: { id: string; service: string }[] }).credentials;
-  return creds.find((c) => c.service === service)!.id;
+  const creds = (list.json() as { credentials: { id: string; reference: string; service: string }[] }).credentials;
+  return creds.find((c) => c.service === service)!;
 }
 
 interface Export {
@@ -90,13 +93,9 @@ describe("GDPR export + erasure", () => {
   it("export returns all credentials + audit trail, no secret values", async () => {
     const account = await h.deps.accountStore.createAccount("u@example.test", "U");
     const cookie = await makeWebSession(h.deps, account.id);
-    const id = await createCred(h.server, cookie, "OpenAI");
+    const { id, reference } = await createCred(h.server, cookie, "OpenAI");
     await createCred(h.server, cookie, "Stripe");
-    await h.server.inject({
-      method: "POST",
-      url: `/v1/vault/credentials/${id}/reveal`,
-      headers: { cookie },
-    });
+    await h.signer.revealViaFetchApproval(h.server, cookie, reference);
     // soft-delete one so export must include deleted rows
     await h.server.inject({
       method: "DELETE",

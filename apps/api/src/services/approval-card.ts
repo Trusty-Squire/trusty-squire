@@ -23,7 +23,7 @@ export type ApprovalKind =
   | "credential_mutation"
   | "card_mutation";
 
-export type ApprovalAction = "pay" | "reveal" | "edit" | "delete" | "edit_card";
+export type ApprovalAction = "pay" | "reveal" | "edit" | "delete" | "edit_card" | "delete_card";
 
 // "approved" is never "done": a payment moves on through processing to
 // completed or failed. Mutations apply in the same step that accepts the
@@ -263,14 +263,20 @@ export function cardMutationApprovalCard(
   now: Date,
 ): ApprovalCard {
   const name = cardName(record.before);
+  const isDelete = record.operation === "delete_card";
   return {
     id: record.id,
     kind: "card_mutation",
-    action: "edit_card",
-    title: `Edit card: ${name}`,
+    action: record.operation,
+    title: isDelete ? `Delete card: ${name}` : `Edit card: ${name}`,
     details: [
       { label: "Card", value: name },
-      { label: "Effect", value: "You edit the card details on the Squire page." },
+      {
+        label: "Effect",
+        value: isDelete
+          ? "Permanently removes this saved payment card from your vault."
+          : "You edit the card details on the Squire page.",
+      },
       { label: "Requested by", value: record.agent },
     ],
     status: mutationStatus(record.status, record.failureCode, record.expiresAt, now),
