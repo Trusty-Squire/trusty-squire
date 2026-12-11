@@ -182,7 +182,11 @@ export interface MacOsMessagesOtpConfig {
   readonly busyRetryBudgetMs?: number;
   /** Base backoff in ms for jittered `SQLITE_BUSY` retries (default 25). */
   readonly busyRetryBaseMs?: number;
-  /** Maximum rows inspected per short read-only transaction (default 50). */
+  /**
+   * Optional maximum rows inspected per read-only transaction. Omitted by
+   * default (unbounded within the active `challengeStart` time window) so a
+   * busy inbox cannot hide a fresh verification code.
+   */
   readonly maxRowsPerPoll?: number;
   /** Default lookback window in ms when caller omits `challengeStart` (default 60_000). */
   readonly defaultChallengeLookbackMs?: number;

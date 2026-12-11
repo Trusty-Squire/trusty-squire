@@ -20,7 +20,11 @@ import {
 } from "../driver/types.js";
 import type { BrokerAuthority, BrokerPrincipal } from "../broker/authority.js";
 import type { SessionReapPinKind } from "../broker/custody.js";
-import type { BrokerCallReceipt, BrokerRpcMethod } from "../broker/protocol.js";
+import type {
+  BrokerCallReceipt,
+  BrokerOtpCandidateSummary,
+  BrokerRpcMethod,
+} from "../broker/protocol.js";
 import { EphemeralIdleReaper, MAX_EPHEMERAL_IDLE_TTL_MS } from "../broker/runtime.js";
 import {
   assertFrameTargetBinding,
@@ -33,6 +37,7 @@ import type {
   CeremonyKind,
 } from "../broker/ceremony-journal.js";
 import { BrokerRefusal } from "../broker/refusal.js";
+import { MacOsMessagesOtpError } from "../otp/types.js";
 import { containsForbiddenCardToken, opaqueDriverTargetSchema } from "./protocol.js";
 
 export type { ReplDriverBackend };
@@ -808,6 +813,10 @@ export class ReplBrokerBridge {
   private readonly recordedApprovalIds = new Set<string>();
   private readonly ephemeralContextReaper = new EphemeralIdleReaper();
   private readonly activeSharePins = new Map<string, () => void>();
+  private readonly lastLoginChallengeByPage = new Map<
+    string,
+    { readonly origin: string; readonly startedAtMs: number }
+  >();
   private readonly pendingApprovalPins = new Map<
     string,
     { unpin: () => void; timer: ReturnType<typeof setTimeout> }
@@ -1299,7 +1308,13 @@ export class ReplBrokerBridge {
 
     const recordReceipt = (
       status: BrokerCallReceipt["status"],
-      extra?: { code?: string; message?: string; reason?: string; shareUrl?: string },
+      extra?: {
+        code?: string;
+        message?: string;
+        reason?: string;
+        shareUrl?: string;
+        otpCandidates?: readonly BrokerOtpCandidateSummary[];
+      },
     ): BrokerCallReceipt => {
       const scrubbedCode =
         extra?.code !== undefined ? this.authority.ceremonyGate.scrubValue(extra.code) : undefined;
@@ -1310,6 +1325,16 @@ export class ReplBrokerBridge {
       const scrubbedReason =
         extra?.reason !== undefined
           ? this.authority.ceremonyGate.scrubValue(extra.reason)
+          : undefined;
+      const scrubbedOtpCandidates =
+        extra?.otpCandidates !== undefined
+          ? this.authority.ceremonyGate.scrubValue(
+              extra.otpCandidates.map((c) => ({
+                messageId: c.messageId,
+                senderLabel: c.senderLabel,
+                relativeAgeMs: c.relativeAgeMs,
+              })),
+            )
           : undefined;
       const receipt: BrokerCallReceipt = {
         version: 1,
@@ -1332,6 +1357,7 @@ export class ReplBrokerBridge {
         ...(scrubbedMessage !== undefined ? { message: scrubbedMessage } : {}),
         ...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
         ...(extra?.shareUrl !== undefined ? { shareUrl: extra.shareUrl } : {}),
+        ...(scrubbedOtpCandidates !== undefined ? { otpCandidates: scrubbedOtpCandidates } : {}),
       };
       this.receipts.push(receipt);
       return receipt;
@@ -2157,11 +2183,16 @@ export class ReplBrokerBridge {
               this.authority.ceremonyGate.registerSecretMarker(secret.password);
 
               // Pin the original frameId once at ceremony start.
+              const loginChallengeStartedAtMs = Date.now();
               const { liveFrame: initialFrame } = await this.resolveLiveRecipientFrame(
                 handle,
                 recipient,
               );
               this.assertNotFenced(callSignal);
+              this.lastLoginChallengeByPage.set(handle.pageId, {
+                origin: pageInfo.origin,
+                startedAtMs: loginChallengeStartedAtMs,
+              });
 
               if (this.journal !== undefined && parsed.approvalId !== undefined) {
                 const verified = this.journal.verifyPendingApproval({
@@ -2331,6 +2362,24 @@ export class ReplBrokerBridge {
               this.assertNotFenced(callSignal);
               pinTargetToLiveFrame(otpTarget, prePollFrame, recipient);
 
+              // Bind `challengeStart` to the broker-observed login challenge when
+              // `vault.login` ran on this page/origin so REPL JS cannot fish for
+              // codes that predated the active login challenge.
+              const activeLogin = this.lastLoginChallengeByPage.get(handle.pageId);
+              let boundChallengeStart = parsed.challengeStart;
+              if (activeLogin !== undefined && activeLogin.origin === prePollPage.origin) {
+                if (
+                  parsed.challengeStart !== undefined &&
+                  parsed.challengeStart < activeLogin.startedAtMs
+                ) {
+                  throw new BrokerRefusal(
+                    "invalid_arguments",
+                    "challengeStart predates the active login challenge on this page",
+                  );
+                }
+                boundChallengeStart = parsed.challengeStart ?? activeLogin.startedAtMs;
+              }
+
               const otp = await this.vault.resolveOtpSecret(
                 parsed.sourceId,
                 prePollPage.origin,
@@ -2339,8 +2388,8 @@ export class ReplBrokerBridge {
                   ...(parsed.service !== undefined ? { service: parsed.service } : {}),
                   ...(parsed.channel !== undefined ? { channel: parsed.channel } : {}),
                   ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
-                  ...(parsed.challengeStart !== undefined
-                    ? { challengeStart: parsed.challengeStart }
+                  ...(boundChallengeStart !== undefined
+                    ? { challengeStart: boundChallengeStart }
                     : {}),
                   signal: callSignal,
                 },
@@ -2350,24 +2399,22 @@ export class ReplBrokerBridge {
               }
               this.authority.ceremonyGate.registerSecretMarker(otp.code);
 
-              // Revalidate live recipient after polling. Any confirmed failure BEFORE
-              // dispatching keystrokes releases the atomic reservation so a valid retry
-              // can still use the code without permitting concurrent reuse.
-              let pinnedOtpTarget: OpaqueDriverTarget;
+              // Revalidate live recipient after polling and type while holding the
+              // atomic reservation. Commit consumption ONLY after `driver.type`
+              // succeeds; any frame swap or failed fill releases the reservation so
+              // a good code is never burned while concurrent reuse stays blocked.
               try {
                 this.assertNotFenced(callSignal);
                 const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
                 this.assertNotFenced(callSignal);
-                pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
-              } catch (preInjectionErr) {
+                const pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
+                await this.driver.type(pinnedOtpTarget, otp.code, true, handle);
+              } catch (fillErr) {
                 otp.release?.();
-                throw preInjectionErr;
+                throw fillErr;
               }
 
-              // Finalize single-use consumption immediately before typing so no partial
-              // or post-dispatch failure can ever replay the code.
               otp.commit?.();
-              await this.driver.type(pinnedOtpTarget, otp.code, true, handle);
 
               let submitted = false;
               if (submitTarget !== undefined) {
@@ -3014,7 +3061,15 @@ export class ReplBrokerBridge {
           receiptReconciliationRequired = true;
         }
         const scrubbedMessage = this.authority.ceremonyGate.scrubValue(error.message);
-        const receipt = recordReceipt(status, { code: error.code, message: scrubbedMessage });
+        const otpCandidates =
+          error instanceof MacOsMessagesOtpError && error.candidates !== undefined
+            ? error.candidates
+            : undefined;
+        const receipt = recordReceipt(status, {
+          code: error.code,
+          message: scrubbedMessage,
+          ...(otpCandidates !== undefined ? { otpCandidates } : {}),
+        });
         return { ok: false, error: { code: error.code, message: scrubbedMessage }, receipt };
       }
       const message = this.authority.ceremonyGate.scrubValue(

@@ -1,4 +1,6 @@
 import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
+import { homedir } from "node:os";
+import { dirname, join } from "node:path";
 import { getDomain } from "tldts";
 import { brokerNotifier } from "./transport.js";
 import { withBrokerAdmission } from "./admission-context.js";
@@ -495,25 +497,42 @@ function createBrokerApiVaultProvider(
 
       const helper = options.resolveMacOsMessagesOtpHelper?.() ?? null;
       if (helper !== null) {
-        const match = await helper.resolveOtp({
-          origin: topOrigin,
-          ...(sourceId !== undefined ? { sourceId } : {}),
-          ...(context?.accountId !== undefined ? { accountId: context.accountId } : {}),
-          ...(context?.service !== undefined ? { service: context.service } : {}),
-          ...(context?.challengeStart !== undefined
-            ? { challengeStart: context.challengeStart }
-            : {}),
-          ...(context?.timeoutMs !== undefined ? { timeoutMs: context.timeoutMs } : {}),
-          ...(context?.signal !== undefined ? { signal: context.signal } : {}),
-        });
-        return {
-          code: match.code,
-          messageId: match.messageId,
-          senderLabel: match.senderLabel,
-          receivedAtMs: match.receivedAtMs,
-          commit: match.commit,
-          release: match.release,
-        };
+        try {
+          const match = await helper.resolveOtp({
+            origin: topOrigin,
+            ...(sourceId !== undefined ? { sourceId } : {}),
+            ...(context?.accountId !== undefined ? { accountId: context.accountId } : {}),
+            ...(context?.service !== undefined ? { service: context.service } : {}),
+            ...(context?.challengeStart !== undefined
+              ? { challengeStart: context.challengeStart }
+              : {}),
+            ...(context?.timeoutMs !== undefined ? { timeoutMs: context.timeoutMs } : {}),
+            ...(context?.signal !== undefined ? { signal: context.signal } : {}),
+          });
+          return {
+            code: match.code,
+            messageId: match.messageId,
+            senderLabel: match.senderLabel,
+            receivedAtMs: match.receivedAtMs,
+            commit: match.commit,
+            release: match.release,
+          };
+        } catch (err) {
+          if (
+            err instanceof MacOsMessagesOtpError &&
+            err.code === "ambiguous_match" &&
+            err.candidates !== undefined
+          ) {
+            const notifyUser = brokerNotifier();
+            await notifyUser
+              ?.(err.message, {
+                code: "ambiguous_match",
+                candidates: err.candidates,
+              })
+              .catch(() => undefined);
+          }
+          throw err;
+        }
       }
 
       if (
@@ -978,6 +997,12 @@ export class OperatorBroker implements BrokerTransportPort {
       apiFactory?: (config: ApiClientConfig) => ApiClient;
       /** Optional durable SQLite WAL path for ceremony approval/submit journaling. */
       ceremonyJournalPath?: string;
+      /**
+       * Optional durable SQLite WAL path for the single-use OTP consumption ledger.
+       * When omitted, defaults to `otp-ledger.wal.sqlite` alongside `ceremonyJournalPath`
+       * so single-use consumption survives broker restarts.
+       */
+      otpLedgerPath?: string;
       ceremonyJournal?: CeremonyJournal;
       ceremonyGate?: CeremonyGate;
       cardReleaseOverrides?: Partial<CardReleaseOverrides>;
@@ -999,17 +1024,47 @@ export class OperatorBroker implements BrokerTransportPort {
       journal = new CeremonyJournal(config.ceremonyJournalPath);
       this.ownedJournal = journal;
     }
+    const defaultOtpLedgerPath = this.resolveDefaultOtpLedgerPath(false);
     if (config.macosMessagesOtp instanceof MacOsMessagesOtpHelper) {
       this.configuredOtpHelper = config.macosMessagesOtp;
       this.ownsConfiguredOtpHelper = false;
     } else if (config.macosMessagesOtp !== undefined) {
-      this.configuredOtpHelper = new MacOsMessagesOtpHelper(config.macosMessagesOtp);
+      const ledgerPath =
+        config.macosMessagesOtp.ledger === undefined &&
+        config.macosMessagesOtp.ledgerPath === undefined
+          ? defaultOtpLedgerPath
+          : config.macosMessagesOtp.ledgerPath;
+      this.configuredOtpHelper = new MacOsMessagesOtpHelper({
+        ...config.macosMessagesOtp,
+        ...(ledgerPath !== undefined ? { ledgerPath } : {}),
+      });
       this.ownsConfiguredOtpHelper = true;
     }
     this.authority = new BrokerAuthority({
       ...(config.ceremonyGate !== undefined ? { ceremonyGate: config.ceremonyGate } : {}),
       ...(journal !== undefined ? { ceremonyJournal: journal } : {}),
     });
+  }
+
+  private resolveDefaultOtpLedgerPath(allowConfigHomeFallback: boolean): string | undefined {
+    if (this.config.otpLedgerPath !== undefined && this.config.otpLedgerPath.trim().length > 0) {
+      return this.config.otpLedgerPath.trim();
+    }
+    if (
+      this.config.ceremonyJournalPath !== undefined &&
+      this.config.ceremonyJournalPath !== ":memory:" &&
+      this.config.ceremonyJournalPath.trim().length > 0
+    ) {
+      return join(dirname(this.config.ceremonyJournalPath), "otp-ledger.wal.sqlite");
+    }
+    if (!allowConfigHomeFallback) {
+      return undefined;
+    }
+    const configHome =
+      process.env.XDG_CONFIG_HOME !== undefined && process.env.XDG_CONFIG_HOME.trim().length > 0
+        ? process.env.XDG_CONFIG_HOME.trim()
+        : join(homedir(), ".config");
+    return join(configHome, "trusty-squire", "otp-ledger.wal.sqlite");
   }
 
   private resolveMacOsMessagesOtpHelper(): MacOsMessagesOtpHelper | null {
@@ -1029,11 +1084,13 @@ export class OperatorBroker implements BrokerTransportPort {
         : defaultMacOsMessagesDbPath();
     if (this.envOtpHelper === undefined || this.envOtpHelper.dbPath !== resolvedPath) {
       this.envOtpHelper?.helper.close();
+      const ledgerPath = this.resolveDefaultOtpLedgerPath(true);
       this.envOtpHelper = {
         dbPath: resolvedPath,
         helper: new MacOsMessagesOtpHelper({
           enabled: true,
           dbPath: resolvedPath,
+          ...(ledgerPath !== undefined ? { ledgerPath } : {}),
         }),
       };
     }

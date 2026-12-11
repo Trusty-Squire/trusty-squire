@@ -604,7 +604,10 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
 
     const challengeStart = Date.now();
 
-    // 1. Lone unrelated message (score === 0) must be REFUSED, never injected.
+    // 1. Lone unrelated message (score === 0) must NOT be auto-injected:
+    //    it is refused with `ambiguous_match` and sanitized owner-selection metadata
+    //    (zero OTP digits), so an unrelated code is refused while a legitimate
+    //    generic code that omits its service name can still be selected explicitly.
     fixture.insertMessage({
       sender: "+14155550199",
       displayName: "UnrelatedBank",
@@ -620,15 +623,102 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
     });
     cleanupFns.push(() => helper.close());
 
-    await expect(
-      helper.resolveOtp({
+    let loneErr: unknown;
+    try {
+      await helper.resolveOtp({
         accountId: "acc_alice",
         origin: LOGIN_ORIGIN,
         service: "Acme Cloud",
         challengeStart,
         timeoutMs: 0,
-      }),
-    ).rejects.toMatchObject({ code: "no_new_code" });
+      });
+    } catch (err) {
+      loneErr = err;
+    }
+    expect(loneErr).toBeInstanceOf(MacOsMessagesOtpError);
+    expect((loneErr as MacOsMessagesOtpError).code).toBe("ambiguous_match");
+    expect((loneErr as MacOsMessagesOtpError).candidates).toHaveLength(1);
+    expect((loneErr as MacOsMessagesOtpError).candidates![0]?.senderLabel).toBe("UnrelatedBank");
+    expect(JSON.stringify(loneErr)).not.toContain("441199");
+
+    // Through OperatorBroker, a lone generic SMS that omits its service name surfaces
+    // sanitized `receipt.otpCandidates` and can be approved via `sourceId: candidate.messageId`.
+    const genericFixture = createMacOsChatDbFixture();
+    cleanupFns.push(() => genericFixture.close());
+    genericFixture.insertMessage({
+      sender: "729725",
+      text: "Your verification code is 519283",
+      receivedAtMs: challengeStart + 50,
+      guid: "msg-generic-519",
+    });
+    const genericDriver = new OtpRecordingDriver(LOGIN_ORIGIN);
+    const genericBroker = new OperatorBroker({
+      registryBaseUrl: "http://127.0.0.1:0",
+      macosMessagesOtp: {
+        enabled: true,
+        dbPath: genericFixture.dbPath,
+        boundAccountId: "acc_alice",
+      },
+    });
+    cleanupFns.push(() => genericBroker.shutdown());
+    const genericSessionId = await genericBroker.openReplSession(PRINCIPAL, {
+      driver: genericDriver,
+      accountId: "acc_alice",
+    });
+
+    const ownerChoiceRes = await genericBroker.rpc(
+      PRINCIPAL,
+      {
+        rpcVersion: 1,
+        sessionId: genericSessionId,
+        method: "vault.otp",
+        params: {
+          contextId: genericDriver.contextId,
+          pageId: genericDriver.pageId,
+          docGen: genericDriver.docGen,
+          topOrigin: LOGIN_ORIGIN,
+          service: "Acme Cloud",
+          challengeStart,
+          timeoutMs: 0,
+          target: { kind: "selector", selector: "#otp" },
+        },
+      },
+      "req_owner_choice_prompt",
+    );
+    expect(ownerChoiceRes.ok).toBe(false);
+    expect(ownerChoiceRes.error?.code).toBe("ambiguous_match");
+    expect(ownerChoiceRes.receipt.otpCandidates).toHaveLength(1);
+    const chosenMessageId = ownerChoiceRes.receipt.otpCandidates![0]!.messageId;
+    expect(chosenMessageId).toBe("msg-generic-519");
+    expect(ownerChoiceRes.error?.message).toContain(chosenMessageId);
+    expect(JSON.stringify(ownerChoiceRes)).not.toContain("519283");
+    expect(genericDriver.typed).toHaveLength(0);
+
+    // Owner selects the sanitized candidate by its `messageId` -> injects cleanly!
+    const approvedChoiceRes = await genericBroker.rpc(
+      PRINCIPAL,
+      {
+        rpcVersion: 1,
+        sessionId: genericSessionId,
+        method: "vault.otp",
+        params: {
+          contextId: genericDriver.contextId,
+          pageId: genericDriver.pageId,
+          docGen: genericDriver.docGen,
+          topOrigin: LOGIN_ORIGIN,
+          service: "Acme Cloud",
+          sourceId: chosenMessageId,
+          challengeStart,
+          timeoutMs: 0,
+          target: { kind: "selector", selector: "#otp" },
+        },
+      },
+      "req_owner_choice_approved",
+    );
+    expect(approvedChoiceRes.ok, JSON.stringify(approvedChoiceRes.error)).toBe(true);
+    expect(approvedChoiceRes.result).toEqual({ injected: true, length: 6, submitted: false });
+    expect(genericDriver.typed).toEqual([{ selector: "#otp", text: "519283", sealed: true }]);
+    expect(JSON.stringify(approvedChoiceRes)).not.toContain("519283");
 
     // 2. Different broker account must be REFUSED with `permission_denied` (even if a matching message exists).
     fixture.insertMessage({
@@ -945,7 +1035,7 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
     // Reservation was released cleanly on confirmed pre-injection failure.
     expect(ledger.listRecords()).toHaveLength(0);
 
-    // 4. Retry against the new live frame (frameDocGen=2) injects once and commits permanently.
+    // 4. Failed `driver.type` fill releases the atomic reservation so a good code is never burned!
     driver.resolveFrameInfo = origResolveFrameInfo;
     driver.resolveFrameInfo = async () => ({
       frameId: driver.frameId,
@@ -956,6 +1046,50 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
       isMainFrame: false,
       isCrossOrigin: false,
     });
+    const origType = driver.type.bind(driver);
+    let failNextType = true;
+    driver.type = async (target, text, sealed) => {
+      if (failNextType) {
+        failNextType = false;
+        throw new Error("transient_input_detached");
+      }
+      await origType(target, text, sealed);
+    };
+
+    const failedFill = await broker.rpc(
+      PRINCIPAL,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.otp",
+        params: {
+          contextId: driver.contextId,
+          pageId: driver.pageId,
+          docGen: driver.docGen,
+          topOrigin: LOGIN_ORIGIN,
+          recipientFrameOrigin: LOGIN_ORIGIN,
+          frameId: otpFrameTarget.frameId,
+          framePath: otpFrameTarget.framePath,
+          frameDocGen: 2,
+          service: "Acme Cloud",
+          challengeStart,
+          timeoutMs: 100,
+          target: {
+            kind: "frame",
+            frame: { ...otpFrameTarget, frameDocGen: asDocumentGeneration(2) },
+            selector: "#otp",
+          },
+        },
+      },
+      "req_failed_fill",
+    );
+    expect(failedFill.ok).toBe(false);
+    expect(driver.typed).toHaveLength(0);
+    expect(JSON.stringify(failedFill)).not.toContain(secretCode);
+    // Failed fill released the reservation so the code was NOT wasted!
+    expect(ledger.listRecords()).toHaveLength(0);
+
+    // 5. Retry after the failed fill injects once and commits permanently.
     const retryOk = await broker.rpc(
       PRINCIPAL,
       {
@@ -988,6 +1122,223 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
     expect(driver.typed).toEqual([{ selector: "#otp", text: secretCode, sealed: true }]);
     expect(ledger.listRecords()).toHaveLength(1);
     expect(ledger.listRecords()[0]?.status).toBe("consumed");
+  });
+
+  it("persists single-use consumption across OperatorBroker restarts, binds challengeStart to active vault.login, and finds codes in a busy inbox", async () => {
+    const fixture = createMacOsChatDbFixture();
+    cleanupFns.push(() => fixture.close());
+    const ceremonyJournalPath = join(fixture.dir, "ceremony-journal.wal.sqlite");
+
+    const challengeStart = Date.now();
+    const secretCode = "314159";
+
+    // Busy inbox: insert 1 eligible Acme OTP right after challengeStart, followed
+    // by 80 newer non-OTP chatter messages (well above any 50-row cap).
+    fixture.insertMessage({
+      sender: "Acme Cloud",
+      displayName: "Acme Cloud",
+      text: `Your Acme Cloud verification code is ${secretCode}`,
+      receivedAtMs: challengeStart + 10,
+    });
+    for (let i = 1; i <= 80; i += 1) {
+      fixture.insertMessage({
+        sender: "+15550001111",
+        displayName: "Group Chat",
+        text: `Chatter message #${String(i)} — see you at lunch!`,
+        receivedAtMs: challengeStart + 20 + i,
+      });
+    }
+
+    // Broker #1 derives a durable `otp-ledger.wal.sqlite` alongside `ceremonyJournalPath`.
+    const driver1 = new OtpRecordingDriver(LOGIN_ORIGIN);
+    const broker1 = new OperatorBroker({
+      registryBaseUrl: "http://127.0.0.1:0",
+      ceremonyJournalPath,
+      macosMessagesOtp: {
+        enabled: true,
+        dbPath: fixture.dbPath,
+        boundAccountId: "acc_restart",
+      },
+    });
+    const session1 = await broker1.openReplSession(PRINCIPAL, {
+      driver: driver1,
+      accountId: "acc_restart",
+    });
+
+    const firstRes = await broker1.rpc(
+      PRINCIPAL,
+      {
+        rpcVersion: 1,
+        sessionId: session1,
+        method: "vault.otp",
+        params: {
+          contextId: driver1.contextId,
+          pageId: driver1.pageId,
+          docGen: driver1.docGen,
+          topOrigin: LOGIN_ORIGIN,
+          service: "Acme Cloud",
+          challengeStart,
+          timeoutMs: 100,
+          target: { kind: "selector", selector: "#otp" },
+        },
+      },
+      "req_broker1_otp",
+    );
+    expect(firstRes.ok, JSON.stringify(firstRes.error)).toBe(true);
+    expect(driver1.typed).toEqual([{ selector: "#otp", text: secretCode, sealed: true }]);
+    await broker1.shutdown();
+
+    // Broker #2 restarts against the same `ceremonyJournalPath` -> MUST NOT replay!
+    const driver2 = new OtpRecordingDriver(LOGIN_ORIGIN);
+    const broker2 = new OperatorBroker({
+      registryBaseUrl: "http://127.0.0.1:0",
+      ceremonyJournalPath,
+      macosMessagesOtp: {
+        enabled: true,
+        dbPath: fixture.dbPath,
+        boundAccountId: "acc_restart",
+      },
+    });
+    cleanupFns.push(() => broker2.shutdown());
+    const session2 = await broker2.openReplSession(PRINCIPAL, {
+      driver: driver2,
+      accountId: "acc_restart",
+    });
+
+    const afterRestartRes = await broker2.rpc(
+      PRINCIPAL,
+      {
+        rpcVersion: 1,
+        sessionId: session2,
+        method: "vault.otp",
+        params: {
+          contextId: driver2.contextId,
+          pageId: driver2.pageId,
+          docGen: driver2.docGen,
+          topOrigin: LOGIN_ORIGIN,
+          service: "Acme Cloud",
+          challengeStart,
+          timeoutMs: 0,
+          target: { kind: "selector", selector: "#otp" },
+        },
+      },
+      "req_broker2_replay",
+    );
+    expect(afterRestartRes.ok).toBe(false);
+    expect(afterRestartRes.error?.code).toBe("no_new_code");
+    expect(driver2.typed).toHaveLength(0);
+
+    // Active `vault.login` binds `vault.otp` challengeStart on the broker bridge:
+    // passing a `challengeStart` predating `vault.login` is refused with `invalid_arguments`,
+    // and omitting `challengeStart` ignores pre-login codes and injects post-login codes.
+    const authority = new BrokerAuthority();
+    const loginSessionId = await authority.open(PRINCIPAL, async () => ({
+      targetId: "login-target",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    cleanupFns.push(() => authority.shutdown());
+    const loginDriver = new OtpRecordingDriver(LOGIN_ORIGIN);
+    const loginHelper = new MacOsMessagesOtpHelper({
+      enabled: true,
+      dbPath: fixture.dbPath,
+      boundAccountId: "acc_login_bind",
+    });
+    cleanupFns.push(() => loginHelper.close());
+    const loginBridge = new ReplBrokerBridge({
+      authority,
+      sessionId: loginSessionId,
+      principal: PRINCIPAL,
+      driver: loginDriver,
+      getAccountId: () => "acc_login_bind",
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => ({ username: "alice@acme.example", password: "pw" }),
+        resolveCardSecret: async () => null,
+        resolveOtpSecret: async (sourceId, topOrigin, ctx) =>
+          await loginHelper.resolveOtp({
+            origin: topOrigin,
+            ...(sourceId !== undefined ? { sourceId } : {}),
+            ...(ctx?.accountId !== undefined ? { accountId: ctx.accountId } : {}),
+            ...(ctx?.service !== undefined ? { service: ctx.service } : {}),
+            ...(ctx?.challengeStart !== undefined ? { challengeStart: ctx.challengeStart } : {}),
+            ...(ctx?.timeoutMs !== undefined ? { timeoutMs: ctx.timeoutMs } : {}),
+            ...(ctx?.signal !== undefined ? { signal: ctx.signal } : {}),
+          }),
+      },
+    });
+    cleanupFns.push(() => {
+      loginBridge.close("test_done");
+    });
+
+    const preLoginTime = Date.now() - 5_000;
+    fixture.insertMessage({
+      sender: "Acme Cloud",
+      displayName: "Acme Cloud",
+      text: "Your Acme Cloud verification code is 111000",
+      receivedAtMs: preLoginTime,
+    });
+
+    const loginRes = await loginBridge.dispatch("call_login", "vault.login", {
+      contextId: loginDriver.contextId,
+      pageId: loginDriver.pageId,
+      docGen: loginDriver.docGen,
+      credentialId: "cred_acme",
+      topOrigin: LOGIN_ORIGIN,
+      fields: {
+        usernameTarget: { kind: "selector", selector: "#email" },
+        passwordTarget: { kind: "selector", selector: "#password" },
+      },
+    });
+    expect(loginRes.ok, JSON.stringify(loginRes.error)).toBe(true);
+
+    // Caller cannot pass a `challengeStart` earlier than the active login ceremony!
+    const backdatedRes = await loginBridge.dispatch("call_otp_backdated", "vault.otp", {
+      contextId: loginDriver.contextId,
+      pageId: loginDriver.pageId,
+      docGen: loginDriver.docGen,
+      topOrigin: LOGIN_ORIGIN,
+      service: "Acme Cloud",
+      challengeStart: preLoginTime,
+      timeoutMs: 0,
+      target: { kind: "selector", selector: "#otp" },
+    });
+    expect(backdatedRes.ok).toBe(false);
+    expect(backdatedRes.error?.code).toBe("invalid_arguments");
+
+    // Omitting `challengeStart` uses the broker-observed login time: pre-login 111000 is ignored!
+    const beforePostLoginSms = await loginBridge.dispatch("call_otp_none_yet", "vault.otp", {
+      contextId: loginDriver.contextId,
+      pageId: loginDriver.pageId,
+      docGen: loginDriver.docGen,
+      topOrigin: LOGIN_ORIGIN,
+      service: "Acme Cloud",
+      timeoutMs: 0,
+      target: { kind: "selector", selector: "#otp" },
+    });
+    expect(beforePostLoginSms.ok).toBe(false);
+    expect(beforePostLoginSms.error?.code).toBe("no_new_code");
+
+    // Post-login SMS is accepted automatically without caller supplying `challengeStart`!
+    fixture.insertMessage({
+      sender: "Acme Cloud",
+      displayName: "Acme Cloud",
+      text: "Your Acme Cloud verification code is 928374",
+      receivedAtMs: Date.now() + 25,
+    });
+    const postLoginOtp = await loginBridge.dispatch("call_otp_post_login", "vault.otp", {
+      contextId: loginDriver.contextId,
+      pageId: loginDriver.pageId,
+      docGen: loginDriver.docGen,
+      topOrigin: LOGIN_ORIGIN,
+      service: "Acme Cloud",
+      timeoutMs: 100,
+      target: { kind: "selector", selector: "#otp" },
+    });
+    expect(postLoginOtp.ok, JSON.stringify(postLoginOtp.error)).toBe(true);
+    expect(loginDriver.typed.at(-1)).toEqual({ selector: "#otp", text: "928374", sealed: true });
   });
 
   it("enforces strict freshness cutoff on second-scale timestamps and bounds challengeStart to replay protection window", async () => {

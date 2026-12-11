@@ -55,7 +55,6 @@ const DEFAULT_POLL_INTERVAL_MS = 250;
 const DEFAULT_MAX_BUSY_RETRIES = 6;
 const DEFAULT_BUSY_RETRY_BUDGET_MS = 1_500;
 const DEFAULT_BUSY_RETRY_BASE_MS = 25;
-const DEFAULT_MAX_ROWS_PER_POLL = 50;
 const DEFAULT_CHALLENGE_LOOKBACK_MS = 60_000;
 const DEFAULT_MAX_CHALLENGE_AGE_MS = 15 * 60 * 1000;
 
@@ -400,7 +399,7 @@ export class MacOsMessagesOtpHelper {
   private readonly maxBusyRetries: number;
   private readonly busyRetryBudgetMs: number;
   private readonly busyRetryBaseMs: number;
-  private readonly maxRowsPerPoll: number;
+  private readonly maxRowsPerPoll?: number;
   private readonly defaultChallengeLookbackMs: number;
   private readonly maxChallengeAgeMs: number;
   private readonly onPollEmpty?: (attempt: number) => void;
@@ -440,7 +439,9 @@ export class MacOsMessagesOtpHelper {
     this.maxBusyRetries = Math.max(0, config.maxBusyRetries ?? DEFAULT_MAX_BUSY_RETRIES);
     this.busyRetryBudgetMs = Math.max(0, config.busyRetryBudgetMs ?? DEFAULT_BUSY_RETRY_BUDGET_MS);
     this.busyRetryBaseMs = Math.max(1, config.busyRetryBaseMs ?? DEFAULT_BUSY_RETRY_BASE_MS);
-    this.maxRowsPerPoll = Math.max(1, Math.min(200, config.maxRowsPerPoll ?? DEFAULT_MAX_ROWS_PER_POLL));
+    if (config.maxRowsPerPoll !== undefined) {
+      this.maxRowsPerPoll = Math.max(1, config.maxRowsPerPoll);
+    }
     this.maxChallengeAgeMs = Math.max(
       1_000,
       config.maxChallengeAgeMs ?? DEFAULT_MAX_CHALLENGE_AGE_MS,
@@ -717,6 +718,7 @@ export class MacOsMessagesOtpHelper {
           `((ABS(m.date) >= 1000000000000 AND m.date >= ?) OR (ABS(m.date) < 1000000000000 AND m.date >= ?))`,
         ];
 
+        const limitClause = this.maxRowsPerPoll !== undefined ? "LIMIT ?" : "";
         const sql = `
           SELECT
             m.ROWID AS rowId,
@@ -736,12 +738,16 @@ export class MacOsMessagesOtpHelper {
           LEFT JOIN chat c ON c.ROWID = cmj.chat_id
           WHERE ${whereClauses.join(" AND ")}
           ORDER BY m.date DESC, m.ROWID DESC
-          LIMIT ?
+          ${limitClause}
         `;
 
         const stmt = db!.prepare(sql);
         stmt.safeIntegers(true);
-        const rawRows = stmt.all(minAppleNs, minAppleSec, BigInt(this.maxRowsPerPoll)) as Array<{
+        const queryArgs: bigint[] =
+          this.maxRowsPerPoll !== undefined
+            ? [minAppleNs, minAppleSec, BigInt(this.maxRowsPerPoll)]
+            : [minAppleNs, minAppleSec];
+        const rawRows = stmt.all(...queryArgs) as Array<{
           rowId: bigint | number;
           guid: string | null;
           text: string | null;
@@ -873,15 +879,13 @@ export class MacOsMessagesOtpHelper {
       return this.buildAmbiguousResult(topTier, nowMs);
     }
 
-    // Zero positive matches:
-    // - Multiple distinct senders delivering fresh unmatched codes -> `ambiguous_match`
-    //   so the owner/caller can choose explicitly via `service` or `sourceId`.
-    // - Single unmatched message -> NEVER accept without positive evidence (`none` -> `no_new_code`).
-    const distinctSenders = new Set(candidates.map((c) => c.senderKey));
-    if (distinctSenders.size >= 2) {
-      return this.buildAmbiguousResult(candidates, nowMs);
-    }
-    return { kind: "none" };
+    // Zero positive `(service, origin, sourceId)` evidence:
+    // Never auto-inject without positive evidence. Instead surface sanitized
+    // owner-selection metadata (`ambiguous_match` with selectable `messageId`,
+    // sender label, and relative age — never the OTP digits) so a legitimate
+    // generic code that omits its service name can still be chosen explicitly
+    // via `sourceId` while unrelated codes are refused unless chosen.
+    return this.buildAmbiguousResult(candidates, nowMs);
   }
 
   private buildAmbiguousResult(
@@ -907,10 +911,16 @@ export class MacOsMessagesOtpHelper {
     }));
 
     const summary = sanitized
-      .map((c) => `${c.senderLabel} (${formatRelativeAge(c.relativeAgeMs)})`)
+      .map(
+        (c) =>
+          `${c.senderLabel} [sourceId=${c.messageId}, ${formatRelativeAge(c.relativeAgeMs)}]`,
+      )
       .join(", ");
 
-    let message = `Ambiguous verification codes from ${String(sanitized.length)} senders: ${summary}. Specify service or sourceId to disambiguate.`;
+    let message =
+      sanitized.length === 1
+        ? `Unmatched verification code candidate requires owner selection: ${summary}. Retry vault.otp with sourceId="${sanitized[0]!.messageId}" to approve injection.`
+        : `Ambiguous verification codes from ${String(sanitized.length)} senders: ${summary}. Retry vault.otp with the chosen sourceId to disambiguate.`;
     // Defense-in-depth: guarantee no candidate OTP digits ever appear in the error message.
     for (const code of forbiddenCodes) {
       if (code.length >= 3 && message.includes(code)) {
