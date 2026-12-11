@@ -490,8 +490,23 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
 
       expect(detected.checkboxWidgets).toHaveLength(1);
       expect(detected.checkboxWidgets[0]!.kind).toBe("turnstile");
-      expect(detected.challengeWallFrames).toHaveLength(1);
-      expect(detected.challengeWallFrames[0]!.frameId).toBe("f-bframe");
+      // reCAPTCHA bframe is an image-grid challenge (bounded vision tier), not a hard wall.
+      expect(detected.visionChallengeFrames).toHaveLength(1);
+      expect(detected.visionChallengeFrames[0]!.frame.frameId).toBe("f-bframe");
+      expect(detected.challengeWallFrames).toHaveLength(0);
+
+      const walls = detectTier1CaptchaWidgets([
+        {
+          frameId: "f-arkose",
+          framePath: "0",
+          frameOrigin: "https://client-api.arkoselabs.com",
+          frameUrl: "https://client-api.arkoselabs.com/fc/gc/?token=abc",
+          frameDocGen: asDocumentGeneration(1),
+          isMainFrame: false,
+          isCrossOrigin: true,
+        },
+      ]);
+      expect(walls.challengeWallFrames.map((f) => f.frameId)).toEqual(["f-arkose"]);
     });
 
     it("resolves driver backend selection exclusively to squirewright and rejects patchright/playwright", () => {

@@ -43,6 +43,11 @@ import type {
   PageCapture,
   PageHandle,
 } from "./bot/driver/types.js";
+import type {
+  CaptchaVisionAction,
+  CaptchaVisionChallenge,
+  CaptchaVisionSolver,
+} from "./bot/driver/squirewright/captcha-tier1.js";
 import { composeOperatorSignals } from "./bot/request-cancellation.js";
 import type { CallerCaptureSink, VaultProviderId } from "./bot/vault/types.js";
 import type { SessionGuard } from "./session-guard.js";
@@ -59,6 +64,9 @@ export {
 export type {
   BrokerAccount,
   BrokerCallReceipt,
+  CaptchaVisionAction,
+  CaptchaVisionChallenge,
+  CaptchaVisionSolver,
   BrokerCapabilities,
   BrokerNotifier,
   BrokerRpcMethod,
@@ -132,6 +140,22 @@ export interface OpenClientSessionOptions {
   readonly signal?: AbortSignal;
   /** Optional broker user notification callback. */
   readonly onNotification?: BrokerNotifier;
+  /**
+   * Optional vision solver for image-grid / distorted-text CAPTCHAs. When the
+   * broker surfaces a cropped `captchaVisionChallenge` (session open,
+   * `navigate`, or `click`), the client calls it and applies the answer with
+   * normal `page.click` / `page.type` primitives, for at most 2 waves. Point
+   * answers are mapped to the tile containing them. The outcome is reported as
+   * `captchaVision` on the returned result (and on `initialObservation`).
+   */
+  readonly captchaVisionSolver?: CaptchaVisionSolver;
+}
+
+/** Outcome of the client-side vision CAPTCHA loop. */
+export interface ClientCaptchaVisionOutcome {
+  readonly status: "solved" | "needs_owner_action" | "declined" | "failed";
+  readonly waves: number;
+  readonly needsOwnerAction?: Record<string, unknown>;
 }
 
 export interface ClientRpcCallOptions {
@@ -951,12 +975,155 @@ export async function openSession(
     }
   };
 
+  const solveCaptchaVision = options.captchaVisionSolver;
+  let captchaVisionBusy = false;
+
+  const readChallenge = (result: unknown): CaptchaVisionChallenge | null => {
+    if (result === null || typeof result !== "object") return null;
+    const c = (result as { captchaVisionChallenge?: unknown }).captchaVisionChallenge;
+    return c !== null && typeof c === "object" ? (c as CaptchaVisionChallenge) : null;
+  };
+
+  const scopeFrom = (result: unknown, fallback: PageScopeParams | undefined): PageScopeParams => {
+    const r = (result ?? {}) as { contextId?: unknown; pageId?: unknown; docGen?: unknown };
+    if (typeof r.contextId === "string" && typeof r.pageId === "string") {
+      return {
+        contextId: r.contextId,
+        pageId: r.pageId,
+        ...(typeof r.docGen === "number" ? { docGen: r.docGen } : {}),
+      };
+    }
+    if (fallback === undefined) return {};
+    return {
+      ...fallback,
+      ...(typeof r.docGen === "number" && fallback.docGen !== undefined ? { docGen: r.docGen } : {}),
+    };
+  };
+
+  const tileForPoint = (
+    challenge: CaptchaVisionChallenge,
+    point: { x: number; y: number },
+  ): number | null => {
+    const hit = challenge.tiles.find(
+      (t) =>
+        point.x >= t.bounds.x &&
+        point.x <= t.bounds.x + t.bounds.width &&
+        point.y >= t.bounds.y &&
+        point.y <= t.bounds.y + t.bounds.height,
+    );
+    return hit?.index ?? null;
+  };
+
+  /**
+   * Client-side bounded vision CAPTCHA loop (max 2 waves). The broker owns the
+   * authoritative per-document wave ceiling and the screenshot fence; this loop
+   * only answers challenges the broker chose to surface.
+   */
+  const runCaptchaVision = async (
+    first: CaptchaVisionChallenge,
+    scope: PageScopeParams,
+    callOpts?: ClientRpcCallOptions,
+  ): Promise<ClientCaptchaVisionOutcome> => {
+    let challenge: CaptchaVisionChallenge | null = first;
+    let waves = 0;
+    const composed = composeSignal(callOpts?.signal);
+    const signal = composed?.signal;
+    const sub = signal !== undefined ? { signal } : undefined;
+    try {
+      while (challenge !== null) {
+        if (waves >= 2) return { status: "needs_owner_action", waves };
+        waves += 1;
+        let action: CaptchaVisionAction | null;
+        try {
+          action = await solveCaptchaVision!(challenge, sub ?? {});
+        } catch {
+          return { status: "failed", waves };
+        }
+        if (action === null || action.giveUp === true) return { status: "declined", waves };
+
+        const tiles = new Set<number>(action.tiles ?? []);
+        for (const p of action.points ?? []) {
+          const idx = tileForPoint(challenge, p);
+          if (idx !== null) tiles.add(idx);
+        }
+        for (const idx of tiles) {
+          const tile = challenge.tiles[idx];
+          if (tile === undefined) continue;
+          const r = await rpc("page.click", { target: tile.target, ...scope }, sub);
+          if (!r.ok) return { status: "failed", waves };
+        }
+        if (typeof action.text === "string" && action.text.length > 0) {
+          if (challenge.textInput === undefined) return { status: "failed", waves };
+          const r = await rpc(
+            "page.type",
+            { target: challenge.textInput.target, text: action.text, ...scope },
+            sub,
+          );
+          if (!r.ok) return { status: "failed", waves };
+        }
+        if (action.submit === false) return { status: "failed", waves };
+        const submitted =
+          challenge.verify !== undefined
+            ? await rpc("page.click", { target: challenge.verify.target, ...scope }, sub)
+            : await rpc("page.press", { key: "Enter", ...scope }, sub);
+        if (!submitted.ok) return { status: "failed", waves };
+        const res = submitted.result as Record<string, unknown> | undefined;
+        if (res?.status === "needs_owner_action") {
+          return { status: "needs_owner_action", waves, needsOwnerAction: res };
+        }
+        scope = scopeFrom(res, scope);
+        challenge = readChallenge(res);
+      }
+      return { status: "solved", waves };
+    } finally {
+      composed?.dispose();
+    }
+  };
+
+  const withCaptchaVision = async <T,>(
+    reply: ClientRpcReply<T>,
+    scope: PageScopeParams | undefined,
+    callOpts?: ClientRpcCallOptions,
+  ): Promise<ClientRpcReply<T>> => {
+    if (solveCaptchaVision === undefined || captchaVisionBusy || !reply.ok) return reply;
+    const challenge = readChallenge(reply.result);
+    if (challenge === null) return reply;
+    captchaVisionBusy = true;
+    try {
+      const outcome = await runCaptchaVision(challenge, scopeFrom(reply.result, scope), callOpts);
+      return {
+        ...reply,
+        result: { ...(reply.result as Record<string, unknown>), captchaVision: outcome } as T,
+      };
+    } finally {
+      captchaVisionBusy = false;
+    }
+  };
+
+  let effectiveInitialObservation = initialObservation;
+  const initialChallenge = readChallenge(initialObservation);
+  if (solveCaptchaVision !== undefined && initialChallenge !== null) {
+    captchaVisionBusy = true;
+    try {
+      const outcome = await runCaptchaVision(initialChallenge, {});
+      effectiveInitialObservation = { ...initialObservation, captchaVision: outcome };
+    } catch (err) {
+      if (options.signal?.aborted) throw err;
+      effectiveInitialObservation = {
+        ...initialObservation,
+        captchaVision: { status: "failed", waves: 0 } satisfies ClientCaptchaVisionOutcome,
+      };
+    } finally {
+      captchaVisionBusy = false;
+    }
+  }
+
   const session: SquireClientSession = {
     sdkVersion: CLIENT_SDK_VERSION,
     sessionId,
     capabilities: frozenCaps,
     captureDestination: wireDestination,
-    initialObservation,
+    initialObservation: effectiveInitialObservation,
     get isClosed() {
       return closed;
     },
@@ -966,9 +1133,25 @@ export async function openSession(
     newPage: (params, opts) =>
       rpc("browser.newPage", params?.url !== undefined ? { url: params.url } : {}, opts),
     closePage: (pageId, opts) => rpc("browser.closePage", { pageId }, opts),
-    navigate: (url, params, opts) => rpc("page.navigate", { url, ...(params ?? {}) }, opts),
+    navigate: async (url, params, opts) =>
+      await withCaptchaVision(
+        await rpc<Record<string, unknown>>("page.navigate", { url, ...(params ?? {}) }, opts),
+        params,
+        opts,
+      ),
     observe: (params, opts) => rpc("page.observe", { ...(params ?? {}) }, opts),
-    click: (target, params, opts) => rpc("page.click", { target, ...(params ?? {}) }, opts),
+    click: async (target, params, opts) => {
+      const scope: PageScopeParams = {
+        ...(params?.contextId !== undefined ? { contextId: params.contextId } : {}),
+        ...(params?.pageId !== undefined ? { pageId: params.pageId } : {}),
+        ...(params?.docGen !== undefined ? { docGen: params.docGen } : {}),
+      };
+      return await withCaptchaVision(
+        await rpc<Record<string, unknown>>("page.click", { target, ...(params ?? {}) }, opts),
+        scope,
+        opts,
+      );
+    },
     type: (target, text, params, opts) =>
       rpc("page.type", { target, text, ...(params ?? {}) }, opts),
     select: (target, optionMatcher, params, opts) =>

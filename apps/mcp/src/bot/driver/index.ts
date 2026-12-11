@@ -65,12 +65,25 @@ export {
   captchaWidgetKindForFrameUrl,
   isCaptchaFrameUrl,
   isRecaptchaCheckboxFrameUrl,
+  captchaVisionProviderForFrameUrl,
+  CAPTCHA_VISION_MAX_WAVES,
   type CaptchaKind,
+  type CaptchaVisionAction,
+  type CaptchaVisionChallenge,
+  type CaptchaVisionSolver,
+  type CaptchaVisionTile,
   type DetectedCaptchaWidget,
   type DetectedCaptchaState,
+  type Tier1CaptchaKind,
   type Tier1CaptchaResult,
   type Tier1CaptchaOptions,
 } from "./squirewright/captcha-tier1.js";
+export {
+  decodePng,
+  estimateJigsawGap,
+  type DecodedImage,
+  type JigsawGapEstimate,
+} from "./squirewright/captcha-slider.js";
 
 /** Browser driver backend identifier (Squirewright-only in v2.0). */
 export type DriverBackendKind = "squirewright";

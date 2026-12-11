@@ -1,0 +1,250 @@
+// Broker + SDK wiring for bounded vision CAPTCHA handling (no browser):
+// - page.click / page.navigate pass the reveal-fence screenshot block and the
+//   triggering click to the driver hook, and return a scrubbed
+//   `captchaVisionChallenge` alongside the normal result;
+// - the SDK `captchaVisionSolver` answers surfaced challenges through normal
+//   page.click / page.type primitives for at most 2 waves.
+
+import { afterEach, describe, expect, it } from "vitest";
+import { openSession, type CaptchaVisionChallenge, type OperatorRpcTransport } from "../../../client.js";
+import { OperatorBroker } from "../../broker/operator.js";
+import { BROKER_CAPABILITIES } from "../../broker/protocol.js";
+import {
+  asDocumentGeneration,
+  asOpaqueContextId,
+  asOpaquePageId,
+  type OpaqueDriverTarget,
+  type OpaquePageInfo,
+  type ReplDriverBackend,
+} from "../../driver/index.js";
+import type { LocalCaptchaHookOptions, LocalCaptchaVisionChallenge } from "../../driver/types.js";
+
+const FRAME = {
+  frameId: "frame_grid",
+  framePath: "0",
+  frameOrigin: "https://www.google.com",
+  frameUrl: "https://www.google.com/recaptcha/api2/bframe?k=SITEKEY&session=secret",
+  frameDocGen: asDocumentGeneration(1),
+};
+
+function challengeFor(wave: number): LocalCaptchaVisionChallenge {
+  const target = (selector: string): OpaqueDriverTarget => ({ kind: "frame", frame: { ...FRAME }, selector });
+  return {
+    kind: "image_grid",
+    provider: "recaptcha",
+    prompt: `Select all images with buses (wave ${wave})`,
+    image: { mimeType: "image/png", base64: "iVBORw0KGgo=", width: 300, height: 400 },
+    bounds: { x: 10, y: 10, width: 300, height: 400 },
+    tiles: Array.from({ length: 9 }, (_, i) => ({
+      index: i,
+      selected: false,
+      bounds: { x: (i % 3) * 100, y: 50 + Math.floor(i / 3) * 100, width: 96, height: 96 },
+      target: target(`td >> nth=${i}`),
+    })),
+    grid: { rows: 3, cols: 3 },
+    verify: { bounds: { x: 200, y: 360, width: 80, height: 30 }, target: target("#recaptcha-verify-button >> nth=0") },
+    attempt: wave,
+    maxAttempts: 2,
+    frameUrl: FRAME.frameUrl,
+  };
+}
+
+function makeCaptchaMockDriver(): {
+  driver: ReplDriverBackend;
+  hookCalls: LocalCaptchaHookOptions[];
+  clicked: OpaqueDriverTarget[];
+  state: { wave: number; solveAfterWave: number; active: boolean };
+} {
+  const contextId = asOpaqueContextId("ctx_captcha");
+  const pageId = asOpaquePageId("page_captcha");
+  const pageInfo: OpaquePageInfo = {
+    handle: { contextId, pageId, docGen: asDocumentGeneration(1) },
+    url: "https://shop.example/checkout",
+    origin: "https://shop.example",
+  };
+  const hookCalls: LocalCaptchaHookOptions[] = [];
+  const clicked: OpaqueDriverTarget[] = [];
+  const state = { wave: 1, solveAfterWave: 2, active: true };
+  const driver = {
+    listPages: async () => [pageInfo],
+    currentPage: async () => pageInfo,
+    newPage: async () => pageInfo,
+    closePage: async () => undefined,
+    listFrames: async () => [],
+    resolveFrameInfo: async () => null,
+    navigate: async () => undefined,
+    click: async (target: OpaqueDriverTarget) => {
+      clicked.push(target);
+    },
+    type: async () => undefined,
+    select: async () => "",
+    press: async () => undefined,
+    scroll: async () => undefined,
+    screenshot: async () => "iVBORw0KGgo=",
+    evaluate: async () => null,
+    evaluateInFrame: async () => null,
+    attemptLocalCaptcha: async (_page: unknown, options?: LocalCaptchaHookOptions) => {
+      hookCalls.push({ ...options });
+      if (!state.active) return { status: "none" as const };
+      if (options?.screenshotsBlocked === true) {
+        return {
+          status: "needs_owner_action" as const,
+          kind: "image_grid",
+          reason: "captcha_challenge_wall" as const,
+          attempts: 0,
+          frameUrl: FRAME.frameUrl,
+          detail: "restricted_mode_active",
+        };
+      }
+      const last = options?.lastClick;
+      if (last?.kind === "frame" && last.selector.startsWith("#recaptcha-verify-button")) {
+        if (state.wave >= state.solveAfterWave) {
+          state.active = false;
+          return { status: "solved" as const, kind: "image_grid", attempts: state.wave, frameUrl: FRAME.frameUrl };
+        }
+        state.wave += 1;
+      }
+      return {
+        status: "vision_challenge" as const,
+        kind: "image_grid" as const,
+        attempts: state.wave - 1,
+        frameUrl: FRAME.frameUrl,
+        challenge: challengeFor(state.wave),
+      };
+    },
+  };
+  return { driver: driver as unknown as ReplDriverBackend, hookCalls, clicked, state };
+}
+
+function transportFor(
+  broker: OperatorBroker,
+  principal: { clientId: string; agentId: string },
+  sessionId: string,
+  observation: Record<string, unknown> = { driver: "squirewright" },
+): OperatorRpcTransport {
+  return {
+    capabilities: async () => BROKER_CAPABILITIES,
+    assertRpcV1: async () => undefined,
+    openReplSession: async () => ({ sessionId, observation }),
+    rpc: async (req, reqId) => await broker.rpc(principal, { rpcVersion: 1, ...req }, reqId ?? "req"),
+    abortRpc: async () => undefined,
+    createRpcClient: async () => ({ call: async () => ({}), abort: async () => undefined }),
+    closeReplSession: async () => ({}),
+    hasSession: () => true,
+    defaultSessionId: () => sessionId,
+  };
+}
+
+describe("vision CAPTCHA broker + SDK wiring", () => {
+  const cleanups: Array<() => Promise<void>> = [];
+  afterEach(async () => {
+    while (cleanups.length > 0) await cleanups.pop()!().catch(() => undefined);
+  });
+
+  it("returns a scrubbed challenge on page.click, passes lastClick, and blocks screenshots under preRevealFence", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const mock = makeCaptchaMockDriver();
+    const principal = { clientId: "client_captcha", agentId: "agent" };
+    const sessionId = await broker.openReplSession(principal, { driver: mock.driver });
+
+    const target = { kind: "selector", selector: "#continue" };
+    const reply = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId, method: "page.click", params: { target } },
+      "req_click_1",
+    );
+    expect(reply.ok).toBe(true);
+    const result = reply.result as { clicked?: boolean; captchaVisionChallenge?: CaptchaVisionChallenge };
+    expect(result.clicked).toBe(true);
+    expect(result.captchaVisionChallenge?.attempt).toBe(1);
+    // Site keys / session tokens in frame URLs never reach the planner.
+    expect(result.captchaVisionChallenge?.frameUrl).toBe("https://www.google.com/recaptcha/api2/bframe");
+    const tileTarget = result.captchaVisionChallenge?.tiles[0]?.target as { frame?: { frameUrl: string } };
+    expect(tileTarget.frame?.frameUrl).not.toContain("SITEKEY");
+    expect(mock.hookCalls.at(-1)).toEqual({ screenshotsBlocked: false, lastClick: target });
+
+    const fenced = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId, method: "page.click", params: { target, preRevealFence: true } },
+      "req_click_fenced",
+    );
+    expect(mock.hookCalls.at(-1)?.screenshotsBlocked).toBe(true);
+    expect((fenced.result as { status?: string; reason?: string }).status).toBe("needs_owner_action");
+    expect((fenced.result as { captchaVisionChallenge?: unknown }).captchaVisionChallenge).toBeUndefined();
+  });
+
+  it("SDK captchaVisionSolver answers through page.click and stops after 2 waves", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const principal = { clientId: "client_sdk_captcha", agentId: "grunt-sdk" };
+
+    // Solved on wave 2.
+    const solvedMock = makeCaptchaMockDriver();
+    const solvedSession = await broker.openReplSession(principal, { driver: solvedMock.driver });
+    const prompts: string[] = [];
+    const sdk = await openSession({
+      url: "https://shop.example/checkout",
+      transport: transportFor(broker, principal, solvedSession),
+      captchaVisionSolver: async (c) => {
+        prompts.push(c.prompt);
+        return { tiles: [0, 4], points: [{ x: 250, y: 260 }] };
+      },
+    });
+    const res = await sdk.click({ kind: "selector", selector: "#continue" });
+    expect(res.ok).toBe(true);
+    expect((res.result as { captchaVision?: unknown }).captchaVision).toEqual({ status: "solved", waves: 2 });
+    expect(prompts).toEqual([
+      "Select all images with buses (wave 1)",
+      "Select all images with buses (wave 2)",
+    ]);
+    const selectors = solvedMock.clicked.map((t) => (t.kind === "ref" ? "ref" : t.selector));
+    // Point (250,260) maps to tile 8 (x 200-296, y 250-346).
+    expect(selectors).toEqual([
+      "#continue",
+      "td >> nth=0",
+      "td >> nth=4",
+      "td >> nth=8",
+      "#recaptcha-verify-button >> nth=0",
+      "td >> nth=0",
+      "td >> nth=4",
+      "td >> nth=8",
+      "#recaptcha-verify-button >> nth=0",
+    ]);
+
+    // Never solved: the client stops after 2 waves even if the broker keeps surfacing.
+    const stuckMock = makeCaptchaMockDriver();
+    stuckMock.state.solveAfterWave = 99;
+    const stuckSession = await broker.openReplSession(principal, { driver: stuckMock.driver });
+    let calls = 0;
+    const sdk2 = await openSession({
+      url: "https://shop.example/checkout",
+      transport: transportFor(broker, principal, stuckSession),
+      captchaVisionSolver: async () => {
+        calls += 1;
+        return { tiles: [1] };
+      },
+    });
+    const stuck = await sdk2.click({ kind: "selector", selector: "#continue" });
+    expect((stuck.result as { captchaVision?: { status: string; waves: number } }).captchaVision).toEqual({
+      status: "needs_owner_action",
+      waves: 2,
+    });
+    expect(calls).toBe(2);
+
+    // Declined answers leave the challenge to the owner without clicking.
+    const declinedMock = makeCaptchaMockDriver();
+    const declinedSession = await broker.openReplSession(principal, { driver: declinedMock.driver });
+    const sdk3 = await openSession({
+      url: "https://shop.example/checkout",
+      transport: transportFor(broker, principal, declinedSession, {
+        driver: "squirewright",
+        status: "captcha_vision_challenge",
+        captchaVisionChallenge: challengeFor(1),
+      }),
+      captchaVisionSolver: async () => ({ giveUp: true }),
+    });
+    expect(sdk3.initialObservation.captchaVision).toEqual({ status: "declined", waves: 1 });
+    expect(declinedMock.clicked).toHaveLength(0);
+  });
+});

@@ -286,6 +286,46 @@ export interface BrowserDriver {
   ): Promise<PageCapture>;
 }
 
+/** Per-call options for the broker-side local CAPTCHA hook. */
+export interface LocalCaptchaHookOptions {
+  /** True while the pre-reveal fence / restricted observe forbids screenshots. */
+  readonly screenshotsBlocked?: boolean;
+  /** The click target that triggered the hook (counts challenge verify submissions). */
+  readonly lastClick?: OpaqueDriverTarget;
+}
+
+/** Cropped image-grid / text CAPTCHA challenge surfaced to a vision-capable caller. */
+export interface LocalCaptchaVisionChallenge {
+  readonly kind: "image_grid" | "text";
+  readonly provider: string;
+  readonly prompt: string;
+  readonly image: {
+    readonly mimeType: "image/png";
+    readonly base64: string;
+    readonly width: number;
+    readonly height: number;
+  };
+  readonly bounds: { x: number; y: number; width: number; height: number };
+  readonly tiles: ReadonlyArray<{
+    readonly index: number;
+    readonly selected: boolean;
+    readonly bounds: { x: number; y: number; width: number; height: number };
+    readonly target: OpaqueDriverTarget;
+  }>;
+  readonly grid?: { rows: number; cols: number };
+  readonly textInput?: {
+    readonly bounds: { x: number; y: number; width: number; height: number };
+    readonly target: OpaqueDriverTarget;
+  };
+  readonly verify?: {
+    readonly bounds: { x: number; y: number; width: number; height: number };
+    readonly target: OpaqueDriverTarget;
+  };
+  readonly attempt: number;
+  readonly maxAttempts: number;
+  readonly frameUrl: string;
+}
+
 /**
  * Extended opaque browser backend consumed by the broker's REPL bridge.
  * Adds multi-page management, opaque frame inspection, and same-origin
@@ -358,7 +398,7 @@ export interface ReplDriverBackend extends BrowserDriver {
     target: OpaqueDriverTarget,
     meta: { approvalId: string; submitIntentId: string },
   ): Promise<unknown>;
-  attemptLocalCaptcha?(page: PageHandle): Promise<
+  attemptLocalCaptcha?(page: PageHandle, options?: LocalCaptchaHookOptions): Promise<
     | { status: "none" }
     | { status: "solved"; kind: string; attempts: number; frameUrl: string }
     | {
@@ -367,6 +407,14 @@ export interface ReplDriverBackend extends BrowserDriver {
         reason: "captcha_challenge_wall" | "captcha_unsolved";
         attempts: number;
         frameUrl: string;
+        detail?: string;
+      }
+    | {
+        status: "vision_challenge";
+        kind: "image_grid" | "text";
+        attempts: number;
+        frameUrl: string;
+        challenge: LocalCaptchaVisionChallenge;
       }
   >;
   listPendingDialogs?(page: PageHandle): Promise<
