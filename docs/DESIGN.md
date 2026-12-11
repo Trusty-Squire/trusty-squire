@@ -234,15 +234,16 @@ Every visual choice reinforces asymmetric custody: **using** existing credential
 
 ### Surface Modes & Migration Scope
 
-Surface modes define the **design guidance** for how visual ambition scales to the visitor's task. Today, the daylight `DM Sans` + bare A1 `SquireMark` system ships on `/` (`landing.module.css`) and the migrated Console v4 routes (`/vault`, `/vault/activity`, `/vault/settings` via `console.module.css`). All other routes listed below are **migration targets** that currently inherit global styling (`globals.css`) and/or the legacy `Shield` component and must converge onto these daylight tokens when touched rather than extending legacy stylesheets:
+Surface modes describe how each route uses Daylight Ledger for its visitor’s task.
 
 - **Persuade:**
   - *Shipped daylight:* `/` ([`landing.module.css`](../apps/web/app/landing.module.css)). Full editorial clarity with one interactive focal artifact — the 2-state `LandingRail` demonstrating how auth and payment blockers move from the human to the agent — followed by concise MCP harness, SDK showcase, web-chore, benchmark ledger, and FAQ bands.
 - **Operate:**
+  - *Shipped daylight:* `/login` and `/install` use scoped daylight styles.
   - *Shipped daylight:* `/vault`, `/vault/activity`, `/vault/settings` ([`console.module.css`](../apps/web/app/vault/console.module.css), scoped via `CONSOLE_V4_ROUTES` in [`AppShell.tsx`](../apps/web/app/components/AppShell.tsx)). High-scanability daylight utility UI with a fixed left rail, hairline-ruled lists, explicit biometric gates, and zero decorative motion.
-  - *Migration targets:* `/vault/card`, `/vault/new`, `/agents`, `/billing`, `/login`, `/install` (still uses legacy `Shield`), and the Vouchflow approval routes (`/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, `/vault/mutate-card/[id]`).
+  - *Migration targets:* `/vault/card`, `/vault/new`, `/agents`, `/billing`, and the Vouchflow approval routes (`/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, `/vault/mutate-card/[id]`).
 - **Read:**
-  - *Design guidance (all routes currently migration targets):* `/start` (still uses legacy `Shield` and inherits `globals.css`), `/services`, `/guides`, `/compare`, `/use-cases`, `/integrations`, `/blog`, `/privacy`, and `/terms`. Target comprehension-first documentation and reference pages with narrow reading measures (`60ch`–`68ch`), tabular specs, monospace install snippets, and daylight paper contrast.
+  - *Shipped daylight:* `/start`, `/services`, `/guides`, `/compare`, `/use-cases`, `/integrations`, `/blog` and their detail pages, plus `/privacy`, `/terms`, and the 404 page. Public reading pages use shared daylight tokens, DM Sans, hairline borders, and the bare A1 mark.
 
 **Key Characteristics:**
 - Warm daylight paper canvas (`#FAFAFA`) with subtle stone rail (`#F3F3EF`) and crisp white surfaces (`#FFFFFF`).
@@ -408,7 +409,7 @@ Implemented specifically for the **console credential row `Show` and `Copy` flow
 
 - **Vault Jump Bar (`.pmBar`):** Compact white container (`10px` radius, `13px 16px` padding, `1px solid #E4E4DE`) above the credentials list offering quick-jump chips (`8px` radius, `#F5F5F2` fill, inline `16px` brand SVGs) to `/vault/settings?pm=...` for `1Password`, `Bitwarden`, and `Google Passwords`.
 - **Settings PM Section ([`vault/settings/page.tsx`](../apps/web/app/vault/settings/page.tsx)):** Lists **`Squire Vault`** (`Default · Active`, green tag — routes `vault://` refs and holds all passkey-sealed payment cards) alongside expandable dark CLI drawers (`.cliBlock`, `#141518` fill, `#FAFAFA` `12px` mono at `1.6` line-height, `#9CA3AF` comments, `#86EFAC` checkmarks) with zero cloud mirroring:
-  - **`1Password` (`op://`) and `Bitwarden` (`bw://`):** In this checkout, the host-local broker (`apps/mcp/src/bot/vault/`) **already registers both `1password` and `bitwarden` `VaultProvider` adapters** via `VaultProviderRouter`. The currently shipped Settings page UI copy still renders the muted status tag **`Host CLI · Not yet in broker`** and setup-drawer notes describing direct `op://` / `bw://` routing as pending — treat that label as shipped UI copy awaiting a copy sync, not as an absence of broker provider support.
+  - **`1Password` (`op://`) and `Bitwarden` (`bw://`):** The host-local broker routes references to the respective CLI. Settings labels these adapters `Host-local · op://` and `Host-local · bw://`. Public Read pages use the same provider names.
   - **`Google Password Manager`:** Displays the muted tag **`Chrome profile autofill`**, explaining accurately that Google Passwords has no public read API and works via browser autofill when the broker attaches to a signed-in Chrome profile.
 
 ### Navigation, Activity Stream & Toasts

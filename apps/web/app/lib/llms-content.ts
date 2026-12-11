@@ -19,7 +19,7 @@ export function buildLlmsTxt(): string {
 
 > Empower agents with auth and payments.
 
-Trusty Squire is an MCP server that gives Claude Code, Codex, Cursor, OpenCode, Goose, and other coding agents the ability to provision, ship, and pay on your behalf. It signs up for and configures real websites, wires up OAuth, Stripe, and deploys, and can complete purchases and coordinate on your behalf — your keys and card never leave the vault.
+Trusty Squire is an MCP server that gives Claude Code, Codex, Cursor, OpenCode, Goose, and other coding agents the ability to provision, ship, and pay on your behalf. Squirewright drives Chrome over raw CDP on a browser endpoint you run. The same page and vault runtime is available through the REPL, CLI, and SDK.
 
 ## Why it exists
 
@@ -34,9 +34,10 @@ Free to start.
 ## Safety boundary
 
 - Provider credentials are captured into an encrypted, write-only vault.
+- The host-local broker supports Squire, 1Password, and Bitwarden. Agents can use and add credentials automatically. Spending money or reading, editing, or deleting an existing credential requires Vouchflow biometric approval.
 - Credential tools use references and server-side injection instead of returning stored plaintext.
 - Deployed backends can receive host-scoped, auditable, revocable egress grants. The grant token is returned once through MCP and can enter agent context; it is not the provider key. Use \`use_credential\` when zero grant-token exposure is required.
-- A run stops for a phone requirement, hard CAPTCHA, or human decision instead of guessing.
+- A run stops for a phone requirement, hard CAPTCHA, hardware authentication prompt, or human decision instead of guessing.
 
 ## Key URLs
 

@@ -1,5 +1,5 @@
 import Link from "next/link";
-import { Shield } from "./Shield";
+import { SquireMark } from "./SquireMark";
 
 const DOCS_URL = "https://github.com/Trusty-Squire/trusty-squire#readme";
 const GITHUB_URL = "https://github.com/Trusty-Squire/trusty-squire";
@@ -10,8 +10,8 @@ export function MarketingNav() {
     <nav className="site-nav">
       <div className="nav-in">
         <Link className="brand" href="/">
-          <Shield size={22} glyph />
-          Trusty Squire
+          <SquireMark size={22} />
+          <span>trusty squire.</span>
         </Link>
         <div className="nav-r">
           <Link href="/services">Services</Link>
@@ -36,8 +36,8 @@ export function MarketingFooter() {
       <div className="wrap">
         <div className="foot">
           <Link className="brand" href="/">
-            <Shield size={17} />
-            Trusty Squire
+            <SquireMark size={18} />
+            <span>trusty squire.</span>
           </Link>
           <div className="foot-l">
             <Link href="/services">Services</Link>
@@ -47,6 +47,7 @@ export function MarketingFooter() {
             <Link href="/integrations">Agents</Link>
             <Link href="/blog">Blog</Link>
             <Link href="/privacy">Privacy</Link>
+            <Link href="/terms">Terms</Link>
             <a href={NPM_URL}>npm</a>
             <a href={GITHUB_URL}>GitHub</a>
           </div>

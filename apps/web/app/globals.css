@@ -1,26 +1,19 @@
-/* ------------------------------------------------------------------ */
-/* Trusty Squire — design system (see docs/DESIGN.md)                        */
-/* Linear-leaning polished dark: layered near-blacks, hairline borders, */
-/* one indigo accent. Geist (UI) + Geist Mono (machine values)         */
-/* arrive via next/font (--font-sans, --font-mono).                     */
-/* Tailwind was dropped — no utilities were in use; this file is the    */
-/* one styling model now.                                               */
-/* ------------------------------------------------------------------ */
+/* Daylight Ledger tokens shared by the public pages (docs/DESIGN.md). */
 :root {
-  --bg: #08080a;
-  --surface: #0e0e11;
-  --raised: #15151a;
-  --fg: #f4f4f6;
-  --muted: #9a9aa4;
-  --faint: #5a5a63;
-  --line: rgba(255, 255, 255, 0.06);
-  --line2: rgba(255, 255, 255, 0.12);
-  --accent: #8b89ff;
-  --accent-fill: #5d5af0;
-  --accent-fill-h: #6f6cf5;
-  --err: #ff6b6b;
-  --ok: #54d88b;
-  --warn: #e0b15a;
+  --bg: #fafafa;
+  --surface: #ffffff;
+  --raised: #f5f5f2;
+  --fg: #141518;
+  --muted: #4b5260;
+  --faint: #6b7280;
+  --line: #e4e4de;
+  --line2: #cfcfc8;
+  --accent: #141518;
+  --accent-fill: #141518;
+  --accent-fill-h: #26282e;
+  --err: #b91c1c;
+  --ok: #15803d;
+  --warn: #b45309;
   --mono: var(--font-mono), ui-monospace, SFMono-Regular, Menlo, monospace;
   /* spacing — 4px base, strict rhythm */
   --s-1: 4px;
@@ -54,7 +47,7 @@ html,
 body {
   background: var(--bg);
   color: var(--fg);
-  font-family: var(--font-sans), system-ui, sans-serif;
+  font-family: var(--font-dm-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   font-weight: 450;
   -webkit-font-smoothing: antialiased;
   line-height: 1.5;
@@ -70,7 +63,7 @@ a {
 }
 ::selection {
   background: var(--accent-fill);
-  color: #fff;
+  color: var(--bg);
 }
 *:focus-visible {
   outline: 2px solid var(--accent);
@@ -88,7 +81,7 @@ a {
   position: sticky;
   top: 0;
   z-index: 20;
-  background: rgba(8, 8, 10, 0.72);
+  background: rgba(250, 250, 250, 0.88);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--line);
 }
@@ -109,9 +102,10 @@ a {
   font-size: 15px;
   letter-spacing: -0.01em;
 }
-.brand svg {
-  width: 22px;
-  height: 22px;
+.site-nav .brand,
+.foot .brand {
+  white-space: nowrap;
+  color: var(--fg);
 }
 .nav-r {
   display: flex;
@@ -128,17 +122,16 @@ a {
 .nav-r a:hover {
   color: var(--fg);
 }
-/* a.pill — specificity must beat `.nav-r a` (which sets a grey color),
-   or the dark pill text loses and goes near-invisible on white. */
+/* Keep the install action legible against its ink background. */
 .nav-r a.pill {
   background: var(--fg);
-  color: #08080a;
+  color: var(--bg);
   font-weight: 600;
   padding: 7px 15px;
   border-radius: 8px;
 }
 .nav-r a.pill:hover {
-  background: #fff;
+  background: var(--accent-fill-h);
   color: var(--bg);
 }
 
@@ -147,29 +140,6 @@ a {
   position: relative;
   padding: var(--s-24) 0 var(--s-20);
   overflow: hidden;
-}
-/* The one marketing glow — static, behind the hero only (docs/DESIGN.md
-   decoration exception). Flat everywhere else on the page. */
-.glow {
-  position: absolute;
-  top: -160px;
-  left: 50%;
-  transform: translateX(-50%);
-  width: 840px;
-  height: 520px;
-  pointer-events: none;
-  background: radial-gradient(ellipse at center, rgba(93, 90, 240, 0.14), transparent 66%);
-}
-.grid {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background-image:
-    linear-gradient(rgba(255, 255, 255, 0.022) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.022) 1px, transparent 1px);
-  background-size: 64px 64px;
-  -webkit-mask-image: radial-gradient(ellipse 70% 60% at 30% 0%, #000, transparent 75%);
-  mask-image: radial-gradient(ellipse 70% 60% at 30% 0%, #000, transparent 75%);
 }
 .hero-in {
   position: relative;
@@ -232,23 +202,26 @@ h1 .dim {
   gap: 11px;
   font-family: var(--mono);
   font-size: 13.5px;
-  background: var(--surface);
+  background: var(--fg);
+  max-width: 100%;
+  overflow-wrap: anywhere;
   border: 1px solid var(--line2);
   border-radius: 9px;
   padding: 11px 14px;
-  color: var(--fg);
+  color: var(--bg);
   cursor: pointer;
   transition: border-color 0.12s;
 }
 .chip:hover {
-  border-color: rgba(139, 137, 255, 0.5);
+  background: var(--accent-fill-h);
 }
 .chip .p {
-  color: var(--faint);
+  color: var(--line2);
 }
 .chip .c {
+  flex: none;
   margin-left: 4px;
-  color: var(--faint);
+  color: var(--line2);
   font-size: 11px;
   text-transform: uppercase;
   letter-spacing: 0.09em;
@@ -295,7 +268,6 @@ h1 .dim {
   border: 1px solid var(--line2);
   border-radius: 12px;
   overflow: hidden;
-  box-shadow: 0 30px 70px -34px rgba(0, 0, 0, 0.85);
 }
 .panel-bar {
   display: flex;
@@ -345,7 +317,7 @@ h1 .dim {
   color: var(--faint);
 }
 .key {
-  background: rgba(139, 137, 255, 0.13);
+  background: var(--raised);
   color: var(--accent);
   padding: 1px 7px;
   border-radius: 5px;
@@ -388,7 +360,7 @@ h1 .dim {
   border: 1px solid var(--line2);
   border-radius: var(--r-lg);
   margin-bottom: 9px;
-  background: linear-gradient(180deg, var(--surface), transparent);
+  background: var(--surface);
   overflow: hidden;
 }
 .task summary {
@@ -459,7 +431,7 @@ h1 .dim {
   border: 1px solid var(--line2);
   border-radius: var(--r-lg);
   padding: 18px 22px;
-  background: rgba(139, 137, 255, 0.08);
+  background: var(--raised);
   font-size: 15px;
   color: var(--fg);
 }
@@ -521,7 +493,6 @@ h1 .dim {
 }
 .tier.featured {
   background: var(--surface);
-  box-shadow: inset 0 2px 0 var(--accent);
 }
 .tier-name {
   font-family: var(--mono);
@@ -579,7 +550,7 @@ h1 .dim {
 .tier-cta.primary {
   background: var(--accent-fill);
   border-color: var(--accent-fill);
-  color: #fff;
+  color: var(--bg);
 }
 .tier-cta.primary:hover {
   background: var(--accent-fill-h);
@@ -694,11 +665,32 @@ footer {
   /* Hide only the top-level tab links on mobile (direct children). The plan
      pill stays, and items inside the account dropdown (nested, not direct
      children) stay reachable so Billing/Sign out work on phones. */
-  .nav-r > a:not(.pill):not(.signin):not(.plan-cta) {
+  .app-nav .nav-r > a:not(.pill):not(.signin):not(.plan-cta) {
     display: none;
   }
   .acct-dropdown a.mobile-nav-link {
     display: block;
+  }
+}
+
+@media (max-width: 780px) {
+  .site-nav .nav-in {
+    height: auto;
+    flex-wrap: wrap;
+    gap: 4px 16px;
+    padding-block: 8px;
+  }
+  .site-nav .nav-r {
+    flex-wrap: wrap;
+    gap: 2px;
+  }
+  .site-nav .nav-r > a {
+    display: inline-flex;
+    padding: 6px;
+    font-size: 13px;
+  }
+  .foot-l {
+    justify-content: flex-start;
   }
 }
 
@@ -721,8 +713,7 @@ footer {
   }
 }
 
-/* hero entrance — a single one-shot rise, staggered. The hero glow is
-   static (no drift). */
+/* Stagger the hero entrance once. */
 .hero-in > * {
   animation: riseIn 0.62s cubic-bezier(0.2, 0.7, 0.2, 1) both;
 }
@@ -811,7 +802,7 @@ footer {
   align-items: center;
   justify-content: space-between;
   padding: 0 22px;
-  background: rgba(8, 8, 10, 0.82);
+  background: rgba(250, 250, 250, 0.88);
   backdrop-filter: blur(12px);
   border-bottom: 1px solid var(--line);
 }
@@ -917,11 +908,11 @@ footer {
   max-width: 520px;
 }
 .app-banner.ok {
-  border-color: rgba(84, 216, 139, 0.4);
+  border-color: var(--ok);
   color: var(--ok);
 }
 .app-banner.err {
-  border-color: rgba(255, 107, 107, 0.4);
+  border-color: var(--err);
   color: var(--err);
 }
 /* plan pill + account menu (app header) */
@@ -930,14 +921,14 @@ footer {
   font-size: 13px;
   font-weight: 600;
   color: var(--accent);
-  border: 1px solid rgba(139, 137, 255, 0.45);
+  border: 1px solid var(--line2);
   border-radius: 999px;
   padding: 5px 13px;
 }
 .nav-r a.plan-cta:hover {
   background: var(--accent-fill);
   border-color: var(--accent-fill);
-  color: #fff;
+  color: var(--bg);
 }
 /* paid-tier status chip — quiet, mono, NON-interactive (a label, not a control) */
 .nav-r .plan-chip {
@@ -981,7 +972,6 @@ footer {
   padding: 6px;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 18px 40px -20px rgba(0, 0, 0, 0.8);
 }
 .acct-dropdown a,
 .acct-dropdown button {
@@ -1140,7 +1130,7 @@ footer {
 }
 .del:hover {
   color: var(--err);
-  border-color: rgba(255, 107, 107, 0.45);
+  border-color: var(--err);
 }
 .del:disabled {
   opacity: 0.45;
@@ -1380,7 +1370,7 @@ footer {
 }
 .pill-btn.danger:hover {
   color: var(--err);
-  border-color: rgba(255, 107, 107, 0.45);
+  border-color: var(--err);
 }
 .pill-btn:disabled {
   opacity: 0.45;
@@ -1415,7 +1405,7 @@ footer {
 }
 .seg button[aria-pressed="true"] {
   background: var(--accent-fill);
-  color: #fff;
+  color: var(--bg);
 }
 .seg button:disabled {
   opacity: 0.5;
@@ -1470,7 +1460,7 @@ footer {
 }
 .auth-card .mark svg {
   width: 40px;
-  height: 46px;
+  height: 40px;
 }
 .auth-card h1 {
   font-size: 21px;
@@ -1489,9 +1479,7 @@ footer {
 }
 
 /* ===================== login — two-column ===================== */
-/* Left-anchored auth column (border-right hairline) + a stage carrying
-   a quiet statement, a faint masked grid, and a soft glow. Never a
-   centered card in a void. Ported from the approved mockup. */
+/* Left-aligned sign-in with a separate statement column. */
 .login {
   min-height: 100dvh;
   display: flex;
@@ -1506,15 +1494,6 @@ footer {
   flex-direction: column;
   justify-content: center;
   padding: 0 0 0 96px;
-}
-.auth .glow {
-  position: absolute;
-  top: 120px;
-  left: 30px;
-  width: 460px;
-  height: 360px;
-  pointer-events: none;
-  background: radial-gradient(ellipse at center, rgba(93, 90, 240, 0.15), transparent 64%);
 }
 .auth .mark {
   width: 38px;
@@ -1578,7 +1557,7 @@ footer {
   transition: border-color 0.12s;
 }
 .oauth-btn:hover {
-  border-color: rgba(255, 255, 255, 0.2);
+  border-color: var(--line2);
 }
 .oauth-btn svg {
   width: 16px;
@@ -1613,33 +1592,11 @@ footer {
   letter-spacing: 0.02em;
   position: relative;
 }
-/* right stage — masked grid + glow + statement. `.stage .grid` /
-   `.stage .glow` are scoped so they don't collide with the landing
-   page's bare `.grid` / `.glow`. */
+/* Statement column. */
 .stage {
   flex: 1;
   position: relative;
   overflow: hidden;
-}
-.stage .grid {
-  position: absolute;
-  inset: 0;
-  pointer-events: none;
-  background-image:
-    linear-gradient(rgba(255, 255, 255, 0.02) 1px, transparent 1px),
-    linear-gradient(90deg, rgba(255, 255, 255, 0.02) 1px, transparent 1px);
-  background-size: 56px 56px;
-  -webkit-mask-image: radial-gradient(ellipse 70% 60% at 60% 40%, #000, transparent 72%);
-  mask-image: radial-gradient(ellipse 70% 60% at 60% 40%, #000, transparent 72%);
-}
-.stage .glow {
-  position: absolute;
-  top: 140px;
-  right: -80px;
-  width: 620px;
-  height: 480px;
-  pointer-events: none;
-  background: radial-gradient(ellipse at center, rgba(93, 90, 240, 0.1), transparent 66%);
 }
 .statement {
   position: absolute;
@@ -1735,7 +1692,7 @@ footer {
   cursor: pointer;
   border: 0;
   background: var(--accent-fill);
-  color: #fff;
+  color: var(--bg);
   transition: background 0.12s;
 }
 .btn-primary:hover {
@@ -1784,16 +1741,16 @@ footer {
   font-size: 14.5px;
   font-weight: 600;
   cursor: pointer;
-  background: rgba(255, 107, 107, 0.12);
+  background: color-mix(in srgb, var(--err) 9%, var(--surface));
   color: var(--err);
-  border: 1px solid rgba(255, 107, 107, 0.4);
+  border: 1px solid var(--err);
   transition:
     background 0.12s,
     border-color 0.12s;
 }
 .btn-deny:hover {
-  background: rgba(255, 107, 107, 0.2);
-  border-color: rgba(255, 107, 107, 0.6);
+  background: color-mix(in srgb, var(--err) 9%, var(--surface));
+  border-color: var(--err);
 }
 .btn-deny:disabled {
   opacity: 0.6;
@@ -1825,7 +1782,7 @@ footer {
   opacity: 0.45;
 }
 .wizard-step--done {
-  border-color: rgba(84, 216, 139, 0.4);
+  border-color: var(--ok);
 }
 .wizard-step-head {
   display: flex;
@@ -1847,8 +1804,8 @@ footer {
   color: var(--muted);
 }
 .wizard-step--done .wizard-step-num {
-  background: rgba(84, 216, 139, 0.18);
-  border-color: rgba(84, 216, 139, 0.45);
+  background: color-mix(in srgb, var(--ok) 9%, var(--surface));
+  border-color: var(--ok);
   color: var(--ok);
 }
 .wizard-step--skipped .wizard-step-num {
@@ -1915,7 +1872,7 @@ footer {
 }
 .status-pill.on {
   color: var(--ok);
-  border-color: rgba(84, 216, 139, 0.32);
+  border-color: var(--ok);
 }
 .status-dot {
   width: 7px;
@@ -2037,7 +1994,7 @@ footer {
   transition: border-color 0.12s;
 }
 .head-btn:hover {
-  border-color: rgba(255, 255, 255, 0.2);
+  border-color: var(--line2);
 }
 .head-btn b {
   color: var(--accent);
@@ -2056,7 +2013,7 @@ footer {
   border-radius: var(--r-md);
   text-decoration: none;
   background: var(--accent-fill);
-  color: #fff;
+  color: var(--bg);
   font-size: 22px;
   font-weight: 400;
   line-height: 0;
@@ -2098,7 +2055,7 @@ footer {
 }
 .icon-btn:hover {
   color: var(--fg);
-  border-color: rgba(255, 255, 255, 0.2);
+  border-color: var(--line2);
 }
 .icon-btn svg {
   width: 17px;
@@ -2267,7 +2224,7 @@ footer {
   font-family: var(--mono);
   font-size: 10.5px;
   color: var(--accent);
-  border: 1px solid rgba(139, 137, 255, 0.4);
+  border: 1px solid var(--line2);
   border-radius: 6px;
   padding: 1px 6px;
   vertical-align: 1px;
@@ -2289,7 +2246,7 @@ footer {
   letter-spacing: 0.04em;
   text-transform: lowercase;
   color: var(--warn);
-  border: 1px solid rgba(224, 177, 90, 0.4);
+  border: 1px solid var(--warn);
   border-radius: 999px;
   padding: 1px 7px;
   vertical-align: 1px;
@@ -2473,11 +2430,11 @@ footer {
 }
 .dz-btn:hover {
   color: var(--fg);
-  border-color: rgba(255, 255, 255, 0.2);
+  border-color: var(--line2);
 }
 .dz-btn.danger:hover {
   color: var(--err);
-  border-color: rgba(255, 107, 107, 0.45);
+  border-color: var(--err);
 }
 /* Typed-confirm field inside the destructive modal. */
 .dz-confirm {
@@ -2491,7 +2448,7 @@ footer {
   font-family: var(--mono);
   font-size: 12.5px;
   color: var(--err);
-  background: rgba(255, 107, 107, 0.08);
+  background: color-mix(in srgb, var(--err) 9%, var(--surface));
   border-radius: 4px;
   padding: 1px 6px;
 }
@@ -2557,7 +2514,6 @@ footer {
   padding: 5px;
   display: flex;
   flex-direction: column;
-  box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
   animation: menuPop 0.12s ease-out both;
 }
 .row-menu button {
@@ -2579,7 +2535,7 @@ footer {
   color: var(--err);
 }
 .row-menu button.danger:hover {
-  background: rgba(255, 107, 107, 0.12);
+  background: color-mix(in srgb, var(--err) 9%, var(--surface));
 }
 @keyframes menuPop {
   from {
@@ -2605,10 +2561,7 @@ footer {
 }
 
 /* ===================== getting started (/start) ===================== */
-/* Public install page — the brand-quality destination the landing's
-   "Install" CTA points to. Sits under the landing <nav>; flat (the one
-   glow exception is the landing hero only). Distinct from /install, the
-   token-gated OAuth-binding wizard. */
+/* Public install instructions. The CLI opens the binding wizard at /install. */
 .start {
   max-width: 640px;
   margin: 0 auto;

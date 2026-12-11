@@ -1,18 +1,7 @@
 import type { Metadata } from "next";
 import { connection } from "next/server";
-import { DM_Sans, Geist, Geist_Mono } from "next/font/google";
+import { DM_Sans, Geist_Mono } from "next/font/google";
 import "./globals.css";
-
-// Geist is the UI/body face (design system: replaces Inter, the
-// convergence trap). next/font/google ships Geist in this Next, so we
-// avoid the extra `geist` dependency. No `weight` → the variable font
-// loads, so the design's body weight 450 (a non-discrete value) and the
-// 600 headings both resolve from one file.
-const geist = Geist({
-  subsets: ["latin"],
-  variable: "--font-sans",
-  display: "swap",
-});
 
 const geistMono = Geist_Mono({
   subsets: ["latin"],
@@ -20,8 +9,6 @@ const geistMono = Geist_Mono({
   display: "swap",
 });
 
-// DM Sans is scoped to the `/` landing page via landing.module.css so other
-// routes keep their existing Geist typography unchanged.
 const dmSans = DM_Sans({
   subsets: ["latin"],
   variable: "--font-dm-sans",
@@ -82,7 +69,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   // HTML routes without falling back to script-src 'unsafe-inline'.
   await connection();
   return (
-    <html lang="en" className={`${geist.variable} ${geistMono.variable} ${dmSans.variable}`}>
+    <html lang="en" className={`${geistMono.variable} ${dmSans.variable}`}>
       <body>{children}</body>
     </html>
   );
