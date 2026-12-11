@@ -229,13 +229,11 @@ export default function Page() {
       <div className={styles.wrap}>
         {/* HEADER */}
         <header className={styles.topbar}>
-          <div className={styles.brand}>
-            <Link className={styles.wordmark} href="/">
-              <SquireMark size={24} />
-              <span>trusty squire.</span>
-            </Link>
-            <p className={styles.tagline}>The browser runtime for unstoppable agents.</p>
-          </div>
+          <Link className={styles.wordmark} href="/">
+            <SquireMark size={24} />
+            <span>trusty squire.</span>
+          </Link>
+          <p className={styles.tagline}>The browser runtime for unstoppable agents.</p>
 
           <div className={styles.topActions}>
             <nav className={styles.topNav} aria-label="Primary">
@@ -248,12 +246,13 @@ export default function Page() {
               <Link className={styles.topNavLink} href="/start">
                 Start
               </Link>
-              <Link className={styles.topNavLink} href="/login">
-                Sign in
-              </Link>
             </nav>
             <LandingCopyButton ariaLabel="Copy install command" />
           </div>
+
+          <Link className={styles.signIn} href="/login">
+            Sign in
+          </Link>
         </header>
 
         {/* HERO: QUIET 2-STATE TOGGLE + ANIMATED RAIL */}

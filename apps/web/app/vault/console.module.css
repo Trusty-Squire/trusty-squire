@@ -1097,7 +1097,7 @@
   line-height: 1.35;
   cursor: pointer;
 }
-.ftab:hover {
+.ftab:not(.ftabActive):hover {
   color: var(--c-ink);
   border-color: #cfcfc8;
 }
@@ -1105,7 +1105,10 @@
   outline: 2px solid var(--c-ink);
   outline-offset: 2px;
 }
-.ftabActive {
+/* Compound selector so hover (and sticky touch hover) can never repaint the
+   selected pill's text to ink-on-ink. */
+.ftab.ftabActive,
+.ftab.ftabActive:hover {
   background: var(--c-ink);
   border-color: var(--c-ink);
   color: #ffffff;
