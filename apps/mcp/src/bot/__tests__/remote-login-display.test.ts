@@ -13,7 +13,7 @@ import {
 } from "node:fs";
 import type * as RealFs from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { describe, expect, it, vi } from "vitest";
 
@@ -231,7 +231,7 @@ describe("remote interactive login display", () => {
     ]);
   });
 
-  it("gives a headed Chrome child a display when the parent has none", async () => {
+  it("keeps a headed Chrome child's Xauthority inside its profile", async () => {
     const executable = fakeExecutable(`
 const fs = require("node:fs");
 if (process.argv.includes("-ac")) process.exit(20);
@@ -243,12 +243,14 @@ fs.writeSync(Number(process.argv[flag + 1]), "117\\n");
 setInterval(() => undefined, 1000);
 `);
     const rig = emptyRig(executable.path);
+    const profileDir = dirname(executable.path);
     try {
-      await expect(startRemoteLoginDisplay(rig)).resolves.toBe(":117");
+      await expect(startRemoteLoginDisplay(rig, profileDir)).resolves.toBe(":117");
       expect(rig.display).toBe(":117");
       expect(rig.procs).toHaveLength(1);
       expect(rig.privateDir).toBeDefined();
       expect(rig.authFile).toBeDefined();
+      expect(dirname(dirname(rig.authFile!))).toBe(profileDir);
       expect(rig.passFile).toBeDefined();
       expect(rig.vncPassword).toBeDefined();
       expect(statSync(rig.privateDir!).mode & 0o777).toBe(0o700);
@@ -284,7 +286,7 @@ setInterval(() => undefined, 1000);
     const executable = fakeExecutable("process.exit(23);");
     const rig = emptyRig(executable.path);
     try {
-      await expect(startRemoteLoginDisplay(rig)).rejects.toThrow(
+      await expect(startRemoteLoginDisplay(rig, dirname(executable.path))).rejects.toThrow(
         "Xvfb exited before becoming ready (code 23)",
       );
     } finally {
@@ -439,7 +441,7 @@ process.exit(1);
 `);
     const rig = emptyRig(executable.path);
     try {
-      await expect(startRemoteLoginDisplay(rig)).rejects.toThrow(
+      await expect(startRemoteLoginDisplay(rig, dirname(executable.path))).rejects.toThrow(
         /Xvfb exited before becoming ready \(code 1\)[\s\S]*Errno 98/,
       );
     } finally {
