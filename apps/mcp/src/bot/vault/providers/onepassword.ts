@@ -1031,5 +1031,85 @@ export function createOnePasswordVaultProvider(
       }
       return { status: "revealed", value: revealedValue };
     },
+
+    resolveOtpSecret: async (sourceId, topOrigin, resolveOptions) => {
+      const account = effectiveAccount(resolveOptions?.account);
+      const sessionToken = await ensureUnlocked(account, resolveOptions?.signal);
+      let itemId: string | null = null;
+      if (sourceId !== undefined && sourceId.trim().length > 0) {
+        const trimmed = sourceId.trim();
+        const opMatch = /^op:\/\/[^/]+\/([^/]+)$/.exec(trimmed);
+        itemId = opMatch !== null ? opMatch[1]! : trimmed;
+      } else {
+        const listArgs = ["item", "list", "--format", "json"];
+        if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+          listArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+        }
+        const listRes = await runOp(listArgs, {
+          account,
+          sessionToken,
+          signal: resolveOptions?.signal,
+        });
+        if (listRes.exitCode !== 0 || listRes.stdout.trim().length === 0) {
+          return {
+            status: "unavailable" as const,
+            reason: "Unable to list 1Password items for OTP resolution",
+          };
+        }
+        let items: OpItemListRecord[];
+        try {
+          const parsed = JSON.parse(listRes.stdout.trim()) as unknown;
+          if (!Array.isArray(parsed)) {
+            return { status: "unavailable" as const, reason: "Unexpected 1Password list output" };
+          }
+          items = parsed as OpItemListRecord[];
+        } catch {
+          return { status: "unavailable" as const, reason: "Malformed 1Password list JSON" };
+        }
+        let host = topOrigin.toLowerCase();
+        try {
+          host = new URL(topOrigin).hostname.toLowerCase();
+        } catch {
+          // keep raw origin string
+        }
+        const matches = items.filter((it) => {
+          const urls = (it.urls ?? []).map((u) => (u.href ?? "").toLowerCase());
+          const title = (it.title ?? "").toLowerCase();
+          return (
+            urls.some((u) => u.includes(host)) ||
+            (host.length > 0 && title.length > 0 && (title.includes(host) || host.includes(title)))
+          );
+        });
+        if (matches.length === 0) {
+          return { status: "unavailable" as const, reason: `No 1Password item matches ${topOrigin}` };
+        }
+        if (matches.length > 1) {
+          return {
+            status: "ambiguous" as const,
+            candidateCount: matches.length,
+            reason: `Multiple 1Password items (${matches.length}) match ${topOrigin}; specify sourceId`,
+          };
+        }
+        itemId = matches[0]!.id;
+      }
+      const otpArgs = ["item", "get", assertSafeCliArg("itemId", itemId), "--otp"];
+      if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+        otpArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+      }
+      const otpRes = await runOp(otpArgs, {
+        account,
+        sessionToken,
+        signal: resolveOptions?.signal,
+      });
+      const code = otpRes.stdout.trim();
+      if (otpRes.exitCode !== 0 || code.length === 0) {
+        return {
+          status: "unavailable" as const,
+          reason: "1Password item does not have an OTP configured",
+        };
+      }
+      options.ceremonyGate?.registerSecretMarker(code);
+      return { status: "available" as const, code };
+    },
   };
 }

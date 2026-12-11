@@ -236,6 +236,18 @@ export interface ReplDriverBackend extends BrowserDriver {
   ): Promise<{ value: string; tag: string }>;
   /** Read exact untrimmed current value of an input/editable element strictly inside the broker (for rollback snapshots). */
   readInputValue?(page: PageHandle, target: OpaqueDriverTarget): Promise<string>;
+  /**
+   * Document-bound atomic OTP fill across 1..N targets in the same frame/document:
+   * pre-flights all boxes, checks cancelable `beforeinput`, writes and verifies
+   * every value BEFORE emitting `input`/`change` events, and restores prior values
+   * if any write is rejected or tampered with.
+   */
+  fillOtpGroup?(
+    page: PageHandle,
+    targets: readonly OpaqueDriverTarget[],
+    values: readonly string[],
+    expectedOrigin: string,
+  ): Promise<void>;
   /** Click a Copy control with an isolated document-attributed write interceptor (NEVER reads ambient OS clipboard). */
   captureDocumentCopyWrite?(
     page: PageHandle,
@@ -243,6 +255,11 @@ export interface ReplDriverBackend extends BrowserDriver {
   ): Promise<{ value: string } | null>;
   /** Begin action-correlated tab lineage tracking for a click or navigate RPC. */
   beginActionLineage?(actionId: string, openerPageId: OpaquePageId): () => ActionTabLineageDelta;
+  /** Drain delayed popup open/navigation/close lineage events that occurred after an action receipt returned. */
+  drainLineageEvents?(): {
+    openedPages: ActionTabLineageEntry[];
+    closedPages: ActionTabLineageEntry[];
+  };
   evaluate(page: PageHandle, expression: string): Promise<unknown>;
   evaluateInFrame(page: PageHandle, frame: OpaqueFrameInfo, expression: string): Promise<unknown>;
   submitPayment?(

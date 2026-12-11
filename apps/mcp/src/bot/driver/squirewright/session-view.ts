@@ -7,6 +7,7 @@
 
 import type {
   ActionTabLineageDelta,
+  ActionTabLineageEntry,
   ClickMethod,
   DriverScreenshot,
   FrameTarget,
@@ -189,6 +190,16 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     return await this.driver.readInputValue(page, target);
   }
 
+  async fillOtpGroup(
+    page: PageHandle,
+    targets: readonly OpaqueDriverTarget[],
+    values: readonly string[],
+    expectedOrigin: string,
+  ): Promise<void> {
+    await this.assertOwnedPage(page);
+    await this.driver.fillOtpGroup(page, targets, values, expectedOrigin);
+  }
+
   async captureDocumentCopyWrite(
     page: PageHandle,
     target: OpaqueDriverTarget,
@@ -232,6 +243,28 @@ export class SquirewrightSessionView implements ReplDriverBackend {
         closedPages,
       };
     };
+  }
+
+  drainLineageEvents(): {
+    openedPages: ActionTabLineageEntry[];
+    closedPages: ActionTabLineageEntry[];
+  } {
+    return this.driver.drainLineageEvents((entry) => {
+      const owned =
+        this.ownedPageIds.has(entry.pageId) ||
+        this.ownedContextIds.has(entry.contextId) ||
+        (entry.openerPageId !== undefined &&
+          entry.openerPageId !== null &&
+          this.ownedPageIds.has(entry.openerPageId));
+      if (owned) {
+        if (entry.closed) {
+          this.ownedPageIds.delete(entry.pageId);
+        } else {
+          this.ownedPageIds.add(entry.pageId);
+        }
+      }
+      return owned;
+    });
   }
 
   async navigate(url: string, page: PageHandle): Promise<void> {

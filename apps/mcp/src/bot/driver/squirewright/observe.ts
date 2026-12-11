@@ -111,9 +111,6 @@ const SAFE_RESTRICTED_ROOT_ATTRS = new Set([
   "role",
   "type",
   "name",
-  "placeholder",
-  "aria-label",
-  "aria-labelledby",
   "aria-invalid",
   "aria-required",
   "aria-disabled",
@@ -125,10 +122,32 @@ const SAFE_RESTRICTED_ROOT_ATTRS = new Set([
   "required",
   "readonly",
   "autocomplete",
-  "title",
 ]);
+const STRUCTURAL_IDENTIFIER_PATTERN = /^[a-zA-Z][a-zA-Z0-9_.:-]{0,63}$/;
 const HIGH_ENTROPY_TOKEN_PATTERN =
   /(?:\b(?:sk|pk|rk|ak|pat|tok|key|sec|ghp|gho|ghu|ghs|xox[baprs]|AKIA|AIza)[A-Za-z0-9_\-]{8,}\b|[A-Za-z0-9_\-]{24,})/g;
+
+function allowlistRestrictedIdentifier(raw: string | null | undefined): string | null {
+  if (raw === null || raw === undefined) return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0 || !STRUCTURAL_IDENTIFIER_PATTERN.test(trimmed)) return null;
+  HIGH_ENTROPY_TOKEN_PATTERN.lastIndex = 0;
+  if (HIGH_ENTROPY_TOKEN_PATTERN.test(trimmed)) return null;
+  return trimmed;
+}
+
+const SAFE_RESTRICTED_AX_PROPS = new Set([
+  "disabled",
+  "required",
+  "invalid",
+  "checked",
+  "expanded",
+  "selected",
+  "readonly",
+  "focused",
+  "focusable",
+  "level",
+]);
 
 interface RawDomNode {
   nodeId: number;
@@ -326,14 +345,6 @@ function truncateFieldUtf8(
     prefix = prefix.slice(0, -1);
   }
   return { text: prefix + ellipsis, truncated: true };
-}
-
-function sanitizeRestrictedLabel(value: string | null | undefined): string | null {
-  if (value === undefined || value === null) return null;
-  const cleaned = value.replace(/\s+/g, " ").trim();
-  if (cleaned.length === 0) return null;
-  const stripped = cleaned.replace(HIGH_ENTROPY_TOKEN_PATTERN, "[redacted]");
-  return stripped.length > 0 ? stripped : null;
 }
 
 function axPropValue(axNode: RawAxNode | undefined, name: string): unknown {
@@ -1007,21 +1018,18 @@ export async function observeSquirewrightPage(
       const axName = axNode?.name?.value !== undefined ? String(axNode.name.value) : "";
 
       // Collect bounded headings & live-region/validation notices in AX mode.
-      if (mode === "ax" && raw.nodeType === 1 && rendered) {
+      // In restricted mode, NEVER emit page-authored heading or notice text (unknown
+      // secrets can appear in headings or notices and cannot be pattern-redacted reliably).
+      if (mode === "ax" && !restricted && raw.nodeType === 1 && rendered) {
         const lowerRole = (attrs.role ?? axRole ?? "").toLowerCase();
         const isHeading = HEADING_TAGS.has(tag) || lowerRole === "heading";
         if (isHeading) {
-          const rawHeadingText = restricted
-            ? sanitizeRestrictedLabel(collectTextContent(raw, maxFieldBytes * 2, { skipCodeAndInputs: true }))
-            : collectTextContent(raw, maxFieldBytes * 2) || axName || null;
+          const rawHeadingText = collectTextContent(raw, maxFieldBytes * 2) || axName || null;
           if (rawHeadingText !== null && rawHeadingText.length > 0) {
             if (headings.length >= DEFAULT_AX_MAX_HEADINGS) {
               truncated = true;
             } else {
-              const safeHeadingText = restricted
-                ? (sanitizeRestrictedLabel(rawHeadingText) ?? "")
-                : rawHeadingText;
-              const boundedText = boundRequiredString(safeHeadingText);
+              const boundedText = boundRequiredString(rawHeadingText);
               const levelFromTag = HEADING_TAGS.has(tag) ? Number.parseInt(tag.slice(1), 10) : NaN;
               const levelFromAttr = Number.parseInt(
                 attrs["aria-level"] ?? String(axPropValue(axNode, "level") ?? ""),
@@ -1035,7 +1043,9 @@ export async function observeSquirewrightPage(
               const entry = {
                 level,
                 text: boundedText,
-                ...(currentFrame.isMainFrame ? {} : { framePath: currentFrame.framePath }),
+                ...(currentFrame.isMainFrame
+                  ? {}
+                  : { framePath: boundRequiredString(currentFrame.framePath) }),
               };
               const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
               if (axAccumulatedBytes + entryBytes <= maxTotalBytes) {
@@ -1054,7 +1064,7 @@ export async function observeSquirewrightPage(
           ariaLive === "polite" ||
           ariaLive === "assertive" ||
           (attrs.id !== undefined && errorMessageTargetIds.has(attrs.id));
-        if (isLiveNotice && !restricted) {
+        if (isLiveNotice) {
           const noticeRaw = collectTextContent(raw, maxFieldBytes * 2) || axName;
           if (noticeRaw.length > 0) {
             const boundedNotice = boundRequiredString(noticeRaw);
@@ -1064,10 +1074,12 @@ export async function observeSquirewrightPage(
                 truncated = true;
               } else {
                 const entry = {
-                  role: lowerRole || "status",
+                  role: boundRequiredString(lowerRole || "status"),
                   text: boundedNotice,
                   ...(ariaLive !== undefined && ariaLive !== "off" ? { live: ariaLive } : {}),
-                  ...(currentFrame.isMainFrame ? {} : { framePath: currentFrame.framePath }),
+                  ...(currentFrame.isMainFrame
+                    ? {}
+                    : { framePath: boundRequiredString(currentFrame.framePath) }),
                 };
                 const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
                 if (axAccumulatedBytes + entryBytes <= maxTotalBytes) {
@@ -1083,7 +1095,7 @@ export async function observeSquirewrightPage(
         }
       }
 
-      // Sanitize BrowserUseNode attributes & text values in restricted mode.
+      // Sanitize BrowserUseNode attributes & text values in restricted mode using strict allowlist.
       const nodeAttributes: Record<string, string> = restricted
         ? Object.fromEntries(
             Object.entries(attrs)
@@ -1092,9 +1104,14 @@ export async function observeSquirewrightPage(
                   !SENSITIVE_RESTRICTED_ATTRS.has(k.toLowerCase()) &&
                   SAFE_RESTRICTED_ROOT_ATTRS.has(k.toLowerCase()),
               )
-              .map(([k, v]) => [k, sanitizeRestrictedLabel(v) ?? ""]),
+              .map(([k, v]) => [k, allowlistRestrictedIdentifier(v) ?? ""] as const)
+              .filter(([, v]) => v.length > 0),
           )
-        : attrs;
+        : mode === "ax"
+          ? Object.fromEntries(
+              Object.entries(attrs).map(([k, v]) => [k, boundRequiredString(v)]),
+            )
+          : attrs;
 
       const nodeValue = restricted
         ? ""
@@ -1103,22 +1120,15 @@ export async function observeSquirewrightPage(
           : raw.nodeValue;
 
       const nodeAxProperties = (axNode?.properties ?? [])
-        .filter(
-          (p) =>
-            !(
-              restricted &&
-              (p.name === "value" ||
-                p.name === "valuetext" ||
-                p.name === "description" ||
-                p.name === "errormessage")
-            ),
-        )
+        .filter((p) => !restricted || SAFE_RESTRICTED_AX_PROPS.has(p.name))
         .map((p) => ({
           name: p.name,
           value:
             restricted && typeof p.value?.value === "string"
-              ? (sanitizeRestrictedLabel(p.value.value) ?? "")
-              : (p.value?.value ?? null),
+              ? (allowlistRestrictedIdentifier(p.value.value) ?? "")
+              : mode === "ax" && typeof p.value?.value === "string"
+                ? boundRequiredString(p.value.value)
+                : (p.value?.value ?? null),
         }));
 
       const node: BrowserUseNode = {
@@ -1157,42 +1167,20 @@ export async function observeSquirewrightPage(
 
       if (interactive) {
         const selector = buildSelectorForRawNode(raw, attrs, childClosedShadow);
-        const lowerRole = (attrs.role ?? axRole ?? "").toLowerCase();
-        const isButtonOrLink =
-          tag === "button" ||
-          tag === "a" ||
-          lowerRole === "button" ||
-          lowerRole === "link" ||
-          lowerRole === "tab" ||
-          lowerRole === "menuitem";
-
-        const rawVisibleText = restricted
-          ? isButtonOrLink
-            ? sanitizeRestrictedLabel(
-                collectTextContent(raw, 64, { skipCodeAndInputs: true }) ||
-                  attrs["aria-label"] ||
-                  attrs.title ||
-                  null,
-              )
-            : null
-          : collectTextContent(raw, mode === "ax" ? maxFieldBytes * 2 : 160) || axName || null;
-
         const explicitLabelForInput =
           attrs.id !== undefined ? (labelByForId.get(attrs.id) ?? null) : null;
+
+        // In restricted mode, strip ALL page-authored free text (visibleText, ariaLabel,
+        // labelText, placeholder, title, href, value, selectOptions) and retain ONLY
+        // allowlisted structural metadata so unknown secret formats can never leak.
+        const rawVisibleText = restricted
+          ? null
+          : collectTextContent(raw, mode === "ax" ? maxFieldBytes * 2 : 160) || axName || null;
         const rawAriaLabel = restricted
-          ? sanitizeRestrictedLabel(
-              attrs["aria-label"] ??
-                explicitLabelForInput ??
-                attrs.title ??
-                (isButtonOrLink ? axName : null),
-            )
+          ? null
           : (attrs["aria-label"] ?? (axName.length > 0 ? axName : null));
         const rawLabelText = restricted
-          ? sanitizeRestrictedLabel(
-              explicitLabelForInput ??
-                attrs["aria-label"] ??
-                (isButtonOrLink && axName.length > 0 ? axName : null),
-            )
+          ? null
           : axName.length > 0
             ? axName
             : explicitLabelForInput;
@@ -1264,52 +1252,62 @@ export async function observeSquirewrightPage(
         };
         const mintedRef = input.mintRef?.(binding);
 
+        const safeRestrictedId = allowlistRestrictedIdentifier(attrs.id ?? null);
+        const safeRestrictedName = allowlistRestrictedIdentifier(attrs.name ?? null);
+        const safeRestrictedTestId = allowlistRestrictedIdentifier(
+          attrs["data-testid"] ?? attrs["data-test"] ?? attrs["data-cy"] ?? attrs["data-qa"] ?? null,
+        );
+        const safeRestrictedSelector =
+          safeRestrictedId !== null
+            ? `#${safeRestrictedId}`
+            : safeRestrictedName !== null
+              ? `${tag}[name="${safeRestrictedName}"]`
+              : safeRestrictedTestId !== null
+                ? `${tag}[data-testid="${safeRestrictedTestId}"]`
+                : tag;
+
         const element: InteractiveElement = {
-          observationIdentity: id,
+          observationIdentity: boundRequiredString(id),
           ...(mintedRef !== undefined ? { ref: mintedRef } : {}),
           index: nextIndex,
-          tag,
-          type: attrs.type ?? null,
-          inputType,
-          id: restricted ? sanitizeRestrictedLabel(attrs.id ?? null) : (attrs.id ?? null),
-          name: restricted ? sanitizeRestrictedLabel(attrs.name ?? null) : (attrs.name ?? null),
-          placeholder: boundField(
-            restricted
-              ? sanitizeRestrictedLabel(attrs.placeholder ?? null)
-              : (attrs.placeholder ?? null),
+          tag: boundRequiredString(tag),
+          type: boundField(
+            restricted ? allowlistRestrictedIdentifier(attrs.type ?? null) : (attrs.type ?? null),
           ),
+          inputType: boundField(
+            restricted ? allowlistRestrictedIdentifier(inputType) : inputType,
+          ),
+          id: boundField(restricted ? safeRestrictedId : (attrs.id ?? null)),
+          name: boundField(restricted ? safeRestrictedName : (attrs.name ?? null)),
+          placeholder: restricted ? null : boundField(attrs.placeholder ?? null),
           ariaLabel: boundField(rawAriaLabel),
-          role: attrs.role ?? axRole,
+          role: boundField(
+            restricted
+              ? allowlistRestrictedIdentifier(attrs.role ?? axRole)
+              : (attrs.role ?? axRole),
+          ),
           labelText: boundField(rawLabelText),
           visibleText: boundField(rawVisibleText),
-          selector: restricted ? (sanitizeRestrictedLabel(selector) ?? selector) : selector,
+          selector: boundRequiredString(restricted ? safeRestrictedSelector : selector),
           visible: rendered,
           inViewport,
           inConsentWidget: false,
-          href: boundField(
+          href: restricted ? null : boundField(attrs.href ?? null),
+          title: restricted ? null : boundField(attrs.title ?? null),
+          testId: boundField(
             restricted
-              ? sanitizeRestrictedLabel(attrs.href?.split(/[?#]/)[0] ?? null)
-              : (attrs.href ?? null),
-          ),
-          title: boundField(
-            restricted ? sanitizeRestrictedLabel(attrs.title ?? null) : (attrs.title ?? null),
-          ),
-          testId: restricted
-            ? sanitizeRestrictedLabel(
-                attrs["data-testid"] ??
+              ? safeRestrictedTestId
+              : (attrs["data-testid"] ??
                   attrs["data-test"] ??
                   attrs["data-cy"] ??
                   attrs["data-qa"] ??
-                  null,
-              )
-            : (attrs["data-testid"] ??
-                attrs["data-test"] ??
-                attrs["data-cy"] ??
-                attrs["data-qa"] ??
-                null),
-          autocomplete: restricted
-            ? sanitizeRestrictedLabel(attrs.autocomplete ?? null)
-            : (attrs.autocomplete ?? null),
+                  null),
+          ),
+          autocomplete: boundField(
+            restricted
+              ? allowlistRestrictedIdentifier(attrs.autocomplete ?? null)
+              : (attrs.autocomplete ?? null),
+          ),
           value: boundField(rawValue),
           checked: layout?.checked ?? (attrs.checked !== undefined ? true : null),
           disabled: disabledFlag,
@@ -1319,9 +1317,11 @@ export async function observeSquirewrightPage(
           ...(currentFrame.isMainFrame
             ? {}
             : {
-                frameOrigin: currentFrame.frameOrigin,
-                frameUrl: restricted ? currentFrame.frameOrigin : currentFrame.frameUrl,
-                framePath: currentFrame.framePath,
+                frameOrigin: boundRequiredString(currentFrame.frameOrigin),
+                frameUrl: boundRequiredString(
+                  restricted ? currentFrame.frameOrigin : currentFrame.frameUrl,
+                ),
+                framePath: boundRequiredString(currentFrame.framePath),
               }),
         };
 
@@ -1411,20 +1411,89 @@ export async function observeSquirewrightPage(
   }
 
   const mainSessionFrames = sessions.get(mainSessionId) ?? [mainFrame];
-  const root = await captureSession(mainSessionId, mainSessionFrames, "m:");
+  const rawRoot = await captureSession(mainSessionId, mainSessionFrames, "m:");
+  let dynamics = browserUseDynamicsSignature(rawRoot);
 
-  input.onBindings?.(bindings);
+  // In `mode: "ax"`, replace the full DOM mirror with a compact structural root stub
+  // so the complete serialized PageCapture (not just the `elements` array) respects
+  // `maxTotalBytes` strictly.
+  const finalRoot: BrowserUseNode =
+    mode === "ax"
+      ? {
+          id: rawRoot.id,
+          nodeType: rawRoot.nodeType,
+          nodeName: rawRoot.nodeName,
+          value: "",
+          attributes: {},
+          visible: rawRoot.visible,
+          ...(rawRoot.rendered !== undefined ? { rendered: rawRoot.rendered } : {}),
+          snapshot: false,
+          bounds: null,
+          cursor: null,
+          paintOrder: null,
+          computedStyles: null,
+          scrollable: rawRoot.scrollable,
+          showScroll: false,
+          scrollText: "",
+          clickListener: false,
+          axRole: rawRoot.axRole,
+          ...(rawRoot.axIgnored !== undefined ? { axIgnored: rawRoot.axIgnored } : {}),
+          axProperties: [],
+          axChildIds: null,
+          shadowType: null,
+          hiddenElements: [],
+          hiddenContent: false,
+          children: [],
+          contentDocument: null,
+        }
+      : rawRoot;
 
-  return {
-    root,
+  const finalHeadings = restricted ? [] : headings;
+  const finalNotices = restricted ? [] : notices;
+
+  const buildCaptureResult = (): BrowserUseCapture => ({
+    root: finalRoot,
     elements,
     nodeElements,
     moreAbove,
     moreBelow,
-    dynamics: browserUseDynamicsSignature(root),
+    dynamics,
     omissions,
     ...(mode === "full" ? { listenerScan } : {}),
-    ...(mode === "ax" ? { headings, notices: restricted ? [] : notices, truncated } : {}),
+    ...(mode === "ax" ? { headings: finalHeadings, notices: finalNotices, truncated } : {}),
     ...(restricted ? { restricted: true } : {}),
-  };
+  });
+
+  if (mode === "ax") {
+    const serializedBytes = (): number => Buffer.byteLength(JSON.stringify(buildCaptureResult()), "utf8");
+    while (serializedBytes() > maxTotalBytes) {
+      truncated = true;
+      if (finalNotices.length > 0) {
+        finalNotices.pop();
+        continue;
+      }
+      if (finalHeadings.length > 0) {
+        finalHeadings.pop();
+        continue;
+      }
+      if (elements.length > 0) {
+        const dropped = elements.pop()!;
+        nodeElements.delete(dropped.observationIdentity ?? String(dropped.index));
+        bindings.pop();
+        continue;
+      }
+      if (omissions.length > 0) {
+        omissions.pop();
+        continue;
+      }
+      if (dynamics.length > 0) {
+        dynamics = "";
+        continue;
+      }
+      break;
+    }
+  }
+
+  input.onBindings?.(bindings);
+  return buildCaptureResult();
 }

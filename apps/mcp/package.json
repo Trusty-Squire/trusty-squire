@@ -71,6 +71,7 @@
     "test:validation": "node scripts/run-validation-tests.mjs",
     "test:slow": "node scripts/run-test-tier.mjs slow",
     "test:real-browser": "node scripts/run-test-tier.mjs real-browser",
+    "test:packed-client": "node scripts/verify-packed-client.mjs",
     "test:cov": "vitest run --coverage",
     "smoke:opencode": "node scripts/smoke-opencode.mjs",
     "dev:server": "tsx src/bin.ts server",

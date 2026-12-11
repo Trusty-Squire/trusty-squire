@@ -153,7 +153,8 @@ describe.runIf(CHROME_BINARY !== null)(
       const disabledEl = rich.elements.find((e) => e.id === "disabled-btn");
       expect(disabledEl?.disabled).toBe(true);
 
-      // Large DOM under tight byte caps MUST emit truncated: true & receipt.outputTruncated: true.
+      // Large DOM under tight byte caps MUST bound the COMPLETE serialized observation
+      // strictly within maxTotalBytes and emit truncated: true & receipt.outputTruncated: true.
       const nav = await session.navigate(`${server.origin}/large`);
       expect(nav.ok).toBe(true);
       const largeObs = await session.observe({
@@ -165,6 +166,7 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(largeObs.result?.truncated).toBe(true);
       expect(largeObs.receipt.outputTruncated).toBe(true);
       expect(largeObs.result!.elements.length).toBeLessThan(120);
+      expect(Buffer.byteLength(JSON.stringify(largeObs.result), "utf8")).toBeLessThanOrEqual(2048);
     });
 
     it("escalates mid-flow CAPTCHA challenge wall after click to needs_owner_action + session-bound page.share() + handback + fresh observe", async () => {
@@ -630,6 +632,22 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(restrictedObs.ok).toBe(true);
       expect(restrictedObs.result?.restricted).toBe(true);
       expect(restrictedObs.result?.notices).toEqual([]);
+      expect(restrictedObs.result?.headings).toEqual([]);
+      // Restricted AX strips all page-authored free text/labels so unknown secret formats cannot leak!
+      for (const el of restrictedObs.result!.elements) {
+        expect(el.value).toBeNull();
+        expect(el.visibleText).toBeNull();
+        expect(el.ariaLabel).toBeNull();
+        expect(el.labelText).toBeNull();
+      }
+      // page.evaluate is ALSO blocked while the pre-reveal fence is active!
+      const blockedEval = await session.rpc("page.evaluate", {
+        ...mainPageScope,
+        expression: "document.body.innerText",
+      });
+      capturedTranscript.push(blockedEval);
+      expect(blockedEval.ok).toBe(false);
+      expect(blockedEval.error?.code).toBe("restricted_mode_active");
 
       const keyCodeEl = restrictedObs.result!.elements.find((e) => e.id === "api-key-code");
       const copyTrapEl = restrictedObs.result!.elements.find((e) => e.id === "copy-trap-btn");
@@ -743,13 +761,22 @@ describe.runIf(CHROME_BINARY !== null)(
         res.end(`<!doctype html><html><body>
           <button id="open-a">Open Popup A</button>
           <input id="copy-src" readonly value="${COPY_EXEC_SECRET}" />
-          <button id="copy-exec-btn">Copy via execCommand</button>
+          <button id="copy-exec-btn">Copy via clipboardData.setData</button>
+          <button id="copy-select-only-btn">Copy via selection only</button>
           <button id="copy-async-btn">Copy via writeText</button>
           <script>
             document.getElementById("open-a").addEventListener("click", () => {
               window.open("/popup-a?topic=benign", "pop_a", "width=320,height=320");
             });
             document.getElementById("copy-exec-btn").addEventListener("click", () => {
+              const onCopy = (e) => {
+                e.clipboardData.setData("text/plain", ${JSON.stringify(COPY_EXEC_SECRET)});
+                e.preventDefault();
+              };
+              document.addEventListener("copy", onCopy, { once: true });
+              document.execCommand("copy");
+            });
+            document.getElementById("copy-select-only-btn").addEventListener("click", () => {
               const el = document.getElementById("copy-src");
               el.focus();
               el.select();
@@ -837,6 +864,7 @@ describe.runIf(CHROME_BINARY !== null)(
         docGen: pageA.docGen as number,
       };
       const copyExecRef = obsA.result!.elements.find((e) => e.id === "copy-exec-btn")!.ref!;
+      const copySelectOnlyRef = obsA.result!.elements.find((e) => e.id === "copy-select-only-btn")!.ref!;
       const copyAsyncRef = obsA.result!.elements.find((e) => e.id === "copy-async-btn")!.ref!;
 
       // Snapshot main-world navigator.clipboard.writeText identity BEFORE copy capture.
@@ -863,6 +891,18 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       expect(execCap.ok, JSON.stringify(execCap.error)).toBe(true);
       expect(execCap.result?.stored).toBe(true);
+
+      // Selection / activeElement.value WITHOUT an attributable clipboardData write -> capture_unavailable!
+      const selectOnlyCap = await sessionA.vaultCaptureFromPage({
+        ...scopeA,
+        expectedOrigin: server.origin,
+        elementRef: copySelectOnlyRef,
+        strategy: "copy_click",
+        name: "copy-select-only-key",
+        operationId: "op_copy_select_only_1",
+      });
+      expect(selectOnlyCap.ok).toBe(false);
+      expect(selectOnlyCap.error?.code).toBe("capture_unavailable");
 
       const asyncCap = await sessionA.vaultCaptureFromPage({
         ...scopeA,
@@ -891,11 +931,34 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(leakedGlobals.result).toEqual([]);
     });
 
-    it("rolls back mutated real-Chrome split-OTP boxes on mid-fill failure and disarms preRevealFence when navigating away", async () => {
+    it("enforces document-bound verified OTP group fill (canceled beforeinput, partial-input reaction, default broker OTP) and delayed popup lineage", async () => {
       const server = await startServer((req, res) => {
-        if (req.url === "/done") {
+        const parsed = new URL(req.url ?? "/", "http://127.0.0.1");
+        if (parsed.pathname === "/done") {
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
           res.end(`<!doctype html><html><body><h1>Done</h1></body></html>`);
+          return;
+        }
+        if (parsed.pathname === "/delayed-oauth") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body>
+            <h1>Delayed OAuth</h1>
+            <script>
+              setTimeout(() => {
+                location.href = "/oauth/callback?code=DELAYED_SECRET_999";
+              }, 120);
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (parsed.pathname === "/oauth/callback") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body><h1>Callback</h1><script>setTimeout(() => window.close(), 30);</script></body></html>`);
+          return;
+        }
+        if (parsed.pathname === "/bg-ad") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body><h1>BG Ad</h1></body></html>`);
           return;
         }
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
@@ -904,11 +967,35 @@ describe.runIf(CHROME_BINARY !== null)(
           <input id="r1" maxlength="1" value="8" style="width:32px" />
           <input id="r2" maxlength="1" style="width:32px" />
           <input id="r3" maxlength="1" style="width:32px" />
+          <button id="open-delayed-oauth" type="button">Open Delayed OAuth</button>
           <script>
-            // After real Chrome mutates #r1, flip #r2 to readonly so #r2 fails mid-ceremony!
-            document.getElementById("r1").addEventListener("input", () => {
-              document.getElementById("r2").setAttribute("readonly", "");
+            window.__otpMode = "cancel_beforeinput";
+            window.__inputEventCount = 0;
+            window.__sawPartialEmptyOnInput = false;
+            for (const i of [0, 1, 2, 3]) {
+              const el = document.getElementById("r" + i);
+              el.addEventListener("beforeinput", (e) => {
+                if (window.__otpMode === "cancel_beforeinput" && i === 2) {
+                  e.preventDefault();
+                }
+              });
+              el.addEventListener("input", () => {
+                window.__inputEventCount += 1;
+                if (i === 1 && document.getElementById("r2").value === "") {
+                  window.__sawPartialEmptyOnInput = true;
+                }
+                if (window.__otpMode === "tamper_on_input" && i === 1) {
+                  // Page handler clears box 2 on input event -> verified group fill must detect and roll back!
+                  document.getElementById("r2").value = "";
+                }
+              });
+            }
+            document.getElementById("open-delayed-oauth").addEventListener("click", () => {
+              window.open("/delayed-oauth", "delayed_oauth_win", "width=320,height=320");
             });
+            window.__spawnSameOpenerBgPopup = () => {
+              setTimeout(() => window.open("/bg-ad", "bg_ad_win", "width=200,height=200"), 0);
+            };
           </script>
         </body></html>`);
       });
@@ -958,22 +1045,123 @@ describe.runIf(CHROME_BINARY !== null)(
         ref: obs.result!.elements.find((e) => e.id === `r${i}`)!.ref!,
       }));
 
-      const otpRes = await session.vaultOtp({
+      // Case A: Page cancels beforeinput on #r2 -> MUST fail with otp_fill_rejected,
+      // emit ZERO input events, and keep ALL prefilled values ["9", "8", "", ""] untouched!
+      const canceledOtp = await session.vaultOtp({
         ...scope,
         topOrigin: server.origin,
         targets,
       });
-      expect(otpRes.ok).toBe(false);
-
-      // Verify real Chrome DOM: #r0 and #r1 were mutated and then rolled back to their previous values ("9", "8")!
-      const domValues = await session.rpc<string[]>("page.evaluate", {
+      expect(canceledOtp.ok).toBe(false);
+      expect(canceledOtp.error?.code).toBe("otp_fill_rejected");
+      const afterCancel = await session.rpc<{ values: string[]; events: number }>("page.evaluate", {
         ...scope,
-        expression: `[0,1,2,3].map((i) => document.getElementById("r" + i).value)`,
+        expression: `({ values: [0,1,2,3].map((i) => document.getElementById("r" + i).value), events: window.__inputEventCount })`,
       });
-      expect(domValues.ok).toBe(true);
-      expect(domValues.result).toEqual(["9", "8", "", ""]);
+      expect(afterCancel.result).toEqual({ values: ["9", "8", "", ""], events: 0 });
 
-      // Arm one-shot preRevealFence -> verify screenshot blocked -> navigate away -> fence disarms!
+      // Case B: Page input handler reacts by clearing #r2 -> post-event verification detects
+      // the tamper, restores ALL boxes to ["9", "8", "", ""], and rejects with otp_fill_rejected!
+      await session.rpc("page.evaluate", {
+        ...scope,
+        expression: `window.__otpMode = "tamper_on_input"; window.__inputEventCount = 0; window.__sawPartialEmptyOnInput = false;`,
+      });
+      const tamperedOtp = await session.vaultOtp({
+        ...scope,
+        topOrigin: server.origin,
+        targets,
+      });
+      expect(tamperedOtp.ok).toBe(false);
+      expect(tamperedOtp.error?.code).toBe("otp_fill_rejected");
+      const afterTamper = await session.rpc<{ values: string[]; sawPartial: boolean }>(
+        "page.evaluate",
+        {
+          ...scope,
+          expression: `({ values: [0,1,2,3].map((i) => document.getElementById("r" + i).value), sawPartial: window.__sawPartialEmptyOnInput })`,
+        },
+      );
+      expect(afterTamper.result).toEqual({ values: ["9", "8", "", ""], sawPartial: false });
+
+      // Case C: Happy path -> page never observes half-filled partial state during input events!
+      await session.rpc("page.evaluate", {
+        ...scope,
+        expression: `window.__otpMode = "ok"; window.__sawPartialEmptyOnInput = false;`,
+      });
+      const okOtp = await session.vaultOtp({
+        ...scope,
+        topOrigin: server.origin,
+        targets,
+      });
+      expect(okOtp.ok).toBe(true);
+      const afterOk = await session.rpc<{ values: string[]; sawPartial: boolean }>(
+        "page.evaluate",
+        {
+          ...scope,
+          expression: `({ values: [0,1,2,3].map((i) => document.getElementById("r" + i).value), sawPartial: window.__sawPartialEmptyOnInput })`,
+        },
+      );
+      expect(afterOk.result).toEqual({ values: ["5", "1", "9", "2"], sawPartial: false });
+
+      // Case D: Delayed OAuth callback close + same-opener background popup isolation!
+      const openDelayedRef = obs.result!.elements.find((e) => e.id === "open-delayed-oauth")!.ref!;
+      await session.rpc("page.evaluate", {
+        ...scope,
+        expression: `window.__spawnSameOpenerBgPopup()`,
+      });
+      const delayedClick = await session.click({ kind: "ref", ref: openDelayedRef }, scope);
+      expect(delayedClick.ok).toBe(true);
+      const clickActionId = delayedClick.receipt.triggeringActionId;
+      // Same-opener background popup (userGesture:false) MUST NOT be credited to this click!
+      expect((delayedClick.receipt.openedPages ?? []).some((p) => p.url.includes("/bg-ad"))).toBe(
+        false,
+      );
+      expect((delayedClick.receipt.openedPages ?? []).length).toBeGreaterThanOrEqual(1);
+      // Wait for popup to navigate to /oauth/callback?code=DELAYED_SECRET_999 and close AFTER receipt!
+      await new Promise((r) => setTimeout(r, 300));
+      const pagesAfterDelay = await session.pages();
+      expect(pagesAfterDelay.ok).toBe(true);
+      const retainedClosed = pagesAfterDelay.receipt.closedPages ?? [];
+      expect(retainedClosed.length).toBeGreaterThanOrEqual(1);
+      expect(retainedClosed.some((p) => p.triggeringActionId === clickActionId)).toBe(true);
+      expect(JSON.stringify(pagesAfterDelay)).not.toContain("DELAYED_SECRET_999");
+
+      // Case E: Default OperatorBroker (NO injected replVaultProviderFactory!) returns typed
+      // otp_unavailable instead of vault_otp_not_supported!
+      const defaultBroker = new OperatorBroker({
+        registryBaseUrl: "https://registry.trustysquire.test",
+        squirewrightHeadless: true,
+      });
+      cleanups.push(() => defaultBroker.shutdown());
+      const defaultTransport = new InProcessOperatorPrincipal(
+        { clientId: "client_default_otp", agentId: "agent-default-otp" },
+        defaultBroker,
+        makeFakeGuard("acct_def_otp"),
+      );
+      cleanups.push(() => defaultTransport.disconnect());
+      const defaultSession = await openSession({
+        url: `${server.origin}/`,
+        ephemeral: true,
+        transport: defaultTransport,
+      });
+      cleanups.push(() => defaultSession.close());
+      const defObs = await defaultSession.observe({ mode: "ax" });
+      const defPage = (await defaultSession.currentPage()).result!;
+      const defTarget = defObs.result!.elements.find((e) => e.id === "r0")!.ref!;
+      const defOtpRes = await defaultSession.vaultOtp({
+        contextId: defPage.contextId as string,
+        pageId: defPage.pageId as string,
+        docGen: defPage.docGen as number,
+        topOrigin: server.origin,
+        target: { kind: "ref", ref: defTarget },
+      });
+      expect(defOtpRes.ok).toBe(true);
+      expect(defOtpRes.result).toMatchObject({
+        injected: false,
+        status: "unavailable",
+        code: "otp_unavailable",
+      });
+
+      // Arm one-shot preRevealFence -> verify screenshot & evaluate blocked -> navigate away -> fence disarms!
       await session.observe({ ...scope, mode: "ax", preRevealFence: true });
       const blockedShot = await session.screenshot(scope);
       expect(blockedShot.ok).toBe(false);

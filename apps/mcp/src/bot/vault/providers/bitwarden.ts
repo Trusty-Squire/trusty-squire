@@ -1084,5 +1084,75 @@ export function createBitwardenVaultProvider(
       }
       return { status: "revealed", value: revealedValue };
     },
+
+    resolveOtpSecret: async (sourceId, topOrigin, resolveOptions) => {
+      const sessionToken = await ensureUnlocked(resolveOptions?.account, resolveOptions?.signal);
+      let itemId: string | null = null;
+      if (sourceId !== undefined && sourceId.trim().length > 0) {
+        const trimmed = sourceId.trim();
+        itemId = trimmed.startsWith("bw://") ? trimmed.slice("bw://".length) : trimmed;
+      } else {
+        const listRes = await runBw(["list", "items"], {
+          account: resolveOptions?.account,
+          sessionToken,
+          signal: resolveOptions?.signal,
+        });
+        if (listRes.exitCode !== 0 || listRes.stdout.trim().length === 0) {
+          return {
+            status: "unavailable" as const,
+            reason: "Unable to list Bitwarden items for OTP resolution",
+          };
+        }
+        let items: BwItemRecord[];
+        try {
+          const parsed = JSON.parse(listRes.stdout.trim()) as unknown;
+          if (!Array.isArray(parsed)) {
+            return { status: "unavailable" as const, reason: "Unexpected Bitwarden list output" };
+          }
+          items = parsed as BwItemRecord[];
+        } catch {
+          return { status: "unavailable" as const, reason: "Malformed Bitwarden list JSON" };
+        }
+        let host = topOrigin.toLowerCase();
+        try {
+          host = new URL(topOrigin).hostname.toLowerCase();
+        } catch {
+          // keep raw origin string
+        }
+        const matches = items.filter((it) => {
+          const uris = (it.login?.uris ?? []).map((u) => (u.uri ?? "").toLowerCase());
+          const name = (it.name ?? "").toLowerCase();
+          return (
+            uris.some((u) => u.includes(host)) ||
+            (host.length > 0 && name.length > 0 && (name.includes(host) || host.includes(name)))
+          );
+        });
+        if (matches.length === 0) {
+          return { status: "unavailable" as const, reason: `No Bitwarden item matches ${topOrigin}` };
+        }
+        if (matches.length > 1) {
+          return {
+            status: "ambiguous" as const,
+            candidateCount: matches.length,
+            reason: `Multiple Bitwarden items (${matches.length}) match ${topOrigin}; specify sourceId`,
+          };
+        }
+        itemId = matches[0]!.id;
+      }
+      const otpRes = await runBw(["get", "totp", assertSafeCliArg("itemId", itemId)], {
+        account: resolveOptions?.account,
+        sessionToken,
+        signal: resolveOptions?.signal,
+      });
+      const code = otpRes.stdout.trim();
+      if (otpRes.exitCode !== 0 || code.length === 0) {
+        return {
+          status: "unavailable" as const,
+          reason: "Bitwarden item does not have a TOTP configured",
+        };
+      }
+      options.ceremonyGate?.registerSecretMarker(code);
+      return { status: "available" as const, code };
+    },
   };
 }

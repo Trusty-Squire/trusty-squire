@@ -1014,7 +1014,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       "req_arm_fence",
     );
 
-    // Owner's rule: preRevealFence does NOT block page.evaluate or page.frame.evaluate!
+    // Restricted fence MUST block page.evaluate and page.frame.evaluate (preventing DOM
+    // secret exfiltration before capture), and strip unknown-format labels/headings in AX!
     const evalUnderFence = await broker.rpc(
       principal,
       {
@@ -1025,7 +1026,43 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       },
       "req_eval_under_fence",
     );
-    expect(evalUnderFence.ok).toBe(true);
+    expect(evalUnderFence.ok).toBe(false);
+    expect(evalUnderFence.error?.code).toBe("restricted_mode_active");
+
+    const frameEvalUnderFence = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "page.frame.evaluate",
+        params: { frame: { frameId: "frame_main" }, expression: "1 + 1" },
+      },
+      "req_frame_eval_under_fence",
+    );
+    expect(frameEvalUnderFence.ok).toBe(false);
+    expect(frameEvalUnderFence.error?.code).toBe("restricted_mode_active");
+
+    // Raw selector targets on vault.captureFromPage MUST be rejected (opaque node ref required)!
+    const selectorCaptureRejected = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          target: { kind: "selector", selector: "#api-key-box" },
+          name: "selector-rejected",
+          operationId: "op_selector_rejected",
+        },
+      },
+      "req_selector_rejected",
+    );
+    expect(selectorCaptureRejected.ok).toBe(false);
+    expect(selectorCaptureRejected.error?.code).toBe("invalid_arguments");
 
     const pendingWireRes = await broker.rpc(
       principal,
@@ -1593,5 +1630,221 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     );
     expect(bigOtp.ok).toBe(true);
     expect(bigOtp.result).toMatchObject({ injected: true, length: 20, targetsFilled: 20 });
+
+    // 6. Atomic capture reservation: concurrent captures on same name, parameter mismatch replay,
+    //    cross-destination isolation, and locked ambiguous writes!
+    const journalPath = join(mkdtempSync(join(tmpdir(), "squire-m6a-res-")), "wal.sqlite");
+    const resJournal = new CeremonyJournal(journalPath);
+    cleanups.push(async () => resJournal.close());
+    const sharedBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.trustysquire.test",
+      ceremonyJournal: resJournal,
+    });
+    cleanups.push(() => sharedBroker.shutdown());
+
+    let releaseFirstStore!: () => void;
+    const firstStoreEntered = new Promise<void>((r) => {
+      // resolved below
+      void r;
+    });
+    let markFirstStoreEntered!: () => void;
+    const firstStoreStarted = new Promise<void>((r) => {
+      markFirstStoreEntered = r;
+    });
+    const firstStoreGate = new Promise<void>((r) => {
+      releaseFirstStore = r;
+    });
+    void firstStoreEntered;
+
+    let sinkAStoreCalls = 0;
+    const sinkASession = await sharedBroker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "sink-a" },
+      callerCaptureSink: {
+        store: async () => {
+          sinkAStoreCalls += 1;
+          if (sinkAStoreCalls === 1) {
+            markFirstStoreEntered();
+            await firstStoreGate;
+          }
+          return { entryId: `sink_a_${sinkAStoreCalls}`, stored: true, created: true };
+        },
+        reconcile: async () => null,
+      },
+    });
+    const sinkASession2 = await sharedBroker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "sink-a" },
+      callerCaptureSink: {
+        store: async () => ({ entryId: "sink_a_other", stored: true, created: true }),
+        reconcile: async () => null,
+      },
+    });
+    let sinkBStoreCalls = 0;
+    const sinkBSession = await sharedBroker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "sink-b" },
+      callerCaptureSink: {
+        store: async () => {
+          sinkBStoreCalls += 1;
+          return { entryId: `sink_b_${sinkBStoreCalls}`, stored: true, created: true };
+        },
+        reconcile: async () => null,
+      },
+    });
+
+    // Launch two concurrent captures with the SAME name on sink-a (different operationIds)!
+    const concurrentFirst = sharedBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: sinkASession,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "raced-key",
+          operationId: "op_race_1",
+        },
+      },
+      "req_race_1",
+    );
+    await firstStoreStarted;
+    const concurrentSecond = await sharedBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: sinkASession2,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "raced-key",
+          operationId: "op_race_2",
+        },
+      },
+      "req_race_2",
+    );
+    expect(concurrentSecond.ok).toBe(false);
+    expect(concurrentSecond.error?.code).toBe("credential_already_exists");
+    releaseFirstStore();
+    const firstDone = await concurrentFirst;
+    expect(firstDone.ok).toBe(true);
+    expect(firstDone.result).toMatchObject({ stored: true, entryId: "sink_a_1" });
+
+    // Replaying op_race_1 with mismatched capture parameters (different name) MUST be rejected!
+    const mismatchReplay = await sharedBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: sinkASession,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "different-key-name",
+          operationId: "op_race_1",
+        },
+      },
+      "req_mismatch_replay",
+    );
+    expect(mismatchReplay.ok).toBe(false);
+    expect(mismatchReplay.error?.code).toBe("operation_parameter_mismatch");
+
+    // Replaying op_race_1 against a DIFFERENT bound destination (sink-b) MUST NOT return sink-a's receipt!
+    const crossDestReplay = await sharedBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: sinkBSession,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "raced-key",
+          operationId: "op_race_1",
+        },
+      },
+      "req_cross_dest_replay",
+    );
+    expect(crossDestReplay.ok).toBe(true);
+    expect(crossDestReplay.result).toMatchObject({ stored: true, entryId: "sink_b_1", reconciled: false });
+    expect(sinkBStoreCalls).toBe(1);
+
+    // 7. Shipped vault adapters (Squire, 1Password, Bitwarden) resolve OTP via default router
+    //    with typed available/unavailable/expired/ambiguous outcomes (NEVER vault_otp_not_supported)!
+    const squireDefaultOtp = createSquireVaultProvider(() => null, {
+      getAccountId: () => "acct_otp",
+    });
+    const opOtpProvider = createOnePasswordVaultProvider({
+      runner: async (_bin, opts) => {
+        if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+        if (opts.args[0] === "item" && opts.args[1] === "list") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { id: "op_totp_1", title: "Service OTP", urls: [{ href: "https://otp.example/login" }] },
+            ]),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "item" && opts.args[1] === "get" && opts.args.includes("--otp")) {
+          return { exitCode: 0, stdout: "654321\n", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const bwOtpProvider = createBitwardenVaultProvider({
+      runner: async (_bin, opts) => {
+        if (opts.args[0] === "status") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ status: "unlocked", userEmail: "u@bw.test" }),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "list" && opts.args[1] === "items") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { id: "bw_totp_1", name: "Service OTP", login: { uris: [{ uri: "https://otp.example" }] } },
+            ]),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "get" && opts.args[1] === "totp") {
+          return { exitCode: 0, stdout: "987654\n", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const defaultOtpRouter = new VaultProviderRouter({
+      providers: { squire: squireDefaultOtp, "1password": opOtpProvider, bitwarden: bwOtpProvider },
+    });
+    expect(await defaultOtpRouter.resolveOtpSecret(undefined, "https://otp.example")).toMatchObject({
+      status: "unavailable",
+    });
+    expect(
+      await defaultOtpRouter.resolveOtpSecret(undefined, "https://otp.example", {
+        provider: "1password",
+      }),
+    ).toEqual({ status: "available", code: "654321" });
+    expect(
+      await defaultOtpRouter.resolveOtpSecret(undefined, "https://otp.example", {
+        provider: "bitwarden",
+      }),
+    ).toEqual({ status: "available", code: "987654" });
   });
 });

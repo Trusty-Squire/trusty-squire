@@ -19,8 +19,17 @@ export interface CaptureOperationRecord {
   destination: string;
   fieldNames: string[];
   origin: string;
+  paramsFingerprint?: string;
   updatedAt: number;
 }
+
+export type ReserveCaptureOperationResult =
+  | { readonly outcome: "reserved"; readonly record: CaptureOperationRecord }
+  | { readonly outcome: "committed"; readonly record: CaptureOperationRecord }
+  | { readonly outcome: "in_flight"; readonly record: CaptureOperationRecord }
+  | { readonly outcome: "ambiguous"; readonly record: CaptureOperationRecord }
+  | { readonly outcome: "parameter_mismatch"; readonly record: CaptureOperationRecord }
+  | { readonly outcome: "name_collision"; readonly existingOperationId: string };
 
 export type CeremonyApprovalStatus =
   | "pending"
@@ -321,12 +330,27 @@ export class CeremonyJournal {
         destination TEXT NOT NULL,
         field_names_json TEXT NOT NULL,
         origin TEXT NOT NULL,
+        params_fingerprint TEXT NOT NULL DEFAULT '',
         updated_at INTEGER NOT NULL
       );
 
       CREATE INDEX IF NOT EXISTS idx_capture_operations_name_scope
         ON capture_operations(name_scope_key, status);
+
+      CREATE UNIQUE INDEX IF NOT EXISTS idx_capture_operations_unique_name_active
+        ON capture_operations(name_scope_key)
+        WHERE status IN ('committed', 'in_flight', 'ambiguous');
     `);
+
+    const capCols = this.db.prepare(`PRAGMA table_info(capture_operations)`).all() as Array<{
+      name: string;
+    }>;
+    const capNames = new Set(capCols.map((c) => c.name));
+    if (!capNames.has("params_fingerprint")) {
+      this.db.exec(
+        `ALTER TABLE capture_operations ADD COLUMN params_fingerprint TEXT NOT NULL DEFAULT ''`,
+      );
+    }
 
     const cols = this.db.prepare(`PRAGMA table_info(ceremony_approvals)`).all() as Array<{
       name: string;
@@ -390,6 +414,13 @@ export class CeremonyJournal {
           now,
         );
       }
+      this.db
+        .prepare(
+          `UPDATE capture_operations
+           SET status = 'ambiguous', updated_at = ?
+           WHERE status = 'in_flight'`,
+        )
+        .run(now);
       this.db
         .prepare(
           `UPDATE capture_operations
@@ -1021,6 +1052,136 @@ export class CeremonyJournal {
     }));
   }
 
+  private rowToCaptureRecord(row: {
+    op_scope_key: string;
+    operation_id: string;
+    name_scope_key: string;
+    status: CaptureOperationStatus;
+    entry_id: string | null;
+    destination: string;
+    field_names_json: string;
+    origin: string;
+    params_fingerprint?: string;
+    updated_at: number;
+  }): CaptureOperationRecord {
+    return {
+      opScopeKey: row.op_scope_key,
+      operationId: row.operation_id,
+      nameScopeKey: row.name_scope_key,
+      status: row.status,
+      entryId: row.entry_id,
+      destination: row.destination,
+      fieldNames: JSON.parse(row.field_names_json) as string[],
+      origin: row.origin,
+      ...(row.params_fingerprint !== undefined && row.params_fingerprint.length > 0
+        ? { paramsFingerprint: row.params_fingerprint }
+        : {}),
+      updatedAt: row.updated_at,
+    };
+  }
+
+  /**
+   * Atomically reserve BOTH `(opScopeKey, nameScopeKey)` under a SQLite IMMEDIATE
+   * transaction so concurrent captures racing on the same destination+name cannot
+   * both proceed, replays with mismatched capture parameters are rejected, and
+   * ambiguous writes keep the name locked until explicitly reconciled.
+   */
+  reserveCaptureOperation(input: {
+    opScopeKey: string;
+    operationId: string;
+    nameScopeKey: string;
+    destination: string;
+    fieldNames: string[];
+    origin: string;
+    paramsFingerprint: string;
+  }): ReserveCaptureOperationResult {
+    const now = Date.now();
+    const tx = this.db.transaction((): ReserveCaptureOperationResult => {
+      const existingOp = this.db
+        .prepare(`SELECT * FROM capture_operations WHERE op_scope_key = ?`)
+        .get(input.opScopeKey) as
+        | {
+            op_scope_key: string;
+            operation_id: string;
+            name_scope_key: string;
+            status: CaptureOperationStatus;
+            entry_id: string | null;
+            destination: string;
+            field_names_json: string;
+            origin: string;
+            params_fingerprint: string;
+            updated_at: number;
+          }
+        | undefined;
+      if (existingOp !== undefined) {
+        const rec = this.rowToCaptureRecord(existingOp);
+        const fingerprintMatches =
+          existingOp.params_fingerprint.length === 0 ||
+          existingOp.params_fingerprint === input.paramsFingerprint;
+        if (
+          !fingerprintMatches ||
+          existingOp.name_scope_key !== input.nameScopeKey ||
+          existingOp.destination !== input.destination ||
+          existingOp.origin !== input.origin
+        ) {
+          return { outcome: "parameter_mismatch", record: rec };
+        }
+        if (existingOp.status === "committed") {
+          return { outcome: "committed", record: rec };
+        }
+        if (existingOp.status === "ambiguous") {
+          return { outcome: "ambiguous", record: rec };
+        }
+        return { outcome: "in_flight", record: rec };
+      }
+
+      const existingName = this.db
+        .prepare(
+          `SELECT operation_id FROM capture_operations
+           WHERE name_scope_key = ? AND status IN ('committed', 'in_flight', 'ambiguous')
+           LIMIT 1`,
+        )
+        .get(input.nameScopeKey) as { operation_id: string } | undefined;
+      if (existingName !== undefined) {
+        return { outcome: "name_collision", existingOperationId: existingName.operation_id };
+      }
+
+      this.db
+        .prepare(
+          `INSERT INTO capture_operations (
+             op_scope_key, operation_id, name_scope_key, status,
+             entry_id, destination, field_names_json, origin, params_fingerprint, updated_at
+           ) VALUES (?, ?, ?, 'in_flight', NULL, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          input.opScopeKey,
+          input.operationId,
+          input.nameScopeKey,
+          input.destination,
+          JSON.stringify(input.fieldNames),
+          input.origin,
+          input.paramsFingerprint,
+          now,
+        );
+      return {
+        outcome: "reserved",
+        record: {
+          opScopeKey: input.opScopeKey,
+          operationId: input.operationId,
+          nameScopeKey: input.nameScopeKey,
+          status: "in_flight",
+          entryId: null,
+          destination: input.destination,
+          fieldNames: [...input.fieldNames],
+          origin: input.origin,
+          paramsFingerprint: input.paramsFingerprint,
+          updatedAt: now,
+        },
+      };
+    });
+    return tx.immediate();
+  }
+
   getCaptureOperation(opScopeKey: string): CaptureOperationRecord | null {
     const row = this.db
       .prepare(`SELECT * FROM capture_operations WHERE op_scope_key = ?`)
@@ -1034,21 +1195,11 @@ export class CeremonyJournal {
           destination: string;
           field_names_json: string;
           origin: string;
+          params_fingerprint?: string;
           updated_at: number;
         }
       | undefined;
-    if (row === undefined) return null;
-    return {
-      opScopeKey: row.op_scope_key,
-      operationId: row.operation_id,
-      nameScopeKey: row.name_scope_key,
-      status: row.status,
-      entryId: row.entry_id,
-      destination: row.destination,
-      fieldNames: JSON.parse(row.field_names_json) as string[],
-      origin: row.origin,
-      updatedAt: row.updated_at,
-    };
+    return row === undefined ? null : this.rowToCaptureRecord(row);
   }
 
   findCaptureByNameScope(nameScopeKey: string): CaptureOperationRecord | null {
@@ -1069,21 +1220,11 @@ export class CeremonyJournal {
           destination: string;
           field_names_json: string;
           origin: string;
+          params_fingerprint?: string;
           updated_at: number;
         }
       | undefined;
-    if (row === undefined) return null;
-    return {
-      opScopeKey: row.op_scope_key,
-      operationId: row.operation_id,
-      nameScopeKey: row.name_scope_key,
-      status: row.status,
-      entryId: row.entry_id,
-      destination: row.destination,
-      fieldNames: JSON.parse(row.field_names_json) as string[],
-      origin: row.origin,
-      updatedAt: row.updated_at,
-    };
+    return row === undefined ? null : this.rowToCaptureRecord(row);
   }
 
   upsertCaptureOperation(record: Omit<CaptureOperationRecord, "updatedAt">): void {
@@ -1092,14 +1233,18 @@ export class CeremonyJournal {
       .prepare(
         `INSERT INTO capture_operations (
            op_scope_key, operation_id, name_scope_key, status,
-           entry_id, destination, field_names_json, origin, updated_at
-         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+           entry_id, destination, field_names_json, origin, params_fingerprint, updated_at
+         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT(op_scope_key) DO UPDATE SET
            status = excluded.status,
            entry_id = excluded.entry_id,
            destination = excluded.destination,
            field_names_json = excluded.field_names_json,
            origin = excluded.origin,
+           params_fingerprint = CASE
+             WHEN excluded.params_fingerprint <> '' THEN excluded.params_fingerprint
+             ELSE capture_operations.params_fingerprint
+           END,
            updated_at = excluded.updated_at`,
       )
       .run(
@@ -1111,6 +1256,7 @@ export class CeremonyJournal {
         record.destination,
         JSON.stringify(record.fieldNames),
         record.origin,
+        record.paramsFingerprint ?? "",
         now,
       );
   }

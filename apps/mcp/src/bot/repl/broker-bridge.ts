@@ -591,14 +591,46 @@ function assertNoCaptureDestinationOverride(
   }
 }
 
+const RESTRICTED_STRUCTURAL_ID_PATTERN = /^[a-zA-Z][a-zA-Z0-9_.:-]{0,63}$/;
 const RESTRICTED_HIGH_ENTROPY_PATTERN =
   /(?:\b(?:sk|pk|rk|ak|pat|tok|key|sec|ghp|gho|ghu|ghs|xox[baprs]|AKIA|AIza)[A-Za-z0-9_-]{8,}\b|[A-Za-z0-9_-]{24,})/g;
+const SAFE_RESTRICTED_NODE_ATTRS = new Set([
+  "id",
+  "role",
+  "type",
+  "name",
+  "aria-invalid",
+  "aria-required",
+  "aria-disabled",
+  "data-testid",
+  "data-test",
+  "data-cy",
+  "data-qa",
+  "disabled",
+  "required",
+  "readonly",
+  "autocomplete",
+]);
+const SAFE_RESTRICTED_AX_PROPS = new Set([
+  "disabled",
+  "required",
+  "invalid",
+  "checked",
+  "expanded",
+  "selected",
+  "readonly",
+  "focused",
+  "focusable",
+  "level",
+]);
 
-function sanitizeRestrictedMeta(raw: string | null | undefined): string | null {
+function allowlistRestrictedStructuralValue(raw: string | null | undefined): string | null {
   if (raw === null || raw === undefined) return null;
   const trimmed = raw.trim();
-  if (trimmed.length === 0) return null;
-  return trimmed.replace(RESTRICTED_HIGH_ENTROPY_PATTERN, "[redacted]");
+  if (trimmed.length === 0 || !RESTRICTED_STRUCTURAL_ID_PATTERN.test(trimmed)) return null;
+  RESTRICTED_HIGH_ENTROPY_PATTERN.lastIndex = 0;
+  if (RESTRICTED_HIGH_ENTROPY_PATTERN.test(trimmed)) return null;
+  return trimmed;
 }
 
 function stripRestrictedCapture(capture: PageCapture): PageCapture {
@@ -607,48 +639,52 @@ function stripRestrictedCapture(capture: PageCapture): PageCapture {
     value: "",
     attributes: Object.fromEntries(
       Object.entries(node.attributes)
-        .filter(
-          ([k]) =>
-            ![
-              "value",
-              "data-value",
-              "data-secret",
-              "data-key",
-              "data-token",
-              "data-api-key",
-              "data-clipboard-text",
-              "data-copy",
-              "data-copy-value",
-            ].includes(k.toLowerCase()),
-        )
-        .map(([k, v]) => [k, sanitizeRestrictedMeta(v) ?? ""]),
+        .filter(([k]) => SAFE_RESTRICTED_NODE_ATTRS.has(k.toLowerCase()))
+        .map(([k, v]) => [k, allowlistRestrictedStructuralValue(v) ?? ""] as const)
+        .filter(([, v]) => v.length > 0),
     ),
-    axProperties: node.axProperties.filter(
-      (p) => !["value", "valuetext", "description", "errormessage"].includes(p.name),
-    ),
+    axProperties: node.axProperties
+      .filter((p) => SAFE_RESTRICTED_AX_PROPS.has(p.name))
+      .map((p) => ({
+        name: p.name,
+        value:
+          typeof p.value === "string"
+            ? (allowlistRestrictedStructuralValue(p.value) ?? "")
+            : p.value,
+      })),
     children: node.children.map(stripNode),
     contentDocument: node.contentDocument !== null ? stripNode(node.contentDocument) : null,
   });
   const elements = capture.elements.map((el) => {
-    const tag = el.tag.toLowerCase();
-    const role = (el.role ?? "").toLowerCase();
-    const isButtonOrLink =
-      tag === "button" || tag === "a" || role === "button" || role === "link";
+    const safeId = allowlistRestrictedStructuralValue(el.id);
+    const safeName = allowlistRestrictedStructuralValue(el.name);
+    const safeTestId = allowlistRestrictedStructuralValue(el.testId);
+    const safeTag = allowlistRestrictedStructuralValue(el.tag) ?? "element";
+    const safeSelector =
+      safeId !== null
+        ? `#${safeId}`
+        : safeName !== null
+          ? `${safeTag}[name="${safeName}"]`
+          : safeTestId !== null
+            ? `${safeTag}[data-testid="${safeTestId}"]`
+            : safeTag;
     return {
       ...el,
       value: null,
-      id: sanitizeRestrictedMeta(el.id),
-      name: sanitizeRestrictedMeta(el.name),
-      testId: sanitizeRestrictedMeta(el.testId),
-      ariaLabel: sanitizeRestrictedMeta(el.ariaLabel),
-      labelText: sanitizeRestrictedMeta(el.labelText),
-      placeholder: sanitizeRestrictedMeta(el.placeholder),
-      title: sanitizeRestrictedMeta(el.title),
-      href:
-        typeof el.href === "string"
-          ? sanitizeRestrictedMeta(scrubPlannerVisibleUrl(el.href, true))
-          : null,
-      visibleText: isButtonOrLink ? sanitizeRestrictedMeta(el.visibleText) : null,
+      id: safeId,
+      name: safeName,
+      testId: safeTestId,
+      autocomplete: allowlistRestrictedStructuralValue(el.autocomplete),
+      role: allowlistRestrictedStructuralValue(el.role),
+      type: allowlistRestrictedStructuralValue(el.type),
+      inputType: allowlistRestrictedStructuralValue(el.inputType),
+      selector: safeSelector,
+      ariaLabel: null,
+      labelText: null,
+      placeholder: null,
+      title: null,
+      href: null,
+      visibleText: null,
       selectOptions: null,
       selectedOptionText: null,
       ...(typeof el.frameUrl === "string"
@@ -662,17 +698,13 @@ function stripRestrictedCapture(capture: PageCapture): PageCapture {
       ? { ...o, url: scrubPlannerVisibleUrl(o.url, true) }
       : o,
   );
-  const headings =
-    capture.headings !== undefined
-      ? capture.headings.map((h) => ({ ...h, text: sanitizeRestrictedMeta(h.text) ?? "" }))
-      : undefined;
   return {
     ...capture,
     root: stripNode(capture.root),
     elements,
     nodeElements,
     omissions,
-    ...(headings !== undefined ? { headings } : {}),
+    ...(capture.headings !== undefined ? { headings: [] } : {}),
     notices: [],
     restricted: true,
   };
@@ -1100,6 +1132,7 @@ export class ReplBrokerBridge {
       readonly fieldNames: readonly string[];
       readonly origin: string;
       readonly name: string;
+      readonly paramsFingerprint: string;
       readonly fenceEpoch: number | null;
     }
   >();
@@ -1120,12 +1153,15 @@ export class ReplBrokerBridge {
         readonly destination: string;
         readonly fieldNames: readonly string[];
         readonly origin: string;
+        readonly paramsFingerprint: string;
         readonly fenceEpoch: number | null;
       }
     | {
-        readonly status: "ambiguous";
+        readonly status: "in_flight" | "ambiguous";
         readonly name: string;
         readonly origin: string;
+        readonly destination: string;
+        readonly paramsFingerprint: string;
         readonly fenceEpoch: number | null;
       }
   >();
@@ -1643,6 +1679,33 @@ export class ReplBrokerBridge {
       status: BrokerCallReceipt["status"],
       extra?: { code?: string; message?: string; reason?: string; shareUrl?: string },
     ): BrokerCallReceipt => {
+      if (typeof this.driver.drainLineageEvents === "function") {
+        const drained = this.driver.drainLineageEvents();
+        if (drained.openedPages.length > 0) {
+          const existing = receiptOpenedPages ?? [];
+          const seenIds = new Set(existing.map((e) => e.pageId));
+          const merged = [...existing];
+          for (const entry of drained.openedPages) {
+            if (!seenIds.has(entry.pageId)) {
+              seenIds.add(entry.pageId);
+              merged.push(scrubLineageEntry(entry));
+            }
+          }
+          receiptOpenedPages = merged;
+        }
+        if (drained.closedPages.length > 0) {
+          const existing = receiptClosedPages ?? [];
+          const seenIds = new Set(existing.map((e) => e.pageId));
+          const merged = [...existing];
+          for (const entry of drained.closedPages) {
+            if (!seenIds.has(entry.pageId)) {
+              seenIds.add(entry.pageId);
+              merged.push(scrubLineageEntry(entry));
+            }
+          }
+          receiptClosedPages = merged;
+        }
+      }
       const scrubbedCode =
         extra?.code !== undefined ? this.authority.ceremonyGate.scrubValue(extra.code) : undefined;
       const scrubbedMessage =
@@ -2476,6 +2539,9 @@ export class ReplBrokerBridge {
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
+              if (this.restrictedFenceActive) {
+                return frames.map((f) => ({ ...f, frameUrl: f.frameOrigin }));
+              }
               return frames;
             },
             { serialize: false, signal: callSignal },
@@ -2485,12 +2551,24 @@ export class ReplBrokerBridge {
 
         case "page.evaluate": {
           const parsed = evaluateSchema.parse(rawParams);
+          if (this.restrictedFenceActive) {
+            throw new BrokerRefusal(
+              "restricted_mode_active",
+              "Page evaluation is suppressed while restricted observe mode is active",
+            );
+          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.assertNotFenced(signal);
+              if (this.restrictedFenceActive) {
+                throw new BrokerRefusal(
+                  "restricted_mode_active",
+                  "Page evaluation is suppressed while restricted observe mode is active",
+                );
+              }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
@@ -2501,6 +2579,12 @@ export class ReplBrokerBridge {
                 signal,
               );
               this.assertNotFenced(signal);
+              if (this.restrictedFenceActive) {
+                throw new BrokerRefusal(
+                  "restricted_mode_active",
+                  "Page evaluation is suppressed while restricted observe mode is active",
+                );
+              }
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
@@ -2513,12 +2597,24 @@ export class ReplBrokerBridge {
 
         case "page.frame.evaluate": {
           const parsed = frameEvaluateSchema.parse(rawParams);
+          if (this.restrictedFenceActive) {
+            throw new BrokerRefusal(
+              "restricted_mode_active",
+              "Frame evaluation is suppressed while restricted observe mode is active",
+            );
+          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.assertNotFenced(signal);
+              if (this.restrictedFenceActive) {
+                throw new BrokerRefusal(
+                  "restricted_mode_active",
+                  "Frame evaluation is suppressed while restricted observe mode is active",
+                );
+              }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
@@ -3141,7 +3237,40 @@ export class ReplBrokerBridge {
                 }
                 this.authority.ceremonyGate.registerSecretMarker(code);
 
-                if (validatedTargets.length === 1) {
+                if (typeof this.driver.fillOtpGroup === "function") {
+                  const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                  this.assertNotFenced(callSignal);
+                  const values = validatedTargets.length === 1 ? [code] : [...code];
+                  if (values.length !== validatedTargets.length) {
+                    throw new BrokerRefusal(
+                      "otp_length_mismatch",
+                      `OTP length (${values.length}) does not match split-box target count (${validatedTargets.length})`,
+                    );
+                  }
+                  const pinnedTargets: OpaqueDriverTarget[] = [];
+                  for (let i = 0; i < validatedTargets.length; i += 1) {
+                    const target = validatedTargets[i]!;
+                    if (
+                      target.kind === "ref" &&
+                      typeof this.driver.resolveTargetRefInfo === "function"
+                    ) {
+                      const info = await this.driver.resolveTargetRefInfo(handle, target.ref);
+                      if (info === null || info.stale === true) {
+                        throw new BrokerRefusal(
+                          "target_stale",
+                          `OTP target ${validatedTargets.length === 1 ? "target" : `targets[${i}]`} is stale or detached`,
+                        );
+                      }
+                    }
+                    pinnedTargets.push(pinTargetToLiveFrame(target, liveFrame, recipient));
+                  }
+                  await this.driver.fillOtpGroup(
+                    handle,
+                    pinnedTargets,
+                    values,
+                    recipient.recipientFrameOrigin,
+                  );
+                } else if (validatedTargets.length === 1) {
                   const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
                   this.assertNotFenced(callSignal);
                   const pinnedOtpTarget = pinTargetToLiveFrame(
@@ -3783,6 +3912,7 @@ export class ReplBrokerBridge {
                 destination: pending.destination,
                 fieldNames: pending.fieldNames,
                 origin: pending.origin,
+                paramsFingerprint: pending.paramsFingerprint,
                 fenceEpoch: pending.fenceEpoch,
               });
               this.captureCreateOnlyNames.set(pending.nameScopeKey, confirm.confirmOperationId);
@@ -3795,6 +3925,7 @@ export class ReplBrokerBridge {
                 destination: pending.destination,
                 fieldNames: [...pending.fieldNames],
                 origin: pending.origin,
+                paramsFingerprint: pending.paramsFingerprint,
               });
               this.confirmedWireCaptures.set(confirm.confirmOperationId, {
                 confirmToken: confirm.confirmToken,
@@ -3817,8 +3948,11 @@ export class ReplBrokerBridge {
                   status: "ambiguous",
                   name: pending.name,
                   origin: pending.origin,
+                  destination: pending.destination,
+                  paramsFingerprint: pending.paramsFingerprint,
                   fenceEpoch: pending.fenceEpoch,
                 });
+                this.captureCreateOnlyNames.set(pending.nameScopeKey, confirm.confirmOperationId);
                 this.journal?.upsertCaptureOperation({
                   opScopeKey: pending.opScopeKey,
                   operationId: confirm.confirmOperationId,
@@ -3828,10 +3962,15 @@ export class ReplBrokerBridge {
                   destination: pending.destination,
                   fieldNames: [...pending.fieldNames],
                   origin: pending.origin,
+                  paramsFingerprint: pending.paramsFingerprint,
                 });
                 // Keep confirmToken valid for a later reconciled `stored: true` confirmation!
                 this.pendingWireCaptures.set(confirm.confirmOperationId, pending);
               } else {
+                this.captureOperations.delete(pending.opScopeKey);
+                if (this.captureCreateOnlyNames.get(pending.nameScopeKey) === confirm.confirmOperationId) {
+                  this.captureCreateOnlyNames.delete(pending.nameScopeKey);
+                }
                 this.journal?.deleteCaptureOperation(pending.opScopeKey);
                 this.confirmedWireCaptures.set(confirm.confirmOperationId, {
                   confirmToken: confirm.confirmToken,
@@ -3859,6 +3998,16 @@ export class ReplBrokerBridge {
             receiptPageId = handle.pageId;
             receiptDocGen = handle.docGen;
 
+            // Sample fence epoch BEFORE reading or entering the ceremony, and bind release
+            // strictly to the exact document `{ pageId, docGen }` that armed the current fence.
+            const captureFenceEpoch =
+              this.preRevealFenceActive &&
+              this.preRevealFenceDoc !== null &&
+              this.preRevealFenceDoc.pageId === handle.pageId &&
+              this.preRevealFenceDoc.docGen === handle.docGen
+                ? this.preRevealFenceEpoch
+                : null;
+
             if (pageInfo.origin !== parsed.expectedOrigin) {
               throw new BrokerRefusal(
                 "binding_mismatch",
@@ -3880,6 +4029,15 @@ export class ReplBrokerBridge {
                 ? normalizeTarget(parsed.target)
                 : { kind: "ref", ref: asOpaqueTargetRef(parsed.elementRef!) };
 
+            // Require document-bound opaque node refs (never raw CSS/text/role selectors)
+            // so a same-document element replacement cannot silently redirect capture.
+            if (rawTarget.kind !== "ref") {
+              throw new BrokerRefusal(
+                "invalid_arguments",
+                "vault.captureFromPage requires a document-bound opaque element ref (not a raw selector)",
+              );
+            }
+
             const validatedTarget = await validateAndUnwrapTarget(
               this.driver,
               handle,
@@ -3892,85 +4050,77 @@ export class ReplBrokerBridge {
             const dest = this.captureDestination;
             const destinationLabel =
               dest.kind === "vault" ? `vault:${dest.provider}` : "caller_sink";
+            const destinationIdentity =
+              dest.kind === "vault"
+                ? `vault:${dest.provider}:${dest.account ?? ""}`
+                : `caller_sink:${dest.sinkId ?? ""}`;
             const accountKey = this.currentAccountId() ?? "";
-            const opScopeKey = `${this.principal.agentId}:${accountKey}:${parsed.operationId}`;
-            const nameScopeKey = `${destinationLabel}:${accountKey}:${parsed.expectedOrigin}:${parsed.kind}:${parsed.name}`;
+            const opScopeKey = `${this.principal.agentId}:${accountKey}:${destinationIdentity}:${parsed.operationId}`;
+            const nameScopeKey = `${destinationIdentity}:${accountKey}:${parsed.expectedOrigin}:${parsed.kind}:${parsed.name}`;
+            const paramsFingerprint = JSON.stringify({
+              destination: destinationIdentity,
+              origin: parsed.expectedOrigin,
+              kind: parsed.kind,
+              name: parsed.name,
+              fieldName: parsed.fieldName,
+            });
 
-            // 1. Idempotent `operationId` reconciliation BEFORE reading/minting or writing again.
+            const releaseInFlightReservation = (): void => {
+              const cur = this.captureOperations.get(opScopeKey);
+              if (cur?.status === "in_flight") {
+                this.captureOperations.delete(opScopeKey);
+                if (this.captureCreateOnlyNames.get(nameScopeKey) === parsed.operationId) {
+                  this.captureCreateOnlyNames.delete(nameScopeKey);
+                }
+              }
+              const durableCur = this.journal?.getCaptureOperation(opScopeKey);
+              if (durableCur?.status === "in_flight") {
+                this.journal?.deleteCaptureOperation(opScopeKey);
+              }
+            };
+
+            // 1. Atomic reservation of `(opScopeKey, nameScopeKey)` under `(account, destination)`.
+            //    Enforces unique create-only name locks across concurrent captures, rejects
+            //    replays with mismatched capture parameters, and keeps ambiguous writes locked
+            //    until reconciled.
             const cachedOp = this.captureOperations.get(opScopeKey);
-            if (cachedOp?.status === "committed") {
-              // Only disarm if the current fence still belongs to the exact reveal this cached capture owned.
-              captureCommittedFenceEpoch = cachedOp.fenceEpoch;
-              result = {
-                captured: true,
-                stored: true,
-                created: false,
-                reconciled: true,
-                operationId: parsed.operationId,
-                entryId: cachedOp.entryId,
-                destination: cachedOp.destination,
-                fieldNames: [...cachedOp.fieldNames],
-                origin: cachedOp.origin,
-              };
-              break;
-            }
+            let reservedInMemory = false;
+            let reservedAmbiguous = false;
 
-            const durableOp = this.journal?.getCaptureOperation(opScopeKey);
-            if (
-              durableOp !== undefined &&
-              durableOp !== null &&
-              durableOp.status === "committed" &&
-              durableOp.entryId !== null
-            ) {
-              const priorEpoch = cachedOp?.fenceEpoch ?? null;
-              this.captureOperations.set(opScopeKey, {
-                status: "committed",
-                entryId: durableOp.entryId,
-                destination: durableOp.destination,
-                fieldNames: durableOp.fieldNames,
-                origin: durableOp.origin,
-                fenceEpoch: priorEpoch,
+            if (this.journal !== undefined) {
+              const reservation = this.journal.reserveCaptureOperation({
+                opScopeKey,
+                operationId: parsed.operationId,
+                nameScopeKey,
+                destination: destinationLabel,
+                fieldNames: [parsed.fieldName],
+                origin: parsed.expectedOrigin,
+                paramsFingerprint,
               });
-              this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
-              captureCommittedFenceEpoch = priorEpoch;
-              result = {
-                captured: true,
-                stored: true,
-                created: false,
-                reconciled: true,
-                operationId: parsed.operationId,
-                entryId: durableOp.entryId,
-                destination: durableOp.destination,
-                fieldNames: [...durableOp.fieldNames],
-                origin: durableOp.origin,
-              };
-              break;
-            }
-
-            if (dest.kind === "caller_sink" && this.callerCaptureSink?.reconcile !== undefined) {
-              const reconciled = await this.callerCaptureSink.reconcile(parsed.operationId);
-              if (reconciled !== null) {
+              if (reservation.outcome === "parameter_mismatch") {
+                throw new BrokerRefusal(
+                  "operation_parameter_mismatch",
+                  `Capture operation "${parsed.operationId}" was previously recorded with different parameters`,
+                );
+              }
+              if (reservation.outcome === "name_collision") {
+                throw new BrokerRefusal(
+                  "credential_already_exists",
+                  `Create-only capture refused: credential "${parsed.name}" already exists or is reserved for ${parsed.expectedOrigin}`,
+                );
+              }
+              if (reservation.outcome === "committed" && reservation.record.entryId !== null) {
                 const priorEpoch = cachedOp?.fenceEpoch ?? null;
-                const fieldNames = [parsed.fieldName];
                 this.captureOperations.set(opScopeKey, {
                   status: "committed",
-                  entryId: reconciled.entryId,
-                  destination: destinationLabel,
-                  fieldNames,
-                  origin: parsed.expectedOrigin,
+                  entryId: reservation.record.entryId,
+                  destination: reservation.record.destination,
+                  fieldNames: reservation.record.fieldNames,
+                  origin: reservation.record.origin,
+                  paramsFingerprint,
                   fenceEpoch: priorEpoch,
                 });
                 this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
-                this.journal?.upsertCaptureOperation({
-                  opScopeKey,
-                  operationId: parsed.operationId,
-                  nameScopeKey,
-                  status: "committed",
-                  entryId: reconciled.entryId,
-                  destination: destinationLabel,
-                  fieldNames,
-                  origin: parsed.expectedOrigin,
-                });
                 captureCommittedFenceEpoch = priorEpoch;
                 result = {
                   captured: true,
@@ -3978,78 +4128,201 @@ export class ReplBrokerBridge {
                   created: false,
                   reconciled: true,
                   operationId: parsed.operationId,
-                  entryId: reconciled.entryId,
-                  destination: destinationLabel,
-                  fieldNames,
-                  origin: parsed.expectedOrigin,
+                  entryId: reservation.record.entryId,
+                  destination: reservation.record.destination,
+                  fieldNames: [...reservation.record.fieldNames],
+                  origin: reservation.record.origin,
                 };
                 break;
               }
-            } else if (dest.kind === "vault" && this.vault.reconcileCapture !== undefined) {
-              let reconciled: { entryId: string; stored: true; provider?: VaultProviderId } | null;
-              try {
-                reconciled = await this.vault.reconcileCapture(parsed.operationId, {
-                  provider: dest.provider,
-                  ...(dest.account !== undefined ? { account: dest.account } : {}),
-                  signal: callSignal,
+              if (reservation.outcome === "in_flight") {
+                throw new BrokerRefusal(
+                  "capture_in_flight",
+                  `Capture operation "${parsed.operationId}" is already in flight; wait or reconcile before retrying`,
+                );
+              }
+              if (reservation.outcome === "ambiguous") {
+                reservedAmbiguous = true;
+              } else {
+                // `reservation.outcome === "reserved"`: mirror in-process reservation atomically.
+                this.captureOperations.set(opScopeKey, {
+                  status: "in_flight",
+                  name: parsed.name,
+                  origin: parsed.expectedOrigin,
+                  destination: destinationLabel,
+                  paramsFingerprint,
+                  fenceEpoch: captureFenceEpoch,
                 });
-              } catch (reconcileErr) {
-                if (
-                  reconcileErr instanceof BrokerRefusal &&
-                  reconcileErr.code === "outcome_unknown"
-                ) {
-                  receiptReconciliationRequired = true;
+                this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+                reservedInMemory = true;
+              }
+            } else {
+              // In-process atomic reservation when no SQLite journal is configured.
+              if (cachedOp !== undefined) {
+                if (cachedOp.paramsFingerprint !== paramsFingerprint) {
+                  throw new BrokerRefusal(
+                    "operation_parameter_mismatch",
+                    `Capture operation "${parsed.operationId}" was previously recorded with different parameters`,
+                  );
+                }
+                if (cachedOp.status === "committed") {
+                  captureCommittedFenceEpoch = cachedOp.fenceEpoch;
+                  result = {
+                    captured: true,
+                    stored: true,
+                    created: false,
+                    reconciled: true,
+                    operationId: parsed.operationId,
+                    entryId: cachedOp.entryId,
+                    destination: cachedOp.destination,
+                    fieldNames: [...cachedOp.fieldNames],
+                    origin: cachedOp.origin,
+                  };
+                  break;
+                }
+                if (cachedOp.status === "in_flight") {
+                  throw new BrokerRefusal(
+                    "capture_in_flight",
+                    `Capture operation "${parsed.operationId}" is already in flight; wait or reconcile before retrying`,
+                  );
+                }
+                reservedAmbiguous = true;
+              } else {
+                const existingNameOp = this.captureCreateOnlyNames.get(nameScopeKey);
+                if (existingNameOp !== undefined && existingNameOp !== parsed.operationId) {
+                  throw new BrokerRefusal(
+                    "credential_already_exists",
+                    `Create-only capture refused: credential "${parsed.name}" already exists or is reserved for ${parsed.expectedOrigin}`,
+                  );
+                }
+                this.captureOperations.set(opScopeKey, {
+                  status: "in_flight",
+                  name: parsed.name,
+                  origin: parsed.expectedOrigin,
+                  destination: destinationLabel,
+                  paramsFingerprint,
+                  fenceEpoch: captureFenceEpoch,
+                });
+                this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+                reservedInMemory = true;
+              }
+            }
+
+            // 2. Reconcile against destination provider/sink (required for ambiguous operations
+            //    and helpful for fresh operations recovering prior commits).
+            try {
+              if (dest.kind === "caller_sink" && this.callerCaptureSink?.reconcile !== undefined) {
+                const reconciled = await this.callerCaptureSink.reconcile(parsed.operationId);
+                if (reconciled !== null) {
+                  const priorEpoch = cachedOp?.fenceEpoch ?? null;
+                  const fieldNames = [parsed.fieldName];
+                  this.captureOperations.set(opScopeKey, {
+                    status: "committed",
+                    entryId: reconciled.entryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                    paramsFingerprint,
+                    fenceEpoch: priorEpoch,
+                  });
+                  this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+                  this.journal?.upsertCaptureOperation({
+                    opScopeKey,
+                    operationId: parsed.operationId,
+                    nameScopeKey,
+                    status: "committed",
+                    entryId: reconciled.entryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                    paramsFingerprint,
+                  });
+                  captureCommittedFenceEpoch = priorEpoch;
+                  result = {
+                    captured: true,
+                    stored: true,
+                    created: false,
+                    reconciled: true,
+                    operationId: parsed.operationId,
+                    entryId: reconciled.entryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                  };
+                  break;
+                }
+              } else if (dest.kind === "vault" && this.vault.reconcileCapture !== undefined) {
+                let reconciled: { entryId: string; stored: true; provider?: VaultProviderId } | null;
+                try {
+                  reconciled = await this.vault.reconcileCapture(parsed.operationId, {
+                    provider: dest.provider,
+                    ...(dest.account !== undefined ? { account: dest.account } : {}),
+                    signal: callSignal,
+                  });
+                } catch (reconcileErr) {
+                  if (
+                    reconcileErr instanceof BrokerRefusal &&
+                    reconcileErr.code === "outcome_unknown"
+                  ) {
+                    receiptReconciliationRequired = true;
+                    throw reconcileErr;
+                  }
                   throw reconcileErr;
                 }
-                throw reconcileErr;
+                if (reconciled !== null) {
+                  const priorEpoch = cachedOp?.fenceEpoch ?? null;
+                  const fieldNames = [parsed.fieldName];
+                  this.captureOperations.set(opScopeKey, {
+                    status: "committed",
+                    entryId: reconciled.entryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                    paramsFingerprint,
+                    fenceEpoch: priorEpoch,
+                  });
+                  this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+                  this.journal?.upsertCaptureOperation({
+                    opScopeKey,
+                    operationId: parsed.operationId,
+                    nameScopeKey,
+                    status: "committed",
+                    entryId: reconciled.entryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                    paramsFingerprint,
+                  });
+                  captureCommittedFenceEpoch = priorEpoch;
+                  result = {
+                    captured: true,
+                    stored: true,
+                    created: false,
+                    reconciled: true,
+                    operationId: parsed.operationId,
+                    entryId: reconciled.entryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                  };
+                  break;
+                }
               }
-              if (reconciled !== null) {
-                const priorEpoch = cachedOp?.fenceEpoch ?? null;
-                const fieldNames = [parsed.fieldName];
-                this.captureOperations.set(opScopeKey, {
-                  status: "committed",
-                  entryId: reconciled.entryId,
-                  destination: destinationLabel,
-                  fieldNames,
-                  origin: parsed.expectedOrigin,
-                  fenceEpoch: priorEpoch,
-                });
-                this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
-                this.journal?.upsertCaptureOperation({
-                  opScopeKey,
-                  operationId: parsed.operationId,
-                  nameScopeKey,
-                  status: "committed",
-                  entryId: reconciled.entryId,
-                  destination: destinationLabel,
-                  fieldNames,
-                  origin: parsed.expectedOrigin,
-                });
-                captureCommittedFenceEpoch = priorEpoch;
-                result = {
-                  captured: true,
-                  stored: true,
-                  created: false,
-                  reconciled: true,
-                  operationId: parsed.operationId,
-                  entryId: reconciled.entryId,
-                  destination: destinationLabel,
-                  fieldNames,
-                  origin: parsed.expectedOrigin,
-                };
-                break;
-              }
-            }
 
-            // 2. Enforce create-only collision protection before entering capture ceremony.
-            const existingNameOp =
-              this.captureCreateOnlyNames.get(nameScopeKey) ??
-              this.journal?.findCaptureByNameScope(nameScopeKey)?.operationId;
-            if (existingNameOp !== undefined && existingNameOp !== parsed.operationId) {
-              throw new BrokerRefusal(
-                "credential_already_exists",
-                `Create-only capture refused: credential "${parsed.name}" already exists for ${parsed.expectedOrigin}`,
-              );
+              // If the operation is ambiguous and could not be reconciled yet, keep it pending
+              // (do NOT silently mint/write a second time while outcome is unresolved).
+              if (reservedAmbiguous) {
+                receiptReconciliationRequired = true;
+                throw new BrokerRefusal(
+                  "outcome_unknown",
+                  `Capture operation "${parsed.operationId}" remains ambiguous and locked until reconciled`,
+                );
+              }
+            } catch (preCeremonyErr) {
+              if (reservedInMemory) {
+                releaseInFlightReservation();
+              }
+              throw preCeremonyErr;
             }
 
             // 3. Execute element-backed (or document-attributed copy-only) capture inside
@@ -4130,23 +4403,16 @@ export class ReplBrokerBridge {
                   await this.resolveLiveRecipientFrame(handle, recipient);
                   this.assertNotFenced(callSignal);
 
-                  const captureFenceEpoch = this.preRevealFenceActive
-                    ? this.preRevealFenceEpoch
-                    : null;
+                  const effectiveCaptureFenceEpoch =
+                    captureFenceEpoch !== null &&
+                    this.preRevealFenceActive &&
+                    this.preRevealFenceEpoch === captureFenceEpoch
+                      ? captureFenceEpoch
+                      : null;
                   const fieldNames = Object.keys(storable);
 
                   if (dest.kind === "caller_sink") {
                     if (this.callerCaptureSink !== undefined) {
-                      this.journal?.upsertCaptureOperation({
-                        opScopeKey,
-                        operationId: parsed.operationId,
-                        nameScopeKey,
-                        status: "in_flight",
-                        entryId: null,
-                        destination: destinationLabel,
-                        fieldNames,
-                        origin: parsed.expectedOrigin,
-                      });
                       try {
                         const stored = await this.callerCaptureSink.store({
                           operationId: parsed.operationId,
@@ -4162,7 +4428,8 @@ export class ReplBrokerBridge {
                           destination: destinationLabel,
                           fieldNames,
                           origin: parsed.expectedOrigin,
-                          fenceEpoch: captureFenceEpoch,
+                          paramsFingerprint,
+                          fenceEpoch: effectiveCaptureFenceEpoch,
                         });
                         this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
                         this.journal?.upsertCaptureOperation({
@@ -4174,8 +4441,9 @@ export class ReplBrokerBridge {
                           destination: destinationLabel,
                           fieldNames,
                           origin: parsed.expectedOrigin,
+                          paramsFingerprint,
                         });
-                        captureCommittedFenceEpoch = captureFenceEpoch;
+                        captureCommittedFenceEpoch = effectiveCaptureFenceEpoch;
                         return {
                           captured: true,
                           stored: true,
@@ -4192,15 +4460,18 @@ export class ReplBrokerBridge {
                           sinkErr instanceof BrokerRefusal &&
                           sinkErr.code === "credential_already_exists"
                         ) {
-                          this.journal?.deleteCaptureOperation(opScopeKey);
+                          releaseInFlightReservation();
                           throw sinkErr;
                         }
                         this.captureOperations.set(opScopeKey, {
                           status: "ambiguous",
                           name: parsed.name,
                           origin: parsed.expectedOrigin,
-                          fenceEpoch: captureFenceEpoch,
+                          destination: destinationLabel,
+                          paramsFingerprint,
+                          fenceEpoch: effectiveCaptureFenceEpoch,
                         });
+                        this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
                         this.journal?.upsertCaptureOperation({
                           opScopeKey,
                           operationId: parsed.operationId,
@@ -4210,6 +4481,7 @@ export class ReplBrokerBridge {
                           destination: destinationLabel,
                           fieldNames,
                           origin: parsed.expectedOrigin,
+                          paramsFingerprint,
                         });
                         receiptReconciliationRequired = true;
                         throw new BrokerRefusal(
@@ -4232,17 +4504,8 @@ export class ReplBrokerBridge {
                       fieldNames,
                       origin: parsed.expectedOrigin,
                       name: parsed.name,
-                      fenceEpoch: captureFenceEpoch,
-                    });
-                    this.journal?.upsertCaptureOperation({
-                      opScopeKey,
-                      operationId: parsed.operationId,
-                      nameScopeKey,
-                      status: "in_flight",
-                      entryId: null,
-                      destination: destinationLabel,
-                      fieldNames,
-                      origin: parsed.expectedOrigin,
+                      paramsFingerprint,
+                      fenceEpoch: effectiveCaptureFenceEpoch,
                     });
                     callerSinkDelivery = {
                       operationId: parsed.operationId,
@@ -4274,16 +4537,6 @@ export class ReplBrokerBridge {
                       "Vault capture is not configured on this broker",
                     );
                   }
-                  this.journal?.upsertCaptureOperation({
-                    opScopeKey,
-                    operationId: parsed.operationId,
-                    nameScopeKey,
-                    status: "in_flight",
-                    entryId: null,
-                    destination: destinationLabel,
-                    fieldNames,
-                    origin: parsed.expectedOrigin,
-                  });
                   try {
                     const stored = await this.vault.capture({
                       name: parsed.name,
@@ -4302,7 +4555,8 @@ export class ReplBrokerBridge {
                       destination: destinationLabel,
                       fieldNames,
                       origin: parsed.expectedOrigin,
-                      fenceEpoch: captureFenceEpoch,
+                      paramsFingerprint,
+                      fenceEpoch: effectiveCaptureFenceEpoch,
                     });
                     this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
                     this.journal?.upsertCaptureOperation({
@@ -4314,8 +4568,9 @@ export class ReplBrokerBridge {
                       destination: destinationLabel,
                       fieldNames,
                       origin: parsed.expectedOrigin,
+                      paramsFingerprint,
                     });
-                    captureCommittedFenceEpoch = captureFenceEpoch;
+                    captureCommittedFenceEpoch = effectiveCaptureFenceEpoch;
                     return {
                       captured: true,
                       stored: true,
@@ -4340,15 +4595,18 @@ export class ReplBrokerBridge {
                         "account_mismatch",
                       ].includes(vaultErr.code)
                     ) {
-                      this.journal?.deleteCaptureOperation(opScopeKey);
+                      releaseInFlightReservation();
                       throw vaultErr;
                     }
                     this.captureOperations.set(opScopeKey, {
                       status: "ambiguous",
                       name: parsed.name,
                       origin: parsed.expectedOrigin,
-                      fenceEpoch: captureFenceEpoch,
+                      destination: destinationLabel,
+                      paramsFingerprint,
+                      fenceEpoch: effectiveCaptureFenceEpoch,
                     });
+                    this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
                     this.journal?.upsertCaptureOperation({
                       opScopeKey,
                       operationId: parsed.operationId,
@@ -4358,6 +4616,7 @@ export class ReplBrokerBridge {
                       destination: destinationLabel,
                       fieldNames,
                       origin: parsed.expectedOrigin,
+                      paramsFingerprint,
                     });
                     receiptReconciliationRequired = true;
                     throw new BrokerRefusal(
@@ -4367,6 +4626,12 @@ export class ReplBrokerBridge {
                   }
                 },
               );
+            } catch (ceremonyErr) {
+              // Release in_flight reservation on deterministic pre-write failures
+              // (capture_unavailable, capture_not_storable, target_stale, etc.),
+              // while keeping `ambiguous` reservations locked until reconciled!
+              releaseInFlightReservation();
+              throw ceremonyErr;
             } finally {
               unpinCaptureCeremony();
             }

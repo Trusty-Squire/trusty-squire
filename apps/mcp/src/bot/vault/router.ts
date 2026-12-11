@@ -179,7 +179,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
       provider: options?.provider,
       ref: sourceId,
       account: options?.account,
-      fallbackDefault: this.paymentProvider,
+      fallbackDefault: this.defaultProvider,
     });
     if (adapter.resolveOtpSecret === undefined) {
       throw new BrokerRefusal(
@@ -223,7 +223,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
     options?: { readonly provider?: string; readonly account?: string; readonly signal?: AbortSignal },
   ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId } | null> {
     const adapter = this.pickProvider({ provider: options?.provider, account: options?.account });
-    const opKey = `${adapter.id}:${options?.account ?? ""}:${operationId}`;
+    const opKey = `router:${adapter.id}:${options?.account ?? ""}:${operationId}`;
     const cached = this.committedCaptureOps.get(opKey);
     if (cached !== undefined) return cached;
     const durable = this.journal?.getCaptureOperation(opKey);
@@ -273,30 +273,76 @@ export class VaultProviderRouter implements ReplVaultProvider {
     }
     const opKey =
       params.operationId !== undefined
-        ? `${adapter.id}:${params.account ?? ""}:${params.operationId}`
+        ? `router:${adapter.id}:${params.account ?? ""}:${params.operationId}`
         : undefined;
-    const nameKey = `${adapter.id}:${params.account ?? ""}:${params.origin}:${params.kind}:${params.name}`;
-    if (opKey !== undefined) {
-      const existingOp = this.committedCaptureOps.get(opKey);
-      if (existingOp !== undefined) {
-        return { ...existingOp, created: false };
+    const nameKey = `router:${adapter.id}:${params.account ?? ""}:${params.origin}:${params.kind}:${params.name}`;
+    const paramsFingerprint = JSON.stringify({
+      destination: `router:${adapter.id}:${params.account ?? ""}`,
+      origin: params.origin,
+      kind: params.kind,
+      name: params.name,
+    });
+    let reservedAmbiguous = false;
+    if (opKey !== undefined && params.operationId !== undefined && this.journal !== undefined) {
+      const res = this.journal.reserveCaptureOperation({
+        opScopeKey: opKey,
+        operationId: params.operationId,
+        nameScopeKey: nameKey,
+        destination: adapter.id,
+        fieldNames: Object.keys(params.fields ?? {}),
+        origin: params.origin,
+        paramsFingerprint,
+      });
+      if (res.outcome === "parameter_mismatch") {
+        throw new BrokerRefusal(
+          "operation_parameter_mismatch",
+          `Capture operation "${params.operationId}" was previously recorded with different parameters`,
+        );
       }
-      const durableOp = this.journal?.getCaptureOperation(opKey);
-      if (durableOp !== undefined && durableOp !== null && durableOp.status === "committed" && durableOp.entryId !== null) {
+      if (res.outcome === "name_collision" && params.createOnly === true) {
+        throw new BrokerRefusal(
+          "credential_already_exists",
+          `Create-only capture refused: credential "${params.name}" already exists for ${params.origin}`,
+        );
+      }
+      if (res.outcome === "committed" && res.record.entryId !== null) {
         const entry = {
-          entryId: durableOp.entryId,
+          entryId: res.record.entryId,
           stored: true as const,
           provider: adapter.id,
         };
         this.committedCaptureOps.set(opKey, entry);
         return { ...entry, created: false };
       }
+      if (res.outcome === "in_flight") {
+        throw new BrokerRefusal(
+          "capture_in_flight",
+          `Capture operation "${params.operationId}" is already in flight`,
+        );
+      }
+      if (res.outcome === "ambiguous") {
+        reservedAmbiguous = true;
+      }
+    }
+    if (opKey !== undefined) {
+      const existingOp = this.committedCaptureOps.get(opKey);
+      if (existingOp !== undefined) {
+        return { ...existingOp, created: false };
+      }
       if (adapter.reconcileCapture !== undefined) {
-        const reconciled = await adapter.reconcileCapture(params.operationId!, {
-          ...(params.provider !== undefined ? { provider: params.provider } : {}),
-          ...(params.account !== undefined ? { account: params.account } : {}),
-          ...(params.signal !== undefined ? { signal: params.signal } : {}),
-        });
+        let reconciled: { entryId: string; stored: true; provider?: VaultProviderId } | null;
+        try {
+          reconciled = await adapter.reconcileCapture(params.operationId!, {
+            ...(params.provider !== undefined ? { provider: params.provider } : {}),
+            ...(params.account !== undefined ? { account: params.account } : {}),
+            ...(params.signal !== undefined ? { signal: params.signal } : {}),
+          });
+        } catch (err) {
+          if (!reservedAmbiguous) {
+            this.journal?.deleteCaptureOperation(opKey);
+          }
+          throw err;
+        }
         if (reconciled !== null) {
           const entry = {
             entryId: reconciled.entryId,
@@ -313,15 +359,20 @@ export class VaultProviderRouter implements ReplVaultProvider {
             destination: entry.provider,
             fieldNames: Object.keys(params.fields ?? {}),
             origin: params.origin,
+            paramsFingerprint,
           });
           return { ...entry, created: false };
         }
       }
+      if (reservedAmbiguous) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          `Capture operation "${params.operationId}" remains ambiguous until reconciled`,
+        );
+      }
     }
     if (params.createOnly === true) {
-      const existingOwner =
-        this.createOnlyNameIndex.get(nameKey) ??
-        this.journal?.findCaptureByNameScope(nameKey)?.operationId;
+      const existingOwner = this.createOnlyNameIndex.get(nameKey);
       if (existingOwner !== undefined && existingOwner !== (params.operationId ?? "")) {
         throw new BrokerRefusal(
           "credential_already_exists",
@@ -329,17 +380,8 @@ export class VaultProviderRouter implements ReplVaultProvider {
         );
       }
     }
-    if (opKey !== undefined && params.operationId !== undefined) {
-      this.journal?.upsertCaptureOperation({
-        opScopeKey: opKey,
-        operationId: params.operationId,
-        nameScopeKey: nameKey,
-        status: "in_flight",
-        entryId: null,
-        destination: adapter.id,
-        fieldNames: Object.keys(params.fields ?? {}),
-        origin: params.origin,
-      });
+    if (opKey !== undefined && params.operationId !== undefined && this.journal === undefined) {
+      // No SQLite journal: nothing to upsert here.
     }
     let stored: { entryId: string; stored: true; provider?: VaultProviderId; created?: boolean };
     try {
