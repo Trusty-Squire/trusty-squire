@@ -421,7 +421,7 @@ export default function ActivityPage() {
         </div>
       )}
 
-      {items !== null && items.length === 0 && (
+      {items !== null && items.length === 0 && !hasMore && (
         <div className={styles.emptyBox}>
           <p className={styles.emptyCopy}>
             Nothing yet — activity shows up here as your squire stores, reveals, or spends.
@@ -512,24 +512,26 @@ export default function ActivityPage() {
             </div>
           )}
 
-          {hasMore && (
-            <div className={styles.loadMoreWrap}>
-              <button
-                className={`${styles.btn} ${styles.btnSm}`}
-                type="button"
-                onClick={() => void more()}
-                disabled={loadingMore}
-              >
-                {loadingMore ? "Loading…" : "Load more"}
-              </button>
-              {moreError && !loadingMore && (
-                <p className={styles.blockNote} role="status">
-                  Some activity couldn&apos;t load. Try again.
-                </p>
-              )}
-            </div>
-          )}
         </>
+      )}
+
+      {/* Outside the list so an empty first page can still retry or page on. */}
+      {items !== null && hasMore && (
+        <div className={styles.loadMoreWrap}>
+          <button
+            className={`${styles.btn} ${styles.btnSm}`}
+            type="button"
+            onClick={() => void more()}
+            disabled={loadingMore}
+          >
+            {loadingMore ? "Loading…" : "Load more"}
+          </button>
+          {moreError && !loadingMore && (
+            <p className={styles.blockNote} role="status">
+              Some activity couldn&apos;t load. Try again.
+            </p>
+          )}
+        </div>
       )}
     </AppShell>
   );

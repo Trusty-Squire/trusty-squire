@@ -437,6 +437,29 @@ describe("activity timeline — Console v4 filters and events", () => {
       expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
     });
 
+    it("offers a retry instead of the empty state when daily usage fails and the trail is empty", async () => {
+      let up = false;
+      mockStreams(
+        () => Promise.resolve({ events: [], next_before: null }),
+        () =>
+          up
+            ? Promise.resolve({ totals: DAILY, next_before: null })
+            : Promise.reject(new api.ApiError("Service Unavailable", 503)),
+      );
+      render(<ActivityPage />);
+      await waitFor(() =>
+        expect(screen.getByText("Some activity couldn't load. Try again.")).toBeTruthy(),
+      );
+      expect(screen.queryByText(/Nothing yet/)).toBeNull();
+
+      up = true;
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "Load more" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "All (1)" })).toBeTruthy());
+      expect(screen.getByText("api.openrouter.ai")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    });
+
     it("redirects to login when Load more hits an expired session", async () => {
       mockStreams(allEvents, (path) =>
         path.includes("before=")
