@@ -429,8 +429,53 @@ describe("vouch-gated card mutations", () => {
       after: { label: "x" },
     });
     expect(unknownField.statusCode).toBe(400);
-    const badOperation = await createMutation({ operation: "delete_card", card_id: cardId });
+    const badOperation = await createMutation({ operation: "wipe_card", card_id: cardId });
     expect(badOperation.statusCode).toBe(400);
+  });
+
+  it("supports passkey-gated delete_card approvals and leaves card intact until signed", async () => {
+    const cardId = await storeCard("Travel", ORIGINAL_BLOB, "Visa", "4242");
+    const created = await server.inject({
+      method: "POST",
+      url: "/v1/vault/card-mutation-approvals",
+      headers: { cookie: webCookie, "content-type": "application/json" },
+      payload: { operation: "delete_card", card_id: cardId },
+    });
+    expect(created.statusCode).toBe(201);
+    const id = (created.json() as { approval_id: string }).approval_id;
+
+    // Still intact before passkey approval.
+    expect(await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId)).not.toBeNull();
+
+    const ceremonyRes = await cardCeremony(id);
+    const jws = await new SignJWT({
+      context: CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      payload_sha256: ceremonyRes.payload_sha256,
+      confidence: "low",
+      mandate_id: `mandate_del_${id}`,
+    })
+      .setProtectedHeader({ alg: "ES256", kid: "card-mutation-test-key" })
+      .setIssuer("https://vouchflow.dev")
+      .setAudience(AUDIENCE)
+      .setIssuedAt()
+      .setExpirationTime("10m")
+      .sign(signingKey);
+
+    const approved = await server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/approve`,
+      headers: { cookie: webCookie, "content-type": "application/json" },
+      payload: { jws },
+    });
+    expect(approved.statusCode).toBe(200);
+    expect(approved.json()).toEqual({ status: "approved", operation: "delete_card" });
+    expect(await deps.e2eCredentialStore.getByIdForAccount(cardId, accountId)).toBeNull();
+
+    const audits = await deps.vaultAuditStore.list(accountId, {
+      type: VAULT_AUDIT_TYPES.cardDeleted,
+      reference: `card://${cardId}`,
+    });
+    expect(audits.some((entry) => entry.payload.approval_id === id)).toBe(true);
   });
 
   it("repeats an approved approval idempotently and refuses invalid retries", async () => {

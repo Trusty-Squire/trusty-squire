@@ -73,7 +73,7 @@ export class PrismaCardMutationApprovalStore implements CardMutationApprovalStor
   async commit(
     id: string,
     mandateId: string | null,
-    applied: CardMutationApplied,
+    applied: CardMutationApplied | null,
   ): Promise<CardMutationCommitResult> {
     return await this.prisma.$transaction(async (tx) => {
       const locked = await tx.$queryRaw<CardMutationApprovalRow[]>`
@@ -111,6 +111,46 @@ export class PrismaCardMutationApprovalStore implements CardMutationApprovalStor
       if (!sameMetadata(cardMetadataOf(card), record.before)) {
         await markFailed(tx, record.id, "card_changed", now);
         return "card_changed";
+      }
+
+      if (record.operation === "delete_card") {
+        const deleted = await tx.e2ECredential.deleteMany({
+          where: {
+            id: record.cardId,
+            account_id: record.accountId,
+            label: card.label,
+            brand: card.brand,
+            last4: card.last4,
+          },
+        });
+        if (deleted.count === 0) {
+          await markFailed(tx, record.id, "card_changed", now);
+          return "card_changed";
+        }
+        const event = cardMutationAuditEvent(record, null);
+        await tx.vaultAuditEvent.create({
+          data: {
+            id: ulid(),
+            account_id: event.account_id,
+            type: event.type,
+            payload: event.payload as unknown as Record<string, unknown>,
+            emitted_at: now,
+          },
+        });
+        const completed = await tx.cardMutationApproval.updateMany({
+          where: { id: record.id, status: "pending" },
+          data: {
+            status: "approved",
+            mandate_id: mandateId,
+            executed_at: now,
+          },
+        });
+        if (completed.count !== 1) throw new Error("card mutation approval lost DB claim");
+        return "approved";
+      }
+
+      if (applied === null) {
+        throw new Error("edit_card commit requires replacement card payload");
       }
 
       const updated = await tx.e2ECredential.updateMany({
@@ -248,7 +288,7 @@ function cardMetadata(value: unknown): CardMutationMetadata {
 }
 
 function toRecord(row: CardMutationApprovalRow): CardMutationApprovalRecord {
-  if (row.operation !== "edit_card") {
+  if (row.operation !== "edit_card" && row.operation !== "delete_card") {
     throw new Error("invalid card mutation operation");
   }
   if (

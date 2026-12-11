@@ -3,20 +3,21 @@ import { approvalErrorMessage, getPairingState, registerEnrolledDevice } from ".
 import { getVouchflow } from "./vouchflow";
 
 export const REVEAL_TIMEOUT_SECONDS = 30;
+export const REVEAL_TIMEOUT_MS = REVEAL_TIMEOUT_SECONDS * 1000;
 export const CLIPBOARD_CLEAR_MS = 30_000;
 
 export class PasskeyNotEnrolledError extends Error {
   constructor() {
     super(
-      "This browser doesn't have a claimed passkey yet. Enroll this browser in Connections & Settings to show or copy credentials.",
+      "This browser doesn't have a claimed passkey yet. Enroll this browser in Connections & Settings to approve vault actions.",
     );
     this.name = "PasskeyNotEnrolledError";
   }
 }
 
 export class PasskeyCancelledError extends Error {
-  constructor() {
-    super("Biometric verification was cancelled — secret remains hidden.");
+  constructor(message = "Biometric verification was cancelled — nothing was changed or revealed.") {
+    super(message);
     this.name = "PasskeyCancelledError";
   }
 }
@@ -69,7 +70,24 @@ export function formatRevealedFields(fields: Record<string, string>): string {
   return keys.map((k) => `${k}=${fields[k] ?? ""}`).join("\n");
 }
 
-export interface FetchApprovalRevealDeps {
+/**
+ * Format minor currency units (e.g. cents) for card spend summaries.
+ * Respects zero-decimal currencies (JPY, KRW, etc.) via Intl.NumberFormat.
+ */
+export function formatCurrencyAmount(amountCents: number, currency: string): string {
+  try {
+    const formatter = new Intl.NumberFormat("en-US", {
+      style: "currency",
+      currency,
+    });
+    const minorDigits = formatter.resolvedOptions().maximumFractionDigits ?? 2;
+    return formatter.format(amountCents / 10 ** minorDigits);
+  } catch {
+    return `${currency} ${amountCents}`;
+  }
+}
+
+export interface VouchflowCeremonyDeps {
   getPairingState: typeof getPairingState;
   registerEnrolledDevice: typeof registerEnrolledDevice;
   signPayload: (args: {
@@ -79,6 +97,48 @@ export interface FetchApprovalRevealDeps {
   }) => Promise<{ assertion: string }>;
   apiGet: typeof apiGet;
   apiPost: typeof apiPost;
+}
+
+function resolveDeps(deps?: Partial<VouchflowCeremonyDeps>): VouchflowCeremonyDeps {
+  return {
+    getPairingState: deps?.getPairingState ?? getPairingState,
+    registerEnrolledDevice: deps?.registerEnrolledDevice ?? registerEnrolledDevice,
+    signPayload: deps?.signPayload ?? ((args) => getVouchflow().signPayload(args)),
+    apiGet: deps?.apiGet ?? apiGet,
+    apiPost: deps?.apiPost ?? apiPost,
+  };
+}
+
+async function ensureClaimedPasskey(d: VouchflowCeremonyDeps): Promise<void> {
+  const pairing = await d.getPairingState();
+  if (!pairing.enrolled) {
+    throw new PasskeyNotEnrolledError();
+  }
+  const claimed = await d.registerEnrolledDevice();
+  if (!claimed) {
+    throw new PasskeyNotEnrolledError();
+  }
+}
+
+async function signCeremonyPayload(
+  d: VouchflowCeremonyDeps,
+  context: string,
+  payload: unknown,
+  cancelledMessage: string,
+): Promise<string> {
+  try {
+    const signed = await d.signPayload({
+      context,
+      payload,
+      minConfidence: "low",
+    });
+    return signed.assertion;
+  } catch (err) {
+    if (isBiometricCancelled(err)) {
+      throw new PasskeyCancelledError(cancelledMessage);
+    }
+    throw new Error(approvalErrorMessage(err, "Biometric verification failed."));
+  }
 }
 
 /**
@@ -93,25 +153,10 @@ export interface FetchApprovalRevealDeps {
 export async function revealCredentialWithVouchflow(
   reference: string,
   reason: string,
-  deps?: Partial<FetchApprovalRevealDeps>,
+  deps?: Partial<VouchflowCeremonyDeps>,
 ): Promise<Record<string, string>> {
-  const d: FetchApprovalRevealDeps = {
-    getPairingState: deps?.getPairingState ?? getPairingState,
-    registerEnrolledDevice: deps?.registerEnrolledDevice ?? registerEnrolledDevice,
-    signPayload: deps?.signPayload ?? ((args) => getVouchflow().signPayload(args)),
-    apiGet: deps?.apiGet ?? apiGet,
-    apiPost: deps?.apiPost ?? apiPost,
-  };
-
-  const pairing = await d.getPairingState();
-  if (!pairing.enrolled) {
-    throw new PasskeyNotEnrolledError();
-  }
-
-  const claimed = await d.registerEnrolledDevice();
-  if (!claimed) {
-    throw new PasskeyNotEnrolledError();
-  }
+  const d = resolveDeps(deps);
+  await ensureClaimedPasskey(d);
 
   const created = await d.apiPost<{ approval_id: string }>("/v1/vault/fetch-approvals", {
     reference,
@@ -122,23 +167,16 @@ export async function revealCredentialWithVouchflow(
     `/v1/vault/fetch-approvals/${encodeURIComponent(created.approval_id)}/ceremony`,
   );
 
-  let signed: { assertion: string };
-  try {
-    signed = await d.signPayload({
-      context: "vault_credential_fetch",
-      payload: ceremony.payload,
-      minConfidence: "low",
-    });
-  } catch (err) {
-    if (isBiometricCancelled(err)) {
-      throw new PasskeyCancelledError();
-    }
-    throw new Error(approvalErrorMessage(err, "Biometric verification failed."));
-  }
+  const jws = await signCeremonyPayload(
+    d,
+    "vault_credential_fetch",
+    ceremony.payload,
+    "Biometric verification was cancelled — secret remains hidden.",
+  );
 
   await d.apiPost(
     `/v1/vault/fetch-approvals/${encodeURIComponent(created.approval_id)}/approve`,
-    { jws: signed.assertion },
+    { jws },
   );
 
   const consumed = await d.apiGet<{ status: string; fields?: Record<string, string> }>(
@@ -152,21 +190,133 @@ export async function revealCredentialWithVouchflow(
   return consumed.fields;
 }
 
-export interface ClipboardClearHandle {
+/**
+ * Passkey-gated credential soft-delete via /v1/vault/mutation-approvals.
+ * Leaves the credential intact if unenrolled or cancelled; still recoverable
+ * via POST /v1/vault/credentials/:id/restore (Undo).
+ */
+export async function deleteCredentialWithVouchflow(
+  reference: string,
+  deps?: Partial<VouchflowCeremonyDeps>,
+): Promise<void> {
+  const d = resolveDeps(deps);
+  await ensureClaimedPasskey(d);
+
+  const created = await d.apiPost<{ approval_id: string }>("/v1/vault/mutation-approvals", {
+    operation: "delete",
+    reference,
+  });
+
+  const ceremony = await d.apiGet<{ payload: unknown }>(
+    `/v1/vault/mutation-approvals/${encodeURIComponent(created.approval_id)}/ceremony`,
+  );
+
+  const jws = await signCeremonyPayload(
+    d,
+    "vault_credential_mutation",
+    ceremony.payload,
+    "Biometric verification was cancelled — credential was not deleted.",
+  );
+
+  await d.apiPost(
+    `/v1/vault/mutation-approvals/${encodeURIComponent(created.approval_id)}/approve`,
+    { jws },
+  );
+}
+
+/**
+ * Passkey-gated payment card deletion via /v1/vault/card-mutation-approvals.
+ * Leaves the card intact if unenrolled or cancelled.
+ */
+export async function deleteCardWithVouchflow(
+  cardId: string,
+  deps?: Partial<VouchflowCeremonyDeps>,
+): Promise<void> {
+  const d = resolveDeps(deps);
+  await ensureClaimedPasskey(d);
+
+  const created = await d.apiPost<{ approval_id: string }>("/v1/vault/card-mutation-approvals", {
+    operation: "delete_card",
+    card_id: cardId,
+  });
+
+  const ceremony = await d.apiGet<{ payload: unknown }>(
+    `/v1/vault/card-mutation-approvals/${encodeURIComponent(created.approval_id)}/ceremony`,
+  );
+
+  const jws = await signCeremonyPayload(
+    d,
+    "vault_credential_mutation",
+    ceremony.payload,
+    "Biometric verification was cancelled — card was not deleted.",
+  );
+
+  await d.apiPost(
+    `/v1/vault/card-mutation-approvals/${encodeURIComponent(created.approval_id)}/approve`,
+    { jws },
+  );
+}
+
+// Module-scoped clipboard cleanup timer so navigating away from /vault,
+// removing a row, or failing a subsequent copy retry NEVER cancels a pending
+// 30s cleanup for a secret that was already written to the clipboard.
+let activeClipboardClearTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleGlobalClipboardClear(
+  clipboard: Pick<Clipboard, "writeText"> & Partial<Pick<Clipboard, "readText">>,
+  copiedText: string,
+  clearDelayMs: number,
+): void {
+  if (activeClipboardClearTimer !== null) {
+    clearTimeout(activeClipboardClearTimer);
+    activeClipboardClearTimer = null;
+  }
+  const timer = setTimeout(() => {
+    if (activeClipboardClearTimer === timer) {
+      activeClipboardClearTimer = null;
+    }
+    void (async () => {
+      try {
+        if (typeof clipboard.readText === "function") {
+          const current = await clipboard.readText();
+          if (current === copiedText) {
+            await clipboard.writeText("");
+          }
+        }
+      } catch {
+        // Best-effort clear; browsers may restrict readText without focus.
+      }
+    })();
+  }, clearDelayMs);
+  activeClipboardClearTimer = timer;
+}
+
+/** Test-only helper to reset the module-scoped clipboard clear timer between specs. */
+export function resetClipboardClearTimerForTest(): void {
+  if (activeClipboardClearTimer !== null) {
+    clearTimeout(activeClipboardClearTimer);
+    activeClipboardClearTimer = null;
+  }
+}
+
+export interface ClipboardCopyResult {
   copied: boolean;
   text: string;
-  cancelClear: () => void;
 }
 
 /**
  * Copy a secret resolved asynchronously (e.g., after Vouchflow Face ID) using
  * ClipboardItem promise registration to preserve transient user activation in
- * Safari/Firefox where supported. Schedules a 30s best-effort clipboard clear
- * that wipes the clipboard only if it still holds the copied value.
+ * Safari/Firefox where supported.
  *
- * If the browser rejects the async clipboard write (activation expired),
- * resolves with `{ copied: false, text }` so the caller can show an inline
- * fallback Copy button inside a fresh user gesture.
+ * - Memoizes `resolveSecret()` so an early `ClipboardItem` rejection awaits the
+ *   EXACT same promise instead of invoking a second ceremony.
+ * - Schedules a module-scoped 30s best-effort clipboard clear ONLY after a
+ *   successful write, so navigation away or a failed retry never leaves an
+ *   earlier copied secret behind.
+ * - If the browser rejects the async clipboard write (activation expired),
+ *   resolves with `{ copied: false, text }` so the caller can show an inline
+ *   fallback `Copy now` button inside a fresh user gesture.
  */
 export async function copySecretWithAutoClear(
   resolveSecret: () => Promise<string>,
@@ -175,7 +325,7 @@ export async function copySecretWithAutoClear(
     clipboard?: Pick<Clipboard, "writeText"> & Partial<Pick<Clipboard, "write" | "readText">>;
     clipboardItemCtor?: typeof ClipboardItem | undefined;
   },
-): Promise<ClipboardClearHandle> {
+): Promise<ClipboardCopyResult> {
   const clearDelayMs = options?.clearDelayMs ?? CLIPBOARD_CLEAR_MS;
   const clipboard =
     options?.clipboard ?? (typeof navigator !== "undefined" ? navigator.clipboard : undefined);
@@ -186,79 +336,54 @@ export async function copySecretWithAutoClear(
         ? ClipboardItem
         : undefined;
 
-  let resolvedText: string | null = null;
-  let resolveErr: unknown = null;
-
-  const getText = async (): Promise<string> => {
-    try {
-      const value = await resolveSecret();
-      resolvedText = value;
-      return value;
-    } catch (err) {
-      resolveErr = err;
-      throw err;
+  // Single memoized secret resolution promise — never call resolveSecret twice.
+  let secretPromise: Promise<string> | null = null;
+  let secretRejected = false;
+  const getSecret = (): Promise<string> => {
+    if (secretPromise === null) {
+      secretPromise = resolveSecret().catch((err) => {
+        secretRejected = true;
+        throw err;
+      });
     }
+    return secretPromise;
   };
 
   let copied = false;
+  let finalText = "";
+
   if (clipboard !== undefined) {
     try {
       if (ClipboardItemCtor !== undefined && typeof clipboard.write === "function") {
-        const blobPromise = getText().then((t) => new Blob([t], { type: "text/plain" }));
+        const blobPromise = getSecret().then((t) => new Blob([t], { type: "text/plain" }));
         await clipboard.write([new ClipboardItemCtor({ "text/plain": blobPromise })]);
+        finalText = await getSecret();
         copied = true;
       } else {
-        const text = await getText();
-        await clipboard.writeText(text);
+        finalText = await getSecret();
+        await clipboard.writeText(finalText);
         copied = true;
       }
-    } catch (err) {
-      // If secret resolution itself failed (e.g., passkey cancelled / unenrolled),
-      // rethrow so callers surface the auth error instead of a clipboard fallback.
-      if (resolveErr !== null) {
-        throw resolveErr;
+    } catch {
+      // Await the SAME secret promise: if it rejected (passkey cancelled /
+      // unenrolled / network error), rethrow that error so the caller surfaces
+      // the auth failure rather than a clipboard fallback.
+      if (secretRejected) {
+        await getSecret();
       }
-      // Otherwise clipboard write failed (e.g., Safari transient user-activation
-      // expiry). Make sure we have the resolved text if it wasn't awaited yet.
-      if (resolvedText === null) {
-        resolvedText = await resolveSecret();
-      }
-      void err;
+      finalText = await getSecret();
       copied = false;
     }
   } else {
-    resolvedText = await resolveSecret();
+    finalText = await getSecret();
   }
 
-  const finalText = resolvedText ?? "";
-  let timer: ReturnType<typeof setTimeout> | null = null;
-
   if (copied && clipboard !== undefined && finalText.length > 0) {
-    timer = setTimeout(() => {
-      timer = null;
-      void (async () => {
-        try {
-          if (typeof clipboard.readText === "function") {
-            const current = await clipboard.readText();
-            if (current === finalText) {
-              await clipboard.writeText("");
-            }
-          }
-        } catch {
-          // Best-effort clear; browsers may restrict readText without focus.
-        }
-      })();
-    }, clearDelayMs);
+    scheduleGlobalClipboardClear(clipboard, finalText, clearDelayMs);
   }
 
   return {
     copied,
     text: finalText,
-    cancelClear: () => {
-      if (timer !== null) {
-        clearTimeout(timer);
-        timer = null;
-      }
-    },
   };
 }

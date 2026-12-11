@@ -76,11 +76,14 @@ describe("Connections & Settings Console v4", () => {
     const ghLink = screen.getByRole("link", { name: "Link GitHub" });
     expect(ghLink.getAttribute("href")).toBe("/v1/auth/oauth/github/start?next=/vault/settings");
 
-    // Expand 1Password setup guide drawer
+    // Expand 1Password setup guide drawer — verified host CLI only, honest broker status
     const user = userEvent.setup();
     const guideBtns = screen.getAllByRole("button", { name: "Setup guide" });
     await user.click(guideBtns[0]!);
     expect(screen.getByText(/op signin/)).toBeTruthy();
+    expect(screen.getByText(/npx @trusty-squire\/mcp connect/)).toBeTruthy();
+    expect(screen.queryByText(/vault\.login/)).toBeNull();
+    expect(screen.queryByText(/vault\.fetch/)).toBeNull();
   });
 
   it("enrolls and claims this browser passkey via pairDevice + registerEnrolledDevice", async () => {

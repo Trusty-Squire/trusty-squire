@@ -39,7 +39,7 @@ const TELEGRAM_TEXT_LIMIT = 4096;
 
 const createBody = z
   .object({
-    operation: z.literal("edit_card"),
+    operation: z.enum(["edit_card", "delete_card"]),
     card_id: z.string().min(1).max(64).optional(),
     label: z.string().min(1).max(256).optional(),
   })
@@ -47,6 +47,12 @@ const createBody = z
   .refine((value) => value.card_id !== undefined || value.label !== undefined, {
     message: "card_id or label is required",
   });
+
+const deleteApproveBody = z
+  .object({
+    jws: z.string().min(1).max(8192),
+  })
+  .strict();
 
 // Same shape and limits as the store route's e2eBody: the blob is opaque
 // ciphertext, brand holds no digits (no full PAN can hide in it), last4 is
@@ -150,9 +156,13 @@ function cardIdentity(record: CardMutationApprovalRecord): string {
 function telegramPrompt(record: CardMutationApprovalRecord): string {
   const link = `${approvalWebBaseUrl().replace(/\/+$/, "")}/vault/mutate-card/${record.id}`;
   const body =
-    `Trusty Squire — approve card edit\n` +
-    `${cardIdentity(record)}\ncard://${record.cardId}\n` +
-    `You'll review and edit the card in the browser (expiry, name, billing — the server never sees card values), then confirm with your passkey.`;
+    record.operation === "delete_card"
+      ? `Trusty Squire — approve card deletion\n` +
+        `${cardIdentity(record)}\ncard://${record.cardId}\n` +
+        `Confirm with your passkey to permanently delete this saved payment card.`
+      : `Trusty Squire — approve card edit\n` +
+        `${cardIdentity(record)}\ncard://${record.cardId}\n` +
+        `You'll review and edit the card in the browser (expiry, name, billing — the server never sees card values), then confirm with your passkey.`;
   const suffix = `\nReview exact details: ${link}`;
   if (body.length + suffix.length <= TELEGRAM_TEXT_LIMIT) return `${body}${suffix}`;
   return `${body.slice(0, Math.max(0, TELEGRAM_TEXT_LIMIT - suffix.length))}${suffix}`;
@@ -331,11 +341,6 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
     "/v1/vault/card-mutation-approvals/:id/approve",
     { preHandler: opts.requireWeb },
     async (req, reply) => {
-      const parsed = approveBody.safeParse(req.body);
-      if (!parsed.success) {
-        reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
-        return;
-      }
       const record = await opts.deps.cardMutationApprovalStore.getByIdForAccount(
         req.params.id,
         req.auth!.account_id,
@@ -354,16 +359,36 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
         return;
       }
 
-      const after = {
-        label: parsed.data.label,
-        blob: parsed.data.blob,
-        brand: parsed.data.brand ?? null,
-        last4: parsed.data.last4 ?? null,
-      };
+      let jws: string;
+      let after: { label: string; blob: string; brand: string | null; last4: string | null } | null;
+
+      if (record.operation === "delete_card") {
+        const parsed = deleteApproveBody.safeParse(req.body);
+        if (!parsed.success) {
+          reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+          return;
+        }
+        jws = parsed.data.jws;
+        after = null;
+      } else {
+        const parsed = approveBody.safeParse(req.body);
+        if (!parsed.success) {
+          reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+          return;
+        }
+        jws = parsed.data.jws;
+        after = {
+          label: parsed.data.label,
+          blob: parsed.data.blob,
+          brand: parsed.data.brand ?? null,
+          last4: parsed.data.last4 ?? null,
+        };
+      }
+
       const claims = await verifyApprovalMandate(
         verifyVouch,
         {
-          jws: parsed.data.jws,
+          jws,
           expectedPayloadHash: hashVouchPayload(cardMutationPayload(record, after)),
           expectedContext: CREDENTIAL_MUTATION_VOUCH_CONTEXT,
           expectedAudience: vouchflowAudience,

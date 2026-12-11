@@ -16,11 +16,15 @@ import {
 } from "../components/ConsoleIcons";
 import { CredentialFields, type FieldsResult } from "../components/CredentialFields";
 import { Modal } from "../components/Modal";
-import { ApiError, apiDelete, apiGet, apiPatch, apiPost, timeAgo } from "../lib/api";
+import { ApiError, apiGet, apiPatch, apiPost, timeAgo } from "../lib/api";
 import {
   PasskeyNotEnrolledError,
+  REVEAL_TIMEOUT_MS,
   REVEAL_TIMEOUT_SECONDS,
   copySecretWithAutoClear,
+  deleteCardWithVouchflow,
+  deleteCredentialWithVouchflow,
+  formatCurrencyAmount,
   formatRevealedFields,
   revealCredentialWithVouchflow,
 } from "../lib/console";
@@ -51,6 +55,16 @@ interface Cred {
   stale: boolean;
 }
 
+interface PaymentAuditEntry {
+  id: string;
+  merchant: string;
+  amountCents: number;
+  currency: string;
+  last4: string;
+  status: string;
+  createdAt: string;
+}
+
 interface ToastState {
   message: string;
   actionLabel?: string;
@@ -63,10 +77,32 @@ const HOST_VALIDATION_ERRORS = new Set([
   "login_hosts_required",
 ]);
 
+function isApprovedPayment(entry: PaymentAuditEntry): boolean {
+  return !/declin|fail|reject|outcome_unknown/i.test(entry.status);
+}
+
+function latestSpendByLast4(
+  events: PaymentAuditEntry[],
+): Map<string, PaymentAuditEntry> {
+  const map = new Map<string, PaymentAuditEntry>();
+  for (const event of events) {
+    if (!isApprovedPayment(event)) continue;
+    const existing = map.get(event.last4);
+    if (
+      existing === undefined ||
+      Date.parse(event.createdAt) > Date.parse(existing.createdAt)
+    ) {
+      map.set(event.last4, event);
+    }
+  }
+  return map;
+}
+
 export default function VaultPage() {
   const router = useRouter();
   const [creds, setCreds] = useState<Cred[] | null>(null);
   const [cards, setCards] = useState<CardMeta[] | null>(null);
+  const [paymentSpends, setPaymentSpends] = useState<Map<string, PaymentAuditEntry>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -93,12 +129,16 @@ export default function VaultPage() {
   }, []);
 
   const load = useCallback(async (): Promise<void> => {
-    const [credRes, cardRes] = await Promise.all([
+    const [credRes, cardRes, paymentAuditRes] = await Promise.all([
       apiGet<{ credentials: Cred[] }>("/v1/vault/credentials"),
       apiGet<CardMeta[]>("/v1/vault/e2e"),
+      apiGet<{ events: PaymentAuditEntry[] }>("/v1/vault/payments/audit?limit=50").catch(() => ({
+        events: [] as PaymentAuditEntry[],
+      })),
     ]);
     setCreds(credRes.credentials);
     setCards(cardRes);
+    setPaymentSpends(latestSpendByLast4(paymentAuditRes.events ?? []));
   }, []);
 
   useEffect(() => {
@@ -149,7 +189,7 @@ export default function VaultPage() {
   const onCardDeleted = useCallback(
     (id: string, label: string) => {
       setCards((prev) => prev?.filter((c) => c.id !== id) ?? prev);
-      showToast({ message: `Deleted ${label}.` });
+      showToast({ message: `Face ID verified — deleted ${label}.` });
     },
     [showToast],
   );
@@ -257,6 +297,7 @@ export default function VaultPage() {
                   <CardRow
                     key={card.id}
                     card={card}
+                    lastSpend={card.last4 !== null ? paymentSpends.get(card.last4) ?? null : null}
                     onDeleted={onCardDeleted}
                     onRenamed={onCardRenamed}
                     onUnauthorized={redirectToLogin}
@@ -283,9 +324,8 @@ export default function VaultPage() {
                   Already keep logins in another password manager?
                 </span>
                 <span className={styles.pmSub}>
-                  Route <span className={styles.codeInline}>op://</span> or{" "}
-                  <span className={styles.codeInline}>bw://</span> on your local host, or use
-                  Chrome profile autofill — zero cloud mirroring.
+                  Use Chrome profile autofill today, or view host-side CLI setup status for
+                  1Password and Bitwarden — zero cloud mirroring.
                 </span>
               </div>
               <div className={styles.pmChips}>
@@ -408,11 +448,13 @@ function OverflowMenu({ items, label }: { items: RowMenuItem[]; label: string })
 
 function CardRow({
   card,
+  lastSpend,
   onDeleted,
   onRenamed,
   onUnauthorized,
 }: {
   card: CardMeta;
+  lastSpend: PaymentAuditEntry | null;
   onDeleted: (id: string, label: string) => void;
   onRenamed: (id: string, label: string) => void;
   onUnauthorized: () => void;
@@ -422,7 +464,7 @@ function CardRow({
   const [confirmDelete, setConfirmDelete] = useState(false);
   const [detailsOpen, setDetailsOpen] = useState(false);
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; needsEnroll: boolean } | null>(null);
   const legacy = isLegacyCard(card);
 
   const cancelEdit = useCallback(() => {
@@ -448,7 +490,10 @@ function CardRow({
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : "Couldn't rename this card.");
+      setError({
+        message: err instanceof Error ? err.message : "Couldn't rename this card.",
+        needsEnroll: false,
+      });
     } finally {
       setBusy(false);
     }
@@ -458,14 +503,17 @@ function CardRow({
     setBusy(true);
     setError(null);
     try {
-      await apiDelete(`/v1/vault/e2e/${card.id}`);
+      await deleteCardWithVouchflow(card.id);
       onDeleted(card.id, card.label);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
         return;
       }
-      setError(err instanceof Error ? err.message : "Couldn't delete this card.");
+      setError({
+        message: err instanceof Error ? err.message : "Couldn't delete this card.",
+        needsEnroll: err instanceof PasskeyNotEnrolledError,
+      });
       setBusy(false);
       setConfirmDelete(false);
     }
@@ -477,7 +525,9 @@ function CardRow({
 
   const subText = legacy
     ? "Re-add to show ••••"
-    : `Passkey-sealed · Added ${new Date(card.createdAt).toLocaleDateString()}`;
+    : lastSpend !== null
+      ? `Last approved spend ${timeAgo(lastSpend.createdAt)} · ${lastSpend.merchant} (${formatCurrencyAmount(lastSpend.amountCents, lastSpend.currency)})`
+      : "No approved spends yet";
 
   return (
     <div className={styles.rowStack}>
@@ -579,14 +629,16 @@ function CardRow({
       {confirmDelete && (
         <div className={styles.inlineBox}>
           <div className={styles.inlineFormRow}>
-            <span className={styles.rowSub}>Delete this card?</span>
+            <span className={styles.rowSub}>
+              Delete this card? Verifies Face ID via Vouchflow.
+            </span>
             <button
               type="button"
               className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
               onClick={() => void del()}
               disabled={busy}
             >
-              {busy ? "Deleting…" : "Delete"}
+              {busy ? "Verifying…" : "Delete"}
             </button>
             <button
               type="button"
@@ -600,7 +652,19 @@ function CardRow({
         </div>
       )}
 
-      {error !== null && <div className={styles.inlineAlert}>{error}</div>}
+      {error !== null && (
+        <div className={styles.inlineAlert} role="alert">
+          <span>{error.message}</span>
+          {error.needsEnroll && (
+            <Link
+              className={styles.inlineAlertLink}
+              href="/vault/settings#biometric-approval"
+            >
+              Enroll this browser
+            </Link>
+          )}
+        </div>
+      )}
     </div>
   );
 }
@@ -627,8 +691,8 @@ function CredentialRow({
   const [editingMeta, setEditingMeta] = useState(false);
   const [rotatingSecret, setRotatingSecret] = useState(false);
 
+  const revealExpiresAtRef = useRef<number | null>(null);
   const hideIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
-  const clipboardCancelRef = useRef<(() => void) | null>(null);
 
   const name = cred.service ?? "Unknown service";
 
@@ -637,38 +701,49 @@ function CredentialRow({
       clearInterval(hideIntervalRef.current);
       hideIntervalRef.current = null;
     }
+    revealExpiresAtRef.current = null;
     setRevealedFields(null);
     setSecondsLeft(0);
     setFallbackCopyNeeded(false);
   }, []);
+
+  // Elapsed-time deadline check so background tab timer throttling can never
+  // extend secret visibility past 30s.
+  const syncRevealDeadline = useCallback(() => {
+    const expiresAt = revealExpiresAtRef.current;
+    if (expiresAt === null) return;
+    const remainingMs = expiresAt - Date.now();
+    if (remainingMs <= 0) {
+      hideSecret();
+    } else {
+      setSecondsLeft(Math.ceil(remainingMs / 1000));
+    }
+  }, [hideSecret]);
 
   const startRevealCountdown = useCallback(
     (fields: Record<string, string>, showFallbackCopy = false) => {
       if (hideIntervalRef.current !== null) {
         clearInterval(hideIntervalRef.current);
       }
+      revealExpiresAtRef.current = Date.now() + REVEAL_TIMEOUT_MS;
       setRevealedFields(fields);
       setSecondsLeft(REVEAL_TIMEOUT_SECONDS);
       setFallbackCopyNeeded(showFallbackCopy);
-      let remaining = REVEAL_TIMEOUT_SECONDS;
-      hideIntervalRef.current = setInterval(() => {
-        remaining -= 1;
-        if (remaining <= 0) {
-          hideSecret();
-        } else {
-          setSecondsLeft(remaining);
-        }
-      }, 1000);
+      hideIntervalRef.current = setInterval(syncRevealDeadline, 250);
     },
-    [hideSecret],
+    [syncRevealDeadline],
   );
 
   useEffect(() => {
-    return () => {
-      if (hideIntervalRef.current !== null) clearInterval(hideIntervalRef.current);
-      clipboardCancelRef.current?.();
+    const onVisibilityChange = () => {
+      syncRevealDeadline();
     };
-  }, []);
+    document.addEventListener("visibilitychange", onVisibilityChange);
+    return () => {
+      document.removeEventListener("visibilitychange", onVisibilityChange);
+      if (hideIntervalRef.current !== null) clearInterval(hideIntervalRef.current);
+    };
+  }, [syncRevealDeadline]);
 
   const handleAuthError = useCallback(
     (err: unknown) => {
@@ -709,32 +784,39 @@ function CredentialRow({
     } finally {
       setBusyAction(null);
     }
-  }, [cred.reference, handleAuthError, hideSecret, name, onToast, revealedFields, startRevealCountdown]);
+  }, [
+    cred.reference,
+    handleAuthError,
+    hideSecret,
+    name,
+    onToast,
+    revealedFields,
+    startRevealCountdown,
+  ]);
 
+  // Primary Copy ALWAYS runs a fresh Vouchflow fetch-approval ceremony (never
+  // reuses previously revealed state) so every primary Copy is live-verified
+  // and independently audited.
   const onCopy = useCallback(async () => {
     setBusyAction("copy");
     setRowError(null);
-    let capturedFields: Record<string, string> | null = revealedFields;
+    let freshFields: Record<string, string> | null = null;
     try {
-      clipboardCancelRef.current?.();
-      const handle = await copySecretWithAutoClear(async () => {
-        if (capturedFields === null) {
-          capturedFields = await revealCredentialWithVouchflow(
-            cred.reference,
-            `Copy ${name} in Trusty Squire web console`,
-          );
-        }
-        return formatRevealedFields(capturedFields);
+      const result = await copySecretWithAutoClear(async () => {
+        freshFields = await revealCredentialWithVouchflow(
+          cred.reference,
+          `Copy ${name} in Trusty Squire web console`,
+        );
+        return formatRevealedFields(freshFields);
       });
-      clipboardCancelRef.current = handle.cancelClear;
-      if (handle.copied) {
+      if (result.copied) {
         onToast(
           `Face ID verified — copied ${name} (clipboard auto-clears in 30s, logged to Activity).`,
         );
-      } else if (capturedFields !== null) {
+      } else if (freshFields !== null) {
         // Browser expired transient user activation after Face ID (e.g. Safari).
         // Open the 30s reveal strip with an explicit one-tap Copy now button.
-        startRevealCountdown(capturedFields, true);
+        startRevealCountdown(freshFields, true);
         onToast(
           `Face ID verified — click "Copy now" below to copy ${name} (visible for ${REVEAL_TIMEOUT_SECONDS}s).`,
         );
@@ -744,21 +826,22 @@ function CredentialRow({
     } finally {
       setBusyAction(null);
     }
-  }, [cred.reference, handleAuthError, name, onToast, revealedFields, startRevealCountdown]);
+  }, [cred.reference, handleAuthError, name, onToast, startRevealCountdown]);
 
+  // Fallback Copy now reuses ONLY the already-approved secret from a failed
+  // clipboard write so the user can complete the write inside a fresh gesture.
   const onFallbackCopyNow = useCallback(async () => {
     if (revealedFields === null) return;
     const text = formatRevealedFields(revealedFields);
     try {
-      clipboardCancelRef.current?.();
-      const handle = await copySecretWithAutoClear(async () => text);
-      clipboardCancelRef.current = handle.cancelClear;
-      if (handle.copied) {
+      const result = await copySecretWithAutoClear(async () => text);
+      if (result.copied) {
         setFallbackCopyNeeded(false);
         onToast(`Copied ${name} (clipboard auto-clears in 30s).`);
       } else {
         setRowError({
-          message: "Clipboard access was blocked by the browser. Select the secret above to copy.",
+          message:
+            "Clipboard access was blocked by the browser. Select the secret above to copy.",
           needsEnroll: false,
         });
       }
@@ -913,7 +996,11 @@ function CredentialRow({
       </div>
 
       {revealedFields !== null && (
-        <div className={styles.revealStrip} role="region" aria-label={`Revealed secret for ${name}`}>
+        <div
+          className={styles.revealStrip}
+          role="region"
+          aria-label={`Revealed secret for ${name}`}
+        >
           <div className={styles.revealVals}>
             {entries.map(([fieldName, val]) => (
               <div className={styles.revealLine} key={fieldName}>
@@ -967,6 +1054,7 @@ function CredentialRow({
             hideSecret();
             onDeleted(cred);
           }}
+          onUnauthorized={onUnauthorized}
         />
       )}
 
@@ -1002,37 +1090,53 @@ function DeleteModal({
   cred,
   onClose,
   onDeleted,
+  onUnauthorized,
 }: {
   cred: Cred;
   onClose: () => void;
   onDeleted: () => void;
+  onUnauthorized: () => void;
 }) {
   const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; needsEnroll: boolean } | null>(null);
 
   const del = useCallback(async () => {
     setBusy(true);
     setError(null);
     try {
-      await apiDelete(`/v1/vault/credentials/${cred.id}`);
+      await deleteCredentialWithVouchflow(cred.reference);
       onDeleted();
     } catch (err) {
-      setError(err instanceof Error ? err.message : "Delete failed.");
+      if (err instanceof ApiError && err.status === 401) {
+        onUnauthorized();
+        return;
+      }
+      setError({
+        message: err instanceof Error ? err.message : "Delete failed.",
+        needsEnroll: err instanceof PasskeyNotEnrolledError,
+      });
       setBusy(false);
     }
-  }, [cred.id, onDeleted]);
+  }, [cred.reference, onDeleted, onUnauthorized]);
 
   return (
     <Modal
       title={`Delete ${cred.service ?? "credential"}?`}
-      subtitle="Your squire and any agents using it lose access right away. You can undo this immediately, or add it back later."
+      subtitle="Verifies Face ID via Vouchflow before soft-deleting. Your squire and agents lose access right away, and you can undo immediately."
       onClose={onClose}
     >
       <div className="form">
-        {error !== null && <div className="form-err">{error}</div>}
+        {error !== null && (
+          <div className="form-err" role="alert">
+            {error.message}{" "}
+            {error.needsEnroll && (
+              <Link href="/vault/settings#biometric-approval">Enroll this browser</Link>
+            )}
+          </div>
+        )}
         <div className="form-actions">
           <button className="btn-deny" type="button" onClick={() => void del()} disabled={busy}>
-            {busy ? "Deleting…" : "Delete credential"}
+            {busy ? "Verifying…" : "Delete credential"}
           </button>
           <button className="btn-secondary" type="button" onClick={onClose}>
             Keep it

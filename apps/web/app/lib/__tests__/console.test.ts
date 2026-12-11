@@ -4,10 +4,14 @@ import {
   CLIPBOARD_CLEAR_MS,
   copySecretWithAutoClear,
   detectBrowserLabel,
+  formatCurrencyAmount,
   formatRevealedFields,
+  resetClipboardClearTimerForTest,
 } from "../console";
+import { buildContentSecurityPolicy, resolveFramingPolicy } from "../../../proxy";
 
 afterEach(() => {
+  resetClipboardClearTimerForTest();
   vi.useRealTimers();
 });
 
@@ -33,7 +37,8 @@ describe("detectBrowserLabel", () => {
       "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/126.0.0.0 Safari/537.36 Edg/126.0.0.0";
     expect(detectBrowserLabel(edgeUa)).toBe("Edge · Windows (This browser)");
 
-    const ffUa = "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0";
+    const ffUa =
+      "Mozilla/5.0 (Windows NT 10.0; Win64; x64; rv:127.0) Gecko/20100101 Firefox/127.0";
     expect(detectBrowserLabel(ffUa)).toBe("Firefox · Windows (This browser)");
   });
 
@@ -43,12 +48,17 @@ describe("detectBrowserLabel", () => {
   });
 });
 
-describe("formatRevealedFields", () => {
+describe("formatRevealedFields & formatCurrencyAmount", () => {
   it("returns raw value for single-field credentials and key=value lines for multi-field", () => {
     expect(formatRevealedFields({ value: "sk_live_123" })).toBe("sk_live_123");
     expect(formatRevealedFields({ key_id: "AKIA", secret: "xyz" })).toBe(
       "key_id=AKIA\nsecret=xyz",
     );
+  });
+
+  it("formats USD and zero-decimal JPY amounts accurately", () => {
+    expect(formatCurrencyAmount(3900, "USD")).toBe("$39.00");
+    expect(formatCurrencyAmount(1500, "JPY")).toBe("¥1,500");
   });
 });
 
@@ -63,11 +73,11 @@ describe("copySecretWithAutoClear", () => {
       readText: vi.fn(async () => stored),
     };
 
-    const handle = await copySecretWithAutoClear(async () => "sk_secret_copy", {
+    const result = await copySecretWithAutoClear(async () => "sk_secret_copy", {
       clipboard,
       clipboardItemCtor: undefined,
     });
-    expect(handle.copied).toBe(true);
+    expect(result.copied).toBe(true);
     expect(stored).toBe("sk_secret_copy");
 
     await vi.advanceTimersByTimeAsync(CLIPBOARD_CLEAR_MS - 1000);
@@ -97,18 +107,114 @@ describe("copySecretWithAutoClear", () => {
     expect(stored).toBe("different user text");
   });
 
-  it("returns copied:false with resolved text when Safari blocks async clipboard write", async () => {
+  it("keeps the earlier secret's 30s cleanup active when a subsequent retry fails", async () => {
+    vi.useFakeTimers();
+    let stored = "";
+    let failWrite = false;
     const clipboard = {
-      writeText: vi.fn(async () => {
-        throw new Error("NotAllowedError: transient activation expired");
+      writeText: vi.fn(async (text: string) => {
+        if (failWrite) throw new Error("NotAllowedError");
+        stored = text;
       }),
+      readText: vi.fn(async () => stored),
     };
 
-    const handle = await copySecretWithAutoClear(async () => "sk_fallback_secret", {
+    const first = await copySecretWithAutoClear(async () => "sk_first_secret", {
       clipboard,
       clipboardItemCtor: undefined,
     });
-    expect(handle.copied).toBe(false);
-    expect(handle.text).toBe("sk_fallback_secret");
+    expect(first.copied).toBe(true);
+    expect(stored).toBe("sk_first_secret");
+
+    // Second copy fails during passkey ceremony or clipboard write.
+    failWrite = true;
+    const failedRetry = await copySecretWithAutoClear(async () => "sk_second_secret", {
+      clipboard,
+      clipboardItemCtor: undefined,
+    });
+    expect(failedRetry.copied).toBe(false);
+
+    // Re-enable writeText so cleanup can clear the clipboard; original timer must still fire.
+    failWrite = false;
+    await vi.advanceTimersByTimeAsync(CLIPBOARD_CLEAR_MS);
+    expect(stored).toBe("");
+  });
+
+  it("awaits the same secret promise when ClipboardItem write rejects early (never calls resolver twice)", async () => {
+    const resolveSecret = vi.fn(async () => "sk_once_only");
+    class FakeClipboardItem {
+      constructor(public items: Record<string, Blob | PromiseLike<Blob>>) {}
+    }
+    const clipboard = {
+      write: vi.fn(async () => {
+        throw new Error("NotAllowedError: activation expired");
+      }),
+      writeText: vi.fn(async () => undefined),
+    };
+
+    const result = await copySecretWithAutoClear(resolveSecret, {
+      clipboard,
+      clipboardItemCtor: FakeClipboardItem as unknown as typeof ClipboardItem,
+    });
+
+    expect(result.copied).toBe(false);
+    expect(result.text).toBe("sk_once_only");
+    expect(resolveSecret).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("proxy CSP and SDK approval sheet framing policy", () => {
+  it("enforces strict nonce script-src and frame-ancestors 'none' on console routes", () => {
+    for (const pathname of ["/", "/vault", "/vault/activity", "/vault/settings"]) {
+      const { csp, allowFraming } = buildContentSecurityPolicy({
+        pathname,
+        searchParams: new URLSearchParams(),
+        nonce: "test-nonce-123",
+      });
+      expect(allowFraming).toBe(false);
+      expect(csp).toContain("script-src 'self' 'nonce-test-nonce-123' 'strict-dynamic'");
+      expect(csp).not.toContain("script-src 'self' 'unsafe-inline'");
+      expect(csp).not.toContain("unsafe-eval");
+      expect(csp).toContain("frame-ancestors 'none'");
+      expect(csp).toContain("object-src 'none'");
+    }
+  });
+
+  it("allows framing ONLY for validated return_origin on embedded SDK approval sheets", () => {
+    const allowed = resolveFramingPolicy(
+      "/vault/fetch/apr_1",
+      new URLSearchParams("embed=sheet&return_origin=https://app.example.com"),
+    );
+    expect(allowed).toEqual({
+      frameAncestors: "frame-ancestors 'self' https://app.example.com",
+      allowFraming: true,
+    });
+
+    const loopback = resolveFramingPolicy(
+      "/vault/pay/apr_2",
+      new URLSearchParams("embed=sheet&return_origin=http://127.0.0.1:4123"),
+    );
+    expect(loopback).toEqual({
+      frameAncestors: "frame-ancestors 'self' http://127.0.0.1:4123",
+      allowFraming: true,
+    });
+
+    const badOrigin = resolveFramingPolicy(
+      "/vault/fetch/apr_1",
+      new URLSearchParams("embed=sheet&return_origin=javascript:alert(1)"),
+    );
+    expect(badOrigin).toEqual({
+      frameAncestors: "frame-ancestors 'none'",
+      allowFraming: false,
+    });
+
+    const nonApproval = resolveFramingPolicy(
+      "/vault",
+      new URLSearchParams("embed=sheet&return_origin=https://app.example.com"),
+    );
+    expect(nonApproval).toEqual({
+      frameAncestors: "frame-ancestors 'none'",
+      allowFraming: false,
+    });
   });
 });

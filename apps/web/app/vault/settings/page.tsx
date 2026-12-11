@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
 import {
@@ -24,7 +24,10 @@ import {
   pairDevice,
   registerEnrolledDevice,
 } from "../../lib/pairing";
+import { useQueryParam } from "../../lib/use-query-param";
 import styles from "../console.module.css";
+
+const noopSubscribe = (): (() => void) => () => {};
 
 interface WhoamiState {
   signed_in: boolean;
@@ -50,18 +53,24 @@ export default function SettingsPage() {
   const tgPollRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
   // Browser biometric passkey
-  const [browserLabel, setBrowserLabel] = useState("This browser");
+  const browserLabel = useSyncExternalStore(
+    noopSubscribe,
+    detectBrowserLabel,
+    () => "This browser",
+  );
   const [passkeyEnrolled, setPasskeyEnrolled] = useState<boolean | null>(null);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
   const [showPasskeyRecovery, setShowPasskeyRecovery] = useState(false);
 
-  // External password manager setup drawers
-  const [openDrawers, setOpenDrawers] = useState<Record<PmKey, boolean>>({
-    onepassword: false,
-    bitwarden: false,
-    "google-passwords": false,
-  });
+  // External password manager setup drawers (seed from ?pm=... without setState in effect)
+  const initialPm = useQueryParam("pm");
+  const [drawerOverrides, setDrawerOverrides] = useState<Partial<Record<PmKey, boolean>>>({});
+  const openDrawers: Record<PmKey, boolean> = {
+    onepassword: drawerOverrides.onepassword ?? initialPm === "onepassword",
+    bitwarden: drawerOverrides.bitwarden ?? initialPm === "bitwarden",
+    "google-passwords": drawerOverrides["google-passwords"] ?? initialPm === "google-passwords",
+  };
 
   // Account & OAuth identities
   const [whoami, setWhoami] = useState<WhoamiState | null>(null);
@@ -85,13 +94,12 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    setBrowserLabel(detectBrowserLabel());
-
-    const params = new URLSearchParams(window.location.search);
-    const pm = params.get("pm");
-    if (pm === "onepassword" || pm === "bitwarden" || pm === "google-passwords") {
-      setOpenDrawers((prev) => ({ ...prev, [pm]: true }));
-      const target = document.getElementById(`pm-${pm}`);
+    if (
+      initialPm === "onepassword" ||
+      initialPm === "bitwarden" ||
+      initialPm === "google-passwords"
+    ) {
+      const target = document.getElementById(`pm-${initialPm}`);
       if (target !== null && typeof target.scrollIntoView === "function") {
         target.scrollIntoView({ behavior: "smooth", block: "center" });
       }
@@ -101,7 +109,7 @@ export default function SettingsPage() {
       if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
       clearTimeout(tgPollRef.current);
     };
-  }, []);
+  }, [initialPm]);
 
   const checkTelegramStatus = useCallback(async (): Promise<boolean> => {
     const res = await apiGet<{ connected: boolean }>("/v1/telegram/status");
@@ -206,9 +214,15 @@ export default function SettingsPage() {
     [router, showToast],
   );
 
-  const toggleDrawer = useCallback((key: PmKey) => {
-    setOpenDrawers((prev) => ({ ...prev, [key]: !prev[key] }));
-  }, []);
+  const toggleDrawer = useCallback(
+    (key: PmKey) => {
+      setDrawerOverrides((prev) => {
+        const current = prev[key] ?? initialPm === key;
+        return { ...prev, [key]: !current };
+      });
+    },
+    [initialPm],
+  );
 
   const identities = whoami?.identities ?? [];
   const googleLinked = identities.includes("google");
@@ -376,13 +390,15 @@ export default function SettingsPage() {
                 <div className={styles.rowCopy}>
                   <div className={styles.rowTitle}>
                     <span>1Password</span>
-                    <span className={`${styles.tag} ${styles.tagAuth}`}>Local CLI · op://</span>
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>
+                      Host CLI · Not yet in broker
+                    </span>
                   </div>
                   <div className={styles.rowSub}>
-                    Resolves{" "}
-                    <span className={styles.codeInline}>op://&lt;vault&gt;/&lt;item&gt;[/&lt;field&gt;]</span>{" "}
-                    directly through your host&apos;s <span className={styles.codeInline}>op</span>{" "}
-                    CLI. Nothing is copied to Squire Cloud.
+                    Nothing is copied to Squire Cloud. Direct{" "}
+                    <span className={styles.codeInline}>op://</span> broker routing is not yet
+                    available in this broker build — prepare your host CLI below, or store
+                    credentials in Squire Vault today.
                   </div>
                 </div>
               </div>
@@ -402,13 +418,14 @@ export default function SettingsPage() {
                 <pre className={styles.cliBlock}>
                   <code>
                     <span className={styles.cliDim}>
-                      # On the machine running your Trusty Squire broker (macOS / Linux):
+                      # Verified host-side setup (macOS / Linux):
                     </span>
-                    {"\n$ op signin\n"}
+                    {"\n$ op signin\n$ npx @trusty-squire/mcp connect\n"}
                     <span className={styles.cliDim}>
-                      # Then reference secrets directly in repl / SDK calls:
+                      # Not yet available: direct op:// resolution inside the shipped broker.
+                      {"\n"}# Until it ships, store logins in Squire Vault or use Chrome profile
+                      autofill.
                     </span>
-                    {`\nawait vault.login({ ref: "op://Engineering/Stripe" })\nawait vault.fetch("https://api.stripe.com/v1/charges", { ref: "op://Engineering/Stripe/api_key" })`}
                   </code>
                 </pre>
               </div>
@@ -424,13 +441,15 @@ export default function SettingsPage() {
                 <div className={styles.rowCopy}>
                   <div className={styles.rowTitle}>
                     <span>Bitwarden</span>
-                    <span className={`${styles.tag} ${styles.tagAuth}`}>Local CLI · bw://</span>
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>
+                      Host CLI · Not yet in broker
+                    </span>
                   </div>
                   <div className={styles.rowSub}>
-                    Resolves{" "}
-                    <span className={styles.codeInline}>bw://&lt;item&gt;[/&lt;field&gt;]</span>{" "}
-                    directly through your host&apos;s <span className={styles.codeInline}>bw</span>{" "}
-                    CLI on Linux servers and desktops.
+                    Nothing is copied to Squire Cloud. Direct{" "}
+                    <span className={styles.codeInline}>bw://</span> broker routing is not yet
+                    available in this broker build — prepare your host CLI below, or store
+                    credentials in Squire Vault today.
                   </div>
                 </div>
               </div>
@@ -450,13 +469,14 @@ export default function SettingsPage() {
                 <pre className={styles.cliBlock}>
                   <code>
                     <span className={styles.cliDim}>
-                      # On the machine running your Trusty Squire broker (Linux / macOS):
+                      # Verified host-side setup (Linux / macOS):
                     </span>
-                    {'\n$ bw login && export BW_SESSION="$(bw unlock --raw)"\n'}
+                    {'\n$ bw login && export BW_SESSION="$(bw unlock --raw)"\n$ npx @trusty-squire/mcp connect\n'}
                     <span className={styles.cliDim}>
-                      # Then reference Bitwarden items directly:
+                      # Not yet available: direct bw:// resolution inside the shipped broker.
+                      {"\n"}# Until it ships, store logins in Squire Vault or use Chrome profile
+                      autofill.
                     </span>
-                    {'\nawait vault.login({ ref: "bw://shopify-admin" })'}
                   </code>
                 </pre>
               </div>
@@ -498,14 +518,14 @@ export default function SettingsPage() {
                 <pre className={styles.cliBlock}>
                   <code>
                     <span className={styles.cliDim}>
-                      # Attach Squire to a signed-in Chrome profile on a desktop or synced box:
+                      # Connect Squire to a signed-in Chrome profile on your desktop host:
                     </span>
-                    {"\n"}
+                    {"\n$ npx @trusty-squire/mcp connect\n"}
                     <span className={styles.cliOk}>✓</span>
                     {" Chrome fills saved credentials directly on matching origins\n"}
                     <span className={styles.cliDim}>
-                      # For headless Linux servers without Chrome sync, use Squire Vault,
-                      1Password, or Bitwarden.
+                      # For headless Linux servers without Chrome sync, store credentials in Squire
+                      Vault.
                     </span>
                   </code>
                 </pre>
@@ -515,10 +535,9 @@ export default function SettingsPage() {
         </div>
 
         <p className={styles.blockFoot}>
-          macOS Keychain (
-          <span className={styles.codeInline}>keychain://&lt;service&gt;[/&lt;account&gt;]</span>)
-          remains available locally on macOS hosts via the broker router and is omitted here
-          because web consoles cannot access OS keychains.
+          macOS Keychain (<span className={styles.codeInline}>keychain://</span>) is host-local
+          only — web consoles cannot access OS keychains, and direct broker routing is not yet
+          available in this broker build.
         </p>
       </section>
 
