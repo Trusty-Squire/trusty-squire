@@ -54,3 +54,13 @@ export {
   equivalentServiceSlugs,
   serviceSlugLookupOrder,
 } from "./service-slugs.js";
+export {
+  parseVaultFetchIpv4Parts,
+  parseVaultFetchIpv6Groups,
+  isBlockedVaultFetchHostname,
+  isBlockedVaultFetchIpv4,
+  isBlockedVaultFetchIpv6,
+  isBlockedVaultFetchAddress,
+  matchesVaultFetchRoutePrefix,
+  isVaultFetchHostAllowed,
+} from "./vault-fetch-validator.js";

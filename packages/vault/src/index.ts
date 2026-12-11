@@ -25,6 +25,7 @@ export {
   VAULT_REVEAL_PURPOSE,
   coerceFieldMap,
   hostAllowedByCredential,
+  isRegistrableDomain,
   normalizeCredentialHosts,
   normalizeCredentialLabel,
   CredentialNotFoundError,

@@ -64,13 +64,16 @@ import {
   LocalVaultFetchPolicy,
   UnlockCoordinator,
   VaultProviderRouter,
+  brokerVaultFetchPolicyPath,
   createBitwardenVaultProvider,
   createKeychainVaultProvider,
   createOnePasswordVaultProvider,
   createSquireVaultProvider,
   hostAllowedByCredential,
+  loadBrokerVaultFetchPolicyConfig,
   selectLoginBrowserFillFields,
   type CardReleaseOverrides,
+  type VaultFetchPolicyConfig,
   type VaultProvider,
   type VaultProviderId,
   type VaultRevealApprover,
@@ -87,7 +90,12 @@ import {
   type ResumeResult,
 } from "./protocol.js";
 
-export { hostAllowedByCredential, selectLoginBrowserFillFields, type CardReleaseOverrides };
+export {
+  brokerVaultFetchPolicyPath,
+  hostAllowedByCredential,
+  selectLoginBrowserFillFields,
+  type CardReleaseOverrides,
+};
 
 class DeliveredPreDispatchFailure {
   constructor(readonly error: "stale_ref") {}
@@ -601,6 +609,7 @@ export class OperatorBroker implements BrokerTransportPort {
   private readonly vaultUnlockCoordinator: UnlockCoordinator;
   private readonly ownsUnlockCoordinator: boolean;
   private readonly vaultFetchPolicy: LocalVaultFetchPolicy;
+  private readonly vaultProviderFetchPolicies: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>>;
   private readonly configuredOtpHelper?: MacOsMessagesOtpHelper;
   private readonly ownsConfiguredOtpHelper: boolean = false;
   private envOtpHelper: { cacheKey: string; helper: MacOsMessagesOtpHelper } | undefined;
@@ -653,6 +662,12 @@ export class OperatorBroker implements BrokerTransportPort {
       vaultUnlockCoordinator?: UnlockCoordinator;
       /** Optional unified `vault.fetch()` SSRF/destination policy override. */
       vaultFetchPolicy?: LocalVaultFetchPolicy;
+      /** Optional default broker `vault.fetch()` route/method/redirect policy config. */
+      vaultFetchPolicyConfig?: VaultFetchPolicyConfig;
+      /** Optional per-provider `vault.fetch()` route/method policy overrides. */
+      vaultProviderFetchPolicies?: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>>;
+      /** Optional JSON file path holding production `vault.fetch()` route rules. */
+      vaultFetchPolicyPath?: string;
       /** Optional custom provider adapters merged into the broker's `VaultProviderRouter`. */
       vaultProviders?: Partial<Record<VaultProviderId, VaultProvider>>;
       /** Optional unlock prompt / foreground handback hook for interactive local vault unlocks. */
@@ -711,9 +726,70 @@ export class OperatorBroker implements BrokerTransportPort {
     });
     this.ownsUnlockCoordinator = config.vaultUnlockCoordinator === undefined;
     this.vaultUnlockCoordinator = config.vaultUnlockCoordinator ?? new UnlockCoordinator();
+    const loadedPolicies = loadBrokerVaultFetchPolicyConfig({
+      ...(config.vaultFetchPolicyPath !== undefined
+        ? { policyPath: config.vaultFetchPolicyPath }
+        : {}),
+    });
+    const mergedDefaultPolicy: VaultFetchPolicyConfig | undefined =
+      loadedPolicies.defaultPolicy !== undefined || config.vaultFetchPolicyConfig !== undefined
+        ? {
+            ...(loadedPolicies.defaultPolicy ?? {}),
+            ...(config.vaultFetchPolicyConfig ?? {}),
+          }
+        : undefined;
+    const rawProviderPolicies: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>> = {
+      ...(loadedPolicies.providerPolicies ?? {}),
+      ...(config.vaultProviderFetchPolicies ?? {}),
+    };
+    const sharedTransportDefaults: VaultFetchPolicyConfig | undefined =
+      mergedDefaultPolicy !== undefined
+        ? {
+            ...(mergedDefaultPolicy.allowedMethods !== undefined
+              ? { allowedMethods: mergedDefaultPolicy.allowedMethods }
+              : {}),
+            ...(mergedDefaultPolicy.maxRedirects !== undefined
+              ? { maxRedirects: mergedDefaultPolicy.maxRedirects }
+              : {}),
+            ...(mergedDefaultPolicy.maxResponseBytes !== undefined
+              ? { maxResponseBytes: mergedDefaultPolicy.maxResponseBytes }
+              : {}),
+            ...(mergedDefaultPolicy.timeoutMs !== undefined
+              ? { timeoutMs: mergedDefaultPolicy.timeoutMs }
+              : {}),
+            ...(mergedDefaultPolicy.crossOriginRedirectPolicy !== undefined
+              ? { crossOriginRedirectPolicy: mergedDefaultPolicy.crossOriginRedirectPolicy }
+              : {}),
+          }
+        : undefined;
+    const hasSharedTransportDefaults =
+      sharedTransportDefaults !== undefined && Object.keys(sharedTransportDefaults).length > 0;
+    const resolvedProviderPolicies: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>> = {};
+    for (const id of ["squire", "1password", "keychain", "bitwarden"] as const) {
+      const specific = rawProviderPolicies[id];
+      const fallbackRoutes =
+        specific?.routes === undefined && mergedDefaultPolicy?.routes !== undefined
+          ? mergedDefaultPolicy.routes
+          : undefined;
+      const fallbackHosts =
+        specific?.allowedHosts === undefined && mergedDefaultPolicy?.allowedHosts !== undefined
+          ? mergedDefaultPolicy.allowedHosts
+          : undefined;
+      if (specific !== undefined || fallbackRoutes !== undefined || fallbackHosts !== undefined) {
+        resolvedProviderPolicies[id] = {
+          ...(fallbackHosts !== undefined ? { allowedHosts: fallbackHosts } : {}),
+          ...(fallbackRoutes !== undefined ? { routes: fallbackRoutes } : {}),
+          ...(specific ?? {}),
+        };
+      }
+    }
+    this.vaultProviderFetchPolicies = resolvedProviderPolicies;
     this.vaultFetchPolicy =
       config.vaultFetchPolicy ??
-      new LocalVaultFetchPolicy({ ceremonyGate: this.authority.ceremonyGate });
+      new LocalVaultFetchPolicy({
+        ceremonyGate: this.authority.ceremonyGate,
+        ...(hasSharedTransportDefaults ? { defaultPolicy: sharedTransportDefaults } : {}),
+      });
     if (
       config.ownerApprovalTokenPath !== undefined &&
       config.ownerApprovalTokenPath.trim().length > 0
@@ -745,6 +821,11 @@ export class OperatorBroker implements BrokerTransportPort {
     const revealApprover =
       this.config.vaultRevealApprover ?? createApiVaultRevealApprover(getApi);
 
+    const squirePolicyConfig = this.vaultProviderFetchPolicies.squire;
+    const opPolicyConfig = this.vaultProviderFetchPolicies["1password"];
+    const kcPolicyConfig = this.vaultProviderFetchPolicies.keychain;
+    const bwPolicyConfig = this.vaultProviderFetchPolicies.bitwarden;
+
     const squireProvider =
       this.config.vaultProviders?.squire ??
       createSquireVaultProvider(getApi, {
@@ -754,6 +835,7 @@ export class OperatorBroker implements BrokerTransportPort {
           ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
           : {}),
         fetchPolicy: this.vaultFetchPolicy,
+        ...(squirePolicyConfig !== undefined ? { fetchPolicyConfig: squirePolicyConfig } : {}),
         ceremonyGate: this.authority.ceremonyGate,
         resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
         otpApprovalHandler:
@@ -764,6 +846,7 @@ export class OperatorBroker implements BrokerTransportPort {
       createOnePasswordVaultProvider({
         unlockCoordinator: this.vaultUnlockCoordinator,
         fetchPolicy: this.vaultFetchPolicy,
+        ...(opPolicyConfig !== undefined ? { fetchPolicyConfig: opPolicyConfig } : {}),
         ceremonyGate: this.authority.ceremonyGate,
         onUnlockPrompt,
         revealApprover,
@@ -773,6 +856,7 @@ export class OperatorBroker implements BrokerTransportPort {
       createKeychainVaultProvider({
         unlockCoordinator: this.vaultUnlockCoordinator,
         fetchPolicy: this.vaultFetchPolicy,
+        ...(kcPolicyConfig !== undefined ? { fetchPolicyConfig: kcPolicyConfig } : {}),
         ceremonyGate: this.authority.ceremonyGate,
         onUnlockPrompt,
         revealApprover,
@@ -782,6 +866,7 @@ export class OperatorBroker implements BrokerTransportPort {
       createBitwardenVaultProvider({
         unlockCoordinator: this.vaultUnlockCoordinator,
         fetchPolicy: this.vaultFetchPolicy,
+        ...(bwPolicyConfig !== undefined ? { fetchPolicyConfig: bwPolicyConfig } : {}),
         ceremonyGate: this.authority.ceremonyGate,
         onUnlockPrompt,
         revealApprover,

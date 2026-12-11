@@ -81,7 +81,7 @@
     "@hpke/core": "^1.9.0",
     "@modelcontextprotocol/sdk": "^1.0.4",
     "@trusty-squire/sdk": "workspace:0.1.0",
-    "@trusty-squire/skill-schema": "workspace:0.1.6",
+    "@trusty-squire/skill-schema": "workspace:0.1.7",
     "better-sqlite3": "^12.10.0",
     "boxen": "^8.0.1",
     "canonicalize": "^2.0.0",

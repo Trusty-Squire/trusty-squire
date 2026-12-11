@@ -1,16 +1,20 @@
 import { lookup as dnsLookupCallback } from "node:dns";
 import { lookup as dnsLookupPromises } from "node:dns/promises";
+import { existsSync, readFileSync } from "node:fs";
 import * as https from "node:https";
 import { isIP } from "node:net";
+import { dirname, join } from "node:path";
+import {
+  isBlockedVaultFetchAddress,
+  isVaultFetchHostAllowed,
+  matchesVaultFetchRoutePrefix,
+} from "@trusty-squire/skill-schema";
 import { getDomain } from "tldts";
+import { z } from "zod";
 import { REDACTED_SECRET_MARKER, type CeremonyGate } from "../broker/ceremony-gate.js";
 import { BrokerRefusal } from "../broker/refusal.js";
-import {
-  assertSafeVaultFetchUrl,
-  isBlockedIpv4,
-  isBlockedIpv6,
-} from "../repl/broker-bridge.js";
-import type { VaultFetchResult } from "./types.js";
+import { assertSafeVaultFetchUrl } from "../repl/broker-bridge.js";
+import type { VaultFetchResult, VaultProviderId } from "./types.js";
 
 const RFC7230_METHOD_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,16}$/;
 const VALID_HTTP_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
@@ -169,50 +173,227 @@ export interface ExecuteCloudVaultFetchParams {
 }
 
 /**
- * Reuse exact vault allowlist semantics (`packages/vault/src/credential-vault.ts`):
- * bare hosts match strictly; `*.domain` admits both the apex `domain` and its
- * subdomains when `domain` is a valid registrable domain (not a public suffix).
+ * Reuse canonical shared host-allowlist semantics (`@trusty-squire/skill-schema`)
+ * backed by the Public Suffix List via `tldts`.
  */
 export function hostAllowedByCredential(
   targetHost: string,
   allowedHosts: readonly string[],
 ): boolean {
-  const normalizedTarget = targetHost.toLowerCase().replace(/\.$/, "");
-  return allowedHosts.some((rawEntry) => {
-    const entry = rawEntry.trim().toLowerCase().replace(/\.$/, "");
-    if (entry.length === 0) return false;
-    if (entry === normalizedTarget) return true;
-    if (entry.startsWith("*.")) {
-      const suffix = entry.slice(2);
-      return (
-        getDomain(suffix, { allowPrivateDomains: true }) !== null &&
-        (normalizedTarget === suffix || normalizedTarget.endsWith(`.${suffix}`))
-      );
-    }
-    return false;
-  });
+  return isVaultFetchHostAllowed(
+    targetHost,
+    allowedHosts,
+    (suffix) => getDomain(suffix, { allowPrivateDomains: true }) !== null,
+  );
 }
 
 /**
  * Check whether an IPv4 or IPv6 address (including IPv4-mapped IPv6 and NAT64)
- * belongs to a blocked private, loopback, link-local, metadata, or reserved range.
+ * belongs to a blocked private, loopback, link-local, metadata, or reserved range
+ * using the canonical validator shared with cloud egress (`@trusty-squire/skill-schema`).
  */
 export function isBlockedIpAddress(rawIp: string): boolean {
-  const normalized = rawIp.trim().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-  const kind = isIP(normalized);
-  if (kind === 4) return isBlockedIpv4(normalized);
-  if (kind === 6) return isBlockedIpv6(normalized);
-  return true;
+  return isBlockedVaultFetchAddress(rawIp);
 }
 
 export function matchesRoutePrefix(pathname: string, rawPrefix: string): boolean {
-  const prefix = rawPrefix.trim();
-  if (prefix.length === 0 || !prefix.startsWith("/")) return false;
-  if (prefix === "/") return true;
-  if (prefix.endsWith("/")) {
-    return pathname.startsWith(prefix) || pathname === prefix.slice(0, -1);
+  return matchesVaultFetchRoutePrefix(pathname, rawPrefix);
+}
+
+export const VAULT_FETCH_ROUTES_ENV = "TRUSTY_SQUIRE_VAULT_FETCH_ROUTES";
+export const VAULT_FETCH_POLICY_PATH_ENV = "TRUSTY_SQUIRE_VAULT_FETCH_POLICY_PATH";
+
+/** Canonical JSON policy path inside the broker's private state directory. */
+export function brokerVaultFetchPolicyPath(profileDir: string): string {
+  return join(dirname(profileDir), "vault-fetch-policy.json");
+}
+
+const routeRuleConfigSchema = z
+  .object({
+    host: z.string().trim().min(1).max(255),
+    paths: z.array(z.string().trim().min(1).max(512)).optional(),
+    pathPrefixes: z.array(z.string().trim().min(1).max(512)).optional(),
+    path_prefixes: z.array(z.string().trim().min(1).max(512)).optional(),
+    methods: z.array(z.string().trim().min(1).max(16)).optional(),
+  })
+  .strict()
+  .refine(
+    (r) =>
+      (r.paths !== undefined && r.paths.length > 0) ||
+      (r.pathPrefixes !== undefined && r.pathPrefixes.length > 0) ||
+      (r.path_prefixes !== undefined && r.path_prefixes.length > 0),
+    { message: "each vault.fetch route rule must declare non-empty paths or pathPrefixes" },
+  );
+
+const singlePolicyConfigSchema = z
+  .object({
+    allowedHosts: z.array(z.string().trim().min(1).max(255)).optional(),
+    allowed_hosts: z.array(z.string().trim().min(1).max(255)).optional(),
+    routes: z.array(routeRuleConfigSchema).optional(),
+    allowedMethods: z.array(z.string().trim().min(1).max(16)).optional(),
+    allowed_methods: z.array(z.string().trim().min(1).max(16)).optional(),
+    maxRedirects: z.number().int().min(0).max(10).optional(),
+    max_redirects: z.number().int().min(0).max(10).optional(),
+    crossOriginRedirectPolicy: z.enum(["refuse", "strip_auth"]).optional(),
+    cross_origin_redirect_policy: z.enum(["refuse", "strip_auth"]).optional(),
+    maxResponseBytes: z.number().int().positive().optional(),
+    timeoutMs: z.number().int().positive().optional(),
+  })
+  .strict();
+
+const fullPolicyDocumentSchema = z.union([
+  z.array(routeRuleConfigSchema).min(1),
+  singlePolicyConfigSchema
+    .extend({
+      providers: z
+        .object({
+          squire: singlePolicyConfigSchema.optional(),
+          "1password": singlePolicyConfigSchema.optional(),
+          keychain: singlePolicyConfigSchema.optional(),
+          bitwarden: singlePolicyConfigSchema.optional(),
+        })
+        .strict()
+        .optional(),
+    })
+    .strict(),
+]);
+
+function toVaultFetchPolicyConfig(
+  parsed: z.infer<typeof singlePolicyConfigSchema>,
+): VaultFetchPolicyConfig {
+  const allowedHosts = parsed.allowedHosts ?? parsed.allowed_hosts;
+  const allowedMethods = parsed.allowedMethods ?? parsed.allowed_methods;
+  const maxRedirects = parsed.maxRedirects ?? parsed.max_redirects;
+  const crossOriginRedirectPolicy =
+    parsed.crossOriginRedirectPolicy ?? parsed.cross_origin_redirect_policy;
+  const routes = parsed.routes?.map((r): VaultFetchRouteRule => {
+    const prefixes = r.pathPrefixes ?? r.path_prefixes;
+    return {
+      host: r.host,
+      ...(r.paths !== undefined ? { paths: r.paths } : {}),
+      ...(prefixes !== undefined ? { pathPrefixes: prefixes } : {}),
+      ...(r.methods !== undefined ? { methods: r.methods } : {}),
+    };
+  });
+  return {
+    ...(allowedHosts !== undefined ? { allowedHosts } : {}),
+    ...(routes !== undefined ? { routes } : {}),
+    ...(allowedMethods !== undefined ? { allowedMethods } : {}),
+    ...(maxRedirects !== undefined ? { maxRedirects } : {}),
+    ...(crossOriginRedirectPolicy !== undefined ? { crossOriginRedirectPolicy } : {}),
+    ...(parsed.maxResponseBytes !== undefined ? { maxResponseBytes: parsed.maxResponseBytes } : {}),
+    ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+  };
+}
+
+export interface LoadedBrokerVaultFetchPolicies {
+  readonly defaultPolicy?: VaultFetchPolicyConfig;
+  readonly providerPolicies?: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>>;
+}
+
+export function parseVaultFetchPolicyJson(
+  rawJson: string,
+  sourceLabel: string,
+): LoadedBrokerVaultFetchPolicies {
+  let raw: unknown;
+  try {
+    raw = JSON.parse(rawJson);
+  } catch {
+    throw new BrokerRefusal(
+      "invalid_vault_fetch_policy",
+      `Failed to parse vault.fetch route policy JSON from ${sourceLabel}`,
+    );
   }
-  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+  const parsed = fullPolicyDocumentSchema.safeParse(raw);
+  if (!parsed.success) {
+    throw new BrokerRefusal(
+      "invalid_vault_fetch_policy",
+      `Invalid vault.fetch route policy in ${sourceLabel}: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+    );
+  }
+  if (Array.isArray(parsed.data)) {
+    return {
+      defaultPolicy: {
+        routes: parsed.data.map((r) => {
+          const prefixes = r.pathPrefixes ?? r.path_prefixes;
+          return {
+            host: r.host,
+            ...(r.paths !== undefined ? { paths: r.paths } : {}),
+            ...(prefixes !== undefined ? { pathPrefixes: prefixes } : {}),
+            ...(r.methods !== undefined ? { methods: r.methods } : {}),
+          };
+        }),
+      },
+    };
+  }
+  const { providers, ...baseFields } = parsed.data;
+  const defaultPolicy = toVaultFetchPolicyConfig(baseFields);
+  const providerPolicies: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>> = {};
+  if (providers !== undefined) {
+    for (const id of ["squire", "1password", "keychain", "bitwarden"] as const) {
+      const cfg = providers[id];
+      if (cfg !== undefined) {
+        providerPolicies[id] = toVaultFetchPolicyConfig(cfg);
+      }
+    }
+  }
+  return {
+    ...(Object.keys(defaultPolicy).length > 0 ? { defaultPolicy } : {}),
+    ...(Object.keys(providerPolicies).length > 0 ? { providerPolicies } : {}),
+  };
+}
+
+/**
+ * Load supported production broker `vault.fetch()` route policies from the
+ * broker policy file (`vault-fetch-policy.json` / `TRUSTY_SQUIRE_VAULT_FETCH_POLICY_PATH`)
+ * and/or `TRUSTY_SQUIRE_VAULT_FETCH_ROUTES` env var.
+ */
+export function loadBrokerVaultFetchPolicyConfig(options: {
+  readonly env?: NodeJS.ProcessEnv;
+  readonly policyPath?: string;
+} = {}): LoadedBrokerVaultFetchPolicies {
+  const env = options.env ?? process.env;
+  const explicitEnvPath = env[VAULT_FETCH_POLICY_PATH_ENV]?.trim();
+  const resolvedPath =
+    explicitEnvPath !== undefined && explicitEnvPath.length > 0
+      ? explicitEnvPath
+      : options.policyPath?.trim();
+
+  let fromFile: LoadedBrokerVaultFetchPolicies | undefined;
+  if (resolvedPath !== undefined && resolvedPath.length > 0) {
+    if (existsSync(resolvedPath)) {
+      const contents = readFileSync(resolvedPath, "utf8");
+      fromFile = parseVaultFetchPolicyJson(contents, resolvedPath);
+    } else if (explicitEnvPath !== undefined && explicitEnvPath.length > 0) {
+      throw new BrokerRefusal(
+        "invalid_vault_fetch_policy",
+        `${VAULT_FETCH_POLICY_PATH_ENV} points to missing file: ${resolvedPath}`,
+      );
+    }
+  }
+
+  const rawEnvRoutes = env[VAULT_FETCH_ROUTES_ENV]?.trim();
+  const fromEnv =
+    rawEnvRoutes !== undefined && rawEnvRoutes.length > 0
+      ? parseVaultFetchPolicyJson(rawEnvRoutes, VAULT_FETCH_ROUTES_ENV)
+      : undefined;
+
+  if (fromFile === undefined && fromEnv === undefined) return {};
+  if (fromEnv === undefined) return fromFile!;
+  if (fromFile === undefined) return fromEnv;
+
+  const mergedDefault: VaultFetchPolicyConfig = {
+    ...(fromFile.defaultPolicy ?? {}),
+    ...(fromEnv.defaultPolicy ?? {}),
+  };
+  const mergedProviders: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>> = {
+    ...(fromFile.providerPolicies ?? {}),
+    ...(fromEnv.providerPolicies ?? {}),
+  };
+  return {
+    ...(Object.keys(mergedDefault).length > 0 ? { defaultPolicy: mergedDefault } : {}),
+    ...(Object.keys(mergedProviders).length > 0 ? { providerPolicies: mergedProviders } : {}),
+  };
 }
 
 function escapeRegExp(literal: string): string {
@@ -750,6 +931,18 @@ export class LocalVaultFetchPolicy {
     if (options.defaultPolicy !== undefined) this.defaultPolicy = options.defaultPolicy;
     if (options.tlsCa !== undefined) this.tlsCa = options.tlsCa;
     this.resolveDnsOnCloud = options.resolveDnsOnCloud ?? options.dnsLookup !== undefined;
+  }
+
+  /**
+   * Returns true when this policy instance already carries a default host or route allowlist
+   * (for example, loaded from broker `vault-fetch-policy.json` or `TRUSTY_SQUIRE_VAULT_FETCH_ROUTES`).
+   */
+  hasConfiguredAllowlist(): boolean {
+    return (
+      (this.defaultPolicy?.allowedHosts !== undefined &&
+        this.defaultPolicy.allowedHosts.length > 0) ||
+      (this.defaultPolicy?.routes !== undefined && this.defaultPolicy.routes.length > 0)
+    );
   }
 
   /**

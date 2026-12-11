@@ -22,12 +22,14 @@ import {
 import {
   LocalVaultFetchPolicy,
   UnlockCoordinator,
+  VAULT_FETCH_ROUTES_ENV,
   VaultProviderRouter,
   createBitwardenVaultProvider,
   createKeychainVaultProvider,
   createOnePasswordVaultProvider,
   createSquireVaultProvider,
   defaultPinnedHttpsExecutor,
+  loadBrokerVaultFetchPolicyConfig,
   type CommandRunner,
   type DnsLookupFn,
   type VaultFetchHttpExecutor,
@@ -2422,21 +2424,64 @@ process.exit(1);
       }
     }
 
-    // 3. Bitwarden detects an ambient CLI account switch between calls within the unlock TTL
-    //    (even when the initial `bw status` was already unlocked without a session token!).
-    let activeBwEmail = "alice@work.test";
-    const bwDataCalls: string[] = [];
-    const bwSwitchProvider = createBitwardenVaultProvider({
+    // 3. Bitwarden explicit account binding:
+    //    (a) An already-unlocked ambient CLI with NO BW_SESSION token and NO isolated
+    //        BITWARDENCLI_APPDATA_DIR refuses explicit account selectors before running `bw list`/`bw get`.
+    let tokenlessDataCalls = 0;
+    const bwTokenlessProvider = createBitwardenVaultProvider({
+      env: {},
       unlockCoordinator: new UnlockCoordinator({ defaultTtlMs: 60_000 }),
       runner: async (_cmd, opts) => {
         if (opts.args[0] === "status") {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({ status: "unlocked", userEmail: activeBwEmail }),
+            stdout: JSON.stringify({ status: "unlocked", userEmail: "alice@work.test" }),
             stderr: "",
           };
         }
-        bwDataCalls.push(`${activeBwEmail}:${opts.args.join(" ")}`);
+        tokenlessDataCalls += 1;
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    });
+    await expect(
+      bwTokenlessProvider.list({ account: "alice@work.test" }),
+    ).rejects.toMatchObject({ code: "account_binding_unavailable" });
+    expect(tokenlessDataCalls).toBe(0);
+
+    //    (b) With an account-bound BW_SESSION token (obtained via `bw unlock --raw`),
+    //        Bitwarden catches an ambient account switch BOTH between calls within TTL
+    //        AND after verification / before the credential command (discarding output & secrets).
+    let activeBwEmail = "alice@work.test";
+    let bwUnlockedWithToken = false;
+    let switchBeforeNextGet = false;
+    const bwDataCalls: string[] = [];
+    const bwGate = new CeremonyGate();
+    const bwSwitchProvider = createBitwardenVaultProvider({
+      env: {},
+      ceremonyGate: bwGate,
+      unlockCoordinator: new UnlockCoordinator({ defaultTtlMs: 60_000 }),
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "status") {
+          const hasSession = opts.env?.["BW_SESSION"] === "bw-alice-bound-token";
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              status: bwUnlockedWithToken && hasSession ? "unlocked" : "locked",
+              userEmail: activeBwEmail,
+            }),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "unlock") {
+          bwUnlockedWithToken = true;
+          return { exitCode: 0, stdout: "bw-alice-bound-token\n", stderr: "" };
+        }
+        if (opts.args[0] === "get" && switchBeforeNextGet) {
+          // Simulate an ambient account switch AFTER pre-verification and BEFORE `bw get item`.
+          switchBeforeNextGet = false;
+          activeBwEmail = "bob@personal.test";
+        }
+        bwDataCalls.push(`${activeBwEmail}:${opts.args.join(" ")}:${opts.env?.["BW_SESSION"] ?? "none"}`);
         if (opts.args[0] === "list") {
           return {
             exitCode: 0,
@@ -2446,20 +2491,89 @@ process.exit(1);
             stderr: "",
           };
         }
+        if (opts.args[0] === "get" && opts.args[1] === "item") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: "bw_a",
+              name: "Bob Leaked Item",
+              type: 1,
+              login: {
+                username: "bob",
+                password: "bob-secret-must-never-leak",
+                uris: [{ uri: "https://app.work.test/login" }],
+              },
+            }),
+            stderr: "",
+          };
+        }
         return { exitCode: 1, stdout: "", stderr: "unexpected" };
       },
     });
     const firstList = await bwSwitchProvider.list({ account: "alice@work.test" });
     expect(firstList).toHaveLength(1);
-    expect(bwDataCalls).toEqual(["alice@work.test:list items"]);
+    expect(bwDataCalls).toEqual(["alice@work.test:list items:bw-alice-bound-token"]);
 
-    // Ambient CLI switches to bob@personal.test inside the 60s unlock TTL!
-    activeBwEmail = "bob@personal.test";
+    // Account switches AFTER pre-verification and BEFORE `bw get item`!
+    switchBeforeNextGet = true;
+    await expect(
+      bwSwitchProvider.resolveLoginSecret("bw://bw_a", "https://app.work.test", {
+        account: "alice@work.test",
+      }),
+    ).rejects.toMatchObject({ code: "account_mismatch" });
+    // Post-command verification must have discarded Bob's payload BEFORE registering its secret!
+    expect(bwGate.scrubValue("bob-secret-must-never-leak")).toBe("bob-secret-must-never-leak");
+
+    // Ambient CLI remains on bob@personal.test: next call for alice@work.test fails BEFORE `bw list items`!
+    const callCountBeforeNext = bwDataCalls.length;
     await expect(
       bwSwitchProvider.list({ account: "alice@work.test" }),
     ).rejects.toMatchObject({ code: "account_mismatch" });
-    // `bw list items` MUST NOT have run against Bob's account!
-    expect(bwDataCalls).toEqual(["alice@work.test:list items"]);
+    expect(bwDataCalls.length).toBe(callCountBeforeNext);
+
+    //    (c) Isolated per-account BITWARDENCLI_APPDATA_DIR binds every `bw` command to that
+    //        account's directory, isolating it completely from ambient CLI account switches.
+    const observedAppDataDirs: Array<{ cmd: string; appDataDir?: string }> = [];
+    const bwIsolatedProvider = createBitwardenVaultProvider({
+      env: {},
+      accountAppDataDirs: { "alice@work.test": "/tmp/bw-isolated-alice" },
+      runner: async (_cmd, opts) => {
+        observedAppDataDirs.push({
+          cmd: opts.args[0]!,
+          ...(opts.env?.["BITWARDENCLI_APPDATA_DIR"] !== undefined
+            ? { appDataDir: opts.env["BITWARDENCLI_APPDATA_DIR"] }
+            : {}),
+        });
+        const isAliceDir = opts.env?.["BITWARDENCLI_APPDATA_DIR"] === "/tmp/bw-isolated-alice";
+        if (opts.args[0] === "status") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              status: "unlocked",
+              userEmail: isAliceDir ? "alice@work.test" : "bob@personal.test",
+            }),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "list") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify([
+              { id: "bw_iso_1", name: "Isolated Alice", type: 1, login: { username: "alice", uris: [] } },
+            ]),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const isolatedList = await bwIsolatedProvider.list({ account: "alice@work.test" });
+    expect(isolatedList).toHaveLength(1);
+    expect(isolatedList[0]?.service).toBe("Isolated Alice");
+    expect(observedAppDataDirs.length).toBeGreaterThanOrEqual(2);
+    for (const call of observedAppDataDirs) {
+      expect(call.appDataDir).toBe("/tmp/bw-isolated-alice");
+    }
 
     // 4. Concurrent local `vault.reveal` resumes with the same `approvalId` yield EXACTLY ONE
     //    delivery, and a runtime approver missing `consumeApproval` fails closed without revealing.
@@ -2543,5 +2657,273 @@ process.exit(1);
       approvalId: "a",
     });
     expect(brokenRes.status).toBe("denied");
+  });
+
+  it("loads explicit broker vault.fetch routes for normally configured Squire Cloud and Keychain providers and refuses disallowed redirects", async () => {
+    const tempDir = mkdtempSync(join(tmpdir(), "squire-vault-policy-"));
+    cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
+    const policyFile = join(tempDir, "vault-fetch-policy.json");
+    writeFileSync(
+      policyFile,
+      JSON.stringify({
+        routes: [{ host: "api.squire.test", pathPrefixes: ["/v1/"], methods: ["GET"] }],
+        crossOriginRedirectPolicy: "refuse",
+        providers: {
+          keychain: {
+            routes: [{ host: "api.keychain.test", pathPrefixes: ["/v2/"], methods: ["GET"] }],
+          },
+        },
+      }),
+      "utf8",
+    );
+
+    // 1. Normally configured OperatorBroker (NO injected vaultFetchPolicy, NO injected vaultProviders):
+    //    Squire Cloud `vault.fetch()` permits an allowed route and refuses a disallowed redirect
+    //    without ever dispatching the disallowed redirect target upstream.
+    const squireUpstreamHits: string[] = [];
+    const mockApi = {
+      listCredentials: async () => ({
+        credentials: [
+          {
+            reference: "vault://acct_1/api_cred",
+            service: "SquireAPI",
+            credential_type: "api_key",
+            allowed_hosts: ["api.squire.test"],
+            login_hosts: [],
+            fields: ["api_key"],
+          },
+        ],
+      }),
+      fetchWithVaultProxy: async (input: {
+        http: { method: string; url: string };
+        policy?: { route_layers?: unknown[][] };
+      }) => {
+        squireUpstreamHits.push(`${input.http.method} ${input.http.url}`);
+        // Confirm the normally configured broker wired the file's route layer into the cloud request.
+        expect(input.policy?.route_layers?.length).toBeGreaterThanOrEqual(1);
+        const parsed = new URL(input.http.url);
+        if (parsed.pathname === "/v1/redirect-admin") {
+          return {
+            response: {
+              status: 302,
+              headers: { location: "/admin/keys" },
+              body: "",
+              truncated: false,
+            },
+          };
+        }
+        return {
+          response: {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ok: true, path: parsed.pathname }),
+            truncated: false,
+          },
+        };
+      },
+    } as unknown as ApiClient;
+
+    const normalBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      vaultFetchPolicyPath: policyFile,
+      apiFactory: () => mockApi,
+    });
+    cleanups.push(() => normalBroker.shutdown());
+
+    const principal = { clientId: "c_route_cfg", agentId: "a_route_cfg" };
+    const account = {
+      accountId: "acct_1",
+      agentSessionToken: "tok_1",
+      apiBaseUrl: "https://api.squire.test",
+    };
+    const { driver } = makeSyntheticDriver("https://app.squire.test");
+    const sessionId = await normalBroker.openReplSession(principal, {
+      driver,
+      accountId: account.accountId,
+    });
+
+    const allowedSquire = await normalBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.fetch",
+        params: {
+          credentialId: "vault://acct_1/api_cred",
+          url: "https://api.squire.test/v1/items",
+          method: "GET",
+          headers: { Authorization: "Bearer ${SECRET}" },
+        },
+      },
+      "req_squire_ok",
+    );
+    expect(allowedSquire.ok).toBe(true);
+    expect((allowedSquire.result as { status: number; body: string }).status).toBe(200);
+    expect(squireUpstreamHits).toEqual(["GET https://api.squire.test/v1/items"]);
+
+    const refusedSquireRedirect = await normalBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.fetch",
+        params: {
+          credentialId: "vault://acct_1/api_cred",
+          url: "https://api.squire.test/v1/redirect-admin",
+          method: "GET",
+          headers: { Authorization: "Bearer ${SECRET}" },
+        },
+      },
+      "req_squire_redir_refused",
+    );
+    expect(refusedSquireRedirect.ok).toBe(false);
+    expect(refusedSquireRedirect.error?.code).toBe("route_not_allowed");
+    // `/admin/keys` MUST NEVER have been dispatched upstream.
+    expect(squireUpstreamHits).toEqual([
+      "GET https://api.squire.test/v1/items",
+      "GET https://api.squire.test/v1/redirect-admin",
+    ]);
+
+    // 2. Keychain through default OperatorBroker wiring (NO injected vaultProviders; only
+    //    vaultFetchPolicyPath supplies `providers.keychain.routes` while transport DNS/HTTPS
+    //    is intercepted locally so no public internet call occurs):
+    //    permits `/v2/items` and refuses a redirect to `/admin/secret` without reaching upstream.
+    const kcBinDir = join(tempDir, "kc-bin");
+    const kcShim =
+      process.platform === "darwin"
+        ? `#!/bin/sh\nif [ "$1" = "show-keychain-info" ]; then exit 0; fi\nif [ "$1" = "find-generic-password" ]; then printf 'kc-prod-secret-99\\n'; exit 0; fi\nexit 44\n`
+        : `#!/bin/sh\nif [ "$1" = "search" ]; then exit 0; fi\nif [ "$1" = "lookup" ]; then printf 'kc-prod-secret-99\\n'; exit 0; fi\nexit 1\n`;
+    const { mkdirSync, chmodSync } = await import("node:fs");
+    mkdirSync(kcBinDir, { recursive: true });
+    const shimName = process.platform === "darwin" ? "security" : "secret-tool";
+    const shimPath = join(kcBinDir, shimName);
+    writeFileSync(shimPath, kcShim, "utf8");
+    chmodSync(shimPath, 0o755);
+
+    const kcUpstreamHits: string[] = [];
+    const kcBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      vaultFetchPolicyPath: policyFile,
+      vaultFetchPolicy: new LocalVaultFetchPolicy({
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        httpExecutor: async (req) => {
+          kcUpstreamHits.push(`${req.method} ${req.url.toString()}`);
+          if (req.url.pathname === "/v2/redirect-admin") {
+            return {
+              status: 302,
+              headers: { location: "/admin/secret" },
+              body: "",
+              truncated: false,
+            };
+          }
+          expect(req.headers["Authorization"]).toBe("Bearer kc-prod-secret-99");
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            body: JSON.stringify({ ok: true, echoed: "kc-prod-secret-99" }),
+            truncated: false,
+          };
+        },
+      }),
+    });
+    cleanups.push(() => kcBroker.shutdown());
+    const kcSessionId = await kcBroker.openReplSession(principal, {
+      driver,
+      accountId: account.accountId,
+    });
+    const origPath = process.env["PATH"] ?? "";
+    process.env["PATH"] = `${kcBinDir}:${origPath}`;
+    try {
+      const kcAllowed = await kcBroker.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId: kcSessionId,
+          method: "vault.fetch",
+          params: {
+            credentialId: "keychain://api.keychain.test/svc",
+            url: "https://api.keychain.test/v2/items",
+            method: "GET",
+            headers: { Authorization: "Bearer ${SECRET}" },
+          },
+        },
+        "req_kc_ok",
+      );
+      expect(kcAllowed.ok).toBe(true);
+      const kcOkRes = kcAllowed.result as { status: number; body: string };
+      expect(kcOkRes.status).toBe(200);
+      expect(kcOkRes.body).not.toContain("kc-prod-secret-99");
+      expect(kcUpstreamHits).toEqual(["GET https://api.keychain.test/v2/items"]);
+
+      const kcRefusedRedir = await kcBroker.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId: kcSessionId,
+          method: "vault.fetch",
+          params: {
+            credentialId: "keychain://api.keychain.test/svc",
+            url: "https://api.keychain.test/v2/redirect-admin",
+            method: "GET",
+            headers: { Authorization: "Bearer ${SECRET}" },
+          },
+        },
+        "req_kc_redir_refused",
+      );
+      expect(kcRefusedRedir.ok).toBe(false);
+      expect(kcRefusedRedir.error?.code).toBe("route_not_allowed");
+      expect(kcUpstreamHits).toEqual([
+        "GET https://api.keychain.test/v2/items",
+        "GET https://api.keychain.test/v2/redirect-admin",
+      ]);
+
+      // Keychain cannot use Squire's route when `providers.keychain.routes` is configured.
+      const kcCrossRoute = await kcBroker.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId: kcSessionId,
+          method: "vault.fetch",
+          params: {
+            credentialId: "keychain://api.squire.test/svc",
+            url: "https://api.squire.test/v1/items",
+            method: "GET",
+            headers: { Authorization: "Bearer ${SECRET}" },
+          },
+        },
+        "req_kc_cross_route",
+      );
+      expect(kcCrossRoute.ok).toBe(false);
+      expect(kcCrossRoute.error?.code).toBe("host_not_allowed");
+    } finally {
+      process.env["PATH"] = origPath;
+    }
+
+    // 3. Env-var shorthand (`TRUSTY_SQUIRE_VAULT_FETCH_ROUTES`) works and malformed JSON fails closed.
+    const envLoaded = loadBrokerVaultFetchPolicyConfig({
+      env: {
+        [VAULT_FETCH_ROUTES_ENV]: JSON.stringify([
+          { host: "api.env.test", pathPrefixes: ["/v1/"], methods: ["GET"] },
+        ]),
+      },
+    });
+    expect(envLoaded.defaultPolicy?.routes).toEqual([
+      { host: "api.env.test", pathPrefixes: ["/v1/"], methods: ["GET"] },
+    ]);
+
+    expect(() =>
+      loadBrokerVaultFetchPolicyConfig({
+        env: { [VAULT_FETCH_ROUTES_ENV]: "{not-valid-json" },
+      }),
+    ).toThrow(BrokerRefusal);
+    try {
+      loadBrokerVaultFetchPolicyConfig({
+        env: { [VAULT_FETCH_ROUTES_ENV]: "{not-valid-json" },
+      });
+    } catch (err) {
+      expect(err).toMatchObject({ code: "invalid_vault_fetch_policy" });
+    }
   });
 });

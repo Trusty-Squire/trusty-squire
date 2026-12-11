@@ -27,7 +27,13 @@ import { request as httpRequest } from "node:http";
 import { isIP } from "node:net";
 import { PassThrough, Transform, pipeline } from "node:stream";
 import type { Readable } from "node:stream";
-import { hostAllowedByCredential, type ProxyBodyOutcome } from "@trusty-squire/vault";
+import {
+  isBlockedVaultFetchAddress,
+  isBlockedVaultFetchHostname,
+  isVaultFetchHostAllowed,
+  matchesVaultFetchRoutePrefix,
+} from "@trusty-squire/skill-schema";
+import { isRegistrableDomain, type ProxyBodyOutcome } from "@trusty-squire/vault";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 // node:https/node:http send no User-Agent by default, and some providers
@@ -484,28 +490,6 @@ const SENSITIVE_REDIRECT_HEADERS: ReadonlySet<string> = new Set([
   "cookie",
   "x-api-key",
 ]);
-function matchesProxyRoutePrefix(pathname: string, rawPrefix: string): boolean {
-  const prefix = rawPrefix.trim();
-  if (prefix.length === 0 || !prefix.startsWith("/")) return false;
-  if (prefix === "/") return true;
-  if (prefix.endsWith("/")) {
-    return pathname.startsWith(prefix) || pathname === prefix.slice(0, -1);
-  }
-  return pathname === prefix || pathname.startsWith(`${prefix}/`);
-}
-
-function isBlockedHostname(hostname: string): boolean {
-  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
-  return (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host === "metadata" ||
-    host === "metadata.google.internal"
-  );
-}
-
 function ipv4ToParts(ip: string): number[] | null {
   const parts = ip.split(".");
   if (parts.length !== 4) return null;
@@ -514,10 +498,10 @@ function ipv4ToParts(ip: string): number[] | null {
   return nums;
 }
 
-function isBlockedIpv4(ip: string, strict = false): boolean {
+function isLegacyBlockedIpv4(ip: string): boolean {
   const p = ipv4ToParts(ip);
   if (p === null) return true;
-  const [a, b, c] = p as [number, number, number, number];
+  const [a, b] = p as [number, number, number, number];
   if (a === 0) return true; // 0.0.0.0/8
   if (a === 127) return true; // 127.0.0.0/8 loopback
   if (a === 10) return true; // 10.0.0.0/8
@@ -525,91 +509,26 @@ function isBlockedIpv4(ip: string, strict = false): boolean {
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
   if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
   if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  if (strict) {
-    if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
-    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
-    if (a >= 224) return true; // multicast (224.0.0.0/4) & reserved (240.0.0.0/4)
-    if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
-    if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
-    if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
-  }
   return false;
 }
 
-function parseIpv6Groups(raw: string): readonly number[] | null {
-  const normalized = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-  if (isIP(normalized) !== 6) return null;
-  let working = normalized;
-  const lastColon = working.lastIndexOf(":");
-  const tail = lastColon >= 0 ? working.slice(lastColon + 1) : "";
-  if (tail.includes(".")) {
-    const v4 = ipv4ToParts(tail);
-    if (v4 === null) return null;
-    const hi = ((v4[0]! << 8) | v4[1]!).toString(16);
-    const lo = ((v4[2]! << 8) | v4[3]!).toString(16);
-    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = working.split("::");
-  if (halves.length > 2) return null;
-  const left = halves[0]!.length > 0 ? halves[0]!.split(":") : [];
-  const right = halves.length === 2 && halves[1]!.length > 0 ? halves[1]!.split(":") : [];
-  const missing = 8 - (left.length + right.length);
-  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
-  const parts = [...left, ...Array<string>(missing).fill("0"), ...right];
-  const groups = parts.map((p) => parseInt(p, 16));
-  if (groups.length !== 8 || groups.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) {
-    return null;
-  }
-  return groups;
-}
-
 export function isBlockedAddress(addr: string, opts: { strict?: boolean } = {}): boolean {
-  const strict = opts.strict === true;
-  if (!strict) {
-    const kind = isIP(addr);
-    if (kind === 4) return isBlockedIpv4(addr, false);
-    if (kind !== 6) return true;
-    const ip = addr.toLowerCase();
-    if (ip === "::1" || ip === "::") return true;
-    if (ip.startsWith("::ffff:")) {
-      const tail = ip.slice("::ffff:".length);
-      if (isIP(tail) === 4) return isBlockedIpv4(tail, false);
-      return true;
-    }
-    if (ip.startsWith("64:ff9b:")) return true;
-    if (/^f[cd][0-9a-f]{0,2}:/.test(ip)) return true;
-    if (/^fe[89ab][0-9a-f]?:/.test(ip)) return true;
-    return false;
+  if (opts.strict === true) {
+    return isBlockedVaultFetchAddress(addr);
   }
-
-  const normalized = addr.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-  const kind = isIP(normalized);
-  if (kind === 4) return isBlockedIpv4(normalized, true);
+  const kind = isIP(addr);
+  if (kind === 4) return isLegacyBlockedIpv4(addr);
   if (kind !== 6) return true;
-  const groups = parseIpv6Groups(normalized);
-  if (groups === null) return true;
-  const allZeroPrefix =
-    groups[0] === 0 &&
-    groups[1] === 0 &&
-    groups[2] === 0 &&
-    groups[3] === 0 &&
-    groups[4] === 0;
-  if (allZeroPrefix && groups[5] === 0 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) {
-    return true; // :: and ::1
+  const ip = addr.toLowerCase();
+  if (ip === "::1" || ip === "::") return true;
+  if (ip.startsWith("::ffff:")) {
+    const tail = ip.slice("::ffff:".length);
+    if (isIP(tail) === 4) return isLegacyBlockedIpv4(tail);
+    return true;
   }
-  if (allZeroPrefix && groups[5] === 0xffff) {
-    const hi = groups[6]!;
-    const lo = groups[7]!;
-    const mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    return isBlockedIpv4(mappedV4, true);
-  }
-  if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
-    return true; // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
-  }
-  const firstGroup = groups[0]!;
-  if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-  if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (ip.startsWith("64:ff9b:")) return true;
+  if (/^f[cd][0-9a-f]{0,2}:/.test(ip)) return true;
+  if (/^fe[89ab][0-9a-f]?:/.test(ip)) return true;
   return false;
 }
 
@@ -920,7 +839,7 @@ export class HttpProxyExecutor {
       if (url.username.length > 0 || url.password.length > 0) {
         throw new ProxyError("invalid_url", "url must not contain embedded credentials");
       }
-      if (this.blockPrivate && isBlockedHostname(url.hostname)) {
+      if (this.blockPrivate && isBlockedVaultFetchHostname(url.hostname)) {
         throw new ProxyError("blocked_address", `target host ${url.hostname} is in a blocked range`);
       }
 
@@ -950,7 +869,7 @@ export class HttpProxyExecutor {
         ...(policy.allowedHostLayers !== undefined ? policy.allowedHostLayers : []),
       ];
       for (const hosts of hostLayers) {
-        if (hosts.length === 0 || !hostAllowedByCredential(url.hostname, hosts)) {
+        if (hosts.length === 0 || !isVaultFetchHostAllowed(url.hostname, hosts, isRegistrableDomain)) {
           throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not allowed`);
         }
       }
@@ -960,7 +879,9 @@ export class HttpProxyExecutor {
       // reach arbitrary paths on the target host.
       let matchedExplicitRouteScope = false;
       for (const layerRoutes of routeLayers) {
-        const hostMatches = layerRoutes.filter((r) => hostAllowedByCredential(url.hostname, [r.host]));
+        const hostMatches = layerRoutes.filter((r) =>
+          isVaultFetchHostAllowed(url.hostname, [r.host], isRegistrableDomain),
+        );
         if (hostMatches.length === 0) {
           throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not permitted by route allowlist`);
         }
@@ -970,7 +891,7 @@ export class HttpProxyExecutor {
           if (!hasExact && !hasPrefixes) return true;
           const exactMatch = hasExact && r.paths!.some((p) => url.pathname === p.trim());
           const prefixMatch =
-            hasPrefixes && r.pathPrefixes!.some((p) => matchesProxyRoutePrefix(url.pathname, p));
+            hasPrefixes && r.pathPrefixes!.some((p) => matchesVaultFetchRoutePrefix(url.pathname, p));
           return exactMatch || prefixMatch;
         });
         if (pathMatches.length === 0) {

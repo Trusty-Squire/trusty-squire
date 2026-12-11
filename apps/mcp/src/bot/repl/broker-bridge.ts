@@ -36,6 +36,11 @@ import type {
   CeremonyJournalRecord,
   CeremonyKind,
 } from "../broker/ceremony-journal.js";
+import {
+  isBlockedVaultFetchHostname,
+  isBlockedVaultFetchIpv4,
+  isBlockedVaultFetchIpv6,
+} from "@trusty-squire/skill-schema";
 import { BrokerRefusal } from "../broker/refusal.js";
 import {
   assertValidVaultSelectors,
@@ -436,88 +441,11 @@ const vaultCaptureSchema = z
 const SECRET_PLACEHOLDER_IN_URL = /\$\{SECRET(?:_JSON|_BASIC)?(?:\.[^}]+)?\}/i;
 
 export function isBlockedIpv4(ip: string): boolean {
-  const parts = ip.split(".").map((n) => Number(n));
-  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
-    return true;
-  }
-  const [a, b, c] = parts as [number, number, number, number];
-  if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
-  if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / cloud metadata
-  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
-  if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24
-  if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
-  if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24
-  if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24
-  if (a >= 224) return true; // multicast & reserved
-  return false;
-}
-
-function parseIpv4Parts(ip: string): number[] | null {
-  const parts = ip.split(".");
-  if (parts.length !== 4) return null;
-  const nums = parts.map((p) => Number(p));
-  if (nums.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
-  return nums;
-}
-
-function parseIpv6Groups(raw: string): readonly number[] | null {
-  const normalized = raw.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
-  if (isIP(normalized) !== 6) return null;
-  let working = normalized;
-  const lastColon = working.lastIndexOf(":");
-  const tail = lastColon >= 0 ? working.slice(lastColon + 1) : "";
-  if (tail.includes(".")) {
-    const v4 = parseIpv4Parts(tail);
-    if (v4 === null) return null;
-    const hi = ((v4[0]! << 8) | v4[1]!).toString(16);
-    const lo = ((v4[2]! << 8) | v4[3]!).toString(16);
-    working = `${working.slice(0, lastColon + 1)}${hi}:${lo}`;
-  }
-  const halves = working.split("::");
-  if (halves.length > 2) return null;
-  const left = halves[0]!.length > 0 ? halves[0]!.split(":") : [];
-  const right = halves.length === 2 && halves[1]!.length > 0 ? halves[1]!.split(":") : [];
-  const missing = 8 - (left.length + right.length);
-  if (halves.length === 1 ? missing !== 0 : missing < 1) return null;
-  const parts = [...left, ...Array<string>(missing).fill("0"), ...right];
-  const groups = parts.map((p) => parseInt(p, 16));
-  if (groups.length !== 8 || groups.some((g) => !Number.isInteger(g) || g < 0 || g > 0xffff)) {
-    return null;
-  }
-  return groups;
+  return isBlockedVaultFetchIpv4(ip);
 }
 
 export function isBlockedIpv6(rawIp: string): boolean {
-  const groups = parseIpv6Groups(rawIp);
-  if (groups === null) return true;
-  const allZeroPrefix =
-    groups[0] === 0 &&
-    groups[1] === 0 &&
-    groups[2] === 0 &&
-    groups[3] === 0 &&
-    groups[4] === 0;
-  if (allZeroPrefix && groups[5] === 0 && groups[6] === 0 && (groups[7] === 0 || groups[7] === 1)) {
-    return true; // :: and ::1
-  }
-  if (allZeroPrefix && groups[5] === 0xffff) {
-    const hi = groups[6]!;
-    const lo = groups[7]!;
-    const mappedV4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    return isBlockedIpv4(mappedV4);
-  }
-  if (groups[0] === 0x0064 && groups[1] === 0xff9b) {
-    return true; // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
-  }
-  const firstGroup = groups[0]!;
-  if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
-  if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
-  if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
-  return false;
+  return isBlockedVaultFetchIpv6(rawIp);
 }
 
 /**
@@ -557,14 +485,7 @@ export function assertSafeVaultFetchUrl(rawUrl: string): URL {
   if (host.length === 0) {
     throw new BrokerRefusal("invalid_url", "vault.fetch URL must include a hostname");
   }
-  if (
-    host === "localhost" ||
-    host.endsWith(".localhost") ||
-    host.endsWith(".local") ||
-    host.endsWith(".internal") ||
-    host === "metadata" ||
-    host === "metadata.google.internal"
-  ) {
+  if (isBlockedVaultFetchHostname(host)) {
     throw new BrokerRefusal(
       "blocked_address",
       `vault.fetch refuses private or local target host: ${host}`,

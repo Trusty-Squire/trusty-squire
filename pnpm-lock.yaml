@@ -121,7 +121,7 @@ importers:
         specifier: workspace:0.1.0
         version: link:../../packages/sdk
       '@trusty-squire/skill-schema':
-        specifier: workspace:0.1.6
+        specifier: workspace:0.1.7
         version: link:../../packages/skill-schema
       better-sqlite3:
         specifier: ^12.10.0

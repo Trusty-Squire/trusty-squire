@@ -501,7 +501,8 @@ export function createKeychainVaultProvider(
         (options.fetchPolicyConfig?.allowedHosts !== undefined &&
           options.fetchPolicyConfig.allowedHosts.length > 0) ||
         (options.fetchPolicyConfig?.routes !== undefined &&
-          options.fetchPolicyConfig.routes.length > 0);
+          options.fetchPolicyConfig.routes.length > 0) ||
+        fetchPolicy.hasConfiguredAllowlist();
       if (!hasDerivedHost && !hasConfigAllowlist) {
         throw new BrokerRefusal(
           "host_not_allowed",

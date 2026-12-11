@@ -30,7 +30,11 @@ import {
 } from "./runtime.js";
 import { stopBrowserScope } from "../browser-scope.js";
 import { readBrokerAccountBinding } from "./account-binding.js";
-import { OperatorBroker, brokerOwnerApprovalTokenPath } from "./operator.js";
+import {
+  OperatorBroker,
+  brokerOwnerApprovalTokenPath,
+  brokerVaultFetchPolicyPath,
+} from "./operator.js";
 import { BrokerRefusal } from "./refusal.js";
 import { listenBroker } from "./transport.js";
 import { listenSharedMcp } from "./mcp-socket.js";
@@ -437,11 +441,15 @@ export async function runBrokerDaemon(): Promise<void> {
   const ownerApprovalTokenPath =
     process.env.TRUSTY_SQUIRE_OTP_OWNER_TOKEN_PATH?.trim() ||
     brokerOwnerApprovalTokenPath(profilePathIdentity(CHROME_PROFILE_DIR));
+  const vaultFetchPolicyPath =
+    process.env.TRUSTY_SQUIRE_VAULT_FETCH_POLICY_PATH?.trim() ||
+    brokerVaultFetchPolicyPath(profilePathIdentity(CHROME_PROFILE_DIR));
   const operator = new OperatorBroker({
     registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
     ceremonyJournalPath,
     ...(boundAccountId !== undefined ? { boundAccountId } : {}),
     ownerApprovalTokenPath,
+    vaultFetchPolicyPath,
   });
   const clients = new BrokerClientRegistry();
   // connect's sign-in runs here, in the process that outlives it.

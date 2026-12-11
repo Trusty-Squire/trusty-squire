@@ -71,6 +71,10 @@ function validLoginHost(host: string): boolean {
   );
 }
 
+export function isRegistrableDomain(suffix: string): boolean {
+  return getDomain(suffix, { allowPrivateDomains: true }) !== null;
+}
+
 export function hostAllowedByCredential(
   targetHost: string,
   allowedHosts: readonly string[],
@@ -84,7 +88,7 @@ export function hostAllowedByCredential(
     if (entry.startsWith("*.")) {
       const suffix = entry.slice(2);
       return (
-        getDomain(suffix, { allowPrivateDomains: true }) !== null &&
+        isRegistrableDomain(suffix) &&
         (normalizedTarget === suffix || normalizedTarget.endsWith(`.${suffix}`))
       );
     }

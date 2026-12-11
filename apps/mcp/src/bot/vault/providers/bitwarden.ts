@@ -23,6 +23,13 @@ export interface BitwardenProviderOptions {
   readonly runner?: CommandRunner;
   readonly bwBin?: string;
   readonly defaultAccount?: string;
+  /**
+   * Optional per-account isolated `BITWARDENCLI_APPDATA_DIR` map (matched
+   * case-insensitively by account email/selector). When configured for an
+   * explicit account, every `bw` subprocess is pinned to that account's
+   * isolated profile directory.
+   */
+  readonly accountAppDataDirs?: Readonly<Record<string, string>>;
   readonly unlockCoordinator?: UnlockCoordinator;
   readonly unlockTtlMs?: number;
   readonly onUnlockPrompt?: VaultUnlockPromptHook;
@@ -254,8 +261,32 @@ export function createBitwardenVaultProvider(
         : {}),
     });
 
-  const buildBwEnv = (sessionToken?: string): NodeJS.ProcessEnv => {
+  const resolveAccountAppDataDir = (account?: string): string | undefined => {
+    if (account === undefined || options.accountAppDataDirs === undefined) {
+      return undefined;
+    }
+    const target = account.trim().toLowerCase();
+    for (const [key, value] of Object.entries(options.accountAppDataDirs)) {
+      if (key.trim().toLowerCase() === target) {
+        const trimmed = value.trim();
+        if (trimmed.length === 0 || trimmed.includes("\0")) {
+          throw new BrokerRefusal(
+            "invalid_arguments",
+            `Invalid Bitwarden appdata directory configured for account "${account}"`,
+          );
+        }
+        return trimmed;
+      }
+    }
+    return undefined;
+  };
+
+  const buildBwEnv = (sessionToken?: string, account?: string): NodeJS.ProcessEnv => {
     const env: NodeJS.ProcessEnv = { ...(options.env ?? process.env) };
+    const appDataDir = resolveAccountAppDataDir(account);
+    if (appDataDir !== undefined) {
+      env["BITWARDENCLI_APPDATA_DIR"] = appDataDir;
+    }
     if (sessionToken !== undefined && sessionToken.length > 0) {
       env["BW_SESSION"] = sessionToken;
     }
@@ -264,11 +295,15 @@ export function createBitwardenVaultProvider(
 
   const runBw = async (
     args: readonly string[],
-    opts: { readonly sessionToken?: string | undefined; readonly signal?: AbortSignal | undefined } = {},
+    opts: {
+      readonly account?: string | undefined;
+      readonly sessionToken?: string | undefined;
+      readonly signal?: AbortSignal | undefined;
+    } = {},
   ): Promise<CommandRunResult> => {
     return await runner(bwBin, {
       args,
-      env: buildBwEnv(opts.sessionToken),
+      env: buildBwEnv(opts.sessionToken, opts.account),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
     });
@@ -282,10 +317,11 @@ export function createBitwardenVaultProvider(
   };
 
   const readLiveBwStatus = async (
+    account: string | undefined,
     sessionToken: string | undefined,
     signal?: AbortSignal,
   ): Promise<BwStatusRecord> => {
-    const statusRes = await runBw(["status"], { sessionToken, signal });
+    const statusRes = await runBw(["status"], { account, sessionToken, signal });
     if (statusRes.exitCode !== 0) {
       throw classifyBwFailure(statusRes);
     }
@@ -296,11 +332,38 @@ export function createBitwardenVaultProvider(
     }
   };
 
+  const verifyAccountPostCommand = async (
+    resolvedAccount: string | undefined,
+    sessionToken: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<void> => {
+    if (resolvedAccount === undefined) {
+      return;
+    }
+    const liveStatus = await readLiveBwStatus(resolvedAccount, sessionToken, signal);
+    if (liveStatus.status !== "unlocked") {
+      unlockCoordinator.invalidate("bitwarden", resolvedAccount);
+      throw new BrokerRefusal(
+        "vault_locked",
+        "Bitwarden CLI session is no longer unlocked after credential access",
+      );
+    }
+    const liveEmail =
+      typeof liveStatus.userEmail === "string" ? liveStatus.userEmail.trim() : "";
+    if (liveEmail.length === 0 || liveEmail.toLowerCase() !== resolvedAccount.toLowerCase()) {
+      unlockCoordinator.invalidate("bitwarden", resolvedAccount);
+      throw new BrokerRefusal(
+        "account_mismatch",
+        `Bitwarden CLI active account changed during command execution; expected "${resolvedAccount}"`,
+      );
+    }
+  };
+
   const performUnlock = async (
     requestedAccount: string | undefined,
     signal?: AbortSignal,
   ): Promise<VaultUnlockResult> => {
-    const statusObj = await readLiveBwStatus(undefined, signal);
+    const statusObj = await readLiveBwStatus(requestedAccount, undefined, signal);
     if (statusObj.status === "unauthenticated") {
       throw new BrokerRefusal("vault_locked", "Bitwarden CLI is not logged in");
     }
@@ -314,9 +377,29 @@ export function createBitwardenVaultProvider(
         );
       }
     }
+    const appDataDir = resolveAccountAppDataDir(requestedAccount);
+    const ambientSessionToken = buildBwEnv(undefined, requestedAccount)["BW_SESSION"]?.trim();
+    const boundEnvToken =
+      ambientSessionToken !== undefined && ambientSessionToken.length > 0
+        ? ambientSessionToken
+        : undefined;
+
     if (statusObj.status === "unlocked") {
+      // Never proceed tokenless against an ambient unlocked CLI when an explicit account
+      // selector was requested: without an isolated BITWARDENCLI_APPDATA_DIR or an
+      // account-bound BW_SESSION token, subsequent commands cannot be bound safely.
+      if (requestedAccount !== undefined && appDataDir === undefined && boundEnvToken === undefined) {
+        throw new BrokerRefusal(
+          "account_binding_unavailable",
+          `Bitwarden CLI is unlocked without an account-bound BW_SESSION token or isolated BITWARDENCLI_APPDATA_DIR for account "${requestedAccount}"`,
+        );
+      }
+      if (boundEnvToken !== undefined) {
+        options.ceremonyGate?.registerSecretMarker(boundEnvToken);
+      }
       return {
         unlocked: true,
+        ...(boundEnvToken !== undefined ? { sessionToken: boundEnvToken } : {}),
         ...(activeEmail.length > 0 ? { verifiedAccount: activeEmail } : {}),
       };
     }
@@ -326,7 +409,7 @@ export function createBitwardenVaultProvider(
       ...(requestedAccount !== undefined ? { account: requestedAccount } : {}),
       reason: "Bitwarden interactive unlock required",
     });
-    const unlockRes = await runBw(["unlock", "--raw"], { signal });
+    const unlockRes = await runBw(["unlock", "--raw"], { account: requestedAccount, signal });
     if (unlockRes.exitCode !== 0) {
       throw classifyBwFailure(unlockRes);
     }
@@ -334,11 +417,35 @@ export function createBitwardenVaultProvider(
     if (token.length === 0) {
       throw new BrokerRefusal("vault_locked", "Bitwarden unlock did not produce a session token");
     }
+    let verifiedAccount = activeEmail;
+    if (requestedAccount !== undefined) {
+      // Re-verify account identity with the newly issued BW_SESSION token before caching
+      // so an account switch between `bw status` and `bw unlock --raw` cannot bind a wrong token.
+      const postUnlockStatus = await readLiveBwStatus(requestedAccount, token, signal);
+      const postUnlockEmail =
+        typeof postUnlockStatus.userEmail === "string" ? postUnlockStatus.userEmail.trim() : "";
+      if (postUnlockStatus.status !== "unlocked") {
+        throw new BrokerRefusal(
+          "vault_locked",
+          "Bitwarden session token did not leave the vault unlocked",
+        );
+      }
+      if (
+        postUnlockEmail.length === 0 ||
+        postUnlockEmail.toLowerCase() !== requestedAccount.toLowerCase()
+      ) {
+        throw new BrokerRefusal(
+          "account_mismatch",
+          `Bitwarden CLI active account changed during unlock; expected "${requestedAccount}"`,
+        );
+      }
+      verifiedAccount = postUnlockEmail;
+    }
     options.ceremonyGate?.registerSecretMarker(token);
     return {
       unlocked: true,
       sessionToken: token,
-      ...(activeEmail.length > 0 ? { verifiedAccount: activeEmail } : {}),
+      ...(verifiedAccount.length > 0 ? { verifiedAccount } : {}),
     };
   };
 
@@ -347,6 +454,7 @@ export function createBitwardenVaultProvider(
     signal?: AbortSignal,
   ): Promise<string | undefined> => {
     const resolvedAccount = effectiveAccount(account);
+    const appDataDir = resolveAccountAppDataDir(resolvedAccount);
     let verifiedDuringThisCall = false;
     const state = await unlockCoordinator.ensureUnlocked(
       "bitwarden",
@@ -371,13 +479,21 @@ export function createBitwardenVaultProvider(
         `Bitwarden CLI active account does not match requested account "${resolvedAccount}"`,
       );
     }
+    if (resolvedAccount !== undefined && appDataDir === undefined && state.sessionToken === undefined) {
+      unlockCoordinator.invalidate("bitwarden", resolvedAccount);
+      throw new BrokerRefusal(
+        "account_binding_unavailable",
+        `Bitwarden CLI has no account-bound BW_SESSION token or isolated BITWARDENCLI_APPDATA_DIR for account "${resolvedAccount}"`,
+      );
+    }
 
-    // Bitwarden CLI has no per-command account flag and always operates against
-    // the ambient CLI profile. On cached unlock hits within TTL, re-verify live
-    // `bw status` when an explicit account is requested (or when no session token
-    // was bound) so an ambient account switch between calls can never leak across accounts.
+    // Bitwarden CLI has no per-command account flag and operates against either an
+    // isolated BITWARDENCLI_APPDATA_DIR or the ambient CLI profile. On cached unlock
+    // hits within TTL, re-verify live `bw status` when an explicit account is requested
+    // (or when no session token was bound) so an ambient account switch between calls
+    // can never leak across accounts.
     if (!verifiedDuringThisCall && (resolvedAccount !== undefined || state.sessionToken === undefined)) {
-      const liveStatus = await readLiveBwStatus(state.sessionToken, signal);
+      const liveStatus = await readLiveBwStatus(resolvedAccount, state.sessionToken, signal);
       if (liveStatus.status === "unauthenticated") {
         unlockCoordinator.invalidate("bitwarden", resolvedAccount);
         throw new BrokerRefusal("vault_locked", "Bitwarden CLI is not logged in");
@@ -427,14 +543,22 @@ export function createBitwardenVaultProvider(
     signal?: AbortSignal,
   ): Promise<BwItemRecord> => {
     const safeItem = assertSafeCliArg("item", itemSelector);
-    const res = await runBw(["get", "item", "--", safeItem], { sessionToken, signal });
+    const resolvedAccount = effectiveAccount(account);
+    const res = await runBw(["get", "item", "--", safeItem], {
+      account: resolvedAccount,
+      sessionToken,
+      signal,
+    });
     if (res.exitCode !== 0) {
       const err = classifyBwFailure(res);
       if (err.code === "vault_locked") {
-        unlockCoordinator.invalidate("bitwarden", effectiveAccount(account));
+        unlockCoordinator.invalidate("bitwarden", resolvedAccount);
       }
       throw err;
     }
+    // Re-verify active account identity before parsing/returning or registering any secret
+    // so an account switch between pre-verification and `bw get item` cannot leak across accounts.
+    await verifyAccountPostCommand(resolvedAccount, sessionToken, signal);
     try {
       const item = JSON.parse(res.stdout) as BwItemRecord;
       if (typeof item.login?.password === "string" && item.login.password.length >= 3) {
@@ -459,7 +583,8 @@ export function createBitwardenVaultProvider(
     id: "bitwarden",
 
     status: async (opts) => {
-      const res = await runBw(["status"], { signal: opts?.signal });
+      const resolvedAccount = effectiveAccount(opts?.account);
+      const res = await runBw(["status"], { account: resolvedAccount, signal: opts?.signal });
       if (res.notFound === true) {
         return { available: false, unlocked: false, reason: "Bitwarden CLI (bw) is not installed" };
       }
@@ -501,15 +626,21 @@ export function createBitwardenVaultProvider(
     },
 
     list: async (filter) => {
+      const resolvedAccount = effectiveAccount(filter?.account);
       const sessionToken = await ensureUnlocked(filter?.account, filter?.signal);
-      const res = await runBw(["list", "items"], { sessionToken, signal: filter?.signal });
+      const res = await runBw(["list", "items"], {
+        account: resolvedAccount,
+        sessionToken,
+        signal: filter?.signal,
+      });
       if (res.exitCode !== 0) {
         const err = classifyBwFailure(res);
         if (err.code === "vault_locked") {
-          unlockCoordinator.invalidate("bitwarden", effectiveAccount(filter?.account));
+          unlockCoordinator.invalidate("bitwarden", resolvedAccount);
         }
         throw err;
       }
+      await verifyAccountPostCommand(resolvedAccount, sessionToken, filter?.signal);
       let items: BwItemRecord[];
       try {
         const parsed = JSON.parse(res.stdout) as unknown;
@@ -625,7 +756,8 @@ export function createBitwardenVaultProvider(
         (options.fetchPolicyConfig?.allowedHosts !== undefined &&
           options.fetchPolicyConfig.allowedHosts.length > 0) ||
         (options.fetchPolicyConfig?.routes !== undefined &&
-          options.fetchPolicyConfig.routes.length > 0);
+          options.fetchPolicyConfig.routes.length > 0) ||
+        fetchPolicy.hasConfiguredAllowlist();
       if (!hasItemAllowlist && !hasConfigAllowlist) {
         throw new BrokerRefusal(
           "host_not_allowed",

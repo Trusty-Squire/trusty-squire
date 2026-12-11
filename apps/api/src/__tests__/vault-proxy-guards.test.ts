@@ -742,4 +742,109 @@ describe("HttpProxyExecutor.execute guards", () => {
       ),
     ).toBe("unsupported_response_type");
   });
+
+  it("enforces the canonical @trusty-squire/skill-schema hostname, IPv4/IPv6/NAT64, and PSL wildcard matrix under strict policy", async () => {
+    const okDispatch = async (): Promise<DispatchResult> => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      bodyStream: streamOf('{"ok":true}'),
+      truncated: false,
+    });
+
+    const cases: Array<{
+      label: string;
+      url: string;
+      resolved: { address: string; family: 4 | 6 };
+      allowedHosts?: string[];
+      routes: Array<{ host: string; pathPrefixes: string[] }>;
+      expectError?: string;
+    }> = [
+      {
+        label: "public IPv4 permitted",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+      },
+      {
+        label: "public IPv6 permitted",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+      },
+      {
+        label: "NAT64 well-known prefix blocked",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "64:ff9b::93.184.216.34", family: 6 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+        expectError: "blocked_address",
+      },
+      {
+        label: "expanded IPv6 loopback blocked",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "0:0:0:0:0:0:0:1", family: 6 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+        expectError: "blocked_address",
+      },
+      {
+        label: "CGNAT 100.64.0.1 blocked",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "100.64.0.1", family: 4 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+        expectError: "blocked_address",
+      },
+      {
+        label: "PSL private suffix *.github.io rejected",
+        url: "https://evil.github.io/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        allowedHosts: ["*.github.io"],
+        routes: [{ host: "*.github.io", pathPrefixes: ["/v1/"] }],
+        expectError: "host_not_allowed",
+      },
+      {
+        label: "PSL multi-label public suffix *.co.uk rejected",
+        url: "https://evil.co.uk/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        allowedHosts: ["*.co.uk"],
+        routes: [{ host: "*.co.uk", pathPrefixes: ["/v1/"] }],
+        expectError: "host_not_allowed",
+      },
+      {
+        label: "registrable wildcard *.service.co.uk permitted",
+        url: "https://api.service.co.uk/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        allowedHosts: ["*.service.co.uk"],
+        routes: [{ host: "*.service.co.uk", pathPrefixes: ["/v1/"] }],
+      },
+      {
+        label: "blocked .internal hostname rejected before DNS",
+        url: "https://svc.internal/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        routes: [{ host: "svc.internal", pathPrefixes: ["/v1/"] }],
+        expectError: "blocked_address",
+      },
+    ];
+
+    for (const tc of cases) {
+      const executor = new HttpProxyExecutor({
+        lookup: async () => tc.resolved,
+        lookupAll: async () => [tc.resolved],
+        dispatch: okDispatch,
+      });
+      const call = executor.execute({
+        accountId: "a",
+        http: { method: "GET", url: tc.url },
+        fields: ONE,
+        policy: {
+          strictAddressBlocking: true,
+          ...(tc.allowedHosts !== undefined ? { allowedHosts: tc.allowedHosts } : {}),
+          routes: tc.routes,
+        },
+      });
+      if (tc.expectError === undefined) {
+        expect((await call).status, tc.label).toBe(200);
+      } else {
+        expect(await asyncCode(call), tc.label).toBe(tc.expectError);
+      }
+    }
+  });
 });
