@@ -728,6 +728,7 @@ async function openBrokerSessionForCli(
   const raw = await client.call("open", {
     serviceUrl: url,
     initialObservation: "drive",
+    ...(supportsMultiSession ? { repl: true } : {}),
     ...(supportsMultiSession && process.env.TRUSTY_SQUIRE_BACKGROUND_CHROME !== "0"
       ? { background: true }
       : {}),

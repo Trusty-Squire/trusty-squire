@@ -330,6 +330,7 @@ export class OperatorForwarder implements OperatorRpcTransport {
           {
             serviceUrl: url,
             initialObservation: "drive",
+            ...(supportsMultiSession ? { repl: true } : {}),
             ...(supportsMultiSession && options?.profile !== undefined
               ? { profile: options.profile }
               : {}),

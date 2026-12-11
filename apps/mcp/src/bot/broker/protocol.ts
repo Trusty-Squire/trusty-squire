@@ -104,6 +104,8 @@ export type BrokerRpcMethod =
   | "page.share"
   | "page.stopShare"
   | "page.shareStatus"
+  | "page.dialogs"
+  | "page.answerDialog"
   | "vault.list"
   | "vault.cards"
   | "vault.login"
@@ -222,6 +224,8 @@ export interface OpenRequest {
   background?: boolean;
   /** A direct drive takes its first perception through the drive snapshot. */
   initialObservation?: "drive";
+  /** Explicitly identifies a REPL session open (selects Squirewright when enabled without affecting legacy `operate_*` sessions). */
+  repl?: boolean;
   /** This open IS the connect re-auth ceremony, and one thing follows from it:
    * it adopts whatever identity the shared browser is already live under
    * instead of requesting one. Without that, an open carrying no proxy

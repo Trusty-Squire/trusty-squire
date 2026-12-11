@@ -132,6 +132,8 @@ export const replRpcMethodSchema: z.ZodType<BrokerRpcMethod> = z.enum([
   "page.share",
   "page.stopShare",
   "page.shareStatus",
+  "page.dialogs",
+  "page.answerDialog",
   "vault.list",
   "vault.cards",
   "vault.login",

@@ -154,6 +154,10 @@ export class BrowserProcessOwner {
   // Per-instance CDP endpoint override. When set, takes precedence over
   // process.env.BOT_CDP_ENDPOINT so concurrent embedded callers never mutate
   // shared process environment state.
+  // Live CDP WebSocket endpoint when Chrome was self-launched or attached over
+  // remote CDP, allowing Squirewright REPL sessions on the same profile to join
+  // the running browser without launching a second Chrome.
+  private activeCdpEndpoint: string | null = null;
   private readonly cdpEndpointOverride: string | null;
 
   // Per-launch egress override. null means direct egress. Explicit overrides
@@ -189,6 +193,17 @@ export class BrowserProcessOwner {
   /** Underlying Playwright/Patchright Browser handle when connected, for spawning isolated ephemeral contexts. */
   get browser(): Browser | null {
     return this.cdpBrowser ?? this.context?.browser() ?? null;
+  }
+
+  /** Live CDP WebSocket endpoint for this running browser when available. */
+  get cdpEndpoint(): string | null {
+    const endpoint = this.activeCdpEndpoint ?? this.cdpEndpointOverride;
+    if (endpoint === null) return null;
+    try {
+      return this.isConnected() ? endpoint : null;
+    } catch {
+      return null;
+    }
   }
 
   /** Register a hook invoked as soon as local Chrome is spawned (before CDP/page readiness). */
@@ -453,6 +468,7 @@ export class BrowserProcessOwner {
         if (this.childChromeIdentity !== null) {
           this.adoptOwnedChromeProcessTree(this.childChromeIdentity, this.childChromeProcessGroup);
         }
+        this.activeCdpEndpoint = endpoint;
         return endpoint;
       } catch (err) {
         if (linuxBrowserUsesScope()) {
@@ -498,6 +514,7 @@ export class BrowserProcessOwner {
     // is the LAUNCH (which we now own), not the connect.
     const launcher = getChromium();
     const browser = await launcher.connectOverCDP(endpoint);
+    this.activeCdpEndpoint = endpoint;
     this.cdpBrowser = browser;
     const ctx = browser.contexts()[0];
     if (ctx === undefined) {
@@ -1148,6 +1165,7 @@ export class BrowserProcessOwner {
   }
 
   private async closeBrowser(): Promise<ProfileCloseState> {
+    this.activeCdpEndpoint = null;
     this.pages.disposeRegistrations();
     if (this.pages.harnessAttachedPage) {
       this.pages.page = null;
