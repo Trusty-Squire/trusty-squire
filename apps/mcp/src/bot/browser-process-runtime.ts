@@ -181,8 +181,8 @@ export function buildBackgroundBrowserLaunchArgs(
   }
 
   if (platform === "darwin") {
-    // Avoid macOS Keychain prompts and background focus activation.
-    args.push("--use-mock-keychain");
+    // Keep macOS Keychain storage consistent with headed launches so cookies
+    // encrypted during headed connect stay readable in background mode.
     if (!headlessNew) {
       args.push("--no-startup-window");
     }

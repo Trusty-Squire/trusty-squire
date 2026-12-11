@@ -22,6 +22,7 @@ import {
   type PixelMaskRect,
 } from "../../card-value-output-mask.js";
 import { currentOperatorRequestSignal } from "../../request-cancellation.js";
+import type { ProfileProcessIdentity } from "../../profile.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
@@ -339,6 +340,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const p = this.launcher.proxy;
     if (p === null) return null;
     return `${p.server}|${p.username ?? ""}|${p.password ?? ""}`;
+  }
+
+  get chromeIdentity(): ProfileProcessIdentity | null {
+    return this.launcher.chromeIdentity ?? null;
   }
 
   /** Subscribe to dialog open/close/answer transitions (used by raw-CDP live share). */

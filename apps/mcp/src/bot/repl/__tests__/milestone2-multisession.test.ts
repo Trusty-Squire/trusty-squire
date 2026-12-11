@@ -45,6 +45,7 @@ import {
   type ProfileBrokerOwnerMetadata,
 } from "../../broker/runtime.js";
 import { listenBroker } from "../../broker/transport.js";
+import { buildSquirewrightLaunchArgs } from "../../driver/squirewright/launcher.js";
 import { asDocumentGeneration, asOpaqueContextId, asOpaquePageId } from "../../driver/types.js";
 import {
   acquireProfileOperationGuard,
@@ -57,6 +58,7 @@ import {
   processHasOperatorMarker,
   processProfileState,
   profileDeviceIdentity,
+  profileOperationIsLocked,
   profileProcessIdentityState,
   resolveNamedProfileDir,
   signalProfileProcess,
@@ -213,7 +215,8 @@ describe("Milestone 2: cross-platform silent background launch flags", () => {
     expect(darwin).toContain("--headless=new");
     expect(darwin).toContain("--mute-audio");
     expect(darwin).toContain("--disable-notifications");
-    expect(darwin).toContain("--use-mock-keychain");
+    expect(darwin).not.toContain("--use-mock-keychain");
+    expect(darwin).not.toContain("--password-store=basic");
     expect(darwin).toContain("--disable-features=MediaRouter");
     expect(darwin).not.toContain("--enable-automation");
 
@@ -269,7 +272,66 @@ describe("Milestone 2: cross-platform silent background launch flags", () => {
     });
     expect(foreground).not.toContain("--headless=new");
     expect(foreground).not.toContain("--window-position=-32000,-32000");
+    expect(foreground).not.toContain("--use-mock-keychain");
+    expect(foreground).not.toContain("--password-store=basic");
     expect(foreground).toContain("--disable-blink-features=AutomationControlled");
+  });
+
+  it("keeps darwin keychain flags identical between headed and background launches across both drivers and attaches launch markers", () => {
+    const keychainFlags = (args: readonly string[]): string[] =>
+      args.filter(
+        (flag) => flag === "--use-mock-keychain" || flag.startsWith("--password-store="),
+      );
+
+    const patchrightBgHeadless = buildBackgroundBrowserLaunchArgs({
+      platform: "darwin",
+      mode: "background",
+      headlessNew: true,
+    });
+    const patchrightBgOffscreen = buildBackgroundBrowserLaunchArgs({
+      platform: "darwin",
+      mode: "background",
+      headlessNew: false,
+    });
+    const patchrightFg = buildBackgroundBrowserLaunchArgs({
+      platform: "darwin",
+      mode: "foreground",
+    });
+    const swBgHeadless = buildSquirewrightLaunchArgs({
+      profileDir: "/tmp/squire-darwin-test",
+      platform: "darwin",
+      background: true,
+      headless: true,
+    });
+    const swBgOffscreen = buildSquirewrightLaunchArgs({
+      profileDir: "/tmp/squire-darwin-test",
+      platform: "darwin",
+      background: true,
+      headless: false,
+    });
+    const swHeaded = buildSquirewrightLaunchArgs({
+      profileDir: "/tmp/squire-darwin-test",
+      platform: "darwin",
+      background: false,
+      headless: false,
+    });
+
+    expect(keychainFlags(patchrightBgHeadless)).toEqual([]);
+    expect(keychainFlags(patchrightBgOffscreen)).toEqual([]);
+    expect(keychainFlags(patchrightFg)).toEqual([]);
+    expect(keychainFlags(swBgHeadless)).toEqual([]);
+    expect(keychainFlags(swBgOffscreen)).toEqual([]);
+    expect(keychainFlags(swHeaded)).toEqual([]);
+
+    const swLinux = buildSquirewrightLaunchArgs({
+      profileDir: "/tmp/squire-linux-test",
+      platform: "linux",
+      background: true,
+      headless: true,
+      launchMarker: "marker-abc-123",
+    });
+    expect(keychainFlags(swLinux)).toEqual(["--password-store=basic"]);
+    expect(swLinux).toContain(`${OPERATOR_BROWSER_MARKER_FLAG}marker-abc-123`);
   });
 });
 
@@ -448,6 +510,157 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     await custody.release(recovered.browser);
     expect(await custody.close()).toBe(true);
     expect(existsSync(competingOwnerFile)).toBe(false);
+  });
+
+  it("holds OS SQLite lock, fences stale owners, records owner metadata, and collapses symlink aliases by profileDeviceIdentity for external/Squirewright cells", async () => {
+    const workDir = join(profilesDir, "sw-work");
+    mkdirSync(workDir, { recursive: true });
+    const aliasDir = join(root, "sw-work-symlink");
+    symlinkSync(workDir, aliasDir);
+
+    // Seed stale dead-broker metadata so we prove `fenceStaleOwner` runs before Squirewright launch.
+    const ownerFile = join(workDir, PROFILE_BROKER_OWNER_FILE);
+    writeFileSync(
+      ownerFile,
+      JSON.stringify({
+        version: 1,
+        host: hostname(),
+        pid: 2147483640,
+        start_time: "99999999",
+        updated_at: new Date(0).toISOString(),
+      }),
+    );
+
+    const fencedDirs: string[] = [];
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+      fenceStaleOwner: async (dir) => {
+        fencedDirs.push(dir);
+        return await fenceStaleProfileOwner(dir);
+      },
+    });
+
+    let launchCount = 0;
+    let closedDriver = false;
+    let preSpawnMeta: ProfileBrokerOwnerMetadata | null = null;
+    let lockHeldDuringLaunch = false;
+    let recordedMarker = "";
+
+    const handle1 = await custody.acquireExternalCell({
+      profileDir: workDir,
+      background: true,
+      launch: async ({ profileDir, launchMarker, onSpawned, withProfileLease }) => {
+        launchCount += 1;
+        recordedMarker = launchMarker;
+        lockHeldDuringLaunch = profileOperationIsLocked(profileDir);
+        preSpawnMeta = JSON.parse(readFileSync(ownerFile, "utf8")) as ProfileBrokerOwnerMetadata;
+        // Re-entering withProfileLease while cell owns the SQLite lock must succeed without deadlocking.
+        expect(withProfileLease(profileDir, () => "ok")).toBe("ok");
+        await onSpawned({
+          host: hostname(),
+          pid: 51515,
+          start_time: "linux:12345",
+          user_data_dir: profileDir,
+          process_marker: launchMarker,
+        });
+        return {
+          driver: { id: "sw-driver-1" },
+          proxyKey: null,
+          isClosed: () => closedDriver,
+          close: async () => {
+            closedDriver = true;
+          },
+        };
+      },
+    });
+
+    expect(fencedDirs).toEqual([workDir]);
+    expect(lockHeldDuringLaunch).toBe(true);
+    expect(preSpawnMeta).not.toBeNull();
+    expect(preSpawnMeta!.launch_marker).toBe(recordedMarker);
+    expect(handle1.claimedInitialPage).toBe(true);
+
+    // While active: OS SQLite lock is held, owner metadata has chrome PID + launch_marker,
+    // and both canonical path and symlink alias map to the SAME active cell.
+    expect(profileOperationIsLocked(workDir)).toBe(true);
+    expect(profileOperationIsLocked(aliasDir)).toBe(true);
+    expect(custody.hasActiveProfile(workDir)).toBe(true);
+    expect(custody.hasActiveProfile(aliasDir)).toBe(true);
+    expect(custody.hasActiveExternalProfile(aliasDir)).toBe(true);
+    expect(custody.hasActiveLegacyProfile(workDir)).toBe(false);
+    expect(custody.custodyStatus().ownsLiveBrowser).toBe(true);
+    expect(custody.activeSessionCount()).toBe(1);
+
+    const postSpawnMeta = JSON.parse(readFileSync(ownerFile, "utf8")) as ProfileBrokerOwnerMetadata;
+    expect(postSpawnMeta.launch_marker).toBe(recordedMarker);
+    expect(postSpawnMeta.chrome?.pid).toBe(51515);
+
+    // Opening via the symlink alias collapses onto the SAME single Chrome cell (no second launch)
+    // and enforces background/proxy compatibility via `incompatible_runtime`.
+    await expect(
+      custody.acquireExternalCell({
+        profileDir: aliasDir,
+        background: false,
+        launch: async () => {
+          throw new Error("should not launch on incompatible mode");
+        },
+      }),
+    ).rejects.toMatchObject({ code: "incompatible_runtime" });
+
+    const handle2 = await custody.acquireExternalCell({
+      profileDir: aliasDir,
+      launch: async () => {
+        launchCount += 1;
+        throw new Error("should reuse existing cell across symlink alias");
+      },
+    });
+    expect(launchCount).toBe(1);
+    expect(handle2.driver).toBe(handle1.driver);
+    expect(handle2.claimedInitialPage).toBe(false);
+    expect(custody.activeSessionCount()).toBe(2);
+
+    // Cross-driver exclusion: Patchright acquire on the symlink alias is refused while Squirewright is active.
+    await expect(
+      custody.acquire({ profileDir: aliasDir, background: true }),
+    ).rejects.toMatchObject({ code: "incompatible_runtime" });
+
+    // Competing broker cannot acquire the same profile while Squirewright holds the OS SQLite lock,
+    // and failing to acquire must NOT remove our owner metadata.
+    const competingCustody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+    });
+    await expect(
+      competingCustody.acquireExternalCell({
+        profileDir: workDir,
+        launch: async () => {
+          throw new Error("competing broker should not spawn");
+        },
+      }),
+    ).rejects.toMatchObject({ code: "profile_busy" });
+    expect(await competingCustody.close()).toBe(true);
+    expect(existsSync(ownerFile)).toBe(true);
+    expect(profileOperationIsLocked(workDir)).toBe(true);
+
+    // Releasing the first session closes only its shared tabs; Chrome and the SQLite lock stay held.
+    let sharedReleaseHookCalled = false;
+    await handle2.release(async () => {
+      sharedReleaseHookCalled = true;
+    });
+    expect(sharedReleaseHookCalled).toBe(true);
+    expect(closedDriver).toBe(false);
+    expect(profileOperationIsLocked(workDir)).toBe(true);
+    expect(custody.activeSessionCount()).toBe(1);
+
+    // Releasing the last session shuts down Chrome, removes owner metadata, and releases the SQLite lock.
+    await handle1.release();
+    expect(closedDriver).toBe(true);
+    expect(profileOperationIsLocked(workDir)).toBe(false);
+    expect(existsSync(ownerFile)).toBe(false);
+    expect(custody.hasActiveProfile(workDir)).toBe(false);
+    expect(custody.activeSessionCount()).toBe(0);
+    expect(await custody.close()).toBe(true);
   });
 
   it("waits for proven orphan Chrome exit (escalating SIGINT -> SIGKILL) and refuses reopen if orphan never exits", async () => {

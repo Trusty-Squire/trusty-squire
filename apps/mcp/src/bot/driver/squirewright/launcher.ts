@@ -36,10 +36,15 @@ import {
   type EgressGeoWithLocale,
   type ProxySettings,
 } from "../../browser-process-runtime.js";
+import { OPERATOR_BROWSER_MARKER_ENV } from "../../browser-launch-marker.js";
 import { brokerBrowserCustody } from "../../broker/custody.js";
 import {
   acquireProfileOperationGuard,
+  currentProfileHolderPid,
+  OPERATOR_BROWSER_MARKER_FLAG,
+  profileProcessIdentity,
   readLockHolder,
+  type ProfileProcessIdentity,
 } from "../../profile.js";
 import {
   connectWebSocketTransport,
@@ -270,6 +275,7 @@ export interface SquirewrightLaunchArgOptions {
   locale?: string;
   egressGeo?: EgressGeoWithLocale | EgressGeo | null;
   proxy?: ProxySettings | null;
+  launchMarker?: string;
   extraArgs?: readonly string[];
   platform?: NodeJS.Platform;
 }
@@ -423,6 +429,9 @@ export function buildSquirewrightLaunchArgs(options: SquirewrightLaunchArgOption
   return [
     "--remote-debugging-pipe",
     `--user-data-dir=${options.profileDir}`,
+    ...(options.launchMarker !== undefined && options.launchMarker.length > 0
+      ? [`${OPERATOR_BROWSER_MARKER_FLAG}${options.launchMarker}`]
+      : []),
     "--no-first-run",
     "--no-default-browser-check",
     ...(platform === "darwin" ? [] : ["--password-store=basic"]),
@@ -454,6 +463,10 @@ export interface SquirewrightLaunchOptions {
   ) => Promise<EgressGeoWithLocale | EgressGeo | null>;
   /** Optional profile-custody wrapper for pre-spawn `Default/Preferences` updates. */
   withProfileLease?: <T>(profileDir: string, fn: () => T) => T;
+  /** Optional launch marker attached to Chrome argv (`--trusty-squire-launch-marker=<marker>`) for crash-recovery fencing. */
+  launchMarker?: string;
+  /** Optional hook invoked right after spawn with Chrome's OS process identity. */
+  onChromeSpawned?: (identity: ProfileProcessIdentity) => void | Promise<void>;
   proxy?: ProxySettings | string | null;
   extraArgs?: readonly string[];
   env?: NodeJS.ProcessEnv;
@@ -465,6 +478,8 @@ export interface LaunchedSquirewrightChrome {
   client: RawCdpClient;
   process: ChildProcess | null;
   profileDir: string | null;
+  chromeIdentity?: ProfileProcessIdentity | null;
+  launchMarker?: string;
   locale: string;
   timezoneId: string;
   egressGeo: EgressGeoWithLocale | EgressGeo | null;
@@ -520,6 +535,10 @@ export async function launchSquirewrightChrome(
         : {}),
     });
   }
+  const launchMarker =
+    options.launchMarker !== undefined && options.launchMarker.length > 0
+      ? options.launchMarker
+      : undefined;
   const args = buildSquirewrightLaunchArgs({
     profileDir,
     ...(options.headless !== undefined ? { headless: options.headless } : {}),
@@ -528,17 +547,41 @@ export async function launchSquirewrightChrome(
     locale,
     egressGeo: effectiveGeo,
     proxy,
+    ...(launchMarker !== undefined ? { launchMarker } : {}),
     ...(options.extraArgs !== undefined ? { extraArgs: options.extraArgs } : {}),
   });
 
+  if (options.signal?.aborted) {
+    if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
+    throw new Error("squirewright_launch_aborted");
+  }
+
+  const spawnEnv: NodeJS.ProcessEnv =
+    launchMarker !== undefined
+      ? { ...geoEnv.env, [OPERATOR_BROWSER_MARKER_ENV]: launchMarker }
+      : geoEnv.env;
+
   const spawnOpts = buildBackgroundBrowserSpawnOptions(process.platform);
   const child = spawn(binary, args, {
-    env: geoEnv.env,
+    env: spawnEnv,
     // FD 0/1 ignored, FD 2 stderr diagnostics, FD 3 pipe write -> Chrome, FD 4 pipe read <- Chrome.
     stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
     detached: spawnOpts.detached,
     windowsHide: spawnOpts.windowsHide,
   });
+
+  const readChromeIdentity = (): ProfileProcessIdentity | null => {
+    const pid = typeof child.pid === "number" ? child.pid : currentProfileHolderPid(profileDir);
+    if (pid === null) return null;
+    const identity = profileProcessIdentity(pid, profileDir);
+    if (identity === null) return null;
+    return launchMarker !== undefined ? { ...identity, process_marker: launchMarker } : identity;
+  };
+
+  let chromeIdentity = readChromeIdentity();
+  if (chromeIdentity !== null && options.onChromeSpawned !== undefined) {
+    await options.onChromeSpawned(chromeIdentity);
+  }
 
   let stderrTail = "";
   child.stderr?.on("data", (chunk: Buffer) => {
@@ -579,18 +622,26 @@ export async function launchSquirewrightChrome(
             resolve();
             return;
           }
+          let settled = false;
+          let killTimer: ReturnType<typeof setTimeout> | undefined;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (killTimer !== undefined) clearTimeout(killTimer);
+            resolve();
+          };
           const timer = setTimeout(() => {
             try {
               child.kill("SIGKILL");
             } catch {
               // Ignore.
             }
-            resolve();
+            killTimer = setTimeout(finish, 1_000);
+            killTimer.unref?.();
           }, 3_000);
-          child.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
+          timer.unref?.();
+          child.once("exit", finish);
         });
       }
       if (ephemeralRoot !== null) {
@@ -612,10 +663,14 @@ export async function launchSquirewrightChrome(
     );
   }
 
+  chromeIdentity = readChromeIdentity() ?? chromeIdentity;
+
   return {
     client,
     process: child,
     profileDir,
+    chromeIdentity,
+    ...(launchMarker !== undefined ? { launchMarker } : {}),
     locale,
     timezoneId: geoEnv.timezoneId,
     egressGeo: effectiveGeo,

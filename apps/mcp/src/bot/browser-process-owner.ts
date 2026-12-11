@@ -660,7 +660,7 @@ export class BrowserProcessOwner {
     this.launchedChannel = channel;
     // Launch args shared by BOTH paths (launchPersistentContext and the
     // self-launch). Background mode adds cross-platform non-focus-stealing
-    // flags (`--headless=new`, muted audio, no keychain/notification popups).
+    // flags (`--headless=new`, muted audio, no notification popups).
     // NOTE we deliberately do NOT include Playwright's automation flags
     // (--enable-automation et al.) — on the self-launch path their ABSENCE is
     // the whole fix.
