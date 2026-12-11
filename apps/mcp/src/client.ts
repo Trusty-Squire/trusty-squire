@@ -90,8 +90,8 @@ export type ClientCaptureDestination =
     }
   | {
       readonly kind: "caller_sink";
-      /** Required stable sink identifier so distinct caller sinks never share a durable namespace. */
-      readonly sinkId: string;
+      /** Optional stable sink identifier (defaults to `"default"` when omitted or blank). */
+      readonly sinkId?: string;
       /**
        * Trusted in-process sink invoked directly for captured credentials.
        * Required when using `caller_sink` over a separate-process broker socket;
@@ -443,15 +443,13 @@ function toWireCaptureDestination(
       ...(dest.account !== undefined ? { account: dest.account } : {}),
     });
   }
-  if (typeof dest.sinkId !== "string" || dest.sinkId.trim().length === 0) {
-    throw new BrokerRefusal(
-      "invalid_arguments",
-      "caller_sink capture destination requires a non-empty stable sinkId",
-    );
-  }
+  const sinkId =
+    typeof dest.sinkId === "string" && dest.sinkId.trim().length > 0
+      ? dest.sinkId.trim()
+      : "default";
   return Object.freeze({
     kind: "caller_sink" as const,
-    sinkId: dest.sinkId.trim(),
+    sinkId,
   });
 }
 

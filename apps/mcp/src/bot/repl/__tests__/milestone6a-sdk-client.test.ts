@@ -15,7 +15,11 @@ import {
 } from "../../../client.js";
 import { CeremonyJournal } from "../../broker/ceremony-journal.js";
 import { OperatorBroker } from "../../broker/operator.js";
-import { BROKER_CAPABILITIES, type BrokerCapabilities } from "../../broker/protocol.js";
+import {
+  BROKER_CAPABILITIES,
+  encodeCaptureDestinationIdentity,
+  type BrokerCapabilities,
+} from "../../broker/protocol.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
@@ -431,8 +435,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       expect(el.value).toBeNull();
     }
 
-    // Unsupported AX budgets below minimum MUST be rejected explicitly (never silently raised)!
-    const tooSmallTotal = await broker.rpc(
+    // Small AX budgets truncate with explicit `truncated: true` instead of refusing!
+    const smallTotal = await broker.rpc(
       principal,
       {
         rpcVersion: 1,
@@ -442,10 +446,11 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       },
       "req_small_total",
     );
-    expect(tooSmallTotal.ok).toBe(false);
-    expect(tooSmallTotal.error?.code).toBe("invalid_arguments");
+    expect(smallTotal.ok).toBe(true);
+    expect((smallTotal.result as { truncated?: boolean }).truncated).toBe(true);
+    expect(smallTotal.receipt.outputTruncated).toBe(true);
 
-    const tooSmallField = await broker.rpc(
+    const smallField = await broker.rpc(
       principal,
       {
         rpcVersion: 1,
@@ -455,16 +460,57 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       },
       "req_small_field",
     );
-    expect(tooSmallField.ok).toBe(false);
-    expect(tooSmallField.error?.code).toBe("invalid_arguments");
+    expect(smallField.ok).toBe(true);
 
-    // caller_sink destination without a stable sinkId MUST be rejected explicitly!
-    await expect(
-      broker.openReplSession(principal, {
-        driver: mock.driver,
-        captureDestination: { kind: "caller_sink", sinkId: "   " },
-      }),
-    ).rejects.toMatchObject({ code: "invalid_arguments" });
+    // caller_sink destination with omitted or blank sinkId defaults to "default"!
+    expect(encodeCaptureDestinationIdentity({ kind: "caller_sink" })).toBe(
+      JSON.stringify(["caller_sink", "default"]),
+    );
+    expect(encodeCaptureDestinationIdentity({ kind: "caller_sink", sinkId: "   " })).toBe(
+      JSON.stringify(["caller_sink", "default"]),
+    );
+    expect(encodeCaptureDestinationIdentity({ kind: "caller_sink", sinkId: "custom-sink" })).toBe(
+      JSON.stringify(["caller_sink", "custom-sink"]),
+    );
+    const defaultSinkSessionOmitted = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink" },
+    });
+    expect(defaultSinkSessionOmitted).toBeTruthy();
+    const defaultSinkSessionBlank = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "   " },
+    });
+    expect(defaultSinkSessionBlank).toBeTruthy();
+
+    // SDK openSession() also normalizes omitted caller_sink.sinkId to "default" on the wire!
+    let capturedWireDest: unknown;
+    const defaultSinkTransport: OperatorRpcTransport = {
+      invoke: async () => ({}),
+      capabilities: async () => BROKER_CAPABILITIES,
+      assertRpcV1: async () => undefined,
+      openReplSession: async (_url, _reqId, _signal, _onNotif, opts) => {
+        capturedWireDest = opts?.captureDestination;
+        return {
+          sessionId: defaultSinkSessionOmitted,
+          observation: { driver: "squirewright" },
+        };
+      },
+      rpc: async (req, reqId) =>
+        await broker.rpc(principal, { rpcVersion: 1, ...req }, reqId ?? "req_def_sink"),
+      abortRpc: async () => undefined,
+      createRpcClient: async () => ({ call: async () => ({}), abort: async () => undefined }),
+      closeReplSession: async () => ({}),
+      hasSession: () => true,
+      defaultSessionId: () => defaultSinkSessionOmitted,
+    };
+    const defaultSdkSess = await openSession({
+      url: "https://service.example/dashboard",
+      transport: defaultSinkTransport,
+      captureDestination: { kind: "caller_sink" },
+    });
+    expect(capturedWireDest).toEqual({ kind: "caller_sink", sinkId: "default" });
+    await defaultSdkSess.close();
 
     // 3. Ambient clipboard isolation: copy_click with no document write returns capture_unavailable.
     mock.setCopyWriteValue(null);
@@ -1089,8 +1135,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       "req_arm_fence",
     );
 
-    // Restricted fence MUST block page.evaluate and page.frame.evaluate (preventing DOM
-    // secret exfiltration before capture), and strip unknown-format labels/headings in AX!
+    // Restricted fence restricts outputs (screenshots, mode:"full", AX text, frame URLs),
+    // NOT page.evaluate / page.frame.evaluate! Evaluation succeeds and still scrubs secrets.
     const evalUnderFence = await broker.rpc(
       principal,
       {
@@ -1101,8 +1147,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       },
       "req_eval_under_fence",
     );
-    expect(evalUnderFence.ok).toBe(false);
-    expect(evalUnderFence.error?.code).toBe("restricted_mode_active");
+    expect(evalUnderFence.ok).toBe(true);
+    expect(evalUnderFence.result).toBe("ok");
 
     const frameEvalUnderFence = await broker.rpc(
       principal,
@@ -1114,8 +1160,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       },
       "req_frame_eval_under_fence",
     );
-    expect(frameEvalUnderFence.ok).toBe(false);
-    expect(frameEvalUnderFence.error?.code).toBe("restricted_mode_active");
+    expect(frameEvalUnderFence.ok).toBe(true);
+    expect(frameEvalUnderFence.result).toBe("ok");
 
     // Raw selector targets on vault.captureFromPage MUST be rejected (opaque node ref required)!
     const selectorCaptureRejected = await broker.rpc(
@@ -1729,18 +1775,23 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(acctOverride.ok).toBe(false);
     expect(acctOverride.error?.code).toBe("destination_override_rejected");
 
-    // 5. Verified OTP group fill: drivers WITHOUT `fillOtpGroup` (e.g. Patchright) MUST fail
-    //    closed with `otp_fill_not_supported` instead of falling back to unverified sequential writes!
+    // 5. Verified OTP group fill: drivers WITHOUT `fillOtpGroup` (e.g. Patchright) return the
+    //    brief's typed `unavailable` (`otp_unavailable`) outcome BEFORE OTP lookup or length
+    //    validation (never `otp_length_mismatch` even if vault would return a mismatched code)!
     const noGroupDriver: ReplDriverBackend = { ...mock.driver };
     delete noGroupDriver.fillOtpGroup;
-    let otpCode = "123456";
+    let otpCode = "1234"; // Intentionally mismatched length vs 6 targets!
+    let resolveOtpCalls = 0;
     const rollbackVault: ReplVaultProvider = {
       list: async () => [],
       cards: async () => [],
       resolveLoginSecret: async () => {
         throw new Error("unused");
       },
-      resolveOtpSecret: async () => ({ status: "available", code: otpCode }),
+      resolveOtpSecret: async () => {
+        resolveOtpCalls += 1;
+        return { status: "available", code: otpCode };
+      },
       requestApproval: async () => {
         throw new Error("Vouchflow must not be called");
       },
@@ -1766,8 +1817,13 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       },
       "req_otp_unsupported_driver",
     );
-    expect(unsupportedOtp.ok).toBe(false);
-    expect(unsupportedOtp.error?.code).toBe("otp_fill_not_supported");
+    expect(unsupportedOtp.ok).toBe(true);
+    expect(unsupportedOtp.result).toMatchObject({
+      injected: false,
+      status: "unavailable",
+      code: "otp_unavailable",
+    });
+    expect(resolveOtpCalls).toBe(0);
 
     // And >16 split-box targets (20 boxes) are accepted when verified `fillOtpGroup` is supported!
     const otpSessionId = await broker.openReplSession(principal, {
@@ -2034,7 +2090,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         provider: "bitwarden",
       }),
     ).toEqual({ status: "available", code: "987654" });
-    // Explicit item IDs MUST still enforce strict exact-origin matching:
+    // Omitted-sourceId auto-discovery MUST still enforce strict exact-origin matching:
     // reject different host, HTTP scheme downgrade, alternate port, and subdomain!
     for (const badOrigin of [
       "https://evil.example",
@@ -2042,32 +2098,72 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       "https://otp.example:8443",
       "https://sub.otp.example",
     ]) {
-      await expect(
-        defaultOtpRouter.resolveOtpSecret("op_totp_1", badOrigin, {
+      expect(
+        await defaultOtpRouter.resolveOtpSecret(undefined, badOrigin, {
           provider: "1password",
         }),
-      ).rejects.toMatchObject({ code: "origin_mismatch" });
-      await expect(
-        defaultOtpRouter.resolveOtpSecret("bw_totp_1", badOrigin, {
+      ).toMatchObject({ status: "unavailable" });
+      expect(
+        await defaultOtpRouter.resolveOtpSecret(undefined, badOrigin, {
           provider: "bitwarden",
         }),
-      ).rejects.toMatchObject({ code: "origin_mismatch" });
+      ).toMatchObject({ status: "unavailable" });
     }
 
-    // Bitwarden explicit BaseDomain policy (match === 0) authorizes same-scheme/port subdomain,
-    // while still rejecting HTTP downgrade or alternate port!
+    // Explicit sourceId resolves owner-chosen OTP items directly without requiring
+    // saved URL/origin metadata (and without calling `op item get --format json` / `bw get item`)!
+    const opExplicitOnlyCalls: Array<readonly string[]> = [];
+    const opExplicitNoUrl = createOnePasswordVaultProvider({
+      runner: async (_bin, opts) => {
+        opExplicitOnlyCalls.push(opts.args);
+        if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+        if (opts.args[0] === "item" && opts.args[1] === "get" && opts.args.includes("--otp")) {
+          return { exitCode: 0, stdout: "654321\n", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: `unexpected op call: ${opts.args.join(" ")}` };
+      },
+    });
+    expect(
+      await opExplicitNoUrl.resolveOtpSecret!("op://Personal/op_no_url_item", "https://any.example"),
+    ).toEqual({ status: "available", code: "654321" });
+    expect(
+      opExplicitOnlyCalls.some((a) => a[0] === "item" && a[1] === "get" && a.includes("--format")),
+    ).toBe(false);
+
+    const bwExplicitOnlyCalls: Array<readonly string[]> = [];
+    const bwExplicitNoUrl = createBitwardenVaultProvider({
+      runner: async (_bin, opts) => {
+        bwExplicitOnlyCalls.push(opts.args);
+        if (opts.args[0] === "status") {
+          return { exitCode: 0, stdout: JSON.stringify({ status: "unlocked" }), stderr: "" };
+        }
+        if (opts.args[0] === "get" && opts.args[1] === "totp") {
+          return { exitCode: 0, stdout: "987654\n", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: `unexpected bw call: ${opts.args.join(" ")}` };
+      },
+    });
+    expect(
+      await bwExplicitNoUrl.resolveOtpSecret!("bw://bw_no_url_item", "https://any.example"),
+    ).toEqual({ status: "available", code: "987654" });
+    expect(bwExplicitOnlyCalls.some((a) => a[0] === "get" && a[1] === "item")).toBe(false);
+
+    // Bitwarden explicit BaseDomain policy (match === 0) on auto-discovery authorizes
+    // same-scheme/port subdomain while still rejecting HTTP downgrade or alternate port!
     const bwBaseDomain = createBitwardenVaultProvider({
       runner: async (_bin, opts) => {
         if (opts.args[0] === "status") {
           return { exitCode: 0, stdout: JSON.stringify({ status: "unlocked" }), stderr: "" };
         }
-        if (opts.args[0] === "get" && opts.args[1] === "item") {
+        if (opts.args[0] === "list" && opts.args[1] === "items") {
           return {
             exitCode: 0,
-            stdout: JSON.stringify({
-              id: "bw_base_1",
-              login: { uris: [{ uri: "https://otp.example", match: 0 }] },
-            }),
+            stdout: JSON.stringify([
+              {
+                id: "bw_base_1",
+                login: { uris: [{ uri: "https://otp.example", match: 0 }] },
+              },
+            ]),
             stderr: "",
           };
         }
@@ -2077,16 +2173,16 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         return { exitCode: 1, stdout: "", stderr: "unexpected" };
       },
     });
-    expect(await bwBaseDomain.resolveOtpSecret!("bw_base_1", "https://sub.otp.example")).toEqual({
+    expect(await bwBaseDomain.resolveOtpSecret!(undefined, "https://sub.otp.example")).toEqual({
       status: "available",
       code: "112233",
     });
-    await expect(
-      bwBaseDomain.resolveOtpSecret!("bw_base_1", "http://sub.otp.example"),
-    ).rejects.toMatchObject({ code: "origin_mismatch" });
-    await expect(
-      bwBaseDomain.resolveOtpSecret!("bw_base_1", "https://sub.otp.example:8443"),
-    ).rejects.toMatchObject({ code: "origin_mismatch" });
+    expect(await bwBaseDomain.resolveOtpSecret!(undefined, "http://sub.otp.example")).toMatchObject(
+      { status: "unavailable" },
+    );
+    expect(
+      await bwBaseDomain.resolveOtpSecret!(undefined, "https://sub.otp.example:8443"),
+    ).toMatchObject({ status: "unavailable" });
 
     // 9. Broker-boundary restricted observe allowlist: strip `dynamics` (shadow/frame tags),
     //    omission `source`, and raw extra node metadata even from a Patchright-style driver!
@@ -2299,7 +2395,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(delimSink2Writes).toEqual(["b:c"]);
 
     // 11. Driver without `fillOtpGroup` (Patchright override): single-field OTP succeeds while
-    //     split-box OTP groups still fail closed with typed `otp_fill_not_supported`!
+    //     split-box OTP groups return typed `unavailable` (`otp_unavailable`) before OTP lookup/length check!
     const singleFieldTyped: string[] = [];
     const { fillOtpGroup: _omitFillOtpGroup, ...driverWithoutOtpGroup } = mock.driver;
     void _omitFillOtpGroup;
@@ -2310,6 +2406,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         singleFieldTyped.push(text);
       },
     };
+    let prOtpResolveCalls = 0;
+    let prOtpCode = "739152";
     const prOtpSessId = await broker.openReplSession(principal, {
       driver: patchrightLikeDriver,
       vault: {
@@ -2317,7 +2415,10 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         cards: async () => [],
         resolveLoginSecret: async () => null,
         resolveCardSecret: async () => null,
-        resolveOtpSecret: async () => ({ status: "available", code: "739152" }),
+        resolveOtpSecret: async () => {
+          prOtpResolveCalls += 1;
+          return { status: "available", code: prOtpCode };
+        },
       },
     });
     const prSingleOtp = await broker.rpc(
@@ -2339,7 +2440,11 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(prSingleOtp.ok).toBe(true);
     expect(prSingleOtp.result).toMatchObject({ injected: true, length: 6 });
     expect(singleFieldTyped).toEqual(["739152"]);
+    expect(prOtpResolveCalls).toBe(1);
 
+    // Even when vault would return a mismatched-length code (4 digits for 6 boxes), driver capability
+    // check runs first so split-box OTP returns typed `unavailable` without touching the vault!
+    prOtpCode = "9999";
     const prSplitOtp = await broker.rpc(
       principal,
       {
@@ -2356,8 +2461,13 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       },
       "req_pr_split_otp",
     );
-    expect(prSplitOtp.ok).toBe(false);
-    expect(prSplitOtp.error?.code).toBe("otp_fill_not_supported");
+    expect(prSplitOtp.ok).toBe(true);
+    expect(prSplitOtp.result).toMatchObject({
+      injected: false,
+      status: "unavailable",
+      code: "otp_unavailable",
+    });
+    expect(prOtpResolveCalls).toBe(1);
 
     // 12. Child-frame wire caller_sink capture with `frameId` supplied ONLY on `target.frame`:
     //     broker issues the canonical fingerprint on delivery and SDK echoes it back cleanly!

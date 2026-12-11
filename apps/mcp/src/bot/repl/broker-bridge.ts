@@ -614,8 +614,6 @@ function assertNoCaptureDestinationOverride(
   }
 }
 
-const MIN_AX_FIELD_BYTES_RPC = 16;
-const MIN_AX_TOTAL_BYTES_RPC = 1024;
 const DEFAULT_AX_MAX_TOTAL_BYTES_RPC = 64 * 1024;
 
 const RESTRICTED_ENUMERATED_TAGS = new Set([
@@ -1458,20 +1456,17 @@ export class ReplBrokerBridge {
       options.pendingApprovalPinTtlMs ?? DEFAULT_PENDING_APPROVAL_PIN_TTL_MS,
     );
     this.getAccountIdFn = options.getAccountId ?? (() => null);
-    if (
-      options.captureDestination?.kind === "caller_sink" &&
-      (typeof options.captureDestination.sinkId !== "string" ||
-        options.captureDestination.sinkId.trim().length === 0)
-    ) {
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        "caller_sink capture destination requires a non-empty stable sinkId",
-      );
-    }
     this.captureDestination = options.captureDestination
       ? Object.freeze(
           options.captureDestination.kind === "caller_sink"
-            ? { kind: "caller_sink" as const, sinkId: options.captureDestination.sinkId.trim() }
+            ? {
+                kind: "caller_sink" as const,
+                sinkId:
+                  typeof options.captureDestination.sinkId === "string" &&
+                  options.captureDestination.sinkId.trim().length > 0
+                    ? options.captureDestination.sinkId.trim()
+                    : "default",
+              }
             : { ...options.captureDestination },
         )
       : Object.freeze({ kind: "vault" as const, provider: "squire" as const });
@@ -2420,9 +2415,11 @@ export class ReplBrokerBridge {
                   signal,
                 );
                 // Allow a brief tick for synchronous/microtask popups or fast-closing OAuth callbacks
-                // triggered by the click to emit Target.attachedToTarget / Target.targetDestroyed.
+                // triggered by the click to emit Target.attachedToTarget / Target.targetDestroyed,
+                // then settle any user-gesture Page.windowOpen still awaiting URL correlation.
                 if (finishLineage !== undefined) {
                   await new Promise<void>((r) => setTimeout(r, 40));
+                  await this.driver.waitForPendingActionLineage?.(callId, 250);
                 }
               } finally {
                 if (finishLineage !== undefined) {
@@ -2746,18 +2743,6 @@ export class ReplBrokerBridge {
 
         case "page.observe": {
           const parsed = observeSchema.parse(rawParams);
-          if (parsed.maxFieldBytes !== undefined && parsed.maxFieldBytes < MIN_AX_FIELD_BYTES_RPC) {
-            throw new BrokerRefusal(
-              "invalid_arguments",
-              `maxFieldBytes must be >= ${MIN_AX_FIELD_BYTES_RPC} (received ${parsed.maxFieldBytes})`,
-            );
-          }
-          if (parsed.maxTotalBytes !== undefined && parsed.maxTotalBytes < MIN_AX_TOTAL_BYTES_RPC) {
-            throw new BrokerRefusal(
-              "invalid_arguments",
-              `maxTotalBytes must be >= ${MIN_AX_TOTAL_BYTES_RPC} (received ${parsed.maxTotalBytes})`,
-            );
-          }
           const willArmFence =
             parsed.preRevealFence !== undefined && parsed.preRevealFence !== false;
           const isRestricted = parsed.restricted === true || willArmFence || this.restrictedFenceActive;
@@ -2831,10 +2816,8 @@ export class ReplBrokerBridge {
                 const budget = parsed.maxTotalBytes ?? DEFAULT_AX_MAX_TOTAL_BYTES_RPC;
                 const serializedBytes = Buffer.byteLength(JSON.stringify(scrubbed), "utf8");
                 if (serializedBytes > budget) {
-                  throw new BrokerRefusal(
-                    "observe_budget_exceeded",
-                    `Serialized AX observation (${serializedBytes} bytes) exceeds requested maxTotalBytes (${budget})`,
-                  );
+                  receiptOutputTruncated = true;
+                  return { ...scrubbed, truncated: true };
                 }
               }
               return scrubbed;
@@ -2874,24 +2857,12 @@ export class ReplBrokerBridge {
 
         case "page.evaluate": {
           const parsed = evaluateSchema.parse(rawParams);
-          if (this.restrictedFenceActive) {
-            throw new BrokerRefusal(
-              "restricted_mode_active",
-              "Page evaluation is suppressed while restricted observe mode is active",
-            );
-          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.assertNotFenced(signal);
-              if (this.restrictedFenceActive) {
-                throw new BrokerRefusal(
-                  "restricted_mode_active",
-                  "Page evaluation is suppressed while restricted observe mode is active",
-                );
-              }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
@@ -2902,12 +2873,6 @@ export class ReplBrokerBridge {
                 signal,
               );
               this.assertNotFenced(signal);
-              if (this.restrictedFenceActive) {
-                throw new BrokerRefusal(
-                  "restricted_mode_active",
-                  "Page evaluation is suppressed while restricted observe mode is active",
-                );
-              }
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
@@ -2920,24 +2885,12 @@ export class ReplBrokerBridge {
 
         case "page.frame.evaluate": {
           const parsed = frameEvaluateSchema.parse(rawParams);
-          if (this.restrictedFenceActive) {
-            throw new BrokerRefusal(
-              "restricted_mode_active",
-              "Frame evaluation is suppressed while restricted observe mode is active",
-            );
-          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.assertNotFenced(signal);
-              if (this.restrictedFenceActive) {
-                throw new BrokerRefusal(
-                  "restricted_mode_active",
-                  "Frame evaluation is suppressed while restricted observe mode is active",
-                );
-              }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
@@ -3503,140 +3456,158 @@ export class ReplBrokerBridge {
               : undefined;
           this.assertNotFenced(callSignal);
 
-          // Automated (zero Vouchflow attestation) inside one exclusive broker ceremony.
-          const unpinOtpCeremony = this.pinAll("ceremony", handle.contextId, `otp:${callId}`);
-          try {
-            result = await this.authority.runExclusiveCeremony(
-              {
-                principal: this.principal,
-                sessionId: this.sessionId,
-                contextId: handle.contextId,
-                pageId: handle.pageId,
-                docGen: handle.docGen,
-                kind: "otp",
-              },
-              async () => {
-                this.assertNotFenced(callSignal);
-                await this.stopActiveShareForCeremony();
-                this.assertNotFenced(callSignal);
-                const otpRaw = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin, {
-                  ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
-                  ...(parsed.account !== undefined ? { account: parsed.account } : {}),
-                  signal: callSignal,
-                });
-                this.assertNotFenced(callSignal);
-
-                if (otpRaw === null) {
-                  return {
-                    __otpUnresolved: true as const,
-                    injected: false as const,
-                    status: "unavailable" as const,
-                    code: "otp_unavailable" as const,
-                    reason: "No OTP code available for origin",
-                  };
-                }
-                if ("status" in otpRaw && otpRaw.status !== "available") {
-                  return {
-                    __otpUnresolved: true as const,
-                    injected: false as const,
-                    status: otpRaw.status,
-                    code: `otp_${otpRaw.status}` as const,
-                    reason: otpRaw.reason ?? `OTP code is ${otpRaw.status}`,
-                    ...(otpRaw.status === "ambiguous" && otpRaw.candidateCount !== undefined
-                      ? { candidateCount: otpRaw.candidateCount }
-                      : {}),
-                  };
-                }
-
-                const code = otpRaw.code;
-                if (typeof code !== "string" || code.length === 0) {
-                  return {
-                    __otpUnresolved: true as const,
-                    injected: false as const,
-                    status: "unavailable" as const,
-                    code: "otp_unavailable" as const,
-                    reason: "No OTP code available for origin",
-                  };
-                }
-                this.authority.ceremonyGate.registerSecretMarker(code);
-
-                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
-                this.assertNotFenced(callSignal);
-                const values = validatedTargets.length === 1 ? [code] : [...code];
-                if (values.length !== validatedTargets.length) {
-                  throw new BrokerRefusal(
-                    "otp_length_mismatch",
-                    `OTP length (${values.length}) does not match split-box target count (${validatedTargets.length})`,
-                  );
-                }
-                const pinnedTargets: OpaqueDriverTarget[] = [];
-                for (let i = 0; i < validatedTargets.length; i += 1) {
-                  const target = validatedTargets[i]!;
-                  if (
-                    target.kind === "ref" &&
-                    typeof this.driver.resolveTargetRefInfo === "function"
-                  ) {
-                    const info = await this.driver.resolveTargetRefInfo(handle, target.ref);
-                    if (info === null || info.stale === true) {
-                      throw new BrokerRefusal(
-                        "target_stale",
-                        `OTP target ${validatedTargets.length === 1 ? "target" : `targets[${i}]`} is stale or detached`,
-                      );
-                    }
-                  }
-                  pinnedTargets.push(pinTargetToLiveFrame(target, liveFrame, recipient));
-                }
-                if (typeof this.driver.fillOtpGroup === "function") {
-                  await this.driver.fillOtpGroup(
-                    handle,
-                    pinnedTargets,
-                    values,
-                    recipient.recipientFrameOrigin,
-                  );
-                } else if (pinnedTargets.length === 1) {
-                  // Restore verified/sealed single-field OTP fill for drivers without
-                  // `fillOtpGroup` (such as the explicit Patchright override), while
-                  // continuing to refuse unsupported split-box groups cleanly.
-                  await this.driver.type(pinnedTargets[0]!, code, true, handle);
-                  if (typeof this.driver.readInputValue === "function") {
-                    const observed = await this.driver.readInputValue(handle, pinnedTargets[0]!);
-                    if (observed !== code) {
-                      throw new BrokerRefusal(
-                        "otp_fill_failed",
-                        "OTP input value did not commit after sealed typing",
-                      );
-                    }
-                  }
-                } else {
-                  throw new BrokerRefusal(
-                    "otp_fill_not_supported",
-                    "Active browser driver does not support verified document-bound OTP group fill",
-                  );
-                }
-
-                let submitted = false;
-                if (submitTarget !== undefined) {
-                  const { liveFrame: submitFrame } = await this.resolveLiveRecipientFrame(
-                    handle,
-                    recipient,
+          // Check driver split-box OTP support before starting a ceremony or resolving an OTP secret,
+          // so unsupported drivers always return the typed `unavailable` outcome without hitting
+          // `otp_length_mismatch` or touching the vault.
+          if (validatedTargets.length > 1 && typeof this.driver.fillOtpGroup !== "function") {
+            result = {
+              __otpUnresolved: true as const,
+              injected: false as const,
+              status: "unavailable" as const,
+              code: "otp_unavailable" as const,
+              reason: "Active browser driver does not support split-box OTP fill",
+            };
+          } else {
+            // Automated (zero Vouchflow attestation) inside one exclusive broker ceremony.
+            const unpinOtpCeremony = this.pinAll("ceremony", handle.contextId, `otp:${callId}`);
+            try {
+              result = await this.authority.runExclusiveCeremony(
+                {
+                  principal: this.principal,
+                  sessionId: this.sessionId,
+                  contextId: handle.contextId,
+                  pageId: handle.pageId,
+                  docGen: handle.docGen,
+                  kind: "otp",
+                },
+                async () => {
+                  this.assertNotFenced(callSignal);
+                  await this.stopActiveShareForCeremony();
+                  this.assertNotFenced(callSignal);
+                  const otpRaw = await this.vault.resolveOtpSecret(
+                    parsed.sourceId,
+                    parsed.topOrigin,
+                    {
+                      ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+                      ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+                      signal: callSignal,
+                    },
                   );
                   this.assertNotFenced(callSignal);
-                  const pinnedSubmit = pinTargetToLiveFrame(submitTarget, submitFrame, recipient);
-                  await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
-                  submitted = true;
-                }
-                return {
-                  injected: true,
-                  length: code.length,
-                  submitted,
-                  ...(parsed.targets !== undefined
-                    ? { status: "injected" as const, targetsFilled: validatedTargets.length }
-                    : {}),
-                };
-              },
-            );
-          } finally {
-            unpinOtpCeremony();
+
+                  if (otpRaw === null) {
+                    return {
+                      __otpUnresolved: true as const,
+                      injected: false as const,
+                      status: "unavailable" as const,
+                      code: "otp_unavailable" as const,
+                      reason: "No OTP code available for origin",
+                    };
+                  }
+                  if ("status" in otpRaw && otpRaw.status !== "available") {
+                    return {
+                      __otpUnresolved: true as const,
+                      injected: false as const,
+                      status: otpRaw.status,
+                      code: `otp_${otpRaw.status}` as const,
+                      reason: otpRaw.reason ?? `OTP code is ${otpRaw.status}`,
+                      ...(otpRaw.status === "ambiguous" && otpRaw.candidateCount !== undefined
+                        ? { candidateCount: otpRaw.candidateCount }
+                        : {}),
+                    };
+                  }
+
+                  const code = otpRaw.code;
+                  if (typeof code !== "string" || code.length === 0) {
+                    return {
+                      __otpUnresolved: true as const,
+                      injected: false as const,
+                      status: "unavailable" as const,
+                      code: "otp_unavailable" as const,
+                      reason: "No OTP code available for origin",
+                    };
+                  }
+                  this.authority.ceremonyGate.registerSecretMarker(code);
+
+                  const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                  this.assertNotFenced(callSignal);
+                  const values = validatedTargets.length === 1 ? [code] : [...code];
+                  if (values.length !== validatedTargets.length) {
+                    throw new BrokerRefusal(
+                      "otp_length_mismatch",
+                      `OTP length (${values.length}) does not match split-box target count (${validatedTargets.length})`,
+                    );
+                  }
+                  const pinnedTargets: OpaqueDriverTarget[] = [];
+                  for (let i = 0; i < validatedTargets.length; i += 1) {
+                    const target = validatedTargets[i]!;
+                    if (
+                      target.kind === "ref" &&
+                      typeof this.driver.resolveTargetRefInfo === "function"
+                    ) {
+                      const info = await this.driver.resolveTargetRefInfo(handle, target.ref);
+                      if (info === null || info.stale === true) {
+                        throw new BrokerRefusal(
+                          "target_stale",
+                          `OTP target ${validatedTargets.length === 1 ? "target" : `targets[${i}]`} is stale or detached`,
+                        );
+                      }
+                    }
+                    pinnedTargets.push(pinTargetToLiveFrame(target, liveFrame, recipient));
+                  }
+                  if (typeof this.driver.fillOtpGroup === "function") {
+                    await this.driver.fillOtpGroup(
+                      handle,
+                      pinnedTargets,
+                      values,
+                      recipient.recipientFrameOrigin,
+                    );
+                  } else if (pinnedTargets.length === 1) {
+                    // Single-field OTP fill for drivers without `fillOtpGroup`.
+                    await this.driver.type(pinnedTargets[0]!, code, true, handle);
+                    if (typeof this.driver.readInputValue === "function") {
+                      const observed = await this.driver.readInputValue(handle, pinnedTargets[0]!);
+                      if (observed !== code) {
+                        throw new BrokerRefusal(
+                          "otp_fill_failed",
+                          "OTP input value did not commit after sealed typing",
+                        );
+                      }
+                    }
+                  } else {
+                    return {
+                      __otpUnresolved: true as const,
+                      injected: false as const,
+                      status: "unavailable" as const,
+                      code: "otp_unavailable" as const,
+                      reason: "Active browser driver does not support split-box OTP fill",
+                    };
+                  }
+
+                  let submitted = false;
+                  if (submitTarget !== undefined) {
+                    const { liveFrame: submitFrame } = await this.resolveLiveRecipientFrame(
+                      handle,
+                      recipient,
+                    );
+                    this.assertNotFenced(callSignal);
+                    const pinnedSubmit = pinTargetToLiveFrame(submitTarget, submitFrame, recipient);
+                    await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
+                    submitted = true;
+                  }
+                  return {
+                    injected: true,
+                    length: code.length,
+                    submitted,
+                    ...(parsed.targets !== undefined
+                      ? { status: "injected" as const, targetsFilled: validatedTargets.length }
+                      : {}),
+                  };
+                },
+              );
+            } finally {
+              unpinOtpCeremony();
+            }
           }
           if (
             result !== null &&

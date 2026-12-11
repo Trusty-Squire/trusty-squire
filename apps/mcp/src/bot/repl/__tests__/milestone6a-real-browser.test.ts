@@ -170,10 +170,23 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(largeObs.result!.elements.length).toBeLessThan(120);
       expect(Buffer.byteLength(JSON.stringify(largeObs.result), "utf8")).toBeLessThanOrEqual(2048);
 
-      // Unsupported budgets below the minimum MUST be rejected explicitly (never silently raised)!
-      const tooSmallObs = await session.observe({ mode: "ax", maxTotalBytes: 256 });
-      expect(tooSmallObs.ok).toBe(false);
-      expect(tooSmallObs.error?.code).toBe("invalid_arguments");
+      // Small positive AX budgets truncate with explicit `truncated: true` instead of refusing!
+      const smallTotalObs = await session.observe({ mode: "ax", maxTotalBytes: 256 });
+      expect(smallTotalObs.ok).toBe(true);
+      expect(smallTotalObs.result?.truncated).toBe(true);
+      expect(smallTotalObs.receipt.outputTruncated).toBe(true);
+      expect(smallTotalObs.result!.elements).toEqual([]);
+
+      const smallFieldObs = await session.observe({ mode: "ax", maxFieldBytes: 8 });
+      expect(smallFieldObs.ok).toBe(true);
+      expect(smallFieldObs.result?.truncated).toBe(true);
+      expect(smallFieldObs.receipt.outputTruncated).toBe(true);
+      for (const el of smallFieldObs.result!.elements) {
+        if (el.visibleText !== null) {
+          expect(Buffer.byteLength(el.visibleText, "utf8")).toBeLessThanOrEqual(8);
+        }
+      }
+
       const minBudgetObs = await session.observe({ mode: "ax", maxTotalBytes: 1024 });
       expect(minBudgetObs.ok).toBe(true);
       expect(minBudgetObs.result?.truncated).toBe(true);
@@ -657,14 +670,23 @@ describe.runIf(CHROME_BINARY !== null)(
         expect(el.ariaLabel).toBeNull();
         expect(el.labelText).toBeNull();
       }
-      // page.evaluate is ALSO blocked while the pre-reveal fence is active!
-      const blockedEval = await session.rpc("page.evaluate", {
+      // page.evaluate stays available under restricted mode (restricted mode filters outputs,
+      // not evaluation) while continuing to scrub registered secrets!
+      const evalUnderFence = await session.rpc<number>("page.evaluate", {
         ...mainPageScope,
-        expression: "document.body.innerText",
+        expression: "1 + 1",
       });
-      capturedTranscript.push(blockedEval);
-      expect(blockedEval.ok).toBe(false);
-      expect(blockedEval.error?.code).toBe("restricted_mode_active");
+      capturedTranscript.push(evalUnderFence);
+      expect(evalUnderFence.ok).toBe(true);
+      expect(evalUnderFence.result).toBe(2);
+
+      const scrubbedEvalUnderFence = await session.rpc<string>("page.evaluate", {
+        ...mainPageScope,
+        expression: JSON.stringify(`otp-probe:${SYNTHETIC_OTP}`),
+      });
+      capturedTranscript.push(scrubbedEvalUnderFence);
+      expect(scrubbedEvalUnderFence.ok).toBe(true);
+      expect(scrubbedEvalUnderFence.result).not.toContain(SYNTHETIC_OTP);
 
       // Locate secret <code> element and copy-trap <button> strictly via enumerated tags + broker node identities!
       const preRevealNodeIds = new Set(obs4Pre.result!.elements.map((e) => e.observationIdentity));
@@ -1212,40 +1234,38 @@ describe.runIf(CHROME_BINARY !== null)(
       ).toBe(false);
 
       // Case E: Default OperatorBroker (NO injected replVaultProviderFactory!) through public SDK:
-      // 1) returns typed otp_unavailable when no TOTP credential exists,
+      // 1) returns typed otp_unavailable when no origin-matched TOTP credential exists,
       // 2) resolves & fills a live RFC 6238 TOTP from the default shipped Squire provider via API,
-      // 3) rejects explicit sourceId for a mismatched origin with origin_mismatch!
+      // 3) allows explicit sourceId even for an owner-chosen item with no saved URL!
       const TOTP_SEED = "JBSWY3DPEHPK3PXP";
-      let exposeTotpCred = false;
+      let exposeLocalTotpCred = false;
+      let exposeNoUrlTotpCred = false;
       const mockApiServer = await startServer((req, res) => {
         if (req.url === "/v1/vault/credentials" && req.method === "GET") {
+          const creds: Array<Record<string, unknown>> = [];
+          if (exposeLocalTotpCred) {
+            creds.push({
+              id: "cred_totp_local",
+              reference: "vault://acct_def_otp/totp/1",
+              service: "local-service",
+              type: "login",
+              login_hosts: ["127.0.0.1"],
+              signin_url: server.origin,
+              field_names: ["totp_secret"],
+            });
+          }
+          if (exposeNoUrlTotpCred) {
+            creds.push({
+              id: "cred_totp_no_url",
+              reference: "vault://acct_def_otp/totp/no-url",
+              service: "owner-chosen-otp",
+              type: "login",
+              login_hosts: [],
+              field_names: ["totp_secret"],
+            });
+          }
           res.writeHead(200, { "content-type": "application/json" });
-          res.end(
-            JSON.stringify({
-              credentials: exposeTotpCred
-                ? [
-                    {
-                      id: "cred_totp_local",
-                      reference: "vault://acct_def_otp/totp/1",
-                      service: "local-service",
-                      type: "login",
-                      login_hosts: ["127.0.0.1"],
-                      signin_url: server.origin,
-                      field_names: ["totp_secret"],
-                    },
-                    {
-                      id: "cred_totp_other",
-                      reference: "vault://acct_def_otp/totp/other",
-                      service: "other-bank",
-                      type: "login",
-                      login_hosts: ["bank.other.example"],
-                      signin_url: "https://bank.other.example/login",
-                      field_names: ["totp_secret"],
-                    },
-                  ]
-                : [],
-            }),
-          );
+          res.end(JSON.stringify({ credentials: creds }));
           return;
         }
         if (req.url === "/v1/vault/browser-fill" && req.method === "POST") {
@@ -1317,7 +1337,8 @@ describe.runIf(CHROME_BINARY !== null)(
         ref: defObs.result!.elements.find((e) => e.id === `t${i}`)!.ref!,
       }));
 
-      // 1) Unavailable when no TOTP credential exists:
+      // 1) Unavailable on auto-discovery when only an unattached (no-URL) TOTP credential exists:
+      exposeNoUrlTotpCred = true;
       const defUnavail = await defaultSession.vaultOtp({
         ...defScope,
         topOrigin: server.origin,
@@ -1330,8 +1351,29 @@ describe.runIf(CHROME_BINARY !== null)(
         code: "otp_unavailable",
       });
 
-      // 2) Successful default-provider TOTP resolution & verified 6-box fill in real Chrome!
-      exposeTotpCred = true;
+      // 2) Explicit sourceId resolves an owner-chosen item with NO saved URL metadata!
+      const expectedTotpExplicit = generateTotpCode(TOTP_SEED)!;
+      const explicitNoUrlRes = await defaultSession.vaultOtp({
+        ...defScope,
+        topOrigin: server.origin,
+        sourceId: "cred_totp_no_url",
+        targets: defTargets,
+      });
+      expect(explicitNoUrlRes.ok, JSON.stringify(explicitNoUrlRes.error)).toBe(true);
+      expect(explicitNoUrlRes.result).toMatchObject({
+        injected: true,
+        status: "injected",
+        targetsFilled: 6,
+      });
+      const explicitTotpMatched = await defaultSession.rpc<boolean>("page.evaluate", {
+        ...defScope,
+        expression: `[0,1,2,3,4,5].map((i) => document.getElementById("t" + i).value).join("") === ${JSON.stringify(expectedTotpExplicit)}`,
+      });
+      expect(explicitTotpMatched.ok).toBe(true);
+      expect(explicitTotpMatched.result).toBe(true);
+
+      // 3) Successful default-provider auto-discovery TOTP resolution & verified 6-box fill in real Chrome!
+      exposeLocalTotpCred = true;
       const expectedTotp = generateTotpCode(TOTP_SEED)!;
       const defSuccess = await defaultSession.vaultOtp({
         ...defScope,
@@ -1355,17 +1397,7 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(rawTotpReadback.result).not.toContain(expectedTotp);
       expect(JSON.stringify(defSuccess)).not.toContain(expectedTotp);
 
-      // 3) Explicit sourceId belonging to a different origin MUST be rejected (origin_mismatch)!
-      const wrongOriginSource = await defaultSession.vaultOtp({
-        ...defScope,
-        topOrigin: server.origin,
-        sourceId: "cred_totp_other",
-        targets: defTargets,
-      });
-      expect(wrongOriginSource.ok).toBe(false);
-      expect(wrongOriginSource.error?.code).toBe("origin_mismatch");
-
-      // Arm one-shot preRevealFence -> verify screenshot & evaluate blocked -> navigate away -> fence disarms!
+      // Arm one-shot preRevealFence -> verify screenshot blocked -> navigate away -> fence disarms!
       await session.observe({ ...scope, mode: "ax", preRevealFence: true });
       const blockedShot = await session.screenshot(scope);
       expect(blockedShot.ok).toBe(false);

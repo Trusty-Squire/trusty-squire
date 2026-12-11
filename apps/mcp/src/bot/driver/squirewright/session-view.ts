@@ -209,6 +209,10 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     return await this.driver.captureDocumentCopyWrite(page, target);
   }
 
+  async waitForPendingActionLineage(actionId: string, maxWaitMs?: number): Promise<void> {
+    await this.driver.waitForPendingActionLineage(actionId, maxWaitMs);
+  }
+
   beginActionLineage(
     actionId: string,
     openerPageId: OpaquePageId,

@@ -261,6 +261,8 @@ export interface ReplDriverBackend extends BrowserDriver {
     openerPageId: OpaquePageId,
     options?: { awaitInputDispatch?: boolean },
   ): () => ActionTabLineageDelta;
+  /** Wait briefly for any pending user-gesture popup triggered by `actionId` to correlate its initial URL. */
+  waitForPendingActionLineage?(actionId: string, maxWaitMs?: number): Promise<void>;
   /** Drain delayed popup open/navigation/close lineage events that occurred after an action receipt returned. */
   drainLineageEvents?(): {
     openedPages: ActionTabLineageEntry[];
