@@ -36,10 +36,10 @@ import {
   type EgressGeoWithLocale,
   type ProxySettings,
 } from "../../browser-process-runtime.js";
+import { brokerBrowserCustody } from "../../broker/custody.js";
 import {
   acquireProfileOperationGuard,
   readLockHolder,
-  type ProfileOperationLease,
 } from "../../profile.js";
 import {
   connectWebSocketTransport,
@@ -285,6 +285,14 @@ export function buildAcceptLanguagesHeader(locale: string): string {
   return clean;
 }
 
+export interface WriteProfilePreferredLanguagesOptions {
+  /**
+   * Optional profile-custody wrapper supplied by a broker that already holds
+   * the profile's operation guard (e.g. daemon election `preAcquiredProfiles`).
+   */
+  withProfileLease?: <T>(profileDir: string, fn: () => T) => T;
+}
+
 /**
  * Persist Chrome's native preferred-languages settings (`intl.accept_languages`
  * and `intl.selected_languages`) into `<profileDir>/Default/Preferences` before
@@ -292,20 +300,20 @@ export function buildAcceptLanguagesHeader(locale: string): string {
  * align with the resolved egress locale across Linux/macOS/Windows without JS spoofing.
  *
  * Safety invariants:
- * - Requires exclusive profile custody via `acquireProfileOperationGuard(profileDir)`
- *   AND refuses if a live Chrome already holds `SingletonLock` (covers both pre-spawn
- *   competing owners and already-running Chrome instances).
+ * - Requires exclusive profile custody: runs under the broker's existing custody
+ *   lease (`withProfileLease` or installed `brokerBrowserCustody().withProfileOperationLease`)
+ *   when this broker owns the profile, and otherwise acquires/releases
+ *   `acquireProfileOperationGuard(profileDir)` (refusing competing owners).
+ * - Also refuses if a live Chrome already holds `SingletonLock`.
  * - Never discards or overwrites an unreadable or non-JSON/non-object existing Preferences file.
  * - Uses atomic write-to-temp + rename so readers never observe a half-written file.
  */
-export function writeProfilePreferredLanguages(profileDir: string, locale: string): boolean {
-  let lease: ProfileOperationLease;
-  try {
-    lease = acquireProfileOperationGuard(profileDir);
-  } catch {
-    return false;
-  }
-  try {
+export function writeProfilePreferredLanguages(
+  profileDir: string,
+  locale: string,
+  options: WriteProfilePreferredLanguagesOptions = {},
+): boolean {
+  const executeWrite = (): boolean => {
     const holder = readLockHolder(profileDir);
     if (holder !== null && !holder.stale) {
       return false;
@@ -349,8 +357,24 @@ export function writeProfilePreferredLanguages(profileDir: string, locale: strin
       }
       return false;
     }
-  } finally {
-    lease.release();
+  };
+
+  try {
+    if (options.withProfileLease !== undefined) {
+      return options.withProfileLease(profileDir, executeWrite);
+    }
+    const custody = brokerBrowserCustody();
+    if (custody?.withProfileOperationLease !== undefined) {
+      return custody.withProfileOperationLease(profileDir, executeWrite);
+    }
+    const lease = acquireProfileOperationGuard(profileDir);
+    try {
+      return executeWrite();
+    } finally {
+      lease.release();
+    }
+  } catch {
+    return false;
   }
 }
 
@@ -428,6 +452,8 @@ export interface SquirewrightLaunchOptions {
     proxy: ProxySettings,
     signal?: AbortSignal,
   ) => Promise<EgressGeoWithLocale | EgressGeo | null>;
+  /** Optional profile-custody wrapper for pre-spawn `Default/Preferences` updates. */
+  withProfileLease?: <T>(profileDir: string, fn: () => T) => T;
   proxy?: ProxySettings | string | null;
   extraArgs?: readonly string[];
   env?: NodeJS.ProcessEnv;
@@ -488,7 +514,11 @@ export async function launchSquirewrightChrome(
   const geoEnv = buildEgressGeoEnvironment(effectiveGeo, options.env ?? process.env);
   const locale = options.locale ?? geoEnv.locale;
   if (options.locale !== undefined || effectiveGeo !== null) {
-    writeProfilePreferredLanguages(profileDir, locale);
+    writeProfilePreferredLanguages(profileDir, locale, {
+      ...(options.withProfileLease !== undefined
+        ? { withProfileLease: options.withProfileLease }
+        : {}),
+    });
   }
   const args = buildSquirewrightLaunchArgs({
     profileDir,

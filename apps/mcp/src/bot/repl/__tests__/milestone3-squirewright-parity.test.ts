@@ -21,7 +21,7 @@
 //      fail-closed withholding when mask discovery fails
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -40,11 +40,14 @@ import {
   createOpaqueBrowserDriver,
   resolveSquirewrightChromeBinary,
   SquirewrightDriver,
+  writeProfilePreferredLanguages,
   type ReplDriverBackend,
 } from "../../driver/index.js";
 import { withOperatorRequestContext } from "../../request-cancellation.js";
 import { brokerAccountBindingPath } from "../../broker/account-binding.js";
-import { resolveNamedProfileDir } from "../../profile.js";
+import { resetBrokerBrowserCustodyForTest } from "../../broker/custody.js";
+import { MultiProfileBrokerCustody } from "../../broker/runtime.js";
+import { acquireProfileOperationGuard, resolveNamedProfileDir } from "../../profile.js";
 import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
 
 const CHROME_BINARY = resolveSquirewrightChromeBinary();
@@ -2853,6 +2856,202 @@ describe.runIf(CHROME_BINARY !== null)(
         sessionId: remoteOpened.sessionId!,
         args: { session_id: remoteOpened.sessionId! },
       });
+    });
+
+    it("updates Preferences on broker startup and durable reopen under a pre-held daemon default-profile guard while refusing competing owners", async () => {
+      const root = mkdtempSync(join(tmpdir(), "ts-m3-daemon-lease-"));
+      cleanups.push(async () => rmSync(root, { recursive: true, force: true }));
+      const defaultProfileDir = join(root, "default-profile");
+      mkdirSync(join(defaultProfileDir, "Default"), { recursive: true });
+      const prefsPath = join(defaultProfileDir, "Default", "Preferences");
+
+      // Seed Preferences with a different locale (`en-US,en`) before broker startup.
+      writeFileSync(
+        prefsPath,
+        JSON.stringify({
+          profile: { name: "DaemonDefault" },
+          intl: { accept_languages: "en-US,en", selected_languages: "en-US,en" },
+        }),
+        "utf8",
+      );
+
+      // Reproduce the production daemon's lifetime lock arrangement (`daemon.ts`):
+      // hold `acquireProfileOperationGuard(defaultProfileDir)` and install
+      // `MultiProfileBrokerCustody` with `preAcquiredProfiles: [defaultProfileDir]`.
+      const daemonLease = acquireProfileOperationGuard(defaultProfileDir);
+      cleanups.push(async () => daemonLease.release());
+      const daemonCustody = new MultiProfileBrokerCustody({
+        defaultProfileDir,
+        preAcquiredProfiles: [defaultProfileDir],
+      });
+      resetBrokerBrowserCustodyForTest(daemonCustody);
+      cleanups.push(async () => {
+        await daemonCustody.close().catch(() => undefined);
+        resetBrokerBrowserCustodyForTest(undefined);
+      });
+
+      const targetSrv = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <div id="tz"></div>
+            <div id="lang"></div>
+            <div id="langs"></div>
+            <script>
+              document.getElementById("tz").textContent = Intl.DateTimeFormat().resolvedOptions().timeZone;
+              document.getElementById("lang").textContent = navigator.language;
+              document.getElementById("langs").textContent = JSON.stringify(navigator.languages);
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => targetSrv.close());
+
+      const proxySrv = await startServer((req, res) => {
+        if (req.url === "http://ipinfo.io/json") {
+          res.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({ timezone: "Asia/Tokyo", country: "JP" }),
+          );
+          return;
+        }
+        const upstream = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: targetSrv.port,
+            method: req.method,
+            path: new URL(req.url ?? "/", targetSrv.origin).pathname,
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode ?? 200, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        upstream.on("error", () => {
+          res.writeHead(502).end("bad gateway");
+        });
+        req.pipe(upstream);
+      });
+      cleanups.push(() => proxySrv.close());
+
+      const sock = join(root, "daemon-broker.sock");
+      const broker = new OperatorBroker({
+        registryBaseUrl: "https://registry.invalid",
+        driverBackend: "squirewright",
+        defaultProfileDir,
+        squirewrightHeadless: true,
+      });
+      const listener = await listenBroker(sock, broker);
+      cleanups.push(async () => {
+        await listener.close();
+        await broker.shutdown();
+      });
+      const client = await BrokerClient.connect(sock);
+      cleanups.push(async () => client.close());
+
+      // 1. Broker startup on default profile with pre-held daemon lease + Tokyo proxy
+      //    MUST update persisted Preferences from `en-US,en` to `ja-JP,ja`!
+      const open1 = (await client.call("open", {
+        serviceUrl: `http://parent.squire.test:${targetSrv.port}/`,
+        proxy: `http://127.0.0.1:${proxySrv.port}`,
+        repl: true,
+      })) as { sessionId?: string };
+      expect(open1.sessionId).toBeTruthy();
+
+      const tz1 = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: open1.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.getElementById("tz").textContent' },
+      })) as { result: string };
+      const lang1 = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: open1.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.getElementById("lang").textContent' },
+      })) as { result: string };
+      const langs1 = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: open1.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.getElementById("langs").textContent' },
+      })) as { result: string };
+      expect(tz1.result).toBe("Asia/Tokyo");
+      expect(lang1.result).toBe("ja-JP");
+      expect(JSON.parse(langs1.result)).toContain("ja-JP");
+
+      const prefsAfterStart = JSON.parse(readFileSync(prefsPath, "utf8")) as {
+        profile?: { name?: string };
+        intl?: { accept_languages?: string; selected_languages?: string };
+      };
+      expect(prefsAfterStart.profile?.name).toBe("DaemonDefault");
+      expect(prefsAfterStart.intl?.accept_languages).toBe("ja-JP,ja");
+      expect(prefsAfterStart.intl?.selected_languages).toBe("ja-JP,ja");
+
+      await client.call("close", {
+        sessionId: open1.sessionId!,
+        args: { session_id: open1.sessionId! },
+      });
+
+      // 2. Durable reopen under the STILL-held daemon lease: re-seed Preferences to
+      //    a different locale (`de-DE,de`) while Chrome is closed, then reopen without
+      //    re-supplying `proxy` -> MUST actively rewrite Preferences back to `ja-JP,ja`!
+      writeFileSync(
+        prefsPath,
+        JSON.stringify({
+          profile: { name: "DaemonDefault" },
+          intl: { accept_languages: "de-DE,de", selected_languages: "de-DE,de" },
+        }),
+        "utf8",
+      );
+
+      const open2 = (await client.call("open", {
+        serviceUrl: `http://parent.squire.test:${targetSrv.port}/`,
+        repl: true,
+      })) as { sessionId?: string };
+      expect(open2.sessionId).toBeTruthy();
+
+      const tz2 = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: open2.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.getElementById("tz").textContent' },
+      })) as { result: string };
+      const lang2 = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: open2.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.getElementById("lang").textContent' },
+      })) as { result: string };
+      expect(tz2.result).toBe("Asia/Tokyo");
+      expect(lang2.result).toBe("ja-JP");
+
+      const prefsAfterReopen = JSON.parse(readFileSync(prefsPath, "utf8")) as {
+        profile?: { name?: string };
+        intl?: { accept_languages?: string; selected_languages?: string };
+      };
+      expect(prefsAfterReopen.profile?.name).toBe("DaemonDefault");
+      expect(prefsAfterReopen.intl?.accept_languages).toBe("ja-JP,ja");
+      expect(prefsAfterReopen.intl?.selected_languages).toBe("ja-JP,ja");
+
+      await client.call("close", {
+        sessionId: open2.sessionId!,
+        args: { session_id: open2.sessionId! },
+      });
+
+      // 3. Competing-owner refusal STILL holds for any profile NOT owned by the broker's
+      //    custody lease, even while `daemonCustody` is installed.
+      const competingDir = join(root, "competing-profile");
+      mkdirSync(join(competingDir, "Default"), { recursive: true });
+      const competingPrefsPath = join(competingDir, "Default", "Preferences");
+      const competingOrig = JSON.stringify({
+        intl: { accept_languages: "en-US,en", selected_languages: "en-US,en" },
+      });
+      writeFileSync(competingPrefsPath, competingOrig, "utf8");
+      const competingLease = acquireProfileOperationGuard(competingDir);
+      try {
+        expect(writeProfilePreferredLanguages(competingDir, "ja-JP")).toBe(false);
+        expect(readFileSync(competingPrefsPath, "utf8")).toBe(competingOrig);
+      } finally {
+        competingLease.release();
+      }
     });
 
     it("handles Tier-1 local CAPTCHA checkbox solve locally without Runtime.enable", async () => {

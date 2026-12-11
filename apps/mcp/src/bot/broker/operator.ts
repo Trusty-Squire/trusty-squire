@@ -2523,6 +2523,7 @@ export class OperatorBroker implements BrokerTransportPort {
             const launchBackground = requestedBackground ?? true;
             const effectiveProxyKey =
               requestedProxyKey ?? canonicalProxyKey(peekStickyProxyForProfile(profileDir));
+            const custodyForLaunch = brokerBrowserCustody();
             const launchPromise = SquirewrightDriver.launch({
               background: launchBackground,
               ...(this.config.squirewrightHeadless !== undefined
@@ -2532,6 +2533,12 @@ export class OperatorBroker implements BrokerTransportPort {
               ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
               ...(this.config.squirewrightProbeEgressGeo !== undefined
                 ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
+                : {}),
+              ...(custodyForLaunch?.withProfileOperationLease !== undefined
+                ? {
+                    withProfileLease: <T>(dir: string, fn: () => T): T =>
+                      custodyForLaunch.withProfileOperationLease!(dir, fn),
+                  }
                 : {}),
               ...(this.config.squirewrightCaptchaOptions !== undefined
                 ? { captchaOptions: this.config.squirewrightCaptchaOptions }
@@ -2609,21 +2616,30 @@ export class OperatorBroker implements BrokerTransportPort {
                       : {}),
                     signal,
                   })
-                : await SquirewrightDriver.launch({
-                    background: requestedBackground ?? true,
-                    ...(this.config.squirewrightHeadless !== undefined
-                      ? { headless: this.config.squirewrightHeadless }
-                      : {}),
-                    ...(profileDir !== undefined ? { profileDir } : {}),
-                    ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-                    ...(this.config.squirewrightProbeEgressGeo !== undefined
-                      ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
-                      : {}),
-                    ...(this.config.squirewrightCaptchaOptions !== undefined
-                      ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-                      : {}),
-                    signal,
-                  });
+                : await (() => {
+                    const custodyForLaunch = brokerBrowserCustody();
+                    return SquirewrightDriver.launch({
+                      background: requestedBackground ?? true,
+                      ...(this.config.squirewrightHeadless !== undefined
+                        ? { headless: this.config.squirewrightHeadless }
+                        : {}),
+                      ...(profileDir !== undefined ? { profileDir } : {}),
+                      ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                      ...(this.config.squirewrightProbeEgressGeo !== undefined
+                        ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
+                        : {}),
+                      ...(custodyForLaunch?.withProfileOperationLease !== undefined
+                        ? {
+                            withProfileLease: <T>(dir: string, fn: () => T): T =>
+                              custodyForLaunch.withProfileOperationLease!(dir, fn),
+                          }
+                        : {}),
+                      ...(this.config.squirewrightCaptchaOptions !== undefined
+                        ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                        : {}),
+                      signal,
+                    });
+                  })();
         }
 
         const releaseDriver = async (): Promise<void> => {

@@ -1415,6 +1415,27 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     return cell.preparePromise !== null || cell.runtime.hasActiveUsage();
   }
 
+  withProfileOperationLease<T>(profileDir: string, fn: () => T): T {
+    if (this.closing) {
+      throw new ProfileBusyError("Broker profile custody is closing");
+    }
+    const resolved = profilePathIdentity(profileDir);
+    const key = profileDeviceIdentity(resolved);
+    const cell = this.cells.get(key);
+    const alreadyOwned =
+      this.preAcquiredKeys.has(key) ||
+      (cell !== undefined && (cell.preAcquired || cell.lease !== null));
+    if (alreadyOwned) {
+      return fn();
+    }
+    const lease = this.acquireProfileLease(resolved);
+    try {
+      return fn();
+    } finally {
+      lease.release();
+    }
+  }
+
   pinSession(
     browser: BrowserController,
     kind: SessionReapPinKind,

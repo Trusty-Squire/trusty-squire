@@ -47,6 +47,12 @@ export interface BrokerBrowserCustody {
   /** True when this custody pool currently owns an active browser or pending
    * session on `profileDir` (used to prevent cross-driver profile collisions). */
   hasActiveProfile?(profileDir: string): boolean;
+  /** Run `fn` under exclusive profile custody for `profileDir`. Reuses this
+   * broker's already-held profile operation guard (e.g. daemon election
+   * `preAcquiredProfiles` or an active cell lease) when owned, and acquires/
+   * releases `acquireProfileOperationGuard(profileDir)` otherwise (throwing
+   * `ProfileBusyError` if a competing owner holds the guard). */
+  withProfileOperationLease?<T>(profileDir: string, fn: () => T): T;
   /** Pin an ephemeral session against idle reaping while a ceremony or `page.share` handoff is active. Returns an idempotent unpin function. */
   pinSession?(
     browser: BrowserController,
