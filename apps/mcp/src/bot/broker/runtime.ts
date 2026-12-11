@@ -5,6 +5,7 @@ import { join } from "node:path";
 import { brokerAccountBindingPath } from "./account-binding.js";
 import { brokerAdmissionId } from "./admission-context.js";
 import { BrowserController } from "../browser.js";
+import { createOperatorBrowserMarker } from "../browser-launch-marker.js";
 import { linuxBrowserUsesScope, stopBrowserScope } from "../browser-scope.js";
 import { IdentityRuntime } from "../identity-runtime.js";
 import {
@@ -25,6 +26,7 @@ import {
   readProcessStartTime,
   resolveNamedProfileDir,
   signalProfileProcess,
+  validateNamedProfileSlug,
   type LockHolder,
   type ProcessIdentityState,
   type ProcessInspectionDeps,
@@ -35,6 +37,10 @@ import {
 import type {
   BrokerAcquireOptions,
   BrokerBrowserCustody,
+  ExternalBrowserCellAcquireOptions,
+  ExternalBrowserCellHandle,
+  ExternalBrowserCellLiveHandle,
+  ExternalBrowserProcessHandle,
   SessionReapPinKind,
 } from "./custody.js";
 import { BrokerRefusal } from "./refusal.js";
@@ -1122,6 +1128,21 @@ export interface MultiProfileBrokerCustodyOptions {
   fenceStaleOwner?: (profileDir: string) => Promise<StaleProfileFenceResult>;
 }
 
+interface ExternalCellState {
+  readonly launchMarker: string;
+  readonly launchAbort: AbortController;
+  launchPromise: Promise<ExternalBrowserCellLiveHandle<unknown>>;
+  live: ExternalBrowserCellLiveHandle<unknown> | null;
+  spawnAttempted: boolean;
+  spawnedProcess: ExternalBrowserProcessHandle | null;
+  spawnedChrome: ProfileProcessIdentity | null;
+  closeUnproven: boolean;
+  refCount: number;
+  background: boolean;
+  proxyKey: string | null;
+  initialPageClaimed: boolean;
+}
+
 interface ProfileCell {
   readonly key: string;
   readonly profileDir: string;
@@ -1132,6 +1153,32 @@ interface ProfileCell {
   prepared: boolean;
   preparePromise: Promise<void> | null;
   recordedChromePid: number | null;
+  legacyReservations: number;
+  externalCell: ExternalCellState | null;
+  externalClosingPromise: Promise<void> | null;
+}
+
+async function awaitPromiseWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return await promise;
+  if (signal.aborted) {
+    throw new BrokerRefusal("cancelled", "Start cancelled");
+  }
+  return await new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(new BrokerRefusal("cancelled", "Start cancelled"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 /**
@@ -1296,6 +1343,9 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
       prepared: preAcquired,
       preparePromise: null,
       recordedChromePid: null,
+      legacyReservations: 0,
+      externalCell: null,
+      externalClosingPromise: null,
     };
     this.cells.set(key, cell);
     return cell;
@@ -1355,6 +1405,348 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     }
   }
 
+  private resolveExternalTargetProfile(options: {
+    profileDir?: string;
+    profile?: string;
+  }): { profileDir: string; profileName?: string } {
+    if (options.profileDir !== undefined) {
+      const profileName =
+        options.profile !== undefined ? validateNamedProfileSlug(options.profile) : undefined;
+      return {
+        profileDir: profilePathIdentity(options.profileDir),
+        ...(profileName !== undefined ? { profileName } : {}),
+      };
+    }
+    return this.resolveTargetProfile({
+      ...(options.profile !== undefined ? { profile: options.profile } : {}),
+    });
+  }
+
+  private hasLegacyCustody(cell: ProfileCell): boolean {
+    return cell.legacyReservations > 0 || cell.runtime.hasActiveUsage();
+  }
+
+  private isLiveProcessExited(live: ExternalBrowserCellLiveHandle<unknown>): boolean {
+    return live.isProcessExited !== undefined ? live.isProcessExited() : live.isClosed();
+  }
+
+  private isExternalCellActive(cell: ProfileCell): boolean {
+    if (cell.externalClosingPromise !== null) return true;
+    if (cell.externalCell === null) return false;
+    if (cell.externalCell.closeUnproven) return true;
+    if (
+      cell.externalCell.live !== null &&
+      cell.externalCell.live.isClosed() &&
+      this.isLiveProcessExited(cell.externalCell.live)
+    ) {
+      return false;
+    }
+    return true;
+  }
+
+  private confirmExternalProcessExited(
+    cell: ProfileCell,
+    target: ExternalCellState,
+  ): boolean {
+    if (target.spawnedProcess !== null && !target.spawnedProcess.isProcessExited()) {
+      return false;
+    }
+    if (target.spawnedChrome !== null) {
+      const state = profileProcessIdentityState(target.spawnedChrome, cell.profileDir);
+      if (state !== "stale") return false;
+    }
+    if (target.spawnAttempted) {
+      const marked = findMarkedProfileProcesses(cell.profileDir, target.launchMarker);
+      if (marked.length > 0) return false;
+      const holder = readLockHolder(cell.profileDir);
+      if (holder !== null && !holder.stale) return false;
+    }
+    return true;
+  }
+
+  private async waitForExternalProcessExit(
+    cell: ProfileCell,
+    target: ExternalCellState,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    if (this.confirmExternalProcessExited(cell, target)) return true;
+    if (timeoutMs <= 0) return false;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolveWait) => {
+        const timer = setTimeout(resolveWait, Math.min(25, Math.max(1, deadline - Date.now())));
+        timer.unref?.();
+      });
+      if (this.confirmExternalProcessExited(cell, target)) return true;
+    }
+    return this.confirmExternalProcessExited(cell, target);
+  }
+
+  private async teardownExternalCell(
+    cell: ProfileCell,
+    target: ExternalCellState,
+  ): Promise<void> {
+    if (cell.externalClosingPromise !== null) {
+      await cell.externalClosingPromise;
+      return;
+    }
+    if (cell.externalCell !== target) return;
+    let closedCleanly = true;
+    const closing = (async () => {
+      let live = target.live;
+      if (live === null) {
+        live = await target.launchPromise.catch(() => null);
+      }
+      if (live !== null) {
+        const chromeId = live.chromeIdentity?.() ?? null;
+        if (chromeId !== null) {
+          target.spawnedChrome =
+            chromeId.process_marker === undefined
+              ? { ...chromeId, process_marker: target.launchMarker }
+              : chromeId;
+        }
+        try {
+          await live.close();
+        } catch {
+          closedCleanly = false;
+        }
+        if (closedCleanly && !this.isLiveProcessExited(live)) {
+          closedCleanly = false;
+        }
+      } else if (target.spawnedProcess !== null && !target.spawnedProcess.isProcessExited()) {
+        try {
+          await target.spawnedProcess.closeProcess();
+        } catch {
+          closedCleanly = false;
+        }
+        if (closedCleanly && !target.spawnedProcess.isProcessExited()) {
+          closedCleanly = false;
+        }
+      }
+      if (
+        closedCleanly &&
+        !(await this.waitForExternalProcessExit(cell, target, live !== null ? 1_500 : 0))
+      ) {
+        closedCleanly = false;
+      }
+      if (closedCleanly) {
+        target.closeUnproven = false;
+        if (!this.hasLegacyCustody(cell)) {
+          if (cell.prepared && (cell.lease !== null || cell.preAcquired)) {
+            await rm(join(cell.profileDir, PROFILE_BROKER_OWNER_FILE), { force: true }).catch(
+              () => undefined,
+            );
+            cell.recordedChromePid = null;
+          }
+          if (cell.lease !== null) {
+            try {
+              cell.lease.release();
+            } catch {
+              // Best-effort lease release on external cell shutdown.
+            }
+            cell.lease = null;
+            cell.prepared = cell.preAcquired;
+          }
+        }
+      } else {
+        target.closeUnproven = true;
+      }
+    })();
+    cell.externalClosingPromise = closing;
+    try {
+      await closing;
+    } finally {
+      if (closedCleanly && cell.externalCell === target) {
+        cell.externalCell = null;
+      }
+      if (cell.externalClosingPromise === closing) {
+        cell.externalClosingPromise = null;
+      }
+    }
+  }
+
+  async acquireExternalCell<TDriver>(
+    options: ExternalBrowserCellAcquireOptions<TDriver>,
+  ): Promise<ExternalBrowserCellHandle<TDriver>> {
+    if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
+    const { profileDir, profileName } = this.resolveExternalTargetProfile({
+      ...(options.profileDir !== undefined ? { profileDir: options.profileDir } : {}),
+      ...(options.profile !== undefined ? { profile: options.profile } : {}),
+    });
+    const cell = this.getOrCreateCell(profileDir, profileName);
+
+    for (;;) {
+      if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
+      if (cell.externalClosingPromise !== null) {
+        await cell.externalClosingPromise;
+        continue;
+      }
+      if (
+        cell.externalCell !== null &&
+        !cell.externalCell.closeUnproven &&
+        cell.externalCell.live !== null &&
+        cell.externalCell.live.isClosed()
+      ) {
+        await this.teardownExternalCell(cell, cell.externalCell);
+        continue;
+      }
+      break;
+    }
+
+    if (this.hasLegacyCustody(cell)) {
+      throw new BrokerRefusal(
+        "incompatible_runtime",
+        "Profile already has an active legacy browser session; close it before opening a Squirewright session on the same profile",
+      );
+    }
+
+    let activeCell: ExternalCellState;
+    const existing = cell.externalCell;
+    if (existing !== null) {
+      if (existing.closeUnproven) {
+        throw new BrokerRefusal(
+          "cleanup_unknown",
+          "Previous Squirewright browser closure is unproven; refusing to reopen profile",
+        );
+      }
+      if (options.background !== undefined && existing.background !== options.background) {
+        throw new BrokerRefusal(
+          "incompatible_runtime",
+          `Profile already has an active ${existing.background ? "background" : "headed"} Squirewright session; close it before opening a ${options.background ? "background" : "headed"} session`,
+        );
+      }
+      if (
+        options.proxyKey !== undefined &&
+        options.proxyKey !== null &&
+        options.proxyKey !== existing.proxyKey
+      ) {
+        throw new BrokerRefusal(
+          "incompatible_runtime",
+          "Profile already has an active Squirewright session with a different proxy configuration",
+        );
+      }
+      existing.refCount += 1;
+      activeCell = existing;
+    } else {
+      const launchBackground = options.background ?? true;
+      const launchMarker = createOperatorBrowserMarker();
+      const launchAbort = new AbortController();
+      const createdCell: ExternalCellState = {
+        launchMarker,
+        launchAbort,
+        launchPromise: null as unknown as Promise<ExternalBrowserCellLiveHandle<unknown>>,
+        live: null,
+        spawnAttempted: false,
+        spawnedProcess: null,
+        spawnedChrome: null,
+        closeUnproven: false,
+        refCount: 1,
+        background: launchBackground,
+        proxyKey: options.initialProxyKey ?? options.proxyKey ?? null,
+        initialPageClaimed: false,
+      };
+      const launchPromise = (async (): Promise<ExternalBrowserCellLiveHandle<unknown>> => {
+        // Yield one microtask so `createdCell.launchPromise` and `cell.externalCell`
+        // are published synchronously before any refusal or async launch runs.
+        await Promise.resolve();
+        await this.ensureCellPrepared(cell);
+        if (this.closing) {
+          throw new BrokerRefusal("maintenance", "Broker custody is draining");
+        }
+        if (this.hasLegacyCustody(cell)) {
+          throw new BrokerRefusal(
+            "incompatible_runtime",
+            "Profile already has an active legacy browser session; close it before opening a Squirewright session on the same profile",
+          );
+        }
+        createdCell.spawnAttempted = true;
+        await writeProfileBrokerOwnerMetadata(cell.profileDir, { launchMarker });
+        cell.recordedChromePid = null;
+        const launched = await options.launch({
+          profileDir: cell.profileDir,
+          background: launchBackground,
+          launchMarker,
+          signal: launchAbort.signal,
+          withProfileLease: <T>(dir: string, fn: () => T): T =>
+            this.withProfileOperationLease(dir, fn),
+          onProcessSpawned: (handle) => {
+            createdCell.spawnedProcess = handle;
+          },
+          onSpawned: async (chrome) => {
+            const withMarker =
+              chrome.process_marker === undefined
+                ? { ...chrome, process_marker: launchMarker }
+                : chrome;
+            createdCell.spawnedChrome = withMarker;
+            await this.recordSpawnedChromeMetadata(cell.profileDir, withMarker, launchMarker);
+          },
+        });
+        createdCell.live = launched;
+        createdCell.proxyKey = launched.proxyKey;
+        const chromeId = launched.chromeIdentity?.() ?? null;
+        if (chromeId !== null) {
+          const withMarker =
+            chromeId.process_marker === undefined
+              ? { ...chromeId, process_marker: launchMarker }
+              : chromeId;
+          createdCell.spawnedChrome = withMarker;
+          await this.recordSpawnedChromeMetadata(cell.profileDir, withMarker, launchMarker);
+        }
+        return launched;
+      })();
+      createdCell.launchPromise = launchPromise;
+      cell.externalCell = createdCell;
+      void launchPromise.then(
+        (launched) => {
+          createdCell.live = launched;
+          createdCell.proxyKey = launched.proxyKey;
+        },
+        () => undefined,
+      );
+      activeCell = createdCell;
+    }
+
+    let live: ExternalBrowserCellLiveHandle<unknown>;
+    try {
+      live = await awaitPromiseWithAbort(activeCell.launchPromise, options.signal);
+      activeCell.live = live;
+      activeCell.proxyKey = live.proxyKey;
+    } catch (error) {
+      activeCell.refCount = Math.max(0, activeCell.refCount - 1);
+      if (activeCell.refCount === 0) {
+        activeCell.launchAbort.abort();
+        await this.teardownExternalCell(cell, activeCell);
+      }
+      throw error;
+    }
+
+    const claimedInitialPage = !activeCell.initialPageClaimed;
+    if (claimedInitialPage) {
+      activeCell.initialPageClaimed = true;
+    }
+
+    let released = false;
+    return {
+      driver: live.driver as TDriver,
+      profileDir: cell.profileDir,
+      ...(profileName !== undefined ? { profile: profileName } : {}),
+      claimedInitialPage,
+      release: async (beforeSharedRelease?: () => Promise<void>) => {
+        if (released) return;
+        released = true;
+        if (cell.externalCell !== activeCell) return;
+        activeCell.refCount = Math.max(0, activeCell.refCount - 1);
+        if (activeCell.refCount > 0) {
+          if (beforeSharedRelease !== undefined) {
+            await beforeSharedRelease();
+          }
+          return;
+        }
+        await this.teardownExternalCell(cell, activeCell);
+      },
+    };
+  }
+
   async acquire(
     options: BrokerAcquireOptions,
     accountId?: string,
@@ -1367,25 +1759,62 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
     const { profileDir, profileName } = this.resolveTargetProfile(options);
     const cell = this.getOrCreateCell(profileDir, profileName);
-    await this.ensureCellPrepared(cell);
-    const acquired = await cell.runtime.acquire(
-      {
-        ...options,
-        profileDir,
-        ...(options.ephemeral === true &&
-        options.ephemeralIdleTtlMs === undefined &&
-        this.defaultEphemeralIdleTtlMs !== undefined
-          ? { ephemeralIdleTtlMs: this.defaultEphemeralIdleTtlMs }
-          : {}),
-      },
-      accountId,
-    );
-    await this.recordChromeOwnerMetadata(profileDir, acquired.browser);
-    this.browserCells.set(acquired.browser, cell);
-    return {
-      ...acquired,
-      ...(profileName !== undefined ? { profile: profileName } : {}),
-    };
+    for (;;) {
+      if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
+      if (cell.externalClosingPromise !== null) {
+        await cell.externalClosingPromise;
+        continue;
+      }
+      if (
+        cell.externalCell !== null &&
+        !cell.externalCell.closeUnproven &&
+        cell.externalCell.live !== null &&
+        cell.externalCell.live.isClosed()
+      ) {
+        await this.teardownExternalCell(cell, cell.externalCell);
+        continue;
+      }
+      break;
+    }
+    if (cell.externalCell?.closeUnproven === true) {
+      throw new BrokerRefusal(
+        "cleanup_unknown",
+        "Previous Squirewright browser closure is unproven; refusing to reopen profile",
+      );
+    }
+    if (this.isExternalCellActive(cell)) {
+      throw new BrokerRefusal(
+        "incompatible_runtime",
+        "Profile already has an active Squirewright session running over a private --remote-debugging-pipe (zero TCP port); close it before opening a legacy browser session on the same profile",
+      );
+    }
+    // Synchronously reserve the cell for Patchright BEFORE any async admission
+    // step (`ensureCellPrepared`, `bindAccount`, `recycleIdentity`) so a
+    // concurrent Squirewright open cannot race in and launch a second driver.
+    cell.legacyReservations += 1;
+    try {
+      await this.ensureCellPrepared(cell);
+      const acquired = await cell.runtime.acquire(
+        {
+          ...options,
+          profileDir,
+          ...(options.ephemeral === true &&
+          options.ephemeralIdleTtlMs === undefined &&
+          this.defaultEphemeralIdleTtlMs !== undefined
+            ? { ephemeralIdleTtlMs: this.defaultEphemeralIdleTtlMs }
+            : {}),
+        },
+        accountId,
+      );
+      await this.recordChromeOwnerMetadata(profileDir, acquired.browser);
+      this.browserCells.set(acquired.browser, cell);
+      return {
+        ...acquired,
+        ...(profileName !== undefined ? { profile: profileName } : {}),
+      };
+    } finally {
+      cell.legacyReservations = Math.max(0, cell.legacyReservations - 1);
+    }
   }
 
   liveProxyUrl(profileDir?: string): string | undefined {
@@ -1398,11 +1827,11 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     accountId?: string,
   ): Promise<{ cdpEndpoint: string; profileDir: string; release: () => void } | null> {
     if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
-    const { profileDir } = this.resolveTargetProfile(options);
+    const { profileDir } = this.resolveExternalTargetProfile(options);
     const key = profileDeviceIdentity(profileDir);
     const cell = this.cells.get(key);
     if (cell === undefined) return null;
-    if (cell.preparePromise !== null) {
+    if (cell.preparePromise !== null && cell.externalCell === null) {
       await cell.preparePromise;
     }
     return await cell.runtime.joinForExternalCdp(profileDir, options, accountId);
@@ -1412,7 +1841,28 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     const key = profileDeviceIdentity(profilePathIdentity(profileDir));
     const cell = this.cells.get(key);
     if (cell === undefined) return false;
-    return cell.preparePromise !== null || cell.runtime.hasActiveUsage();
+    return (
+      cell.preparePromise !== null ||
+      this.hasLegacyCustody(cell) ||
+      this.isExternalCellActive(cell)
+    );
+  }
+
+  hasActiveLegacyProfile(profileDir: string): boolean {
+    const key = profileDeviceIdentity(profilePathIdentity(profileDir));
+    const cell = this.cells.get(key);
+    if (cell === undefined) return false;
+    return (
+      this.hasLegacyCustody(cell) ||
+      (cell.preparePromise !== null && cell.externalCell === null)
+    );
+  }
+
+  hasActiveExternalProfile(profileDir: string): boolean {
+    const key = profileDeviceIdentity(profilePathIdentity(profileDir));
+    const cell = this.cells.get(key);
+    if (cell === undefined) return false;
+    return this.isExternalCellActive(cell);
   }
 
   withProfileOperationLease<T>(profileDir: string, fn: () => T): T {
@@ -1504,7 +1954,8 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
       ownsLiveBrowser: false,
     };
     const anyLive = [...this.cells.values()].some(
-      (cell) => cell.runtime.custodyStatus().ownsLiveBrowser,
+      (cell) =>
+        cell.runtime.custodyStatus().ownsLiveBrowser || this.isExternalCellActive(cell),
     );
     return {
       draining: this.closing || defaultStatus.draining,
@@ -1515,7 +1966,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
   activeSessionCount(): number {
     let total = 0;
     for (const cell of this.cells.values()) {
-      total += cell.runtime.activeSessionCount();
+      total += cell.runtime.activeSessionCount() + (cell.externalCell?.refCount ?? 0);
     }
     return total;
   }
@@ -1525,11 +1976,26 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
   }
 
   async close(): Promise<boolean> {
-    if (this.activeSessionCount() > 0) return false;
+    if (
+      this.activeSessionCount() > 0 ||
+      [...this.cells.values()].some((cell) => cell.legacyReservations > 0)
+    ) {
+      return false;
+    }
     const priorClosing = this.closing;
     this.closing = true;
     let allClosed = true;
     for (const cell of this.cells.values()) {
+      if (cell.externalClosingPromise !== null) {
+        await cell.externalClosingPromise.catch(() => undefined);
+      }
+      if (cell.externalCell !== null) {
+        await this.teardownExternalCell(cell, cell.externalCell);
+        if (cell.externalCell !== null) {
+          allClosed = false;
+          continue;
+        }
+      }
       const closed = await cell.runtime.close();
       if (!closed) {
         allClosed = false;

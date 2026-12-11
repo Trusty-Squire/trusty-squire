@@ -36,10 +36,15 @@ import {
   type EgressGeoWithLocale,
   type ProxySettings,
 } from "../../browser-process-runtime.js";
+import { OPERATOR_BROWSER_MARKER_ENV } from "../../browser-launch-marker.js";
 import { brokerBrowserCustody } from "../../broker/custody.js";
 import {
   acquireProfileOperationGuard,
+  currentProfileHolderPid,
+  OPERATOR_BROWSER_MARKER_FLAG,
+  profileProcessIdentity,
   readLockHolder,
+  type ProfileProcessIdentity,
 } from "../../profile.js";
 import {
   connectWebSocketTransport,
@@ -270,6 +275,7 @@ export interface SquirewrightLaunchArgOptions {
   locale?: string;
   egressGeo?: EgressGeoWithLocale | EgressGeo | null;
   proxy?: ProxySettings | null;
+  launchMarker?: string;
   extraArgs?: readonly string[];
   platform?: NodeJS.Platform;
 }
@@ -423,6 +429,9 @@ export function buildSquirewrightLaunchArgs(options: SquirewrightLaunchArgOption
   return [
     "--remote-debugging-pipe",
     `--user-data-dir=${options.profileDir}`,
+    ...(options.launchMarker !== undefined && options.launchMarker.length > 0
+      ? [`${OPERATOR_BROWSER_MARKER_FLAG}${options.launchMarker}`]
+      : []),
     "--no-first-run",
     "--no-default-browser-check",
     ...(platform === "darwin" ? [] : ["--password-store=basic"]),
@@ -454,10 +463,23 @@ export interface SquirewrightLaunchOptions {
   ) => Promise<EgressGeoWithLocale | EgressGeo | null>;
   /** Optional profile-custody wrapper for pre-spawn `Default/Preferences` updates. */
   withProfileLease?: <T>(profileDir: string, fn: () => T) => T;
+  /** Optional launch marker attached to Chrome argv (`--trusty-squire-launch-marker=<marker>`) for crash-recovery fencing. */
+  launchMarker?: string;
+  /** Optional hook invoked synchronously right after spawn with an OS process exit/close handle. */
+  onProcessSpawned?: (handle: {
+    isProcessExited: () => boolean;
+    closeProcess: () => Promise<void>;
+  }) => void;
+  /** Optional hook invoked right after spawn with Chrome's OS process identity. */
+  onChromeSpawned?: (identity: ProfileProcessIdentity) => void | Promise<void>;
   proxy?: ProxySettings | string | null;
   extraArgs?: readonly string[];
   env?: NodeJS.ProcessEnv;
   launchTimeoutMs?: number;
+  /** How long to wait after `SIGINT` before escalating to `SIGKILL` during close (default 3000ms). */
+  gracefulQuitTimeoutMs?: number;
+  /** How long to wait after `SIGKILL` for OS process exit confirmation before failing close (default 1000ms). */
+  forceKillTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -465,11 +487,15 @@ export interface LaunchedSquirewrightChrome {
   client: RawCdpClient;
   process: ChildProcess | null;
   profileDir: string | null;
+  chromeIdentity?: ProfileProcessIdentity | null;
+  launchMarker?: string;
   locale: string;
   timezoneId: string;
   egressGeo: EgressGeoWithLocale | EgressGeo | null;
   proxy: ProxySettings | null;
   transportKind: "pipe" | "websocket";
+  /** True only once the owned OS Chrome process has confirmed exit (or the remote WS closed). */
+  isProcessExited(): boolean;
   close(): Promise<void>;
 }
 
@@ -520,6 +546,10 @@ export async function launchSquirewrightChrome(
         : {}),
     });
   }
+  const launchMarker =
+    options.launchMarker !== undefined && options.launchMarker.length > 0
+      ? options.launchMarker
+      : undefined;
   const args = buildSquirewrightLaunchArgs({
     profileDir,
     ...(options.headless !== undefined ? { headless: options.headless } : {}),
@@ -528,12 +558,23 @@ export async function launchSquirewrightChrome(
     locale,
     egressGeo: effectiveGeo,
     proxy,
+    ...(launchMarker !== undefined ? { launchMarker } : {}),
     ...(options.extraArgs !== undefined ? { extraArgs: options.extraArgs } : {}),
   });
 
+  if (options.signal?.aborted) {
+    if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
+    throw new Error("squirewright_launch_aborted");
+  }
+
+  const spawnEnv: NodeJS.ProcessEnv =
+    launchMarker !== undefined
+      ? { ...geoEnv.env, [OPERATOR_BROWSER_MARKER_ENV]: launchMarker }
+      : geoEnv.env;
+
   const spawnOpts = buildBackgroundBrowserSpawnOptions(process.platform);
   const child = spawn(binary, args, {
-    env: geoEnv.env,
+    env: spawnEnv,
     // FD 0/1 ignored, FD 2 stderr diagnostics, FD 3 pipe write -> Chrome, FD 4 pipe read <- Chrome.
     stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
     detached: spawnOpts.detached,
@@ -545,70 +586,135 @@ export async function launchSquirewrightChrome(
     stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4_000);
   });
 
-  const pipeWrite = child.stdio[3] as Writable | null;
-  const pipeRead = child.stdio[4] as Readable | null;
-  if (pipeWrite === null || pipeRead === null) {
-    child.kill("SIGKILL");
-    if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
-    throw new Error("squirewright_pipe_unavailable: Chrome stdio FDs 3/4 were not opened");
-  }
+  let chromeIdentity: ProfileProcessIdentity | null = null;
+  let client: RawCdpClient | null = null;
 
-  const transport = new PipeCdpTransport(pipeWrite, pipeRead);
-  const client = new RawCdpClient(transport, {
-    defaultTimeoutMs: options.launchTimeoutMs ?? 15_000,
-  });
+  const readChromeIdentity = (): ProfileProcessIdentity | null => {
+    const pid = typeof child.pid === "number" ? child.pid : currentProfileHolderPid(profileDir);
+    if (pid === null) return null;
+    const identity = profileProcessIdentity(pid, profileDir);
+    if (identity === null) return null;
+    return launchMarker !== undefined ? { ...identity, process_marker: launchMarker } : identity;
+  };
 
-  let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    try {
-      if (!client.isClosed) {
-        await client.send("Browser.close", undefined, { timeoutMs: 2_000 }).catch(() => undefined);
+  const isProcessExited = (): boolean =>
+    child.exitCode !== null || child.signalCode !== null || child.pid === undefined;
+
+  let closePromise: Promise<void> | null = null;
+  const close = (): Promise<void> => {
+    if (closePromise !== null) return closePromise;
+    let runClose: Promise<void> | null = null;
+    runClose = (async (): Promise<void> => {
+      try {
+        if (client !== null && !client.isClosed) {
+          await client.send("Browser.close", undefined, { timeoutMs: 2_000 }).catch(() => undefined);
+        }
+      } finally {
+        if (client !== null) {
+          await client.close().catch(() => undefined);
+        }
       }
-    } finally {
-      await client.close().catch(() => undefined);
-      if (child.exitCode === null && child.signalCode === null) {
+      if (!isProcessExited()) {
         try {
           child.kill(BROWSER_QUIT_SIGNAL);
         } catch {
           // Process may have already exited.
         }
         await new Promise<void>((resolve) => {
-          if (child.exitCode !== null || child.signalCode !== null) {
+          if (isProcessExited()) {
             resolve();
             return;
           }
+          let settled = false;
+          let killTimer: ReturnType<typeof setTimeout> | undefined;
+          const finish = (): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            if (killTimer !== undefined) clearTimeout(killTimer);
+            child.removeListener("exit", finish);
+            resolve();
+          };
           const timer = setTimeout(() => {
             try {
               child.kill("SIGKILL");
             } catch {
               // Ignore.
             }
-            resolve();
-          }, 3_000);
-          child.once("exit", () => {
-            clearTimeout(timer);
-            resolve();
-          });
+            killTimer = setTimeout(finish, options.forceKillTimeoutMs ?? 1_000);
+            killTimer.unref?.();
+          }, options.gracefulQuitTimeoutMs ?? 3_000);
+          timer.unref?.();
+          child.once("exit", finish);
         });
+      }
+      if (!isProcessExited()) {
+        if (closePromise === runClose) closePromise = null;
+        throw new Error(
+          "squirewright_close_unproven: Chrome process did not exit within shutdown deadline",
+        );
       }
       if (ephemeralRoot !== null) {
         rmSync(ephemeralRoot, { recursive: true, force: true });
       }
-    }
+    })();
+    closePromise = runClose;
+    return runClose;
+  };
+
+  // Register the OS process exit/close handle immediately after spawn so
+  // custody retains the profile lock and recovery metadata even if handshake
+  // and shutdown fail before Chrome's process identity can be read.
+  options.onProcessSpawned?.({
+    isProcessExited,
+    closeProcess: close,
+  });
+
+  let spawnedNotified = false;
+  const notifyChromeSpawned = async (): Promise<void> => {
+    if (spawnedNotified || options.onChromeSpawned === undefined) return;
+    const identity = readChromeIdentity();
+    if (identity === null) return;
+    chromeIdentity = identity;
+    spawnedNotified = true;
+    await options.onChromeSpawned(identity);
   };
 
   try {
+    await notifyChromeSpawned();
+
+    const pipeWrite = child.stdio[3] as Writable | null;
+    const pipeRead = child.stdio[4] as Readable | null;
+    if (pipeWrite === null || pipeRead === null) {
+      throw new Error("squirewright_pipe_unavailable: Chrome stdio FDs 3/4 were not opened");
+    }
+
+    const transport = new PipeCdpTransport(pipeWrite, pipeRead);
+    client = new RawCdpClient(transport, {
+      defaultTimeoutMs: options.launchTimeoutMs ?? 15_000,
+    });
+
     await client.send("Browser.getVersion", undefined, {
       timeoutMs: options.launchTimeoutMs ?? 15_000,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
+
+    chromeIdentity = readChromeIdentity() ?? chromeIdentity;
+    await notifyChromeSpawned();
   } catch (err) {
-    await close();
+    let closeErr: unknown;
+    try {
+      await close();
+    } catch (errOnClose) {
+      closeErr = errOnClose;
+    }
     const detail = err instanceof Error ? err.message : String(err);
+    const closeDetail =
+      closeErr !== undefined
+        ? ` (cleanup failed: ${closeErr instanceof Error ? closeErr.message : String(closeErr)})`
+        : "";
     throw new Error(
-      `squirewright_launch_failed: ${detail}${stderrTail ? `\nstderr: ${stderrTail}` : ""}`,
+      `squirewright_launch_failed: ${detail}${closeDetail}${stderrTail ? `\nstderr: ${stderrTail}` : ""}`,
     );
   }
 
@@ -616,11 +722,14 @@ export async function launchSquirewrightChrome(
     client,
     process: child,
     profileDir,
+    chromeIdentity,
+    ...(launchMarker !== undefined ? { launchMarker } : {}),
     locale,
     timezoneId: geoEnv.timezoneId,
     egressGeo: effectiveGeo,
     proxy,
     transportKind: "pipe",
+    isProcessExited,
     close,
   };
 }
@@ -666,6 +775,7 @@ export async function connectSquirewrightRemote(
     egressGeo: null,
     proxy: null,
     transportKind: "websocket",
+    isProcessExited: () => client.isClosed,
     close: async () => {
       await client.close().catch(() => undefined);
     },

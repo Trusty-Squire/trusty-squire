@@ -31,6 +31,7 @@ import {
   bindOwnerBrowserLaunchBounded,
   buildBackgroundBrowserLaunchArgs,
   buildBackgroundBrowserSpawnOptions,
+  buildPersistentContextIgnoreDefaultArgs,
   canSelfLaunchWithProxy,
   captureOwnedChromeProcessTreeProof,
   chromeScopeLauncherExecutable,
@@ -660,7 +661,7 @@ export class BrowserProcessOwner {
     this.launchedChannel = channel;
     // Launch args shared by BOTH paths (launchPersistentContext and the
     // self-launch). Background mode adds cross-platform non-focus-stealing
-    // flags (`--headless=new`, muted audio, no keychain/notification popups).
+    // flags (`--headless=new`, muted audio, no notification popups).
     // NOTE we deliberately do NOT include Playwright's automation flags
     // (--enable-automation et al.) — on the self-launch path their ABSENCE is
     // the whole fix.
@@ -775,6 +776,7 @@ export class BrowserProcessOwner {
         if (closeState === "closed") return closeState;
         return (await this.waitForOwnedProfileExit(identity, treeProof)) ? "closed" : "unknown";
       };
+      const persistentIgnoreDefaultArgs = buildPersistentContextIgnoreDefaultArgs(process.platform);
       const outcome = await (async () => {
         try {
           return await launchCancellablePersistentContext({
@@ -803,6 +805,9 @@ export class BrowserProcessOwner {
                   ? { channel }
                   : {}),
               ...persistentProxyOptions(proxy),
+              ...(persistentIgnoreDefaultArgs !== undefined
+                ? { ignoreDefaultArgs: persistentIgnoreDefaultArgs }
+                : {}),
               args: [
                 ...launchArgs,
                 `${OPERATOR_BROWSER_MARKER_FLAG}${this.operatorBrowserMarker()}`,

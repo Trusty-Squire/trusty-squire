@@ -46,8 +46,12 @@ import {
 import { withOperatorRequestContext } from "../../request-cancellation.js";
 import { brokerAccountBindingPath } from "../../broker/account-binding.js";
 import { resetBrokerBrowserCustodyForTest } from "../../broker/custody.js";
-import { MultiProfileBrokerCustody } from "../../broker/runtime.js";
-import { acquireProfileOperationGuard, resolveNamedProfileDir } from "../../profile.js";
+import { MultiProfileBrokerCustody, PROFILE_BROKER_OWNER_FILE } from "../../broker/runtime.js";
+import {
+  acquireProfileOperationGuard,
+  profileOperationIsLocked,
+  resolveNamedProfileDir,
+} from "../../profile.js";
 import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
 
 const CHROME_BINARY = resolveSquirewrightChromeBinary();
@@ -2262,6 +2266,8 @@ describe.runIf(CHROME_BINARY !== null)(
 
       // First launch with authenticated proxy + durable named profile -> probes geo
       // through the proxy (`Asia/Tokyo` + `ja-JP`), authenticates via CDP Fetch.authRequired!
+      const tokyoDir = resolveNamedProfileDir("tokyo-sticky", { profilesRootDir: profilesRoot });
+      expect(profileOperationIsLocked(tokyoDir)).toBe(false);
       const opened1 = (await proxyClient.call("open", {
         serviceUrl: `http://parent.squire.test:${targetSrv.port}/`,
         profile: "tokyo-sticky",
@@ -2269,6 +2275,19 @@ describe.runIf(CHROME_BINARY !== null)(
         repl: true,
       })) as { sessionId?: string };
       expect(opened1.sessionId).toBeTruthy();
+
+      // Unified MultiProfileBrokerCustody: exclusive OS SQLite lock and broker owner
+      // metadata (with launch_marker + live Chrome PID) MUST stay held while active.
+      expect(profileOperationIsLocked(tokyoDir)).toBe(true);
+      const tokyoOwnerPath = join(tokyoDir, PROFILE_BROKER_OWNER_FILE);
+      expect(existsSync(tokyoOwnerPath)).toBe(true);
+      const tokyoOwnerMeta = JSON.parse(readFileSync(tokyoOwnerPath, "utf8")) as {
+        launch_marker?: string;
+        chrome?: { pid?: number };
+      };
+      expect(typeof tokyoOwnerMeta.launch_marker).toBe("string");
+      expect(tokyoOwnerMeta.launch_marker!.length).toBeGreaterThan(0);
+      expect(typeof tokyoOwnerMeta.chrome?.pid).toBe("number");
 
       const tz1 = (await proxyClient.call("rpc", {
         rpcVersion: 1,
@@ -2297,6 +2316,8 @@ describe.runIf(CHROME_BINARY !== null)(
         sessionId: opened1.sessionId!,
         args: { session_id: opened1.sessionId! },
       });
+      expect(profileOperationIsLocked(tokyoDir)).toBe(false);
+      expect(existsSync(tokyoOwnerPath)).toBe(false);
 
       // Reopen SAME durable profile WITHOUT passing `proxy` -> sticky proxy, credentials,
       // timezone, AND preferred languages (`ja-JP`) ALL persist!
