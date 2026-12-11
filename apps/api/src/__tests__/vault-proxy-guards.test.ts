@@ -343,4 +343,520 @@ describe("HttpProxyExecutor.execute guards", () => {
     expect(defaultResult.status).toBe(200);
     expect(defaultResult.headers["x-echo-auth"]).toBe(`Bearer ${syntheticSecret}`);
   });
+
+  it("enforces unified resolved-address SSRF, default/route/method policy, and redirect rules at cloud egress", async () => {
+    for (const ip of [
+      "192.0.0.1",
+      "198.18.0.1",
+      "224.0.0.1",
+      "240.0.0.1",
+      "::ffff:7f00:1",
+      "0:0:0:0:0:ffff:7f00:1",
+      "64:ff9b::93.184.216.34",
+      "64:ff9b::127.0.0.1",
+      "64:ff9b:1::1",
+      "ff02::1",
+    ]) {
+      expect(isBlockedAddress(ip, { strict: true })).toBe(true);
+    }
+    expect(isBlockedAddress("203.0.113.5", { strict: true })).toBe(true);
+    expect(isBlockedAddress("192.0.2.10", { strict: true })).toBe(true);
+    expect(isBlockedAddress("198.51.100.10", { strict: true })).toBe(true);
+    expect(isBlockedAddress("93.184.216.34", { strict: true })).toBe(false);
+    expect(isBlockedAddress("2606:2800:220:1:248:1893:25c8:1946", { strict: true })).toBe(false);
+
+    // Dual-record DNS containing one public IP + one private IP must fail closed.
+    const dualDnsExecutor = new HttpProxyExecutor({
+      lookupAll: async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "127.0.0.1", family: 4 },
+      ],
+      dispatch: async () => ({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        bodyStream: streamOf('{"ok":true}'),
+        truncated: false,
+      }),
+    });
+    expect(
+      await asyncCode(
+        dualDnsExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://dual.example.com/v1/x" },
+          fields: ONE,
+          policy: {
+            routes: [{ host: "dual.example.com", pathPrefixes: ["/v1/"] }],
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("blocked_address");
+
+    // Default strict policy rejects non-standard methods, host-only policies without explicit
+    // route scope, public-suffix wildcards (via full PSL), and disallowed routes.
+    const policyExecutor = new HttpProxyExecutor({
+      lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+      dispatch: async () => ({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        bodyStream: streamOf('{"ok":true}'),
+        truncated: false,
+      }),
+    });
+    expect(
+      await asyncCode(
+        policyExecutor.execute({
+          accountId: "a",
+          http: { method: "M-SEARCH", url: "https://api.example.com/v1/x" },
+          fields: ONE,
+          policy: {
+            allowedHosts: ["api.example.com"],
+            routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("method_not_allowed");
+    // Host-only credentials without configured routes remain allowed on their allowlisted host
+    // (preserving Milestone 1 compatibility), while off-allowlist hosts are still refused.
+    const hostOnlyOk = await policyExecutor.execute({
+      accountId: "a",
+      http: { method: "GET", url: "https://api.example.com/v1/x" },
+      fields: ONE,
+      policy: {
+        allowedHosts: ["api.example.com"],
+        strictAddressBlocking: true,
+      },
+    });
+    expect(hostOnlyOk.status).toBe(200);
+    expect(
+      await asyncCode(
+        policyExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://other.example.com/v1/x" },
+          fields: ONE,
+          policy: {
+            allowedHosts: ["api.example.com"],
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("host_not_allowed");
+    for (const badWildcard of ["*.com.tw", "*.s3.amazonaws.com", "*.co.uk"]) {
+      const probeHost = `evil.${badWildcard.slice(2)}`;
+      expect(
+        await asyncCode(
+          policyExecutor.execute({
+            accountId: "a",
+            http: { method: "GET", url: `https://${probeHost}/v1/x` },
+            fields: ONE,
+            policy: {
+              routes: [{ host: badWildcard, pathPrefixes: ["/v1/"] }],
+              strictAddressBlocking: true,
+            },
+          }),
+        ),
+      ).toBe("host_not_allowed");
+    }
+    expect(
+      await asyncCode(
+        policyExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://api.example.com/admin/secret" },
+          fields: ONE,
+          policy: {
+            routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"], methods: ["GET"] }],
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("route_not_allowed");
+
+    // Redirect policy: refuses 307 cross-origin redirect carrying injected body even under strip_auth,
+    // intersects multiple routeLayers on every redirect hop (never reaching upstream on forbidden hop),
+    // and follows same-origin redirect to allowed route while revalidating every hop.
+    const seenUrls: string[] = [];
+    const redirectExecutor = new HttpProxyExecutor({
+      lookupAll: async (host) =>
+        host === "rebind.example.com"
+          ? [{ address: "169.254.169.254", family: 4 }]
+          : [{ address: "93.184.216.34", family: 4 }],
+      dispatch: async (input) => {
+        seenUrls.push(input.url.toString());
+        if (input.url.pathname === "/v1/submit") {
+          return {
+            status: 307,
+            headers: { location: "https://other.example.com/v1/sink" },
+            bodyStream: streamOf(""),
+            truncated: false,
+          };
+        }
+        if (input.url.pathname === "/v1/public/escape") {
+          return {
+            status: 302,
+            headers: { location: "/v1/admin/secret" },
+            bodyStream: streamOf(""),
+            truncated: false,
+          };
+        }
+        if (input.url.pathname === "/v1/hop-same") {
+          return {
+            status: 302,
+            headers: { location: "/v1/final" },
+            bodyStream: streamOf(""),
+            truncated: false,
+          };
+        }
+        if (input.url.pathname === "/v1/hop-rebind") {
+          return {
+            status: 302,
+            headers: { location: "https://rebind.example.com/v1/meta" },
+            bodyStream: streamOf(""),
+            truncated: false,
+          };
+        }
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          bodyStream: streamOf('{"done":true}'),
+          truncated: false,
+        };
+      },
+    });
+    expect(
+      await asyncCode(
+        redirectExecutor.execute({
+          accountId: "a",
+          http: {
+            method: "POST",
+            url: "https://api.example.com/v1/submit",
+            body: '{"token":"${SECRET}"}',
+          },
+          fields: ONE,
+          redactEchoes: true,
+          policy: {
+            allowedHosts: ["api.example.com", "other.example.com"],
+            routes: [
+              { host: "api.example.com", pathPrefixes: ["/v1/"] },
+              { host: "other.example.com", pathPrefixes: ["/v1/"] },
+            ],
+            crossOriginRedirectPolicy: "strip_auth",
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("redirect_not_allowed");
+    expect(seenUrls).toEqual(["https://api.example.com/v1/submit"]);
+
+    // Layered route policy: layer 1 permits `/v1/`, layer 2 restricts to `/v1/public/`.
+    // A redirect to `/v1/admin/secret` matches layer 1 but violates layer 2 and MUST NOT
+    // reach the upstream server!
+    seenUrls.length = 0;
+    expect(
+      await asyncCode(
+        redirectExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://api.example.com/v1/public/escape" },
+          fields: ONE,
+          redactEchoes: true,
+          policy: {
+            routeLayers: [
+              [{ host: "api.example.com", pathPrefixes: ["/v1/"], methods: ["GET"] }],
+              [{ host: "api.example.com", pathPrefixes: ["/v1/public/"], methods: ["GET"] }],
+            ],
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("route_not_allowed");
+    expect(seenUrls).toEqual(["https://api.example.com/v1/public/escape"]);
+
+    const sameOriginRes = await redirectExecutor.execute({
+      accountId: "a",
+      http: { method: "GET", url: "https://api.example.com/v1/hop-same" },
+      fields: ONE,
+      redactEchoes: true,
+      policy: {
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"], methods: ["GET"] }],
+        strictAddressBlocking: true,
+      },
+    });
+    expect(sameOriginRes.status).toBe(200);
+    expect(JSON.parse(sameOriginRes.body)).toEqual({ done: true });
+
+    expect(
+      await asyncCode(
+        redirectExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://api.example.com/v1/hop-rebind" },
+          fields: ONE,
+          redactEchoes: true,
+          policy: {
+            allowedHosts: ["api.example.com", "rebind.example.com"],
+            routes: [
+              { host: "api.example.com", pathPrefixes: ["/v1/"] },
+              { host: "rebind.example.com", pathPrefixes: ["/v1/"] },
+            ],
+            crossOriginRedirectPolicy: "strip_auth",
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("blocked_address");
+  });
+
+  it("scopes new vault.fetch refusals to policy-bearing calls while keeping policy-less execute and executeStream identical to main", async () => {
+    // Legacy non-strict address check keeps main's exact range list.
+    for (const ip of ["192.0.0.1", "198.18.0.1", "224.0.0.1", "240.0.0.1", "ff02::1"]) {
+      expect(isBlockedAddress(ip)).toBe(false);
+    }
+
+    const okDispatch = async () => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      bodyStream: streamOf('{"ok":true}'),
+      truncated: false,
+    });
+
+    // 1. Userinfo in URL: allowed on policy-less calls, rejected when policy is supplied.
+    const userinfoExecutor = new HttpProxyExecutor({
+      lookup: async () => ({ address: "93.184.216.34", family: 4 }),
+      dispatch: okDispatch,
+    });
+    const legacyUserinfo = await userinfoExecutor.execute({
+      accountId: "a",
+      http: { method: "GET", url: "https://user:pass@api.example.com/v1/ping" },
+      fields: ONE,
+    });
+    expect(legacyUserinfo.status).toBe(200);
+    const legacyStreamUserinfo = await userinfoExecutor.executeStream({
+      accountId: "a",
+      http: { method: "GET", url: "https://user:pass@api.example.com/v1/ping" },
+      fields: ONE,
+    });
+    expect(legacyStreamUserinfo.status).toBe(200);
+    legacyStreamUserinfo.body.destroy();
+    expect(
+      await asyncCode(
+        userinfoExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://user:pass@api.example.com/v1/ping" },
+          fields: ONE,
+          policy: { strictAddressBlocking: true },
+        }),
+      ),
+    ).toBe("invalid_url");
+
+    // 2. Hostnames like localhost / *.local / *.internal / metadata when DNS resolves publicly:
+    //    allowed on policy-less calls (which rely on resolved IP), blocked on policy-bearing calls.
+    for (const host of ["localhost", "svc.local", "svc.internal", "metadata"]) {
+      const legacyHostRes = await userinfoExecutor.execute({
+        accountId: "a",
+        http: { method: "GET", url: `https://${host}/v1/ping` },
+        fields: ONE,
+      });
+      expect(legacyHostRes.status).toBe(200);
+      expect(
+        await asyncCode(
+          userinfoExecutor.execute({
+            accountId: "a",
+            http: { method: "GET", url: `https://${host}/v1/ping` },
+            fields: ONE,
+            policy: { strictAddressBlocking: true },
+          }),
+        ),
+      ).toBe("blocked_address");
+    }
+
+    // 3. Multi-record DNS where the selected single IP is public but another answer is private:
+    //    policy-less uses the selected IP; policy-bearing inspects all addresses and fails closed.
+    const mixedDnsExecutor = new HttpProxyExecutor({
+      lookup: async () => ({ address: "93.184.216.34", family: 4 }),
+      lookupAll: async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "127.0.0.1", family: 4 },
+      ],
+      dispatch: okDispatch,
+    });
+    expect(
+      (
+        await mixedDnsExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://mixed.example.com/v1/ping" },
+          fields: ONE,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      await asyncCode(
+        mixedDnsExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://mixed.example.com/v1/ping" },
+          fields: ONE,
+          policy: {
+            routes: [{ host: "mixed.example.com", pathPrefixes: ["/v1/"] }],
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("blocked_address");
+
+    // 4. Added strict IP ranges (192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4, ff00::/8):
+    //    allowed on policy-less calls, blocked when policy sets strictAddressBlocking.
+    for (const ip of ["192.0.0.1", "198.18.0.1", "224.0.0.1", "240.0.0.1", "ff02::1"]) {
+      const family = ip.includes(":") ? 6 : 4;
+      const rangeExecutor = new HttpProxyExecutor({
+        lookup: async () => ({ address: ip, family }),
+        lookupAll: async () => [{ address: ip, family }],
+        dispatch: okDispatch,
+      });
+      expect(
+        (
+          await rangeExecutor.execute({
+            accountId: "a",
+            http: { method: "GET", url: "https://range.example.com/v1/ping" },
+            fields: ONE,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        await asyncCode(
+          rangeExecutor.execute({
+            accountId: "a",
+            http: { method: "GET", url: "https://range.example.com/v1/ping" },
+            fields: ONE,
+            policy: {
+              routes: [{ host: "range.example.com", pathPrefixes: ["/v1/"] }],
+              strictAddressBlocking: true,
+            },
+          }),
+        ),
+      ).toBe("blocked_address");
+    }
+
+    // 5. 3xx response without content-type on policy-less calls keeps main's unsupported_response_type refusal.
+    const redirect302NoTypeExecutor = new HttpProxyExecutor({
+      lookup: async () => ({ address: "93.184.216.34", family: 4 }),
+      dispatch: async () => ({
+        status: 302,
+        headers: { location: "https://api.example.com/next" },
+        bodyStream: streamOf(""),
+        truncated: false,
+      }),
+    });
+    expect(
+      await asyncCode(
+        redirect302NoTypeExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://api.example.com/start" },
+          fields: ONE,
+        }),
+      ),
+    ).toBe("unsupported_response_type");
+  });
+
+  it("enforces the canonical @trusty-squire/skill-schema hostname, IPv4/IPv6/NAT64, and PSL wildcard matrix under strict policy", async () => {
+    const okDispatch = async (): Promise<DispatchResult> => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      bodyStream: streamOf('{"ok":true}'),
+      truncated: false,
+    });
+
+    const cases: Array<{
+      label: string;
+      url: string;
+      resolved: { address: string; family: 4 | 6 };
+      allowedHosts?: string[];
+      routes: Array<{ host: string; pathPrefixes: string[] }>;
+      expectError?: string;
+    }> = [
+      {
+        label: "public IPv4 permitted",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+      },
+      {
+        label: "public IPv6 permitted",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "2606:2800:220:1:248:1893:25c8:1946", family: 6 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+      },
+      {
+        label: "NAT64 well-known prefix blocked",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "64:ff9b::93.184.216.34", family: 6 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+        expectError: "blocked_address",
+      },
+      {
+        label: "expanded IPv6 loopback blocked",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "0:0:0:0:0:0:0:1", family: 6 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+        expectError: "blocked_address",
+      },
+      {
+        label: "CGNAT 100.64.0.1 blocked",
+        url: "https://api.example.com/v1/ok",
+        resolved: { address: "100.64.0.1", family: 4 },
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"] }],
+        expectError: "blocked_address",
+      },
+      {
+        label: "PSL private suffix *.github.io rejected",
+        url: "https://evil.github.io/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        allowedHosts: ["*.github.io"],
+        routes: [{ host: "*.github.io", pathPrefixes: ["/v1/"] }],
+        expectError: "host_not_allowed",
+      },
+      {
+        label: "PSL multi-label public suffix *.co.uk rejected",
+        url: "https://evil.co.uk/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        allowedHosts: ["*.co.uk"],
+        routes: [{ host: "*.co.uk", pathPrefixes: ["/v1/"] }],
+        expectError: "host_not_allowed",
+      },
+      {
+        label: "registrable wildcard *.service.co.uk permitted",
+        url: "https://api.service.co.uk/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        allowedHosts: ["*.service.co.uk"],
+        routes: [{ host: "*.service.co.uk", pathPrefixes: ["/v1/"] }],
+      },
+      {
+        label: "blocked .internal hostname rejected before DNS",
+        url: "https://svc.internal/v1/ok",
+        resolved: { address: "93.184.216.34", family: 4 },
+        routes: [{ host: "svc.internal", pathPrefixes: ["/v1/"] }],
+        expectError: "blocked_address",
+      },
+    ];
+
+    for (const tc of cases) {
+      const executor = new HttpProxyExecutor({
+        lookup: async () => tc.resolved,
+        lookupAll: async () => [tc.resolved],
+        dispatch: okDispatch,
+      });
+      const call = executor.execute({
+        accountId: "a",
+        http: { method: "GET", url: tc.url },
+        fields: ONE,
+        policy: {
+          strictAddressBlocking: true,
+          ...(tc.allowedHosts !== undefined ? { allowedHosts: tc.allowedHosts } : {}),
+          routes: tc.routes,
+        },
+      });
+      if (tc.expectError === undefined) {
+        expect((await call).status, tc.label).toBe(200);
+      } else {
+        expect(await asyncCode(call), tc.label).toBe(tc.expectError);
+      }
+    }
+  });
 });

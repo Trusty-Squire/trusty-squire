@@ -87,6 +87,15 @@ import {
 const APPROVAL_TTL_MS = 10 * 60 * 1000;
 const REASON_MAX_CHARS = 200;
 
+const EXTERNAL_REVEAL_SCHEMES = {
+  "1password": "op://",
+  bitwarden: "bw://",
+} as const;
+
+function isExternalRevealReference(ref: string): boolean {
+  return /^(?:op|bw):\/\//i.test(ref);
+}
+
 const createBody = z
   .object({
     reference: z.string().min(1).max(400).optional(),
@@ -94,6 +103,13 @@ const createBody = z
     name: z.string().min(1).max(60).optional(),
     field: z.string().min(1).max(120).optional(),
     reason: z.string().max(REASON_MAX_CHARS).optional(),
+    // Local 3rd-party vault providers (1Password, Bitwarden) use the
+    // same Vouchflow passkey approval ceremony without storing the secret in
+    // Squire's cloud vault. Absent for Squire Vault credentials.
+    external_provider: z.enum(["1password", "bitwarden"]).optional(),
+    // Optional local vault account selector bound into the signed ceremony
+    // payload and pending-approval intent hash (valid only with external_provider).
+    external_account: z.string().min(1).max(200).optional(),
     // SDK only: seal the value to this app key and let only the requesting
     // agent session claim it (POST /:id/claim). Absent, nothing changes.
     recipient_public_key: z.string().min(1).max(512).optional(),
@@ -255,17 +271,12 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
       reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
       return;
     }
-    const resolution = await resolveCredentialForAccount(
-      opts.deps.credentialStore,
-      auth.account_id,
-      {
-        ...(parsed.data.reference !== undefined ? { reference: parsed.data.reference } : {}),
-        ...(parsed.data.service !== undefined ? { service: parsed.data.service } : {}),
-        ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
-      },
-    );
     const recipientPublicKey = parsed.data.recipient_public_key ?? null;
     if (recipientPublicKey !== null) {
+      if (parsed.data.external_provider !== undefined) {
+        reply.code(400).send({ error: "invalid_request" });
+        return;
+      }
       if (auth.kind !== "agent") {
         reply.code(403).send({ error: "sealed_reveal_requires_agent_session" });
         return;
@@ -275,23 +286,79 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
         return;
       }
     }
-    if (sendResolutionFailure(resolution, reply)) return;
-    if (resolution.kind !== "found") return;
 
-    const credential = resolution.credential;
-    const fieldNames = [...credential.field_names];
-    // Field selection is settled BEFORE the human is asked. With no named
-    // field, the signed ceremony names every field that will be disclosed.
+    let credentialReference: string;
+    let credentialService: string | null;
+    let credentialLabel: string;
+    let fieldNames: string[];
     const field = parsed.data.field ?? null;
-    if (field !== null && !fieldNames.includes(field)) {
-      reply.code(404).send({ error: "credential_field_not_found", field_names: fieldNames });
-      return;
+
+    if (parsed.data.external_provider !== undefined) {
+      const expectedScheme = EXTERNAL_REVEAL_SCHEMES[parsed.data.external_provider];
+      const ref = parsed.data.reference?.trim() ?? "";
+      if (ref.length <= expectedScheme.length || !ref.toLowerCase().startsWith(expectedScheme)) {
+        reply.code(400).send({
+          error: "invalid_request",
+          message: `external_provider '${parsed.data.external_provider}' requires a ${expectedScheme} reference`,
+        });
+        return;
+      }
+      const trimmedExternalAccount = parsed.data.external_account?.trim();
+      if (parsed.data.external_account !== undefined && (trimmedExternalAccount ?? "").length === 0) {
+        reply.code(400).send({
+          error: "invalid_request",
+          message: "external_account must not be empty",
+        });
+        return;
+      }
+      credentialReference = ref;
+      credentialService =
+        trimmedExternalAccount !== undefined
+          ? `${parsed.data.external_provider}:${trimmedExternalAccount}`
+          : parsed.data.external_provider;
+      credentialLabel = parsed.data.name ?? ref;
+      fieldNames = field !== null ? [field] : [];
+    } else {
+      if (parsed.data.external_account !== undefined) {
+        reply.code(400).send({
+          error: "invalid_request",
+          message: "external_account requires external_provider",
+        });
+        return;
+      }
+      const resolution = await resolveCredentialForAccount(
+        opts.deps.credentialStore,
+        auth.account_id,
+        {
+          ...(parsed.data.reference !== undefined ? { reference: parsed.data.reference } : {}),
+          ...(parsed.data.service !== undefined ? { service: parsed.data.service } : {}),
+          ...(parsed.data.name !== undefined ? { name: parsed.data.name } : {}),
+        },
+      );
+      if (sendResolutionFailure(resolution, reply)) return;
+      if (resolution.kind !== "found") return;
+
+      const credential = resolution.credential;
+      credentialReference = credential.reference;
+      credentialService =
+        typeof credential.metadata.service === "string" ? credential.metadata.service : null;
+      credentialLabel = credential.label;
+      fieldNames = [...credential.field_names];
+      // Field selection is settled BEFORE the human is asked. With no named
+      // field, the signed ceremony names every field that will be disclosed.
+      if (field !== null && !fieldNames.includes(field)) {
+        reply.code(404).send({ error: "credential_field_not_found", field_names: fieldNames });
+        return;
+      }
     }
     const agent = authenticatedRequester(auth);
     const requesterKind = auth.kind;
     const intentHash = hashVouchPayload({
       agent,
-      credential_reference: credential.reference,
+      credential_reference: credentialReference,
+      ...(parsed.data.external_provider !== undefined
+        ? { credential_service: credentialService }
+        : {}),
       field,
       purpose: "credential.reveal",
       requester_kind: requesterKind,
@@ -327,10 +394,9 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     }
 
     const id = await opts.deps.credentialFetchApprovalStore.create(auth.account_id, {
-      credentialReference: credential.reference,
-      credentialService:
-        typeof credential.metadata.service === "string" ? credential.metadata.service : null,
-      credentialLabel: credential.label,
+      credentialReference,
+      credentialService,
+      credentialLabel,
       field,
       fieldNames,
       nonce: randomBytes(16).toString("base64url"),
@@ -424,6 +490,13 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     }
 
     const record = claim.record;
+    // External 3rd-party vault providers (1Password, Bitwarden) hold
+    // their secret material locally in the broker; the API authorizes and
+    // single-use-consumes the passkey approval without touching Squire's cloud vault.
+    if (isExternalRevealReference(record.credentialReference)) {
+      opts.deps.approvalWebhooks.notify(record.id);
+      return { record, fields: {} };
+    }
     // Disclose EXACTLY what the human approved, never what the credential
     // happens to hold now. A field added (web "add a field") or renamed
     // (rotation) between the ceremony and the claim would otherwise widen or

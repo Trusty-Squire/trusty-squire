@@ -29,6 +29,7 @@ import {
   hostAllowedByCredential,
   OperatorBroker,
 } from "../../broker/operator.js";
+import { LocalVaultFetchPolicy } from "../../vault/index.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
 import {
@@ -1144,6 +1145,11 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     const broker = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
       apiFactory: () => mockApi,
+      vaultFetchPolicy: new LocalVaultFetchPolicy({
+        defaultPolicy: {
+          routes: [{ host: "*.allowed.example", pathPrefixes: ["/v1/"] }],
+        },
+      }),
     });
     const listener = await listenBroker(sockPath, broker);
     cleanups.push(async () => {
@@ -1236,8 +1242,10 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       expect(fetchOk.stderr).not.toContain(SYNTHETIC_SECRET);
     }
 
-    // 3b. `mcp fetch` accepts HEAD, OPTIONS, and RFC 7230 method tokens up to 16 chars (no allowlist).
-    for (const extraMethod of ["HEAD", "OPTIONS", "M-SEARCH", "VERSION-CONTROL"] as const) {
+    // 3b. `mcp fetch` accepts standard HTTP methods (HEAD, OPTIONS) by default and refuses
+    //     non-standard methods (M-SEARCH, VERSION-CONTROL) under the default fetch policy
+    //     until explicitly allowlisted.
+    for (const extraMethod of ["HEAD", "OPTIONS"] as const) {
       const res = await captureCli([
         "fetch",
         "vault://acct_m1/cred_openai",
@@ -1255,6 +1263,23 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       expect(parsed.ok).toBe(true);
       expect(parsed.status).toBe(200);
       expect(res.stdout).not.toContain(SYNTHETIC_SECRET);
+    }
+    for (const nonStandardMethod of ["M-SEARCH", "VERSION-CONTROL"] as const) {
+      const denied = await captureCli([
+        "fetch",
+        "vault://acct_m1/cred_openai",
+        "https://api.allowed.example/v1/probe",
+        "-X",
+        nonStandardMethod,
+        "-H",
+        "Authorization: Bearer ${SECRET}",
+        "--json",
+        "--socket",
+        sockPath,
+      ]);
+      expect(denied.exitCode).toBe(CLI_EXIT_RUNTIME_ERROR);
+      expect(JSON.parse(denied.stdout).error.code).toBe("method_not_allowed");
+      expect(denied.stdout).not.toContain(SYNTHETIC_SECRET);
     }
 
     // 3c. `vault.reveal({ ref, field, reason, approvalId? })` matches Engineering Plan v2 §3.3:

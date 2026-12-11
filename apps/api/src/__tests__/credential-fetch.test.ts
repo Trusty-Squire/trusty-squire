@@ -1011,6 +1011,114 @@ describe("passkey-gated fetch_credential", () => {
     expect(anonymousResume.statusCode).toBe(401);
     expectNoValueAnywhere(anonymousResume.body);
   });
+
+  it("authorizes external 3rd-party vault reveals through the same single-use passkey ceremony", async () => {
+    // Scheme mismatch is refused before minting.
+    const badScheme = await server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        external_provider: "1password",
+        reference: "vault://acct/sub/cred",
+        field: "password",
+        reason: "mismatched scheme",
+      },
+    });
+    expect(badScheme.statusCode).toBe(400);
+
+    // external_account without external_provider is refused.
+    const accountWithoutProvider = await server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        reference: "vault://acct/sub/cred",
+        external_account: "work@acme.test",
+        field: "password",
+      },
+    });
+    expect(accountWithoutProvider.statusCode).toBe(400);
+
+    // Mint a passkey approval for a local 1Password reference + explicit local account.
+    const minted = await server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        external_provider: "1password",
+        external_account: "work@acme.test",
+        reference: "op://Work/GitHub",
+        field: "api_key",
+        reason: "owner-approved 1Password reveal",
+      },
+    });
+    expect(minted.statusCode, minted.body).toBe(201);
+    const created = minted.json() as {
+      approval_id: string;
+      status: string;
+      credential: { reference: string; service: string | null };
+      field: string | null;
+    };
+    expect(created.status).toBe("pending");
+    expect(created.credential.reference).toBe("op://Work/GitHub");
+    expect(created.credential.service).toBe("1password:work@acme.test");
+    expect(created.field).toBe("api_key");
+
+    // The signed passkey ceremony payload itself binds the exact provider + local account.
+    const ceremony = await server.inject({
+      method: "GET",
+      url: `/v1/vault/fetch-approvals/${created.approval_id}/ceremony`,
+    });
+    expect(ceremony.statusCode).toBe(200);
+    expect(ceremony.json()).toMatchObject({
+      credential: { reference: "op://Work/GitHub", service: "1password:work@acme.test" },
+      payload: {
+        credential: { reference: "op://Work/GitHub", service: "1password:work@acme.test" },
+      },
+    });
+
+    // A request for a different local account on the same reference must mint a separate approval.
+    const otherAccountMint = await server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: {
+        external_provider: "1password",
+        external_account: "personal@acme.test",
+        reference: "op://Work/GitHub",
+        field: "api_key",
+        reason: "personal reveal",
+      },
+    });
+    expect(otherAccountMint.statusCode).toBe(201);
+    expect((otherAccountMint.json() as { approval_id: string }).approval_id).not.toBe(
+      created.approval_id,
+    );
+
+    // Resume while pending returns pending without consuming.
+    expect((await resume(created.approval_id)).json()).toMatchObject({ status: "pending" });
+
+    // Owner signs the exact Vouchflow passkey ceremony.
+    const approved = await approve(created.approval_id);
+    expect(approved.statusCode, approved.body).toBe(200);
+
+    // Single-use claim transitions approved -> consumed with empty cloud fields.
+    const claimed = await resume(created.approval_id);
+    expect(claimed.statusCode, claimed.body).toBe(200);
+    expect(claimed.json()).toMatchObject({
+      approval_id: created.approval_id,
+      status: "consumed",
+      credential: { reference: "op://Work/GitHub", service: "1password:work@acme.test" },
+      field: "api_key",
+      fields: {},
+    });
+
+    // Replay is refused as already delivered.
+    const replay = await resume(created.approval_id);
+    expect(replay.statusCode).toBe(409);
+    expect(replay.json()).toMatchObject({ error: "credential_fetch_already_delivered" });
+  });
 });
 
 // The captain's "keep" list: fetch_credential is an ADDITION, not a change of
