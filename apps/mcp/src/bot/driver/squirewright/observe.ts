@@ -89,8 +89,6 @@ const DEFAULT_MAX_LISTENER_MATCHES = 500;
 export const DEFAULT_AX_MAX_FIELD_BYTES = 256;
 export const DEFAULT_AX_MAX_TOTAL_BYTES = 64 * 1024;
 export const DEFAULT_AX_MAX_ELEMENTS = 200;
-export const MIN_AX_FIELD_BYTES = 16;
-export const MIN_AX_TOTAL_BYTES = 1024;
 const DEFAULT_AX_MAX_HEADINGS = 32;
 const DEFAULT_AX_MAX_NOTICES = 16;
 const DEFAULT_AX_MAX_SELECT_OPTIONS = 8;
@@ -572,20 +570,20 @@ export async function observeSquirewrightPage(
   }
   if (
     input.maxFieldBytes !== undefined &&
-    (!Number.isInteger(input.maxFieldBytes) || input.maxFieldBytes < MIN_AX_FIELD_BYTES)
+    (!Number.isInteger(input.maxFieldBytes) || input.maxFieldBytes < 1)
   ) {
     throw new BrokerRefusal(
       "invalid_arguments",
-      `maxFieldBytes must be an integer >= ${MIN_AX_FIELD_BYTES} (received ${String(input.maxFieldBytes)})`,
+      `maxFieldBytes must be an integer >= 1 (received ${String(input.maxFieldBytes)})`,
     );
   }
   if (
     input.maxTotalBytes !== undefined &&
-    (!Number.isInteger(input.maxTotalBytes) || input.maxTotalBytes < MIN_AX_TOTAL_BYTES)
+    (!Number.isInteger(input.maxTotalBytes) || input.maxTotalBytes < 1)
   ) {
     throw new BrokerRefusal(
       "invalid_arguments",
-      `maxTotalBytes must be an integer >= ${MIN_AX_TOTAL_BYTES} (received ${String(input.maxTotalBytes)})`,
+      `maxTotalBytes must be an integer >= 1 (received ${String(input.maxTotalBytes)})`,
     );
   }
   if (
@@ -1576,13 +1574,6 @@ export async function observeSquirewrightPage(
         continue;
       }
       break;
-    }
-    const finalBytes = serializedBytes();
-    if (finalBytes > maxTotalBytes) {
-      throw new BrokerRefusal(
-        "observe_budget_exceeded",
-        `Serialized AX observation (${finalBytes} bytes) exceeds requested maxTotalBytes (${maxTotalBytes})`,
-      );
     }
   }
 

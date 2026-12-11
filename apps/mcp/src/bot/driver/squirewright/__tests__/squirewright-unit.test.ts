@@ -43,6 +43,7 @@ import {
   writeProfilePreferredLanguages,
 } from "../launcher.js";
 import { detectTier1CaptchaWidgets } from "../captcha-tier1.js";
+import { observeSquirewrightPage } from "../observe.js";
 import { asDocumentGeneration } from "../../types.js";
 
 class MockCdpTransport implements CdpTransport {
@@ -470,6 +471,147 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(resolveDriverBackendKind("patchright", { SQUIRE_DRIVER_BACKEND: "squirewright" })).toBe(
         "patchright",
       );
+    });
+  });
+
+  describe("observeSquirewrightPage AX byte-cap truncation", () => {
+    function makeObserveClient(): RawCdpClient {
+      return {
+        send: async (method: string) => {
+          if (method === "DOM.getDocument") {
+            return {
+              root: {
+                nodeId: 1,
+                backendNodeId: 1,
+                nodeType: 9,
+                nodeName: "#document",
+                children: [
+                  {
+                    nodeId: 2,
+                    backendNodeId: 2,
+                    nodeType: 1,
+                    nodeName: "HTML",
+                    children: [
+                      {
+                        nodeId: 3,
+                        backendNodeId: 3,
+                        nodeType: 1,
+                        nodeName: "BODY",
+                        children: [
+                          {
+                            nodeId: 4,
+                            backendNodeId: 4,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            attributes: ["id", "submit-btn"],
+                            children: [
+                              {
+                                nodeId: 5,
+                                backendNodeId: 5,
+                                nodeType: 3,
+                                nodeName: "#text",
+                                nodeValue: "Continue to account dashboard now",
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          if (method === "Accessibility.getFullAXTree") {
+            return {
+              nodes: [
+                {
+                  nodeId: "ax1",
+                  backendDOMNodeId: 4,
+                  role: { type: "role", value: "button" },
+                  name: { type: "computedString", value: "Continue to account dashboard now" },
+                },
+              ],
+            };
+          }
+          if (method === "Page.getLayoutMetrics") {
+            return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } };
+          }
+          if (method === "DOM.getBoxModel") {
+            return {
+              model: {
+                content: [10, 10, 110, 10, 110, 40, 10, 40],
+                border: [10, 10, 110, 10, 110, 40, 10, 40],
+                width: 100,
+                height: 30,
+              },
+            };
+          }
+          return {};
+        },
+      } as unknown as RawCdpClient;
+    }
+
+    it("truncates with truncated=true for small positive maxFieldBytes and maxTotalBytes instead of refusing", async () => {
+      const frames = [
+        {
+          cdpFrameId: "main",
+          frameId: "frame_main",
+          framePath: "main",
+          frameOrigin: "https://example.test",
+          frameUrl: "https://example.test/",
+          cdpSessionId: "sess_1",
+          isMainFrame: true,
+        },
+      ];
+
+      for (const smallField of [1, 2, 3, 8]) {
+        const res = await observeSquirewrightPage({
+          client: makeObserveClient(),
+          mainSessionId: "sess_1",
+          frames,
+          mode: "ax",
+          maxFieldBytes: smallField,
+        });
+        expect(res.truncated).toBe(true);
+        expect(res.elements.length).toBeGreaterThanOrEqual(1);
+        for (const el of res.elements) {
+          if (el.visibleText !== null) {
+            expect(Buffer.byteLength(el.visibleText, "utf8")).toBeLessThanOrEqual(smallField);
+          }
+        }
+      }
+
+      const tinyTotal = await observeSquirewrightPage({
+        client: makeObserveClient(),
+        mainSessionId: "sess_1",
+        frames,
+        mode: "ax",
+        maxTotalBytes: 64,
+      });
+      expect(tinyTotal.truncated).toBe(true);
+      expect(tinyTotal.elements).toEqual([]);
+      expect(tinyTotal.headings).toEqual([]);
+      expect(tinyTotal.notices).toEqual([]);
+
+      await expect(
+        observeSquirewrightPage({
+          client: makeObserveClient(),
+          mainSessionId: "sess_1",
+          frames,
+          mode: "ax",
+          maxFieldBytes: 0,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_arguments" });
+      await expect(
+        observeSquirewrightPage({
+          client: makeObserveClient(),
+          mainSessionId: "sess_1",
+          frames,
+          mode: "ax",
+          maxTotalBytes: 0,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_arguments" });
     });
   });
 

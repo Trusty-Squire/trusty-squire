@@ -89,8 +89,8 @@ export type SessionCaptureDestination =
     }
   | {
       readonly kind: "caller_sink";
-      /** Required stable sink identifier so distinct caller sinks never share a durable namespace. */
-      readonly sinkId: string;
+      /** Optional stable sink identifier (defaults to `"default"` when omitted or blank). */
+      readonly sinkId?: string;
     };
 
 /** Tab lineage descriptor emitted on action receipts with callback query/fragment scrubbed. */
@@ -139,7 +139,11 @@ export function encodeCaptureDestinationIdentity(dest: SessionCaptureDestination
   if (dest.kind === "vault") {
     return JSON.stringify(["vault", dest.provider, dest.account ?? ""]);
   }
-  return JSON.stringify(["caller_sink", dest.sinkId]);
+  const sinkId =
+    typeof dest.sinkId === "string" && dest.sinkId.trim().length > 0
+      ? dest.sinkId.trim()
+      : "default";
+  return JSON.stringify(["caller_sink", sinkId]);
 }
 
 /** Encode a capture operation journal scope key as a collision-proof structured JSON tuple. */

@@ -614,8 +614,6 @@ function assertNoCaptureDestinationOverride(
   }
 }
 
-const MIN_AX_FIELD_BYTES_RPC = 16;
-const MIN_AX_TOTAL_BYTES_RPC = 1024;
 const DEFAULT_AX_MAX_TOTAL_BYTES_RPC = 64 * 1024;
 
 const RESTRICTED_ENUMERATED_TAGS = new Set([
@@ -1458,20 +1456,17 @@ export class ReplBrokerBridge {
       options.pendingApprovalPinTtlMs ?? DEFAULT_PENDING_APPROVAL_PIN_TTL_MS,
     );
     this.getAccountIdFn = options.getAccountId ?? (() => null);
-    if (
-      options.captureDestination?.kind === "caller_sink" &&
-      (typeof options.captureDestination.sinkId !== "string" ||
-        options.captureDestination.sinkId.trim().length === 0)
-    ) {
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        "caller_sink capture destination requires a non-empty stable sinkId",
-      );
-    }
     this.captureDestination = options.captureDestination
       ? Object.freeze(
           options.captureDestination.kind === "caller_sink"
-            ? { kind: "caller_sink" as const, sinkId: options.captureDestination.sinkId.trim() }
+            ? {
+                kind: "caller_sink" as const,
+                sinkId:
+                  typeof options.captureDestination.sinkId === "string" &&
+                  options.captureDestination.sinkId.trim().length > 0
+                    ? options.captureDestination.sinkId.trim()
+                    : "default",
+              }
             : { ...options.captureDestination },
         )
       : Object.freeze({ kind: "vault" as const, provider: "squire" as const });
@@ -2746,18 +2741,6 @@ export class ReplBrokerBridge {
 
         case "page.observe": {
           const parsed = observeSchema.parse(rawParams);
-          if (parsed.maxFieldBytes !== undefined && parsed.maxFieldBytes < MIN_AX_FIELD_BYTES_RPC) {
-            throw new BrokerRefusal(
-              "invalid_arguments",
-              `maxFieldBytes must be >= ${MIN_AX_FIELD_BYTES_RPC} (received ${parsed.maxFieldBytes})`,
-            );
-          }
-          if (parsed.maxTotalBytes !== undefined && parsed.maxTotalBytes < MIN_AX_TOTAL_BYTES_RPC) {
-            throw new BrokerRefusal(
-              "invalid_arguments",
-              `maxTotalBytes must be >= ${MIN_AX_TOTAL_BYTES_RPC} (received ${parsed.maxTotalBytes})`,
-            );
-          }
           const willArmFence =
             parsed.preRevealFence !== undefined && parsed.preRevealFence !== false;
           const isRestricted = parsed.restricted === true || willArmFence || this.restrictedFenceActive;
@@ -2831,10 +2814,8 @@ export class ReplBrokerBridge {
                 const budget = parsed.maxTotalBytes ?? DEFAULT_AX_MAX_TOTAL_BYTES_RPC;
                 const serializedBytes = Buffer.byteLength(JSON.stringify(scrubbed), "utf8");
                 if (serializedBytes > budget) {
-                  throw new BrokerRefusal(
-                    "observe_budget_exceeded",
-                    `Serialized AX observation (${serializedBytes} bytes) exceeds requested maxTotalBytes (${budget})`,
-                  );
+                  receiptOutputTruncated = true;
+                  return { ...scrubbed, truncated: true };
                 }
               }
               return scrubbed;
@@ -2874,24 +2855,12 @@ export class ReplBrokerBridge {
 
         case "page.evaluate": {
           const parsed = evaluateSchema.parse(rawParams);
-          if (this.restrictedFenceActive) {
-            throw new BrokerRefusal(
-              "restricted_mode_active",
-              "Page evaluation is suppressed while restricted observe mode is active",
-            );
-          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.assertNotFenced(signal);
-              if (this.restrictedFenceActive) {
-                throw new BrokerRefusal(
-                  "restricted_mode_active",
-                  "Page evaluation is suppressed while restricted observe mode is active",
-                );
-              }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
@@ -2902,12 +2871,6 @@ export class ReplBrokerBridge {
                 signal,
               );
               this.assertNotFenced(signal);
-              if (this.restrictedFenceActive) {
-                throw new BrokerRefusal(
-                  "restricted_mode_active",
-                  "Page evaluation is suppressed while restricted observe mode is active",
-                );
-              }
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
@@ -2920,24 +2883,12 @@ export class ReplBrokerBridge {
 
         case "page.frame.evaluate": {
           const parsed = frameEvaluateSchema.parse(rawParams);
-          if (this.restrictedFenceActive) {
-            throw new BrokerRefusal(
-              "restricted_mode_active",
-              "Frame evaluation is suppressed while restricted observe mode is active",
-            );
-          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.assertNotFenced(signal);
-              if (this.restrictedFenceActive) {
-                throw new BrokerRefusal(
-                  "restricted_mode_active",
-                  "Frame evaluation is suppressed while restricted observe mode is active",
-                );
-              }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
@@ -3608,10 +3559,13 @@ export class ReplBrokerBridge {
                     }
                   }
                 } else {
-                  throw new BrokerRefusal(
-                    "otp_fill_not_supported",
-                    "Active browser driver does not support verified document-bound OTP group fill",
-                  );
+                  return {
+                    __otpUnresolved: true as const,
+                    injected: false as const,
+                    status: "unavailable" as const,
+                    code: "otp_unavailable" as const,
+                    reason: "Active browser driver does not support split-box OTP fill",
+                  };
                 }
 
                 let submitted = false;

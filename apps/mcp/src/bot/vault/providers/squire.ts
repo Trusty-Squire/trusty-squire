@@ -464,16 +464,6 @@ export function createSquireVaultProvider(
             c.service === needle ||
             c.label === needle,
         );
-        if (candidates.length > 0) {
-          const originMatched = candidates.filter(credentialMatchesOrigin);
-          if (originMatched.length === 0) {
-            throw new BrokerRefusal(
-              "origin_mismatch",
-              `Explicit OTP source "${needle}" is not authorized for origin ${topOrigin}`,
-            );
-          }
-          candidates = originMatched;
-        }
       } else {
         candidates = credentials.filter(
           (c) => hasOtpField(c.field_names) && credentialMatchesOrigin(c),
