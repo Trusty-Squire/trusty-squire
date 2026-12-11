@@ -16,6 +16,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { assertProfileAccountBinding } from "../../../broker/runtime.js";
 import { brokerAccountBindingPath } from "../../../broker/account-binding.js";
 import { acquireProfileOperationGuard } from "../../../profile.js";
+import { withOperatorRequestContext } from "../../../request-cancellation.js";
 import {
   buildEgressGeoEnvironment,
   deriveLocaleForEgressGeo,
@@ -88,6 +89,7 @@ function listTsFilesRecursive(dir: string): string[] {
 
 function createAutoRespondingMockTransport(
   navigateResult: Record<string, unknown> = {},
+  navigateReply: { delayMs?: number; onSent?: () => void } = {},
 ): {
   transport: MockCdpTransport;
   emitEvent: (method: string, params: Record<string, unknown>, sessionId?: string) => void;
@@ -118,8 +120,16 @@ function createAutoRespondingMockTransport(
     } else if (parsed.method === "Target.attachToTarget") {
       result = { sessionId: `sess_${String(parsed.params?.targetId ?? "unknown")}` };
     } else if (parsed.method === "Page.navigate") {
-    result = navigateResult;
-  } else if (parsed.method === "Page.getFrameTree") {
+      result = navigateResult;
+      navigateReply.onSent?.();
+      if (navigateReply.delayMs !== undefined) {
+        const navResult = result;
+        setTimeout(() => {
+          transport.emitIncoming({ id: parsed.id, result: navResult });
+        }, navigateReply.delayMs);
+        return;
+      }
+    } else if (parsed.method === "Page.getFrameTree") {
       result = {
         frameTree: {
           frame: {
@@ -787,11 +797,17 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
   describe("SquirewrightDriver.navigate load / DOMContentLoaded readiness", () => {
     const SESSION = "sess_opener_target_1";
 
-    async function createNavDriver(options: {
-      navigationTimeoutMs: number;
-      postDclLoadGraceMs: number;
-    }) {
-      const mock = createAutoRespondingMockTransport({ frameId: "F1", loaderId: "L1" });
+    async function createNavDriver(
+      options: {
+        navigationTimeoutMs: number;
+        postDclLoadGraceMs: number;
+      },
+      navigateReply: { delayMs?: number; onSent?: () => void } = {},
+    ) {
+      const mock = createAutoRespondingMockTransport(
+        { frameId: "F1", loaderId: "L1" },
+        navigateReply,
+      );
       const client = new RawCdpClient(mock.transport, { defaultTimeoutMs: 2_000 });
       const driver = await SquirewrightDriver.createFromLauncher(
         {
@@ -813,7 +829,11 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       const handle = (await driver.listPages())[0]!.handle;
       const sentMethods = (): string[] =>
         mock.transport.sent.map((m) => (JSON.parse(m) as { method?: string }).method ?? "");
-      return { driver, handle, emitEvent: mock.emitEvent, sentMethods };
+      const pendingWaiters = (method: string): number =>
+        (client as unknown as { eventListeners: Map<string, Set<unknown>> }).eventListeners.get(
+          method,
+        )?.size ?? 0;
+      return { driver, handle, emitEvent: mock.emitEvent, sentMethods, pendingWaiters };
     }
 
     it("resolves after the post-DCL grace when load never fires, without Page.stopLoading", async () => {
@@ -830,6 +850,60 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         expect(elapsed).toBeGreaterThanOrEqual(60);
         expect(elapsed).toBeLessThan(1_500);
         expect(sentMethods()).not.toContain("Page.stopLoading");
+      } finally {
+        await driver.close();
+      }
+    });
+
+    it("measures the post-DCL grace from DOMContentLoaded when the Page.navigate reply arrives later", async () => {
+      let emitDcl = (): void => undefined;
+      const { driver, handle, emitEvent, sentMethods } = await createNavDriver(
+        { navigationTimeoutMs: 5_000, postDclLoadGraceMs: 300 },
+        { delayMs: 220, onSent: () => queueMicrotask(() => emitDcl()) },
+      );
+      emitDcl = () => emitEvent("Page.domContentEventFired", { timestamp: 1 }, SESSION);
+      try {
+        const started = Date.now();
+        await expect(driver.navigate("https://late-reply.example/", handle)).resolves.toBeUndefined();
+        const elapsed = Date.now() - started;
+        expect(elapsed).toBeGreaterThanOrEqual(280);
+        expect(elapsed).toBeLessThan(450);
+        expect(sentMethods()).not.toContain("Page.stopLoading");
+      } finally {
+        await driver.close();
+      }
+    });
+
+    it("throws CdpAbortedError, calls Page.stopLoading and releases waiters when cancelled during the post-DCL grace", async () => {
+      const { driver, handle, emitEvent, sentMethods, pendingWaiters } = await createNavDriver({
+        navigationTimeoutMs: 10_000,
+        postDclLoadGraceMs: 5_000,
+      });
+      try {
+        const timersBefore = process
+          .getActiveResourcesInfo()
+          .filter((r) => r === "Timeout").length;
+        const ac = new AbortController();
+        const started = Date.now();
+        const nav = withOperatorRequestContext(ac.signal, () =>
+          driver.navigate("https://cancel.example/", handle),
+        );
+        // Let Page.navigate reply and DCL arrive, so the grace window is running.
+        await new Promise((r) => setTimeout(r, 20));
+        emitEvent("Page.domContentEventFired", { timestamp: 1 }, SESSION);
+        await new Promise((r) => setTimeout(r, 40));
+        expect(pendingWaiters("Page.loadEventFired")).toBe(1);
+        expect(pendingWaiters("Page.domContentEventFired")).toBe(0);
+        ac.abort(new Error("user_cancelled"));
+        await expect(nav).rejects.toThrow(CdpAbortedError);
+        expect(Date.now() - started).toBeLessThan(1_000);
+        expect(sentMethods()).toContain("Page.stopLoading");
+        expect(pendingWaiters("Page.loadEventFired")).toBe(0);
+        expect(pendingWaiters("Page.domContentEventFired")).toBe(0);
+        const timersAfter = process
+          .getActiveResourcesInfo()
+          .filter((r) => r === "Timeout").length;
+        expect(timersAfter).toBeLessThanOrEqual(timersBefore);
       } finally {
         await driver.close();
       }

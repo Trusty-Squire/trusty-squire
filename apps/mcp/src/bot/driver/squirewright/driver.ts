@@ -2704,7 +2704,19 @@ export class SquirewrightDriver implements ReplDriverBackend {
       signal: loadController.signal,
     };
     const loadPromise = this.client.waitForEvent("Page.loadEventFired", () => true, waitOpts);
-    const dclPromise = this.client.waitForEvent("Page.domContentEventFired", () => true, waitOpts);
+    // Resolves with the time DOMContentLoaded arrived, so the post-DCL grace is
+    // measured from that moment even if the Page.navigate reply comes later.
+    let dclAt = 0;
+    const dclPromise = this.client
+      .waitForEvent(
+        "Page.domContentEventFired",
+        () => {
+          dclAt = Date.now();
+          return true;
+        },
+        waitOpts,
+      )
+      .then(() => dclAt);
     // Prevent unhandled rejection if `Page.navigate` itself fails first.
     loadPromise.catch(() => undefined);
     dclPromise.catch(() => undefined);
@@ -2785,21 +2797,23 @@ export class SquirewrightDriver implements ReplDriverBackend {
   /**
    * Resolves once the new document fired its load event, or once it fired
    * DOMContentLoaded and the load event then did not arrive within the
-   * post-DCL grace window (clamped to the navigation deadline). Rejects with
+   * post-DCL grace window, measured from when DOMContentLoaded arrived and
+   * clamped to the navigation deadline. Rejects with
    * the waiter's CdpTimeoutError when neither event fired in time, and with
    * CdpAbortedError when the request is cancelled.
    */
   private async awaitDocumentReady(
     loadPromise: Promise<unknown>,
-    dclPromise: Promise<unknown>,
+    dclPromise: Promise<number>,
     deadline: number,
   ): Promise<void> {
     const loaded = loadPromise.then(() => "load" as const);
     loaded.catch(() => undefined);
-    const first = await Promise.race([loaded, dclPromise.then(() => "dcl" as const)]);
+    const first = await Promise.race([loaded, dclPromise]);
     if (first === "load") return;
 
-    const graceMs = Math.max(0, Math.min(this.postDclLoadGraceMs, deadline - Date.now()));
+    const graceEnd = Math.min(first + this.postDclLoadGraceMs, deadline);
+    const graceMs = Math.max(0, graceEnd - Date.now());
     let graceTimer: ReturnType<typeof setTimeout> | undefined;
     try {
       await Promise.race([
