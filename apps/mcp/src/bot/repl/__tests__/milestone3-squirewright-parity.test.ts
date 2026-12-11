@@ -526,17 +526,13 @@ describe.runIf(CHROME_BINARY !== null)(
             h.driver.click({ kind: "selector", selector: "#post-dialog", method: "click" }, p1.handle),
           ).rejects.toThrow(/native_dialog_pending/);
 
-          // Explicitly accept the confirmation dialog on whichever backend is active.
-          if (h.controller !== undefined) {
-            const pendingDialog = h.controller.nativeDialogs.evidence()[0];
-            expect(pendingDialog?.text).toBe("Confirm legitimate action?");
-            await h.controller.nativeDialogs.answer(pendingDialog!.id, "accept");
-          } else if (h.squirewright !== undefined) {
-            const pending = h.squirewright.pendingDialogs(p1.handle.pageId);
-            expect(pending).toHaveLength(1);
-            expect(pending[0]!.message).toBe("Confirm legitimate action?");
-            await h.squirewright.answerDialog(pending[0]!.id, "accept");
-          }
+          // Explicitly accept the confirmation dialog via the uniform ReplDriverBackend dialog path.
+          const pending = await h.driver.listPendingDialogs!(p1.handle);
+          expect(pending).toHaveLength(1);
+          expect(pending[0]!.message).toBe("Confirm legitimate action?");
+          const answered = await h.driver.answerPendingDialog!(p1.handle, "accept");
+          expect(answered).toMatchObject({ dialogId: pending[0]!.id, action: "accept" });
+          expect(await h.driver.listPendingDialogs!(p1.handle)).toHaveLength(0);
 
           await h.driver.click(
             { kind: "selector", selector: "#post-dialog", method: "click" },
@@ -1121,6 +1117,24 @@ describe.runIf(CHROME_BINARY !== null)(
 
     it("wires REPL-only Squirewright routing, preserves legacy operate_* commands, enforces AX visibility pruning, reaps ephemeral sessions, and returns typed needs_owner_action on CAPTCHA walls through OperatorBroker", async () => {
       const srv = await startServer((req, res) => {
+        if (req.url === "/confirm-page") {
+          res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+            <html><body>
+              <button id="trigger-confirm" type="button">Trigger Confirm</button>
+              <button id="post-confirm" type="button">After Confirm</button>
+              <script>
+                document.body.dataset.confirmed = "pending";
+                document.body.dataset.afterClicks = "0";
+                document.getElementById("trigger-confirm").addEventListener("click", () => {
+                  document.body.dataset.confirmed = String(window.confirm("Confirm via REPL?"));
+                });
+                document.getElementById("post-confirm").addEventListener("click", () => {
+                  document.body.dataset.afterClicks = String(Number(document.body.dataset.afterClicks) + 1);
+                });
+              </script>
+            </body></html>`);
+          return;
+        }
         if (req.url === "/hard-wall") {
           res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
             <html><body><div id="grid">Select all traffic lights</div></body></html>`);
@@ -1159,9 +1173,14 @@ describe.runIf(CHROME_BINARY !== null)(
           ? { isCaptcha: true, checkboxKind: null }
           : { isCaptcha: false, checkboxKind: null };
 
+      const launchedDrivers: SquirewrightDriver[] = [];
       const broker = new OperatorBroker({
         registryBaseUrl: "https://registry.invalid",
         driverBackend: "squirewright",
+        shareTunnelFactory: async (port) => ({
+          url: `http://127.0.0.1:${port}`,
+          close: async () => undefined,
+        }),
         squirewrightCaptchaOptions: { classifyFrameUrl: syntheticCaptchaClassify },
         squirewrightDriverFactory: async () => {
           const sw = await SquirewrightDriver.launch({
@@ -1170,6 +1189,7 @@ describe.runIf(CHROME_BINARY !== null)(
             humanize: false,
             captchaOptions: { classifyFrameUrl: syntheticCaptchaClassify },
           });
+          launchedDrivers.push(sw);
           const origSend = sw.client.send.bind(sw.client);
           vi.spyOn(sw.client, "send").mockImplementation(((
             method: string,
@@ -1315,6 +1335,141 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(sentMethods).toContain("DOMDebugger.getEventListeners");
       expect(sentMethods).not.toContain("Runtime.enable");
       expect(fullRes.result.elements.some((e) => e.id === "js-listener-div")).toBe(true);
+
+      // 2b. Live share / human handback works end-to-end on Squirewright REPL sessions!
+      const shareStart = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.share",
+        params: { foreground: true },
+      })) as {
+        ok: boolean;
+        result: { status: string; shareUrl: string; control: string };
+        receipt: { status: string };
+      };
+      expect(shareStart.ok).toBe(true);
+      expect(shareStart.result.status).toBe("needs_owner_action");
+      expect(shareStart.receipt.status).toBe("needs_owner_action");
+      expect(shareStart.result.shareUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/s\//);
+      const viewerResp = await fetch(shareStart.result.shareUrl);
+      expect(viewerResp.status).toBe(200);
+      expect(await viewerResp.text()).toContain("<!doctype html>");
+
+      const shareStatusLive = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.shareStatus",
+        params: {},
+      })) as { ok: boolean; result: { active: boolean } };
+      expect(shareStatusLive.result.active).toBe(true);
+
+      const shareStopped = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.stopShare",
+        params: {},
+      })) as { ok: boolean; result: { stopped: boolean } };
+      expect(shareStopped.result.stopped).toBe(true);
+      const shareStatusAfter = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.shareStatus",
+        params: {},
+      })) as { ok: boolean; result: { active: boolean } };
+      expect(shareStatusAfter.result.active).toBe(false);
+
+      // 2c. Pending native dialogs are inspectable & answerable via REPL `page.dialogs` /
+      //     `page.answerDialog`, and native dialog closure clears pending state automatically!
+      await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.navigate",
+        params: { url: `${srv.origin}/confirm-page` },
+      });
+      await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.click",
+        params: { target: { kind: "selector", selector: "#trigger-confirm" } },
+      });
+      const blockedClick = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.click",
+        params: { target: { kind: "selector", selector: "#post-confirm" } },
+      })) as { ok: boolean; error?: { message: string } };
+      expect(blockedClick.ok).toBe(false);
+      expect(blockedClick.error?.message).toMatch(/native_dialog_pending/);
+
+      const pendingDialogsRes = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.dialogs",
+        params: {},
+      })) as { ok: boolean; result: { dialogs: Array<{ id: string; message: string }> } };
+      expect(pendingDialogsRes.ok).toBe(true);
+      expect(pendingDialogsRes.result.dialogs).toHaveLength(1);
+      expect(pendingDialogsRes.result.dialogs[0]!.message).toBe("Confirm via REPL?");
+
+      const answeredRes = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.answerDialog",
+        params: { action: "accept" },
+      })) as { ok: boolean; result: { dialogId: string; action: string } };
+      expect(answeredRes.ok).toBe(true);
+      expect(answeredRes.result).toMatchObject({
+        dialogId: pendingDialogsRes.result.dialogs[0]!.id,
+        action: "accept",
+      });
+
+      const postClickRes = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.click",
+        params: { target: { kind: "selector", selector: "#post-confirm" } },
+      })) as { ok: boolean };
+      expect(postClickRes.ok).toBe(true);
+      const confirmedVal = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.evaluate",
+        params: { expression: "document.body.dataset.confirmed" },
+      })) as { result: string };
+      expect(confirmedVal.result).toBe("true");
+
+      // Trigger confirm again and close it natively over raw CDP (simulating user closing it
+      // outside `page.answerDialog`) -> `Page.javascriptDialogClosed` must clear pending state!
+      await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.click",
+        params: { target: { kind: "selector", selector: "#trigger-confirm" } },
+      });
+      const activeSw = launchedDrivers[launchedDrivers.length - 1]!;
+      const curPage = await activeSw.currentPage();
+      await activeSw.client.send(
+        "Page.handleJavaScriptDialog",
+        { accept: false },
+        { sessionId: activeSw.getPageCdpSessionId(curPage.handle), timeoutMs: 2_000 },
+      );
+      for (let i = 0; i < 20 && activeSw.pendingDialogs(curPage.handle.pageId).length > 0; i++) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
+      const afterNativeCloseDialogs = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.dialogs",
+        params: {},
+      })) as { ok: boolean; result: { dialogs: unknown[] } };
+      expect(afterNativeCloseDialogs.result.dialogs).toHaveLength(0);
+      const afterNativeClick = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.click",
+        params: { target: { kind: "selector", selector: "#post-confirm" } },
+      })) as { ok: boolean };
+      expect(afterNativeClick.ok).toBe(true);
 
       // 3. Tier-1 CAPTCHA wall via broker `page.navigate` RPC returns typed `needs_owner_action` + receipt!
       const wallNav = (await client.call("rpc", {
@@ -1503,26 +1658,75 @@ describe.runIf(CHROME_BINARY !== null)(
         args: { session_id: opened2.sessionId! },
       });
 
-      // 1b. Default durable profile preserves login cookies across restarts AND shares
-      //     a single Chrome cell across concurrent opens on the same default profile!
-      const def1 = (await proxyClient.call("open", {
-        serviceUrl: targetSrv.origin,
-        repl: true,
-      })) as { sessionId?: string };
+      // 1b. Default durable profile preserves login cookies across restarts, deduplicates
+      //     SIMULTANEOUS first opens onto one Chrome cell without SingletonLock races,
+      //     enforces per-session tab isolation, and refuses incompatible runtime modes!
+      const [def1, def2] = (await Promise.all([
+        proxyClient.call("open", {
+          serviceUrl: `${targetSrv.origin}/session-a`,
+          repl: true,
+        }),
+        proxyClient.call("open", {
+          serviceUrl: `${targetSrv.origin}/session-b`,
+          repl: true,
+        }),
+      ])) as [{ sessionId?: string }, { sessionId?: string }];
       expect(def1.sessionId).toBeTruthy();
+      expect(def2.sessionId).toBeTruthy();
+
+      // Verify per-session tab isolation: each session sees ONLY its own tab and
+      // cannot inspect or close the sibling session's tab.
+      const pages1 = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: def1.sessionId!,
+        method: "browser.pages",
+        params: {},
+      })) as { ok: boolean; result: Array<{ pageId: string; url: string }> };
+      const pages2 = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: def2.sessionId!,
+        method: "browser.pages",
+        params: {},
+      })) as { ok: boolean; result: Array<{ pageId: string; url: string }> };
+      expect(pages1.result).toHaveLength(1);
+      expect(pages2.result).toHaveLength(1);
+      expect(pages1.result[0]!.url).toContain("/session-a");
+      expect(pages2.result[0]!.url).toContain("/session-b");
+      expect(pages1.result[0]!.pageId).not.toBe(pages2.result[0]!.pageId);
+
+      // Cross-session page mutation/inspection is rejected.
+      const crossRead = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: def1.sessionId!,
+        method: "page.evaluate",
+        params: { expression: "location.pathname", pageId: pages2.result[0]!.pageId },
+      })) as { ok: boolean };
+      expect(crossRead.ok).toBe(false);
+
+      // Incompatible background/headed mode or proxy on an active shared profile cell is refused.
+      await expect(
+        proxyClient.call("open", {
+          serviceUrl: targetSrv.origin,
+          repl: true,
+          background: false,
+        }),
+      ).rejects.toMatchObject({ code: "incompatible_runtime" });
+      await expect(
+        proxyClient.call("open", {
+          serviceUrl: targetSrv.origin,
+          repl: true,
+          proxy: "http://127.0.0.1:9",
+        }),
+      ).rejects.toMatchObject({ code: "incompatible_runtime" });
+
+      // Cookie set in session A is immediately visible in session B (same profile cell)
+      // and persists on disk across full Chrome shutdown!
       await proxyClient.call("rpc", {
         rpcVersion: 1,
         sessionId: def1.sessionId!,
         method: "page.evaluate",
         params: { expression: 'document.cookie = "squire_login=persisted_token; path=/; max-age=3600"' },
       });
-
-      // Second concurrent open on default durable profile reuses the same Chrome cell.
-      const def2 = (await proxyClient.call("open", {
-        serviceUrl: targetSrv.origin,
-        repl: true,
-      })) as { sessionId?: string };
-      expect(def2.sessionId).toBeTruthy();
       const sharedCookie = (await proxyClient.call("rpc", {
         rpcVersion: 1,
         sessionId: def2.sessionId!,
@@ -1727,19 +1931,28 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(data[last4Off + 1]).toBe(0xff);
       expect(data[last4Off + 2]).toBe(0xff);
 
-      // Fail-closed: if mask discovery fails while cardMask is active, screenshot MUST be withheld!
+      // Fail-closed (docs/observation-model.md):
+      // 1. If box-model lookup fails on a rendered protected card node, screenshot MUST be withheld!
       const origSend = sw.client.send.bind(sw.client);
+      let failMode: "box" | "doc" = "box";
       vi.spyOn(sw.client, "send").mockImplementation(((
         method: string,
         params?: Record<string, unknown>,
         opts?: { sessionId?: string; timeoutMs?: number; signal?: AbortSignal },
       ) => {
-        if (method === "DOM.getDocument") {
+        if (failMode === "box" && (method === "DOM.getBoxModel" || method === "DOM.getContentQuads")) {
+          return Promise.reject(new Error("Synthetic DOM.getBoxModel failure"));
+        }
+        if (failMode === "doc" && method === "DOM.getDocument") {
           return Promise.reject(new Error("Synthetic DOM.getDocument mask probe failure"));
         }
         return origSend(method, params, opts);
       }) as typeof sw.client.send);
 
+      await expect(sw.screenshot(p1.handle)).rejects.toThrow(/card_mask_verification_failed/);
+
+      // 2. If pierced-DOM discovery fails while cardMask is active, screenshot MUST also be withheld!
+      failMode = "doc";
       await expect(sw.screenshot(p1.handle)).rejects.toThrow(/card_mask_verification_failed/);
     });
   },

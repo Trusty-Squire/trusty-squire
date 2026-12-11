@@ -51,6 +51,12 @@ export {
   type SquirewrightFileChooserRecord,
   type SquirewrightDownloadRecord,
 } from "./squirewright/driver.js";
+export { SquirewrightSessionView } from "./squirewright/session-view.js";
+export {
+  createSquirewrightLiveShareProvider,
+  type SquirewrightShareTunnel,
+  type SquirewrightShareTunnelFactory,
+} from "./squirewright/live-share.js";
 export {
   detectTier1CaptchaWidgets,
   attemptTier1LocalCaptcha,

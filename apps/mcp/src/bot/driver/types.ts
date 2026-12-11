@@ -208,4 +208,17 @@ export interface ReplDriverBackend extends BrowserDriver {
         frameUrl: string;
       }
   >;
+  listPendingDialogs?(page: PageHandle): Promise<
+    Array<{
+      id: string;
+      type: string;
+      message: string;
+      defaultPrompt?: string;
+    }>
+  >;
+  answerPendingDialog?(
+    page: PageHandle,
+    action: "accept" | "dismiss",
+    options?: { dialogId?: string; promptText?: string },
+  ): Promise<{ dialogId: string; action: "accept" | "dismiss" }>;
 }

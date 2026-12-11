@@ -377,6 +377,50 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return this.dialogHistory.filter((d) => d.pageId === pageId);
   }
 
+  async listPendingDialogs(
+    handle: PageHandle,
+  ): Promise<Array<{ id: string; type: string; message: string; defaultPrompt?: string }>> {
+    const page = this.resolvePageHandle(handle);
+    return this.pendingDialogs(page.pageId).map((d) => ({
+      id: d.id,
+      type: d.type,
+      message: d.message,
+      ...(d.defaultPrompt !== undefined ? { defaultPrompt: d.defaultPrompt } : {}),
+    }));
+  }
+
+  async answerPendingDialog(
+    handle: PageHandle,
+    action: "accept" | "dismiss",
+    options?: { dialogId?: string; promptText?: string },
+  ): Promise<{ dialogId: string; action: "accept" | "dismiss" }> {
+    const page = this.resolvePageHandle(handle);
+    const pending = this.pendingDialogs(page.pageId);
+    const target =
+      options?.dialogId !== undefined
+        ? pending.find((d) => d.id === options.dialogId)
+        : pending[0];
+    if (target === undefined) {
+      throw new Error("stale_native_dialog");
+    }
+    await this.answerDialog(target.id, action, options?.promptText);
+    return { dialogId: target.id, action };
+  }
+
+  /** Internal helper for session-scoped views and raw-CDP live share. */
+  getPageCdpSessionId(handle: PageHandle): string {
+    return this.resolvePageHandle(handle).cdpSessionId;
+  }
+
+  /** Internal helper for session-scoped tab ownership & popup enrollment. */
+  getPageOwnershipInfo(
+    pageId: OpaquePageId,
+  ): { targetId: string; openerTargetId: string | null } | null {
+    const page = this.pages.get(pageId);
+    if (page === undefined || page.closed) return null;
+    return { targetId: page.targetId, openerTargetId: page.openerTargetId };
+  }
+
   getFileChooserEvents(pageId?: OpaquePageId): SquirewrightFileChooserRecord[] {
     if (pageId === undefined) return [...this.fileChooserHistory];
     return this.fileChooserHistory.filter((f) => f.pageId === pageId);
@@ -691,6 +735,23 @@ export class SquirewrightDriver implements ReplDriverBackend {
         };
         this.dialogHistory.push(record);
         this.pendingDialogsById.set(id, { record, page });
+        page.dialogRevision += 1;
+        for (const wake of [...page.dialogWaiters]) wake();
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.javascriptDialogClosed", (params, sessionId) => {
+        if (sessionId === undefined) return;
+        const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+        if (page === undefined) return;
+        const accepted = params.result === true;
+        for (const [id, entry] of [...this.pendingDialogsById]) {
+          if (entry.page.pageId === page.pageId) {
+            this.pendingDialogsById.delete(id);
+            entry.record.status = accepted ? "accepted" : "dismissed";
+          }
+        }
         page.dialogRevision += 1;
         for (const wake of [...page.dialogWaiters]) wake();
       }),
@@ -1741,7 +1802,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
           { sessionId, timeoutMs: 3_000 },
         );
 
-        const guaranteedMaskNodes = new Set<number>();
+        const guaranteedMaskNodes = new Map<
+          number,
+          { cdpFrameId: string; isElement: boolean }
+        >();
         const inspectValueCandidates: Array<{ backendNodeId: number; cdpFrameId: string }> = [];
 
         const walk = (node: PiercedMaskNode, currentFrameId: string): void => {
@@ -1758,7 +1822,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
             // released PAN (>=8 digit prefix) or CVV — never blank or
             // merchant-last4 autocomplete-hinted fields.
             if (sealed || textMatchesNeedle(attrVal)) {
-              guaranteedMaskNodes.add(node.backendNodeId);
+              guaranteedMaskNodes.set(node.backendNodeId, {
+                cdpFrameId: currentFrameId,
+                isElement: true,
+              });
             } else if (
               tag === "input" ||
               tag === "textarea" ||
@@ -1773,7 +1840,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
           } else if (node.nodeType === 3 && typeof node.nodeValue === "string") {
             // Rendered text node holding PAN/CVV digits (outside inputs, including shadow roots).
             if (textMatchesNeedle(node.nodeValue)) {
-              guaranteedMaskNodes.add(node.backendNodeId);
+              guaranteedMaskNodes.set(node.backendNodeId, {
+                cdpFrameId: currentFrameId,
+                isElement: false,
+              });
             }
           }
 
@@ -1803,22 +1873,63 @@ export class SquirewrightDriver implements ReplDriverBackend {
             { timeoutMs: 2_000, worldName: "squirewright-card-mask" },
           );
           if (textMatchesNeedle(val)) {
-            guaranteedMaskNodes.add(candidate.backendNodeId);
+            guaranteedMaskNodes.set(candidate.backendNodeId, {
+              cdpFrameId: candidate.cdpFrameId,
+              isElement: true,
+            });
           }
         }
 
         // Measure viewport box of every matched node (works for closed shadow roots & OOPIFs).
-        for (const backendNodeId of guaranteedMaskNodes) {
+        // Per docs/observation-model.md §4.5: NEVER assume a failed box lookup
+        // paints nothing. Only skip if we positively prove the node is disconnected
+        // or genuinely unrendered; otherwise fail closed and withhold the PNG.
+        for (const [backendNodeId, meta] of guaranteedMaskNodes) {
           let box: { x: number; y: number; width: number; height: number } | null = null;
+          let boxError: unknown = null;
           try {
             box = await getElementViewportBox(this.client, sessionId, backendNodeId, {
               timeoutMs: 2_000,
             });
-          } catch {
-            // Detached or display:none node has no painted pixels.
-            box = null;
+          } catch (err) {
+            boxError = err;
           }
-          if (box !== null && box.width > 0 && box.height > 0) {
+          if (box === null) {
+            // Positively verify whether the node is genuinely unrendered; if
+            // rendered OR if verification itself fails, fail closed!
+            const provenUnrendered = await callFunctionOnBackendNodeIsolated<boolean>(
+              this.client,
+              sessionId,
+              meta.cdpFrameId,
+              backendNodeId,
+              `function() {
+                if (!this || !this.isConnected) return true;
+                const el = this.nodeType === 1 ? this : this.parentElement;
+                if (!el) return true;
+                let cur = el;
+                while (cur && cur.nodeType === 1) {
+                  const s = getComputedStyle(cur);
+                  if (s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse") {
+                    return true;
+                  }
+                  const root = cur.getRootNode ? cur.getRootNode() : null;
+                  cur = cur.parentElement || (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot ? root.host : null);
+                }
+                const r = el.getBoundingClientRect();
+                return r.width <= 0 || r.height <= 0;
+              }`,
+              [],
+              { timeoutMs: 2_000, worldName: "squirewright-card-mask-verify" },
+            );
+            if (provenUnrendered !== true) {
+              const detail = boxError instanceof Error ? boxError.message : String(boxError);
+              throw new Error(
+                `protected card node ${backendNodeId} geometry could not be verified: ${detail}`,
+              );
+            }
+            continue;
+          }
+          if (box.width > 0 && box.height > 0) {
             rects.push({
               x: (box.x + offsetX) * dpr,
               y: (box.y + offsetY) * dpr,

@@ -243,6 +243,15 @@ const observeSchema = z
   })
   .strict();
 const framesSchema = z.object({ ...pageScopedBase }).strict();
+const dialogsSchema = z.object({ ...pageScopedBase }).strict();
+const answerDialogSchema = z
+  .object({
+    ...pageScopedBase,
+    action: z.enum(["accept", "dismiss"]),
+    dialogId: z.string().min(1).optional(),
+    promptText: z.string().optional(),
+  })
+  .strict();
 const evaluateSchema = z.object({ ...pageScopedBase, expression: z.string().min(1) }).strict();
 const frameRefSchema = z
   .object({
@@ -2087,6 +2096,55 @@ export class ReplBrokerBridge {
               ? this.liveShare.isShareLive()
               : this.shareActive;
           result = { active: live };
+          break;
+        }
+
+        case "page.dialogs": {
+          const parsed = dialogsSchema.parse(rawParams);
+          result = await this.authority.executeFencedRpc(
+            this.principal,
+            this.sessionId,
+            async (signal) => {
+              this.assertNotFenced(signal);
+              const { handle } = await this.resolveAndBindPage(parsed);
+              receiptContextId = handle.contextId;
+              receiptPageId = handle.pageId;
+              receiptDocGen = handle.docGen;
+              const dialogs =
+                typeof this.driver.listPendingDialogs === "function"
+                  ? await this.driver.listPendingDialogs(handle)
+                  : [];
+              return { dialogs: this.authority.ceremonyGate.scrubValue(dialogs) };
+            },
+            { serialize: false, signal: callSignal },
+          );
+          break;
+        }
+
+        case "page.answerDialog": {
+          const parsed = answerDialogSchema.parse(rawParams);
+          result = await this.authority.executeFencedRpc(
+            this.principal,
+            this.sessionId,
+            async (signal) => {
+              this.assertNotFenced(signal);
+              const { handle } = await this.resolveAndBindPage(parsed);
+              receiptContextId = handle.contextId;
+              receiptPageId = handle.pageId;
+              receiptDocGen = handle.docGen;
+              if (typeof this.driver.answerPendingDialog !== "function") {
+                throw new BrokerRefusal(
+                  "native_dialog_unsupported",
+                  "Driver does not support answering native dialogs",
+                );
+              }
+              return await this.driver.answerPendingDialog(handle, parsed.action, {
+                ...(parsed.dialogId !== undefined ? { dialogId: parsed.dialogId } : {}),
+                ...(parsed.promptText !== undefined ? { promptText: parsed.promptText } : {}),
+              });
+            },
+            { serialize: true, signal: callSignal },
+          );
           break;
         }
 

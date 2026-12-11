@@ -104,6 +104,8 @@ export type BrokerRpcMethod =
   | "page.share"
   | "page.stopShare"
   | "page.shareStatus"
+  | "page.dialogs"
+  | "page.answerDialog"
   | "vault.list"
   | "vault.cards"
   | "vault.login"
