@@ -1524,6 +1524,24 @@ export class ReplBrokerBridge {
                   updated.origin,
                 );
                 receiptDocGen = updated.handle.docGen;
+                if (typeof this.driver.attemptLocalCaptcha === "function") {
+                  const captcha = await this.driver.attemptLocalCaptcha(updated.handle);
+                  if (captcha.status === "needs_owner_action") {
+                    return {
+                      __needsOwnerAction: true as const,
+                      status: "needs_owner_action" as const,
+                      reason: captcha.reason,
+                      kind: captcha.kind,
+                      attempts: captcha.attempts,
+                      frameUrl: captcha.frameUrl,
+                      contextId: updated.handle.contextId,
+                      pageId: updated.handle.pageId,
+                      docGen: updated.handle.docGen,
+                      url: updated.url,
+                      origin: updated.origin,
+                    };
+                  }
+                }
                 return {
                   contextId: updated.handle.contextId,
                   pageId: updated.handle.pageId,
@@ -1537,6 +1555,43 @@ export class ReplBrokerBridge {
             },
             { serialize: true, signal: callSignal },
           );
+          if (
+            result !== null &&
+            typeof result === "object" &&
+            (result as { __needsOwnerAction?: boolean }).__needsOwnerAction === true
+          ) {
+            const ownerAction = result as {
+              status: "needs_owner_action";
+              reason: string;
+              kind: string;
+              attempts: number;
+              frameUrl: string;
+              contextId: string;
+              pageId: string;
+              docGen: number;
+              url: string;
+              origin: string;
+            };
+            const receipt = recordReceipt("needs_owner_action", {
+              code: "needs_owner_action",
+              reason: ownerAction.reason,
+              message: ownerAction.reason,
+            });
+            const payload = this.authority.ceremonyGate.scrubValue({
+              status: "needs_owner_action" as const,
+              reason: ownerAction.reason,
+              kind: ownerAction.kind,
+              attempts: ownerAction.attempts,
+              frameUrl: ownerAction.frameUrl,
+              contextId: ownerAction.contextId,
+              pageId: ownerAction.pageId,
+              docGen: ownerAction.docGen,
+              url: ownerAction.url,
+              origin: ownerAction.origin,
+              receiptId: receipt.callId,
+            });
+            return { ok: true, result: payload, receipt };
+          }
           break;
         }
 

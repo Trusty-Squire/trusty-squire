@@ -197,4 +197,15 @@ export interface ReplDriverBackend extends BrowserDriver {
     target: OpaqueDriverTarget,
     meta: { approvalId: string; submitIntentId: string },
   ): Promise<unknown>;
+  attemptLocalCaptcha?(page: PageHandle): Promise<
+    | { status: "none" }
+    | { status: "solved"; kind: string; attempts: number; frameUrl: string }
+    | {
+        status: "needs_owner_action";
+        kind: string;
+        reason: "captcha_challenge_wall" | "captcha_unsolved";
+        attempts: number;
+        frameUrl: string;
+      }
+  >;
 }

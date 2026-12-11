@@ -3,11 +3,13 @@
 // Zero Patchright/Playwright imports.
 // Local launches always use `--remote-debugging-pipe` (stdio FDs 3/4, zero
 // localhost TCP port), clean launch flags without `--enable-automation`,
-// exit-IP-coherent timezone + locale alignment, sticky profile proxies, and
-// full CSS/font/image loading enabled by default.
+// exit-IP-coherent timezone + locale alignment (automatically probed through
+// the effective proxy when proxied), sticky profile proxies preserving proxy
+// authentication, and full CSS/font/image loading enabled by default.
 
 import { spawn, type ChildProcess } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { Readable, Writable } from "node:stream";
@@ -17,6 +19,7 @@ import {
   buildBackgroundBrowserLaunchArgs,
   buildBackgroundBrowserSpawnOptions,
   buildEgressGeoEnvironment,
+  parseEgressGeoWithLocale,
   parseProxyUrl,
   resolvePlaywrightChromiumExecutable,
   type EgressGeo,
@@ -31,6 +34,7 @@ import {
 
 const DEFAULT_WINDOW_SIZE = { width: 1280, height: 1024 };
 const STICKY_PROXY_FILENAME = "squirewright-sticky-proxy.json";
+const DEFAULT_EGRESS_GEO_PROBE_URL = "http://ipinfo.io/json";
 
 const SYSTEM_CHROME_CANDIDATES: Readonly<Record<string, readonly string[]>> = {
   linux: [
@@ -71,15 +75,15 @@ export function resolveSquirewrightChromeBinary(
 
 export interface StickyProfileProxyRecord {
   server: string;
+  username?: string;
+  password?: string;
   pinnedAt: string;
-  timezoneId?: string;
-  locale?: string;
 }
 
 /**
- * Resolve or persist a sticky proxy per durable profile directory so a durable
- * profile never silently rotates proxies across sessions unless explicitly
- * overridden.
+ * Resolve or persist a sticky proxy (including proxy authentication when
+ * present) per durable profile directory so reopening a durable profile keeps
+ * both the proxy endpoint and its credentials coherent.
  */
 export function resolveStickyProxyForProfile(
   profileDir: string,
@@ -96,9 +100,11 @@ export function resolveStickyProxyForProfile(
       mkdirSync(profileDir, { recursive: true });
       const record: StickyProfileProxyRecord = {
         server: parsedExplicit.server,
+        ...(parsedExplicit.username !== undefined ? { username: parsedExplicit.username } : {}),
+        ...(parsedExplicit.password !== undefined ? { password: parsedExplicit.password } : {}),
         pinnedAt: new Date().toISOString(),
       };
-      writeFileSync(markerPath, JSON.stringify(record, null, 2), "utf8");
+      writeFileSync(markerPath, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 });
     } catch {
       // Best-effort persistence for durable profiles.
     }
@@ -109,13 +115,119 @@ export function resolveStickyProxyForProfile(
     try {
       const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as Partial<StickyProfileProxyRecord>;
       if (typeof parsed.server === "string" && parsed.server.length > 0) {
-        return parseProxyUrl(parsed.server);
+        const base = parseProxyUrl(parsed.server);
+        return {
+          ...base,
+          ...(typeof parsed.username === "string" ? { username: parsed.username } : {}),
+          ...(typeof parsed.password === "string" ? { password: parsed.password } : {}),
+        };
       }
     } catch {
       // Malformed sticky proxy file falls back to direct egress.
     }
   }
   return null;
+}
+
+/**
+ * Probe exit-IP timezone + locale through the effective HTTP proxy (forwarding
+ * `Proxy-Authorization` when proxy credentials exist). Returns `null` on probe
+ * failure or non-HTTP proxy schemes without throwing.
+ */
+export async function probeSquirewrightEgressGeo(
+  proxy: ProxySettings | null,
+  options: { probeUrl?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<EgressGeoWithLocale | null> {
+  if (proxy === null) return null;
+  const probeUrl = options.probeUrl ?? DEFAULT_EGRESS_GEO_PROBE_URL;
+  const timeoutMs = options.timeoutMs ?? 4_000;
+
+  let proxyUrl: URL;
+  try {
+    proxyUrl = new URL(proxy.server);
+  } catch {
+    return null;
+  }
+  if (proxyUrl.protocol !== "http:") {
+    return null;
+  }
+
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(probeUrl);
+  } catch {
+    return null;
+  }
+
+  const headers: Record<string, string> = {
+    Host: targetUrl.host,
+    Accept: "application/json",
+    "User-Agent": "trusty-squire/geo-probe",
+  };
+  if (proxy.username !== undefined) {
+    const token = Buffer.from(`${proxy.username}:${proxy.password ?? ""}`, "utf8").toString(
+      "base64",
+    );
+    headers["Proxy-Authorization"] = `Basic ${token}`;
+  }
+
+  return await new Promise<EgressGeoWithLocale | null>((resolve) => {
+    if (options.signal?.aborted) {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    const done = (geo: EgressGeoWithLocale | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(geo);
+    };
+
+    const req = httpRequest(
+      {
+        host: proxyUrl.hostname,
+        port: Number(proxyUrl.port) || 80,
+        method: "GET",
+        path: targetUrl.toString(),
+        headers,
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          done(null);
+          return;
+        }
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          body += chunk;
+          if (body.length > 64 * 1024) {
+            req.destroy();
+            done(null);
+          }
+        });
+        res.on("end", () => {
+          done(parseEgressGeoWithLocale(body));
+        });
+        res.on("error", () => done(null));
+      },
+    );
+
+    const onAbort = (): void => {
+      req.destroy();
+      done(null);
+    };
+    const timer = setTimeout(() => {
+      req.destroy();
+      done(null);
+    }, timeoutMs);
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", () => done(null));
+    req.end();
+  });
 }
 
 export interface SquirewrightLaunchArgOptions {
@@ -198,6 +310,11 @@ export interface SquirewrightLaunchOptions {
   windowSize?: { width: number; height: number };
   locale?: string;
   egressGeo?: EgressGeoWithLocale | EgressGeo | null;
+  /** Optional custom geo prober (defaults to `probeSquirewrightEgressGeo` when proxied). */
+  probeEgressGeo?: (
+    proxy: ProxySettings,
+    signal?: AbortSignal,
+  ) => Promise<EgressGeoWithLocale | EgressGeo | null>;
   proxy?: ProxySettings | string | null;
   extraArgs?: readonly string[];
   env?: NodeJS.ProcessEnv;
@@ -211,6 +328,7 @@ export interface LaunchedSquirewrightChrome {
   profileDir: string | null;
   locale: string;
   timezoneId: string;
+  egressGeo: EgressGeoWithLocale | EgressGeo | null;
   proxy: ProxySettings | null;
   transportKind: "pipe" | "websocket";
   close(): Promise<void>;
@@ -239,7 +357,18 @@ export async function launchSquirewrightChrome(
       : (options.proxy ?? null)
     : resolveStickyProxyForProfile(profileDir, options.proxy);
 
-  const geoEnv = buildEgressGeoEnvironment(options.egressGeo, options.env ?? process.env);
+  // When a proxy is active and no explicit egressGeo was supplied, probe exit
+  // IP geo through the effective proxy so TZ + --lang align automatically.
+  let effectiveGeo: EgressGeoWithLocale | EgressGeo | null = options.egressGeo ?? null;
+  if (effectiveGeo === null && proxy !== null) {
+    const prober =
+      options.probeEgressGeo ??
+      ((p: ProxySettings, sig?: AbortSignal) =>
+        probeSquirewrightEgressGeo(p, { ...(sig !== undefined ? { signal: sig } : {}) }));
+    effectiveGeo = await prober(proxy, options.signal).catch(() => null);
+  }
+
+  const geoEnv = buildEgressGeoEnvironment(effectiveGeo, options.env ?? process.env);
   const locale = options.locale ?? geoEnv.locale;
   const args = buildSquirewrightLaunchArgs({
     profileDir,
@@ -247,7 +376,7 @@ export async function launchSquirewrightChrome(
     ...(options.background !== undefined ? { background: options.background } : {}),
     ...(options.windowSize !== undefined ? { windowSize: options.windowSize } : {}),
     locale,
-    ...(options.egressGeo !== undefined ? { egressGeo: options.egressGeo } : {}),
+    egressGeo: effectiveGeo,
     proxy,
     ...(options.extraArgs !== undefined ? { extraArgs: options.extraArgs } : {}),
   });
@@ -339,6 +468,7 @@ export async function launchSquirewrightChrome(
     profileDir,
     locale,
     timezoneId: geoEnv.timezoneId,
+    egressGeo: effectiveGeo,
     proxy,
     transportKind: "pipe",
     close,
@@ -383,6 +513,7 @@ export async function connectSquirewrightRemote(
     profileDir: null,
     locale: "en-US",
     timezoneId: "America/New_York",
+    egressGeo: null,
     proxy: null,
     transportKind: "websocket",
     close: async () => {

@@ -1,4 +1,4 @@
-import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
+import { constants, generateKeyPairSync, privateDecrypt, randomUUID } from "node:crypto";
 import { getDomain } from "tldts";
 import { brokerNotifier } from "./transport.js";
 import { withBrokerAdmission } from "./admission-context.js";
@@ -23,7 +23,10 @@ import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
 import type { CeremonyGate } from "./ceremony-gate.js";
 import { CeremonyJournal } from "./ceremony-journal.js";
 import { BrokerRefusal } from "./refusal.js";
-import { MAX_EPHEMERAL_IDLE_TTL_MS } from "./runtime.js";
+import {
+  DEFAULT_EPHEMERAL_IDLE_TTL_MS,
+  MAX_EPHEMERAL_IDLE_TTL_MS,
+} from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
 import {
@@ -41,6 +44,8 @@ import {
   SquirewrightDriver,
   type DriverBackendKind,
   type ReplDriverBackend,
+  type SquirewrightLaunchOptions,
+  type Tier1CaptchaOptions,
 } from "../driver/index.js";
 import {
   executeCardReleaseApproval,
@@ -111,6 +116,7 @@ const openSchema = z
     ephemeralIdleTtlMs: z.number().int().min(1).max(MAX_EPHEMERAL_IDLE_TTL_MS).optional(),
     background: z.boolean().optional(),
     initialObservation: z.literal("drive").optional(),
+    repl: z.boolean().optional(),
     ceremony: z.boolean().optional(),
     account: z
       .object({
@@ -939,7 +945,13 @@ export class OperatorBroker implements BrokerTransportPort {
       profilesRootDir?: string;
       /** Select REPL driver backend ("patchright" default, or "squirewright" raw CDP). */
       driverBackend?: DriverBackendKind;
-      /** Optional factory used when `driverBackend === "squirewright"` opens a session. */
+      /** Optional remote CDP endpoint for Squirewright (overrides `BOT_CDP_ENDPOINT`). */
+      cdpEndpoint?: string;
+      /** Optional egress geo prober override for proxied Squirewright launches. */
+      squirewrightProbeEgressGeo?: SquirewrightLaunchOptions["probeEgressGeo"];
+      /** Optional Tier-1 local CAPTCHA configuration for Squirewright sessions. */
+      squirewrightCaptchaOptions?: Tier1CaptchaOptions;
+      /** Optional factory used when `driverBackend === "squirewright"` opens a REPL session. */
       squirewrightDriverFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -947,6 +959,8 @@ export class OperatorBroker implements BrokerTransportPort {
         profileDir?: string;
         proxy?: string;
         background?: boolean;
+        ephemeral?: boolean;
+        cdpEndpoint?: string;
       }) => Promise<SquirewrightDriver>;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
@@ -1321,7 +1335,10 @@ export class OperatorBroker implements BrokerTransportPort {
       );
     }
     const selectedBackend = this.driverBackend;
-    if (selectedBackend === "squirewright" && input.ceremony !== true) {
+    // Select Squirewright ONLY for explicit REPL opens (`repl: true`). Legacy
+    // `operate_start` / `operate_drive` and ceremony opens ALWAYS stay on the
+    // legacy Patchright path until Phase 6 cutover.
+    if (selectedBackend === "squirewright" && input.repl === true && input.ceremony !== true) {
       return await this.openSquirewrightSession(principal, input, requestSignal);
     }
     const tool = findTool("operate_start", this.tools);
@@ -1657,8 +1674,24 @@ export class OperatorBroker implements BrokerTransportPort {
           )
         : undefined;
 
+    const effectiveCdpEndpoint =
+      this.config.cdpEndpoint ??
+      (process.env.BOT_CDP_ENDPOINT !== undefined && process.env.BOT_CDP_ENDPOINT.trim().length > 0
+        ? process.env.BOT_CDP_ENDPOINT.trim()
+        : undefined);
+
     let currentUrl = input.serviceUrl;
-    const targetId = "squirewright-cdp";
+    let targetId = effectiveCdpEndpoint !== undefined ? "squirewright-remote-cdp" : "squirewright-cdp";
+    let captchaOwnerAction:
+      | {
+          status: "needs_owner_action";
+          reason: "captcha_challenge_wall" | "captcha_unsolved";
+          kind: string;
+          attempts: number;
+          frameUrl: string;
+        }
+      | undefined;
+
     const sessionId = await this.authority.open(
       principal,
       async (id, signal) => {
@@ -1672,20 +1705,44 @@ export class OperatorBroker implements BrokerTransportPort {
                 ...(profileDir !== undefined ? { profileDir } : {}),
                 ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
                 ...(input.background !== undefined ? { background: input.background } : {}),
+                ...(input.ephemeral === true ? { ephemeral: true } : {}),
+                ...(effectiveCdpEndpoint !== undefined ? { cdpEndpoint: effectiveCdpEndpoint } : {}),
               })
-            : await SquirewrightDriver.launch({
-                background: input.background ?? true,
-                ...(profileDir !== undefined ? { profileDir } : {}),
-                ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-                signal,
-              });
+            : effectiveCdpEndpoint !== undefined
+              ? await SquirewrightDriver.connect({
+                  cdpEndpoint: effectiveCdpEndpoint,
+                  ...(this.config.squirewrightCaptchaOptions !== undefined
+                    ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                    : {}),
+                  signal,
+                })
+              : await SquirewrightDriver.launch({
+                  background: input.background ?? true,
+                  ...(profileDir !== undefined ? { profileDir } : {}),
+                  ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                  ...(this.config.squirewrightProbeEgressGeo !== undefined
+                    ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
+                    : {}),
+                  ...(this.config.squirewrightCaptchaOptions !== undefined
+                    ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                    : {}),
+                  signal,
+                });
+
+        targetId =
+          driver.transportKind === "websocket" ? "squirewright-remote-cdp" : "squirewright-cdp";
 
         try {
           const initialPage = await driver.currentPage();
           if (input.serviceUrl.length > 0 && initialPage.url !== input.serviceUrl) {
             await driver.navigate(input.serviceUrl, initialPage.handle);
           }
-          currentUrl = (await driver.currentPage()).url;
+          const landed = await driver.currentPage();
+          currentUrl = landed.url;
+          const captcha = await driver.attemptLocalCaptcha(landed.handle);
+          if (captcha.status === "needs_owner_action") {
+            captchaOwnerAction = captcha;
+          }
         } catch (err) {
           await driver.close().catch(() => undefined);
           throw err;
@@ -1707,12 +1764,66 @@ export class OperatorBroker implements BrokerTransportPort {
             api: pinnedApi,
           }) ?? defaultVault;
 
+        // Ephemeral session idle reaping (matching legacy BrowserCustody TTL + pin semantics).
+        const isEphemeral = input.ephemeral === true;
+        const idleTtlMs = input.ephemeralIdleTtlMs ?? DEFAULT_EPHEMERAL_IDLE_TTL_MS;
+        const activePins = new Set<string>();
+        let idleTimer: ReturnType<typeof setTimeout> | null = null;
+        let cleanedUp = false;
+
+        const clearIdleTimer = (): void => {
+          if (idleTimer !== null) {
+            clearTimeout(idleTimer);
+            idleTimer = null;
+          }
+        };
+
+        const cleanup = (): void => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          clearIdleTimer();
+          activePins.clear();
+          unbindGate();
+          defaultVault.cleanup();
+          void driver.close().catch(() => undefined);
+        };
+
+        const armIdleTimer = (): void => {
+          if (!isEphemeral || cleanedUp) return;
+          clearIdleTimer();
+          if (activePins.size > 0) return;
+          idleTimer = setTimeout(() => {
+            idleTimer = null;
+            if (cleanedUp || activePins.size > 0) return;
+            const entry = this.replBridges.get(id);
+            if (entry !== undefined) {
+              entry.bridge.close("ephemeral_idle_reaped");
+              this.replBridges.delete(id);
+            }
+            cleanup();
+            void this.authority.expireSession(id).catch(() => undefined);
+          }, idleTtlMs);
+          idleTimer.unref();
+        };
+
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,
           principal,
           driver,
           vault: vaultProvider,
+          onPinSession: (kind, pinId) => {
+            const key = `${kind}:${pinId ?? randomUUID()}`;
+            activePins.add(key);
+            clearIdleTimer();
+            return () => {
+              activePins.delete(key);
+              armIdleTimer();
+            };
+          },
+          onTouchSession: () => {
+            armIdleTimer();
+          },
           ...(input.ephemeralIdleTtlMs !== undefined
             ? { defaultEphemeralIdleTtlMs: input.ephemeralIdleTtlMs }
             : {}),
@@ -1721,15 +1832,6 @@ export class OperatorBroker implements BrokerTransportPort {
             ? { journal: this.authority.ceremonyJournal }
             : {}),
         });
-
-        let cleanedUp = false;
-        const cleanup = (): void => {
-          if (cleanedUp) return;
-          cleanedUp = true;
-          unbindGate();
-          defaultVault.cleanup();
-          void driver.close().catch(() => undefined);
-        };
 
         this.replBridges.set(id, {
           principal: { ...principal },
@@ -1753,11 +1855,18 @@ export class OperatorBroker implements BrokerTransportPort {
           cleanup,
         });
 
+        armIdleTimer();
+
         return {
           targetId,
           deliverCredentials: input.deliverCredentials === true,
-          invoke: async (name) =>
-            name === "operate_finish" ? { closed: true } : { ok: true, driver: "squirewright" },
+          invoke: async (name) => {
+            if (name === "operate_finish") return { closed: true };
+            throw new BrokerRefusal(
+              "unsupported_legacy_command",
+              `Legacy command "${name}" is not supported on a Squirewright REPL session; use REPL rpc methods`,
+            );
+          },
           close: async (reason) => {
             const bridgeEntry = this.replBridges.get(id);
             if (bridgeEntry !== undefined) {
@@ -1766,6 +1875,8 @@ export class OperatorBroker implements BrokerTransportPort {
             }
             if (!cleanedUp) {
               cleanedUp = true;
+              clearIdleTimer();
+              activePins.clear();
               unbindGate();
               defaultVault.cleanup();
               await driver.close().catch(() => undefined);
@@ -1786,6 +1897,24 @@ export class OperatorBroker implements BrokerTransportPort {
         session_id: sessionId,
         url: currentUrl,
         driver: "squirewright",
+        ...(captchaOwnerAction !== undefined
+          ? {
+              status: "needs_owner_action" as const,
+              needsOwnerAction: {
+                status: "needs_owner_action" as const,
+                reason: captchaOwnerAction.reason,
+                kind: captchaOwnerAction.kind,
+                attempts: captchaOwnerAction.attempts,
+                frameUrl: captchaOwnerAction.frameUrl,
+              },
+              needs_user: {
+                wall: captchaOwnerAction.reason,
+                reason: captchaOwnerAction.reason,
+                kind: captchaOwnerAction.kind,
+                frame_url: captchaOwnerAction.frameUrl,
+              },
+            }
+          : {}),
         broker: { targetId, pid: process.pid },
       } as unknown as OpenResult["observation"],
     };

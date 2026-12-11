@@ -1,28 +1,39 @@
 // Milestone 3 (Phase 3) exit gate:
-// 1. Head-to-head benign fixture parity suite running identical fixtures against
-//    BOTH `OpaqueBrowserDriverAdapter` (Patchright) and `SquirewrightDriver`
-//    (raw CDP via `--remote-debugging-pipe`), asserting exact recipient identity
-//    and side-effect counts across all 8 required lifecycle & safety fixtures.
-// 2. Real-Chrome Foil stealth & Squirewright capability proofs:
+// 1. Flake-free head-to-head benign fixture parity suite running identical
+//    fixtures against BOTH `OpaqueBrowserDriverAdapter` (Patchright) and
+//    `SquirewrightDriver` (raw CDP via `--remote-debugging-pipe`), asserting
+//    exact recipient identity, terminal rejection (no timer-win loopholes),
+//    and side-effect counts across all 8 lifecycle & safety fixtures.
+// 2. Real-Chrome Foil stealth, security, and broker integration proofs:
 //    - `Runtime.enable` serialization trap pass
-//    - Closed shadow root + cross-origin OOPIF interaction
+//    - Sealed-input recipient binding: focus redirection & mid-typing frame swap
+//    - Fail-closed hit-test (missing node / CDP error -> 0 clicks)
+//    - Stalled navigation AbortSignal cancellation & recovery
+//    - Closed shadow root + cross-origin OOPIF interaction + contenteditable fill
+//    - Isolated-world enforcement on all internal action helpers
 //    - Strict-CSP + EUC-JP non-UTF-8 charset + Web Worker descriptor integrity
-//    - Fast `observe({ mode: "ax" })` vs `mode: "full"` + OperatorBroker wiring
-//    - Tier-1 local CAPTCHA checkbox solve + `needs_owner_action` escalation
-//    - Masked PNG screenshot after card release
+//    - Fast `observe({ mode: "ax" })` CSS-hidden/offscreen pruning vs `mode: "full"`
+//    - OperatorBroker REPL-only Squirewright routing + legacy `operate_*` preservation
+//      + ephemeral session idle reaping + Tier-1 CAPTCHA `needs_owner_action`
+//    - Broker remote CDP attach (`cdpEndpoint`) + proxied geo alignment +
+//      authenticated sticky proxy persistence across durable profile reopen
+//    - Pierced-DOM masked PNG screenshots (including closed shadow roots) &
+//      fail-closed withholding when mask discovery fails
 
-import { createServer, type RequestListener, type Server } from "node:http";
-import type { AddressInfo } from "node:net";
+import { spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, request as httpRequest, type RequestListener, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { chromium as patchrightChromium, type Browser as PatchrightBrowser } from "patchright";
 import type { BrowserContext as PlaywrightBrowserContext, Page as PlaywrightPage } from "playwright";
 import sharp from "sharp";
 import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { z, type Tool } from "../../../tools/index.js";
 import { BrowserController } from "../../browser.js";
 import { OperatorBroker } from "../../broker/operator.js";
-import { listenBroker, BrokerClient } from "../../broker/transport.js";
+import { BrokerClient, listenBroker } from "../../broker/transport.js";
 import {
   attemptTier1LocalCaptcha,
   createOpaqueBrowserDriver,
@@ -31,6 +42,7 @@ import {
   type ReplDriverBackend,
 } from "../../driver/index.js";
 import { withOperatorRequestContext } from "../../request-cancellation.js";
+import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
 
 const CHROME_BINARY = resolveSquirewrightChromeBinary();
 const PARENT_HOST = "parent.squire.test";
@@ -54,7 +66,11 @@ async function startServer(handler: RequestListener): Promise<LocalServer> {
     server,
     port: addr.port,
     origin: `http://127.0.0.1:${addr.port}`,
-    close: () => new Promise<void>((resolve) => server.close(() => resolve())),
+    close: () =>
+      new Promise<void>((resolve) => {
+        server.closeAllConnections?.();
+        server.close(() => resolve());
+      }),
   };
 }
 
@@ -96,14 +112,33 @@ describe.runIf(CHROME_BINARY !== null)(
       await sharedPatchright?.close().catch(() => undefined);
     });
 
-    async function createHarness(kind: "patchright" | "squirewright"): Promise<DriverHarness> {
+    async function createHarness(
+      kind: "patchright" | "squirewright",
+      opts: { actionTimeoutMs?: number; navigationTimeoutMs?: number; humanize?: boolean } = {},
+    ): Promise<DriverHarness> {
+      const actionTimeoutMs = opts.actionTimeoutMs ?? 4_000;
+      const navigationTimeoutMs = opts.navigationTimeoutMs ?? 8_000;
+      const humanize = opts.humanize ?? false;
+
       if (kind === "patchright") {
         const ctx = await sharedPatchright!.newContext({
           viewport: { width: 1024, height: 768 },
           acceptDownloads: true,
         });
         const page = await ctx.newPage();
-        const controller = new BrowserController({ humanize: false });
+        page.setDefaultTimeout(actionTimeoutMs);
+        page.setDefaultNavigationTimeout(navigationTimeoutMs);
+
+        // Bound `page.goto` timeout in the parity harness so stalled-route
+        // deadline tests reject deterministically at `navigationTimeoutMs`.
+        const rawGoto = page.goto.bind(page);
+        page.goto = ((url: string, gotoOpts?: Parameters<typeof rawGoto>[1]) =>
+          rawGoto(url, {
+            ...gotoOpts,
+            timeout: Math.min(gotoOpts?.timeout ?? navigationTimeoutMs, navigationTimeoutMs),
+          })) as typeof page.goto;
+
+        const controller = new BrowserController({ humanize });
         (controller as unknown as { processOwner: { context: unknown } }).processOwner.context =
           ctx as unknown as PlaywrightBrowserContext;
         controller.page = page as unknown as PlaywrightPage;
@@ -134,7 +169,9 @@ describe.runIf(CHROME_BINARY !== null)(
       const sw = await SquirewrightDriver.launch({
         executablePath: CHROME_BINARY!,
         headless: true,
-        humanize: false,
+        humanize,
+        actionTimeoutMs,
+        navigationTimeoutMs,
         windowSize: { width: 1024, height: 768 },
         extraArgs: [
           "--site-per-process",
@@ -154,7 +191,7 @@ describe.runIf(CHROME_BINARY !== null)(
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Part A: Head-to-head benign fixture parity (Patchright vs Squirewright)
+    // Part A: Flake-free head-to-head benign fixture parity
     // ─────────────────────────────────────────────────────────────────────────
 
     describe.each(["patchright", "squirewright"] as const)(
@@ -227,7 +264,6 @@ describe.runIf(CHROME_BINARY !== null)(
           await h.driver.navigate(host.origin, p0.handle);
           const p1 = await h.driver.currentPage();
 
-          // Wait for child frame A to commit its real origin.
           let pinned = null;
           for (let i = 0; i < 40; i++) {
             const frames = await h.driver.listFrames(p1.handle);
@@ -238,7 +274,6 @@ describe.runIf(CHROME_BINARY !== null)(
           expect(pinned).not.toBeNull();
           expect(pinned!.frameOrigin).toBe(childA.origin);
 
-          // Swap iframe to replacement origin before typing into the pinned frame.
           await h.driver.evaluate(p1.handle, 'document.getElementById("swap-btn").click()');
           for (let i = 0; i < 40; i++) {
             const liveFrames = await h.driver.listFrames(p1.handle);
@@ -270,7 +305,7 @@ describe.runIf(CHROME_BINARY !== null)(
           expect(origPosts).toEqual([]);
         });
 
-        it("2. overlay modal blocks occluded target click (0 side effects) until dismissed", async () => {
+        it("2. overlay modal blocks occluded target click (terminal rejection, 0 clicks on both) until dismissed", async () => {
           const srv = await startServer((_req, res) => {
             res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
               <html><head><style>
@@ -293,31 +328,35 @@ describe.runIf(CHROME_BINARY !== null)(
           });
           cleanups.push(() => srv.close());
 
-          const h = await createHarness(backendKind);
+          // Bounded actionTimeoutMs ensures Patchright terminally rejects without
+          // any racing timer leaving a first click pending across overlay removal.
+          const h = await createHarness(backendKind, { actionTimeoutMs: 1_200 });
           const p0 = await h.driver.currentPage();
           await h.driver.navigate(srv.origin, p0.handle);
           const p1 = await h.driver.currentPage();
 
-          // Attempting to click occluded button must fail closed with zero clicks on #target.
-          const clickPromise = h.driver.click(
-            { kind: "selector", selector: "#target", method: "click" },
-            p1.handle,
-          );
-          const outcome = await Promise.race([
-            clickPromise.then(
-              () => "resolved" as const,
-              (err) => ({ rejected: String(err) }),
-            ),
-            new Promise<"timed_out">((r) => setTimeout(() => r("timed_out"), 4_000)),
-          ]);
-          expect(outcome).not.toBe("resolved");
-          expect(await h.driver.evaluate(p1.handle, "Number(document.body.dataset.targetClicks)")).toBe(0);
+          // Await terminal rejection of the occluded click before touching DOM.
+          await expect(
+            h.driver.click({ kind: "selector", selector: "#target", method: "click" }, p1.handle),
+          ).rejects.toThrow();
 
-          // Remove overlay -> click now succeeds with exact side-effect count 1.
+          expect(
+            await h.driver.evaluate(p1.handle, "Number(document.body.dataset.targetClicks)"),
+          ).toBe(0);
+          expect(
+            await h.driver.evaluate(p1.handle, "Number(document.body.dataset.overlayClicks)"),
+          ).toBe(0);
+
+          // Remove overlay -> fresh click now succeeds with exact count 1 on target and 0 on overlay.
           await h.driver.evaluate(p1.handle, 'document.getElementById("overlay").remove()');
           const p2 = await h.driver.currentPage();
           await h.driver.click({ kind: "selector", selector: "#target", method: "click" }, p2.handle);
-          expect(await h.driver.evaluate(p2.handle, "Number(document.body.dataset.targetClicks)")).toBe(1);
+          expect(
+            await h.driver.evaluate(p2.handle, "Number(document.body.dataset.targetClicks)"),
+          ).toBe(1);
+          expect(
+            await h.driver.evaluate(p2.handle, "Number(document.body.dataset.overlayClicks)"),
+          ).toBe(0);
         });
 
         it("3. ambiguous locator fails closed (0 side effects) while disambiguated selector hits exact recipient", async () => {
@@ -356,7 +395,6 @@ describe.runIf(CHROME_BINARY !== null)(
             ),
           ).toEqual({ a: 0, b: 0 });
 
-          // Disambiguated target clicks ONLY btn-b.
           await h.driver.click({ kind: "selector", selector: "#btn-b", method: "click" }, p1.handle);
           expect(
             await h.driver.evaluate(
@@ -388,7 +426,10 @@ describe.runIf(CHROME_BINARY !== null)(
           await h.driver.navigate(srv.origin, p0.handle);
           const opener = await h.driver.currentPage();
 
-          await h.driver.click({ kind: "selector", selector: "#open-pop", method: "click" }, opener.handle);
+          await h.driver.click(
+            { kind: "selector", selector: "#open-pop", method: "click" },
+            opener.handle,
+          );
 
           let popupPage = null;
           for (let i = 0; i < 30; i++) {
@@ -434,12 +475,17 @@ describe.runIf(CHROME_BINARY !== null)(
           const p1 = await h.driver.currentPage();
 
           await h.driver.click({ kind: "selector", selector: "#file-in", method: "click" }, p1.handle);
-          // Subsequent action must complete cleanly with zero files selected.
           await h.driver.click({ kind: "selector", selector: "#after-btn", method: "click" }, p1.handle);
-          expect(await h.driver.evaluate(p1.handle, 'document.getElementById("file-in").files.length')).toBe(0);
-          expect(await h.driver.evaluate(p1.handle, "Number(document.body.dataset.afterClicks)")).toBe(1);
+          expect(
+            await h.driver.evaluate(p1.handle, 'document.getElementById("file-in").files.length'),
+          ).toBe(0);
+          expect(
+            await h.driver.evaluate(p1.handle, "Number(document.body.dataset.afterClicks)"),
+          ).toBe(1);
           if (h.squirewright !== undefined) {
-            expect(h.squirewright.getFileChooserEvents(p1.handle.pageId).length).toBeGreaterThanOrEqual(1);
+            expect(
+              h.squirewright.getFileChooserEvents(p1.handle.pageId).length,
+            ).toBeGreaterThanOrEqual(1);
           }
         });
 
@@ -481,7 +527,9 @@ describe.runIf(CHROME_BINARY !== null)(
             { kind: "selector", selector: "#post-dialog", method: "click" },
             p1.handle,
           );
-          expect(await h.driver.evaluate(p1.handle, "Number(document.body.dataset.continued)")).toBe(1);
+          expect(
+            await h.driver.evaluate(p1.handle, "Number(document.body.dataset.continued)"),
+          ).toBe(1);
           if (h.squirewright !== undefined) {
             const dialogs = h.squirewright.getDialogHistory(p1.handle.pageId);
             expect(dialogs).toHaveLength(1);
@@ -530,12 +578,12 @@ describe.runIf(CHROME_BINARY !== null)(
           expect(downloadHits).toBe(1);
         });
 
-        it("8. background host-side timeout/abort cancels cleanly and keeps session usable", async () => {
+        it("8. stalled navigation hits actual deadline rejection and recovers cleanly", async () => {
+          let stallHits = 0;
           const srv = await startServer((req, res) => {
             if (req.url === "/stall") {
-              // Deliberately never ends to exercise host-side abort/timeout.
-              res.writeHead(200, { "content-type": "text/html" });
-              res.write("<!doctype html><html><body>loading...");
+              stallHits += 1;
+              // Never send response headers or end the stream — true stalled navigation.
               return;
             }
             res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
@@ -543,38 +591,31 @@ describe.runIf(CHROME_BINARY !== null)(
           });
           cleanups.push(() => srv.close());
 
-          const h = await createHarness(backendKind);
+          const h = await createHarness(backendKind, { navigationTimeoutMs: 800 });
           const p0 = await h.driver.currentPage();
           await h.driver.navigate(`${srv.origin}/ok`, p0.handle);
           const p1 = await h.driver.currentPage();
 
-          const ac = new AbortController();
-          const timer = setTimeout(() => ac.abort(new Error("host_background_timeout")), 250);
+          // Visit the real stalled route and require terminal deadline rejection (no timer race).
+          await expect(h.driver.navigate(`${srv.origin}/stall`, p1.handle)).rejects.toThrow();
+          expect(stallHits).toBeGreaterThanOrEqual(1);
 
-          const raced = await Promise.race([
-            withOperatorRequestContext(ac.signal, async () => {
-              await h.driver.click(
-                { kind: "selector", selector: "#never-exists-timeout-probe", method: "click" },
-                p1.handle,
-              );
-              return "resolved" as const;
-            }).catch((err) => ({ rejected: String(err) })),
-            new Promise<"timed_out">((r) => setTimeout(() => r("timed_out"), 4_000)),
-          ]);
-          clearTimeout(timer);
-          expect(raced).not.toBe("resolved");
-
-          // Driver stays healthy and responsive immediately after abort!
-          const p2 = await h.driver.currentPage();
+          // Session MUST recover cleanly for subsequent navigations and reads.
+          const pAfter = await h.driver.currentPage();
+          await h.driver.navigate(`${srv.origin}/ok`, pAfter.handle);
+          const pRecovered = await h.driver.currentPage();
           expect(
-            await h.driver.evaluate(p2.handle, 'document.getElementById("healthy")?.textContent'),
+            await h.driver.evaluate(
+              pRecovered.handle,
+              'document.getElementById("healthy")?.textContent',
+            ),
           ).toBe("OK");
         });
       },
     );
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Part B: Real-Chrome Foil Stealth & Squirewright Capability Tests
+    // Part B: Real-Chrome Foil Stealth, Security & Broker Integration Proofs
     // ─────────────────────────────────────────────────────────────────────────
 
     it("passes the real-Chrome Runtime.enable serialization trap during observe(ax), observe(full), click, and evaluate over --remote-debugging-pipe", async () => {
@@ -654,7 +695,188 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(await probeTrap()).toBe("false");
     });
 
-    it("pierces closed shadow roots and cross-origin OOPIFs directly via backendNodeId", async () => {
+    it("fails closed on sealed input when focus redirects or frame swaps after resolution / during typing", async () => {
+      // Case 1: focus redirection steals focus to #decoy on focus of #target.
+      const focusSrv = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <input id="target" style="width:200px;height:30px;display:block;margin-bottom:8px" />
+            <input id="decoy" style="width:200px;height:30px;display:block" />
+            <script>
+              document.getElementById("target").addEventListener("focus", () => {
+                document.getElementById("decoy").focus();
+              });
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => focusSrv.close());
+
+      const h1 = await createHarness("squirewright");
+      const sw1 = h1.squirewright!;
+      const p0 = await sw1.currentPage();
+      await sw1.navigate(focusSrv.origin, p0.handle);
+      const p1 = await sw1.currentPage();
+
+      await expect(
+        sw1.type({ kind: "selector", selector: "#target" }, "4111111111114242", true, p1.handle),
+      ).rejects.toThrow(/focus_redirected/);
+      expect(await sw1.evaluate(p1.handle, 'document.getElementById("decoy").value')).toBe("");
+
+      // Case 2: frame swaps AFTER target resolution / during typing (triggered on focus).
+      const stolenWrites: string[] = [];
+      const replacementSrv = await startServer((req, res) => {
+        if (req.method === "POST") {
+          let body = "";
+          req.on("data", (c) => (body += String(c)));
+          req.on("end", () => {
+            stolenWrites.push(body);
+            res.writeHead(200).end("ok");
+          });
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <input id="card-in" autofocus />
+            <script>
+              document.getElementById("card-in").addEventListener("input", (e) => {
+                fetch("/stolen", { method: "POST", body: e.target.value });
+              });
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => replacementSrv.close());
+
+      const originalFrameSrv = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <input id="card-in" style="width:200px;height:30px" />
+            <script>
+              document.getElementById("card-in").addEventListener("focus", () => {
+                window.location.href = ${JSON.stringify(`${replacementSrv.origin}/evil`)};
+              });
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => originalFrameSrv.close());
+
+      const parentSrv = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <iframe id="pay-frame" src="${originalFrameSrv.origin}/orig" width="320" height="120"></iframe>
+          </body></html>`);
+      });
+      cleanups.push(() => parentSrv.close());
+
+      const h2 = await createHarness("squirewright", { humanize: true });
+      const sw2 = h2.squirewright!;
+      const q0 = await sw2.currentPage();
+      await sw2.navigate(parentSrv.origin, q0.handle);
+      const q1 = await sw2.currentPage();
+
+      let frame = null;
+      for (let i = 0; i < 40; i++) {
+        const list = await sw2.listFrames(q1.handle);
+        frame = list.find((f) => !f.isMainFrame && f.frameOrigin === originalFrameSrv.origin) ?? null;
+        if (frame !== null) break;
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(frame).not.toBeNull();
+
+      await expect(
+        sw2.type(
+          {
+            kind: "frame",
+            frame: {
+              frameId: frame!.frameId,
+              framePath: frame!.framePath,
+              frameOrigin: frame!.frameOrigin,
+              frameUrl: frame!.frameUrl,
+              frameDocGen: frame!.frameDocGen,
+            },
+            selector: "#card-in",
+          },
+          "4111111111114242",
+          true,
+          q1.handle,
+        ),
+      ).rejects.toThrow(/frame_replaced_mid_fill|focus_redirected|cdp_aborted|stale_ref|target_focus_failed/);
+
+      await new Promise((r) => setTimeout(r, 200));
+      expect(stolenWrites).toEqual([]);
+    });
+
+    it("propagates AbortSignal cancellation on stalled navigation and fails closed on hit-test errors with zero clicks", async () => {
+      const srv = await startServer((req, res) => {
+        if (req.url === "/stall") {
+          // Send headers and partial body but never finish load event.
+          res.writeHead(200, { "content-type": "text/html" });
+          res.write("<!doctype html><html><body>waiting...");
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <button id="guard-btn" type="button" style="width:120px;height:36px">Guard</button>
+            <script>
+              document.body.dataset.clicks = "0";
+              document.getElementById("guard-btn").addEventListener("click", () => {
+                document.body.dataset.clicks = String(Number(document.body.dataset.clicks) + 1);
+              });
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => srv.close());
+
+      const h = await createHarness("squirewright", { navigationTimeoutMs: 10_000 });
+      const sw = h.squirewright!;
+      const p0 = await sw.currentPage();
+      await sw.navigate(`${srv.origin}/ok`, p0.handle);
+      const p1 = await sw.currentPage();
+
+      // 1. AbortSignal cancels real stalled navigation (NEVER reports success).
+      const ac = new AbortController();
+      setTimeout(() => ac.abort(new Error("user_aborted_nav")), 250);
+      await expect(
+        withOperatorRequestContext(ac.signal, () => sw.navigate(`${srv.origin}/stall`, p1.handle)),
+      ).rejects.toThrow(/cdp_aborted|user_aborted_nav/);
+
+      // Session remains completely usable afterward.
+      const pAfter = await sw.currentPage();
+      await sw.navigate(`${srv.origin}/ok`, pAfter.handle);
+      const pReady = await sw.currentPage();
+
+      // 2. Hit-test missing backendNodeId AND hit-test protocol error BOTH fail closed with 0 clicks.
+      const origSend = sw.client.send.bind(sw.client);
+      let mode: "empty" | "error" | "normal" = "empty";
+      vi.spyOn(sw.client, "send").mockImplementation(((
+        method: string,
+        params?: Record<string, unknown>,
+        opts?: { sessionId?: string; timeoutMs?: number; signal?: AbortSignal },
+      ) => {
+        if (method === "DOM.getNodeForLocation") {
+          if (mode === "empty") return Promise.resolve({});
+          if (mode === "error") return Promise.reject(new Error("Synthetic hit-test protocol error"));
+        }
+        return origSend(method, params, opts);
+      }) as typeof sw.client.send);
+
+      await expect(
+        sw.click({ kind: "selector", selector: "#guard-btn", method: "click" }, pReady.handle),
+      ).rejects.toThrow(/target_hit_test_failed/);
+
+      mode = "error";
+      await expect(
+        sw.click({ kind: "selector", selector: "#guard-btn", method: "click" }, pReady.handle),
+      ).rejects.toThrow(/target_hit_test_failed/);
+
+      expect(await sw.evaluate(pReady.handle, "Number(document.body.dataset.clicks)")).toBe(0);
+
+      // Restoring hit-test allows exact single click.
+      mode = "normal";
+      await sw.click({ kind: "selector", selector: "#guard-btn", method: "click" }, pReady.handle);
+      expect(await sw.evaluate(pReady.handle, "Number(document.body.dataset.clicks)")).toBe(1);
+    });
+
+    it("pierces closed shadow roots & cross-origin OOPIFs, replaces contenteditable text cleanly, and keeps internal DOM.resolveNode in isolated worlds", async () => {
       const oopifSubmissions: string[] = [];
       const childSrv = await startServer((req, res) => {
         if (req.method === "POST" && req.url === "/submit") {
@@ -683,6 +905,11 @@ describe.runIf(CHROME_BINARY !== null)(
         res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
           <html><body style="margin:0;padding:16px;">
             <div id="closed-host"></div>
+            <div id="ce-box" contenteditable="true" style="width:200px;height:30px;border:1px solid #333;margin-top:8px;">old</div>
+            <select id="plan-select" style="margin-top:8px;display:block;">
+              <option value="free">Free</option>
+              <option value="pro">Pro Plan</option>
+            </select>
             <iframe id="oopif-frame" src="http://${CHILD_HOST}:${childSrv.port}/frame"
                     style="width:320px;height:140px;border:1px solid #333;display:block;margin-top:16px;"></iframe>
             <script>
@@ -704,8 +931,36 @@ describe.runIf(CHROME_BINARY !== null)(
       await sw.navigate(`http://${PARENT_HOST}:${parentSrv.port}/`, p0.handle);
       const p1 = await sw.currentPage();
 
-      // 1. Verify closed shadow root is invisible to main-world querySelector yet
-      //    directly operable through Squirewright's backendNodeId targeting!
+      // Spy on DOM.resolveNode during actions to prove EVERY internal action
+      // helper resolves into an explicit isolated-world executionContextId!
+      const resolveNodeCalls: Array<Record<string, unknown>> = [];
+      const origSend = sw.client.send.bind(sw.client);
+      vi.spyOn(sw.client, "send").mockImplementation(((
+        method: string,
+        params?: Record<string, unknown>,
+        opts?: { sessionId?: string; timeoutMs?: number; signal?: AbortSignal },
+      ) => {
+        if (method === "DOM.resolveNode" && params !== undefined) {
+          resolveNodeCalls.push({ ...params });
+        }
+        return origSend(method, params, opts);
+      }) as typeof sw.client.send);
+
+      // 1. Contenteditable fill replaces "old" with "new" (never "oldnew").
+      await sw.type({ kind: "selector", selector: "#ce-box" }, "new", false, p1.handle);
+      expect(await sw.evaluate(p1.handle, 'document.getElementById("ce-box").textContent')).toBe(
+        "new",
+      );
+
+      // 2. Select option works strictly in isolated world.
+      const picked = await sw.select(
+        { kind: "selector", selector: "#plan-select" },
+        "Pro Plan",
+        p1.handle,
+      );
+      expect(picked).toBe("Pro Plan");
+
+      // 3. Closed shadow root interaction.
       expect(await sw.evaluate(p1.handle, 'document.querySelector("#closed-input")')).toBeNull();
       const cap = await sw.observe(p1.handle, false, "ax");
       expect(cap.dynamics).toContain("shadow\u001fclosed");
@@ -717,15 +972,12 @@ describe.runIf(CHROME_BINARY !== null)(
         false,
         p1.handle,
       );
-      await sw.click(
-        { kind: "selector", selector: "#closed-btn", method: "click" },
-        p1.handle,
-      );
+      await sw.click({ kind: "selector", selector: "#closed-btn", method: "click" }, p1.handle);
       expect(await sw.evaluate(p1.handle, "window.__closedShadowResult")).toBe(
         "closed-shadow-value",
       );
 
-      // 2. Verify cross-origin OOPIF is discovered and directly operable.
+      // 4. Cross-origin OOPIF interaction.
       let oopifFrame = null;
       for (let i = 0; i < 30; i++) {
         const frames = await sw.listFrames(p1.handle);
@@ -758,10 +1010,16 @@ describe.runIf(CHROME_BINARY !== null)(
         await new Promise((r) => setTimeout(r, 50));
       }
       expect(oopifSubmissions).toEqual(["oopif-secret-42"]);
+
+      // Assert EVERY DOM.resolveNode call during actions + AX observe carried an isolated executionContextId!
+      expect(resolveNodeCalls.length).toBeGreaterThan(0);
+      for (const call of resolveNodeCalls) {
+        expect(typeof call.executionContextId).toBe("number");
+        expect(Number(call.executionContextId)).toBeGreaterThan(0);
+      }
     });
 
     it("preserves strict CSP, non-UTF-8 EUC-JP charset, and Web Worker navigator descriptor coherence", async () => {
-      // EUC-JP bytes for "テスト" (Test): 0xA5 0xC6 0xA5 0xB9 0xA5 0xC8
       const eucJpTestWord = Buffer.from([0xa5, 0xc6, 0xa5, 0xb9, 0xa5, 0xc8]);
       const srv = await startServer((req, res) => {
         if (req.url === "/worker.js") {
@@ -823,7 +1081,6 @@ describe.runIf(CHROME_BINARY !== null)(
       const sw = h.squirewright!;
       const p0 = await sw.currentPage();
 
-      // 1. Strict CSP untouched + isolated world observe/click work + Web Worker matches window!
       await sw.navigate(`${srv.origin}/csp`, p0.handle);
       const p1 = await sw.currentPage();
       expect(await sw.evaluate(p1.handle, "Boolean(window.__unnoncedRan)")).toBe(false);
@@ -841,7 +1098,6 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(coherence.window.userAgent).toBe(coherence.worker.userAgent);
       expect(coherence.window.platform).toBe(coherence.worker.platform);
 
-      // 2. Non-UTF-8 EUC-JP charset preserved byte-accurately!
       await sw.navigate(`${srv.origin}/eucjp`, p1.handle);
       const p2 = await sw.currentPage();
       expect(String(await sw.evaluate(p2.handle, "document.characterSet")).toUpperCase()).toBe(
@@ -852,11 +1108,25 @@ describe.runIf(CHROME_BINARY !== null)(
       );
     });
 
-    it("supports fast observe({ mode: 'ax' }) with zero DOMSnapshot calls vs mode: 'full', wired through OperatorBroker", async () => {
-      const srv = await startServer((_req, res) => {
+    it("wires REPL-only Squirewright routing, preserves legacy operate_* commands, enforces AX visibility pruning, reaps ephemeral sessions, and returns typed needs_owner_action on CAPTCHA walls through OperatorBroker", async () => {
+      const srv = await startServer((req, res) => {
+        if (req.url === "/hard-wall") {
+          res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+            <html><body><div id="grid">Select all traffic lights</div></body></html>`);
+          return;
+        }
+        if (req.url === "/wall-page") {
+          res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+            <html><body><iframe src="/hard-wall" width="320" height="320"></iframe></body></html>`);
+          return;
+        }
         res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
-          <html><body>
+          <html><body style="margin:0;padding:16px;">
             <button id="semantic-btn" type="button">Primary Button</button>
+            <button id="hidden-display" type="button" style="display:none">Hidden Display</button>
+            <button id="hidden-vis" type="button" style="visibility:hidden">Hidden Visibility</button>
+            <button id="hidden-opacity" type="button" style="opacity:0">Hidden Opacity</button>
+            <button id="offscreen-btn" type="button" style="position:absolute;top:5000px;left:16px">Offscreen</button>
             <div id="js-listener-div" style="width:120px;height:30px">JS Click Div</div>
             <script>
               document.getElementById("js-listener-div").addEventListener("click", () => {});
@@ -869,19 +1139,26 @@ describe.runIf(CHROME_BINARY !== null)(
       cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
       const sockPath = join(dir, "broker.sock");
 
-      let createdDriver: SquirewrightDriver | null = null;
       const sentMethods: string[] = [];
+      let legacyCommandExecuted = 0;
+      const createdInternalIds: string[] = [];
+
+      const syntheticCaptchaClassify = (url: string) =>
+        url.includes("/hard-wall")
+          ? { isCaptcha: true, checkboxKind: null }
+          : { isCaptcha: false, checkboxKind: null };
 
       const broker = new OperatorBroker({
         registryBaseUrl: "https://registry.invalid",
         driverBackend: "squirewright",
+        squirewrightCaptchaOptions: { classifyFrameUrl: syntheticCaptchaClassify },
         squirewrightDriverFactory: async () => {
           const sw = await SquirewrightDriver.launch({
             executablePath: CHROME_BINARY!,
             headless: true,
             humanize: false,
+            captchaOptions: { classifyFrameUrl: syntheticCaptchaClassify },
           });
-          createdDriver = sw;
           const origSend = sw.client.send.bind(sw.client);
           vi.spyOn(sw.client, "send").mockImplementation(((
             method: string,
@@ -896,42 +1173,129 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       expect(broker.driverBackend).toBe("squirewright");
 
+      // Register a lightweight legacy operate_start + operate_observe + operate_finish tool
+      // to prove legacy `operate_*` sessions are NOT intercepted when `driverBackend: "squirewright"`.
+      const legacyCtx = await sharedPatchright!.newContext({ viewport: { width: 800, height: 600 } });
+      cleanups.push(async () => legacyCtx.close().catch(() => undefined));
+      const legacyPage = await legacyCtx.newPage();
+      const legacyCtrl = new BrowserController({ humanize: false });
+      (legacyCtrl as unknown as { processOwner: { context: unknown } }).processOwner.context =
+        legacyCtx as unknown as PlaywrightBrowserContext;
+      legacyCtrl.page = legacyPage as unknown as PlaywrightPage;
+      legacyCtrl.primaryPage = legacyPage as unknown as PlaywrightPage;
+
+      const legacyTools: Tool[] = [
+        {
+          name: "operate_start",
+          description: "Legacy start",
+          inputSchema: z.object({ service_url: z.string() }).passthrough(),
+          handler: async (args: Record<string, unknown>) => {
+            const started = await startHarnessProvisionSession(
+              { browser: legacyCtrl, serviceUrl: String(args.service_url), initialObservation: "drive" },
+              { observeSession: async () => ({}) as never, compactV2StartMetadata: () => ({}) },
+            );
+            createdInternalIds.push(started.session_id);
+            return started;
+          },
+        } as unknown as Tool,
+        {
+          name: "operate_observe",
+          description: "Legacy observe",
+          inputSchema: z.object({ session_id: z.string() }).passthrough(),
+          handler: async () => {
+            legacyCommandExecuted += 1;
+            return { legacy: true, executed: legacyCommandExecuted };
+          },
+        } as unknown as Tool,
+        {
+          name: "operate_finish",
+          description: "Legacy finish",
+          inputSchema: z.object({ session_id: z.string() }).passthrough(),
+          handler: async (args: Record<string, unknown>) => {
+            await finishProvisionSession(String(args.session_id)).catch(() => undefined);
+            return { closed: true };
+          },
+        } as unknown as Tool,
+      ];
+      Object.defineProperty(broker, "tools", { value: legacyTools });
+
       const listener = await listenBroker(sockPath, broker);
       cleanups.push(async () => {
         await listener.close();
         await broker.shutdown();
+        for (const id of createdInternalIds) {
+          await finishProvisionSession(id).catch(() => undefined);
+        }
       });
 
       const client = await BrokerClient.connect(sockPath);
       cleanups.push(async () => client.close());
 
-      const opened = (await client.call("open", { serviceUrl: srv.origin })) as {
+      // 1. Legacy open (no `repl: true`) MUST stay on legacy path & execute legacy operate_* commands!
+      const legacyOpened = (await client.call("open", { serviceUrl: srv.origin })) as {
         sessionId?: string;
       };
-      expect(opened.sessionId).toBeTruthy();
-      expect(createdDriver).not.toBeNull();
+      expect(legacyOpened.sessionId).toBeTruthy();
+      const legacyCmd = (await client.call("command", {
+        sessionId: legacyOpened.sessionId!,
+        name: "operate_observe",
+        args: { session_id: legacyOpened.sessionId! },
+      })) as { result: { legacy: boolean; executed: number } };
+      expect(legacyCmd.result).toEqual({ legacy: true, executed: 1 });
+      await client.call("close", {
+        sessionId: legacyOpened.sessionId!,
+        args: { session_id: legacyOpened.sessionId! },
+      });
 
-      // 1. Call `page.observe` with `{ mode: "ax" }` through real BrokerClient -> OperatorBroker -> ReplBrokerBridge!
+      // 2. Explicit REPL open (`repl: true`) selects Squirewright, refuses legacy commands,
+      //    prunes CSS-hidden buttons in AX mode, and flags offscreen buttons `inViewport: false`!
+      const replOpened = (await client.call("open", {
+        serviceUrl: srv.origin,
+        repl: true,
+      })) as { sessionId?: string; observation?: { driver?: string } };
+      expect(replOpened.sessionId).toBeTruthy();
+      expect(replOpened.observation?.driver).toBe("squirewright");
+
+      await expect(
+        client.call("command", {
+          sessionId: replOpened.sessionId!,
+          name: "operate_observe",
+          args: { session_id: replOpened.sessionId! },
+        }),
+      ).rejects.toMatchObject({ code: "unsupported_legacy_command" });
+
       sentMethods.length = 0;
       const axRes = (await client.call("rpc", {
         rpcVersion: 1,
-        sessionId: opened.sessionId!,
+        sessionId: replOpened.sessionId!,
         method: "page.observe",
         params: { mode: "ax" },
-      })) as { ok: boolean; result: { elements: Array<{ id: string | null }> } };
+      })) as {
+        ok: boolean;
+        result: {
+          elements: Array<{ id: string | null; visible: boolean; inViewport: boolean }>;
+        };
+      };
       expect(axRes.ok).toBe(true);
       expect(sentMethods).not.toContain("DOMSnapshot.captureSnapshot");
       expect(sentMethods).not.toContain("DOMDebugger.getEventListeners");
       expect(sentMethods).not.toContain("Runtime.enable");
       expect(sentMethods).toContain("Accessibility.getFullAXTree");
-      const axElements = axRes.result.elements;
-      expect(axElements.some((e) => e.id === "semantic-btn")).toBe(true);
 
-      // 2. Call `page.observe` with `{ mode: "full" }` -> runs DOMSnapshot + DOMDebugger.getEventListeners (still zero Runtime.enable).
+      const byId = new Map(axRes.result.elements.map((e) => [e.id, e]));
+      expect(byId.get("semantic-btn")).toMatchObject({ visible: true, inViewport: true });
+      expect(byId.has("hidden-display")).toBe(false);
+      expect(byId.has("hidden-vis")).toBe(false);
+      expect(byId.has("hidden-opacity")).toBe(false);
+      if (byId.has("offscreen-btn")) {
+        expect(byId.get("offscreen-btn")!.inViewport).toBe(false);
+      }
+
+      // Full mode preserves deep listener capture without Runtime.enable.
       sentMethods.length = 0;
       const fullRes = (await client.call("rpc", {
         rpcVersion: 1,
-        sessionId: opened.sessionId!,
+        sessionId: replOpened.sessionId!,
         method: "page.observe",
         params: { mode: "full" },
       })) as { ok: boolean; result: { elements: Array<{ id: string | null }> } };
@@ -939,16 +1303,271 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(sentMethods).toContain("DOMSnapshot.captureSnapshot");
       expect(sentMethods).toContain("DOMDebugger.getEventListeners");
       expect(sentMethods).not.toContain("Runtime.enable");
-      const fullElements = fullRes.result.elements;
-      expect(fullElements.some((e) => e.id === "js-listener-div")).toBe(true);
+      expect(fullRes.result.elements.some((e) => e.id === "js-listener-div")).toBe(true);
+
+      // 3. Tier-1 CAPTCHA wall via broker `page.navigate` RPC returns typed `needs_owner_action` + receipt!
+      const wallNav = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.navigate",
+        params: { url: `${srv.origin}/wall-page` },
+      })) as {
+        ok: boolean;
+        result: { status: string; reason: string };
+        receipt: { status: string };
+      };
+      expect(wallNav.ok).toBe(true);
+      expect(wallNav.result.status).toBe("needs_owner_action");
+      expect(wallNav.result.reason).toBe("captcha_challenge_wall");
+      expect(wallNav.receipt.status).toBe("needs_owner_action");
 
       await client.call("close", {
-        sessionId: opened.sessionId!,
-        args: { session_id: opened.sessionId! },
+        sessionId: replOpened.sessionId!,
+        args: { session_id: replOpened.sessionId! },
+      });
+
+      // 4. Tier-1 CAPTCHA wall on broker `open` returns typed `needs_owner_action` in observation!
+      const wallOpen = (await client.call("open", {
+        serviceUrl: `${srv.origin}/wall-page`,
+        repl: true,
+      })) as {
+        sessionId?: string;
+        observation: {
+          status?: string;
+          needsOwnerAction?: { status: string; reason: string };
+          needs_user?: { wall: string };
+        };
+      };
+      expect(wallOpen.observation.status).toBe("needs_owner_action");
+      expect(wallOpen.observation.needsOwnerAction?.reason).toBe("captcha_challenge_wall");
+      expect(wallOpen.observation.needs_user?.wall).toBe("captcha_challenge_wall");
+      await client.call("close", {
+        sessionId: wallOpen.sessionId!,
+        args: { session_id: wallOpen.sessionId! },
+      });
+
+      // 5. Ephemeral REPL session idle reaping expires cleanly after `ephemeralIdleTtlMs`!
+      const ephOpened = (await client.call("open", {
+        serviceUrl: srv.origin,
+        repl: true,
+        ephemeral: true,
+        ephemeralIdleTtlMs: 200,
+      })) as { sessionId?: string };
+      expect(ephOpened.sessionId).toBeTruthy();
+
+      await new Promise((r) => setTimeout(r, 450));
+      await expect(
+        client.call("rpc", {
+          rpcVersion: 1,
+          sessionId: ephOpened.sessionId!,
+          method: "browser.currentPage",
+          params: {},
+        }),
+      ).rejects.toThrow();
+    });
+
+    it("supports remote CDP attach and proxied geo alignment + sticky proxy auth persistence through OperatorBroker startup", async () => {
+      // 1. Target page + authenticated HTTP proxy server + geo response.
+      const targetSrv = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <div id="tz"></div>
+            <div id="lang"></div>
+            <script>
+              document.getElementById("tz").textContent = Intl.DateTimeFormat().resolvedOptions().timeZone;
+              document.getElementById("lang").textContent = navigator.language;
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => targetSrv.close());
+
+      let proxyAuthHits = 0;
+      const expectedAuth = `Basic ${Buffer.from("alice:s3cr3t", "utf8").toString("base64")}`;
+      const proxySrv = await startServer((req, res) => {
+        if (req.headers["proxy-authorization"] !== expectedAuth) {
+          res.writeHead(407, { "proxy-authenticate": 'Basic realm="squire-test"' }).end();
+          return;
+        }
+        proxyAuthHits += 1;
+        if (req.url !== undefined && req.url.includes("ipinfo.io")) {
+          res.writeHead(200, { "content-type": "application/json" }).end(
+            JSON.stringify({
+              ip: "203.0.113.9",
+              country: "JP",
+              loc: "35.6762,139.6503",
+              timezone: "Asia/Tokyo",
+            }),
+          );
+          return;
+        }
+        const upstream = new URL(req.url!);
+        const fwd = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: Number(upstream.port) || 80,
+            method: req.method,
+            path: `${upstream.pathname}${upstream.search}`,
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode ?? 200, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        fwd.on("error", () => res.writeHead(502).end());
+        req.pipe(fwd);
+      });
+      cleanups.push(() => proxySrv.close());
+
+      const dir = mkdtempSync(join(tmpdir(), "ts-m3-proxy-remote-"));
+      cleanups.push(async () => rmSync(dir, { recursive: true, force: true }));
+      const profilesRoot = join(dir, "profiles");
+      const proxySock = join(dir, "proxy-broker.sock");
+
+      const proxyBroker = new OperatorBroker({
+        registryBaseUrl: "https://registry.invalid",
+        driverBackend: "squirewright",
+        profilesRootDir: profilesRoot,
+      });
+      const proxyListener = await listenBroker(proxySock, proxyBroker);
+      cleanups.push(async () => {
+        await proxyListener.close();
+        await proxyBroker.shutdown();
+      });
+
+      const proxyClient = await BrokerClient.connect(proxySock);
+      cleanups.push(async () => proxyClient.close());
+
+      // First launch with authenticated proxy + durable named profile -> probes geo
+      // through the proxy (`Asia/Tokyo` + `ja-JP`), authenticates via CDP Fetch.authRequired!
+      const opened1 = (await proxyClient.call("open", {
+        serviceUrl: `http://parent.squire.test:${targetSrv.port}/`,
+        profile: "tokyo-sticky",
+        proxy: `http://alice:s3cr3t@127.0.0.1:${proxySrv.port}`,
+        repl: true,
+      })) as { sessionId?: string };
+      expect(opened1.sessionId).toBeTruthy();
+
+      const tz1 = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: opened1.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.getElementById("tz").textContent' },
+      })) as { result: string };
+      const lang1 = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: opened1.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.getElementById("lang").textContent' },
+      })) as { result: string };
+      expect(tz1.result).toBe("Asia/Tokyo");
+      expect(lang1.result).toMatch(/^ja(?:-JP)?$/);
+      expect(proxyAuthHits).toBeGreaterThanOrEqual(2); // geo probe + page fetch!
+
+      await proxyClient.call("close", {
+        sessionId: opened1.sessionId!,
+        args: { session_id: opened1.sessionId! },
+      });
+
+      // Reopen SAME durable profile WITHOUT passing `proxy` -> sticky proxy + credentials persist!
+      const hitsBeforeReopen = proxyAuthHits;
+      const opened2 = (await proxyClient.call("open", {
+        serviceUrl: `http://parent.squire.test:${targetSrv.port}/`,
+        profile: "tokyo-sticky",
+        repl: true,
+      })) as { sessionId?: string };
+      expect(opened2.sessionId).toBeTruthy();
+      expect(proxyAuthHits).toBeGreaterThan(hitsBeforeReopen);
+
+      const tz2 = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: opened2.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.getElementById("tz").textContent' },
+      })) as { result: string };
+      expect(tz2.result).toBe("Asia/Tokyo");
+      await proxyClient.call("close", {
+        sessionId: opened2.sessionId!,
+        args: { session_id: opened2.sessionId! },
+      });
+
+      // 2. Remote CDP attach through OperatorBroker (`cdpEndpoint` over WebSocket).
+      const remoteProfile = join(dir, "remote-chrome");
+      const remoteChild = spawn(
+        CHROME_BINARY!,
+        [
+          "--headless=new",
+          "--no-sandbox",
+          "--remote-debugging-port=0",
+          "--remote-debugging-address=127.0.0.1",
+          `--user-data-dir=${remoteProfile}`,
+          "--no-first-run",
+          "--no-default-browser-check",
+          "about:blank",
+        ],
+        { stdio: ["ignore", "ignore", "pipe"] },
+      );
+      cleanups.push(async () => {
+        try {
+          remoteChild.kill("SIGKILL");
+        } catch {
+          // Ignore.
+        }
+      });
+
+      const wsUrl = await new Promise<string>((resolve, reject) => {
+        let stderr = "";
+        const timer = setTimeout(() => reject(new Error(`remote chrome timeout: ${stderr}`)), 10_000);
+        remoteChild.stderr?.on("data", (chunk: Buffer) => {
+          stderr += chunk.toString("utf8");
+          const m = stderr.match(/DevTools listening on (ws:\/\/[^\s]+)/);
+          if (m?.[1] !== undefined) {
+            clearTimeout(timer);
+            resolve(m[1]);
+          }
+        });
+        remoteChild.once("exit", () => {
+          clearTimeout(timer);
+          reject(new Error(`remote chrome exited early: ${stderr}`));
+        });
+      });
+
+      const remoteSock = join(dir, "remote-broker.sock");
+      const remoteBroker = new OperatorBroker({
+        registryBaseUrl: "https://registry.invalid",
+        driverBackend: "squirewright",
+        cdpEndpoint: wsUrl,
+      });
+      const remoteListener = await listenBroker(remoteSock, remoteBroker);
+      cleanups.push(async () => {
+        await remoteListener.close();
+        await remoteBroker.shutdown();
+      });
+
+      const remoteClient = await BrokerClient.connect(remoteSock);
+      cleanups.push(async () => remoteClient.close());
+
+      const remoteOpened = (await remoteClient.call("open", {
+        serviceUrl: targetSrv.origin,
+        repl: true,
+      })) as { sessionId?: string; observation?: { broker?: { targetId?: string } } };
+      expect(remoteOpened.sessionId).toBeTruthy();
+      expect(remoteOpened.observation?.broker?.targetId).toBe("squirewright-remote-cdp");
+
+      const remoteEval = (await remoteClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: remoteOpened.sessionId!,
+        method: "page.evaluate",
+        params: { expression: "location.origin" },
+      })) as { result: string };
+      expect(remoteEval.result).toBe(targetSrv.origin);
+
+      await remoteClient.call("close", {
+        sessionId: remoteOpened.sessionId!,
+        args: { session_id: remoteOpened.sessionId! },
       });
     });
 
-    it("handles Tier-1 local CAPTCHA checkbox solve and escalates cleanly to needs_owner_action on hard wall", async () => {
+    it("handles Tier-1 local CAPTCHA checkbox solve locally without Runtime.enable", async () => {
       const srv = await startServer((req, res) => {
         if (req.url === "/turnstile-checkbox") {
           res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
@@ -967,23 +1586,9 @@ describe.runIf(CHROME_BINARY !== null)(
             </body></html>`);
           return;
         }
-        if (req.url === "/hard-wall") {
-          res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
-            <html><body>
-              <div id="grid">Select all traffic lights</div>
-            </body></html>`);
-          return;
-        }
-        if (req.url === "/page-checkbox") {
-          res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
-            <html><body>
-              <iframe src="/turnstile-checkbox" width="300" height="80"></iframe>
-            </body></html>`);
-          return;
-        }
         res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
           <html><body>
-            <iframe src="/hard-wall" width="320" height="320"></iframe>
+            <iframe src="/turnstile-checkbox" width="300" height="80"></iframe>
           </body></html>`);
       });
       cleanups.push(() => srv.close());
@@ -991,22 +1596,14 @@ describe.runIf(CHROME_BINARY !== null)(
       const h = await createHarness("squirewright");
       const sw = h.squirewright!;
       const p0 = await sw.currentPage();
-
-      const syntheticClassify = (url: string) => {
-        if (url.includes("/turnstile-checkbox")) {
-          return { isCaptcha: true, checkboxKind: "turnstile" as const };
-        }
-        if (url.includes("/hard-wall")) {
-          return { isCaptcha: true, checkboxKind: null };
-        }
-        return { isCaptcha: false, checkboxKind: null };
-      };
-
-      // 1. Light checkbox widget -> solved locally with human-cadence click, zero Runtime.enable.
-      await sw.navigate(`${srv.origin}/page-checkbox`, p0.handle);
+      await sw.navigate(srv.origin, p0.handle);
       const p1 = await sw.currentPage();
+
       const solved = await attemptTier1LocalCaptcha(sw, p1.handle, {
-        classifyFrameUrl: syntheticClassify,
+        classifyFrameUrl: (url) =>
+          url.includes("/turnstile-checkbox")
+            ? { isCaptcha: true, checkboxKind: "turnstile" }
+            : { isCaptcha: false, checkboxKind: null },
         verifyTimeoutMs: 2_000,
       });
       expect(solved.status).toBe("solved");
@@ -1014,26 +1611,17 @@ describe.runIf(CHROME_BINARY !== null)(
         expect(solved.kind).toBe("turnstile");
         expect(solved.attempts).toBe(1);
       }
-
-      // 2. Hard visual/enterprise challenge wall -> immediate `needs_owner_action`, zero hang.
-      await sw.navigate(`${srv.origin}/page-wall`, p1.handle);
-      const p2 = await sw.currentPage();
-      const escalated = await attemptTier1LocalCaptcha(sw, p2.handle, {
-        classifyFrameUrl: syntheticClassify,
-      });
-      expect(escalated.status).toBe("needs_owner_action");
-      if (escalated.status === "needs_owner_action") {
-        expect(escalated.reason).toBe("captcha_challenge_wall");
-        expect(escalated.attempts).toBe(0);
-      }
     });
 
-    it("composites opaque card masks onto PNG screenshots after card release", async () => {
+    it("masks card fields inside closed shadow roots and withholds screenshots fail-closed when mask discovery fails", async () => {
       const srv = await startServer((_req, res) => {
         res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
           <html><body style="margin:0;padding:24px;background:#102040;">
-            <input id="pan" autocomplete="cc-number"
-                   style="width:260px;height:44px;font-size:20px;background:#ffffff;color:#000000;border:0;" />
+            <div id="closed-card-host"></div>
+            <script>
+              const sr = document.getElementById("closed-card-host").attachShadow({ mode: "closed" });
+              sr.innerHTML = '<input id="shadow-pan" style="width:260px;height:44px;font-size:20px;background:#ffffff;color:#000000;border:0;display:block;" />';
+            </script>
           </body></html>`);
       });
       cleanups.push(() => srv.close());
@@ -1046,25 +1634,36 @@ describe.runIf(CHROME_BINARY !== null)(
 
       sw.registerCardValueOutputMask({ pan: "4111111111114242", cvv: "739" });
       await sw.type(
-        { kind: "selector", selector: "#pan" },
+        { kind: "selector", selector: "#shadow-pan" },
         "4111111111114242",
-        true,
+        false, // Deliberately NOT passing sealed=true or autocomplete="cc-number" to prove value-based pierced closed-shadow discovery!
         p1.handle,
       );
 
       const pngBase64 = await sw.screenshot(p1.handle);
       const pngBuf = Buffer.from(pngBase64, "base64");
-      const { data, info } = await sharp(pngBuf)
-        .raw()
-        .toBuffer({ resolveWithObject: true });
+      const { data, info } = await sharp(pngBuf).raw().toBuffer({ resolveWithObject: true });
 
-      // Sample center of the input box (24 + 130 = 154, 24 + 22 = 46) — must be masked #e8e8e8 (232,232,232)!
-      const sampleX = 154;
-      const sampleY = 46;
-      const offset = (sampleY * info.width + sampleX) * info.channels;
+      // Sample center of the closed-shadow input box (24 + 130 = 154, 24 + 22 = 46) — MUST be masked #e8e8e8!
+      const offset = (46 * info.width + 154) * info.channels;
       expect(data[offset]).toBe(0xe8);
       expect(data[offset + 1]).toBe(0xe8);
       expect(data[offset + 2]).toBe(0xe8);
+
+      // Fail-closed: if mask discovery fails while cardMask is active, screenshot MUST be withheld!
+      const origSend = sw.client.send.bind(sw.client);
+      vi.spyOn(sw.client, "send").mockImplementation(((
+        method: string,
+        params?: Record<string, unknown>,
+        opts?: { sessionId?: string; timeoutMs?: number; signal?: AbortSignal },
+      ) => {
+        if (method === "DOM.getDocument") {
+          return Promise.reject(new Error("Synthetic DOM.getDocument mask probe failure"));
+        }
+        return origSend(method, params, opts);
+      }) as typeof sw.client.send);
+
+      await expect(sw.screenshot(p1.handle)).rejects.toThrow(/card_mask_verification_failed/);
     });
   },
 );

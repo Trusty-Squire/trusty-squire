@@ -46,6 +46,7 @@ import {
   type ReplDriverBackend,
 } from "../types.js";
 import {
+  callFunctionOnBackendNodeIsolated,
   computeFrameViewportOffset,
   getElementViewportBox,
   performClick,
@@ -56,7 +57,12 @@ import {
   type ActionContext,
   type LiveFrameRecord,
 } from "./actions.js";
-import type { RawCdpClient } from "./cdp-client.js";
+import {
+  attemptTier1LocalCaptcha,
+  type Tier1CaptchaOptions,
+  type Tier1CaptchaResult,
+} from "./captcha-tier1.js";
+import { CdpAbortedError, CdpTimeoutError, type RawCdpClient } from "./cdp-client.js";
 import {
   createSeededRng,
   dispatchHumanClick,
@@ -122,6 +128,8 @@ export interface SquirewrightDriverOptions {
   navigationTimeoutMs?: number;
   /** Optional download directory; defaults to a private temporary directory cleaned on close. */
   downloadDir?: string;
+  /** Optional Tier-1 local CAPTCHA configuration (e.g. synthetic classifier or timeout). */
+  captchaOptions?: Tier1CaptchaOptions;
 }
 
 interface InternalFrameState {
@@ -216,6 +224,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private dialogPolicy: DialogPolicy;
   private readonly downloadDir: string;
   private readonly ownsDownloadDir: boolean;
+  private readonly captchaOptions: Tier1CaptchaOptions | undefined;
 
   private readonly defaultContextId: OpaqueContextId = asOpaqueContextId(`ctx_${randomUUID()}`);
   private readonly extraContexts = new Map<
@@ -256,6 +265,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.dialogPolicy = options.dialogPolicy ?? "dismiss";
     this.actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
     this.navigationTimeoutMs = options.navigationTimeoutMs ?? 15_000;
+    this.captchaOptions = options.captchaOptions;
     if (options.downloadDir !== undefined) {
       this.downloadDir = options.downloadDir;
       this.ownsDownloadDir = false;
@@ -305,6 +315,23 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   get timezoneId(): string {
     return this.launcher.timezoneId;
+  }
+
+  get proxyServer(): string | null {
+    return this.launcher.proxy?.server ?? null;
+  }
+
+  get proxyHasCredentials(): boolean {
+    return (
+      this.launcher.proxy?.username !== undefined || this.launcher.proxy?.password !== undefined
+    );
+  }
+
+  async attemptLocalCaptcha(
+    handle: PageHandle,
+    options?: Tier1CaptchaOptions,
+  ): Promise<Tier1CaptchaResult> {
+    return await attemptTier1LocalCaptcha(this, handle, options ?? this.captchaOptions);
   }
 
   contextHandle(): ContextHandle {
@@ -682,6 +709,40 @@ export class SquirewrightDriver implements ReplDriverBackend {
     );
 
     this.unsubscribers.push(
+      this.client.onEvent("Fetch.authRequired", (params, sessionId) => {
+        const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+        if (requestId === undefined || sessionId === undefined) return;
+        const proxy = this.launcher.proxy;
+        const authChallengeResponse =
+          proxy?.username !== undefined
+            ? {
+                response: "ProvideCredentials",
+                username: proxy.username,
+                password: proxy.password ?? "",
+              }
+            : { response: "Default" };
+        void this.client
+          .send(
+            "Fetch.continueWithAuth",
+            { requestId, authChallengeResponse },
+            { sessionId, timeoutMs: 3_000 },
+          )
+          .catch(() => undefined);
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Fetch.requestPaused", (params, sessionId) => {
+        const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
+        if (requestId === undefined || sessionId === undefined) return;
+        // Zero HTML/CSP rewriting: always continue unmodified.
+        void this.client
+          .send("Fetch.continueRequest", { requestId }, { sessionId, timeoutMs: 3_000 })
+          .catch(() => undefined);
+      }),
+    );
+
+    this.unsubscribers.push(
       this.client.onEvent("Browser.downloadWillBegin", (params) => {
         const guid = typeof params.guid === "string" ? params.guid : undefined;
         if (guid === undefined) return;
@@ -893,7 +954,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
 
     // Enable safe domains ONLY (NEVER Runtime.enable / Console.enable).
-    await Promise.all([
+    const setupCalls: Array<Promise<unknown>> = [
       this.client.send("Page.enable", undefined, { sessionId }),
       this.client.send("DOM.enable", undefined, { sessionId }),
       this.client.send("Accessibility.enable", undefined, { sessionId }).catch(() => undefined),
@@ -901,7 +962,51 @@ export class SquirewrightDriver implements ReplDriverBackend {
         .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
         .catch(() => undefined),
       this.client.enableFlatAutoAttach(sessionId),
-    ]);
+    ];
+    if (this.launcher.proxy?.username !== undefined) {
+      // Proxy auth ONLY: `Fetch.requestPaused` always immediately calls
+      // `Fetch.continueRequest` unmodified (zero HTML/CSP rewriting), while
+      // `handleAuthRequests: true` answers HTTP 407 proxy auth challenges.
+      setupCalls.push(
+        this.client
+          .send(
+            "Fetch.enable",
+            { patterns: [{ urlPattern: "*" }], handleAuthRequests: true },
+            { sessionId },
+          )
+          .catch(() => undefined),
+      );
+    }
+    if (this.launcher.egressGeo !== null) {
+      setupCalls.push(
+        this.client
+          .send(
+            "Emulation.setTimezoneOverride",
+            { timezoneId: this.launcher.timezoneId },
+            { sessionId },
+          )
+          .catch(() => undefined),
+        this.client
+          .send("Emulation.setLocaleOverride", { locale: this.launcher.locale }, { sessionId })
+          .catch(() => undefined),
+      );
+      if (this.launcher.egressGeo.geolocation !== undefined) {
+        setupCalls.push(
+          this.client
+            .send(
+              "Emulation.setGeolocationOverride",
+              {
+                latitude: this.launcher.egressGeo.geolocation.latitude,
+                longitude: this.launcher.egressGeo.geolocation.longitude,
+                accuracy: 50,
+              },
+              { sessionId },
+            )
+            .catch(() => undefined),
+        );
+      }
+    }
+    await Promise.all(setupCalls);
 
     const treeRes = await this.client.send<{ frameTree: CdpFrameTree }>(
       "Page.getFrameTree",
@@ -925,7 +1030,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     ownerPage.childSessions.add(sessionId);
     this.oopifParentPage.set(sessionId, ownerPage);
 
-    await Promise.all([
+    const oopifSetup: Array<Promise<unknown>> = [
       this.client.send("Page.enable", undefined, { sessionId }).catch(() => undefined),
       this.client.send("DOM.enable", undefined, { sessionId }).catch(() => undefined),
       this.client.send("Accessibility.enable", undefined, { sessionId }).catch(() => undefined),
@@ -933,7 +1038,19 @@ export class SquirewrightDriver implements ReplDriverBackend {
         .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
         .catch(() => undefined),
       this.client.enableFlatAutoAttach(sessionId).catch(() => undefined),
-    ]);
+    ];
+    if (this.launcher.proxy?.username !== undefined) {
+      oopifSetup.push(
+        this.client
+          .send(
+            "Fetch.enable",
+            { patterns: [{ urlPattern: "*" }], handleAuthRequests: true },
+            { sessionId },
+          )
+          .catch(() => undefined),
+      );
+    }
+    await Promise.all(oopifSetup);
 
     const treeRes = await this.client
       .send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, { sessionId })
@@ -1348,24 +1465,48 @@ export class SquirewrightDriver implements ReplDriverBackend {
       ...(signal !== undefined ? { signal } : {}),
     };
 
-    const loadPromise = this.client
-      .waitForEvent("Page.loadEventFired", () => true, {
-        sessionId: page.cdpSessionId,
-        timeoutMs: this.navigationTimeoutMs,
-        ...(signal !== undefined ? { signal } : {}),
-      })
-      .catch(() => null);
+    const loadController = new AbortController();
+    const onExternalAbort = (): void => loadController.abort(signal?.reason);
+    signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-    const navRes = await this.client.send<{ frameId?: string; errorText?: string }>(
-      "Page.navigate",
-      { url },
-      sendOpts,
-    );
-    if (navRes.errorText !== undefined && navRes.errorText.length > 0) {
-      throw new Error(`navigation_failed: ${navRes.errorText}`);
+    const loadPromise = this.client.waitForEvent("Page.loadEventFired", () => true, {
+      sessionId: page.cdpSessionId,
+      timeoutMs: this.navigationTimeoutMs,
+      signal: loadController.signal,
+    });
+    // Prevent unhandled rejection if `Page.navigate` itself fails first.
+    loadPromise.catch(() => undefined);
+
+    try {
+      const navRes = await this.client.send<{
+        frameId?: string;
+        loaderId?: string;
+        errorText?: string;
+      }>("Page.navigate", { url }, sendOpts);
+      if (navRes.errorText !== undefined && navRes.errorText.length > 0) {
+        loadController.abort(new Error("navigation_failed"));
+        throw new Error(`navigation_failed: ${navRes.errorText}`);
+      }
+
+      if (navRes.loaderId !== undefined) {
+        await loadPromise;
+      } else {
+        loadController.abort(new Error("same_document_navigation"));
+      }
+    } catch (err) {
+      loadController.abort(err);
+      if (err instanceof CdpAbortedError || err instanceof CdpTimeoutError || signal?.aborted) {
+        await this.client
+          .send("Page.stopLoading", undefined, {
+            sessionId: page.cdpSessionId,
+            timeoutMs: 2_000,
+          })
+          .catch(() => undefined);
+      }
+      throw err;
+    } finally {
+      signal?.removeEventListener("abort", onExternalAbort);
     }
-
-    await loadPromise;
 
     const treeRes = await this.client
       .send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, {
@@ -1456,7 +1597,12 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const rectsAfter = await this.collectCardMaskRects(page);
     const rects = [...rectsBefore, ...rectsAfter];
     if (rects.length > 0) {
-      base64 = await compositePngCardMasks(base64, rects);
+      try {
+        base64 = await compositePngCardMasks(base64, rects);
+      } catch (err) {
+        const detail = err instanceof Error ? err.message : String(err);
+        throw new Error(`card_mask_verification_failed: PNG compositing failed: ${detail}`);
+      }
     }
 
     this.assertNotCeremonySilenced("screenshot");
@@ -1466,68 +1612,178 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return base64;
   }
 
+  /**
+   * Discover every viewport pixel rectangle holding a released PAN/CVV across
+   * the main document, same-process iframes, cross-origin OOPIFs, and open or
+   * closed shadow roots via pierced `DOM.getDocument({ depth: -1, pierce: true })`.
+   *
+   * Fails closed: if `cardMask.active` is true and mask discovery fails on any
+   * live session, throws `card_mask_verification_failed` so an unmasked
+   * screenshot is never returned.
+   */
   private async collectCardMaskRects(page: InternalPageState): Promise<PixelMaskRect[]> {
     if (!this.cardMask.active) return [];
     const needles = this.cardMask.screenshotNeedles();
     const rects: PixelMaskRect[] = [];
-    const ctx = this.buildActionContext(page, this.toOpaquePageInfo(page).handle, 3_000);
+    const ctx = this.buildActionContext(page, this.toOpaquePageInfo(page).handle, 4_000);
 
-    for (const frame of page.frames.values()) {
-      if (frame.detached) continue;
-      const live = this.toLiveFrameRecord(page, frame);
-      let offsetX = 0;
-      let offsetY = 0;
-      if (!live.isMainFrame) {
-        const off = await computeFrameViewportOffset(ctx, live).catch(() => ({
-          offsetX: 0,
-          offsetY: 0,
-          topOwnerBackendNodeId: null,
-        }));
-        offsetX = off.offsetX;
-        offsetY = off.offsetY;
+    try {
+      const dprRaw = await this.client.evaluateInIsolatedWorld<number>({
+        sessionId: page.cdpSessionId,
+        frameId: page.mainCdpFrameId,
+        worldName: "squirewright-dpr",
+        timeoutMs: 2_000,
+        expression: "Number(window.devicePixelRatio) || 1",
+      });
+      const dpr = Number.isFinite(dprRaw) && dprRaw > 0 ? dprRaw : 1;
+
+      // Group live frames by CDP session so each session's pierced DOM tree is
+      // walked once (piercing all open + closed shadow roots and same-process iframes).
+      const sessionPrimaryFrame = new Map<string, LiveFrameRecord>();
+      for (const frame of page.frames.values()) {
+        if (frame.detached) continue;
+        const live = this.toLiveFrameRecord(page, frame);
+        if (!sessionPrimaryFrame.has(live.cdpSessionId) || live.isMainFrame) {
+          sessionPrimaryFrame.set(live.cdpSessionId, live);
+        }
       }
 
-      const frameRects = await this.client
-        .evaluateInIsolatedWorld<PixelMaskRect[]>({
-          sessionId: live.cdpSessionId,
-          frameId: live.cdpFrameId,
-          worldName: "squirewright-card-mask",
-          timeoutMs: 2_000,
-          expression: `(() => {
-            const pans = ${JSON.stringify(needles.pans)};
-            const cvvs = ${JSON.stringify(needles.cvvs)};
-            const out = [];
-            const dpr = window.devicePixelRatio || 1;
-            for (const el of document.querySelectorAll("input, textarea, [data-ts-sealed-payment], [data-ts-card-mask]")) {
-              const sealed = el.hasAttribute("data-ts-sealed-payment") || el.hasAttribute("data-ts-card-mask");
-              const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
-              const isCardAc = ac.includes("cc-number") || ac.includes("cc-csc");
-              const val = typeof el.value === "string" ? el.value : (el.textContent || "");
-              const digits = val.replace(/\\D+/g, "");
-              const hitsPan = pans.some((p) => p.length >= 8 && digits.includes(p.slice(0, 8)));
-              const hitsCvv = cvvs.some((c) => c.length >= 3 && digits === c);
-              if (sealed || isCardAc || hitsPan || hitsCvv) {
-                const r = el.getBoundingClientRect();
-                if (r.width > 0 && r.height > 0) {
-                  out.push({ x: r.x * dpr, y: r.y * dpr, width: r.width * dpr, height: r.height * dpr });
-                }
-              }
+      interface PiercedMaskNode {
+        backendNodeId: number;
+        nodeType: number;
+        nodeName: string;
+        nodeValue?: string;
+        attributes?: string[];
+        children?: PiercedMaskNode[];
+        shadowRoots?: PiercedMaskNode[];
+        contentDocument?: PiercedMaskNode;
+        frameId?: string;
+      }
+
+      const textMatchesNeedle = (text: string): boolean => {
+        if (text.length === 0) return false;
+        const digits = text.replace(/\D+/g, "");
+        if (digits.length === 0) return false;
+        if (needles.pans.some((p) => p.length >= 8 && digits.includes(p.slice(0, 8)))) return true;
+        if (needles.cvvs.some((c) => c.length >= 3 && digits === c)) return true;
+        return false;
+      };
+
+      const parseAttrs = (attrs?: string[]): Record<string, string> => {
+        const out: Record<string, string> = {};
+        if (attrs === undefined) return out;
+        for (let i = 0; i + 1 < attrs.length; i += 2) {
+          out[attrs[i]!] = attrs[i + 1]!;
+        }
+        return out;
+      };
+
+      for (const [sessionId, sessionFrame] of sessionPrimaryFrame) {
+        const isOopifSession = sessionId !== page.cdpSessionId;
+        let offsetX = 0;
+        let offsetY = 0;
+        if (isOopifSession) {
+          const off = await computeFrameViewportOffset(ctx, sessionFrame);
+          offsetX = off.offsetX;
+          offsetY = off.offsetY;
+        }
+
+        const domRes = await this.client.send<{ root: PiercedMaskNode }>(
+          "DOM.getDocument",
+          { depth: -1, pierce: true },
+          { sessionId, timeoutMs: 3_000 },
+        );
+
+        const guaranteedMaskNodes = new Set<number>();
+        const inspectValueCandidates: Array<{ backendNodeId: number; cdpFrameId: string }> = [];
+
+        const walk = (node: PiercedMaskNode, currentFrameId: string): void => {
+          if (node.nodeType === 1) {
+            const tag = node.nodeName.toLowerCase();
+            const attrs = parseAttrs(node.attributes);
+            const sealed =
+              attrs["data-ts-sealed-payment"] !== undefined ||
+              attrs["data-ts-card-mask"] !== undefined;
+            const ac = (attrs.autocomplete ?? "").toLowerCase();
+            const isCardAc = ac.includes("cc-number") || ac.includes("cc-csc");
+            const attrVal = attrs.value ?? "";
+
+            if (sealed || isCardAc || textMatchesNeedle(attrVal)) {
+              guaranteedMaskNodes.add(node.backendNodeId);
+            } else if (
+              tag === "input" ||
+              tag === "textarea" ||
+              attrs.contenteditable === "" ||
+              attrs.contenteditable === "true"
+            ) {
+              inspectValueCandidates.push({
+                backendNodeId: node.backendNodeId,
+                cdpFrameId: currentFrameId,
+              });
             }
-            return out;
-          })()`,
-        })
-        .catch(() => []);
+          } else if (node.nodeType === 3 && typeof node.nodeValue === "string") {
+            // Rendered text node holding PAN/CVV digits (outside inputs, including shadow roots).
+            if (textMatchesNeedle(node.nodeValue)) {
+              guaranteedMaskNodes.add(node.backendNodeId);
+            }
+          }
 
-      for (const r of frameRects) {
-        rects.push({
-          x: r.x + offsetX,
-          y: r.y + offsetY,
-          width: r.width,
-          height: r.height,
-        });
+          for (const c of node.children ?? []) walk(c, currentFrameId);
+          for (const s of node.shadowRoots ?? []) walk(s, currentFrameId);
+          if (node.contentDocument !== undefined) {
+            walk(node.contentDocument, node.frameId ?? currentFrameId);
+          }
+        };
+        walk(domRes.root, sessionFrame.cdpFrameId);
+
+        // Inspect live runtime values of candidate inputs/textareas/contenteditables
+        // inside isolated worlds (pierces closed shadow roots without Runtime.enable).
+        for (const candidate of inspectValueCandidates) {
+          const val = await callFunctionOnBackendNodeIsolated<string>(
+            this.client,
+            sessionId,
+            candidate.cdpFrameId,
+            candidate.backendNodeId,
+            `function() {
+              if (!this) return "";
+              if (typeof this.value === "string") return this.value;
+              if (this.isContentEditable) return this.textContent || "";
+              return "";
+            }`,
+            [],
+            { timeoutMs: 2_000, worldName: "squirewright-card-mask" },
+          );
+          if (textMatchesNeedle(val)) {
+            guaranteedMaskNodes.add(candidate.backendNodeId);
+          }
+        }
+
+        // Measure viewport box of every matched node (works for closed shadow roots & OOPIFs).
+        for (const backendNodeId of guaranteedMaskNodes) {
+          let box: { x: number; y: number; width: number; height: number } | null = null;
+          try {
+            box = await getElementViewportBox(this.client, sessionId, backendNodeId, {
+              timeoutMs: 2_000,
+            });
+          } catch {
+            // Detached or display:none node has no painted pixels.
+            box = null;
+          }
+          if (box !== null && box.width > 0 && box.height > 0) {
+            rects.push({
+              x: (box.x + offsetX) * dpr,
+              y: (box.y + offsetY) * dpr,
+              width: box.width * dpr,
+              height: box.height * dpr,
+            });
+          }
+        }
       }
+      return rects;
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`card_mask_verification_failed: ${detail}`);
     }
-    return rects;
   }
 
   async observe(

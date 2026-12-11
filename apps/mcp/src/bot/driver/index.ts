@@ -22,6 +22,7 @@ export {
   launchSquirewrightChrome,
   connectSquirewrightRemote,
   buildSquirewrightLaunchArgs,
+  probeSquirewrightEgressGeo,
   resolveSquirewrightChromeBinary,
   resolveStickyProxyForProfile,
   type SquirewrightLaunchOptions,

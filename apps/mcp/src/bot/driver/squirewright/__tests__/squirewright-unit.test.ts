@@ -254,11 +254,15 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       const dir = mkdtempSync(join(tmpdir(), "sw-sticky-proxy-"));
       tempDirs.push(dir);
 
-      const sticky1 = resolveStickyProxyForProfile(dir, "http://127.0.0.1:8888");
+      const sticky1 = resolveStickyProxyForProfile(dir, "http://alice:s3cr3t@127.0.0.1:8888");
       expect(sticky1?.server).toBe("http://127.0.0.1:8888");
-      // Subsequent launch on same durable profile keeps the sticky proxy automatically.
+      expect(sticky1?.username).toBe("alice");
+      expect(sticky1?.password).toBe("s3cr3t");
+      // Subsequent launch on same durable profile keeps the sticky proxy AND its credentials automatically.
       const sticky2 = resolveStickyProxyForProfile(dir);
       expect(sticky2?.server).toBe("http://127.0.0.1:8888");
+      expect(sticky2?.username).toBe("alice");
+      expect(sticky2?.password).toBe("s3cr3t");
 
       const tokyoGeo = parseEgressGeoWithLocale(
         JSON.stringify({ timezone: "Asia/Tokyo", country: "JP" }),

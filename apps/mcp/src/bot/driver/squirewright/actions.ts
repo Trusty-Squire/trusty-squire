@@ -2,9 +2,12 @@
 // dispatch engine for Squirewright.
 //
 // Zero Patchright/Playwright imports. Zero `Runtime.enable` / `Console.enable`.
-// Supports main documents, same-process iframes, closed shadow roots, and
-// cross-origin OOPIFs via `DOM.scrollIntoViewIfNeeded` -> `DOM.getBoxModel` ->
-// `DOM.getNodeForLocation` hit-test -> human-cadence `Input.dispatch*`.
+// All internal JS helpers execute strictly in ephemeral isolated worlds
+// (`Page.createIsolatedWorld` + `DOM.resolveNode({ executionContextId })` +
+// `Runtime.releaseObjectGroup`). Supports main documents, same-process iframes,
+// closed shadow roots, and cross-origin OOPIFs via `DOM.scrollIntoViewIfNeeded`
+// -> `DOM.getBoxModel` -> mandatory positive `DOM.getNodeForLocation` hit-test
+// -> active-element-bound human-cadence `Input.dispatch*`.
 
 import type { ClickMethod, FrameTarget, OpaqueDriverTarget, OpaqueTargetRef } from "../types.js";
 import type { RawCdpClient } from "./cdp-client.js";
@@ -97,8 +100,6 @@ function parseAttrMap(attrs?: string[]): Record<string, string> {
 /**
  * Minimal matcher for pierced DOM (including closed shadow roots) when open-DOM
  * `querySelectorAll` cannot see inside a closed shadow tree.
- * Supports `#id`, `[attr="val"]`, `[attr]`, `.class`, `tag`, `tag#id`,
- * `tag[attr="val"]`, `tag.class`.
  */
 function rawNodeMatchesSimpleSelector(node: RawDomNodeMinimal, selector: string): boolean {
   if (node.nodeType !== 1) return false;
@@ -107,12 +108,10 @@ function rawNodeMatchesSimpleSelector(node: RawDomNodeMinimal, selector: string)
   const s = selector.trim();
   if (s === "*") return true;
 
-  // Support comma-separated selector lists.
   if (s.includes(",")) {
     return s.split(",").some((part) => rawNodeMatchesSimpleSelector(node, part));
   }
 
-  // Extract optional leading tag name.
   let rest = s;
   const tagMatch = rest.match(/^([a-zA-Z][a-zA-Z0-9_-]*)/);
   if (tagMatch !== null) {
@@ -153,7 +152,7 @@ function rawNodeMatchesSimpleSelector(node: RawDomNodeMinimal, selector: string)
  * Query matching `backendNodeId`s for a CSS selector inside a specific frame:
  * 1. First queries in an ephemeral isolated world (standard CSS + open shadow roots).
  * 2. If zero matches are found, falls back to piercing `DOM.getDocument({ depth: -1, pierce: true })`
- *    so elements inside **closed shadow roots** are still directly addressable!
+ *    so elements inside **closed shadow roots** are still directly addressable.
  * 3. Rejects ambiguous selectors (>1 match without `>> nth=N`) with `ambiguous_locator`.
  */
 async function resolveSelectorBackendNodeId(
@@ -178,7 +177,6 @@ async function resolveSelectorBackendNodeId(
   const { css, nth } = parseNthSelector(rawSelector);
   const objectGroup = `sw-sel-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
 
-  // Step 1: Isolated world querySelectorAll across document + open shadow roots.
   let openMatchIds: number[] = [];
   try {
     const world = await ctx.client.send<{ executionContextId: number }>(
@@ -260,14 +258,13 @@ async function resolveSelectorBackendNodeId(
     return openMatchIds[0]!;
   }
 
-  // Step 2: Pierced DOM fallback (reaches inside closed shadow roots!).
+  // Pierced DOM fallback (reaches inside closed shadow roots).
   const domRes = await ctx.client.send<{ root: RawDomNodeMinimal }>(
     "DOM.getDocument",
     { depth: -1, pierce: true },
     sendOpts,
   );
 
-  // Locate the starting document root for this frame within the session.
   const findFrameRoot = (node: RawDomNodeMinimal): RawDomNodeMinimal | null => {
     if (frame.isMainFrame || frame.cdpSessionId !== ctx.mainSessionId) {
       return domRes.root;
@@ -490,7 +487,6 @@ async function isHitNodeSameOrDescendant(
     ...(options.signal !== undefined ? { signal: options.signal } : {}),
   };
 
-  // Describe target subtree (piercing shadow roots) and see if hitBackendNodeId is inside.
   try {
     const desc = await client.send<{ node: RawDomNodeMinimal }>(
       "DOM.describeNode",
@@ -512,7 +508,6 @@ async function isHitNodeSameOrDescendant(
     // Fall through to label check.
   }
 
-  // Also check if hit node is a <label> wrapping or referencing target.
   try {
     const hitDesc = await client.send<{ node: RawDomNodeMinimal }>(
       "DOM.describeNode",
@@ -538,8 +533,8 @@ async function isHitNodeSameOrDescendant(
 
 /**
  * Scroll target into view, resolve its viewport box, translate across frames,
- * and verify hit-test via `DOM.getNodeForLocation` (failing closed on overlay
- * occlusion).
+ * and verify a MANDATORY POSITIVE hit-test via `DOM.getNodeForLocation`.
+ * Fails closed on occlusion, missing hit-test nodes, or hit-test protocol errors.
  */
 export async function resolveActionablePoint(
   ctx: ActionContext,
@@ -553,7 +548,6 @@ export async function resolveActionablePoint(
     ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
   };
 
-  // Ensure layout is up-to-date and element is scrolled into view.
   await ctx.client
     .send("DOM.scrollIntoViewIfNeeded", { backendNodeId: resolved.backendNodeId }, sendOpts)
     .catch(() => undefined);
@@ -594,13 +588,12 @@ export async function resolveActionablePoint(
     topOwnerBackendNodeId = off.topOwnerBackendNodeId;
   }
 
-  // Hit-test inside the target's own session (catches in-frame modals/overlays).
-  // `includeUserAgentShadowDOM: false` ensures `<input>` elements resolve to
-  // the `<input>` node itself rather than Blink's private UA `#inner-editor`.
+  // Mandatory positive hit-test inside the target's own session (fail closed on
+  // missing backendNodeId OR protocol error).
   const sessionHitPoint = isOopifChild ? framePoint : pagePoint;
-
+  let hit: { backendNodeId?: number };
   try {
-    const hit = await ctx.client.send<{ backendNodeId?: number }>(
+    hit = await ctx.client.send<{ backendNodeId?: number }>(
       "DOM.getNodeForLocation",
       {
         x: Math.round(sessionHitPoint.x),
@@ -610,36 +603,42 @@ export async function resolveActionablePoint(
       },
       sendOpts,
     );
-    if (hit.backendNodeId !== undefined) {
-      const ok = await isHitNodeSameOrDescendant(
-        ctx.client,
-        resolved.cdpSessionId,
-        resolved.backendNodeId,
-        hit.backendNodeId,
-        {
-          timeoutMs: ctx.timeoutMs,
-          ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-        },
-      );
-      if (!ok) {
-        throw new Error(
-          `target_occluded: hit-test at (${Math.round(sessionHitPoint.x)}, ${Math.round(sessionHitPoint.y)}) intercepted by backendNodeId ${hit.backendNodeId}`,
-        );
-      }
-    }
   } catch (err) {
-    if (err instanceof Error && err.message.startsWith("target_occluded")) {
-      throw err;
-    }
-    // Some headless/off-viewport hit tests return protocol error when coordinates
-    // are temporarily out of layout bounds; re-throw if occluded, otherwise continue.
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(`target_hit_test_failed: ${detail}`);
   }
 
-  // For OOPIF child frames, ALSO hit-test the top-level page session to ensure
-  // no top-level modal/backdrop occludes the iframe itself!
-  if (isOopifChild && topOwnerBackendNodeId !== null) {
+  if (hit.backendNodeId === undefined) {
+    throw new Error(
+      `target_hit_test_failed: DOM.getNodeForLocation returned no node at (${Math.round(sessionHitPoint.x)}, ${Math.round(sessionHitPoint.y)})`,
+    );
+  }
+
+  const ok = await isHitNodeSameOrDescendant(
+    ctx.client,
+    resolved.cdpSessionId,
+    resolved.backendNodeId,
+    hit.backendNodeId,
+    {
+      timeoutMs: ctx.timeoutMs,
+      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+    },
+  );
+  if (!ok) {
+    throw new Error(
+      `target_occluded: hit-test at (${Math.round(sessionHitPoint.x)}, ${Math.round(sessionHitPoint.y)}) intercepted by backendNodeId ${hit.backendNodeId}`,
+    );
+  }
+
+  // For OOPIF child frames, ALSO require a positive hit-test on the top-level
+  // page session to guarantee no top-level modal/backdrop occludes the iframe.
+  if (isOopifChild) {
+    if (topOwnerBackendNodeId === null) {
+      throw new Error("target_hit_test_failed: unable to resolve top-level OOPIF owner");
+    }
+    let topHit: { backendNodeId?: number };
     try {
-      const topHit = await ctx.client.send<{ backendNodeId?: number }>(
+      topHit = await ctx.client.send<{ backendNodeId?: number }>(
         "DOM.getNodeForLocation",
         {
           x: Math.round(pagePoint.x),
@@ -653,59 +652,79 @@ export async function resolveActionablePoint(
           ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
         },
       );
-      if (topHit.backendNodeId !== undefined) {
-        const ownerOk = await isHitNodeSameOrDescendant(
-          ctx.client,
-          ctx.mainSessionId,
-          topOwnerBackendNodeId,
-          topHit.backendNodeId,
-          {
-            timeoutMs: ctx.timeoutMs,
-            ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-          },
-        );
-        if (!ownerOk) {
-          throw new Error(
-            `target_occluded: iframe occluded on top page at (${Math.round(pagePoint.x)}, ${Math.round(pagePoint.y)}) by backendNodeId ${topHit.backendNodeId}`,
-          );
-        }
-      }
     } catch (err) {
-      if (err instanceof Error && err.message.startsWith("target_occluded")) {
-        throw err;
-      }
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`target_hit_test_failed: top-page OOPIF hit-test failed: ${detail}`);
+    }
+    if (topHit.backendNodeId === undefined) {
+      throw new Error("target_hit_test_failed: top-page OOPIF hit-test returned no node");
+    }
+    const ownerOk = await isHitNodeSameOrDescendant(
+      ctx.client,
+      ctx.mainSessionId,
+      topOwnerBackendNodeId,
+      topHit.backendNodeId,
+      {
+        timeoutMs: ctx.timeoutMs,
+        ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+      },
+    );
+    if (!ownerOk) {
+      throw new Error(
+        `target_occluded: iframe occluded on top page at (${Math.round(pagePoint.x)}, ${Math.round(pagePoint.y)}) by backendNodeId ${topHit.backendNodeId}`,
+      );
     }
   }
 
-  // Final revalidation immediately prior to input dispatch.
   ctx.revalidate(pinnedFrame);
   return { pagePoint, framePoint };
 }
 
-/** Run a function on a resolved `backendNodeId` without enabling `Runtime.enable`. */
-async function callFunctionOnBackendNode<T = unknown>(
-  ctx: ActionContext,
+/**
+ * Run an internal helper function on a resolved `backendNodeId` strictly inside
+ * an ephemeral isolated world (`Page.createIsolatedWorld` +
+ * `DOM.resolveNode({ executionContextId })` + `Runtime.releaseObjectGroup`).
+ * Zero `Runtime.enable`, zero main-world JS execution.
+ */
+export async function callFunctionOnBackendNodeIsolated<T = unknown>(
+  client: RawCdpClient,
   sessionId: string,
+  cdpFrameId: string,
   backendNodeId: number,
   functionDeclaration: string,
   args: unknown[] = [],
+  options: { timeoutMs?: number; signal?: AbortSignal; worldName?: string } = {},
 ): Promise<T> {
   const sendOpts = {
     sessionId,
-    timeoutMs: ctx.timeoutMs,
-    ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
   };
-  const resolved = await ctx.client.send<{ object?: { objectId?: string } }>(
-    "DOM.resolveNode",
-    { backendNodeId },
+  const objectGroup = `sw-iso-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+  const world = await client.send<{ executionContextId: number }>(
+    "Page.createIsolatedWorld",
+    {
+      frameId: cdpFrameId,
+      worldName: options.worldName ?? "squirewright-action",
+      grantUniveralAccess: false,
+    },
     sendOpts,
   );
-  const objectId = resolved.object?.objectId;
-  if (objectId === undefined) {
-    throw new Error("stale_ref: target node could not be resolved");
-  }
   try {
-    const callRes = await ctx.client.send<{
+    const resolved = await client.send<{ object?: { objectId?: string } }>(
+      "DOM.resolveNode",
+      {
+        backendNodeId,
+        executionContextId: world.executionContextId,
+        objectGroup,
+      },
+      sendOpts,
+    );
+    const objectId = resolved.object?.objectId;
+    if (objectId === undefined) {
+      throw new Error("stale_ref: target node could not be resolved in isolated world");
+    }
+    const callRes = await client.send<{
       result?: { value?: T };
       exceptionDetails?: { text?: string; exception?: { description?: string } };
     }>(
@@ -728,30 +747,88 @@ async function callFunctionOnBackendNode<T = unknown>(
     }
     return callRes.result?.value as T;
   } finally {
-    await ctx.client
-      .send("Runtime.releaseObject", { objectId }, { sessionId, timeoutMs: 2_000 })
+    await client
+      .send("Runtime.releaseObjectGroup", { objectGroup }, {
+        sessionId,
+        timeoutMs: 2_000,
+      })
       .catch(() => undefined);
   }
+}
+
+/**
+ * Verify in an isolated world that the resolved target `backendNodeId` is still
+ * connected AND holds the active keyboard focus all the way up through any
+ * enclosing open/closed shadow hosts. Prevents focus-redirection attacks where
+ * a page `focus` listener diverts sealed secrets to another field.
+ */
+async function assertFocusedNodeMatches(
+  ctx: ActionContext,
+  resolved: ResolvedTargetRecord,
+  pinnedFrame?: FrameTarget,
+  signal?: AbortSignal,
+): Promise<void> {
+  ctx.revalidate(pinnedFrame);
+  const effectiveSignal = signal ?? ctx.signal;
+  const focused = await callFunctionOnBackendNodeIsolated<boolean>(
+    ctx.client,
+    resolved.cdpSessionId,
+    resolved.cdpFrameId,
+    resolved.backendNodeId,
+    `function() {
+      if (!this || !this.isConnected) return false;
+      let node = this;
+      while (node) {
+        const root = typeof node.getRootNode === "function" ? node.getRootNode() : null;
+        if (!root || root.activeElement !== node) return false;
+        if (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot) {
+          node = root.host;
+        } else {
+          break;
+        }
+      }
+      return true;
+    }`,
+    [],
+    {
+      timeoutMs: ctx.timeoutMs,
+      ...(effectiveSignal !== undefined ? { signal: effectiveSignal } : {}),
+      worldName: "squirewright-focus-check",
+    },
+  );
+  if (focused !== true) {
+    throw new Error(
+      "focus_redirected: active element no longer matches the resolved target recipient",
+    );
+  }
+  ctx.revalidate(pinnedFrame);
 }
 
 export async function performClick(
   ctx: ActionContext,
   target: OpaqueDriverTarget & { method: ClickMethod },
 ): Promise<void> {
-  const pinnedFrame = target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
   const resolved = await resolveDriverTarget(ctx, target);
 
   if (target.method === "js_click") {
     ctx.revalidate(pinnedFrame);
     await ctx.withDialogInterrupt(async () => {
-      await callFunctionOnBackendNode(
-        ctx,
+      await callFunctionOnBackendNodeIsolated(
+        ctx.client,
         resolved.cdpSessionId,
+        resolved.cdpFrameId,
         resolved.backendNodeId,
         `function() {
           if (typeof this.click === "function") this.click();
           else this.dispatchEvent(new MouseEvent("click", { bubbles: true, cancelable: true }));
         }`,
+        [],
+        {
+          timeoutMs: ctx.timeoutMs,
+          ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+        },
       );
     });
     return;
@@ -782,89 +859,192 @@ export async function performType(
   text: string,
   sealed = false,
 ): Promise<void> {
-  const pinnedFrame = target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
   const resolved = await resolveDriverTarget(ctx, target);
   const { pagePoint } = await resolveActionablePoint(ctx, resolved, pinnedFrame);
 
-  if (sealed) {
-    await callFunctionOnBackendNode(
-      ctx,
+  // Mid-fill abort guard: abort immediately if the target frame or page
+  // navigates or detaches at any point between resolution and the last character.
+  const midFillAbort = new AbortController();
+  const onParentAbort = (): void => midFillAbort.abort(ctx.signal?.reason);
+  ctx.signal?.addEventListener("abort", onParentAbort, { once: true });
+
+  const offFrameNav = ctx.client.onEvent("Page.frameNavigated", (params, sessionId) => {
+    const fid = (params.frame as { id?: string } | undefined)?.id;
+    if (
+      (sessionId === resolved.cdpSessionId && fid === resolved.cdpFrameId) ||
+      (sessionId === ctx.mainSessionId && fid === ctx.mainCdpFrameId)
+    ) {
+      midFillAbort.abort(new Error("frame_replaced_mid_fill: target frame navigated during type"));
+    }
+  });
+  const offFrameDetached = ctx.client.onEvent("Page.frameDetached", (params, sessionId) => {
+    const fid = typeof params.frameId === "string" ? params.frameId : undefined;
+    if (sessionId === resolved.cdpSessionId && fid === resolved.cdpFrameId) {
+      midFillAbort.abort(new Error("frame_replaced_mid_fill: target frame detached during type"));
+    }
+  });
+  const offTargetDetached = ctx.client.onEvent("Target.detachedFromTarget", (params) => {
+    const sid = typeof params.sessionId === "string" ? params.sessionId : undefined;
+    if (sid === resolved.cdpSessionId || sid === ctx.mainSessionId) {
+      midFillAbort.abort(new Error("frame_replaced_mid_fill: target session detached during type"));
+    }
+  });
+
+  const throwIfMidFillAborted = (): void => {
+    if (midFillAbort.signal.aborted) {
+      const reason = midFillAbort.signal.reason;
+      throw reason instanceof Error ? reason : new Error("frame_replaced_mid_fill");
+    }
+    ctx.revalidate(pinnedFrame);
+  };
+
+  try {
+    if (sealed) {
+      await callFunctionOnBackendNodeIsolated(
+        ctx.client,
+        resolved.cdpSessionId,
+        resolved.cdpFrameId,
+        resolved.backendNodeId,
+        `function() {
+          if (typeof this.setAttribute === "function") {
+            this.setAttribute("data-ts-sealed-payment", "1");
+          }
+        }`,
+        [],
+        { timeoutMs: ctx.timeoutMs, signal: midFillAbort.signal },
+      );
+    }
+
+    throwIfMidFillAborted();
+
+    // Focus via real pointer click on the hit-tested center (routes keyboard
+    // focus into OOPIFs and closed shadow roots) followed by explicit `DOM.focus`.
+    const nextPtr = await dispatchHumanClick(
+      ctx.client,
+      ctx.mainSessionId,
+      ctx.getPointer(),
+      pagePoint,
+      {
+        humanize: ctx.humanize,
+        ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
+        timeoutMs: ctx.timeoutMs,
+        signal: midFillAbort.signal,
+      },
+    );
+    ctx.setPointer(nextPtr);
+
+    throwIfMidFillAborted();
+
+    // Never swallow `DOM.focus` failures — a detached or unfocusable node must fail closed.
+    try {
+      await ctx.client.send(
+        "DOM.focus",
+        { backendNodeId: resolved.backendNodeId },
+        {
+          sessionId: resolved.cdpSessionId,
+          timeoutMs: ctx.timeoutMs,
+          signal: midFillAbort.signal,
+        },
+      );
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`target_focus_failed: ${detail}`);
+    }
+
+    // Bind focus strictly to the resolved node BEFORE clearing or typing!
+    // Catches focus-redirection handlers (`focus` listener moving focus elsewhere).
+    await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
+
+    // Select any pre-existing content on `<input>`, `<textarea>`, OR `contenteditable`
+    // so replacement semantics match Playwright `fill` (`"old"` -> `"new"`, never `"oldnew"`).
+    const clearAction = await callFunctionOnBackendNodeIsolated<"select" | "empty">(
+      ctx.client,
       resolved.cdpSessionId,
+      resolved.cdpFrameId,
       resolved.backendNodeId,
       `function() {
-        if (typeof this.setAttribute === "function") {
-          this.setAttribute("data-ts-sealed-payment", "1");
+        if (typeof this.value === "string") {
+          if (this.value.length > 0) {
+            if (typeof this.select === "function") this.select();
+            return "select";
+          }
+          return "empty";
         }
+        if (this.isContentEditable) {
+          const currentText = this.textContent || "";
+          if (currentText.length > 0) {
+            const doc = this.ownerDocument;
+            const sel = doc && doc.getSelection ? doc.getSelection() : null;
+            if (sel && doc.createRange) {
+              const range = doc.createRange();
+              range.selectNodeContents(this);
+              sel.removeAllRanges();
+              sel.addRange(range);
+            }
+            return "select";
+          }
+          return "empty";
+        }
+        return "empty";
       }`,
-    ).catch(() => undefined);
-  }
+      [],
+      { timeoutMs: ctx.timeoutMs, signal: midFillAbort.signal },
+    );
 
-  ctx.revalidate(pinnedFrame);
+    throwIfMidFillAborted();
 
-  // Focus via real pointer click on the hit-tested center (routes keyboard
-  // focus properly into OOPIFs and closed shadow roots) plus `DOM.focus`.
-  const nextPtr = await dispatchHumanClick(
-    ctx.client,
-    ctx.mainSessionId,
-    ctx.getPointer(),
-    pagePoint,
-    {
-      humanize: ctx.humanize,
-      ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
-      timeoutMs: ctx.timeoutMs,
-      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-    },
-  );
-  ctx.setPointer(nextPtr);
-
-  await ctx.client
-    .send(
-      "DOM.focus",
-      { backendNodeId: resolved.backendNodeId },
-      {
-        sessionId: resolved.cdpSessionId,
+    if (clearAction === "select") {
+      await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
+      await dispatchKeyPress(ctx.client, ctx.mainSessionId, "Backspace", {
+        humanize: false,
         timeoutMs: ctx.timeoutMs,
-        ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-      },
-    )
-    .catch(() => undefined);
+        signal: midFillAbort.signal,
+      });
+    }
 
-  // Select any pre-existing content so replacement typing matches Playwright `fill`
-  // semantics cleanly across inputs, textareas, contenteditables, closed shadow
-  // DOM, and OOPIFs.
-  const hasExistingValue = await callFunctionOnBackendNode<boolean>(
-    ctx,
-    resolved.cdpSessionId,
-    resolved.backendNodeId,
-    `function() {
-      if (typeof this.value === "string" && this.value.length > 0) {
-        if (typeof this.select === "function") this.select();
-        return true;
+    // Verify exact recipient focus & live document generation immediately prior
+    // to delivering text. For humanized or sealed typing, verify before each
+    // character/chunk so a mid-fill redirect or frame swap aborts with zero
+    // delivery to the replacement recipient.
+    const chars = Array.from(text);
+    if (!ctx.humanize && !sealed) {
+      await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
+      await dispatchHumanType(ctx.client, ctx.mainSessionId, text, {
+        humanize: false,
+        timeoutMs: ctx.timeoutMs,
+        signal: midFillAbort.signal,
+      });
+    } else if (!ctx.humanize && sealed) {
+      // Sealed fast-path: verify recipient binding right before atomic insert,
+      // and verify recipient binding again after insert to fail closed if a
+      // synchronous handler redirected or detached mid-fill.
+      await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
+      await dispatchHumanType(ctx.client, ctx.mainSessionId, text, {
+        humanize: false,
+        timeoutMs: ctx.timeoutMs,
+        signal: midFillAbort.signal,
+      });
+      throwIfMidFillAborted();
+    } else {
+      for (const ch of chars) {
+        await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
+        await dispatchHumanType(ctx.client, ctx.mainSessionId, ch, {
+          humanize: true,
+          ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
+          timeoutMs: ctx.timeoutMs,
+          signal: midFillAbort.signal,
+        });
+        throwIfMidFillAborted();
       }
-      return false;
-    }`,
-  ).catch(() => false);
-
-  ctx.revalidate(pinnedFrame);
-
-  if (hasExistingValue) {
-    await dispatchKeyPress(ctx.client, ctx.mainSessionId, "Backspace", {
-      humanize: false,
-      timeoutMs: ctx.timeoutMs,
-      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-    });
+    }
+  } finally {
+    offFrameNav();
+    offFrameDetached();
+    offTargetDetached();
+    ctx.signal?.removeEventListener("abort", onParentAbort);
   }
-
-  // Revalidate immediately before dispatching text so mid-fill frame replacement
-  // delivers ZERO bytes to any replacement frame.
-  ctx.revalidate(pinnedFrame);
-
-  await dispatchHumanType(ctx.client, ctx.mainSessionId, text, {
-    humanize: ctx.humanize,
-    ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
-    timeoutMs: ctx.timeoutMs,
-    ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
-  });
 }
 
 export async function performSelect(
@@ -872,13 +1052,19 @@ export async function performSelect(
   target: OpaqueDriverTarget,
   optionMatcher?: string,
 ): Promise<string> {
-  const pinnedFrame = target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
   const resolved = await resolveDriverTarget(ctx, target);
   ctx.revalidate(pinnedFrame);
 
-  const selected = await callFunctionOnBackendNode<{ ok: boolean; text?: string; error?: string }>(
-    ctx,
+  const selected = await callFunctionOnBackendNodeIsolated<{
+    ok: boolean;
+    text?: string;
+    error?: string;
+  }>(
+    ctx.client,
     resolved.cdpSessionId,
+    resolved.cdpFrameId,
     resolved.backendNodeId,
     `function(matcher) {
       let el = this;
@@ -920,6 +1106,10 @@ export async function performSelect(
       return { ok: true, text: match.text.trim() || match.value };
     }`,
     [optionMatcher ?? null],
+    {
+      timeoutMs: ctx.timeoutMs,
+      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+    },
   );
 
   if (!selected.ok) {
@@ -949,9 +1139,10 @@ export async function performScroll(
       element.kind === "frame" ? element.frame : element.kind === "ref" ? element.frame : undefined;
     const resolved = await resolveDriverTarget(ctx, element);
     ctx.revalidate(pinnedFrame);
-    const result = await callFunctionOnBackendNode<string>(
-      ctx,
+    const result = await callFunctionOnBackendNodeIsolated<string>(
+      ctx.client,
       resolved.cdpSessionId,
+      resolved.cdpFrameId,
       resolved.backendNodeId,
       `function(dir) {
         if (!this.isConnected) return "stale_ref";
@@ -986,6 +1177,10 @@ export async function performScroll(
         return "no_scrollable_ancestor";
       }`,
       [direction],
+      {
+        timeoutMs: ctx.timeoutMs,
+        ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+      },
     );
     if (result !== "scrolled") {
       throw new Error(result);

@@ -2,9 +2,11 @@
 //
 // Zero Patchright/Playwright imports. Zero `Runtime.enable` / `Console.enable`.
 // Supports two observation modes:
-// - `mode: "ax"`: fast pruned `Accessibility.getFullAXTree` + pierced DOM tree
-//   across main + OOPIF sessions (ZERO `DOMSnapshot.captureSnapshot`, ZERO
-//   `DOMDebugger.getEventListeners`).
+// - `mode: "ax"`: fast pruned inventory built strictly from exposed
+//   `Accessibility.getFullAXTree` nodes across main + OOPIF sessions (ZERO
+//   `DOMSnapshot.captureSnapshot`, ZERO `DOMDebugger.getEventListeners`), with
+//   lightweight box-model & isolated-world opacity/visibility verification so
+//   CSS-hidden or offscreen controls are never misreported as visible/inViewport.
 // - `mode: "full"`: deep capture with `DOMSnapshot.captureSnapshot` (styles,
 //   layout rects, paint order) + zero-`Runtime.enable` listener discovery via
 //   `DOM.resolveNode` + `DOMDebugger.getEventListeners`.
@@ -169,6 +171,16 @@ function rectFromArray(v: number[] | undefined): DOMBounds | null {
     : null;
 }
 
+function quadToBounds(quad: number[]): DOMBounds {
+  const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+  const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+  const minX = Math.min(...xs);
+  const maxX = Math.max(...xs);
+  const minY = Math.min(...ys);
+  const maxY = Math.max(...ys);
+  return { x: minX, y: minY, width: maxX - minX, height: maxY - minY };
+}
+
 function escapeCssIdent(value: string): string {
   return value.replace(/[^A-Za-z0-9_-]/g, (ch) => `\\${ch}`);
 }
@@ -229,7 +241,17 @@ function collectTextContent(raw: RawDomNode, maxChars = 160): string {
   return parts.join(" ").trim().slice(0, maxChars);
 }
 
-function isNodeInteractive(
+function isAxNodeExposed(axNode: RawAxNode | undefined): boolean {
+  if (axNode === undefined || axNode.ignored === true) return false;
+  const role = String(axNode.role?.value ?? "").toLowerCase();
+  if (role === "" || role === "none" || role === "ignored") return false;
+  const hiddenProp = (axNode.properties ?? []).some(
+    (p) => p.name === "hidden" && p.value?.value === true,
+  );
+  return !hiddenProp;
+}
+
+function isNodeInteractiveFull(
   raw: RawDomNode,
   attrs: Record<string, string>,
   axNode: RawAxNode | undefined,
@@ -243,11 +265,43 @@ function isNodeInteractive(
   const roleAttr = attrs.role?.toLowerCase();
   if (roleAttr !== undefined && INTERACTIVE_AX_ROLES.has(roleAttr)) return true;
   if (attrs.contenteditable === "" || attrs.contenteditable === "true") return true;
-  if (axNode !== undefined && axNode.ignored !== true) {
-    const axRole = String(axNode.role?.value ?? "").toLowerCase();
+  if (isAxNodeExposed(axNode)) {
+    const axRole = String(axNode!.role?.value ?? "").toLowerCase();
     if (INTERACTIVE_AX_ROLES.has(axRole)) return true;
   }
   return false;
+}
+
+function isNodeInteractiveAx(
+  raw: RawDomNode,
+  attrs: Record<string, string>,
+  axNode: RawAxNode | undefined,
+): boolean {
+  if (raw.nodeType !== 1) return false;
+  if (!isAxNodeExposed(axNode)) return false;
+  const tag = raw.nodeName.toLowerCase();
+  if (tag === "input" && attrs.type?.toLowerCase() === "hidden") return false;
+  const axRole = String(axNode!.role?.value ?? "").toLowerCase();
+  if (INTERACTIVE_AX_ROLES.has(axRole)) return true;
+  const focusable = (axNode!.properties ?? []).some(
+    (p) => p.name === "focusable" && p.value?.value === true,
+  );
+  if (focusable && (INTERACTIVE_TAGS.has(tag) || attrs.role !== undefined)) return true;
+  return false;
+}
+
+function boundsIntersectViewport(
+  bounds: DOMBounds | null,
+  viewport: { width: number; height: number } | null,
+): boolean {
+  if (bounds === null || bounds.width <= 0 || bounds.height <= 0) return false;
+  if (viewport === null) return true;
+  return (
+    bounds.x < viewport.width &&
+    bounds.x + bounds.width > 0 &&
+    bounds.y < viewport.height &&
+    bounds.y + bounds.height > 0
+  );
 }
 
 /**
@@ -305,8 +359,6 @@ export async function observeSquirewrightPage(
   let moreBelow = false;
   let nextIndex = 0;
 
-  // Map from OOPIF frameId -> already-captured BrowserUseNode root so we can
-  // graft OOPIF documents under their parent <iframe> elements cleanly.
   const capturedSessionRoots = new Map<string, BrowserUseNode>();
 
   const captureSession = async (
@@ -317,10 +369,17 @@ export async function observeSquirewrightPage(
     const sendOpts = { ...baseSendOpts, sessionId };
     const owningFrame = sessionFrames[0] ?? mainFrame;
 
-    // 1. Always fetch pierced DOM + AX tree; ONLY call DOMSnapshot in "full" mode.
-    const [domRes, axRes, snapshotRes] = await Promise.all([
+    // 1. Always fetch pierced DOM + AX tree + viewport metrics; ONLY call
+    //    DOMSnapshot.captureSnapshot in "full" mode.
+    const [domRes, axRes, metricsRes, snapshotRes] = await Promise.all([
       client.send<{ root: RawDomNode }>("DOM.getDocument", { depth: -1, pierce: true }, sendOpts),
       client.send<{ nodes: RawAxNode[] }>("Accessibility.getFullAXTree", undefined, sendOpts),
+      client
+        .send<{
+          cssLayoutViewport?: { clientWidth: number; clientHeight: number; pageX?: number; pageY?: number };
+          layoutViewport?: { clientWidth: number; clientHeight: number };
+        }>("Page.getLayoutMetrics", undefined, sendOpts)
+        .catch(() => null),
       mode === "full"
         ? client.send<{
             documents: Array<{
@@ -352,13 +411,18 @@ export async function observeSquirewrightPage(
         : Promise.resolve(null),
     ]);
 
+    const vpRaw = metricsRes?.cssLayoutViewport ?? metricsRes?.layoutViewport;
+    const viewport =
+      vpRaw !== undefined && vpRaw.clientWidth > 0 && vpRaw.clientHeight > 0
+        ? { width: vpRaw.clientWidth, height: vpRaw.clientHeight }
+        : null;
+
     const axByBackendId = new Map<number, RawAxNode>();
     for (const node of axRes.nodes) {
       if (node.backendDOMNodeId !== undefined) {
         axByBackendId.set(node.backendDOMNodeId, node);
       }
     }
-    // Also fetch AX trees for same-process child frames within this session.
     for (const childFrame of sessionFrames.slice(1)) {
       try {
         const childAx = await client.send<{ nodes: RawAxNode[] }>(
@@ -417,6 +481,128 @@ export async function observeSquirewrightPage(
             ...(doc.nodes.inputChecked !== undefined ? { checked: checkedSet.has(i) } : {}),
           });
         });
+      }
+    }
+
+    // In `mode: "ax"`, verify geometry + CSS visibility (opacity/display/visibility)
+    // ONLY for exposed interactive AX nodes (bounded, zero DOMSnapshot).
+    const axVisibility = new Map<
+      number,
+      { bounds: DOMBounds | null; rendered: boolean; inViewport: boolean }
+    >();
+    if (mode === "ax") {
+      const exposedCandidates: Array<{ backendNodeId: number; cdpFrameId: string }> = [];
+      const collectAxCandidates = (raw: RawDomNode, currentFrame: ObserveFrameDescriptor): void => {
+        const attrs = parseAttributes(raw.attributes);
+        const axNode = axByBackendId.get(raw.backendNodeId);
+        if (isNodeInteractiveAx(raw, attrs, axNode)) {
+          exposedCandidates.push({
+            backendNodeId: raw.backendNodeId,
+            cdpFrameId: currentFrame.cdpFrameId,
+          });
+        }
+        for (const c of raw.children ?? []) collectAxCandidates(c, currentFrame);
+        for (const s of raw.shadowRoots ?? []) collectAxCandidates(s, currentFrame);
+        if (raw.contentDocument !== undefined) {
+          const subFrame =
+            raw.frameId !== undefined
+              ? (frameByCdpId.get(raw.frameId) ?? currentFrame)
+              : currentFrame;
+          collectAxCandidates(raw.contentDocument, subFrame);
+        }
+      };
+      collectAxCandidates(domRes.root, owningFrame);
+
+      // Create one isolated world per distinct frame to verify computed CSS
+      // visibility/opacity for exposed AX nodes without touching main world.
+      const worldByFrame = new Map<string, number>();
+      const objectGroup = `sw-ax-vis-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+      try {
+        const uniqueFrames = new Set(exposedCandidates.map((c) => c.cdpFrameId));
+        await Promise.all(
+          [...uniqueFrames].map(async (fid) => {
+            const w = await client
+              .send<{ executionContextId: number }>(
+                "Page.createIsolatedWorld",
+                { frameId: fid, worldName: "squirewright-ax-visibility" },
+                sendOpts,
+              )
+              .catch(() => null);
+            if (w !== null) worldByFrame.set(fid, w.executionContextId);
+          }),
+        );
+
+        await Promise.all(
+          exposedCandidates.map(async ({ backendNodeId, cdpFrameId }) => {
+            let bounds: DOMBounds | null = null;
+            try {
+              const box = await client.send<{
+                model?: { border?: number[]; content?: number[] };
+              }>("DOM.getBoxModel", { backendNodeId }, sendOpts);
+              const quad = box.model?.border ?? box.model?.content;
+              if (quad !== undefined && quad.length >= 8) {
+                bounds = quadToBounds(quad);
+              }
+            } catch {
+              // Element has no box model (e.g. display:none / unrendered).
+              axVisibility.set(backendNodeId, { bounds: null, rendered: false, inViewport: false });
+              return;
+            }
+
+            if (bounds === null || bounds.width <= 0 || bounds.height <= 0) {
+              axVisibility.set(backendNodeId, { bounds, rendered: false, inViewport: false });
+              return;
+            }
+
+            let cssVisible = true;
+            const worldId = worldByFrame.get(cdpFrameId);
+            if (worldId !== undefined) {
+              try {
+                const resolved = await client.send<{ object?: { objectId?: string } }>(
+                  "DOM.resolveNode",
+                  { backendNodeId, executionContextId: worldId, objectGroup },
+                  sendOpts,
+                );
+                if (resolved.object?.objectId !== undefined) {
+                  const res = await client.send<{ result?: { value?: boolean } }>(
+                    "Runtime.callFunctionOn",
+                    {
+                      objectId: resolved.object.objectId,
+                      returnByValue: true,
+                      functionDeclaration: `function() {
+                        let el = this;
+                        while (el && el.nodeType === 1) {
+                          const s = getComputedStyle(el);
+                          if (s.display === "none" || s.visibility === "hidden" || s.visibility === "collapse" || Number(s.opacity) <= 0) {
+                            return false;
+                          }
+                          const root = el.getRootNode ? el.getRootNode() : null;
+                          el = el.parentElement || (typeof ShadowRoot !== "undefined" && root instanceof ShadowRoot ? root.host : null);
+                        }
+                        return true;
+                      }`,
+                    },
+                    sendOpts,
+                  );
+                  if (res.result?.value === false) cssVisible = false;
+                }
+              } catch {
+                // Keep box-model verdict if isolated-world style check fails.
+              }
+            }
+
+            const rendered = cssVisible;
+            const inViewport = rendered && boundsIntersectViewport(bounds, viewport);
+            axVisibility.set(backendNodeId, { bounds, rendered, inViewport });
+          }),
+        );
+      } finally {
+        await client
+          .send("Runtime.releaseObjectGroup", { objectGroup }, {
+            sessionId,
+            timeoutMs: 2_000,
+          })
+          .catch(() => undefined);
       }
     }
 
@@ -540,13 +726,14 @@ export async function observeSquirewrightPage(
         if (layout.checked === true) attrs.checked = "true";
       }
 
-      const axHidden =
-        axNode?.ignored === true ||
-        (axNode?.properties ?? []).some((p) => p.name === "hidden" && p.value?.value === true);
+      const exposedAx = isAxNodeExposed(axNode);
+      let bounds: DOMBounds | null = layout?.bounds ?? null;
+      let rendered = false;
+      let inViewport = false;
 
-      let rendered = true;
-      if (mode === "full" && layout !== undefined) {
+      if (mode === "full") {
         rendered =
+          layout !== undefined &&
           layout.bounds !== null &&
           layout.bounds.width > 0 &&
           layout.bounds.height > 0 &&
@@ -554,12 +741,17 @@ export async function observeSquirewrightPage(
           layout.styles.visibility !== "hidden" &&
           layout.styles.visibility !== "collapse" &&
           !(Number(layout.styles.opacity ?? "1") <= 0);
+        inViewport = rendered && boundsIntersectViewport(layout?.bounds ?? null, viewport);
       } else {
-        rendered =
-          attrs.hidden === undefined &&
-          attrs["aria-hidden"] !== "true" &&
-          !axHidden &&
-          !(tag === "input" && attrs.type?.toLowerCase() === "hidden");
+        const axVis = axVisibility.get(raw.backendNodeId);
+        if (axVis !== undefined) {
+          bounds = axVis.bounds;
+          rendered = axVis.rendered;
+          inViewport = axVis.inViewport;
+        } else {
+          rendered = exposedAx;
+          inViewport = exposedAx;
+        }
       }
 
       const scrollable =
@@ -577,10 +769,8 @@ export async function observeSquirewrightPage(
       }
 
       const hasClickListener = clickListenerNodes.has(raw.backendNodeId);
-      const axRole =
-        axNode?.role?.value !== undefined ? String(axNode.role.value) : null;
-      const axName =
-        axNode?.name?.value !== undefined ? String(axNode.name.value) : "";
+      const axRole = axNode?.role?.value !== undefined ? String(axNode.role.value) : null;
+      const axName = axNode?.name?.value !== undefined ? String(axNode.name.value) : "";
 
       const node: BrowserUseNode = {
         id,
@@ -588,10 +778,10 @@ export async function observeSquirewrightPage(
         nodeName: raw.nodeName,
         value: raw.nodeValue,
         attributes: attrs,
-        visible: rendered,
+        visible: rendered && inViewport,
         rendered,
-        snapshot: layout?.bounds !== null && layout?.bounds !== undefined,
-        bounds: layout?.bounds ?? null,
+        snapshot: bounds !== null,
+        bounds,
         cursor: layout?.styles.cursor ?? null,
         paintOrder: layout?.paintOrder ?? null,
         computedStyles: layout?.styles ?? null,
@@ -600,7 +790,7 @@ export async function observeSquirewrightPage(
         scrollText: tag === "iframe" ? "scroll" : "",
         clickListener: hasClickListener,
         axRole,
-        axIgnored: axNode?.ignored ?? false,
+        axIgnored: axNode?.ignored ?? !exposedAx,
         axProperties: (axNode?.properties ?? []).map((p) => ({
           name: p.name,
           value: p.value?.value ?? null,
@@ -613,8 +803,12 @@ export async function observeSquirewrightPage(
         contentDocument: null,
       };
 
-      const interactive = isNodeInteractive(raw, attrs, axNode, hasClickListener);
-      if (interactive && (rendered || mode === "full")) {
+      const interactive =
+        mode === "ax"
+          ? isNodeInteractiveAx(raw, attrs, axNode) && rendered
+          : isNodeInteractiveFull(raw, attrs, axNode, hasClickListener);
+
+      if (interactive) {
         const selector = buildSelectorForRawNode(raw, attrs, childClosedShadow);
         const visibleText = collectTextContent(raw) || axName || null;
         const element: InteractiveElement = {
@@ -631,7 +825,7 @@ export async function observeSquirewrightPage(
           visibleText,
           selector,
           visible: rendered,
-          inViewport: rendered,
+          inViewport,
           inConsentWidget: false,
           href: attrs.href ?? null,
           title: attrs.title ?? null,
@@ -647,9 +841,7 @@ export async function observeSquirewrightPage(
             (axNode?.value?.value !== undefined ? String(axNode.value.value) : null) ??
             attrs.value ??
             null,
-          checked:
-            layout?.checked ??
-            (attrs.checked !== undefined ? true : null),
+          checked: layout?.checked ?? (attrs.checked !== undefined ? true : null),
           disabled:
             attrs.disabled !== undefined || attrs["aria-disabled"] === "true" ? true : null,
           ...(currentFrame.isMainFrame
@@ -679,7 +871,12 @@ export async function observeSquirewrightPage(
       for (const child of raw.children ?? []) {
         if (mode === "ax" && child.nodeType === 1) {
           const childTag = child.nodeName.toLowerCase();
-          if (childTag === "script" || childTag === "style" || childTag === "meta" || childTag === "link") {
+          if (
+            childTag === "script" ||
+            childTag === "style" ||
+            childTag === "meta" ||
+            childTag === "link"
+          ) {
             continue;
           }
         }
@@ -707,8 +904,6 @@ export async function observeSquirewrightPage(
     return buildNode(domRes.root, owningFrame, false);
   };
 
-  // Capture OOPIF child sessions first so they can be grafted onto their
-  // parent <iframe> elements in the main session tree.
   let sessionIdx = 1;
   for (const [sessionId, sessionFrames] of sessions) {
     if (sessionId === mainSessionId) continue;
