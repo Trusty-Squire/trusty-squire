@@ -495,8 +495,8 @@ export default function VaultPage() {
                   Already keep logins in another password manager?
                 </span>
                 <span className={styles.pmSub}>
-                  Use Chrome profile autofill today, or view host-side CLI setup status for
-                  1Password and Bitwarden — zero cloud mirroring.
+                  Your local broker routes 1Password and Bitwarden references on your host
+                  without copying secrets to Squire Cloud.
                 </span>
               </div>
               <div className={styles.pmChips}>
@@ -505,21 +505,21 @@ export default function VaultPage() {
                   href="/vault/settings?pm=onepassword#pm-onepassword"
                 >
                   <OnePasswordIcon size={16} />
-                  <span>1Password</span>
+                  <span>1Password · op://</span>
                 </Link>
                 <Link
                   className={styles.pmChip}
                   href="/vault/settings?pm=bitwarden#pm-bitwarden"
                 >
                   <BitwardenIcon size={16} />
-                  <span>Bitwarden</span>
+                  <span>Bitwarden · bw://</span>
                 </Link>
                 <Link
                   className={styles.pmChip}
                   href="/vault/settings?pm=google-passwords#pm-google-passwords"
                 >
                   <ChromeIcon size={16} />
-                  <span>Google Passwords</span>
+                  <span>Google Password Manager</span>
                 </Link>
               </div>
             </div>
@@ -835,7 +835,7 @@ function CardRow({
               className={styles.inlineAlertLink}
               href="/vault/settings#biometric-approval"
             >
-              Enroll this browser
+              Activate this device
             </Link>
           )}
         </div>
@@ -1214,7 +1214,7 @@ function CredentialRow({
               className={styles.inlineAlertLink}
               href="/vault/settings#biometric-approval"
             >
-              Enroll this browser
+              Activate this device
             </Link>
           )}
         </div>
@@ -1305,7 +1305,7 @@ function DeleteModal({
           <div className="form-err" role="alert">
             {error.message}{" "}
             {error.needsEnroll && (
-              <Link href="/vault/settings#biometric-approval">Enroll this browser</Link>
+              <Link href="/vault/settings#biometric-approval">Activate this device</Link>
             )}
           </div>
         )}
@@ -1366,7 +1366,7 @@ function EditMetadataModal({
       const pairing = await getPairingState();
       if (!pairing.enrolled) {
         throw new Error(
-          "Enroll this browser's passkey in Connections & Settings before editing credential metadata.",
+          "Activate this device in Settings before editing credential metadata.",
         );
       }
       try {
@@ -1374,7 +1374,7 @@ function EditMetadataModal({
       } catch (claimErr) {
         if (isDeviceEnrollmentRequired(claimErr)) {
           throw new Error(
-            "This browser isn't enrolled for your account (or was removed). Enroll it in Connections & Settings before editing credential metadata.",
+            "Activate this device in Settings before editing credential metadata.",
           );
         }
         throw claimErr;

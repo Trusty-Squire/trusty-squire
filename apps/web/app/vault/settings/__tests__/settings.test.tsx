@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { createHash } from "node:crypto";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import { cleanup, render, screen, waitFor, within } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 
 const api = vi.hoisted(() => ({
@@ -43,31 +43,32 @@ import SettingsPage from "../page";
 const LOCAL_DEVICE_TOKEN = "vf_local_browser_token_abc123";
 const LOCAL_DEVICE_HASH = createHash("sha256").update(LOCAL_DEVICE_TOKEN, "utf8").digest("hex");
 const OTHER_DEVICE_HASH = createHash("sha256").update("vf_other_device_xyz999", "utf8").digest("hex");
-
-let devicesResponse: Array<{
-  id: string;
-  token_suffix: string;
-  first_seen_at: string;
-  last_seen_at: string;
-}>;
+const LOCAL_DEVICE = {
+  id: LOCAL_DEVICE_HASH,
+  token_suffix: "abc123",
+  first_seen_at: "2026-07-20T12:00:00.000Z",
+  last_seen_at: "2026-07-23T12:00:00.000Z",
+};
+const OTHER_DEVICE = { ...LOCAL_DEVICE, id: OTHER_DEVICE_HASH, token_suffix: "xyz999" };
+const LAST_DEVICE_HINT = "Activate another device before removing your last authorized device.";
+let devicesResponse: Array<typeof LOCAL_DEVICE>;
+let devicesLoadError: Error | null;
 
 beforeEach(() => {
   vi.clearAllMocks();
-  devicesResponse = [
-    {
-      id: LOCAL_DEVICE_HASH,
-      token_suffix: "abc123",
-      first_seen_at: "2026-07-20T12:00:00.000Z",
-      last_seen_at: "2026-07-23T12:00:00.000Z",
-    },
-  ];
+  devicesResponse = [LOCAL_DEVICE];
+  devicesLoadError = null;
   pairing.getPairingState.mockResolvedValue({ enrolled: true, deviceId: LOCAL_DEVICE_TOKEN });
   pairing.pairDevice.mockResolvedValue(undefined);
   pairing.registerEnrolledDevice.mockResolvedValue(true);
   api.apiDelete.mockResolvedValue(undefined);
   api.apiGet.mockImplementation((path: string) => {
     if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
-    if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+    if (path === "/v1/vouchflow/devices") {
+      return devicesLoadError === null
+        ? Promise.resolve(devicesResponse)
+        : Promise.reject(devicesLoadError);
+    }
     if (path === "/v1/auth/whoami") {
       return Promise.resolve({
         signed_in: true,
@@ -86,13 +87,15 @@ beforeEach(() => {
 
 afterEach(() => {
   cleanup();
+  vi.restoreAllMocks();
+  window.history.replaceState(null, "", "/vault/settings");
 });
 
-describe("Connections & Settings Console v4", () => {
+describe("Console Settings", () => {
   it("renders Telegram, biometric passkey, shipped external PM copy without keychain footnote, and OAuth identities", async () => {
     render(<SettingsPage />);
     await waitFor(() => expect(screen.getByText("Connected")).toBeTruthy());
-    expect(screen.getByText("Passkey enrolled")).toBeTruthy();
+    expect(screen.getByRole("heading", { name: "Vouchflow Biometric Approval" })).toBeTruthy();
     expect(screen.getByText("1Password")).toBeTruthy();
     expect(screen.getByText("Bitwarden")).toBeTruthy();
     expect(screen.getByText("Google Password Manager")).toBeTruthy();
@@ -132,65 +135,106 @@ describe("Connections & Settings Console v4", () => {
     expect(screen.getByRole("button", { name: "Connect Telegram" })).toBeTruthy();
   });
 
-  it("tags this browser via SHA-256 and disables Remove on the last enrolled device", async () => {
+  it("marks the claimed device active, hides activation, and protects the last device", async () => {
     render(<SettingsPage />);
-    await waitFor(() => expect(screen.getByText("···abc123")).toBeTruthy());
-    await waitFor(() => expect(screen.getByText("This browser")).toBeTruthy());
+    await screen.findByText("Active on this device");
+    const list = screen.getByRole("list", { name: "Authorized devices (1)" });
+    expect(within(list).getByText("···abc123")).toBeTruthy();
+    expect(within(list).getByText("This device")).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /activate this device|enroll this browser/i })).toBeNull();
 
-    const removeBtn = screen.getByRole("button", { name: "Remove device ending in abc123" });
+    const removeBtn = within(list).getByRole("button", { name: "Remove device ending in abc123" });
     expect((removeBtn as HTMLButtonElement).disabled).toBe(true);
-    expect(
-      screen.getByText("Enroll another browser before removing your last passkey device."),
-    ).toBeTruthy();
+    expect(screen.getByText(LAST_DEVICE_HINT)).toBeTruthy();
   });
 
-  it("removes a biometric device when 2+ devices are enrolled", async () => {
-    devicesResponse = [
-      {
-        id: LOCAL_DEVICE_HASH,
-        token_suffix: "abc123",
-        first_seen_at: "2026-07-20T12:00:00.000Z",
-        last_seen_at: "2026-07-23T12:00:00.000Z",
-      },
-      {
-        id: OTHER_DEVICE_HASH,
-        token_suffix: "xyz999",
-        first_seen_at: "2026-07-19T12:00:00.000Z",
-        last_seen_at: "2026-07-22T12:00:00.000Z",
-      },
-    ];
-    render(<SettingsPage />);
-    await waitFor(() => expect(screen.getByText("···xyz999")).toBeTruthy());
+  it.each([
+    { removed: OTHER_DEVICE, remaining: LOCAL_DEVICE, status: "Active on this device" },
+    { removed: LOCAL_DEVICE, remaining: OTHER_DEVICE, status: "Removed from account" },
+  ])(
+    "removes device ending in $removed.token_suffix and shows $status",
+    async ({ removed, remaining, status }) => {
+      devicesResponse = [LOCAL_DEVICE, OTHER_DEVICE];
+      render(<SettingsPage />);
+      await screen.findByText("Active on this device");
 
-    const removeOther = screen.getByRole("button", { name: "Remove device ending in xyz999" });
-    expect((removeOther as HTMLButtonElement).disabled).toBe(false);
+      const remove = screen.getByRole("button", { name: `Remove device ending in ${removed.token_suffix}` });
+      expect((remove as HTMLButtonElement).disabled).toBe(false);
 
-    const user = userEvent.setup();
-    await user.click(removeOther);
+      await userEvent.setup().click(remove);
 
-    await waitFor(() =>
-      expect(api.apiDelete).toHaveBeenCalledWith(`/v1/vouchflow/devices/${OTHER_DEVICE_HASH}`),
-    );
-    expect(screen.queryByText("···xyz999")).toBeNull();
-    // Remaining single device now has Remove disabled.
-    const removeRemaining = screen.getByRole("button", {
-      name: "Remove device ending in abc123",
+      await screen.findByRole("list", { name: "Authorized devices (1)" });
+      expect(api.apiDelete).toHaveBeenCalledWith(`/v1/vouchflow/devices/${removed.id}`);
+      expect(screen.queryByText(`···${removed.token_suffix}`)).toBeNull();
+      expect(screen.getByText(status)).toBeTruthy();
+      expect(Boolean(screen.queryByRole("button", { name: "Activate this device" }))).toBe(
+        removed === LOCAL_DEVICE,
+      );
+      const removeRemaining = screen.getByRole("button", {
+        name: `Remove device ending in ${remaining.token_suffix}`,
+      });
+      expect((removeRemaining as HTMLButtonElement).disabled).toBe(true);
+    },
+  );
+
+  it("reports the last-device conflict and refreshes the authorized device list", async () => {
+    devicesResponse = [LOCAL_DEVICE, OTHER_DEVICE];
+    api.apiDelete.mockImplementationOnce(async () => {
+      devicesResponse = [LOCAL_DEVICE];
+      throw new api.ApiError(409, "last_device");
     });
-    expect((removeRemaining as HTMLButtonElement).disabled).toBe(true);
+    render(<SettingsPage />);
+    await userEvent.setup().click(await screen.findByRole("button", {
+      name: "Remove device ending in abc123",
+    }));
+
+    expect((await screen.findByRole("alert")).textContent).toBe(LAST_DEVICE_HINT);
+    expect(screen.getByRole("list", { name: "Authorized devices (1)" })).toBeTruthy();
+    expect((screen.getByRole("button", {
+      name: "Remove device ending in abc123",
+    }) as HTMLButtonElement).disabled).toBe(true);
   });
 
-  it("enrolls and claims this browser passkey via pairDevice + registerEnrolledDevice", async () => {
-    pairing.getPairingState
-      .mockResolvedValueOnce({ enrolled: false, deviceId: null })
-      .mockResolvedValue({ enrolled: true, deviceId: LOCAL_DEVICE_TOKEN });
+  it.each([
+    { enrolled: false, status: "Not active on this device" },
+    { enrolled: true, status: "Removed from account" },
+  ])("activates a device marked $status", async ({ enrolled, status }) => {
+    devicesResponse = enrolled ? [OTHER_DEVICE] : [];
+    pairing.getPairingState.mockResolvedValueOnce({
+      enrolled,
+      deviceId: enrolled ? LOCAL_DEVICE_TOKEN : null,
+    });
+    pairing.registerEnrolledDevice.mockImplementationOnce(async () => {
+      devicesResponse = [LOCAL_DEVICE, ...devicesResponse];
+      return true;
+    });
     render(<SettingsPage />);
-    await waitFor(() => expect(screen.getByText("Not enrolled")).toBeTruthy());
+    await screen.findByText(status);
+    await userEvent.setup().click(screen.getByRole("button", { name: "Activate this device" }));
 
-    const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Enroll this browser" }));
+    await screen.findByText("Active on this device");
+    expect(pairing.pairDevice).toHaveBeenCalledWith({ forceNew: false });
+    expect(pairing.registerEnrolledDevice).toHaveBeenCalledWith();
+    expect(screen.queryByRole("button", { name: "Activate this device" })).toBeNull();
+  });
 
-    await waitFor(() => expect(pairing.pairDevice).toHaveBeenCalledWith({ forceNew: false }));
-    expect(pairing.registerEnrolledDevice).toHaveBeenCalled();
-    expect(screen.getByText("Passkey enrolled")).toBeTruthy();
+  it("shows the device-list error without assigning account status to the local passkey", async () => {
+    devicesLoadError = new Error("Device list unavailable");
+    render(<SettingsPage />);
+    expect((await screen.findByRole("alert")).textContent).toBe("Device list unavailable");
+    expect(screen.queryByText(/Active on this device|Removed from account/i)).toBeNull();
+    expect(screen.queryByRole("button", { name: /activate this device|enroll this browser/i })).toBeNull();
+  });
+
+  it("scrolls the Google Password Manager deep link to the row without exposing a CLI guide", async () => {
+    window.history.replaceState(null, "", "/vault/settings?pm=google-passwords");
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    render(<SettingsPage />);
+    const row = document.getElementById("pm-google-passwords")!;
+    await waitFor(() => expect(scroll.mock.instances).toContain(row));
+    expect(within(row).getByText("No public API")).toBeTruthy();
+    expect(within(row).getByText(/Squire Vault to use them with agents/)).toBeTruthy();
+    expect(within(row).queryByRole("button")).toBeNull();
+    expect(row.querySelector("pre")).toBeNull();
   });
 });

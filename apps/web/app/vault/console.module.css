@@ -1,6 +1,4 @@
-/* Scoped Console v4 daylight tokens and layout for authenticated console routes
-   (/vault, /vault/activity, /vault/settings, /vault/card, /vault/new).
-   Marketing, login, install, and approval routes continue using their own styles untouched. */
+/* Console v4 daylight tokens and layout for the vault, agents, and billing. */
 
 .shell {
   --c-bg: #fafafa;
@@ -299,6 +297,10 @@
   color: var(--c-ink);
   text-decoration: underline;
 }
+.acctLink[aria-current="page"] {
+  color: var(--c-ink);
+  font-weight: 700;
+}
 .acctLink:focus-visible {
   outline: 2px solid var(--c-ink);
   outline-offset: 2px;
@@ -372,7 +374,8 @@
   font-weight: 600;
 }
 
-.navCount {
+.navCount,
+.pageCount {
   font-size: 12px;
   font-weight: 600;
   font-variant-numeric: tabular-nums;
@@ -837,7 +840,7 @@
   white-space: nowrap;
 }
 
-/* Enrolled biometric devices sub-panel inside Settings */
+/* Authorized devices in Settings */
 .devicePanel {
   margin-left: 34px;
   background: var(--c-surface);
@@ -848,16 +851,10 @@
   flex-direction: column;
   gap: 8px;
 }
-.devicePanelHead {
-  display: flex;
-  flex-wrap: wrap;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: 8px;
-}
 .devicePanelTitle {
-  font-size: 13px;
-  font-weight: 600;
+  margin-bottom: 2px;
+  font-size: 14px;
+  font-weight: 700;
   color: var(--c-ink);
   font-variant-numeric: tabular-nums;
 }
@@ -868,6 +865,9 @@
 .deviceList {
   display: flex;
   flex-direction: column;
+  list-style: none;
+  margin: 0;
+  padding: 0;
 }
 .deviceRow {
   display: flex;
@@ -1201,6 +1201,24 @@
   color: var(--c-ink-secondary);
 }
 
+.billingCard {
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 8px;
+}
+.pageNotice {
+  margin: 0 0 12px;
+}
+.billingSuccess {
+  margin-bottom: 4px;
+  padding: 10px 12px;
+  border: 1px solid var(--c-pay-border);
+  border-radius: 8px;
+  background: var(--c-pay-bg);
+  color: var(--c-pay-ink);
+  font-size: 13px;
+}
+
 .loadMoreWrap {
   margin-top: 18px;
 }
@@ -1281,14 +1299,19 @@
   }
   .nav {
     flex-direction: row;
-    flex-wrap: wrap;
+    flex-wrap: nowrap;
     gap: 6px;
   }
   .navBtn {
     width: auto;
     flex: 0 0 auto;
-    padding: 7px 11px;
+    gap: 5px;
+    padding: 7px 9px;
     font-size: 13px;
+    white-space: nowrap;
+  }
+  .navCount {
+    padding-inline: 5px;
   }
   .acctFoot {
     display: none;
@@ -1296,21 +1319,6 @@
   .mobileSignOut {
     display: inline-flex;
     align-items: center;
-  }
-  .nav {
-    display: grid;
-    grid-template-columns: auto auto;
-    justify-content: start;
-    gap: 6px;
-  }
-  .navBtn {
-    width: auto;
-    padding: 7px 11px;
-    font-size: 13px;
-  }
-  .navBtnWide {
-    grid-column: 1 / -1;
-    justify-self: start;
   }
   .mobileFoot {
     display: flex;
@@ -1351,10 +1359,6 @@
   .inlineBox,
   .devicePanel {
     margin-left: 0;
-  }
-  .deviceRow {
-    flex-direction: column;
-    align-items: flex-start;
   }
   .cliBlock {
     font-size: 11.5px;
