@@ -184,7 +184,7 @@ export async function dispatchHumanClick(
   options: HumanInputOptions & {
     button?: "left" | "right" | "middle";
     clickCount?: number;
-    onBeforePress?: () => void;
+    onBeforePress?: () => void | Promise<void>;
   } = {},
 ): Promise<PointerPoint> {
   const humanize = options.humanize ?? true;
@@ -218,7 +218,7 @@ export async function dispatchHumanClick(
   const finalStep = steps[steps.length - 1] ?? { x: to.x, y: to.y };
   const buttonsMask = button === "left" ? 1 : button === "right" ? 2 : 4;
 
-  options.onBeforePress?.();
+  await options.onBeforePress?.();
 
   await client.send(
     "Input.dispatchMouseEvent",

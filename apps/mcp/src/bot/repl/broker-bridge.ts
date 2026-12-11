@@ -4729,13 +4729,13 @@ export class ReplBrokerBridge {
                       );
                     }
                     const copied = await this.driver.captureDocumentCopyWrite(handle, pinnedTarget);
-                    if (copied === null || copied.value.trim().length === 0) {
+                    if (copied === null || copied.value.length === 0) {
                       throw new BrokerRefusal(
                         "capture_unavailable",
                         "Copy control did not produce a document-attributed clipboard write; ambient OS clipboard is never read",
                       );
                     }
-                    rawValue = copied.value.trim();
+                    rawValue = copied.value;
                   } else {
                     if (typeof this.driver.readCaptureElement !== "function") {
                       throw new BrokerRefusal(

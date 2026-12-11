@@ -10,6 +10,10 @@ import { ApiCallError, type ApiClient } from "../../../api-client.js";
 import {
   CLIENT_SDK_VERSION,
   openSession,
+  supportsBrokerRpcV1,
+  supportsBrokerMultiSessionV1,
+  supportsBrokerClientSdkV1,
+  type ConnectResult,
   type CallerCaptureSink,
   type OperatorRpcTransport,
 } from "../../../client.js";
@@ -207,6 +211,18 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(BROKER_CAPABILITIES.rpcV1).toBe(true);
     expect(BROKER_CAPABILITIES.clientSdkV1).toBe(true);
     expect(CLIENT_SDK_VERSION).toBe(1);
+  });
+
+  it("checks handshake and session capability flags with the same requirements", () => {
+    const handshake: ConnectResult = { version: 1, clientId: "test" };
+    for (const input of [BROKER_CAPABILITIES, { ...handshake, capabilities: BROKER_CAPABILITIES }]) {
+      expect([supportsBrokerRpcV1(input), supportsBrokerMultiSessionV1(input), supportsBrokerClientSdkV1(input)])
+        .toEqual([true, true, true]);
+    }
+    for (const input of [handshake, undefined, { clientSdkV1: true }]) {
+      expect([supportsBrokerRpcV1(input), supportsBrokerMultiSessionV1(input), supportsBrokerClientSdkV1(input)])
+        .toEqual([false, false, false]);
+    }
   });
 
   it("fails fast in openSession when connected to an older broker lacking clientSdkV1", async () => {

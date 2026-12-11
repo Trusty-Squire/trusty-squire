@@ -101,12 +101,16 @@ try {
     `import {
   CLIENT_SDK_VERSION,
   openSession,
+  type ConnectResult,
+  supportsBrokerClientSdkV1,
   type OpenClientSessionOptions,
   type SquireClientSession,
   type CaptureFromPageParams,
   type VaultOtpParams,
 } from "@trusty-squire/mcp/client";
 
+const checkHandshake: (hello: ConnectResult) => boolean = supportsBrokerClientSdkV1;
+const checkSession: (flags: SquireClientSession["capabilities"]) => boolean = supportsBrokerClientSdkV1;
 const v: number = CLIENT_SDK_VERSION;
 type CheckOpen = (opts: OpenClientSessionOptions) => Promise<SquireClientSession>;
 const _fn: CheckOpen = openSession;
@@ -163,7 +167,7 @@ import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
 import path from "node:path";
-import { openSession, CLIENT_SDK_VERSION } from "@trusty-squire/mcp/client";
+import { openSession, CLIENT_SDK_VERSION, supportsBrokerClientSdkV1 } from "@trusty-squire/mcp/client";
 
 assert.equal(CLIENT_SDK_VERSION, 1);
 
@@ -411,6 +415,7 @@ try {
     },
   });
 
+  assert.equal(supportsBrokerClientSdkV1(sess.capabilities), true);
   const obs1 = track(await sess.observe({ mode: "ax" }));
   assert.equal(obs1.ok, true, JSON.stringify(obs1));
   const scope = {

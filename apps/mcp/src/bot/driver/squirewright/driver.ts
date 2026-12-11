@@ -2679,8 +2679,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<{ value: string } | null> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    const ctx = this.buildActionContext(page, handle);
-    return await performCaptureDocumentCopyWrite(ctx, target);
+    return await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      return await performCaptureDocumentCopyWrite(ctx, target);
+    });
   }
 
   async navigate(url: string, handle: PageHandle): Promise<void> {

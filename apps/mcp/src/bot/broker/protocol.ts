@@ -448,16 +448,24 @@ export const BROKER_CAPABILITIES: Readonly<BrokerCapabilities> = Object.freeze({
   clientSdkV1: true,
 });
 
-export function supportsBrokerRpcV1(welcome: ConnectResult | undefined): boolean {
-  return welcome?.capabilities?.rpcV1 === true;
+type CapabilityInput = ConnectResult | BrokerCapabilities | undefined;
+
+function brokerCapabilities(input: CapabilityInput): BrokerCapabilities | undefined {
+  if (input && ("capabilities" in input || "version" in input)) return input.capabilities;
+  return input;
 }
 
-export function supportsBrokerMultiSessionV1(welcome: ConnectResult | undefined): boolean {
-  return welcome?.capabilities?.multiSessionV1 === true;
+export function supportsBrokerRpcV1(input: CapabilityInput): boolean {
+  return brokerCapabilities(input)?.rpcV1 === true;
 }
 
-export function supportsBrokerClientSdkV1(welcome: ConnectResult | undefined): boolean {
-  return welcome?.capabilities?.rpcV1 === true && welcome?.capabilities?.clientSdkV1 === true;
+export function supportsBrokerMultiSessionV1(input: CapabilityInput): boolean {
+  return brokerCapabilities(input)?.multiSessionV1 === true;
+}
+
+export function supportsBrokerClientSdkV1(input: CapabilityInput): boolean {
+  const capabilities = brokerCapabilities(input);
+  return capabilities?.rpcV1 === true && capabilities.clientSdkV1 === true;
 }
 
 export interface ConnectResult {
