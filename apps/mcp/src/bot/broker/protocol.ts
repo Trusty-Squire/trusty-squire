@@ -125,6 +125,13 @@ export interface NeedsOwnerActionStatus {
   readonly receiptId: string;
 }
 
+/** Sanitized OTP candidate metadata surfaced for owner selection (never includes OTP digits). */
+export interface BrokerOtpCandidateSummary {
+  readonly messageId: string;
+  readonly senderLabel: string;
+  readonly relativeAgeMs: number;
+}
+
 /** Structured per-call receipt emitted for every versioned broker RPC. */
 export interface BrokerCallReceipt {
   readonly version: 1;
@@ -135,6 +142,7 @@ export interface BrokerCallReceipt {
   readonly message?: string;
   readonly reason?: string;
   readonly shareUrl?: string;
+  readonly otpCandidates?: readonly BrokerOtpCandidateSummary[];
   readonly principal: { readonly agentId: string; readonly clientId: string };
   readonly contextId?: OpaqueContextId;
   readonly pageId?: OpaquePageId;
