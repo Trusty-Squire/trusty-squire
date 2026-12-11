@@ -100,6 +100,8 @@ export interface BrokerCallerSinkDelivery {
   readonly operationId: string;
   /** Per-operation random token proving the trusted SDK received this envelope before confirming storage. */
   readonly confirmToken: string;
+  /** Broker-issued canonical capture intent fingerprint echoed back on confirmation. */
+  readonly paramsFingerprint: string;
   readonly name: string;
   readonly origin: string;
   readonly kind: "api_key" | "login" | "note";

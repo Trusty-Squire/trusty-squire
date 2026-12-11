@@ -17,8 +17,6 @@ import {
   type OperatorRpcTransport,
 } from "./bot/broker/forwarder.js";
 import {
-  computeCanonicalCaptureFingerprint,
-  encodeCaptureDestinationIdentity,
   supportsBrokerClientSdkV1,
   supportsBrokerMultiSessionV1,
   supportsBrokerRpcV1,
@@ -559,7 +557,6 @@ export async function openSession(
   const sessionId = opened.sessionId;
   const frozenCaps = Object.freeze({ ...caps });
   const initialObservation = opened.observation;
-  const destinationIdentity = encodeCaptureDestinationIdentity(wireDestination);
 
   const localCommittedOps = new Map<
     string,
@@ -660,11 +657,6 @@ export async function openSession(
       if (signal?.aborted) {
         throw signal.reason ?? new BrokerRefusal("cancelled", "RPC cancelled before dispatch");
       }
-
-      const currentIntentFingerprint =
-        method === "vault.captureFromPage"
-          ? computeCanonicalCaptureFingerprint(destinationIdentity, params)
-          : null;
 
       // Always send the RPC to the broker FIRST so the broker validates live page/frame
       // scope (`contextId`, `pageId`, `docGen`, `frameDocGen`), single target form,
@@ -782,6 +774,7 @@ export async function openSession(
       }
 
       if (callerSinkDelivery !== undefined) {
+        const deliveryFingerprint = callerSinkDelivery.paramsFingerprint;
         if (localCallerSink === undefined) {
           await confirmWireCaptureWithRetry(
             callerSinkDelivery.operationId,
@@ -789,9 +782,7 @@ export async function openSession(
             {
               stored: false,
               outcome: "failed",
-              ...(currentIntentFingerprint !== null
-                ? { paramsFingerprint: currentIntentFingerprint }
-                : {}),
+              paramsFingerprint: deliveryFingerprint,
             },
           );
           const msg =
@@ -823,7 +814,7 @@ export async function openSession(
             entryId: stored.entryId,
             fieldNames,
             origin: callerSinkDelivery.origin,
-            intentFingerprint: currentIntentFingerprint ?? "",
+            intentFingerprint: deliveryFingerprint,
           });
           const ack = await confirmWireCaptureWithRetry(
             callerSinkDelivery.operationId,
@@ -832,9 +823,7 @@ export async function openSession(
               stored: true,
               entryId: stored.entryId,
               outcome: "committed",
-              ...(currentIntentFingerprint !== null
-                ? { paramsFingerprint: currentIntentFingerprint }
-                : {}),
+              paramsFingerprint: deliveryFingerprint,
             },
           );
           if (ack.mismatchError !== undefined) {
@@ -898,9 +887,7 @@ export async function openSession(
             {
               stored: false,
               outcome: isCollision ? "failed" : "ambiguous",
-              ...(currentIntentFingerprint !== null
-                ? { paramsFingerprint: currentIntentFingerprint }
-                : {}),
+              paramsFingerprint: deliveryFingerprint,
             },
           );
           if (isCollision) {

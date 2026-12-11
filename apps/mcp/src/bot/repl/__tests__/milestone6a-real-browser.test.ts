@@ -1378,20 +1378,28 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       expect(unblockedShot.ok).toBe(true);
 
-      // Competing blank (`about:blank`) and unmatched popups opening while a real click
-      // `Page.windowOpen` is queued MUST stay unattributed and MUST NOT steal the click's actionId!
+      // Competing blank (`about:blank`), unmatched popups, AND an older blank popup navigating
+      // to the same URL while a newer matching click event is queued MUST stay unattributed!
       const lineageServer = await startServer((req, res) => {
         const url = new URL(req.url ?? "/", "http://127.0.0.1");
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         if (url.pathname === "/compete") {
           res.end(`<!doctype html><html><body>
+            <button id="open-old-blank" type="button">Open Old Blank</button>
             <button id="real-click" type="button">Open Real Popup</button>
             <script>
+              window.__oldBlank = null;
+              document.getElementById("open-old-blank").addEventListener("click", () => {
+                window.__oldBlank = window.open("about:blank", "old_blank_win");
+              });
               window.__spawnCompetingTargets = () => {
                 setTimeout(() => { window.open("about:blank", "blank_win"); }, 0);
                 setTimeout(() => { window.open("/unmatched-popup", "unmatched_win"); }, 5);
               };
               document.getElementById("real-click").addEventListener("click", () => {
+                if (window.__oldBlank && !window.__oldBlank.closed) {
+                  window.__oldBlank.location.href = "/real-target";
+                }
                 window.open("/real-target", "real_win");
               });
             </script>
@@ -1413,18 +1421,44 @@ describe.runIf(CHROME_BINARY !== null)(
         docGen: competePage.docGen as number,
       };
       const competeObs = await session.observe({ ...competeScope, mode: "ax" });
+      const oldBlankBtn = competeObs.result!.elements.find((e) => e.id === "open-old-blank")!;
       const realBtn = competeObs.result!.elements.find((e) => e.id === "real-click")!;
+
+      // 1. Open older blank popup -> MUST stay unattributed on click receipt AND be retained
+      //    as an unattributed lifecycle event on subsequent browser.pages()!
+      const oldBlankClick = await session.click({ kind: "ref", ref: oldBlankBtn.ref! }, competeScope);
+      expect(oldBlankClick.ok).toBe(true);
+      expect(oldBlankClick.receipt.openedPages ?? []).toEqual([]);
+      await new Promise((r) => setTimeout(r, 220));
+      const pagesAfterBlank = await session.pages();
+      const oldBlankRetained = (pagesAfterBlank.receipt.openedPages ?? []).find(
+        (p) => p.url === "" || p.url === "about:blank",
+      );
+      expect(oldBlankRetained).toBeTruthy();
+      expect(oldBlankRetained?.triggeringActionId).toBeUndefined();
+      const oldBlankPageId = oldBlankRetained!.pageId;
+
+      // 2. Navigate the older blank popup to `/real-target` WHILE a newer click queues
+      //    `Page.windowOpen("/real-target")`: the older blank popup MUST NOT steal the
+      //    newer click's lineage, and the newer real popup MUST still be attributed!
       await session.rpc("page.evaluate", {
         ...competeScope,
         expression: "window.__spawnCompetingTargets()",
       });
       const competeClick = await session.click({ kind: "ref", ref: realBtn.ref! }, competeScope);
       expect(competeClick.ok).toBe(true);
-      const openedUrls = (competeClick.receipt.openedPages ?? []).map((p) => p.url);
-      // Blank and unmatched competing targets stay unattributed, while the real click target IS attributed!
-      expect(openedUrls.some((u) => u === "" || u === "about:blank")).toBe(false);
-      expect(openedUrls.some((u) => u.includes("/unmatched-popup"))).toBe(false);
-      expect(openedUrls.some((u) => u.endsWith("/real-target"))).toBe(true);
+      const openedAfterReal = competeClick.receipt.openedPages ?? [];
+      expect(openedAfterReal.some((p) => p.pageId === oldBlankPageId)).toBe(false);
+      expect(openedAfterReal.some((p) => p.url === "" || p.url === "about:blank")).toBe(false);
+      expect(openedAfterReal.some((p) => p.url.includes("/unmatched-popup"))).toBe(false);
+      expect(
+        openedAfterReal.some(
+          (p) =>
+            p.pageId !== oldBlankPageId &&
+            p.url.endsWith("/real-target") &&
+            p.triggeringActionId === competeClick.receipt.callId,
+        ),
+      ).toBe(true);
     });
   },
 );

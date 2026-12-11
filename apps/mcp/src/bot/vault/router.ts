@@ -69,7 +69,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
   private readonly fetchPolicyError?: BrokerRefusal;
   private readonly committedCaptureOps = new Map<
     string,
-    { entryId: string; stored: true; provider: VaultProviderId }
+    { entryId: string; stored: true; provider: VaultProviderId; paramsFingerprint?: string }
   >();
   private readonly createOnlyNameIndex = new Map<string, string>();
 
@@ -317,9 +317,10 @@ export class VaultProviderRouter implements ReplVaultProvider {
           entryId: res.record.entryId,
           stored: true as const,
           provider: adapter.id,
+          paramsFingerprint,
         };
         this.committedCaptureOps.set(opKey, entry);
-        return { ...entry, created: false };
+        return { entryId: entry.entryId, stored: true, provider: entry.provider, created: false };
       }
       if (res.outcome === "in_flight") {
         throw new BrokerRefusal(
@@ -334,9 +335,26 @@ export class VaultProviderRouter implements ReplVaultProvider {
     if (opKey !== undefined) {
       const existingOp = this.committedCaptureOps.get(opKey);
       if (existingOp !== undefined) {
-        return { ...existingOp, created: false };
+        if (
+          existingOp.paramsFingerprint !== undefined &&
+          existingOp.paramsFingerprint !== paramsFingerprint
+        ) {
+          throw new BrokerRefusal(
+            "operation_parameter_mismatch",
+            `Capture operation "${params.operationId}" was previously recorded with different parameters`,
+          );
+        }
+        return {
+          entryId: existingOp.entryId,
+          stored: true,
+          ...(existingOp.provider !== undefined ? { provider: existingOp.provider } : {}),
+          created: false,
+        };
       }
-      if (adapter.reconcileCapture !== undefined) {
+      // Only reconcile by operationId when a matching prior reservation (with verified
+      // paramsFingerprint) already exists; never attach an unrelated old provider receipt
+      // to a fresh capture intent.
+      if (reservedAmbiguous && adapter.reconcileCapture !== undefined) {
         let reconciled: { entryId: string; stored: true; provider?: VaultProviderId } | null;
         try {
           reconciled = await adapter.reconcileCapture(params.operationId!, {
@@ -355,6 +373,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
             entryId: reconciled.entryId,
             stored: true as const,
             provider: reconciled.provider ?? adapter.id,
+            paramsFingerprint,
           };
           this.committedCaptureOps.set(opKey, entry);
           this.journal?.upsertCaptureOperation({
@@ -422,6 +441,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
         entryId: result.entryId,
         stored: true,
         provider: result.provider,
+        paramsFingerprint,
       });
       this.journal?.upsertCaptureOperation({
         opScopeKey: opKey,

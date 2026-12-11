@@ -1381,8 +1381,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(reveal1Cap.ok).toBe(true);
     const reveal1Token = reveal1Cap.callerSinkDelivery!.confirmToken;
 
-    // Second reveal arms a brand-new fence epoch authorized for op_reveal_2 + ref_key_1 BEFORE Reveal 1's confirmation arrives!
-    await broker.rpc(
+    // A later `page.observe` MUST NOT replace an already-bound reveal authorization!
+    const hijackObserve = await broker.rpc(
       principal,
       {
         rpcVersion: 1,
@@ -1390,11 +1390,75 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         method: "page.observe",
         params: {
           mode: "ax",
+          preRevealFence: { operationId: "op_hijack_fence", targetRef: "ref_unrelated_node" },
+        },
+      },
+      "req_hijack_fence_observe",
+    );
+    expect(hijackObserve.ok).toBe(false);
+    expect(hijackObserve.error?.code).toBe("restricted_mode_active");
+
+    // Committing a mismatched capture on an unrelated target MUST leave Reveal 1's original fence ACTIVE!
+    const mismatchedCap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_unrelated_node",
+          name: "hijack-unrelated-key",
+          operationId: "op_hijack_fence",
+        },
+      },
+      "req_cap_hijack_unrelated",
+    );
+    expect(mismatchedCap.ok).toBe(true);
+    const mismatchedConfirm = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          confirmOperationId: "op_hijack_fence",
+          confirmToken: mismatchedCap.callerSinkDelivery!.confirmToken,
+          stored: true,
+          entryId: "sink_hijack_unrelated",
+          outcome: "committed",
+          paramsFingerprint: mismatchedCap.callerSinkDelivery!.paramsFingerprint,
+        },
+      },
+      "req_confirm_hijack_unrelated",
+    );
+    expect(mismatchedConfirm.ok).toBe(true);
+    const shotAfterMismatchedCommit = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_after_mismatched_commit",
+    );
+    expect(shotAfterMismatchedCommit.ok).toBe(false);
+    expect(shotAfterMismatchedCommit.error?.code).toBe("restricted_mode_active");
+
+    // Second reveal click arms a brand-new fence epoch authorized for op_reveal_2 + ref_key_1 BEFORE Reveal 1's confirmation arrives!
+    const armReveal2 = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "page.click",
+        params: {
+          target: { kind: "selector", selector: "#reveal-2-btn" },
           preRevealFence: { operationId: "op_reveal_2", targetRef: "ref_key_1" },
         },
       },
       "req_arm_reveal_2",
     );
+    expect(armReveal2.ok).toBe(true);
 
     // Delayed confirmation for Reveal 1 commits op_reveal_1, but MUST NOT disarm Reveal 2's fence!
     const delayedReveal1Confirm = await broker.rpc(
@@ -2294,5 +2358,163 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     );
     expect(prSplitOtp.ok).toBe(false);
     expect(prSplitOtp.error?.code).toBe("otp_fill_not_supported");
+
+    // 12. Child-frame wire caller_sink capture with `frameId` supplied ONLY on `target.frame`:
+    //     broker issues the canonical fingerprint on delivery and SDK echoes it back cleanly!
+    const childFrameInfo = {
+      frameId: "frame_child_only_on_target",
+      framePath: "0",
+      frameOrigin: "https://child.example",
+      frameUrl: "https://child.example/keys",
+      frameDocGen: asDocumentGeneration(1),
+      isMainFrame: false,
+      isCrossOrigin: true,
+    };
+    const childFrameDriver: ReplDriverBackend = {
+      ...mock.driver,
+      listFrames: async () => [
+        {
+          frameId: "frame_main",
+          framePath: "main",
+          frameOrigin: "https://service.example",
+          frameUrl: "https://service.example/dashboard",
+          frameDocGen: page.docGen,
+          isMainFrame: true,
+          isCrossOrigin: false,
+        },
+        childFrameInfo,
+      ],
+      resolveFrameInfo: async (_p, frameRef) => {
+        if (frameRef.framePath === "0" || frameRef.frameId === childFrameInfo.frameId) {
+          return childFrameInfo;
+        }
+        return null;
+      },
+      resolveTargetRefInfo: async () => ({
+        selector: "#child-key",
+        frame: {
+          frameId: childFrameInfo.frameId,
+          framePath: childFrameInfo.framePath,
+          frameOrigin: childFrameInfo.frameOrigin,
+          frameUrl: childFrameInfo.frameUrl,
+          frameDocGen: childFrameInfo.frameDocGen,
+        },
+        preserveRef: true,
+        nodeIdentity: "sess_child:99",
+      }),
+    };
+    const childSinkWrites: string[] = [];
+    const childSessionId = await broker.openReplSession(principal, {
+      driver: childFrameDriver,
+      captureDestination: { kind: "caller_sink", sinkId: "child-frame-sink" },
+    });
+    const childTransport: OperatorRpcTransport = {
+      invoke: async () => ({}),
+      capabilities: async () => BROKER_CAPABILITIES,
+      assertRpcV1: async () => undefined,
+      openReplSession: async () => ({
+        sessionId: childSessionId,
+        observation: { driver: "squirewright" },
+      }),
+      rpc: async (req, id) =>
+        await broker.rpc(principal, { rpcVersion: 1, ...req }, id ?? "req_child_default"),
+      abortRpc: async () => undefined,
+      createRpcClient: async () => ({ call: async () => ({}), abort: async () => undefined }),
+      closeReplSession: async () => ({}),
+      hasSession: () => true,
+      defaultSessionId: () => childSessionId,
+    };
+    const childSdkSess = await openSession({
+      url: "https://service.example/dashboard",
+      transport: childTransport,
+      captureDestination: {
+        kind: "caller_sink",
+        sinkId: "child-frame-sink",
+        sink: {
+          store: async (input) => {
+            childSinkWrites.push(input.operationId);
+            return { entryId: "child_entry_1", stored: true, created: true };
+          },
+        },
+      },
+    });
+    const childCapRes = await childSdkSess.vaultCaptureFromPage({
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      expectedOrigin: "https://service.example",
+      recipientFrameOrigin: "https://child.example",
+      framePath: "0",
+      frameDocGen: 1,
+      // Deliberately omit top-level `frameId` and supply it ONLY on `target.frame`!
+      target: {
+        kind: "ref",
+        ref: "ref_child_key_1",
+        frame: {
+          frameId: childFrameInfo.frameId,
+          framePath: childFrameInfo.framePath,
+          frameOrigin: childFrameInfo.frameOrigin,
+          frameUrl: childFrameInfo.frameUrl,
+          frameDocGen: childFrameInfo.frameDocGen,
+        },
+      },
+      name: "child-frame-api-key",
+      operationId: "op_child_frame_1",
+    });
+    expect(childCapRes.ok, JSON.stringify(childCapRes.error)).toBe(true);
+    expect(childCapRes.result).toMatchObject({
+      captured: true,
+      stored: true,
+      entryId: "child_entry_1",
+      reconciled: false,
+    });
+    expect(childSinkWrites).toEqual(["op_child_frame_1"]);
+    await childSdkSess.close();
+
+    // 13. Fresh journal reservation MUST NOT attach an old provider/sink receipt by operationId
+    //     alone to a brand-new capture intent!
+    const freshSinkWrites: string[] = [];
+    const freshSinkReconcileCalls: string[] = [];
+    const freshSinkSessId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "fresh-reconcile-guard-sink" },
+      callerCaptureSink: {
+        store: async (input) => {
+          freshSinkWrites.push(input.name);
+          return { entryId: "fresh_new_entry_1", stored: true, created: true };
+        },
+        // Pre-populated old entry from a DIFFERENT intent sharing the same operationId!
+        reconcile: async (opId) => {
+          freshSinkReconcileCalls.push(opId);
+          return { entryId: "stale_unrelated_entry_from_other_intent", stored: true };
+        },
+      },
+    });
+    const freshCapRes = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: freshSinkSessId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "brand-new-intent-key",
+          operationId: "op_old_id_reused_across_intents",
+        },
+      },
+      "req_fresh_no_blind_reconcile",
+    );
+    expect(freshCapRes.ok, JSON.stringify(freshCapRes.error)).toBe(true);
+    expect(freshCapRes.result).toMatchObject({
+      stored: true,
+      reconciled: false,
+      entryId: "fresh_new_entry_1",
+    });
+    expect(freshSinkReconcileCalls).toEqual([]);
+    expect(freshSinkWrites).toEqual(["brand-new-intent-key"]);
   });
 });

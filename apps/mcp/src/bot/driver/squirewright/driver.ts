@@ -172,6 +172,7 @@ interface InternalPageState {
   windowName: string | null;
   triggeringActionId: string | null;
   pendingWindowOpenResolution: boolean;
+  createdAt: number;
   pointer: PointerPoint;
   mainCdpFrameId: string;
   frames: Map<string, InternalFrameState>;
@@ -1331,6 +1332,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       windowName: null,
       triggeringActionId: null,
       pendingWindowOpenResolution: openerPageId !== null,
+      createdAt: Date.now(),
       pointer: { x: 24, y: 24 },
       mainCdpFrameId: "",
       frames: new Map(),
@@ -1343,10 +1345,15 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.pageByTargetId.set(targetId, page);
     this.pageBySessionId.set(sessionId, page);
     // Strict zero-guess correlation: only correlate when we observe an actual non-blank URL
-    // matching a unique queued `Page.windowOpen` event. Blank / unmatched / ambiguous targets
-    // stay unattributed and never consume another popup's queued event.
-    if (page.pendingWindowOpenResolution && initialUrl.length > 0 && initialUrl !== "about:blank") {
-      this.correlatePendingWindowOpen(page, initialUrl);
+    // matching a unique queued `Page.windowOpen` event within the popup's creation window.
+    // Blank targets are retained immediately as unattributed lifecycle events so they are
+    // visible even if they never navigate, and cannot steal a later click's queued event.
+    if (page.pendingWindowOpenResolution) {
+      if (initialUrl.length > 0 && initialUrl !== "about:blank") {
+        this.correlatePendingWindowOpen(page, initialUrl);
+      } else {
+        this.retainLifecycleOpened(this.toLineageEntry(page));
+      }
     }
     if (this.activePageId === null) {
       this.activePageId = pageId;
@@ -1542,25 +1549,42 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   /**
    * Correlate a popup page strictly by exact URL match against a unique unexpired
-   * `Page.windowOpen` event from its opener. Never guesses from queue order,
-   * unrelated user-gesture entries, or blank initial URLs.
+   * `Page.windowOpen` event emitted during this popup's creation window. Never
+   * guesses from queue order, unrelated user-gesture entries, blank initial URLs,
+   * or events emitted by later clicks after an older blank popup was created.
    */
   private correlatePendingWindowOpen(page: InternalPageState, resolvedUrl: string): void {
     if (!page.pendingWindowOpenResolution || page.openerPageId === null) return;
     if (resolvedUrl.length === 0 || resolvedUrl === "about:blank") return;
 
     const now = Date.now();
+    const POPUP_CORRELATION_WINDOW_MS = 1_500;
+    const MAX_EVENT_AFTER_ATTACH_JITTER_MS = 100;
+    const MAX_EVENT_BEFORE_ATTACH_MS = 2_000;
+
+    page.pendingWindowOpenResolution = false;
+
+    if (now - page.createdAt > POPUP_CORRELATION_WINDOW_MS) {
+      // Creation window elapsed: this navigation belongs to an older blank popup, not
+      // its initial creation. Keep unattributed and leave queued events untouched.
+      page.triggeringActionId = null;
+      this.retainLifecycleOpened(this.toLineageEntry(page));
+      return;
+    }
+
     const queue = (this.pendingWindowOpensByOpener.get(page.openerPageId) ?? []).filter(
       (entry) => now - entry.ts < 5_000,
     );
     const matchingIndices: number[] = [];
     for (let i = 0; i < queue.length; i += 1) {
-      if (queue[i]!.url === resolvedUrl) {
+      const entry = queue[i]!;
+      const withinCreationWindow =
+        entry.ts <= page.createdAt + MAX_EVENT_AFTER_ATTACH_JITTER_MS &&
+        page.createdAt - entry.ts <= MAX_EVENT_BEFORE_ATTACH_MS;
+      if (entry.url === resolvedUrl && withinCreationWindow) {
         matchingIndices.push(i);
       }
     }
-
-    page.pendingWindowOpenResolution = false;
 
     if (matchingIndices.length !== 1) {
       // Unmatched (0) or ambiguous (>1 competing events for the same URL): leave
@@ -1584,6 +1608,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     page.windowName = consumed.windowName.length > 0 ? consumed.windowName : null;
     page.triggeringActionId = consumed.userGesture ? consumed.actionId : null;
     if (page.triggeringActionId !== null) {
+      this.retainedLifecycleOpened.delete(page.pageId);
       this.recordPageOpenedForLineage(page);
     } else {
       this.retainLifecycleOpened(this.toLineageEntry(page));

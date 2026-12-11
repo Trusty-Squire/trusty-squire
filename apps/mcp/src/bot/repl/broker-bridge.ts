@@ -1235,39 +1235,50 @@ export class ReplBrokerBridge {
   private readonly captureDestinationExplicit: boolean;
   private readonly callerCaptureSink?: CallerCaptureSink;
   private readonly sessionRestrictedObserve: boolean;
-  private preRevealFenceActive = false;
-  private preRevealFenceEpoch = 0;
-  private preRevealFenceDoc: {
-    readonly pageId: OpaquePageId;
-    readonly docGen: DocumentGeneration;
-  } | null = null;
-  private preRevealFenceAuth: {
-    readonly operationId: string;
-    readonly targetRef: string;
-    readonly targetNodeIdentity?: string;
-  } | null = null;
+  private preRevealFenceEpochSeq = 0;
+  private readonly activeRevealFences = new Map<
+    number,
+    {
+      readonly epoch: number;
+      pageId: OpaquePageId;
+      docGen: DocumentGeneration;
+      auth: {
+        readonly operationId: string;
+        readonly targetRef: string;
+        readonly targetNodeIdentity?: string;
+      } | null;
+    }
+  >();
   private get restrictedFenceActive(): boolean {
-    return this.sessionRestrictedObserve || this.preRevealFenceActive;
+    return this.sessionRestrictedObserve || this.activeRevealFences.size > 0;
   }
   private async armPreRevealFence(
     spec: boolean | { readonly operationId: string; readonly targetRef: string },
-    doc?: {
+    doc: {
       readonly pageId: OpaquePageId;
       readonly docGen: DocumentGeneration;
       readonly handle?: PageHandle;
     },
+    source: "click" | "observe",
   ): Promise<number> {
     let resolvedAuth: {
       readonly operationId: string;
       readonly targetRef: string;
       readonly targetNodeIdentity?: string;
     } | null = null;
-    if (typeof spec === "object") {
+    const resolveAuthSpec = async (obj: {
+      readonly operationId: string;
+      readonly targetRef: string;
+    }): Promise<{
+      readonly operationId: string;
+      readonly targetRef: string;
+      readonly targetNodeIdentity?: string;
+    }> => {
       let targetNodeIdentity: string | undefined;
-      if (doc?.handle !== undefined && typeof this.driver.resolveTargetRefInfo === "function") {
+      if (doc.handle !== undefined && typeof this.driver.resolveTargetRefInfo === "function") {
         const info = await this.driver.resolveTargetRefInfo(
           doc.handle,
-          asOpaqueTargetRef(spec.targetRef),
+          asOpaqueTargetRef(obj.targetRef),
         );
         if (info === null || info.stale === true) {
           throw new BrokerRefusal(
@@ -1277,32 +1288,90 @@ export class ReplBrokerBridge {
         }
         targetNodeIdentity = info.nodeIdentity;
       }
-      resolvedAuth = {
-        operationId: spec.operationId,
-        targetRef: spec.targetRef,
+      return {
+        operationId: obj.operationId,
+        targetRef: obj.targetRef,
         ...(targetNodeIdentity !== undefined ? { targetNodeIdentity } : {}),
       };
+    };
+
+    if (source === "observe") {
+      const sameDocFences = [...this.activeRevealFences.values()].filter(
+        (f) => f.pageId === doc.pageId && f.docGen === doc.docGen,
+      );
+      if (typeof spec === "object") {
+        // Authorization is a ONE-TIME binding for an active reveal: if an active fence
+        // on this document is already bound to an operation+target, NEVER allow a later
+        // `page.observe` to overwrite or weaken it!
+        const alreadyBound = sameDocFences.find((f) => f.auth !== null);
+        if (alreadyBound !== undefined) {
+          throw new BrokerRefusal(
+            "restricted_mode_active",
+            "Reveal fence authorization is already bound for the active reveal and cannot be replaced",
+          );
+        }
+        resolvedAuth = await resolveAuthSpec(spec);
+        // Perform one-time binding on an active unbound fence (e.g. armed by a reveal click
+        // with `preRevealFence: true` before the secret node appeared).
+        const unbound = sameDocFences.find((f) => f.auth === null);
+        if (unbound !== undefined) {
+          unbound.auth = resolvedAuth;
+          return unbound.epoch;
+        }
+      } else {
+        // Bare `preRevealFence: true` on `page.observe`: keep any existing fence intact.
+        if (sameDocFences.length > 0) {
+          return sameDocFences[sameDocFences.length - 1]!.epoch;
+        }
+      }
+    } else if (typeof spec === "object") {
+      resolvedAuth = await resolveAuthSpec(spec);
     }
-    this.preRevealFenceEpoch += 1;
-    this.preRevealFenceActive = true;
-    this.preRevealFenceDoc = doc !== undefined ? { pageId: doc.pageId, docGen: doc.docGen } : null;
-    this.preRevealFenceAuth = resolvedAuth;
-    return this.preRevealFenceEpoch;
+
+    this.preRevealFenceEpochSeq += 1;
+    const epoch = this.preRevealFenceEpochSeq;
+    this.activeRevealFences.set(epoch, {
+      epoch,
+      pageId: doc.pageId,
+      docGen: doc.docGen,
+      auth: resolvedAuth,
+    });
+    return epoch;
+  }
+  private findMatchingRevealFenceEpoch(
+    pageId: OpaquePageId,
+    docGen: DocumentGeneration,
+    operationId: string,
+    rawTargetRef: string,
+    targetNodeIdentity?: string,
+  ): number | null {
+    for (const fence of this.activeRevealFences.values()) {
+      if (fence.pageId !== pageId || fence.docGen !== docGen || fence.auth === null) {
+        continue;
+      }
+      if (fence.auth.operationId !== operationId) continue;
+      const targetMatches =
+        fence.auth.targetNodeIdentity !== undefined && targetNodeIdentity !== undefined
+          ? fence.auth.targetNodeIdentity === targetNodeIdentity
+          : fence.auth.targetRef === rawTargetRef;
+      if (targetMatches) {
+        return fence.epoch;
+      }
+    }
+    return null;
   }
   private disarmPreRevealFence(expectedEpoch?: number): void {
-    if (!this.preRevealFenceActive) return;
-    if (expectedEpoch !== undefined && this.preRevealFenceEpoch !== expectedEpoch) {
+    if (expectedEpoch === undefined) {
+      this.activeRevealFences.clear();
       return;
     }
-    this.preRevealFenceActive = false;
-    this.preRevealFenceDoc = null;
-    this.preRevealFenceAuth = null;
+    this.activeRevealFences.delete(expectedEpoch);
   }
   private disarmPreRevealFenceIfDocGone(pageId: OpaquePageId, nextDocGen?: DocumentGeneration): void {
-    if (!this.preRevealFenceActive || this.preRevealFenceDoc === null) return;
-    if (this.preRevealFenceDoc.pageId !== pageId) return;
-    if (nextDocGen === undefined || nextDocGen !== this.preRevealFenceDoc.docGen) {
-      this.disarmPreRevealFence();
+    for (const [epoch, fence] of this.activeRevealFences) {
+      if (fence.pageId === pageId && (nextDocGen === undefined || nextDocGen !== fence.docGen)) {
+        this.activeRevealFences.delete(epoch);
+      }
     }
   }
   private readonly pendingWireCaptures = new Map<
@@ -1406,7 +1475,7 @@ export class ReplBrokerBridge {
       this.callerCaptureSink = options.callerCaptureSink;
     }
     this.sessionRestrictedObserve = options.restrictedObserve === true;
-    this.preRevealFenceActive = false;
+    this.activeRevealFences.clear();
     const journal = options.journal ?? options.authority.ceremonyJournal;
     if (journal !== undefined) {
       this.journal = journal;
@@ -2321,11 +2390,15 @@ export class ReplBrokerBridge {
               receiptTriggeringActionId = callId;
               const armedFenceEpoch =
                 parsed.preRevealFence !== undefined && parsed.preRevealFence !== false
-                  ? await this.armPreRevealFence(parsed.preRevealFence, {
-                      pageId: handle.pageId,
-                      docGen: handle.docGen,
-                      handle,
-                    })
+                  ? await this.armPreRevealFence(
+                      parsed.preRevealFence,
+                      {
+                        pageId: handle.pageId,
+                        docGen: handle.docGen,
+                        handle,
+                      },
+                      "click",
+                    )
                   : null;
               const target = normalizeTarget(parsed.target);
               const pagesBefore =
@@ -2401,11 +2474,10 @@ export class ReplBrokerBridge {
                   );
                   receiptDocGen = live.handle.docGen;
                   if (armedFenceEpoch !== null) {
-                    if (this.preRevealFenceActive && this.preRevealFenceEpoch === armedFenceEpoch) {
-                      this.preRevealFenceDoc = {
-                        pageId: live.handle.pageId,
-                        docGen: live.handle.docGen,
-                      };
+                    const armedFence = this.activeRevealFences.get(armedFenceEpoch);
+                    if (armedFence !== undefined) {
+                      armedFence.pageId = live.handle.pageId;
+                      armedFence.docGen = live.handle.docGen;
                     }
                   } else {
                     this.disarmPreRevealFenceIfDocGone(live.handle.pageId, live.handle.docGen);
@@ -2699,11 +2771,15 @@ export class ReplBrokerBridge {
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               if (willArmFence && parsed.preRevealFence !== undefined && parsed.preRevealFence !== false) {
-                await this.armPreRevealFence(parsed.preRevealFence, {
-                  pageId: handle.pageId,
-                  docGen: handle.docGen,
-                  handle,
-                });
+                await this.armPreRevealFence(
+                  parsed.preRevealFence,
+                  {
+                    pageId: handle.pageId,
+                    docGen: handle.docGen,
+                    handle,
+                  },
+                  "observe",
+                );
               }
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
@@ -4220,29 +4296,20 @@ export class ReplBrokerBridge {
               );
             }
 
-            // Sample fence epoch BEFORE entering the ceremony, and authorize fence release
-            // ONLY if the armed reveal fence explicitly authorized THIS exact capture
+            // Sample matching fence epoch BEFORE entering the ceremony, authorizing fence
+            // release ONLY if an active reveal fence explicitly authorized THIS exact capture
             // (matching `{ pageId, docGen }`, `operationId`, AND the exact authorized target).
             const captureTargetRefInfo =
               typeof this.driver.resolveTargetRefInfo === "function"
                 ? await this.driver.resolveTargetRefInfo(handle, rawTarget.ref)
                 : null;
-            const fenceAuth = this.preRevealFenceAuth;
-            const targetMatchesFence =
-              fenceAuth !== null &&
-              (fenceAuth.targetNodeIdentity !== undefined &&
-              captureTargetRefInfo?.nodeIdentity !== undefined
-                ? fenceAuth.targetNodeIdentity === captureTargetRefInfo.nodeIdentity
-                : fenceAuth.targetRef === String(rawTarget.ref));
-            const matchesAuthorizedReveal =
-              this.preRevealFenceActive &&
-              this.preRevealFenceDoc !== null &&
-              fenceAuth !== null &&
-              this.preRevealFenceDoc.pageId === handle.pageId &&
-              this.preRevealFenceDoc.docGen === handle.docGen &&
-              fenceAuth.operationId === parsed.operationId &&
-              targetMatchesFence;
-            const captureFenceEpoch = matchesAuthorizedReveal ? this.preRevealFenceEpoch : null;
+            const captureFenceEpoch = this.findMatchingRevealFenceEpoch(
+              handle.pageId,
+              handle.docGen,
+              parsed.operationId,
+              String(rawTarget.ref),
+              captureTargetRefInfo?.nodeIdentity,
+            );
 
             const validatedTarget = await validateAndUnwrapTarget(
               this.driver,
@@ -4276,10 +4343,14 @@ export class ReplBrokerBridge {
               pageId: handle.pageId,
               docGen: handle.docGen,
               expectedOrigin: parsed.expectedOrigin,
-              recipientFrameOrigin: recipient.recipientFrameOrigin,
-              frameId: recipient.frameId ?? parsed.frameId,
-              framePath: recipient.framePath,
-              frameDocGen: parsed.frameDocGen ?? recipient.frameDocGen,
+              recipientFrameOrigin:
+                parsed.recipientFrameOrigin ??
+                rawTarget.frame?.frameOrigin ??
+                recipient.recipientFrameOrigin,
+              frameId: parsed.frameId ?? recipient.frameId ?? rawTarget.frame?.frameId,
+              framePath: parsed.framePath ?? rawTarget.frame?.framePath ?? recipient.framePath,
+              frameDocGen:
+                parsed.frameDocGen ?? rawTarget.frame?.frameDocGen ?? recipient.frameDocGen,
               elementRef: String(rawTarget.ref),
               strategy: parsed.strategy,
               name: parsed.name,
@@ -4458,10 +4529,15 @@ export class ReplBrokerBridge {
               }
             }
 
-            // 2. Reconcile against destination provider/sink (required for ambiguous operations
-            //    and helpful for fresh operations recovering prior commits).
+            // 2. Reconcile against destination provider/sink ONLY when a matching prior
+            //    broker reservation (with verified canonical paramsFingerprint) already exists.
+            //    Never attach an unrelated old provider receipt to a fresh capture intent.
             try {
-              if (dest.kind === "caller_sink" && this.callerCaptureSink?.reconcile !== undefined) {
+              if (
+                reservedAmbiguous &&
+                dest.kind === "caller_sink" &&
+                this.callerCaptureSink?.reconcile !== undefined
+              ) {
                 const reconciled = await this.callerCaptureSink.reconcile(parsed.operationId);
                 if (reconciled !== null) {
                   const priorEpoch = cachedOp?.fenceEpoch ?? null;
@@ -4501,7 +4577,11 @@ export class ReplBrokerBridge {
                   };
                   break;
                 }
-              } else if (dest.kind === "vault" && this.vault.reconcileCapture !== undefined) {
+              } else if (
+                reservedAmbiguous &&
+                dest.kind === "vault" &&
+                this.vault.reconcileCapture !== undefined
+              ) {
                 let reconciled: { entryId: string; stored: true; provider?: VaultProviderId } | null;
                 try {
                   reconciled = await this.vault.reconcileCapture(parsed.operationId, {
@@ -4699,9 +4779,7 @@ export class ReplBrokerBridge {
                   this.assertNotFenced(callSignal);
 
                   const effectiveCaptureFenceEpoch =
-                    captureFenceEpoch !== null &&
-                    this.preRevealFenceActive &&
-                    this.preRevealFenceEpoch === captureFenceEpoch
+                    captureFenceEpoch !== null && this.activeRevealFences.has(captureFenceEpoch)
                       ? captureFenceEpoch
                       : null;
                   const fieldNames = Object.keys(storable);
@@ -4805,6 +4883,7 @@ export class ReplBrokerBridge {
                     callerSinkDelivery = {
                       operationId: parsed.operationId,
                       confirmToken,
+                      paramsFingerprint,
                       name: parsed.name,
                       origin: parsed.expectedOrigin,
                       kind: parsed.kind,
