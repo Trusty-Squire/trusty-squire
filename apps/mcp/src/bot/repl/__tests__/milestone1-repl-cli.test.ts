@@ -1707,12 +1707,15 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     tempDirs.push(dir);
     const sockPath = join(dir, "broker.sock");
 
-    // Start the REAL apps/api Fastify server (with real /v1/vault/credentials + /v1/vault/browser-fill
-    // routes, CredentialVault, and LocalKmsProvider) when apps/api deps are installed; fall back to
-    // an identical strict missing_fields HTTP server only in filtered MCP-only release jobs.
+    // MCP-only builds can have API dependencies installed without the workspace
+    // builds that Fastify imports. Use the strict fallback server in that case.
     const apiDir = resolve(MCP_PKG_ROOT, "../api");
     const apiTsxBin = join(apiDir, "node_modules", ".bin", "tsx");
-    const hasRealApi = existsSync(join(apiDir, "node_modules", "fastify")) && existsSync(apiTsxBin);
+    const hasRealApi =
+      existsSync(join(apiDir, "node_modules", "fastify")) &&
+      existsSync(apiTsxBin) &&
+      existsSync(resolve(MCP_PKG_ROOT, "../../packages/vault/dist/index.js")) &&
+      existsSync(resolve(MCP_PKG_ROOT, "../../packages/skill-schema/dist/index.js"));
 
     let apiBaseUrl = "";
     let accountId = "acct_bf_test";
