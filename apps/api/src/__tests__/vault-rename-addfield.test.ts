@@ -11,6 +11,7 @@ import type { FastifyInstance } from "fastify";
 import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/session.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { buildServer } from "../server.js";
+import { createFetchApprovalTestSigner, type FetchApprovalTestSigner } from "./fetch-approval-helper.js";
 
 const SESSION_SECRET = "dev-test-secret-do-not-use-anywhere-else";
 const CUSTOMER_ID = "ts-test";
@@ -18,12 +19,14 @@ const CUSTOMER_ID = "ts-test";
 interface Harness {
   server: FastifyInstance;
   deps: ApiDeps;
+  signer: FetchApprovalTestSigner;
 }
 
 async function setup(): Promise<Harness> {
+  const signer = await createFetchApprovalTestSigner();
   const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
-  const server = await buildServer({ deps });
-  return { server, deps };
+  const server = await buildServer({ deps, vouchVerifier: signer.vouchVerifier });
+  return { server, deps, signer };
 }
 
 async function makeWebSession(deps: ApiDeps, accountId: string): Promise<string> {
@@ -138,7 +141,7 @@ describe("POST /v1/vault/credentials/:id/fields (add field)", () => {
     const account = await h.deps.accountStore.createAccount("u@example.test", "U");
     const cookie = await makeWebSession(h.deps, account.id);
     // Start with a multi-field cred so we prove existing fields survive.
-    const { id } = await createCred(h, cookie, {
+    const { id, reference } = await createCred(h, cookie, {
       fields: { access_key_id: "AKIA123", secret_access_key: "s3cr3t" },
     });
 
@@ -155,12 +158,7 @@ describe("POST /v1/vault/credentials/:id/fields (add field)", () => {
       "secret_access_key",
     ]);
 
-    const reveal = await h.server.inject({
-      method: "POST",
-      url: `/v1/vault/credentials/${id}/reveal`,
-      headers: { cookie },
-    });
-    const fields = (reveal.json() as { fields: Record<string, string> }).fields;
+    const fields = await h.signer.revealViaFetchApproval(h.server, cookie, reference);
     expect(fields).toEqual({
       access_key_id: "AKIA123",
       secret_access_key: "s3cr3t",

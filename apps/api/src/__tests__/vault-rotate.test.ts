@@ -10,6 +10,7 @@ import type { FastifyInstance } from "fastify";
 import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/session.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { buildServer } from "../server.js";
+import { createFetchApprovalTestSigner, type FetchApprovalTestSigner } from "./fetch-approval-helper.js";
 
 const SESSION_SECRET = "dev-test-secret-do-not-use-anywhere-else";
 const CUSTOMER_ID = "ts-test";
@@ -17,12 +18,14 @@ const CUSTOMER_ID = "ts-test";
 interface Harness {
   server: FastifyInstance;
   deps: ApiDeps;
+  signer: FetchApprovalTestSigner;
 }
 
 async function setup(): Promise<Harness> {
-  const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET});
-  const server = await buildServer({ deps });
-  return { server, deps };
+  const signer = await createFetchApprovalTestSigner();
+  const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+  const server = await buildServer({ deps, vouchVerifier: signer.vouchVerifier });
+  return { server, deps, signer };
 }
 
 async function makeWebSession(deps: ApiDeps, accountId: string): Promise<string> {
@@ -67,10 +70,10 @@ describe("PATCH /v1/vault/credentials/:id", () => {
     await h.server.close();
   });
 
-  it("rotates the value; reveal returns the new secret", async () => {
+  it("rotates the value; fetch-approval reveal returns the new secret", async () => {
     const account = await h.deps.accountStore.createAccount("u@example.test", "U");
     const cookie = await makeWebSession(h.deps, account.id);
-    const { id } = await createCred(h, cookie, "sk-original-value");
+    const { id, reference } = await createCred(h, cookie, "sk-original-value");
 
     const rotate = await h.server.inject({
       method: "PATCH",
@@ -82,13 +85,8 @@ describe("PATCH /v1/vault/credentials/:id", () => {
     const body = rotate.json() as { rotated_at: string };
     expect(typeof body.rotated_at).toBe("string");
 
-    const reveal = await h.server.inject({
-      method: "POST",
-      url: `/v1/vault/credentials/${id}/reveal`,
-      headers: { cookie },
-    });
-    expect(reveal.statusCode).toBe(200);
-    expect((reveal.json() as { fields: Record<string, string> }).fields.value).toBe("sk-rotated-value");
+    const fields = await h.signer.revealViaFetchApproval(h.server, cookie, reference);
+    expect(fields.value).toBe("sk-rotated-value");
   });
 
   it("rejects an empty new_value with 400", async () => {
@@ -121,7 +119,7 @@ describe("PATCH /v1/vault/credentials/:id", () => {
     const b = await h.deps.accountStore.createAccount("b@example.test", "B");
     const cookieA = await makeWebSession(h.deps, a.id);
     const cookieB = await makeWebSession(h.deps, b.id);
-    const { id: idA } = await createCred(h, cookieA, "sk-account-a");
+    const { id: idA, reference: refA } = await createCred(h, cookieA, "sk-account-a");
 
     const res = await h.server.inject({
       method: "PATCH",
@@ -132,11 +130,7 @@ describe("PATCH /v1/vault/credentials/:id", () => {
     expect(res.statusCode).toBe(404);
 
     // A's value is untouched.
-    const reveal = await h.server.inject({
-      method: "POST",
-      url: `/v1/vault/credentials/${idA}/reveal`,
-      headers: { cookie: cookieA },
-    });
-    expect((reveal.json() as { fields: Record<string, string> }).fields.value).toBe("sk-account-a");
+    const fields = await h.signer.revealViaFetchApproval(h.server, cookieA, refA);
+    expect(fields.value).toBe("sk-account-a");
   });
 });

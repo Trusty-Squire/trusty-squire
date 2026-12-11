@@ -1,161 +1,634 @@
 "use client";
 
 import { useCallback, useEffect, useRef, useState } from "react";
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
+import {
+  BitwardenIcon,
+  ChromeIcon,
+  GitHubIcon,
+  GoogleIcon,
+  OnePasswordIcon,
+  PasskeyLockIcon,
+  TelegramIcon,
+} from "../../components/ConsoleIcons";
 import { Modal } from "../../components/Modal";
+import { PasskeySetup } from "../../components/PasskeySetup";
+import { SquireMark } from "../../components/SquireMark";
 import { ApiError, apiDelete, apiGet, apiPost } from "../../lib/api";
+import { detectBrowserLabel } from "../../lib/console";
+import { errorText } from "../../lib/error-text";
+import {
+  getPairingState,
+  isPasskeyRecoveryRequired,
+  pairDevice,
+  registerEnrolledDevice,
+} from "../../lib/pairing";
+import styles from "../console.module.css";
 
-export default function SettingsPage() {
-  return (
-    <AppShell>
-      <div className="app-head">
-        <div>
-          <h1 className="app-title">Settings</h1>
-          <p className="app-sub">Export your data, or delete your account.</p>
-        </div>
-        <div className="app-head-actions">
-          <Link className="head-btn" href="/vault">
-            ← Vault
-          </Link>
-        </div>
-      </div>
-      <TelegramSection />
-      <DangerZone />
-    </AppShell>
-  );
+interface WhoamiState {
+  signed_in: boolean;
+  email: string | null;
+  display_name: string | null;
+  identities: string[];
 }
 
-// Poll cadence while waiting for the user to tap /start in Telegram after
-// opening the deep link — light enough to not matter, fast enough to feel live.
+type PmKey = "onepassword" | "bitwarden" | "google-passwords";
+
 const TG_POLL_INTERVAL_MS = 3000;
 const TG_POLL_TIMEOUT_MS = 30000;
 
-// Payment approvals and vault lifecycle alerts via Telegram. Same
-// hairline-ruled section pattern as the danger zone, one row.
-function TelegramSection() {
+export default function SettingsPage() {
   const router = useRouter();
-  const [connected, setConnected] = useState<boolean | null>(null);
-  const [busy, setBusy] = useState(false);
-  const [error, setError] = useState<string | null>(null);
-  const pollTimer = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+  const [toast, setToast] = useState<string | null>(null);
+  const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const checkStatus = useCallback(async (): Promise<boolean> => {
+  // Telegram
+  const [tgConnected, setTgConnected] = useState<boolean | null>(null);
+  const [tgBusy, setTgBusy] = useState(false);
+  const [tgError, setTgError] = useState<string | null>(null);
+  const tgPollRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
+
+  // Browser biometric passkey
+  const [browserLabel, setBrowserLabel] = useState("This browser");
+  const [passkeyEnrolled, setPasskeyEnrolled] = useState<boolean | null>(null);
+  const [passkeyBusy, setPasskeyBusy] = useState(false);
+  const [passkeyError, setPasskeyError] = useState<string | null>(null);
+  const [showPasskeyRecovery, setShowPasskeyRecovery] = useState(false);
+
+  // External password manager setup drawers
+  const [openDrawers, setOpenDrawers] = useState<Record<PmKey, boolean>>({
+    onepassword: false,
+    bitwarden: false,
+    "google-passwords": false,
+  });
+
+  // Account & OAuth identities
+  const [whoami, setWhoami] = useState<WhoamiState | null>(null);
+
+  // Delete account modal
+  const [deleteOpen, setDeleteOpen] = useState(false);
+
+  const showToast = useCallback((message: string) => {
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+    setToast(message);
+    toastTimerRef.current = setTimeout(() => {
+      toastTimerRef.current = null;
+      setToast(null);
+    }, 4400);
+  }, []);
+
+  const dismissToast = useCallback(() => {
+    if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+    toastTimerRef.current = null;
+    setToast(null);
+  }, []);
+
+  useEffect(() => {
+    setBrowserLabel(detectBrowserLabel());
+
+    const params = new URLSearchParams(window.location.search);
+    const pm = params.get("pm");
+    if (pm === "onepassword" || pm === "bitwarden" || pm === "google-passwords") {
+      setOpenDrawers((prev) => ({ ...prev, [pm]: true }));
+      const target = document.getElementById(`pm-${pm}`);
+      if (target !== null && typeof target.scrollIntoView === "function") {
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+      }
+    }
+
+    return () => {
+      if (toastTimerRef.current !== null) clearTimeout(toastTimerRef.current);
+      clearTimeout(tgPollRef.current);
+    };
+  }, []);
+
+  const checkTelegramStatus = useCallback(async (): Promise<boolean> => {
     const res = await apiGet<{ connected: boolean }>("/v1/telegram/status");
-    setConnected(res.connected);
+    setTgConnected(res.connected);
     return res.connected;
   }, []);
 
   useEffect(() => {
     let cancelled = false;
-    (async () => {
+    void (async () => {
       try {
-        await checkStatus();
+        await checkTelegramStatus();
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 401) {
           router.replace("/login?next=/vault/settings");
           return;
         }
-        setError(err instanceof Error ? err.message : "Failed to load Telegram status.");
+        setTgError(err instanceof Error ? err.message : "Failed to load Telegram status.");
       }
     })();
+
+    void apiGet<WhoamiState>("/v1/auth/whoami")
+      .then((res) => {
+        if (!cancelled) setWhoami(res);
+      })
+      .catch(() => {
+        /* best-effort identity read */
+      });
+
+    void getPairingState()
+      .then((state) => {
+        if (!cancelled) setPasskeyEnrolled(state.enrolled);
+      })
+      .catch(() => {
+        if (!cancelled) setPasskeyEnrolled(false);
+      });
+
     return () => {
       cancelled = true;
-      clearTimeout(pollTimer.current);
     };
-  }, [checkStatus, router]);
+  }, [checkTelegramStatus, router]);
 
-  const connect = useCallback(async () => {
-    setBusy(true);
-    setError(null);
+  const linkTelegram = useCallback(async () => {
+    setTgBusy(true);
+    setTgError(null);
     try {
       const res = await apiPost<{ url: string }>("/v1/telegram/link");
-      window.open(res.url, "_blank");
+      window.open(res.url, "_blank", "noopener,noreferrer");
+      showToast("Opened one-time @trusty_squire_bot link in Telegram.");
 
       const startedAt = Date.now();
       const poll = async (): Promise<void> => {
         try {
-          const isConnected = await checkStatus();
-          if (isConnected || Date.now() - startedAt >= TG_POLL_TIMEOUT_MS) return;
-          pollTimer.current = setTimeout(() => void poll(), TG_POLL_INTERVAL_MS);
+          const connected = await checkTelegramStatus();
+          if (connected || Date.now() - startedAt >= TG_POLL_TIMEOUT_MS) return;
+          tgPollRef.current = setTimeout(() => void poll(), TG_POLL_INTERVAL_MS);
         } catch {
-          // Transient poll failure — the initial load already surfaced auth
-          // errors; just stop polling silently.
+          /* stop polling on transient failure */
         }
       };
-      pollTimer.current = setTimeout(() => void poll(), TG_POLL_INTERVAL_MS);
+      tgPollRef.current = setTimeout(() => void poll(), TG_POLL_INTERVAL_MS);
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login?next=/vault/settings");
         return;
       }
-      setError(err instanceof Error ? err.message : "Something went wrong. Try again.");
+      setTgError(err instanceof Error ? err.message : "Couldn't create Telegram link.");
     } finally {
-      setBusy(false);
+      setTgBusy(false);
     }
-  }, [checkStatus, router]);
+  }, [checkTelegramStatus, router, showToast]);
 
-  return (
-    <section className="danger-zone">
-      <div className="dz-head">Notifications</div>
-      <div className="dz-row">
-        <div>
-          <div className="dz-title">Telegram</div>
-          <div className="dz-sub">
-            {connected === true
-              ? "Telegram connected ✓"
-              : "Get payment approvals and vault alerts — new keys, rotations, deletions, card changes — pushed to your phone via Telegram."}
-          </div>
-          {error !== null && <div className="dz-sub">{error}</div>}
-        </div>
-        {connected === false && (
-          <button className="dz-btn" type="button" onClick={connect} disabled={busy}>
-            {busy ? "Opening…" : "Connect Telegram"}
-          </button>
-        )}
-      </div>
-    </section>
+  const enrollThisBrowser = useCallback(
+    async (forceNew = false) => {
+      setPasskeyBusy(true);
+      setPasskeyError(null);
+      try {
+        await pairDevice({ forceNew });
+        const claimed = await registerEnrolledDevice();
+        if (!claimed) {
+          throw new Error("Couldn't claim this browser's passkey for your account.");
+        }
+        setPasskeyEnrolled(true);
+        setShowPasskeyRecovery(false);
+        showToast("Passkey enrolled and claimed for this browser.");
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login?next=/vault/settings");
+          return;
+        }
+        if (isPasskeyRecoveryRequired(err)) {
+          setShowPasskeyRecovery(true);
+          setPasskeyError("We couldn't recover your existing passkey. Choose how to continue.");
+        } else {
+          setPasskeyError(errorText(err, "Failed to enroll this browser."));
+        }
+      } finally {
+        setPasskeyBusy(false);
+      }
+    },
+    [router, showToast],
   );
-}
 
-// Account-level actions: data export + the two destructive operations.
-// Hairline-ruled rows, not cards — destructive paths gated behind a modal
-// that requires typing the confirm word.
-function DangerZone() {
-  const [modal, setModal] = useState<null | "delete">(null);
+  const toggleDrawer = useCallback((key: PmKey) => {
+    setOpenDrawers((prev) => ({ ...prev, [key]: !prev[key] }));
+  }, []);
+
+  const identities = whoami?.identities ?? [];
+  const googleLinked = identities.includes("google");
+  const githubLinked = identities.includes("github");
 
   return (
-    <section className="danger-zone">
-      <div className="dz-head">Account</div>
-      <div className="dz-row">
-        <div>
-          <div className="dz-title">Export my data</div>
-          <div className="dz-sub">
-            All credential metadata + the full activity log. No secret values.
-          </div>
+    <AppShell>
+      {toast !== null && (
+        <div className={styles.toast} role="status" aria-live="polite">
+          <span>{toast}</span>
+          <button
+            type="button"
+            className={`${styles.btn} ${styles.btnSm}`}
+            onClick={dismissToast}
+          >
+            Dismiss
+          </button>
         </div>
-        {/* A plain link: the endpoint sets content-disposition: attachment,
-            so the browser downloads rather than navigates. */}
-        <a className="head-btn" href="/v1/vault/export" download>
-          Download
-        </a>
-      </div>
-      <div className="dz-row">
+      )}
+
+      <div className={styles.pageHead}>
         <div>
-          <div className="dz-title">Delete my account</div>
-          <div className="dz-sub">
-            Permanently delete your account, every credential, and the activity log, and sign you
-            out. Cannot be undone.
-          </div>
+          <h1 className={styles.pageTitle}>Connections &amp; Settings</h1>
+          <p className={styles.pageSub}>
+            Alerts, biometric approval, external password manager routing, and account identities.
+          </p>
         </div>
-        <button className="dz-btn danger" type="button" onClick={() => setModal("delete")}>
-          Delete account
-        </button>
       </div>
 
-      {modal === "delete" && (
+      {/* 1. Alerts & Biometric Approval */}
+      <section className={styles.block} aria-labelledby="alerts-heading">
+        <div className={styles.blockHead}>
+          <h2 className={styles.blockTitle} id="alerts-heading">
+            Alerts &amp; Biometric Approval
+          </h2>
+          <span className={styles.blockNote}>
+            Where Trusty Squire notifies you and verifies Face ID
+          </span>
+        </div>
+
+        <div className={styles.list}>
+          <div className={styles.rowStack}>
+            <div className={styles.rowTop}>
+              <div className={styles.rowMain}>
+                <span className={styles.ico}>
+                  <TelegramIcon size={22} />
+                </span>
+                <div className={styles.rowCopy}>
+                  <div className={styles.rowTitle}>
+                    <span>Telegram</span>
+                    {tgConnected === true && (
+                      <span className={`${styles.tag} ${styles.tagPay}`}>Connected</span>
+                    )}
+                    {tgConnected === false && (
+                      <span className={`${styles.tag} ${styles.tagMuted}`}>Not connected</span>
+                    )}
+                  </div>
+                  <div className={styles.rowSub}>
+                    Pushes payment approval links and vault activity alerts via @trusty_squire_bot.
+                  </div>
+                </div>
+              </div>
+              <div className={styles.rowEnd}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  onClick={() => void linkTelegram()}
+                  disabled={tgBusy}
+                >
+                  {tgBusy
+                    ? "Opening…"
+                    : tgConnected === true
+                      ? "Re-link Telegram"
+                      : "Connect Telegram"}
+                </button>
+              </div>
+            </div>
+            {tgError !== null && <div className={styles.inlineAlert}>{tgError}</div>}
+          </div>
+
+          <div className={styles.rowStack} id="biometric-approval">
+            <div className={styles.rowTop}>
+              <div className={styles.rowMain}>
+                <span className={styles.icoSvg}>
+                  <PasskeyLockIcon size={20} />
+                </span>
+                <div className={styles.rowCopy}>
+                  <div className={styles.rowTitle}>
+                    <span>{browserLabel}</span>
+                    {passkeyEnrolled === true && (
+                      <span className={`${styles.tag} ${styles.tagPay}`}>Passkey enrolled</span>
+                    )}
+                    {passkeyEnrolled === false && (
+                      <span className={`${styles.tag} ${styles.tagMuted}`}>Not enrolled</span>
+                    )}
+                  </div>
+                  <div className={styles.rowSub}>
+                    Signs Vouchflow approvals for spends, reveals, edits, and deletes. Sign in on
+                    another phone or laptop with the same synced passkey (iCloud / Google) to
+                    approve from there too.
+                  </div>
+                </div>
+              </div>
+              <div className={styles.rowEnd}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  onClick={() => void enrollThisBrowser(false)}
+                  disabled={passkeyBusy}
+                >
+                  {passkeyBusy ? "Enrolling…" : "Enroll this browser"}
+                </button>
+              </div>
+            </div>
+            {passkeyError !== null && <div className={styles.inlineAlert}>{passkeyError}</div>}
+            {showPasskeyRecovery && (
+              <div className={styles.inlineBox}>
+                <PasskeySetup
+                  onSetup={enrollThisBrowser}
+                  busy={passkeyBusy}
+                  label="Recover or create passkey"
+                />
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* 2. External Password Managers */}
+      <section className={styles.block} id="pm-section" aria-labelledby="pm-heading">
+        <div className={styles.blockHead}>
+          <h2 className={styles.blockTitle} id="pm-heading">
+            External Password Managers
+          </h2>
+          <span className={styles.blockNote}>
+            Configured locally on the host running Squire · Squire Vault always holds payment cards
+          </span>
+        </div>
+
+        <div className={styles.list}>
+          <div className={styles.row}>
+            <div className={styles.rowMain}>
+              <span className={styles.icoSvg}>
+                <SquireMark size={20} />
+              </span>
+              <div className={styles.rowCopy}>
+                <div className={styles.rowTitle}>
+                  <span>Squire Vault</span>
+                  <span className={`${styles.tag} ${styles.tagPay}`}>Default · Active</span>
+                </div>
+                <div className={styles.rowSub}>
+                  Routes <span className={styles.codeInline}>vault://</span> refs and all
+                  passkey-sealed payment cards across laptops, Linux boxes, and cloud servers.
+                </div>
+              </div>
+            </div>
+          </div>
+
+          <div className={styles.rowStack} id="pm-onepassword">
+            <div className={styles.rowTop}>
+              <div className={styles.rowMain}>
+                <span className={styles.ico}>
+                  <OnePasswordIcon size={20} />
+                </span>
+                <div className={styles.rowCopy}>
+                  <div className={styles.rowTitle}>
+                    <span>1Password</span>
+                    <span className={`${styles.tag} ${styles.tagAuth}`}>Local CLI · op://</span>
+                  </div>
+                  <div className={styles.rowSub}>
+                    Resolves{" "}
+                    <span className={styles.codeInline}>op://&lt;vault&gt;/&lt;item&gt;[/&lt;field&gt;]</span>{" "}
+                    directly through your host&apos;s <span className={styles.codeInline}>op</span>{" "}
+                    CLI. Nothing is copied to Squire Cloud.
+                  </div>
+                </div>
+              </div>
+              <div className={styles.rowEnd}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  aria-expanded={openDrawers.onepassword}
+                  onClick={() => toggleDrawer("onepassword")}
+                >
+                  Setup guide
+                </button>
+              </div>
+            </div>
+            {openDrawers.onepassword && (
+              <div className={styles.setupDrawer}>
+                <pre className={styles.cliBlock}>
+                  <code>
+                    <span className={styles.cliDim}>
+                      # On the machine running your Trusty Squire broker (macOS / Linux):
+                    </span>
+                    {"\n$ op signin\n"}
+                    <span className={styles.cliDim}>
+                      # Then reference secrets directly in repl / SDK calls:
+                    </span>
+                    {`\nawait vault.login({ ref: "op://Engineering/Stripe" })\nawait vault.fetch("https://api.stripe.com/v1/charges", { ref: "op://Engineering/Stripe/api_key" })`}
+                  </code>
+                </pre>
+              </div>
+            )}
+          </div>
+
+          <div className={styles.rowStack} id="pm-bitwarden">
+            <div className={styles.rowTop}>
+              <div className={styles.rowMain}>
+                <span className={styles.ico}>
+                  <BitwardenIcon size={20} />
+                </span>
+                <div className={styles.rowCopy}>
+                  <div className={styles.rowTitle}>
+                    <span>Bitwarden</span>
+                    <span className={`${styles.tag} ${styles.tagAuth}`}>Local CLI · bw://</span>
+                  </div>
+                  <div className={styles.rowSub}>
+                    Resolves{" "}
+                    <span className={styles.codeInline}>bw://&lt;item&gt;[/&lt;field&gt;]</span>{" "}
+                    directly through your host&apos;s <span className={styles.codeInline}>bw</span>{" "}
+                    CLI on Linux servers and desktops.
+                  </div>
+                </div>
+              </div>
+              <div className={styles.rowEnd}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  aria-expanded={openDrawers.bitwarden}
+                  onClick={() => toggleDrawer("bitwarden")}
+                >
+                  Setup guide
+                </button>
+              </div>
+            </div>
+            {openDrawers.bitwarden && (
+              <div className={styles.setupDrawer}>
+                <pre className={styles.cliBlock}>
+                  <code>
+                    <span className={styles.cliDim}>
+                      # On the machine running your Trusty Squire broker (Linux / macOS):
+                    </span>
+                    {'\n$ bw login && export BW_SESSION="$(bw unlock --raw)"\n'}
+                    <span className={styles.cliDim}>
+                      # Then reference Bitwarden items directly:
+                    </span>
+                    {'\nawait vault.login({ ref: "bw://shopify-admin" })'}
+                  </code>
+                </pre>
+              </div>
+            )}
+          </div>
+
+          <div className={styles.rowStack} id="pm-google-passwords">
+            <div className={styles.rowTop}>
+              <div className={styles.rowMain}>
+                <span className={styles.ico}>
+                  <ChromeIcon size={20} />
+                </span>
+                <div className={styles.rowCopy}>
+                  <div className={styles.rowTitle}>
+                    <span>Google Password Manager</span>
+                    <span className={`${styles.tag} ${styles.tagMuted}`}>
+                      Chrome profile autofill
+                    </span>
+                  </div>
+                  <div className={styles.rowSub}>
+                    Google Passwords has no public read API. Passwords synced to Chrome work via
+                    browser autofill when your broker attaches to a signed-in Chrome profile.
+                  </div>
+                </div>
+              </div>
+              <div className={styles.rowEnd}>
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  aria-expanded={openDrawers["google-passwords"]}
+                  onClick={() => toggleDrawer("google-passwords")}
+                >
+                  How it works
+                </button>
+              </div>
+            </div>
+            {openDrawers["google-passwords"] && (
+              <div className={styles.setupDrawer}>
+                <pre className={styles.cliBlock}>
+                  <code>
+                    <span className={styles.cliDim}>
+                      # Attach Squire to a signed-in Chrome profile on a desktop or synced box:
+                    </span>
+                    {"\n"}
+                    <span className={styles.cliOk}>✓</span>
+                    {" Chrome fills saved credentials directly on matching origins\n"}
+                    <span className={styles.cliDim}>
+                      # For headless Linux servers without Chrome sync, use Squire Vault,
+                      1Password, or Bitwarden.
+                    </span>
+                  </code>
+                </pre>
+              </div>
+            )}
+          </div>
+        </div>
+
+        <p className={styles.blockFoot}>
+          macOS Keychain (
+          <span className={styles.codeInline}>keychain://&lt;service&gt;[/&lt;account&gt;]</span>)
+          remains available locally on macOS hosts via the broker router and is omitted here
+          because web consoles cannot access OS keychains.
+        </p>
+      </section>
+
+      {/* 3. Account & Sign-in */}
+      <section className={styles.block} aria-labelledby="account-heading">
+        <div className={styles.blockHead}>
+          <h2 className={styles.blockTitle} id="account-heading">
+            Account &amp; Sign-in
+          </h2>
+          <span className={styles.blockNote}>
+            Identities used to sign into this Trusty Squire console
+          </span>
+        </div>
+
+        <div className={styles.list}>
+          <div className={styles.row}>
+            <div className={styles.rowMain}>
+              <span className={styles.ico}>
+                <GoogleIcon size={20} />
+              </span>
+              <div className={styles.rowCopy}>
+                <div className={styles.rowTitle}>
+                  <span>Google</span>
+                  <span
+                    className={`${styles.tag} ${googleLinked ? styles.tagPay : styles.tagMuted}`}
+                  >
+                    {googleLinked ? "Linked" : "Not linked"}
+                  </span>
+                </div>
+                <div className={styles.rowSub}>
+                  {googleLinked
+                    ? `${whoami?.email ? `${whoami.email} · ` : ""}Signs into your Trusty Squire console account`
+                    : "Link Google as an alternate sign-in identity for your Trusty Squire account."}
+                </div>
+              </div>
+            </div>
+            {!googleLinked && (
+              <div className={styles.rowEnd}>
+                <a
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  href="/v1/auth/oauth/google/start?next=/vault/settings"
+                >
+                  Link Google
+                </a>
+              </div>
+            )}
+          </div>
+
+          <div className={styles.row}>
+            <div className={styles.rowMain}>
+              <span className={styles.ico}>
+                <GitHubIcon size={20} />
+              </span>
+              <div className={styles.rowCopy}>
+                <div className={styles.rowTitle}>
+                  <span>GitHub</span>
+                  <span
+                    className={`${styles.tag} ${githubLinked ? styles.tagPay : styles.tagMuted}`}
+                  >
+                    {githubLinked ? "Linked" : "Not linked"}
+                  </span>
+                </div>
+                <div className={styles.rowSub}>
+                  {githubLinked
+                    ? `${whoami?.email ? `${whoami.email} · ` : ""}Signs into your Trusty Squire console account`
+                    : "Link GitHub as an alternate sign-in identity for your Trusty Squire account."}
+                </div>
+              </div>
+            </div>
+            {!githubLinked && (
+              <div className={styles.rowEnd}>
+                <a
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  href="/v1/auth/oauth/github/start?next=/vault/settings"
+                >
+                  Link GitHub
+                </a>
+              </div>
+            )}
+          </div>
+
+          <div className={styles.row}>
+            <div className={styles.rowMain}>
+              <div className={styles.rowCopy}>
+                <div className={styles.rowTitle}>
+                  <span>Export metadata or delete account</span>
+                </div>
+                <div className={styles.rowSub}>
+                  Download all credential metadata, opaque card blobs, and audit trails, or
+                  permanently purge your account and vault.
+                </div>
+              </div>
+            </div>
+            <div className={styles.rowEnd}>
+              <a className={`${styles.btn} ${styles.btnSm}`} href="/v1/vault/export" download>
+                Export
+              </a>
+              <button
+                type="button"
+                className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
+                onClick={() => setDeleteOpen(true)}
+              >
+                Delete account
+              </button>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {deleteOpen && (
         <ConfirmDangerModal
           title="Permanently delete your account?"
           subtitle="Your account, every credential, and the entire activity log are erased for good, and you'll be signed out. There is no undo. Export first if you want a copy."
@@ -165,15 +638,13 @@ function DangerZone() {
             await apiDelete("/v1/vault/account", { confirm: true });
             window.location.assign("/");
           }}
-          onClose={() => setModal(null)}
+          onClose={() => setDeleteOpen(false)}
         />
       )}
-    </section>
+    </AppShell>
   );
 }
 
-// Destructive confirm: requires typing the confirm word, mirroring the
-// server's { confirm: true } guard with a human-side speed bump.
 function ConfirmDangerModal({
   title,
   subtitle,
@@ -224,7 +695,12 @@ function ConfirmDangerModal({
           />
         </label>
         <div className="form-actions">
-          <button className="btn-deny" type="button" onClick={go} disabled={!armed || busy}>
+          <button
+            className="btn-deny"
+            type="button"
+            onClick={() => void go()}
+            disabled={!armed || busy}
+          >
             {busy ? "Working…" : actionLabel}
           </button>
           <button className="btn-secondary" type="button" onClick={onClose}>

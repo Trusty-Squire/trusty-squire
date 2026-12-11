@@ -9,6 +9,7 @@ import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/sessi
 import { issueAgentSession } from "../auth/agent.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { buildServer } from "../server.js";
+import { createFetchApprovalTestSigner, type FetchApprovalTestSigner } from "./fetch-approval-helper.js";
 
 const SESSION_SECRET = "dev-test-secret-do-not-use-anywhere-else";
 const CUSTOMER_ID = "ts-test";
@@ -16,12 +17,14 @@ const CUSTOMER_ID = "ts-test";
 interface Harness {
   server: FastifyInstance;
   deps: ApiDeps;
+  signer: FetchApprovalTestSigner;
 }
 
 async function setup(): Promise<Harness> {
-  const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET});
-  const server = await buildServer({ deps });
-  return { server, deps };
+  const signer = await createFetchApprovalTestSigner();
+  const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+  const server = await buildServer({ deps, vouchVerifier: signer.vouchVerifier });
+  return { server, deps, signer };
 }
 
 async function makeWebSession(deps: ApiDeps, accountId: string): Promise<string> {
@@ -49,7 +52,7 @@ interface AuditEvent {
   outcome?: string;
 }
 
-async function createCred(server: FastifyInstance, cookie: string, value = "sk-supersecret"): Promise<string> {
+async function createCred(server: FastifyInstance, cookie: string, value = "sk-supersecret"): Promise<{ id: string; reference: string }> {
   const res = await server.inject({
     method: "POST",
     url: "/v1/vault/credentials/manual",
@@ -59,7 +62,7 @@ async function createCred(server: FastifyInstance, cookie: string, value = "sk-s
   expect(res.statusCode).toBe(201);
   // resolve the id via the list endpoint
   const list = await server.inject({ method: "GET", url: "/v1/vault/credentials", headers: { cookie } });
-  return (list.json() as { credentials: { id: string }[] }).credentials[0]!.id;
+  return (list.json() as { credentials: { id: string; reference: string }[] }).credentials[0]!;
 }
 
 describe("GET /v1/vault/audit", () => {
@@ -99,8 +102,8 @@ describe("GET /v1/vault/audit", () => {
   it("returns the full event trail newest-first, no secret values", async () => {
     const account = await h.deps.accountStore.createAccount("u@example.test", "U");
     const cookie = await makeWebSession(h.deps, account.id);
-    const id = await createCred(h.server, cookie);
-    await h.server.inject({ method: "POST", url: `/v1/vault/credentials/${id}/reveal`, headers: { cookie } });
+    const { reference } = await createCred(h.server, cookie);
+    await h.signer.revealViaFetchApproval(h.server, cookie, reference);
 
     const res = await h.server.inject({ method: "GET", url: "/v1/vault/audit", headers: { cookie } });
     expect(res.statusCode).toBe(200);
@@ -117,8 +120,8 @@ describe("GET /v1/vault/audit", () => {
   it("filters by type", async () => {
     const account = await h.deps.accountStore.createAccount("u@example.test", "U");
     const cookie = await makeWebSession(h.deps, account.id);
-    const id = await createCred(h.server, cookie);
-    await h.server.inject({ method: "POST", url: `/v1/vault/credentials/${id}/reveal`, headers: { cookie } });
+    const { reference } = await createCred(h.server, cookie);
+    await h.signer.revealViaFetchApproval(h.server, cookie, reference);
 
     const res = await h.server.inject({
       method: "GET",
@@ -133,10 +136,10 @@ describe("GET /v1/vault/audit", () => {
   it("paginates with the keyset cursor", async () => {
     const account = await h.deps.accountStore.createAccount("u@example.test", "U");
     const cookie = await makeWebSession(h.deps, account.id);
-    const id = await createCred(h.server, cookie);
+    const { reference } = await createCred(h.server, cookie);
     // generate several retrieval events
     for (let i = 0; i < 4; i++) {
-      await h.server.inject({ method: "POST", url: `/v1/vault/credentials/${id}/reveal`, headers: { cookie } });
+      await h.signer.revealViaFetchApproval(h.server, cookie, reference);
     }
     const page1 = await h.server.inject({ method: "GET", url: "/v1/vault/audit?limit=2", headers: { cookie } });
     const body1 = page1.json() as { events: AuditEvent[]; next_before: string | null };

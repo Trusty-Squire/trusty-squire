@@ -3,7 +3,7 @@
 //   GET    /v1/vault/credentials                → web+agent: metadata
 //   POST   /v1/vault/credentials                → agent: upsert store
 //   POST   /v1/vault/credentials/manual         → web: upsert store
-//   POST   /v1/vault/credentials/:id/reveal     → web: decrypt fields (human)
+//   POST   /v1/vault/credentials/:id/reveal     → retired (410 Gone; use /v1/vault/fetch-approvals)
 //   PATCH  /v1/vault/credentials/:id            → web: replace fields
 //   DELETE /v1/vault/credentials/:id            → web: soft delete
 //   POST   /v1/vault/credentials/:id/fields     → web: add a field
@@ -11,9 +11,9 @@
 // store is an upsert keyed (account, service, label) — re-storing a
 // service overwrites it (that IS rotation). Credential metadata edits enter
 // through the signed credential-mutation approval route. No route here returns
-// a raw value to an agent: this `reveal` is web-session only. The one
-// agent-reachable raw path lives in routes/credential-fetch.ts and requires a
-// passkey-signed approval per fetch.
+// a raw value: cookie-only `reveal` is retired (410 Gone). Every raw reveal
+// (agent or web console) goes through routes/credential-fetch.ts and requires a
+// passkey-signed Vouchflow approval per fetch.
 
 import { z } from "zod";
 import { ulid } from "ulid";
@@ -270,33 +270,16 @@ export const registerVaultRoute: FastifyPluginAsync<{
       });
   });
 
-  // ── reveal (web only): decrypt fields for the human ──────────
+  // ── reveal (retired): live Vouchflow fetch-approval required ──
   fastify.post<{ Params: { id: string } }>(
     "/v1/vault/credentials/:id/reveal",
     { preHandler: opts.requireWeb },
     async (req, reply) => {
-      const auth = req.auth!;
-      if (auth.kind !== "web") return;
-      const target = await opts.deps.credentialStore.findByIdForAccount(
-        req.params.id,
-        auth.account_id,
-      );
-      if (target === null) {
-        reply.code(404).send({ error: "credential_not_found" });
-        return;
-      }
-      try {
-        const fields = await opts.deps.vault.reveal(target.reference, auth.account_id);
-        return reply
-          .code(200)
-          .send({ id: target.id, fields, revealed_at: new Date().toISOString() });
-      } catch (err) {
-        reply.code(500).send({
-          error: "reveal_failed",
-          reason: err instanceof Error ? err.message : String(err),
-        });
-        return;
-      }
+      if (req.auth?.kind !== "web") return;
+      return reply.code(410).send({
+        error: "reveal_requires_vouchflow_approval",
+        use: "/v1/vault/fetch-approvals",
+      });
     },
   );
 

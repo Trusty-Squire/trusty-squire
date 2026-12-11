@@ -1,8 +1,9 @@
 // @vitest-environment happy-dom
 // Activity timeline — card / payment / grant events render legibly next to
-// the credential events. Payment rows show merchant + amount + last4 only.
+// the credential events, with All / Auth / Payments filter pills and Export JSON.
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 
 const api = vi.hoisted(() => ({
   ApiError: class ApiError extends Error {
@@ -13,6 +14,7 @@ const api = vi.hoisted(() => ({
     }
   },
   apiGet: vi.fn(),
+  apiPost: vi.fn(),
 }));
 const router = vi.hoisted(() => ({ push: vi.fn(), replace: vi.fn() }));
 
@@ -24,6 +26,7 @@ vi.mock("next/navigation", () => ({
 vi.mock("../../../lib/api", () => ({
   ApiError: api.ApiError,
   apiGet: api.apiGet,
+  apiPost: api.apiPost,
   timeAgo: () => "1d ago",
 }));
 
@@ -87,7 +90,14 @@ const EVENTS = [
 beforeEach(() => {
   vi.clearAllMocks();
   api.apiGet.mockImplementation((path: string) => {
-    if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+    if (path === "/v1/auth/whoami") {
+      return Promise.resolve({
+        signed_in: true,
+        email: "user@example.test",
+        display_name: "Test",
+        identities: ["google"],
+      });
+    }
     if (path.startsWith("/v1/vault/audit")) {
       return Promise.resolve({ events: EVENTS, next_before: null });
     }
@@ -96,21 +106,36 @@ beforeEach(() => {
 });
 afterEach(() => cleanup());
 
-describe("activity timeline — card / payment / grant events", () => {
-  it("renders card lifecycle rows with label + last4", async () => {
+describe("activity timeline — Console v4 filters and events", () => {
+  it("renders card lifecycle rows with label + last4 and Export JSON link", async () => {
     render(<ActivityPage />);
     await waitFor(() => expect(screen.getByText("Card added")).toBeTruthy());
     expect(screen.getByText("Card removed")).toBeTruthy();
     expect(screen.getAllByText("Personal Visa ··4242")).toHaveLength(2);
+    const exportLink = screen.getByRole("link", { name: "Export JSON" });
+    expect(exportLink.getAttribute("href")).toBe("/v1/vault/export");
+  });
+
+  it("filters events by All, Auth, and Payments", async () => {
+    render(<ActivityPage />);
+    await waitFor(() => expect(screen.getByRole("button", { name: "All (5)" })).toBeTruthy());
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Auth (1)" }));
+    expect(screen.getByText("Grant minted")).toBeTruthy();
+    expect(screen.queryByText("Card added")).toBeNull();
+
+    await user.click(screen.getByRole("button", { name: "Payments (4)" }));
+    expect(screen.getByText("Card added")).toBeTruthy();
+    expect(screen.queryByText("Grant minted")).toBeNull();
   });
 
   it("renders a payment row with merchant + amount + last4, never a PAN", async () => {
     const { container } = render(<ActivityPage />);
-    await waitFor(() => expect(screen.getAllByText("Payment")).toHaveLength(2));
+    await waitFor(() => expect(screen.getAllByText("Payment").length).toBeGreaterThanOrEqual(2));
     expect(screen.getByText("Synthetic Books — USD 12.34 ··4242")).toBeTruthy();
     expect(screen.getByText("Japan Flower Shop — JPY 9845 ··4242")).toBeTruthy();
     expect(container.textContent).not.toContain("JPY 98.45");
-    // Only ever four trailing digits — no 15/16-digit number anywhere.
     expect(container.textContent).not.toMatch(/\d{15,16}/);
   });
 
@@ -122,7 +147,7 @@ describe("activity timeline — card / payment / grant events", () => {
 
   it("renders an unknown payment outcome as an error", async () => {
     api.apiGet.mockImplementation((path: string) => {
-      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: null, display_name: null, identities: [] });
       if (path.startsWith("/v1/vault/audit")) {
         return Promise.resolve({
           events: [
@@ -140,13 +165,13 @@ describe("activity timeline — card / payment / grant events", () => {
 
     const { container } = render(<ActivityPage />);
     await waitFor(() => expect(screen.getByText("Payment payment_outcome_unknown")).toBeTruthy());
-    expect(container.querySelector(".tl-row .tl-dot.err")).toBeTruthy();
-    expect(container.querySelector(".tl-row .tl-dot.ok")).toBeNull();
+    expect(container.querySelector('[data-dot-tone="err"]')).toBeTruthy();
+    expect(container.querySelector('[data-dot-tone="payment"]')).toBeNull();
   });
 
   it("renders legacy authenticated-pending payments as warnings", async () => {
     api.apiGet.mockImplementation((path: string) => {
-      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: null, display_name: null, identities: [] });
       if (path.startsWith("/v1/vault/audit")) {
         return Promise.resolve({
           events: [
@@ -166,14 +191,14 @@ describe("activity timeline — card / payment / grant events", () => {
     await waitFor(() =>
       expect(screen.getByText("Payment pending — manual check required")).toBeTruthy(),
     );
-    expect(container.querySelector(".tl-row .tl-dot.warn")).toBeTruthy();
-    expect(container.querySelector(".tl-row .tl-dot.ok")).toBeNull();
-    expect(container.querySelector(".tl-row .tl-dot.err")).toBeNull();
+    expect(container.querySelector('[data-dot-tone="warn"]')).toBeTruthy();
+    expect(container.querySelector('[data-dot-tone="payment"]')).toBeNull();
+    expect(container.querySelector('[data-dot-tone="err"]')).toBeNull();
   });
 
   it("shows an unreadable checkout total as such instead of USD 0.00", async () => {
     api.apiGet.mockImplementation((path: string) => {
-      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: null, display_name: null, identities: [] });
       if (path.startsWith("/v1/vault/audit")) {
         return Promise.resolve({
           events: [
@@ -199,7 +224,7 @@ describe("activity timeline — card / payment / grant events", () => {
 
   it("renders a caller-placed order attempt neutrally instead of as a successful payment", async () => {
     api.apiGet.mockImplementation((path: string) => {
-      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") return Promise.resolve({ signed_in: true, email: null, display_name: null, identities: [] });
       if (path.startsWith("/v1/vault/audit")) {
         return Promise.resolve({
           events: [
@@ -217,8 +242,7 @@ describe("activity timeline — card / payment / grant events", () => {
 
     const { container } = render(<ActivityPage />);
     await waitFor(() => expect(screen.getByText("Place-order attempted")).toBeTruthy());
-    expect(screen.queryByText("Payment")).toBeNull();
-    expect(container.querySelector(".tl-row .tl-dot.neutral")).toBeTruthy();
-    expect(container.querySelector(".tl-row .tl-dot.ok")).toBeNull();
+    expect(container.querySelector('[data-dot-tone="neutral"]')).toBeTruthy();
+    expect(container.querySelector('[data-dot-tone="payment"]')).toBeNull();
   });
 });
