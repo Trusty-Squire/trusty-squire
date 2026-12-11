@@ -817,8 +817,19 @@ describe.runIf(CHROME_BINARY !== null)(
           res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
           res.end(`<!doctype html><html><body>
             <button id="noop-b">No-op B</button>
+            <button id="assign-method">Copy and assign</button>
+            <button id="own-method">Copy with own method</button>
             <button id="freeze-receiver">Copy and freeze clipboard</button>
             <script>
+              const pageWrite = () => Promise.resolve("page result");
+              document.getElementById("assign-method").onclick = () => {
+                "use strict";
+                navigator.clipboard.writeText("assignment fixture").catch(() => {});
+                navigator.clipboard.writeText = pageWrite;
+              };
+              document.getElementById("own-method").onclick = () => {
+                navigator.clipboard.writeText("own fixture");
+              };
               document.getElementById("freeze-receiver").onclick = () => {
                 Object.freeze(Object.getPrototypeOf(navigator.clipboard));
                 Object.freeze(navigator.clipboard);
@@ -835,6 +846,7 @@ describe.runIf(CHROME_BINARY !== null)(
           <button id="copy-exec-btn">Copy via clipboardData.setData</button>
           <button id="copy-select-only-btn">Copy via selection only</button>
           <button id="copy-freeze-btn">Freeze during copy</button>
+          <button id="copy-window-btn">Copy from pointerdown</button>
           <button id="copy-delegated-btn">Copy whitespace</button>
           <button id="copy-item-btn">Copy via ClipboardItem</button>
           <button id="copy-async-btn">Copy via writeText</button>
@@ -876,6 +888,9 @@ describe.runIf(CHROME_BINARY !== null)(
               const current = Object.getOwnPropertyDescriptor(Clipboard.prototype, name);
               return Object.keys(descriptors[i]).every(key => current[key] === descriptors[i][key]);
             }) && cleanDuringClick && noExtraGlobals();
+            window.addEventListener("pointerdown", event => {
+              if (event.target.id === "copy-window-btn") navigator.clipboard.writeText("window fixture");
+            }, true);
             document.addEventListener("pointerdown", event => {
               if (event.target.id === "copy-delegated-btn") event.stopPropagation();
             }, true);
@@ -972,6 +987,7 @@ describe.runIf(CHROME_BINARY !== null)(
       const copySelectOnlyRef = obsA.result!.elements.find((e) => e.id === "copy-select-only-btn")!.ref!;
       const copyAsyncRef = obsA.result!.elements.find((e) => e.id === "copy-async-btn")!.ref!;
 
+      const copyWindowRef = obsA.result!.elements.find((e) => e.id === "copy-window-btn")!.ref!;
       const copyDelegatedRef = obsA.result!.elements.find((e) => e.id === "copy-delegated-btn")!.ref!;
       const copyItemRef = obsA.result!.elements.find((e) => e.id === "copy-item-btn")!.ref!;
 
@@ -998,7 +1014,7 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(selectOnlyCap.ok).toBe(false);
       expect(selectOnlyCap.error?.code).toBe("capture_unavailable");
 
-      for (const [elementRef, name] of [[copyAsyncRef, "async"], [copyItemRef, "item"], [copyDelegatedRef, "delegated"]] as const) {
+      for (const [elementRef, name] of [[copyAsyncRef, "async"], [copyItemRef, "item"], [copyDelegatedRef, "delegated"], [copyWindowRef, "window"]] as const) {
         const capture = await sessionA.vaultCaptureFromPage({
           ...scopeA,
           expectedOrigin: server.origin,
@@ -1044,6 +1060,22 @@ describe.runIf(CHROME_BINARY !== null)(
         pageId: pageB.pageId as string,
         docGen: pageB.docGen as number,
       };
+      for (const id of ["assign-method", "own-method"]) {
+        const elementRef = obsB.result!.elements.find((element) => element.id === id)!.ref!;
+        const capture = await sessionB.vaultCaptureFromPage({
+          ...scopeB, expectedOrigin: server.origin, elementRef, strategy: "copy_click",
+          name: id, operationId: `op_${id}`,
+        });
+        expect(capture.ok, JSON.stringify(capture.error)).toBe(true);
+        const assignment = await sessionB.rpc<boolean>("page.evaluate", {
+          ...scopeB,
+          expression: `(() => {
+            const desc = Object.getOwnPropertyDescriptor(navigator.clipboard, "writeText");
+            return desc?.value === pageWrite && desc.writable && desc.configurable && desc.enumerable;
+          })()`,
+        });
+        expect(assignment.result).toBe(true);
+      }
       const freezeReceiverRef = obsB.result!.elements.find((e) => e.id === "freeze-receiver")!.ref!;
       const failedCleanup = await sessionB.vaultCaptureFromPage({
         ...scopeB,
@@ -1058,15 +1090,16 @@ describe.runIf(CHROME_BINARY !== null)(
       const passthrough = await sessionB.rpc<boolean>("page.evaluate", {
         ...scopeB,
         expression: `(() => {
-          if (navigator.clipboard.writeText !== Clipboard.prototype.writeText) return false;
+          if (navigator.clipboard.writeText !== pageWrite) return false;
           const updated = () => "page result";
-          Clipboard.prototype.writeText = updated;
-          return navigator.clipboard.writeText === updated && navigator.clipboard.writeText() === "page result";
+          Clipboard.prototype.write = updated;
+          return navigator.clipboard.write === updated && navigator.clipboard.write() === "page result";
         })()`,
       });
       expect(passthrough.result).toBe(true);
       expect(stored.map((s) => s.value)).toEqual([
-        COPY_EXEC_SECRET, COPY_WRITE_SECRET, COPY_ITEM_SECRET, COPY_WHITESPACE, COPY_WRITE_SECRET, COPY_EXEC_SECRET,
+        COPY_EXEC_SECRET, COPY_WRITE_SECRET, COPY_ITEM_SECRET, COPY_WHITESPACE, "window fixture", COPY_WRITE_SECRET, COPY_EXEC_SECRET,
+        "assignment fixture", "own fixture",
       ]);
     });
 

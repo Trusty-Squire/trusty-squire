@@ -935,6 +935,7 @@ const createClipboardWriteCapture = `function() {
   let originalPrototype;
   let temporaryPrototype;
   let installed = false;
+  const ownRestorers = [];
   const setPrototype = Object.setPrototypeOf;
   function record(text) {
     if (active && typeof text === "string" && text.length > 0 && text.length <= 8192) {
@@ -950,19 +951,27 @@ const createClipboardWriteCapture = `function() {
   return {
     install() {
       clipboard = view.navigator.clipboard;
-      if (!clipboard || !Object.isExtensible(clipboard)) return;
-      // Only the disposable prototype owns the temporary methods. Detaching
-      // it preserves descriptor changes (including freezing) made by the page.
+      if (!clipboard || Object.isFrozen(clipboard)) return;
+      // Shadow inherited methods on a detachable prototype. An instance
+      // method needs its own descriptor restored unless the page replaces it.
       originalPrototype = Object.getPrototypeOf(clipboard);
       temporaryPrototype = Object.create(originalPrototype);
       listenerTarget.addEventListener("pointerdown", arm, true);
       listenerTarget.addEventListener("click", arm, true);
       for (const name of ["writeText", "write"]) {
-        if (Object.hasOwn(clipboard, name) || !originalPrototype) continue;
-        const desc = Object.getOwnPropertyDescriptor(originalPrototype, name);
-        if (!desc?.configurable || typeof desc.value !== "function") continue;
+        const own = Object.getOwnPropertyDescriptor(clipboard, name);
+        const desc = own ?? (originalPrototype && Object.getOwnPropertyDescriptor(originalPrototype, name));
+        if (!desc || typeof desc.value !== "function") continue;
+        if (own && !desc.configurable && !desc.writable) continue;
+        if (!own && (!desc.configurable || !Object.isExtensible(clipboard))) continue;
         const original = desc.value;
         const value = function(...args) {
+          // A page listener registered earlier on window can run before arm.
+          // Accept that first write only inside the pinned target's trusted input.
+          if (installed && !active && this === clipboard) {
+            const event = view.event;
+            if (event?.type === "pointerdown" || event?.type === "click") arm(event);
+          }
           if (active && this === clipboard) {
             if (name === "writeText") record(args[0]);
             else if (Array.isArray(args[0])) {
@@ -973,16 +982,43 @@ const createClipboardWriteCapture = `function() {
           }
           return Reflect.apply(original, this, args);
         };
-        Object.defineProperty(temporaryPrototype, name, {
-          enumerable: desc.enumerable,
-          configurable: true,
-          get() { return installed ? value : Reflect.get(originalPrototype, name, this); },
-        });
+        try {
+          if (own && !own.configurable) {
+            Object.defineProperty(clipboard, name, { value });
+            ownRestorers.push(() => {
+              if (Object.getOwnPropertyDescriptor(clipboard, name)?.value === value) {
+                Object.defineProperty(clipboard, name, { value: original });
+              }
+            });
+            continue;
+          }
+          const get = function() {
+            if (installed) return value;
+            return own ? original : Reflect.get(originalPrototype, name, this);
+          };
+          const replacement = { configurable: true, enumerable: desc.enumerable, get };
+          if (desc.writable) {
+            replacement.set = function(assigned) {
+              Object.defineProperty(this, name, {
+                value: assigned, writable: true, configurable: true,
+                enumerable: own && this === clipboard ? desc.enumerable : true,
+              });
+            };
+          }
+          Object.defineProperty(own ? clipboard : temporaryPrototype, name, replacement);
+          if (own) {
+            ownRestorers.push(() => {
+              if (Object.getOwnPropertyDescriptor(clipboard, name)?.get === get) {
+                Object.defineProperty(clipboard, name, own);
+              }
+            });
+          }
+        } catch {}
       }
       if (Reflect.ownKeys(temporaryPrototype).length > 0) {
         setPrototype(clipboard, temporaryPrototype);
-        installed = true;
       }
+      installed = true;
     },
     read() { return captured; },
     cleanup() {
@@ -992,10 +1028,15 @@ const createClipboardWriteCapture = `function() {
       captured = null;
       listenerTarget.removeEventListener("pointerdown", arm, true);
       listenerTarget.removeEventListener("click", arm, true);
-      if (wasInstalled && Object.getPrototypeOf(clipboard) === temporaryPrototype) {
-        setPrototype(clipboard, originalPrototype);
+      let restored = true;
+      for (const restore of ownRestorers) {
+        try { restore(); } catch { restored = false; }
       }
-      return true;
+      ownRestorers.length = 0;
+      if (wasInstalled && Object.getPrototypeOf(clipboard) === temporaryPrototype) {
+        try { setPrototype(clipboard, originalPrototype); } catch { restored = false; }
+      }
+      return restored;
     },
   };
 }`;
@@ -1087,23 +1128,29 @@ export async function performCaptureDocumentCopyWrite(
       { backendNodeId: resolved.backendNodeId, objectGroup: mainGroup },
       sendOpts,
     );
+    let mainHandleId: string | undefined;
     if (node.object.objectId) {
       const controller = await ctx.client.send<{ result: { objectId?: string } }>(
         "Runtime.callFunctionOn",
         { objectId: node.object.objectId, functionDeclaration: createClipboardWriteCapture, objectGroup: mainGroup },
         sendOpts,
       );
-      const objectId = controller.result.objectId;
-      if (objectId) {
-        handles.push(objectId);
-        await ctx.client.send("Runtime.callFunctionOn", {
-          objectId,
-          functionDeclaration: "function() { this.install(); }",
-        }, sendOpts);
-      }
+      mainHandleId = controller.result.objectId;
+      if (mainHandleId) handles.push(mainHandleId);
     }
     ctx.revalidate(pinnedFrame);
-    await performClick(ctx, { ...target, method: "click" });
+    await performClick(ctx, { ...target, method: "click" }, {
+      onBeforeClickDispatch: async () => {
+        ctx.revalidate(pinnedFrame);
+        if (mainHandleId) {
+          await ctx.client.send("Runtime.callFunctionOn", {
+            objectId: mainHandleId,
+            functionDeclaration: "function() { this.install(); }",
+          }, sendOpts);
+        }
+        ctx.revalidate(pinnedFrame);
+      },
+    });
     const deadline = Date.now() + 300;
     for (;;) {
       ctx.revalidate(pinnedFrame);
@@ -1194,7 +1241,7 @@ async function assertFocusedNodeMatches(
 export async function performClick(
   ctx: ActionContext,
   target: OpaqueDriverTarget & { method: ClickMethod },
-  options?: { onBeforeClickDispatch?: () => void },
+  options?: { onBeforeClickDispatch?: () => void | Promise<void> },
 ): Promise<void> {
   const pinnedFrame =
     target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
@@ -1203,7 +1250,7 @@ export async function performClick(
   if (target.method === "js_click") {
     ctx.revalidate(pinnedFrame);
     await ctx.withDialogInterrupt(async () => {
-      options?.onBeforeClickDispatch?.();
+      await options?.onBeforeClickDispatch?.();
       await callFunctionOnBackendNodeIsolated(
         ctx.client,
         resolved.cdpSessionId,
