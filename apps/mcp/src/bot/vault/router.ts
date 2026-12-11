@@ -8,8 +8,6 @@ import type {
   VaultCardSummary,
   VaultEntrySummary,
   VaultLoginSecret,
-  VaultOtpResolveContext,
-  VaultOtpSecret,
 } from "../repl/broker-bridge.js";
 import {
   assertValidVaultSelectors,
@@ -20,6 +18,7 @@ import {
   type VaultFetchResult,
   type VaultListFilter,
   type VaultLoginResolveOptions,
+  type VaultOtpResolveOptions,
   type VaultProvider,
   type VaultProviderId,
   type VaultRevealParams,
@@ -161,8 +160,8 @@ export class VaultProviderRouter implements ReplVaultProvider {
   async resolveOtpSecret(
     sourceId: string | undefined,
     topOrigin: string,
-    context?: VaultOtpResolveContext,
-  ): Promise<VaultOtpSecret | null> {
+    options?: VaultOtpResolveOptions,
+  ): Promise<{ code: string } | null> {
     const adapter = this.pickProvider({
       ref: sourceId,
       fallbackDefault: this.paymentProvider,
@@ -173,7 +172,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
         `vault.otp is not supported by vault provider "${adapter.id}"`,
       );
     }
-    const otp = await adapter.resolveOtpSecret(sourceId, topOrigin, context);
+    const otp = await adapter.resolveOtpSecret(sourceId, topOrigin, options);
     if (otp !== null && otp.code.length > 0) {
       this.ceremonyGate?.registerSecretMarker(otp.code);
     }
