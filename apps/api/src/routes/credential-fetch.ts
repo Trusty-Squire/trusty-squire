@@ -67,7 +67,8 @@ import {
   sendResolutionFailure,
   verifyApprovalMandate,
 } from "../services/approval-ceremony.js";
-import { sendTelegramMessage } from "../services/telegram.js";
+import { credentialFields, credentialName, requesterName } from "../services/approval-display.js";
+import { sendTelegramMessage, telegramApprovalPrompt } from "../services/telegram.js";
 import { sealToRecipient } from "@trusty-squire/vault/hpke";
 import {
   isRecipientPublicKey,
@@ -210,14 +211,13 @@ function approvalResponse(record: CredentialFetchApprovalRecord, now: Date) {
 }
 
 function telegramPrompt(record: CredentialFetchApprovalRecord): string {
-  const credential = `${record.credentialService ?? "credential"}/${record.credentialLabel}`;
-  return (
-    `Trusty Squire — approve REVEALING a secret to an agent\n` +
-    `${credential}\n${record.credentialReference}\n` +
-    `Field: ${record.field ?? record.fieldNames.join(", ")}\n` +
-    `Requested by: ${record.agent}\n` +
-    `Approving hands the raw value to the agent, where it enters its transcript.\n` +
-    `Review and approve: ${approvalUrl(record.id)}`
+  const credential = credentialName(record.credentialService, record.credentialLabel);
+  const fields = credentialFields(record.field, record.fieldNames).join(", ");
+  return telegramApprovalPrompt(
+    `Approve secret reveal · ${credential}${fields ? ` · ${fields}` : ""}`,
+    requesterName(record.agent, record.requesterKind),
+    approvalUrl(record.id),
+    { reason: record.reason ?? "" },
   );
 }
 
@@ -650,6 +650,7 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     return reply.code(200).send({
       ...approvalResponse(record, now),
       payload,
+      requested_by: requesterName(record.agent, record.requesterKind),
       payload_sha256: hashVouchPayload(payload).toString("base64url"),
     });
   });

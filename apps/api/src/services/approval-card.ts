@@ -1,3 +1,4 @@
+import { cardName, credentialFields, credentialMetadataDiff, credentialName, requesterName } from "./approval-display.js";
 // One normalized description of a pending risky action, shared by every
 // approval kind (payment, credential fetch, credential mutation, card
 // mutation). A host app draws its in-conversation approval card from this
@@ -83,24 +84,12 @@ export const PAYMENT_OUTCOME_STATUSES: ReadonlySet<string> = new Set([
   "merchant_order_failed",
 ]);
 
-function cardName(card: PaymentCardDisplay): string {
-  return card.last4 !== null ? `${card.label} ··${card.last4}` : card.label;
-}
-
-function credentialName(service: string | null, label: string): string {
-  return service !== null ? `${service} / ${label}` : label;
-}
-
 function hostOf(origin: string): string {
   try {
     return new URL(origin).host;
   } catch {
     return origin;
   }
-}
-
-function listText(values: readonly string[]): string {
-  return values.length === 0 ? "none" : values.join(", ");
 }
 
 export function paymentApprovalStatus(
@@ -130,6 +119,7 @@ export function paymentApprovalCard(
   now: Date,
 ): ApprovalCard {
   const amount = approvalAmountLabel(record.amountCents, record.currency, record.item);
+  const requester = requesterName(record.agent);
   const details: ApprovalDetail[] = [
     { label: "Amount", value: amount },
     { label: "Merchant", value: hostOf(record.checkoutOrigin) },
@@ -139,11 +129,11 @@ export function paymentApprovalCard(
         card !== null
           ? cardName(card)
           : record.cardRef === null
-            ? "Entered at checkout"
+            ? "Card entered at checkout"
             : "Saved card",
     },
     { label: "Item", value: record.item },
-    { label: "Requested by", value: record.agent },
+    { label: "Requested by", value: requester },
   ];
   return {
     id: record.id,
@@ -152,7 +142,7 @@ export function paymentApprovalCard(
     title: `Pay ${amount} to ${record.merchant}`,
     details,
     status: paymentApprovalStatus(record, outcome, now),
-    requested_by: record.agent,
+    requested_by: requester,
     reason: record.reason.length > 0 ? record.reason : null,
     created_at: record.createdAt.toISOString(),
     expires_at: record.expiresAt.toISOString(),
@@ -183,19 +173,27 @@ export function credentialFetchApprovalCard(
   now: Date,
 ): ApprovalCard {
   const name = credentialName(record.credentialService, record.credentialLabel);
+  const fields = credentialFields(record.field, record.fieldNames);
+  const count = record.field === null ? record.fieldNames.length : 1;
+  const requester = requesterName(record.agent, record.requesterKind);
   return {
     id: record.id,
     kind: "credential_fetch",
     action: "reveal",
-    title: `Reveal key: ${name}`,
+    title: `Reveal secret: ${name}`,
     details: [
-      { label: "Key", value: name },
-      { label: "Fields", value: record.field ?? listText(record.fieldNames) },
-      { label: "Effect", value: "The raw value goes to the requesting agent once." },
-      { label: "Requested by", value: record.agent },
+      { label: "Secret", value: name },
+      ...(fields.length > 0 ? [{ label: "Fields", value: fields.join(", ") }] : []),
+      {
+        label: "Effect",
+        value: count > 1
+          ? "The raw values go to the agent once and enter its chat."
+          : "The raw value goes to the agent once and enters its chat.",
+      },
+      { label: "Requested by", value: requester },
     ],
     status: credentialFetchApprovalStatus(record, now),
-    requested_by: record.agent,
+    requested_by: requester,
     reason: record.reason,
     created_at: record.createdAt.toISOString(),
     expires_at: record.expiresAt.toISOString(),
@@ -220,37 +218,23 @@ export function credentialMutationApprovalCard(
   now: Date,
 ): ApprovalCard {
   const name = credentialName(record.credentialService, record.credentialLabel);
-  const details: ApprovalDetail[] = [{ label: "Key", value: name }];
+  const requester = requesterName(record.agent, record.requesterKind);
+  const details: ApprovalDetail[] = [{ label: "Credential", value: name }];
   const after = record.after;
   if (record.operation === "delete") {
-    details.push({ label: "Effect", value: "The key is deleted from the vault." });
+    details.push({ label: "Effect", value: "Removes this credential from agent use." });
   } else if (after !== null) {
-    const before = record.before;
-    if (after.label !== before.label) {
-      details.push({ label: "Name", value: `${before.label} → ${after.label}` });
-    }
-    if (listText(after.allowed_hosts) !== listText(before.allowed_hosts)) {
-      details.push({
-        label: "Allowed hosts",
-        value: `${listText(before.allowed_hosts)} → ${listText(after.allowed_hosts)}`,
-      });
-    }
-    if (listText(after.login_hosts) !== listText(before.login_hosts)) {
-      details.push({
-        label: "Login hosts",
-        value: `${listText(before.login_hosts)} → ${listText(after.login_hosts)}`,
-      });
-    }
+    details.push(...credentialMetadataDiff(record.before, after));
   }
-  details.push({ label: "Requested by", value: record.agent });
+  details.push({ label: "Requested by", value: requester });
   return {
     id: record.id,
     kind: "credential_mutation",
     action: record.operation,
-    title: `${record.operation === "delete" ? "Delete" : "Edit"} key: ${name}`,
+    title: `${record.operation === "delete" ? "Delete" : "Edit"} credential: ${name}`,
     details,
     status: mutationStatus(record.status, record.failureCode, record.expiresAt, now),
-    requested_by: record.agent,
+    requested_by: requester,
     reason: null,
     created_at: record.createdAt.toISOString(),
     expires_at: record.expiresAt.toISOString(),
@@ -264,6 +248,7 @@ export function cardMutationApprovalCard(
 ): ApprovalCard {
   const name = cardName(record.before);
   const isDelete = record.operation === "delete_card";
+  const requester = requesterName(record.agent, record.requesterKind);
   return {
     id: record.id,
     kind: "card_mutation",
@@ -274,13 +259,13 @@ export function cardMutationApprovalCard(
       {
         label: "Effect",
         value: isDelete
-          ? "Permanently removes this saved payment card from your vault."
-          : "You edit the card details on the Squire page.",
+          ? "Permanently removes this saved card from your vault."
+          : "Decrypt and re-encrypt this card locally with your passkey.",
       },
-      { label: "Requested by", value: record.agent },
+      { label: "Requested by", value: requester },
     ],
     status: mutationStatus(record.status, record.failureCode, record.expiresAt, now),
-    requested_by: record.agent,
+    requested_by: requester,
     reason: null,
     created_at: record.createdAt.toISOString(),
     expires_at: record.expiresAt.toISOString(),

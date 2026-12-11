@@ -230,6 +230,33 @@ describe("passkey-gated fetch_credential", () => {
     expect(await revealAudit()).toEqual([]);
   });
 
+  it.each([
+    ["default", { value: SECRET_VALUE }, "OpenAI"],
+    ["prod", { fields: { api_key: SECRET_VALUE } }, "OpenAI (prod) · API key"],
+  ] as const)("sends a secret-free Telegram prompt for label %s", async (label, secret, target) => {
+    const reference = await storeCredential({ service: "OpenAI", label, ...secret });
+    await deps.accountStore.setTelegramChatId(accountId, "chat-42");
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "synthetic-bot-token");
+    const send = vi.fn<Parameters<typeof fetch>, ReturnType<typeof fetch>>().mockResolvedValue(Response.json({ ok: true }));
+    vi.stubGlobal("fetch", send);
+
+    const created = await createFetch({ reference, reason: "Configure\nwebhook" });
+    expect(created.statusCode).toBe(201);
+    await vi.waitFor(() => expect(send).toHaveBeenCalledTimes(1));
+    const message = JSON.parse(send.mock.calls[0]![1]!.body as string).text;
+    expect(message.split("\n")).toEqual([
+      `Approve secret reveal · ${target}`,
+      'By codex — "Configure webhook"',
+      created.json().approval_url,
+    ]);
+    expect(message).not.toContain(reference);
+    expect(message).not.toContain(SECRET_VALUE);
+    expect(created.json().approval.details).toContainEqual({ label: "Secret", value: target.split(" · ")[0] });
+    if (label === "prod") {
+      expect(created.json().approval.details).toContainEqual({ label: "Fields", value: "API key" });
+    }
+  });
+
   it("holds a non-consuming ceremony status read until the fetch decision", async () => {
     const reference = await storeCredential({ service: "OpenAI", value: SECRET_VALUE });
     const created = await createFetch({ reference });

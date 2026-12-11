@@ -126,7 +126,7 @@ afterEach(() => cleanup());
 async function openEditor() {
   render(<CardMutationApprovalPage />);
   const user = userEvent.setup();
-  await user.click(await screen.findByRole("button", { name: "Edit card details" }));
+  await user.click(await screen.findByRole("button", { name: "Unlock & edit" }));
   await waitFor(() => expect(e2e.decryptCard).toHaveBeenCalled());
   return user;
 }
@@ -177,8 +177,8 @@ describe("card mutation approval page", () => {
 
   it("shows only display metadata before the passkey ceremony — never the blob", async () => {
     render(<CardMutationApprovalPage />);
-    expect(await screen.findByText("Personal")).toBeTruthy();
-    expect(screen.getByText("•••• •••• •••• 4242 · Visa")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "Personal ··4242" })).toBeTruthy();
+    expect(screen.getByText("Visa ··4242")).toBeTruthy();
     const html = document.body.innerHTML ?? "";
     expect(html).not.toContain("c2VhbGVk");
     expect(html).not.toContain("4242424242424242");
@@ -199,11 +199,29 @@ describe("card mutation approval page", () => {
     expect((screen.getByLabelText("City") as HTMLInputElement).value).toBe("Testville");
   });
 
-  it("lets a visitor leave the edit form without submitting a card mutation", async () => {
-    const user = await openEditor();
-    await user.click(screen.getByRole("button", { name: "Cancel" }));
-    expect(router.push).toHaveBeenCalledWith("/");
-    expect(api.apiPost).not.toHaveBeenCalled();
+  it.each([false, true])("denies the card request without signing (editor open: %s)", async (editing) => {
+    api.apiPost.mockResolvedValueOnce({});
+    if (editing) await openEditor();
+    else render(<CardMutationApprovalPage />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
+
+    expect(await screen.findByText("Denied — no change made.")).toBeTruthy();
+    expect(api.apiPost.mock.calls).toEqual([["/v1/approvals/card_mutation_1/deny", {}]]);
+    expect(screen.queryByLabelText("Card number")).toBeNull();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+    if (!editing) expect(e2e.decryptCard).not.toHaveBeenCalled();
+  });
+
+  it("returns to this card approval after sign-in when denial requires a session", async () => {
+    api.apiPost.mockRejectedValueOnce(new api.ApiError("web_session_required", 401));
+    render(<CardMutationApprovalPage />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
+    await waitFor(() =>
+      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
+    );
+    expect(screen.queryByText("Denied — no change made.")).toBeNull();
+    expect(e2e.decryptCard).not.toHaveBeenCalled();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
   });
 
   it("corrects a malformed stored expiry in place and submits the re-encrypted card", async () => {
@@ -265,7 +283,7 @@ describe("card mutation approval page", () => {
       },
     );
 
-    expect(await screen.findByText(/card is updated/i)).toBeTruthy();
+    expect(await screen.findByText(/card updated/i)).toBeTruthy();
   });
 
   it("refuses to submit a still-malformed or past expiry", async () => {
@@ -303,7 +321,7 @@ describe("card mutation approval page", () => {
     render(<CardMutationApprovalPage />);
     pairing.getPairingState.mockResolvedValue({ enrolled: false });
     const user = userEvent.setup();
-    await user.click(await screen.findByRole("button", { name: "Edit card details" }));
+    await user.click(await screen.findByRole("button", { name: "Unlock & edit" }));
     expect(e2e.decryptCard).not.toHaveBeenCalled();
     expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();
   });
@@ -335,13 +353,13 @@ describe("card mutation approval page", () => {
     });
 
     render(<CardMutationApprovalPage />);
-    expect(await screen.findByRole("heading", { name: "Approve card deletion" })).toBeTruthy();
-    expect(screen.queryByRole("button", { name: "Edit card details" })).toBeNull();
+    expect(await screen.findByRole("heading", { name: "Approve card delete" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Unlock & edit" })).toBeNull();
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Approve deletion" }));
+    await user.click(screen.getByRole("button", { name: "Approve delete" }));
 
-    expect(await screen.findByText(/card has been removed/i)).toBeTruthy();
+    expect(await screen.findByText(/card removed/i)).toBeTruthy();
     expect(passkey.evaluatePrf).not.toHaveBeenCalled();
     expect(e2e.decryptCard).not.toHaveBeenCalled();
     expect(e2e.encryptCard).not.toHaveBeenCalled();
@@ -391,7 +409,7 @@ describe("card mutation approval page", () => {
     });
 
     render(<CardMutationApprovalPage />);
-    const approveBtn = await screen.findByRole("button", { name: "Approve deletion" });
+    const approveBtn = await screen.findByRole("button", { name: "Approve delete" });
     const user = userEvent.setup();
     await user.click(approveBtn);
 
@@ -401,7 +419,7 @@ describe("card mutation approval page", () => {
     expect(api.apiPost).not.toHaveBeenCalled();
 
     resolveClaim(true);
-    expect(await screen.findByText(/card has been removed/i)).toBeTruthy();
+    expect(await screen.findByText(/card removed/i)).toBeTruthy();
     expect(vouchflow.signPayload).toHaveBeenCalledTimes(1);
     expect(api.apiPost).toHaveBeenCalledWith(
       "/v1/vault/card-mutation-approvals/card_mutation_1/approve",
@@ -427,12 +445,12 @@ describe("card mutation approval page", () => {
     });
 
     render(<CardMutationApprovalPage />);
-    const approveBtn = await screen.findByRole("button", { name: "Approve deletion" });
+    const approveBtn = await screen.findByRole("button", { name: "Approve delete" });
     const user = userEvent.setup();
     await user.click(approveBtn);
 
     expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();
-    expect(screen.getByText(/couldn't verify this browser's passkey/i)).toBeTruthy();
+    expect(screen.getByText(/couldn't verify this device's passkey/i)).toBeTruthy();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
     expect(api.apiPost).not.toHaveBeenCalled();
   });
@@ -457,7 +475,7 @@ describe("card mutation approval page", () => {
     });
 
     render(<CardMutationApprovalPage />);
-    const approveBtn = await screen.findByRole("button", { name: "Approve deletion" });
+    const approveBtn = await screen.findByRole("button", { name: "Approve delete" });
     await userEvent.setup().click(approveBtn);
 
     await waitFor(() =>
@@ -487,7 +505,7 @@ describe("card mutation approval page", () => {
     });
 
     render(<CardMutationApprovalPage />);
-    const approveBtn = await screen.findByRole("button", { name: "Approve deletion" });
+    const approveBtn = await screen.findByRole("button", { name: "Approve delete" });
     await userEvent.setup().click(approveBtn);
 
     expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();

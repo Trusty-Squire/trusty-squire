@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import {
-  consequenceLine,
+  revealEffect,
   fieldLabel,
   formatExpiryRemaining,
   humanizeFieldKey,
-  revealQuestion,
+  revealTarget,
 } from "../copy";
 
 describe("humanizeFieldKey", () => {
@@ -36,51 +36,51 @@ describe("fieldLabel", () => {
   });
 });
 
-describe("revealQuestion", () => {
+describe("revealTarget", () => {
   const twilio = { service: "Twilio", name: "default" };
 
-  it("asks about the service and humanized field", () => {
-    expect(revealQuestion(twilio, "account_sid", ["account_sid"])).toBe(
-      "Reveal Twilio Account SID to your agent?",
+  it("names the service and humanized field", () => {
+    expect(revealTarget(twilio, "account_sid", ["account_sid"])).toBe(
+      "Twilio · Account SID",
     );
   });
 
-  it("omits a missing service rather than substituting a placeholder", () => {
-    expect(revealQuestion({ service: null, name: "default" }, "password", ["password"])).toBe(
-      "Reveal Password to your agent?",
+  it("uses a generic credential label when no name or service is set", () => {
+    expect(revealTarget({ service: null, name: "default" }, "password", ["password"])).toBe(
+      "Credential · Password",
     );
   });
 
   it("names the credential rather than the pseudo-field a lone secret is stored under", () => {
-    expect(revealQuestion({ service: "OpenAI", name: "default" }, null, ["value"])).toBe(
-      "Reveal your OpenAI secret to your agent?",
+    expect(revealTarget({ service: "OpenAI", name: "default" }, null, ["value"])).toBe(
+      "OpenAI",
     );
-    expect(revealQuestion({ service: "OpenAI", name: "default" }, "value", ["value"])).toBe(
-      "Reveal your OpenAI secret to your agent?",
+    expect(revealTarget({ service: "OpenAI", name: "default" }, "value", ["value"])).toBe(
+      "OpenAI",
     );
-    expect(revealQuestion({ service: null, name: "default" }, null, ["value"])).toBe(
-      "Reveal your secret to your agent?",
+    expect(revealTarget({ service: null, name: "default" }, null, ["value"])).toBe(
+      "Credential",
     );
   });
 
   it("still labels a field a human named `value` alongside others", () => {
-    expect(revealQuestion(twilio, "value", ["value", "checksum"])).toBe(
-      "Reveal Twilio Value to your agent?",
+    expect(revealTarget(twilio, "value", ["value", "checksum"])).toBe(
+      "Twilio · Value",
     );
   });
 
   it("names the label that tells two credentials of one service apart", () => {
     expect(
-      revealQuestion({ service: "AWS", name: "prod" }, "secret_access_key", ["secret_access_key"]),
-    ).toBe("Reveal AWS (prod) Secret access key to your agent?");
-    expect(revealQuestion({ service: "OpenAI", name: "staging" }, null, ["value"])).toBe(
-      "Reveal your OpenAI (staging) secret to your agent?",
+      revealTarget({ service: "AWS", name: "prod" }, "secret_access_key", ["secret_access_key"]),
+    ).toBe("AWS (prod) · Secret access key");
+    expect(revealTarget({ service: "OpenAI", name: "staging" }, null, ["value"])).toBe(
+      "OpenAI (staging)",
     );
   });
 
   it("names both fields of a website login", () => {
-    expect(revealQuestion({ service: "Beeline", name: "login" }, null, ["email", "password"])).toBe(
-      "Reveal Beeline (login) Email and Password to your agent?",
+    expect(revealTarget({ service: "Beeline", name: "login" }, null, ["email", "password"])).toBe(
+      "Beeline (login) · Email and Password",
     );
   });
 });
@@ -103,20 +103,12 @@ describe("formatExpiryRemaining", () => {
   });
 });
 
-describe("consequenceLine", () => {
-  it("states the once-in-clear cost and the remaining time once", () => {
-    expect(
-      consequenceLine("2026-09-05T12:10:00.000Z", Date.parse("2026-09-05T12:00:00.000Z")),
-    ).toBe(
-      "Your agent sees this value once, in clear, and it stays in that conversation. Expires in 10 minutes.",
-    );
+describe("revealEffect", () => {
+  it("states that the agent receives the raw value once", () => {
+    expect(revealEffect(1)).toBe("The raw value is sent to this agent once and enters its chat.");
   });
 
   it("uses plural wording when one approval releases two fields", () => {
-    expect(
-      consequenceLine("2026-09-05T12:10:00.000Z", Date.parse("2026-09-05T12:00:00.000Z"), 2),
-    ).toBe(
-      "Your agent sees these values once, in clear, and they stay in that conversation. Expires in 10 minutes.",
-    );
+    expect(revealEffect(2)).toBe("The raw values are sent to this agent once and enter its chat.");
   });
 });

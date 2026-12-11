@@ -51,6 +51,7 @@ const ceremony = {
   approval_id: "mutation_1",
   status: "pending" as const,
   operation: "edit" as const,
+  requested_by: "Codex",
   credential: {
     reference: "vault://account/subscription/credential",
     service: "OpenAI",
@@ -120,19 +121,65 @@ describe("credential mutation approval page", () => {
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
   });
 
-  it("shows the exact credential and before/after host change", async () => {
+  it("shows the credential, requester, and only the changed metadata", async () => {
     render(<CredentialMutationApprovalPage />);
-    expect(await screen.findByText("OpenAI · prod")).toBeTruthy();
-    expect(screen.getByText("vault://account/subscription/credential")).toBeTruthy();
-    expect(screen.getByText("api.openai.com")).toBeTruthy();
-    expect(screen.getByText("api.openai.com, uploads.openai.com")).toBeTruthy();
+    expect(await screen.findByRole("heading", { name: "OpenAI (prod)" })).toBeTruthy();
+    expect(screen.getByText("api.openai.com → api.openai.com, uploads.openai.com")).toBeTruthy();
+    expect(screen.getByText("Codex")).toBeTruthy();
+    expect(screen.queryByText("Login hosts")).toBeNull();
+    expect(screen.queryByText("Authentication")).toBeNull();
+    expect(screen.queryByText(/vault:\/\//)).toBeNull();
   });
 
-  it("lets a visitor leave without submitting a mutation", async () => {
+  it("shows a rename to an em dash alongside a host change", async () => {
+    const before = { ...ceremony.before, label: "default", allowed_hosts: ["api.stripe.com"] };
+    api.apiGet.mockResolvedValue({
+      ...ceremony,
+      credential: { ...ceremony.credential, service: "Stripe", name: "default" },
+      before,
+      after: { ...before, label: "—", allowed_hosts: ["api.stripe.com", "files.stripe.com"] },
+    });
     render(<CredentialMutationApprovalPage />);
-    await userEvent.setup().click(await screen.findByRole("button", { name: "Cancel" }));
-    expect(router.push).toHaveBeenCalledWith("/");
-    expect(api.apiPost).not.toHaveBeenCalled();
+
+    expect(await screen.findByRole("heading", { name: "Stripe", level: 2 })).toBeTruthy();
+    expect(screen.getByText("Unnamed → “—”")).toBeTruthy();
+    expect(screen.getByText("api.stripe.com → api.stripe.com, files.stripe.com")).toBeTruthy();
+    expect(screen.queryByText("Login hosts")).toBeNull();
+  });
+
+  it("shows current metadata without a default name when an edit has no diff", async () => {
+    const before = { ...ceremony.before, label: "default" };
+    api.apiGet.mockResolvedValue({
+      ...ceremony,
+      credential: { ...ceremony.credential, name: "default" },
+      before,
+      after: before,
+    });
+    render(<CredentialMutationApprovalPage />);
+    expect(await screen.findByRole("heading", { name: "OpenAI", level: 2 })).toBeTruthy();
+    expect(screen.getByText("api.openai.com")).toBeTruthy();
+    expect(screen.queryByText("default")).toBeNull();
+    expect(screen.queryByText("Name")).toBeNull();
+  });
+
+  it("denies the request without signing or submitting a mutation", async () => {
+    api.apiPost.mockResolvedValueOnce({});
+    render(<CredentialMutationApprovalPage />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
+    expect(await screen.findByText("Denied — no change made.")).toBeTruthy();
+    expect(api.apiPost.mock.calls).toEqual([["/v1/approvals/mutation_1/deny", {}]]);
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+  });
+
+  it("returns to this approval after sign-in when denial requires a session", async () => {
+    api.apiPost.mockRejectedValueOnce(new api.ApiError("web_session_required", 401));
+    render(<CredentialMutationApprovalPage />);
+    await userEvent.setup().click(await screen.findByRole("button", { name: "Deny" }));
+    await waitFor(() =>
+      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate/mutation_1"),
+    );
+    expect(screen.queryByText("Denied — no change made.")).toBeNull();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
   });
 
   it("signs with the credential-mutation context and submits only the JWS", async () => {
@@ -150,7 +197,7 @@ describe("credential mutation approval page", () => {
     expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/mutation-approvals/mutation_1/approve", {
       jws: "signed-mutation-jws",
     });
-    expect(await screen.findByText(/vault mutation is complete/i)).toBeTruthy();
+    expect(await screen.findByText(/credential updated/i)).toBeTruthy();
   });
 
   // The only thing a visitor can be missing on a sessionless ceremony is a
@@ -283,7 +330,7 @@ describe("credential mutation approval page", () => {
 
     const user = userEvent.setup();
     await user.click(approveBtn);
-    expect(await screen.findByText(/re-enroll this browser to approve/i)).toBeTruthy();
+    expect(await screen.findByText(/enroll this device to approve/i)).toBeTruthy();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
     expect(router.replace).not.toHaveBeenCalled();
     expect(claimedTokens.has("removed_browser")).toBe(false);
@@ -311,7 +358,7 @@ describe("credential mutation approval page", () => {
     rejectClaim(new api.ApiError("device_enrollment_required", 409));
     await clickPromise;
 
-    expect(await screen.findByText(/re-enroll this browser to approve/i)).toBeTruthy();
+    expect(await screen.findByText(/enroll this device to approve/i)).toBeTruthy();
     expect(screen.getByRole("button", { name: /set up passkey/i })).toBeTruthy();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
     expect(router.replace).not.toHaveBeenCalled();

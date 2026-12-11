@@ -5,7 +5,7 @@ import { useParams, useRouter } from "next/navigation";
 import { decryptCard, type E2EBlob } from "@trusty-squire/vault/e2e";
 import { sealToRecipient } from "@trusty-squire/vault/hpke";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
-import { ApprovalFrame, useApprovalEmbed } from "../../../components/ApprovalFrame";
+import { ApprovalFrame, ApprovalRows, useApprovalEmbed } from "../../../components/ApprovalFrame";
 import { CardEntry } from "../../../components/CardEntry";
 import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
@@ -61,6 +61,7 @@ interface ApprovalDetails {
   item: string;
   reason: string;
   agent: string;
+  requested_by?: string;
 }
 
 interface Approval extends ApprovalDetails {
@@ -116,6 +117,7 @@ export default function PaymentApprovalPage() {
   const [approval, setApproval] = useState<Approval | null>(null);
   const [submitted, setSubmitted] = useState(false);
   const [busy, setBusy] = useState(false);
+  const [denying, setDenying] = useState(false);
   const [binding, setBinding] = useState(false);
   const [savedCardId, setSavedCardId] = useState<string | null>(null);
   const [savedCardMeta, setSavedCardMeta] = useState<{
@@ -325,7 +327,7 @@ export default function PaymentApprovalPage() {
   }, [ceremony, id, inSheet, requireWindow]);
 
   const denyApproval = useCallback(async () => {
-    setBusy(true);
+    setDenying(true);
     setError(null);
     try {
       await apiPost(`/v1/pay/approvals/${encodeURIComponent(id)}/deny`, {});
@@ -339,7 +341,7 @@ export default function PaymentApprovalPage() {
       }
       setError(errorText(err, "Failed to deny payment approval."));
     } finally {
-      setBusy(false);
+      setDenying(false);
     }
   }, [id, redirectToLogin]);
 
@@ -365,9 +367,9 @@ export default function PaymentApprovalPage() {
   const currentStatus = approval?.status ?? ceremony?.status;
   const terminalMessage =
     currentStatus === "approved"
-      ? "Approved — you can return to your session."
+      ? "Approved — completing checkout."
       : currentStatus === "denied"
-        ? "Payment denied — you can return to your session."
+        ? "Denied — no payment made."
         : currentStatus === "expired"
           ? "This payment approval has expired."
           : "This payment is no longer pending.";
@@ -393,7 +395,11 @@ export default function PaymentApprovalPage() {
     ceremony?.card_ref == null
       ? null
       : (ceremony.card ?? (ceremony.card_ref === savedCardId ? savedCardMeta : null));
-  const cardLine = boundCard === null ? "this payment's card" : formatCardIdentity(boundCard);
+  const cardLine = boundCard !== null
+    ? formatCardIdentity(boundCard)
+    : ceremony?.card_ref == null
+      ? "Card entered at checkout"
+      : "Saved card";
 
   const pageStatus = submitted ? "submitted" : currentStatus;
 
@@ -408,7 +414,7 @@ export default function PaymentApprovalPage() {
         <p className={styles.approvalSub}>
           {needsCard
             ? "Sign in to add a payment card, then confirm with your passkey."
-            : "Use your passkey to privately review this payment request."}
+            : "Confirm with your passkey to pay once on this checkout."}
         </p>
       </div>
 
@@ -422,12 +428,13 @@ export default function PaymentApprovalPage() {
       {ceremony === null && error === null && <p className={styles.approvalSub}>Loading…</p>}
       {submitted && (
         <div className={`${styles.banner} ${styles.bannerOk}`} role="status">
-          Approval sent — operator verifying.
+          Approved — completing checkout.
         </div>
       )}
-      {ceremony !== null && currentStatus !== "pending" && (
+      {!submitted && ceremony !== null && currentStatus !== "pending" && (
         <div
           className={`${styles.banner}${currentStatus === "approved" ? ` ${styles.bannerOk}` : ""}`}
+          role="status"
         >
           {terminalMessage}
         </div>
@@ -467,29 +474,23 @@ export default function PaymentApprovalPage() {
         <section className={styles.approvalCard} aria-labelledby="payment-merchant">
           <div className={styles.approvalCardHead}>
             <h2 className={styles.approvalTarget} id="payment-merchant">
-              {approval.merchant}
+              {amountLabel} to {approval.merchant}
             </h2>
             <span className={`${styles.tag} ${styles.tagPay}`}>Payment</span>
           </div>
-          <p className={styles.approvalMetaLine}>
-            Paying at <span className={styles.codeInline}>{approval.checkout_origin}</span>
-          </p>
-          <dl className={styles.kvList}>
-            {[
-              ["Item", approval.item || "—"],
-              ["Requested by", approval.agent],
-              ["Reason", approval.reason || "—"],
-            ].map(([label, value]) => (
-              <div key={label} className={styles.kvRow}>
-                <dt className={styles.kvKey}>{label}</dt>
-                <dd className={styles.kvVal}>{value}</dd>
-              </div>
-            ))}
-          </dl>
-          <p className={styles.payAnchor}>
-            Pay with <span className={styles.payAnchorStrong}>{cardLine}</span> · {amountLabel} to{" "}
-            {approval.merchant}
-          </p>
+          <ApprovalRows
+            rows={[
+              {
+                label: "Site",
+                value: approval.checkout_origin.replace(/^https:\/\//, ""),
+                mono: true,
+              },
+              { label: "Card", value: cardLine },
+              { label: "Item", value: approval.item || "—" },
+              { label: "Requested by", value: approval.requested_by ?? approval.agent },
+              { label: "Reason", value: approval.reason || "—" },
+            ]}
+          />
           {!needsCard && jitReviewBlocked && (
             <div className={`app-banner err ${styles.banner} ${styles.bannerErr}`} role="alert">
               {jitBindingMismatch
@@ -508,24 +509,24 @@ export default function PaymentApprovalPage() {
           )}
           <div className={styles.actions}>
             {needsCard || jitReviewBlocked ? null : needsPasskeySetup ? (
-              <PasskeySetup onSetup={setUpPasskey} busy={busy} cardName={cardLine} />
+              <PasskeySetup onSetup={setUpPasskey} busy={busy || denying} cardName={cardLine} />
             ) : (
               <button
                 className={`${styles.btn} ${styles.btnPay}`}
                 type="button"
                 onClick={() => void prepareApproval()}
-                disabled={busy}
+                disabled={busy || denying}
               >
-                {busy ? "Working…" : "Approve payment"}
+                {busy ? "Approving…" : "Approve payment"}
               </button>
             )}
             <button
               className={`${styles.btn} ${styles.btnDangerOutline}`}
               type="button"
               onClick={() => void denyApproval()}
-              disabled={busy}
+              disabled={busy || denying}
             >
-              Deny payment
+              {denying ? "Denying…" : "Deny"}
             </button>
           </div>
         </section>

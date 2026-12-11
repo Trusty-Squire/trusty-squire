@@ -90,6 +90,7 @@ describe("telegram linking + webhook", () => {
     expect(url).toBe("https://api.telegram.org/botsynthetic-bot-token/sendMessage");
     const body = JSON.parse((init as RequestInit).body as string);
     expect(body.chat_id).toBe("987654321");
+    expect(body.text).toBe("Connected. Approvals and vault alerts will appear here.");
   });
 
   it("rejects a webhook call with the wrong secret header", async () => {

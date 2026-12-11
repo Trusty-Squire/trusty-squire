@@ -77,7 +77,7 @@ export function isDeviceEnrollmentRequired(caught: unknown): boolean {
 }
 
 export const DEVICE_ENROLLMENT_REQUIRED_MESSAGE =
-  "This browser isn't enrolled for your account (or was removed). Re-enroll this browser to approve.";
+  "This device isn't enrolled for your account. Enroll this device to approve.";
 
 /**
  * The passkey that signed was never claimed by the account whose approval it

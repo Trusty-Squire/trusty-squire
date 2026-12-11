@@ -275,7 +275,6 @@ describe("card / payment / grant events on the vault audit trail", () => {
     deps.vaultAuditStore = new NotifyingVaultAuditStore(
       audit,
       deps.accountStore,
-      () => new Date("2026-07-23T12:00:00.000Z"),
       send,
     );
 
@@ -331,8 +330,7 @@ describe("card / payment / grant events on the vault audit trail", () => {
       .map(([, message]) => message)
       .filter((message) => message.includes("Egress grant revoked"));
     expect(revokeMessages).toHaveLength(1);
-    expect(revokeMessages[0]).toContain("openrouter (production)");
-    expect(revokeMessages[0]).toContain(grantId);
+    expect(revokeMessages[0]).toBe("Egress grant revoked · openrouter (production)");
   });
 
   it("card detail response carries metadata + sealed blob and never a cvv/pan field", async () => {

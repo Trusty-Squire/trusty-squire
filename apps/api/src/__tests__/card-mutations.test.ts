@@ -663,18 +663,22 @@ describe("vouch-gated card mutations", () => {
     );
   });
 
-  it("sends card edit approval metadata and an explicit browser link to Telegram", async () => {
+  it.each([
+    ["edit_card", "Approve card edit"],
+    ["delete_card", "Approve card delete"],
+  ])("sends %s approval metadata and a link to Telegram", async (operation, heading) => {
     const cardId = await storeCard("Personal card");
     const messages = await captureTelegramMessages();
-    const created = await createMutation({ operation: "edit_card", card_id: cardId });
+    const created = await createMutation({ operation, card_id: cardId });
     expect(created.statusCode).toBe(201);
     const id = (created.json() as { approval_id: string }).approval_id;
     expect(messages).toHaveLength(1);
-    expect(messages[0]).toContain("approve card edit");
-    expect(messages[0]).toContain("Personal card •••• 4242");
-    expect(messages[0]).toContain(
-      `Review exact details: https://trustysquire.ai/vault/mutate-card/${id}`,
-    );
+    expect(messages[0]!.split("\n")).toEqual([
+      `${heading} · Personal card ··4242`,
+      "By codex",
+      `https://trustysquire.ai/vault/mutate-card/${id}`,
+    ]);
+    expect(messages[0]).not.toContain(`card://${cardId}`);
     // No card value can appear in the notification.
     expect(messages[0]).not.toContain("original-ct");
   });

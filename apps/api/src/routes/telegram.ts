@@ -63,7 +63,7 @@ export const registerTelegramRoute: FastifyPluginAsync<{
         await opts.deps.accountStore.setTelegramChatId(accountId, message.chatId);
         await sendTelegramMessage(
           message.chatId,
-          "✅ Connected. You'll get payment-approval links and vault activity alerts here.",
+          "Connected. Approvals and vault alerts will appear here.",
         );
       }
     }

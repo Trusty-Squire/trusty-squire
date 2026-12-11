@@ -327,7 +327,6 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
   const vaultAuditStore: VaultAuditStore = new NotifyingVaultAuditStore(
     persistedVaultAuditStore,
     accountStore,
-    opts.now ?? (() => new Date()),
   );
   let e2eCredentialStore: E2ECredentialStore;
   let pendingPaymentApprovalStore: PendingPaymentApprovalStore;
