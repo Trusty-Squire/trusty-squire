@@ -1,7 +1,14 @@
 import type { Metadata } from "next";
 import { connection } from "next/server";
-import { DM_Sans, Geist_Mono } from "next/font/google";
+import { DM_Sans, Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
+
+// The legacy console still uses Geist.
+const geist = Geist({
+  subsets: ["latin"],
+  variable: "--font-sans",
+  display: "swap",
+});
 
 const geistMono = Geist_Mono({
   subsets: ["latin"],
@@ -9,6 +16,7 @@ const geistMono = Geist_Mono({
   display: "swap",
 });
 
+// Daylight pages use DM Sans.
 const dmSans = DM_Sans({
   subsets: ["latin"],
   variable: "--font-dm-sans",
@@ -69,7 +77,7 @@ export default async function RootLayout({ children }: { children: React.ReactNo
   // HTML routes without falling back to script-src 'unsafe-inline'.
   await connection();
   return (
-    <html lang="en" className={`${geistMono.variable} ${dmSans.variable}`}>
+    <html lang="en" className={`${geist.variable} ${geistMono.variable} ${dmSans.variable}`}>
       <body>{children}</body>
     </html>
   );

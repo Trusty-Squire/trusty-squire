@@ -6,7 +6,7 @@ import { SquireMark } from "./components/SquireMark";
 
 export default function NotFound() {
   return (
-    <main className="auth-wrap">
+    <main className="auth-wrap" data-public-read>
       <div className="auth-card">
         <div className="mark">
           <SquireMark size={40} />

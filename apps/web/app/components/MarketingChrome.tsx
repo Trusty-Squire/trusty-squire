@@ -7,7 +7,7 @@ const NPM_URL = "https://www.npmjs.com/package/@trusty-squire/mcp";
 
 export function MarketingNav() {
   return (
-    <nav className="site-nav">
+    <nav className="site-nav" data-public-read>
       <div className="nav-in">
         <Link className="brand" href="/">
           <SquireMark size={22} />
