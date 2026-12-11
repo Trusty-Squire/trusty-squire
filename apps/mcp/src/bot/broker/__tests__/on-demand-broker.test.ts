@@ -3,10 +3,11 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
-import { fileURLToPath } from "node:url";
-import { existsSync, symlinkSync, writeFileSync } from "node:fs";
+import { pathToFileURL } from "node:url";
+import { symlinkSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  brokerEntryPath,
   ensureOnDemandBroker,
   onDemandStartEligible,
   onDemandStartLockPath,
@@ -73,6 +74,16 @@ describe("on-demand broker start eligibility", () => {
   });
 });
 
+it("resolves the built CLI when running from TypeScript source", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ts-broker-entry-"));
+  roots.push(root);
+  const entry = join(root, "dist", "bin.js");
+  await mkdir(join(root, "dist"));
+  writeFileSync(entry, "");
+  const sourceModule = pathToFileURL(join(root, "src", "bot", "broker", "on-demand.ts"));
+  expect(brokerEntryPath(sourceModule.href)).toBe(entry);
+});
+
 describe("on-demand broker start lock", () => {
   it("serializes concurrent callers so only one spawn runs", async () => {
     const profile = await freshProfile();
@@ -83,9 +94,7 @@ describe("on-demand broker start lock", () => {
       managerAvailable: () => false,
       liveSocket: async () => live,
       reapOrphanedChrome: async () => undefined,
-      spawnBroker: ({ entry }) => {
-        expect(entry).toBe(fileURLToPath(new URL("../../../../dist/bin.js", import.meta.url)));
-        expect(existsSync(entry)).toBe(true);
+      spawnBroker: () => {
         spawns += 1;
         const child = new FakeChild();
         setTimeout(() => {
