@@ -20,6 +20,8 @@ import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import type { InteractiveElement } from "../driver/types.js";
 import {
   GMAIL_FEED_URL,
+  GOOGLE_ACCOUNT_PROBE_URL,
+  googleSessionFromAccountPage,
   googleSessionFromFeed,
   type CeremonyBrowserPlacement,
   type SharedCeremonyExposure,
@@ -230,14 +232,18 @@ export class BrokerCeremonyHost {
   }
 
   /** Probe Google's server-side session through the broker's shared Chrome cookie jar.
-   * Parses the Gmail Atom feed inside the broker so inbox contents never cross IPC. */
+   * Account and inbox content stay inside the broker. */
   async probeGoogle(): Promise<CeremonyGoogleProbeResult> {
     let tab: CeremonyTab | null = null;
     try {
       tab = await this.deps.openTab("about:blank");
-      const fetched = await tab.fetchText(GMAIL_FEED_URL);
-      if (fetched === null) return { state: "unknown" };
-      const live = googleSessionFromFeed(fetched.status, fetched.bodyText);
+      const feed = await tab.fetchText(GMAIL_FEED_URL);
+      if (feed !== null && googleSessionFromFeed(feed.status, feed.bodyText) === true) {
+        return { state: "signed_in" };
+      }
+      const account = await tab.fetchText(GOOGLE_ACCOUNT_PROBE_URL);
+      if (account === null) return { state: "unknown" };
+      const live = googleSessionFromAccountPage(account.status, account.finalUrl, account.bodyText);
       if (live === true) return { state: "signed_in" };
       if (live === false) return { state: "signed_out" };
       return { state: "unknown" };

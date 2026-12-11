@@ -11,6 +11,7 @@ import {
   BrokerCeremonyHost,
   operatorCeremonyTab,
   pollInstallStatus,
+  type CeremonyFetchTextResult,
   type CeremonyHostDeps,
   type CeremonyStartRequest,
   type CeremonyTab,
@@ -631,11 +632,11 @@ describe("operatorCeremonyTab", () => {
 });
 
 describe("probe_google broker wire boundary", () => {
-  it("parses the Gmail Atom feed inside the broker and never sends feed contents or private text over IPC", async () => {
+  it("checks Google session evidence inside the broker without sending private text over IPC", async () => {
     const privateMessageText = "CONFIDENTIAL_WIRE_EMAIL_BODY_9918273645";
     const privateSubject = "Private Bank Reset Code 884422";
     const privateEmail = "owner.private@example.com";
-    let nextFeed: { status: number; finalUrl: string; bodyText: string } | null = {
+    let nextFeed: CeremonyFetchTextResult | null = {
       status: 200,
       finalUrl: "https://mail.google.com/mail/u/0/feed/atom",
       bodyText:
@@ -645,12 +646,14 @@ describe("probe_google broker wire boundary", () => {
         `<entry><title>${privateSubject}</title><summary>${privateMessageText}</summary></entry>` +
         `</feed>`,
     };
+    const accountUrl = "https://myaccount.google.com/personal-info?hl=en";
+    let nextAccount: CeremonyFetchTextResult | null = null;
     const { host } = harness({
       openTab: async () => ({
         navigate: async () => undefined,
         observe: async () => [],
         click: async () => undefined,
-        fetchText: async () => nextFeed,
+        fetchText: async (url) => (url === accountUrl ? nextAccount : nextFeed),
         windowControl: {
           showPhone: async () => ({ left: 0, top: 0, width: 500, height: 932 }),
           restore: async () => undefined,
@@ -684,6 +687,25 @@ describe("probe_google broker wire boundary", () => {
         finalUrl: "https://mail.google.com/mail/u/0/feed/atom",
         bodyText: `Unauthorized ${privateMessageText}`,
       };
+      nextAccount = {
+        status: 200,
+        finalUrl: accountUrl,
+        bodyText: `<a aria-label="Google Account: Owner (${privateEmail})">${privateMessageText}</a>`,
+      };
+      const signedInWithoutFeed = await client.call("ceremony", { action: "probe_google" });
+      expect(signedInWithoutFeed).toEqual({ state: "signed_in" });
+      expect(JSON.stringify(signedInWithoutFeed)).not.toContain(privateEmail);
+
+      nextAccount = { status: 200, finalUrl: accountUrl, bodyText: "<title>Google Account</title>" };
+      expect(await client.call("ceremony", { action: "probe_google" })).toEqual({
+        state: "unknown",
+      });
+
+      nextAccount = {
+        status: 200,
+        finalUrl: "https://accounts.google.com/v3/signin/identifier",
+        bodyText: `<a aria-label="Google Account: Owner (${privateEmail})">Sign in again</a>`,
+      };
       expect(await client.call("ceremony", { action: "probe_google" })).toEqual({
         state: "signed_out",
       });
@@ -693,6 +715,7 @@ describe("probe_google broker wire boundary", () => {
         finalUrl: "https://mail.google.com/mail/u/0/feed/atom",
         bodyText: `Service Unavailable ${privateMessageText}`,
       };
+      nextAccount = null;
       expect(await client.call("ceremony", { action: "probe_google" })).toEqual({
         state: "unknown",
       });

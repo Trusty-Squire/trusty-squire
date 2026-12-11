@@ -124,10 +124,10 @@ export async function detectProviderSessionsFromProfile(
   }
 }
 
-/** Gmail's per-account atom feed. Google serves it ONLY to a live session:
- * signed in is HTTP 200 with a title of `Gmail - Inbox for <email>`; a stale or
- * signed-out profile gets 401 (or a redirect to the sign-in page). */
+/** A feed title confirms Gmail access. Gmail may refuse an authenticated
+ * Google account before the inbox has established its own session. */
 export const GMAIL_FEED_URL = "https://mail.google.com/mail/u/0/feed/atom";
+export const GOOGLE_ACCOUNT_PROBE_URL = "https://myaccount.google.com/personal-info?hl=en";
 const GMAIL_FEED_TITLE = /<title>\s*Gmail\s*-\s*Inbox for\s+([^<\s]+@[^<\s]+)\s*<\/title>/i;
 
 /** The account email a Gmail atom feed proves, or null when the response is not
@@ -137,10 +137,8 @@ export function gmailFeedAccountEmail(status: number | null, body: string | null
   return GMAIL_FEED_TITLE.exec(body)?.[1] ?? null;
 }
 
-/** The live-session answer a feed response proves: true signed in, false
- * definitively stale/signed out, null when the check could not be made. A
- * non-200 that is not an auth refusal (a 5xx, a redirect off the feed) is
- * unknown, never a pass and never a re-pair trigger. */
+/** Classify the Gmail feed response. Only a positive answer establishes
+ * Google liveness without an account-page check. */
 export function googleSessionFromFeed(status: number | null, body: string | null): boolean | null {
   if (status === null) return null;
   if (status === 401 || status === 403) return false;
@@ -148,11 +146,32 @@ export function googleSessionFromFeed(status: number | null, body: string | null
   return gmailFeedAccountEmail(status, body) !== null;
 }
 
+/** The server-rendered account chip proves the protected page served an
+ * authenticated identity. A title or the My Account URL alone is insufficient. */
+export function googleSessionFromAccountPage(
+  status: number,
+  finalUrl: string,
+  body: string,
+): boolean | null {
+  const url = new URL(finalUrl);
+  if (
+    url.origin === "https://accounts.google.com" &&
+    /^\/(?:v\d+\/)?signin(?:\/|$)/.test(url.pathname)
+  ) return false;
+  if (url.origin !== "https://myaccount.google.com" || url.pathname !== "/personal-info") {
+    return null;
+  }
+  if (status === 401 || status === 403) return false;
+  if (status !== 200) return null;
+  for (const [, label] of body.matchAll(/<(?:a|button)\b[^>]*\saria-label="(Google Account:[^"]+)"/gi)) {
+    if (label !== undefined && extractGoogleAccountEmail(label) !== null) return true;
+  }
+  return null;
+}
+
 /** Check Google's server-side session through the broker daemon that owns the
- * profile. The daemon opens an identity-neutral `about:blank` ceremony tab in
- * the shared Squirewright Chrome, reads the Gmail atom feed through Chrome's
- * own cookie jar and proxy, and closes the tab. `null` means the check failed,
- * never "signed out".
+ * profile. The daemon uses an identity-neutral ceremony tab in the shared
+ * Chrome and returns only the liveness state. `null` means the check failed.
  */
 export async function probeGoogleSessionInBroker(profileDir: string): Promise<boolean | null> {
   let client: BrokerClient | undefined;
