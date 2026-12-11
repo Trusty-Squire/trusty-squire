@@ -1,5 +1,12 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.0-rc.1 (2026-12-11)
+
+- Make the raw-CDP Squirewright browser driver the default engine: zero `Runtime.enable`, closed shadow DOM and OOPIF targeting, and a short post-DOMContentLoaded grace settle when slow subresources stall `load` (#1255).
+- Add a persistent sandboxed JS REPL (`repl`/`exec`/`fetch` CLI) and the `@trusty-squire/mcp/client` SDK subpath with hardened `rpcV1` primitives (#1248, #1251).
+- Add an OS-agnostic pluggable vault provider router (`squire`, 1Password `op://`, Bitwarden `bw://`) (#1243), unify Chrome profile lifecycle custody (#1247), and remove the macOS Messages SMS stack (#1246).
+- Remove the legacy `operate_*` tools, `operate_drive`, `./signup`, `BrowserController`, and the Playwright/Patchright dependencies (#1252).
+
 ## 1.2.8-rc.1 (2026-12-08)
 
 - Update the OAuth popup regression test to cover page-level scrolling with the optional element target omitted.
