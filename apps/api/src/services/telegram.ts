@@ -32,3 +32,22 @@ export async function sendTelegramMessage(
     clearTimeout(timeout);
   }
 }
+
+const TELEGRAM_TEXT_LIMIT = 4096;
+
+export function telegramApprovalPrompt(
+  heading: string,
+  requester: string,
+  url: string,
+  { context = "", reason = "" }: { context?: string; reason?: string } = {},
+): string {
+  const oneLine = (value: string) => value.replace(/\s+/g, " ").trim();
+  const truncate = (value: string, max: number) =>
+    value.length <= max ? value : `${value.slice(0, max - 1).replace(/[\uD800-\uDBFF]$/, "")}…`;
+  const budget = TELEGRAM_TEXT_LIMIT - url.length - 2;
+  const title = truncate(oneLine(heading), Math.floor(budget / 2));
+  const by = truncate(`By ${oneLine(requester)}`, Math.floor(budget / 4));
+  const contextLine = context ? `${truncate(oneLine(context), budget - title.length - by.length - 3)} · ` : "";
+  const reasonLine = reason ? ` — "${oneLine(reason)}"` : "";
+  return `${title}\n${truncate(contextLine + by + reasonLine, budget - title.length)}\n${url}`;
+}

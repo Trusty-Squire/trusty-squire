@@ -1,14 +1,6 @@
-// Copy helpers for the fetch-credential approval page. Kept beside the page
-// rather than in the design system: the page is the only caller, and the
-// humanization is a tiny acronym list, not a general label dictionary.
+import { credentialDisplayName } from "../../../lib/approval-display";
 
 const ACRONYMS = new Set(["api", "id", "sid", "aws", "url", "http", "https", "otp", "jwt"]);
-
-// A credential pasted as one lone secret is stored under the pseudo-field
-// `value`, and a credential nobody renamed carries the label `default`.
-// Neither is a name a human chose, so neither is a name to show one.
-const ANONYMOUS_FIELD = "value";
-const ANONYMOUS_LABEL = "default";
 
 export function humanizeFieldKey(key: string): string {
   return key
@@ -31,20 +23,16 @@ export function fieldLabel(field: string | null, fieldNames: string[]): string {
   return `${labels.slice(0, -1).join(", ")}, and ${labels.at(-1)}`;
 }
 
-export function revealQuestion(
+export function revealTarget(
   credential: { service: string | null; name: string },
   field: string | null,
   fieldNames: string[],
 ): string {
-  const qualifiers = [
-    credential.service,
-    credential.name === ANONYMOUS_LABEL ? null : `(${credential.name})`,
-  ];
-  const anonymous = fieldNames.length === 1 && (field ?? fieldNames[0]) === ANONYMOUS_FIELD;
-  const subject = (
-    anonymous ? ["your", ...qualifiers, "secret"] : [...qualifiers, fieldLabel(field, fieldNames)]
-  ).filter((part) => part !== null);
-  return `Reveal ${subject.join(" ")} to your agent?`;
+  const name = credentialDisplayName(credential);
+  const anonymous = fieldNames.length === 1 && (field ?? fieldNames[0]) === "value";
+  return anonymous || (field === null && fieldNames.length === 0)
+    ? name
+    : `${name} · ${fieldLabel(field, fieldNames)}`;
 }
 
 export function formatExpiryRemaining(expiresAt: string, nowMs = Date.now()): string {
@@ -55,9 +43,8 @@ export function formatExpiryRemaining(expiresAt: string, nowMs = Date.now()): st
   return minutes === 1 ? "1 minute" : `${minutes} minutes`;
 }
 
-export function consequenceLine(expiresAt: string, nowMs = Date.now(), fieldCount = 1): string {
-  return (
-    `Your agent sees ${fieldCount === 1 ? "this value" : "these values"} once, in clear, and ${fieldCount === 1 ? "it stays" : "they stay"} in that conversation. ` +
-    `Expires in ${formatExpiryRemaining(expiresAt, nowMs)}.`
-  );
+export function revealEffect(fieldCount: number): string {
+  return fieldCount > 1
+    ? "The raw values are sent to this agent once and enter its chat."
+    : "The raw value is sent to this agent once and enters its chat.";
 }

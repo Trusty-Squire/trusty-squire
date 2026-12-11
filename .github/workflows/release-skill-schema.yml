@@ -1,7 +1,7 @@
 name: Release skill-schema
 
-# Publishes @trusty-squire/skill-schema to npm whenever the version in
-# packages/skill-schema/package.json is bumped on `main`.
+# Publishes the unreleased version of @trusty-squire/skill-schema from
+# `main` when a release path changes, including the package README.
 #
 # Source of truth: packages/skill-schema/package.json `version` field.
 #   - main: must be a stable semver. Publishes `latest` tag.
@@ -10,16 +10,26 @@ name: Release skill-schema
 # channel for the schema packages — bump straight to the next stable version.
 #
 # Tag scheme: `skill-schema@<version>` (avoids collision with mcp's `v<version>` tags).
-# If the tag already exists OR npm already has that version, the job is a no-op.
+# If the tag already exists OR npm already has that version, publish is skipped.
+# If npm has the version but the tag is missing (a run that published and then
+# failed), the `release` job creates only the GitHub release.
 #
 # Publishing is version-driven. Source-only changes wait for the package version
 # bump instead of spending a runner on a release that can only be skipped.
 
+# Auth: npm trusted publishing (OIDC). No npm token is stored in GitHub.
+# npmjs.com > @trusty-squire/skill-schema > Settings > Trusted publisher must name:
+#   organization `Trusty-Squire`, repository `trusty-squire`,
+#   workflow `release-skill-schema.yml`, environment `npm-publish`.
+# These fields are case-sensitive. Requires Node >= 22.14 and npm >= 11.5.1.
+
 on:
+  workflow_dispatch:
   push:
     branches: [main]
     paths:
       - "packages/skill-schema/package.json"
+      - "packages/skill-schema/README.md"
       - "pnpm-lock.yaml"
       - ".github/workflows/release-skill-schema.yml"
 
@@ -33,6 +43,7 @@ permissions:
 
 jobs:
   verify:
+    if: github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     outputs:
       version: ${{ steps.read.outputs.version }}
@@ -40,6 +51,7 @@ jobs:
       npm_dist_tag: ${{ steps.read.outputs.npm_dist_tag }}
       gh_prerelease: ${{ steps.read.outputs.gh_prerelease }}
       should_publish: ${{ steps.read.outputs.should_publish }}
+      should_release: ${{ steps.read.outputs.should_release }}
     steps:
       - uses: actions/checkout@v4
         with:
@@ -74,9 +86,17 @@ jobs:
         if: steps.fast_path.outputs.already_released != 'true'
         run: pnpm install --frozen-lockfile --filter '@trusty-squire/skill-schema'
 
+      - name: Typecheck skill-schema
+        if: steps.fast_path.outputs.already_released != 'true'
+        run: pnpm --filter '@trusty-squire/skill-schema' typecheck
+
       - name: Test skill-schema
         if: steps.fast_path.outputs.already_released != 'true'
         run: pnpm --filter '@trusty-squire/skill-schema' test
+
+      - name: Build skill-schema
+        if: steps.fast_path.outputs.already_released != 'true'
+        run: pnpm --filter '@trusty-squire/skill-schema' build
 
       - name: Read package version + decide
         id: read
@@ -125,12 +145,19 @@ jobs:
             echo "should_publish=true" >> "$GITHUB_OUTPUT"
           fi
 
+          # Release-only path: npm has the version but the GitHub release is missing.
+          if [[ "$TAG_EXISTS" == "false" && "$NPM_HAS" == "true" ]]; then
+            echo "should_release=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::npm has $VERSION but tag $TAG is missing; creating the GitHub release only."
+          else
+            echo "should_release=false" >> "$GITHUB_OUTPUT"
+          fi
+
   publish:
     needs: verify
     if: needs.verify.outputs.should_publish == 'true'
     runs-on: ubuntu-latest
-    # NPM_TOKEN lives in the `npm-publish` GitHub Environment. Required-
-    # reviewers protection rule removed. See release.yml for context.
+    # The npm trusted publisher config names this environment.
     environment: npm-publish
     steps:
       - uses: actions/checkout@v4
@@ -139,9 +166,9 @@ jobs:
       - uses: pnpm/action-setup@v4
         with:
           version: 8.15.0
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@v6
         with:
-          node-version: 20.11.0
+          node-version: 24.14.0
           cache: pnpm
           registry-url: https://registry.npmjs.org
 
@@ -154,31 +181,35 @@ jobs:
           rm -rf dist
           pnpm build
           # Sentinels: refuse to publish if the build omitted required runtime exports.
-          for EXPORT in parseSkill classifyPaymentCandidateBinding; do
+          for EXPORT in parseSkill classifyPaymentCandidateBinding isVaultFetchHostAllowed; do
             if ! grep -q "$EXPORT" dist/index.js; then
               echo "::error::Built dist/index.js is missing $EXPORT — refusing to publish broken tarball"
               exit 1
             fi
           done
 
-      # pnpm publish (not npm publish) — pnpm rewrites `workspace:` specifiers
-      # to real semver before tarball assembly. Critical for monorepo packages
-      # whose own deps use `workspace:` (none today for skill-schema, but cheap
-      # insurance against future drift).
-      - name: Publish to npm
-        working-directory: packages/skill-schema
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      - name: Ensure npm supports OIDC trusted publishing
         run: |
           set -euo pipefail
-          V="${{ needs.verify.outputs.version }}"
+          NPM_VERSION="$(npm --version)"
+          echo "Using npm $NPM_VERSION for trusted publishing"
+          node -e '
+            const [major, minor, patch = 0] = process.argv[1].split(".").map(Number);
+            if (major < 11 || (major === 11 && (minor < 5 || (minor === 5 && patch < 1)))) {
+              throw new Error(`npm ${process.argv[1]} is below the OIDC minimum of 11.5.1`);
+            }
+          ' "$NPM_VERSION"
+
+      - name: Publish to npm
+        working-directory: packages/skill-schema
+        run: |
+          set -euo pipefail
           TAG="${{ needs.verify.outputs.npm_dist_tag }}"
-          echo "Publishing @trusty-squire/skill-schema@$V with dist-tag $TAG"
-          pnpm publish \
-            --access=public \
-            --tag="$TAG" \
-            --provenance \
-            --no-git-checks
+          PACK_DIR="$(mktemp -d)"
+          pnpm pack --pack-destination "$PACK_DIR"
+          TARBALL="$(find "$PACK_DIR" -maxdepth 1 -name '*.tgz' -type f -print -quit)"
+          test -n "$TARBALL"
+          npm publish "$TARBALL" --access=public --tag="$TAG" --provenance
 
       # Ground truth: never trust pnpm/npm stdout. Use `npm view` (metadata
       # index) — that's what real users hit. Tarball CDN can lag 5-10min.
@@ -201,8 +232,6 @@ jobs:
             sleep 10
           done
 
-      # Extra-paranoid: download tarball + grep parseSkill. Tarball CDN lags
-      # the metadata index — skip if CDN not ready, downgrade to warning.
       - name: Verify tarball contents
         run: |
           set -euo pipefail
@@ -216,40 +245,31 @@ jobs:
               break
             fi
             if [[ "$i" == "30" ]]; then
-              echo "::warning::Tarball CDN still 404 — skipping content check (metadata is live)."
-              exit 0
+              echo "::error::Timed out waiting for the published tarball."
+              exit 1
             fi
             sleep 10
           done
           DIST_INDEX=$(mktemp)
           curl -sSL "$URL" | tar -xzO package/dist/index.js > "$DIST_INDEX"
-          for EXPORT in parseSkill classifyPaymentCandidateBinding; do
+          for EXPORT in parseSkill classifyPaymentCandidateBinding isVaultFetchHostAllowed; do
             grep -q "$EXPORT" "$DIST_INDEX" \
               || { echo "::error::Published tarball missing $EXPORT"; exit 1; }
           done
           echo "✓ Tarball contains required runtime exports"
 
-      # pnpm publish in workspace mode has been observed to silently ignore
-      # --tag, tagging the new version as `next` instead of `latest`. The
-      # tarball-and-content check above passes, but end users running
-      # `npm install @latest` get the old version. Assert + auto-fix.
-      - name: Verify dist-tag points at this version (and fix if pnpm lied)
-        env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+      # Read-only check that the dist-tag points at this version.
+      - name: Verify dist-tag points at this version
         run: |
           set -euo pipefail
           V="${{ needs.verify.outputs.version }}"
           TAG="${{ needs.verify.outputs.npm_dist_tag }}"
           echo "Asserting dist-tag '$TAG' → $V"
           for i in $(seq 1 18); do
-            CURRENT=$(npm view "@trusty-squire/skill-schema" dist-tags --json 2>/dev/null \
-              | python3 -c "import json,sys; print(json.load(sys.stdin).get('$TAG',''))")
+            CURRENT=$(npm view "@trusty-squire/skill-schema@$TAG" version 2>/dev/null || echo "")
             echo "  attempt $i — npm view says $TAG = '$CURRENT'"
             if [[ "$CURRENT" == "$V" ]]; then
               echo "✓ dist-tag $TAG correctly points at $V."
-              # Cross-check: the full package doc must agree. If it disagrees with
-              # npm view, something is wrong at the registry level (do not declare
-              # success — fail loud, surface the inconsistency).
               DOC_TAG=$(curl -sS "https://registry.npmjs.org/@trusty-squire/skill-schema" \
                 | python3 -c "import json,sys; print(json.load(sys.stdin).get('dist-tags',{}).get('$TAG',''))")
               if [[ "$DOC_TAG" != "$V" ]]; then
@@ -261,29 +281,7 @@ jobs:
             fi
             sleep 10
           done
-          echo "::warning::dist-tag $TAG = '$CURRENT', expected '$V'. Forcing it via npm dist-tag add."
-          npm dist-tag add "@trusty-squire/skill-schema@$V" "$TAG"
-          for i in $(seq 1 12); do
-            CURRENT=$(npm view "@trusty-squire/skill-schema" dist-tags --json 2>/dev/null \
-              | python3 -c "import json,sys; print(json.load(sys.stdin).get('$TAG',''))")
-            echo "  post-fix attempt $i — $TAG = '$CURRENT'"
-            if [[ "$CURRENT" == "$V" ]]; then
-              echo "✓ dist-tag $TAG now points at $V (after explicit fix)."
-              # Cross-check: the full package doc must agree. If it disagrees with
-              # npm view, something is wrong at the registry level (do not declare
-              # success — fail loud, surface the inconsistency).
-              DOC_TAG=$(curl -sS "https://registry.npmjs.org/@trusty-squire/skill-schema" \
-                | python3 -c "import json,sys; print(json.load(sys.stdin).get('dist-tags',{}).get('$TAG',''))")
-              if [[ "$DOC_TAG" != "$V" ]]; then
-                echo "::error::Registry inconsistency: npm view says $TAG=$CURRENT but package doc says $TAG=$DOC_TAG"
-                exit 1
-              fi
-              echo "✓ Cross-check: package doc also confirms $TAG=$V"
-              exit 0
-            fi
-            sleep 5
-          done
-          echo "::error::dist-tag $TAG still wrong after fix attempt."
+          echo "::error::dist-tag $TAG = '$CURRENT', expected '$V'."
           exit 1
 
       - name: Create GitHub release
@@ -311,3 +309,44 @@ jobs:
             echo "- npm dist-tag: \`${{ needs.verify.outputs.npm_dist_tag }}\`"
             echo "- Tarball: https://registry.npmjs.org/@trusty-squire/skill-schema/-/skill-schema-${{ needs.verify.outputs.version }}.tgz"
           } >> "$GITHUB_STEP_SUMMARY"
+
+  # Backfill the GitHub release for a version that is already on npm.
+  # Never publishes to npm.
+  release:
+    needs: verify
+    if: needs.verify.outputs.should_publish != 'true' && needs.verify.outputs.should_release == 'true'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Create GitHub release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          V="${{ needs.verify.outputs.version }}"
+          TAG="skill-schema@$V"
+          # Tag this run's own commit. GITHUB_TOKEN got HTTP 403 tagging an
+          # older commit whose workflow file differs from main (run 40616662124).
+          # Name the commit npm built from in the notes.
+          BUILT=$(npm view "@trusty-squire/skill-schema@$V" gitHead 2>/dev/null || echo "")
+          if [[ -z "$BUILT" ]]; then
+            BUILT=$(git log -1 --format=%H -- packages/skill-schema/package.json)
+          fi
+          echo "Creating release $TAG at $GITHUB_SHA (npm build: $BUILT)"
+          PRERELEASE_FLAG=""
+          if [[ "${{ needs.verify.outputs.gh_prerelease }}" == "true" ]]; then
+            PRERELEASE_FLAG="--prerelease"
+          fi
+          gh release create "$TAG" \
+            --title "$TAG" \
+            --notes "npm @trusty-squire/skill-schema@$V was built from $BUILT. This tag marks main when the release was backfilled." \
+            --generate-notes \
+            $PRERELEASE_FLAG \
+            --target "$GITHUB_SHA"
+
+      - name: Summary
+        run: |
+          echo "## Created GitHub release skill-schema@${{ needs.verify.outputs.version }} (npm already had it)" >> "$GITHUB_STEP_SUMMARY"

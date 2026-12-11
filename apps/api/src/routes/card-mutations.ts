@@ -10,11 +10,11 @@ import {
 } from "../services/card-mutation-approval-store.js";
 import {
   approvalPageUrl,
-  approvalWebBaseUrl,
   resolveApprovalMandateSigner,
   verifyApprovalMandate,
 } from "../services/approval-ceremony.js";
-import { sendTelegramMessage } from "../services/telegram.js";
+import { cardName, requesterName } from "../services/approval-display.js";
+import { sendTelegramMessage, telegramApprovalPrompt } from "../services/telegram.js";
 import { cardMutationApprovalCard } from "../services/approval-card.js";
 import { notifyVaultAuditAfterCommit } from "../services/vault-notify.js";
 import { authenticatedRequester } from "../services/requesting-agent.js";
@@ -36,7 +36,6 @@ import {
 // approve time — the server never sees a card value, and the signed mandate
 // covers the exact new blob the server will store.
 
-const TELEGRAM_TEXT_LIMIT = 4096;
 
 const createBody = z
   .object({
@@ -148,25 +147,13 @@ function approvalResponse(
   };
 }
 
-function cardIdentity(record: CardMutationApprovalRecord): string {
-  return record.before.last4 !== null
-    ? `${record.before.label} •••• ${record.before.last4}`
-    : record.before.label;
-}
-
 function telegramPrompt(record: CardMutationApprovalRecord): string {
-  const link = `${approvalWebBaseUrl().replace(/\/+$/, "")}/vault/mutate-card/${record.id}`;
-  const body =
-    record.operation === "delete_card"
-      ? `Trusty Squire — approve card deletion\n` +
-        `${cardIdentity(record)}\ncard://${record.cardId}\n` +
-        `Confirm with your passkey to permanently delete this saved payment card.`
-      : `Trusty Squire — approve card edit\n` +
-        `${cardIdentity(record)}\ncard://${record.cardId}\n` +
-        `You'll review and edit the card in the browser (expiry, name, billing — the server never sees card values), then confirm with your passkey.`;
-  const suffix = `\nReview exact details: ${link}`;
-  if (body.length + suffix.length <= TELEGRAM_TEXT_LIMIT) return `${body}${suffix}`;
-  return `${body.slice(0, Math.max(0, TELEGRAM_TEXT_LIMIT - suffix.length))}${suffix}`;
+  const action = record.operation === "delete_card" ? "delete" : "edit";
+  return telegramApprovalPrompt(
+    `Approve card ${action} · ${cardName(record.before)}`,
+    requesterName(record.agent, record.requesterKind),
+    approvalPageUrl("mutate-card", record.id),
+  );
 }
 
 async function sendCardMutationTelegram(deps: ApiDeps, record: CardMutationApprovalRecord) {
@@ -332,6 +319,7 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
       const displayMeta = card !== null ? cardMetadataOf(card) : record.before;
       return reply.code(200).send({
         ...approvalResponse(record, now, displayMeta),
+        requested_by: requesterName(record.agent, record.requesterKind),
         // Deleting a card never decrypts it, so never transmit the sealed blob.
         blob: record.operation === "delete_card" ? null : card!.blob,
         payload,

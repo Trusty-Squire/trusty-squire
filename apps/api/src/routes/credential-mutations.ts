@@ -11,7 +11,6 @@ import {
 import { resolveCredentialForAccount } from "../services/credential-resolution.js";
 import {
   approvalPageUrl,
-  approvalWebBaseUrl,
   resolveApprovalMandateSigner,
   sendResolutionFailure,
   verifyApprovalMandate,
@@ -20,7 +19,8 @@ import {
   mutationAuditEvent,
   type CredentialMutationApprovalRecord,
 } from "../services/credential-mutation-approval-store.js";
-import { sendTelegramMessage } from "../services/telegram.js";
+import { credentialMetadataDiff, credentialName, requesterName } from "../services/approval-display.js";
+import { sendTelegramMessage, telegramApprovalPrompt } from "../services/telegram.js";
 import { credentialMutationApprovalCard } from "../services/approval-card.js";
 import { notifyVaultAuditAfterCommit } from "../services/vault-notify.js";
 import { authenticatedRequester } from "../services/requesting-agent.js";
@@ -89,7 +89,6 @@ const deleteBody = z
 
 const createBody = z.union([editBody, deleteBody]);
 const approveBody = z.object({ jws: z.string().min(1).max(8192) }).strict();
-const TELEGRAM_TEXT_LIMIT = 4096;
 const TELEGRAM_METADATA_LIST_LIMIT = 600;
 
 function accountBinding(accountId: string): string {
@@ -141,18 +140,6 @@ function approvalResponse(record: CredentialMutationApprovalRecord, now: Date) {
   };
 }
 
-function describeMetadata(
-  prefix: string,
-  metadata: CredentialMutationApprovalRecord["before"],
-): string {
-  return (
-    `${prefix} name=${metadata.label}; ` +
-    `allowed_hosts=[${summarizeMetadataList(metadata.allowed_hosts)}]; ` +
-    `login_hosts=[${summarizeMetadataList(metadata.login_hosts)}]; ` +
-    `auth_strategy=${metadata.auth_strategy ?? "none"}`
-  );
-}
-
 function summarizeMetadataList(values: readonly string[]): string {
   const shown: string[] = [];
   let length = 0;
@@ -166,32 +153,19 @@ function summarizeMetadataList(values: readonly string[]): string {
   return `${shown.join(", ")}${omitted > 0 ? `${shown.length > 0 ? ", " : ""}… (+${omitted} more)` : ""}`;
 }
 
-function withTelegramReviewLink(body: string, link: string): string {
-  const suffix = `\nReview exact details: ${link}`;
-  if (body.length + suffix.length <= TELEGRAM_TEXT_LIMIT) return `${body}${suffix}`;
-  const marker = "\n… metadata summary truncated";
-  const available = Math.max(0, TELEGRAM_TEXT_LIMIT - suffix.length - marker.length);
-  return `${body.slice(0, available)}${marker}${suffix}`;
-}
-
 function telegramPrompt(record: CredentialMutationApprovalRecord): string {
-  const credential = `${record.credentialService ?? "credential"}/${record.credentialLabel}`;
-  const link = `${approvalWebBaseUrl().replace(/\/+$/, "")}/vault/mutate/${record.id}`;
-  if (record.operation === "delete") {
-    return withTelegramReviewLink(
-      `Trusty Squire — approve credential deletion\n` +
-        `${credential}\n${record.credentialReference}\n` +
-        `${describeMetadata("Before:", record.before)}\n` +
-        `After: deleted`,
-      link,
-    );
-  }
-  return withTelegramReviewLink(
-    `Trusty Squire — approve credential metadata edit\n` +
-      `${credential}\n${record.credentialReference}\n` +
-      `${describeMetadata("Before:", record.before)}\n` +
-      `${describeMetadata("After:", record.after!)}`,
-    link,
+  const credential = credentialName(record.credentialService, record.credentialLabel);
+  const changes = record.operation === "edit" && record.after !== null
+    ? credentialMetadataDiff(record.before, record.after, summarizeMetadataList)
+    : [];
+  const context = changes
+    .map(({ label, value }) => `${label === "Allowed hosts" ? "Hosts" : label}: ${value}`)
+    .join(" · ");
+  return telegramApprovalPrompt(
+    `Approve credential ${record.operation} · ${credential}`,
+    requesterName(record.agent, record.requesterKind),
+    approvalPageUrl("mutate", record.id),
+    { context },
   );
 }
 
@@ -340,6 +314,7 @@ export const registerCredentialMutationRoutes: FastifyPluginAsync<{
       const now = opts.deps.now?.() ?? new Date();
       return reply.code(200).send({
         ...approvalResponse(record, now),
+        requested_by: requesterName(record.agent, record.requesterKind),
         payload: credentialMutationPayload(record),
         payload_sha256: hashVouchPayload(credentialMutationPayload(record)).toString("base64url"),
       });

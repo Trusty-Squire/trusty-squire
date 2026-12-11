@@ -187,3 +187,22 @@ export function ApprovalFrame({
     </div>
   );
 }
+
+export interface ApprovalRow {
+  label: string;
+  value: string;
+  mono?: boolean;
+}
+
+export function ApprovalRows({ rows }: { rows: ApprovalRow[] }) {
+  return (
+    <dl className={styles.kvList}>
+      {rows.map(({ label, value, mono }) => (
+        <div key={label} className={styles.kvRow}>
+          <dt className={styles.kvKey}>{label}</dt>
+          <dd className={mono ? styles.kvValMono : styles.kvVal}>{value}</dd>
+        </div>
+      ))}
+    </dl>
+  );
+}

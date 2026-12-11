@@ -290,17 +290,17 @@ describe("approval cards, host-app deny, and decision webhooks", () => {
       expectNoSecrets(read.body, [created.nonce, created.account_binding]);
     });
 
-    it("credential fetch: names the key and fields, never the value", async () => {
+    it("credential fetch: names the secret and hides the anonymous field", async () => {
       const created = await requestReveal();
       expectCardShape(created.approval);
       expect(created.approval).toMatchObject({
         kind: "credential_fetch",
         action: "reveal",
-        title: "Reveal key: stripe / default",
+        title: "Reveal secret: stripe",
         reason: "deploy the billing worker",
         approve_url: `${WEB}/vault/fetch/${created.approval_id}`,
       });
-      expect(created.approval.details).toContainEqual({ label: "Fields", value: "value" });
+      expect(created.approval.details.some(({ label }) => label === "Fields")).toBe(false);
       const read = await readCard(created.approval_id);
       expect(read.json().approval).toEqual(created.approval);
       expectNoSecrets(read.body);
@@ -312,7 +312,7 @@ describe("approval cards, host-app deny, and decision webhooks", () => {
       expect(created.approval).toMatchObject({
         kind: "credential_mutation",
         action: "edit",
-        title: "Edit key: github / default",
+        title: "Edit credential: github",
         approve_url: `${WEB}/vault/mutate/${created.approval_id}`,
       });
       const hosts = created.approval.details.find((detail) => detail.label === "Allowed hosts");
@@ -320,17 +320,17 @@ describe("approval cards, host-app deny, and decision webhooks", () => {
       expectNoSecrets(JSON.stringify(created.approval));
     });
 
-    it("credential delete: says the key is deleted", async () => {
+    it("credential delete: states that agent use ends", async () => {
       const created = await requestDelete();
       expectCardShape(created.approval);
       expect(created.approval).toMatchObject({
         kind: "credential_mutation",
         action: "delete",
-        title: "Delete key: github / default",
+        title: "Delete credential: github",
       });
       expect(created.approval.details).toContainEqual({
         label: "Effect",
-        value: "The key is deleted from the vault.",
+        value: "Removes this credential from agent use.",
       });
     });
 
@@ -492,7 +492,7 @@ describe("approval cards, host-app deny, and decision webhooks", () => {
         type: "approval.pending",
         approvalId: created.approval_id,
         decision: "pending",
-        approval: { title: "Reveal key: stripe / default", kind: "credential_fetch" },
+        approval: { title: "Reveal secret: stripe", kind: "credential_fetch" },
       });
       expect(sent[0]!.headers["squire-event-id"]).toBe(first.id);
       expect(sent[0]!.url).toBe("https://app.example.test/squire/webhook");
