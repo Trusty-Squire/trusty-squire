@@ -86,6 +86,68 @@ function listTsFilesRecursive(dir: string): string[] {
   return results;
 }
 
+function createAutoRespondingMockTransport(
+  navigateResult: Record<string, unknown> = {},
+): {
+  transport: MockCdpTransport;
+  emitEvent: (method: string, params: Record<string, unknown>, sessionId?: string) => void;
+} {
+  const transport = new MockCdpTransport();
+  const origSend = transport.send.bind(transport);
+  transport.send = (message: string): void => {
+    origSend(message);
+    const parsed = JSON.parse(message) as {
+      id?: number;
+      method?: string;
+      params?: Record<string, unknown>;
+      sessionId?: string;
+    };
+    if (typeof parsed.id !== "number") return;
+    let result: Record<string, unknown> = {};
+    if (parsed.method === "Target.getTargets") {
+      result = {
+        targetInfos: [
+          {
+            targetId: "opener_target_1",
+            type: "page",
+            url: "https://app.example/signup",
+            title: "Signup",
+          },
+        ],
+      };
+    } else if (parsed.method === "Target.attachToTarget") {
+      result = { sessionId: `sess_${String(parsed.params?.targetId ?? "unknown")}` };
+    } else if (parsed.method === "Page.navigate") {
+    result = navigateResult;
+  } else if (parsed.method === "Page.getFrameTree") {
+      result = {
+        frameTree: {
+          frame: {
+            id: `frame_${String(parsed.sessionId ?? "main")}`,
+            url:
+              parsed.sessionId === "sess_opener_target_1"
+                ? "https://app.example/signup"
+                : "about:blank",
+          },
+        },
+      };
+    }
+    queueMicrotask(() => {
+      transport.emitIncoming({ id: parsed.id, result });
+    });
+  };
+  return {
+    transport,
+    emitEvent: (method, params, sessionId) => {
+      transport.emitIncoming({
+        method,
+        params,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+      });
+    },
+  };
+}
+
 describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary)", () => {
   const tempDirs: string[] = [];
 
@@ -582,64 +644,6 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
   });
 
   describe("SquirewrightDriver out-of-order popup lineage correlation", () => {
-    function createAutoRespondingMockTransport(): {
-      transport: MockCdpTransport;
-      emitEvent: (method: string, params: Record<string, unknown>, sessionId?: string) => void;
-    } {
-      const transport = new MockCdpTransport();
-      const origSend = transport.send.bind(transport);
-      transport.send = (message: string): void => {
-        origSend(message);
-        const parsed = JSON.parse(message) as {
-          id?: number;
-          method?: string;
-          params?: Record<string, unknown>;
-          sessionId?: string;
-        };
-        if (typeof parsed.id !== "number") return;
-        let result: Record<string, unknown> = {};
-        if (parsed.method === "Target.getTargets") {
-          result = {
-            targetInfos: [
-              {
-                targetId: "opener_target_1",
-                type: "page",
-                url: "https://app.example/signup",
-                title: "Signup",
-              },
-            ],
-          };
-        } else if (parsed.method === "Target.attachToTarget") {
-          result = { sessionId: `sess_${String(parsed.params?.targetId ?? "unknown")}` };
-        } else if (parsed.method === "Page.getFrameTree") {
-          result = {
-            frameTree: {
-              frame: {
-                id: `frame_${String(parsed.sessionId ?? "main")}`,
-                url:
-                  parsed.sessionId === "sess_opener_target_1"
-                    ? "https://app.example/signup"
-                    : "about:blank",
-              },
-            },
-          };
-        }
-        queueMicrotask(() => {
-          transport.emitIncoming({ id: parsed.id, result });
-        });
-      };
-      return {
-        transport,
-        emitEvent: (method, params, sessionId) => {
-          transport.emitIncoming({
-            method,
-            params,
-            ...(sessionId !== undefined ? { sessionId } : {}),
-          });
-        },
-      };
-    }
-
     it("recovers triggeringActionId and preserves closed=true when a fast-closing popup closes before Page.windowOpen", async () => {
       const { transport, emitEvent } = createAutoRespondingMockTransport();
       const client = new RawCdpClient(transport, { defaultTimeoutMs: 2_000 });
@@ -778,6 +782,76 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         await driver.close();
       }
     });
+  });
+
+  describe("SquirewrightDriver.navigate load / DOMContentLoaded readiness", () => {
+    const SESSION = "sess_opener_target_1";
+
+    async function createNavDriver(options: {
+      navigationTimeoutMs: number;
+      postDclLoadGraceMs: number;
+    }) {
+      const mock = createAutoRespondingMockTransport({ frameId: "F1", loaderId: "L1" });
+      const client = new RawCdpClient(mock.transport, { defaultTimeoutMs: 2_000 });
+      const driver = await SquirewrightDriver.createFromLauncher(
+        {
+          client,
+          transportKind: "pipe",
+          process: null,
+          profileDir: null,
+          proxy: null,
+          egressGeo: null,
+          locale: "en-US",
+          timezoneId: "UTC",
+          isProcessExited: () => client.isClosed,
+          close: async () => {
+            await client.close();
+          },
+        },
+        { humanize: false, ...options },
+      );
+      const handle = (await driver.listPages())[0]!.handle;
+      const sentMethods = (): string[] =>
+        mock.transport.sent.map((m) => (JSON.parse(m) as { method?: string }).method ?? "");
+      return { driver, handle, emitEvent: mock.emitEvent, sentMethods };
+    }
+
+    it("resolves after the post-DCL grace when load never fires, without Page.stopLoading", async () => {
+      const { driver, handle, emitEvent, sentMethods } = await createNavDriver({
+        navigationTimeoutMs: 5_000,
+        postDclLoadGraceMs: 60,
+      });
+      try {
+        const started = Date.now();
+        const nav = driver.navigate("https://ads.example/", handle);
+        setTimeout(() => emitEvent("Page.domContentEventFired", { timestamp: 1 }, SESSION), 10);
+        await expect(nav).resolves.toBeUndefined();
+        const elapsed = Date.now() - started;
+        expect(elapsed).toBeGreaterThanOrEqual(60);
+        expect(elapsed).toBeLessThan(1_500);
+        expect(sentMethods()).not.toContain("Page.stopLoading");
+      } finally {
+        await driver.close();
+      }
+    });
+
+    it("clamps the post-DCL grace to the remaining navigation timeout", async () => {
+      const { driver, handle, emitEvent, sentMethods } = await createNavDriver({
+        navigationTimeoutMs: 200,
+        postDclLoadGraceMs: 5_000,
+      });
+      try {
+        const started = Date.now();
+        const nav = driver.navigate("https://short.example/", handle);
+        setTimeout(() => emitEvent("Page.domContentEventFired", { timestamp: 1 }, SESSION), 10);
+        await expect(nav).resolves.toBeUndefined();
+        expect(Date.now() - started).toBeLessThan(1_000);
+        expect(sentMethods()).not.toContain("Page.stopLoading");
+      } finally {
+        await driver.close();
+      }
+    });
+
   });
 
   describe("static zero-Patchright / zero-Playwright import boundary", () => {

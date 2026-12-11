@@ -126,6 +126,9 @@ export interface SquirewrightDownloadRecord {
   completedAt?: number;
 }
 
+/** Default wait for the load event after DOMContentLoaded in navigate(). */
+const POST_DCL_LOAD_GRACE_MS = 2_000;
+
 export interface SquirewrightDriverOptions {
   /** Enable human-cadence Bezier pointer motion and keystroke jitter (default true). */
   humanize?: boolean;
@@ -135,6 +138,13 @@ export interface SquirewrightDriverOptions {
   actionTimeoutMs?: number;
   /** Default host-side timeout for page navigations in ms (default 15_000). */
   navigationTimeoutMs?: number;
+  /**
+   * How long navigate() keeps waiting for the load event after
+   * DOMContentLoaded has fired, in ms (default 2_000). Clamped to the time left
+   * in navigationTimeoutMs. When it runs out, navigate() returns without
+   * stopping the page, so slow ad or tracker subresources do not fail it.
+   */
+  postDclLoadGraceMs?: number;
   /** Optional download directory; defaults to a private temporary directory cleaned on close. */
   downloadDir?: string;
   /** Optional Tier-1 local CAPTCHA configuration (e.g. synthetic classifier or timeout). */
@@ -252,6 +262,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private readonly rng: RandomSource | undefined;
   private readonly actionTimeoutMs: number;
   private readonly navigationTimeoutMs: number;
+  private readonly postDclLoadGraceMs: number;
   private readonly downloadDir: string;
   private readonly ownsDownloadDir: boolean;
   private readonly captchaOptions: Tier1CaptchaOptions | undefined;
@@ -346,6 +357,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.rng = options.seed !== undefined ? createSeededRng(options.seed) : undefined;
     this.actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
     this.navigationTimeoutMs = options.navigationTimeoutMs ?? 15_000;
+    this.postDclLoadGraceMs = options.postDclLoadGraceMs ?? POST_DCL_LOAD_GRACE_MS;
     this.captchaOptions = options.captchaOptions;
     this.attachOnlyOwned = options.attachOnlyOwned === true;
     if (options.downloadDir !== undefined) {
@@ -2685,13 +2697,17 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const onExternalAbort = (): void => loadController.abort(signal?.reason);
     signal?.addEventListener("abort", onExternalAbort, { once: true });
 
-    const loadPromise = this.client.waitForEvent("Page.loadEventFired", () => true, {
+    const deadline = Date.now() + this.navigationTimeoutMs;
+    const waitOpts = {
       sessionId: page.cdpSessionId,
       timeoutMs: this.navigationTimeoutMs,
       signal: loadController.signal,
-    });
+    };
+    const loadPromise = this.client.waitForEvent("Page.loadEventFired", () => true, waitOpts);
+    const dclPromise = this.client.waitForEvent("Page.domContentEventFired", () => true, waitOpts);
     // Prevent unhandled rejection if `Page.navigate` itself fails first.
     loadPromise.catch(() => undefined);
+    dclPromise.catch(() => undefined);
 
     try {
       const navRes = await this.client.send<{
@@ -2705,7 +2721,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       }
 
       if (navRes.loaderId !== undefined) {
-        await loadPromise;
+        await this.awaitDocumentReady(loadPromise, dclPromise, deadline);
       } else {
         loadController.abort(new Error("same_document_navigation"));
       }
@@ -2722,6 +2738,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
       throw err;
     } finally {
       signal?.removeEventListener("abort", onExternalAbort);
+      // Release whichever event waiter is still pending (load after the
+      // post-DCL grace, or DCL after a fast load).
+      loadController.abort(new Error("navigation_settled"));
     }
 
     if (signal?.aborted) {
@@ -2760,6 +2779,42 @@ export class SquirewrightDriver implements ReplDriverBackend {
     // was already committed via fragment/same-url reload.
     if (page.docGen === docGenBefore) {
       this.bumpPageDocGen(page);
+    }
+  }
+
+  /**
+   * Resolves once the new document fired its load event, or once it fired
+   * DOMContentLoaded and the load event then did not arrive within the
+   * post-DCL grace window (clamped to the navigation deadline). Rejects with
+   * the waiter's CdpTimeoutError when neither event fired in time, and with
+   * CdpAbortedError when the request is cancelled.
+   */
+  private async awaitDocumentReady(
+    loadPromise: Promise<unknown>,
+    dclPromise: Promise<unknown>,
+    deadline: number,
+  ): Promise<void> {
+    const loaded = loadPromise.then(() => "load" as const);
+    loaded.catch(() => undefined);
+    const first = await Promise.race([loaded, dclPromise.then(() => "dcl" as const)]);
+    if (first === "load") return;
+
+    const graceMs = Math.max(0, Math.min(this.postDclLoadGraceMs, deadline - Date.now()));
+    let graceTimer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      await Promise.race([
+        // DCL already fired, so a load-wait timeout here counts as ready;
+        // aborts and transport errors still propagate.
+        loaded.catch((err: unknown) => {
+          if (err instanceof CdpTimeoutError) return "grace" as const;
+          throw err;
+        }),
+        new Promise<"grace">((resolve) => {
+          graceTimer = setTimeout(() => resolve("grace"), graceMs);
+        }),
+      ]);
+    } finally {
+      if (graceTimer !== undefined) clearTimeout(graceTimer);
     }
   }
 

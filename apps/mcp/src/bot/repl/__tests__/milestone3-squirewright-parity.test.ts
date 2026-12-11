@@ -1165,6 +1165,35 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(await sw.evaluate(pRecoveredLate.handle, "Number(document.body.dataset.clicks)")).toBe(1);
     });
 
+    it("returns from navigate shortly after DOMContentLoaded when a subresource keeps the load event pending, and observes the page", async () => {
+      const srv = await startServer((req, res) => {
+        if (req.url === "/hang") {
+          // Never answer: the image keeps window.onload pending forever.
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+          <html><body>
+            <h1>Ad heavy page</h1>
+            <button id="stalled-load-btn" type="button">Continue</button>
+            <img src="/hang" width="1" height="1" alt="" />
+          </body></html>`);
+      });
+      cleanups.push(() => srv.close());
+
+      const h = await createHarness("squirewright", { navigationTimeoutMs: 10_000 });
+      const sw = h.squirewright!;
+      const p0 = await sw.currentPage();
+      const started = Date.now();
+      await sw.navigate(`${srv.origin}/ads`, p0.handle);
+      expect(Date.now() - started).toBeLessThan(6_000);
+
+      const p1 = await sw.currentPage();
+      expect(p1.url).toContain("/ads");
+      expect(await sw.evaluate(p1.handle, "document.readyState")).not.toBe("complete");
+      const cap = await sw.observe(p1.handle, false, "ax");
+      expect(cap.elements.some((e) => e.id === "stalled-load-btn")).toBe(true);
+    });
+
     it("pierces closed shadow roots & cross-origin OOPIFs, replaces contenteditable text cleanly, and keeps internal DOM.resolveNode in isolated worlds", async () => {
       const oopifSubmissions: string[] = [];
       const childSrv = await startServer((req, res) => {
