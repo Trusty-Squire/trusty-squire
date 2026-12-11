@@ -28,9 +28,6 @@ export {
   type VaultCardSummary,
   type VaultEntrySummary,
   type VaultLoginSecret,
-  type VaultOtpChannel,
-  type VaultOtpResolveContext,
-  type VaultOtpSecret,
 } from "./broker-bridge.js";
 export {
   ReplWorkerHost,
