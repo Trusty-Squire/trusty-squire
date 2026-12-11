@@ -32,7 +32,7 @@ export const metadata = publicMetadata(
 export default function StartPage() {
   return (
     <>
-      <MarketingNav />
+      <MarketingNav showInstallCommand={false} />
 
       <main className="start">
         <span className="start-logo">
