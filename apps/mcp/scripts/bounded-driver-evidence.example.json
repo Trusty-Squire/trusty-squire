@@ -3,9 +3,9 @@
     "steps": [
       {
         "id": "baseline-page",
-        "tool": "operate_observe",
+        "tool": "repl",
         "arguments": {
-          "format": "full"
+          "code": "const text = await page.evaluate('document.body?.innerText ?? \"\"'); return { text };"
         },
         "require_pattern": "expected-account-id"
       }
@@ -28,43 +28,35 @@
     "steps": [
       {
         "id": "open-create",
-        "tool": "operate_click",
+        "tool": "repl",
         "arguments": {
-          "ref": "@observed-unique-create-key-control"
+          "code": "await page.click({ kind: 'selector', selector: 'observed-unique-create-key-selector' }); return true;"
         }
       },
       {
         "id": "name-key",
-        "tool": "operate_type",
+        "tool": "repl",
         "arguments": {
-          "ref": "@observed-key-name-field",
-          "text": "$RUN_LABEL"
+          "code": "await page.type({ kind: 'selector', selector: 'observed-key-name-selector' }, '$RUN_LABEL'); return true;"
         }
       },
       {
         "id": "create-and-capture",
-        "tool": "operate_click",
+        "tool": "repl",
         "arguments": {
-          "ref": "@observed-final-create-control",
-          "capture": {
-            "store": {
-              "service": "resend-or-neon",
-              "label": "$RUN_LABEL",
-              "egress_hosts": ["provider-api-host"],
-              "auth_shape": "bearer"
-            },
-            "source": {
-              "role": "textbox",
-              "name": "observed-new-key-output-name"
-            }
+          "code": "await page.click({ kind: 'selector', selector: 'observed-final-create-selector' }); const info = await page.handle(); const obs = await page.observe({ mode: 'ax' }); const keyEl = obs.elements.find((e) => e.role === 'textbox' && /observed-new-key-output-name/i.test(e.labelText ?? e.ariaLabel ?? e.name ?? '')); if (!keyEl?.ref) throw new Error('missing observed key ref'); return await vault.captureFromPage({ contextId: info.contextId, pageId: info.pageId, docGen: info.docGen, expectedOrigin: info.origin, target: { kind: 'ref', ref: keyEl.ref }, name: '$RUN_LABEL', kind: 'api_key', operationId: '$RUN_LABEL' });"
+        },
+        "on_fence_resume": {
+          "arguments": {
+            "code": "const info = await page.handle(); const obs = await page.observe({ mode: 'ax' }); const keyEl = obs.elements.find((e) => e.role === 'textbox' && /observed-new-key-output-name/i.test(e.labelText ?? e.ariaLabel ?? e.name ?? '')); if (!keyEl?.ref) throw new Error('missing observed key ref'); return await vault.captureFromPage({ contextId: info.contextId, pageId: info.pageId, docGen: info.docGen, expectedOrigin: info.origin, target: { kind: 'ref', ref: keyEl.ref }, name: '$RUN_LABEL', kind: 'api_key', operationId: '$RUN_LABEL' });"
           }
         }
       },
       {
         "id": "created-row",
-        "tool": "operate_observe",
+        "tool": "repl",
         "arguments": {
-          "format": "full"
+          "code": "const text = await page.evaluate('document.body?.innerText ?? \"\"'); return { text };"
         },
         "require_pattern": "$RUN_LABEL"
       }
@@ -72,7 +64,7 @@
     "evidence": {
       "provider_id": {
         "step": "created-row",
-        "path": "dom",
+        "path": "value.text",
         "pattern": "provider id: (?<value>[^\\s]+)"
       },
       "label": {
@@ -83,13 +75,13 @@
       },
       "created_at": {
         "step": "created-row",
-        "path": "dom",
+        "path": "value.text",
         "pattern": "created: (?<value>[^\\s]+)",
         "as": "timestamp"
       },
       "vault_reference": {
         "step": "create-and-capture",
-        "path": "stored_credential.reference"
+        "path": "value.entryId"
       }
     }
   }

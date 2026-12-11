@@ -28,7 +28,7 @@ import chalk from "chalk";
 import {
   isSelfManagedChromeTerminationSignalExitEnabled,
   setSelfManagedChromeTerminationSignalExitEnabled,
-} from "./browser.js";
+} from "./browser-process-runtime.js";
 import {
   ownerTrackedHelperState,
   releaseOwnerTrackedHelper,

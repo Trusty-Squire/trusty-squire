@@ -36,7 +36,7 @@ import {
   type SessionCaptureDestination,
   type TabLineageEntry,
 } from "../broker/protocol.js";
-import { storableCredentials } from "../capture/capture.js";
+import { storableCredentials } from "../vault/storable-credentials.js";
 import { EphemeralIdleReaper, MAX_EPHEMERAL_IDLE_TTL_MS } from "../broker/runtime.js";
 import {
   assertFrameTargetBinding,
@@ -129,6 +129,7 @@ export interface VaultApprovalDecision {
   readonly pending?: boolean;
   readonly approvalId?: string;
   readonly approvalUrl?: string;
+  readonly expiresAt?: string;
   readonly checkoutTerms?: VaultSignedCheckoutTerms;
   readonly code?: string;
   readonly message?: string;
@@ -198,7 +199,7 @@ export interface ReplVaultProvider {
     account?: string;
     signal?: AbortSignal;
   }): Promise<
-    | { status: "approval_pending"; approvalId: string; approvalUrl: string }
+    | { status: "approval_pending"; approvalId: string; approvalUrl: string; expiresAt?: string }
     | { status: "revealed"; value: string }
     | { status: "denied"; code?: string; message?: string }
   >;
@@ -1951,7 +1952,14 @@ export class ReplBrokerBridge {
 
     const recordReceipt = (
       status: BrokerCallReceipt["status"],
-      extra?: { code?: string; message?: string; reason?: string; shareUrl?: string },
+      extra?: {
+        code?: string;
+        message?: string;
+        reason?: string;
+        shareUrl?: string;
+        approvalKind?: BrokerCallReceipt["approvalKind"];
+        approvalExpiresAt?: string;
+      },
     ): BrokerCallReceipt => {
       // Action receipts (page.click / page.navigate) report ONLY pages correlated to
       // that specific action; retained/delayed/unattributed lifecycle events drain on
@@ -2008,6 +2016,10 @@ export class ReplBrokerBridge {
         ...(receiptPageId !== undefined ? { pageId: receiptPageId } : {}),
         ...(receiptDocGen !== undefined ? { docGen: receiptDocGen } : {}),
         ...(receiptApprovalId !== undefined ? { approvalId: receiptApprovalId } : {}),
+        ...(extra?.approvalKind !== undefined ? { approvalKind: extra.approvalKind } : {}),
+        ...(extra?.approvalExpiresAt !== undefined
+          ? { approvalExpiresAt: extra.approvalExpiresAt }
+          : {}),
         ...(receiptSubmitIntentId !== undefined ? { submitIntentId: receiptSubmitIntentId } : {}),
         ...(receiptDispatchCount !== undefined ? { dispatchCount: receiptDispatchCount } : {}),
         ...(receiptReconciliationRequired !== undefined
@@ -5085,6 +5097,15 @@ export class ReplBrokerBridge {
             if (!decision.approved) {
               if (decision.pending === true) {
                 const pendingId = decision.approvalId ?? requestedApprovalId;
+                const explicitExpiresAt =
+                  typeof decision.expiresAt === "string" &&
+                  Number.isFinite(Date.parse(decision.expiresAt))
+                    ? decision.expiresAt
+                    : undefined;
+                const approvalExpiresAt =
+                  explicitExpiresAt ?? new Date(Date.now() + 10 * 60_000).toISOString();
+                const receiptApprovalKind: BrokerCallReceipt["approvalKind"] =
+                  parsed.kind === "payment" ? "payment" : undefined;
                 receiptApprovalId = pendingId;
                 // Transfer custody from the in-flight pin to the bounded pending
                 // approval pin BEFORE `finally` releases `unpinInFlightGrant`.
@@ -5093,6 +5114,7 @@ export class ReplBrokerBridge {
                   approved: false,
                   status: "approval_pending",
                   approvalId: pendingId,
+                  ...(explicitExpiresAt !== undefined ? { expiresAt: explicitExpiresAt } : {}),
                   ...(decision.approvalUrl !== undefined
                     ? { approvalUrl: decision.approvalUrl }
                     : {}),
@@ -5102,6 +5124,10 @@ export class ReplBrokerBridge {
                 const receipt = recordReceipt("ok", {
                   code: "approval_pending",
                   ...(decision.message !== undefined ? { message: decision.message } : {}),
+                  ...(receiptApprovalKind !== undefined
+                    ? { approvalKind: receiptApprovalKind }
+                    : {}),
+                  approvalExpiresAt,
                 });
                 return { ok: true, result: scrubbedPending, receipt };
               }
@@ -5204,15 +5230,25 @@ export class ReplBrokerBridge {
             signal: callSignal,
           });
           if (revealed.status === "approval_pending") {
+            const explicitExpiresAt =
+              typeof revealed.expiresAt === "string" &&
+              Number.isFinite(Date.parse(revealed.expiresAt))
+                ? revealed.expiresAt
+                : undefined;
+            const approvalExpiresAt =
+              explicitExpiresAt ?? new Date(Date.now() + 10 * 60_000).toISOString();
             receiptApprovalId = revealed.approvalId;
             const pendingResult = {
               status: "approval_pending" as const,
               approvalId: revealed.approvalId,
               approvalUrl: revealed.approvalUrl,
+              ...(explicitExpiresAt !== undefined ? { expiresAt: explicitExpiresAt } : {}),
             };
             const receipt = recordReceipt("ok", {
               code: "approval_pending",
               message: `Passkey approval required (${revealed.approvalId}): ${revealed.approvalUrl}`,
+              approvalKind: "credential_fetch",
+              approvalExpiresAt,
             });
             return { ok: true, result: pendingResult, receipt };
           }
@@ -5257,7 +5293,15 @@ export class ReplBrokerBridge {
               : error.code === "vault_locked"
                 ? "needs_owner_action"
                 : "refused";
-        if (error.code === "outcome_unknown") {
+        if (error.dispatched === false && receiptDispatchCount === undefined) {
+          receiptDispatchCount = 0;
+        }
+        if (
+          error.code === "outcome_unknown" ||
+          error.dispatched === true ||
+          ((error.code === "ceremony_active" || error.code === "ceremony_drain_timeout") &&
+            error.dispatched !== false)
+        ) {
           receiptReconciliationRequired = true;
         }
         const scrubbedMessage = this.authority.ceremonyGate.scrubValue(error.message);

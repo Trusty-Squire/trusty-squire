@@ -13,7 +13,7 @@ import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { assertProfileAccountBinding, BrokerRuntime } from "../../../broker/runtime.js";
+import { assertProfileAccountBinding } from "../../../broker/runtime.js";
 import { brokerAccountBindingPath } from "../../../broker/account-binding.js";
 import { acquireProfileOperationGuard } from "../../../profile.js";
 import {
@@ -369,8 +369,8 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(readdirSync(join(validDir, "Default"))).toEqual(["Preferences"]);
     });
 
-    it("enforces unified account binding version check and refuses join racing with in-band recycle", async () => {
-      // 1. Unsupported binding version is rejected with the exact legacy `account_mismatch` code.
+    it("enforces unified account binding version check", async () => {
+      // Unsupported binding version is rejected with `account_mismatch`.
       const dir = mkdtempSync(join(tmpdir(), "ts-sw-binding-ver-"));
       tempDirs.push(dir);
       writeFileSync(
@@ -381,35 +381,6 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       await expect(assertProfileAccountBinding(dir, "acct-alpha")).rejects.toMatchObject({
         code: "account_mismatch",
       });
-
-      // 2. Join racing with an in-band recycle (starting during bindAccount) refuses with
-      //    `incompatible_runtime` and NEVER pins the recycling runtime.
-      const dir2 = mkdtempSync(join(tmpdir(), "ts-sw-join-recycle-"));
-      tempDirs.push(dir2);
-      await assertProfileAccountBinding(dir2, "acct-alpha");
-
-      const rt = new BrokerRuntime();
-      const rtInternal = rt as unknown as {
-        owner: { isConnected: () => boolean; cdpEndpoint: string };
-        recycling: boolean;
-        externalAttachments: number;
-        bindAccount: (p: string, a: string) => Promise<void>;
-      };
-      rtInternal.owner = {
-        isConnected: () => true,
-        cdpEndpoint: "ws://127.0.0.1:9999/devtools/browser/fake",
-      };
-      const origBind = rtInternal.bindAccount.bind(rt);
-      rtInternal.bindAccount = async (p: string, a: string) => {
-        await origBind(p, a);
-        // Simulate an in-band recycle starting while bindAccount was awaited!
-        rtInternal.recycling = true;
-      };
-
-      await expect(rt.joinForExternalCdp(dir2, {}, "acct-alpha")).rejects.toMatchObject({
-        code: "incompatible_runtime",
-      });
-      expect(rtInternal.externalAttachments).toBe(0);
     });
   });
 
@@ -451,27 +422,21 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(detected.challengeWallFrames[0]!.frameId).toBe("f-bframe");
     });
 
-    it("resolves driver backend selection defaulting to squirewright with TRUSTY_SQUIRE_DRIVER / SQUIRE_DRIVER_BACKEND patchright overrides", () => {
+    it("resolves driver backend selection exclusively to squirewright and rejects patchright/playwright", () => {
       expect(resolveDriverBackendKind(undefined, {})).toBe("squirewright");
-      expect(resolveDriverBackendKind(undefined, { TRUSTY_SQUIRE_DRIVER: "patchright" })).toBe(
-        "patchright",
-      );
-      expect(resolveDriverBackendKind(undefined, { SQUIRE_DRIVER_BACKEND: "patchright" })).toBe(
-        "patchright",
-      );
       expect(resolveDriverBackendKind(undefined, { SQUIRE_DRIVER_BACKEND: "squirewright" })).toBe(
         "squirewright",
       );
-      expect(
-        resolveDriverBackendKind(undefined, {
-          TRUSTY_SQUIRE_DRIVER: "patchright",
-          SQUIRE_DRIVER_BACKEND: "squirewright",
-        }),
-      ).toBe("patchright");
       expect(resolveDriverBackendKind("squirewright", {})).toBe("squirewright");
-      expect(resolveDriverBackendKind("patchright", { SQUIRE_DRIVER_BACKEND: "squirewright" })).toBe(
-        "patchright",
-      );
+      expect(() =>
+        resolveDriverBackendKind(undefined, { TRUSTY_SQUIRE_DRIVER: "patchright" }),
+      ).toThrow(/unsupported_driver_backend/);
+      expect(() =>
+        resolveDriverBackendKind(undefined, { SQUIRE_DRIVER_BACKEND: "patchright" }),
+      ).toThrow(/unsupported_driver_backend/);
+      expect(() =>
+        resolveDriverBackendKind(undefined, { TRUSTY_SQUIRE_DRIVER: "playwright" }),
+      ).toThrow(/unsupported_driver_backend/);
     });
   });
 
@@ -816,10 +781,10 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
   });
 
   describe("static zero-Patchright / zero-Playwright import boundary", () => {
-    it("contains zero patchright or playwright imports anywhere under apps/mcp/src/bot/driver/squirewright/**", () => {
-      const squirewrightDir = fileURLToPath(new URL("..", import.meta.url));
-      const files = listTsFilesRecursive(squirewrightDir);
-      expect(files.length).toBeGreaterThanOrEqual(5);
+    it("contains zero patchright or playwright imports anywhere under apps/mcp/src/** and zero legacy deps/exports in package.json", () => {
+      const mcpSrcDir = fileURLToPath(new URL("../../../..", import.meta.url));
+      const files = listTsFilesRecursive(mcpSrcDir);
+      expect(files.length).toBeGreaterThanOrEqual(40);
 
       const forbiddenPattern =
         /(?:from\s+["'](?:patchright|playwright)(?:\/[^"']*)?["']|require\s*\(\s*["'](?:patchright|playwright)(?:\/[^"']*)?["']\s*\)|import\s*\(\s*["'](?:patchright|playwright)(?:\/[^"']*)?["']\s*\))/;
@@ -830,6 +795,19 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
           forbiddenPattern,
         );
       }
+
+      const pkgPath = fileURLToPath(new URL("../../../../../package.json", import.meta.url));
+      const pkg = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+        dependencies?: Record<string, string>;
+        devDependencies?: Record<string, string>;
+        exports?: Record<string, unknown>;
+      };
+      expect(pkg.dependencies).not.toHaveProperty("patchright");
+      expect(pkg.dependencies).not.toHaveProperty("playwright");
+      expect(pkg.dependencies).not.toHaveProperty("@anthropic-ai/sdk");
+      expect(pkg.devDependencies).not.toHaveProperty("patchright");
+      expect(pkg.devDependencies).not.toHaveProperty("playwright");
+      expect(pkg.exports).not.toHaveProperty("./signup");
     });
   });
 });

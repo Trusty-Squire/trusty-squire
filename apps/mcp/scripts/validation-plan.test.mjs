@@ -26,13 +26,10 @@ function plan(changedRepoPaths) {
 
 describe("fail-closed validation plan", () => {
   it("runs a typical leaf through the direct-import set, not test:fast or the full suite", () => {
-    const result = plan(["apps/mcp/src/bot/card-secret-tokens.ts"]);
+    const result = plan(["apps/mcp/src/bot/card-value-output-mask.ts"]);
     expect(result.kind).toBe(PLAN_KIND.DIRECT);
     expect(result.reason.startsWith("DIRECT_IMPORT:")).toBe(true);
-    expect(result.tests).toEqual([
-      "src/bot/__tests__/card-secret-tokens.test.ts",
-      "src/tools/__tests__/inject-card-result.test.ts",
-    ]);
+    expect(result.tests).toContain("src/bot/__tests__/card-value-output-mask.test.ts");
   });
 
   it("falls back to test:fast when the map cannot prove a test irrelevant", () => {
@@ -48,26 +45,28 @@ describe("fail-closed validation plan", () => {
     expect(isSelectorSelf("scripts/run-test-tier.mjs")).toBe(true);
   });
 
-  it("adds operate-session-flow when a session hub changes, instead of skipping it with test:fast", () => {
-    const result = plan(["apps/mcp/src/bot/session/lifecycle.ts"]);
+  it("adds session trust tests when a session hub changes", () => {
+    const result = plan(["apps/mcp/src/bot/repl/broker-bridge.ts"]);
     expect(result.kind).toBe(PLAN_KIND.SESSION);
     expect(result.reason.startsWith("SESSION_HUB:")).toBe(true);
     expect(result.extras).toEqual([...SESSION_EXTRA_TESTS]);
-    expect(isSessionHub("src/bot/oauth-login.ts")).toBe(true);
+    expect(isSessionHub("src/bot/google-login.ts")).toBe(true);
   });
 
   it("pays the full suite only for the browser/broker/config/lockfile cone", () => {
-    expect(plan(["apps/mcp/src/bot/browser.ts"]).kind).toBe(PLAN_KIND.FULL);
+    expect(plan(["apps/mcp/src/bot/driver/squirewright/driver.ts"]).kind).toBe(PLAN_KIND.FULL);
     expect(plan(["apps/mcp/src/bot/broker/daemon.ts"]).kind).toBe(PLAN_KIND.FULL);
     expect(plan(["apps/mcp/vitest.tiers.ts"]).kind).toBe(PLAN_KIND.FULL);
     expect(plan(["pnpm-lock.yaml"]).kind).toBe(PLAN_KIND.FULL);
     expect(plan(["package.json"]).kind).toBe(PLAN_KIND.FULL);
-    expect(plan(["apps/mcp/src/tools/inject-card.ts"]).kind).toBe(PLAN_KIND.FULL);
-    expect(plan(["apps/mcp/src/bot/browser.ts"]).reason.startsWith("BROWSER_BROKER_CONFIG_CONE:")).toBe(
-      true,
-    );
+    expect(plan(["apps/mcp/src/bot/ceremony-window.ts"]).kind).toBe(PLAN_KIND.FULL);
+    expect(
+      plan(["apps/mcp/src/bot/driver/squirewright/driver.ts"]).reason.startsWith(
+        "BROWSER_BROKER_CONFIG_CONE:",
+      ),
+    ).toBe(true);
     expect(plan(["pnpm-lock.yaml"]).reason.startsWith("LOCKFILE_OR_ROOT_CONFIG:")).toBe(true);
-    expect(isFullSuiteCone("src/bot/card-secret-tokens.ts")).toBe(false);
+    expect(isFullSuiteCone("src/bot/card-value-output-mask.ts")).toBe(false);
   });
 
   it("does not escalate an api-only diff to mcp tests", () => {
@@ -84,7 +83,7 @@ describe("fail-closed validation plan", () => {
 
   it("never chooses the full suite for an unmapped leaf", () => {
     const kinds = [
-      plan(["apps/mcp/src/bot/card-secret-tokens.ts"]).kind,
+      plan(["apps/mcp/src/bot/card-value-output-mask.ts"]).kind,
       plan(["apps/mcp/src/does-not-exist.ts"]).kind,
       plan(["apps/mcp/scripts/validation-plan.mjs"]).kind,
       plan(["packages/skill-schema/src/index.ts"]).kind,

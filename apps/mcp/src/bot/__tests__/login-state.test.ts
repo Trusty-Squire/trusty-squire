@@ -86,9 +86,7 @@ describe("provider cookie clearing", () => {
     try {
       await expect(
         clearProviderCookies(dir, "github", {
-          loadChromium: async () => ({
-            launchPersistentContext: async () => context,
-          }),
+          launchContext: async () => context,
           registerLaunch: () => ({ marker, env: {} }),
           bindLaunch: () => {
             events.push("bind");
@@ -121,11 +119,9 @@ describe("provider cookie clearing", () => {
     try {
       await expect(
         clearProviderCookies(dir, "github", {
-          loadChromium: async () => ({
-            launchPersistentContext: async () => {
-              throw new Error("launch rejected");
-            },
-          }),
+          launchContext: async () => {
+            throw new Error("launch rejected");
+          },
           registerLaunch: () => ({ marker, env: {} }),
           bindLaunch: () => true,
           markTerminal,
@@ -147,12 +143,10 @@ describe("provider cookie clearing", () => {
     try {
       await expect(
         clearProviderCookies(dir, "github", {
-          loadChromium: async () => ({
-            launchPersistentContext: async () => ({
-              cookies: async () => [],
-              clearCookies: async () => undefined,
-              close: async () => await new Promise<never>(() => undefined),
-            }),
+          launchContext: async () => ({
+            cookies: async () => [],
+            clearCookies: async () => undefined,
+            close: async () => await new Promise<never>(() => undefined),
           }),
           registerLaunch: () => ({ marker: "v1:1:hung-cookie-clear", env: {} }),
           bindLaunch: () => true,

@@ -25,8 +25,38 @@ import {
   workerInboundMessageSchema,
   type HostToWorkerMessage,
   type ReplResourceLimits,
+  type ReplTurnDispatchSummary,
   type ReplTurnResult,
 } from "./protocol.js";
+
+const READ_ONLY_BROKER_RPC_METHODS: ReadonlySet<string> = new Set([
+  "browser.pages",
+  "browser.currentPage",
+  "page.handle",
+  "page.observe",
+  "page.frames",
+  "page.dialogs",
+  "page.shareStatus",
+  "page.screenshot",
+  "vault.list",
+  "vault.cards",
+]);
+
+function isProvenNonMutatingReceipt(receipt: BrokerCallReceipt): boolean {
+  if (receipt.reconciliationRequired === true) return false;
+  if (receipt.status === "refused" && receipt.dispatchCount === 0) return true;
+  if (receipt.status === "ok" && READ_ONLY_BROKER_RPC_METHODS.has(receipt.method)) return true;
+  return false;
+}
+
+function isPreDispatchCeremonyFenceReceipt(receipt: BrokerCallReceipt): boolean {
+  return (
+    receipt.status === "refused" &&
+    receipt.code === "ceremony_active" &&
+    receipt.dispatchCount === 0 &&
+    receipt.reconciliationRequired !== true
+  );
+}
 
 export type OsSandboxKind = "bwrap" | "unshare_net" | "sandbox_exec";
 
@@ -66,6 +96,10 @@ interface ActiveTurn {
   cpuPoll: ReturnType<typeof setInterval> | null;
   receipts: BrokerCallReceipt[];
   receiptsTruncated: boolean;
+  pendingRpcCount: number;
+  mutationMayHaveDispatched: boolean;
+  sawPreDispatchCeremonyFence: boolean;
+  readonly hadPriorPendingRpc: boolean;
   settling: boolean;
   settled: boolean;
   resolve: (result: ReplTurnResult) => void;
@@ -755,8 +789,16 @@ export class ReplWorkerHost {
       return;
     }
     this.pendingRpcCount += 1;
+    turn.pendingRpcCount += 1;
     try {
       const dispatched = await this.dispatchRpcFn(callId, method, params);
+      // Record turn-level mutation accounting BEFORE any receipt truncation can drop earlier receipts.
+      if (!isProvenNonMutatingReceipt(dispatched.receipt)) {
+        turn.mutationMayHaveDispatched = true;
+      }
+      if (isPreDispatchCeremonyFenceReceipt(dispatched.receipt)) {
+        turn.sawPreDispatchCeremonyFence = true;
+      }
       if (this.activeTurn === turn && !turn.settled) {
         turn.receipts.push(dispatched.receipt);
         const bounded = fitReceiptsToBudget(turn.receipts, this.limits.maxOutputBytes);
@@ -787,12 +829,14 @@ export class ReplWorkerHost {
         });
       }
     } catch (err) {
+      turn.mutationMayHaveDispatched = true;
       if (this.child === child && !child.killed && child.exitCode === null) {
         const message = err instanceof Error ? err.message : String(err);
         this.terminateWorker("ipc_reply_error", message, child);
       }
     } finally {
       this.pendingRpcCount = Math.max(0, this.pendingRpcCount - 1);
+      turn.pendingRpcCount = Math.max(0, turn.pendingRpcCount - 1);
     }
   }
 
@@ -812,6 +856,7 @@ export class ReplWorkerHost {
     this.activeTurn = null;
     this.turnReserved = false;
 
+    const pendingRpcCount = Math.max(turn.pendingRpcCount, this.pendingRpcCount);
     const budgeted = applyAggregateOutputBudget(
       {
         output: msg.output,
@@ -822,6 +867,15 @@ export class ReplWorkerHost {
       },
       this.limits.maxOutputBytes,
     );
+    const receiptsTruncated =
+      turn.receiptsTruncated || budgeted.receipts.length < turn.receipts.length;
+    const dispatchSummary: ReplTurnDispatchSummary = {
+      noMutationDispatched:
+        !turn.mutationMayHaveDispatched && !turn.hadPriorPendingRpc && pendingRpcCount === 0,
+      pendingRpcCount,
+      preDispatchCeremonyFence: turn.sawPreDispatchCeremonyFence,
+      receiptsTruncated,
+    };
 
     turn.resolve({
       ok: msg.ok,
@@ -830,6 +884,7 @@ export class ReplWorkerHost {
       output: budgeted.output,
       outputTruncated: budgeted.outputTruncated,
       receipts: budgeted.receipts,
+      dispatchSummary,
     });
   }
 
@@ -882,6 +937,16 @@ export class ReplWorkerHost {
       },
       this.limits.maxOutputBytes,
     );
+    const pendingRpcCount = Math.max(turn.pendingRpcCount, this.pendingRpcCount);
+    const receiptsTruncated =
+      turn.receiptsTruncated || budgeted.receipts.length < mergedReceipts.length;
+    const dispatchSummary: ReplTurnDispatchSummary = {
+      // Interrupted turns (crash/timeout/kill) always fail closed for retry proof.
+      noMutationDispatched: false,
+      pendingRpcCount,
+      preDispatchCeremonyFence: turn.sawPreDispatchCeremonyFence,
+      receiptsTruncated,
+    };
     turn.resolve({
       ok: false,
       error: hasUnknown
@@ -893,6 +958,7 @@ export class ReplWorkerHost {
       output: budgeted.output,
       outputTruncated: budgeted.outputTruncated,
       receipts: budgeted.receipts,
+      dispatchSummary,
       workerRespawned: true,
     });
   }
@@ -1018,6 +1084,10 @@ export class ReplWorkerHost {
         cpuPoll: null,
         receipts: [],
         receiptsTruncated: false,
+        pendingRpcCount: 0,
+        mutationMayHaveDispatched: false,
+        sawPreDispatchCeremonyFence: false,
+        hadPriorPendingRpc: this.pendingRpcCount > 0,
         settling: false,
         settled: false,
         resolve,

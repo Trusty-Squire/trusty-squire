@@ -1,6 +1,5 @@
 import { randomUUID } from "node:crypto";
 import { brokerNotifier } from "./transport.js";
-import { withBrokerAdmission } from "./admission-context.js";
 import {
   brokerBrowserCustody,
   type BrokerBrowserCustody,
@@ -9,19 +8,6 @@ import {
 import { z } from "zod";
 import { ApiCallError, ApiClient, type ApiClientConfig } from "../../api-client.js";
 import { setServingAccountId } from "../../session-guard.js";
-import { buildBrokerToolRegistry, findTool } from "../../tools/index.js";
-import {
-  audit,
-  finishProvisionSession,
-  forceFinishProvisionSession,
-  sessionForCall,
-  withProvisionSessionCall,
-} from "../session/lifecycle.js";
-import {
-  preparePublicOAuthLoginTarget,
-  withPreparedOAuthLoginTarget,
-  type PreparedOAuthLoginTarget,
-} from "../provision-session.js";
 import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
 import type { CeremonyGate } from "./ceremony-gate.js";
 import { CeremonyJournal } from "./ceremony-journal.js";
@@ -33,20 +19,11 @@ import {
   MultiProfileBrokerCustody,
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
-import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
-import {
-  hasActiveOperateShare,
-  shareOperateSession,
-  stopOperateShare,
-  stopOperateShareAndWait,
-  withAgentShareControl,
-} from "../live-share.js";
+import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
-import { profileDeviceIdentity } from "../profile-path.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import {
   canonicalProxyKey,
-  createOpaqueBrowserDriver,
   createSquirewrightLiveShareProvider,
   peekStickyProxyForProfile,
   resolveDriverBackendKind,
@@ -56,6 +33,7 @@ import {
   type OpaquePageInfo,
   type ReplDriverBackend,
   type SquirewrightLaunchOptions,
+  type SquirewrightShareTunnelFactory,
   type Tier1CaptchaOptions,
 } from "../driver/index.js";
 import {
@@ -88,7 +66,6 @@ import {
   type BrokerAccount,
   type BrokerRpcResponse,
   type CloseResult,
-  type CommandResult,
   type HandoffResult,
   type OpenResult,
   type ResumeResult,
@@ -102,39 +79,6 @@ export {
   type CardReleaseOverrides,
 };
 
-class DeliveredPreDispatchFailure {
-  constructor(readonly error: "stale_ref") {}
-}
-
-function maskSessionOutput<T>(
-  session: { browser: { maskOperatorOutput?: (value: T) => T } },
-  value: T,
-): T {
-  const mask = session.browser.maskOperatorOutput;
-  return typeof mask === "function" ? mask.call(session.browser, value) : value;
-}
-
-const commandSchema = z
-  .object({
-    sessionId: z.string().min(1),
-    name: z.string(),
-    args: z.record(z.unknown()),
-    account: z
-      .object({
-        accountId: z.string().min(1),
-        agentSessionToken: z.string().min(1),
-        apiBaseUrl: z.string().min(1),
-      })
-      .optional(),
-    deliverCredentials: z.literal(true).optional(),
-  })
-  .strict();
-// The tool's own input schema stays the single validator (exactly as before
-// the collapse); the open request only names the three launch fields plus
-// the connect ceremony's own marker. `ceremony` is the ONE new field
-// (captain ruling 031): it is set only by the connect ceremony
-// (google-login.ts) — the agent-facing `operate_start` schema has no such
-// field, and no forwarder path can inject it.
 const sessionCaptureDestinationSchema = z.discriminatedUnion("kind", [
   z
     .object({
@@ -175,6 +119,7 @@ const openSchema = z
       .optional(),
   })
   .strict();
+
 const closeSchema = z
   .object({
     sessionId: z.string().min(1),
@@ -292,65 +237,6 @@ function safeOriginFromUrl(rawUrl: string | null | undefined): string | null {
   }
 }
 
-function remapSession(value: unknown, from: string, to: string): unknown {
-  if (Array.isArray(value)) return value.map((item) => remapSession(item, from, to));
-  if (value !== null && typeof value === "object")
-    return Object.fromEntries(
-      Object.entries(value).map(([key, item]) => [
-        key,
-        key === "session_id" && item === from ? to : remapSession(item, from, to),
-      ]),
-    );
-  return value;
-}
-
-function isOperatorCommand(name: string): boolean {
-  return name.startsWith("operate_") || name === "inject_card";
-}
-
-function needsAgentBrowserControl(name: string): boolean {
-  return ![
-    "operate_observe",
-    "operate_screenshot",
-    "operate_network",
-    "operate_share",
-    "operate_fetch_text",
-    "operate_download",
-  ].includes(name);
-}
-
-/** Derive the operate_start arguments an `open` request maps to. Exported for
- * tests: identity adoption is a behavior OF the ceremony open, not a flag of
- * its own — a ceremony open without an explicit proxy reuses `liveProxyUrl`
- * (whatever identity the shared browser is already live under), an explicit
- * proxy always wins, and a plain open stays bare. */
-export function deriveOpenToolArgs(
-  input: {
-    serviceUrl: string;
-    format?: "compact" | "full" | undefined;
-    proxy?: string | undefined;
-    ceremony?: boolean | undefined;
-  },
-  liveProxyUrl: string | undefined,
-): Record<string, unknown> {
-  const liveProxy = input.ceremony === true && input.proxy === undefined ? liveProxyUrl : undefined;
-  return {
-    service_url: input.serviceUrl,
-    ...(input.format !== undefined ? { format: input.format } : {}),
-    ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-    ...(input.proxy === undefined && liveProxy !== undefined ? { proxy: liveProxy } : {}),
-  };
-}
-
-function closedResult(value: unknown): boolean {
-  return (
-    value !== null &&
-    typeof value === "object" &&
-    "closed" in value &&
-    (value as { closed?: unknown }).closed === true
-  );
-}
-
 const EXTERNAL_REVEAL_SCHEME: Record<"1password" | "bitwarden", string> = {
   "1password": "op://",
   bitwarden: "bw://",
@@ -398,11 +284,6 @@ function matchesExternalRevealBinding(
  * Default passkey reveal approver for local 3rd-party vault providers, wired
  * directly into the same `/v1/vault/fetch-approvals` Vouchflow ceremony used by
  * Squire Cloud `vault.reveal`.
- *
- * `verifyApproval` performs a non-consuming status & binding check before local
- * unlock/read, so mismatched approval IDs or failed unlocks never burn an
- * approval; `consumeApproval` performs the atomic single-use claim only after
- * the local value is in hand.
  */
 function createApiVaultRevealApprover(getApi: () => ApiClient | null): VaultRevealApprover {
   return {
@@ -459,9 +340,6 @@ function createApiVaultRevealApprover(getApi: () => ApiClient | null): VaultReve
         );
       }
       try {
-        // Non-consuming read: verify exact (provider, account, reference, field)
-        // binding and approved status BEFORE touching the local vault or spending
-        // the single-use approval.
         const approval = await api.getCredentialFetchApprovalStatus(approvalId);
         if (
           !matchesExternalRevealBinding(
@@ -529,8 +407,6 @@ function createApiVaultRevealApprover(getApi: () => ApiClient | null): VaultReve
         );
       }
       try {
-        // Authenticated, atomic single-use approved -> consumed claim, invoked
-        // ONLY once the local secret value is already in hand.
         const approval = await api.getCredentialFetchApproval(approvalId);
         if (
           !matchesExternalRevealBinding(
@@ -578,56 +454,52 @@ function createApiVaultRevealApprover(getApi: () => ApiClient | null): VaultReve
   };
 }
 
-/** Existing handlers run inside the broker with a per-call API client and
- * capability. The broker itself holds no account: an account is named by the
- * calls that act as one, so a machine that is still being enrolled can reach
- * the shared browser. */
+interface ReplBridgeEntry {
+  principal: BrokerPrincipal;
+  bridge: ReplBrokerBridge;
+  captureDestination: SessionCaptureDestination;
+  getAccountId: () => string | null;
+  setAccountId: (accountId: string | null) => void;
+  getTopOrigin: () => Promise<string | null>;
+  setApi?: (api: ApiClient | null) => void;
+  cleanup?: () => void;
+  ceremonyDriver?: SquirewrightDriver;
+  ceremonySessionView?: SquirewrightSessionView;
+  restoreCeremonyWindow?: (() => Promise<void>) | null;
+}
+
+/**
+ * Squirewright-only broker owning per-profile Chrome custody, `rpcV1` REPL
+ * bridges, pluggable vault providers, and internal connect ceremony tabs.
+ */
 export class OperatorBroker implements BrokerTransportPort {
   readonly authority: BrokerAuthority;
   private readonly ownedJournal?: CeremonyJournal;
   private readonly vaultUnlockCoordinator: UnlockCoordinator;
   private readonly ownsUnlockCoordinator: boolean;
   private readonly vaultFetchPolicy: LocalVaultFetchPolicy;
-  private readonly vaultProviderFetchPolicies: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>>;
+  private readonly vaultProviderFetchPolicies: Partial<
+    Record<VaultProviderId, VaultFetchPolicyConfig>
+  >;
   private readonly vaultFetchPolicyLoadError?: BrokerRefusal;
   private readonly apis = new Map<string, Map<string, ApiClient>>();
-  private readonly tools = buildBrokerToolRegistry();
-  private readonly replBridges = new Map<
-    string,
-    {
-      principal: BrokerPrincipal;
-      bridge: ReplBrokerBridge;
-      captureDestination: SessionCaptureDestination;
-      getAccountId: () => string | null;
-      setAccountId: (accountId: string | null) => void;
-      getTopOrigin: () => Promise<string | null>;
-      setApi?: (api: ApiClient | null) => void;
-      cleanup?: () => void;
-    }
-  >();
+  private readonly replBridges = new Map<string, ReplBridgeEntry>();
   private readonly requestControllers = new Map<
     string,
     { principalId: string; controller: AbortController }
   >();
   private fallbackCustody: MultiProfileBrokerCustody | undefined;
-  private readonly legacyActiveProfiles = new Map<
-    string,
-    { count: number; endpoints: Map<symbol, string> }
-  >();
+
   constructor(
     private readonly config: {
       registryBaseUrl: string;
-      /** How the broker builds the API client for an account a call named.
-       * The default is a real `ApiClient`; a caller-owned browser/session
-       * harness supplies its own. */
       apiFactory?: (config: ApiClientConfig) => ApiClient;
-      /** Optional durable SQLite WAL path for ceremony approval/submit journaling. */
       ceremonyJournalPath?: string;
       ceremonyJournal?: CeremonyJournal;
       ceremonyGate?: CeremonyGate;
       cardReleaseOverrides?: Partial<CardReleaseOverrides>;
-      /** Optional tunnel factory override for `page.share` / `live-share.ts` (defaults to `startQuickViewTunnel`). */
-      shareTunnelFactory?: Parameters<typeof shareOperateSession>[1];
+      /** Optional tunnel factory override for `page.share` (defaults to `startQuickViewTunnel`). */
+      shareTunnelFactory?: SquirewrightShareTunnelFactory;
       /** Optional custom profiles root dir used for named profile validation/resolution. */
       profilesRootDir?: string;
       /** Default vault provider when callers omit `provider` and pass bare credential IDs (default `"squire"`). */
@@ -648,9 +520,9 @@ export class OperatorBroker implements BrokerTransportPort {
       onVaultUnlockPrompt?: VaultUnlockPromptHook;
       /** Optional broker-side reveal approval authority for local 3rd-party vault providers. */
       vaultRevealApprover?: VaultRevealApprover;
-      /** Optional default durable Chrome profile dir for non-ephemeral Squirewright REPL sessions (defaults to `currentProfileDir()`). */
+      /** Optional default durable Chrome profile dir for non-ephemeral Squirewright sessions (defaults to `currentProfileDir()`). */
       defaultProfileDir?: string;
-      /** Select REPL driver backend ("squirewright" default, or "patchright" override). */
+      /** Driver backend (Squirewright-only). */
       driverBackend?: DriverBackendKind;
       /** Optional remote CDP endpoint for Squirewright (overrides `BOT_CDP_ENDPOINT`). */
       cdpEndpoint?: string;
@@ -660,7 +532,7 @@ export class OperatorBroker implements BrokerTransportPort {
       squirewrightCaptchaOptions?: Tier1CaptchaOptions;
       /** Optional headless override for Squirewright launches (e.g. headless CI testing headed-cell reuse). */
       squirewrightHeadless?: boolean;
-      /** Optional factory used when `driverBackend === "squirewright"` opens a REPL session. */
+      /** Optional factory override for Squirewright sessions in tests. */
       squirewrightDriverFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -777,7 +649,6 @@ export class OperatorBroker implements BrokerTransportPort {
     getApi: () => ApiClient | null,
     getAccountId: () => string | null,
     getCurrentUrl?: () => string,
-    bringToForeground?: () => Promise<unknown>,
   ): VaultProviderRouter {
     const onUnlockPrompt: VaultUnlockPromptHook = async (event) => {
       const notifyUser = brokerNotifier();
@@ -785,9 +656,6 @@ export class OperatorBroker implements BrokerTransportPort {
         `Action required: unlock ${event.provider}${event.account ? ` (${event.account})` : ""} to continue.`,
         { status: "needs_owner_action", provider: event.provider, reason: event.reason },
       );
-      if (bringToForeground !== undefined) {
-        await bringToForeground().catch(() => undefined);
-      }
       await this.config.onVaultUnlockPrompt?.(event);
     };
     const revealApprover =
@@ -849,7 +717,7 @@ export class OperatorBroker implements BrokerTransportPort {
     });
   }
 
-  /** Active REPL driver backend selection (`"patchright"` or `"squirewright"`). */
+  /** Active driver backend selection (always `"squirewright"`). */
   get driverBackend(): DriverBackendKind {
     return resolveDriverBackendKind(this.config.driverBackend);
   }
@@ -933,7 +801,7 @@ export class OperatorBroker implements BrokerTransportPort {
     const effectiveSink = options.callerCaptureSink ?? resolvedDest.sink;
     const sessionId = await this.authority.open(principal, async () => ({
       targetId: options.targetId ?? "repl-opaque-target",
-      invoke: async (name) => (name === "operate_finish" ? { closed: true } : { ok: true }),
+      invoke: async () => ({ ok: true }),
       close: async () => {
         const entry = this.replBridges.get(sessionId);
         if (entry !== undefined) {
@@ -993,12 +861,6 @@ export class OperatorBroker implements BrokerTransportPort {
     return sessionId;
   }
 
-  /**
-   * The API client for one call's named account, cached per connection so a
-   * session reuses one client while its account and token are unchanged. A
-   * re-enrollment changes the token, which yields a fresh client rather than
-   * replaying a revoked one.
-   */
   private apiFor(principal: BrokerPrincipal, account: BrokerAccount | undefined): ApiClient | null {
     if (account === undefined) return null;
     const key = JSON.stringify([account.accountId, account.agentSessionToken, account.apiBaseUrl]);
@@ -1021,9 +883,8 @@ export class OperatorBroker implements BrokerTransportPort {
     }
     return api;
   }
-  /** Transport dispatch for the four Contract B operations. Connection-close
-   * (a session-less `close`) is the daemon's connect-scoped concern and never
-   * reaches here. */
+
+  /** Transport dispatch for broker wire operations. */
   async call(
     principal: BrokerPrincipal,
     method: string,
@@ -1033,20 +894,61 @@ export class OperatorBroker implements BrokerTransportPort {
   ): Promise<unknown> {
     const dispatch = async (signal?: AbortSignal): Promise<unknown> => {
       if (method === "open") return await this.open(principal, params, requestId, signal);
-      if (method === "command") return await this.command(principal, params, requestId, signal);
       if (method === "close") return await this.closeSession(principal, params, requestId);
       if (method === "rpc") return await this.rpc(principal, params, requestId, signal);
       if (method === "handoff") return await this.handoffSession(principal, params);
       if (method === "resume") return await this.resumeSession(principal, params);
       throw new BrokerRefusal("unknown_method", "Unknown broker method");
     };
-    if (
-      requestSignal === undefined &&
-      (method === "open" || method === "command" || method === "rpc")
-    ) {
+    if (requestSignal === undefined && (method === "open" || method === "rpc")) {
       return await this.withRegisteredRequest(principal, requestId, (signal) => dispatch(signal));
     }
     return await dispatch(requestSignal);
+  }
+
+  /** Internal daemon-only helper: fetch a URL through an owned ceremony session's cookie jar. */
+  async ceremonyFetchText(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    url: string,
+  ): Promise<{ status: number; finalUrl: string; bodyText: string } | null> {
+    this.authority.assertOwnedSession(principal, sessionId);
+    const entry = this.replBridges.get(sessionId);
+    if (entry?.ceremonyDriver === undefined || entry.ceremonySessionView === undefined) {
+      return null;
+    }
+    const page = await entry.ceremonySessionView.currentPage();
+    return await entry.ceremonyDriver.fetchText(page.handle, url);
+  }
+
+  /** Internal daemon-only helper: phone-clip window control for an owned ceremony tab. */
+  ceremonyWindowControl(
+    principal: BrokerPrincipal,
+    sessionId: string,
+  ): { showPhone: () => Promise<CeremonyDisplayClip>; restore: () => Promise<void> } {
+    return {
+      showPhone: async () => {
+        this.authority.assertOwnedSession(principal, sessionId);
+        const entry = this.replBridges.get(sessionId);
+        if (entry?.ceremonyDriver === undefined || entry.ceremonySessionView === undefined) {
+          throw new BrokerRefusal("stale_lease", "Ceremony session has no live driver");
+        }
+        await entry.restoreCeremonyWindow?.().catch(() => undefined);
+        entry.restoreCeremonyWindow = null;
+        const page = await entry.ceremonySessionView.currentPage();
+        const resized = await entry.ceremonyDriver.resizeCeremonyWindowForPage(page.handle);
+        entry.restoreCeremonyWindow = resized.restore;
+        return resized.clip;
+      },
+      restore: async () => {
+        const entry = this.replBridges.get(sessionId);
+        const restoreFn = entry?.restoreCeremonyWindow;
+        if (entry !== undefined) entry.restoreCeremonyWindow = null;
+        if (restoreFn !== undefined && restoreFn !== null) {
+          await restoreFn();
+        }
+      },
+    };
   }
 
   /** handoff: detach an owned session so an authorized CLI invocation can resume it. */
@@ -1220,8 +1122,6 @@ export class OperatorBroker implements BrokerTransportPort {
     }
   }
 
-  /** Abort exactly one registered request. The connection, its lease and its
-   * other sessions are untouched. */
   cancel(principal: BrokerPrincipal, requestId: string): boolean {
     const active = this.requestControllers.get(JSON.stringify([principal.clientId, requestId]));
     if (active === undefined) return false;
@@ -1229,12 +1129,10 @@ export class OperatorBroker implements BrokerTransportPort {
     return true;
   }
 
-  /** TransportPort abort hook forwarding wire `abort` frames directly to `cancel`. */
   abort(principal: BrokerPrincipal, requestId: string): boolean {
     return this.cancel(principal, requestId);
   }
 
-  /** Resolve normalized durable profile path (or undefined for ephemeral opens). */
   private resolveDurableProfileDir(input: {
     profile?: string | undefined;
     ephemeral?: boolean | undefined;
@@ -1251,15 +1149,10 @@ export class OperatorBroker implements BrokerTransportPort {
     return this.config.defaultProfileDir ?? currentProfileDir();
   }
 
-  private resolveExternalCustody(): BrokerBrowserCustody &
-    Required<Pick<BrokerBrowserCustody, "acquireExternalCell" | "hasActiveExternalProfile">> {
+  private resolveExternalCustody(): BrokerBrowserCustody {
     const installed = brokerBrowserCustody();
-    if (
-      installed?.acquireExternalCell !== undefined &&
-      installed.hasActiveExternalProfile !== undefined
-    ) {
-      return installed as BrokerBrowserCustody &
-        Required<Pick<BrokerBrowserCustody, "acquireExternalCell" | "hasActiveExternalProfile">>;
+    if (installed !== undefined) {
+      return installed;
     }
     if (this.fallbackCustody === undefined) {
       this.fallbackCustody = new MultiProfileBrokerCustody({
@@ -1272,64 +1165,11 @@ export class OperatorBroker implements BrokerTransportPort {
     return this.fallbackCustody;
   }
 
-  private hasActiveSquirewrightCell(profileDir: string): boolean {
-    const installed = brokerBrowserCustody();
-    if (installed?.hasActiveExternalProfile?.(profileDir) === true) return true;
-    return this.fallbackCustody?.hasActiveExternalProfile(profileDir) === true;
-  }
-
-  private hasActiveLegacyProfile(profileDir: string): boolean {
-    const profileKey = profileDeviceIdentity(profileDir);
-    if ((this.legacyActiveProfiles.get(profileKey)?.count ?? 0) > 0) return true;
-    const custody = brokerBrowserCustody();
-    if (custody?.hasActiveLegacyProfile !== undefined) {
-      return custody.hasActiveLegacyProfile(profileDir);
-    }
-    return custody?.hasActiveProfile?.(profileDir) === true;
-  }
-
-  private resolveLiveLegacyCdpEndpoint(profileDir: string): string | undefined {
-    const entry = this.legacyActiveProfiles.get(profileDeviceIdentity(profileDir));
-    if (entry !== undefined) {
-      for (const ep of entry.endpoints.values()) {
-        if (ep.length > 0) return ep;
-      }
-    }
-    return undefined;
-  }
-
-  private claimLegacyProfile(profileDir: string): {
-    release: () => void;
-    setCdpEndpoint: (endpoint: string | null) => void;
-  } {
-    const profileKey = profileDeviceIdentity(profileDir);
-    const token = Symbol("legacy-profile-claim");
-    const existing = this.legacyActiveProfiles.get(profileKey);
-    const entry = existing ?? { count: 0, endpoints: new Map<symbol, string>() };
-    entry.count += 1;
-    this.legacyActiveProfiles.set(profileKey, entry);
-    let released = false;
-    return {
-      setCdpEndpoint: (endpoint: string | null) => {
-        if (released) return;
-        if (endpoint !== null && endpoint.length > 0) entry.endpoints.set(token, endpoint);
-        else entry.endpoints.delete(token);
-      },
-      release: () => {
-        if (released) return;
-        released = true;
-        entry.endpoints.delete(token);
-        entry.count = Math.max(0, entry.count - 1);
-        if (entry.count === 0) this.legacyActiveProfiles.delete(profileKey);
-      },
-    };
-  }
-
-  /** open: start one operator session on the shared browser. */
+  /** open: start one Squirewright browser session on the shared broker. */
   async open(
     principal: BrokerPrincipal,
     params: Record<string, unknown>,
-    requestId: string,
+    _requestId: string,
     requestSignal?: AbortSignal,
   ): Promise<OpenResult> {
     const input = openSchema.parse(params);
@@ -1340,7 +1180,6 @@ export class OperatorBroker implements BrokerTransportPort {
       );
     }
     if (input.profile !== undefined) {
-      // Strictly validate slug & path safety BEFORE touching disk or admitting a session.
       resolveNamedProfileDir(
         input.profile,
         this.config.profilesRootDir !== undefined
@@ -1348,381 +1187,7 @@ export class OperatorBroker implements BrokerTransportPort {
           : undefined,
       );
     }
-    const selectedBackend = this.driverBackend;
-    // Select Squirewright ONLY for explicit REPL opens (`repl: true`). Legacy
-    // `operate_start` / `operate_drive` and ceremony opens ALWAYS stay on the
-    // legacy Patchright path until Phase 6 cutover.
-    if (selectedBackend === "squirewright" && input.repl === true && input.ceremony !== true) {
-      return await this.openSquirewrightSession(principal, input, requestSignal);
-    }
-    const legacyProfileDir = this.resolveDurableProfileDir(input);
-    if (legacyProfileDir !== undefined && this.hasActiveSquirewrightCell(legacyProfileDir)) {
-      throw new BrokerRefusal(
-        "incompatible_runtime",
-        "Profile already has an active Squirewright session running over a private --remote-debugging-pipe (zero TCP port); close it before opening a legacy browser session on the same profile",
-      );
-    }
-    const tool = findTool("operate_start", this.tools);
-    if (tool === null || !isOperatorCommand(tool.name))
-      throw new BrokerRefusal("unknown_tool", "Tool is not an operator command");
-    // A ceremony open is identity-neutral: when the shared browser is
-    // already live under some identity, the opener reuses it instead of
-    // requesting a bare one — a bare request would be refused
-    // incompatible_runtime while other sessions are live, or would recycle
-    // the shared Chrome underneath them when none are.
-    const args = tool.inputSchema.parse(
-      deriveOpenToolArgs(input, brokerBrowserCustody()?.liveProxyUrl?.()),
-    ) as Record<string, unknown>;
-    if (requestSignal?.aborted) throw requestSignal.reason;
-    const account = input.account;
-    const pinnedApi = this.apiFor(principal, account);
-    // The handler runs tools that resolve the serving account (inbox consent,
-    // registry attribution). Publishing the account this call named keeps that
-    // resolution at the point of use instead of at daemon startup.
-    setServingAccountId(account?.accountId ?? null);
-    let observation: unknown;
-    let internalId = "";
-    let targetId = "no-page";
-    let reapedDuringOpen = false;
-    if (legacyProfileDir !== undefined && input.account?.accountId !== undefined) {
-      await assertProfileAccountBinding(legacyProfileDir, input.account.accountId);
-    }
-    const legacyClaim =
-      legacyProfileDir !== undefined
-        ? this.claimLegacyProfile(legacyProfileDir)
-        : { release: () => undefined, setCdpEndpoint: () => undefined };
-    const releaseLegacyProfile = legacyClaim.release;
-    let sessionId: string;
-    try {
-      sessionId = await this.authority.open(
-        principal,
-        async (id, signal) => {
-          if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
-          observation = await withOperatorRequestContext(
-            signal,
-            async () =>
-              // The connect re-auth ceremony needs no admission carve-out: starts
-              // are deliberately not Google-gated at all.
-              await withBrokerAdmission(
-                { sessionId: id, ...(account === undefined ? {} : { account }) },
-                async () =>
-                  await tool.handler(args, pinnedApi, {
-                    ...(input.initialObservation === undefined
-                      ? {}
-                      : { initialObservation: input.initialObservation }),
-                    ...(input.profile === undefined ? {} : { profile: input.profile }),
-                    ...(input.ephemeral === true
-                      ? {
-                          ephemeral: true,
-                          onEphemeralReaped: async () => {
-                            reapedDuringOpen = true;
-                            const bridgeEntry = this.replBridges.get(id);
-                            if (bridgeEntry !== undefined) {
-                              bridgeEntry.bridge.close("ephemeral_idle_reaped");
-                              bridgeEntry.cleanup?.();
-                              this.replBridges.delete(id);
-                            }
-                            await this.authority.expireSession(id);
-                          },
-                        }
-                      : {}),
-                    ...(input.ephemeralIdleTtlMs === undefined
-                      ? {}
-                      : { ephemeralIdleTtlMs: input.ephemeralIdleTtlMs }),
-                    ...(input.background === undefined ? {} : { background: input.background }),
-                  }),
-              ),
-          );
-          if (signal.aborted) throw signal.reason ?? new Error("operator_request_cancelled");
-          internalId = String((observation as { session_id: string }).session_id);
-          const session = sessionForCall(internalId);
-          if (session === undefined) {
-            await finishProvisionSession(internalId);
-            releaseLegacyProfile();
-            return {
-              targetId: "no-page",
-              invoke: async () => {
-                throw new BrokerRefusal("auth_required", "Connect before starting");
-              },
-              close: async () => {
-                releaseLegacyProfile();
-                return true;
-              },
-              orphan: async () => {
-                releaseLegacyProfile();
-              },
-            };
-          }
-        targetId = await session.browser.brokerTargetId();
-        legacyClaim.setCdpEndpoint(session.browser.cdpEndpoint ?? null);
-        const unbindGate =
-          typeof session.browser.bindCeremonyGate === "function"
-            ? session.browser.bindCeremonyGate(this.authority.ceremonyGate)
-            : undefined;
-        const opaqueBackend = createOpaqueBrowserDriver(session.browser);
-        let sessionApi: ApiClient | null = pinnedApi;
-        let sessionAccountId: string | null = account?.accountId ?? null;
-        const defaultVault = this.createDefaultVaultRouter(
-          () => sessionApi,
-          () => sessionAccountId,
-          () => session.browser.currentUrl(),
-          () => session.browser.bringToForeground(),
-        );
-        const vaultProvider =
-          this.config.replVaultProviderFactory?.({
-            principal,
-            sessionId: id,
-            api: pinnedApi,
-          }) ?? defaultVault;
-        const liveShareProvider: ReplLiveShareProvider = {
-          startShare: async ({ handle, foreground, signal: shareSignal, onEnded }) => {
-            const targetPage = session.browser.resolvePageArg(handle) ?? undefined;
-            const fg =
-              foreground === true
-                ? await session.browser.bringToForeground(targetPage)
-                : undefined;
-            const details = await shareOperateSession(
-              session,
-              this.config.shareTunnelFactory,
-              targetPage,
-              {
-                ...(shareSignal !== undefined ? { signal: shareSignal } : {}),
-                ...(onEnded !== undefined ? { onEnded } : {}),
-              },
-            );
-            return {
-              url: details.url,
-              expiresAt: details.expires_at,
-              control: details.control,
-              ...(fg !== undefined ? { foreground: fg } : {}),
-            };
-          },
-          stopShare: async () => {
-            await stopOperateShareAndWait(session);
-            return { stopped: true };
-          },
-          isShareLive: () => hasActiveOperateShare(session),
-        };
-        const resolvedDest = this.resolveBoundCaptureDestination(input.captureDestination);
-        const replBridge = new ReplBrokerBridge({
-          authority: this.authority,
-          sessionId: id,
-          principal,
-          driver: opaqueBackend,
-          vault: vaultProvider,
-          captureDestination: resolvedDest.destination,
-          captureDestinationExplicit: resolvedDest.explicit,
-          ...(resolvedDest.sink !== undefined ? { callerCaptureSink: resolvedDest.sink } : {}),
-          ...(input.restrictedObserve === true ? { restrictedObserve: true } : {}),
-          liveShare: liveShareProvider,
-          withAgentAction: (action, actionSignal) =>
-            withAgentShareControl(session, action, actionSignal),
-          onPinSession: (kind, pinId) =>
-            brokerBrowserCustody()?.pinSession?.(session.browser, kind, pinId) ?? (() => undefined),
-          onTouchSession: () => {
-            brokerBrowserCustody()?.touchSession?.(session.browser);
-          },
-          ...(input.ephemeralIdleTtlMs !== undefined
-            ? { defaultEphemeralIdleTtlMs: input.ephemeralIdleTtlMs }
-            : {}),
-          getAccountId: () => sessionAccountId,
-          ...(this.authority.ceremonyJournal !== undefined
-            ? { journal: this.authority.ceremonyJournal }
-            : {}),
-        });
-        this.replBridges.set(id, {
-          principal: { ...principal },
-          bridge: replBridge,
-          captureDestination: resolvedDest.destination,
-          getAccountId: () => sessionAccountId,
-          setAccountId: (nextAccountId) => {
-            sessionAccountId = nextAccountId;
-          },
-          getTopOrigin: async () => safeOriginFromUrl(session.browser.currentUrl()),
-          setApi: (nextApi) => {
-            sessionApi = nextApi;
-          },
-          cleanup: () => {
-            stopOperateShare(session);
-            defaultVault.cleanup();
-            unbindGate?.();
-            releaseLegacyProfile();
-          },
-        });
-        return {
-          targetId,
-          deliverCredentials: input.deliverCredentials === true,
-          prepare: async (name, commandArgs) => {
-            const ref = commandArgs.ref;
-            return name === "operate_login" &&
-              typeof commandArgs.provider === "string" &&
-              typeof ref === "string"
-              ? await withProvisionSessionCall(internalId, async () =>
-                  preparePublicOAuthLoginTarget(internalId, ref),
-                )
-              : undefined;
-          },
-          invoke: async (
-            name,
-            commandArgs,
-            signal,
-            commandId,
-            prepared,
-            callAccount,
-            caller,
-            deliverCredentials,
-          ) => {
-            if (!session.browser.isConnected())
-              throw new BrokerRefusal(
-                "browser_lost",
-                "Browser transport lost; do not replay mutations",
-              );
-            const command = findTool(name, this.tools);
-            if (command === null)
-              throw new BrokerRefusal("unknown_tool", "Unknown operator command");
-            const translated = { ...commandArgs, session_id: internalId };
-            const notifyUser = brokerNotifier();
-            // The account is resolved per command, from the account THIS call
-            // named: a session that outlives a re-enrollment acts as the
-            // freshly enrolled account on its next call.
-            const commandApi = this.apiFor(caller ?? principal, callAccount);
-            const executeHandler = async () =>
-              await command.handler(translated, commandApi, {
-                signal,
-                ...(notifyUser ? { notifyUser } : {}),
-                ...(deliverCredentials === true ? { deliverCredentials: true } : {}),
-              });
-            const execute = async () =>
-              prepared === undefined
-                ? await executeHandler()
-                : await withPreparedOAuthLoginTarget(
-                    prepared as PreparedOAuthLoginTarget,
-                    executeHandler,
-                  );
-            let dispatchAttempted = false;
-            const executeOwned = async () =>
-              await withOperatorRequestContext(
-                signal,
-                execute,
-                async () => {
-                  dispatchAttempted = true;
-                },
-                {
-                  operationId: commandId,
-                  onTerminalSettled: () => this.authority.retire(principal, id),
-                },
-              );
-            try {
-              const result =
-                name === "operate_finish"
-                  ? await executeOwned()
-                  : await withProvisionSessionCall(
-                      internalId,
-                      async () =>
-                        needsAgentBrowserControl(name)
-                          ? await withAgentShareControl(session, executeOwned, signal)
-                          : await executeOwned(),
-                      signal,
-                    );
-              const mapped = maskSessionOutput(session, remapSession(result, internalId, id));
-              if (name === "operate_finish" && closedResult(result)) {
-                releaseLegacyProfile();
-              }
-              return mapped;
-            } catch (error) {
-              const preDispatch = provenPreDispatchMutationFailure(error);
-              if (!dispatchAttempted && preDispatch !== null)
-                return new DeliveredPreDispatchFailure(preDispatch.code);
-              // The stdio and shared MCP front ends have no browser-owned card
-              // mask. Scrub a browser error here, before either transport can
-              // return it to a model-facing tool result.
-              if (error instanceof Error) {
-                const masked = maskSessionOutput<string>(session, error.message);
-                if (masked !== error.message)
-                  throw new BrokerRefusal(
-                    error instanceof BrokerRefusal ? error.code : "broker_execution_failed",
-                    masked,
-                  );
-              }
-              throw error;
-            }
-          },
-          close: async (reason) => {
-            try {
-              const bridgeEntry = this.replBridges.get(id);
-              if (bridgeEntry !== undefined) {
-                bridgeEntry.bridge.close(`session_close_${reason ?? "finish"}`);
-                bridgeEntry.cleanup?.();
-                this.replBridges.delete(id);
-              }
-              if (sessionForCall(internalId) === undefined) {
-                await brokerBrowserCustody()?.release(session.browser);
-                return true;
-              }
-              if (reason === "expiry") return await forceFinishProvisionSession(internalId);
-              const result = await finishProvisionSession(internalId);
-              return result.closed;
-            } finally {
-              releaseLegacyProfile();
-            }
-          },
-          orphan: async () => {
-            try {
-              await brokerBrowserCustody()?.orphan(session.browser);
-            } finally {
-              releaseLegacyProfile();
-            }
-          },
-        };
-      },
-      async (id) => {
-        try {
-          const sessionId = internalId === "" ? id : internalId;
-          const session = sessionForCall(sessionId);
-          if (session !== undefined && !(await finishProvisionSession(sessionId)).closed)
-            return false;
-          return (await brokerBrowserCustody()?.cleanupAdmission(id)) ?? false;
-        } finally {
-          releaseLegacyProfile();
-        }
-      },
-      async (id) => {
-        try {
-          const sessionId = internalId === "" ? id : internalId;
-          const session = sessionForCall(sessionId);
-          if (session !== undefined) {
-            await brokerBrowserCustody()?.orphan(session.browser);
-            return;
-          }
-          await brokerBrowserCustody()?.orphanAdmission(id);
-        } finally {
-          releaseLegacyProfile();
-        }
-      },
-      requestSignal,
-    );
-    } catch (err) {
-      releaseLegacyProfile();
-      throw err;
-    }
-    if (reapedDuringOpen) {
-      await this.authority.expireSession(sessionId);
-      throw new BrokerRefusal("stale_lease", "Ephemeral session expired during startup");
-    }
-    if (targetId === "no-page") {
-      await this.authority.close(principal, sessionId);
-      return {
-        observation: remapSession(observation, internalId, sessionId) as OpenResult["observation"],
-      };
-    }
-    const result = remapSession(observation, internalId, sessionId) as Record<string, unknown>;
-    return {
-      sessionId,
-      observation: {
-        ...result,
-        broker: { targetId, pid: process.pid },
-      } as unknown as OpenResult["observation"],
-    };
+    return await this.openSquirewrightSession(principal, input, requestSignal);
   }
 
   private async openSquirewrightSession(
@@ -1738,63 +1203,19 @@ export class OperatorBroker implements BrokerTransportPort {
     const isEphemeral = input.ephemeral === true;
     const profileDir = this.resolveDurableProfileDir(input);
 
+    if (!isEphemeral && profileDir !== undefined && account?.accountId !== undefined) {
+      await assertProfileAccountBinding(profileDir, account.accountId);
+    }
+
     const effectiveCdpEndpoint =
       this.config.cdpEndpoint ??
       (process.env.BOT_CDP_ENDPOINT !== undefined && process.env.BOT_CDP_ENDPOINT.trim().length > 0
         ? process.env.BOT_CDP_ENDPOINT.trim()
         : undefined);
 
-    // Atomic custody admission for durable profiles: validate account binding,
-    // proxy compatibility, live endpoint selection, and recycle pinning BEFORE
-    // touching Chrome.
-    let joinedLegacyAdmission: { cdpEndpoint: string; release: () => void } | null = null;
-    if (!isEphemeral && profileDir !== undefined && effectiveCdpEndpoint === undefined) {
-      const custody = brokerBrowserCustody();
-      if (typeof custody?.joinProfileForExternalCdp === "function") {
-        const joined = await custody.joinProfileForExternalCdp(
-          {
-            profileDir,
-            ...(input.profile !== undefined ? { profile: input.profile } : {}),
-            ...(input.proxy !== undefined ? { proxyUrl: input.proxy } : {}),
-          },
-          account?.accountId,
-        );
-        if (joined !== null) {
-          joinedLegacyAdmission = { cdpEndpoint: joined.cdpEndpoint, release: joined.release };
-        }
-      }
-      if (joinedLegacyAdmission === null) {
-        if (account?.accountId !== undefined) {
-          await assertProfileAccountBinding(profileDir, account.accountId);
-        }
-        if (this.hasActiveLegacyProfile(profileDir)) {
-          const legacyEp = this.resolveLiveLegacyCdpEndpoint(profileDir);
-          if (legacyEp === undefined) {
-            throw new BrokerRefusal(
-              "incompatible_runtime",
-              "Profile already has an active legacy browser session without an attachable CDP endpoint; close it before opening a Squirewright session on the same profile",
-            );
-          }
-          const liveLegacyProxy = custody?.liveProxyUrl?.(profileDir);
-          if (
-            input.proxy !== undefined &&
-            canonicalProxyKey(input.proxy) !== canonicalProxyKey(liveLegacyProxy ?? null)
-          ) {
-            throw new BrokerRefusal(
-              "incompatible_runtime",
-              "Profile already has an active legacy browser session with a different proxy configuration",
-            );
-          }
-          joinedLegacyAdmission = { cdpEndpoint: legacyEp, release: () => undefined };
-        }
-      }
-    }
-
     let currentUrl = input.serviceUrl;
     let targetId =
-      effectiveCdpEndpoint !== undefined || joinedLegacyAdmission !== null
-        ? "squirewright-remote-cdp"
-        : "squirewright-cdp";
+      effectiveCdpEndpoint !== undefined ? "squirewright-remote-cdp" : "squirewright-cdp";
     let captchaOwnerAction:
       | {
           status: "needs_owner_action";
@@ -1805,24 +1226,15 @@ export class OperatorBroker implements BrokerTransportPort {
         }
       | undefined;
 
-    const releaseLegacyPin: () => void = joinedLegacyAdmission?.release ?? (() => undefined);
-    let sessionId: string;
-    try {
-      sessionId = await this.authority.open(
+    const sessionId = await this.authority.open(
       principal,
       async (id, signal) => {
         if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
-        // Preserve omitted `background` mode on cell reuse (matching Milestone 2
-        // `runtime.ts:660-665`): an omitted mode adopts the active cell's mode,
-        // while an explicit conflicting mode is refused with `incompatible_runtime`.
         const requestedBackground = input.background;
         const requestedProxyKey =
           input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
-        const legacyCdpAttach = joinedLegacyAdmission?.cdpEndpoint;
-        const joinedLegacyChrome = legacyCdpAttach !== undefined;
         const useSharedCell =
           !isEphemeral &&
-          !joinedLegacyChrome &&
           profileDir !== undefined &&
           this.config.squirewrightDriverFactory === undefined &&
           effectiveCdpEndpoint === undefined;
@@ -1832,16 +1244,7 @@ export class OperatorBroker implements BrokerTransportPort {
         let sessionView: SquirewrightSessionView | null = null;
         let releaseDriverPromise: Promise<void> | null = null;
 
-        if (joinedLegacyChrome) {
-          driver = await SquirewrightDriver.connect({
-            cdpEndpoint: legacyCdpAttach!,
-            attachOnlyOwned: true,
-            ...(this.config.squirewrightCaptchaOptions !== undefined
-              ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-              : {}),
-            signal,
-          });
-        } else if (useSharedCell) {
+        if (useSharedCell) {
           const effectiveProxyKey =
             requestedProxyKey ?? canonicalProxyKey(peekStickyProxyForProfile(profileDir));
           const externalCustody = this.resolveExternalCustody();
@@ -1933,26 +1336,15 @@ export class OperatorBroker implements BrokerTransportPort {
         const releaseDriver = (): Promise<void> => {
           if (releaseDriverPromise !== null) return releaseDriverPromise;
           releaseDriverPromise = (async () => {
-            try {
-              if (joinedLegacyChrome) {
+            if (externalCellHandle !== null) {
+              await externalCellHandle.release(async () => {
                 if (sessionView !== null) {
                   await sessionView.closeOwnedPages().catch(() => undefined);
                 }
-                await driver.close().catch(() => undefined);
-                return;
-              }
-              if (externalCellHandle !== null) {
-                await externalCellHandle.release(async () => {
-                  if (sessionView !== null) {
-                    await sessionView.closeOwnedPages().catch(() => undefined);
-                  }
-                });
-                return;
-              }
-              await driver.close().catch(() => undefined);
-            } finally {
-              releaseLegacyPin();
+              });
+              return;
             }
+            await driver.close().catch(() => undefined);
           })();
           return releaseDriverPromise;
         };
@@ -1962,11 +1354,8 @@ export class OperatorBroker implements BrokerTransportPort {
 
         try {
           let landed: OpaquePageInfo;
-          const claimInitialPage = joinedLegacyChrome
-            ? false
-            : externalCellHandle !== null
-              ? externalCellHandle.claimedInitialPage
-              : true;
+          const claimInitialPage =
+            externalCellHandle !== null ? externalCellHandle.claimedInitialPage : true;
           if (!claimInitialPage) {
             landed = await withOperatorRequestContext(signal, () =>
               driver.newPage({
@@ -1987,9 +1376,11 @@ export class OperatorBroker implements BrokerTransportPort {
           }
           sessionView = new SquirewrightSessionView(driver, landed.handle.pageId);
           currentUrl = landed.url;
-          const captcha = await sessionView.attemptLocalCaptcha(landed.handle);
-          if (captcha.status === "needs_owner_action") {
-            captchaOwnerAction = captcha;
+          if (input.ceremony !== true) {
+            const captcha = await sessionView.attemptLocalCaptcha(landed.handle);
+            if (captcha.status === "needs_owner_action") {
+              captchaOwnerAction = captcha;
+            }
           }
         } catch (err) {
           await releaseDriver();
@@ -2015,7 +1406,6 @@ export class OperatorBroker implements BrokerTransportPort {
             api: pinnedApi,
           }) ?? defaultVault;
 
-        // Ephemeral session idle reaping (matching legacy BrowserCustody TTL + pin semantics).
         const idleTtlMs =
           input.ephemeralIdleTtlMs ??
           brokerBrowserCustody()?.defaultEphemeralIdleTtlMs ??
@@ -2114,6 +1504,9 @@ export class OperatorBroker implements BrokerTransportPort {
             sessionApi = nextApi;
           },
           cleanup,
+          ceremonyDriver: driver,
+          ceremonySessionView: sessionView,
+          restoreCeremonyWindow: null,
         });
 
         armIdleTimer();
@@ -2121,16 +1514,20 @@ export class OperatorBroker implements BrokerTransportPort {
         return {
           targetId,
           deliverCredentials: input.deliverCredentials === true,
-          invoke: async (name) => {
-            if (name === "operate_finish") return { closed: true };
+          invoke: async () => {
             throw new BrokerRefusal(
-              "unsupported_legacy_command",
-              `Legacy command "${name}" is not supported on a Squirewright REPL session; use REPL rpc methods`,
+              "unknown_method",
+              "Legacy command dispatch was removed in v2.0; use versioned broker RPC",
             );
           },
           close: async (reason) => {
             const bridgeEntry = this.replBridges.get(id);
             if (bridgeEntry !== undefined) {
+              const restoreFn = bridgeEntry.restoreCeremonyWindow;
+              bridgeEntry.restoreCeremonyWindow = null;
+              if (restoreFn !== undefined && restoreFn !== null) {
+                await restoreFn().catch(() => undefined);
+              }
               bridgeEntry.bridge.close(`session_close_${reason ?? "finish"}`);
               this.replBridges.delete(id);
             }
@@ -2152,10 +1549,6 @@ export class OperatorBroker implements BrokerTransportPort {
       async () => undefined,
       requestSignal,
     );
-    } catch (err) {
-      releaseLegacyPin();
-      throw err;
-    }
 
     return {
       sessionId,
@@ -2182,139 +1575,19 @@ export class OperatorBroker implements BrokerTransportPort {
             }
           : {}),
         broker: { targetId, pid: process.pid },
-      } as unknown as OpenResult["observation"],
+      },
     };
   }
 
-  /** command: one operator verb against an owned session. */
-  async command(
-    principal: BrokerPrincipal,
-    params: Record<string, unknown>,
-    requestId: string,
-    requestSignal?: AbortSignal,
-  ): Promise<CommandResult> {
-    const input = commandSchema.parse(params);
-    const receivedAtMs = Date.now();
-    const received = performance.now();
-    audit(input.sessionId, "command_received", {
-      operation_id: requestId,
-      received_at_ms: receivedAtMs,
-    });
-    try {
-      const tool = findTool(input.name, this.tools);
-      if (tool === null || !isOperatorCommand(tool.name))
-        throw new BrokerRefusal("unknown_tool", "Tool is not an operator command");
-      if (tool.name === "operate_start")
-        throw new BrokerRefusal("unknown_tool", "Start is the open operation");
-      if (tool.name === "operate_finish")
-        throw new BrokerRefusal("unknown_tool", "Finish is the close operation");
-      const args = tool.inputSchema.parse(input.args) as Record<string, unknown>;
-      if (args.session_id !== input.sessionId)
-        throw new BrokerRefusal("stale_lease", "An owned session is required");
-      if (tool.name === "inject_card" && this.authority.ceremonyJournal !== undefined) {
-        this.authority.assertOwnedSession(principal, input.sessionId);
-        const journal = this.authority.ceremonyJournal;
-        const bridgeEntry = this.replBridges.get(input.sessionId);
-        const callerAccountId = input.account?.accountId ?? bridgeEntry?.getAccountId() ?? null;
-        const requestedApprovalId =
-          typeof args.approval_id === "string" ? args.approval_id : undefined;
-
-        // Scope WAL downgrade protection strictly to the same payment approval so
-        // unrelated orders on the same site are never blocked.
-        const exactRecord =
-          requestedApprovalId !== undefined ? journal.getApproval(requestedApprovalId) : null;
-        if (exactRecord !== null && exactRecord.kind === "payment" && exactRecord.status !== "pending") {
-          if (exactRecord.accountId !== null && exactRecord.accountId !== callerAccountId) {
-            throw new BrokerRefusal(
-              "unauthorized_principal",
-              "Approval does not belong to the calling account",
-            );
-          }
-          const isUnknown =
-            exactRecord.status === "outcome_unknown" ||
-            exactRecord.status === "consumed" ||
-            exactRecord.status === "dispatched";
-          if (isUnknown) {
-            return {
-              result: {
-                status: "outcome_unknown",
-                code: "outcome_unknown",
-                reconciliationRequired: true,
-                approval_id: exactRecord.approvalId,
-                approvalId: exactRecord.approvalId,
-                ...(exactRecord.submitIntentId !== null
-                  ? { submitIntentId: exactRecord.submitIntentId }
-                  : {}),
-                dispatchCount: exactRecord.dispatchCount,
-                topOrigin: exactRecord.topOrigin,
-                message: `Payment ${exactRecord.approvalId} is ${exactRecord.status} in durable WAL (dispatchCount=${exactRecord.dispatchCount}); reconcile before retrying`,
-              },
-            };
-          }
-          throw new BrokerRefusal(
-            "duplicate_submit_blocked",
-            `Payment approval ${exactRecord.approvalId} was already finalized (${exactRecord.status}, dispatchCount=${exactRecord.dispatchCount})`,
-          );
-        }
-      }
-      const result = await this.authority.invoke(
-        principal,
-        input.sessionId,
-        requestId,
-        tool.name,
-        args,
-        requestSignal,
-        input.account,
-        input.deliverCredentials === true,
-      );
-      if (result instanceof DeliveredPreDispatchFailure)
-        return { preDispatchFailure: { error: result.error, dispatch: "not_dispatched" } };
-      return { result };
-    } finally {
-      audit(input.sessionId, "command_reply", {
-        operation_id: requestId,
-        received_at_ms: receivedAtMs,
-        reply_at_ms: Date.now(),
-        total_ms: Math.round(performance.now() - received),
-      });
-    }
-  }
-
-  /** close: finish an owned session (the `operate_finish` operation). */
+  /** close: finish an owned browser session. */
   async closeSession(
     principal: BrokerPrincipal,
     params: Record<string, unknown>,
-    requestId: string,
+    _requestId?: string,
   ): Promise<CloseResult> {
     const input = closeSchema.parse(params);
-    const tool = findTool("operate_finish", this.tools);
-    if (tool === null || !isOperatorCommand(tool.name))
-      throw new BrokerRefusal("unknown_tool", "Tool is not an operator command");
-    const args = tool.inputSchema.parse(input.args ?? {}) as Record<string, unknown>;
-    const result = await this.authority.finish(
-      principal,
-      input.sessionId,
-      requestId,
-      args,
-      input.account,
-    );
-    if (result instanceof DeliveredPreDispatchFailure)
-      return {
-        closed: false,
-        preDispatchFailure: { error: result.error, dispatch: "not_dispatched" },
-      };
-    const closed = closedResult(result);
-    if (closed) await this.authority.close(principal, input.sessionId, true);
-    return { closed, result };
-  }
-
-  busyReadResult(principal: BrokerPrincipal, params: Record<string, unknown>): unknown | undefined {
-    const parsed = commandSchema.safeParse(params);
-    if (!parsed.success || !["operate_observe", "operate_screenshot"].includes(parsed.data.name))
-      return undefined;
-    if (parsed.data.args.session_id !== parsed.data.sessionId) return undefined;
-    const receipt = this.authority.busyReadReceipt(principal, parsed.data.sessionId);
-    return receipt === undefined ? undefined : { result: receipt };
+    const closed = await this.authority.close(principal, input.sessionId);
+    return { closed, result: { closed } };
   }
 
   async disconnect(principal: BrokerPrincipal, explicit = false): Promise<void> {
@@ -2340,7 +1613,6 @@ export class OperatorBroker implements BrokerTransportPort {
       entry.cleanup?.();
     }
     this.replBridges.clear();
-    this.legacyActiveProfiles.clear();
     for (const request of this.requestControllers.values())
       request.controller.abort(new BrokerRefusal("broker_lost", "Broker is shutting down"));
     await this.authority.shutdown();

@@ -17,7 +17,13 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
-import type { CeremonyBrowserPlacement, SharedCeremonyExposure } from "../google-login.js";
+import type { InteractiveElement } from "../driver/types.js";
+import {
+  GMAIL_FEED_URL,
+  googleSessionFromFeed,
+  type CeremonyBrowserPlacement,
+  type SharedCeremonyExposure,
+} from "../google-login.js";
 import type { OAuthProviderId } from "../oauth-providers.js";
 import type { SessionData } from "../../session.js";
 import {
@@ -67,10 +73,11 @@ const ceremonyRequestSchema = z.union([
   z
     .object({ action: z.literal("join"), agentConfigs: z.array(agentConfigPlanSchema).min(1) })
     .strict(),
+  z.object({ action: z.literal("probe_google") }).strict(),
 ]);
 export type CeremonyRequest = z.infer<typeof ceremonyRequestSchema>;
 
-/** What a ceremony call answers. */
+/** What a ceremony call answers for start/get/join. */
 export type CeremonyView =
   | { state: "none" }
   | {
@@ -82,6 +89,13 @@ export type CeremonyView =
     }
   // The tab opened but nothing here can show it to anyone.
   | { state: "unshowable"; confirm_url: string; reason: string };
+
+/** What a `probe_google` ceremony call answers (feed body never leaves the broker). */
+export type CeremonyGoogleProbeState = "signed_in" | "signed_out" | "unknown";
+
+export interface CeremonyGoogleProbeResult {
+  state: CeremonyGoogleProbeState;
+}
 
 /** The `/status` answers the ceremony acts on. */
 export type InstallStatus =
@@ -96,15 +110,34 @@ export type InstallStatus =
     }
   | { status: "delivered"; finished: boolean };
 
-/** The broker session tab the ceremony runs in. */
+export interface CeremonyObservedControl {
+  ref: string;
+  role: string | null;
+  label: string;
+}
+
+export interface CeremonyFetchTextResult {
+  status: number;
+  finalUrl: string;
+  bodyText: string;
+}
+
+/** The broker session tab the ceremony runs in (Squirewright / rpcV1). */
 export interface CeremonyTab {
-  command(name: string, args: Record<string, unknown>): Promise<unknown>;
+  navigate(url: string): Promise<void>;
+  observe(): Promise<CeremonyObservedControl[]>;
+  click(ref: string): Promise<void>;
+  fetchText(url: string): Promise<CeremonyFetchTextResult | null>;
+  windowControl: {
+    showPhone(): Promise<CeremonyDisplayClip>;
+    restore(): Promise<void>;
+  };
   close(): Promise<void>;
 }
 
 export interface CeremonyHostDeps {
   profileDir: string;
-  openTab(url: string): Promise<CeremonyTab>;
+  openTab(url: string, options?: { background?: boolean }): Promise<CeremonyTab>;
   logoutProviders(
     tab: CeremonyTab,
     confirmUrl: string,
@@ -180,9 +213,12 @@ export class BrokerCeremonyHost {
   }
 
   /** The broker wire's `ceremony` method. */
-  async call(params: Record<string, unknown>): Promise<CeremonyView> {
+  async call(
+    params: Record<string, unknown>,
+  ): Promise<CeremonyView | CeremonyGoogleProbeResult> {
     const request = ceremonyRequestSchema.parse(params);
     if (request.action === "get") return this.current();
+    if (request.action === "probe_google") return await this.probeGoogle();
     if (request.action === "join") {
       await this.starting?.catch(() => undefined);
       while (this.live?.ended) await this.live.ended;
@@ -191,6 +227,25 @@ export class BrokerCeremonyHost {
         : await this.join(this.live, request.agentConfigs);
     }
     return await this.start(request);
+  }
+
+  /** Probe Google's server-side session through the broker's shared Chrome cookie jar.
+   * Parses the Gmail Atom feed inside the broker so inbox contents never cross IPC. */
+  async probeGoogle(): Promise<CeremonyGoogleProbeResult> {
+    let tab: CeremonyTab | null = null;
+    try {
+      tab = await this.deps.openTab("about:blank");
+      const fetched = await tab.fetchText(GMAIL_FEED_URL);
+      if (fetched === null) return { state: "unknown" };
+      const live = googleSessionFromFeed(fetched.status, fetched.bodyText);
+      if (live === true) return { state: "signed_in" };
+      if (live === false) return { state: "signed_out" };
+      return { state: "unknown" };
+    } catch {
+      return { state: "unknown" };
+    } finally {
+      await tab?.close().catch(() => undefined);
+    }
   }
 
   current(): CeremonyView {
@@ -253,7 +308,7 @@ export class BrokerCeremonyHost {
 
   private async open(request: CeremonyStartRequest): Promise<CeremonyView> {
     const deadline = this.now() + request.ttlMs;
-    const tab = await this.deps.openTab(request.confirmUrl);
+    const tab = await this.deps.openTab(request.confirmUrl, { background: false });
     let exposure: SharedCeremonyExposure;
     try {
       if (request.forceReloginProviders?.length) {
@@ -271,12 +326,12 @@ export class BrokerCeremonyHost {
         },
         windowControl: {
           showPhone: async () => {
-            const clip = await tab.command("operate_ceremony_window", { action: "show_phone" });
+            const clip = await tab.windowControl.showPhone();
             if (!validClip(clip)) throw new Error("broker did not return ceremony window bounds");
             return clip;
           },
           restore: async () => {
-            await tab.command("operate_ceremony_window", { action: "restore" });
+            await tab.windowControl.restore();
           },
         },
       });
@@ -448,19 +503,42 @@ export async function pollInstallStatus(
   return { status: "pending" };
 }
 
-/** A ceremony tab is an ordinary operator session the daemon opens for itself. */
+function controlRoleFromElement(el: InteractiveElement): string | null {
+  if (typeof el.role === "string" && el.role.length > 0) return el.role.toLowerCase();
+  const tag = el.tag.toLowerCase();
+  if (tag === "a") return "link";
+  if (tag === "button" || el.type === "submit") return "button";
+  return null;
+}
+
+function controlLabelFromElement(el: InteractiveElement): string {
+  return (el.visibleText ?? el.ariaLabel ?? el.labelText ?? el.value ?? "").trim();
+}
+
+/** A ceremony tab is an ordinary Squirewright session the daemon opens for itself. */
 export function operatorCeremonyTab(
-  operator: Pick<OperatorBroker, "open" | "command" | "closeSession" | "disconnect">,
-): (url: string) => Promise<CeremonyTab> {
-  return async (url) => {
+  operator: Pick<
+    OperatorBroker,
+    | "open"
+    | "rpc"
+    | "ceremonyFetchText"
+    | "ceremonyWindowControl"
+    | "closeSession"
+    | "disconnect"
+  >,
+): (url: string, options?: { background?: boolean }) => Promise<CeremonyTab> {
+  return async (url, options) => {
     const principal = { agentId: "connect-ceremony", clientId: `ceremony-${randomUUID()}` };
     let sessionId: string | undefined;
     try {
-      // The ceremony IS what creates the live Google session, and the same
-      // flag adopts the browser's live identity — see OpenRequest.
       const opened = await operator.open(
         principal,
-        { serviceUrl: url, ceremony: true },
+        {
+          serviceUrl: url,
+          ceremony: true,
+          repl: true,
+          ...(options?.background !== undefined ? { background: options.background } : {}),
+        },
         randomUUID(),
       );
       sessionId = opened.sessionId;
@@ -478,16 +556,70 @@ export function operatorCeremonyTab(
       throw error;
     }
     const owned = sessionId;
+    const windowControl = operator.ceremonyWindowControl(principal, owned);
     return {
-      command: async (name, args) =>
-        (
-          await operator.command(
-            principal,
-            { sessionId: owned, name, args: { ...args, session_id: owned } },
-            randomUUID(),
-          )
-        ).result,
+      navigate: async (targetUrl: string) => {
+        const res = await operator.rpc(
+          principal,
+          {
+            rpcVersion: 1,
+            sessionId: owned,
+            method: "page.navigate",
+            params: { url: targetUrl },
+          },
+          randomUUID(),
+        );
+        if (!res.ok) {
+          throw new Error(res.error?.message ?? "ceremony navigate failed");
+        }
+      },
+      observe: async () => {
+        const res = await operator.rpc(
+          principal,
+          {
+            rpcVersion: 1,
+            sessionId: owned,
+            method: "page.observe",
+            params: { mode: "ax" },
+          },
+          randomUUID(),
+        );
+        if (!res.ok) {
+          throw new Error(res.error?.message ?? "ceremony observe failed");
+        }
+        const capture = res.result as { elements?: InteractiveElement[] } | undefined;
+        const elements = Array.isArray(capture?.elements) ? capture.elements : [];
+        const controls: CeremonyObservedControl[] = [];
+        for (const el of elements) {
+          if (typeof el.ref !== "string" || el.ref.length === 0) continue;
+          controls.push({
+            ref: el.ref,
+            role: controlRoleFromElement(el),
+            label: controlLabelFromElement(el),
+          });
+        }
+        return controls;
+      },
+      click: async (ref: string) => {
+        const res = await operator.rpc(
+          principal,
+          {
+            rpcVersion: 1,
+            sessionId: owned,
+            method: "page.click",
+            params: { target: { kind: "ref", ref } },
+          },
+          randomUUID(),
+        );
+        if (!res.ok) {
+          throw new Error(res.error?.message ?? "ceremony click failed");
+        }
+      },
+      fetchText: async (targetUrl: string) =>
+        await operator.ceremonyFetchText(principal, owned, targetUrl),
+      windowControl,
       close: async () => {
+        await windowControl.restore().catch(() => undefined);
         await operator
           .closeSession(principal, { sessionId: owned }, randomUUID())
           .catch(() => undefined);

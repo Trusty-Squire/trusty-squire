@@ -320,8 +320,7 @@ export async function browserBusy(): Promise<BrowserStatus> {
 
 /**
  * The broker is the only path that returns a tab, and it is reachable from any
- * process: connect over the local socket exactly as the operator forwarder
- * does, then `open` / `command` / `close`.
+ * process: connect over the local socket, then `open` / `rpc` / `close`.
  */
 export async function openTab(options: OpenTabOptions): Promise<TabHandle> {
   const profile = resolveBrowserProfile(options.profile);
@@ -338,6 +337,7 @@ export async function openTab(options: OpenTabOptions): Promise<TabHandle> {
   try {
     const raw = await callWithWireAbort(client, options.signal, "open", {
       serviceUrl: BLANK_TAB_URL,
+      repl: true,
     });
     sessionId = isRecord(raw) && typeof raw.sessionId === "string" ? raw.sessionId : "";
     if (sessionId.length === 0)
@@ -349,12 +349,21 @@ export async function openTab(options: OpenTabOptions): Promise<TabHandle> {
   let released = false;
   return {
     page: {
-      goto: async (url: string, pageOptions: PageCommandOptions = {}) =>
-        await callWithWireAbort(client, pageOptions.signal, "command", {
+      goto: async (url: string, pageOptions: PageCommandOptions = {}) => {
+        const res = await callWithWireAbort(client, pageOptions.signal, "rpc", {
+          rpcVersion: 1,
           sessionId,
-          name: "operate_navigate",
-          args: { session_id: sessionId, url },
-        }),
+          method: "page.navigate",
+          params: { url },
+        });
+        if (isRecord(res) && res.ok === false) {
+          const err = isRecord(res.error) ? res.error : undefined;
+          const code = typeof err?.code === "string" ? err.code : "navigation_failed";
+          const message = typeof err?.message === "string" ? err.message : "Navigation failed";
+          throw new BrokerRefusal(code, message);
+        }
+        return isRecord(res) && "result" in res ? res.result : res;
+      },
     },
     profile,
     purpose,
@@ -362,7 +371,7 @@ export async function openTab(options: OpenTabOptions): Promise<TabHandle> {
       if (released) return;
       released = true;
       try {
-        await client.call("close", { sessionId, args: { session_id: sessionId } });
+        await client.call("close", { sessionId });
       } finally {
         await client.close();
       }

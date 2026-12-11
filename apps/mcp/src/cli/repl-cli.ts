@@ -462,6 +462,7 @@ function writeTurnOutput(
       output: turn.output,
       outputTruncated: turn.outputTruncated,
       receipts: turn.receipts,
+      ...(turn.dispatchSummary !== undefined ? { dispatchSummary: turn.dispatchSummary } : {}),
       ...(turn.workerRespawned === true ? { workerRespawned: true } : {}),
     };
     stdout.write(`${JSON.stringify(payload)}\n`);

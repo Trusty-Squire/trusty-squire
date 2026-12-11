@@ -55,7 +55,7 @@ import {
   type RemoteLoginRig,
 } from "../remote-login-display.js";
 import { LOGIN_RIG_OWNED_LIFETIME_MS } from "../../pairing-ttl.js";
-import { synchronizeSelfManagedChromeTerminationSignalHandlers } from "../browser.js";
+import { synchronizeSelfManagedChromeTerminationSignalHandlers } from "../browser-process-runtime.js";
 
 function processIsLive(pid: number): boolean {
   try {

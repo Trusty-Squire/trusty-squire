@@ -3,10 +3,10 @@ import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { describe, expect, it } from "vitest";
 import { ForwardedResultError, OperatorForwarder } from "../broker/forwarder.js";
+import { BROKER_CAPABILITIES, type BrokerCapabilities } from "../broker/protocol.js";
 import { listenBroker } from "../broker/transport.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 import type { SessionGuard } from "../../session-guard.js";
-import { ProvenPreDispatchMutationError } from "../mutation-dispatch-evidence.js";
 
 const guard = {
   bind: async () => ({
@@ -23,10 +23,12 @@ async function withBroker<T>(
   prefix: string,
   call: (method: string, params: Record<string, unknown>) => Promise<unknown>,
   run: (path: string) => Promise<T>,
+  capabilities: BrokerCapabilities = BROKER_CAPABILITIES,
 ): Promise<T> {
   const root = await mkdtemp(join(tmpdir(), prefix));
   const path = join(root, "b.sock");
   const broker = await listenBroker(path, {
+    connected: () => ({ capabilities }),
     call: async (_principal, method, params) => await call(method, params),
     disconnect: async () => undefined,
   });
@@ -38,39 +40,70 @@ async function withBroker<T>(
   }
 }
 
-describe("MCP broker forwarding over the Contract B wire", () => {
-  it("opens a session, tracks it, and fills it into later commands", async () => {
+describe("MCP broker forwarding over the Unix socket wire", () => {
+  it("opens a REPL session, tracks it, forwards rpc calls, and closes cleanly", async () => {
     const seen: { method: string; params: Record<string, unknown> }[] = [];
     await withBroker(
-      "ts-forward-start-",
+      "ts-forward-open-",
       async (method, params) => {
         seen.push({ method, params });
-        if (method === "open")
+        if (method === "open") {
           return { sessionId: "session-one", observation: { session_id: "session-one" } };
-        return { result: { ok: true } };
+        }
+        if (method === "rpc") {
+          return {
+            rpcVersion: 1,
+            ok: true,
+            result: { url: "https://service.test" },
+            receipt: { method: params.method, durationMs: 1 },
+          };
+        }
+        if (method === "close") {
+          return { closed: true, result: { closed: true } };
+        }
+        return {};
       },
       async (path) => {
         const forwarder = new OperatorForwarder(path, guard);
         try {
-          expect(
-            await forwarder.invoke(
-              "operate_start",
-              { service_url: "https://service.test" },
-              "start",
-            ),
-          ).toEqual({
-            session_id: "session-one",
+          const opened = await forwarder.openReplSession("https://service.test", "open-1");
+          expect(opened).toEqual({
+            sessionId: "session-one",
+            observation: { session_id: "session-one" },
           });
           expect(forwarder.sessionCount()).toBe(1);
-          expect(await forwarder.invoke("operate_observe", {}, "observe")).toEqual({ ok: true });
-          expect(seen[0]).toMatchObject({ method: "open" });
-          expect(seen[1]).toMatchObject({
-            method: "command",
-            params: {
+          expect(forwarder.hasSession("session-one")).toBe(true);
+          expect(forwarder.defaultSessionId()).toBe("session-one");
+
+          const rpcRes = await forwarder.rpc(
+            {
               sessionId: "session-one",
-              name: "operate_observe",
-              args: { session_id: "session-one" },
+              method: "page.observe",
+              params: { mode: "ax" },
             },
+            "rpc-1",
+          );
+          expect(rpcRes.ok).toBe(true);
+          expect(rpcRes.result).toEqual({ url: "https://service.test" });
+
+          const closed = await forwarder.closeReplSession("session-one", "close-1");
+          expect(closed).toEqual({ closed: true });
+          expect(forwarder.sessionCount()).toBe(0);
+          expect(forwarder.hasSession("session-one")).toBe(false);
+
+          expect(seen.map((s) => s.method)).toEqual(["open", "rpc", "close"]);
+          expect(seen[0]?.params).toMatchObject({
+            serviceUrl: "https://service.test",
+            repl: true,
+          });
+          expect(seen[1]?.params).toMatchObject({
+            rpcVersion: 1,
+            sessionId: "session-one",
+            method: "page.observe",
+            params: { mode: "ax" },
+          });
+          expect(seen[2]?.params).toMatchObject({
+            sessionId: "session-one",
           });
         } finally {
           await forwarder.close();
@@ -79,7 +112,7 @@ describe("MCP broker forwarding over the Contract B wire", () => {
     );
   });
 
-  it("refuses an explicit session id this connection does not own", async () => {
+  it("refuses rpc for a session id this connection does not own without touching the wire", async () => {
     let calls = 0;
     await withBroker(
       "ts-forward-foreign-",
@@ -91,7 +124,10 @@ describe("MCP broker forwarding over the Contract B wire", () => {
         const forwarder = new OperatorForwarder(path, guard);
         try {
           await expect(
-            forwarder.invoke("operate_click", { session_id: "not-mine" }, "click"),
+            forwarder.rpc(
+              { sessionId: "not-mine", method: "page.observe", params: {} },
+              "rpc-foreign",
+            ),
           ).rejects.toMatchObject({ code: "stale_lease" });
           expect(calls).toBe(0);
         } finally {
@@ -101,36 +137,44 @@ describe("MCP broker forwarding over the Contract B wire", () => {
     );
   });
 
-  it("delivers a proven pre-dispatch failure as a retryable mutation error", async () => {
+  it("rejects rpc and assertRpcV1 with broker_upgrade_required against a broker lacking rpcV1", async () => {
     await withBroker(
-      "ts-forward-predispatch-",
-      async (method) =>
-        method === "open"
-          ? { sessionId: "session-one", observation: { session_id: "session-one" } }
-          : { preDispatchFailure: { error: "stale_ref", dispatch: "not_dispatched" } },
+      "ts-forward-legacy-",
+      async () => ({}),
       async (path) => {
         const forwarder = new OperatorForwarder(path, guard);
         try {
-          await forwarder.invoke("operate_start", { service_url: "https://service.test" }, "start");
-          await expect(forwarder.invoke("operate_click", {}, "click")).rejects.toBeInstanceOf(
-            ProvenPreDispatchMutationError,
-          );
+          await expect(forwarder.assertRpcV1()).rejects.toMatchObject({
+            code: "broker_upgrade_required",
+          });
+          await expect(
+            forwarder.rpc({ method: "vault.list", params: {} }, "rpc-old"),
+          ).rejects.toMatchObject({ code: "broker_upgrade_required" });
         } finally {
           await forwarder.close();
         }
       },
+      {},
     );
   });
 
-  it("rejects a malformed open reply", async () => {
+  it("rejects a malformed open reply and malformed rpc reply with ForwardedResultError", async () => {
     await withBroker(
-      "ts-forward-badstart-",
-      async () => ({ sessionId: "session-one", observation: { session_id: "other-session" } }),
+      "ts-forward-badreply-",
+      async (method) => {
+        if (method === "open") {
+          return { sessionId: "session-one", observation: { session_id: "other-session" } };
+        }
+        return { notAnRpcReply: true };
+      },
       async (path) => {
         const forwarder = new OperatorForwarder(path, guard);
         try {
           await expect(
-            forwarder.invoke("operate_start", { service_url: "https://service.test" }, "start"),
+            forwarder.openReplSession("https://service.test", "bad-open"),
+          ).rejects.toBeInstanceOf(ForwardedResultError);
+          await expect(
+            forwarder.rpc({ method: "vault.list", params: {} }, "bad-rpc"),
           ).rejects.toBeInstanceOf(ForwardedResultError);
         } finally {
           await forwarder.close();
@@ -142,21 +186,20 @@ describe("MCP broker forwarding over the Contract B wire", () => {
   it("keeps matching request ids on separate connections independent", async () => {
     await withBroker(
       "ts-forward-namespace-",
-      async (method, params) => ({
+      async () => ({
         sessionId: "session-one",
-        observation: { session_id: "session-one", service: method },
-        result: params,
+        observation: { session_id: "session-one" },
       }),
       async (path) => {
         const first = new OperatorForwarder(path, guard);
         const second = new OperatorForwarder(path, guard);
         try {
           const [a, b] = await Promise.all([
-            first.invoke("operate_start", { service_url: "https://service.test" }, "same-id"),
-            second.invoke("operate_start", { service_url: "https://service.test" }, "same-id"),
+            first.openReplSession("https://service.test", "same-id"),
+            second.openReplSession("https://service.test", "same-id"),
           ]);
-          expect(a).toMatchObject({ session_id: "session-one" });
-          expect(b).toMatchObject({ session_id: "session-one" });
+          expect(a.sessionId).toBe("session-one");
+          expect(b.sessionId).toBe("session-one");
         } finally {
           await first.close();
           await second.close();
@@ -165,30 +208,31 @@ describe("MCP broker forwarding over the Contract B wire", () => {
     );
   });
 
-  it("drops a finished session and refuses to reuse it afterwards", async () => {
-    let finished = false;
+  it("drops a handed-off session from local ownership", async () => {
     await withBroker(
-      "ts-forward-finish-",
+      "ts-forward-handoff-",
       async (method) => {
-        if (method === "open")
+        if (method === "open") {
           return { sessionId: "session-one", observation: { session_id: "session-one" } };
-        if (method === "close") {
-          finished = true;
-          return { closed: true, result: { closed: true } };
         }
-        if (finished)
-          throw new BrokerRefusal("stale_lease", "Session does not name an owned live session");
-        return { result: {} };
+        if (method === "handoff") {
+          return { sessionId: "session-one", resumeToken: "tok-123", handedOff: true };
+        }
+        return {};
       },
       async (path) => {
         const forwarder = new OperatorForwarder(path, guard);
         try {
-          await forwarder.invoke("operate_start", { service_url: "https://service.test" }, "start");
-          await forwarder.invoke("operate_finish", { session_id: "session-one" }, "finish");
+          await forwarder.openReplSession("https://service.test", "open-h");
+          expect(forwarder.hasSession("session-one")).toBe(true);
+          const handoff = await forwarder.handoffSession("session-one", "handoff-1");
+          expect(handoff).toEqual({
+            sessionId: "session-one",
+            resumeToken: "tok-123",
+            handedOff: true,
+          });
+          expect(forwarder.hasSession("session-one")).toBe(false);
           expect(forwarder.sessionCount()).toBe(0);
-          await expect(
-            forwarder.invoke("operate_observe", { session_id: "session-one" }, "observe"),
-          ).rejects.toBeInstanceOf(BrokerRefusal);
         } finally {
           await forwarder.close();
         }
@@ -204,6 +248,7 @@ describe("MCP broker forwarding over the Contract B wire", () => {
       entered = resolve;
     });
     const broker = await listenBroker(path, {
+      connected: () => ({ capabilities: BROKER_CAPABILITIES }),
       call: async () => {
         entered();
         return await new Promise<never>(() => undefined);
@@ -212,11 +257,7 @@ describe("MCP broker forwarding over the Contract B wire", () => {
     });
     const forwarder = new OperatorForwarder(path, guard);
     try {
-      const call = forwarder.invoke(
-        "operate_start",
-        { service_url: "https://service.test" },
-        "start",
-      );
+      const call = forwarder.openReplSession("https://service.test", "open-lost");
       const rejected = expect(call).rejects.toMatchObject({ code: "broker_lost" });
       await started;
       await broker.close();
@@ -225,163 +266,5 @@ describe("MCP broker forwarding over the Contract B wire", () => {
       await forwarder.close();
       await rm(root, { recursive: true, force: true });
     }
-  });
-
-  it("replays the google_session wall on a refused-start id instead of stale_lease", async () => {
-    const wall = {
-      wall: "google_session",
-      message:
-        "No live Google session in your Chrome profile, so the operator cannot act as you yet. " +
-        "Reconnect with `npx @trusty-squire/mcp connect --force-relogin=google` and retry " +
-        "— the task has NOT started and nothing was changed.",
-      resume: "connect" as const,
-    };
-    let calls = 0;
-    await withBroker(
-      "ts-forward-refused-start-",
-      async (method, params) => {
-        calls += 1;
-        if (method === "open")
-          return {
-            observation: {
-              session_id: "refused-one",
-              format: "browser-use-dom",
-              stage: "auth",
-              url: "",
-              needs_user: wall,
-            },
-          };
-        throw new BrokerRefusal("stale_lease", "Session does not name an owned live session");
-      },
-      async (path) => {
-        const forwarder = new OperatorForwarder(path, guard);
-        try {
-          const started = (await forwarder.invoke(
-            "operate_start",
-            { service_url: "https://service.test" },
-            "start",
-          )) as { session_id: string; needs_user: typeof wall };
-          expect(started).toMatchObject({
-            session_id: "refused-one",
-            needs_user: { wall: "google_session", resume: "connect" },
-          });
-          expect(forwarder.sessionCount()).toBe(0);
-          const observeCalls = calls;
-          await expect(
-            forwarder.invoke("operate_observe", { session_id: started.session_id }, "observe"),
-          ).resolves.toMatchObject({
-            session_id: "refused-one",
-            needs_user: { wall: "google_session", resume: "connect", message: wall.message },
-          });
-          expect(calls).toBe(observeCalls);
-          const finished = await forwarder.invoke(
-            "operate_finish",
-            { session_id: started.session_id },
-            "finish",
-          );
-          expect(finished).toMatchObject({
-            session_id: "refused-one",
-            closed: true,
-            mutation: "not_dispatched",
-            cleanup: "closed",
-            execution: "completed",
-          });
-          await expect(
-            forwarder.invoke("operate_observe", { session_id: started.session_id }, "observe"),
-          ).rejects.toMatchObject({ code: "stale_lease" });
-        } finally {
-          await forwarder.close();
-        }
-      },
-    );
-  });
-
-  it("replays and finishes a refused drive-open without dispatching commands", async () => {
-    const observation = {
-      session_id: "drive-refused",
-      needs_user: { wall: "google_session", message: "Connect first", resume: "connect" },
-    };
-    const seen: string[] = [];
-    await withBroker(
-      "ts-drive-wall-",
-      async (method) => {
-        seen.push(method);
-        if (method === "open") return { observation };
-        throw new BrokerRefusal("stale_lease", "Session does not name an owned live session");
-      },
-      async (path) => {
-        const forwarder = new OperatorForwarder(path, guard);
-        try {
-          await expect(
-            forwarder.invoke(
-              "operate_drive",
-              { url: "https://signup.test", goal: "sign up" },
-              "drive-wall",
-            ),
-          ).resolves.toMatchObject({
-            status: "needs_value",
-            field: "google_session",
-            observation,
-            steps: 0,
-          });
-          expect(forwarder.sessionCount()).toBe(0);
-          await expect(
-            forwarder.invoke("operate_observe", { session_id: "drive-refused" }, "wall-observe"),
-          ).resolves.toEqual(observation);
-          await expect(
-            forwarder.invoke("operate_finish", { session_id: "drive-refused" }, "wall-finish"),
-          ).resolves.toMatchObject({ closed: true, mutation: "not_dispatched", cleanup: "closed" });
-          expect(seen).toEqual(["open"]);
-          await expect(
-            forwarder.invoke("operate_observe", { session_id: "drive-refused" }, "after-finish"),
-          ).rejects.toMatchObject({ code: "stale_lease" });
-          expect(seen).toEqual(["open"]);
-        } finally {
-          await forwarder.close();
-        }
-      },
-    );
-  });
-
-  it("opens then commands when operate_drive is given a url instead of a session", async () => {
-    const seen: { method: string; params: Record<string, unknown> }[] = [];
-    await withBroker(
-      "ts-forward-drive-",
-      async (method, params) => {
-        seen.push({ method, params });
-        if (method === "open")
-          return { sessionId: "session-drive", observation: { session_id: "session-drive" } };
-        return { result: { status: "budget", session_id: "session-drive" } };
-      },
-      async (path) => {
-        const forwarder = new OperatorForwarder(path, guard);
-        try {
-          expect(
-            await forwarder.invoke(
-              "operate_drive",
-              { url: "https://signup.test/", goal: "create an account" },
-              "drive",
-            ),
-          ).toEqual({ status: "budget", session_id: "session-drive" });
-          expect(seen[0]).toMatchObject({
-            method: "open",
-            params: {
-              serviceUrl: "https://signup.test/",
-              initialObservation: "drive",
-            },
-          });
-          expect(seen[1]).toMatchObject({
-            method: "command",
-            params: {
-              sessionId: "session-drive",
-              name: "operate_drive",
-              args: { session_id: "session-drive", goal: "create an account" },
-            },
-          });
-        } finally {
-          await forwarder.close();
-        }
-      },
-    );
   });
 });

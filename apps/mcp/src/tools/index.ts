@@ -17,16 +17,10 @@ import { useCredentialTool } from "./use-credential.js";
 import { grantAppAccessTool } from "./grant-app-access.js";
 import { revokeAppAccessTool, listAppAccessTool } from "./revoke-app-access.js";
 import { auditLogTool } from "./audit-log.js";
-import { OPERATE_TOOLS } from "./provision-drive-schema.js";
 import { listPaymentCardsTool } from "./list-payment-cards.js";
-import { injectCardTool } from "./inject-card-schema.js";
 import { deleteCredentialTool, editCredentialTool } from "./credential-mutations.js";
 import { editPaymentCardTool } from "./card-mutations.js";
 import { fetchCredentialTool } from "./fetch-credential.js";
-import { operateFetchTextTool } from "./operate-fetch-text.js";
-import { operateCeremonyWindowTool } from "./operate-ceremony-window.js";
-import { operateDialogTool } from "./operate-dialog.js";
-import { operateShareTool } from "./operate-share.js";
 import { replTool } from "./repl.js";
 
 export interface Tool<TArgs extends Record<string, unknown> = Record<string, unknown>> {
@@ -50,20 +44,6 @@ export interface Tool<TArgs extends Record<string, unknown> = Record<string, unk
 export interface ToolContext {
   notifyUser?: (message: string, data?: Record<string, unknown>) => Promise<void>;
   signal?: AbortSignal;
-  /** Broker-only startup hint: a direct drive owns its first perception. */
-  initialObservation?: "drive";
-  /** Broker-only startup hint: validated named durable profile slug (`personal`, `work`, ...). */
-  profile?: string;
-  /** Broker-only startup hint: open an isolated disposable ephemeral BrowserContext. */
-  ephemeral?: boolean;
-  /** Broker-only startup hint: optional idle TTL in ms for disposable ephemeral sessions. */
-  ephemeralIdleTtlMs?: number;
-  /** Broker-only lifecycle hook: invoked when an idle ephemeral session is reaped. */
-  onEphemeralReaped?: () => void | Promise<void>;
-  /** Broker-only startup hint: launch background Chrome without stealing OS focus. */
-  background?: boolean;
-  /** Broker-only: see CommandRequest.deliverCredentials. */
-  deliverCredentials?: boolean;
 }
 
 // Re-exported for convenience; defined in its own module to avoid a
@@ -89,10 +69,8 @@ function diagnosticsProfileEnabled(env: NodeJS.ProcessEnv): boolean {
   return value === "1" || value === "true" || value === "yes";
 }
 
-// Build the agent-facing tool registry. The legacy async `provision` surface is
-// no longer exposed: host agents drive signup through the interactive operator
-// loop. Maintainer-only DOM diagnostics are opt-in so their large, specialist
-// schemas do not occupy the default agent context.
+// Build the agent-facing tool registry: lean v2.0 surface (`repl` + vault/
+// credential tools, plus opt-in maintainer diagnostics).
 export function buildToolRegistry(env: NodeJS.ProcessEnv = process.env): Tool[] {
   return [
     listCredentialsTool,
@@ -114,12 +92,7 @@ export function buildToolRegistry(env: NodeJS.ProcessEnv = process.env): Tool[] 
     listPaymentCardsTool,
     // Saved-card edit: same passkey ceremony, browser-side decrypt/re-encrypt.
     editPaymentCardTool,
-    injectCardTool,
-    // Interactive host-driven provisioning through discoverable flat verbs,
-    // plus the unchanged recipe save/run tools.
-    ...OPERATE_TOOLS,
-    operateShareTool,
-    operateDialogTool,
+    // Unprivileged browser & vault REPL over Squirewright + versioned broker RPC.
     replTool,
   ] as Tool[];
 }
@@ -127,17 +100,6 @@ export function buildToolRegistry(env: NodeJS.ProcessEnv = process.env): Tool[] 
 // The stable default surface used by direct integrations and registry tests.
 // buildServer() resolves the environment-aware registry once at startup.
 export const TOOLS: Tool[] = buildToolRegistry({});
-
-// The broker accepts two commands the agent-facing registry does not carry:
-// the connect preflight's cookie-jar read and the ceremony's window geometry
-// control. Neither is available through the host agent's MCP server.
-export function buildBrokerToolRegistry(env: NodeJS.ProcessEnv = process.env): Tool[] {
-  return [
-    ...buildToolRegistry(env),
-    operateFetchTextTool as Tool,
-    operateCeremonyWindowTool as Tool,
-  ];
-}
 
 export function findTool(name: string, tools: readonly Tool[] = TOOLS): Tool | null {
   return tools.find((t) => t.name === name) ?? null;
@@ -163,6 +125,5 @@ export {
   getExtractFailureTool,
   listPaymentCardsTool,
   editPaymentCardTool,
-  injectCardTool,
   replTool,
 };

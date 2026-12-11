@@ -26,18 +26,13 @@ import { createServer, request as httpRequest, type RequestListener, type Server
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium as patchrightChromium, type Browser as PatchrightBrowser } from "patchright";
-import type { BrowserContext as PlaywrightBrowserContext, Page as PlaywrightPage } from "playwright";
 import sharp from "sharp";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
-import { z, type Tool } from "../../../tools/index.js";
-import { BrowserController } from "../../browser.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
 import {
   attemptTier1LocalCaptcha,
-  createOpaqueBrowserDriver,
   resolveSquirewrightChromeBinary,
   SquirewrightDriver,
   writeProfilePreferredLanguages,
@@ -52,7 +47,6 @@ import {
   profileOperationIsLocked,
   resolveNamedProfileDir,
 } from "../../profile.js";
-import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
 
 const CHROME_BINARY = resolveSquirewrightChromeBinary();
 const PARENT_HOST = "parent.squire.test";
@@ -85,32 +79,17 @@ async function startServer(handler: RequestListener): Promise<LocalServer> {
 }
 
 interface DriverHarness {
-  readonly kind: "patchright" | "squirewright";
+  readonly kind: "squirewright";
   readonly driver: ReplDriverBackend;
-  readonly controller?: BrowserController;
-  readonly squirewright?: SquirewrightDriver;
+  readonly squirewright: SquirewrightDriver;
   close(): Promise<void>;
 }
 
 describe.runIf(CHROME_BINARY !== null)(
-  "Milestone 3: Squirewright raw-CDP driver & Patchright head-to-head parity",
+  "Milestone 3: Squirewright raw-CDP driver lifecycle, stealth, and custody proofs",
   { timeout: 60_000 },
   () => {
-    let sharedPatchright: PatchrightBrowser | null = null;
     const cleanups: Array<() => Promise<void>> = [];
-
-    beforeAll(async () => {
-      if (CHROME_BINARY === null) return;
-      sharedPatchright = await patchrightChromium.launch({
-        headless: true,
-        executablePath: CHROME_BINARY,
-        args: [
-          "--no-sandbox",
-          "--site-per-process",
-          `--host-resolver-rules=MAP ${PARENT_HOST} 127.0.0.1,MAP ${CHILD_HOST} 127.0.0.1`,
-        ],
-      });
-    });
 
     afterEach(async () => {
       while (cleanups.length > 0) {
@@ -118,63 +97,13 @@ describe.runIf(CHROME_BINARY !== null)(
       }
     });
 
-    afterAll(async () => {
-      await sharedPatchright?.close().catch(() => undefined);
-    });
-
     async function createHarness(
-      kind: "patchright" | "squirewright",
+      _kind: "squirewright",
       opts: { actionTimeoutMs?: number; navigationTimeoutMs?: number; humanize?: boolean } = {},
     ): Promise<DriverHarness> {
       const actionTimeoutMs = opts.actionTimeoutMs ?? 4_000;
       const navigationTimeoutMs = opts.navigationTimeoutMs ?? 8_000;
       const humanize = opts.humanize ?? false;
-
-      if (kind === "patchright") {
-        const ctx = await sharedPatchright!.newContext({
-          viewport: { width: 1024, height: 768 },
-          acceptDownloads: true,
-        });
-        const page = await ctx.newPage();
-        page.setDefaultTimeout(actionTimeoutMs);
-        page.setDefaultNavigationTimeout(navigationTimeoutMs);
-
-        // Bound `page.goto` timeout in the parity harness so stalled-route
-        // deadline tests reject deterministically at `navigationTimeoutMs`.
-        const rawGoto = page.goto.bind(page);
-        page.goto = ((url: string, gotoOpts?: Parameters<typeof rawGoto>[1]) =>
-          rawGoto(url, {
-            ...gotoOpts,
-            timeout: Math.min(gotoOpts?.timeout ?? navigationTimeoutMs, navigationTimeoutMs),
-          })) as typeof page.goto;
-
-        const controller = new BrowserController({ humanize });
-        (controller as unknown as { processOwner: { context: unknown } }).processOwner.context =
-          ctx as unknown as PlaywrightBrowserContext;
-        controller.page = page as unknown as PlaywrightPage;
-        controller.primaryPage = page as unknown as PlaywrightPage;
-        const pageDriver = (
-          controller as unknown as {
-            pageDriver: {
-              ownedPages: { register(p: PlaywrightPage): void };
-              trackMainDocument(p: PlaywrightPage): void;
-            };
-          }
-        ).pageDriver;
-        pageDriver.ownedPages.register(page as unknown as PlaywrightPage);
-        pageDriver.trackMainDocument(page as unknown as PlaywrightPage);
-        const adapter = createOpaqueBrowserDriver(controller);
-        const harness: DriverHarness = {
-          kind: "patchright",
-          driver: adapter,
-          controller,
-          close: async () => {
-            await ctx.close().catch(() => undefined);
-          },
-        };
-        cleanups.push(() => harness.close());
-        return harness;
-      }
 
       const sw = await SquirewrightDriver.launch({
         executablePath: CHROME_BINARY!,
@@ -201,11 +130,11 @@ describe.runIf(CHROME_BINARY !== null)(
     }
 
     // ─────────────────────────────────────────────────────────────────────────
-    // Part A: Flake-free head-to-head benign fixture parity
+    // Part A: Flake-free benign fixture lifecycle & safety suite
     // ─────────────────────────────────────────────────────────────────────────
 
-    describe.each(["patchright", "squirewright"] as const)(
-      "Head-to-head benign fixture parity [%s]",
+    describe.each(["squirewright"] as const)(
+      "Benign fixture lifecycle & safety suite [%s]",
       (backendKind) => {
         it("1. mid-fill frame replacement aborts with zero delivery to replacement frame", async () => {
           const origPosts: string[] = [];
@@ -1523,8 +1452,6 @@ describe.runIf(CHROME_BINARY !== null)(
       const sockPath = join(dir, "broker.sock");
 
       const sentMethods: string[] = [];
-      let legacyCommandExecuted = 0;
-      const createdInternalIds: string[] = [];
 
       const syntheticCaptchaClassify = (url: string) =>
         url.includes("/hard-wall")
@@ -1562,96 +1489,23 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       expect(broker.driverBackend).toBe("squirewright");
 
-      // Register a lightweight legacy operate_start + operate_observe + operate_finish tool
-      // to prove legacy `operate_*` sessions are NOT intercepted when `driverBackend: "squirewright"`.
-      const legacyCtx = await sharedPatchright!.newContext({ viewport: { width: 800, height: 600 } });
-      cleanups.push(async () => legacyCtx.close().catch(() => undefined));
-      const legacyPage = await legacyCtx.newPage();
-      const legacyCtrl = new BrowserController({ humanize: false });
-      (legacyCtrl as unknown as { processOwner: { context: unknown } }).processOwner.context =
-        legacyCtx as unknown as PlaywrightBrowserContext;
-      legacyCtrl.page = legacyPage as unknown as PlaywrightPage;
-      legacyCtrl.primaryPage = legacyPage as unknown as PlaywrightPage;
-
-      const legacyTools: Tool[] = [
-        {
-          name: "operate_start",
-          description: "Legacy start",
-          inputSchema: z.object({ service_url: z.string() }).passthrough(),
-          handler: async (args: Record<string, unknown>) => {
-            const started = await startHarnessProvisionSession(
-              { browser: legacyCtrl, serviceUrl: String(args.service_url), initialObservation: "drive" },
-              { observeSession: async () => ({}) as never, compactV2StartMetadata: () => ({}) },
-            );
-            createdInternalIds.push(started.session_id);
-            return started;
-          },
-        } as unknown as Tool,
-        {
-          name: "operate_observe",
-          description: "Legacy observe",
-          inputSchema: z.object({ session_id: z.string() }).passthrough(),
-          handler: async () => {
-            legacyCommandExecuted += 1;
-            return { legacy: true, executed: legacyCommandExecuted };
-          },
-        } as unknown as Tool,
-        {
-          name: "operate_finish",
-          description: "Legacy finish",
-          inputSchema: z.object({ session_id: z.string() }).passthrough(),
-          handler: async (args: Record<string, unknown>) => {
-            await finishProvisionSession(String(args.session_id)).catch(() => undefined);
-            return { closed: true };
-          },
-        } as unknown as Tool,
-      ];
-      Object.defineProperty(broker, "tools", { value: legacyTools });
-
       const listener = await listenBroker(sockPath, broker);
       cleanups.push(async () => {
         await listener.close();
         await broker.shutdown();
-        for (const id of createdInternalIds) {
-          await finishProvisionSession(id).catch(() => undefined);
-        }
       });
 
       const client = await BrokerClient.connect(sockPath);
       cleanups.push(async () => client.close());
 
-      // 1. Legacy open (no `repl: true`) MUST stay on legacy path & execute legacy operate_* commands!
-      const legacyOpened = (await client.call("open", { serviceUrl: srv.origin })) as {
-        sessionId?: string;
-      };
-      expect(legacyOpened.sessionId).toBeTruthy();
-      const legacyCmd = (await client.call("command", {
-        sessionId: legacyOpened.sessionId!,
-        name: "operate_observe",
-        args: { session_id: legacyOpened.sessionId! },
-      })) as { result: { legacy: boolean; executed: number } };
-      expect(legacyCmd.result).toEqual({ legacy: true, executed: 1 });
-      await client.call("close", {
-        sessionId: legacyOpened.sessionId!,
-        args: { session_id: legacyOpened.sessionId! },
-      });
-
-      // 2. Explicit REPL open (`repl: true`) selects Squirewright, refuses legacy commands,
-      //    prunes CSS-hidden buttons in AX mode, and flags offscreen buttons `inViewport: false`!
+      // 1. Open selects Squirewright, prunes CSS-hidden buttons in AX mode,
+      //    and flags offscreen buttons `inViewport: false`!
       const replOpened = (await client.call("open", {
         serviceUrl: srv.origin,
         repl: true,
       })) as { sessionId?: string; observation?: { driver?: string } };
       expect(replOpened.sessionId).toBeTruthy();
       expect(replOpened.observation?.driver).toBe("squirewright");
-
-      await expect(
-        client.call("command", {
-          sessionId: replOpened.sessionId!,
-          name: "operate_observe",
-          args: { session_id: replOpened.sessionId! },
-        }),
-      ).rejects.toMatchObject({ code: "unsupported_legacy_command" });
 
       sentMethods.length = 0;
       const axRes = (await client.call("rpc", {
@@ -2206,55 +2060,6 @@ describe.runIf(CHROME_BINARY !== null)(
         profilesRootDir: profilesRoot,
         defaultProfileDir,
       });
-      // Wire lightweight legacy operate_start/operate_finish so we can verify cross-driver
-      // profile custody mutual exclusion on the exact same durable profile directory!
-      const custodyLegacyCtx = await sharedPatchright!.newContext({
-        viewport: { width: 800, height: 600 },
-      });
-      cleanups.push(async () => custodyLegacyCtx.close().catch(() => undefined));
-      const custodyLegacyPage = await custodyLegacyCtx.newPage();
-      const custodyLegacyCtrl = new BrowserController({ humanize: false });
-      (custodyLegacyCtrl as unknown as { processOwner: { context: unknown } }).processOwner.context =
-        custodyLegacyCtx as unknown as PlaywrightBrowserContext;
-      custodyLegacyCtrl.page = custodyLegacyPage as unknown as PlaywrightPage;
-      custodyLegacyCtrl.primaryPage = custodyLegacyPage as unknown as PlaywrightPage;
-      let activeLegacyCtrl: BrowserController = custodyLegacyCtrl;
-      const custodyInternalIds: string[] = [];
-      Object.defineProperty(proxyBroker, "tools", {
-        value: [
-          {
-            name: "operate_start",
-            description: "Legacy start",
-            inputSchema: z.object({ service_url: z.string() }).passthrough(),
-            handler: async (args: Record<string, unknown>) => {
-              const started = await startHarnessProvisionSession(
-                {
-                  browser: activeLegacyCtrl,
-                  serviceUrl: String(args.service_url),
-                  initialObservation: "drive",
-                },
-                { observeSession: async () => ({}) as never, compactV2StartMetadata: () => ({}) },
-              );
-              custodyInternalIds.push(started.session_id);
-              return started;
-            },
-          } as unknown as Tool,
-          {
-            name: "operate_finish",
-            description: "Legacy finish",
-            inputSchema: z.object({ session_id: z.string() }).passthrough(),
-            handler: async (args: Record<string, unknown>) => {
-              await finishProvisionSession(String(args.session_id)).catch(() => undefined);
-              return { closed: true };
-            },
-          } as unknown as Tool,
-        ],
-      });
-      cleanups.push(async () => {
-        for (const id of custodyInternalIds) {
-          await finishProvisionSession(id).catch(() => undefined);
-        }
-      });
       const proxyListener = await listenBroker(proxySock, proxyBroker);
       cleanups.push(async () => {
         await proxyListener.close();
@@ -2465,14 +2270,6 @@ describe.runIf(CHROME_BINARY !== null)(
         }),
       ).rejects.toMatchObject({ code: "incompatible_runtime" });
 
-      // Cross-driver profile custody: while Squirewright holds `defaultProfileDir`,
-      // a legacy `operate_start` open on the same profile is refused (`incompatible_runtime`).
-      await expect(
-        proxyClient.call("open", {
-          serviceUrl: targetSrv.origin,
-        }),
-      ).rejects.toMatchObject({ code: "incompatible_runtime" });
-
       // Cookie set in session A is immediately visible in session B (same profile cell)
       // and persists on disk across full Chrome shutdown!
       await proxyClient.call("rpc", {
@@ -2536,23 +2333,6 @@ describe.runIf(CHROME_BINARY !== null)(
         args: { session_id: def1.sessionId! },
       });
 
-      // Cross-driver profile custody in reverse: while a legacy `operate_start` holds
-      // `defaultProfileDir`, a Squirewright REPL open on the same profile is refused!
-      const legacyHold = (await proxyClient.call("open", {
-        serviceUrl: targetSrv.origin,
-      })) as { sessionId?: string };
-      expect(legacyHold.sessionId).toBeTruthy();
-      await expect(
-        proxyClient.call("open", {
-          serviceUrl: targetSrv.origin,
-          repl: true,
-        }),
-      ).rejects.toMatchObject({ code: "incompatible_runtime" });
-      await proxyClient.call("close", {
-        sessionId: legacyHold.sessionId!,
-        args: { session_id: legacyHold.sessionId! },
-      });
-
       // Reopen default durable profile after full Chrome shutdown -> login cookie persists!
       const def3 = (await proxyClient.call("open", {
         serviceUrl: targetSrv.origin,
@@ -2612,54 +2392,12 @@ describe.runIf(CHROME_BINARY !== null)(
         });
       });
 
-      // 1c. Concurrent Legacy + Squirewright on the SAME profile:
-      //     - Account binding is checked BEFORE Chrome is touched (`wrong_account` refusal).
-      //     - Joining with the bound account attaches ONLY to Squirewright's new tab, preserving
-      //       Legacy's file-chooser behavior untouched throughout the join.
-      //     - A failed joined open closes its created tab cleanly (zero orphan tabs).
-      const legacyJoinCtrl = new BrowserController({ cdpEndpoint: wsUrl, humanize: false });
-      await legacyJoinCtrl.start();
-      cleanups.push(async () => {
-        await legacyJoinCtrl.close().catch(() => undefined);
-      });
-      await legacyJoinCtrl.page!.goto(`${targetSrv.origin}/legacy-tab`, { waitUntil: "load" });
-      await legacyJoinCtrl.page!.evaluate(() => {
-        document.cookie = "legacy_shared=from_legacy; path=/; max-age=3600";
-      });
-      expect(legacyJoinCtrl.cdpEndpoint).toBe(wsUrl);
-
+      // Unsupported binding version on a durable profile MUST be refused with `account_mismatch`!
       const acctAlpha = {
         accountId: "acct-alpha",
         agentSessionToken: "tok-alpha",
         apiBaseUrl: "https://registry.invalid",
       };
-      const acctBeta = {
-        accountId: "acct-beta",
-        agentSessionToken: "tok-beta",
-        apiBaseUrl: "https://registry.invalid",
-      };
-
-      activeLegacyCtrl = legacyJoinCtrl;
-      const legacyJoinOpen = (await proxyClient.call("open", {
-        serviceUrl: `${targetSrv.origin}/legacy-tab`,
-        profile: "legacy-join",
-        account: acctAlpha,
-      })) as { sessionId?: string };
-      expect(legacyJoinOpen.sessionId).toBeTruthy();
-
-      const pageCountBeforeWrongAccount = legacyJoinCtrl.page!.context().pages().length;
-      // Different account MUST be refused with `account_mismatch` BEFORE touching Chrome!
-      await expect(
-        proxyClient.call("open", {
-          serviceUrl: `${targetSrv.origin}/sw-wrong-acct`,
-          profile: "legacy-join",
-          account: acctBeta,
-          repl: true,
-        }),
-      ).rejects.toMatchObject({ code: "account_mismatch" });
-      expect(legacyJoinCtrl.page!.context().pages().length).toBe(pageCountBeforeWrongAccount);
-
-      // Unsupported binding version on a durable profile MUST also be refused with `account_mismatch`!
       const badVerDir = resolveNamedProfileDir("bad-ver-profile", { profilesRootDir: profilesRoot });
       mkdirSync(badVerDir, { recursive: true });
       writeFileSync(
@@ -2676,121 +2414,16 @@ describe.runIf(CHROME_BINARY !== null)(
         }),
       ).rejects.toMatchObject({ code: "account_mismatch" });
 
-      // A failed joined open (refused navigation) MUST clean up its created tab with 0 orphans!
-      await expect(
-        proxyClient.call("open", {
-          serviceUrl: "http://127.0.0.1:1/refused-joined-open",
-          profile: "legacy-join",
-          account: acctAlpha,
-          repl: true,
-        }),
-      ).rejects.toThrow();
-      for (
-        let i = 0;
-        i < 20 && legacyJoinCtrl.page!.context().pages().length !== pageCountBeforeWrongAccount;
-        i++
-      ) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(legacyJoinCtrl.page!.context().pages().length).toBe(pageCountBeforeWrongAccount);
-      expect(await legacyJoinCtrl.page!.evaluate(() => location.pathname)).toBe("/legacy-tab");
-
-      // Valid bound account joins cleanly on its own isolated tab!
-      const swJoinedOpen = (await proxyClient.call("open", {
-        serviceUrl: `${targetSrv.origin}/sw-joined`,
-        profile: "legacy-join",
-        account: acctAlpha,
-        repl: true,
-      })) as { sessionId?: string; observation?: { broker?: { targetId?: string } } };
-      expect(swJoinedOpen.sessionId).toBeTruthy();
-      expect(swJoinedOpen.observation?.broker?.targetId).toBe("squirewright-remote-cdp");
-
-      // Legacy tab retains its own file-chooser behavior untouched throughout the join!
-      const [legacyChooser] = await Promise.all([
-        legacyJoinCtrl.page!.waitForEvent("filechooser", { timeout: 4_000 }),
-        legacyJoinCtrl.page!.click("#legacy-file"),
-      ]);
-      expect(legacyChooser).toBeTruthy();
-
-      // Squirewright sees ONLY its own newly opened tab (Legacy's tab stays isolated),
-      // yet immediately shares Legacy's live Chrome profile cookies!
-      const swJoinedPages = (await proxyClient.call("rpc", {
-        rpcVersion: 1,
-        sessionId: swJoinedOpen.sessionId!,
-        method: "browser.pages",
-        params: {},
-      })) as { ok: boolean; result: Array<{ pageId: string; url: string }> };
-      expect(swJoinedPages.ok).toBe(true);
-      expect(swJoinedPages.result).toHaveLength(1);
-      expect(swJoinedPages.result[0]!.url).toContain("/sw-joined");
-
-      const swJoinedCookie = (await proxyClient.call("rpc", {
-        rpcVersion: 1,
-        sessionId: swJoinedOpen.sessionId!,
-        method: "page.evaluate",
-        params: { expression: "document.cookie" },
-      })) as { ok: boolean; result: string };
-      expect(swJoinedCookie.ok).toBe(true);
-      expect(swJoinedCookie.result).toContain("legacy_shared=from_legacy");
-
-      // Popups opened from a joined session's `browser.newContext` MUST enroll in the
-      // joined session and close cleanly when the joined session closes!
-      const ctxOpenRes = (await proxyClient.call("rpc", {
-        rpcVersion: 1,
-        sessionId: swJoinedOpen.sessionId!,
-        method: "browser.newContext",
-        params: { url: `${targetSrv.origin}/ctx-popup-opener` },
-      })) as { ok: boolean; result: { pageId: string; contextId: string } };
-      expect(ctxOpenRes.ok).toBe(true);
-      await proxyClient.call("rpc", {
-        rpcVersion: 1,
-        sessionId: swJoinedOpen.sessionId!,
-        method: "page.click",
-        params: {
-          pageId: ctxOpenRes.result.pageId,
-          contextId: ctxOpenRes.result.contextId,
-          target: { kind: "selector", selector: "#open-ctx-popup" },
-        },
-      });
-      let ctxPopupFound = false;
-      for (let i = 0; i < 30; i++) {
-        const listed = (await proxyClient.call("rpc", {
-          rpcVersion: 1,
-          sessionId: swJoinedOpen.sessionId!,
-          method: "browser.pages",
-          params: {},
-        })) as { ok: boolean; result: Array<{ pageId: string; url: string }> };
-        if (listed.result.some((p) => p.url.includes("/ctx-popup-child"))) {
-          ctxPopupFound = true;
-          break;
-        }
-        await new Promise((r) => setTimeout(r, 50));
-      }
-      expect(ctxPopupFound).toBe(true);
-
-      // Closing Squirewright closes ONLY its own tabs (including newContext + its popup)
-      // and WebSocket; Legacy Chrome + tab stay live!
-      await proxyClient.call("close", {
-        sessionId: swJoinedOpen.sessionId!,
-        args: { session_id: swJoinedOpen.sessionId! },
-      });
-      for (
-        let i = 0;
-        i < 20 && legacyJoinCtrl.page!.context().pages().length !== pageCountBeforeWrongAccount;
-        i++
-      ) {
-        await new Promise((r) => setTimeout(r, 25));
-      }
-      expect(legacyJoinCtrl.isConnected()).toBe(true);
-      expect(legacyJoinCtrl.page!.url()).toContain("/legacy-tab");
-      expect(legacyJoinCtrl.page!.context().pages().length).toBe(pageCountBeforeWrongAccount);
-
       // 1d. Joined WebSocket download tracking preserves host's preconfigured download dir,
       //     ignores downloads from unrelated tabs, and never reports a nonexistent `filePath`!
       const hostDownloadDir = mkdtempSync(join(tmpdir(), "ts-m3-host-dl-"));
       cleanups.push(async () => rmSync(hostDownloadDir, { recursive: true, force: true }));
-      const hostCdp = await legacyJoinCtrl.page!.context().browser()!.newBrowserCDPSession();
-      await hostCdp.send("Browser.setDownloadBehavior", {
+      const hostDriver = await SquirewrightDriver.connect({
+        cdpEndpoint: wsUrl,
+        humanize: false,
+      });
+      cleanups.push(async () => hostDriver.close().catch(() => undefined));
+      await hostDriver.client.send("Browser.setDownloadBehavior", {
         behavior: "allow",
         downloadPath: hostDownloadDir,
         eventsEnabled: true,
@@ -2803,10 +2436,15 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       cleanups.push(async () => remoteDlDriver.close().catch(() => undefined));
 
-      // Trigger a download on the UNRELATED legacy tab -> Squirewright MUST NOT record it,
+      // Trigger a download on the UNRELATED host tab -> Squirewright MUST NOT record it,
       // and the file MUST still land in `hostDownloadDir`!
-      await legacyJoinCtrl.page!.goto(`${targetSrv.origin}/remote-dl-page`, { waitUntil: "load" });
-      await legacyJoinCtrl.page!.click("#unrelated-dl");
+      const hostPage = await hostDriver.currentPage();
+      await hostDriver.navigate(`${targetSrv.origin}/remote-dl-page`, hostPage.handle);
+      const hostPageAfterNav = await hostDriver.currentPage();
+      await hostDriver.click(
+        { kind: "selector", selector: "#unrelated-dl", method: "click" },
+        hostPageAfterNav.handle,
+      );
       for (let i = 0; i < 40 && !existsSync(join(hostDownloadDir, "unrelated-report.txt")); i++) {
         await new Promise((r) => setTimeout(r, 50));
       }
@@ -2835,13 +2473,7 @@ describe.runIf(CHROME_BINARY !== null)(
       }
       expect(existsSync(join(hostDownloadDir, "remote-report.txt"))).toBe(true);
       await remoteDlDriver.close();
-      await hostCdp.detach().catch(() => undefined);
-
-      await proxyClient.call("close", {
-        sessionId: legacyJoinOpen.sessionId!,
-        args: { session_id: legacyJoinOpen.sessionId! },
-      });
-      activeLegacyCtrl = custodyLegacyCtrl;
+      await hostDriver.close();
 
       const remoteSock = join(dir, "remote-broker.sock");
       const remoteBroker = new OperatorBroker({

@@ -99,10 +99,10 @@ No. It can continue through real website flows that defeat general browser opera
 
 ## MCP tool groups
 
-- Browser operation: \`operate_start\`, \`operate_observe\`, and \`operate_act\` (including \`operate_act { kind: "extract" }\`).
-- Replayable website work: \`operate_recipe_save\` and \`operate_recipe_run\`.
-- Credential use: \`list_credentials\` and \`use_credential\`.
-- Backend access: \`grant_app_access\` and \`revoke_app_access\`.
+- Browser and vault runtime: \`repl\` (async JS \`browser\`, \`page\`, and \`vault\` primitives inside an unprivileged worker).
+- Credential lifecycle and proxy use: \`list_credentials\`, \`store_credential\`, \`edit_credential\`, \`delete_credential\`, \`use_credential\`, and \`fetch_credential\`.
+- Payment cards: \`list_payment_cards\` and \`edit_payment_card\`.
+- Backend access: \`grant_app_access\`, \`list_app_access\`, and \`revoke_app_access\`.
 - Accountability: \`audit_log\`.
 
 ## Active registry-backed services

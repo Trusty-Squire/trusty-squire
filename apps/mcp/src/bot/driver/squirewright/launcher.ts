@@ -38,6 +38,18 @@ import {
 } from "../../browser-process-runtime.js";
 import { OPERATOR_BROWSER_MARKER_ENV } from "../../browser-launch-marker.js";
 import { brokerBrowserCustody } from "../../broker/custody.js";
+import { hostDisplayAcceptsConnections } from "../../display-env.js";
+import {
+  trackOwnerBrowserLaunch,
+  untrackOwnerBrowserLaunch,
+} from "../../owner-process-reaper.js";
+import {
+  createXvfbDisplayRig,
+  remoteLoginEnvironment,
+  startRemoteLoginDisplay,
+  teardownRemoteLoginRig,
+  type RemoteLoginRig,
+} from "../../remote-login-display.js";
 import {
   acquireProfileOperationGuard,
   currentProfileHolderPid,
@@ -537,7 +549,32 @@ export async function launchSquirewrightChrome(
     effectiveGeo = await prober(proxy, options.signal).catch(() => null);
   }
 
-  const geoEnv = buildEgressGeoEnvironment(effectiveGeo, options.env ?? process.env);
+  const background = options.background ?? options.headless ?? true;
+  const headless = options.headless ?? background;
+  const baseEnv = options.env ?? process.env;
+  let ownedDisplayRig: RemoteLoginRig | null = null;
+  let effectiveBaseEnv = baseEnv;
+  if (
+    !headless &&
+    process.platform === "linux" &&
+    !(await hostDisplayAcceptsConnections(process.platform, baseEnv))
+  ) {
+    ownedDisplayRig = createXvfbDisplayRig(options.windowSize ?? DEFAULT_WINDOW_SIZE);
+    try {
+      await startRemoteLoginDisplay(ownedDisplayRig);
+      const displayEnv = remoteLoginEnvironment(ownedDisplayRig, baseEnv);
+      effectiveBaseEnv =
+        !displayEnv.DBUS_SESSION_BUS_ADDRESS
+          ? { ...displayEnv, DBUS_SESSION_BUS_ADDRESS: "/dev/null" }
+          : displayEnv;
+    } catch (err) {
+      await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
+      if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
+      throw err;
+    }
+  }
+
+  const geoEnv = buildEgressGeoEnvironment(effectiveGeo, effectiveBaseEnv);
   const locale = options.locale ?? geoEnv.locale;
   if (options.locale !== undefined || effectiveGeo !== null) {
     writeProfilePreferredLanguages(profileDir, locale, {
@@ -563,6 +600,9 @@ export async function launchSquirewrightChrome(
   });
 
   if (options.signal?.aborted) {
+    if (ownedDisplayRig !== null) {
+      await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
+    }
     if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
     throw new Error("squirewright_launch_aborted");
   }
@@ -572,14 +612,27 @@ export async function launchSquirewrightChrome(
       ? { ...geoEnv.env, [OPERATOR_BROWSER_MARKER_ENV]: launchMarker }
       : geoEnv.env;
 
+  const trackMarker = launchMarker ?? `squirewright-${randomUUID()}`;
+  trackOwnerBrowserLaunch(trackMarker, profileDir, { env: spawnEnv });
+
   const spawnOpts = buildBackgroundBrowserSpawnOptions(process.platform);
-  const child = spawn(binary, args, {
-    env: spawnEnv,
-    // FD 0/1 ignored, FD 2 stderr diagnostics, FD 3 pipe write -> Chrome, FD 4 pipe read <- Chrome.
-    stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
-    detached: spawnOpts.detached,
-    windowsHide: spawnOpts.windowsHide,
-  });
+  let child: ChildProcess;
+  try {
+    child = spawn(binary, args, {
+      env: spawnEnv,
+      // FD 0/1 ignored, FD 2 stderr diagnostics, FD 3 pipe write -> Chrome, FD 4 pipe read <- Chrome.
+      stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
+      detached: spawnOpts.detached,
+      windowsHide: spawnOpts.windowsHide,
+    });
+  } catch (err) {
+    untrackOwnerBrowserLaunch(trackMarker);
+    if (ownedDisplayRig !== null) {
+      await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
+    }
+    if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
+    throw err;
+  }
 
   let stderrTail = "";
   child.stderr?.on("data", (chunk: Buffer) => {
@@ -654,6 +707,10 @@ export async function launchSquirewrightChrome(
           "squirewright_close_unproven: Chrome process did not exit within shutdown deadline",
         );
       }
+      untrackOwnerBrowserLaunch(trackMarker);
+      if (ownedDisplayRig !== null) {
+        await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
+      }
       if (ephemeralRoot !== null) {
         rmSync(ephemeralRoot, { recursive: true, force: true });
       }
@@ -695,7 +752,7 @@ export async function launchSquirewrightChrome(
     });
 
     await client.send("Browser.getVersion", undefined, {
-      timeoutMs: options.launchTimeoutMs ?? 15_000,
+      timeoutMs: options.launchTimeoutMs ?? 30_000,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
 

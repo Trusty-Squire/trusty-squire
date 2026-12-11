@@ -221,21 +221,27 @@ export class CeremonyGate {
   }
 
   /** Fail closed whenever ANY exclusive ceremony lease is active (no holder exemption). */
-  assertNoActiveCeremony(context = "Operation"): void {
+  assertNoActiveCeremony(context = "Operation", options?: { readonly dispatched?: boolean }): void {
     if (this.lease !== null) {
       throw new BrokerRefusal(
         "ceremony_active",
         `${context} is blocked by an exclusive ${this.lease.kind} ceremony`,
+        options,
       );
     }
   }
 
   /** Fail closed if a ceremony began or ran since `epochBefore`. */
-  assertCeremonyEpochUnchanged(epochBefore: number, context = "Operation"): void {
+  assertCeremonyEpochUnchanged(
+    epochBefore: number,
+    context = "Operation",
+    options?: { readonly dispatched?: boolean },
+  ): void {
     if (this.lease !== null || this.epoch !== epochBefore) {
       throw new BrokerRefusal(
         "ceremony_active",
         `${context} overlapped an exclusive ceremony (epoch ${String(epochBefore)} -> ${String(this.epoch)})`,
+        options,
       );
     }
   }
@@ -344,6 +350,7 @@ export class CeremonyGate {
       throw new BrokerRefusal(
         "ceremony_active",
         `Exclusive ceremony lease already held by ${this.lease.principal.clientId} (${this.lease.kind})`,
+        { dispatched: false },
       );
     }
     const lease: CeremonyLease = {
@@ -407,6 +414,7 @@ export class CeremonyGate {
       throw new BrokerRefusal(
         "ceremony_active",
         `Session is locked by an exclusive ${this.lease.kind} ceremony`,
+        { dispatched: false },
       );
     }
   }

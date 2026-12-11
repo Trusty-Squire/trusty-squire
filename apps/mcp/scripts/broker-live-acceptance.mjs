@@ -6,7 +6,8 @@ import assert from "node:assert/strict";
 import { getDomain } from "tldts";
 import { spawn } from "node:child_process";
 import { randomBytes, randomUUID } from "node:crypto";
-import { readFile, writeFile, mkdir, readdir, unlink } from "node:fs/promises";
+import { chmod, readFile, writeFile, mkdir, mkdtemp, readdir, rm, unlink } from "node:fs/promises";
+import { tmpdir } from "node:os";
 import { resolve, dirname, join } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
@@ -25,9 +26,29 @@ import { runNativeLaunchDiagnostic } from "./native-launch-diagnostics.mjs";
 const script = fileURLToPath(import.meta.url);
 const bin = fileURLToPath(new URL("../dist/bin.js", import.meta.url));
 const delay = (ms) => new Promise((r) => setTimeout(r, ms));
-const EXECUTION_STATES = new Set(["completed", "cancelled", "pending", "unknown"]);
-const MUTATION_STATES = new Set(["not_dispatched", "dispatched", "unknown"]);
-const CLEANUP_STATES = new Set(["open", "closing", "closed", "already_closed", "unknown"]);
+
+/**
+ * Create a short, user-owned `0700` directory for broker/MCP Unix sockets and
+ * short TMPDIR on deep checkout paths that would exceed Linux's 108-byte
+ * `sun_path` limit (never putting sockets directly inside world-writable `/tmp`).
+ */
+async function createShortPrivateSocketDir(root, prefix) {
+  const worktreeDir = join(root, ".t");
+  // Leave room for "/native-mcp-<pid>.sock" (<= 24 chars) inside Linux's 108-byte sun_path limit.
+  if (worktreeDir.length <= 68) {
+    await mkdir(worktreeDir, { recursive: true, mode: 0o700 });
+    await chmod(worktreeDir, 0o700);
+    return { dir: worktreeDir, cleanup: async () => undefined };
+  }
+  const dir = await mkdtemp(join(tmpdir(), prefix));
+  await chmod(dir, 0o700);
+  return {
+    dir,
+    cleanup: async () => {
+      await rm(dir, { recursive: true, force: true }).catch(() => undefined);
+    },
+  };
+}
 
 // One small record, written beside the profile, that proves a real-auth
 // acceptance run reached the point of recording evidence and names the three
@@ -68,7 +89,8 @@ export async function recordBrokerQualificationEvidence(
     record?.state !== "qualifying" ||
     record.accountId !== accountId ||
     record.runId !== runId ||
-    new Set(serviceHosts).size !== 3
+    serviceHosts.length !== 3 ||
+    new Set(serviceHosts).size < 2
   )
     throw new Error("Real-auth qualification record is not owned by this harness run");
   await writeFile(
@@ -99,17 +121,11 @@ export async function abandonBrokerQualification(profileDir, accountId, runId) {
 
 export function validateClosureReceipt(receipt, sessionId) {
   assert.ok(receipt && typeof receipt === "object", "Finish closure receipt missing");
-  assert.equal(receipt.session_id, sessionId, "Finish receipt session identity mismatch");
-  assert.equal(typeof receipt.operation_id, "string", "Finish receipt operation identity missing");
-  assert.ok(EXECUTION_STATES.has(receipt.execution), "Finish receipt execution state invalid");
-  assert.ok(MUTATION_STATES.has(receipt.mutation), "Finish receipt mutation state invalid");
-  assert.ok(CLEANUP_STATES.has(receipt.cleanup), "Finish receipt cleanup state invalid");
+  assert.equal(receipt.sessionId, sessionId, "Finish receipt session identity mismatch");
   assert.equal(typeof receipt.closed, "boolean", "Finish receipt closed flag missing");
-  assert.equal(
-    receipt.closed,
-    receipt.cleanup === "closed" || receipt.cleanup === "already_closed",
-    "Finish receipt closed flag contradicts cleanup state",
-  );
+  assert.equal(receipt.closed, true, "Finish receipt did not confirm session closure");
+  assert.equal(receipt.closeError, undefined, "Finish receipt reported a close error");
+  assert.ok(Array.isArray(receipt.receipts), "Finish receipt broker receipts missing");
   return receipt;
 }
 
@@ -129,9 +145,8 @@ export function validateConfiguredNativeConnectionEvidence(evidence, releaseVers
     "Configured host did not initialize the release",
   );
   assert.ok(
-    Array.isArray(evidence.tools_list?.names) &&
-      evidence.tools_list.names.includes("operate_start"),
-    "Configured host tools/list evidence missing operate_start",
+    Array.isArray(evidence.tools_list?.names) && evidence.tools_list.names.includes("repl"),
+    "Configured host tools/list evidence missing repl",
   );
   assert.equal(
     evidence.read_only_probe?.name,
@@ -191,29 +206,65 @@ async function runClient(configPath, index) {
         throw error;
       }
     };
+    const observePage = async () => {
+      const reply = await call(
+        "repl",
+        {
+          sessionId,
+          code: [
+            "const info = await page.handle();",
+            "const capture = await page.observe({ mode: 'full' });",
+            'const text = await page.evaluate("document.body?.innerText ?? \\"\\"");',
+            "return { url: info.url, origin: info.origin, contextId: info.contextId, pageId: info.pageId, docGen: info.docGen, capture, text };",
+          ].join("\n"),
+        },
+        20_000,
+      );
+      assert.equal(reply.ok, true, `Observe repl turn failed: ${JSON.stringify(reply)}`);
+      return reply.value ?? {};
+    };
     process.send({ event: "starting", at: Date.now() });
-    const initial = await call(
-      "operate_start",
+    const initialReply = await call(
+      "repl",
       {
-        service_url: service.url,
-        allowed_hosts: service.allowedHosts ?? [],
+        url: service.url,
+        code: "return await page.handle();",
       },
       35_000,
     );
     assert.equal(
-      initial.needs_user,
+      initialReply.ok,
+      true,
+      `Initial repl session open failed: ${JSON.stringify(initialReply)}`,
+    );
+    assert.equal(
+      initialReply.needsOwnerAction,
       undefined,
       "Enrolled test Google identity is required; no admission bypass is permitted",
     );
-    sessionId = initial.session_id;
+    sessionId = initialReply.sessionId;
     assert.equal(typeof sessionId, "string");
+    const initialHandle = initialReply.value ?? null;
+    assert.equal(
+      typeof initialHandle?.pageId,
+      "string",
+      `Initial page.handle() did not return pageId: ${JSON.stringify(initialHandle)}`,
+    );
+    const initial = {
+      sessionId,
+      url: initialHandle.url ?? service.url,
+      contextId: initialHandle.contextId ?? null,
+      pageId: initialHandle.pageId,
+      docGen: initialHandle.docGen ?? null,
+      origin: initialHandle.origin ?? null,
+    };
     process.send({
       event: "ready",
       at: Date.now(),
       pid: process.pid,
       mcpPid: transport.pid,
       sessionId,
-      broker: initial.broker,
+      broker: { targetId: initial.pageId },
     });
     await new Promise((r) => process.once("message", r));
     const start = Date.now();
@@ -272,8 +323,23 @@ async function runClient(configPath, index) {
       evidence,
       vaultCredentials: vaultAfter.credentials ?? [],
     });
-    const observed = await call("operate_observe", { session_id: sessionId });
-    const rendered = observed.dom ?? observed.text ?? "";
+    const observed = await observePage();
+    assert.equal(
+      typeof observed.contextId,
+      "string",
+      `Observed page missing contextId: ${JSON.stringify(observed)}`,
+    );
+    assert.ok(observed.contextId.length > 0, "Observed page contextId must be non-empty");
+    assert.equal(
+      typeof observed.pageId,
+      "string",
+      `Observed page missing pageId: ${JSON.stringify(observed)}`,
+    );
+    assert.ok(observed.pageId.length > 0, "Observed page pageId must be non-empty");
+    const rendered =
+      typeof observed.text === "string" && observed.text.length > 0
+        ? observed.text
+        : JSON.stringify(observed.capture ?? "");
     assert.match(
       rendered,
       new RegExp(service.authPattern),
@@ -317,12 +383,12 @@ async function runClient(configPath, index) {
       initial_auth_state: providerBaseline.initial_auth_state,
       document_lineage: {
         initial: {
-          target_id: initial.broker?.targetId ?? null,
+          target_id: initial.pageId,
           url: initial.url ?? null,
         },
         provisioned: {
-          document_id: observed.document_id ?? observed.document?.id ?? null,
-          target_id: observed.target_id ?? initial.broker?.targetId ?? null,
+          document_id: observed.docGen ?? null,
+          target_id: observed.pageId ?? initial.pageId,
           url: observed.url,
         },
       },
@@ -351,21 +417,65 @@ async function runClient(configPath, index) {
       },
     });
     await new Promise((r) => process.once("message", r));
-    const after = await call("operate_observe", { session_id: sessionId });
+    const after = await observePage();
+    assert.equal(
+      after.contextId,
+      observed.contextId,
+      `Survivor contextId changed after sibling teardown: before=${observed.contextId} after=${after.contextId}`,
+    );
+    assert.equal(
+      after.pageId,
+      observed.pageId,
+      `Survivor pageId changed after sibling teardown: before=${observed.pageId} after=${after.pageId}`,
+    );
+    assert.equal(
+      after.pageId,
+      initial.pageId,
+      `Survivor pageId drifted from initial tab: initial=${initial.pageId} after=${after.pageId}`,
+    );
+    if (typeof initial.contextId === "string" && initial.contextId.length > 0) {
+      assert.equal(
+        after.contextId,
+        initial.contextId,
+        `Survivor contextId drifted from initial tab: initial=${initial.contextId} after=${after.contextId}`,
+      );
+    }
     assert.equal(
       new URL(after.url).hostname,
       new URL(observed.url).hostname,
       "Cross-tab adoption after sibling teardown",
     );
-    assert.match(after.dom ?? after.text ?? "", new RegExp(service.authPattern));
-    const finish = await call("operate_finish", { session_id: sessionId }, 5_000);
+    const afterRendered =
+      typeof after.text === "string" && after.text.length > 0
+        ? after.text
+        : JSON.stringify(after.capture ?? "");
+    assert.match(afterRendered, new RegExp(service.authPattern));
+    const finish = await call(
+      "repl",
+      {
+        sessionId,
+        code: "return await page.handle();",
+        close: true,
+      },
+      10_000,
+    );
     validateClosureReceipt(finish, sessionId);
-    process.send({ event: "closed", pid: process.pid, sessionId, receipt: finish, calls });
+    process.send({
+      event: "closed",
+      pid: process.pid,
+      sessionId,
+      tabIdentity: {
+        before: { contextId: observed.contextId, pageId: observed.pageId },
+        after: { contextId: after.contextId, pageId: after.pageId },
+      },
+      receipt: finish,
+      calls,
+    });
     sessionId = undefined;
   } finally {
     if (sessionId !== undefined && call !== undefined) {
       try {
-        await call("operate_finish", { session_id: sessionId }, 5_000);
+        await call("repl", { sessionId, code: "return true;", close: true }, 10_000);
       } catch (error) {
         process.stderr.write(
           `[broker-live-acceptance] bounded cleanup failed for session ${sessionId}: ${
@@ -494,10 +604,15 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
   );
   const runId = await beginBrokerQualification(profile, config.accountId);
   let evidenceRecorded = false;
+  const inventory = () => ownedProcesses(profile);
+  const baseline = await inventory();
+  assert.deepEqual(baseline, [], "Test identity is already in use");
   const lab = resolve(root, ".broker-acceptance", `live-${Date.now()}`);
   await mkdir(lab, { recursive: true, mode: 0o700 });
-  await mkdir(join(root, ".t"), { recursive: true, mode: 0o700 });
-  const socket = join(root, ".t", `live-${process.pid}.sock`);
+  const socketDir = await createShortPrivateSocketDir(root, "tsq-live-");
+  const socket = join(socketDir.dir, `live-${process.pid}.sock`);
+  const mcpSocket = join(socketDir.dir, `mcp-${process.pid}.sock`);
+  const shortTmp = socketDir.dir;
   const env = {
     ...process.env,
     HOME: configHome,
@@ -505,14 +620,12 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
     TRUSTY_SQUIRE_ACCOUNT_ID: config.accountId,
     TRUSTY_SQUIRE_PROFILE_DIR: profile,
     TRUSTY_SQUIRE_BROKER_SOCKET: socket,
+    TRUSTY_SQUIRE_MCP_SOCKET: mcpSocket,
     TRUSTY_SQUIRE_BROKER_QUALIFICATION_RUN_ID: runId,
     TRUSTY_SQUIRE_REAPER_DIR: join(lab, "reapers"),
-    TMPDIR: join(root, ".t"),
+    TMPDIR: shortTmp,
     BOT_CDP_ENDPOINT: "",
   };
-  const inventory = () => ownedProcesses(profile);
-  const baseline = await inventory();
-  assert.deepEqual(baseline, [], "Test identity is already in use");
   const children = [];
   const spawnChild = (args, ipc = true, extraEnv = {}) => {
     const child = spawn(process.execPath, args, {
@@ -558,59 +671,63 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
       (clients[index] = spawnChild([script, "client", resolve(configPath), String(index)], true, {
         TRUSTY_SQUIRE_FORWARDER_CREDENTIAL: randomBytes(32).toString("base64url"),
       }));
+    const allIndices = [0, 1, 2];
     const ready = [];
     await Promise.all(
-      order.active.map(async (index) => {
+      allIndices.map(async (index) => {
         ready[index] = await receive(startClient(index), "ready");
       }),
     );
     const chromeRoots = (await processInventory(profile)).chromeRoots;
     assert.equal(chromeRoots.length, 1);
+    assert.equal(new Set(ready.map((row) => row.mcpPid)).size, 3);
+    assert.equal(new Set(ready.map((row) => row.sessionId)).size, 3);
+    assert.ok(
+      ready.every((row) => typeof row.broker?.targetId === "string" && row.broker.targetId.length > 0),
+      `Every concurrent session requires a non-null targetId: ${JSON.stringify(ready)}`,
+    );
+    assert.equal(new Set(ready.map((row) => row.broker.targetId)).size, 3);
     const rows = [];
     await Promise.all(
-      order.active.map(async (index) => {
+      allIndices.map(async (index) => {
         const pending = receive(clients[index], "evidence");
         clients[index].send("go");
         rows[index] = await pending;
       }),
     );
     assert.ok(
-      Math.max(...rows.filter(Boolean).map((r) => r.start)) <
-        Math.min(...rows.filter(Boolean).map((r) => r.end)),
+      Math.max(...rows.map((r) => r.start)) < Math.min(...rows.map((r) => r.end)),
+      "Concurrent sessions did not overlap in time",
     );
-    const third = startClient(order.queued);
-    const starting = receive(third, "starting");
-    let admitted = false;
-    const thirdReady = receive(third, "ready").then((row) => {
-      admitted = true;
-      return row;
-    });
-    const queuedAt = (await starting).at;
-    await delay(1000);
-    assert.equal(admitted, false, "Duplicate site admitted before custody release");
+    // Session-isolation check: close one of the two same-provider sessions first and
+    // verify the remaining two sessions (including its same-provider sibling) keep their
+    // own tabs intact and observe cleanly after sibling teardown.
     const releaseAt = Date.now();
     const closed = [];
     const released = receive(clients[order.release], "closed");
     clients[order.release].send("finish");
     closed[order.release] = await released;
-    ready[order.queued] = await thirdReady;
-    assert.ok(ready[order.queued].at >= releaseAt);
-    assert.ok(ready[order.queued].at - queuedAt < 35000);
-    const pendingThird = receive(third, "evidence");
-    third.send("go");
-    rows[order.queued] = await pendingThird;
-    assert.equal(new Set(ready.map((row) => row.mcpPid)).size, 3);
-    assert.equal(new Set(ready.map((row) => row.sessionId)).size, 3);
-    assert.equal(new Set(ready.map((row) => row.broker.targetId)).size, 3);
+    const survivingIndices = allIndices.filter((index) => index !== order.release);
     await Promise.all(
-      clients.map(async (child, index) => {
-        if (index === order.release) return;
-        const pending = receive(child, "closed");
-        child.send("finish");
+      survivingIndices.map(async (index) => {
+        const pending = receive(clients[index], "closed");
+        clients[index].send("finish");
         closed[index] = await pending;
       }),
     );
+    for (const index of survivingIndices) {
+      const id = closed[index]?.tabIdentity;
+      assert.ok(
+        id?.before?.pageId && id?.after?.pageId && id?.before?.contextId && id?.after?.contextId,
+        `Missing survivor tabIdentity on session ${index}: ${JSON.stringify(closed[index])}`,
+      );
+      assert.equal(id.after.pageId, id.before.pageId);
+      assert.equal(id.after.contextId, id.before.contextId);
+      assert.equal(id.after.pageId, ready[index].broker.targetId);
+    }
+    assert.equal(new Set(closed.map((row) => row.tabIdentity?.after?.pageId)).size, 3);
     await Promise.all(clients.map((child) => child.done));
+    broker.kill("SIGINT");
     await broker.done;
     for (let n = 0; n < 200 && (await inventory()).length !== 0; n++) await delay(100);
     const after = await inventory();
@@ -619,7 +736,11 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
       kind: "configured-native-and-real-service-three-session-acceptance",
       release: config.release,
       native: nativeEvidence,
-      queue: { queuedAt, releaseAt, admittedAt: ready[order.queued].at },
+      isolation: {
+        releasedIndex: order.release,
+        releasedAt: releaseAt,
+        survivingIndices,
+      },
       chromeRoots,
       ready,
       rows,
@@ -641,6 +762,7 @@ async function runConcurrencyAcceptance(configPath, config, nativeEvidence = nul
   } finally {
     for (const child of children) if (child.exitCode === null) child.kill("SIGTERM");
     await Promise.allSettled(children.map((child) => child.done));
+    await socketDir.cleanup();
     if (!evidenceRecorded)
       await abandonBrokerQualification(profile, config.accountId, runId);
   }
@@ -653,23 +775,51 @@ export async function runNativeAndConcurrencyAcceptance(configPath) {
   const configHome = resolve(config.configHome);
   assert.ok(profile.startsWith(root + "/"), "Native diagnostic profile must be worktree-local");
   assert.ok(configHome.startsWith(root + "/"), "Native diagnostic config must be worktree-local");
-  await mkdir(join(root, ".t"), { recursive: true, mode: 0o700 });
-  const installedCommandResult = await runNativeLaunchDiagnostic({
-    command: config.nativeLaunch.command,
-    args: config.nativeLaunch.args,
-    expectedVersion: config.nativeLaunch.expectedVersion,
-    timeoutMs: config.nativeLaunch.timeoutMs ?? 35_000,
-    env: {
-      ...process.env,
-      HOME: configHome,
-      XDG_CONFIG_HOME: configHome,
-      TRUSTY_SQUIRE_ACCOUNT_ID: config.accountId,
-      TRUSTY_SQUIRE_PROFILE_DIR: profile,
-      TRUSTY_SQUIRE_BROKER_SOCKET: join(root, ".t", `native-${process.pid}.sock`),
-      BOT_CDP_ENDPOINT: "",
-      TMPDIR: join(root, ".t"),
-    },
+  const nativeSocketDir = await createShortPrivateSocketDir(root, "tsq-nat-");
+  const nativeSocket = join(nativeSocketDir.dir, `native-${process.pid}.sock`);
+  const nativeMcpSocket = join(nativeSocketDir.dir, `native-mcp-${process.pid}.sock`);
+  const nativeEnv = {
+    ...process.env,
+    HOME: configHome,
+    XDG_CONFIG_HOME: configHome,
+    TRUSTY_SQUIRE_ACCOUNT_ID: config.accountId,
+    TRUSTY_SQUIRE_PROFILE_DIR: profile,
+    TRUSTY_SQUIRE_BROKER_SOCKET: nativeSocket,
+    TRUSTY_SQUIRE_MCP_SOCKET: nativeMcpSocket,
+    BOT_CDP_ENDPOINT: "",
+    TMPDIR: nativeSocketDir.dir,
+  };
+  const nativeBroker = spawn(process.execPath, [bin, "broker"], {
+    env: nativeEnv,
+    stdio: ["ignore", "pipe", "pipe"],
   });
+  const nativeBrokerDone = new Promise((r, reject) => {
+    nativeBroker.once("error", reject);
+    nativeBroker.once("exit", () => r());
+  });
+  let installedCommandResult;
+  try {
+    for (let n = 0; n < 100; n++) {
+      const files = await readdir(dirname(nativeMcpSocket)).catch(() => []);
+      if (files.includes(nativeMcpSocket.split("/").at(-1))) break;
+      if (nativeBroker.exitCode !== null) break;
+      await delay(100);
+    }
+    installedCommandResult = await runNativeLaunchDiagnostic({
+      command: config.nativeLaunch.command,
+      args: config.nativeLaunch.args,
+      expectedVersion: config.nativeLaunch.expectedVersion,
+      timeoutMs: config.nativeLaunch.timeoutMs ?? 35_000,
+      env: nativeEnv,
+    });
+  } finally {
+    if (nativeBroker.exitCode === null) nativeBroker.kill("SIGINT");
+    await Promise.race([nativeBrokerDone, delay(5_000)]);
+    if (nativeBroker.exitCode === null) nativeBroker.kill("SIGKILL");
+    await nativeBrokerDone.catch(() => undefined);
+    for (let n = 0; n < 50 && (await ownedProcesses(profile)).length !== 0; n++) await delay(100);
+    await nativeSocketDir.cleanup();
+  }
   const nativeLab = resolve(root, ".broker-acceptance", `native-${Date.now()}`);
   await mkdir(nativeLab, { recursive: true, mode: 0o700 });
   const nativeEvidencePath = join(nativeLab, "evidence.json");

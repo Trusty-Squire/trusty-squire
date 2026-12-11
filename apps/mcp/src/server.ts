@@ -8,7 +8,6 @@ import { ForwardedResultError, OperatorForwarder } from "./bot/broker/forwarder.
 
 import { Server } from "@modelcontextprotocol/sdk/server/index.js";
 import { CallToolRequestSchema, ListToolsRequestSchema } from "@modelcontextprotocol/sdk/types.js";
-import type { ZodIssue } from "zod";
 import type { ApiClient } from "./api-client.js";
 import { ApprovalDecidedNotifier } from "./approval-decided-notifier.js";
 import type { ApprovalDecisionClaims } from "./approval-decided-notifier.js";
@@ -32,17 +31,6 @@ const SERVER_NAME = "trusty-squire";
 
 const DEFAULT_SHUTDOWN_DEADLINE_MS = 30_000;
 
-function formatLoginValidation(_args: unknown, issues: readonly ZodIssue[]): string {
-  return issues
-    .map((issue) => {
-      const field = issue.path.length > 0 ? issue.path.join(".") : "reference or service";
-      const missingHosts =
-        field === "login_hosts" && issue.code === "invalid_type" && issue.received === "undefined";
-      return `${field}: ${missingHosts ? "supply login_hosts as a non-empty array of hosts where this login may be filled" : issue.message}`;
-    })
-    .join("; ");
-}
-
 export function shutdownDeadlineMs(): number {
   const raw = process.env.TRUSTY_SQUIRE_SERVER_SHUTDOWN_DEADLINE_MS;
   if (raw === undefined) return DEFAULT_SHUTDOWN_DEADLINE_MS;
@@ -53,12 +41,12 @@ export function shutdownDeadlineMs(): number {
 // Injected into the model's system prompt every turn (≤2KB). Teaches
 // the routing between store / use / request so the agent reaches for
 // the right credential tool without the user spelling it out.
-export const SERVER_INSTRUCTIONS = `Trusty Squire drives signup, provisioning, and checkout in a real browser
-(\`repl\` for JS \`browser\`/\`page\`/\`vault\` scripts, or \`operate_*\`/\`inject_card\`)
-with a write-only vault. Same-origin \`page.evaluate\` works; cross-origin \`frame.evaluate\` is blocked.
+export const SERVER_INSTRUCTIONS = `Trusty Squire drives signup, provisioning, and checkout in a real background browser
+via the \`repl\` tool (\`browser\`, \`page\`, and \`vault\` globals) with a write-only vault.
+Same-origin \`page.evaluate\` works; cross-origin \`frame.evaluate\` is blocked.
 Secrets live encrypted in the vault, NOT in context. Reading one back is
 costly — see fetch_credential below.
-For inject_card, amount_cents is in the currency's smallest unit: USD $12.34 -> 1234;
+For \`vault.pay\`, amountCents is in the currency's smallest unit: USD $12.34 -> 1234;
 JPY ¥65,800 -> 65800 (do not multiply by 100); KRW works like JPY.
 Vault routing:
 
@@ -199,12 +187,6 @@ export async function buildServer(
   server.setRequestHandler(CallToolRequestSchema, async (req, extra) => {
     const tool = findTool(req.params.name, tools);
     if (tool === null) {
-      if (req.params.name === "operate_fill_credential") {
-        return errorContent(
-          "unknown_tool",
-          "unknown tool 'operate_fill_credential'; use operate_login with action='load_saved' instead",
-        );
-      }
       return errorContent("unknown_tool", `unknown tool '${req.params.name}'`);
     }
     // Parse before checking account state. A malformed call is always a local,
@@ -219,13 +201,9 @@ export async function buildServer(
       }
       return errorContent(
         "invalid_arguments",
-        `invalid arguments: ${
-          tool.name === "operate_login"
-            ? formatLoginValidation(req.params.arguments ?? {}, parsed.error.issues)
-            : parsed.error.issues
-                .map((i) => (i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message))
-                .join("; ")
-        }`,
+        `invalid arguments: ${parsed.error.issues
+          .map((i) => (i.path.length > 0 ? `${i.path.join(".")}: ${i.message}` : i.message))
+          .join("; ")}`,
       );
     }
     // Which account is this server serving? Sessions are stored per account, so
@@ -286,11 +264,6 @@ export async function buildServer(
           undefined,
           { operationId },
         );
-      const invoke = invokeHandler;
-      // Tool handlers await independently.  A finish must therefore close the
-      // admission gate and drain calls that already entered before it snapshots
-      // eligible state and closes the browser. `operate_finish*` owns that transition.
-      const forwarded = tool.name.startsWith("operate_") || tool.name === "inject_card";
       const work =
         tool.name === "repl"
           ? replRuntime.execute(parsed.data as ReplToolInput, {
@@ -298,71 +271,37 @@ export async function buildServer(
               signal: composed.signal,
               notifyUser,
             })
-          : forwarded
-            ? operatorForwarder.invoke(
-                tool.name,
-                parsed.data,
-                String(extra.requestId),
-                composed.signal,
-                notifyUser,
-              )
-            : invoke();
+          : invokeHandler();
       lifecycleHeldByWork = true;
       const trackedWork = work.finally(() => callLifecycle?.finished());
-      const result = await awaitOperatorSettlement(
-        trackedWork,
-        composed.signal,
-        tool.name === "operate_finish" ? 500 : 2_000,
-      );
+      const result = await awaitOperatorSettlement(trackedWork, composed.signal, 2_000);
       approvalNotifier.watch(tool.name, result, callApi);
       return toolResultContent(result);
     } catch (err) {
-      const rawMessage = err instanceof Error ? err.message : String(err);
-      const message = rawMessage;
-      const loginSession =
-        tool.name === "operate_login" &&
-        "provider" in parsed.data &&
-        typeof parsed.data.session_id === "string"
-          ? { session_id: parsed.data.session_id }
-          : undefined;
+      const message = err instanceof Error ? err.message : String(err);
       const brokerUnavailable = err instanceof BrokerRefusal && err.code === "broker_unavailable";
-      const serverUnavailable =
-        brokerUnavailable || (err instanceof Error && err.name === "UnknownProvisionSessionError");
       if (message.startsWith("operator_session_busy:"))
         return errorContent(
           "session_busy",
-          "Cancelled work retains this session; wait for settlement or use finish. Do not replay mutations.",
-          loginSession,
+          "Cancelled work retains this session; wait for settlement or close the session. Do not replay mutations.",
         );
       if (message === "operator_execution_unsettled")
         return errorContent(
           "outcome_unknown",
-          "Cancelled work has not settled; retain the session and use finish. Do not repeat a mutation.",
-          loginSession,
+          "Cancelled work has not settled; retain the session and check status. Do not repeat a mutation.",
         );
-      const retryableRead = tool.name === "operate_observe" || tool.name === "operate_screenshot";
-      return serverUnavailable
+      return brokerUnavailable
         ? errorContent(
-            brokerUnavailable || retryableRead ? "server_unavailable" : "unknown_session",
-            `${message}. ${retryableRead ? "Retry once." : "Do not replay mutations."} Never kill or restart the shared operator process; it serves every lane/home. Recover a same-lineage receipt if available; absence of a live session is not closure proof.`,
+            "server_unavailable",
+            `${message}. Do not replay mutations. Never kill or restart the shared operator process; it serves every lane/home. Recover a same-lineage receipt if available; absence of a live session is not closure proof.`,
             {
-              ...loginSession,
-              retry: { max_attempts: retryableRead ? 1 : 0, mutation: "do_not_replay" },
+              retry: { max_attempts: 0, mutation: "do_not_replay" },
             },
           )
         : errorContent(
             err instanceof BrokerRefusal ? err.code : "tool_execution_failed",
             message,
-            err instanceof ForwardedResultError
-              ? err.detail
-              : loginSession === undefined
-                ? undefined
-                : {
-                    ...loginSession,
-                    next_action: "operate_observe",
-                    guidance:
-                      "Inspect the retained session before deciding the next action; do not repeat OAuth blindly.",
-                  },
+            err instanceof ForwardedResultError ? err.detail : undefined,
           );
     } finally {
       composed.dispose();

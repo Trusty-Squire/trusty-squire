@@ -15,17 +15,10 @@ import {
   listCredentialsTool,
   listPaymentCardsTool,
   revokeAppAccessTool,
-  buildBrokerToolRegistry,
   buildToolRegistry,
   findTool,
   TOOLS,
 } from "../tools/index.js";
-import * as OperatorSurface from "../tools/provision-drive.js";
-import {
-  operateLoginTool,
-  operateFinishTool,
-  provisionStartTool,
-} from "../tools/provision-drive.js";
 
 function makeMockApi(overrides: Partial<ApiClient> = {}): ApiClient {
   return {
@@ -249,98 +242,8 @@ describe("audit_log", () => {
 });
 
 describe("TOOLS registry", () => {
-  it("accepts a launch-only authenticated proxy on operate_start", () => {
-    expect(
-      provisionStartTool.inputSchema.parse({
-        service_url: "https://service.example.com",
-        proxy: "http://user:pass@proxy.example.com:8080",
-      }),
-    ).toMatchObject({ proxy: "http://user:pass@proxy.example.com:8080" });
-  });
-
-  it("rejects password-only HTTP proxy credentials before operate_start launches", () => {
-    const result = provisionStartTool.inputSchema.safeParse({
-      service_url: "https://service.example.com",
-      proxy: "http://:token@proxy.example.com:8080",
-    });
-
-    expect(result.success).toBe(false);
-    if (!result.success) {
-      expect(result.error.issues).toEqual([
-        expect.objectContaining({
-          message:
-            "Password-only HTTP/HTTPS proxy credentials are unsupported; include a non-empty username or use an unauthenticated proxy",
-        }),
-      ]);
-    }
-  });
-
-  it("accepts unauthenticated SOCKS5 on operate_start", () => {
-    expect(
-      provisionStartTool.inputSchema.parse({
-        service_url: "https://service.example.com",
-        proxy: "socks5://proxy.example.com:1080",
-      }),
-    ).toMatchObject({ proxy: "socks5://proxy.example.com:1080" });
-  });
-
-  it("rejects authenticated SOCKS5 before operate_start launches", () => {
-    const result = provisionStartTool.inputSchema.safeParse({
-      service_url: "https://service.example.com",
-      proxy: "socks5://user:pass@proxy.example.com:1080",
-    });
-
-    expect(result.success).toBe(false);
-    if (!result.success) {
-      expect(result.error.issues).toEqual([
-        expect.objectContaining({
-          message:
-            "Authenticated SOCKS5 is unsupported by the browser engine; use HTTP/HTTPS with credentials or unauthenticated SOCKS5",
-        }),
-      ]);
-    }
-  });
-
-  it("rejects malformed proxy credential encoding before operate_start launches", () => {
-    const result = provisionStartTool.inputSchema.safeParse({
-      service_url: "https://service.example.com",
-      proxy: "http://user%ZZ:pass@proxy.example.com:8080",
-    });
-
-    expect(result.success).toBe(false);
-    if (!result.success) {
-      expect(result.error.issues).toEqual([
-        expect.objectContaining({
-          message: "proxy credentials contain invalid percent encoding",
-        }),
-      ]);
-    }
-  });
-
-  it("exposes exactly the named flat target plus unchanged vault tools", () => {
+  it("exposes exactly the lean v2.0 surface (repl + vault tools) with clean input schemas", () => {
     const target = [
-      "operate_start",
-      "operate_drive",
-      "operate_finish",
-      "operate_observe",
-      "operate_screenshot",
-      "operate_network",
-      "operate_navigate",
-      "operate_click",
-      "operate_type",
-      "operate_select",
-      "operate_upload",
-      "operate_download",
-      "operate_press",
-      "operate_solve_captcha",
-      "operate_scroll",
-      "operate_wait",
-      "operate_read_inbox",
-      "operate_login",
-      "operate_extract",
-      "operate_share",
-      "operate_dialog",
-      "inject_card",
       "repl",
       "list_credentials",
       "list_payment_cards",
@@ -357,7 +260,7 @@ describe("TOOLS registry", () => {
       "store_credential",
       "use_credential",
     ];
-    expect(target).toHaveLength(26);
+    expect(target).toHaveLength(4);
     expect(TOOLS.map((tool) => tool.name).sort()).toEqual([...target, ...unchanged].sort());
     const assertNoKind = (schema: unknown): void => {
       if (typeof schema !== "object" || schema === null) return;
@@ -379,14 +282,14 @@ describe("TOOLS registry", () => {
       const tools = buildToolRegistry(
         disabled === undefined ? {} : { TRUSTY_SQUIRE_DIAGNOSTICS: disabled },
       );
-      expect(tools).toHaveLength(35);
+      expect(tools).toHaveLength(13);
       expect(tools.map((tool) => tool.name)).not.toEqual(
         expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
       );
     }
 
     const tools = buildToolRegistry({ TRUSTY_SQUIRE_DIAGNOSTICS: "1" });
-    expect(tools).toHaveLength(37);
+    expect(tools).toHaveLength(15);
     expect(tools.map((tool) => tool.name)).toEqual(
       expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
     );
@@ -421,99 +324,45 @@ describe("TOOLS registry", () => {
     expect(fetched).not.toHaveProperty("screenshot_jpeg_base64");
   });
 
-  it("does not expose the legacy async provision pair", () => {
+  it("exposes the lean v2.0 tool surface (repl + vault tools) with zero legacy operate_* or inject_card tools", () => {
     const names = TOOLS.map((t) => t.name);
+    expect(names).toContain("repl");
+    expect(names).toContain("list_credentials");
+    expect(names).toContain("store_credential");
+    expect(names).toContain("edit_credential");
+    expect(names).toContain("delete_credential");
+    expect(names).toContain("use_credential");
+    expect(names).toContain("fetch_credential");
+    expect(names).toContain("grant_app_access");
+    expect(names).toContain("list_app_access");
+    expect(names).toContain("revoke_app_access");
+    expect(names).toContain("audit_log");
+    expect(names).toContain("list_payment_cards");
+    expect(names).toContain("edit_payment_card");
+    expect(names.filter((n) => n.startsWith("operate_"))).toEqual([]);
+    expect(names).not.toContain("inject_card");
     expect(names).not.toContain("provision");
     expect(names).not.toContain("check_provision_status");
-  });
-
-  // The connect preflight's Google probe needs one plain request through the
-  // profile browser's own cookie jar. That read rides the broker as an internal
-  // operator command, and must stay invisible to host agents: the broker
-  // registry carries it, the agent-facing one does not.
-  it("keeps operate_fetch_text broker-only", () => {
-    expect(buildToolRegistry().map((t) => t.name)).not.toContain("operate_fetch_text");
-    expect(buildBrokerToolRegistry().map((t) => t.name)).toContain("operate_fetch_text");
-  });
-
-  it("exports only the registered operator tool definitions, without duplicates", () => {
-    const exported = Object.values(OperatorSurface).filter(
-      (value): value is (typeof TOOLS)[number] =>
-        typeof value === "object" &&
-        value !== null &&
-        "name" in value &&
-        "inputSchema" in value &&
-        "handler" in value,
-    );
-    const names = exported.map((tool) => tool.name);
     expect(names.length).toBe(new Set(names).size);
-    expect(names.sort()).toEqual(
-      [
-        "operate_start",
-        "operate_drive",
-        "operate_finish",
-        "operate_observe",
-        "operate_screenshot",
-        "operate_network",
-        "operate_navigate",
-        "operate_click",
-        "operate_type",
-        "operate_select",
-        "operate_upload",
-        "operate_download",
-        "operate_press",
-        "operate_solve_captcha",
-        "operate_scroll",
-        "operate_wait",
-        "operate_read_inbox",
-        "operate_login",
-        "operate_extract",
-      ].sort(),
-    );
-    expect(OperatorSurface.OPERATE_TOOLS.map((tool) => tool.name).sort()).toEqual(names);
   });
 
-  it("does not register removed aliases or the action union", () => {
+  it("does not register removed legacy operate_* or inject_card tools", () => {
     for (const name of [
-      "operate_act",
-      "operate_observe_query",
-      "operate_cart_add",
-      "operate_form_select_many",
-      "operate_captcha_gate",
-      "operate_await_verification",
-      "operate_prepare_login",
-      "operate_store_login",
-      "operate_seal_vault_credential",
+      "operate_start",
+      "operate_drive",
+      "operate_finish",
+      "operate_observe",
+      "operate_click",
+      "operate_login",
+      "operate_extract",
+      "operate_fetch_text",
+      "operate_share",
+      "operate_dialog",
+      "inject_card",
       "operate_fill_credential",
     ]) {
       expect(findTool(name)).toBeNull();
     }
-    expect(inputJsonSchema(findTool("operate_login")!.inputSchema)).toEqual(
-      inputJsonSchema(operateLoginTool.inputSchema),
-    );
-  });
-
-  it("exposes consolidated lifecycle/recipe schemas and drops their former standalone tool names", () => {
-    const finishProperties = inputJsonSchema(operateFinishTool.inputSchema).properties as Record<
-      string,
-      unknown
-    >;
-    expect(finishProperties.outcome).toMatchObject({
-      type: "string",
-      enum: ["none", "result"],
-    });
-
-    const names = TOOLS.map((tool) => tool.name);
-    expect(names).not.toEqual(
-      expect.arrayContaining([
-        "operate_prepare_login",
-        "operate_store_login",
-        "operate_seal_vault_credential",
-        "operate_finish_task",
-        "operate_use",
-        "operate_remember",
-      ]),
-    );
   });
 
   it("every tool has a non-trivial description (helps the coding agent decide when to call)", () => {
@@ -523,29 +372,6 @@ describe("TOOLS registry", () => {
       // poll_credential_access) whose verbatim copy is short by design.
       expect(t.description.length).toBeGreaterThan(40);
     }
-  });
-
-  it("documents DOM observation reconstruction on every operator entry point", () => {
-    for (const name of ["operate_start", "operate_observe"]) {
-      const description = TOOLS.find((tool) => tool.name === name)?.description ?? "";
-      expect(description).toContain("browser-use-dom");
-      expect(description).toContain("delta:true");
-      expect(description).toContain("a present `dom` replaces the prior tree");
-      expect(description).toContain("otherwise keep it");
-      expect(description).toContain("removed");
-      expect(description).toContain("reset the view");
-      expect(description).toContain("Refs stay usable on the same document");
-    }
-    const start = TOOLS.find((tool) => tool.name === "operate_start")?.description ?? "";
-    expect(start).toContain("browser-use-control-query");
-    expect(start).toContain("safe_table");
-    expect(start).toContain("[ref,role,facts?]");
-    expect(start).not.toContain("observe_query");
-    const observe = TOOLS.find((tool) => tool.name === "operate_observe")?.description ?? "";
-    expect(observe).toContain("browser-use-control-query");
-    expect(observe).toContain("safe_table");
-    expect(observe).toContain("[ref,role,facts?]");
-    expect(observe).not.toContain("observe_query");
   });
 });
 

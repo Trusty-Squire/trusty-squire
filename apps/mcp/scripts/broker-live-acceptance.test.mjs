@@ -43,33 +43,41 @@ const manifest = () => ({
 });
 
 describe("native + concurrency acceptance manifest", () => {
-  it("requires the shared core closure receipt without inventing another owner", () => {
+  it("requires the v2 repl closure receipt without inventing another owner", () => {
     expect(
       validateClosureReceipt(
         {
-          session_id: "session-a",
-          operation_id: "finish-a",
-          execution: "completed",
-          mutation: "not_dispatched",
-          cleanup: "closed",
+          ok: true,
+          sessionId: "session-a",
           closed: true,
+          receipts: [],
         },
         "session-a",
       ),
-    ).toMatchObject({ cleanup: "closed", closed: true });
+    ).toMatchObject({ sessionId: "session-a", closed: true });
     expect(() =>
       validateClosureReceipt(
         {
-          session_id: "session-a",
-          operation_id: "finish-a",
-          execution: "completed",
-          mutation: "not_dispatched",
-          cleanup: "unknown",
-          closed: true,
+          ok: true,
+          sessionId: "session-a",
+          closed: false,
+          receipts: [],
         },
         "session-a",
       ),
-    ).toThrow(/contradicts/);
+    ).toThrow(/did not confirm session closure/);
+    expect(() =>
+      validateClosureReceipt(
+        {
+          ok: true,
+          sessionId: "session-a",
+          closed: true,
+          closeError: { code: "session_close_failed", message: "boom" },
+          receipts: [],
+        },
+        "session-a",
+      ),
+    ).toThrow(/close error/);
   });
 
   it("accepts concurrent Resend and Neon with a queued duplicate provider", () => {
@@ -121,12 +129,27 @@ describe("native + concurrency acceptance manifest", () => {
           connection_id: "connection-1",
           observed_at: "2026-09-09T12:00:00Z",
           initialize: { server_version: "1.2.3" },
-          tools_list: { names: ["operate_start", "list_credentials"] },
+          tools_list: { names: ["repl", "list_credentials"] },
           read_only_probe: { name: "list_credentials", outcome: "completed" },
         },
         "1.2.3",
       ),
     ).toMatchObject({ connection_id: "connection-1" });
+    expect(() =>
+      validateConfiguredNativeConnectionEvidence(
+        {
+          kind: "configured-native-host-mcp-connection",
+          release_version: "1.2.3",
+          host_name: "Codex",
+          connection_id: "connection-1",
+          observed_at: "2026-09-09T12:00:00Z",
+          initialize: { server_version: "1.2.3" },
+          tools_list: { names: ["operate_start", "list_credentials"] },
+          read_only_probe: { name: "list_credentials", outcome: "completed" },
+        },
+        "1.2.3",
+      ),
+    ).toThrow(/missing repl/);
     expect(() =>
       validateConfiguredNativeConnectionEvidence(
         { kind: "installed-command-mcp-initialization", release_version: "1.2.3" },

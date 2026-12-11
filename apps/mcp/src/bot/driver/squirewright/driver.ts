@@ -21,6 +21,10 @@ import {
   type CardMaskRegistration,
   type PixelMaskRect,
 } from "../../card-value-output-mask.js";
+import {
+  resizeCeremonyWindow,
+  type CeremonyDisplayClip,
+} from "../../ceremony-window.js";
 import { currentOperatorRequestSignal } from "../../request-cancellation.js";
 import type { ProfileProcessIdentity } from "../../profile.js";
 import {
@@ -294,6 +298,24 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private readonly pendingClosedPopupCandidates = new Map<OpaquePageId, InternalPageState>();
 
   private activePageId: OpaquePageId | null = null;
+  // Serializes foreground-tab input (bringToFront + click/type/select/press/scroll)
+  // across concurrent sessions sharing one Chrome so a sibling's Page.bringToFront
+  // cannot background a tab mid-Input.dispatchMouseEvent/dispatchKeyEvent and hang it.
+  private inputQueue: Promise<void> = Promise.resolve();
+
+  private async withInputLock<T>(work: () => Promise<T>): Promise<T> {
+    const previous = this.inputQueue;
+    let release!: () => void;
+    this.inputQueue = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
   private readonly dialogHistory: SquirewrightDialogRecord[] = [];
   private readonly pendingDialogsById = new Map<
     string,
@@ -311,6 +333,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private unbindCeremonyGateFn: (() => void) | null = null;
 
   private readonly unsubscribers: Array<() => void> = [];
+  private readonly cancelServerAuthSessions = new Set<string>();
   private closed = false;
 
   private constructor(
@@ -545,6 +568,128 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const page = this.pages.get(pageId);
     if (page === undefined || page.closed) return null;
     return { targetId: page.targetId, openerTargetId: page.openerTargetId };
+  }
+
+  /** Resize the Chrome window hosting `handle` to phone ceremony bounds over raw CDP. */
+  async resizeCeremonyWindowForPage(
+    handle: PageHandle,
+  ): Promise<{ clip: CeremonyDisplayClip; restore: () => Promise<void> }> {
+    const page = this.resolvePageHandle(handle);
+    return await resizeCeremonyWindow(this.client, page.targetId);
+  }
+
+  /**
+   * Fetch a URL's final document response through this browser's own cookie jar
+   * and proxy using raw CDP (`Network.enable` + `Page.navigate` +
+   * `Network.getResponseBody`). Used only by the internal broker ceremony
+   * Google-liveness probe (never exposed as an agent tool).
+   */
+  async fetchText(
+    handle: PageHandle,
+    url: string,
+    timeoutMs = 15_000,
+  ): Promise<{ status: number; finalUrl: string; bodyText: string } | null> {
+    const page = this.resolvePageHandle(handle);
+    const sessionId = page.cdpSessionId;
+    const proxyHasAuth = this.launcher.proxy?.username !== undefined;
+    let enabledFetch = false;
+    this.cancelServerAuthSessions.add(sessionId);
+    const cleanups: Array<() => void> = [];
+    try {
+      await this.client.send("Network.enable", {}, { sessionId, timeoutMs: 5_000 });
+      if (!proxyHasAuth) {
+        await this.client.send(
+          "Fetch.enable",
+          { handleAuthRequests: true },
+          { sessionId, timeoutMs: 5_000 },
+        );
+        enabledFetch = true;
+      }
+      let docResponse: { requestId: string; status: number; url: string } | null = null;
+      const responseDone = new Promise<
+        { requestId: string; status: number; url: string } | null
+      >((resolve) => {
+        let settled = false;
+        const finish = (
+          value: { requestId: string; status: number; url: string } | null,
+        ): void => {
+          if (settled) return;
+          settled = true;
+          clearTimeout(timer);
+          resolve(value);
+        };
+        const timer = setTimeout(() => finish(docResponse), timeoutMs);
+        timer.unref?.();
+        cleanups.push(() => clearTimeout(timer));
+        cleanups.push(
+          this.client.onEvent("Network.responseReceived", (params, eventSessionId) => {
+            if (eventSessionId !== sessionId) return;
+            if (params.type !== "Document") return;
+            const requestId = typeof params.requestId === "string" ? params.requestId : null;
+            const response = params.response as { status?: unknown; url?: unknown } | undefined;
+            if (
+              requestId !== null &&
+              typeof response?.status === "number" &&
+              typeof response.url === "string"
+            ) {
+              docResponse = { requestId, status: response.status, url: response.url };
+            }
+          }),
+        );
+        cleanups.push(
+          this.client.onEvent("Network.loadingFinished", (params, eventSessionId) => {
+            if (eventSessionId !== sessionId) return;
+            if (docResponse !== null && params.requestId === docResponse.requestId) {
+              finish(docResponse);
+            }
+          }),
+        );
+        cleanups.push(
+          this.client.onEvent("Network.loadingFailed", (params, eventSessionId) => {
+            if (eventSessionId !== sessionId) return;
+            if (docResponse !== null && params.requestId === docResponse.requestId) {
+              finish(docResponse);
+            } else if (params.type === "Document") {
+              finish(docResponse);
+            }
+          }),
+        );
+      });
+      await this.client.send("Page.navigate", { url }, { sessionId, timeoutMs });
+      const captured = await responseDone;
+      if (captured === null) return null;
+      let bodyText = "";
+      try {
+        const bodyRes = await this.client.send<{ body?: string; base64Encoded?: boolean }>(
+          "Network.getResponseBody",
+          { requestId: captured.requestId },
+          { sessionId, timeoutMs: 5_000 },
+        );
+        if (typeof bodyRes.body === "string") {
+          bodyText =
+            bodyRes.base64Encoded === true
+              ? Buffer.from(bodyRes.body, "base64").toString("utf8")
+              : bodyRes.body;
+        }
+      } catch {
+        // Some 401/redirect responses carry no body; keep empty bodyText.
+      }
+      return {
+        status: captured.status,
+        finalUrl: captured.url,
+        bodyText,
+      };
+    } catch {
+      return null;
+    } finally {
+      for (const unsub of cleanups) unsub();
+      this.cancelServerAuthSessions.delete(sessionId);
+      if (enabledFetch) {
+        await this.client
+          .send("Fetch.disable", undefined, { sessionId, timeoutMs: 2_000 })
+          .catch(() => undefined);
+      }
+    }
   }
 
   getFileChooserEvents(pageId?: OpaquePageId): SquirewrightFileChooserRecord[] {
@@ -1073,15 +1218,19 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.client.onEvent("Fetch.authRequired", (params, sessionId) => {
         const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
         if (requestId === undefined || sessionId === undefined) return;
+        const authChallenge = params.authChallenge as { source?: unknown } | undefined;
+        const isServerChallenge = authChallenge?.source === "Server";
         const proxy = this.launcher.proxy;
         const authChallengeResponse =
-          proxy?.username !== undefined
-            ? {
-                response: "ProvideCredentials",
-                username: proxy.username,
-                password: proxy.password ?? "",
-              }
-            : { response: "Default" };
+          isServerChallenge && this.cancelServerAuthSessions.has(sessionId)
+            ? { response: "CancelAuth" }
+            : !isServerChallenge && proxy?.username !== undefined
+              ? {
+                  response: "ProvideCredentials",
+                  username: proxy.username,
+                  password: proxy.password ?? "",
+                }
+              : { response: "Default" };
         void this.client
           .send(
             "Fetch.continueWithAuth",
@@ -2227,6 +2376,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   // ---- ReplDriverBackend surface ----
 
   async listPages(): Promise<OpaquePageInfo[]> {
+    if (this.closed || this.client.isClosed) return [];
     return [...this.pages.values()]
       .filter((p) => !p.closed)
       .map((p) => this.toOpaquePageInfo(p));
@@ -2504,9 +2654,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performFillOtpGroup(ctx, targets, values, expectedOrigin);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performFillOtpGroup(ctx, targets, values, expectedOrigin);
+    });
   }
 
   async captureDocumentCopyWrite(
@@ -2650,9 +2802,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
       for (const s of scopesForPage) s.acceptWindowOpen = true;
     };
     try {
-      await this.ensureTabActiveForInput(page);
-      const ctx = this.buildActionContext(page, handle);
-      await performClick(ctx, target, { onBeforeClickDispatch: resumeScopes });
+      await this.withInputLock(async () => {
+        await this.ensureTabActiveForInput(page);
+        const ctx = this.buildActionContext(page, handle);
+        await performClick(ctx, target, { onBeforeClickDispatch: resumeScopes });
+      });
     } finally {
       resumeScopes();
     }
@@ -2666,9 +2820,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performType(ctx, target, text, sealed === true);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performType(ctx, target, text, sealed === true);
+    });
   }
 
   async select(
@@ -2678,17 +2834,21 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<string> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    return await performSelect(ctx, target, optionMatcher);
+    return await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      return await performSelect(ctx, target, optionMatcher);
+    });
   }
 
   async press(key: string, handle: PageHandle): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performPress(ctx, key);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performPress(ctx, key);
+    });
   }
 
   async scroll(
@@ -2698,9 +2858,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performScroll(ctx, direction, element);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performScroll(ctx, direction, element);
+    });
   }
 
   async screenshot(handle: PageHandle): Promise<DriverScreenshot> {
@@ -3267,6 +3429,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       }
       for (const unsub of this.unsubscribers) unsub();
       this.unsubscribers.length = 0;
+      for (const page of this.pages.values()) page.closed = true;
       this.pendingClosedPopupCandidates.clear();
     }
     let closeError: unknown;

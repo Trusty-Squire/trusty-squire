@@ -199,11 +199,11 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     }
   });
 
-  it("defaults REPL driver backend to squirewright and advertises clientSdkV1 capability", () => {
+  it("defaults REPL driver backend to squirewright, rejects patchright, and advertises clientSdkV1 capability", () => {
     expect(resolveDriverBackendKind(undefined, {})).toBe("squirewright");
-    expect(resolveDriverBackendKind(undefined, { TRUSTY_SQUIRE_DRIVER: "patchright" })).toBe(
-      "patchright",
-    );
+    expect(() =>
+      resolveDriverBackendKind(undefined, { TRUSTY_SQUIRE_DRIVER: "patchright" }),
+    ).toThrow(/unsupported_driver_backend/);
     expect(BROKER_CAPABILITIES.rpcV1).toBe(true);
     expect(BROKER_CAPABILITIES.clientSdkV1).toBe(true);
     expect(CLIENT_SDK_VERSION).toBe(1);
@@ -213,7 +213,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     let openCalled = false;
     let rpcCalled = false;
     const oldBrokerTransport: OperatorRpcTransport = {
-      invoke: async () => ({}),
       capabilities: async (): Promise<BrokerCapabilities> => ({
         rpcV1: true,
         multiSessionV1: true,
@@ -486,7 +485,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     // SDK openSession() also normalizes omitted caller_sink.sinkId to "default" on the wire!
     let capturedWireDest: unknown;
     const defaultSinkTransport: OperatorRpcTransport = {
-      invoke: async () => ({}),
       capabilities: async () => BROKER_CAPABILITIES,
       assertRpcV1: async () => undefined,
       openReplSession: async (_url, _reqId, _signal, _onNotif, opts) => {
@@ -1640,7 +1638,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       captureDestination: { kind: "caller_sink", sinkId: "flaky-confirm" },
     });
     const flakyConfirmTransport: OperatorRpcTransport = {
-      invoke: async () => ({}),
       capabilities: async () => BROKER_CAPABILITIES,
       assertRpcV1: async () => undefined,
       openReplSession: async () => ({
@@ -2519,7 +2516,6 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       captureDestination: { kind: "caller_sink", sinkId: "child-frame-sink" },
     });
     const childTransport: OperatorRpcTransport = {
-      invoke: async () => ({}),
       capabilities: async () => BROKER_CAPABILITIES,
       assertRpcV1: async () => undefined,
       openReplSession: async () => ({

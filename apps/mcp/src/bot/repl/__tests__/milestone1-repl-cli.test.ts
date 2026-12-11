@@ -13,7 +13,6 @@ import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiCallError, type ApiClient } from "../../../api-client.js";
 import { buildServer } from "../../../server.js";
 import type { SessionGuard } from "../../../session-guard.js";
-import { z, type Tool } from "../../../tools/index.js";
 import { ReplToolRuntime } from "../../../tools/repl.js";
 import {
   CLI_EXIT_BROKER_UNAVAILABLE,
@@ -371,7 +370,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     }
   });
 
-  it("refuses repl/exec/fetch with broker_upgrade_required against a legacy 1.2.xx broker while preserving operate_*", async () => {
+  it("refuses repl/exec/fetch with broker_upgrade_required against a legacy 1.2.xx broker", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m1-legacy-"));
     tempDirs.push(dir);
     const sockPath = join(dir, "broker.sock");
@@ -380,9 +379,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
       call: async (_principal, method) => {
         if (method === "open") {
           return { sessionId: "sess_legacy_1", observation: { session_id: "sess_legacy_1" } };
-        }
-        if (method === "command") {
-          return { result: { legacy: true } };
         }
         return { closed: true, result: { closed: true } };
       },
@@ -396,12 +392,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(await forwarder.capabilities()).toEqual({});
     await expect(forwarder.assertRpcV1()).rejects.toMatchObject({
       code: "broker_upgrade_required",
-    });
-
-    const started = await forwarder.invoke("operate_start", { service_url: "https://legacy.test" });
-    expect(started).toEqual({ session_id: "sess_legacy_1" });
-    expect(await forwarder.invoke("operate_observe", { session_id: "sess_legacy_1" })).toEqual({
-      legacy: true,
     });
 
     const server = await buildServer(makeProxyBackedMockApi(), undefined, undefined, guard, forwarder);
@@ -541,22 +531,11 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     await listener1.close();
     await broker1.shutdown();
 
-    const legacyInjectCalls: Array<{ sessionId: string }> = [];
     const broker2 = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: walPath,
       replVaultProviderFactory: () => makeSyntheticVault(),
     });
-    const fakeInjectCardTool: Tool = {
-      name: "inject_card",
-      description: "stub inject_card",
-      inputSchema: z.object({ session_id: z.string(), approval_id: z.string().optional() }).passthrough(),
-      handler: async (args: Record<string, unknown>) => {
-        legacyInjectCalls.push({ sessionId: String(args.session_id) });
-        return { status: "card_injected" };
-      },
-    } as unknown as Tool;
-    Object.defineProperty(broker2, "tools", { value: [fakeInjectCardTool] });
 
     const listener2 = await listenBroker(sock2, broker2);
     cleanups.push(async () => {
@@ -626,20 +605,7 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(samePayRetry.receipt.approvalId).toBe("appr_m1_downgrade_1");
     expect(synthShop.submits).toBe(1);
 
-    // 2b. Legacy `inject_card` retrying the SAME unresolved approval_id IS blocked with outcome_unknown.
-    const sameLegacyRetry = (await client2.call("command", {
-      sessionId: sameCheckoutSession,
-      name: "inject_card",
-      args: { session_id: sameCheckoutSession, approval_id: "appr_m1_downgrade_1" },
-      account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
-    })) as { result: { status: string; reconciliationRequired: boolean; approvalId: string } };
-    expect(sameLegacyRetry.result).toMatchObject({
-      status: "outcome_unknown",
-      reconciliationRequired: true,
-      approvalId: "appr_m1_downgrade_1",
-    });
-
-    // 2c. A DIFFERENT order (fresh approval + fresh submitIntentId) AND a login on the SAME
+    // 2b. A DIFFERENT order (fresh approval + fresh submitIntentId) AND a login on the SAME
     //     site MUST NOT be blocked by the unrelated unresolved payment!
     const differentOrderGrant = (await client2.call("rpc", {
       rpcVersion: 1,
@@ -716,35 +682,24 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     expect(loginOnSameSite.ok).toBe(true);
     expect(loginOnSameSite.result).toMatchObject({ authenticated: true, submitted: true });
 
-    // 2d. Unrelated legacy `inject_card` on DIFFERENT merchant origin (`other-merchant.m1.example`)
-    //     and DIFFERENT account (`acct_other`) MUST NOT be blocked and MUST NOT leak details!
-    const otherMerchantLegacy = (await client2.call("command", {
+    // 2c. Unrelated sessions on different merchant origin or different account remain unaffected.
+    const otherMerchantList = (await client2.call("rpc", {
+      rpcVersion: 1,
       sessionId: otherCheckoutSession,
-      name: "inject_card",
-      args: { session_id: otherCheckoutSession },
+      method: "browser.pages",
+      params: {},
       account: { accountId: "acct_m1", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
-    })) as { result: Record<string, unknown> };
-    expect(otherMerchantLegacy.result).not.toMatchObject({ status: "outcome_unknown" });
-    expect(JSON.stringify(otherMerchantLegacy)).not.toContain("appr_m1_downgrade_1");
+    })) as { ok: boolean };
+    expect(otherMerchantList.ok).toBe(true);
 
-    const otherAccountLegacy = (await client2.call("command", {
+    const otherAccountList = (await client2.call("rpc", {
+      rpcVersion: 1,
       sessionId: otherAccountSession,
-      name: "inject_card",
-      args: { session_id: otherAccountSession },
+      method: "browser.pages",
+      params: {},
       account: { accountId: "acct_other", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
-    })) as { result: Record<string, unknown> };
-    expect(otherAccountLegacy.result).not.toMatchObject({ status: "outcome_unknown" });
-    expect(JSON.stringify(otherAccountLegacy)).not.toContain("appr_m1_downgrade_1");
-
-    // And explicitly passing acct_m1's approval_id from acct_other is refused without leaking details!
-    await expect(
-      client2.call("command", {
-        sessionId: otherAccountSession,
-        name: "inject_card",
-        args: { session_id: otherAccountSession, approval_id: "appr_m1_downgrade_1" },
-        account: { accountId: "acct_other", agentSessionToken: "t", apiBaseUrl: "https://api.invalid" },
-      }),
-    ).rejects.toMatchObject({ code: "unauthorized_principal" });
+    })) as { ok: boolean };
+    expect(otherAccountList.ok).toBe(true);
 
     // 2e. Compiled CLI `exec` entry point: a script that catches `vault.pay` error and returns normally
     //     MUST STILL exit with CLI_EXIT_OUTCOME_UNKNOWN (5) because the receipt requires reconciliation!
@@ -935,7 +890,6 @@ describe("Milestone 1: capability negotiation, repl MCP tool, CLI, and WAL downg
     // 1. Overlapping concurrent turns against a slow `createRpcClient` MUST create only ONE worker.
     let createCalls = 0;
     const delayedTransport = {
-      invoke: forwarder.invoke.bind(forwarder),
       capabilities: forwarder.capabilities.bind(forwarder),
       assertRpcV1: forwarder.assertRpcV1.bind(forwarder),
       rpc: forwarder.rpc.bind(forwarder),

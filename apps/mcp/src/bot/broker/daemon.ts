@@ -6,7 +6,7 @@ import { dirname, join } from "node:path";
 import { createHash } from "node:crypto";
 import { homedir, hostname } from "node:os";
 import { createSessionGuard, setServingAccountId } from "../../session-guard.js";
-import { setSelfManagedChromeTerminationSignalExitEnabled } from "../browser.js";
+import { setSelfManagedChromeTerminationSignalExitEnabled } from "../browser-process-runtime.js";
 import {
   acquireProfileOperationGuard,
   ensureProfileDeviceAnchor,
@@ -35,7 +35,6 @@ import { listenBroker } from "./transport.js";
 import { listenSharedMcp } from "./mcp-socket.js";
 import { readBrokerUnitMarkerSync } from "./managed-marker.js";
 import { sharedMcpSocketPath } from "./mcp-socket-path.js";
-import { stopOperateShareGateway, warmOperateShareGateway } from "../live-share.js";
 import { BrokerCeremonyHost, operatorCeremonyTab, pollInstallStatus } from "./ceremony.js";
 import {
   detectProviderSessionsFromProfile,
@@ -500,10 +499,6 @@ export async function runBrokerDaemon(): Promise<void> {
         // Enrollment has no account yet, so the account-session check below
         // has nothing to say about the ceremony.
         if (method === "ceremony") return await ceremony.call(params);
-        if (method === "command") {
-          const busy = operator.busyReadResult(principal, params);
-          if (busy !== undefined) return busy;
-        }
         const report = await guard.inspect();
         if (report.problem !== null) throw new Error(report.problem.message);
         return await operator.call(principal, method, params, id, registeredSignal);
@@ -511,7 +506,7 @@ export async function runBrokerDaemon(): Promise<void> {
       // Register before guard inspection or runtime awaits. A dropped connection
       // or an `abort` control frame therefore always sees — and aborts — the
       // actual in-flight request.
-      return method === "open" || method === "command" || method === "rpc"
+      return method === "open" || method === "rpc"
         ? await operator.withRegisteredRequest(principal, id, execute)
         : await execute();
     },
@@ -524,11 +519,6 @@ export async function runBrokerDaemon(): Promise<void> {
   // The MCP listener is a separate surface on the elected broker. It does not
   // participate in profile election, Chrome custody, or the broker wire.
   const mcpListener = await listenSharedMcp(operator);
-  if (process.env.NODE_ENV !== "test") {
-    void warmOperateShareGateway().catch(() => {
-      // A later operate_share retries startup and reports the actual error.
-    });
-  }
   shutdown = retryableBrokerShutdown(async (): Promise<boolean> => {
     // A signal is an explicit stop even with live relay clients. Let an
     // in-flight call finish briefly, then abort the rest and close their tabs.
@@ -539,7 +529,6 @@ export async function runBrokerDaemon(): Promise<void> {
       process.stderr.write("[browser-broker] cleanup unproven; retaining physical custody\n");
       return false;
     }
-    await stopOperateShareGateway();
     if (!listenerClosed) {
       listenerClosed = true;
       await mcpListener.close();

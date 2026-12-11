@@ -8,7 +8,7 @@ import {
   persistentProxyOptions,
   proxyHasCredentials,
   resolveExplicitProxy,
-} from "../browser.js";
+} from "../browser-process-runtime.js";
 
 describe("parseProxyUrl", () => {
   it("splits credentials out of an http proxy URL", () => {

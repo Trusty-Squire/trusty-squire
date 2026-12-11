@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { isProxyReachable, proxyDefaultPort } from "../browser.js";
+import { isProxyReachable, proxyDefaultPort } from "../browser-process-runtime.js";
 
 describe("isProxyReachable", () => {
   it("returns false for a malformed server string", async () => {

@@ -8,7 +8,7 @@
     "server_version": "VERSION"
   },
   "tools_list": {
-    "names": ["operate_start", "list_credentials"]
+    "names": ["repl", "list_credentials"]
   },
   "read_only_probe": {
     "name": "list_credentials",

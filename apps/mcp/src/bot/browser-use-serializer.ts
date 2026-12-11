@@ -1,5 +1,62 @@
 import { Buffer } from "node:buffer";
 import { browserUsePaintOrder } from "./browser-use-paint-order.js";
+import type { InteractiveElement } from "./driver/types.js";
+
+export interface BrowserUseListenerScanStatus {
+  complete: boolean;
+  truncated: boolean;
+  failed: boolean;
+  retained: number;
+  total: number;
+  cap: number;
+  errors: Array<{
+    framePath: string | null;
+    url: string;
+    message: string;
+  }>;
+}
+
+export interface BrowserUseCapture {
+  root: BrowserUseNode;
+  elements: InteractiveElement[];
+  nodeElements: Map<string, InteractiveElement>;
+  /** Exact DOM owner for a visually hidden input activated through one visible label. */
+  actionProxyNodeIds?: Map<string, string>;
+  moreAbove: boolean;
+  moreBelow: boolean;
+  /** Closed-shadow/iframe/frame-set structural signature (delta change hash). */
+  dynamics: string;
+  omissions: Array<{
+    kind:
+      | "frame_binding_failed"
+      | "frame_accessibility_failed"
+      | "frame_attach_failed"
+      | "listener_scan_truncated"
+      | "listener_scan_failed";
+    framePath: string | null;
+    url: string;
+    /** Identity of the iframe element that was not read, when resolvable. */
+    source?: { src: string | null; id: string | null; name: string | null; title: string | null };
+    /** Structured coverage details when listener discovery was truncated or errored. */
+    listenerScan?: {
+      status: "truncated" | "failed";
+      retained: number;
+      total?: number;
+      cap?: number;
+      error?: string;
+    };
+  }>;
+  /** Structured listener discovery status so truncated/failed scans differ from empty results. */
+  listenerScan?: BrowserUseListenerScanStatus;
+  /** Bounded structural headings (h1-h6 / role="heading") extracted in AX observation. */
+  headings?: Array<{ level: number; text: string; framePath?: string }>;
+  /** Bounded live-region and validation notices. Always empty when `restricted: true`. */
+  notices?: Array<{ role: string; text: string; live?: string; framePath?: string }>;
+  /** True when per-field or total byte limits truncated observation output. */
+  truncated?: boolean;
+  /** True when observation ran in restricted pre-reveal mode (values, live notices, raw text stripped). */
+  restricted?: boolean;
+}
 /**
  * TypeScript port of browser-use 0.13.10's DOMTreeSerializer.
  * Oracle: scripts/capture-browser-use.py; fixtures/browser-use/*.txt.

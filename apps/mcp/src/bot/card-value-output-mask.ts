@@ -1,7 +1,6 @@
 import sharp from "sharp";
-import type { BrowserUseCapture } from "./browser-use-capture.js";
-import type { BrowserUseNode } from "./browser-use-serializer.js";
-import type { InteractiveElement } from "./browser.js";
+import type { BrowserUseCapture, BrowserUseNode } from "./browser-use-serializer.js";
+import type { InteractiveElement } from "./driver/types.js";
 
 export const CARD_NUMBER_MASK = "[card number]";
 export const SECURITY_CODE_MASK = "[security code]";

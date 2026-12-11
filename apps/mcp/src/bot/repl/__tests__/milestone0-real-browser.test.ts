@@ -1,40 +1,18 @@
-import { existsSync, mkdtempSync, rmSync } from "node:fs";
+import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { chromium, type Browser } from "playwright";
 import sharp from "sharp";
-import { afterAll, afterEach, beforeAll, describe, expect, it } from "vitest";
-import { z, type Tool } from "../../../tools/index.js";
-import { BrowserController } from "../../browser.js";
+import { afterEach, describe, expect, it } from "vitest";
 import { OperatorBroker } from "../../broker/operator.js";
 import { BrokerClient, listenBroker } from "../../broker/transport.js";
-import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
+import { resolveSquirewrightChromeBinary } from "../../driver/index.js";
 import { createWireReplWorkerHost, type ReplVaultProvider, type ReplWorkerHost } from "../index.js";
 
 const SYNTHETIC_PAN = "4111111111114242";
 const SYNTHETIC_CVV = "739";
-
-function resolveLocalChromiumExecutable(): string | undefined {
-  try {
-    const bundled = chromium.executablePath();
-    if (existsSync(bundled)) return bundled;
-  } catch {
-    // Fall through to system Chrome/Chromium paths.
-  }
-  for (const candidate of [
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ]) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-const CHROMIUM_EXECUTABLE = resolveLocalChromiumExecutable();
+const CHROMIUM_EXECUTABLE = resolveSquirewrightChromeBinary();
 
 async function listenHttpServer(
   handler: RequestListener,
@@ -77,21 +55,10 @@ function createRealBrowserVault(): ReplVaultProvider {
   };
 }
 
-describe("Milestone 0 real-Chromium composed broker proof", () => {
-  let sharedBrowser: Browser | undefined;
+describe("Milestone 0 real-Chromium composed broker proof (Squirewright)", () => {
   const openCleanups: Array<() => Promise<void>> = [];
   const openHosts: ReplWorkerHost[] = [];
   const tempDirs: string[] = [];
-
-  beforeAll(async () => {
-    if (CHROMIUM_EXECUTABLE !== undefined) {
-      sharedBrowser = await chromium.launch({
-        headless: true,
-        executablePath: CHROMIUM_EXECUTABLE,
-        args: ["--no-sandbox"],
-      });
-    }
-  });
 
   afterEach(async () => {
     while (openHosts.length > 0) {
@@ -105,15 +72,9 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
     }
   });
 
-  afterAll(async () => {
-    await sharedBrowser?.close();
-  });
-
-  it.runIf(CHROMIUM_EXECUTABLE !== undefined)(
+  it.runIf(CHROMIUM_EXECUTABLE !== null)(
     "executes real Chromium cross-origin PCI payment, masked PNG screenshot compositing, and real iframe replacement rejection through normal OperatorBroker open",
     async () => {
-      expect(sharedBrowser).toBeDefined();
-
       // 1. Start two distinct localhost origins (merchant top frame + cross-origin PCI iframe).
       const pciSubmissions: Array<{ pan: string; cvv: string }> = [];
       const pci = await listenHttpServer((req, res) => {
@@ -148,6 +109,15 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
     <input id="cvv" name="cvc" autocomplete="cc-csc" />
     <button id="pay" type="button">Pay Now</button>
     <script>
+      window.addEventListener("load", () => {
+        const pan = document.getElementById("pan").getBoundingClientRect();
+        const cvv = document.getElementById("cvv").getBoundingClientRect();
+        window.parent.postMessage({
+          type: "pci-boxes",
+          pan: { x: pan.x, y: pan.y, width: pan.width, height: pan.height },
+          cvv: { x: cvv.x, y: cvv.y, width: cvv.width, height: cvv.height },
+        }, "*");
+      });
       document.getElementById("pay").addEventListener("click", async () => {
         const pan = document.getElementById("pan").value;
         const cvv = document.getElementById("cvv").value;
@@ -181,6 +151,18 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
   </head>
   <body>
     <iframe id="pci-frame" name="pci-card" src="${pci.origin}/card-form"></iframe>
+    <script>
+      window.__pciBoxes = null;
+      window.addEventListener("message", (ev) => {
+        if (ev.data && ev.data.type === "pci-boxes") {
+          const rect = document.getElementById("pci-frame").getBoundingClientRect();
+          window.__pciBoxes = {
+            pan: { x: rect.x + ev.data.pan.x, y: rect.y + ev.data.pan.y, width: ev.data.pan.width, height: ev.data.pan.height },
+            cvv: { x: rect.x + ev.data.cvv.x, y: rect.y + ev.data.cvv.y, width: ev.data.cvv.width, height: ev.data.cvv.height },
+          };
+        }
+      });
+    </script>
   </body>
 </html>`);
       });
@@ -191,63 +173,24 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
           }),
       );
 
-      // 2. Open a real Chromium context + page and attach to a real BrowserController.
-      const context = await sharedBrowser!.newContext({ viewport: { width: 640, height: 480 } });
-      const realPage = await context.newPage();
-      openCleanups.push(async () => {
-        await context.close();
-      });
-
-      const controller = new BrowserController({ humanize: false });
-      (controller as unknown as { processOwner: { context: unknown } }).processOwner.context =
-        context;
-      controller.page = realPage;
-      controller.primaryPage = realPage;
-
-      // 3. Start real OperatorBroker with durable SQLite WAL over a real Unix socket.
+      // 2. Start real OperatorBroker (Squirewright) with durable SQLite WAL over a real Unix socket.
       const dir = mkdtempSync(join(tmpdir(), "ts-m0-real-chromium-"));
       tempDirs.push(dir);
       const sockPath = join(dir, "broker.sock");
       const walPath = join(dir, "real-chromium.wal.sqlite");
-      const createdInternalIds: string[] = [];
 
       const operator = new OperatorBroker({
         registryBaseUrl: "https://registry.invalid",
         ceremonyJournalPath: walPath,
+        defaultProfileDir: join(dir, "profile"),
+        squirewrightHeadless: true,
         replVaultProviderFactory: () => createRealBrowserVault(),
       });
-      const realStartTool: Tool = {
-        name: "operate_start",
-        description: "Real-Chromium operate_start for Milestone 0 composed broker proof",
-        inputSchema: z.object({ service_url: z.string() }).passthrough(),
-        handler: async (args: Record<string, unknown>) => {
-          const serviceUrl = String(args.service_url);
-          const started = await startHarnessProvisionSession(
-            {
-              browser: controller,
-              serviceUrl,
-              initialObservation: "drive",
-            },
-            {
-              observeSession: async () => {
-                throw new Error("observeSession unused in drive start");
-              },
-              compactV2StartMetadata: () => ({}),
-            },
-          );
-          createdInternalIds.push(started.session_id);
-          return started;
-        },
-      } as unknown as Tool;
-      Object.defineProperty(operator, "tools", { value: [realStartTool] });
 
       const listener = await listenBroker(sockPath, operator);
       openCleanups.push(async () => {
         await listener.close();
         await operator.shutdown();
-        for (const id of createdInternalIds) {
-          await finishProvisionSession(id).catch(() => undefined);
-        }
       });
 
       const client = await BrokerClient.connect(sockPath);
@@ -255,31 +198,36 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
         await client.close();
       });
 
-      // Normal broker `open` navigates real Chromium to the merchant checkout page,
-      // binds CeremonyGate -> BrowserController, constructs OpaqueBrowserDriverAdapter, and attaches WAL!
+      // Normal broker `open` launches real Squirewright Chrome on `--remote-debugging-pipe`.
       const opened = (await client.call("open", {
         serviceUrl: `${merchant.origin}/checkout`,
-        initialObservation: "drive",
+        repl: true,
+        background: true,
+        ephemeral: true,
       })) as { sessionId: string };
       expect(opened.sessionId).toBeTruthy();
-
-      // Wait until Chromium finishes loading the real cross-origin PCI iframe inputs.
-      const realPciFrame = realPage.frames().find((f) => f.url().startsWith(pci.origin));
-      expect(realPciFrame).toBeDefined();
-      await realPciFrame!.waitForSelector("#pan", { state: "visible" });
 
       const host = createWireReplWorkerHost(client, opened.sessionId);
       openHosts.push(host);
 
-      // 4. Inside the OS-confined REPL worker over the Unix socket:
+      // 3. Inside the OS-confined REPL worker over the Unix socket:
+      //    - wait for the real cross-origin PCI iframe to finish loading
       //    - verify cross-origin frame.evaluate is blocked
       //    - grant + execute vault.pay into the REAL cross-origin PCI iframe
-      //    - capture a REAL masked PNG screenshot via OpaqueBrowserDriverAdapter!
+      //    - capture a REAL masked PNG screenshot via SquirewrightDriver!
       const payAndCapture = await host.eval(`
         const p = await browser.currentPage();
-        const frames = await page.frames();
-        const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
-        if (!pci) throw new Error("pci_frame_not_found");
+        let pci = null;
+        let boxes = null;
+        for (let i = 0; i < 60; i++) {
+          const frames = await page.frames();
+          pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)}) ?? null;
+          boxes = await page.evaluate("window.__pciBoxes");
+          if (pci && boxes) break;
+          await new Promise((r) => setTimeout(r, 50));
+        }
+        if (!pci || !boxes) throw new Error("pci_frame_not_ready");
+
         let xoErr = null;
         try {
           await page.frame({ frameId: pci.frameId, framePath: pci.framePath }).evaluate("document.cookie");
@@ -346,13 +294,17 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
           },
         });
         const shot = await page.screenshot();
-        return { pci, xoErr, paid, shotBase64: shot.image };
+        return { pci, boxes, xoErr, paid, shotBase64: shot.image };
       `);
 
       expect(payAndCapture.error).toBeUndefined();
       expect(payAndCapture.ok).toBe(true);
       const res = payAndCapture.value as {
         pci: { frameId: string; framePath: string; frameOrigin: string; frameDocGen: number };
+        boxes: {
+          pan: { x: number; y: number; width: number; height: number };
+          cvv: { x: number; y: number; width: number; height: number };
+        };
         xoErr: string;
         paid: { submitted: boolean; approvalId: string; dispatchCount: number };
         shotBase64: string;
@@ -364,10 +316,10 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
         dispatchCount: 1,
       });
 
-      // Wait briefly for the real browser's fetch("/submit") to complete on the PCI server.
-      await realPciFrame!.waitForFunction(() => document.body.dataset.submitted === "1", null, {
-        timeout: 5_000,
-      });
+      const subDeadline = Date.now() + 5_000;
+      while (pciSubmissions.length === 0 && Date.now() < subDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       expect(pciSubmissions).toEqual([{ pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV }]);
 
       // Verify durable WAL persisted the real Chromium frameId!
@@ -376,14 +328,12 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
       expect(walRec?.dispatchCount).toBe(1);
       expect(walRec?.frameId).toBe(res.pci.frameId);
 
-      // 5. Decode the REAL Chromium masked PNG screenshot and verify actual pixels!
+      // 4. Decode the REAL Chromium masked PNG screenshot and verify actual pixels!
       const pngBuf = Buffer.from(res.shotBase64, "base64");
       expect(pngBuf.subarray(0, 8)).toEqual(
         Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
       );
       const { data, info } = await sharp(pngBuf).raw().toBuffer({ resolveWithObject: true });
-      expect(info.width).toBe(640);
-      expect(info.height).toBe(480);
 
       const sampleRgb = (x: number, y: number): [number, number, number] => {
         const px = Math.round(x);
@@ -392,27 +342,26 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
         return [data[idx]!, data[idx + 1]!, data[idx + 2]!];
       };
 
-      const panBox = await realPciFrame!.locator("#pan").boundingBox();
-      const cvvBox = await realPciFrame!.locator("#cvv").boundingBox();
-      expect(panBox).not.toBeNull();
-      expect(cvvBox).not.toBeNull();
-
       // Pixels inside BOTH the real #pan and #cvv inputs are masked to neutral #e8e8e8 (232, 232, 232)!
-      expect(sampleRgb(panBox!.x + panBox!.width / 2, panBox!.y + panBox!.height / 2)).toEqual([
-        232, 232, 232,
-      ]);
-      expect(sampleRgb(cvvBox!.x + cvvBox!.width / 2, cvvBox!.y + cvvBox!.height / 2)).toEqual([
-        232, 232, 232,
-      ]);
+      expect(
+        sampleRgb(
+          res.boxes.pan.x + res.boxes.pan.width / 2,
+          res.boxes.pan.y + res.boxes.pan.height / 2,
+        ),
+      ).toEqual([232, 232, 232]);
+      expect(
+        sampleRgb(
+          res.boxes.cvv.x + res.boxes.cvv.width / 2,
+          res.boxes.cvv.y + res.boxes.cvv.height / 2,
+        ),
+      ).toEqual([232, 232, 232]);
       // Pixel on the real merchant page background outside the iframe retains rgb(24, 48, 96)!
       expect(sampleRgb(10, 10)).toEqual([24, 48, 96]);
 
-      // 6. Real Chromium same-origin/same-path/same-docGen=1 iframe replacement MUST be rejected!
-      //    Grant an approval bound to the current real PCI frameId, then replace the <iframe> DOM node
-      //    with a brand-new <iframe> pointing to the exact same PCI URL -> new frameId, frameDocGen=1!
-      const grantBeforeSwap = await host.eval(`
+      // 5. Real Chromium same-origin/same-path/same-docGen iframe replacement MUST be rejected!
+      const grantAndSwap = await host.eval(`
         const p = await browser.currentPage();
-        return await vault.grant({
+        await vault.grant({
           approvalId: "appr_real_swap_1",
           kind: "payment",
           contextId: p.contextId,
@@ -423,36 +372,33 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
           frameId: ${JSON.stringify(res.pci.frameId)},
           frameDocGen: ${res.pci.frameDocGen},
         });
-      `);
-      expect(grantBeforeSwap.ok).toBe(true);
 
-      await realPage.evaluate((pciUrl: string) => {
-        const oldFrame = document.getElementById("pci-frame");
-        oldFrame?.remove();
-        const nextFrame = document.createElement("iframe");
-        nextFrame.id = "pci-frame";
-        nextFrame.name = "pci-card";
-        nextFrame.src = pciUrl;
-        document.body.appendChild(nextFrame);
-      }, `${pci.origin}/card-form`);
+        await page.evaluate(\`(() => {
+          window.__pciBoxes = null;
+          const oldFrame = document.getElementById("pci-frame");
+          if (oldFrame) oldFrame.remove();
+          const nextFrame = document.createElement("iframe");
+          nextFrame.id = "pci-frame";
+          nextFrame.name = "pci-card";
+          nextFrame.src = ${JSON.stringify(`${pci.origin}/card-form`)};
+          document.body.appendChild(nextFrame);
+        })()\`);
 
-      await realPage.waitForFunction(
-        () => document.querySelectorAll('iframe[name="pci-card"]').length === 1,
-      );
-      const replacedPciFrame = realPage
-        .frames()
-        .find((f) => f !== realPciFrame && !f.isDetached() && f.url().startsWith(pci.origin));
-      expect(replacedPciFrame).toBeDefined();
-      await replacedPciFrame!.waitForSelector("#pan", { state: "visible" });
-
-      // Attempting vault.pay after real Chromium replaced the iframe — even when supplying
-      // the replacement iframe's live `frameDocGen` and omitting `frameId` — MUST fail closed
-      // with `binding_mismatch` because the WAL approval pinned the original Chromium `frameId`!
-      const payAfterRealSwap = await host.eval(`
-        const p = await browser.currentPage();
-        const frames = await page.frames();
-        const swapped = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
+        let swapped = null;
+        for (let i = 0; i < 60; i++) {
+          const frames = await page.frames();
+          const candidate = frames.find(
+            (f) => f.frameOrigin === ${JSON.stringify(pci.origin)} && f.frameId !== ${JSON.stringify(res.pci.frameId)}
+          );
+          const ready = await page.evaluate("window.__pciBoxes");
+          if (candidate && ready) {
+            swapped = candidate;
+            break;
+          }
+          await new Promise((r) => setTimeout(r, 50));
+        }
         if (!swapped) throw new Error("swapped_frame_missing");
+
         try {
           await vault.pay({
             approvalId: "appr_real_swap_1",
@@ -503,14 +449,12 @@ describe("Milestone 0 real-Chromium composed broker proof", () => {
           return { code: e.code, swappedFrameId: swapped.frameId };
         }
       `);
-      expect(payAfterRealSwap.ok).toBe(true);
-      const swapRes = payAfterRealSwap.value as { code: string; swappedFrameId: string };
+      expect(grantAndSwap.ok, JSON.stringify(grantAndSwap.error)).toBe(true);
+      const swapRes = grantAndSwap.value as { code: string; swappedFrameId: string };
       expect(swapRes.swappedFrameId).not.toBe(res.pci.frameId);
       expect(swapRes.code).toBe("binding_mismatch");
-      expect(await replacedPciFrame!.locator("#pan").inputValue()).toBe("");
-      expect(await replacedPciFrame!.locator("#cvv").inputValue()).toBe("");
       expect(pciSubmissions).toHaveLength(1);
     },
-    30_000,
+    45_000,
   );
 });

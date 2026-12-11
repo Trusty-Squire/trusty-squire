@@ -32,6 +32,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { captureMachineChannel } from "../../__tests__/machine-channel.js";
 import { connect } from "../cli.js";
 import { listenBroker } from "../../bot/broker/transport.js";
+import { googleSessionFromFeed } from "../../bot/google-login.js";
 import {
   acquireProfileOperationGuard,
   profilePathIdentity,
@@ -120,19 +121,15 @@ async function listenIdentityBroker(
     connected: async () => undefined,
     call: async (_principal, method, params) => {
       calls.push({ method, params });
+      if (method === "ceremony" && params.action === "probe_google") {
+        if (feed === null) return { state: "unknown" };
+        const live = googleSessionFromFeed(feed.status, feed.body);
+        return {
+          state: live === true ? "signed_in" : live === false ? "signed_out" : "unknown",
+        };
+      }
       if (method === "open")
         return { sessionId: "probe-session", observation: { url: signInPage } };
-      if (method === "command") {
-        if (params.name === "operate_fetch_text") {
-          return {
-            result:
-              feed === null
-                ? { status: null, final_url: null, body_text: null }
-                : { status: feed.status, final_url: GMAIL_FEED_URL, body_text: feed.body },
-          };
-        }
-        return { result: { url: signInPage } };
-      }
       return { closed: true };
     },
     disconnect: async () => undefined,
@@ -141,7 +138,6 @@ async function listenIdentityBroker(
   return calls;
 }
 
-const GMAIL_FEED_URL = "https://mail.google.com/mail/u/0/feed/atom";
 function gmailFeedFor(email: string): string {
   return `<?xml version="1.0" encoding="UTF-8"?><feed xmlns="http://www.w3.org/2005/Atom"><title>Gmail - Inbox for ${email}</title></feed>`;
 }
@@ -256,7 +252,9 @@ it("reports already connected while the broker owns the profile and its browser"
   expect(output.join("\n")).not.toContain("couldn't verify");
   // Nothing waited on the profile: the old probe's pre-wait alone is 15s.
   expect(elapsed).toBeLessThan(5_000);
-  expect(calls.some((call) => call.method === "open")).toBe(true);
+  expect(
+    calls.some((call) => call.method === "ceremony" && call.params.action === "probe_google"),
+  ).toBe(true);
 });
 
 it("prints the same already-connected facts as JSON without changing the human line", async () => {
@@ -322,7 +320,9 @@ it("runs Google sign-in on plain connect when stored cookies are stale", async (
 
   expect(output).not.toContain("Already connected");
   expect(output).toContain("Opening the Trusty Squire install page");
-  expect(calls.some((call) => call.method === "open")).toBe(true);
+  expect(
+    calls.some((call) => call.method === "ceremony" && call.params.action === "probe_google"),
+  ).toBe(true);
 });
 
 // Regression: a stale Google session can still serve myaccount.google.com
