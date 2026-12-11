@@ -53,12 +53,14 @@ import {
   isBlockedVaultFetchIpv4,
   isBlockedVaultFetchIpv6,
 } from "@trusty-squire/skill-schema";
+import { captureHostHints } from "../vault/capture-hosts.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 import {
   assertValidVaultSelectors,
   assertVaultProviderId,
   resolveTargetProvider,
   type CallerCaptureSink,
+  type VaultProvider,
   type VaultOtpResolution,
   type VaultProviderId,
 } from "../vault/types.js";
@@ -160,17 +162,7 @@ export interface ReplVaultProvider {
   ): Promise<VaultOtpResolution>;
   resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
-  capture?(params: {
-    name: string;
-    origin: string;
-    kind: "login" | "api_key" | "note";
-    fields?: Record<string, string>;
-    provider?: string;
-    account?: string;
-    createOnly?: boolean;
-    operationId?: string;
-    signal?: AbortSignal;
-  }): Promise<{ entryId: string; stored: true; provider?: VaultProviderId; created?: boolean }>;
+  capture?: VaultProvider["capture"];
   reconcileCapture?(
     operationId: string,
     options?: { provider?: string; account?: string; signal?: AbortSignal },
@@ -473,6 +465,7 @@ const vaultPaySchema = z
 
 const vaultCaptureSchema = z
   .object({
+    apiHosts: z.array(z.string()).max(10).optional(),
     name: z.string().min(1),
     origin: z.string().min(1),
     kind: z.enum(["login", "api_key", "note"]).default("note"),
@@ -484,6 +477,7 @@ const vaultCaptureSchema = z
 
 const vaultCaptureFromPageSchema = z
   .object({
+    apiHosts: z.array(z.string()).max(10).optional(),
     contextId: z.string().min(1),
     pageId: z.string().min(1),
     docGen: z.number().int().nonnegative(),
@@ -4033,6 +4027,7 @@ export class ReplBrokerBridge {
         case "vault.capture": {
           assertNoCaptureDestinationOverride(rawParams, false);
           const parsed = vaultCaptureSchema.parse(rawParams);
+          const hints = captureHostHints(parsed.origin, parsed.kind, parsed.apiHosts);
           if (parsed.provider !== undefined) {
             assertVaultProviderId(parsed.provider);
           }
@@ -4061,6 +4056,7 @@ export class ReplBrokerBridge {
                 name: parsed.name,
                 origin: parsed.origin,
                 kind: parsed.kind,
+                ...hints,
                 fields: parsed.fields,
                 createOnly: true,
               });
@@ -4101,6 +4097,7 @@ export class ReplBrokerBridge {
             name: parsed.name,
             origin: parsed.origin,
             kind: parsed.kind,
+            ...hints,
             ...(parsed.fields !== undefined ? { fields: parsed.fields } : {}),
             ...(effectiveProvider !== undefined ? { provider: effectiveProvider } : {}),
             ...(effectiveAccount !== undefined ? { account: effectiveAccount } : {}),
@@ -4249,6 +4246,10 @@ export class ReplBrokerBridge {
           try {
             assertNoCaptureDestinationOverride(rawParams, true);
             const parsed = vaultCaptureFromPageSchema.parse(rawParams);
+            const hints = captureHostHints(parsed.expectedOrigin, parsed.kind, parsed.apiHosts);
+            if (parsed.recipientFrameOrigin && parsed.recipientFrameOrigin !== parsed.expectedOrigin) {
+              captureHostHints(parsed.recipientFrameOrigin, parsed.kind, parsed.apiHosts);
+            }
             const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
             this.assertNotFenced(callSignal);
             receiptContextId = handle.contextId;
@@ -4344,6 +4345,7 @@ export class ReplBrokerBridge {
               strategy: parsed.strategy,
               name: parsed.name,
               kind: parsed.kind,
+              ...hints,
               fieldName: parsed.fieldName,
             });
             if (paramsFingerprint === null) {
@@ -4786,6 +4788,7 @@ export class ReplBrokerBridge {
                           name: parsed.name,
                           origin: parsed.expectedOrigin,
                           kind: parsed.kind,
+                          ...hints,
                           fields: storable,
                           createOnly: true,
                         });
@@ -4881,6 +4884,7 @@ export class ReplBrokerBridge {
                       name: parsed.name,
                       origin: parsed.expectedOrigin,
                       kind: parsed.kind,
+                      ...hints,
                       fields: storable,
                       createOnly: true,
                       ...(dest.sinkId !== undefined ? { sinkId: dest.sinkId } : {}),
@@ -4910,6 +4914,7 @@ export class ReplBrokerBridge {
                       name: parsed.name,
                       origin: parsed.expectedOrigin,
                       kind: parsed.kind,
+                      ...hints,
                       fields: storable,
                       provider: dest.provider,
                       ...(dest.account !== undefined ? { account: dest.account } : {}),
@@ -4943,6 +4948,7 @@ export class ReplBrokerBridge {
                       captured: true,
                       stored: true,
                       created: stored.created ?? true,
+                      ...(stored.allowedHosts ? { allowedHosts: stored.allowedHosts } : {}),
                       reconciled: false,
                       operationId: parsed.operationId,
                       entryId: stored.entryId,

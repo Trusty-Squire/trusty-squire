@@ -192,11 +192,13 @@ export interface CaptureFromPageParams {
   readonly strategy?: "element" | "copy_click";
   readonly name: string;
   readonly kind?: "api_key" | "login" | "note";
+  readonly apiHosts?: readonly string[];
   readonly fieldName?: string;
   readonly operationId: string;
 }
 
 export interface CaptureFromPageResult {
+  readonly allowedHosts?: readonly string[];
   readonly captured: true;
   readonly stored: true;
   readonly created: boolean;
@@ -806,6 +808,7 @@ export async function openSession(
             name: callerSinkDelivery.name,
             origin: callerSinkDelivery.origin,
             kind: callerSinkDelivery.kind,
+            ...(callerSinkDelivery.apiHosts ? { apiHosts: callerSinkDelivery.apiHosts } : {}),
             fields: callerSinkDelivery.fields,
             createOnly: true,
           });

@@ -131,6 +131,7 @@ const _cap: CaptureFromPageParams = {
   expectedOrigin: "https://example.test",
   elementRef: "r1",
   name: "k",
+  apiHosts: ["api.example.test"],
   operationId: "op_1",
 };
 void v; void _fn; void _otp; void _cap;
@@ -308,7 +309,7 @@ const server = http.createServer((req, res) => {
 });
 
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
-const origin = \`http://127.0.0.1:\${server.address().port}\`;
+const origin = \`http://fixture.localhost:\${server.address().port}\`;
 
 // Local mock Squire Vault API so the DEFAULT shipped OperatorBroker (NO injected
 // replVaultProviderFactory!) resolves live RFC 6238 TOTP end-to-end through the packed SDK!
@@ -323,7 +324,7 @@ const mockApiServer = http.createServer((req, res) => {
             reference: "vault://acct_packed/totp/1",
             service: "packed-service",
             type: "login",
-            login_hosts: ["127.0.0.1"],
+            login_hosts: ["fixture.localhost"],
             signin_url: origin,
             field_names: ["totp_secret"],
           },
@@ -645,6 +646,7 @@ try {
       expectedOrigin: origin,
       elementRef: boundKeyRef,
       name: "packed-api-key",
+      apiHosts: ["api.fixture.localhost"],
       operationId: "op_packed_1",
     }),
   );
@@ -657,6 +659,7 @@ try {
       expectedOrigin: origin,
       elementRef: boundKeyRef,
       name: "packed-api-key",
+      apiHosts: ["api.fixture.localhost"],
       operationId: "op_packed_1",
     }),
   );
@@ -678,6 +681,7 @@ try {
   assert.equal(mintedCount, 1);
   assert.equal(storeCount, 1);
   assert.equal(storedEntries.length, 1);
+  assert.deepEqual(storedEntries[0].apiHosts, ["api.fixture.localhost"]);
   assert.equal(storedEntries[0].fields.api_key, SYNTH_KEY);
   assert.notEqual(storedEntries[0].fields.api_key, AMBIENT_CLIP);
 
