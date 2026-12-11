@@ -358,6 +358,86 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(screen.queryByText("No approved spends yet")).toBeNull();
   });
 
+  it("keeps unresolved cards in a loading state while a later payment audit page is still in flight", async () => {
+    const secondCard = {
+      id: "card_b",
+      label: "Business",
+      brand: "Visa",
+      last4: "4242",
+      createdAt: "2026-07-02T00:00:00.000Z",
+    };
+
+    let resolvePage2!: (value: unknown) => void;
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "user@example.test",
+          display_name: "Test User",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([FULL_CARD, secondCard]);
+      if (path === "/v1/vault/audit?type=vault.payment_executed&limit=50") {
+        return Promise.resolve({
+          events: [
+            {
+              id: "pay_p1_delayed",
+              type: "vault.payment_executed",
+              card_ref: "card_a",
+              merchant: "PendingOnly",
+              amount_cents: 1200,
+              currency: "USD",
+              last4: "4242",
+              payment_status: "approval_pending",
+              emitted_at: "2026-07-12T00:00:00.000Z",
+            },
+          ],
+          next_before: "cursor_page_2",
+        });
+      }
+      if (path === "/v1/vault/audit?type=vault.payment_executed&limit=50&before=cursor_page_2") {
+        return new Promise((resolve) => {
+          resolvePage2 = resolve;
+        });
+      }
+      if (path.startsWith("/v1/vault/audit")) {
+        return Promise.resolve({ events: [], next_before: null });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<VaultPage />);
+
+    // While page 2 is still open, unresolved cards must show loading, NEVER "No approved spends yet".
+    const loadingNodes = await screen.findAllByText("Loading spend history…");
+    expect(loadingNodes).toHaveLength(2);
+    expect(screen.queryByText("No approved spends yet")).toBeNull();
+
+    resolvePage2({
+      events: [
+        {
+          id: "pay_p2_confirmed",
+          type: "vault.payment_executed",
+          card_ref: "card_a",
+          merchant: "Shopify",
+          amount_cents: 3900,
+          currency: "USD",
+          last4: "4242",
+          payment_status: "merchant_order_confirmed",
+          emitted_at: "2026-07-10T00:00:00.000Z",
+        },
+      ],
+      next_before: null,
+    });
+
+    expect(await screen.findByText("Last approved spend 2d ago · Shopify ($39.00)")).toBeTruthy();
+    expect(screen.getByText("No approved spends yet")).toBeTruthy();
+    expect(screen.queryByText("Loading spend history…")).toBeNull();
+  });
+
   it("renders a legacy card row with the re-add nudge, not a fake last4", async () => {
     mockLists([LEGACY_CARD]);
     render(<VaultPage />);

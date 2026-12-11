@@ -133,14 +133,14 @@ export default function CardMutationApprovalPage() {
     claimPromiseRef.current = registerEnrolledDevice().catch(() => false);
   }, []);
 
-  const ensureDeviceClaimed = useCallback(async (): Promise<void> => {
+  const ensureDeviceClaimed = useCallback(async (): Promise<boolean> => {
     if (claimPromiseRef.current !== null) {
       const claimed = await claimPromiseRef.current;
-      if (claimed) return;
+      if (claimed) return true;
     }
     const retry = registerEnrolledDevice();
     claimPromiseRef.current = retry.catch(() => false);
-    await retry;
+    return await retry;
   }, []);
 
   useEffect(() => {
@@ -266,7 +266,18 @@ export default function CardMutationApprovalPage() {
         else setNeedsPasskeySetup(true);
         return;
       }
-      await ensureDeviceClaimed();
+      const claimed = await ensureDeviceClaimed();
+      if (!claimed) {
+        if (inSheet) {
+          requireWindow();
+        } else {
+          setNeedsPasskeySetup(true);
+          setError(
+            "Couldn't verify this browser's passkey for your account. Set up or recover your passkey to continue.",
+          );
+        }
+        return;
+      }
       const signed = await getVouchflow().signPayload({
         context: "vault_credential_mutation",
         payload: ceremony.payload,
@@ -302,7 +313,13 @@ export default function CardMutationApprovalPage() {
     setError(null);
     try {
       await pairDevice({ forceNew });
-      await registerEnrolledDevice();
+      const claimed = await registerEnrolledDevice();
+      claimPromiseRef.current = Promise.resolve(claimed);
+      if (!claimed) {
+        throw new Error(
+          "Couldn't verify this browser's passkey for your account. Try setting up your passkey again.",
+        );
+      }
       setNeedsPasskeySetup(false);
       if (ceremony?.operation === "delete_card") {
         await approveDelete();
@@ -392,7 +409,19 @@ export default function CardMutationApprovalPage() {
               after: { label, blob, brand, last4 },
             },
           };
-          await ensureDeviceClaimed();
+          const claimed = await ensureDeviceClaimed();
+          if (!claimed) {
+            if (inSheet) {
+              requireWindow();
+            } else {
+              setDecrypted(null);
+              setNeedsPasskeySetup(true);
+              setError(
+                "Couldn't verify this browser's passkey for your account. Set up or recover your passkey to continue.",
+              );
+            }
+            return;
+          }
           const signed = await getVouchflow().signPayload({
             context: "vault_credential_mutation",
             payload,
@@ -428,7 +457,7 @@ export default function CardMutationApprovalPage() {
         setBusy(false);
       }
     },
-    [ceremony, city, country, cvv, decrypted, ensureDeviceClaimed, expiry, fetchCeremony, label, line1, line2, name, pan, postalCode, redirectToLogin, state],
+    [ceremony, city, country, cvv, decrypted, ensureDeviceClaimed, expiry, fetchCeremony, inSheet, label, line1, line2, name, pan, postalCode, redirectToLogin, requireWindow, state],
   );
 
   const isDelete = ceremony?.operation === "delete_card";

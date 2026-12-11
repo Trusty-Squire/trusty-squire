@@ -74,6 +74,7 @@ interface CompletedCardSpend {
 }
 
 type CardSpendState =
+  | { kind: "loading" }
   | { kind: "spend"; spend: CompletedCardSpend }
   | { kind: "none" }
   | { kind: "unavailable" };
@@ -115,7 +116,7 @@ const MAX_PAYMENT_AUDIT_PAGES = 10;
 function attributeCardSpends(
   cards: CardMeta[],
   events: PaymentAuditEvent[] | null,
-  hasMore = false,
+  unresolvedKind: "none" | "unavailable" | "loading" = "none",
 ): Map<string, CardSpendState> {
   const result = new Map<string, CardSpendState>();
   if (events === null) {
@@ -191,10 +192,8 @@ function attributeCardSpends(
       result.set(card.id, { kind: "unavailable" });
     } else if (attributed !== undefined) {
       result.set(card.id, { kind: "spend", spend: attributed });
-    } else if (hasMore) {
-      result.set(card.id, { kind: "unavailable" });
     } else {
-      result.set(card.id, { kind: "none" });
+      result.set(card.id, { kind: unresolvedKind });
     }
   }
 
@@ -204,7 +203,7 @@ function attributeCardSpends(
 function hasUnresolvedCard(cards: CardMeta[], spends: Map<string, CardSpendState>): boolean {
   return cards.some((card) => {
     const state = spends.get(card.id);
-    return state === undefined || state.kind === "none";
+    return state === undefined || state.kind === "none" || state.kind === "loading";
   });
 }
 
@@ -257,7 +256,15 @@ export default function VaultPage() {
     const allEvents: PaymentAuditEvent[] = [...(firstPaymentPage.events ?? [])];
     let nextBefore = firstPaymentPage.next_before ?? null;
     let pagesRead = 1;
-    let spends = attributeCardSpends(cardRes, allEvents, false);
+    let spends = attributeCardSpends(
+      cardRes,
+      allEvents,
+      nextBefore !== null ? "loading" : "none",
+    );
+
+    if (cardRes.length > 0 && nextBefore !== null && hasUnresolvedCard(cardRes, spends)) {
+      setPaymentSpends(spends);
+    }
 
     // Follow next_before while older pages exist and at least one saved card
     // still has no confirmed/unattributed spend in the pages read so far.
@@ -274,7 +281,7 @@ export default function VaultPage() {
       if (page === null) {
         // Incomplete history: keep spends already resolved on earlier pages,
         // and show unavailable for any card still unresolved.
-        setPaymentSpends(attributeCardSpends(cardRes, allEvents, true));
+        setPaymentSpends(attributeCardSpends(cardRes, allEvents, "unavailable"));
         return;
       }
       allEvents.push(...(page.events ?? []));
@@ -282,14 +289,23 @@ export default function VaultPage() {
       pagesRead += 1;
       if (nextCursor === cursor) {
         // Defensive guard against a stuck cursor looping forever.
-        setPaymentSpends(attributeCardSpends(cardRes, allEvents, true));
+        setPaymentSpends(attributeCardSpends(cardRes, allEvents, "unavailable"));
         return;
       }
       nextBefore = nextCursor;
-      spends = attributeCardSpends(cardRes, allEvents, false);
+      spends = attributeCardSpends(
+        cardRes,
+        allEvents,
+        nextBefore !== null ? "loading" : "none",
+      );
+      if (nextBefore !== null && hasUnresolvedCard(cardRes, spends)) {
+        setPaymentSpends(spends);
+      }
     }
 
-    setPaymentSpends(attributeCardSpends(cardRes, allEvents, nextBefore !== null));
+    setPaymentSpends(
+      attributeCardSpends(cardRes, allEvents, nextBefore !== null ? "unavailable" : "none"),
+    );
   }, []);
 
   useEffect(() => {
@@ -448,7 +464,7 @@ export default function VaultPage() {
                   <CardRow
                     key={card.id}
                     card={card}
-                    spendState={paymentSpends.get(card.id) ?? { kind: "none" }}
+                    spendState={paymentSpends.get(card.id) ?? { kind: "loading" }}
                     onDeleted={onCardDeleted}
                     onRenamed={onCardRenamed}
                     onUnauthorized={redirectToLogin}
@@ -676,11 +692,13 @@ function CardRow({
 
   const subText = legacy
     ? "Re-add to show ••••"
-    : spendState.kind === "spend"
-      ? `Last approved spend ${timeAgo(spendState.spend.emittedAt)} · ${spendState.spend.merchant} (${formatCurrencyAmount(spendState.spend.amountCents, spendState.spend.currency)})`
-      : spendState.kind === "unavailable"
-        ? "Last approved spend unavailable"
-        : "No approved spends yet";
+    : spendState.kind === "loading"
+      ? "Loading spend history…"
+      : spendState.kind === "spend"
+        ? `Last approved spend ${timeAgo(spendState.spend.emittedAt)} · ${spendState.spend.merchant} (${formatCurrencyAmount(spendState.spend.amountCents, spendState.spend.currency)})`
+        : spendState.kind === "unavailable"
+          ? "Last approved spend unavailable"
+          : "No approved spends yet";
 
   return (
     <div className={styles.rowStack}>

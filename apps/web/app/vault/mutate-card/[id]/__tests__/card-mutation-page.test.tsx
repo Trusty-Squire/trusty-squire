@@ -407,4 +407,32 @@ describe("card mutation approval page", () => {
       { jws: "signed-card-mutation-jws" },
     );
   });
+
+  it("stops approval and shows passkey recovery when device claim resolves to false", async () => {
+    pairing.registerEnrolledDevice.mockResolvedValue(false);
+
+    const deleteCeremony = {
+      ...CEREMONY,
+      operation: "delete_card" as const,
+      blob: null,
+      payload: { mutation: { operation: "card.delete_card", after: null } },
+    };
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/card-mutation-approvals/card_mutation_1/ceremony") {
+        return Promise.resolve(deleteCeremony);
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<CardMutationApprovalPage />);
+    const approveBtn = await screen.findByRole("button", { name: "Approve deletion" });
+    const user = userEvent.setup();
+    await user.click(approveBtn);
+
+    expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();
+    expect(screen.getByText(/couldn't verify this browser's passkey/i)).toBeTruthy();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+    expect(api.apiPost).not.toHaveBeenCalled();
+  });
 });
