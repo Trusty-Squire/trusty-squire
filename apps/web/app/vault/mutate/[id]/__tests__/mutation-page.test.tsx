@@ -264,4 +264,31 @@ describe("credential mutation approval page", () => {
     expect(api.apiPost).not.toHaveBeenCalled();
     expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();
   });
+
+  it("keeps a removed browser unclaimed on mount and requires explicit re-enrollment", async () => {
+    const claimedTokens = new Set(["other_device"]);
+    pairing.registerEnrolledDevice.mockImplementation(async (opts?: { auto?: boolean }) => {
+      if (opts?.auto === true && !claimedTokens.has("removed_browser") && claimedTokens.size > 0) {
+        throw new api.ApiError("device_enrollment_required", 409);
+      }
+      claimedTokens.add("removed_browser");
+      return true;
+    });
+
+    render(<CredentialMutationApprovalPage />);
+    const approveBtn = await screen.findByRole("button", { name: "Approve edit" });
+
+    expect(pairing.registerEnrolledDevice).toHaveBeenCalledWith({ auto: true });
+    expect(claimedTokens.has("removed_browser")).toBe(false);
+
+    const user = userEvent.setup();
+    await user.click(approveBtn);
+    expect(await screen.findByText(/re-enroll this browser to approve/i)).toBeTruthy();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(claimedTokens.has("removed_browser")).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: /set up passkey/i }));
+    await waitFor(() => expect(claimedTokens.has("removed_browser")).toBe(true));
+  });
 });

@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
 import { CardEntry } from "../../components/CardEntry";
@@ -20,14 +19,11 @@ export default function CardPage() {
           <h1 className={styles.pageTitle}>Add card</h1>
           <p className={styles.pageSub}>Save a card so your agents can pay on your behalf.</p>
         </div>
-        <div className={styles.headActions}>
-          <Link className={`${styles.btn} ${styles.btnSm}`} href="/vault">
-            Back to Vault
-          </Link>
-        </div>
       </div>
 
-      <CardEntry onSaved={() => router.push("/vault")} />
+      <div className={styles.formSurface}>
+        <CardEntry onSaved={() => router.push("/vault")} />
+      </div>
     </AppShell>
   );
 }

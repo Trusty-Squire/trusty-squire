@@ -17,7 +17,12 @@ import { hashVouchflowDeviceToken } from "../services/vouchflow-device-store.js"
 // alphabet this repo has never observed, and a charset guess that is wrong
 // rejects every claim — which silently refuses every approval that browser
 // would have signed.
-const registerBody = z.object({ device_token: z.string().min(8).max(256) }).strict();
+const registerBody = z
+  .object({
+    device_token: z.string().min(8).max(256),
+    auto: z.boolean().optional(),
+  })
+  .strict();
 const SHA256_HEX = /^[a-f0-9]{64}$/;
 
 export const registerVouchflowDeviceRoutes: FastifyPluginAsync<{
@@ -31,6 +36,17 @@ export const registerVouchflowDeviceRoutes: FastifyPluginAsync<{
       return;
     }
     const now = opts.deps.now?.() ?? new Date();
+    if (parsed.data.auto === true) {
+      const outcome = await opts.deps.vouchflowDeviceStore.registerAutoClaim(
+        req.auth!.account_id,
+        parsed.data.device_token,
+        now,
+      );
+      if (outcome === "requires_explicit_enrollment") {
+        return reply.code(409).send({ error: "device_enrollment_required" });
+      }
+      return reply.code(204).send();
+    }
     await opts.deps.vouchflowDeviceStore.register(
       req.auth!.account_id,
       parsed.data.device_token,
@@ -43,14 +59,14 @@ export const registerVouchflowDeviceRoutes: FastifyPluginAsync<{
     const auth = req.auth!;
     if (auth.kind !== "web") return;
     const records = await opts.deps.vouchflowDeviceStore.listRecordsByAccount(auth.account_id);
-    return reply.code(200).send({
-      devices: records.map((record) => ({
+    return reply.code(200).send(
+      records.map((record) => ({
         id: hashVouchflowDeviceToken(record.device_token),
         token_suffix: record.device_token.slice(-6),
         first_seen_at: record.first_seen_at.toISOString(),
         last_seen_at: record.last_seen_at.toISOString(),
       })),
-    });
+    );
   });
 
   fastify.delete<{ Params: { id: string } }>(

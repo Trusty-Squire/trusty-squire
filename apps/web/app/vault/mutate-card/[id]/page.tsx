@@ -126,12 +126,12 @@ export default function CardMutationApprovalPage() {
     router.replace(loginUrl(`/vault/mutate-card/${encodeURIComponent(id)}`));
   }, [id, inSheet, loginUrl, requireWindow, router]);
 
-  // Claim this browser's passkey automatically when already signed in so a
-  // Telegram approval link works on the first click, and keep the in-flight
-  // promise so an immediate click on Approve awaits registration before signing.
+  // Attempt an automatic first-time claim when already signed in so a legacy
+  // browser works on the first click, without silently re-enrolling a browser
+  // that was explicitly removed from Settings.
   const claimPromiseRef = useRef<Promise<boolean> | null>(null);
   useEffect(() => {
-    claimPromiseRef.current = registerEnrolledDevice().catch(() => false);
+    claimPromiseRef.current = registerEnrolledDevice({ auto: true }).catch(() => false);
   }, []);
 
   const ensureDeviceClaimed = useCallback(async (): Promise<boolean> => {
@@ -139,9 +139,9 @@ export default function CardMutationApprovalPage() {
       const claimed = await claimPromiseRef.current;
       if (claimed) return true;
     }
-    const retry = registerEnrolledDevice();
+    const retry = registerEnrolledDevice({ auto: true });
     claimPromiseRef.current = retry.catch(() => false);
-    return await retry;
+    return await retry.catch(() => false);
   }, []);
 
   useEffect(() => {

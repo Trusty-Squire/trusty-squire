@@ -64,9 +64,10 @@
   color: #fafafa;
 }
 
-/* Daylight polish for shared global form/modal/card controls inside Console v4
-   (/vault/new, /vault/card, /vault/settings modals, CardEntry, CredentialFields). */
-.shell :global(.seg) {
+/* Daylight form/card polish strictly scoped to /vault/new and /vault/card via
+   `.formSurface` so existing /vault and /vault/activity dialogs keep their exact
+   incumbent styling untouched. */
+.formSurface :global(.seg) {
   display: inline-flex;
   gap: 3px;
   padding: 3px;
@@ -75,7 +76,7 @@
   border-radius: 10px;
   margin-bottom: 18px;
 }
-.shell :global(.seg button) {
+.formSurface :global(.seg button) {
   font-family: var(--c-font-sans);
   font-size: 13.5px;
   font-weight: 600;
@@ -86,35 +87,34 @@
   color: var(--c-ink-secondary);
   cursor: pointer;
 }
-.shell :global(.seg button:hover) {
+.formSurface :global(.seg button:hover) {
   color: var(--c-ink);
 }
-.shell :global(.seg button[aria-pressed="true"]) {
+.formSurface :global(.seg button[aria-pressed="true"]) {
   background: var(--c-ink);
   color: #ffffff;
 }
-.shell :global(.form) {
+.formSurface :global(.form) {
   gap: 16px;
   margin-top: 8px;
 }
-.shell :global(.cred-form) {
+.formSurface :global(.cred-form) {
   max-width: 520px;
 }
-.shell :global(.field label) {
+.formSurface :global(.field label) {
   font-family: var(--c-font-sans);
   font-size: 13.5px;
   font-weight: 600;
   color: var(--c-ink);
 }
-.shell :global(.field .field-hint) {
+.formSurface :global(.field .field-hint) {
   font-size: 12.5px;
   color: var(--c-ink-secondary);
 }
-.shell :global(.field input),
-.shell :global(.field textarea),
-.shell :global(.field select),
-.shell :global(.field-pair input),
-.shell :global(.dz-input) {
+.formSurface :global(.field input),
+.formSurface :global(.field textarea),
+.formSurface :global(.field select),
+.formSurface :global(.field-pair input) {
   font-family: var(--c-font-sans);
   font-size: 14px;
   background: var(--c-surface);
@@ -123,22 +123,21 @@
   padding: 9px 12px;
   color: var(--c-ink);
 }
-.shell :global(.field input.mono),
-.shell :global(.field textarea),
-.shell :global(.field-pair input) {
+.formSurface :global(.field input.mono),
+.formSurface :global(.field textarea),
+.formSurface :global(.field-pair input) {
   font-family: var(--c-font-code);
   font-size: 13px;
 }
-.shell :global(.field input:focus),
-.shell :global(.field textarea:focus),
-.shell :global(.field select:focus),
-.shell :global(.field-pair input:focus),
-.shell :global(.dz-input:focus) {
+.formSurface :global(.field input:focus),
+.formSurface :global(.field textarea:focus),
+.formSurface :global(.field select:focus),
+.formSurface :global(.field-pair input:focus) {
   outline: 2px solid var(--c-ink);
   outline-offset: 1px;
   border-color: var(--c-ink);
 }
-.shell :global(.dz-head) {
+.formSurface :global(.dz-head) {
   font-family: var(--c-font-sans);
   font-size: 15px;
   font-weight: 700;
@@ -149,16 +148,16 @@
   padding-top: 16px;
   border-top: 1px solid var(--c-border);
 }
-.shell :global(.disclose) {
+.formSurface :global(.disclose) {
   font-family: var(--c-font-sans);
   font-size: 13.5px;
   font-weight: 600;
   color: var(--c-ink-secondary);
 }
-.shell :global(.disclose:hover) {
+.formSurface :global(.disclose:hover) {
   color: var(--c-ink);
 }
-.shell :global(.linkbtn) {
+.formSurface :global(.linkbtn) {
   font-family: var(--c-font-sans);
   font-size: 13px;
   font-weight: 600;
@@ -166,15 +165,15 @@
   text-decoration: underline;
   text-underline-offset: 2px;
 }
-.shell :global(.linkbtn:hover) {
+.formSurface :global(.linkbtn:hover) {
   color: #1e40af;
 }
-.shell :global(.trust-copy) {
+.formSurface :global(.trust-copy) {
   font-size: 12.5px;
   color: var(--c-ink-secondary);
   line-height: 1.5;
 }
-.shell :global(.form-err) {
+.formSurface :global(.form-err) {
   font-size: 13px;
   color: var(--c-danger-ink);
   background: var(--c-danger-bg);
@@ -182,7 +181,7 @@
   border-radius: 8px;
   padding: 9px 12px;
 }
-.shell :global(.app-card) {
+.formSurface :global(.app-card) {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   border-radius: 12px;
@@ -190,70 +189,56 @@
   margin-top: 8px;
   max-width: 520px;
 }
-.shell :global(.app-card h2) {
+.formSurface :global(.app-card h2) {
   font-size: 17px;
   font-weight: 700;
   letter-spacing: -0.015em;
   color: var(--c-ink);
 }
-.shell :global(.app-sub) {
+.formSurface :global(.app-sub) {
   color: var(--c-ink-secondary);
   font-size: 14px;
   margin-top: 6px;
 }
-.shell :global(.app-card .app-sub) {
+.formSurface :global(.app-card .app-sub) {
   margin-bottom: 16px;
 }
-.shell :global(.btn-primary),
-.shell :global(.btn-secondary),
-.shell :global(.btn-deny) {
+.formSurface :global(.btn-primary),
+.formSurface :global(.btn-secondary),
+.formSurface :global(.btn-deny) {
   font-family: var(--c-font-sans);
   font-size: 13.5px;
   font-weight: 600;
   border-radius: 8px;
   padding: 9px 16px;
 }
-.shell :global(.btn-primary) {
+.formSurface :global(.btn-primary) {
   background: var(--c-ink);
   border: 1px solid var(--c-ink);
   color: #ffffff;
 }
-.shell :global(.btn-primary:hover:not(:disabled)) {
+.formSurface :global(.btn-primary:hover:not(:disabled)) {
   background: #26282e;
   border-color: #26282e;
 }
-.shell :global(.btn-secondary) {
+.formSurface :global(.btn-secondary) {
   background: var(--c-surface);
   border: 1px solid var(--c-border);
   color: var(--c-ink);
 }
-.shell :global(.btn-secondary:hover:not(:disabled)) {
+.formSurface :global(.btn-secondary:hover:not(:disabled)) {
   background: var(--c-surface-muted);
   border-color: #cfcfc8;
   color: var(--c-ink);
 }
-.shell :global(.btn-deny) {
+.formSurface :global(.btn-deny) {
   background: var(--c-danger-ink);
   border: 1px solid var(--c-danger-ink);
   color: #ffffff;
 }
-.shell :global(.btn-deny:hover:not(:disabled)) {
+.formSurface :global(.btn-deny:hover:not(:disabled)) {
   background: #991b1b;
   border-color: #991b1b;
-}
-.shell :global(.modal-backdrop) {
-  background: rgba(20, 21, 24, 0.36);
-}
-.shell :global(.modal) {
-  background: var(--c-surface);
-  border: 1px solid var(--c-border);
-  box-shadow: 0 20px 50px -20px rgba(20, 21, 24, 0.25);
-}
-.shell :global(.modal h2) {
-  color: var(--c-ink);
-}
-.shell :global(.modal .modal-sub) {
-  color: var(--c-ink-secondary);
 }
 
 /* Sidebar */

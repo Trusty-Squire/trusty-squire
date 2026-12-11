@@ -1,6 +1,5 @@
 "use client";
 
-import Link from "next/link";
 import { useCallback, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
@@ -110,12 +109,9 @@ export default function NewCredentialPage() {
                 : "Encrypted, used only via the proxy, never shown to an agent."}
           </p>
         </div>
-        <div className={styles.headActions}>
-          <Link className={`${styles.btn} ${styles.btnSm}`} href="/vault">
-            Back to Vault
-          </Link>
-        </div>
       </div>
+
+      <div className={styles.formSurface}>
 
       <div className="seg" role="group" aria-label="Credential kind">
         <button type="button" aria-pressed={kind === "api_key"} onClick={() => setKind("api_key")}>
@@ -252,6 +248,7 @@ export default function NewCredentialPage() {
           </div>
         </form>
       )}
+      </div>
     </AppShell>
   );
 }

@@ -20,6 +20,7 @@ export interface VouchflowDeviceRecord {
 }
 
 export type RemoveVouchflowDeviceResult = "removed" | "not_found" | "last_device";
+export type RegisterAutoClaimResult = "claimed" | "requires_explicit_enrollment";
 
 /** Deterministic hex digest exposed to the web console in place of raw signing tokens. */
 export function hashVouchflowDeviceToken(deviceToken: string): string {
@@ -43,6 +44,15 @@ export interface VouchflowDeviceStore {
   // a second account claiming it must not strip the first account's binding,
   // which would refuse that account's next approval for no reason a human did.
   register(accountId: string, deviceToken: string, now: Date): Promise<void>;
+  // Automatic mount-time claim used by sessionless approval links: refreshes
+  // an already-claimed device or claims a legacy browser only when the account
+  // has no claimed devices yet. Refuses once the account already has another
+  // enrolled device so removed browsers cannot silently re-enroll themselves.
+  registerAutoClaim(
+    accountId: string,
+    deviceToken: string,
+    now: Date,
+  ): Promise<RegisterAutoClaimResult>;
   listTokensByAccount(accountId: string): Promise<string[]>;
   listRecordsByAccount(accountId: string): Promise<VouchflowDeviceRecord[]>;
   // Atomically remove the account's matching device if and only if at least one
@@ -68,6 +78,30 @@ export class InMemoryVouchflowDeviceStore implements VouchflowDeviceStore {
       first_seen_at: now,
       last_seen_at: now,
     });
+  }
+
+  async registerAutoClaim(
+    accountId: string,
+    deviceToken: string,
+    now: Date,
+  ): Promise<RegisterAutoClaimResult> {
+    const key = `${accountId}:${deviceToken}`;
+    const existing = this.rows.get(key);
+    if (existing !== undefined) {
+      existing.last_seen_at = now;
+      return "claimed";
+    }
+    const hasOtherDevice = [...this.rows.values()].some((row) => row.account_id === accountId);
+    if (hasOtherDevice) {
+      return "requires_explicit_enrollment";
+    }
+    this.rows.set(key, {
+      device_token: deviceToken,
+      account_id: accountId,
+      first_seen_at: now,
+      last_seen_at: now,
+    });
+    return "claimed";
   }
 
   async listTokensByAccount(accountId: string): Promise<string[]> {
@@ -109,6 +143,36 @@ export class PrismaVouchflowDeviceStore implements VouchflowDeviceStore {
         last_seen_at: now,
       },
       update: { last_seen_at: now },
+    });
+  }
+
+  async registerAutoClaim(
+    accountId: string,
+    deviceToken: string,
+    now: Date,
+  ): Promise<RegisterAutoClaimResult> {
+    return this.prisma.$transaction(async (tx) => {
+      const rows = await tx.$queryRaw<VouchflowDeviceRecord[]>`
+        SELECT device_token, account_id, first_seen_at, last_seen_at
+        FROM vouchflow_devices
+        WHERE account_id = ${accountId}
+        FOR UPDATE
+      `;
+      const existing = rows.find((row) => row.device_token === deviceToken);
+      if (existing === undefined && rows.length > 0) {
+        return "requires_explicit_enrollment";
+      }
+      await tx.vouchflowDevice.upsert({
+        where: { device_token_account_id: { device_token: deviceToken, account_id: accountId } },
+        create: {
+          device_token: deviceToken,
+          account_id: accountId,
+          first_seen_at: now,
+          last_seen_at: now,
+        },
+        update: { last_seen_at: now },
+      });
+      return "claimed";
     });
   }
 

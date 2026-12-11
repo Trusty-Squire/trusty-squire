@@ -67,7 +67,7 @@ beforeEach(() => {
   api.apiDelete.mockResolvedValue(undefined);
   api.apiGet.mockImplementation((path: string) => {
     if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
-    if (path === "/v1/vouchflow/devices") return Promise.resolve({ devices: devicesResponse });
+    if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
     if (path === "/v1/auth/whoami") {
       return Promise.resolve({
         signed_in: true,

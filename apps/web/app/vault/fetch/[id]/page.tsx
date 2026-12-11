@@ -9,7 +9,9 @@ import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { errorText } from "../../../lib/error-text";
 import {
   approvalErrorMessage,
+  DEVICE_ENROLLMENT_REQUIRED_MESSAGE,
   getPairingState,
+  isDeviceEnrollmentRequired,
   isUnlinkedSigningDevice,
   pairDevice,
   registerEnrolledDevice,
@@ -66,12 +68,25 @@ export default function CredentialFetchApprovalPage() {
     router.replace(loginUrl(`/vault/fetch/${encodeURIComponent(id)}`));
   }, [id, inSheet, loginUrl, requireWindow, router]);
 
-  // A signed-in browser opening this link claims its passkey here, so an
-  // already-enrolled owner never has to detour through the vault to answer an
-  // approval. Without a session the endpoint refuses and nothing is claimed.
+  // A signed-in browser opening this link attempts an automatic first-time claim
+  // (refreshes an already-claimed device or binds a legacy browser when no other
+  // device is enrolled). Removed browsers are refused by the server and stay
+  // unclaimed until explicitly re-enrolled.
   const [deviceClaimed, setDeviceClaimed] = useState(false);
+  const [deviceEnrollmentRequired, setDeviceEnrollmentRequired] = useState(false);
   useEffect(() => {
-    void registerEnrolledDevice().then(setDeviceClaimed, () => {});
+    void registerEnrolledDevice({ auto: true }).then(
+      (claimed) => {
+        setDeviceClaimed(claimed);
+        if (claimed) setDeviceEnrollmentRequired(false);
+      },
+      (caught) => {
+        if (isDeviceEnrollmentRequired(caught)) {
+          setDeviceClaimed(false);
+          setDeviceEnrollmentRequired(true);
+        }
+      },
+    );
   }, []);
 
   useEffect(() => {
@@ -98,6 +113,15 @@ export default function CredentialFetchApprovalPage() {
         requireWindow();
         return;
       }
+      if (deviceEnrollmentRequired) {
+        if (inSheet) {
+          requireWindow();
+        } else {
+          setNeedsPasskeySetup(true);
+          setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+        }
+        return;
+      }
       const pairing = await getPairingState();
       if (!pairing.enrolled) {
         if (inSheet) requireWindow();
@@ -121,6 +145,15 @@ export default function CredentialFetchApprovalPage() {
       // means the session is a different account, so bouncing to login again
       // would only repeat itself.
       if (isUnlinkedSigningDevice(caught)) {
+        if (deviceEnrollmentRequired) {
+          if (inSheet) {
+            requireWindow();
+          } else {
+            setNeedsPasskeySetup(true);
+            setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+          }
+          return;
+        }
         if (deviceClaimed) {
           setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
           return;
@@ -136,7 +169,15 @@ export default function CredentialFetchApprovalPage() {
     } finally {
       setBusy(false);
     }
-  }, [ceremony, deviceClaimed, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
+  }, [
+    ceremony,
+    deviceClaimed,
+    deviceEnrollmentRequired,
+    fetchCeremony,
+    inSheet,
+    redirectToLogin,
+    requireWindow,
+  ]);
 
   const deny = useCallback(async () => {
     if (ceremony === null || ceremony.status !== "pending") return;
@@ -165,7 +206,9 @@ export default function CredentialFetchApprovalPage() {
       // this is the moment the new device can be claimed for the account — and
       // a claim that lands here counts, or the next refusal would send a human
       // who already has a session back through login for nothing.
-      setDeviceClaimed(await registerEnrolledDevice());
+      const claimed = await registerEnrolledDevice();
+      setDeviceClaimed(claimed);
+      if (claimed) setDeviceEnrollmentRequired(false);
       setNeedsPasskeySetup(false);
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {

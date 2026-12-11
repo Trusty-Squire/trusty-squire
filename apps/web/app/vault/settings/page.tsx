@@ -143,8 +143,8 @@ export default function SettingsPage() {
   }, []);
 
   const loadDevices = useCallback(async (): Promise<void> => {
-    const res = await apiGet<{ devices: VouchflowDeviceItem[] }>("/v1/vouchflow/devices");
-    setDevices(res.devices);
+    const res = await apiGet<VouchflowDeviceItem[]>("/v1/vouchflow/devices");
+    setDevices(res);
     setDevicesError(null);
   }, []);
 
@@ -165,9 +165,9 @@ export default function SettingsPage() {
 
     void (async () => {
       try {
-        const res = await apiGet<{ devices: VouchflowDeviceItem[] }>("/v1/vouchflow/devices");
+        const res = await apiGet<VouchflowDeviceItem[]>("/v1/vouchflow/devices");
         if (!cancelled) {
-          setDevices(res.devices);
+          setDevices(res);
           setDevicesError(null);
         }
       } catch (err) {
