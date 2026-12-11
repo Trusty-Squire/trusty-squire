@@ -1,10 +1,26 @@
+import { execFileSync } from "node:child_process";
+import { existsSync } from "node:fs";
 import { createServer } from "node:http";
-import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
-import { resolveSquirewrightChromeBinary } from "../dist/bot/driver/squirewright/launcher.js";
-import { VERSION } from "../dist/version.js";
-import { runNativeAndConcurrencyAcceptance } from "./broker-live-acceptance.mjs";
+import { resolveSquirewrightChromeBinary } from "../src/bot/driver/squirewright/launcher.ts";
+
+const mcpDir = fileURLToPath(new URL("..", import.meta.url));
+
+function ensureMcpDistBuilt() {
+  const requiredOutputs = [
+    join(mcpDir, "dist", "bin.js"),
+    join(mcpDir, "dist", "bot", "profile.js"),
+    join(mcpDir, "dist", "version.js"),
+  ];
+  if (requiredOutputs.every((p) => existsSync(p))) return;
+  execFileSync("pnpm", ["exec", "tsc", "-p", "tsconfig.build.json"], {
+    cwd: mcpDir,
+    stdio: "inherit",
+  });
+}
 
 function hasStockChrome() {
   try {
@@ -28,6 +44,10 @@ describeRealChrome("broker-live-acceptance local browser fixture (v2 repl / rpcV
   });
 
   it("runs the full 3-session qualification harness end-to-end against real broker + Chrome", async () => {
+    ensureMcpDistBuilt();
+    const pkg = JSON.parse(await readFile(join(mcpDir, "package.json"), "utf8"));
+    const VERSION = pkg.version;
+    const { runNativeAndConcurrencyAcceptance } = await import("./broker-live-acceptance.mjs");
     // 1. Local HTTP fixture serving Resend and Neon pages on disjoint *.localhost hosts.
     let keyCounter = 0;
     const fixtureServer = createServer((req, res) => {
@@ -238,6 +258,19 @@ describeRealChrome("broker-live-acceptance local browser fixture (v2 repl / rpcV
                 'return await vault.captureFromPage({ contextId: info.contextId, pageId: info.pageId, docGen: info.docGen, expectedOrigin: info.origin, target: { kind: "ref", ref: keyEl.ref }, name: "$RUN_LABEL", kind: "api_key", operationId: "$RUN_LABEL" });',
               ].join(" "),
             },
+            on_fence_resume: {
+              timeout_ms: 35_000,
+              arguments: {
+                timeoutMs: 30_000,
+                code: [
+                  "const info = await page.handle();",
+                  'const obs = await page.observe({ mode: "ax" });',
+                  'const keyEl = obs.elements.find((e) => e.role === "textbox" && /Generated API Key/i.test(e.labelText ?? e.ariaLabel ?? e.name ?? ""));',
+                  'if (!keyEl?.ref) throw new Error("missing observed opaque key ref: " + JSON.stringify(obs.elements));',
+                  'return await vault.captureFromPage({ contextId: info.contextId, pageId: info.pageId, docGen: info.docGen, expectedOrigin: info.origin, target: { kind: "ref", ref: keyEl.ref }, name: "$RUN_LABEL", kind: "api_key", operationId: "$RUN_LABEL" });',
+                ].join(" "),
+              },
+            },
           },
           {
             id: "created-row",
@@ -337,6 +370,16 @@ describeRealChrome("broker-live-acceptance local browser fixture (v2 repl / rpcV
     expect(new Set(result.ready.map((r) => r.broker.targetId)).size).toBe(3);
     expect(result.isolation.releasedIndex).toBe(0);
     expect(result.isolation.survivingIndices).toEqual([1, 2]);
+    for (const idx of result.isolation.survivingIndices) {
+      expect(result.closed[idx].tabIdentity.after.pageId).toBe(
+        result.closed[idx].tabIdentity.before.pageId,
+      );
+      expect(result.closed[idx].tabIdentity.after.contextId).toBe(
+        result.closed[idx].tabIdentity.before.contextId,
+      );
+      expect(result.closed[idx].tabIdentity.after.pageId).toBe(result.ready[idx].broker.targetId);
+    }
+    expect(new Set(result.closed.map((c) => c.tabIdentity.after.pageId)).size).toBe(3);
     expect(result.closed.every((c) => c.receipt.closed === true)).toBe(true);
     expect(result.after).toEqual([]);
   }, 120_000);

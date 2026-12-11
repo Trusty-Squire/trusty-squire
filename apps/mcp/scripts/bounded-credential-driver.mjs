@@ -2,6 +2,54 @@ import assert from "node:assert/strict";
 
 const ALLOWED_TOOLS = new Set(["repl"]);
 
+const READ_ONLY_RPC_METHODS = new Set([
+  "browser.pages",
+  "browser.currentPage",
+  "page.handle",
+  "page.observe",
+  "page.frames",
+  "page.dialogs",
+  "page.shareStatus",
+  "page.screenshot",
+  "vault.list",
+  "vault.cards",
+]);
+
+function isCeremonyFenceError(result) {
+  if (result?.ok !== false) return false;
+  const code = result?.error?.code;
+  return code === "ceremony_active" || code === "ceremony_drain_timeout";
+}
+
+/**
+ * Return true ONLY when broker receipts affirmatively prove that zero mutating
+ * RPCs dispatched during this REPL turn (every receipt is either a completed
+ * read-only RPC or a pre-dispatch `refused` receipt with `dispatchCount === 0`
+ * and `reconciliationRequired !== true`). Delivery fences, mid-flight aborts,
+ * `ceremony_drain_timeout`, or earlier completed mutations return false so the
+ * driver never replays a Create/Revoke click.
+ */
+export function provedNoMutationDispatched(result) {
+  if (result?.ok !== false) return false;
+  if (result?.error?.code !== "ceremony_active") return false;
+  const receipts = result?.receipts;
+  if (!Array.isArray(receipts) || receipts.length === 0) return false;
+  let sawPreDispatchFence = false;
+  for (const r of receipts) {
+    if (!r || typeof r !== "object") return false;
+    if (r.reconciliationRequired === true) return false;
+    if (r.status === "refused" && r.dispatchCount === 0) {
+      if (r.code === "ceremony_active") sawPreDispatchFence = true;
+      continue;
+    }
+    if (r.status === "ok" && READ_ONLY_RPC_METHODS.has(r.method)) {
+      continue;
+    }
+    return false;
+  }
+  return sawPreDispatchFence;
+}
+
 function interpolate(value, bindings, results) {
   if (typeof value === "string") {
     return value
@@ -64,29 +112,59 @@ async function execute(stage, call, sessionId, run, providerCredential) {
       results,
     );
     assert.notEqual(rawArgs.close, true, "Driver steps cannot close the owned acceptance session");
-    let result;
-    const maxAttempts = step.tool === "repl" && !step.continue_on_error ? 6 : 1;
-    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+    const runReplAttempt = async (args, timeoutMs) => {
       try {
-        result = await call(step.tool, rawArgs, step.timeout_ms ?? 20_000);
+        return await call(step.tool, args, timeoutMs);
       } catch (error) {
         if (!step.continue_on_error || !error?.toolResult) throw error;
-        result = error.toolResult;
+        return error.toolResult;
       }
-      const errCode = result?.error?.code;
-      const errMsg = String(result?.error?.message ?? "");
-      const ceremonyFenced =
-        step.tool === "repl" &&
-        result?.ok === false &&
-        (errCode === "ceremony_active" ||
-          errCode === "ceremony_drain_timeout" ||
-          /fenced by exclusive|did not settle/i.test(errMsg));
-      if (!ceremonyFenced || attempt + 1 >= maxAttempts) break;
-      await new Promise((r) => setTimeout(r, 300));
+    };
+    const maxAttempts = step.tool === "repl" && !step.continue_on_error ? 6 : 1;
+    let result;
+    let needsFenceResume = false;
+    for (let attempt = 0; attempt < maxAttempts; attempt++) {
+      result = await runReplAttempt(rawArgs, step.timeout_ms ?? 20_000);
+      if (step.tool !== "repl" || result?.ok !== false || step.continue_on_error) break;
+      if (!isCeremonyFenceError(result)) break;
+      if (provedNoMutationDispatched(result)) {
+        if (attempt + 1 >= maxAttempts) break;
+        await new Promise((r) => setTimeout(r, 300));
+        continue;
+      }
+      // The broker did NOT prove the mutation never dispatched (e.g., delivery
+      // fence or a later RPC fenced after a mutating RPC already ran). Never
+      // replay the mutating turn; resume via the read-only/idempotent recovery
+      // step if declared, otherwise fail closed.
+      needsFenceResume = true;
+      break;
+    }
+    if (needsFenceResume && step.on_fence_resume) {
+      assert.ok(
+        step.on_fence_resume.arguments && typeof step.on_fence_resume.arguments === "object",
+        `Driver step "${step.id}" on_fence_resume requires arguments`,
+      );
+      const resumeArgs = interpolate(
+        { ...step.on_fence_resume.arguments, sessionId },
+        { run, sessionId, providerCredential },
+        results,
+      );
+      assert.notEqual(
+        resumeArgs.close,
+        true,
+        "Driver recovery steps cannot close the owned acceptance session",
+      );
+      const resumeTimeout = step.on_fence_resume.timeout_ms ?? step.timeout_ms ?? 20_000;
+      for (let attempt = 0; attempt < maxAttempts; attempt++) {
+        await new Promise((r) => setTimeout(r, 300));
+        result = await runReplAttempt(resumeArgs, resumeTimeout);
+        if (result?.ok !== false) break;
+        if (!provedNoMutationDispatched(result) || attempt + 1 >= maxAttempts) break;
+      }
     }
     if (step.tool === "repl" && result?.ok === false && !step.continue_on_error) {
       throw new Error(
-        `Driver step "${step.id}" failed: ${JSON.stringify(result.error ?? result)}`,
+        `Driver step "${step.id}" failed${needsFenceResume ? " (fenced without pre-dispatch proof; refusing to replay mutation)" : ""}: ${JSON.stringify(result.error ?? result)}`,
       );
     }
     const rendered =

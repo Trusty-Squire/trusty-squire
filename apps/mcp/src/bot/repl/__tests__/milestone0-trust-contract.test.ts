@@ -2639,4 +2639,53 @@ describe("Milestone 0 trust-contract harness", () => {
       expect(dup.record?.dispatchCount).toBe(1);
     }
   });
+
+  it("distinguishes pre-dispatch ceremony fences (dispatchCount: 0) from post-dispatch delivery fences (reconciliationRequired: true)", async () => {
+    const { bridge, authority, driver } = await buildHarness();
+    const otherPrincipal = { agentId: "other-agent", clientId: "client-b" };
+    const leaseReq = {
+      kind: "capture" as const,
+      principal: otherPrincipal,
+      sessionId: "sess_other",
+      contextId: asOpaqueContextId("ctx_other"),
+      pageId: asOpaquePageId("page_other"),
+      docGen: asDocumentGeneration(1),
+    };
+
+    // 1. Pre-dispatch ceremony fence: active lease blocks `page.click` before driver dispatch.
+    const lease = authority.ceremonyGate.acquireLease(leaseReq);
+    const preDispatch = await bridge.dispatch("call_pre_fence", "page.click", {
+      target: { kind: "selector", selector: "#create" },
+    });
+    authority.ceremonyGate.releaseLease(lease.leaseId);
+
+    expect(preDispatch.ok).toBe(false);
+    expect(preDispatch.error?.code).toBe("ceremony_active");
+    expect(preDispatch.receipt.status).toBe("refused");
+    expect(preDispatch.receipt.code).toBe("ceremony_active");
+    expect(preDispatch.receipt.dispatchCount).toBe(0);
+    expect(preDispatch.receipt.reconciliationRequired).toBeUndefined();
+
+    // 2. Post-dispatch delivery fence: a ceremony epoch advances while `driver.click` executes.
+    const origClick = driver.click.bind(driver);
+    let clickDispatches = 0;
+    driver.click = async (...args: Parameters<typeof driver.click>) => {
+      clickDispatches += 1;
+      const result = await origClick(...args);
+      const midLease = authority.ceremonyGate.acquireLease(leaseReq);
+      authority.ceremonyGate.releaseLease(midLease.leaseId);
+      return result;
+    };
+    const deliveryFenced = await bridge.dispatch("call_delivery_fence", "page.click", {
+      target: { kind: "selector", selector: "#create" },
+    });
+
+    expect(clickDispatches).toBe(1);
+    expect(deliveryFenced.ok).toBe(false);
+    expect(deliveryFenced.error?.code).toBe("ceremony_active");
+    expect(deliveryFenced.receipt.status).toBe("refused");
+    expect(deliveryFenced.receipt.code).toBe("ceremony_active");
+    expect(deliveryFenced.receipt.dispatchCount).toBeUndefined();
+    expect(deliveryFenced.receipt.reconciliationRequired).toBe(true);
+  });
 });

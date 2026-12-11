@@ -49,6 +49,8 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y xvfb x11vnc novnc websockify
       - name: Build MCP workspace dependencies
         run: pnpm --filter '@trusty-squire/skill-schema' --filter '@trusty-squire/recipe-schema' --filter '@trusty-squire/sdk' --filter '@trusty-squire/vault' build
+      - name: Build MCP package
+        run: pnpm --filter '@trusty-squire/mcp' build
       - name: Run slow integration tier after merge
         if: github.event_name == 'push'
         env:

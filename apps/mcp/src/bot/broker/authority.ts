@@ -401,7 +401,7 @@ export class BrokerAuthority {
     work: (signal: AbortSignal) => Promise<T>,
     options?: { serialize?: boolean; signal?: AbortSignal },
   ): Promise<T> {
-    this.ceremonyGate.assertNoActiveCeremony("Broker RPC");
+    this.ceremonyGate.assertNoActiveCeremony("Broker RPC", { dispatched: false });
     const actor = this.resolve(principal, sessionId);
     if (actor.closePromise !== undefined || actor.abort.signal.aborted) {
       throw new BrokerRefusal("stale_lease", "Session is closing or expired");
@@ -434,17 +434,28 @@ export class BrokerAuthority {
     ]);
     const signal = composed.signal;
     const run = async (): Promise<T> => {
-      this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, "Broker RPC");
+      this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, "Broker RPC", {
+        dispatched: false,
+      });
       if (signal.aborted) {
-        throw signal.reason ?? new BrokerRefusal("cancelled", "RPC fenced before dispatch");
+        const reason = signal.reason;
+        if (reason instanceof BrokerRefusal) {
+          throw new BrokerRefusal(reason.code, reason.message, { dispatched: false });
+        }
+        throw new BrokerRefusal("cancelled", "RPC fenced before dispatch", { dispatched: false });
       }
       const result = await work(signal);
-      this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, "Broker RPC delivery");
+      this.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, "Broker RPC delivery", {
+        dispatched: true,
+      });
       if (ceremonyFence.signal.aborted) {
-        throw (
-          ceremonyFence.signal.reason ??
-          new BrokerRefusal("ceremony_active", "RPC delivery fenced by ceremony")
-        );
+        const reason = ceremonyFence.signal.reason;
+        if (reason instanceof BrokerRefusal) {
+          throw new BrokerRefusal(reason.code, reason.message, { dispatched: true });
+        }
+        throw new BrokerRefusal("ceremony_active", "RPC delivery fenced by ceremony", {
+          dispatched: true,
+        });
       }
       return result;
     };

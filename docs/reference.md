@@ -241,8 +241,11 @@ The result contains a host-scoped egress `base_url` and a `token`, not the Clerk
 - You connect Google or GitHub in a real browser. Trusty Squire does not ask the coding agent to type those passwords.
 - Saved cards are encrypted in your browser with a passkey-derived key. For a
   purchase, your phone releases the card only after approving the exact purchase
-  details shown on the approval page. The caller then observes the live checkout,
-  places the order, and verifies the result through the generic operator tools. The API
+  details shown on the approval page via `vault.grant({ kind: "payment", ... })`.
+  Once approved, `vault.pay` fills the card fields and dispatches the bound
+  `submitTarget` action under the WAL payment journal, and the caller then
+  observes the resulting page state (for confirmation, merchant errors, or a
+  3-D Secure challenge) through `page.observe()` / `page.screenshot()`. The API
   temporarily relays only operator-sealed card ciphertext and its signed mandate.
   Trusty Squire's API never receives plaintext PAN or CVV. The normal operator
   read path masks the released PAN (including ordinary formatted spellings and

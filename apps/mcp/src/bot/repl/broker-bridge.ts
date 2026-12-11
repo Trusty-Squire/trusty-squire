@@ -5293,7 +5293,15 @@ export class ReplBrokerBridge {
               : error.code === "vault_locked"
                 ? "needs_owner_action"
                 : "refused";
-        if (error.code === "outcome_unknown") {
+        if (error.dispatched === false && receiptDispatchCount === undefined) {
+          receiptDispatchCount = 0;
+        }
+        if (
+          error.code === "outcome_unknown" ||
+          error.dispatched === true ||
+          ((error.code === "ceremony_active" || error.code === "ceremony_drain_timeout") &&
+            error.dispatched !== false)
+        ) {
           receiptReconciliationRequired = true;
         }
         const scrubbedMessage = this.authority.ceremonyGate.scrubValue(error.message);
