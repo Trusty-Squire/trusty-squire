@@ -29,7 +29,8 @@ import {
   PROFILE_BROKER_OWNER_FILE,
 } from "./runtime.js";
 import { stopBrowserScope } from "../browser-scope.js";
-import { OperatorBroker } from "./operator.js";
+import { readBrokerAccountBinding } from "./account-binding.js";
+import { OperatorBroker, brokerOwnerApprovalTokenPath } from "./operator.js";
 import { BrokerRefusal } from "./refusal.js";
 import { listenBroker } from "./transport.js";
 import { listenSharedMcp } from "./mcp-socket.js";
@@ -431,9 +432,16 @@ export async function runBrokerDaemon(): Promise<void> {
   const ceremonyJournalPath =
     process.env.TRUSTY_SQUIRE_CEREMONY_JOURNAL_PATH ||
     join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");
+  const boundAccountId =
+    session?.account_id ?? (await readBrokerAccountBinding(CHROME_PROFILE_DIR)) ?? undefined;
+  const ownerApprovalTokenPath =
+    process.env.TRUSTY_SQUIRE_OTP_OWNER_TOKEN_PATH?.trim() ||
+    brokerOwnerApprovalTokenPath(profilePathIdentity(CHROME_PROFILE_DIR));
   const operator = new OperatorBroker({
     registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
     ceremonyJournalPath,
+    ...(boundAccountId !== undefined ? { boundAccountId } : {}),
+    ownerApprovalTokenPath,
   });
   const clients = new BrokerClientRegistry();
   // connect's sign-in runs here, in the process that outlives it.
@@ -496,6 +504,11 @@ export async function runBrokerDaemon(): Promise<void> {
         // Enrollment has no account yet, so the account-session check below
         // has nothing to say about the ceremony.
         if (method === "ceremony") return await ceremony.call(params);
+        // Authenticated owner OTP selection is gated by the daemon's mode-0600
+        // owner approval token rather than an enrolled cloud account.
+        if (method === "otp_owner_pending" || method === "otp_owner_decide") {
+          return await operator.call(principal, method, params, id, registeredSignal);
+        }
         if (method === "command") {
           const busy = operator.busyReadResult(principal, params);
           if (busy !== undefined) return busy;

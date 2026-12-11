@@ -20,7 +20,11 @@ import {
 } from "../driver/types.js";
 import type { BrokerAuthority, BrokerPrincipal } from "../broker/authority.js";
 import type { SessionReapPinKind } from "../broker/custody.js";
-import type { BrokerCallReceipt, BrokerRpcMethod } from "../broker/protocol.js";
+import type {
+  BrokerCallReceipt,
+  BrokerOtpCandidateSummary,
+  BrokerRpcMethod,
+} from "../broker/protocol.js";
 import { EphemeralIdleReaper, MAX_EPHEMERAL_IDLE_TTL_MS } from "../broker/runtime.js";
 import {
   assertFrameTargetBinding,
@@ -33,6 +37,8 @@ import type {
   CeremonyKind,
 } from "../broker/ceremony-journal.js";
 import { BrokerRefusal } from "../broker/refusal.js";
+import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
+import { MacOsMessagesOtpError, type BrokerApprovedOtpSelection } from "../otp/types.js";
 import { containsForbiddenCardToken, opaqueDriverTargetSchema } from "./protocol.js";
 
 export type { ReplDriverBackend };
@@ -81,6 +87,7 @@ export interface VaultApprovalRequest {
   readonly explicitApprovalId?: boolean;
   readonly kind: CeremonyKind;
   readonly principal: BrokerPrincipal;
+  readonly accountId?: string | null;
   readonly contextId: OpaqueContextId;
   readonly pageId: OpaquePageId;
   readonly docGen: DocumentGeneration;
@@ -88,6 +95,10 @@ export interface VaultApprovalRequest {
   readonly recipientFrameOrigin: string;
   readonly frameId?: string;
   readonly frameDocGen?: DocumentGeneration;
+  /** Broker-verified challenge start time (epoch ms) for `kind: "otp"`. */
+  readonly challengeStart?: number;
+  /** Broker-canonicalized recipient field target key for `kind: "otp"`. */
+  readonly recipientFieldKey?: string;
   readonly detail?: Record<string, unknown>;
   readonly signal?: AbortSignal;
 }
@@ -98,8 +109,32 @@ export interface VaultApprovalDecision {
   readonly approvalId?: string;
   readonly approvalUrl?: string;
   readonly checkoutTerms?: VaultSignedCheckoutTerms;
+  /** Broker-authorized OTP candidate messageId chosen by the owner for `kind: "otp"`. */
+  readonly selectedMessageId?: string;
   readonly code?: string;
   readonly message?: string;
+}
+
+export type VaultOtpChannel = "macos_messages" | "sms" | "email" | "totp" | "auto";
+
+export interface VaultOtpResolveContext {
+  readonly accountId?: string | null;
+  readonly service?: string;
+  readonly channel?: VaultOtpChannel;
+  readonly timeoutMs?: number;
+  readonly challengeStart?: number;
+  readonly ownerApprovedSelection?: BrokerApprovedOtpSelection;
+  readonly signal?: AbortSignal;
+}
+
+export interface VaultOtpSecret {
+  readonly code: string;
+  readonly messageId?: string;
+  readonly senderLabel?: string;
+  readonly receivedAtMs?: number;
+  readonly markDelivering?: () => void;
+  readonly commit?: () => void;
+  readonly release?: () => void;
 }
 
 /**
@@ -113,7 +148,8 @@ export interface ReplVaultProvider {
   resolveOtpSecret(
     sourceId: string | undefined,
     topOrigin: string,
-  ): Promise<{ code: string } | null>;
+    context?: VaultOtpResolveContext,
+  ): Promise<VaultOtpSecret | null>;
   resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(params: {
@@ -310,6 +346,11 @@ const vaultOtpSchema = z
     pageId: z.string().min(1),
     docGen: z.number().int().nonnegative(),
     sourceId: z.string().min(1).optional(),
+    service: z.string().min(1).max(128).optional(),
+    channel: z.enum(["macos_messages", "sms", "email", "totp", "auto"]).optional(),
+    timeoutMs: z.number().int().min(0).max(120_000).optional(),
+    challengeStart: z.number().int().nonnegative().optional(),
+    approvalId: z.string().min(1).optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
     frameId: z.string().min(1).optional(),
@@ -505,6 +546,28 @@ const vaultFetchSchema = z
     body: z.string().optional(),
   })
   .strict();
+
+/**
+ * Produce a canonical, stable string identifying the exact recipient field
+ * target after frame pinning so OTP owner approvals are strictly bound to one
+ * recipient input within the active document.
+ */
+export function canonicalizeOtpRecipientTarget(target: OpaqueDriverTarget): string {
+  if (target.kind === "selector") {
+    return JSON.stringify({ kind: "selector", selector: target.selector });
+  }
+  if (target.kind === "ref") {
+    return JSON.stringify({ kind: "ref", ref: target.ref });
+  }
+  return JSON.stringify({
+    kind: "frame",
+    frameId: target.frame.frameId ?? null,
+    framePath: target.frame.framePath ?? null,
+    frameOrigin: target.frame.frameOrigin ?? null,
+    frameDocGen: target.frame.frameDocGen ?? null,
+    selector: target.selector,
+  });
+}
 
 const vaultGrantSchema = z
   .object({
@@ -783,6 +846,10 @@ export class ReplBrokerBridge {
   private readonly recordedApprovalIds = new Set<string>();
   private readonly ephemeralContextReaper = new EphemeralIdleReaper();
   private readonly activeSharePins = new Map<string, () => void>();
+  private readonly lastLoginChallengeByPage = new Map<
+    string,
+    { readonly origin: string; readonly startedAtMs: number }
+  >();
   private readonly pendingApprovalPins = new Map<
     string,
     { unpin: () => void; timer: ReturnType<typeof setTimeout> }
@@ -1274,7 +1341,13 @@ export class ReplBrokerBridge {
 
     const recordReceipt = (
       status: BrokerCallReceipt["status"],
-      extra?: { code?: string; message?: string; reason?: string; shareUrl?: string },
+      extra?: {
+        code?: string;
+        message?: string;
+        reason?: string;
+        shareUrl?: string;
+        otpCandidates?: readonly BrokerOtpCandidateSummary[];
+      },
     ): BrokerCallReceipt => {
       const scrubbedCode =
         extra?.code !== undefined ? this.authority.ceremonyGate.scrubValue(extra.code) : undefined;
@@ -1285,6 +1358,16 @@ export class ReplBrokerBridge {
       const scrubbedReason =
         extra?.reason !== undefined
           ? this.authority.ceremonyGate.scrubValue(extra.reason)
+          : undefined;
+      const scrubbedOtpCandidates =
+        extra?.otpCandidates !== undefined
+          ? this.authority.ceremonyGate.scrubValue(
+              extra.otpCandidates.map((c) => ({
+                messageId: c.messageId,
+                senderLabel: c.senderLabel,
+                relativeAgeMs: c.relativeAgeMs,
+              })),
+            )
           : undefined;
       const receipt: BrokerCallReceipt = {
         version: 1,
@@ -1307,6 +1390,7 @@ export class ReplBrokerBridge {
         ...(scrubbedMessage !== undefined ? { message: scrubbedMessage } : {}),
         ...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
         ...(extra?.shareUrl !== undefined ? { shareUrl: extra.shareUrl } : {}),
+        ...(scrubbedOtpCandidates !== undefined ? { otpCandidates: scrubbedOtpCandidates } : {}),
       };
       this.receipts.push(receipt);
       return receipt;
@@ -2132,11 +2216,16 @@ export class ReplBrokerBridge {
               this.authority.ceremonyGate.registerSecretMarker(secret.password);
 
               // Pin the original frameId once at ceremony start.
+              const loginChallengeStartedAtMs = Date.now();
               const { liveFrame: initialFrame } = await this.resolveLiveRecipientFrame(
                 handle,
                 recipient,
               );
               this.assertNotFenced(callSignal);
+              this.lastLoginChallengeByPage.set(handle.pageId, {
+                origin: pageInfo.origin,
+                startedAtMs: loginChallengeStartedAtMs,
+              });
 
               if (this.journal !== undefined && parsed.approvalId !== undefined) {
                 const verified = this.journal.verifyPendingApproval({
@@ -2297,17 +2386,232 @@ export class ReplBrokerBridge {
               this.assertNotFenced(callSignal);
               await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
-              const otp = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin);
+
+              // Validate and pin the live recipient BEFORE polling or reserving an OTP
+              // so a stale page or replaced frame never burns a code and `topOrigin`
+              // is broker-verified against the live browser target.
+              const { livePage: prePollPage, liveFrame: prePollFrame } =
+                await this.resolveLiveRecipientFrame(handle, recipient);
               this.assertNotFenced(callSignal);
+              const pinnedPrePollTarget = pinTargetToLiveFrame(otpTarget, prePollFrame, recipient);
+              const prePollRecipientFieldKey = canonicalizeOtpRecipientTarget(pinnedPrePollTarget);
+
+              // Default `challengeStart` to the broker-observed `vault.login` start
+              // time on this page/origin when the caller omits it, while honoring any
+              // explicit caller `challengeStart` (e.g. a phone signup code requested
+              // prior to a same-origin `vault.login`).
+              const activeLogin = this.lastLoginChallengeByPage.get(handle.pageId);
+              const boundChallengeStart =
+                parsed.challengeStart ??
+                (activeLogin !== undefined && activeLogin.origin === prePollPage.origin
+                  ? activeLogin.startedAtMs
+                  : undefined);
+
+              let ownerApprovedSelection: BrokerApprovedOtpSelection | undefined;
+              let expectedApprovedRecipientFieldKey: string | undefined;
+              if (parsed.approvalId !== undefined) {
+                receiptApprovalId = parsed.approvalId;
+                if (this.journal === undefined) {
+                  throw new BrokerRefusal(
+                    "journal_unavailable",
+                    "Durable ceremony WAL journal is required for approved vault.otp",
+                  );
+                }
+                const verified = this.journal.verifyPendingApproval({
+                  approvalId: parsed.approvalId,
+                  kind: "otp",
+                  binding: {
+                    principal: this.principal,
+                    accountId: this.currentAccountId(),
+                    contextId: handle.contextId,
+                    pageId: handle.pageId,
+                    docGen: handle.docGen,
+                    topOrigin: prePollPage.origin,
+                    recipientFrameOrigin: recipient.recipientFrameOrigin,
+                    ...(prePollFrame !== null ? { frameId: prePollFrame.frameId } : {}),
+                    frameDocGen: recipient.frameDocGen,
+                  },
+                });
+                if (!verified.ok) {
+                  receiptDispatchCount = verified.record?.dispatchCount ?? 0;
+                  receiptReconciliationRequired = verified.reason === "outcome_unknown";
+                  throw new BrokerRefusal(verified.reason, verified.message);
+                }
+                const approvalDetail = verified.record.receipt.detail;
+                const selectedMessageId = approvalDetail?.ownerSelectedMessageId;
+                if (typeof selectedMessageId !== "string" || selectedMessageId.trim().length === 0) {
+                  throw new BrokerRefusal(
+                    "approval_required",
+                    `OTP approval ${parsed.approvalId} does not contain a broker-authorized owner message selection`,
+                  );
+                }
+                const approvedChallengeStart = approvalDetail?.boundChallengeStart;
+                if (
+                  typeof approvedChallengeStart !== "number" ||
+                  !Number.isInteger(approvedChallengeStart) ||
+                  boundChallengeStart === undefined ||
+                  approvedChallengeStart !== boundChallengeStart
+                ) {
+                  throw new BrokerRefusal(
+                    "binding_mismatch",
+                    `OTP approval ${parsed.approvalId} challengeStart does not match current challenge`,
+                  );
+                }
+                const approvedRecipientFieldKey = approvalDetail?.boundRecipientFieldKey;
+                if (
+                  typeof approvedRecipientFieldKey !== "string" ||
+                  approvedRecipientFieldKey.length === 0 ||
+                  approvedRecipientFieldKey !== prePollRecipientFieldKey
+                ) {
+                  throw new BrokerRefusal(
+                    "binding_mismatch",
+                    `OTP approval ${parsed.approvalId} recipient target field does not match current target`,
+                  );
+                }
+                expectedApprovedRecipientFieldKey = approvedRecipientFieldKey;
+                ownerApprovedSelection = {
+                  approvalId: parsed.approvalId,
+                  messageId: selectedMessageId.trim(),
+                };
+              }
+
+              const otp = await this.vault.resolveOtpSecret(
+                parsed.sourceId,
+                prePollPage.origin,
+                {
+                  accountId: this.currentAccountId(),
+                  ...(parsed.service !== undefined ? { service: parsed.service } : {}),
+                  ...(parsed.channel !== undefined ? { channel: parsed.channel } : {}),
+                  ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+                  ...(boundChallengeStart !== undefined
+                    ? { challengeStart: boundChallengeStart }
+                    : {}),
+                  ...(ownerApprovedSelection !== undefined ? { ownerApprovedSelection } : {}),
+                  signal: callSignal,
+                },
+              );
               if (otp === null) {
                 throw new BrokerRefusal("otp_unavailable", "No OTP code available for origin");
               }
               this.authority.ceremonyGate.registerSecretMarker(otp.code);
 
-              const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
-              this.assertNotFenced(callSignal);
-              const pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
-              await this.driver.type(pinnedOtpTarget, otp.code, true, handle);
+              // Revalidate live recipient after polling, perform an ownership-checked
+              // `reserved -> delivering` transition (and consume any owner OTP approval)
+              // strictly BEFORE typing. Release ONLY on confirmed pre-write failures.
+              let pinnedOtpTarget: OpaqueDriverTarget;
+              let approvalConsumed = false;
+              try {
+                this.assertNotFenced(callSignal);
+                const { livePage, liveFrame } = await this.resolveLiveRecipientFrame(
+                  handle,
+                  recipient,
+                );
+                this.assertNotFenced(callSignal);
+                pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
+                if (
+                  expectedApprovedRecipientFieldKey !== undefined &&
+                  canonicalizeOtpRecipientTarget(pinnedOtpTarget) !==
+                    expectedApprovedRecipientFieldKey
+                ) {
+                  throw new BrokerRefusal(
+                    "binding_mismatch",
+                    `OTP approval ${parsed.approvalId ?? ""} recipient target field changed before typing`,
+                  );
+                }
+                if (this.journal !== undefined && parsed.approvalId !== undefined) {
+                  const recheck = this.journal.verifyPendingApproval({
+                    approvalId: parsed.approvalId,
+                    kind: "otp",
+                    binding: {
+                      principal: this.principal,
+                      accountId: this.currentAccountId(),
+                      contextId: handle.contextId,
+                      pageId: handle.pageId,
+                      docGen: handle.docGen,
+                      topOrigin: livePage.origin,
+                      recipientFrameOrigin: recipient.recipientFrameOrigin,
+                      ...(liveFrame !== null ? { frameId: liveFrame.frameId } : {}),
+                      frameDocGen: recipient.frameDocGen,
+                    },
+                  });
+                  if (!recheck.ok) {
+                    receiptDispatchCount = recheck.record?.dispatchCount ?? 0;
+                    receiptReconciliationRequired = recheck.reason === "outcome_unknown";
+                    throw new BrokerRefusal(recheck.reason, recheck.message);
+                  }
+                }
+                otp.markDelivering?.();
+                if (this.journal !== undefined && parsed.approvalId !== undefined) {
+                  const consumed = this.journal.consumeApprovalAndRecordIntent({
+                    approvalId: parsed.approvalId,
+                    kind: "otp",
+                    submitIntentId: `otp:${callId}`,
+                    binding: {
+                      principal: this.principal,
+                      accountId: this.currentAccountId(),
+                      contextId: handle.contextId,
+                      pageId: handle.pageId,
+                      docGen: handle.docGen,
+                      topOrigin: livePage.origin,
+                      recipientFrameOrigin: recipient.recipientFrameOrigin,
+                      ...(liveFrame !== null ? { frameId: liveFrame.frameId } : {}),
+                      frameDocGen: recipient.frameDocGen,
+                    },
+                    ...(ownerApprovedSelection !== undefined
+                      ? { detail: { ownerSelectedMessageId: ownerApprovedSelection.messageId } }
+                      : {}),
+                  });
+                  if (!consumed.ok) {
+                    receiptDispatchCount = consumed.record?.dispatchCount ?? 0;
+                    receiptReconciliationRequired = consumed.reason === "outcome_unknown";
+                    throw new BrokerRefusal(consumed.reason, consumed.message);
+                  }
+                  approvalConsumed = true;
+                  receiptDispatchCount = consumed.record.dispatchCount;
+                  this.recordedApprovalIds.delete(parsed.approvalId);
+                }
+              } catch (preWriteErr) {
+                if (
+                  !(preWriteErr instanceof BrokerRefusal && preWriteErr.code === "otp_reservation_lost")
+                ) {
+                  otp.release?.();
+                }
+                throw preWriteErr;
+              }
+
+              try {
+                await this.driver.type(pinnedOtpTarget, otp.code, true, handle);
+              } catch (typeErr) {
+                if (provenPreDispatchMutationFailure(typeErr) !== null) {
+                  // Driver positively proved zero characters were dispatched.
+                  otp.release?.();
+                  if (approvalConsumed && this.journal !== undefined && parsed.approvalId !== undefined) {
+                    this.journal.markSettled(parsed.approvalId, "aborted", {
+                      reason: "proven_pre_dispatch_failure",
+                    });
+                  }
+                } else {
+                  // Characters may already have been written before throwing: fail closed
+                  // by finalizing single-use consumption so the code can never be reused.
+                  otp.commit?.();
+                  if (approvalConsumed && this.journal !== undefined && parsed.approvalId !== undefined) {
+                    this.journal.markSettled(parsed.approvalId, "failed", {
+                      reason: "type_failed_after_dispatch",
+                    });
+                  }
+                }
+                throw typeErr;
+              }
+
+              otp.commit?.();
+              if (approvalConsumed && this.journal !== undefined && parsed.approvalId !== undefined) {
+                this.journal.markSettled(parsed.approvalId, "succeeded", {
+                  ...(ownerApprovedSelection !== undefined
+                    ? { ownerSelectedMessageId: ownerApprovedSelection.messageId }
+                    : {}),
+                  recipientFrameOrigin: recipient.recipientFrameOrigin,
+                });
+              }
 
               let submitted = false;
               if (submitTarget !== undefined) {
@@ -2749,7 +3053,7 @@ export class ReplBrokerBridge {
 
         case "vault.grant": {
           const parsed = vaultGrantSchema.parse(rawParams);
-          const { handle } = await this.resolveAndBindPage(parsed);
+          const { handle, pageInfo } = await this.resolveAndBindPage(parsed);
           this.assertNotFenced(callSignal);
           receiptContextId = handle.contextId;
           receiptPageId = handle.pageId;
@@ -2766,25 +3070,120 @@ export class ReplBrokerBridge {
               "Approval requests require a privileged broker approval authority",
             );
           }
+          if (parsed.kind === "otp" && parsed.topOrigin !== pageInfo.origin) {
+            throw new BrokerRefusal(
+              "binding_mismatch",
+              "OTP approval topOrigin does not match live page origin",
+            );
+          }
+
+          let otpGrantChallengeStart: number | undefined;
+          let otpGrantRecipientFieldKey: string | undefined;
+          let otpGrantFrameId: string | undefined;
+          let otpGrantFrameDocGen: DocumentGeneration | undefined;
+          let otpGrantTopOrigin = parsed.topOrigin;
+          if (parsed.kind === "otp") {
+            const grantRecipient = this.buildRecipientSpec({
+              topOrigin: pageInfo.origin,
+              recipientFrameOrigin: parsed.recipientFrameOrigin,
+              frameId: parsed.frameId,
+              framePath:
+                typeof parsed.detail?.framePath === "string"
+                  ? parsed.detail.framePath
+                  : undefined,
+              frameDocGen: parsed.frameDocGen,
+              pageDocGen: handle.docGen,
+            });
+            const { livePage: grantLivePage, liveFrame: grantLiveFrame } =
+              await this.resolveLiveRecipientFrame(handle, grantRecipient);
+            this.assertNotFenced(callSignal);
+            otpGrantTopOrigin = grantLivePage.origin;
+            if (grantLiveFrame !== null) {
+              otpGrantFrameId = grantLiveFrame.frameId;
+            }
+            otpGrantFrameDocGen = grantRecipient.frameDocGen;
+
+            const rawTarget = parsed.detail?.target;
+            if (rawTarget === undefined) {
+              throw new BrokerRefusal(
+                "invalid_arguments",
+                "OTP approval requires detail.target identifying the recipient input field",
+              );
+            }
+            const parsedTarget = opaqueDriverTargetSchema.parse(rawTarget);
+            const unwrappedTarget = await validateAndUnwrapTarget(
+              this.driver,
+              handle,
+              "target",
+              normalizeTarget(parsedTarget),
+              grantRecipient,
+            );
+            this.assertNotFenced(callSignal);
+            const pinnedGrantTarget = pinTargetToLiveFrame(
+              unwrappedTarget,
+              grantLiveFrame,
+              grantRecipient,
+            );
+            otpGrantRecipientFieldKey = canonicalizeOtpRecipientTarget(pinnedGrantTarget);
+
+            const rawChallengeStart = parsed.detail?.challengeStart;
+            if (rawChallengeStart !== undefined) {
+              if (
+                typeof rawChallengeStart !== "number" ||
+                !Number.isInteger(rawChallengeStart) ||
+                rawChallengeStart < 0
+              ) {
+                throw new BrokerRefusal(
+                  "invalid_arguments",
+                  "OTP approval detail.challengeStart must be a non-negative integer timestamp",
+                );
+              }
+              otpGrantChallengeStart = rawChallengeStart;
+            } else {
+              const activeLogin = this.lastLoginChallengeByPage.get(handle.pageId);
+              if (activeLogin !== undefined && activeLogin.origin === grantLivePage.origin) {
+                otpGrantChallengeStart = activeLogin.startedAtMs;
+              } else {
+                throw new BrokerRefusal(
+                  "invalid_arguments",
+                  "OTP approval requires detail.challengeStart (or an active same-origin vault.login)",
+                );
+              }
+            }
+          }
+
           const requestedApprovalId = parsed.approvalId ?? `appr_${randomUUID()}`;
           receiptApprovalId = requestedApprovalId;
           // Pin BEFORE `requestApproval` starts so a slow first approval call
           // cannot be reaped mid-flight by an ephemeral idle TTL.
           const unpinInFlightGrant = this.pinAll("ceremony", handle.contextId, `grant:${callId}`);
           try {
+            const grantTopOrigin = parsed.kind === "otp" ? otpGrantTopOrigin : parsed.topOrigin;
+            const effectiveFrameId = parsed.kind === "otp" ? otpGrantFrameId : parsed.frameId;
+            const effectiveFrameDocGen =
+              parsed.kind === "otp"
+                ? otpGrantFrameDocGen
+                : parsed.frameDocGen !== undefined
+                  ? asDocumentGeneration(parsed.frameDocGen)
+                  : undefined;
             const decision = await this.vault.requestApproval({
               approvalId: requestedApprovalId,
               explicitApprovalId: parsed.approvalId !== undefined,
               kind: parsed.kind,
               principal: { ...this.principal },
+              accountId: this.currentAccountId(),
               contextId: handle.contextId,
               pageId: handle.pageId,
               docGen: handle.docGen,
-              topOrigin: parsed.topOrigin,
+              topOrigin: grantTopOrigin,
               recipientFrameOrigin: parsed.recipientFrameOrigin,
-              ...(parsed.frameId !== undefined ? { frameId: parsed.frameId } : {}),
-              ...(parsed.frameDocGen !== undefined
-                ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
+              ...(effectiveFrameId !== undefined ? { frameId: effectiveFrameId } : {}),
+              ...(effectiveFrameDocGen !== undefined ? { frameDocGen: effectiveFrameDocGen } : {}),
+              ...(otpGrantChallengeStart !== undefined
+                ? { challengeStart: otpGrantChallengeStart }
+                : {}),
+              ...(otpGrantRecipientFieldKey !== undefined
+                ? { recipientFieldKey: otpGrantRecipientFieldKey }
                 : {}),
               ...(parsed.detail !== undefined ? { detail: parsed.detail } : {}),
               signal: callSignal,
@@ -2826,10 +3225,47 @@ export class ReplBrokerBridge {
             this.releasePendingApprovalPin(requestedApprovalId);
             this.releasePendingApprovalPin(approvalId);
             receiptApprovalId = approvalId;
+            // Strip untrusted caller-supplied broker binding keys so ONLY the
+            // broker authority can populate them in CeremonyJournal.
+            let sanitizedCallerDetail: Record<string, unknown> | undefined;
+            if (parsed.detail !== undefined) {
+              const copy: Record<string, unknown> = { ...parsed.detail };
+              delete copy.ownerSelectedMessageId;
+              delete copy.boundChallengeStart;
+              delete copy.boundRecipientFieldKey;
+              sanitizedCallerDetail = copy;
+            }
+            const brokerSelectedMessageId = decision.selectedMessageId?.trim();
+            if (
+              parsed.kind === "otp" &&
+              (brokerSelectedMessageId === undefined || brokerSelectedMessageId.length === 0)
+            ) {
+              throw new BrokerRefusal(
+                "approval_denied",
+                "Broker OTP approval decision must specify an owner-selected messageId",
+              );
+            }
             const detailWithTerms =
-              decision.checkoutTerms !== undefined
-                ? { ...(parsed.detail ?? {}), signedCheckoutTerms: decision.checkoutTerms }
-                : parsed.detail;
+              decision.checkoutTerms !== undefined ||
+              (brokerSelectedMessageId !== undefined && brokerSelectedMessageId.length > 0) ||
+              otpGrantChallengeStart !== undefined ||
+              otpGrantRecipientFieldKey !== undefined
+                ? {
+                    ...(sanitizedCallerDetail ?? {}),
+                    ...(decision.checkoutTerms !== undefined
+                      ? { signedCheckoutTerms: decision.checkoutTerms }
+                      : {}),
+                    ...(brokerSelectedMessageId !== undefined && brokerSelectedMessageId.length > 0
+                      ? { ownerSelectedMessageId: brokerSelectedMessageId }
+                      : {}),
+                    ...(otpGrantChallengeStart !== undefined
+                      ? { boundChallengeStart: otpGrantChallengeStart }
+                      : {}),
+                    ...(otpGrantRecipientFieldKey !== undefined
+                      ? { boundRecipientFieldKey: otpGrantRecipientFieldKey }
+                      : {}),
+                  }
+                : sanitizedCallerDetail;
             const rec = this.journal.recordApproval({
               approvalId,
               kind: parsed.kind,
@@ -2840,11 +3276,11 @@ export class ReplBrokerBridge {
                 contextId: handle.contextId,
                 pageId: handle.pageId,
                 docGen: handle.docGen,
-                topOrigin: parsed.topOrigin,
+                topOrigin: grantTopOrigin,
                 recipientFrameOrigin: parsed.recipientFrameOrigin,
-                ...(parsed.frameId !== undefined ? { frameId: parsed.frameId } : {}),
-                ...(parsed.frameDocGen !== undefined
-                  ? { frameDocGen: asDocumentGeneration(parsed.frameDocGen) }
+                ...(effectiveFrameId !== undefined ? { frameId: effectiveFrameId } : {}),
+                ...(effectiveFrameDocGen !== undefined
+                  ? { frameDocGen: effectiveFrameDocGen }
                   : {}),
               },
               ...(detailWithTerms !== undefined ? { detail: detailWithTerms } : {}),
@@ -2954,7 +3390,15 @@ export class ReplBrokerBridge {
           receiptReconciliationRequired = true;
         }
         const scrubbedMessage = this.authority.ceremonyGate.scrubValue(error.message);
-        const receipt = recordReceipt(status, { code: error.code, message: scrubbedMessage });
+        const otpCandidates =
+          error instanceof MacOsMessagesOtpError && error.candidates !== undefined
+            ? error.candidates
+            : undefined;
+        const receipt = recordReceipt(status, {
+          code: error.code,
+          message: scrubbedMessage,
+          ...(otpCandidates !== undefined ? { otpCandidates } : {}),
+        });
         return { ok: false, error: { code: error.code, message: scrubbedMessage }, receipt };
       }
       const message = this.authority.ceremonyGate.scrubValue(
