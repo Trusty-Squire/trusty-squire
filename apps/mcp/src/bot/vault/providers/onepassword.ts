@@ -741,21 +741,36 @@ export function createOnePasswordVaultProvider(
         signal: opts?.signal,
       });
       if (listRes.exitCode !== 0) {
-        return null;
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "1Password reconciliation list failed; reconcile before creating a new credential",
+        );
       }
+      let items: unknown;
       try {
-        const items = JSON.parse(listRes.stdout || "[]") as OpItemListRecord[];
-        const found = items.find((it) => typeof it.id === "string" && it.id.length > 0);
-        if (found === undefined) return null;
-        const vaultRef = found.vault?.name ?? found.vault?.id ?? options.defaultVault ?? "Private";
-        return {
-          entryId: `op://${vaultRef}/${found.id}`,
-          stored: true as const,
-          provider: "1password" as const,
-        };
+        items = JSON.parse(listRes.stdout || "[]");
       } catch {
-        return null;
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "1Password reconciliation list returned malformed JSON; reconcile before creating a new credential",
+        );
       }
+      if (!Array.isArray(items)) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "1Password reconciliation list returned non-array JSON; reconcile before creating a new credential",
+        );
+      }
+      const found = (items as OpItemListRecord[]).find(
+        (it) => typeof it?.id === "string" && it.id.length > 0,
+      );
+      if (found === undefined) return null;
+      const vaultRef = found.vault?.name ?? found.vault?.id ?? options.defaultVault ?? "Private";
+      return {
+        entryId: `op://${vaultRef}/${found.id}`,
+        stored: true as const,
+        provider: "1password" as const,
+      };
     },
 
     capture: async (params) => {
@@ -792,37 +807,51 @@ export function createOnePasswordVaultProvider(
           sessionToken,
           signal: params.signal,
         });
-        if (existingRes.exitCode === 0) {
-          let existingItems: OpItemListRecord[] = [];
-          try {
-            existingItems = JSON.parse(existingRes.stdout || "[]") as OpItemListRecord[];
-          } catch {
-            existingItems = [];
+        if (existingRes.exitCode !== 0) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "1Password pre-create verification list failed; reconcile before creating a new credential",
+          );
+        }
+        let parsedList: unknown;
+        try {
+          parsedList = JSON.parse(existingRes.stdout || "[]");
+        } catch {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "1Password pre-create verification list returned malformed JSON; reconcile before creating a new credential",
+          );
+        }
+        if (!Array.isArray(parsedList)) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "1Password pre-create verification list returned non-array JSON; reconcile before creating a new credential",
+          );
+        }
+        const existingItems = parsedList as OpItemListRecord[];
+        if (opTag !== undefined) {
+          const byOp = existingItems.find((it) => (it.tags ?? []).includes(opTag));
+          if (byOp !== undefined) {
+            const vaultRef =
+              byOp.vault?.name ?? byOp.vault?.id ?? options.defaultVault ?? "Private";
+            return {
+              entryId: `op://${vaultRef}/${byOp.id}`,
+              stored: true,
+              provider: "1password" as const,
+              created: false,
+            };
           }
-          if (opTag !== undefined) {
-            const byOp = existingItems.find((it) => (it.tags ?? []).includes(opTag));
-            if (byOp !== undefined) {
-              const vaultRef =
-                byOp.vault?.name ?? byOp.vault?.id ?? options.defaultVault ?? "Private";
-              return {
-                entryId: `op://${vaultRef}/${byOp.id}`,
-                stored: true,
-                provider: "1password" as const,
-                created: false,
-              };
-            }
-          }
-          if (params.createOnly === true) {
-            const targetName = params.name.trim().toLowerCase();
-            const collision = existingItems.find(
-              (it) => (it.title ?? "").trim().toLowerCase() === targetName,
+        }
+        if (params.createOnly === true) {
+          const targetName = params.name.trim().toLowerCase();
+          const collision = existingItems.find(
+            (it) => (it.title ?? "").trim().toLowerCase() === targetName,
+          );
+          if (collision !== undefined) {
+            throw new BrokerRefusal(
+              "credential_already_exists",
+              `Create-only capture refused: 1Password item "${params.name}" already exists`,
             );
-            if (collision !== undefined) {
-              throw new BrokerRefusal(
-                "credential_already_exists",
-                `Create-only capture refused: 1Password item "${params.name}" already exists`,
-              );
-            }
           }
         }
       }

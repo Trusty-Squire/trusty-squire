@@ -827,8 +827,9 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(clickB.receipt.openedPages ?? []).toEqual([]);
       expect(clickB.receipt.closedPages ?? []).toEqual([]);
 
-      // Isolated-world copy_click capture works for BOTH execCommand("copy") and clipboard.writeText,
-      // and leaves ZERO `__tsCopyCap_` properties on main-world `window`.
+      // Isolated-world copy_click capture works strictly via isolated-world DOM "copy"
+      // events (execCommand("copy")), NEVER patches main-world navigator.clipboard.writeText,
+      // and returns capture_unavailable when only async clipboard.writeText is invoked.
       const pageA = (await sessionA.currentPage()).result!;
       const scopeA = {
         contextId: pageA.contextId as string,
@@ -837,6 +838,20 @@ describe.runIf(CHROME_BINARY !== null)(
       };
       const copyExecRef = obsA.result!.elements.find((e) => e.id === "copy-exec-btn")!.ref!;
       const copyAsyncRef = obsA.result!.elements.find((e) => e.id === "copy-async-btn")!.ref!;
+
+      // Snapshot main-world navigator.clipboard.writeText identity BEFORE copy capture.
+      await sessionA.rpc("page.evaluate", {
+        ...scopeA,
+        expression: `(() => {
+          window.__origWriteText = navigator.clipboard ? navigator.clipboard.writeText : null;
+          window.__writeTextPatchedDuringClick = false;
+          document.getElementById("copy-async-btn").addEventListener("click", () => {
+            if (navigator.clipboard && navigator.clipboard.writeText !== window.__origWriteText) {
+              window.__writeTextPatchedDuringClick = true;
+            }
+          }, true);
+        })()`,
+      });
 
       const execCap = await sessionA.vaultCaptureFromPage({
         ...scopeA,
@@ -857,16 +872,122 @@ describe.runIf(CHROME_BINARY !== null)(
         name: "copy-async-key",
         operationId: "op_copy_async_1",
       });
-      expect(asyncCap.ok, JSON.stringify(asyncCap.error)).toBe(true);
-      expect(asyncCap.result?.stored).toBe(true);
+      expect(asyncCap.ok).toBe(false);
+      expect(asyncCap.error?.code).toBe("capture_unavailable");
 
-      expect(stored.map((s) => s.value)).toEqual([COPY_EXEC_SECRET, COPY_WRITE_SECRET]);
+      const patchedCheck = await sessionA.rpc<boolean>("page.evaluate", {
+        ...scopeA,
+        expression: `Boolean(window.__writeTextPatchedDuringClick)`,
+      });
+      expect(patchedCheck.ok).toBe(true);
+      expect(patchedCheck.result).toBe(false);
+
+      expect(stored.map((s) => s.value)).toEqual([COPY_EXEC_SECRET]);
       const leakedGlobals = await sessionA.rpc<string[]>("page.evaluate", {
         ...scopeA,
         expression: `Object.getOwnPropertyNames(window).filter((k) => k.includes("__tsCopyCap"))`,
       });
       expect(leakedGlobals.ok).toBe(true);
       expect(leakedGlobals.result).toEqual([]);
+    });
+
+    it("rolls back mutated real-Chrome split-OTP boxes on mid-fill failure and disarms preRevealFence when navigating away", async () => {
+      const server = await startServer((req, res) => {
+        if (req.url === "/done") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body><h1>Done</h1></body></html>`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html><html><body>
+          <input id="r0" maxlength="1" style="width:32px" />
+          <input id="r1" maxlength="1" style="width:32px" />
+          <input id="r2" maxlength="1" style="width:32px" />
+          <input id="r3" maxlength="1" style="width:32px" />
+          <script>
+            // After real Chrome mutates #r1, flip #r2 to readonly so #r2 fails mid-ceremony!
+            document.getElementById("r1").addEventListener("input", () => {
+              document.getElementById("r2").setAttribute("readonly", "");
+            });
+          </script>
+        </body></html>`);
+      });
+      cleanups.push(() => server.close());
+
+      const broker = new OperatorBroker({
+        registryBaseUrl: "https://registry.trustysquire.test",
+        squirewrightHeadless: true,
+        replVaultProviderFactory: () => ({
+          list: async () => [],
+          cards: async () => [],
+          resolveLoginSecret: async () => {
+            throw new Error("unused");
+          },
+          resolveOtpSecret: async () => ({ status: "available", code: "5192" }),
+          requestApproval: async () => {
+            throw new Error("Vouchflow must not be called");
+          },
+          resolveCardSecret: async () => null,
+        }),
+      });
+      cleanups.push(() => broker.shutdown());
+
+      const transport = new InProcessOperatorPrincipal(
+        { clientId: "client_real_rollback", agentId: "agent-rollback" },
+        broker,
+        makeFakeGuard("acct_rb"),
+      );
+      cleanups.push(() => transport.disconnect());
+
+      const session = await openSession({
+        url: `${server.origin}/`,
+        ephemeral: true,
+        transport,
+      });
+      cleanups.push(() => session.close());
+
+      const obs = await session.observe({ mode: "ax" });
+      const page = (await session.currentPage()).result!;
+      const scope = {
+        contextId: page.contextId as string,
+        pageId: page.pageId as string,
+        docGen: page.docGen as number,
+      };
+      const targets = [0, 1, 2, 3].map((i) => ({
+        kind: "ref" as const,
+        ref: obs.result!.elements.find((e) => e.id === `r${i}`)!.ref!,
+      }));
+
+      const otpRes = await session.vaultOtp({
+        ...scope,
+        topOrigin: server.origin,
+        targets,
+      });
+      expect(otpRes.ok).toBe(false);
+
+      // Verify real Chrome DOM: #r0 and #r1 were mutated and then rolled back to ""!
+      const domValues = await session.rpc<string[]>("page.evaluate", {
+        ...scope,
+        expression: `[0,1,2,3].map((i) => document.getElementById("r" + i).value)`,
+      });
+      expect(domValues.ok).toBe(true);
+      expect(domValues.result).toEqual(["", "", "", ""]);
+
+      // Arm one-shot preRevealFence -> verify screenshot blocked -> navigate away -> fence disarms!
+      await session.observe({ ...scope, mode: "ax", preRevealFence: true });
+      const blockedShot = await session.screenshot(scope);
+      expect(blockedShot.ok).toBe(false);
+      expect(blockedShot.error?.code).toBe("restricted_mode_active");
+
+      const navRes = await session.navigate(`${server.origin}/done`, scope);
+      expect(navRes.ok).toBe(true);
+      const nextPage = (await session.currentPage()).result!;
+      const unblockedShot = await session.screenshot({
+        contextId: nextPage.contextId as string,
+        pageId: nextPage.pageId as string,
+        docGen: nextPage.docGen as number,
+      });
+      expect(unblockedShot.ok).toBe(true);
     });
   },
 );

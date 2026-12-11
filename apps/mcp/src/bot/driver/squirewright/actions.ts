@@ -872,20 +872,16 @@ export async function performReadCaptureElement(
 }
 
 /**
- * Click a Copy button while capturing ONLY a document-attributed clipboard write
- * performed by that exact document during the click inside an ephemeral isolated
- * world (`Page.createIsolatedWorld`):
- * - DOM `"copy"` events (including `document.execCommand("copy")`) and selection /
- *   activeElement copies are captured strictly inside the isolated world with
- *   zero main-world globals and zero `document.execCommand` patching.
- * - For async `navigator.clipboard.writeText(text)` calls on top/OOPIF frames,
- *   a closure-scoped one-shot interceptor (held strictly via a CDP RemoteObject
- *   handle, never attached to `window`) forwards the text over a per-ceremony
- *   random nonce channel into the isolated world without writing to the OS
- *   clipboard.
+ * Click a Copy button while capturing ONLY a document-attributed DOM `"copy"`
+ * write performed by that exact document during the click, strictly inside an
+ * ephemeral isolated world (`Page.createIsolatedWorld`):
+ * - Zero main-world script evaluation or patching (`navigator.clipboard.writeText`
+ *   and `document.execCommand` in the page's main world are never touched).
+ * - Zero `window` globals exposed to page scripts.
+ * - NEVER reads the ambient OS clipboard (`navigator.clipboard.readText` is never called).
  *
- * NEVER reads the ambient OS clipboard (`navigator.clipboard.readText` is never called).
- * Returns `null` if the document did not perform a write during the click.
+ * Returns `null` if the document did not emit a copy write during the click
+ * (callers surface `capture_unavailable` and prefer element-backed capture).
  */
 export async function performCaptureDocumentCopyWrite(
   ctx: ActionContext,
@@ -902,9 +898,8 @@ export async function performCaptureDocumentCopyWrite(
     ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
   };
   const objectGroup = `sw-copycap-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
-  const nonceEvent = `__ts_copy_nonce_${Date.now()}_${Math.random().toString(36).slice(2, 12)}`;
 
-  // 1. Create an isolated world pinned to the exact target frame for capture state & DOM copy listener.
+  // Create an isolated world pinned strictly to the resolved target frame.
   const world = await ctx.client.send<{ executionContextId: number }>(
     "Page.createIsolatedWorld",
     {
@@ -915,7 +910,7 @@ export async function performCaptureDocumentCopyWrite(
     sendOpts,
   );
 
-  // Install isolated-world capture controller and return a RemoteObject handle (ZERO window globals).
+  // Install isolated-world DOM "copy" listener and return a private RemoteObject handle.
   const isoInstall = await ctx.client.send<{ result?: { objectId?: string } }>(
     "Runtime.evaluate",
     {
@@ -923,7 +918,6 @@ export async function performCaptureDocumentCopyWrite(
       objectGroup,
       returnByValue: false,
       expression: `(() => {
-        const nonce = ${JSON.stringify(nonceEvent)};
         let captured = null;
         const record = (text) => {
           if (typeof text === "string" && text.length > 0 && text.length <= 8192) {
@@ -958,19 +952,11 @@ export async function performCaptureDocumentCopyWrite(
             }
           } catch {}
         };
-        const onNonce = (ev) => {
-          if (ev && typeof ev.detail === "string") {
-            record(ev.detail);
-            if (typeof ev.stopImmediatePropagation === "function") ev.stopImmediatePropagation();
-          }
-        };
         document.addEventListener("copy", onCopy, true);
-        document.addEventListener(nonce, onNonce, true);
         return {
           read() { return captured; },
           cleanup() {
             try { document.removeEventListener("copy", onCopy, true); } catch {}
-            try { document.removeEventListener(nonce, onNonce, true); } catch {}
           },
         };
       })()`,
@@ -980,61 +966,6 @@ export async function performCaptureDocumentCopyWrite(
   const isoHandleId = isoInstall.result?.objectId;
   if (isoHandleId === undefined) {
     return null;
-  }
-
-  // 2. For async `navigator.clipboard.writeText`, install a closure-scoped one-shot
-  //    interceptor on main-frame / OOPIF-root sessions (ZERO `window` globals; cleaned up via RemoteObject).
-  let mainCleanupObjectId: string | undefined;
-  const canInterceptAsyncClipboard =
-    resolved.frame.isMainFrame || resolved.cdpSessionId !== ctx.mainSessionId;
-  if (canInterceptAsyncClipboard) {
-    const mainInstall = await ctx.client
-      .send<{ result?: { objectId?: string } }>(
-        "Runtime.evaluate",
-        {
-          objectGroup,
-          returnByValue: false,
-          expression: `(() => {
-            const nonce = ${JSON.stringify(nonceEvent)};
-            const cb = navigator.clipboard;
-            if (!cb || typeof cb.writeText !== "function") {
-              return { cleanup() {} };
-            }
-            const hadOwn = Object.prototype.hasOwnProperty.call(cb, "writeText");
-            const prevDesc = hadOwn ? Object.getOwnPropertyDescriptor(cb, "writeText") : null;
-            let active = true;
-            try {
-              Object.defineProperty(cb, "writeText", {
-                configurable: true,
-                writable: true,
-                value: function(text) {
-                  if (active) {
-                    active = false;
-                    try {
-                      document.dispatchEvent(new CustomEvent(nonce, { detail: String(text ?? "") }));
-                    } catch {}
-                  }
-                  return Promise.resolve();
-                },
-              });
-            } catch {
-              return { cleanup() {} };
-            }
-            return {
-              cleanup() {
-                active = false;
-                try {
-                  if (hadOwn && prevDesc) Object.defineProperty(cb, "writeText", prevDesc);
-                  else delete cb.writeText;
-                } catch {}
-              },
-            };
-          })()`,
-        },
-        sendOpts,
-      )
-      .catch(() => undefined);
-    mainCleanupObjectId = mainInstall?.result?.objectId;
   }
 
   try {
@@ -1061,19 +992,6 @@ export async function performCaptureDocumentCopyWrite(
       await new Promise((r) => setTimeout(r, 25));
     }
   } finally {
-    if (mainCleanupObjectId !== undefined) {
-      await ctx.client
-        .send(
-          "Runtime.callFunctionOn",
-          {
-            objectId: mainCleanupObjectId,
-            functionDeclaration: "function() { this.cleanup(); }",
-            returnByValue: true,
-          },
-          { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 },
-        )
-        .catch(() => undefined);
-    }
     await ctx.client
       .send(
         "Runtime.callFunctionOn",

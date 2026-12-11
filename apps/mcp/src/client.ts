@@ -550,6 +550,65 @@ export async function openSession(
     string,
     { entryId: string; fieldNames: readonly string[]; origin: string }
   >();
+  // Tracks wire-mode `caller_sink` broker confirmations that failed or were
+  // dropped so retries/reconciliation flush confirmation to the broker before
+  // reporting success (and disarm the broker fence once confirmed).
+  const pendingBrokerConfirmations = new Map<
+    string,
+    {
+      readonly confirmToken: string;
+      readonly stored: boolean;
+      readonly entryId?: string;
+      readonly outcome: "committed" | "ambiguous" | "failed";
+    }
+  >();
+  const wireConfirmTokens = new Map<string, string>();
+
+  const confirmWireCaptureWithRetry = async (
+    operationId: string,
+    confirmToken: string,
+    payload: {
+      readonly stored: boolean;
+      readonly entryId?: string;
+      readonly outcome: "committed" | "ambiguous" | "failed";
+    },
+  ): Promise<boolean> => {
+    const delays = [0, 25, 75];
+    for (let attempt = 0; attempt < delays.length; attempt += 1) {
+      if (delays[attempt]! > 0) {
+        await new Promise((r) => setTimeout(r, delays[attempt]!));
+      }
+      try {
+        const ack = await transport.rpc(
+          {
+            sessionId,
+            method: "vault.captureFromPage",
+            params: {
+              confirmOperationId: operationId,
+              confirmToken,
+              stored: payload.stored,
+              ...(payload.entryId !== undefined ? { entryId: payload.entryId } : {}),
+              outcome: payload.outcome,
+            },
+          },
+          randomUUID(),
+        );
+        if (ack.ok) {
+          pendingBrokerConfirmations.delete(operationId);
+          return true;
+        }
+      } catch {
+        // Retry on transient transport drop; fall through to pending tracking if exhausted.
+      }
+    }
+    pendingBrokerConfirmations.set(operationId, {
+      confirmToken,
+      stored: payload.stored,
+      ...(payload.entryId !== undefined ? { entryId: payload.entryId } : {}),
+      outcome: payload.outcome,
+    });
+    return false;
+  };
   let closed = false;
 
   const composeSignal = (callSignal?: AbortSignal) => {
@@ -608,8 +667,47 @@ export async function openSession(
         params.operationId.length > 0
       ) {
         const opId = params.operationId;
+        const flushPendingConfirmOrReturnUnknown = async (
+          entryId: string,
+        ): Promise<ClientRpcReply<TResult> | null> => {
+          const pendingConfirm = pendingBrokerConfirmations.get(opId);
+          const token = pendingConfirm?.confirmToken ?? wireConfirmTokens.get(opId);
+          if (pendingConfirm !== undefined || token !== undefined) {
+            const confirmed = await confirmWireCaptureWithRetry(opId, token!, {
+              stored: true,
+              entryId,
+              outcome: "committed",
+            });
+            if (!confirmed) {
+              const now = Date.now();
+              const msg = `Capture sink committed operation ${opId}, but broker confirmation failed; retry with the same operationId to reconcile`;
+              return {
+                rpcVersion: 1,
+                ok: false,
+                error: { code: "outcome_unknown", message: msg },
+                receipt: {
+                  version: 1,
+                  callId: requestId,
+                  method,
+                  status: "outcome_unknown",
+                  code: "outcome_unknown",
+                  message: msg,
+                  reconciliationRequired: true,
+                  principal: { agentId: "sdk-client", clientId: sessionId },
+                  startedAt: now,
+                  finishedAt: now,
+                },
+              };
+            }
+            wireConfirmTokens.delete(opId);
+          }
+          return null;
+        };
+
         const cached = localCommittedOps.get(opId);
         if (cached !== undefined) {
+          const confirmErr = await flushPendingConfirmOrReturnUnknown(cached.entryId);
+          if (confirmErr !== null) return confirmErr;
           const now = Date.now();
           const reconciledResult: CaptureFromPageResult = {
             captured: true,
@@ -651,6 +749,8 @@ export async function openSession(
               fieldNames: [fieldName],
               origin,
             });
+            const confirmErr = await flushPendingConfirmOrReturnUnknown(reconciled.entryId);
+            if (confirmErr !== null) return confirmErr;
             const now = Date.now();
             const reconciledResult: CaptureFromPageResult = {
               captured: true,
@@ -684,36 +784,10 @@ export async function openSession(
       const rawResp = await transport.rpc({ sessionId, method, params }, requestId, signal);
       const { callerSinkDelivery, ...safeResp } = rawResp;
 
-      const confirmWireCapture = async (
-        operationId: string,
-        confirmToken: string,
-        payload: {
-          stored: boolean;
-          entryId?: string;
-          outcome: "committed" | "ambiguous" | "failed";
-        },
-      ): Promise<void> => {
-        await transport
-          .rpc(
-            {
-              sessionId,
-              method: "vault.captureFromPage",
-              params: {
-                confirmOperationId: operationId,
-                confirmToken,
-                stored: payload.stored,
-                ...(payload.entryId !== undefined ? { entryId: payload.entryId } : {}),
-                outcome: payload.outcome,
-              },
-            },
-            randomUUID(),
-          )
-          .catch(() => undefined);
-      };
-
       if (callerSinkDelivery !== undefined) {
+        wireConfirmTokens.set(callerSinkDelivery.operationId, callerSinkDelivery.confirmToken);
         if (localCallerSink === undefined) {
-          await confirmWireCapture(
+          await confirmWireCaptureWithRetry(
             callerSinkDelivery.operationId,
             callerSinkDelivery.confirmToken,
             { stored: false, outcome: "failed" },
@@ -748,11 +822,27 @@ export async function openSession(
             fieldNames,
             origin: callerSinkDelivery.origin,
           });
-          await confirmWireCapture(
+          const confirmed = await confirmWireCaptureWithRetry(
             callerSinkDelivery.operationId,
             callerSinkDelivery.confirmToken,
             { stored: true, entryId: stored.entryId, outcome: "committed" },
           );
+          if (!confirmed) {
+            const msg = `Capture sink committed operation ${callerSinkDelivery.operationId}, but broker confirmation failed; retry with the same operationId to reconcile`;
+            return {
+              rpcVersion: 1,
+              ok: false,
+              error: { code: "outcome_unknown", message: msg },
+              receipt: {
+                ...safeResp.receipt,
+                status: "outcome_unknown",
+                code: "outcome_unknown",
+                message: msg,
+                reconciliationRequired: true,
+              },
+            };
+          }
+          wireConfirmTokens.delete(callerSinkDelivery.operationId);
           const baseResult: Record<string, unknown> =
             safeResp.result !== null && typeof safeResp.result === "object"
               ? { ...(safeResp.result as Record<string, unknown>) }
@@ -780,12 +870,13 @@ export async function openSession(
           const scrubbed = scrubLiterals(rawMsg, secretValues);
           const isCollision =
             sinkErr instanceof BrokerRefusal && sinkErr.code === "credential_already_exists";
-          await confirmWireCapture(
+          await confirmWireCaptureWithRetry(
             callerSinkDelivery.operationId,
             callerSinkDelivery.confirmToken,
             { stored: false, outcome: isCollision ? "failed" : "ambiguous" },
           );
           if (isCollision) {
+            wireConfirmTokens.delete(callerSinkDelivery.operationId);
             return {
               rpcVersion: 1,
               ok: false,

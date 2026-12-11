@@ -794,22 +794,36 @@ export function createBitwardenVaultProvider(
         signal: opts?.signal,
       });
       if (listRes.exitCode !== 0) {
-        return null;
-      }
-      try {
-        const items = JSON.parse(listRes.stdout || "[]") as BwItemRecord[];
-        const found = items.find((item) =>
-          (item.fields ?? []).some(
-            (f) => f.name === "squire_operation_id" && f.value === operationId,
-          ),
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "Bitwarden reconciliation list failed; reconcile before creating a new credential",
         );
-        if (found === undefined || typeof found.id !== "string" || found.id.length === 0) {
-          return null;
-        }
-        return { entryId: `bw://${found.id}`, stored: true as const, provider: "bitwarden" as const };
+      }
+      let parsedList: unknown;
+      try {
+        parsedList = JSON.parse(listRes.stdout || "[]");
       } catch {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "Bitwarden reconciliation list returned malformed JSON; reconcile before creating a new credential",
+        );
+      }
+      if (!Array.isArray(parsedList)) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "Bitwarden reconciliation list returned non-array JSON; reconcile before creating a new credential",
+        );
+      }
+      const items = parsedList as BwItemRecord[];
+      const found = items.find((item) =>
+        (item?.fields ?? []).some(
+          (f) => f.name === "squire_operation_id" && f.value === operationId,
+        ),
+      );
+      if (found === undefined || typeof found.id !== "string" || found.id.length === 0) {
         return null;
       }
+      return { entryId: `bw://${found.id}`, stored: true as const, provider: "bitwarden" as const };
     },
 
     capture: async (params) => {
@@ -832,39 +846,53 @@ export function createBitwardenVaultProvider(
           sessionToken,
           signal: params.signal,
         });
-        if (listRes.exitCode === 0) {
-          let existingItems: BwItemRecord[] = [];
-          try {
-            existingItems = JSON.parse(listRes.stdout || "[]") as BwItemRecord[];
-          } catch {
-            existingItems = [];
+        if (listRes.exitCode !== 0) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "Bitwarden pre-create verification list failed; reconcile before creating a new credential",
+          );
+        }
+        let parsedList: unknown;
+        try {
+          parsedList = JSON.parse(listRes.stdout || "[]");
+        } catch {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "Bitwarden pre-create verification list returned malformed JSON; reconcile before creating a new credential",
+          );
+        }
+        if (!Array.isArray(parsedList)) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "Bitwarden pre-create verification list returned non-array JSON; reconcile before creating a new credential",
+          );
+        }
+        const existingItems = parsedList as BwItemRecord[];
+        if (params.operationId !== undefined) {
+          const byOp = existingItems.find((item) =>
+            (item.fields ?? []).some(
+              (f) => f.name === "squire_operation_id" && f.value === params.operationId,
+            ),
+          );
+          if (byOp !== undefined && typeof byOp.id === "string" && byOp.id.length > 0) {
+            return {
+              entryId: `bw://${byOp.id}`,
+              stored: true,
+              provider: "bitwarden" as const,
+              created: false,
+            };
           }
-          if (params.operationId !== undefined) {
-            const byOp = existingItems.find((item) =>
-              (item.fields ?? []).some(
-                (f) => f.name === "squire_operation_id" && f.value === params.operationId,
-              ),
+        }
+        if (params.createOnly === true) {
+          const targetName = params.name.trim().toLowerCase();
+          const collision = existingItems.find(
+            (item) => (item.name ?? "").trim().toLowerCase() === targetName,
+          );
+          if (collision !== undefined) {
+            throw new BrokerRefusal(
+              "credential_already_exists",
+              `Create-only capture refused: Bitwarden item "${params.name}" already exists`,
             );
-            if (byOp !== undefined && typeof byOp.id === "string" && byOp.id.length > 0) {
-              return {
-                entryId: `bw://${byOp.id}`,
-                stored: true,
-                provider: "bitwarden" as const,
-                created: false,
-              };
-            }
-          }
-          if (params.createOnly === true) {
-            const targetName = params.name.trim().toLowerCase();
-            const collision = existingItems.find(
-              (item) => (item.name ?? "").trim().toLowerCase() === targetName,
-            );
-            if (collision !== undefined) {
-              throw new BrokerRefusal(
-                "credential_already_exists",
-                `Create-only capture refused: Bitwarden item "${params.name}" already exists`,
-              );
-            }
           }
         }
       }
