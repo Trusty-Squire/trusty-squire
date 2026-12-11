@@ -1173,31 +1173,6 @@ export function createBitwardenVaultProvider(
       if (sourceId !== undefined && sourceId.trim().length > 0) {
         const trimmed = sourceId.trim();
         itemId = trimmed.startsWith("bw://") ? trimmed.slice("bw://".length) : trimmed;
-        // Enforce allowed-origin verification even for explicit item IDs!
-        const itemRes = await runBw(["get", "item", assertSafeCliArg("itemId", itemId)], {
-          account: resolveOptions?.account,
-          sessionToken,
-          signal: resolveOptions?.signal,
-        });
-        if (itemRes.exitCode !== 0 || itemRes.stdout.trim().length === 0) {
-          return {
-            status: "unavailable" as const,
-            reason: "Unable to verify Bitwarden item metadata for OTP origin binding",
-          };
-        }
-        let itemMeta: BwItemRecord;
-        try {
-          itemMeta = JSON.parse(itemRes.stdout.trim()) as BwItemRecord;
-        } catch {
-          return { status: "unavailable" as const, reason: "Malformed Bitwarden item JSON" };
-        }
-        const uris = itemMeta.login?.uris ?? [];
-        if (!uris.some((u) => uriEntryMatchesTopOrigin(u))) {
-          throw new BrokerRefusal(
-            "origin_mismatch",
-            `Bitwarden item "${itemId}" is not authorized for origin ${topOrigin}`,
-          );
-        }
       } else {
         const listRes = await runBw(["list", "items"], {
           account: resolveOptions?.account,

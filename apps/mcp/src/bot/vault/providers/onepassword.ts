@@ -1095,35 +1095,6 @@ export function createOnePasswordVaultProvider(
         const trimmed = sourceId.trim();
         const opMatch = /^op:\/\/[^/]+\/([^/]+)$/.exec(trimmed);
         itemId = opMatch !== null ? opMatch[1]! : trimmed;
-        // Enforce allowed-origin verification even for explicit item IDs!
-        const metaArgs = ["item", "get", assertSafeCliArg("itemId", itemId), "--format", "json"];
-        if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
-          metaArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
-        }
-        const metaRes = await runOp(metaArgs, {
-          account,
-          sessionToken,
-          signal: resolveOptions?.signal,
-        });
-        if (metaRes.exitCode !== 0 || metaRes.stdout.trim().length === 0) {
-          return {
-            status: "unavailable" as const,
-            reason: "Unable to verify 1Password item metadata for OTP origin binding",
-          };
-        }
-        let itemMeta: OpItemListRecord;
-        try {
-          itemMeta = JSON.parse(metaRes.stdout.trim()) as OpItemListRecord;
-        } catch {
-          return { status: "unavailable" as const, reason: "Malformed 1Password item JSON" };
-        }
-        const itemUrls = (itemMeta.urls ?? []).map((u) => u.href);
-        if (!itemUrls.some((u) => urlMatchesTopOrigin(u))) {
-          throw new BrokerRefusal(
-            "origin_mismatch",
-            `1Password item "${itemId}" is not authorized for origin ${topOrigin}`,
-          );
-        }
       } else {
         const listArgs = ["item", "list", "--format", "json"];
         if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {

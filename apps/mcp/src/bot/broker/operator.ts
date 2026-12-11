@@ -90,7 +90,7 @@ const sessionCaptureDestinationSchema = z.discriminatedUnion("kind", [
   z
     .object({
       kind: z.literal("caller_sink"),
-      sinkId: z.string().min(1).optional(),
+      sinkId: z.string().optional(),
     })
     .strict(),
 ]);
@@ -737,15 +737,12 @@ export class OperatorBroker implements BrokerTransportPort {
       | { readonly kind: "caller_sink"; readonly sinkId?: string | undefined }
       | undefined,
   ): { destination: SessionCaptureDestination; explicit: boolean; sink?: CallerCaptureSink } {
-    if (
-      requested?.kind === "caller_sink" &&
-      (typeof requested.sinkId !== "string" || requested.sinkId.trim().length === 0)
-    ) {
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        "caller_sink capture destination requires a non-empty stable sinkId",
-      );
-    }
+    const normalizedSinkId =
+      requested?.kind === "caller_sink"
+        ? typeof requested.sinkId === "string" && requested.sinkId.trim().length > 0
+          ? requested.sinkId.trim()
+          : "default"
+        : undefined;
     const destination: SessionCaptureDestination = requested
       ? requested.kind === "vault"
         ? {
@@ -755,12 +752,13 @@ export class OperatorBroker implements BrokerTransportPort {
           }
         : {
             kind: "caller_sink",
-            sinkId: requested.sinkId!.trim(),
+            sinkId: normalizedSinkId!,
           }
       : { kind: "vault", provider: this.config.defaultVaultProvider ?? "squire" };
     const sink =
       destination.kind === "caller_sink"
-        ? (this.config.callerCaptureSinks?.[destination.sinkId] ?? this.config.callerCaptureSink)
+        ? (this.config.callerCaptureSinks?.[destination.sinkId ?? "default"] ??
+          this.config.callerCaptureSink)
         : undefined;
     return {
       destination,

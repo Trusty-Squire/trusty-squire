@@ -43,6 +43,8 @@ import {
   writeProfilePreferredLanguages,
 } from "../launcher.js";
 import { detectTier1CaptchaWidgets } from "../captcha-tier1.js";
+import { SquirewrightDriver } from "../driver.js";
+import { observeSquirewrightPage } from "../observe.js";
 import { asDocumentGeneration } from "../../types.js";
 
 class MockCdpTransport implements CdpTransport {
@@ -435,6 +437,346 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(() =>
         resolveDriverBackendKind(undefined, { TRUSTY_SQUIRE_DRIVER: "playwright" }),
       ).toThrow(/unsupported_driver_backend/);
+    });
+  });
+
+  describe("observeSquirewrightPage AX byte-cap truncation", () => {
+    function makeObserveClient(): RawCdpClient {
+      return {
+        send: async (method: string) => {
+          if (method === "DOM.getDocument") {
+            return {
+              root: {
+                nodeId: 1,
+                backendNodeId: 1,
+                nodeType: 9,
+                nodeName: "#document",
+                children: [
+                  {
+                    nodeId: 2,
+                    backendNodeId: 2,
+                    nodeType: 1,
+                    nodeName: "HTML",
+                    children: [
+                      {
+                        nodeId: 3,
+                        backendNodeId: 3,
+                        nodeType: 1,
+                        nodeName: "BODY",
+                        children: [
+                          {
+                            nodeId: 4,
+                            backendNodeId: 4,
+                            nodeType: 1,
+                            nodeName: "BUTTON",
+                            attributes: ["id", "submit-btn"],
+                            children: [
+                              {
+                                nodeId: 5,
+                                backendNodeId: 5,
+                                nodeType: 3,
+                                nodeName: "#text",
+                                nodeValue: "Continue to account dashboard now",
+                              },
+                            ],
+                          },
+                        ],
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          if (method === "Accessibility.getFullAXTree") {
+            return {
+              nodes: [
+                {
+                  nodeId: "ax1",
+                  backendDOMNodeId: 4,
+                  role: { type: "role", value: "button" },
+                  name: { type: "computedString", value: "Continue to account dashboard now" },
+                },
+              ],
+            };
+          }
+          if (method === "Page.getLayoutMetrics") {
+            return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } };
+          }
+          if (method === "DOM.getBoxModel") {
+            return {
+              model: {
+                content: [10, 10, 110, 10, 110, 40, 10, 40],
+                border: [10, 10, 110, 10, 110, 40, 10, 40],
+                width: 100,
+                height: 30,
+              },
+            };
+          }
+          return {};
+        },
+      } as unknown as RawCdpClient;
+    }
+
+    it("truncates with truncated=true for small positive maxFieldBytes and maxTotalBytes instead of refusing", async () => {
+      const frames = [
+        {
+          cdpFrameId: "main",
+          frameId: "frame_main",
+          framePath: "main",
+          frameOrigin: "https://example.test",
+          frameUrl: "https://example.test/",
+          cdpSessionId: "sess_1",
+          isMainFrame: true,
+        },
+      ];
+
+      for (const smallField of [1, 2, 3, 8]) {
+        const res = await observeSquirewrightPage({
+          client: makeObserveClient(),
+          mainSessionId: "sess_1",
+          frames,
+          mode: "ax",
+          maxFieldBytes: smallField,
+        });
+        expect(res.truncated).toBe(true);
+        expect(res.elements.length).toBeGreaterThanOrEqual(1);
+        for (const el of res.elements) {
+          if (el.visibleText !== null) {
+            expect(Buffer.byteLength(el.visibleText, "utf8")).toBeLessThanOrEqual(smallField);
+          }
+        }
+      }
+
+      const tinyTotal = await observeSquirewrightPage({
+        client: makeObserveClient(),
+        mainSessionId: "sess_1",
+        frames,
+        mode: "ax",
+        maxTotalBytes: 64,
+      });
+      expect(tinyTotal.truncated).toBe(true);
+      expect(tinyTotal.elements).toEqual([]);
+      expect(tinyTotal.headings).toEqual([]);
+      expect(tinyTotal.notices).toEqual([]);
+
+      await expect(
+        observeSquirewrightPage({
+          client: makeObserveClient(),
+          mainSessionId: "sess_1",
+          frames,
+          mode: "ax",
+          maxFieldBytes: 0,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_arguments" });
+      await expect(
+        observeSquirewrightPage({
+          client: makeObserveClient(),
+          mainSessionId: "sess_1",
+          frames,
+          mode: "ax",
+          maxTotalBytes: 0,
+        }),
+      ).rejects.toMatchObject({ code: "invalid_arguments" });
+    });
+  });
+
+  describe("SquirewrightDriver out-of-order popup lineage correlation", () => {
+    function createAutoRespondingMockTransport(): {
+      transport: MockCdpTransport;
+      emitEvent: (method: string, params: Record<string, unknown>, sessionId?: string) => void;
+    } {
+      const transport = new MockCdpTransport();
+      const origSend = transport.send.bind(transport);
+      transport.send = (message: string): void => {
+        origSend(message);
+        const parsed = JSON.parse(message) as {
+          id?: number;
+          method?: string;
+          params?: Record<string, unknown>;
+          sessionId?: string;
+        };
+        if (typeof parsed.id !== "number") return;
+        let result: Record<string, unknown> = {};
+        if (parsed.method === "Target.getTargets") {
+          result = {
+            targetInfos: [
+              {
+                targetId: "opener_target_1",
+                type: "page",
+                url: "https://app.example/signup",
+                title: "Signup",
+              },
+            ],
+          };
+        } else if (parsed.method === "Target.attachToTarget") {
+          result = { sessionId: `sess_${String(parsed.params?.targetId ?? "unknown")}` };
+        } else if (parsed.method === "Page.getFrameTree") {
+          result = {
+            frameTree: {
+              frame: {
+                id: `frame_${String(parsed.sessionId ?? "main")}`,
+                url:
+                  parsed.sessionId === "sess_opener_target_1"
+                    ? "https://app.example/signup"
+                    : "about:blank",
+              },
+            },
+          };
+        }
+        queueMicrotask(() => {
+          transport.emitIncoming({ id: parsed.id, result });
+        });
+      };
+      return {
+        transport,
+        emitEvent: (method, params, sessionId) => {
+          transport.emitIncoming({
+            method,
+            params,
+            ...(sessionId !== undefined ? { sessionId } : {}),
+          });
+        },
+      };
+    }
+
+    it("recovers triggeringActionId and preserves closed=true when a fast-closing popup closes before Page.windowOpen", async () => {
+      const { transport, emitEvent } = createAutoRespondingMockTransport();
+      const client = new RawCdpClient(transport, { defaultTimeoutMs: 2_000 });
+      const driver = await SquirewrightDriver.createFromLauncher({
+        client,
+        transportKind: "pipe",
+        process: null,
+        profileDir: null,
+        proxy: null,
+        egressGeo: null,
+        locale: "en-US",
+        timezoneId: "UTC",
+        isProcessExited: () => client.isClosed,
+        close: async () => {
+          await client.close();
+        },
+      });
+      try {
+        const pages = await driver.listPages();
+        expect(pages).toHaveLength(1);
+        const openerPageId = pages[0]!.handle.pageId;
+        const openerSessionId = "sess_opener_target_1";
+
+        // 1. Fast-closing OAuth popup: Target.attachedToTarget -> Target.targetInfoChanged
+        //    -> Target.targetDestroyed (closed!) -> Page.windowOpen arrives AFTER close!
+        const finish1 = driver.beginActionLineage("act_close_before_wo", openerPageId);
+        emitEvent("Target.attachedToTarget", {
+          sessionId: "sess_popup_1",
+          targetInfo: {
+            targetId: "popup_target_1",
+            type: "page",
+            url: "about:blank",
+            title: "",
+            openerId: "opener_target_1",
+          },
+        });
+        emitEvent("Target.targetInfoChanged", {
+          targetInfo: {
+            targetId: "popup_target_1",
+            url: "https://oauth.example/start",
+            title: "OAuth",
+          },
+        });
+        // Popup closes BEFORE Page.windowOpen arrives!
+        emitEvent("Target.targetDestroyed", { targetId: "popup_target_1" });
+        emitEvent("Target.detachedFromTarget", { sessionId: "sess_popup_1" });
+
+        // Start settling wait while closed candidate is still awaiting Page.windowOpen,
+        // then deliver Page.windowOpen 25ms later.
+        const settlePromise = driver.waitForPendingActionLineage("act_close_before_wo", 250);
+        setTimeout(() => {
+          emitEvent(
+            "Page.windowOpen",
+            {
+              url: "https://oauth.example/start",
+              windowName: "oauth_win",
+              userGesture: true,
+            },
+            openerSessionId,
+          );
+        }, 25);
+        await settlePromise;
+
+        const delta1 = finish1();
+        expect(delta1.openedPages).toHaveLength(1);
+        expect(delta1.openedPages[0]).toMatchObject({
+          openerPageId,
+          triggeringActionId: "act_close_before_wo",
+          url: "https://oauth.example/start",
+          closed: true,
+        });
+        expect(delta1.closedPages).toHaveLength(1);
+        expect(delta1.closedPages[0]).toMatchObject({
+          openerPageId,
+          triggeringActionId: "act_close_before_wo",
+          closed: true,
+        });
+
+        // 2. Negative isolation: a closed popup from an earlier action MUST NOT match a
+        //    later action's Page.windowOpen for the same URL, nor a mismatched URL!
+        const finishOld = driver.beginActionLineage("act_old_action", openerPageId);
+        emitEvent("Target.attachedToTarget", {
+          sessionId: "sess_popup_old",
+          targetInfo: {
+            targetId: "popup_target_old",
+            type: "page",
+            url: "https://oauth.example/reused",
+            title: "",
+            openerId: "opener_target_1",
+          },
+        });
+        emitEvent("Target.targetDestroyed", { targetId: "popup_target_old" });
+        const deltaOld = finishOld();
+        expect(deltaOld.openedPages).toEqual([]);
+
+        const finishLater = driver.beginActionLineage("act_later_action", openerPageId);
+        emitEvent(
+          "Page.windowOpen",
+          {
+            url: "https://oauth.example/reused",
+            windowName: "oauth_win",
+            userGesture: true,
+          },
+          openerSessionId,
+        );
+        const deltaLater = finishLater();
+        expect(deltaLater.openedPages).toEqual([]);
+        expect(deltaLater.closedPages).toEqual([]);
+
+        // 3. Mismatched URL on a closed popup for the same action MUST NOT correlate!
+        const finishMismatch = driver.beginActionLineage("act_url_mismatch", openerPageId);
+        emitEvent("Target.attachedToTarget", {
+          sessionId: "sess_popup_mismatch",
+          targetInfo: {
+            targetId: "popup_target_mismatch",
+            type: "page",
+            url: "https://other.example/ad",
+            title: "",
+            openerId: "opener_target_1",
+          },
+        });
+        emitEvent("Target.targetDestroyed", { targetId: "popup_target_mismatch" });
+        emitEvent(
+          "Page.windowOpen",
+          {
+            url: "https://oauth.example/expected",
+            windowName: "oauth_win",
+            userGesture: true,
+          },
+          openerSessionId,
+        );
+        const deltaMismatch = finishMismatch();
+        expect(deltaMismatch.openedPages).toEqual([]);
+        expect(deltaMismatch.closedPages).toEqual([]);
+      } finally {
+        await driver.close();
+      }
     });
   });
 

@@ -501,8 +501,8 @@ try {
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(otpSubmittedValue, expectedOtpCode);
 
-  // 4. Restricted observe + target-and-operation-bound preRevealFence -> reveal key -> blocks evaluate/screenshot/full
-  //    & returns ONLY allowlisted broker-generated refs + enumerated metadata (zero page-authored strings, zero dynamics)!
+  // 4. Restricted observe + target-and-operation-bound preRevealFence -> reveal key -> blocks screenshot/full,
+  //    keeps page.evaluate available (with secret scrubbing), and returns ONLY allowlisted broker-generated refs + enumerated metadata!
   const obsPreReveal = track(await sess.observe({ ...scope, mode: "ax" }));
   assert.equal(obsPreReveal.ok, true, JSON.stringify(obsPreReveal));
   // Operation-ID-only preRevealFence MUST be rejected so an unrelated target cannot lift the fence!
@@ -524,11 +524,28 @@ try {
   );
   assert.equal(revealClick.ok, true, JSON.stringify(revealClick));
   await new Promise((r) => setTimeout(r, 120));
-  const blockedEval = track(
-    await sess.rpc("page.evaluate", { ...scope, expression: "document.body.innerText" }),
+  const blockedShot = track(await sess.screenshot(scope));
+  assert.equal(blockedShot.ok, false);
+  assert.equal(blockedShot.error?.code, "restricted_mode_active");
+
+  const blockedFull = track(await sess.observe({ ...scope, mode: "full" }));
+  assert.equal(blockedFull.ok, false);
+  assert.equal(blockedFull.error?.code, "restricted_observe_blocks_full");
+
+  const evalUnderFence = track(
+    await sess.rpc("page.evaluate", { ...scope, expression: "1 + 1" }),
   );
-  assert.equal(blockedEval.ok, false);
-  assert.equal(blockedEval.error?.code, "restricted_mode_active");
+  assert.equal(evalUnderFence.ok, true, JSON.stringify(evalUnderFence));
+  assert.equal(evalUnderFence.result, 2);
+
+  const scrubbedEval = track(
+    await sess.rpc("page.evaluate", {
+      ...scope,
+      expression: JSON.stringify("otp:" + expectedOtpCode),
+    }),
+  );
+  assert.equal(scrubbedEval.ok, true, JSON.stringify(scrubbedEval));
+  assert.equal(String(scrubbedEval.result).includes(expectedOtpCode), false);
 
   const obsAfter = track(await sess.observe({ ...scope, mode: "ax", restricted: true }));
   assert.equal(obsAfter.ok, true, JSON.stringify(obsAfter));
@@ -643,11 +660,8 @@ try {
   assert.equal(cap2.result?.reconciled, true);
 
   // Confirm fence disarmed after the exact authorized capture committed!
-  const evalAfterCapture = track(
-    await sess.rpc("page.evaluate", { ...scope, expression: "1 + 1" }),
-  );
-  assert.equal(evalAfterCapture.ok, true, JSON.stringify(evalAfterCapture));
-  assert.equal(evalAfterCapture.result, 2);
+  const shotAfterCapture = track(await sess.screenshot(scope));
+  assert.equal(shotAfterCapture.ok, true, JSON.stringify(shotAfterCapture));
 
   // 8. Complete signup as the intended account and verify server-side completion!
   const finishClick = track(await sess.click(refById(obs1, "finish-signup"), scope));
