@@ -57,6 +57,7 @@ const DEFAULT_BUSY_RETRY_BUDGET_MS = 1_500;
 const DEFAULT_BUSY_RETRY_BASE_MS = 25;
 const DEFAULT_MAX_ROWS_PER_POLL = 50;
 const DEFAULT_CHALLENGE_LOOKBACK_MS = 60_000;
+const DEFAULT_MAX_CHALLENGE_AGE_MS = 15 * 60 * 1000;
 
 export function isMacOsMessagesOtpEnvEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env[MACOS_MESSAGES_OTP_OPT_IN_ENV]?.trim().toLowerCase();
@@ -141,9 +142,11 @@ interface RawMessageRow {
   readonly attributedBody: Buffer | Uint8Array | null;
   readonly rawDate: bigint | number | null;
   readonly messageService: string | null;
+  readonly messageAccount: string | null;
   readonly handleId: string | null;
   readonly chatIdentifier: string | null;
   readonly chatDisplayName: string | null;
+  readonly chatAccountLogin: string | null;
 }
 
 interface ParsedOriginInfo {
@@ -209,6 +212,68 @@ function formatRelativeAge(ageMs: number): string {
   return `${String(minutes)}m ago`;
 }
 
+/**
+ * Normalize a macOS Messages account column value (e.g. `E:alice@example.com`,
+ * `P:+14155550100`) to its underlying identifier, ignoring opaque slot tags
+ * like `p:0` or `p:1`.
+ */
+function normalizeMacOsAccountIdentifier(raw: string | null | undefined): string | null {
+  if (typeof raw !== "string") return null;
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) return null;
+  if (/^[pP]:\d+$/.test(trimmed)) return null;
+  const stripped = trimmed.replace(/^[eEpP]:/, "").trim().toLowerCase();
+  return stripped.length > 0 ? stripped : null;
+}
+
+const EMAIL_IN_TEXT_RE = /\b([a-z0-9._%+-]+@[a-z0-9.-]+\.[a-z]{2,})\b/gi;
+
+function messageMismatchesBoundAccount(
+  row: RawMessageRow,
+  text: string,
+  boundAccountIdentifiers: ReadonlySet<string>,
+): boolean {
+  if (boundAccountIdentifiers.size === 0) return false;
+
+  // Check macOS `message.account` and `chat.account_login` columns when populated.
+  for (const rawAccount of [row.messageAccount, row.chatAccountLogin]) {
+    const normalized = normalizeMacOsAccountIdentifier(rawAccount);
+    if (normalized !== null && !boundAccountIdentifiers.has(normalized)) {
+      return true;
+    }
+  }
+
+  // If the SMS explicitly addresses one or more email accounts, require at least
+  // one of them to match a broker-verified bound account identifier.
+  const mentionedEmails = Array.from(text.matchAll(EMAIL_IN_TEXT_RE)).map((m) =>
+    m[1]!.toLowerCase(),
+  );
+  if (mentionedEmails.length > 0) {
+    const anyMatches = mentionedEmails.some((email) => boundAccountIdentifiers.has(email));
+    if (!anyMatches) {
+      return true;
+    }
+  }
+
+  return false;
+}
+
+/**
+ * Strict WebOTP / Apple Associated Domains host matching:
+ * - Exact host match (`@login.acme.example` matches `login.acme.example`), OR
+ * - Parent domain match (`@acme.example` matches `login.acme.example`).
+ *
+ * Sibling hosts (`@billing.acme.example` vs `login.acme.example`) and narrower
+ * subdomains (`@sub.login.acme.example` vs `login.acme.example`) are strictly
+ * rejected.
+ */
+function webOtpDomainMatchesHost(boundDomain: string, liveHost: string): boolean {
+  const bound = boundDomain.toLowerCase().replace(/\.$/, "");
+  const host = liveHost.toLowerCase().replace(/\.$/, "");
+  if (bound.length === 0 || host.length === 0) return false;
+  return bound === host || host.endsWith(`.${bound}`);
+}
+
 interface ScoredOtpCandidate {
   readonly row: RawMessageRow;
   readonly messageId: string;
@@ -224,7 +289,13 @@ function scoreCandidate(
   webOtpDomain: string | undefined,
   request: MacOsMessagesOtpRequest,
   originInfo: ParsedOriginInfo,
+  boundAccountIdentifiers: ReadonlySet<string>,
 ): { excluded: boolean; score: number } {
+  // 0. Broker-verified account mismatch exclusion (never grants eligibility on its own).
+  if (messageMismatchesBoundAccount(row, text, boundAccountIdentifiers)) {
+    return { excluded: true, score: -1000 };
+  }
+
   const textLower = text.toLowerCase();
   const senderPieces = [row.chatDisplayName, row.handleId, row.chatIdentifier]
     .filter((s): s is string => typeof s === "string" && s.trim().length > 0)
@@ -251,15 +322,9 @@ function scoreCandidate(
     }
   }
 
-  // 2. WebOTP / Apple Associated Domains `@domain #code` strict binding.
-  if (webOtpDomain !== undefined && originInfo.host !== null) {
-    const bound = webOtpDomain.toLowerCase().replace(/\.$/, "");
-    const boundRegistrable = getDomain(bound, { allowPrivateDomains: true })?.toLowerCase() ?? bound;
-    const matchesOrigin =
-      bound === originInfo.host ||
-      originInfo.host.endsWith(`.${bound}`) ||
-      (originInfo.registrableDomain !== null && boundRegistrable === originInfo.registrableDomain);
-    if (!matchesOrigin) {
+  // 2. WebOTP / Apple Associated Domains `@domain #code` strict host binding.
+  if (webOtpDomain !== undefined) {
+    if (originInfo.host === null || !webOtpDomainMatchesHost(webOtpDomain, originInfo.host)) {
       return { excluded: true, score: -1000 };
     }
     score += 80;
@@ -280,9 +345,11 @@ function scoreCandidate(
     }
   }
 
-  // 4. Target origin domain & brand stem matching.
-  if (originInfo.registrableDomain !== null) {
-    if (
+  // 4. Target origin host / registrable domain / brand stem matching.
+  if (originInfo.host !== null && originInfo.registrableDomain !== null) {
+    if (textLower.includes(originInfo.host) || senderJoined.includes(originInfo.host)) {
+      score += 50;
+    } else if (
       textLower.includes(originInfo.registrableDomain) ||
       senderJoined.includes(originInfo.registrableDomain)
     ) {
@@ -295,14 +362,6 @@ function scoreCandidate(
       hasWordMatch(senderJoined, originInfo.brandStem)
     ) {
       score += 35;
-    }
-  }
-
-  // 5. Optional account hint tie-breaker (e.g. email/username mentioned in SMS).
-  if (request.accountHint !== undefined && request.accountHint.trim().length >= 3) {
-    const hintLower = request.accountHint.trim().toLowerCase();
-    if (textLower.includes(hintLower)) {
-      score += 15;
     }
   }
 
@@ -322,15 +381,18 @@ function tableHasColumn(db: Database.Database, table: string, column: string): b
  *   (`readonly: true`, `fileMustExist: true`, `PRAGMA query_only = ON`) and
  *   closes the handle immediately after each poll.
  * - Retries transient `SQLITE_BUSY` / `SQLITE_LOCKED` within bounded retry/time
- *   budgets using jittered backoff.
- * - Enforces `(account, service, origin, challengeStart)` matching and
- *   single-use hashed ledger consumption.
+ *   budgets and never outlives the caller's absolute `timeoutMs` deadline.
+ * - Enforces broker-verified `(account, service, origin, challengeStart)`
+ *   binding, positive match evidence, strict timestamp cutoffs bounded to the
+ *   replay-protection window, and atomic two-phase single-use reservation.
  * - Never returns SMS body text or exposes OTP digits in error taxonomy.
  */
 export class MacOsMessagesOtpHelper {
   private readonly enabled: boolean;
   private readonly explicitDbPath?: string;
   private readonly platform: NodeJS.Platform;
+  private readonly boundAccountId?: string;
+  private readonly boundAccountIdentifiers: ReadonlySet<string>;
   private readonly ledger: OtpConsumptionLedger;
   private readonly ownsLedger: boolean;
   private readonly defaultTimeoutMs: number;
@@ -340,6 +402,8 @@ export class MacOsMessagesOtpHelper {
   private readonly busyRetryBaseMs: number;
   private readonly maxRowsPerPoll: number;
   private readonly defaultChallengeLookbackMs: number;
+  private readonly maxChallengeAgeMs: number;
+  private readonly onPollEmpty?: (attempt: number) => void;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly random: () => number;
@@ -350,6 +414,15 @@ export class MacOsMessagesOtpHelper {
       this.explicitDbPath = config.dbPath.trim();
     }
     this.platform = config.platform ?? process.platform;
+    if (config.boundAccountId !== undefined && config.boundAccountId.trim().length > 0) {
+      this.boundAccountId = config.boundAccountId.trim();
+    }
+    const normalizedIds = new Set<string>();
+    for (const id of config.boundAccountIdentifiers ?? []) {
+      const normalized = normalizeMacOsAccountIdentifier(id);
+      if (normalized !== null) normalizedIds.add(normalized);
+    }
+    this.boundAccountIdentifiers = normalizedIds;
     if (config.ledger !== undefined) {
       this.ledger = config.ledger;
       this.ownsLedger = false;
@@ -368,10 +441,17 @@ export class MacOsMessagesOtpHelper {
     this.busyRetryBudgetMs = Math.max(0, config.busyRetryBudgetMs ?? DEFAULT_BUSY_RETRY_BUDGET_MS);
     this.busyRetryBaseMs = Math.max(1, config.busyRetryBaseMs ?? DEFAULT_BUSY_RETRY_BASE_MS);
     this.maxRowsPerPoll = Math.max(1, Math.min(200, config.maxRowsPerPoll ?? DEFAULT_MAX_ROWS_PER_POLL));
-    this.defaultChallengeLookbackMs = Math.max(
-      0,
-      config.defaultChallengeLookbackMs ?? DEFAULT_CHALLENGE_LOOKBACK_MS,
+    this.maxChallengeAgeMs = Math.max(
+      1_000,
+      config.maxChallengeAgeMs ?? DEFAULT_MAX_CHALLENGE_AGE_MS,
     );
+    this.defaultChallengeLookbackMs = Math.min(
+      this.maxChallengeAgeMs,
+      Math.max(0, config.defaultChallengeLookbackMs ?? DEFAULT_CHALLENGE_LOOKBACK_MS),
+    );
+    if (config.onPollEmpty !== undefined) {
+      this.onPollEmpty = config.onPollEmpty;
+    }
     this.now = config.now ?? (() => Date.now());
     this.sleep = config.sleep ?? defaultSleep;
     this.random = config.random ?? (() => Math.random());
@@ -388,9 +468,10 @@ export class MacOsMessagesOtpHelper {
   }
 
   /**
-   * Resolve a single fresh, unconsumed OTP code matching the active login
-   * challenge. Plaintext `code` is returned ONLY to the calling broker so it
-   * can inject directly into the target field and never expose the code to JS.
+   * Resolve and atomically reserve a single fresh, unconsumed OTP code matching
+   * the active login challenge. Plaintext `code` is returned ONLY to the
+   * calling broker so it can inject directly into the target field and never
+   * expose the code to JS.
    */
   async resolveOtp(request: MacOsMessagesOtpRequest): Promise<MacOsMessagesOtpMatch> {
     if (!this.enabled) {
@@ -411,19 +492,51 @@ export class MacOsMessagesOtpHelper {
       );
     }
 
+    if (this.boundAccountId !== undefined) {
+      const activeAccount = request.accountId?.trim() ?? "";
+      if (activeAccount.length === 0 || activeAccount !== this.boundAccountId) {
+        throw new MacOsMessagesOtpError(
+          "permission_denied",
+          "Active broker account is not authorized for this macOS Messages OTP source",
+        );
+      }
+    }
+
     const dbPath = this.explicitDbPath ?? defaultMacOsMessagesDbPath();
     const startMs = this.now();
-    const effectiveChallengeStart =
-      request.challengeStart ?? Math.max(0, startMs - this.defaultChallengeLookbackMs);
+    const minAllowedChallengeStart = Math.max(
+      0,
+      startMs - this.maxChallengeAgeMs,
+      this.ledger.getReplayHorizonMs(startMs),
+    );
+
+    let effectiveChallengeStart: number;
+    if (request.challengeStart !== undefined) {
+      if (request.challengeStart < minAllowedChallengeStart) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          `challengeStart (${new Date(request.challengeStart).toISOString()}) predates the OTP replay protection window (earliest allowed: ${new Date(minAllowedChallengeStart).toISOString()})`,
+        );
+      }
+      effectiveChallengeStart = request.challengeStart;
+    } else {
+      effectiveChallengeStart = Math.max(
+        minAllowedChallengeStart,
+        startMs - this.defaultChallengeLookbackMs,
+      );
+    }
+
     const timeoutMs = Math.max(0, request.timeoutMs ?? this.defaultTimeoutMs);
     const pollDeadline = startMs + timeoutMs;
     const originInfo = parseOriginInfo(request.origin);
+    let pollAttempt = 0;
 
     while (true) {
       if (request.signal?.aborted) {
         throw new BrokerRefusal("cancelled", "OTP lookup cancelled");
       }
 
+      pollAttempt += 1;
       const rows = await this.readSnapshotWithBusyRetries(
         dbPath,
         effectiveChallengeStart,
@@ -441,7 +554,7 @@ export class MacOsMessagesOtpHelper {
 
       if (selection.kind === "matched") {
         const chosen = selection.candidate;
-        const claimed = this.ledger.markConsumed({
+        const reserved = this.ledger.reserve({
           messageRowId: chosen.row.rowId,
           code: chosen.code,
           accountId: request.accountId ?? null,
@@ -449,14 +562,22 @@ export class MacOsMessagesOtpHelper {
           origin: request.origin,
           consumedAtMs: this.now(),
         });
-        if (claimed) {
+        if (reserved) {
           const forbidden = new Set<string>([chosen.code]);
+          const rowId = chosen.row.rowId;
+          const code = chosen.code;
           return {
-            code: chosen.code,
+            code,
             messageId: chosen.messageId,
-            messageRowId: chosen.row.rowId,
+            messageRowId: rowId,
             senderLabel: sanitizeSenderLabel(chosen.row, forbidden),
             receivedAtMs: chosen.receivedAtMs,
+            commit: () => {
+              this.ledger.commit(rowId, code);
+            },
+            release: () => {
+              this.ledger.release(rowId, code);
+            },
           };
         }
         // Lost an exact single-use race against another concurrent caller; continue polling.
@@ -469,6 +590,8 @@ export class MacOsMessagesOtpHelper {
             "Specify `service` or `sourceId` in vault.otp() to select the intended sender.",
         });
       }
+
+      this.onPollEmpty?.(pollAttempt);
 
       const remainingMs = pollDeadline - this.now();
       if (remainingMs <= 0) {
@@ -505,15 +628,10 @@ export class MacOsMessagesOtpHelper {
           const nowMs = this.now();
           const elapsedBusyMs = nowMs - busyStartMs;
           const remainingBudgetMs = this.busyRetryBudgetMs - elapsedBusyMs;
-          const remainingPollMs =
-            pollDeadlineMs > busyStartMs ? pollDeadlineMs - nowMs : remainingBudgetMs;
-          const allowedWaitMs = Math.min(remainingBudgetMs, Math.max(0, remainingPollMs));
+          const remainingDeadlineMs = pollDeadlineMs - nowMs;
+          const allowedWaitMs = Math.min(remainingBudgetMs, remainingDeadlineMs);
 
-          if (
-            attempt >= this.maxBusyRetries ||
-            remainingBudgetMs <= 0 ||
-            (pollDeadlineMs > busyStartMs && remainingPollMs <= 0)
-          ) {
+          if (attempt >= this.maxBusyRetries || allowedWaitMs <= 0) {
             throw new MacOsMessagesOtpError(
               "db_busy",
               `macOS Messages database remained busy (SQLITE_BUSY) after ${String(attempt + 1)} attempts`,
@@ -524,7 +642,7 @@ export class MacOsMessagesOtpHelper {
           const jitterFactor = 0.75 + this.random() * 0.5;
           const delayMs = Math.max(
             1,
-            Math.min(Math.round(rawBackoff * jitterFactor), Math.max(1, allowedWaitMs)),
+            Math.min(Math.round(rawBackoff * jitterFactor), allowedWaitMs),
           );
           attempt += 1;
           await this.sleep(delayMs, signal);
@@ -584,12 +702,11 @@ export class MacOsMessagesOtpHelper {
         const hasIsFromMe = tableHasColumn(db!, "message", "is_from_me");
         const hasAttributedBody = tableHasColumn(db!, "message", "attributedBody");
         const hasMessageService = tableHasColumn(db!, "message", "service");
+        const hasMessageAccount = tableHasColumn(db!, "message", "account");
+        const hasChatAccountLogin = tableHasColumn(db!, "chat", "account_login");
 
-        // Use a small 2s floor slack in SQL and enforce strict `receivedAtMs >= challengeStartMs`
-        // in JS after exact 64-bit CoreData timestamp normalization.
-        const sqlSlackMs = Math.max(0, challengeStartMs - 2_000);
-        const minAppleNs = toAppleCoreDataNanoseconds(sqlSlackMs);
-        const minAppleSec = BigInt(toAppleCoreDataSeconds(sqlSlackMs));
+        const minAppleNs = toAppleCoreDataNanoseconds(challengeStartMs);
+        const minAppleSec = BigInt(toAppleCoreDataSeconds(challengeStartMs));
 
         const whereClauses: string[] = [
           hasIsFromMe ? "COALESCE(m.is_from_me, 0) = 0" : "1 = 1",
@@ -608,9 +725,11 @@ export class MacOsMessagesOtpHelper {
             ${hasAttributedBody ? "m.attributedBody" : "NULL"} AS attributedBody,
             m.date AS rawDate,
             ${hasMessageService ? "m.service" : "NULL"} AS messageService,
+            ${hasMessageAccount ? "m.account" : "NULL"} AS messageAccount,
             h.id AS handleId,
             c.chat_identifier AS chatIdentifier,
-            c.display_name AS chatDisplayName
+            c.display_name AS chatDisplayName,
+            ${hasChatAccountLogin ? "c.account_login" : "NULL"} AS chatAccountLogin
           FROM message m
           LEFT JOIN handle h ON m.handle_id = h.ROWID
           LEFT JOIN chat_message_join cmj ON cmj.message_id = m.ROWID
@@ -629,9 +748,11 @@ export class MacOsMessagesOtpHelper {
           attributedBody: Buffer | Uint8Array | null;
           rawDate: bigint | number | null;
           messageService: string | null;
+          messageAccount: string | null;
           handleId: string | null;
           chatIdentifier: string | null;
           chatDisplayName: string | null;
+          chatAccountLogin: string | null;
         }>;
 
         const deduped = new Map<number, RawMessageRow>();
@@ -645,9 +766,11 @@ export class MacOsMessagesOtpHelper {
             attributedBody: r.attributedBody,
             rawDate: r.rawDate,
             messageService: r.messageService,
+            messageAccount: r.messageAccount,
             handleId: r.handleId,
             chatIdentifier: r.chatIdentifier,
             chatDisplayName: r.chatDisplayName,
+            chatAccountLogin: r.chatAccountLogin,
           });
         }
         return Array.from(deduped.values());
@@ -683,19 +806,9 @@ export class MacOsMessagesOtpHelper {
 
     for (const row of rows) {
       const receivedAtMs = normalizeAppleCoreDataTimestampMs(row.rawDate);
-      if (receivedAtMs === null) {
-        continue;
-      }
-      // Legacy CoreData second-scale timestamps have 1-second resolution
-      // (`[sec*1000, sec*1000 + 999]`), so a message in the same second as
-      // `challengeStartMs` is eligible; nanosecond timestamps are exact to 1ms.
-      const isSecondScale =
-        row.rawDate !== null &&
-        (typeof row.rawDate === "bigint"
-          ? (row.rawDate < 0n ? -row.rawDate : row.rawDate) < 1_000_000_000_000n
-          : Math.abs(row.rawDate) < 1_000_000_000_000);
-      const effectiveMaxMs = isSecondScale ? receivedAtMs + 999 : receivedAtMs;
-      if (effectiveMaxMs < challengeStartMs) {
+      // Strict freshness cutoff: normalized timestamp MUST be >= challengeStartMs
+      // across both nanosecond and legacy second scales.
+      if (receivedAtMs === null || receivedAtMs < challengeStartMs) {
         continue;
       }
       const text = resolveMessageText({
@@ -717,6 +830,7 @@ export class MacOsMessagesOtpHelper {
         extracted.webOtpDomain,
         request,
         originInfo,
+        this.boundAccountIdentifiers,
       );
       if (excluded) continue;
 
@@ -724,7 +838,8 @@ export class MacOsMessagesOtpHelper {
         .trim()
         .toLowerCase();
       const senderKey = rawSender.length > 0 ? rawSender : `unknown:${String(row.rowId)}`;
-      const messageId = row.guid !== null && row.guid.length > 0 ? row.guid : `msg:${String(row.rowId)}`;
+      const messageId =
+        row.guid !== null && row.guid.length > 0 ? row.guid : `msg:${String(row.rowId)}`;
 
       candidates.push({
         row,
@@ -746,6 +861,7 @@ export class MacOsMessagesOtpHelper {
         b.score - a.score || b.receivedAtMs - a.receivedAtMs || b.row.rowId - a.row.rowId,
     );
 
+    // Require positive match evidence (`score > 0`) before selecting any code.
     const matched = candidates.filter((c) => c.score > 0);
     if (matched.length > 0) {
       const topScore = matched[0]!.score;
@@ -757,14 +873,15 @@ export class MacOsMessagesOtpHelper {
       return this.buildAmbiguousResult(topTier, nowMs);
     }
 
-    // No candidate matched `(service, origin, sourceId)` explicitly.
-    // If all fresh codes came from a single known sender, pick the newest (handles resends).
-    // If multiple distinct senders delivered fresh codes simultaneously, refuse with `ambiguous_match`.
+    // Zero positive matches:
+    // - Multiple distinct senders delivering fresh unmatched codes -> `ambiguous_match`
+    //   so the owner/caller can choose explicitly via `service` or `sourceId`.
+    // - Single unmatched message -> NEVER accept without positive evidence (`none` -> `no_new_code`).
     const distinctSenders = new Set(candidates.map((c) => c.senderKey));
-    if (distinctSenders.size === 1) {
-      return { kind: "matched", candidate: candidates[0]! };
+    if (distinctSenders.size >= 2) {
+      return this.buildAmbiguousResult(candidates, nowMs);
     }
-    return this.buildAmbiguousResult(candidates, nowMs);
+    return { kind: "none" };
   }
 
   private buildAmbiguousResult(

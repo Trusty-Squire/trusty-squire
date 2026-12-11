@@ -50,19 +50,19 @@ export class MacOsMessagesOtpError extends BrokerRefusal {
 }
 
 export interface MacOsMessagesOtpRequest {
-  /** Bound account identifier (recorded in the single-use ledger). */
+  /** Broker-verified account identifier (enforced against `boundAccountId` when set). */
   readonly accountId?: string | null;
-  /** Optional account hint (e.g., email/handle/username) for disambiguation scoring. */
-  readonly accountHint?: string;
   /** Target service name (e.g., "Stripe", "GitHub", "Acme"). */
   readonly service?: string;
-  /** Target page top origin (e.g., "https://login.stripe.com"). */
+  /** Broker-verified target page top origin (e.g., "https://login.stripe.com"). */
   readonly origin: string;
   /** Optional sender/source selector for explicit disambiguation. */
   readonly sourceId?: string;
   /**
    * Earliest message timestamp (Unix epoch ms) eligible for this login
-   * challenge. Messages received before `challengeStart` are ignored as stale.
+   * challenge. Messages whose normalized timestamp predates `challengeStart`
+   * are strictly ignored, and `challengeStart` must fall within the ledger's
+   * replay-protection window.
    */
   readonly challengeStart?: number;
   /** Maximum time in ms to wait/poll for a fresh code before returning `no_new_code`. */
@@ -82,32 +82,67 @@ export interface MacOsMessagesOtpMatch {
   readonly senderLabel: string;
   /** Message received timestamp normalized to Unix epoch ms. */
   readonly receivedAtMs: number;
+  /**
+   * Permanently finalize consumption of this reserved OTP right before
+   * dispatching keystrokes to the validated recipient field.
+   */
+  readonly commit: () => void;
+  /**
+   * Release the atomic reservation ONLY after a confirmed pre-injection failure
+   * (e.g. mid-poll frame replacement or cancellation before typing) so a valid
+   * retry can still use the code. No-op once `commit()` has been called.
+   */
+  readonly release: () => void;
 }
+
+export type OtpLedgerEntryStatus = "reserved" | "consumed";
 
 export interface OtpConsumptionRecord {
   readonly messageRowId: number;
   readonly codeHash: string;
+  readonly status: OtpLedgerEntryStatus;
   readonly accountId: string | null;
   readonly service: string | null;
   readonly origin: string;
   readonly consumedAtMs: number;
 }
 
+export interface OtpLedgerClaimInput {
+  readonly messageRowId: number;
+  readonly code: string;
+  readonly accountId?: string | null;
+  readonly service?: string;
+  readonly origin: string;
+  readonly consumedAtMs?: number;
+}
+
 export interface OtpConsumptionLedger {
-  /** Returns true if `(messageRowId, sha256(code))` has already been consumed. */
+  /** Returns true if `(messageRowId, sha256(code))` is currently reserved or consumed. */
   isConsumed(messageRowId: number, code: string): boolean;
   /**
-   * Atomically records `(messageRowId, sha256(code))` as consumed.
-   * Returns `true` if newly consumed, or `false` if already consumed.
+   * Atomically reserve `(messageRowId, sha256(code))` for an in-flight
+   * injection so concurrent callers cannot reuse it. Returns `false` if already
+   * reserved or consumed.
    */
-  markConsumed(entry: {
-    readonly messageRowId: number;
-    readonly code: string;
-    readonly accountId?: string | null;
-    readonly service?: string;
-    readonly origin: string;
-    readonly consumedAtMs?: number;
-  }): boolean;
+  reserve(entry: OtpLedgerClaimInput): boolean;
+  /** Permanently transition a reserved `(messageRowId, sha256(code))` entry to consumed. */
+  commit(messageRowId: number, code: string): void;
+  /**
+   * Release a reserved `(messageRowId, sha256(code))` entry after a confirmed
+   * pre-injection failure. Never removes an already-committed `consumed` entry.
+   */
+  release(messageRowId: number, code: string): void;
+  /**
+   * Atomically record `(messageRowId, sha256(code))` directly as consumed.
+   * Returns `true` if newly consumed, or `false` if already reserved/consumed.
+   */
+  markConsumed(entry: OtpLedgerClaimInput): boolean;
+  /**
+   * Oldest Unix epoch ms for which this ledger guarantees replay protection.
+   * Any `challengeStart` older than this horizon must be rejected so pruned
+   * codes can never be replayed.
+   */
+  getReplayHorizonMs(nowMs: number): number;
   /** Optional cleanup hook (e.g. closing SQLite ledger handle). */
   close?(): void;
 }
@@ -122,6 +157,17 @@ export interface MacOsMessagesOtpConfig {
   readonly dbPath?: string;
   /** Override platform check (defaults to `process.platform`). */
   readonly platform?: NodeJS.Platform;
+  /**
+   * Broker-verified account ID authorized to read this Messages DB. When set,
+   * requests for any other (or missing) account are refused with `permission_denied`.
+   */
+  readonly boundAccountId?: string;
+  /**
+   * Optional broker-verified account identifiers (e.g., email/phone) owned by
+   * the authorized account. Used strictly to reject messages explicitly
+   * addressed to a different account; never grants eligibility on its own.
+   */
+  readonly boundAccountIdentifiers?: readonly string[];
   /** Single-use consumption ledger (defaults to an in-memory hashed ledger). */
   readonly ledger?: OtpConsumptionLedger;
   /** Optional durable SQLite path for the single-use consumption ledger. */
@@ -140,6 +186,10 @@ export interface MacOsMessagesOtpConfig {
   readonly maxRowsPerPoll?: number;
   /** Default lookback window in ms when caller omits `challengeStart` (default 60_000). */
   readonly defaultChallengeLookbackMs?: number;
+  /** Maximum age in ms accepted for caller-provided `challengeStart` (default 15 minutes). */
+  readonly maxChallengeAgeMs?: number;
+  /** Optional test/observability hook invoked after a live WAL poll finds no eligible match. */
+  readonly onPollEmpty?: (attempt: number) => void;
   /** Clock function override for deterministic testing. */
   readonly now?: () => number;
   /** Sleep function override for deterministic testing. */

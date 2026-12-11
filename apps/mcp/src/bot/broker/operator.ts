@@ -499,7 +499,6 @@ function createBrokerApiVaultProvider(
           origin: topOrigin,
           ...(sourceId !== undefined ? { sourceId } : {}),
           ...(context?.accountId !== undefined ? { accountId: context.accountId } : {}),
-          ...(context?.accountHint !== undefined ? { accountHint: context.accountHint } : {}),
           ...(context?.service !== undefined ? { service: context.service } : {}),
           ...(context?.challengeStart !== undefined
             ? { challengeStart: context.challengeStart }
@@ -512,6 +511,8 @@ function createBrokerApiVaultProvider(
           messageId: match.messageId,
           senderLabel: match.senderLabel,
           receivedAtMs: match.receivedAtMs,
+          commit: match.commit,
+          release: match.release,
         };
       }
 

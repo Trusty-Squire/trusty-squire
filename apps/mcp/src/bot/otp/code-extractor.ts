@@ -2,7 +2,7 @@
  * Narrow macOS Messages OTP parsing helpers:
  * - Apple CoreData timestamp normalization (nanosecond and second scales since 2001-01-01T00:00:00Z)
  * - macOS Ventura/Sonoma/Sequoia `attributedBody` (`streamtyped` `NSAttributedString`) UTF-8 extraction
- * - Verification-code extraction (strictly requires OTP/verification cues; rejects general texts)
+ * - Verification-code extraction (strictly requires a verification cue directly tied to the extracted value)
  */
 
 /** Apple CoreData epoch (`2001-01-01T00:00:00.000Z`) in Unix epoch milliseconds. */
@@ -204,22 +204,49 @@ export interface ExtractedOtp {
   readonly webOtpDomain?: string;
 }
 
-const OTP_INTENT_CUE_RE =
-  /\b(?:code|otp|passcode|pin|verif(?:y|ication)|authenticat(?:e|ion)|2fa|mfa|one[- ]?time|security|login|log[- ]?in|sign[- ]?in|confirm(?:ation)?|token|challenge|access)\b/i;
+const CODE_TOKEN =
+  "(\\d{3}[- ]\\d{3}|\\d{4}[- ]\\d{4}|\\d{4,8}|(?=[A-Z0-9]*\\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,8})";
 
 const WEB_OTP_RE =
   /(?:^|\s)@([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\s+#([A-Za-z0-9]{3,4}[- ]?[A-Za-z0-9]{3,4}|[A-Za-z0-9]{4,10})\b/i;
 
 const GOOGLE_PREFIX_RE = /\bG-(\d{6})\b/;
+const GOOGLE_VERIFICATION_CUE_RE = /\b(?:google|verification|security|login|sign[- ]?in|code|otp)\b/i;
 
-const KEYWORD_FOLLOWED_CODE_RE =
-  /\b(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|confirmation|access|2fa|mfa|sms|temporary|temp)\s+){0,2}(?:code|otp|passcode|pin)\b(?:\s+(?:is|for\s+[\w.-]+(?:\s+[\w.-]+)?\s+is))?\s*(?::|#|-|\s)\s*(\d{3}[- ]\d{3}|\d{4}[- ]\d{4}|\d{4,8}|(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,8})\b/i;
+/**
+ * Verification cue immediately preceding the code value:
+ * e.g. "Your Stripe verification code is 482910", "Acme Cloud code: 528194",
+ * "One-time passcode #A7K9P2", "Code for Acme is 482-910".
+ */
+const CUE_BEFORE_CODE_RE = new RegExp(
+  `\\b(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|confirmation|access|2fa|mfa|sms|temporary|temp)\\s+){0,2}(?:code|otp|passcode|pin|one[- ]?time\\s+password)\\b(?:\\s+(?:is|for\\s+[\\w.-]+(?:\\s+[\\w.-]+)?\\s+is))?\\s*(?::|#|-|\\s)\\s*${CODE_TOKEN}\\b`,
+  "i",
+);
 
-const CODE_PRECEDED_KEYWORD_RE =
-  /\b(\d{3}[- ]\d{3}|\d{4}[- ]\d{4}|\d{4,8}|(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,8})\s+(?:is\s+your|is\s+the)\s+(?:[\w.-]+\s+){0,3}(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|confirmation|access|2fa|mfa)?\s*(?:code|otp|passcode|pin)\b/i;
+/**
+ * Code value immediately preceding a verification cue:
+ * e.g. "482910 is your Stripe verification code", "482-910 is your login code".
+ */
+const CODE_BEFORE_CUE_RE = new RegExp(
+  `\\b${CODE_TOKEN}\\s+is\\s+(?:your|the)\\s+(?:[\\w.-]+\\s+){0,3}(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|confirmation|access|2fa|mfa|sms|temporary|temp)\\s+)?(?:code|otp|passcode|pin|one[- ]?time\\s+password)\\b`,
+  "i",
+);
 
-const COLON_HASH_CODE_RE =
-  /\b(?:code|otp|passcode|pin)\s*[:#]\s*(\d{3}[- ]\d{3}|\d{4}[- ]\d{4}|\d{4,8}|(?=[A-Z0-9]*\d)(?=[A-Z0-9]*[A-Z])[A-Z0-9]{6,8})\b/i;
+/**
+ * Action-tied verification phrasing:
+ * e.g. "Use 849201 to verify your login", "Enter 482-910 to sign in to Acme".
+ */
+const ACTION_TIED_CODE_RE = new RegExp(
+  `\\b(?:enter|use)\\s+(?:code\\s+)?${CODE_TOKEN}\\s+(?:to\\s+(?:verify|authenticate|sign[- ]?in|log[- ]?in|complete\\s+(?:your\\s+)?(?:sign[- ]?in|log[- ]?in|verification))|as\\s+your\\s+(?:[\\w.-]+\\s+){0,2}(?:verification|security|login|sign[- ]?in|one[- ]?time|authentication)?\\s*(?:code|otp|passcode|pin))\\b`,
+  "i",
+);
+
+/**
+ * Reject matches whose immediately preceding token is a non-OTP identifier noun
+ * (order/reference/invoice/ticket/badge/tracking/etc.).
+ */
+const NON_OTP_PRECEDING_LABEL_RE =
+  /\b(?:order|invoice|ticket|ref(?:erence)?|case|receipt|booking|reservation|flight|badge|tracking|shipment|account|acct|card|ending(?:\s+in)?|ext(?:ension)?|suite|apt|unit|room|po|claim|policy|member|customer|zip|postal|deposit|amount|balance|total)\s*[:#-]?\s*$/i;
 
 function normalizeCandidateCode(raw: string): ExtractedOtp | null {
   const trimmed = raw.trim();
@@ -238,30 +265,47 @@ function normalizeCandidateCode(raw: string): ExtractedOtp | null {
   return null;
 }
 
-function isLikelyCalendarYear(code: string): boolean {
-  if (!/^\d{4}$/.test(code)) return false;
-  const n = Number(code);
-  return n >= 1900 && n <= 2099;
+/**
+ * Reject non-OTP compound nouns immediately preceding a bare `code`/`pin`
+ * match (e.g. "zip code 94105", "promo code 482910", "error code 500123").
+ */
+const NON_OTP_CODE_MODIFIER_RE =
+  /\b(?:zip|postal|area|country|promo(?:tional)?|coupon|discount|referral|gift|voucher|error|status|exit|tracking|booking|reservation|flight|door|gate|building|product|item|sku|bar|qr|color|sort|routing|swift|iban|mcc|hs)\s+$/i;
+
+function hasNonOtpPrefixBeforeCapture(fullText: string, match: RegExpExecArray): boolean {
+  const beforeMatch = fullText.slice(Math.max(0, match.index - 24), match.index);
+  if (NON_OTP_CODE_MODIFIER_RE.test(beforeMatch)) return true;
+  const captured = match[1];
+  if (captured === undefined) return false;
+  const captureOffset = match[0].indexOf(captured);
+  if (captureOffset < 0) return false;
+  const absoluteStart = match.index + captureOffset;
+  const before = fullText.slice(Math.max(0, absoluteStart - 32), absoluteStart);
+  return NON_OTP_PRECEDING_LABEL_RE.test(before);
 }
 
-function stripNonOtpNumericNoise(text: string): string {
-  return text
-    // Strip URLs so path/query numbers aren't misread as OTPs.
-    .replace(/https?:\/\/\S+/gi, " ")
-    // Strip phone numbers (+1-800-555-0199, (555) 123-4567, 800-555-0199).
-    .replace(/(?:\+\d{1,3}[\s.-]?)?(?:\(\d{3}\)|\d{3})[\s.-]\d{3}[\s.-]\d{4}\b/g, " ")
-    // Strip currency values ($1234, $1,500.00, EUR 2000).
-    .replace(/[$€£¥]\s*\d[\d,.]*/g, " ")
-    // Strip durations ("10 minutes", "15 mins", "60 seconds", "24 hours").
-    .replace(/\b\d+\s*(?:min(?:ute)?s?|sec(?:ond)?s?|hours?|hrs?|days?)\b/gi, " ");
+function isPartOfPhoneOrCurrency(fullText: string, match: RegExpExecArray): boolean {
+  const captured = match[1];
+  if (captured === undefined) return false;
+  const captureOffset = match[0].indexOf(captured);
+  if (captureOffset < 0) return false;
+  const start = match.index + captureOffset;
+  const end = start + captured.length;
+  const before = fullText.slice(Math.max(0, start - 6), start);
+  const after = fullText.slice(end, Math.min(fullText.length, end + 6));
+  // Reject currency ($482910) or phone-number segments (-0199 / +1-800-).
+  if (/[$€£¥]\s*$/.test(before)) return true;
+  if (/^\s*[-.]\d{3,4}\b/.test(after) && /\d{3}\s*[-.]\s*$/.test(before)) return true;
+  return false;
 }
 
 /**
  * Extract a verification code from a single SMS/iMessage body.
  *
- * Strictly narrow: returns `null` unless the message contains explicit
- * OTP/verification cues (or Apple WebOTP `@domain #code` syntax) so regular
- * personal messages are never mistaken for login codes.
+ * Strictly narrow: requires either Apple/WebOTP `@domain #code` syntax or an
+ * explicit verification/OTP cue syntactically tied to the extracted code so
+ * ordinary messages containing reference, order, ticket, badge, or confirmation
+ * numbers are never extracted as OTPs.
  */
 export function extractOtpFromMessageText(text: string): ExtractedOtp | null {
   const cleaned = cleanExtractedMessageText(text);
@@ -278,56 +322,21 @@ export function extractOtpFromMessageText(text: string): ExtractedOtp | null {
     }
   }
 
-  // Strictly require verification/OTP context cues for all non-WebOTP messages.
-  if (!OTP_INTENT_CUE_RE.test(cleaned)) {
-    return null;
-  }
-
-  // 2. Google `G-XXXXXX` verification code format.
+  // 2. Google `G-XXXXXX` verification code format (requires Google/verification cue).
   const googleMatch = GOOGLE_PREFIX_RE.exec(cleaned);
-  if (googleMatch !== null) {
+  if (googleMatch !== null && GOOGLE_VERIFICATION_CUE_RE.test(cleaned)) {
     return { code: googleMatch[1]!, format: "numeric" };
   }
 
-  // 3. Explicitly labeled keyword-followed code (e.g., "Your verification code is 482910").
-  const afterKeyword = KEYWORD_FOLLOWED_CODE_RE.exec(cleaned);
-  if (afterKeyword !== null) {
-    const normalized = normalizeCandidateCode(afterKeyword[1]!);
+  // 3. Cue-anchored patterns (verification cue directly tied to the extracted value).
+  for (const pattern of [CUE_BEFORE_CODE_RE, CODE_BEFORE_CUE_RE, ACTION_TIED_CODE_RE]) {
+    const match = pattern.exec(cleaned);
+    if (match === null) continue;
+    if (hasNonOtpPrefixBeforeCapture(cleaned, match)) continue;
+    if (isPartOfPhoneOrCurrency(cleaned, match)) continue;
+    const normalized = normalizeCandidateCode(match[1]!);
     if (normalized !== null) return normalized;
   }
-
-  // 4. Code followed by explicit keyword (e.g., "482910 is your Stripe verification code").
-  const beforeKeyword = CODE_PRECEDED_KEYWORD_RE.exec(cleaned);
-  if (beforeKeyword !== null) {
-    const normalized = normalizeCandidateCode(beforeKeyword[1]!);
-    if (normalized !== null) return normalized;
-  }
-
-  // 5. Colon/hash labeled code ("Code: 482910", "OTP #A7K9P2").
-  const colonHash = COLON_HASH_CODE_RE.exec(cleaned);
-  if (colonHash !== null) {
-    const normalized = normalizeCandidateCode(colonHash[1]!);
-    if (normalized !== null) return normalized;
-  }
-
-  // 6. Fallback standalone numeric code in an OTP-cued message after stripping noise.
-  const scrubbed = stripNonOtpNumericNoise(cleaned);
-  const groupedNumeric = /\b(\d{3}[- ]\d{3})\b/.exec(scrubbed);
-  if (groupedNumeric !== null) {
-    const normalized = normalizeCandidateCode(groupedNumeric[1]!);
-    if (normalized !== null) return normalized;
-  }
-
-  const standaloneMatches = Array.from(scrubbed.matchAll(/\b(\d{4,8})\b/g)).map((m) => m[1]!);
-  // Prefer 6-digit codes, then 5/7/8-digit, then non-year 4-digit codes.
-  const sixDigit = standaloneMatches.find((m) => m.length === 6);
-  if (sixDigit !== undefined) return { code: sixDigit, format: "numeric" };
-
-  const fiveToEight = standaloneMatches.find((m) => m.length >= 5 && m.length <= 8);
-  if (fiveToEight !== undefined) return { code: fiveToEight, format: "numeric" };
-
-  const fourDigit = standaloneMatches.find((m) => m.length === 4 && !isLikelyCalendarYear(m));
-  if (fourDigit !== undefined) return { code: fourDigit, format: "numeric" };
 
   return null;
 }

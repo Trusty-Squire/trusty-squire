@@ -106,7 +106,6 @@ export type VaultOtpChannel = "macos_messages" | "sms" | "email" | "totp" | "aut
 
 export interface VaultOtpResolveContext {
   readonly accountId?: string | null;
-  readonly accountHint?: string;
   readonly service?: string;
   readonly channel?: VaultOtpChannel;
   readonly timeoutMs?: number;
@@ -119,6 +118,8 @@ export interface VaultOtpSecret {
   readonly messageId?: string;
   readonly senderLabel?: string;
   readonly receivedAtMs?: number;
+  readonly commit?: () => void;
+  readonly release?: () => void;
 }
 
 /**
@@ -334,7 +335,6 @@ const vaultOtpSchema = z
     channel: z.enum(["macos_messages", "sms", "email", "totp", "auto"]).optional(),
     timeoutMs: z.number().int().min(0).max(120_000).optional(),
     challengeStart: z.number().int().nonnegative().optional(),
-    accountHint: z.string().min(1).max(128).optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
     frameId: z.string().min(1).optional(),
@@ -2322,26 +2322,51 @@ export class ReplBrokerBridge {
               this.assertNotFenced(callSignal);
               await this.stopActiveShareForCeremony();
               this.assertNotFenced(callSignal);
-              const otp = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin, {
-                accountId: this.currentAccountId(),
-                ...(parsed.accountHint !== undefined ? { accountHint: parsed.accountHint } : {}),
-                ...(parsed.service !== undefined ? { service: parsed.service } : {}),
-                ...(parsed.channel !== undefined ? { channel: parsed.channel } : {}),
-                ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
-                ...(parsed.challengeStart !== undefined
-                  ? { challengeStart: parsed.challengeStart }
-                  : {}),
-                signal: callSignal,
-              });
+
+              // Validate and pin the live recipient BEFORE polling or reserving an OTP
+              // so a stale page or replaced frame never burns a code and `topOrigin`
+              // is broker-verified against the live browser target.
+              const { livePage: prePollPage, liveFrame: prePollFrame } =
+                await this.resolveLiveRecipientFrame(handle, recipient);
+              this.assertNotFenced(callSignal);
+              pinTargetToLiveFrame(otpTarget, prePollFrame, recipient);
+
+              const otp = await this.vault.resolveOtpSecret(
+                parsed.sourceId,
+                prePollPage.origin,
+                {
+                  accountId: this.currentAccountId(),
+                  ...(parsed.service !== undefined ? { service: parsed.service } : {}),
+                  ...(parsed.channel !== undefined ? { channel: parsed.channel } : {}),
+                  ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+                  ...(parsed.challengeStart !== undefined
+                    ? { challengeStart: parsed.challengeStart }
+                    : {}),
+                  signal: callSignal,
+                },
+              );
               if (otp === null) {
                 throw new BrokerRefusal("otp_unavailable", "No OTP code available for origin");
               }
               this.authority.ceremonyGate.registerSecretMarker(otp.code);
-              this.assertNotFenced(callSignal);
 
-              const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
-              this.assertNotFenced(callSignal);
-              const pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
+              // Revalidate live recipient after polling. Any confirmed failure BEFORE
+              // dispatching keystrokes releases the atomic reservation so a valid retry
+              // can still use the code without permitting concurrent reuse.
+              let pinnedOtpTarget: OpaqueDriverTarget;
+              try {
+                this.assertNotFenced(callSignal);
+                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                this.assertNotFenced(callSignal);
+                pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
+              } catch (preInjectionErr) {
+                otp.release?.();
+                throw preInjectionErr;
+              }
+
+              // Finalize single-use consumption immediately before typing so no partial
+              // or post-dispatch failure can ever replay the code.
+              otp.commit?.();
               await this.driver.type(pinnedOtpTarget, otp.code, true, handle);
 
               let submitted = false;

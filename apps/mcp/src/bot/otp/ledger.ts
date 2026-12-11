@@ -3,7 +3,12 @@ import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type Database from "better-sqlite3";
 import { loadBetterSqlite3 } from "../sqlite-native.js";
-import type { OtpConsumptionLedger, OtpConsumptionRecord } from "./types.js";
+import type {
+  OtpConsumptionLedger,
+  OtpConsumptionRecord,
+  OtpLedgerClaimInput,
+  OtpLedgerEntryStatus,
+} from "./types.js";
 
 /** Compute a SHA-256 hex digest of an OTP code so plaintext digits are never persisted. */
 export function hashOtpCode(code: string): string {
@@ -19,6 +24,8 @@ const DEFAULT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /**
  * In-memory single-use OTP consumption ledger keyed by `(messageRowId, sha256(code))`.
+ * Supports atomic `reserve` -> `commit` / `release` transitions and tracks the
+ * replay protection horizon so pruned entries can never be replayed.
  * Never stores plaintext OTP digits.
  */
 export class InMemoryOtpLedger implements OtpConsumptionLedger {
@@ -26,6 +33,7 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
   private readonly maxEntries: number;
   private readonly retentionMs: number;
   private readonly now: () => number;
+  private evictedUpToMs = 0;
 
   constructor(options?: {
     readonly maxEntries?: number;
@@ -40,15 +48,34 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
   private prune(currentMs: number): void {
     const cutoff = currentMs - this.retentionMs;
     for (const [key, record] of this.entries) {
-      if (record.consumedAtMs < cutoff) {
+      // Never evict an active in-flight reservation by age.
+      if (record.status === "consumed" && record.consumedAtMs < cutoff) {
+        if (record.consumedAtMs > this.evictedUpToMs) {
+          this.evictedUpToMs = record.consumedAtMs;
+        }
         this.entries.delete(key);
       }
     }
     while (this.entries.size > this.maxEntries) {
-      const oldestKey = this.entries.keys().next().value;
-      if (oldestKey === undefined) break;
-      this.entries.delete(oldestKey);
+      let evictKey: string | undefined;
+      let evictRecord: OtpConsumptionRecord | undefined;
+      for (const [key, record] of this.entries) {
+        if (record.status === "consumed") {
+          evictKey = key;
+          evictRecord = record;
+          break;
+        }
+      }
+      if (evictKey === undefined || evictRecord === undefined) break;
+      if (evictRecord.consumedAtMs > this.evictedUpToMs) {
+        this.evictedUpToMs = evictRecord.consumedAtMs;
+      }
+      this.entries.delete(evictKey);
     }
+  }
+
+  getReplayHorizonMs(nowMs: number): number {
+    return Math.max(0, nowMs - this.retentionMs, this.evictedUpToMs);
   }
 
   isConsumed(messageRowId: number, code: string): boolean {
@@ -56,14 +83,7 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
     return this.entries.has(ledgerKey(messageRowId, codeHash));
   }
 
-  markConsumed(entry: {
-    readonly messageRowId: number;
-    readonly code: string;
-    readonly accountId?: string | null;
-    readonly service?: string;
-    readonly origin: string;
-    readonly consumedAtMs?: number;
-  }): boolean {
+  private claim(entry: OtpLedgerClaimInput, status: OtpLedgerEntryStatus): boolean {
     const nowMs = entry.consumedAtMs ?? this.now();
     this.prune(nowMs);
     const codeHash = hashOtpCode(entry.code);
@@ -74,12 +94,39 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
     this.entries.set(key, {
       messageRowId: entry.messageRowId,
       codeHash,
+      status,
       accountId: entry.accountId ?? null,
       service: entry.service ?? null,
       origin: entry.origin,
       consumedAtMs: nowMs,
     });
     return true;
+  }
+
+  reserve(entry: OtpLedgerClaimInput): boolean {
+    return this.claim(entry, "reserved");
+  }
+
+  commit(messageRowId: number, code: string): void {
+    const codeHash = hashOtpCode(code);
+    const key = ledgerKey(messageRowId, codeHash);
+    const existing = this.entries.get(key);
+    if (existing !== undefined && existing.status === "reserved") {
+      this.entries.set(key, { ...existing, status: "consumed" });
+    }
+  }
+
+  release(messageRowId: number, code: string): void {
+    const codeHash = hashOtpCode(code);
+    const key = ledgerKey(messageRowId, codeHash);
+    const existing = this.entries.get(key);
+    if (existing !== undefined && existing.status === "reserved") {
+      this.entries.delete(key);
+    }
+  }
+
+  markConsumed(entry: OtpLedgerClaimInput): boolean {
+    return this.claim(entry, "consumed");
   }
 
   listRecords(): readonly OtpConsumptionRecord[] {
@@ -90,14 +137,17 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
 /**
  * Durable SQLite-backed single-use OTP consumption ledger keyed by
  * `(message_row_id, code_hash)` so consumed SMS codes cannot be replayed
- * across broker restarts. Stores ONLY `sha256(code)` — never plaintext digits.
+ * across broker restarts. Supports atomic `reserve` -> `commit` / `release`
+ * and stores ONLY `sha256(code)` — never plaintext digits.
  */
 export class SqliteOtpLedger implements OtpConsumptionLedger {
   private readonly db: Database.Database;
   private readonly checkStmt: Database.Statement<[number, string], { found: number }>;
   private readonly insertStmt: Database.Statement<
-    [number, string, string | null, string | null, string, number]
+    [number, string, string, string | null, string | null, string, number]
   >;
+  private readonly commitStmt: Database.Statement<[number, string]>;
+  private readonly releaseStmt: Database.Statement<[number, string]>;
 
   constructor(ledgerPath: string) {
     if (ledgerPath !== ":memory:") {
@@ -112,6 +162,7 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
       CREATE TABLE IF NOT EXISTS otp_consumed_ledger (
         message_row_id INTEGER NOT NULL,
         code_hash TEXT NOT NULL,
+        status TEXT NOT NULL DEFAULT 'consumed',
         account_id TEXT,
         service TEXT,
         origin TEXT NOT NULL,
@@ -121,14 +172,31 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
       CREATE INDEX IF NOT EXISTS idx_otp_consumed_at
         ON otp_consumed_ledger (consumed_at_ms);
     `);
+    const columns = this.db.pragma("table_info(otp_consumed_ledger)") as Array<{ name?: string }>;
+    if (!columns.some((col) => col.name === "status")) {
+      this.db.exec(
+        "ALTER TABLE otp_consumed_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'consumed'",
+      );
+    }
     this.checkStmt = this.db.prepare(
       "SELECT 1 AS found FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? LIMIT 1",
     );
     this.insertStmt = this.db.prepare(
       `INSERT OR IGNORE INTO otp_consumed_ledger
-        (message_row_id, code_hash, account_id, service, origin, consumed_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?)`,
+        (message_row_id, code_hash, status, account_id, service, origin, consumed_at_ms)
+       VALUES (?, ?, ?, ?, ?, ?, ?)`,
     );
+    this.commitStmt = this.db.prepare(
+      "UPDATE otp_consumed_ledger SET status = 'consumed' WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
+    );
+    this.releaseStmt = this.db.prepare(
+      "DELETE FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
+    );
+  }
+
+  getReplayHorizonMs(): number {
+    // Durable SQLite ledger retains all consumed records indefinitely.
+    return 0;
   }
 
   isConsumed(messageRowId: number, code: string): boolean {
@@ -136,24 +204,36 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
     return this.checkStmt.get(messageRowId, codeHash) !== undefined;
   }
 
-  markConsumed(entry: {
-    readonly messageRowId: number;
-    readonly code: string;
-    readonly accountId?: string | null;
-    readonly service?: string;
-    readonly origin: string;
-    readonly consumedAtMs?: number;
-  }): boolean {
+  private claim(entry: OtpLedgerClaimInput, status: OtpLedgerEntryStatus): boolean {
     const codeHash = hashOtpCode(entry.code);
     const result = this.insertStmt.run(
       entry.messageRowId,
       codeHash,
+      status,
       entry.accountId ?? null,
       entry.service ?? null,
       entry.origin,
       entry.consumedAtMs ?? Date.now(),
     );
     return result.changes > 0;
+  }
+
+  reserve(entry: OtpLedgerClaimInput): boolean {
+    return this.claim(entry, "reserved");
+  }
+
+  commit(messageRowId: number, code: string): void {
+    const codeHash = hashOtpCode(code);
+    this.commitStmt.run(messageRowId, codeHash);
+  }
+
+  release(messageRowId: number, code: string): void {
+    const codeHash = hashOtpCode(code);
+    this.releaseStmt.run(messageRowId, codeHash);
+  }
+
+  markConsumed(entry: OtpLedgerClaimInput): boolean {
+    return this.claim(entry, "consumed");
   }
 
   close(): void {

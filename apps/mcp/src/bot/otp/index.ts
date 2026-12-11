@@ -27,4 +27,6 @@ export {
   type MacOsMessagesOtpRequest,
   type OtpConsumptionLedger,
   type OtpConsumptionRecord,
+  type OtpLedgerClaimInput,
+  type OtpLedgerEntryStatus,
 } from "./types.js";
