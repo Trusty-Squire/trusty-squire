@@ -757,7 +757,10 @@ describe.runIf(CHROME_BINARY !== null)(
       const finishRes = await session.click({ kind: "ref", ref: finishBtn.ref! }, mainPageScope);
       capturedTranscript.push(finishRes);
       expect(finishRes.ok).toBe(true);
-      await new Promise((r) => setTimeout(r, 80));
+      const finishDeadline = Date.now() + 1_000;
+      while (!accountFinished && Date.now() < finishDeadline) {
+        await new Promise((r) => setTimeout(r, 20));
+      }
 
       // Final cutover invariants:
       expect(mintedKeyCount).toBe(1);
@@ -1425,40 +1428,39 @@ describe.runIf(CHROME_BINARY !== null)(
       const realBtn = competeObs.result!.elements.find((e) => e.id === "real-click")!;
 
       // 1. Open older blank popup -> MUST stay unattributed on click receipt AND be retained
-      //    as an unattributed lifecycle event on subsequent browser.pages()!
+      //    as an unattributed lifecycle event, even when a newer matching click fires
+      //    IMMEDIATELY (zero delay, well inside any prior timestamp jitter window)!
       const oldBlankClick = await session.click({ kind: "ref", ref: oldBlankBtn.ref! }, competeScope);
       expect(oldBlankClick.ok).toBe(true);
       expect(oldBlankClick.receipt.openedPages ?? []).toEqual([]);
-      await new Promise((r) => setTimeout(r, 220));
-      const pagesAfterBlank = await session.pages();
-      const oldBlankRetained = (pagesAfterBlank.receipt.openedPages ?? []).find(
-        (p) => p.url === "" || p.url === "about:blank",
-      );
-      expect(oldBlankRetained).toBeTruthy();
-      expect(oldBlankRetained?.triggeringActionId).toBeUndefined();
-      const oldBlankPageId = oldBlankRetained!.pageId;
 
-      // 2. Navigate the older blank popup to `/real-target` WHILE a newer click queues
-      //    `Page.windowOpen("/real-target")`: the older blank popup MUST NOT steal the
-      //    newer click's lineage, and the newer real popup MUST still be attributed!
+      // 2. IMMEDIATELY (0ms wait — inside any post-attach jitter window!) navigate the older
+      //    blank popup to `/real-target` WHILE a newer click queues `Page.windowOpen("/real-target")`:
+      //    because deferred correlation is bound strictly to the action active at attachment,
+      //    the older blank popup MUST NOT steal the newer click's lineage!
       await session.rpc("page.evaluate", {
         ...competeScope,
         expression: "window.__spawnCompetingTargets()",
       });
       const competeClick = await session.click({ kind: "ref", ref: realBtn.ref! }, competeScope);
       expect(competeClick.ok).toBe(true);
+      const pagesAfterCompete = await session.pages();
+      const oldBlankRetained = (pagesAfterCompete.receipt.openedPages ?? []).find(
+        (p) => p.triggeringActionId === undefined,
+      );
+      expect(oldBlankRetained).toBeTruthy();
+
       const openedAfterReal = competeClick.receipt.openedPages ?? [];
-      expect(openedAfterReal.some((p) => p.pageId === oldBlankPageId)).toBe(false);
       expect(openedAfterReal.some((p) => p.url === "" || p.url === "about:blank")).toBe(false);
       expect(openedAfterReal.some((p) => p.url.includes("/unmatched-popup"))).toBe(false);
-      expect(
-        openedAfterReal.some(
-          (p) =>
-            p.pageId !== oldBlankPageId &&
-            p.url.endsWith("/real-target") &&
-            p.triggeringActionId === competeClick.receipt.callId,
-        ),
-      ).toBe(true);
+      // Only the ONE newly opened real popup is attributed to `competeClick`, NOT the older blank popup!
+      const attributedReal = openedAfterReal.filter(
+        (p) =>
+          p.url.endsWith("/real-target") &&
+          p.triggeringActionId === competeClick.receipt.callId,
+      );
+      expect(attributedReal).toHaveLength(1);
+      expect(attributedReal[0]!.pageId).not.toBe(oldBlankRetained!.pageId);
     });
   },
 );

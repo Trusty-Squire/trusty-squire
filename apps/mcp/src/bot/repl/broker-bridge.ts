@@ -25,6 +25,7 @@ import type { BrokerAuthority, BrokerPrincipal } from "../broker/authority.js";
 import type { SessionReapPinKind } from "../broker/custody.js";
 import {
   computeCanonicalCaptureFingerprint,
+  deriveProviderCaptureIdempotencyKey,
   encodeCaptureDestinationIdentity,
   encodeCaptureNameScopeKey,
   encodeCaptureOpScopeKey,
@@ -1295,14 +1296,21 @@ export class ReplBrokerBridge {
       };
     };
 
+    // Resolve target node identity BEFORE inspecting/mutating `activeRevealFences`
+    // so concurrent `page.observe` calls cannot race past an unbound-fence check and
+    // overwrite each other's one-time authorization binding.
+    if (typeof spec === "object") {
+      resolvedAuth = await resolveAuthSpec(spec);
+    }
+
     if (source === "observe") {
       const sameDocFences = [...this.activeRevealFences.values()].filter(
         (f) => f.pageId === doc.pageId && f.docGen === doc.docGen,
       );
-      if (typeof spec === "object") {
+      if (resolvedAuth !== null) {
         // Authorization is a ONE-TIME binding for an active reveal: if an active fence
         // on this document is already bound to an operation+target, NEVER allow a later
-        // `page.observe` to overwrite or weaken it!
+        // or concurrent `page.observe` to overwrite or weaken it!
         const alreadyBound = sameDocFences.find((f) => f.auth !== null);
         if (alreadyBound !== undefined) {
           throw new BrokerRefusal(
@@ -1310,9 +1318,8 @@ export class ReplBrokerBridge {
             "Reveal fence authorization is already bound for the active reveal and cannot be replaced",
           );
         }
-        resolvedAuth = await resolveAuthSpec(spec);
-        // Perform one-time binding on an active unbound fence (e.g. armed by a reveal click
-        // with `preRevealFence: true` before the secret node appeared).
+        // Perform atomic one-time binding on an active unbound fence (e.g. armed by a
+        // reveal click with `preRevealFence: true` before the secret node appeared).
         const unbound = sameDocFences.find((f) => f.auth === null);
         if (unbound !== undefined) {
           unbound.auth = resolvedAuth;
@@ -1324,8 +1331,6 @@ export class ReplBrokerBridge {
           return sameDocFences[sameDocFences.length - 1]!.epoch;
         }
       }
-    } else if (typeof spec === "object") {
-      resolvedAuth = await resolveAuthSpec(spec);
     }
 
     this.preRevealFenceEpochSeq += 1;
@@ -2479,9 +2484,10 @@ export class ReplBrokerBridge {
                       armedFence.pageId = live.handle.pageId;
                       armedFence.docGen = live.handle.docGen;
                     }
-                  } else {
-                    this.disarmPreRevealFenceIfDocGone(live.handle.pageId, live.handle.docGen);
                   }
+                  // Always retire older fences bound to the departed document generation,
+                  // while preserving any fence newly armed for the navigated document.
+                  this.disarmPreRevealFenceIfDocGone(live.handle.pageId, live.handle.docGen);
                 }
                 if (typeof this.driver.attemptLocalCaptcha === "function") {
                   const captcha = await this.driver.attemptLocalCaptcha(live.handle);
@@ -4363,6 +4369,11 @@ export class ReplBrokerBridge {
                 "Unable to compute canonical capture intent fingerprint",
               );
             }
+            const providerIdempotencyKey = deriveProviderCaptureIdempotencyKey({
+              destinationIdentity,
+              operationId: parsed.operationId,
+              paramsFingerprint,
+            });
 
             const releaseInFlightReservation = (): void => {
               const cur = this.captureOperations.get(opScopeKey);
@@ -4584,7 +4595,7 @@ export class ReplBrokerBridge {
               ) {
                 let reconciled: { entryId: string; stored: true; provider?: VaultProviderId } | null;
                 try {
-                  reconciled = await this.vault.reconcileCapture(parsed.operationId, {
+                  reconciled = await this.vault.reconcileCapture(providerIdempotencyKey, {
                     provider: dest.provider,
                     ...(dest.account !== undefined ? { account: dest.account } : {}),
                     signal: callSignal,
@@ -4920,7 +4931,7 @@ export class ReplBrokerBridge {
                       provider: dest.provider,
                       ...(dest.account !== undefined ? { account: dest.account } : {}),
                       createOnly: true,
-                      operationId: parsed.operationId,
+                      operationId: providerIdempotencyKey,
                       signal: callSignal,
                     });
                     this.captureOperations.set(opScopeKey, {
@@ -4961,6 +4972,7 @@ export class ReplBrokerBridge {
                       vaultErr instanceof BrokerRefusal &&
                       [
                         "credential_already_exists",
+                        "operation_parameter_mismatch",
                         "invalid_arguments",
                         "auth_required",
                         "vault_capture_not_configured",

@@ -2516,5 +2516,300 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     });
     expect(freshSinkReconcileCalls).toEqual([]);
     expect(freshSinkWrites).toEqual(["brand-new-intent-key"]);
+
+    // 14. Provider capture (`1password` & `bitwarden`) MUST bind idempotency key to
+    //     destination + canonical intent: an existing provider item tagged with the
+    //     caller's raw operationId MUST NOT be returned on a fresh capture reservation!
+    const preExistingOpItems: Array<{
+      id: string;
+      title: string;
+      tags: string[];
+      vault: { name: string };
+    }> = [
+      {
+        id: "op_stale_other_intent",
+        title: "unrelated-old-key",
+        tags: ["trusty-squire-op:op_reused_provider_id"],
+        vault: { name: "Private" },
+      },
+    ];
+    const opIntentProvider = createOnePasswordVaultProvider({
+      runner: async (_bin, opts) => {
+        if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+        if (opts.args[0] === "item" && opts.args[1] === "list") {
+          const tagIdx = opts.args.indexOf("--tags");
+          const tag = tagIdx >= 0 ? opts.args[tagIdx + 1] : undefined;
+          const matched = tag
+            ? preExistingOpItems.filter((it) => it.tags.includes(tag))
+            : preExistingOpItems;
+          return { exitCode: 0, stdout: JSON.stringify(matched), stderr: "" };
+        }
+        if (opts.args[0] === "item" && opts.args[1] === "create") {
+          const parsed = JSON.parse(opts.stdin ?? "{}") as { title: string; tags?: string[] };
+          const rec = {
+            id: `op_new_${preExistingOpItems.length + 1}`,
+            title: parsed.title,
+            tags: parsed.tags ?? [],
+            vault: { name: "Private" },
+          };
+          preExistingOpItems.push(rec);
+          return { exitCode: 0, stdout: JSON.stringify(rec), stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const opIntentSessId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      vault: new VaultProviderRouter({ providers: { "1password": opIntentProvider } }),
+      captureDestination: { kind: "vault", provider: "1password" },
+    });
+    const opFreshCap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: opIntentSessId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "new-1p-intent-key",
+          operationId: "op_reused_provider_id",
+        },
+      },
+      "req_op_fresh_intent_bound",
+    );
+    expect(opFreshCap.ok, JSON.stringify(opFreshCap.error)).toBe(true);
+    expect(opFreshCap.result).toMatchObject({
+      stored: true,
+      created: true,
+      reconciled: false,
+      entryId: "op://Private/op_new_2",
+    });
+    expect(preExistingOpItems).toHaveLength(2);
+    expect(preExistingOpItems[1]!.tags[0]).toMatch(/^trusty-squire-op:tsq_/);
+
+    const preExistingBwItems: Array<{
+      id: string;
+      name: string;
+      fields: Array<{ name: string; value: string }>;
+    }> = [
+      {
+        id: "bw_stale_other_intent",
+        name: "unrelated-old-bw-key",
+        fields: [{ name: "squire_operation_id", value: "op_reused_provider_id" }],
+      },
+    ];
+    const bwIntentProvider = createBitwardenVaultProvider({
+      runner: async (_bin, opts) => {
+        if (opts.args[0] === "status") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ status: "unlocked", userEmail: "u@bw.test" }),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "list" && opts.args[1] === "items") {
+          return { exitCode: 0, stdout: JSON.stringify(preExistingBwItems), stderr: "" };
+        }
+        if (opts.args[0] === "create" && opts.args[1] === "item") {
+          const decoded = JSON.parse(Buffer.from(opts.stdin ?? "", "base64").toString("utf8")) as {
+            name: string;
+            fields?: Array<{ name: string; value: string }>;
+          };
+          const rec = {
+            id: `bw_new_${preExistingBwItems.length + 1}`,
+            name: decoded.name,
+            fields: decoded.fields ?? [],
+          };
+          preExistingBwItems.push(rec);
+          return { exitCode: 0, stdout: JSON.stringify(rec), stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    const bwIntentSessId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      vault: new VaultProviderRouter({ providers: { bitwarden: bwIntentProvider } }),
+      captureDestination: { kind: "vault", provider: "bitwarden" },
+    });
+    const bwFreshCap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: bwIntentSessId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "new-bw-intent-key",
+          operationId: "op_reused_provider_id",
+        },
+      },
+      "req_bw_fresh_intent_bound",
+    );
+    expect(bwFreshCap.ok, JSON.stringify(bwFreshCap.error)).toBe(true);
+    expect(bwFreshCap.result).toMatchObject({
+      stored: true,
+      created: true,
+      reconciled: false,
+      entryId: "bw://bw_new_2",
+    });
+    expect(preExistingBwItems).toHaveLength(2);
+    expect(
+      preExistingBwItems[1]!.fields.find((f) => f.name === "squire_operation_id")?.value,
+    ).toMatch(/^tsq_/);
+
+    // 15. Concurrent `page.observe` race on an unbound reveal fence MUST bind atomically
+    //     (exactly one wins; the loser rejects with `restricted_mode_active`), AND a newly
+    //     armed reveal click that navigates MUST retire older fences for the departed docGen!
+    let liveRaceDocGen = page.docGen;
+    const raceDriver: ReplDriverBackend = {
+      ...mock.driver,
+      listPages: async () => [
+        {
+          ...mock.pageInfo,
+          handle: { ...page, docGen: liveRaceDocGen },
+        },
+      ],
+      currentPage: async () => ({
+        ...mock.pageInfo,
+        handle: { ...page, docGen: liveRaceDocGen },
+      }),
+      click: async (target) => {
+        if (target.kind === "selector" && target.selector === "#nav-reveal-btn") {
+          liveRaceDocGen = asDocumentGeneration(liveRaceDocGen + 1);
+        }
+      },
+      resolveTargetRefInfo: async (_p, ref) => {
+        // Async delay to guarantee overlap between concurrent `page.observe` calls!
+        await new Promise((r) => setTimeout(r, 25));
+        return {
+          selector: `#${String(ref)}`,
+          preserveRef: true,
+          nodeIdentity: `race_node:${String(ref)}`,
+        };
+      },
+    };
+    const raceSessId = await broker.openReplSession(principal, {
+      driver: raceDriver,
+      captureDestination: { kind: "caller_sink", sinkId: "race-fence-sink" },
+      callerCaptureSink: {
+        store: async (input) => ({
+          entryId: `race_entry_${input.operationId}`,
+          stored: true,
+          created: true,
+        }),
+      },
+    });
+    // Arm unbound fence first:
+    const armUnbound = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: raceSessId,
+        method: "page.observe",
+        params: { mode: "ax", preRevealFence: true },
+      },
+      "req_race_arm_unbound",
+    );
+    expect(armUnbound.ok).toBe(true);
+
+    // Fire two concurrent `page.observe` calls attempting to bind different operation+target pairs:
+    const [raceA, raceB] = await Promise.all([
+      broker.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId: raceSessId,
+          method: "page.observe",
+          params: {
+            mode: "ax",
+            preRevealFence: { operationId: "op_race_A", targetRef: "ref_race_A" },
+          },
+        },
+        "req_race_bind_A",
+      ),
+      broker.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId: raceSessId,
+          method: "page.observe",
+          params: {
+            mode: "ax",
+            preRevealFence: { operationId: "op_race_B", targetRef: "ref_race_B" },
+          },
+        },
+        "req_race_bind_B",
+      ),
+    ]);
+    expect([raceA.ok, raceB.ok].filter(Boolean)).toHaveLength(1);
+    const raceLoser = raceA.ok ? raceB : raceA;
+    expect(raceLoser.error?.code).toBe("restricted_mode_active");
+
+    // Now click a button armed with a NEW reveal fence that navigates to `docGen + 1`:
+    // the older bound fence on the departed docGen MUST be retired so committing the
+    // new document's capture cleanly lifts the restriction!
+    const navRevealClick = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: raceSessId,
+        method: "page.click",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: liveRaceDocGen,
+          target: { kind: "selector", selector: "#nav-reveal-btn" },
+          preRevealFence: { operationId: "op_after_nav", targetRef: "ref_after_nav" },
+        },
+      },
+      "req_nav_reveal_click",
+    );
+    expect(navRevealClick.ok, JSON.stringify(navRevealClick.error)).toBe(true);
+    expect(navRevealClick.receipt.docGen).toBe(page.docGen + 1);
+
+    const capAfterNav = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: raceSessId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: liveRaceDocGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_after_nav",
+          name: "after-nav-key",
+          operationId: "op_after_nav",
+        },
+      },
+      "req_cap_after_nav",
+    );
+    expect(capAfterNav.ok, JSON.stringify(capAfterNav.error)).toBe(true);
+
+    // Screenshot MUST succeed now (older departed-docGen fence did NOT linger)!
+    const shotAfterNavCommit = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: raceSessId,
+        method: "page.screenshot",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: liveRaceDocGen,
+        },
+      },
+      "req_shot_after_nav_commit",
+    );
+    expect(shotAfterNavCommit.ok, JSON.stringify(shotAfterNavCommit.error)).toBe(true);
   });
 });

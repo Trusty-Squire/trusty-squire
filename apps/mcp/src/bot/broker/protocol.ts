@@ -26,6 +26,7 @@
 // to end (broker/ceremony.ts defines its request and its answer), so connect
 // starts or reads it and returns without holding a session of its own.
 
+import { createHash } from "node:crypto";
 import type { Observation } from "../provision-session.js";
 import type {
   ActionTabLineageEntry,
@@ -305,6 +306,31 @@ export function computeCanonicalCaptureFingerprint(
     typeof params.strategy === "string" ? params.strategy : "element",
     extracted.targetRef,
   ]);
+}
+
+/**
+ * Derive a deterministic provider-side idempotency key bound strictly to the
+ * session's capture destination, caller operationId, and canonical capture intent
+ * fingerprint. Prevents an existing provider item sharing a raw caller operationId
+ * from ever matching a fresh capture with a different destination or intent.
+ */
+export function deriveProviderCaptureIdempotencyKey(parts: {
+  readonly destinationIdentity: string;
+  readonly operationId: string;
+  readonly paramsFingerprint: string;
+}): string {
+  const digest = createHash("sha256")
+    .update(
+      JSON.stringify([
+        "provider_capture_idemp_v1",
+        parts.destinationIdentity,
+        parts.operationId,
+        parts.paramsFingerprint,
+      ]),
+    )
+    .digest("hex")
+    .slice(0, 40);
+  return `tsq_${digest}`;
 }
 
 /** Versioned vNext broker RPC methods exposed to the unprivileged REPL worker. */

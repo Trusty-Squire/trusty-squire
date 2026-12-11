@@ -846,6 +846,16 @@ export function createOnePasswordVaultProvider(
         if (opTag !== undefined) {
           const byOp = existingItems.find((it) => (it.tags ?? []).includes(opTag));
           if (byOp !== undefined) {
+            if (
+              typeof byOp.title === "string" &&
+              byOp.title.trim().length > 0 &&
+              byOp.title.trim().toLowerCase() !== params.name.trim().toLowerCase()
+            ) {
+              throw new BrokerRefusal(
+                "operation_parameter_mismatch",
+                `1Password item tagged with operationId "${params.operationId}" belongs to a different credential intent`,
+              );
+            }
             const vaultRef =
               byOp.vault?.name ?? byOp.vault?.id ?? options.defaultVault ?? "Private";
             return {

@@ -891,6 +891,16 @@ export function createBitwardenVaultProvider(
             ),
           );
           if (byOp !== undefined && typeof byOp.id === "string" && byOp.id.length > 0) {
+            if (
+              typeof byOp.name === "string" &&
+              byOp.name.trim().length > 0 &&
+              byOp.name.trim().toLowerCase() !== params.name.trim().toLowerCase()
+            ) {
+              throw new BrokerRefusal(
+                "operation_parameter_mismatch",
+                `Bitwarden item tagged with operationId "${params.operationId}" belongs to a different credential intent`,
+              );
+            }
             return {
               entryId: `bw://${byOp.id}`,
               stored: true,

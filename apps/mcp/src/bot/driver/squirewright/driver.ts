@@ -173,6 +173,8 @@ interface InternalPageState {
   triggeringActionId: string | null;
   pendingWindowOpenResolution: boolean;
   createdAt: number;
+  attachedActionIds: ReadonlySet<string>;
+  attachedWindowOpenSeq: number;
   pointer: PointerPoint;
   mainCdpFrameId: string;
   frames: Map<string, InternalFrameState>;
@@ -274,6 +276,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     readonly docGenBefore: Map<OpaquePageId, DocumentGeneration>;
     acceptWindowOpen: boolean;
   }>();
+  private windowOpenSeq = 0;
   private readonly pendingWindowOpensByOpener = new Map<
     OpaquePageId,
     Array<{
@@ -281,6 +284,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       readonly windowName: string;
       readonly userGesture: boolean;
       readonly actionId: string | null;
+      readonly seq: number;
       readonly ts: number;
     }>
   >();
@@ -842,10 +846,12 @@ export class SquirewrightDriver implements ReplDriverBackend {
           }
         }
         const now = Date.now();
+        this.windowOpenSeq += 1;
+        const seq = this.windowOpenSeq;
         const queue = (this.pendingWindowOpensByOpener.get(openerPage.pageId) ?? []).filter(
           (entry) => now - entry.ts < 5_000,
         );
-        queue.push({ url, windowName, userGesture, actionId, ts: now });
+        queue.push({ url, windowName, userGesture, actionId, seq, ts: now });
         if (queue.length > 32) queue.splice(0, queue.length - 32);
         this.pendingWindowOpensByOpener.set(openerPage.pageId, queue);
       }),
@@ -1314,6 +1320,18 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const openerPage =
       openerTargetId !== null ? this.pageByTargetId.get(openerTargetId) : undefined;
     const openerPageId = openerPage?.pageId ?? null;
+    // Snapshot the opener's active lineage action IDs and event sequence at target
+    // attachment time so deferred URL resolution can ONLY correlate with an action
+    // that was actually active when this popup attached (never a later click).
+    const attachedActionIds = new Set<string>();
+    if (openerPageId !== null) {
+      for (const scope of this.activeLineageScopes) {
+        if (scope.openerPageId === openerPageId && scope.acceptWindowOpen) {
+          attachedActionIds.add(scope.actionId);
+        }
+      }
+    }
+    const attachedWindowOpenSeq = this.windowOpenSeq;
 
     const pageId = asOpaquePageId(`page_${randomUUID()}`);
     const page: InternalPageState = {
@@ -1333,6 +1351,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
       triggeringActionId: null,
       pendingWindowOpenResolution: openerPageId !== null,
       createdAt: Date.now(),
+      attachedActionIds,
+      attachedWindowOpenSeq,
       pointer: { x: 24, y: 24 },
       mainCdpFrameId: "",
       frames: new Map(),
@@ -1559,7 +1579,6 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     const now = Date.now();
     const POPUP_CORRELATION_WINDOW_MS = 1_500;
-    const MAX_EVENT_AFTER_ATTACH_JITTER_MS = 100;
     const MAX_EVENT_BEFORE_ATTACH_MS = 2_000;
 
     page.pendingWindowOpenResolution = false;
@@ -1578,10 +1597,16 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const matchingIndices: number[] = [];
     for (let i = 0; i < queue.length; i += 1) {
       const entry = queue[i]!;
-      const withinCreationWindow =
-        entry.ts <= page.createdAt + MAX_EVENT_AFTER_ATTACH_JITTER_MS &&
-        page.createdAt - entry.ts <= MAX_EVENT_BEFORE_ATTACH_MS;
-      if (entry.url === resolvedUrl && withinCreationWindow) {
+      // Tie deferred correlation strictly to the action active at target attachment
+      // (or, for non-action background opens, events emitted at/before attachment).
+      // Zero post-attach jitter window: a blank popup can NEVER consume a later click's event.
+      const boundToAttach =
+        entry.actionId !== null
+          ? page.attachedActionIds.has(entry.actionId) &&
+            page.createdAt - entry.ts <= MAX_EVENT_BEFORE_ATTACH_MS
+          : entry.seq <= page.attachedWindowOpenSeq &&
+            page.createdAt - entry.ts <= MAX_EVENT_BEFORE_ATTACH_MS;
+      if (entry.url === resolvedUrl && boundToAttach) {
         matchingIndices.push(i);
       }
     }
