@@ -18,6 +18,7 @@ import {
   type VaultFetchResult,
   type VaultListFilter,
   type VaultLoginResolveOptions,
+  type VaultOtpResolution,
   type VaultOtpResolveOptions,
   type VaultProvider,
   type VaultProviderId,
@@ -62,6 +63,11 @@ export class VaultProviderRouter implements ReplVaultProvider {
   private readonly ceremonyGate?: CeremonyGate;
   private readonly ownUnlockCoordinator: boolean;
   private readonly fetchPolicyError?: BrokerRefusal;
+  private readonly committedCaptureOps = new Map<
+    string,
+    { entryId: string; stored: true; provider: VaultProviderId }
+  >();
+  private readonly createOnlyNameIndex = new Map<string, string>();
 
   constructor(options: VaultProviderRouterOptions) {
     this.providers = { ...options.providers };
@@ -161,9 +167,11 @@ export class VaultProviderRouter implements ReplVaultProvider {
     sourceId: string | undefined,
     topOrigin: string,
     options?: VaultOtpResolveOptions,
-  ): Promise<{ code: string } | null> {
+  ): Promise<VaultOtpResolution> {
     const adapter = this.pickProvider({
+      provider: options?.provider,
       ref: sourceId,
+      account: options?.account,
       fallbackDefault: this.paymentProvider,
     });
     if (adapter.resolveOtpSecret === undefined) {
@@ -173,7 +181,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
       );
     }
     const otp = await adapter.resolveOtpSecret(sourceId, topOrigin, options);
-    if (otp !== null && otp.code.length > 0) {
+    if (otp !== null && "code" in otp && otp.code.length > 0) {
       this.ceremonyGate?.registerSecretMarker(otp.code);
     }
     return otp;
@@ -203,9 +211,32 @@ export class VaultProviderRouter implements ReplVaultProvider {
     return await adapter.requestApproval(request);
   }
 
+  async reconcileCapture(
+    operationId: string,
+    options?: { readonly provider?: string; readonly account?: string; readonly signal?: AbortSignal },
+  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId } | null> {
+    const adapter = this.pickProvider({ provider: options?.provider, account: options?.account });
+    const opKey = `${adapter.id}:${options?.account ?? ""}:${operationId}`;
+    const cached = this.committedCaptureOps.get(opKey);
+    if (cached !== undefined) return cached;
+    if (adapter.reconcileCapture !== undefined) {
+      const reconciled = await adapter.reconcileCapture(operationId, options);
+      if (reconciled !== null) {
+        const entry = {
+          entryId: reconciled.entryId,
+          stored: true as const,
+          provider: reconciled.provider ?? adapter.id,
+        };
+        this.committedCaptureOps.set(opKey, entry);
+        return entry;
+      }
+    }
+    return null;
+  }
+
   async capture(
     params: VaultCaptureParams,
-  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId }> {
+  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId; created?: boolean }> {
     const adapter = this.pickProvider({ provider: params.provider, account: params.account });
     if (adapter.capture === undefined) {
       throw new BrokerRefusal(
@@ -213,11 +244,59 @@ export class VaultProviderRouter implements ReplVaultProvider {
         `Vault provider "${adapter.id}" does not support vault.capture`,
       );
     }
+    const opKey =
+      params.operationId !== undefined
+        ? `${adapter.id}:${params.account ?? ""}:${params.operationId}`
+        : undefined;
+    if (opKey !== undefined) {
+      const existingOp = this.committedCaptureOps.get(opKey);
+      if (existingOp !== undefined) {
+        return { ...existingOp, created: false };
+      }
+      if (adapter.reconcileCapture !== undefined) {
+        const reconciled = await adapter.reconcileCapture(params.operationId!, {
+          ...(params.provider !== undefined ? { provider: params.provider } : {}),
+          ...(params.account !== undefined ? { account: params.account } : {}),
+          ...(params.signal !== undefined ? { signal: params.signal } : {}),
+        });
+        if (reconciled !== null) {
+          const entry = {
+            entryId: reconciled.entryId,
+            stored: true as const,
+            provider: reconciled.provider ?? adapter.id,
+          };
+          this.committedCaptureOps.set(opKey, entry);
+          return { ...entry, created: false };
+        }
+      }
+    }
+    const nameKey = `${adapter.id}:${params.account ?? ""}:${params.origin}:${params.kind}:${params.name}`;
+    if (params.createOnly === true) {
+      const existingOwner = this.createOnlyNameIndex.get(nameKey);
+      if (existingOwner !== undefined && existingOwner !== (params.operationId ?? "")) {
+        throw new BrokerRefusal(
+          "credential_already_exists",
+          `Create-only capture refused: credential "${params.name}" already exists for ${params.origin}`,
+        );
+      }
+    }
     const stored = await adapter.capture(params);
-    return {
+    const result = {
       ...stored,
       provider: stored.provider ?? adapter.id,
+      created: stored.created ?? true,
     };
+    if (opKey !== undefined) {
+      this.committedCaptureOps.set(opKey, {
+        entryId: result.entryId,
+        stored: true,
+        provider: result.provider,
+      });
+    }
+    if (params.createOnly === true) {
+      this.createOnlyNameIndex.set(nameKey, params.operationId ?? result.entryId);
+    }
+    return result;
   }
 
   async fetch(params: VaultFetchParams): Promise<VaultFetchResult> {

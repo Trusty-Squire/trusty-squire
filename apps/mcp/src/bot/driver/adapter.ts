@@ -6,6 +6,7 @@ import {
   type DriverScreenshot,
   type FrameTarget,
   type ObserveMode,
+  type ObserveOptions,
   type OpaqueContextId,
   type OpaqueDriverTarget,
   type OpaqueFrameInfo,
@@ -150,9 +151,13 @@ export class OpaqueBrowserDriverAdapter implements ReplDriverBackend {
 
   async observe(
     page: PageHandle,
-    settlePage?: boolean,
+    settleOrOptions?: boolean | ObserveOptions,
     _mode?: ObserveMode,
   ): Promise<PageCapture> {
+    const settlePage =
+      typeof settleOrOptions === "object" && settleOrOptions !== null
+        ? settleOrOptions.settlePage
+        : settleOrOptions;
     return await this.controller.observe(assertExplicitPageHandle(page), settlePage);
   }
 

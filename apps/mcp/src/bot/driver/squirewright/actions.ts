@@ -9,6 +9,7 @@
 // -> `DOM.getBoxModel` -> mandatory positive `DOM.getNodeForLocation` hit-test
 // -> active-element-bound human-cadence `Input.dispatch*`.
 
+import { BrokerRefusal } from "../../broker/refusal.js";
 import type { ClickMethod, FrameTarget, OpaqueDriverTarget, OpaqueTargetRef } from "../types.js";
 import type { RawCdpClient } from "./cdp-client.js";
 import {
@@ -337,6 +338,25 @@ export async function resolveDriverTarget(
           ? (ctx.getFrameByCdpId(record.cdpFrameId) ?? ctx.getMainFrame())
           : ctx.getMainFrame();
     if (record.backendNodeId !== undefined && record.cdpSessionId === frame.cdpSessionId) {
+      // Verify live DOM node identity before dispatch: if an SPA replaced or
+      // detached the element in-place without top-level navigation, reject
+      // immediately with `target_stale` instead of acting on a stale or wrong node.
+      const isConnected = await verifyBackendNodeConnected(
+        ctx.client,
+        frame.cdpSessionId,
+        frame.cdpFrameId,
+        record.backendNodeId,
+        {
+          timeoutMs: ctx.timeoutMs,
+          ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+        },
+      );
+      if (!isConnected) {
+        throw new BrokerRefusal(
+          "target_stale",
+          "Target ref is stale: DOM element was detached or replaced in-place",
+        );
+      }
       return {
         backendNodeId: record.backendNodeId,
         cdpSessionId: frame.cdpSessionId,
@@ -751,6 +771,254 @@ export async function callFunctionOnBackendNodeIsolated<T = unknown>(
     await client
       .send("Runtime.releaseObjectGroup", { objectGroup }, {
         sessionId,
+        timeoutMs: 2_000,
+      })
+      .catch(() => undefined);
+  }
+}
+
+/**
+ * Verify in an ephemeral isolated world that `backendNodeId` still resolves to a
+ * live, connected DOM node belonging to the frame's current `document`.
+ * Returns `false` if the element was detached or replaced in-place by an SPA.
+ */
+export async function verifyBackendNodeConnected(
+  client: RawCdpClient,
+  sessionId: string,
+  cdpFrameId: string,
+  backendNodeId: number,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  try {
+    const connected = await callFunctionOnBackendNodeIsolated<boolean>(
+      client,
+      sessionId,
+      cdpFrameId,
+      backendNodeId,
+      `function() {
+        return Boolean(this && this.isConnected === true && this.ownerDocument === document);
+      }`,
+      [],
+      {
+        timeoutMs: options.timeoutMs ?? 3_000,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        worldName: "squirewright-node-check",
+      },
+    );
+    return connected === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read a credential value from a single resolved DOM node inside an ephemeral
+ * isolated world (zero `Runtime.enable`, never reads unrelated page text).
+ */
+export async function performReadCaptureElement(
+  ctx: ActionContext,
+  target: OpaqueDriverTarget,
+): Promise<{ value: string; tag: string }> {
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const resolved = await resolveDriverTarget(ctx, target);
+  ctx.revalidate(pinnedFrame);
+  const read = await callFunctionOnBackendNodeIsolated<{
+    connected: boolean;
+    value: string;
+    tag: string;
+  }>(
+    ctx.client,
+    resolved.cdpSessionId,
+    resolved.cdpFrameId,
+    resolved.backendNodeId,
+    `function() {
+      if (!this || this.isConnected !== true || this.ownerDocument !== document) {
+        return { connected: false, value: "", tag: "" };
+      }
+      const tag = (this.localName || this.nodeName || "").toLowerCase();
+      let raw = "";
+      if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
+        raw = typeof this.value === "string" ? this.value : "";
+      } else if (this instanceof HTMLElement) {
+        raw = typeof this.innerText === "string" && this.innerText.length > 0
+          ? this.innerText
+          : (this.textContent || "");
+      } else {
+        raw = this.textContent || "";
+      }
+      const trimmed = raw.trim();
+      return {
+        connected: true,
+        value: trimmed.length <= 8192 ? trimmed : "",
+        tag,
+      };
+    }`,
+    [],
+    {
+      timeoutMs: ctx.timeoutMs,
+      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+      worldName: "squirewright-capture-read",
+    },
+  );
+  if (!read?.connected) {
+    throw new BrokerRefusal(
+      "target_stale",
+      "Capture target element was detached or replaced before reading",
+    );
+  }
+  ctx.revalidate(pinnedFrame);
+  return { value: read.value, tag: read.tag };
+}
+
+/**
+ * Click a Copy button while capturing ONLY a document-attributed clipboard write
+ * performed by that exact document during the click (`navigator.clipboard.writeText`
+ * or `document.execCommand("copy")` / `copy` event `clipboardData.setData`).
+ *
+ * NEVER reads the ambient OS clipboard (`navigator.clipboard.readText` is never called).
+ * Returns `null` if the document did not perform a write during the click.
+ */
+export async function performCaptureDocumentCopyWrite(
+  ctx: ActionContext,
+  target: OpaqueDriverTarget,
+): Promise<{ value: string } | null> {
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const resolved = await resolveDriverTarget(ctx, target);
+  ctx.revalidate(pinnedFrame);
+
+  // Only install on main-frame or OOPIF-root sessions where Runtime.evaluate
+  // targets the resolved frame's own main world cleanly.
+  const canInstallInFrame =
+    resolved.frame.isMainFrame || resolved.cdpSessionId !== ctx.mainSessionId;
+  if (!canInstallInFrame) {
+    return null;
+  }
+
+  const slotKey = `__tsCopyCap_${Date.now()}_${Math.random().toString(36).slice(2, 10)}`;
+  const sendOpts = {
+    sessionId: resolved.cdpSessionId,
+    timeoutMs: Math.min(3_000, ctx.timeoutMs),
+    ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+  };
+
+  const installExpr = `(() => {
+    const key = ${JSON.stringify(slotKey)};
+    const state = { value: null, origWriteText: null, origExecCommand: null, onCopy: null, clipboardObj: null };
+    const record = (text) => {
+      if (typeof text === "string" && text.length > 0 && text.length <= 8192) {
+        state.value = text;
+      }
+    };
+    try {
+      const cb = navigator.clipboard;
+      if (cb && typeof cb.writeText === "function") {
+        state.clipboardObj = cb;
+        state.origWriteText = cb.writeText.bind(cb);
+        Object.defineProperty(cb, "writeText", {
+          configurable: true,
+          writable: true,
+          value: function(text) {
+            record(String(text ?? ""));
+            return Promise.resolve();
+          },
+        });
+      }
+    } catch {}
+    try {
+      state.onCopy = (ev) => {
+        try {
+          const cd = ev.clipboardData;
+          if (cd && typeof cd.setData === "function") {
+            const origSet = cd.setData.bind(cd);
+            cd.setData = (type, data) => {
+              if (String(type).toLowerCase().startsWith("text")) record(String(data ?? ""));
+              return origSet(type, data);
+            };
+          }
+        } catch {}
+      };
+      document.addEventListener("copy", state.onCopy, true);
+    } catch {}
+    try {
+      if (typeof document.execCommand === "function") {
+        state.origExecCommand = document.execCommand.bind(document);
+        document.execCommand = function(cmd, ...rest) {
+          if (String(cmd).toLowerCase() === "copy") {
+            try {
+              const sel = window.getSelection ? String(window.getSelection() || "") : "";
+              if (sel.length > 0) record(sel);
+            } catch {}
+            try {
+              const active = document.activeElement;
+              if (
+                state.value === null &&
+                active &&
+                (active instanceof HTMLInputElement || active instanceof HTMLTextAreaElement) &&
+                typeof active.value === "string" &&
+                active.value.length > 0
+              ) {
+                record(active.value);
+              }
+            } catch {}
+          }
+          return state.origExecCommand(cmd, ...rest);
+        };
+      }
+    } catch {}
+    Object.defineProperty(window, key, { configurable: true, enumerable: false, value: state });
+    return true;
+  })()`;
+
+  const readExpr = `(() => {
+    const s = window[${JSON.stringify(slotKey)}];
+    return s && typeof s.value === "string" ? s.value : null;
+  })()`;
+
+  const cleanupExpr = `(() => {
+    const key = ${JSON.stringify(slotKey)};
+    const s = window[key];
+    if (!s) return false;
+    try {
+      if (s.clipboardObj && s.origWriteText) {
+        delete s.clipboardObj.writeText;
+      }
+    } catch {}
+    try {
+      if (s.onCopy) document.removeEventListener("copy", s.onCopy, true);
+    } catch {}
+    try {
+      if (s.origExecCommand) document.execCommand = s.origExecCommand;
+    } catch {}
+    try { delete window[key]; } catch {}
+    return true;
+  })()`;
+
+  await ctx.client.send("Runtime.evaluate", { expression: installExpr, returnByValue: true }, sendOpts);
+  try {
+    await performClick(ctx, { ...target, method: "click" });
+    const deadline = Date.now() + 300;
+    for (;;) {
+      ctx.revalidate(pinnedFrame);
+      const res = await ctx.client
+        .send<{ result?: { value?: string | null } }>(
+          "Runtime.evaluate",
+          { expression: readExpr, returnByValue: true },
+          sendOpts,
+        )
+        .catch(() => null);
+      const val = res?.result?.value;
+      if (typeof val === "string" && val.trim().length > 0) {
+        return { value: val.trim() };
+      }
+      if (Date.now() >= deadline) return null;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  } finally {
+    await ctx.client
+      .send("Runtime.evaluate", { expression: cleanupExpr, returnByValue: true }, {
+        sessionId: resolved.cdpSessionId,
         timeoutMs: 2_000,
       })
       .catch(() => undefined);

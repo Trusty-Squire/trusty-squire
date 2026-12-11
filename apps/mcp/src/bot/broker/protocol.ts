@@ -27,7 +27,12 @@
 // starts or reads it and returns without holding a session of its own.
 
 import type { Observation } from "../provision-session.js";
-import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../driver/types.js";
+import type {
+  ActionTabLineageEntry,
+  DocumentGeneration,
+  OpaqueContextId,
+  OpaquePageId,
+} from "../driver/types.js";
 
 /** The wire methods: legacy Contract B operations plus versioned `rpc` and session handoff/resume for vNext REPL. */
 export type BrokerWireMethod =
@@ -74,6 +79,32 @@ export interface BrokerRpcRequest {
   readonly account?: BrokerAccount;
 }
 
+/** Session-bound credential capture destination configured ONLY at trusted session open (immutable thereafter). */
+export type SessionCaptureDestination =
+  | {
+      readonly kind: "vault";
+      readonly provider: "squire" | "1password" | "bitwarden";
+      readonly account?: string;
+    }
+  | {
+      readonly kind: "caller_sink";
+      readonly sinkId?: string;
+    };
+
+/** Tab lineage descriptor emitted on action receipts with callback query/fragment scrubbed. */
+export type TabLineageEntry = ActionTabLineageEntry;
+
+/** Private wire-only sink delivery envelope stripped by the trusted SDK client before returning opaque receipts. */
+export interface BrokerCallerSinkDelivery {
+  readonly operationId: string;
+  readonly name: string;
+  readonly origin: string;
+  readonly kind: "api_key" | "login" | "note";
+  readonly fields: Record<string, string>;
+  readonly createOnly: true;
+  readonly sinkId?: string;
+}
+
 /** Versioned `rpc` wire reply carrying the structured per-call receipt. */
 export interface BrokerRpcResponse {
   readonly rpcVersion: 1;
@@ -81,6 +112,8 @@ export interface BrokerRpcResponse {
   readonly result?: unknown;
   readonly error?: { readonly code: string; readonly message: string };
   readonly receipt: BrokerCallReceipt;
+  /** Present ONLY on wire replies for sessions opened with `captureDestination: { kind: "caller_sink" }` and stripped before planner/REPL visibility. */
+  readonly callerSinkDelivery?: BrokerCallerSinkDelivery;
 }
 
 /** Versioned vNext broker RPC methods exposed to the unprivileged REPL worker. */
@@ -112,6 +145,7 @@ export type BrokerRpcMethod =
   | "vault.otp"
   | "vault.pay"
   | "vault.capture"
+  | "vault.captureFromPage"
   | "vault.fetch"
   | "vault.grant"
   | "vault.revoke"
@@ -146,6 +180,11 @@ export interface BrokerCallReceipt {
   readonly startedAt: number;
   readonly finishedAt: number;
   readonly outputTruncated?: boolean;
+  /** Action-correlated tab lineage emitted on click/navigate receipts. */
+  readonly openerPageId?: OpaquePageId | null;
+  readonly triggeringActionId?: string;
+  readonly openedPages?: readonly TabLineageEntry[];
+  readonly closedPages?: readonly TabLineageEntry[];
 }
 
 /**
@@ -178,11 +217,14 @@ export interface BrokerCapabilities {
   readonly rpcV1?: boolean;
   /** Supports Milestone 2 multi-profile/ephemeral/background `open` options and `browser.newContext` / `page.share`. */
   readonly multiSessionV1?: boolean;
+  /** Supports hardened Option C public `@trusty-squire/mcp/client` SDK primitives (session-bound capture destination, create-only `vault.captureFromPage`, split-box `vault.otp`, restricted observe, action-correlated tab lineage). */
+  readonly clientSdkV1?: boolean;
 }
 
 export const BROKER_CAPABILITIES: Readonly<BrokerCapabilities> = Object.freeze({
   rpcV1: true,
   multiSessionV1: true,
+  clientSdkV1: true,
 });
 
 export function supportsBrokerRpcV1(welcome: ConnectResult | undefined): boolean {
@@ -191,6 +233,10 @@ export function supportsBrokerRpcV1(welcome: ConnectResult | undefined): boolean
 
 export function supportsBrokerMultiSessionV1(welcome: ConnectResult | undefined): boolean {
   return welcome?.capabilities?.multiSessionV1 === true;
+}
+
+export function supportsBrokerClientSdkV1(welcome: ConnectResult | undefined): boolean {
+  return welcome?.capabilities?.rpcV1 === true && welcome?.capabilities?.clientSdkV1 === true;
 }
 
 export interface ConnectResult {
@@ -218,6 +264,10 @@ export interface OpenRequest {
   initialObservation?: "drive";
   /** Explicitly identifies a REPL session open (selects Squirewright when enabled without affecting legacy `operate_*` sessions). */
   repl?: boolean;
+  /** Immutable capture destination bound exclusively at trusted session open (cannot be overridden by REPL/planner args). */
+  captureDestination?: SessionCaptureDestination;
+  /** When true, arms the pre-reveal restricted observe fence on the session from startup. */
+  restrictedObserve?: boolean;
   /** This open IS the connect re-auth ceremony, and one thing follows from it:
    * it adopts whatever identity the shared browser is already live under
    * instead of requesting one. Without that, an open carrying no proxy

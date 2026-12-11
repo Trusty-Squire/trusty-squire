@@ -8462,6 +8462,8 @@ export interface CompactControlNames {
 export interface InteractiveElement {
   /** Private CDP node identity; never a page-authored attribute or wire ref. */
   observationIdentity?: string;
+  /** Opaque driver/broker target ref bound to this observation's docGen & DOM node identity. */
+  ref?: string;
   /** Full material intent captured with that node, excluding transient state. */
   observationIntent?: string;
   /** Physical owner evidence for live checks; excluded from durable re-render intent. */
@@ -8469,6 +8471,8 @@ export interface InteractiveElement {
   index: number;
   tag: string;
   type: string | null;
+  /** Explicit normalized input type (`text`, `email`, `password`, `select`, `textarea`, etc.). */
+  inputType?: string | null;
   id: string | null;
   name: string | null;
   placeholder: string | null;

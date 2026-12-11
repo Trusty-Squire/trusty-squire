@@ -115,7 +115,34 @@ export interface VaultCaptureParams {
   readonly fields?: Record<string, string>;
   readonly provider?: string;
   readonly account?: string;
+  /** When true, refuse to overwrite an existing credential with the same name/origin. */
+  readonly createOnly?: boolean;
+  /** Idempotency key for dropped-ack reconciliation before minting/creating a duplicate secret. */
+  readonly operationId?: string;
   readonly signal?: AbortSignal;
+}
+
+export type VaultOtpOutcome =
+  | { readonly status: "available"; readonly code: string }
+  | { readonly status: "unavailable"; readonly reason?: string }
+  | { readonly status: "expired"; readonly reason?: string }
+  | { readonly status: "ambiguous"; readonly reason?: string; readonly candidateCount?: number };
+
+export type VaultOtpResolution = { readonly code: string } | VaultOtpOutcome | null;
+
+/** Trusted caller-provided capture sink bound at session open (never selectable from REPL/planner args). */
+export interface CallerCaptureSink {
+  store(record: {
+    readonly operationId: string;
+    readonly name: string;
+    readonly origin: string;
+    readonly kind: "api_key" | "login" | "note";
+    readonly fields: Record<string, string>;
+    readonly createOnly: true;
+  }): Promise<{ readonly entryId: string; readonly stored: true; readonly created?: boolean }>;
+  reconcile?(
+    operationId: string,
+  ): Promise<{ readonly entryId: string; readonly stored: true } | null>;
 }
 
 export interface VaultFetchParams {
@@ -227,12 +254,16 @@ export interface VaultProvider {
     sourceId: string | undefined,
     topOrigin: string,
     options?: VaultOtpResolveOptions,
-  ): Promise<{ code: string } | null>;
+  ): Promise<VaultOtpResolution>;
   resolveCardSecret?(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(
     params: VaultCaptureParams,
-  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId }>;
+  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId; created?: boolean }>;
+  reconcileCapture?(
+    operationId: string,
+    options?: { readonly provider?: string; readonly account?: string; readonly signal?: AbortSignal },
+  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId } | null>;
   fetch?(params: VaultFetchParams): Promise<VaultFetchResult>;
   reveal?(params: VaultRevealParams): Promise<VaultRevealResult>;
   cleanup?(): void;

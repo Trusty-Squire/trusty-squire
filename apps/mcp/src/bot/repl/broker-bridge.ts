@@ -7,20 +7,30 @@ import {
   asOpaqueContextId,
   asOpaquePageId,
   asOpaqueTargetRef,
+  type ActionTabLineageDelta,
   type ClickMethod,
   type DocumentGeneration,
   type FrameTarget,
+  type ObserveOptions,
   type OpaqueContextId,
   type OpaqueDriverTarget,
   type OpaqueFrameInfo,
   type OpaquePageId,
   type OpaquePageInfo,
+  type PageCapture,
   type PageHandle,
   type ReplDriverBackend,
 } from "../driver/types.js";
 import type { BrokerAuthority, BrokerPrincipal } from "../broker/authority.js";
 import type { SessionReapPinKind } from "../broker/custody.js";
-import type { BrokerCallReceipt, BrokerRpcMethod } from "../broker/protocol.js";
+import type {
+  BrokerCallReceipt,
+  BrokerCallerSinkDelivery,
+  BrokerRpcMethod,
+  SessionCaptureDestination,
+  TabLineageEntry,
+} from "../broker/protocol.js";
+import { storableCredentials } from "../capture/capture.js";
 import { EphemeralIdleReaper, MAX_EPHEMERAL_IDLE_TTL_MS } from "../broker/runtime.js";
 import {
   assertFrameTargetBinding,
@@ -42,6 +52,8 @@ import {
   assertValidVaultSelectors,
   assertVaultProviderId,
   resolveTargetProvider,
+  type CallerCaptureSink,
+  type VaultOtpResolution,
   type VaultProviderId,
 } from "../vault/types.js";
 import { containsForbiddenCardToken, opaqueDriverTargetSchema } from "./protocol.js";
@@ -137,7 +149,8 @@ export interface ReplVaultProvider {
   resolveOtpSecret(
     sourceId: string | undefined,
     topOrigin: string,
-  ): Promise<{ code: string } | null>;
+    options?: { provider?: string; account?: string; signal?: AbortSignal },
+  ): Promise<VaultOtpResolution>;
   resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(params: {
@@ -147,8 +160,14 @@ export interface ReplVaultProvider {
     fields?: Record<string, string>;
     provider?: string;
     account?: string;
+    createOnly?: boolean;
+    operationId?: string;
     signal?: AbortSignal;
-  }): Promise<{ entryId: string; stored: true; provider?: VaultProviderId }>;
+  }): Promise<{ entryId: string; stored: true; provider?: VaultProviderId; created?: boolean }>;
+  reconcileCapture?(
+    operationId: string,
+    options?: { provider?: string; account?: string; signal?: AbortSignal },
+  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId } | null>;
   fetch?(params: {
     credentialId: string;
     url: string;
@@ -219,6 +238,14 @@ export interface ReplBrokerBridgeOptions {
   pendingApprovalPinTtlMs?: number;
   journal?: CeremonyJournal;
   getAccountId?: () => string | null;
+  /** Immutable session-bound capture destination set ONLY at trusted session open. */
+  captureDestination?: SessionCaptureDestination;
+  /** True when `captureDestination` was explicitly pinned at session open (locks `vault.capture` provider too). */
+  captureDestinationExplicit?: boolean;
+  /** Optional trusted in-process capture sink bound at session open when `captureDestination.kind === "caller_sink"`. */
+  callerCaptureSink?: CallerCaptureSink;
+  /** When true, arms the pre-reveal restricted observe fence from session start. */
+  restrictedObserve?: boolean;
 }
 
 export const DEFAULT_PENDING_APPROVAL_PIN_TTL_MS = 10 * 60_000;
@@ -228,6 +255,8 @@ export interface RpcDispatchResult {
   readonly result?: unknown;
   readonly error?: { readonly code: string; readonly message: string };
   readonly receipt: BrokerCallReceipt;
+  /** Private wire-only sink delivery stripped before planner/REPL visibility. */
+  readonly callerSinkDelivery?: BrokerCallerSinkDelivery;
 }
 
 const pageScopedBase = {
@@ -242,6 +271,8 @@ const clickSchema = z
     ...pageScopedBase,
     target: opaqueDriverTargetSchema,
     method: z.enum(["click", "js_click"]).default("click"),
+    /** When true, arms the pre-reveal restricted observe fence BEFORE clicking (e.g. before revealing a newly created API key). */
+    preRevealFence: z.boolean().optional(),
   })
   .strict();
 const typeSchema = z
@@ -267,12 +298,22 @@ const scrollSchema = z
     target: opaqueDriverTargetSchema.optional(),
   })
   .strict();
-const screenshotSchema = z.object({ ...pageScopedBase }).strict();
+const screenshotSchema = z
+  .object({
+    ...pageScopedBase,
+    restricted: z.boolean().optional(),
+  })
+  .strict();
 const observeSchema = z
   .object({
     ...pageScopedBase,
     settlePage: z.boolean().optional(),
     mode: z.enum(["ax", "full"]).optional(),
+    restricted: z.boolean().optional(),
+    preRevealFence: z.boolean().optional(),
+    maxFieldBytes: z.number().int().min(16).max(4096).optional(),
+    maxTotalBytes: z.number().int().min(512).max(256 * 1024).optional(),
+    maxElements: z.number().int().min(1).max(1000).optional(),
   })
   .strict();
 const framesSchema = z.object({ ...pageScopedBase }).strict();
@@ -362,15 +403,21 @@ const vaultOtpSchema = z
     pageId: z.string().min(1),
     docGen: z.number().int().nonnegative(),
     sourceId: z.string().min(1).optional(),
+    provider: z.string().min(1).optional(),
+    account: z.string().min(1).optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
     frameId: z.string().min(1).optional(),
     framePath: z.string().min(1).optional(),
     frameDocGen: z.number().int().nonnegative().optional(),
-    target: opaqueDriverTargetSchema,
+    target: opaqueDriverTargetSchema.optional(),
+    targets: z.array(opaqueDriverTargetSchema).min(1).max(16).optional(),
     submitTarget: opaqueDriverTargetSchema.optional(),
   })
-  .strict();
+  .strict()
+  .refine((v) => (v.target !== undefined) !== (v.targets !== undefined), {
+    message: "Provide either target or targets[] (not both)",
+  });
 
 const vaultPaySchema = z
   .object({
@@ -411,6 +458,153 @@ const vaultCaptureSchema = z
     account: z.string().min(1).optional(),
   })
   .strict();
+
+const vaultCaptureFromPageSchema = z
+  .object({
+    contextId: z.string().min(1),
+    pageId: z.string().min(1),
+    docGen: z.number().int().nonnegative(),
+    expectedOrigin: z.string().min(1),
+    recipientFrameOrigin: z.string().min(1).optional(),
+    frameId: z.string().min(1).optional(),
+    framePath: z.string().min(1).optional(),
+    frameDocGen: z.number().int().nonnegative().optional(),
+    target: opaqueDriverTargetSchema.optional(),
+    elementRef: z.string().min(1).optional(),
+    strategy: z.enum(["element", "copy_click"]).default("element"),
+    name: z.string().min(1),
+    kind: z.enum(["api_key", "login", "note"]).default("api_key"),
+    fieldName: z.string().min(1).default("api_key"),
+    operationId: z.string().min(1),
+  })
+  .strict()
+  .refine((v) => v.target !== undefined || v.elementRef !== undefined, {
+    message: "target or elementRef is required",
+  });
+
+const FORBIDDEN_CAPTURE_DESTINATION_KEYS = new Set([
+  "captureDestination",
+  "destination",
+  "sink",
+  "sinkId",
+  "sinkPath",
+  "deliverCredentials",
+  "callback",
+  "callbackUrl",
+  "outputPath",
+  "filePath",
+  "targetSink",
+  "redirectTo",
+]);
+
+const CALLBACK_PATH_PATTERN =
+  /(?:^|\/)(?:callback|oauth|oauth2|auth|sso|signin|sign-in|login|log-in|verify|confirm|magic|redirect|exchange|token)(?:\/|$)/i;
+const SENSITIVE_QUERY_KEY_PATTERN =
+  /(?:^|_|-)(?:code|state|token|access_token|id_token|refresh_token|secret|key|auth|session|ticket|sig|signature|nonce|verifier|jwt|assertion|saml|samlresponse|oauth_token|oauth_verifier)(?:$|_|-)/i;
+
+/**
+ * Scrub OAuth callback query strings and fragments from planner-visible URLs.
+ * Popups and any callback/auth/token-bearing URLs have their entire query
+ * string and hash fragment stripped.
+ */
+export function scrubPlannerVisibleUrl(rawUrl: string, forceStripQueryAndFragment = false): string {
+  if (!rawUrl || rawUrl === "about:blank") return rawUrl;
+  let parsed: URL;
+  try {
+    parsed = new URL(rawUrl);
+  } catch {
+    return rawUrl.split(/[?#]/)[0] ?? rawUrl;
+  }
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+    return rawUrl;
+  }
+  const hasFragment = parsed.hash.length > 0;
+  const hasQuery = parsed.search.length > 0;
+  if (!hasFragment && !hasQuery) return rawUrl;
+
+  if (forceStripQueryAndFragment || CALLBACK_PATH_PATTERN.test(parsed.pathname)) {
+    return `${parsed.origin}${parsed.pathname}`;
+  }
+  if (hasFragment) {
+    // Always strip fragments from planner-visible URLs (implicit OAuth tokens live in #).
+    if (!hasQuery) return `${parsed.origin}${parsed.pathname}`;
+  }
+  for (const key of parsed.searchParams.keys()) {
+    if (SENSITIVE_QUERY_KEY_PATTERN.test(key)) {
+      return `${parsed.origin}${parsed.pathname}`;
+    }
+  }
+  return hasFragment ? `${parsed.origin}${parsed.pathname}${parsed.search}` : rawUrl;
+}
+
+function scrubLineageEntry(entry: TabLineageEntry): TabLineageEntry {
+  return {
+    ...entry,
+    url: scrubPlannerVisibleUrl(entry.url, true),
+  };
+}
+
+function assertNoCaptureDestinationOverride(
+  rawParams: Record<string, unknown>,
+  rejectProviderAccount: boolean,
+): void {
+  for (const key of Object.keys(rawParams)) {
+    if (FORBIDDEN_CAPTURE_DESTINATION_KEYS.has(key)) {
+      throw new BrokerRefusal(
+        "destination_override_rejected",
+        `Capture destination cannot be overridden via RPC argument "${key}"; destination is immutably bound at session open`,
+      );
+    }
+    if (rejectProviderAccount && (key === "provider" || key === "account")) {
+      throw new BrokerRefusal(
+        "destination_override_rejected",
+        `Capture destination "${key}" cannot be overridden on vault.captureFromPage; destination is immutably bound at session open`,
+      );
+    }
+  }
+}
+
+function stripRestrictedCapture(capture: PageCapture): PageCapture {
+  const stripNode = (node: PageCapture["root"]): PageCapture["root"] => ({
+    ...node,
+    value: "",
+    attributes: Object.fromEntries(
+      Object.entries(node.attributes).filter(
+        ([k]) =>
+          !["value", "data-value", "data-secret", "data-key", "data-token", "data-clipboard-text"].includes(
+            k.toLowerCase(),
+          ),
+      ),
+    ),
+    axProperties: node.axProperties.filter(
+      (p) => !["value", "valuetext", "description", "errormessage"].includes(p.name),
+    ),
+    children: node.children.map(stripNode),
+    contentDocument: node.contentDocument !== null ? stripNode(node.contentDocument) : null,
+  });
+  const elements = capture.elements.map((el) => {
+    const tag = el.tag.toLowerCase();
+    const role = (el.role ?? "").toLowerCase();
+    const isButtonOrLink =
+      tag === "button" || tag === "a" || role === "button" || role === "link";
+    return {
+      ...el,
+      value: null,
+      visibleText: isButtonOrLink ? el.visibleText : null,
+      selectOptions: null,
+      selectedOptionText: null,
+    };
+  });
+  const nodeElements = new Map(elements.map((el) => [el.observationIdentity ?? String(el.index), el]));
+  return {
+    ...capture,
+    root: stripNode(capture.root),
+    elements,
+    nodeElements,
+    notices: [],
+    restricted: true,
+  };
+}
 
 const SECRET_PLACEHOLDER_IN_URL = /\$\{SECRET(?:_JSON|_BASIC)?(?:\.[^}]+)?\}/i;
 
@@ -680,9 +874,20 @@ async function validateAndUnwrapTarget(
   }
   const stored = await driver.resolveTargetRefInfo(handle, target.ref);
   if (stored === null) {
-    throw new BrokerRefusal("stale_ref", `Opaque ref target ${label} is unknown or stale`);
+    throw new BrokerRefusal("target_stale", `Opaque ref target ${label} is unknown or stale`);
+  }
+  if (stored.stale === true) {
+    throw new BrokerRefusal(
+      "target_stale",
+      `Opaque ref target ${label} is stale: DOM node was replaced or detached`,
+    );
   }
   assertFrameMatchesRecipient(label, stored.frame, recipient);
+  if (stored.preserveRef === true) {
+    return stored.frame !== undefined
+      ? { kind: "ref", ref: target.ref, frame: stored.frame }
+      : { kind: "ref", ref: target.ref };
+  }
   if (stored.frame !== undefined) {
     return { kind: "frame", frame: stored.frame, selector: stored.selector };
   }
@@ -776,6 +981,22 @@ export class ReplBrokerBridge {
   private readonly pendingApprovalPinTtlMs: number;
   private readonly journal?: CeremonyJournal;
   private readonly getAccountIdFn: () => string | null;
+  private readonly captureDestination: SessionCaptureDestination;
+  private readonly captureDestinationExplicit: boolean;
+  private readonly callerCaptureSink?: CallerCaptureSink;
+  private restrictedFenceActive: boolean;
+  private readonly captureOperations = new Map<
+    string,
+    | {
+        readonly status: "committed";
+        readonly entryId: string;
+        readonly destination: string;
+        readonly fieldNames: readonly string[];
+        readonly origin: string;
+      }
+    | { readonly status: "ambiguous"; readonly name: string; readonly origin: string }
+  >();
+  private readonly captureCreateOnlyNames = new Map<string, string>();
   private readonly inFlightApprovals = new Map<string, BrokerRpcMethod>();
   private readonly disconnectedApprovals = new Set<string>();
   private readonly recordedApprovalIds = new Set<string>();
@@ -810,6 +1031,14 @@ export class ReplBrokerBridge {
       options.pendingApprovalPinTtlMs ?? DEFAULT_PENDING_APPROVAL_PIN_TTL_MS,
     );
     this.getAccountIdFn = options.getAccountId ?? (() => null);
+    this.captureDestination = options.captureDestination
+      ? Object.freeze({ ...options.captureDestination })
+      : Object.freeze({ kind: "vault" as const, provider: "squire" as const });
+    this.captureDestinationExplicit = options.captureDestinationExplicit === true;
+    if (options.callerCaptureSink !== undefined) {
+      this.callerCaptureSink = options.callerCaptureSink;
+    }
+    this.restrictedFenceActive = options.restrictedObserve === true;
     const journal = options.journal ?? options.authority.ceremonyJournal;
     if (journal !== undefined) {
       this.journal = journal;
@@ -1269,6 +1498,12 @@ export class ReplBrokerBridge {
     let receiptSubmitIntentId: string | undefined;
     let receiptDispatchCount: number | undefined;
     let receiptReconciliationRequired: boolean | undefined;
+    let receiptOutputTruncated: boolean | undefined;
+    let receiptOpenerPageId: OpaquePageId | null | undefined;
+    let receiptTriggeringActionId: string | undefined;
+    let receiptOpenedPages: TabLineageEntry[] | undefined;
+    let receiptClosedPages: TabLineageEntry[] | undefined;
+    let callerSinkDelivery: BrokerCallerSinkDelivery | undefined;
 
     const recordReceipt = (
       status: BrokerCallReceipt["status"],
@@ -1301,6 +1536,13 @@ export class ReplBrokerBridge {
         ...(receiptReconciliationRequired !== undefined
           ? { reconciliationRequired: receiptReconciliationRequired }
           : {}),
+        ...(receiptOutputTruncated !== undefined ? { outputTruncated: receiptOutputTruncated } : {}),
+        ...(receiptOpenerPageId !== undefined ? { openerPageId: receiptOpenerPageId } : {}),
+        ...(receiptTriggeringActionId !== undefined
+          ? { triggeringActionId: receiptTriggeringActionId }
+          : {}),
+        ...(receiptOpenedPages !== undefined ? { openedPages: receiptOpenedPages } : {}),
+        ...(receiptClosedPages !== undefined ? { closedPages: receiptClosedPages } : {}),
         ...(scrubbedCode !== undefined ? { code: scrubbedCode } : {}),
         ...(scrubbedMessage !== undefined ? { message: scrubbedMessage } : {}),
         ...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
@@ -1331,8 +1573,12 @@ export class ReplBrokerBridge {
                 contextId: p.handle.contextId,
                 pageId: p.handle.pageId,
                 docGen: p.handle.docGen,
-                url: p.url,
+                url: scrubPlannerVisibleUrl(p.url, p.openerPageId != null),
                 origin: p.origin,
+                ...(p.openerPageId !== undefined ? { openerPageId: p.openerPageId } : {}),
+                ...(p.triggeringActionId !== undefined
+                  ? { triggeringActionId: p.triggeringActionId }
+                  : {}),
               }));
             },
             { serialize: false, signal: callSignal },
@@ -1361,8 +1607,14 @@ export class ReplBrokerBridge {
                 contextId: current.handle.contextId,
                 pageId: current.handle.pageId,
                 docGen: current.handle.docGen,
-                url: current.url,
+                url: scrubPlannerVisibleUrl(current.url, current.openerPageId != null),
                 origin: current.origin,
+                ...(current.openerPageId !== undefined
+                  ? { openerPageId: current.openerPageId }
+                  : {}),
+                ...(current.triggeringActionId !== undefined
+                  ? { triggeringActionId: current.triggeringActionId }
+                  : {}),
               };
             },
             { serialize: false, signal: callSignal },
@@ -1500,14 +1752,58 @@ export class ReplBrokerBridge {
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
-              await this.runAgentBrowserAction(
-                () => this.driver.navigate(parsed.url, handle),
-                signal,
-              );
+              receiptOpenerPageId = handle.pageId;
+              receiptTriggeringActionId = callId;
+              const pagesBefore =
+                this.driver.beginActionLineage === undefined
+                  ? await this.driver.listPages()
+                  : undefined;
+              const finishLineage = this.driver.beginActionLineage?.(callId, handle.pageId);
+              try {
+                await this.runAgentBrowserAction(
+                  () => this.driver.navigate(parsed.url, handle),
+                  signal,
+                );
+              } finally {
+                if (finishLineage !== undefined) {
+                  const delta: ActionTabLineageDelta = finishLineage();
+                  receiptOpenedPages = delta.openedPages.map(scrubLineageEntry);
+                  receiptClosedPages = delta.closedPages.map(scrubLineageEntry);
+                }
+              }
               this.assertNotFenced(signal);
-              const updated = (await this.driver.listPages()).find(
-                (p) => p.handle.pageId === handle.pageId,
-              );
+              const pagesAfter = await this.driver.listPages();
+              if (finishLineage === undefined && pagesBefore !== undefined) {
+                const beforeIds = new Set(pagesBefore.map((p) => p.handle.pageId));
+                const afterIds = new Set(pagesAfter.map((p) => p.handle.pageId));
+                receiptOpenedPages = pagesAfter
+                  .filter((p) => !beforeIds.has(p.handle.pageId))
+                  .map((p) =>
+                    scrubLineageEntry({
+                      contextId: p.handle.contextId,
+                      pageId: p.handle.pageId,
+                      docGen: p.handle.docGen,
+                      url: p.url,
+                      origin: p.origin,
+                      openerPageId: p.openerPageId ?? handle.pageId,
+                      triggeringActionId: callId,
+                    }),
+                  );
+                receiptClosedPages = pagesBefore
+                  .filter((p) => !afterIds.has(p.handle.pageId))
+                  .map((p) =>
+                    scrubLineageEntry({
+                      contextId: p.handle.contextId,
+                      pageId: p.handle.pageId,
+                      docGen: p.handle.docGen,
+                      url: p.url,
+                      origin: p.origin,
+                      openerPageId: p.openerPageId ?? null,
+                      closed: true,
+                    }),
+                  );
+              }
+              const updated = pagesAfter.find((p) => p.handle.pageId === handle.pageId);
               if (updated !== undefined) {
                 this.authority.updateHandleGeneration(
                   this.sessionId,
@@ -1516,6 +1812,7 @@ export class ReplBrokerBridge {
                   updated.origin,
                 );
                 receiptDocGen = updated.handle.docGen;
+                const scrubbedUrl = scrubPlannerVisibleUrl(updated.url, updated.openerPageId != null);
                 if (typeof this.driver.attemptLocalCaptcha === "function") {
                   const captcha = await this.driver.attemptLocalCaptcha(updated.handle);
                   if (captcha.status === "needs_owner_action") {
@@ -1525,11 +1822,11 @@ export class ReplBrokerBridge {
                       reason: captcha.reason,
                       kind: captcha.kind,
                       attempts: captcha.attempts,
-                      frameUrl: captcha.frameUrl,
+                      frameUrl: scrubPlannerVisibleUrl(captcha.frameUrl, true),
                       contextId: updated.handle.contextId,
                       pageId: updated.handle.pageId,
                       docGen: updated.handle.docGen,
-                      url: updated.url,
+                      url: scrubbedUrl,
                       origin: updated.origin,
                     };
                   }
@@ -1538,12 +1835,22 @@ export class ReplBrokerBridge {
                   contextId: updated.handle.contextId,
                   pageId: updated.handle.pageId,
                   docGen: updated.handle.docGen,
-                  url: updated.url,
+                  url: scrubbedUrl,
                   origin: updated.origin,
+                  openerPageId: receiptOpenerPageId,
+                  triggeringActionId: callId,
+                  openedPages: receiptOpenedPages ?? [],
+                  closedPages: receiptClosedPages ?? [],
                 };
               }
               receiptDocGen = handle.docGen;
-              return { navigated: true };
+              return {
+                navigated: true,
+                openerPageId: receiptOpenerPageId,
+                triggeringActionId: callId,
+                openedPages: receiptOpenedPages ?? [],
+                closedPages: receiptClosedPages ?? [],
+              };
             },
             { serialize: true, signal: callSignal },
           );
@@ -1595,24 +1902,174 @@ export class ReplBrokerBridge {
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.assertNotFenced(signal);
-              const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
+              const { handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
+              receiptOpenerPageId = handle.pageId;
+              receiptTriggeringActionId = callId;
+              if (parsed.preRevealFence === true) {
+                this.restrictedFenceActive = true;
+              }
               const target = normalizeTarget(parsed.target);
-              await this.runAgentBrowserAction(
-                () =>
-                  this.driver.click({ ...target, method: parsed.method as ClickMethod }, handle),
-                signal,
+              const pagesBefore =
+                this.driver.beginActionLineage === undefined
+                  ? await this.driver.listPages()
+                  : undefined;
+              const finishLineage = this.driver.beginActionLineage?.(callId, handle.pageId);
+              try {
+                await this.runAgentBrowserAction(
+                  () =>
+                    this.driver.click({ ...target, method: parsed.method as ClickMethod }, handle),
+                  signal,
+                );
+                // Allow a brief tick for synchronous/microtask popups or fast-closing OAuth callbacks
+                // triggered by the click to emit Target.attachedToTarget / Target.targetDestroyed.
+                if (finishLineage !== undefined) {
+                  await new Promise<void>((r) => setTimeout(r, 40));
+                }
+              } finally {
+                if (finishLineage !== undefined) {
+                  const delta: ActionTabLineageDelta = finishLineage();
+                  receiptOpenedPages = delta.openedPages.map(scrubLineageEntry);
+                  receiptClosedPages = delta.closedPages.map(scrubLineageEntry);
+                }
+              }
+              this.authority.ceremonyGate.assertCeremonyEpochUnchanged(
+                epochBefore,
+                "page.click",
               );
-              await this.revalidateLiveDelivery(handle, pageInfo.origin, {
-                ceremonyEpochBefore: epochBefore,
-              });
-              return { clicked: true };
+              const pagesAfter = await this.driver.listPages();
+              if (finishLineage === undefined && pagesBefore !== undefined) {
+                const beforeIds = new Set(pagesBefore.map((p) => p.handle.pageId));
+                const afterIds = new Set(pagesAfter.map((p) => p.handle.pageId));
+                receiptOpenedPages = pagesAfter
+                  .filter((p) => !beforeIds.has(p.handle.pageId))
+                  .map((p) =>
+                    scrubLineageEntry({
+                      contextId: p.handle.contextId,
+                      pageId: p.handle.pageId,
+                      docGen: p.handle.docGen,
+                      url: p.url,
+                      origin: p.origin,
+                      openerPageId: p.openerPageId ?? handle.pageId,
+                      triggeringActionId: callId,
+                    }),
+                  );
+                receiptClosedPages = pagesBefore
+                  .filter((p) => !afterIds.has(p.handle.pageId))
+                  .map((p) =>
+                    scrubLineageEntry({
+                      contextId: p.handle.contextId,
+                      pageId: p.handle.pageId,
+                      docGen: p.handle.docGen,
+                      url: p.url,
+                      origin: p.origin,
+                      openerPageId: p.openerPageId ?? null,
+                      closed: true,
+                    }),
+                  );
+              }
+              const live = pagesAfter.find((p) => p.handle.pageId === handle.pageId);
+              let navigated = false;
+              if (live !== undefined) {
+                if (live.handle.docGen !== handle.docGen) {
+                  navigated = true;
+                  this.authority.updateHandleGeneration(
+                    this.sessionId,
+                    live.handle.pageId,
+                    live.handle.docGen,
+                    live.origin,
+                  );
+                  receiptDocGen = live.handle.docGen;
+                }
+                if (typeof this.driver.attemptLocalCaptcha === "function") {
+                  const captcha = await this.driver.attemptLocalCaptcha(live.handle);
+                  if (captcha.status === "needs_owner_action") {
+                    return {
+                      __needsOwnerAction: true as const,
+                      status: "needs_owner_action" as const,
+                      reason: captcha.reason,
+                      kind: captcha.kind,
+                      attempts: captcha.attempts,
+                      frameUrl: scrubPlannerVisibleUrl(captcha.frameUrl, true),
+                      contextId: live.handle.contextId,
+                      pageId: live.handle.pageId,
+                      docGen: live.handle.docGen,
+                      url: scrubPlannerVisibleUrl(live.url, live.openerPageId != null),
+                      origin: live.origin,
+                    };
+                  }
+                }
+                return {
+                  clicked: true,
+                  ...(navigated
+                    ? {
+                        navigated: true,
+                        docGen: live.handle.docGen,
+                        url: scrubPlannerVisibleUrl(live.url, live.openerPageId != null),
+                        origin: live.origin,
+                      }
+                    : {}),
+                  openerPageId: receiptOpenerPageId,
+                  triggeringActionId: callId,
+                  openedPages: receiptOpenedPages ?? [],
+                  closedPages: receiptClosedPages ?? [],
+                };
+              }
+              return {
+                clicked: true,
+                pageClosed: true,
+                openerPageId: receiptOpenerPageId,
+                triggeringActionId: callId,
+                openedPages: receiptOpenedPages ?? [],
+                closedPages: receiptClosedPages ?? [],
+              };
             },
             { serialize: true, signal: callSignal },
           );
+          if (
+            result !== null &&
+            typeof result === "object" &&
+            (result as { __needsOwnerAction?: boolean }).__needsOwnerAction === true
+          ) {
+            const ownerAction = result as {
+              status: "needs_owner_action";
+              reason: string;
+              kind: string;
+              attempts: number;
+              frameUrl: string;
+              contextId: string;
+              pageId: string;
+              docGen: number;
+              url: string;
+              origin: string;
+            };
+            const receipt = recordReceipt("needs_owner_action", {
+              code: "needs_owner_action",
+              reason: ownerAction.reason,
+              message: ownerAction.reason,
+            });
+            const payload = this.authority.ceremonyGate.scrubValue({
+              status: "needs_owner_action" as const,
+              reason: ownerAction.reason,
+              kind: ownerAction.kind,
+              attempts: ownerAction.attempts,
+              frameUrl: ownerAction.frameUrl,
+              contextId: ownerAction.contextId,
+              pageId: ownerAction.pageId,
+              docGen: ownerAction.docGen,
+              url: ownerAction.url,
+              origin: ownerAction.origin,
+              openerPageId: receiptOpenerPageId,
+              triggeringActionId: callId,
+              openedPages: receiptOpenedPages ?? [],
+              closedPages: receiptClosedPages ?? [],
+              receiptId: receipt.callId,
+            });
+            return { ok: true, result: payload, receipt };
+          }
           break;
         }
 
@@ -1740,12 +2197,24 @@ export class ReplBrokerBridge {
 
         case "page.screenshot": {
           const parsed = screenshotSchema.parse(rawParams);
+          if (parsed.restricted === true || this.restrictedFenceActive) {
+            throw new BrokerRefusal(
+              "restricted_mode_active",
+              "Screenshots are suppressed while restricted observe mode is active",
+            );
+          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.assertNotFenced(signal);
+              if (this.restrictedFenceActive) {
+                throw new BrokerRefusal(
+                  "restricted_mode_active",
+                  "Screenshots are suppressed while restricted observe mode is active",
+                );
+              }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
@@ -1753,6 +2222,12 @@ export class ReplBrokerBridge {
               receiptDocGen = handle.docGen;
               const image = await this.driver.screenshot(handle);
               this.assertNotFenced(signal);
+              if (this.restrictedFenceActive) {
+                throw new BrokerRefusal(
+                  "restricted_mode_active",
+                  "Screenshots are suppressed while restricted observe mode is active",
+                );
+              }
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
@@ -1765,6 +2240,17 @@ export class ReplBrokerBridge {
 
         case "page.observe": {
           const parsed = observeSchema.parse(rawParams);
+          if (parsed.preRevealFence === true) {
+            this.restrictedFenceActive = true;
+          }
+          const isRestricted = parsed.restricted === true || this.restrictedFenceActive;
+          if (isRestricted && parsed.mode === "full") {
+            throw new BrokerRefusal(
+              "restricted_observe_blocks_full",
+              'mode "full" is disallowed when restricted observe is active',
+            );
+          }
+          const effectiveMode = parsed.mode ?? (isRestricted ? "ax" : undefined);
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
@@ -1776,11 +2262,42 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              const capture = await this.driver.observe(handle, parsed.settlePage, parsed.mode);
+              const effectiveRestricted = isRestricted || this.restrictedFenceActive;
+              if (effectiveRestricted && effectiveMode === "full") {
+                throw new BrokerRefusal(
+                  "restricted_observe_blocks_full",
+                  'mode "full" is disallowed when restricted observe is active',
+                );
+              }
+              const hasExtendedOptions =
+                effectiveRestricted ||
+                parsed.maxFieldBytes !== undefined ||
+                parsed.maxTotalBytes !== undefined ||
+                parsed.maxElements !== undefined;
+              const observeOpts: ObserveOptions = {
+                ...(parsed.settlePage !== undefined ? { settlePage: parsed.settlePage } : {}),
+                ...(effectiveMode !== undefined ? { mode: effectiveMode } : {}),
+                ...(effectiveRestricted ? { restricted: true } : {}),
+                ...(parsed.maxFieldBytes !== undefined
+                  ? { maxFieldBytes: parsed.maxFieldBytes }
+                  : {}),
+                ...(parsed.maxTotalBytes !== undefined
+                  ? { maxTotalBytes: parsed.maxTotalBytes }
+                  : {}),
+                ...(parsed.maxElements !== undefined ? { maxElements: parsed.maxElements } : {}),
+              };
+              const rawCapture = hasExtendedOptions
+                ? await this.driver.observe(handle, observeOpts)
+                : await this.driver.observe(handle, parsed.settlePage, effectiveMode);
               this.assertNotFenced(signal);
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
+              const finalRestricted = effectiveRestricted || this.restrictedFenceActive;
+              const capture = finalRestricted ? stripRestrictedCapture(rawCapture) : rawCapture;
+              if (capture.truncated === true) {
+                receiptOutputTruncated = true;
+              }
               return this.authority.ceremonyGate.scrubValue(capture);
             },
             { serialize: false, signal: callSignal },
@@ -1815,6 +2332,12 @@ export class ReplBrokerBridge {
 
         case "page.evaluate": {
           const parsed = evaluateSchema.parse(rawParams);
+          if (this.restrictedFenceActive) {
+            throw new BrokerRefusal(
+              "restricted_mode_active",
+              "page.evaluate is suppressed while restricted observe mode is active",
+            );
+          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
@@ -1843,6 +2366,12 @@ export class ReplBrokerBridge {
 
         case "page.frame.evaluate": {
           const parsed = frameEvaluateSchema.parse(rawParams);
+          if (this.restrictedFenceActive) {
+            throw new BrokerRefusal(
+              "restricted_mode_active",
+              "page.frame.evaluate is suppressed while restricted observe mode is active",
+            );
+          }
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
@@ -2372,6 +2901,9 @@ export class ReplBrokerBridge {
 
         case "vault.otp": {
           const parsed = vaultOtpSchema.parse(rawParams);
+          if (parsed.provider !== undefined) {
+            assertVaultProviderId(parsed.provider);
+          }
           const { handle } = await this.resolveAndBindPage(parsed);
           this.assertNotFenced(callSignal);
           receiptContextId = handle.contextId;
@@ -2386,13 +2918,19 @@ export class ReplBrokerBridge {
             frameDocGen: parsed.frameDocGen,
             pageDocGen: handle.docGen,
           });
-          const otpTarget = await validateAndUnwrapTarget(
-            this.driver,
-            handle,
-            "target",
-            normalizeTarget(parsed.target),
-            recipient,
-          );
+          const rawTargets = parsed.targets ?? [parsed.target!];
+          const validatedTargets: OpaqueDriverTarget[] = [];
+          for (let i = 0; i < rawTargets.length; i += 1) {
+            validatedTargets.push(
+              await validateAndUnwrapTarget(
+                this.driver,
+                handle,
+                rawTargets.length === 1 ? "target" : `targets[${i}]`,
+                normalizeTarget(rawTargets[i]!),
+                recipient,
+              ),
+            );
+          }
           const submitTarget =
             parsed.submitTarget !== undefined
               ? await validateAndUnwrapTarget(
@@ -2405,6 +2943,7 @@ export class ReplBrokerBridge {
               : undefined;
           this.assertNotFenced(callSignal);
 
+          // Automated (zero Vouchflow attestation) inside one exclusive broker ceremony.
           const unpinOtpCeremony = this.pinAll("ceremony", handle.contextId, `otp:${callId}`);
           try {
             result = await this.authority.runExclusiveCeremony(
@@ -2417,41 +2956,131 @@ export class ReplBrokerBridge {
                 kind: "otp",
               },
               async () => {
-              this.assertNotFenced(callSignal);
-              await this.stopActiveShareForCeremony();
-              this.assertNotFenced(callSignal);
-              const otp = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin);
-              this.assertNotFenced(callSignal);
-              if (otp === null) {
-                throw new BrokerRefusal("otp_unavailable", "No OTP code available for origin");
-              }
-              this.authority.ceremonyGate.registerSecretMarker(otp.code);
-
-              const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
-              this.assertNotFenced(callSignal);
-              const pinnedOtpTarget = pinTargetToLiveFrame(otpTarget, liveFrame, recipient);
-              await this.driver.type(pinnedOtpTarget, otp.code, true, handle);
-
-              let submitted = false;
-              if (submitTarget !== undefined) {
-                const { liveFrame: submitFrame } = await this.resolveLiveRecipientFrame(
-                  handle,
-                  recipient,
-                );
                 this.assertNotFenced(callSignal);
-                const pinnedSubmit = pinTargetToLiveFrame(submitTarget, submitFrame, recipient);
-                await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
-                submitted = true;
-              }
-              return {
-                injected: true,
-                length: otp.code.length,
-                submitted,
-              };
-            },
+                await this.stopActiveShareForCeremony();
+                this.assertNotFenced(callSignal);
+                const otpRaw = await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin, {
+                  ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+                  ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+                  signal: callSignal,
+                });
+                this.assertNotFenced(callSignal);
+
+                if (otpRaw === null) {
+                  return {
+                    __otpUnresolved: true as const,
+                    injected: false as const,
+                    status: "unavailable" as const,
+                    code: "otp_unavailable" as const,
+                    reason: "No OTP code available for origin",
+                  };
+                }
+                if ("status" in otpRaw && otpRaw.status !== "available") {
+                  return {
+                    __otpUnresolved: true as const,
+                    injected: false as const,
+                    status: otpRaw.status,
+                    code: `otp_${otpRaw.status}` as const,
+                    reason: otpRaw.reason ?? `OTP code is ${otpRaw.status}`,
+                    ...(otpRaw.status === "ambiguous" && otpRaw.candidateCount !== undefined
+                      ? { candidateCount: otpRaw.candidateCount }
+                      : {}),
+                  };
+                }
+
+                const code = otpRaw.code;
+                if (typeof code !== "string" || code.length === 0) {
+                  return {
+                    __otpUnresolved: true as const,
+                    injected: false as const,
+                    status: "unavailable" as const,
+                    code: "otp_unavailable" as const,
+                    reason: "No OTP code available for origin",
+                  };
+                }
+                this.authority.ceremonyGate.registerSecretMarker(code);
+
+                if (validatedTargets.length === 1) {
+                  const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                  this.assertNotFenced(callSignal);
+                  const pinnedOtpTarget = pinTargetToLiveFrame(
+                    validatedTargets[0]!,
+                    liveFrame,
+                    recipient,
+                  );
+                  await this.driver.type(pinnedOtpTarget, code, true, handle);
+                } else {
+                  const chars = [...code];
+                  if (chars.length !== validatedTargets.length) {
+                    throw new BrokerRefusal(
+                      "otp_length_mismatch",
+                      `OTP length (${chars.length}) does not match split-box target count (${validatedTargets.length})`,
+                    );
+                  }
+                  for (let i = 0; i < validatedTargets.length; i += 1) {
+                    const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                    this.assertNotFenced(callSignal);
+                    const pinnedBox = pinTargetToLiveFrame(
+                      validatedTargets[i]!,
+                      liveFrame,
+                      recipient,
+                    );
+                    await this.driver.type(pinnedBox, chars[i]!, true, handle);
+                  }
+                }
+
+                let submitted = false;
+                if (submitTarget !== undefined) {
+                  const { liveFrame: submitFrame } = await this.resolveLiveRecipientFrame(
+                    handle,
+                    recipient,
+                  );
+                  this.assertNotFenced(callSignal);
+                  const pinnedSubmit = pinTargetToLiveFrame(submitTarget, submitFrame, recipient);
+                  await this.driver.click({ ...pinnedSubmit, method: "click" }, handle);
+                  submitted = true;
+                }
+                return {
+                  injected: true,
+                  length: code.length,
+                  submitted,
+                  ...(parsed.targets !== undefined
+                    ? { status: "injected" as const, targetsFilled: validatedTargets.length }
+                    : {}),
+                };
+              },
             );
           } finally {
             unpinOtpCeremony();
+          }
+          if (
+            result !== null &&
+            typeof result === "object" &&
+            (result as { __otpUnresolved?: boolean }).__otpUnresolved === true
+          ) {
+            const unresolved = result as {
+              injected: false;
+              status: "unavailable" | "expired" | "ambiguous";
+              code: string;
+              reason: string;
+              candidateCount?: number;
+            };
+            const receipt = recordReceipt("ok", {
+              code: unresolved.code,
+              reason: unresolved.reason,
+              message: unresolved.reason,
+            });
+            const payload = this.authority.ceremonyGate.scrubValue({
+              injected: false as const,
+              status: unresolved.status,
+              code: unresolved.code,
+              reason: unresolved.reason,
+              ...(unresolved.candidateCount !== undefined
+                ? { candidateCount: unresolved.candidateCount }
+                : {}),
+              receiptId: receipt.callId,
+            });
+            return { ok: true, result: payload, receipt };
           }
           break;
         }
@@ -2834,9 +3463,31 @@ export class ReplBrokerBridge {
         }
 
         case "vault.capture": {
+          assertNoCaptureDestinationOverride(rawParams, false);
           const parsed = vaultCaptureSchema.parse(rawParams);
           if (parsed.provider !== undefined) {
             assertVaultProviderId(parsed.provider);
+          }
+          if (this.captureDestinationExplicit) {
+            if (this.captureDestination.kind === "caller_sink" && parsed.provider !== undefined) {
+              throw new BrokerRefusal(
+                "destination_override_rejected",
+                "Session capture destination is bound to caller_sink and cannot be redirected to a vault provider",
+              );
+            }
+            if (
+              this.captureDestination.kind === "vault" &&
+              ((parsed.provider !== undefined &&
+                parsed.provider !== this.captureDestination.provider) ||
+                (parsed.account !== undefined &&
+                  this.captureDestination.account !== undefined &&
+                  parsed.account !== this.captureDestination.account))
+            ) {
+              throw new BrokerRefusal(
+                "destination_override_rejected",
+                "Session capture destination is immutably bound at session open and cannot be overridden",
+              );
+            }
           }
           if (this.vault.capture === undefined) {
             throw new BrokerRefusal(
@@ -2844,15 +3495,384 @@ export class ReplBrokerBridge {
               "Vault capture is not configured on this broker",
             );
           }
+          const effectiveProvider =
+            this.captureDestinationExplicit && this.captureDestination.kind === "vault"
+              ? this.captureDestination.provider
+              : parsed.provider;
+          const effectiveAccount =
+            this.captureDestinationExplicit && this.captureDestination.kind === "vault"
+              ? (this.captureDestination.account ?? parsed.account)
+              : parsed.account;
           result = await this.vault.capture({
             name: parsed.name,
             origin: parsed.origin,
             kind: parsed.kind,
             ...(parsed.fields !== undefined ? { fields: parsed.fields } : {}),
-            ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
-            ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+            ...(effectiveProvider !== undefined ? { provider: effectiveProvider } : {}),
+            ...(effectiveAccount !== undefined ? { account: effectiveAccount } : {}),
             signal: callSignal,
           });
+          break;
+        }
+
+        case "vault.captureFromPage": {
+          assertNoCaptureDestinationOverride(rawParams, true);
+          const parsed = vaultCaptureFromPageSchema.parse(rawParams);
+          const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
+          this.assertNotFenced(callSignal);
+          receiptContextId = handle.contextId;
+          receiptPageId = handle.pageId;
+          receiptDocGen = handle.docGen;
+
+          if (pageInfo.origin !== parsed.expectedOrigin) {
+            throw new BrokerRefusal(
+              "binding_mismatch",
+              `Capture expectedOrigin (${parsed.expectedOrigin}) does not match live page origin (${pageInfo.origin})`,
+            );
+          }
+
+          const recipient = this.buildRecipientSpec({
+            topOrigin: parsed.expectedOrigin,
+            recipientFrameOrigin: parsed.recipientFrameOrigin,
+            frameId: parsed.frameId,
+            framePath: parsed.framePath,
+            frameDocGen: parsed.frameDocGen,
+            pageDocGen: handle.docGen,
+          });
+
+          const rawTarget: OpaqueDriverTarget =
+            parsed.target !== undefined
+              ? normalizeTarget(parsed.target)
+              : { kind: "ref", ref: asOpaqueTargetRef(parsed.elementRef!) };
+
+          const validatedTarget = await validateAndUnwrapTarget(
+            this.driver,
+            handle,
+            "captureTarget",
+            rawTarget,
+            recipient,
+          );
+          this.assertNotFenced(callSignal);
+
+          const dest = this.captureDestination;
+          const destinationLabel =
+            dest.kind === "vault" ? `vault:${dest.provider}` : "caller_sink";
+          const accountKey = this.currentAccountId() ?? "";
+          const opScopeKey = `${this.principal.agentId}:${accountKey}:${parsed.operationId}`;
+          const nameScopeKey = `${destinationLabel}:${accountKey}:${parsed.expectedOrigin}:${parsed.kind}:${parsed.name}`;
+
+          // 1. Idempotent `operationId` reconciliation BEFORE reading/minting or writing again.
+          const cachedOp = this.captureOperations.get(opScopeKey);
+          if (cachedOp?.status === "committed") {
+            result = {
+              captured: true,
+              stored: true,
+              created: false,
+              reconciled: true,
+              operationId: parsed.operationId,
+              entryId: cachedOp.entryId,
+              destination: cachedOp.destination,
+              fieldNames: [...cachedOp.fieldNames],
+              origin: cachedOp.origin,
+            };
+            break;
+          }
+
+          if (dest.kind === "caller_sink" && this.callerCaptureSink?.reconcile !== undefined) {
+            const reconciled = await this.callerCaptureSink.reconcile(parsed.operationId);
+            if (reconciled !== null) {
+              const fieldNames = [parsed.fieldName];
+              this.captureOperations.set(opScopeKey, {
+                status: "committed",
+                entryId: reconciled.entryId,
+                destination: destinationLabel,
+                fieldNames,
+                origin: parsed.expectedOrigin,
+              });
+              this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+              this.restrictedFenceActive = false;
+              result = {
+                captured: true,
+                stored: true,
+                created: false,
+                reconciled: true,
+                operationId: parsed.operationId,
+                entryId: reconciled.entryId,
+                destination: destinationLabel,
+                fieldNames,
+                origin: parsed.expectedOrigin,
+              };
+              break;
+            }
+          } else if (dest.kind === "vault" && this.vault.reconcileCapture !== undefined) {
+            const reconciled = await this.vault.reconcileCapture(parsed.operationId, {
+              provider: dest.provider,
+              ...(dest.account !== undefined ? { account: dest.account } : {}),
+              signal: callSignal,
+            });
+            if (reconciled !== null) {
+              const fieldNames = [parsed.fieldName];
+              this.captureOperations.set(opScopeKey, {
+                status: "committed",
+                entryId: reconciled.entryId,
+                destination: destinationLabel,
+                fieldNames,
+                origin: parsed.expectedOrigin,
+              });
+              this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+              this.restrictedFenceActive = false;
+              result = {
+                captured: true,
+                stored: true,
+                created: false,
+                reconciled: true,
+                operationId: parsed.operationId,
+                entryId: reconciled.entryId,
+                destination: destinationLabel,
+                fieldNames,
+                origin: parsed.expectedOrigin,
+              };
+              break;
+            }
+          }
+
+          // 2. Enforce create-only collision protection before entering capture ceremony.
+          const existingNameOp = this.captureCreateOnlyNames.get(nameScopeKey);
+          if (existingNameOp !== undefined && existingNameOp !== parsed.operationId) {
+            throw new BrokerRefusal(
+              "credential_already_exists",
+              `Create-only capture refused: credential "${parsed.name}" already exists for ${parsed.expectedOrigin}`,
+            );
+          }
+
+          // 3. Execute element-backed (or document-attributed copy-only) capture inside
+          //    an exclusive broker ceremony (automated, zero Vouchflow attestation).
+          const unpinCaptureCeremony = this.pinAll(
+            "ceremony",
+            handle.contextId,
+            `capture:${callId}`,
+          );
+          try {
+            result = await this.authority.runExclusiveCeremony(
+              {
+                principal: this.principal,
+                sessionId: this.sessionId,
+                contextId: handle.contextId,
+                pageId: handle.pageId,
+                docGen: handle.docGen,
+                kind: "capture",
+              },
+              async () => {
+                this.assertNotFenced(callSignal);
+                await this.stopActiveShareForCeremony();
+                this.assertNotFenced(callSignal);
+
+                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                this.assertNotFenced(callSignal);
+                const pinnedTarget = pinTargetToLiveFrame(validatedTarget, liveFrame, recipient);
+
+                let rawValue = "";
+                if (parsed.strategy === "copy_click") {
+                  if (typeof this.driver.captureDocumentCopyWrite !== "function") {
+                    throw new BrokerRefusal(
+                      "capture_unavailable",
+                      "Document-attributed copy capture is unavailable on this driver; ambient OS clipboard is never read",
+                    );
+                  }
+                  const copied = await this.driver.captureDocumentCopyWrite(handle, pinnedTarget);
+                  if (copied === null || copied.value.trim().length === 0) {
+                    throw new BrokerRefusal(
+                      "capture_unavailable",
+                      "Copy control did not produce a document-attributed clipboard write; ambient OS clipboard is never read",
+                    );
+                  }
+                  rawValue = copied.value.trim();
+                } else {
+                  if (typeof this.driver.readCaptureElement !== "function") {
+                    throw new BrokerRefusal(
+                      "capture_unavailable",
+                      "Element-backed capture is unavailable on this driver",
+                    );
+                  }
+                  const read = await this.driver.readCaptureElement(handle, pinnedTarget);
+                  rawValue = read.value.trim();
+                }
+
+                // Immediately register the raw secret for session-wide scrubbing BEFORE
+                // any validation or sink I/O so errors/logs/receipts never leak a byte.
+                if (rawValue.length > 0) {
+                  this.authority.ceremonyGate.registerSecretMarker(rawValue);
+                }
+                if (rawValue.length === 0) {
+                  throw new BrokerRefusal(
+                    "capture_unavailable",
+                    "Capture target element contained no value",
+                  );
+                }
+
+                // Reuse `storableCredentials` filter (drops web URLs & truncated fields).
+                const storable = storableCredentials({ [parsed.fieldName]: rawValue });
+                if (storable === null) {
+                  throw new BrokerRefusal(
+                    "capture_not_storable",
+                    "Captured value is not a storable credential (URL, truncated display, or id-only field)",
+                  );
+                }
+
+                // Final live frame/origin verification right before committing to destination.
+                await this.resolveLiveRecipientFrame(handle, recipient);
+                this.assertNotFenced(callSignal);
+
+                const fieldNames = Object.keys(storable);
+
+                if (dest.kind === "caller_sink") {
+                  if (this.callerCaptureSink !== undefined) {
+                    try {
+                      const stored = await this.callerCaptureSink.store({
+                        operationId: parsed.operationId,
+                        name: parsed.name,
+                        origin: parsed.expectedOrigin,
+                        kind: parsed.kind,
+                        fields: storable,
+                        createOnly: true,
+                      });
+                      this.captureOperations.set(opScopeKey, {
+                        status: "committed",
+                        entryId: stored.entryId,
+                        destination: destinationLabel,
+                        fieldNames,
+                        origin: parsed.expectedOrigin,
+                      });
+                      this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+                      this.restrictedFenceActive = false;
+                      return {
+                        captured: true,
+                        stored: true,
+                        created: stored.created ?? true,
+                        reconciled: false,
+                        operationId: parsed.operationId,
+                        entryId: stored.entryId,
+                        destination: destinationLabel,
+                        fieldNames,
+                        origin: parsed.expectedOrigin,
+                      };
+                    } catch (sinkErr) {
+                      if (
+                        sinkErr instanceof BrokerRefusal &&
+                        sinkErr.code === "credential_already_exists"
+                      ) {
+                        throw sinkErr;
+                      }
+                      this.captureOperations.set(opScopeKey, {
+                        status: "ambiguous",
+                        name: parsed.name,
+                        origin: parsed.expectedOrigin,
+                      });
+                      receiptReconciliationRequired = true;
+                      throw new BrokerRefusal(
+                        "outcome_unknown",
+                        `Capture sink acknowledgement ambiguous for operation ${parsed.operationId}; reconcile before retrying`,
+                      );
+                    }
+                  }
+
+                  // Wire-mode caller_sink: deliver exclusively via non-receipt private envelope
+                  // consumed & stripped by the trusted `@trusty-squire/mcp/client` SDK.
+                  const wireEntryId = `sink:${parsed.operationId}`;
+                  callerSinkDelivery = {
+                    operationId: parsed.operationId,
+                    name: parsed.name,
+                    origin: parsed.expectedOrigin,
+                    kind: parsed.kind,
+                    fields: storable,
+                    createOnly: true,
+                    ...(dest.sinkId !== undefined ? { sinkId: dest.sinkId } : {}),
+                  };
+                  this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+                  this.restrictedFenceActive = false;
+                  return {
+                    captured: true,
+                    stored: true,
+                    created: true,
+                    reconciled: false,
+                    operationId: parsed.operationId,
+                    entryId: wireEntryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                  };
+                }
+
+                // Session-bound Vault provider destination (`squire` / `1password` / `bitwarden`).
+                if (this.vault.capture === undefined) {
+                  throw new BrokerRefusal(
+                    "vault_capture_not_configured",
+                    "Vault capture is not configured on this broker",
+                  );
+                }
+                try {
+                  const stored = await this.vault.capture({
+                    name: parsed.name,
+                    origin: parsed.expectedOrigin,
+                    kind: parsed.kind,
+                    fields: storable,
+                    provider: dest.provider,
+                    ...(dest.account !== undefined ? { account: dest.account } : {}),
+                    createOnly: true,
+                    operationId: parsed.operationId,
+                    signal: callSignal,
+                  });
+                  this.captureOperations.set(opScopeKey, {
+                    status: "committed",
+                    entryId: stored.entryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                  });
+                  this.captureCreateOnlyNames.set(nameScopeKey, parsed.operationId);
+                  this.restrictedFenceActive = false;
+                  return {
+                    captured: true,
+                    stored: true,
+                    created: stored.created ?? true,
+                    reconciled: false,
+                    operationId: parsed.operationId,
+                    entryId: stored.entryId,
+                    destination: destinationLabel,
+                    fieldNames,
+                    origin: parsed.expectedOrigin,
+                  };
+                } catch (vaultErr) {
+                  if (
+                    vaultErr instanceof BrokerRefusal &&
+                    [
+                      "credential_already_exists",
+                      "invalid_arguments",
+                      "auth_required",
+                      "vault_capture_not_configured",
+                      "vault_locked",
+                      "provider_unavailable",
+                      "account_mismatch",
+                    ].includes(vaultErr.code)
+                  ) {
+                    throw vaultErr;
+                  }
+                  this.captureOperations.set(opScopeKey, {
+                    status: "ambiguous",
+                    name: parsed.name,
+                    origin: parsed.expectedOrigin,
+                  });
+                  receiptReconciliationRequired = true;
+                  throw new BrokerRefusal(
+                    "outcome_unknown",
+                    `Vault capture acknowledgement ambiguous for operation ${parsed.operationId}; reconcile before retrying`,
+                  );
+                }
+              },
+            );
+          } finally {
+            unpinCaptureCeremony();
+          }
           break;
         }
 
@@ -3086,7 +4106,12 @@ export class ReplBrokerBridge {
 
       const scrubbedResult = this.authority.ceremonyGate.scrubValue(result);
       const receipt = recordReceipt("ok");
-      return { ok: true, result: scrubbedResult, receipt };
+      return {
+        ok: true,
+        result: scrubbedResult,
+        receipt,
+        ...(callerSinkDelivery !== undefined ? { callerSinkDelivery } : {}),
+      };
     } catch (error) {
       if (error instanceof z.ZodError) {
         const message = this.authority.ceremonyGate.scrubValue(
@@ -3115,11 +4140,14 @@ export class ReplBrokerBridge {
         });
         return { ok: false, error: { code: error.code, message: scrubbedMessage }, receipt };
       }
-      const message = this.authority.ceremonyGate.scrubValue(
-        error instanceof Error ? error.message : String(error),
-      );
-      const receipt = recordReceipt("refused", { code: "broker_execution_failed", message });
-      return { ok: false, error: { code: "broker_execution_failed", message }, receipt };
+      const rawMessage = error instanceof Error ? error.message : String(error);
+      const message = this.authority.ceremonyGate.scrubValue(rawMessage);
+      const code =
+        rawMessage.startsWith("target_stale") || rawMessage.startsWith("stale_ref")
+          ? "target_stale"
+          : "broker_execution_failed";
+      const receipt = recordReceipt("refused", { code, message });
+      return { ok: false, error: { code, message }, receipt };
     } finally {
       composedSignal.dispose();
     }

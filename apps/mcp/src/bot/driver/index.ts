@@ -72,7 +72,7 @@ export {
 /** Selectable REPL driver backend implementations. */
 export type DriverBackendKind = "patchright" | "squirewright";
 
-/** Resolve the configured REPL driver backend (`"patchright"` or `"squirewright"`). */
+/** Resolve the configured REPL driver backend (`"squirewright"` default, or `"patchright"` override). */
 export function resolveDriverBackendKind(
   explicit?: DriverBackendKind,
   env: NodeJS.ProcessEnv = process.env,
@@ -80,7 +80,8 @@ export function resolveDriverBackendKind(
   if (explicit === "squirewright" || explicit === "patchright") {
     return explicit;
   }
-  const raw = env.SQUIRE_DRIVER_BACKEND?.trim().toLowerCase();
+  const raw = (env.TRUSTY_SQUIRE_DRIVER ?? env.SQUIRE_DRIVER_BACKEND)?.trim().toLowerCase();
+  if (raw === "patchright") return "patchright";
   if (raw === "squirewright") return "squirewright";
-  return "patchright";
+  return "squirewright";
 }

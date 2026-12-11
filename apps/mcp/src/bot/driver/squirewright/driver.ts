@@ -28,6 +28,8 @@ import {
   asOpaquePageId,
   asOpaqueTargetRef,
   isPageHandle,
+  type ActionTabLineageDelta,
+  type ActionTabLineageEntry,
   type ClickMethod,
   type ContextHandle,
   type DocumentGeneration,
@@ -49,11 +51,14 @@ import {
   callFunctionOnBackendNodeIsolated,
   computeFrameViewportOffset,
   getElementViewportBox,
+  performCaptureDocumentCopyWrite,
   performClick,
   performPress,
+  performReadCaptureElement,
   performScroll,
   performSelect,
   performType,
+  verifyBackendNodeConnected,
   type ActionContext,
   type LiveFrameRecord,
 } from "./actions.js";
@@ -160,6 +165,8 @@ interface InternalPageState {
   title: string;
   closed: boolean;
   openerTargetId: string | null;
+  openerPageId: OpaquePageId | null;
+  triggeringActionId: string | null;
   pointer: PointerPoint;
   mainCdpFrameId: string;
   frames: Map<string, InternalFrameState>;
@@ -247,6 +254,13 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private readonly oopifParentPage = new Map<string, InternalPageState>();
   private readonly targetRefs = new Map<OpaqueTargetRef, StoredTargetRef>();
   private readonly observedBindings = new Map<string, ObservedBackendNodeBinding>();
+  private readonly activeLineageScopes = new Set<{
+    readonly actionId: string;
+    readonly openerPageId: OpaquePageId;
+    readonly opened: Map<OpaquePageId, ActionTabLineageEntry>;
+    readonly closed: Map<OpaquePageId, ActionTabLineageEntry>;
+    readonly docGenBefore: Map<OpaquePageId, DocumentGeneration>;
+  }>();
 
   private activePageId: OpaquePageId | null = null;
   private readonly dialogHistory: SquirewrightDialogRecord[] = [];
@@ -796,6 +810,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
           page.url = fullUrl;
           page.origin = safeOriginFromUrl(fullUrl);
           this.bumpPageDocGen(page);
+          this.recordPageNavigatedForLineage(page);
         }
       }),
     );
@@ -1081,6 +1096,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private markPageClosed(page: InternalPageState): void {
     if (page.closed) return;
     page.closed = true;
+    this.recordPageClosedForLineage(page);
     this.pages.delete(page.pageId);
     this.pageByTargetId.delete(page.targetId);
     this.pageBySessionId.delete(page.cdpSessionId);
@@ -1219,6 +1235,17 @@ export class SquirewrightDriver implements ReplDriverBackend {
       (openerTargetId !== null ? this.pageByTargetId.get(openerTargetId)?.contextId : undefined) ??
       this.defaultContextId;
 
+    const openerPage =
+      openerTargetId !== null ? this.pageByTargetId.get(openerTargetId) : undefined;
+    const openerPageId = openerPage?.pageId ?? null;
+    let triggeringActionId: string | null = null;
+    for (const scope of this.activeLineageScopes) {
+      if (openerPageId !== null && scope.openerPageId === openerPageId) {
+        triggeringActionId = scope.actionId;
+        break;
+      }
+    }
+
     const pageId = asOpaquePageId(`page_${randomUUID()}`);
     const page: InternalPageState = {
       pageId,
@@ -1232,6 +1259,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
       title: initialTitle,
       closed: false,
       openerTargetId,
+      openerPageId,
+      triggeringActionId,
       pointer: { x: 24, y: 24 },
       mainCdpFrameId: "",
       frames: new Map(),
@@ -1243,12 +1272,15 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.pages.set(pageId, page);
     this.pageByTargetId.set(targetId, page);
     this.pageBySessionId.set(sessionId, page);
+    this.recordPageOpenedForLineage(page);
     if (this.activePageId === null) {
       this.activePageId = pageId;
     }
 
     const ready = (async (): Promise<void> => {
       // Enable safe domains ONLY (NEVER Runtime.enable / Console.enable).
+      // Send Runtime.runIfWaitingForDebugger so auto-attached window.open()
+      // popups resume immediately instead of deadlocking the opener's mouseup.
       const setupCalls: Array<Promise<unknown>> = [
         this.client.send("Page.enable", undefined, { sessionId }),
         this.client.send("DOM.enable", undefined, { sessionId }),
@@ -1257,6 +1289,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
           .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
           .catch(() => undefined),
         this.client.enableFlatAutoAttach(sessionId),
+        this.client
+          .send("Runtime.runIfWaitingForDebugger", undefined, { sessionId })
+          .catch(() => undefined),
       ];
       if (this.launcher.proxy?.username !== undefined) {
         // Proxy auth ONLY: `Fetch.requestPaused` always immediately calls
@@ -1312,6 +1347,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       page.url = treeRes.frameTree.frame.url || initialUrl;
       page.origin = safeOriginFromUrl(page.url);
       this.syncFrameTree(page, treeRes.frameTree, sessionId, null);
+      this.updatePageUrlForLineage(page);
     })();
     page.readyPromise = ready;
     await ready;
@@ -1335,6 +1371,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
         .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
         .catch(() => undefined),
       this.client.enableFlatAutoAttach(sessionId).catch(() => undefined),
+      this.client
+        .send("Runtime.runIfWaitingForDebugger", undefined, { sessionId })
+        .catch(() => undefined),
     ];
     if (this.launcher.proxy?.username !== undefined) {
       oopifSetup.push(
@@ -1388,6 +1427,148 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return segments.join("/") || "0";
   }
 
+  private toLineageEntry(
+    page: InternalPageState,
+    extra?: { reusedNamedWindow?: boolean; closed?: boolean; triggeringActionId?: string },
+  ): ActionTabLineageEntry {
+    const actionId = extra?.triggeringActionId ?? page.triggeringActionId ?? undefined;
+    return {
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      url: page.url,
+      origin: page.origin,
+      openerPageId: page.openerPageId,
+      ...(actionId !== undefined ? { triggeringActionId: actionId } : {}),
+      ...(extra?.reusedNamedWindow === true ? { reusedNamedWindow: true } : {}),
+      ...(extra?.closed === true || page.closed ? { closed: true } : {}),
+    };
+  }
+
+  private recordPageOpenedForLineage(page: InternalPageState): void {
+    for (const scope of this.activeLineageScopes) {
+      scope.opened.set(page.pageId, this.toLineageEntry(page));
+    }
+  }
+
+  private updatePageUrlForLineage(page: InternalPageState): void {
+    for (const scope of this.activeLineageScopes) {
+      const existing = scope.opened.get(page.pageId);
+      if (existing !== undefined) {
+        scope.opened.set(
+          page.pageId,
+          this.toLineageEntry(page, {
+            ...(existing.reusedNamedWindow ? { reusedNamedWindow: true } : {}),
+            ...(existing.closed ? { closed: true } : {}),
+            ...(existing.triggeringActionId !== undefined
+              ? { triggeringActionId: existing.triggeringActionId }
+              : {}),
+          }),
+        );
+      }
+    }
+  }
+
+  private recordPageNavigatedForLineage(page: InternalPageState): void {
+    for (const scope of this.activeLineageScopes) {
+      const existingOpened = scope.opened.get(page.pageId);
+      if (existingOpened !== undefined) {
+        scope.opened.set(
+          page.pageId,
+          this.toLineageEntry(page, {
+            ...(existingOpened.reusedNamedWindow ? { reusedNamedWindow: true } : {}),
+            ...(existingOpened.closed ? { closed: true } : {}),
+            ...(existingOpened.triggeringActionId !== undefined
+              ? { triggeringActionId: existingOpened.triggeringActionId }
+              : {}),
+          }),
+        );
+        continue;
+      }
+      // Reused named window: an already-open popup whose opener is the clicked
+      // page navigated during this action.
+      if (
+        page.pageId !== scope.openerPageId &&
+        scope.docGenBefore.has(page.pageId) &&
+        page.openerPageId === scope.openerPageId
+      ) {
+        page.triggeringActionId = scope.actionId;
+        scope.opened.set(
+          page.pageId,
+          this.toLineageEntry(page, {
+            reusedNamedWindow: true,
+            triggeringActionId: scope.actionId,
+          }),
+        );
+      }
+    }
+  }
+
+  private recordPageClosedForLineage(page: InternalPageState): void {
+    for (const scope of this.activeLineageScopes) {
+      const existingOpened = scope.opened.get(page.pageId);
+      if (existingOpened !== undefined) {
+        scope.opened.set(
+          page.pageId,
+          this.toLineageEntry(page, {
+            ...(existingOpened.reusedNamedWindow ? { reusedNamedWindow: true } : {}),
+            closed: true,
+            ...(existingOpened.triggeringActionId !== undefined
+              ? { triggeringActionId: existingOpened.triggeringActionId }
+              : {}),
+          }),
+        );
+      }
+      scope.closed.set(page.pageId, this.toLineageEntry(page, { closed: true }));
+    }
+  }
+
+  beginActionLineage(actionId: string, openerPageId: OpaquePageId): () => ActionTabLineageDelta {
+    const docGenBefore = new Map<OpaquePageId, DocumentGeneration>();
+    for (const p of this.pages.values()) {
+      if (!p.closed) docGenBefore.set(p.pageId, p.docGen);
+    }
+    const scope = {
+      actionId,
+      openerPageId,
+      opened: new Map<OpaquePageId, ActionTabLineageEntry>(),
+      closed: new Map<OpaquePageId, ActionTabLineageEntry>(),
+      docGenBefore,
+    };
+    this.activeLineageScopes.add(scope);
+    let finished = false;
+    return () => {
+      if (!finished) {
+        finished = true;
+        this.activeLineageScopes.delete(scope);
+      }
+      // Refresh latest URL/origin for any still-live opened pages before returning.
+      const openedPages: ActionTabLineageEntry[] = [];
+      for (const [pid, entry] of scope.opened) {
+        const live = this.pages.get(pid);
+        if (live !== undefined) {
+          openedPages.push(
+            this.toLineageEntry(live, {
+              ...(entry.reusedNamedWindow ? { reusedNamedWindow: true } : {}),
+              ...(entry.closed ? { closed: true } : {}),
+              ...(entry.triggeringActionId !== undefined
+                ? { triggeringActionId: entry.triggeringActionId }
+                : {}),
+            }),
+          );
+        } else {
+          openedPages.push(entry);
+        }
+      }
+      return {
+        openerPageId,
+        triggeringActionId: actionId,
+        openedPages,
+        closedPages: [...scope.closed.values()],
+      };
+    };
+  }
+
   private toOpaquePageInfo(page: InternalPageState): OpaquePageInfo {
     return {
       handle: {
@@ -1398,6 +1579,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
       url: page.url,
       origin: page.origin,
       ...(page.title.length > 0 ? { title: page.title } : {}),
+      ...(page.openerPageId !== null ? { openerPageId: page.openerPageId } : {}),
+      ...(page.triggeringActionId !== null ? { triggeringActionId: page.triggeringActionId } : {}),
     };
   }
 
@@ -1801,16 +1984,56 @@ export class SquirewrightDriver implements ReplDriverBackend {
   async resolveTargetRefInfo(
     handle: PageHandle,
     ref: OpaqueTargetRef,
-  ): Promise<{ selector: string; frame?: FrameTarget } | null> {
+  ): Promise<{
+    selector: string;
+    frame?: FrameTarget;
+    preserveRef?: boolean;
+    stale?: boolean;
+  } | null> {
     const page = this.resolvePageHandle(handle);
     const record = this.targetRefs.get(ref);
     if (record === undefined || record.pageId !== page.pageId || record.docGen !== page.docGen) {
       return null;
     }
+    let stale = false;
+    if (record.backendNodeId !== undefined) {
+      const sessionId = record.cdpSessionId ?? page.cdpSessionId;
+      const cdpFrameId = record.cdpFrameId ?? page.mainCdpFrameId;
+      const connected = await verifyBackendNodeConnected(
+        this.client,
+        sessionId,
+        cdpFrameId,
+        record.backendNodeId,
+        { timeoutMs: Math.min(3_000, this.actionTimeoutMs) },
+      );
+      if (!connected) stale = true;
+    }
     return {
       selector: record.selector,
       ...(record.frame !== undefined ? { frame: { ...record.frame } } : {}),
+      preserveRef: true,
+      ...(stale ? { stale: true } : {}),
     };
+  }
+
+  async readCaptureElement(
+    handle: PageHandle,
+    target: OpaqueDriverTarget,
+  ): Promise<{ value: string; tag: string }> {
+    const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
+    const ctx = this.buildActionContext(page, handle);
+    return await performReadCaptureElement(ctx, target);
+  }
+
+  async captureDocumentCopyWrite(
+    handle: PageHandle,
+    target: OpaqueDriverTarget,
+  ): Promise<{ value: string } | null> {
+    const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
+    const ctx = this.buildActionContext(page, handle);
+    return await performCaptureDocumentCopyWrite(ctx, target);
   }
 
   async navigate(url: string, handle: PageHandle): Promise<void> {
@@ -1911,12 +2134,29 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
   }
 
+  private async ensureTabActiveForInput(page: InternalPageState): Promise<void> {
+    if (this.pages.size <= 1 && this.activePageId === page.pageId) return;
+    await this.client
+      .send("Page.bringToFront", undefined, {
+        sessionId: page.cdpSessionId,
+        timeoutMs: 2_000,
+      })
+      .catch(() => undefined);
+    if (this.activePageId !== page.pageId) {
+      await this.client
+        .send("Target.activateTarget", { targetId: page.targetId }, { timeoutMs: 2_000 })
+        .catch(() => undefined);
+      this.activePageId = page.pageId;
+    }
+  }
+
   async click(
     target: OpaqueDriverTarget & { method: ClickMethod },
     handle: PageHandle,
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
+    await this.ensureTabActiveForInput(page);
     const ctx = this.buildActionContext(page, handle);
     await performClick(ctx, target);
   }
@@ -1929,6 +2169,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
+    await this.ensureTabActiveForInput(page);
     const ctx = this.buildActionContext(page, handle);
     await performType(ctx, target, text, sealed === true);
   }
@@ -1940,6 +2181,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<string> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
+    await this.ensureTabActiveForInput(page);
     const ctx = this.buildActionContext(page, handle);
     return await performSelect(ctx, target, optionMatcher);
   }
@@ -1947,6 +2189,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   async press(key: string, handle: PageHandle): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
+    await this.ensureTabActiveForInput(page);
     const ctx = this.buildActionContext(page, handle);
     await performPress(ctx, key);
   }
@@ -1958,6 +2201,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
+    await this.ensureTabActiveForInput(page);
     const ctx = this.buildActionContext(page, handle);
     await performScroll(ctx, direction, element);
   }
@@ -2229,14 +2473,18 @@ export class SquirewrightDriver implements ReplDriverBackend {
     modeArg?: ObserveMode,
   ): Promise<PageCapture> {
     const page = this.resolvePageHandle(handle);
+    const opts = typeof settleOrOptions === "object" && settleOrOptions !== null ? settleOrOptions : undefined;
+    const restricted = opts?.restricted === true;
     const mode: ObserveMode =
-      typeof settleOrOptions === "object" && settleOrOptions !== null
-        ? (settleOrOptions.mode ?? modeArg ?? "full")
-        : (modeArg ?? "full");
-    const settlePage =
-      typeof settleOrOptions === "object" && settleOrOptions !== null
-        ? settleOrOptions.settlePage === true
-        : settleOrOptions === true;
+      opts?.mode ?? modeArg ?? (restricted ? "ax" : "full");
+    const settlePage = opts !== undefined ? opts.settlePage === true : settleOrOptions === true;
+
+    if (restricted && mode === "full") {
+      throw new BrokerRefusal(
+        "restricted_observe_blocks_full",
+        'mode "full" is disallowed when restricted observe is active',
+      );
+    }
 
     if (settlePage) {
       await new Promise<void>((resolve) => setTimeout(resolve, 60));
@@ -2265,8 +2513,36 @@ export class SquirewrightDriver implements ReplDriverBackend {
       mainSessionId: page.cdpSessionId,
       frames: frameDescriptors,
       mode,
+      ...(restricted ? { restricted: true } : {}),
+      ...(opts?.maxFieldBytes !== undefined ? { maxFieldBytes: opts.maxFieldBytes } : {}),
+      ...(opts?.maxTotalBytes !== undefined ? { maxTotalBytes: opts.maxTotalBytes } : {}),
+      ...(opts?.maxElements !== undefined ? { maxElements: opts.maxElements } : {}),
       timeoutMs: this.actionTimeoutMs,
       ...(signal !== undefined ? { signal } : {}),
+      mintRef: (binding) => {
+        const liveFrame = page.frames.get(binding.cdpFrameId);
+        const frameTarget: FrameTarget | undefined =
+          liveFrame !== undefined && binding.cdpFrameId !== page.mainCdpFrameId
+            ? {
+                frameId: binding.frameId,
+                framePath: binding.framePath,
+                frameOrigin: binding.frameOrigin,
+                frameUrl: binding.frameUrl,
+                frameDocGen: liveFrame.frameDocGen,
+              }
+            : undefined;
+        const ref = asOpaqueTargetRef(`ref_${randomUUID()}`);
+        this.targetRefs.set(ref, {
+          pageId: page.pageId,
+          docGen: page.docGen,
+          selector: binding.selector,
+          backendNodeId: binding.backendNodeId,
+          cdpSessionId: binding.cdpSessionId,
+          cdpFrameId: binding.cdpFrameId,
+          ...(frameTarget !== undefined ? { frame: frameTarget } : {}),
+        });
+        return ref;
+      },
       onBindings: (newBindings) => {
         for (const b of newBindings) {
           this.observedBindings.set(b.observationIdentity, b);

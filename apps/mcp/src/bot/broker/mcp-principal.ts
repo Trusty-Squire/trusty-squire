@@ -251,7 +251,7 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
           typeof params.sessionId === "string" && params.sessionId.length > 0
             ? params.sessionId
             : undefined;
-        return await this.rpc(
+        const rawResp = await this.rpc(
           {
             ...(sessionId !== undefined ? { sessionId } : {}),
             method: params.method as BrokerRpcMethod,
@@ -259,6 +259,11 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
           },
           id,
         );
+        if (rawResp.callerSinkDelivery !== undefined) {
+          const { callerSinkDelivery: _stripped, ...safeReply } = rawResp;
+          return safeReply;
+        }
+        return rawResp;
       },
       abort: async (requestId) => {
         await this.abortRpc(requestId);
@@ -301,6 +306,11 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
                       ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }
                       : {}),
                     ...(options?.background !== undefined ? { background: options.background } : {}),
+                    ...(options?.proxy !== undefined ? { proxy: options.proxy } : {}),
+                    ...(options?.captureDestination !== undefined
+                      ? { captureDestination: options.captureDestination }
+                      : {}),
+                    ...(options?.restrictedObserve === true ? { restrictedObserve: true } : {}),
                     ...(account ? { account } : {}),
                   },
                   requestId,
@@ -342,6 +352,40 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
       signal,
       notifyUser,
     );
+  }
+
+  async handoffSession(
+    sessionId: string,
+    requestId: string = randomUUID(),
+    signal?: AbortSignal,
+  ): Promise<{ sessionId: string; resumeToken: string; handedOff: true }> {
+    if (this.closed) throw new BrokerRefusal("broker_lost", "MCP connection is closed");
+    if (signal?.aborted) throw signal.reason;
+    if (!this.sessions.has(sessionId)) {
+      throw new BrokerRefusal("stale_lease", "Session is not owned by this MCP connection");
+    }
+    const account = await this.account();
+    const reply = await this.operator.call(
+      this.principal,
+      "handoff",
+      { sessionId, ...(account ? { account } : {}) },
+      requestId,
+      signal,
+    );
+    if (
+      !record(reply) ||
+      typeof reply.sessionId !== "string" ||
+      typeof reply.resumeToken !== "string" ||
+      reply.handedOff !== true
+    ) {
+      throw new BrokerRefusal("invalid_broker_result", "Broker returned an invalid handoff reply");
+    }
+    this.sessions.delete(sessionId);
+    return {
+      sessionId: reply.sessionId,
+      resumeToken: reply.resumeToken,
+      handedOff: true,
+    };
   }
 
   hasSession(sessionId: string): boolean {
