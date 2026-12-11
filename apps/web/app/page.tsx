@@ -90,7 +90,7 @@ const CHORES: readonly ChoreItem[] = [
         op: "Auth",
         segments: [
           "Sign up across free AI video providers",
-          "Verify emails & SMS codes",
+          "Verify email codes",
           "Claim free credits",
           "Generate scenes & export final video",
         ],
@@ -210,7 +210,7 @@ const FAQS = [
   {
     question: "Can I bring 1Password or my existing password manager?",
     answer:
-      "Yes. Trusty Squire includes a free, zero-config first-party vault and supports pluggable local vault adapters (1Password, OS Keychain, Bitwarden) so you can match vault custody to the stakes of each workflow.",
+      "Yes. Trusty Squire includes a free, zero-config first-party vault and supports pluggable local vault adapters (1Password and Bitwarden) so you can match vault custody to the stakes of each workflow.",
   },
   {
     question: "How is this different from Playwright or cloud browser APIs?",

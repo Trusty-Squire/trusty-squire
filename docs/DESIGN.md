@@ -221,8 +221,8 @@ Every visual choice reinforces asymmetric custody: **using** existing credential
 
 - **Product thesis & custody line:** [`VISION.md`](../VISION.md) is the authority. Every screen must uphold its three-question PR test: zero-touch background execution without site quirks in core, asymmetric Vouchflow custody with pluggable vaults matched to the stakes, and a lean browser-location-agnostic runtime free of hosted browser farms.
 - **Vault provider distinctions:**
-  - **`VISION.md` examples:** Names the free, zero-config first-party **Squire Vault** alongside illustrative external vaults users already live in (such as Google Password Manager, 1Password, and OS keychains) plus caller-supplied/exportable vaults for SDK apps.
-  - **Registered broker providers in this checkout (`apps/mcp/src/bot/vault/`):** `VaultProviderRouter` registers three concrete providers — **`squire`** (`vault://`, default and pinned payment-card provider), **`1password`** (`op://`, host-local CLI), and **`bitwarden`** (`bw://`, host-local CLI). OS-native keychain adapters are intentionally not registered in the broker to keep the vault stack OS-agnostic, and **Google Password Manager** works via signed-in Chrome profile autofill rather than a broker read API.
+  - **`VISION.md` examples:** Names the free, zero-config first-party **Squire Vault** alongside illustrative external vaults users already live in plus caller-supplied/exportable vaults for SDK apps.
+  - **Registered broker providers in this checkout (`apps/mcp/src/bot/vault/`):** `VaultProviderRouter` registers three concrete providers — **`squire`** (`vault://`, default and pinned payment-card provider), **`1password`** (`op://`, host-local CLI), and **`bitwarden`** (`bw://`, host-local CLI). OS-native keychain adapters are intentionally not registered in the broker to keep the vault stack OS-agnostic.
 - **Security boundary:** [`SECURITY.md`](../SECURITY.md#client-encrypted-card-data) owns client-encrypted card sealing and the never-rendered CVV boundary on saved-card detail views.
 
 ### Brand Mark
@@ -234,15 +234,16 @@ Every visual choice reinforces asymmetric custody: **using** existing credential
 
 ### Surface Modes & Migration Scope
 
-Surface modes define the **design guidance** for how visual ambition scales to the visitor's task. Today, the daylight `DM Sans` + bare A1 `SquireMark` system ships on `/` (`landing.module.css`) and the migrated Console v4 routes (`/vault`, `/vault/activity`, `/vault/settings` via `console.module.css`). All other routes listed below are **migration targets** that currently inherit global styling (`globals.css`) and/or the legacy `Shield` component and must converge onto these daylight tokens when touched rather than extending legacy stylesheets:
+Surface modes describe how each route uses Daylight Ledger for its visitor’s task.
 
 - **Persuade:**
   - *Shipped daylight:* `/` ([`landing.module.css`](../apps/web/app/landing.module.css)). Full editorial clarity with one interactive focal artifact — the 2-state `LandingRail` demonstrating how auth and payment blockers move from the human to the agent — followed by concise MCP harness, SDK showcase, web-chore, benchmark ledger, and FAQ bands.
 - **Operate:**
+  - *Shipped daylight:* `/login` and `/install` use scoped daylight styles.
   - *Shipped daylight:* `/vault`, `/vault/activity`, `/vault/settings` ([`console.module.css`](../apps/web/app/vault/console.module.css), scoped via `CONSOLE_V4_ROUTES` in [`AppShell.tsx`](../apps/web/app/components/AppShell.tsx)). High-scanability daylight utility UI with a fixed left rail, hairline-ruled lists, explicit biometric gates, and zero decorative motion.
-  - *Migration targets:* `/vault/card`, `/vault/new`, `/agents`, `/billing`, `/login`, `/install` (still uses legacy `Shield`), and the Vouchflow approval routes (`/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, `/vault/mutate-card/[id]`).
+  - *Migration targets:* `/vault/card`, `/vault/new`, `/agents`, `/billing`, and the Vouchflow approval routes (`/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, `/vault/mutate-card/[id]`).
 - **Read:**
-  - *Design guidance (all routes currently migration targets):* `/start` (still uses legacy `Shield` and inherits `globals.css`), `/services`, `/guides`, `/compare`, `/use-cases`, `/integrations`, `/blog`, `/privacy`, and `/terms`. Target comprehension-first documentation and reference pages with narrow reading measures (`60ch`–`68ch`), tabular specs, monospace install snippets, and daylight paper contrast.
+  - *Shipped daylight:* `/start`, `/services`, `/guides`, `/compare`, `/use-cases`, `/integrations`, `/blog` and their detail pages, plus `/privacy`, `/terms`, and the 404 page. Public reading pages use shared daylight tokens, DM Sans, hairline borders, and the bare A1 mark.
 
 **Key Characteristics:**
 - Warm daylight paper canvas (`#FAFAFA`) with subtle stone rail (`#F3F3EF`) and crisp white surfaces (`#FFFFFF`).
@@ -293,7 +294,7 @@ A disciplined daylight monochrome palette where ink carries all primary actions 
 ### Hierarchy
 
 - **Display / Landing Section Title** (`700`, `26px` desktop / `22px` mobile, `1.22` line-height, `-0.025em` tracking, `text-wrap: balance`): Major editorial headings on `/` (`.secTitle`).
-- **Headline / Page Title** (`700`, `24px` desktop / `21px` mobile, `1.25` line-height, `-0.025em` tracking): Authenticated console headings (`.pageTitle`: `Vault`, `Activity`, `Connections & Settings`) and the `24px` landing wordmark (`-0.03em` tracking, `1.1` line-height; `19px` in console sidebar).
+- **Headline / Page Title** (`700`, `24px` desktop / `21px` mobile, `1.25` line-height, `-0.025em` tracking): Authenticated console headings (`.pageTitle`: `Vault`, `Activity`, `Settings`) and the `24px` landing wordmark (`-0.03em` tracking, `1.1` line-height; `19px` in console sidebar).
 - **Card & Pillar Title** (`700`, `18px`, `1.25`–`1.3` line-height, `-0.02em` tracking): SDK showcase brands (`.showcaseBrand`, `1.25`) and architecture pillar headings (`.pillarTitle`, `1.3`).
 - **Title / Block Heading** (`700`, `16px`, `1.35` line-height, `-0.015em` tracking): Console section headers (`.blockTitle`: `Payment Cards`, `Credentials`, `External Password Managers`), actor labels, and `600`-weight FAQ summaries (`1.4` line-height).
 - **Row Title** (`600`, `14.5px`, `1.4` line-height, `0` tracking): Vault, activity, and settings row titles (`.rowTitle`).
@@ -406,14 +407,13 @@ Implemented specifically for the **console credential row `Show` and `Copy` flow
 
 ### External Password Manager Quick-Jump Bar & Host-Local Setup Guides
 
-- **Vault Jump Bar (`.pmBar`):** Compact white container (`10px` radius, `13px 16px` padding, `1px solid #E4E4DE`) above the credentials list offering quick-jump chips (`8px` radius, `#F5F5F2` fill, inline `16px` brand SVGs) to `/vault/settings?pm=...` for `1Password`, `Bitwarden`, and `Google Passwords`.
+- **Vault Jump Bar (`.pmBar`):** Compact white container (`10px` radius, `13px 16px` padding, `1px solid #E4E4DE`) above the credentials list offering quick-jump chips (`8px` radius, `#F5F5F2` fill, inline `16px` brand SVGs) to `/vault/settings?pm=...` for the two external providers, `1Password` and `Bitwarden`.
 - **Settings PM Section ([`vault/settings/page.tsx`](../apps/web/app/vault/settings/page.tsx)):** Lists **`Squire Vault`** (`Default · Active`, green tag — routes `vault://` refs and holds all passkey-sealed payment cards) alongside expandable dark CLI drawers (`.cliBlock`, `#141518` fill, `#FAFAFA` `12px` mono at `1.6` line-height, `#9CA3AF` comments, `#86EFAC` checkmarks) with zero cloud mirroring:
-  - **`1Password` (`op://`) and `Bitwarden` (`bw://`):** In this checkout, the host-local broker (`apps/mcp/src/bot/vault/`) **already registers both `1password` and `bitwarden` `VaultProvider` adapters** via `VaultProviderRouter`. The currently shipped Settings page UI copy still renders the muted status tag **`Host CLI · Not yet in broker`** and setup-drawer notes describing direct `op://` / `bw://` routing as pending — treat that label as shipped UI copy awaiting a copy sync, not as an absence of broker provider support.
-  - **`Google Password Manager`:** Displays the muted tag **`Chrome profile autofill`**, explaining accurately that Google Passwords has no public read API and works via browser autofill when the broker attaches to a signed-in Chrome profile.
+  - **`1Password` (`op://`) and `Bitwarden` (`bw://`):** The host-local broker routes references to the respective CLI. Settings labels these adapters `Host-local · op://` and `Host-local · bw://`. Public Read pages use the same provider names.
 
 ### Navigation, Activity Stream & Toasts
 
-- **Console Sidebar:** `236px` `#F3F3EF` rail with bare A1 wordmark, three top-level destinations (`Vault`, `Activity`, `Connections & Settings`) using white active pills (`14px` `600`, `1.4` line-height, `10px 12px` padding) + live `tabular-nums` count badges (inverted `#141518` pill when active), and a bottom account footer with `Agents`, `Services`, optional `Billing`, and `Sign out`.
+- **Console Sidebar:** `236px` `#F3F3EF` rail with bare A1 wordmark, three top-level destinations (`Vault`, `Activity`, `Settings`) using white active pills (`14px` `600`, `1.4` line-height, `10px 12px` padding) + live `tabular-nums` count badges (inverted `#141518` pill when active), and a bottom account footer with `Agents`, `Services`, optional `Billing`, and `Sign out`.
 - **Activity Audit Stream:** Hairline rows led by `8px` circular semantic dots (`#1D4ED8` auth, `#15803D` payment, `#B45309` warn, `#B91C1C` danger/blocked, `#4B5260` neutral), filterable by `All`, `Auth`, and `Payment`, with cursor pagination (`Load older`).
 - **Toast Banner (`.toast`):** Dark Charcoal Ink (`#141518`), white text (`13.5px`, `400`, `1.45` line-height), `8px` radius, `12px 16px` padding, `role="status"` + `aria-live="polite"`. Soft-deleted credentials surface an `8s` toast with an inline `Undo` restore button.
 
@@ -434,7 +434,7 @@ Implemented specifically for the **console credential row `Show` and `Copy` flow
 - **Do** enforce the `30s` elapsed-time reveal countdown (with `visibilitychange` sync) and `30s` module-scoped best-effort clipboard auto-clear on the console credential `Show` and `Copy` flow.
 - **Do** render known service icons inline (`ConsoleServiceIcon`) with a monochrome monogram fallback so the console never leaks vaulted hostnames to external favicon services.
 - **Do** preserve the strict per-request nonce Content Security Policy in [`apps/web/proxy.ts`](../apps/web/proxy.ts) (`script-src 'self' 'nonce-<nonce>' 'strict-dynamic'`, `object-src 'none'`, `frame-ancestors 'none'` everywhere except allowlisted `embed=sheet` approval routes).
-- **Do** keep external password manager messaging accurate about zero cloud mirroring and distinguish host-local broker support (`squire`, `1password`, `bitwarden`) from browser-profile autofill (`Google Password Manager`).
+- **Do** describe Squire Vault as the default and 1Password and Bitwarden as host-local CLI integrations with zero cloud mirroring.
 
 ### Don't:
 

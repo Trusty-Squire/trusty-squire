@@ -1,10 +1,7 @@
 import Link from "next/link";
-import { Shield } from "../components/Shield";
+import { MarketingNav, MarketingFooter } from "../components/MarketingChrome";
 import { publicMetadata } from "../lib/public-metadata";
 import { POSTS } from "./posts";
-
-const NPM_URL = "https://www.npmjs.com/package/@trusty-squire/mcp";
-const GITHUB_URL = "https://github.com/Trusty-Squire/trusty-squire";
 
 export const metadata = publicMetadata(
   "Blog",
@@ -15,23 +12,7 @@ export const metadata = publicMetadata(
 export default function BlogIndex() {
   return (
     <main>
-      <nav className="site-nav">
-        <div className="nav-in">
-          <Link className="brand" href="/">
-            <Shield size={22} glyph />
-            Trusty Squire
-          </Link>
-          <div className="nav-r">
-            <a href={GITHUB_URL}>GitHub</a>
-            <Link className="signin" href="/login">
-              Sign in
-            </Link>
-            <Link className="pill" href="/start">
-              Install
-            </Link>
-          </div>
-        </div>
-      </nav>
+      <MarketingNav />
 
       <section className="blog-list">
         <h1>Blog</h1>
@@ -52,23 +33,7 @@ export default function BlogIndex() {
         </div>
       </section>
 
-      <footer>
-        <div className="wrap">
-          <div className="foot">
-            <Link className="brand" href="/">
-              <Shield size={17} />
-              Trusty Squire
-            </Link>
-            <div className="foot-l">
-              <Link href="/blog">Blog</Link>
-              <Link href="/privacy">Privacy</Link>
-              <Link href="/terms">Terms</Link>
-              <a href={NPM_URL}>npm</a>
-              <a href={GITHUB_URL}>GitHub</a>
-            </div>
-          </div>
-        </div>
-      </footer>
+      <MarketingFooter />
     </main>
   );
 }

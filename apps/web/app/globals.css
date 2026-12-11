@@ -1,11 +1,4 @@
-/* ------------------------------------------------------------------ */
-/* Trusty Squire — design system (see docs/DESIGN.md)                        */
-/* Linear-leaning polished dark: layered near-blacks, hairline borders, */
-/* one indigo accent. Geist (UI) + Geist Mono (machine values)         */
-/* arrive via next/font (--font-sans, --font-mono).                     */
-/* Tailwind was dropped — no utilities were in use; this file is the    */
-/* one styling model now.                                               */
-/* ------------------------------------------------------------------ */
+/* Shared layout and legacy console defaults. Public Read pages opt into Daylight Ledger below. */
 :root {
   --bg: #08080a;
   --surface: #0e0e11;
@@ -45,6 +38,105 @@
   --t-lg: 20px;
   --t-xl: 28px;
 }
+/* MarketingNav and the public 404 opt in on the server-rendered page.
+   The document selector also updates when Next navigates between routes. */
+html:has([data-public-read]) {
+  --bg: #fafafa;
+  --surface: #ffffff;
+  --raised: #f5f5f2;
+  --fg: #141518;
+  --muted: #4b5260;
+  --faint: #6b7280;
+  --line: #e4e4de;
+  --line2: #cfcfc8;
+  --accent: #141518;
+  --accent-fill: #141518;
+  --accent-fill-h: #26282e;
+  --err: #b91c1c;
+  --ok: #15803d;
+  --warn: #b45309;
+
+  &, body {
+    font-family: var(--font-dm-sans), -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  }
+
+  ::selection {
+    color: var(--bg);
+  }
+
+  .site-nav {
+    background: rgba(250, 250, 250, 0.88);
+  }
+
+  .brand {
+    white-space: nowrap;
+    color: var(--fg);
+  }
+
+  .foot .brand svg {
+    width: 18px;
+    height: 18px;
+  }
+
+  .nav-r a.pill {
+    color: var(--bg);
+  }
+
+  .nav-r a.pill:hover,
+  .chip:hover {
+    background: var(--accent-fill-h);
+  }
+
+  .chip {
+    background: var(--fg);
+    color: var(--bg);
+    max-width: 100%;
+    overflow-wrap: anywhere;
+  }
+
+  .chip:hover {
+    border-color: var(--line2);
+  }
+
+  .chip .p, .chip .c {
+    color: var(--line2);
+  }
+
+  .chip .c {
+    flex: none;
+  }
+
+  .auth-card .mark svg {
+    width: 40px;
+    height: 40px;
+  }
+
+  .oauth-btn:hover {
+    border-color: var(--line2);
+  }
+
+  @media (max-width: 780px) {
+    .site-nav .nav-in {
+      height: auto;
+      flex-wrap: wrap;
+      gap: 4px 16px;
+      padding-block: 8px;
+    }
+    .site-nav .nav-r {
+      flex-wrap: wrap;
+      gap: 2px;
+    }
+    .site-nav .nav-r > a {
+      display: inline-flex;
+      padding: 6px;
+      font-size: 13px;
+    }
+    .foot-l {
+      justify-content: flex-start;
+    }
+  }
+}
+
 * {
   box-sizing: border-box;
   margin: 0;
@@ -694,7 +786,7 @@ footer {
   /* Hide only the top-level tab links on mobile (direct children). The plan
      pill stays, and items inside the account dropdown (nested, not direct
      children) stay reachable so Billing/Sign out work on phones. */
-  .nav-r > a:not(.pill):not(.signin):not(.plan-cta) {
+  .app-nav .nav-r > a:not(.pill):not(.signin):not(.plan-cta) {
     display: none;
   }
   .acct-dropdown a.mobile-nav-link {

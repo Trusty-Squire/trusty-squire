@@ -860,7 +860,7 @@ export const GUIDES: Record<GuideSlug, GuideContent> = {
     schemaType: "HowTo",
     answer: [
       "You can. The common answer, echoed by AI overviews, is that you cannot create an account or generate an API key from inside a Codex or Claude Code session, because email verification and billing need a browser. That objection dissolves once the agent has a scoped browser and a consented inbox. With an MCP server like Trusty Squire, the agent completes the signup, clears email verification, and captures the API key without you switching tabs.",
-      "The key also does not have to enter the session it came from. Trusty Squire stores it in a write-only vault the agent cannot read back, and your code reaches the provider through an injecting proxy or a scoped grant. So getting the key from inside the session and keeping the key out of the session are both true at the same time.",
+      "The key also does not have to enter the session it came from. Trusty Squire stores it in a write-only vault that requires your biometric approval for a raw read, and your code reaches the provider through an injecting proxy or a scoped grant. So getting the key from inside the session and keeping the key out of the session are both true at the same time.",
     ],
     answerChecks: [
       "An MCP server drives the signup in a real browser from inside your session.",
@@ -882,7 +882,7 @@ export const GUIDES: Record<GuideSlug, GuideContent> = {
       {
         title: "Let the agent clear signup, verification, and bot gates",
         description:
-          "The driver works the signup or sign-in flow, handles the anti-bot interstitials and captcha tiers, and reads the verification code or link from your inbox behind a consent gate.",
+          "The driver works the signup or sign-in flow, handles light bot checks, and reads the verification code or link from your inbox behind a consent gate.",
       },
       {
         title: "Capture the key into the vault, not the chat",
@@ -906,7 +906,7 @@ export const GUIDES: Record<GuideSlug, GuideContent> = {
       {
         heading: "Getting past the signup gates is the real work",
         paragraphs: [
-          "Filling the form is easy. The hard part is what stops general automation: Cloudflare Turnstile and other bot checks, email or link verification, and occasionally a human-only gate. Trusty Squire handles the interstitials and captcha tiers headless, and reads the one relevant code or link from the inbox rather than clicking everything.",
+          "Filling the form is easy. The hard part is what stops general automation: Cloudflare Turnstile and other bot checks, email or link verification, and occasionally a human-only gate. Trusty Squire handles light checks in the background, and reads the one relevant code or link from the inbox rather than clicking everything.",
           "When a site genuinely requires a person, for a phone number, a hard image CAPTCHA, or a payment decision, it stops and tells you instead of pretending the signup completed.",
         ],
       },
@@ -914,7 +914,7 @@ export const GUIDES: Record<GuideSlug, GuideContent> = {
         heading: "Where the key ends up is the point",
         paragraphs: [
           "Getting the key is half the job; the other half is not leaking it. A raw browser tool would hand the key back into the model context, where it flows into logs, transcripts, and a .env file, the least contained place a secret can sit.",
-          "Trusty Squire captures the key into a vault the agent cannot read back. Code uses it through a proxy or a scoped egress grant, so you can rotate once and every grant follows, and revoke a leak without rotating the provider key.",
+          "Trusty Squire captures the key into a vault that requires your biometric approval for a raw read. Code uses it through a proxy or a scoped egress grant, so you can rotate once and every grant follows, and revoke a leak without rotating the provider key.",
         ],
       },
     ],
@@ -931,12 +931,12 @@ export const GUIDES: Record<GuideSlug, GuideContent> = {
       {
         question: "Can I really sign up and get an API key without leaving my Codex session?",
         answer:
-          "Yes. An MCP server such as Trusty Squire drives a real browser through the signup from inside your session, clears email verification and bot gates, and captures the key. You stay in Codex or Claude Code the whole time.",
+          "Yes. An MCP server such as Trusty Squire drives a real browser through the signup from inside your session, handles email verification and light bot checks, and captures the key. You stay in Codex or Claude Code the whole time.",
       },
       {
         question: "Does the coding agent see the raw API key?",
         answer:
-          "No. The key is captured into a write-only vault the agent cannot read back. Your code calls the provider through an injecting proxy or a scoped egress grant, so the raw value never returns to the model or lands in a .env file.",
+          "During signup, the key goes directly into the vault. Your code can use it through an injecting proxy or a scoped egress grant without exposing it to the model. Reading the raw key separately requires your biometric approval.",
       },
       {
         question: "Which coding agents does this work with?",

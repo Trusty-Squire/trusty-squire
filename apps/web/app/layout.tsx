@@ -3,11 +3,7 @@ import { connection } from "next/server";
 import { DM_Sans, Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
-// Geist is the UI/body face (design system: replaces Inter, the
-// convergence trap). next/font/google ships Geist in this Next, so we
-// avoid the extra `geist` dependency. No `weight` → the variable font
-// loads, so the design's body weight 450 (a non-discrete value) and the
-// 600 headings both resolve from one file.
+// The legacy console still uses Geist.
 const geist = Geist({
   subsets: ["latin"],
   variable: "--font-sans",
@@ -20,8 +16,7 @@ const geistMono = Geist_Mono({
   display: "swap",
 });
 
-// DM Sans is scoped to the `/` landing page via landing.module.css so other
-// routes keep their existing Geist typography unchanged.
+// Daylight pages use DM Sans.
 const dmSans = DM_Sans({
   subsets: ["latin"],
   variable: "--font-dm-sans",

@@ -1,9 +1,6 @@
-import Link from "next/link";
-import { Shield } from "../components/Shield";
+import { MarketingNav, MarketingFooter } from "../components/MarketingChrome";
 import { publicMetadata } from "../lib/public-metadata";
 
-const NPM_URL = "https://www.npmjs.com/package/@trusty-squire/mcp";
-const GITHUB_URL = "https://github.com/trusty-squire/trusty-squire";
 const CONTACT = "privacy@trustysquire.ai";
 
 export const metadata = publicMetadata(
@@ -15,23 +12,7 @@ export const metadata = publicMetadata(
 export default function PrivacyPage() {
   return (
     <main>
-      <nav className="site-nav">
-        <div className="nav-in">
-          <Link className="brand" href="/">
-            <Shield size={22} glyph />
-            Trusty Squire
-          </Link>
-          <div className="nav-r">
-            <a href={GITHUB_URL}>GitHub</a>
-            <Link className="signin" href="/login">
-              Sign in
-            </Link>
-            <Link className="pill" href="/start">
-              Install
-            </Link>
-          </div>
-        </div>
-      </nav>
+      <MarketingNav />
 
       <section className="wrap legal">
         <h1>Privacy Policy</h1>
@@ -48,10 +29,9 @@ export default function PrivacyPage() {
         <h2>The short version</h2>
         <ul>
           <li>
-            Your stored credentials are <strong>encrypted at rest</strong> and
-            are a <strong>write-only sink</strong> — the agent (and we) cannot
-            read a raw secret back out. Secrets are injected server-side only
-            when you explicitly use them.
+            Agents can save credentials and use them through the proxy automatically.
+            Spending money or reading, editing, or deleting a stored credential
+            requires your biometric approval through Vouchflow.
           </li>
           <li>We do not sell your data, and we do not read your stored secrets.</li>
           <li>
@@ -68,9 +48,7 @@ export default function PrivacyPage() {
           </li>
           <li>
             <strong>Credentials you ask us to vault.</strong> The API keys,
-            tokens, and login secrets you store. These are encrypted with
-            envelope encryption; the plaintext is never returned to the agent
-            and never written to a log.
+            tokens, and login secrets you store. The Squire vault encrypts these at rest. Audit logs omit secret values.
           </li>
           <li>
             <strong>Audit metadata.</strong> A record of which credential was
@@ -95,13 +73,11 @@ export default function PrivacyPage() {
 
         <h2>How the vault protects your secrets</h2>
         <p>
-          Every credential is sealed under a per-credential key, which is itself
-          wrapped by a master key held in our infrastructure and never exposed
-          to the application. A secret is only ever decrypted server-side, at
-          the moment you make an authenticated request through the injecting
-          proxy, and the raw value is returned only to the upstream provider —
-          never to the agent, the audit log, or you (you read your own plaintext
-          from the web vault if you need it).
+          The Squire vault uses envelope encryption. When an agent uses a
+          credential through the proxy, the proxy injects it into the request
+          to the provider. Revealing the raw value is a separate operation
+          that requires your biometric approval. You can also configure the
+          host-local broker to use 1Password or Bitwarden.
         </p>
 
         <h2>Third parties</h2>
@@ -135,23 +111,7 @@ export default function PrivacyPage() {
         </p>
       </section>
 
-      <footer>
-        <div className="wrap">
-          <div className="foot">
-            <Link className="brand" href="/">
-              <Shield size={17} />
-              Trusty Squire
-            </Link>
-            <div className="foot-l">
-              <Link href="/blog">Blog</Link>
-              <Link href="/privacy">Privacy</Link>
-              <Link href="/terms">Terms</Link>
-              <a href={NPM_URL}>npm</a>
-              <a href={GITHUB_URL}>GitHub</a>
-            </div>
-          </div>
-        </div>
-      </footer>
+      <MarketingFooter />
     </main>
   );
 }

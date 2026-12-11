@@ -85,16 +85,14 @@ function LastMileBody(): ReactNode {
       <p>
         So the design principle is:{" "}
         <strong>
-          the raw secret is never handed back to the agent, and never lands in
+          ordinary use keeps the raw secret out of the agent transcript and
           your repo.
         </strong>
       </p>
       <ul>
         <li>
-          The vault is <strong>write-only.</strong> The key goes straight in; the
-          agent can&rsquo;t read it back out. There&rsquo;s deliberately no
-          &ldquo;give me the plaintext&rdquo; API — if you want the value for a{" "}
-          <code>.env</code>, you read it from the web vault yourself.
+          Agents can save a new key automatically and use it through the proxy.
+          Reading the plaintext requires your biometric approval through Vouchflow.
         </li>
         <li>
           When your code needs the key, it doesn&rsquo;t get the value — it calls{" "}

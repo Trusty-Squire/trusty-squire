@@ -4,13 +4,13 @@
 // OAuth-binding wizard the CLI opens.
 
 import Link from "next/link";
+import { SquireMark } from "../components/SquireMark";
 import { CopyChip } from "../components/CopyChip";
-import { Shield } from "../components/Shield";
+import { MarketingNav, MarketingFooter } from "../components/MarketingChrome";
 import { publicMetadata } from "../lib/public-metadata";
 
 const DOCS_URL = "https://github.com/trusty-squire/trusty-squire#readme";
 const NPM_URL = "https://www.npmjs.com/package/@trusty-squire/mcp";
-const GITHUB_URL = "https://github.com/trusty-squire/trusty-squire";
 
 const AGENTS = [
   "claude-code",
@@ -32,25 +32,11 @@ export const metadata = publicMetadata(
 export default function StartPage() {
   return (
     <>
-      <nav className="site-nav">
-        <div className="nav-in">
-          <Link className="brand" href="/">
-            <Shield size={22} glyph />
-            Trusty Squire
-          </Link>
-          <div className="nav-r">
-            <a href={DOCS_URL}>Docs</a>
-            <a href={GITHUB_URL}>GitHub</a>
-            <Link className="signin" href="/login">
-              Sign in
-            </Link>
-          </div>
-        </div>
-      </nav>
+      <MarketingNav />
 
       <main className="start">
         <span className="start-logo">
-          <Shield size={44} glyph />
+          <SquireMark size={44} />
         </span>
         <h1>Install Trusty Squire</h1>
         <p className="start-sub">
@@ -118,6 +104,7 @@ export default function StartPage() {
           </p>
         </section>
       </main>
+      <MarketingFooter />
     </>
   );
 }
