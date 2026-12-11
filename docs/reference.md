@@ -23,26 +23,26 @@ Provider secrets and payment cards are write-only through the agent's credential
 
 ## Direct payment observation
 
-The agent drives the live checkout from ordinary browser evidence. It reads the
-amount, currency, DCC choice, card controls, validation errors, requests, and
-rendered state with `operate_observe`, `operate_network`, and
-`operate_screenshot`, then uses the ordinary click, type, select, press, scroll,
-and wait loop to advance the purchase. A spinner is evidence; the operator does
-not translate it into a payment stage.
+The agent drives the live checkout from ordinary browser evidence via the `repl`
+MCP tool (or the `@trusty-squire/mcp/client` SDK). It reads the amount,
+currency, DCC choice, card controls, validation errors, requests, and rendered
+state with `page.observe()` and `page.screenshot()`, then uses `page.click()`,
+`page.type()`, `page.select()`, `page.press()`, and `page.scroll()` to advance
+the purchase. A spinner is evidence; the operator does not translate it into a
+payment stage.
 
-When card fields are ready, call `list_payment_cards` and then
-`inject_card` with the addressed session, the purchase terms, the selected
-`card_ref`, and an observation ref for each field to fill. `inject_card` uses the
-existing single human approval for that purchase, verifies the signed release,
-and opens the card only inside the operator. A pending approval is resumed with
-the returned `approval_id`; retries may supply changed field refs under that same
-still-valid approval. The primitive fills only the named fields and returns a
-per-field `filled`, `not_found`, `detached`, or `native_error` result. Expiry,
-cardholder name, and billing are not inject targets and are not secret: the
-result carries `exp_month`, `exp_year`, `name`, and any stored billing alongside
-`last4`, and you type those with `operate_type`/`operate_select`. It never
-searches for a provider, chooses a saved-card UI, rereads the total, submits,
-clears fields, or diagnoses the checkout.
+When card fields are ready, call `list_payment_cards` (or `vault.cards()` inside
+`repl`) and then `vault.pay(...)` with the purchase terms, the selected
+`cardRef`, and the observed field targets to fill. `vault.pay` uses the
+existing single Vouchflow passkey approval for that purchase, verifies the
+signed release, and opens the card only inside the privileged broker. A pending
+approval is resumed with the returned `approvalId`; retries may supply updated
+field targets under that same still-valid approval. The primitive fills only
+the named card fields and returns per-field fill results alongside non-secret
+metadata (`expMonth`, `expYear`, `name`, `last4`, and any stored billing) so
+the agent fills non-secret fields with `page.type()` / `page.select()`. It
+never searches for a provider, chooses a saved-card UI, rereads the total,
+submits, clears fields, or diagnoses the checkout.
 
 Hosted-field providers can render decoy autofill or focus-helper inputs beside
 the actual field (notably Braintree and Stripe). Choose the ref for the visible
@@ -69,8 +69,8 @@ at least eight digits. Merchant last4, brand, name, expiry, billing address,
 amounts, currency/DCC, HTTP errors, API keys, and 3-D Secure controls remain
 visible. The agent re-observes partial fills, retries targets if needed, selects
 currency, clicks place order, and follows 3-D Secure from the same generic
-evidence stream. There is no `operate_payment_status` or operator-owned
-submit/outcome state machine.
+evidence stream. There is no operator-owned submit or payment-outcome state
+machine.
 
 This is a narrow ordinary-checkout boundary, not hostile-page information-flow
 containment. It is designed for ordinary forms and reachable hosted fields;
@@ -154,19 +154,18 @@ On Linux, connect registers and starts a systemd user service; on macOS, a launc
 | `--skip-browser` | Hand off the sign-in URL to a separate browser for scripted setup. |
 | `--json` | Stream machine-readable connect reports and skip setup prompts. |
 
-The isolated `operate_*` browser runtime currently requires Linux and a local Chrome connection;
-remote CDP, macOS, and Windows operator sessions are not supported in this migration stage.
+The Squirewright browser runtime drives stock Chrome directly over CDP (with zero
+Playwright/Patchright dependency) through the shared local broker.
 
 ## What happens
 
 1. Your coding agent names the website and the outcome it needs: an account,
    authenticated setup, app publishing, a purchase, a gift, or a booking.
-2. Trusty Squire works through the service flow one step at a time. Every task
-   opens its own fresh browser profile and restores the snapshot's non-Google
-   signed-in state, so independent sessions can run concurrently without opening
-   the canonical login profile. Google state is restored inside the serialized
-   `operate_login` boundary; sanctioned Gmail verification
-   uses a separate temporary identity browser.
+2. Trusty Squire works through the service flow in the shared broker browser
+   using `repl` (or `@trusty-squire/mcp/client`), with optional named durable
+   profiles (`profile`) or disposable isolated browser contexts (`ephemeral: true`).
+   Saved logins and OTPs are injected inside the broker through `vault.login`
+   and `vault.otp`; Google OAuth sign-in is serialized on the shared profile.
 3. If the flow produces an API key or client secret, Trusty Squire captures it
    into the vault without returning the raw value through its credential tools.
 4. The agent can make an authenticated request, create a host-scoped app grant,
@@ -252,154 +251,80 @@ for the system and data flows.
 
 ## MCP tools
 
-Discover the installed tool inventory and schemas with `tools/list`. For the
-operator surface and input contracts, see
-[operator-tool-surface.md](docs/operator-tool-surface.md).
-The evidence required to qualify an operator build is in
-[operator-acceptance-runbook.md](docs/operator-acceptance-runbook.md).
-Continue a pending card release by re-calling `inject_card` with its returned
-`approval_id`. `operate_screenshot(session_id,
-frame_index?, frame_url_contains?, full_page?)` is a read-only debugging capture
-(page or one isolated frame, e.g. a cross-origin 3-D Secure/captcha challenge)
-returned as an actual MCP image. It returns real pixels, with only injected
-PAN/security-code controls and identified ordinary copies covered after card release.
-For controls visible only in the image, see
-[screenshot-coordinate clicks](docs/operator-tool-surface.md#clicking-a-screenshot-visible-control).
-The maintainer-only `list_extract_failures` → `get_extract_failure`
-DOM-diagnostics pair is excluded from that surface; set
-`TRUSTY_SQUIRE_DIAGNOSTICS=1` in the MCP server environment to opt into the
-diagnostics profile.
-
-Operate sessions default to `format:"compact"` observations: a bounded,
-paged `browser-use-control-query` control map containing every actionable
-button, link, textbox, select, checkbox, radio, tab, menuitem, and file
-control, including those outside the viewport. Non-control markup and page text
-are absent from that shape by construction, never redacted. Use `query`,
-`role`, or `cursor` to filter or page the same map, then scroll or act on a
-returned ref. Use `format:"full"` only when the DOM tree is needed for page
-text, attributes, or layout context. Both formats are otherwise verbatim, with
-the same narrow released-card value mask. The authoritative observation
-contract is [observation-model.md](docs/observation-model.md), and the detailed
-full-DOM structure is in
-[browser-use-serializer-port.md](docs/browser-use-serializer-port.md). A browser action can
-require re-observation before a ref is used again. Click, type, select, press,
-and scroll also default to compact observations; pass `format:"full"` on that
-action only when its verbatim DOM is needed. See the observation contract above
-for delta handling and response envelopes. The detailed DOM-tree contract lives
-in [browser-use-serializer-port.md](docs/browser-use-serializer-port.md).
-
-For login and approval call shapes, follow the
-[explicit action contract](operator-tool-surface.md#explicit-action-inputs).
+Discover the installed tool inventory and schemas with `tools/list`. Trusty
+Squire v2.0 exposes one browser tool — `repl` — alongside the vault, payment
+card, app-access, and audit tools. The maintainer-only
+`list_extract_failures` → `get_extract_failure` DOM-diagnostics pair is excluded
+from the default surface; set `TRUSTY_SQUIRE_DIAGNOSTICS=1` in the MCP server
+environment to opt into the diagnostics profile.
 
 - Rejected tool calls return a JSON `error` envelope with a stable `code` and
   message. Malformed and unknown calls fail only that request; they do not stop
-  the stdio process or discard the broker-owned operator session.
+  the stdio relay or discard the broker-owned session.
   `server_unavailable` includes `retry.max_attempts: 1`: retry once, and never
-  kill or restart the shared operator process.
-- `operate_start` opens a scoped website session and `operate_observe` reads its
-  current state. For a signup, checkout, or other goal-shaped task, call
-  `operate_drive` with the goal and facts (or pass `url` to open and drive in
-  one call) instead of planning each click and type yourself; resume that
-  session with `answer` and/or added facts if it hands back. Drive ordinary
-  controls with `operate_click`, `operate_type`,
-  `operate_select`, `operate_upload`, `operate_press`, and `operate_scroll`; use
-  `operate_navigate` for scoped navigation. Acting tools target a current
-  observation ref; `operate_upload` calls this argument `target`.
-  `operate_type` accepts either literal `text` or a protected session `slot`,
-  never both. `operate_click` alone may use its guarded internal DOM-dispatch
-  fallback after a proven non-dispatch; it is not a public alternative action.
-  Frame scope and stale-ref handling remain fail-closed. For click-triggered
-  pickers, follow the [picker and popup guidance](docs/operator-tool-surface.md#pickers-and-popup-return).
-  Use `operate_login` for atomic OAuth and the username/password lifecycle,
-  `operate_extract` to [capture credentials](docs/operator-tool-surface.md#credential-capture-and-retrieval),
-  and `operate_login({action:"load_saved"})` to load protected slots. The only mailbox
-  access is `operate_read_inbox`, the consent-gated Gmail verification read;
-  `operate_solve_captcha` invokes the configured solver; `operate_upload`
-  attaches local files. Inspect and drive other ordinary UI or hand the task
-  back to the user.
-  Browser requests need no host declarations. See the
-  [egress contract](docs/operator-tool-surface.md#browser-egress-is-unrestricted)
-  for browser egress and the unchanged payment/vault boundaries.
-  Operator servers automatically share the [browser broker](docs/browser-broker.md),
-  which owns the user's Chrome profile. Identity-dependent actions check the
-  live profile at their operation boundary; `operate_start` does not require
-  Google sign-in.
-  If a restart or reconnect leaves the browser profile busy, follow the
-  [reconnect recovery guide](docs/DESIGN-warm-browser-reuse.md#recovering-after-reconnect).
-  For proxy configuration and shared-browser compatibility, see the
-  [broker configuration guide](docs/browser-broker.md#configuration-and-operation).
-  Under the browser-use DOM format, an expired, forged, wrong-generation, cross-page, or drifted
-  `@e:` handle fails opaquely with `reobserve_required`; re-observe and choose a
-  current handle. Under V1, DOM churn returns `target_stale` with the last
-  observation generation, `reobserve_required: true`, best-effort label-keyed
-  `replacement_candidates`, and `retry_policy: "do_not_retry_old_ref"`.
-  Malformed flat-verb calls return `error.code: "invalid_arguments"` without
-  ending the shared server process or discarding the active session. For a
-  provider login, pass the observed provider-button ref to `operate_login`.
-  It retains the product tab across provider-owned popup redirects and closes.
-  Completion requires attempt-local navigation evidence from the selected
-  provider to the exact declared return path and fixed query. A declared chain
-  may contain one return destination or one callback followed by one dashboard;
-  in the two-destination case, only the terminal dashboard completes login. An
-  unrelated same-origin page, a longer chain, or a chain that returns to the
-  provider remains pending. When the authorized completion destination is still
-  open, that destination becomes the session's operation page: its post-login
-  observation and later page-bound operations (actions, reads, screenshots,
-  navigation, verification, and checkout) stay bound to it, leaving the retained
-  product tab untouched. An owned tab opened by a later action becomes the
-  operation page for following calls. It returns the normal post-login
-  observation even if `detail` is `none`; if that observed destination closes
-  before handoff, it returns a terminal `oauth_completed` snapshot with refs
-  unavailable and directs the host to `operate_observe`, which resumes on the
-  retained viable product page. Every OAuth login
-  is serialized from action start through completion and a short release cooldown; other
-  session work remains parallel. OAuth setup and post-completion DOM settlement
-  use a short deadline capped at 30 seconds. Once an authorized OAuth control
-  opens an owned provider popup or navigates the product tab, the chooser,
-  consent, and 2FA phase receives a fresh human deadline: five minutes by
-  default, or the full positive value of
-  `TRUSTY_SQUIRE_OAUTH_ACTION_TIMEOUT_MS` when configured. Drive-dispatched OAuth
-  follows the [drive per-call budget contract](operator-tool-surface.md) instead
-  of receiving an independent allowance. At an active-phase
-  deadline, it rechecks captured, attempt-local return evidence:
-  an observed return completes the action rather than being reported as pending.
-  Only when no such completion evidence exists does the call return a normal
-  observation with `oauth.state: "awaiting_human"`, a `reason` naming only what
-  was observed, and `next_action: "operate_observe"`; it does not error or close
-  the session. A consent screen or a 2FA/verification challenge is usually still
-  showing, so re-observe and drive it; the session stays open and usable. A
-  denial the provider actually reported (an OAuth `error=` code on the return
-  URL) fails the action, with that code in the message. For interrupted clicks,
-  retained popups, and pre-dispatch failures, follow the
-  [OAuth error and recovery contract](operator-tool-surface.md#using-the-rest-of-the-surface).
-  If an observation races the transition, it reports `oauth.state: "in_progress"`
-  and directs the host to observe again.
-- Call `inject_card` with the exact observed refs for the card-entry fields.
-  It fills only those refs under the existing purchase approval; the agent
-  observes partial results and drives every later checkout action itself. Pick
-  the real visible field rather than a hosted-provider autofill/focus helper;
-  before placing the order, re-observe for a competing selected saved card. A
-  rendered 3-D Secure challenge is detected by the operator, which notifies the
-  cardholder once and reports `three_ds` with state `challenge_detected`; keep
-  observing while the cardholder completes it. The other state,
-  `sdk_error_retryable`, reports that the processor's SDK failed to launch the
-  challenge UI at all — nothing is notified and nothing is gated; the checkout
-  re-arms and a resubmitted payment is expected to launch the challenge.
-- `operate_finish` closes the session with a flat `outcome` enum — never a
-  nested union. `none` only closes; `result` requires `summary` or `data`.
-  Store credentials with `operate_extract({store})` before finishing. Agent-provided result data is reported information, not proof that a
-  login, provisioning operation, or mutation completed. Finish first fences new
-  calls and drives the owned terminal transition; callers must not infer closure
-  merely from a delivery timeout. Callers should finish promptly instead of
-  treating an open browser as durable background state. The current server advertises an additive receipt through `tools/list` with `session_id`,
-  `operation_id`, `execution`, `mutation`, `cleanup`, and `closed:boolean`.
-  Closure is established only when `closed` is true. Older servers may omit
-  these fields; a missing receipt never proves cleanup.
-- `list_payment_cards` returns saved-card labels and opaque references.
-  `inject_card` takes one explicit `card_ref`, purchase terms, and per-field
-  refs plus the addressed `session_id`. It creates or resumes the single approval
-  and returns per-field browser outcomes plus approval metadata, last4, expiry,
-  cardholder name, and stored billing; it never returns PAN/CVV or submits.
+  kill or restart the shared broker process.
+- `repl` executes an async JavaScript body inside an unprivileged, OS-confined
+  worker over the broker's versioned `rpcV1` channel, exposing only `browser`,
+  `page`, and `vault` globals (plus bounded `console` and timers) with zero
+  direct filesystem, network, environment, or secret access:
+  - **Session lifecycle:** pass `url` (plus optional `profile` for a named
+    durable profile or `ephemeral: true` for a disposable isolated
+    `BrowserContext`) to open a new browser session, `sessionId` to continue an
+    existing session across turns, or omit both for sessionless `vault.*` calls.
+    Pass `close: true` to close the worker and browser session when finished.
+  - **`browser` primitives:** `browser.pages()`, `browser.currentPage()`,
+    `browser.newPage({ url? })`, `browser.closePage(pageId)`,
+    `browser.newContext({ ephemeral?, url? })`.
+  - **`page` primitives:** `page.handle()`, `page.navigate(url)`,
+    `page.observe(opts?)`, `page.frames()`, `page.click(target)`,
+    `page.type(target, text)`, `page.select(target, option?)`,
+    `page.press(key)`, `page.scroll(dir)`, `page.screenshot(opts?)`,
+    `page.evaluate(expr)` (same-origin only; cross-origin `frame(ref).evaluate()`
+    is hard-refused), `page.share({ pageId?, reason? })`, and
+    `page.stopShare({ pageId? })`.
+  - **`vault` primitives:** `vault.list(filter?)`, `vault.cards()`,
+    `vault.login(params)` (automated, zero Vouchflow), `vault.otp(params)`
+    (automated, zero Vouchflow), `vault.capture(params)` (broker
+    ceremony-fenced, zero Vouchflow, secret-scrubbed), `vault.pay(params)`
+    (Vouchflow biometric approval required), `vault.fetch(params)`,
+    `vault.grant(params)`, `vault.revoke(params)`, and `vault.reveal(params)`
+    (Vouchflow biometric approval required).
+  - **Observation and masking:** `page.observe()` returns bounded DOM/AX
+    controls and refs; stale or cross-page refs fail closed so the caller
+    re-observes before acting. `page.screenshot()` returns real pixels with
+    released PAN/security-code values covered by the narrow card-value output
+    mask. When a 3-D Secure challenge renders after a card release, the broker
+    notifies the cardholder once and surfaces `three_ds` without blocking or
+    gating the session.
+  - **Shared broker & egress:** Browser requests need no host declarations;
+    broker sessions automatically share the
+    [browser broker](docs/browser-broker.md) for the active Chrome profile.
+    Identity-dependent actions check the live profile at their operation
+    boundary; opening a session does not require Google sign-in. For proxy
+    configuration and shared-browser operation, see the
+    [broker configuration guide](docs/browser-broker.md#configuration-and-operation).
+- **Migrating from v1.x `operate_*` / `inject_card` / `./signup`:** The legacy
+  `operate_*` flat tools, `operate_drive`, `inject_card`, and the
+  `@trusty-squire/mcp/signup` subpath were removed in v2.0. Move existing
+  workflows onto `repl` (for MCP hosts) or `@trusty-squire/mcp/client` (for
+  embedded Node callers):
+
+  | Retired v1 surface | v2.0 `repl` equivalent | v2.0 `@trusty-squire/mcp/client` equivalent |
+  | --- | --- | --- |
+  | `operate_start` / `operate_finish` | `repl({ url, code })` / `repl({ sessionId, code, close: true })` | `openSession({ url, ... })` / `session.close()` |
+  | `operate_observe` / `operate_screenshot` | `await page.observe()` / `await page.screenshot()` | `await session.observe()` / `await session.screenshot()` |
+  | `operate_navigate` / `operate_click` / `operate_type` / `operate_select` / `operate_press` / `operate_scroll` | `await page.navigate(url)` / `click` / `type` / `select` / `press` / `scroll` | `await session.navigate(url)` / `click` / `type` / `select` / `press` / `scroll` |
+  | `operate_share` / `operate_dialog` | `await page.share()` / `stopShare()` | `await session.share()` / `stopShare()` / `dialogs()` / `answerDialog()` |
+  | `operate_login` / `operate_read_inbox` | `await vault.login(...)` / `await vault.otp(...)` | `await session.vaultLogin(...)` / `await session.vaultOtp(...)` |
+  | `operate_extract` / `operate_drive` + `./signup` | `await vault.capture(...)` | `openSession({ captureDestination: { kind: "caller_sink", sink } })` + `await session.vaultCaptureFromPage(...)` |
+  | `inject_card` | `await vault.pay(...)` | `await session.vaultPay(...)` |
+
+- `list_payment_cards` returns saved-card labels and opaque references (`card_ref`),
+  and `edit_payment_card` updates non-secret card metadata with passkey approval.
+  Inside `repl` or `@trusty-squire/mcp/client`, pass the selected reference and
+  observed field targets to `vault.pay(...)` / `session.vaultPay(...)` to create
+  or resume the single purchase approval and fill only the named card fields; it
+  never returns PAN/CVV or submits.
 - `list_credentials` and `use_credential` find saved credentials and make authenticated API calls without returning raw values.
   Before provisioning, call `list_credentials` with
   `{"service":["exa","groq","cartesia"],"fields":"summary"}` to check for

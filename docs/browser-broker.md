@@ -244,8 +244,9 @@ or Chrome. Tests may explicitly own foreground `node .../bin.js broker` processe
 setting that flag for marked profiles, and must stop and await them in cleanup.
 No test client detaches a broker.
 
-`operate_start` accepts `proxy` as an HTTP or HTTPS URL (optional credentials)
-or an unauthenticated SOCKS5 URL. It configures the shared browser at launch,
+Session `open` (via `repl` or `@trusty-squire/mcp/client`'s `openSession`) accepts
+`proxy` as an HTTP or HTTPS URL (optional credentials) or an unauthenticated
+SOCKS5 URL. It configures the shared browser at launch,
 not an individual tab family. Concurrent sessions must request compatible proxy
 settings; incompatible settings are never applied to the live browser. When no
 other session is active on the profile, a different proxy recycles the shared
@@ -263,7 +264,7 @@ closes both sockets after active sessions have drained.
 the moment a machine most needs it is the moment it is being enrolled: the
 ceremony has to run somewhere, and an account is exactly what it does not have
 yet. Account identity is named by the calls that act as an account
-(`open`/`command`/`close` carry an optional `account`); connecting takes
+(`open`/`rpc`/`close` carry an optional `account`); connecting takes
 nothing, and getting a tab and driving it takes nothing. `connect` is an
 ordinary broker client and holds no separate identity.
 
@@ -271,10 +272,11 @@ Only the OS user service manager starts the production broker.
 Socket mode is 0600. No CDP endpoint or browser
 handle crosses IPC. The agent label is self-declared and carries no account authority.
 
-The client wire is the frozen Contract B — `connect`, `open`, `command`,
-`close` (`apps/mcp/src/bot/broker/protocol.ts`). A connection ends with
-`close{}` (the lease boundary, formerly `client_close`), which releases that
-connection's claim without draining or restarting the shared browser.
+The client wire (`apps/mcp/src/bot/broker/protocol.ts`) exposes `connect`,
+`open`, `rpc` (`rpcV1`), `handoff`, `ceremony`, `status`, and `close`. A
+connection ends with `close{}` (the lease boundary, formerly `client_close`),
+which releases that connection's claim without draining or restarting the shared
+browser.
 
 ### Account identity is named by the call, never by the connection
 
@@ -282,7 +284,7 @@ The socket lives in a directory only its owner can reach, so reaching it
 already proves the caller is that user; a credential on the wire protects
 nothing there, and a machine being enrolled has none to present. `connect`
 therefore takes nothing and the broker admits every local caller. An account is
-named by the calls that act as one — `open`, `command`, and `close` each carry
+named by the calls that act as one — `open`, `rpc`, and `close` each carry
 an optional `account { accountId, agentSessionToken, apiBaseUrl }` — and the
 broker builds (and caches per connection) the API client for it at that call.
 Driving a tab names none. A ceremony open names none: enrollment CREATES an
@@ -384,10 +386,9 @@ and display even on setup failure.
 `broker-connect-attach.test.ts` pin these contracts.
 
 The ceremony adopts the browser's current proxy identity instead of requesting
-a conflicting bare browser. Its `ceremony` open enters the scoped admission
-exception in `session/lifecycle.ts`: sign-in must be able to create the Google
-session it otherwise requires. Ordinary agent-facing `operate_start` admission
-is unchanged.
+a conflicting bare browser. Its `ceremony` open bypasses account binding so
+sign-in can create the Google session that ordinary account-acting sessions
+require. Ordinary agent-facing `open` admission is unchanged.
 
 Known property of that exposure, decided with the connect-browser-claim work:
 the noVNC URL shows the WHOLE shared display, not just the ceremony tab. While
@@ -439,70 +440,68 @@ The Google OAuth hypothesis and live-validation evidence are owned by
 [STATE.md](../STATE.md#connect-ceremony-on-the-shared-broker-browser--new-hypothesis-falsification-pending-2026-09-06-fmsquire-connect-browser-claim).
 Do not infer live sign-in success from fixture acceptance.
 
-There are no `hello`/`tool`/`cancel`/`resume` operations: a
-session command is `command{sessionId,name,args}` (the only place a tool name
-appears), and `close` either finishes a session (the `operate_finish` payload
-rides the same request) or ends the connection. Cancelling one in-flight
-command is the reserved `abort{requestId}` transport control frame, not an
-operation: it aborts exactly that request and leaves the connection, its lease,
-and its other sessions intact.
+There are no `hello`/`tool`/`cancel`/`resume` operations: a session call is
+`rpc{sessionId,method,params}` (versioned `rpcV1` over `browser.*`, `page.*`,
+and `vault.*`), `handoff{sessionId}` detaches a session with a single-use resume
+token, and `close` either finishes a session or ends the connection. Cancelling
+one in-flight RPC is the reserved `abort{requestId}` transport control frame,
+not an operation: it aborts exactly that request and leaves the connection, its
+lease, and its other sessions intact.
 
-## Embedded signup kit
+## Embedded client SDK (`@trusty-squire/mcp/client`)
 
-`@trusty-squire/mcp/signup` (`apps/mcp/src/signup.ts`) is an ordinary broker
-client. It owns no browser profile and launches no Chrome. Every signup drives
-in the one broker for the machine's profile, the same profile
-`TRUSTY_SQUIRE_PROFILE_DIR` (or the default) names for `mcp server`. The kit
-reaches that broker through `OperatorForwarder` and `connectBroker`, so the
-launch rules above apply unchanged. A live broker is joined, and a managed unit
-always wins. Only when no user service manager exists is one on-demand broker
-started. No option lets a caller name a profile directory, a CDP endpoint, or a
-broker of its own.
+`@trusty-squire/mcp/client` (`apps/mcp/src/client.ts`) replaces the retired v1
+`@trusty-squire/mcp/signup` subpath and `operate_drive`. It is an ordinary
+broker client over `rpcV1`: it owns no browser profile and launches no Chrome
+of its own. Every session drives in the broker for the machine's profile (the
+default profile, a validated named profile slug via `profile`, or a disposable
+isolated `BrowserContext` via `ephemeral: true`) through `OperatorForwarder`
+and `connectBroker`, so the launch and custody rules above apply unchanged. On
+startup it negotiates `clientSdkV1` and fails fast against older brokers.
 
-Each call names the kit's account, like any other client. A profile bound to
-another account refuses it.
-- `ensureSignupSession` reuses the caller's session when the profile is bound
-  to that account, or to none. Otherwise it adopts the profile's own account
-  session from Squire's session store. Either is reused only while its token is
-  accepted and the profile holds a live Google session.
-- `connectSignupProfile` starts the broker's own sign-in ceremony (`ceremony`,
-  the one `connect` uses) with no agent configs, waits for the claimed session
-  the daemon writes, and saves it to the caller's `sessionPath` or
-  `onSessionSaved`.
+Credential capture custody is bound **exclusively at `openSession()`** via
+`captureDestination` and is immutable for the session lifetime (never
+overridable from planner or tool arguments):
 
-The kit keeps keys in the caller's process, never in the hosted vault. Its
-forwarder sends `deliverCredentials: true` on every `command`. For a command
-carrying it, `operate_drive` hands the keys it captures and the logins it
-invents back in `delivered_credentials` (`callerDelivery` in
-`apps/mcp/src/tools/provision-drive.ts`) and writes neither to a vault. The kit
-passes them to `onCredentialCaptured` / `onLoginCreated` and redacts them from
-everything it returns. The agent-facing tools have no such field, and the MCP
-front ends never send it. A completed drive that delivered no key gets one
-`operate_extract` Copy read on the same session.
+- `{ kind: "vault", provider: "squire" | "onepassword" | "bitwarden", account? }`
+  (default `{ kind: "vault", provider: "squire" }`) — stores captured
+  credentials directly into the selected vault without exposing raw secrets in
+  receipts, observations, or errors.
+- `{ kind: "caller_sink", sinkId?, sink }` — delivers captured credentials
+  directly to the caller's trusted in-process `CallerCaptureSink` (replacing v1
+  `deliverCredentials` / `onCredentialCaptured` and `operate_extract` Copy
+  reads) while scrubbing raw secret values from all returned receipts and
+  observations.
 
-The kit API:
+The client SDK API:
 
-- `ensureSignupSession(options)` and `connectSignupProfile(options)` take
-  `sessionPath?`, `existingSession?` (ensure only), `onSessionSaved?`,
-  `apiBaseUrl?`, `registryBaseUrl?`, `agentIdentity?`, `forceRelogin?`,
-  `consentOperatorInboxOtp?`, `waitForFinish?`, `timeoutMs?`,
-  `pollIntervalMs?`, `signal?`, `namedTunnel?` and `onSignInOpen?`. They return
-  `connected` / `already_connected` with `session` and `providers`, or
-  `expired` / `timed_out` / `cancelled` / `unshowable`.
-- `createSignupSession(options)` takes `url?`, `service?`, `facts?`, `session`
-  or `sessionPath`, `onCredentialCaptured`, `onLoginCreated?`, `onProgress?`,
-  `proxyUrl?` and `signal?`. It returns `drive({goal, url?, facts?, answer?,
-  maxSteps?, maxSeconds?, timeoutMs?, signal?})`, `click(ref)`,
-  `observe(format?)`, `close()`, `sessionId`, `currentUrl`, `closed` and
-  `credentials`.
-- `runSignup(options)` takes the same options plus `goal`, `onHandoff?`,
-  `maxHandoffs?`, `maxSteps?`, `maxSeconds?` and `timeoutMs?`.
-- `readSignupSession` / `writeSignupSession` / `clearSignupSession` read and
-  write a 0600 session file at any path.
+- `openSession(options)` takes `url`, optional `profile`, `ephemeral`,
+  `ephemeralIdleTtlMs`, `background`, `proxy`, `captureDestination`,
+  `restrictedObserve`, `socketPath`, `transport`, `guard`, `account`, `signal`,
+  and `onNotification`. It returns a `SquireClientSession`.
+- Browser & page primitives on `SquireClientSession`: `pages()`,
+  `currentPage()`, `newPage({ url? })`, `closePage(pageId)`, `navigate(url)`,
+  `observe(params?)`, `click(target, params?)`, `type(target, text, params?)`,
+  `select(target, optionMatcher?, params?)`, `press(key, params?)`,
+  `scroll(direction, params?)`, `screenshot(params?)`, `frames(params?)`,
+  `share(params?)`, `stopShare(params?)`, `shareStatus()`, `dialogs(params?)`,
+  `answerDialog(action, params?)`, plus raw `rpc(method, params?, options?)`.
+- Vault primitives on `SquireClientSession`: `vaultList(filter?)`,
+  `vaultLogin(params)` (automated, zero Vouchflow), `vaultOtp(params)`
+  (automated, zero Vouchflow), `vaultCaptureFromPage(params)` (ceremony-fenced,
+  zero Vouchflow, routes strictly to the session-bound `captureDestination`),
+  `vaultFetch(params)`, `vaultGrant(params)`, `vaultRevoke(approvalId, reason?)`,
+  `vaultReveal(params)` (Vouchflow biometric approval required), and
+  `vaultPay(params)` (Vouchflow biometric approval required).
+- Lifecycle: `handoff()` detaches the session with a single-use resume token;
+  `close()` closes the session and its broker transport.
+- Profile sign-in continues to use the broker's `ceremony` RPC (`npx
+  @trusty-squire/mcp connect`), and browser-busy / tab inspection helpers remain
+  on `@trusty-squire/mcp/browser`.
 
-Inbox OTP consent is the account session's setting, recorded at sign-in through
-`consentOperatorInboxOtp`. `signup-broker.test.ts` runs the kit against a real
-broker over real IPC.
+`milestone6a-sdk-client.test.ts`, `milestone6a-real-browser.test.ts`, and
+`apps/mcp/scripts/verify-packed-client.mjs` verify the client SDK end to end
+against a real broker and stock Chrome over IPC.
 
 ## Ownership and contracts
 
@@ -525,20 +524,14 @@ broker over real IPC.
 - A legacy `unauthorized` handshake is returned with an actionable service
   upgrade/restart instruction. Clients never identify and kill a resident broker
   or relaunch it; the service manager owns upgrades and lifecycle.
-- Each session owns a target family and a serialized command queue. A service
+- Each session owns a target family and a serialized RPC queue. A service
   URL does not reserve a site; one authenticated client drives the shared profile.
   Several connections to the same profile attach at once, one per client process,
   and each connection owns the sessions it opened. The opaque session id is the
   only capability: a connection presenting another connection's session id is
   refused with `stale_lease`, and a dropped connection's sessions close after a
   five-second grace. A reconnecting client starts fresh and does not adopt them.
-- A start refused by a wall (`needs_user`, such as `google_session`) still reports
-  a `session_id`, but that id was never owned by any connection. The client
-  remembers it and answers locally without dispatching: a follow-up operate call
-  replays the same wall, and `operate_finish` returns the closed,
-  `mutation: "not_dispatched"` receipt and forgets the id. So `stale_lease` keeps
-  one meaning — another connection owns a live session — and never stands in for
-  a session that was never created. `broker-forwarder.test.ts` pins the replay.
+  `broker-forwarder.test.ts` pins `stale_lease` enforcement.
 - Browser egress is unrestricted for all targets. Session cleanup closes only that owned
   family. A close that cannot be proven drains the Chrome scope or process
   group before another session can use it. Scope population is the strong
@@ -559,14 +552,12 @@ broker over real IPC.
   already sent on that connection receives the stored result instead of a
   re-execution, so a dispatched mutation is never replayed. Eviction past the
   bound drops only the oldest result and never refuses a call.
-- A code-proven pre-dispatch stale-ref failure on a mutating command
-  (`operate_login`, `operate_click` including its `js_click` fallback,
-  `operate_type` including slot-based secret typing, and `operate_select`)
-  is delivered as a retryable `stale_ref` not-dispatched failure: ref resolution
-  precedes the dispatch boundary. Anything after the attempt stays unknown and
-  is never replayed. `broker-operator.test.ts` and `broker-forwarder.test.ts`
-  pin both paths.
-- When the shared Chrome dies, the next `operate_start` proves the old process
+- A code-proven pre-dispatch stale-ref failure on a mutating `rpcV1` call
+  (`page.click`, `page.type`, `page.select`, `vault.login`, `vault.otp`,
+  `vault.pay`, `vault.captureFromPage`) is delivered as a retryable stale-ref
+  not-dispatched failure: ref/generation validation precedes the dispatch
+  boundary. Anything after the attempt stays unknown and is never replayed.
+- When the shared Chrome dies, the next session `open` proves the old process
   closed through the scope, and relaunches on the same persistent profile. Live sessions end with it; cookies and enrollment survive on disk.
 - Idle shutdown requires zero connected clients, zero live sessions, zero
   in-flight admissions, and zero pending graceful session closes for the
