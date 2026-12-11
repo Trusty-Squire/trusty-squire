@@ -2934,4 +2934,290 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     );
     expect(shotAfterNavCommit.ok, JSON.stringify(shotAfterNavCommit.error)).toBe(true);
   });
+
+  it("returns page scope metadata on page.observe and hides the full URL and title when restricted", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const mock = makeMinimalMockDriver("https://service.example");
+    Object.assign(mock.pageInfo, {
+      url: "https://service.example/keys?token=SECRET_QUERY#frag=SECRET_HASH",
+      title: "Key SECRET_TITLE",
+    });
+    const page = mock.pageInfo.handle;
+    const principal = { clientId: "client_observe_meta", agentId: "grunt-observe" };
+    const sessionId = await broker.openReplSession(principal, { driver: mock.driver });
+    const observe = (params: Record<string, unknown>, id: string) =>
+      broker.rpc(principal, { rpcVersion: 1, sessionId, method: "page.observe", params }, id);
+
+    const normal = await observe({ mode: "ax" }, "req_observe_meta");
+    expect(normal.ok, JSON.stringify(normal.error)).toBe(true);
+    expect(normal.result).toMatchObject({
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      origin: "https://service.example",
+      url: "https://service.example/keys?token=SECRET_QUERY#frag=SECRET_HASH",
+      title: "Key SECRET_TITLE",
+    });
+
+    const restricted = await observe({ mode: "ax", restricted: true }, "req_observe_meta_r");
+    expect(restricted.ok, JSON.stringify(restricted.error)).toBe(true);
+    const rResult = restricted.result as Record<string, unknown>;
+    expect(rResult).toMatchObject({
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      origin: "https://service.example",
+      url: "https://service.example",
+    });
+    expect("title" in rResult).toBe(false);
+    for (const secret of ["SECRET_QUERY", "SECRET_HASH", "SECRET_TITLE"]) {
+      expect(JSON.stringify(rResult)).not.toContain(secret);
+    }
+
+    // The observe metadata feeds vault.captureFromPage directly (no page.handle() call).
+    const sink: CallerCaptureSink = {
+      store: async () => ({ entryId: "meta_entry", stored: true, created: true }),
+    };
+    const capSessionId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "meta-sink" },
+      callerCaptureSink: sink,
+    });
+    const obs = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: capSessionId, method: "page.observe", params: { mode: "ax" } },
+      "req_observe_meta_cap_obs",
+    );
+    const o = obs.result as {
+      contextId: string;
+      pageId: string;
+      docGen: number;
+      origin: string;
+      elements: Array<{ ref?: string }>;
+    };
+    const cap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: capSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: o.contextId,
+          pageId: o.pageId,
+          docGen: o.docGen,
+          expectedOrigin: o.origin,
+          target: { kind: "ref", ref: o.elements[0]!.ref },
+          name: "meta-key",
+          operationId: "op_meta_1",
+        },
+      },
+      "req_observe_meta_cap",
+    );
+    expect(cap.ok, JSON.stringify(cap.error)).toBe(true);
+  });
+
+  it("captures labeled keys with authShape, keys the name lock and replay fingerprint on them, and validates both", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const mock = makeMinimalMockDriver("https://ipinfo.io");
+    const page = mock.pageInfo.handle;
+    const storeCalls: Array<Record<string, unknown>> = [];
+    const fakeApi = {
+      listCredentials: async () => ({ credentials: [] }),
+      storeCredential: async (input: Record<string, unknown>) => {
+        storeCalls.push(input);
+        return {
+          reference: `vault://acct_label/capture/${storeCalls.length}`,
+          updated: false,
+          label: input.label ?? "default",
+        };
+      },
+    } as unknown as ApiClient;
+    const squire = createSquireVaultProvider(() => fakeApi, { getAccountId: () => "acct_label" });
+    const principal = { clientId: "client_label", agentId: "grunt-label" };
+    const sessionId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      vault: new VaultProviderRouter({ providers: { squire } }),
+      captureDestination: { kind: "vault", provider: "squire" },
+    });
+    const capture = (params: Record<string, unknown>, id: string) =>
+      broker.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId,
+          method: "vault.captureFromPage",
+          params: {
+            contextId: page.contextId,
+            pageId: page.pageId,
+            docGen: page.docGen,
+            expectedOrigin: "https://ipinfo.io",
+            elementRef: "ref_key_1",
+            name: "ipinfo",
+            ...params,
+          },
+        },
+        id,
+      );
+
+    const prod = await capture(
+      { label: "prod", authShape: "query:token", operationId: "op_prod" },
+      "req_label_prod",
+    );
+    expect(prod.ok, JSON.stringify(prod.error)).toBe(true);
+    expect(prod.result).toMatchObject({ stored: true, created: true, label: "prod" });
+    expect(storeCalls[0]).toMatchObject({ service: "ipinfo", label: "prod", auth_shape: "query:token" });
+
+    // A second label under the same name is a different credential, not a collision.
+    const dev = await capture({ label: "dev", operationId: "op_dev" }, "req_label_dev");
+    expect(dev.ok, JSON.stringify(dev.error)).toBe(true);
+    expect(dev.result).toMatchObject({ stored: true, label: "dev" });
+    expect(storeCalls[1]).toMatchObject({ label: "dev" });
+    expect(storeCalls[1]).not.toHaveProperty("auth_shape");
+
+    // The same label again collides.
+    const prodAgain = await capture({ label: "prod", operationId: "op_prod_2" }, "req_label_prod2");
+    expect(prodAgain.error?.code).toBe("credential_already_exists");
+
+    // Omitted label and "default" are the same credential slot.
+    const unlabeled = await capture({ operationId: "op_unlabeled" }, "req_label_none");
+    expect(unlabeled.ok, JSON.stringify(unlabeled.error)).toBe(true);
+    expect(unlabeled.result).not.toHaveProperty("label");
+    const explicitDefault = await capture(
+      { label: "default", operationId: "op_default" },
+      "req_label_default",
+    );
+    expect(explicitDefault.error?.code).toBe("credential_already_exists");
+
+    // Replaying an operationId with a drifted label or authShape is refused.
+    const labelDrift = await capture({ label: "staging", operationId: "op_dev" }, "req_label_drift");
+    expect(labelDrift.error?.code).toBe("operation_parameter_mismatch");
+    const shapeDrift = await capture(
+      { label: "prod", authShape: "bearer", operationId: "op_prod" },
+      "req_shape_drift",
+    );
+    expect(shapeDrift.error?.code).toBe("operation_parameter_mismatch");
+    const sameReplay = await capture(
+      { label: "prod", authShape: "query:token", operationId: "op_prod" },
+      "req_same_replay",
+    );
+    expect(sameReplay.ok, JSON.stringify(sameReplay.error)).toBe(true);
+    expect(sameReplay.result).toMatchObject({ reconciled: true, label: "prod" });
+
+    // Validation matches store_credential, and logins never take an authShape.
+    for (const [params, id] of [
+      [{ label: "x".repeat(61), operationId: "op_bad_label" }, "req_bad_label"],
+      [{ label: "   ", operationId: "op_blank_label" }, "req_blank_label"],
+      [{ authShape: "basic", operationId: "op_bad_shape" }, "req_bad_shape"],
+      [{ authShape: `header:${"x".repeat(120)}`, operationId: "op_long_shape" }, "req_long_shape"],
+      [{ kind: "login", authShape: "bearer", operationId: "op_login_shape" }, "req_login_shape"],
+    ] as const) {
+      const bad = await capture(params, id);
+      expect(bad.error?.code, id).toBe("invalid_arguments");
+    }
+    const badDirect = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.capture",
+        params: {
+          name: "ipinfo-login",
+          origin: "https://ipinfo.io",
+          kind: "login",
+          fields: { username: "u", password: "p" },
+          authShape: "bearer",
+        },
+      },
+      "req_direct_login_shape",
+    );
+    expect(badDirect.error?.code).toBe("invalid_arguments");
+    expect(storeCalls).toHaveLength(3);
+
+    // vault.capture forwards label and authShape too.
+    const direct = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.capture",
+        params: {
+          name: "ipinfo-direct",
+          origin: "https://ipinfo.io",
+          kind: "api_key",
+          fields: { api_key: "k" },
+          label: "ci",
+          authShape: "header:Authorization",
+        },
+      },
+      "req_direct_label",
+    );
+    expect(direct.ok, JSON.stringify(direct.error)).toBe(true);
+    expect(direct.result).toMatchObject({ label: "ci" });
+    expect(storeCalls[3]).toMatchObject({
+      service: "ipinfo-direct",
+      label: "ci",
+      auth_shape: "header:Authorization",
+    });
+  });
+
+  it("forwards label and authShape from the client SDK to the local caller sink", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const mock = makeMinimalMockDriver("https://ipinfo.io");
+    const page = mock.pageInfo.handle;
+    const principal = { clientId: "client_sdk_label", agentId: "grunt-sdk-label" };
+    const sessionId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "label-sink" },
+    });
+    const transport: OperatorRpcTransport = {
+      capabilities: async () => BROKER_CAPABILITIES,
+      assertRpcV1: async () => undefined,
+      openReplSession: async () => ({ sessionId, observation: { driver: "squirewright" } }),
+      rpc: async (req, id) =>
+        await broker.rpc(principal, { rpcVersion: 1, ...req }, id ?? "req_sdk_label_default"),
+      abortRpc: async () => undefined,
+      createRpcClient: async () => ({ call: async () => ({}), abort: async () => undefined }),
+      closeReplSession: async () => ({}),
+      hasSession: () => true,
+      defaultSessionId: () => sessionId,
+    };
+    const sinkRecords: Array<Parameters<CallerCaptureSink["store"]>[0]> = [];
+    const sdkSess = await openSession({
+      url: "https://ipinfo.io/account/token",
+      transport,
+      captureDestination: {
+        kind: "caller_sink",
+        sinkId: "label-sink",
+        sink: {
+          store: async (record) => {
+            sinkRecords.push(record);
+            return { entryId: `label_entry_${sinkRecords.length}`, stored: true, created: true };
+          },
+        },
+      },
+    });
+    const obs = await sdkSess.observe({ mode: "ax" });
+    expect(obs.ok, JSON.stringify(obs.error)).toBe(true);
+    const meta = obs.result!;
+    expect(meta).toMatchObject({ pageId: page.pageId, origin: "https://ipinfo.io" });
+    const res = await sdkSess.vaultCaptureFromPage({
+      contextId: meta.contextId,
+      pageId: meta.pageId,
+      docGen: meta.docGen,
+      expectedOrigin: meta.origin,
+      elementRef: "ref_key_1",
+      name: "ipinfo",
+      label: "prod",
+      authShape: "query:token",
+      operationId: "op_sdk_label",
+    });
+    expect(res.ok, JSON.stringify(res.error)).toBe(true);
+    expect(res.result).toMatchObject({ stored: true, label: "prod" });
+    expect(sinkRecords).toHaveLength(1);
+    expect(sinkRecords[0]).toMatchObject({ name: "ipinfo", label: "prod", authShape: "query:token" });
+    await sdkSess.close();
+  });
 });

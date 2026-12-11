@@ -80,6 +80,17 @@ describe("v2.0 repl and payment guidance survives cleanup", () => {
     expect(replTool.description).toContain("`login(params)`");
     expect(replTool.description).toContain("`pay(params)`");
   });
+
+  it("documents captureFromPage, dialogs, and observe page metadata on the repl tool", () => {
+    const description = replTool.description;
+    expect(description).toContain("`dialogs()`");
+    expect(description).toContain("`answerDialog(action");
+    expect(description).toMatch(
+      /`captureFromPage\(\{ contextId, pageId, docGen, expectedOrigin, target, strategy\?, name, label\?, kind\?, fieldName\?, authShape\?, operationId \}\)`/,
+    );
+    expect(description).toContain("`page.observe()` returns `contextId`, `pageId`, `docGen`, `origin`");
+    expect(description).not.toMatch(/operate_start|operate_drive|inject_card/);
+  });
 });
 
 describe("descriptions do not promise removed guards", () => {

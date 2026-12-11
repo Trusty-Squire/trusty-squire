@@ -827,8 +827,12 @@ export function createSquireVaultProvider(
         const res = await api.storeCredential({
           ...(writeId !== undefined ? { write_id: writeId } : {}),
           service: params.name,
+          ...(params.label !== undefined ? { label: params.label } : {}),
           fields: params.fields,
           type: params.kind,
+          ...(params.authShape !== undefined && params.kind !== "login"
+            ? { auth_shape: params.authShape }
+            : {}),
           ...(params.kind === "login"
             ? {
                 auth_strategy: "username_password" as const,
@@ -847,6 +851,7 @@ export function createSquireVaultProvider(
           ...(params.createOnly === true || params.operationId !== undefined
             ? { created: res.updated !== true }
             : {}),
+          ...(params.label !== undefined ? { label: res.label ?? params.label } : {}),
         };
       } catch (err) {
         if (err instanceof ApiCallError) {

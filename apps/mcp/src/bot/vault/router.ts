@@ -1,6 +1,7 @@
 import type { CeremonyGate } from "../broker/ceremony-gate.js";
 import type { CeremonyJournal } from "../broker/ceremony-journal.js";
 import { BrokerRefusal } from "../broker/refusal.js";
+import { normalizeCaptureLabel } from "../broker/protocol.js";
 import type {
   ReplVaultProvider,
   VaultApprovalDecision,
@@ -263,7 +264,13 @@ export class VaultProviderRouter implements ReplVaultProvider {
 
   async capture(
     params: VaultCaptureParams,
-  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId; created?: boolean }> {
+  ): Promise<{
+    entryId: string;
+    stored: true;
+    provider?: VaultProviderId;
+    created?: boolean;
+    label?: string;
+  }> {
     const adapter = this.pickProvider({ provider: params.provider, account: params.account });
     if (adapter.capture === undefined) {
       throw new BrokerRefusal(
@@ -275,6 +282,8 @@ export class VaultProviderRouter implements ReplVaultProvider {
       params.operationId !== undefined
         ? JSON.stringify(["router_op", adapter.id, params.account ?? "", params.operationId])
         : undefined;
+    // Omitted and "default" labels share the original (label-free) key shape.
+    const captureLabel = normalizeCaptureLabel(params.label);
     const nameKey = JSON.stringify([
       "router_name",
       adapter.id,
@@ -282,12 +291,15 @@ export class VaultProviderRouter implements ReplVaultProvider {
       params.origin,
       params.kind,
       params.name,
+      ...(captureLabel !== undefined ? [captureLabel] : []),
     ]);
     const paramsFingerprint = JSON.stringify({
       destination: JSON.stringify(["router", adapter.id, params.account ?? ""]),
       origin: params.origin,
       kind: params.kind,
       name: params.name,
+      ...(captureLabel !== undefined ? { label: captureLabel } : {}),
+      ...(params.authShape !== undefined ? { authShape: params.authShape } : {}),
     });
     let reservedAmbiguous = false;
     if (opKey !== undefined && params.operationId !== undefined && this.journal !== undefined) {
@@ -409,7 +421,13 @@ export class VaultProviderRouter implements ReplVaultProvider {
     if (opKey !== undefined && params.operationId !== undefined && this.journal === undefined) {
       // No SQLite journal: nothing to upsert here.
     }
-    let stored: { entryId: string; stored: true; provider?: VaultProviderId; created?: boolean };
+    let stored: {
+      entryId: string;
+      stored: true;
+      provider?: VaultProviderId;
+      created?: boolean;
+      label?: string;
+    };
     try {
       stored = await adapter.capture(params);
     } catch (err) {
