@@ -406,7 +406,19 @@ export class ApiClient extends SdkApiClient {
   // ── Vault fetch proxy with opt-in response echo redaction ──
 
   async fetchWithVaultProxy(
-    input: Parameters<SdkApiClient["useCredential"]>[0],
+    input: Parameters<SdkApiClient["useCredential"]>[0] & {
+      policy?: {
+        routes?: ReadonlyArray<{
+          host: string;
+          path_prefixes?: readonly string[];
+          methods?: readonly string[];
+        }>;
+        allowed_methods?: readonly string[];
+        max_redirects?: number;
+        cross_origin_redirect_policy?: "refuse" | "strip_auth";
+        strict_address_blocking?: boolean;
+      };
+    },
   ): Promise<Awaited<ReturnType<SdkApiClient["useCredential"]>>> {
     return this.post("/v1/vault/use", { ...input, redact_echoes: true });
   }

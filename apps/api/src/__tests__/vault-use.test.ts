@@ -824,4 +824,113 @@ describe("POST /v1/vault/browser-fill", () => {
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ error: "missing_fields", fields: ["username"] });
   });
+
+  it("enforces unified route, method, strict address, and redirect policy on POST /v1/vault/use", async () => {
+    const policyDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+    const policyServer = await buildServer({
+      deps: policyDeps,
+      proxyExecutor: new HttpProxyExecutor({
+        lookupAll: async (host) =>
+          host === "api.openai.com"
+            ? [{ address: "93.184.216.34", family: 4 }]
+            : [{ address: "169.254.169.254", family: 4 }],
+        dispatch: async (input) => {
+          if (input.url.pathname === "/v1/cross-redirect") {
+            return {
+              status: 302,
+              headers: { location: "https://evil.example/steal" },
+              bodyStream: streamOf(""),
+              truncated: false,
+            };
+          }
+          if (input.url.pathname === "/v1/same-redirect") {
+            return {
+              status: 302,
+              headers: { location: "/v1/final" },
+              bodyStream: streamOf(""),
+              truncated: false,
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "application/json" },
+            bodyStream: streamOf(JSON.stringify({ path: input.url.pathname })),
+            truncated: false,
+          };
+        },
+      }),
+    });
+    try {
+      const account = await policyDeps.accountStore.createAccount("pol@example.test", "Pol");
+      const cookie = await webCookie(policyDeps, account.id);
+      const token = await agentToken(policyDeps, account.id);
+      const reference = await storeCred({ server: policyServer, deps: policyDeps }, cookie, "OpenAI");
+
+      const policy = {
+        routes: [{ host: "api.openai.com", path_prefixes: ["/v1/"], methods: ["GET"] }],
+        cross_origin_redirect_policy: "refuse" as const,
+        strict_address_blocking: true,
+      };
+
+      const badRoute = await policyServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy,
+          http: { method: "GET", url: "https://api.openai.com/admin/keys" },
+        },
+      });
+      expect(badRoute.statusCode).toBe(403);
+      expect(badRoute.json()).toMatchObject({ error: "route_not_allowed" });
+
+      const badMethod = await policyServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy,
+          http: { method: "DELETE", url: "https://api.openai.com/v1/models" },
+        },
+      });
+      expect(badMethod.statusCode).toBe(405);
+      expect(badMethod.json()).toMatchObject({ error: "method_not_allowed" });
+
+      const badRedirect = await policyServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy,
+          http: { method: "GET", url: "https://api.openai.com/v1/cross-redirect" },
+        },
+      });
+      expect(badRedirect.statusCode).toBe(403);
+      expect(badRedirect.json()).toMatchObject({ error: "redirect_not_allowed" });
+
+      const okRedirect = await policyServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy,
+          http: { method: "GET", url: "https://api.openai.com/v1/same-redirect" },
+        },
+      });
+      expect(okRedirect.statusCode).toBe(200);
+      expect(JSON.parse((okRedirect.json() as { response: { body: string } }).response.body)).toEqual({
+        path: "/v1/final",
+      });
+    } finally {
+      await policyServer.close();
+    }
+  });
 });

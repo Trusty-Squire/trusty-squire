@@ -117,30 +117,52 @@ export function parseOnePasswordRef(credentialId: string, defaultVault?: string)
 function extractOriginsAndHosts(urls?: readonly OpItemUrl[]): {
   origins: string[];
   hosts: string[];
+  urlRoutes: VaultFetchRouteRule[];
 } {
   const origins: string[] = [];
   const hosts: string[] = [];
   const seenOrigins = new Set<string>();
   const seenHosts = new Set<string>();
+  const hostPathPrefixes = new Map<string, Set<string>>();
+
   for (const entry of urls ?? []) {
     if (typeof entry.href !== "string" || entry.href.trim().length === 0) continue;
     const raw = entry.href.trim();
+    if (/[\s]/.test(raw)) continue;
     try {
       const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") continue;
+      const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+      if (host.length === 0 || !host.includes(".")) continue;
       if (!seenOrigins.has(parsed.origin)) {
         seenOrigins.add(parsed.origin);
         origins.push(parsed.origin);
       }
-      const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-      if (host.length > 0 && !seenHosts.has(host)) {
+      if (!seenHosts.has(host)) {
         seenHosts.add(host);
         hosts.push(host);
       }
+      let prefixes = hostPathPrefixes.get(host);
+      if (prefixes === undefined) {
+        prefixes = new Set<string>();
+        hostPathPrefixes.set(host, prefixes);
+      }
+      // Preserve explicit path prefixes (e.g. `https://api.example.com/v1/`) when present.
+      const path = parsed.pathname || "/";
+      prefixes.add(path);
     } catch {
       // Ignore malformed URL hints in item metadata.
     }
   }
-  return { origins, hosts };
+
+  const urlRoutes: VaultFetchRouteRule[] = [];
+  for (const [host, prefixes] of hostPathPrefixes.entries()) {
+    const hasExplicitSubpath = [...prefixes].some((p) => p !== "/");
+    if (hasExplicitSubpath) {
+      urlRoutes.push({ host, pathPrefixes: [...prefixes] });
+    }
+  }
+  return { origins, hosts, urlRoutes };
 }
 
 function mapOpCategory(category?: string): VaultEntrySummary["kind"] {
@@ -164,6 +186,7 @@ function parseListField(raw?: string): string[] {
 function extractCustomFetchPolicy(
   fields: readonly OpItemField[] | undefined,
   urlHosts: readonly string[],
+  urlRoutes: readonly VaultFetchRouteRule[] = [],
 ): VaultFetchPolicyConfig {
   const hostSet = new Set<string>(urlHosts);
   let allowedRoutes: string[] = [];
@@ -179,19 +202,27 @@ function extractCustomFetchPolicy(
     } else if (key === "allowed_routes" || key === "allowed_paths") {
       allowedRoutes = [...allowedRoutes, ...parseListField(field.value)];
     } else if (key === "allowed_methods") {
-      allowedMethods = [...allowedMethods, ...parseListField(field.value).map((m) => m.toUpperCase())];
+      allowedMethods = [
+        ...allowedMethods,
+        ...parseListField(field.value).map((m) => m.toUpperCase()),
+      ];
     }
   }
 
   const allowedHosts = [...hostSet];
-  const routes: VaultFetchRouteRule[] | undefined =
-    allowedRoutes.length > 0 && allowedHosts.length > 0
-      ? allowedHosts.map((host) => ({
-          host,
-          pathPrefixes: allowedRoutes,
-          ...(allowedMethods.length > 0 ? { methods: allowedMethods } : {}),
-        }))
-      : undefined;
+  let routes: VaultFetchRouteRule[] | undefined;
+  if (allowedRoutes.length > 0 && allowedHosts.length > 0) {
+    routes = allowedHosts.map((host) => ({
+      host,
+      pathPrefixes: allowedRoutes,
+      ...(allowedMethods.length > 0 ? { methods: allowedMethods } : {}),
+    }));
+  } else if (urlRoutes.length > 0) {
+    routes = urlRoutes.map((r) => ({
+      ...r,
+      ...(allowedMethods.length > 0 ? { methods: allowedMethods } : {}),
+    }));
+  }
 
   return {
     ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
@@ -208,10 +239,7 @@ function isSecretField(field: OpItemField): boolean {
   return /(?:password|passphrase|secret|token|key|credential|otp|totp)/i.test(key);
 }
 
-function classifyOpFailure(
-  result: CommandRunResult,
-  ceremonyGate?: CeremonyGate,
-): BrokerRefusal {
+function classifyOpFailure(result: CommandRunResult): BrokerRefusal {
   if (result.notFound === true) {
     return new BrokerRefusal(
       "provider_unavailable",
@@ -250,10 +278,7 @@ function classifyOpFailure(
     lower.includes("unauthorized") ||
     lower.includes("401")
   ) {
-    return new BrokerRefusal(
-      "vault_locked",
-      "1Password vault is locked or not signed in",
-    );
+    return new BrokerRefusal("vault_locked", "1Password vault is locked or not signed in");
   }
   if (
     lower.includes("isn't an item") ||
@@ -263,15 +288,8 @@ function classifyOpFailure(
   ) {
     return new BrokerRefusal("credential_not_found", "1Password item was not found");
   }
-  const safeReason = ceremonyGate
-    ? ceremonyGate.scrubValue(result.stderr.split(/\r?\n/)[0]?.slice(0, 160) ?? "")
-    : "";
-  return new BrokerRefusal(
-    "vault_provider_error",
-    safeReason.length > 0
-      ? `1Password CLI failed (exit ${result.exitCode}): ${safeReason}`
-      : `1Password CLI failed (exit ${result.exitCode})`,
-  );
+  // Never include raw subprocess stdout/stderr in worker-visible errors.
+  return new BrokerRefusal("vault_provider_error", `1Password CLI failed (exit ${result.exitCode})`);
 }
 
 /**
@@ -320,11 +338,15 @@ export function createOnePasswordVaultProvider(
       readonly sessionToken?: string | undefined;
       readonly stdin?: string | undefined;
       readonly signal?: AbortSignal | undefined;
+      readonly positionalArgs?: readonly string[];
     } = {},
   ): Promise<CommandRunResult> => {
     const fullArgs = [...args];
     if (opts.account !== undefined) {
       fullArgs.push("--account", opts.account);
+    }
+    if (opts.positionalArgs !== undefined && opts.positionalArgs.length > 0) {
+      fullArgs.push("--", ...opts.positionalArgs);
     }
     return await runner(opBin, {
       args: fullArgs,
@@ -344,7 +366,7 @@ export function createOnePasswordVaultProvider(
     if (probe.exitCode === 0) {
       return { unlocked: true };
     }
-    const probeErr = classifyOpFailure(probe, options.ceremonyGate);
+    const probeErr = classifyOpFailure(probe);
     if (probeErr.code !== "vault_locked") {
       throw probeErr;
     }
@@ -352,7 +374,7 @@ export function createOnePasswordVaultProvider(
     // Vault is locked / not signed in: try interactive `op signin --raw`.
     const signin = await runOp(["signin", "--raw"], { account, signal });
     if (signin.exitCode !== 0) {
-      throw classifyOpFailure(signin, options.ceremonyGate);
+      throw classifyOpFailure(signin);
     }
     const token = signin.stdout.trim();
     if (token.length > 0) {
@@ -384,13 +406,18 @@ export function createOnePasswordVaultProvider(
     sessionToken: string | undefined,
     signal?: AbortSignal,
   ): Promise<OpItemDetailRecord> => {
-    const args = ["item", "get", ref.item, "--format", "json"];
+    const args = ["item", "get", "--format", "json"];
     if (ref.vault !== undefined) {
       args.push("--vault", ref.vault);
     }
-    const res = await runOp(args, { account, sessionToken, signal });
+    const res = await runOp(args, {
+      account,
+      sessionToken,
+      signal,
+      positionalArgs: [ref.item],
+    });
     if (res.exitCode !== 0) {
-      const classified = classifyOpFailure(res, options.ceremonyGate);
+      const classified = classifyOpFailure(res);
       if (classified.code === "vault_locked") {
         unlockCoordinator.invalidate("1password", account);
       }
@@ -428,7 +455,7 @@ export function createOnePasswordVaultProvider(
       if (res.notFound === true) {
         return { available: false, unlocked: false, reason: "1Password CLI (op) is not installed" };
       }
-      const err = classifyOpFailure(res, options.ceremonyGate);
+      const err = classifyOpFailure(res);
       return { available: true, unlocked: false, reason: err.message };
     },
 
@@ -459,7 +486,7 @@ export function createOnePasswordVaultProvider(
       }
       const res = await runOp(args, { account, sessionToken, signal: filter?.signal });
       if (res.exitCode !== 0) {
-        const classified = classifyOpFailure(res, options.ceremonyGate);
+        const classified = classifyOpFailure(res);
         if (classified.code === "vault_locked") {
           unlockCoordinator.invalidate("1password", account);
         }
@@ -524,22 +551,27 @@ export function createOnePasswordVaultProvider(
         throw err;
       }
 
+      let targetHost: string;
+      try {
+        const parsedOrigin = new URL(topOrigin);
+        if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
+          throw new Error("unsupported protocol");
+        }
+        targetHost = parsedOrigin.hostname.toLowerCase().replace(/\.$/, "");
+        if (targetHost.length === 0) throw new Error("empty host");
+      } catch {
+        throw new BrokerRefusal("invalid_arguments", `Invalid login topOrigin: ${topOrigin}`);
+      }
+
       const { hosts: urlHosts } = extractOriginsAndHosts(item.urls);
       const customPolicy = extractCustomFetchPolicy(item.fields, urlHosts);
-      const allowedLoginHosts = customPolicy.allowedHosts;
-      if (allowedLoginHosts !== undefined && allowedLoginHosts.length > 0) {
-        let targetHost: string;
-        try {
-          targetHost = new URL(topOrigin).hostname;
-        } catch {
-          throw new BrokerRefusal("invalid_arguments", `Invalid login topOrigin: ${topOrigin}`);
-        }
-        if (!hostAllowedByCredential(targetHost, allowedLoginHosts)) {
-          throw new BrokerRefusal(
-            "host_not_allowed",
-            `1Password credential ${credentialId} is not permitted for origin ${topOrigin}`,
-          );
-        }
+      const allowedLoginHosts = customPolicy.allowedHosts ?? [];
+      // Fail closed: never fill credentials without an explicit authorized destination host.
+      if (allowedLoginHosts.length === 0 || !hostAllowedByCredential(targetHost, allowedLoginHosts)) {
+        throw new BrokerRefusal(
+          "host_not_allowed",
+          `1Password credential ${credentialId} is not authorized for origin ${topOrigin}`,
+        );
       }
 
       const fields = item.fields ?? [];
@@ -582,8 +614,8 @@ export function createOnePasswordVaultProvider(
       try {
         const item = await fetchItemJson(ref, account, sessionToken, params.signal);
         itemLoaded = true;
-        const { hosts: urlHosts } = extractOriginsAndHosts(item.urls);
-        itemPolicy = extractCustomFetchPolicy(item.fields, urlHosts);
+        const { hosts: urlHosts, urlRoutes } = extractOriginsAndHosts(item.urls);
+        itemPolicy = extractCustomFetchPolicy(item.fields, urlHosts, urlRoutes);
 
         for (const field of item.fields ?? []) {
           if (typeof field.value !== "string" || field.value.length === 0) continue;
@@ -616,13 +648,14 @@ export function createOnePasswordVaultProvider(
       }
 
       if (ref.fullRef !== undefined && primarySecret === undefined) {
-        const readRes = await runOp(["read", ref.fullRef], {
+        const readRes = await runOp(["read"], {
           account,
           sessionToken,
           signal: params.signal,
+          positionalArgs: [ref.fullRef],
         });
         if (readRes.exitCode !== 0) {
-          throw classifyOpFailure(readRes, options.ceremonyGate);
+          throw classifyOpFailure(readRes);
         }
         const readVal = readRes.stdout.replace(/\r?\n$/, "");
         if (readVal.length === 0) {
@@ -725,7 +758,7 @@ export function createOnePasswordVaultProvider(
         signal: params.signal,
       });
       if (res.exitCode !== 0) {
-        throw classifyOpFailure(res, options.ceremonyGate);
+        throw classifyOpFailure(res);
       }
       try {
         const created = JSON.parse(res.stdout) as OpItemListRecord;

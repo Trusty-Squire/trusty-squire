@@ -51,6 +51,7 @@ const DEFAULT_REPL_APPROVAL_POLL_BUDGET_MS = 10_000;
 export type CardReleaseOverrides = Parameters<typeof executeCardReleaseApproval>[3];
 
 export interface SquireVaultProviderOptions {
+  readonly getAccountId?: () => string | null;
   readonly getCurrentUrl?: () => string;
   readonly cardReleaseOverrides?: Partial<CardReleaseOverrides>;
   readonly fetchPolicy?: LocalVaultFetchPolicy;
@@ -87,6 +88,39 @@ export function createSquireVaultProvider(
       expiresAt: number;
     }
   >();
+
+  const assertExplicitAccountMatches = (
+    requestedAccount: string | undefined,
+    credentialRef?: string,
+  ): void => {
+    if (requestedAccount === undefined) return;
+    const trimmed = requestedAccount.trim();
+    if (trimmed.length === 0) {
+      throw new BrokerRefusal("invalid_arguments", "Invalid Squire account selector");
+    }
+    const activeAccountId = options.getAccountId?.() ?? null;
+    if (activeAccountId === null) {
+      throw new BrokerRefusal(
+        "auth_required",
+        `Trusty Squire account session is required to access account "${trimmed}"`,
+      );
+    }
+    if (activeAccountId !== trimmed) {
+      throw new BrokerRefusal(
+        "account_mismatch",
+        `Requested Squire account "${trimmed}" does not match active session account`,
+      );
+    }
+    if (credentialRef !== undefined && credentialRef.toLowerCase().startsWith("vault://")) {
+      const refAccount = credentialRef.slice("vault://".length).split("/")[0];
+      if (refAccount !== undefined && refAccount.length > 0 && refAccount !== trimmed) {
+        throw new BrokerRefusal(
+          "account_mismatch",
+          `Credential reference account "${refAccount}" does not match requested account "${trimmed}"`,
+        );
+      }
+    }
+  };
 
   const resolveCredentialSelector = async (
     api: ApiClient,
@@ -141,6 +175,7 @@ export function createSquireVaultProvider(
       releasedCards.clear();
     },
     list: async (filter) => {
+      assertExplicitAccountMatches(filter?.account);
       const api = getApi();
       if (api === null) return [];
       const res = await api.listCredentials().catch(() => ({ credentials: [] }));
@@ -178,7 +213,8 @@ export function createSquireVaultProvider(
         ...(card.label.length > 0 ? { label: card.label } : {}),
       }));
     },
-    resolveLoginSecret: async (credentialId, topOrigin) => {
+    resolveLoginSecret: async (credentialId, topOrigin, resolveOptions) => {
+      assertExplicitAccountMatches(resolveOptions?.account, credentialId);
       const api = getApi();
       if (api === null) {
         throw new BrokerRefusal(
@@ -268,6 +304,7 @@ export function createSquireVaultProvider(
       );
     },
     requestApproval: async (request) => {
+      assertExplicitAccountMatches(request.account);
       const api = getApi();
       if (api === null) {
         throw new BrokerRefusal(
@@ -461,6 +498,7 @@ export function createSquireVaultProvider(
       return entry.secret;
     },
     capture: async (params) => {
+      assertExplicitAccountMatches(params.account);
       const api = getApi();
       if (api === null) {
         throw new BrokerRefusal(
@@ -505,6 +543,7 @@ export function createSquireVaultProvider(
       }
     },
     fetch: async (params) => {
+      assertExplicitAccountMatches(params.account, params.credentialId);
       const api = getApi();
       if (api === null) {
         // Still validate URL syntax/HTTPS/SSRF before reporting auth_required for consistent refusal order.
@@ -523,31 +562,36 @@ export function createSquireVaultProvider(
         ...(options.fetchPolicyConfig !== undefined ? [options.fetchPolicyConfig] : []),
         ...(selector.allowedHosts !== undefined ? [{ allowedHosts: selector.allowedHosts }] : []),
       ];
-      await fetchPolicy.validateRequest(
-        { url: params.url, ...(params.method !== undefined ? { method: params.method } : {}) },
-        policyLayers,
-        { mode: "cloud" },
-      );
       try {
-        const useInput = {
-          ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
-          ...(selector.service !== undefined ? { service: selector.service } : {}),
-          http: {
-            method: params.method ?? "GET",
-            url: params.url,
-            ...(params.headers !== undefined ? { headers: params.headers } : {}),
-            ...(params.body !== undefined ? { body: params.body } : {}),
+        return await fetchPolicy.executeCloudFetch({
+          url: params.url,
+          ...(params.method !== undefined ? { method: params.method } : {}),
+          ...(params.headers !== undefined ? { headers: params.headers } : {}),
+          ...(params.body !== undefined ? { body: params.body } : {}),
+          policy: policyLayers,
+          ...(params.signal !== undefined ? { signal: params.signal } : {}),
+          dispatchCloudHop: async (hop) => {
+            const useInput = {
+              ...(selector.reference !== undefined ? { reference: selector.reference } : {}),
+              ...(selector.service !== undefined ? { service: selector.service } : {}),
+              http: {
+                method: hop.method,
+                url: hop.url,
+                ...(hop.headers !== undefined ? { headers: hop.headers } : {}),
+                ...(hop.body !== undefined ? { body: hop.body } : {}),
+              },
+            };
+            const res =
+              typeof api.fetchWithVaultProxy === "function"
+                ? await api.fetchWithVaultProxy({ ...useInput, policy: hop.wirePolicy })
+                : await api.useCredential(useInput);
+            return {
+              status: res.response.status,
+              headers: res.response.headers,
+              body: res.response.body,
+              truncated: res.response.truncated,
+            };
           },
-        };
-        const res =
-          typeof api.fetchWithVaultProxy === "function"
-            ? await api.fetchWithVaultProxy(useInput)
-            : await api.useCredential(useInput);
-        return fetchPolicy.scrubOutput({
-          status: res.response.status,
-          headers: res.response.headers,
-          body: res.response.body,
-          truncated: res.response.truncated,
         });
       } catch (err) {
         if (err instanceof ApiCallError) {
@@ -557,6 +601,7 @@ export function createSquireVaultProvider(
       }
     },
     reveal: async (params) => {
+      assertExplicitAccountMatches(params.account, params.ref);
       const api = getApi();
       if (api === null) {
         throw new BrokerRefusal(

@@ -29,6 +29,7 @@ export {
   type UnlockSessionState,
 } from "./unlock.js";
 export {
+  DEFAULT_VAULT_FETCH_ALLOWED_METHODS,
   DEFAULT_VAULT_FETCH_MAX_REDIRECTS,
   DEFAULT_VAULT_FETCH_MAX_RESPONSE_BYTES,
   DEFAULT_VAULT_FETCH_TIMEOUT_MS,
@@ -39,6 +40,7 @@ export {
   matchesRoutePrefix,
   type DnsLookupFn,
   type DnsResolvedAddress,
+  type ExecuteCloudVaultFetchParams,
   type ExecuteLocalVaultFetchParams,
   type LocalVaultFetchPolicyOptions,
   type ValidatedVaultFetchTarget,
@@ -47,6 +49,7 @@ export {
   type VaultFetchHttpResponse,
   type VaultFetchPolicyConfig,
   type VaultFetchRouteRule,
+  type WireCloudVaultFetchPolicy,
 } from "./fetch-policy.js";
 export { VaultProviderRouter, type VaultProviderRouterOptions } from "./router.js";
 export {

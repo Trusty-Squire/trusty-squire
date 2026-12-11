@@ -88,30 +88,49 @@ export function parseBitwardenRef(credentialId: string): { item: string; field?:
 function extractBwOriginsAndHosts(uris?: readonly BwItemUri[]): {
   origins: string[];
   hosts: string[];
+  urlRoutes: VaultFetchRouteRule[];
 } {
   const origins: string[] = [];
   const hosts: string[] = [];
   const seenOrigins = new Set<string>();
   const seenHosts = new Set<string>();
+  const hostPathPrefixes = new Map<string, Set<string>>();
+
   for (const entry of uris ?? []) {
     if (typeof entry.uri !== "string" || entry.uri.trim().length === 0) continue;
     const raw = entry.uri.trim();
+    if (/[\s]/.test(raw)) continue;
     try {
       const parsed = new URL(raw.includes("://") ? raw : `https://${raw}`);
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") continue;
+      const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+      if (host.length === 0 || !host.includes(".")) continue;
       if (!seenOrigins.has(parsed.origin)) {
         seenOrigins.add(parsed.origin);
         origins.push(parsed.origin);
       }
-      const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
-      if (host.length > 0 && !seenHosts.has(host)) {
+      if (!seenHosts.has(host)) {
         seenHosts.add(host);
         hosts.push(host);
       }
+      let prefixes = hostPathPrefixes.get(host);
+      if (prefixes === undefined) {
+        prefixes = new Set<string>();
+        hostPathPrefixes.set(host, prefixes);
+      }
+      prefixes.add(parsed.pathname || "/");
     } catch {
       // Ignore non-URL URI strings.
     }
   }
-  return { origins, hosts };
+
+  const urlRoutes: VaultFetchRouteRule[] = [];
+  for (const [host, prefixes] of hostPathPrefixes.entries()) {
+    if ([...prefixes].some((p) => p !== "/")) {
+      urlRoutes.push({ host, pathPrefixes: [...prefixes] });
+    }
+  }
+  return { origins, hosts, urlRoutes };
 }
 
 function parseListField(raw?: string): string[] {
@@ -125,6 +144,7 @@ function parseListField(raw?: string): string[] {
 function extractBwFetchPolicy(
   fields: readonly BwItemField[] | undefined,
   uriHosts: readonly string[],
+  urlRoutes: readonly VaultFetchRouteRule[] = [],
 ): VaultFetchPolicyConfig {
   const hostSet = new Set<string>(uriHosts);
   let allowedRoutes: string[] = [];
@@ -138,19 +158,27 @@ function extractBwFetchPolicy(
     } else if (key === "allowed_routes" || key === "allowed_paths") {
       allowedRoutes = [...allowedRoutes, ...parseListField(field.value)];
     } else if (key === "allowed_methods") {
-      allowedMethods = [...allowedMethods, ...parseListField(field.value).map((m) => m.toUpperCase())];
+      allowedMethods = [
+        ...allowedMethods,
+        ...parseListField(field.value).map((m) => m.toUpperCase()),
+      ];
     }
   }
 
   const allowedHosts = [...hostSet];
-  const routes: VaultFetchRouteRule[] | undefined =
-    allowedRoutes.length > 0 && allowedHosts.length > 0
-      ? allowedHosts.map((host) => ({
-          host,
-          pathPrefixes: allowedRoutes,
-          ...(allowedMethods.length > 0 ? { methods: allowedMethods } : {}),
-        }))
-      : undefined;
+  let routes: VaultFetchRouteRule[] | undefined;
+  if (allowedRoutes.length > 0 && allowedHosts.length > 0) {
+    routes = allowedHosts.map((host) => ({
+      host,
+      pathPrefixes: allowedRoutes,
+      ...(allowedMethods.length > 0 ? { methods: allowedMethods } : {}),
+    }));
+  } else if (urlRoutes.length > 0) {
+    routes = urlRoutes.map((r) => ({
+      ...r,
+      ...(allowedMethods.length > 0 ? { methods: allowedMethods } : {}),
+    }));
+  }
 
   return {
     ...(allowedHosts.length > 0 ? { allowedHosts } : {}),
@@ -159,10 +187,7 @@ function extractBwFetchPolicy(
   };
 }
 
-function classifyBwFailure(
-  result: CommandRunResult,
-  ceremonyGate?: CeremonyGate,
-): BrokerRefusal {
+function classifyBwFailure(result: CommandRunResult): BrokerRefusal {
   if (result.notFound === true) {
     return new BrokerRefusal(
       "provider_unavailable",
@@ -199,15 +224,8 @@ function classifyBwFailure(
   if (lower.includes("not found")) {
     return new BrokerRefusal("credential_not_found", "Bitwarden item was not found");
   }
-  const safeReason = ceremonyGate
-    ? ceremonyGate.scrubValue(result.stderr.split(/\r?\n/)[0]?.slice(0, 160) ?? "")
-    : "";
-  return new BrokerRefusal(
-    "vault_provider_error",
-    safeReason.length > 0
-      ? `Bitwarden CLI failed (exit ${result.exitCode}): ${safeReason}`
-      : `Bitwarden CLI failed (exit ${result.exitCode})`,
-  );
+  // Never include raw subprocess stdout/stderr in worker-visible errors.
+  return new BrokerRefusal("vault_provider_error", `Bitwarden CLI failed (exit ${result.exitCode})`);
 }
 
 /**
@@ -251,10 +269,20 @@ export function createBitwardenVaultProvider(
     });
   };
 
-  const performUnlock = async (signal?: AbortSignal): Promise<VaultUnlockResult> => {
+  const effectiveAccount = (account?: string): string | undefined => {
+    const candidate = account ?? options.defaultAccount;
+    return candidate !== undefined && candidate.trim().length > 0
+      ? assertSafeCliArg("account", candidate)
+      : undefined;
+  };
+
+  const performUnlock = async (
+    requestedAccount: string | undefined,
+    signal?: AbortSignal,
+  ): Promise<VaultUnlockResult> => {
     const statusRes = await runBw(["status"], { signal });
     if (statusRes.exitCode !== 0) {
-      throw classifyBwFailure(statusRes, options.ceremonyGate);
+      throw classifyBwFailure(statusRes);
     }
     let statusObj: BwStatusRecord;
     try {
@@ -262,38 +290,67 @@ export function createBitwardenVaultProvider(
     } catch {
       throw new BrokerRefusal("vault_provider_error", "Bitwarden CLI returned malformed status JSON");
     }
-    if (statusObj.status === "unlocked") {
-      return { unlocked: true };
-    }
     if (statusObj.status === "unauthenticated") {
       throw new BrokerRefusal("vault_locked", "Bitwarden CLI is not logged in");
+    }
+    // Bind explicit account selector to the verified active Bitwarden CLI account before unlock/access.
+    const activeEmail = typeof statusObj.userEmail === "string" ? statusObj.userEmail.trim() : "";
+    if (requestedAccount !== undefined) {
+      if (activeEmail.length === 0 || activeEmail.toLowerCase() !== requestedAccount.toLowerCase()) {
+        throw new BrokerRefusal(
+          "account_mismatch",
+          `Bitwarden CLI active account does not match requested account "${requestedAccount}"`,
+        );
+      }
+    }
+    if (statusObj.status === "unlocked") {
+      return {
+        unlocked: true,
+        ...(activeEmail.length > 0 ? { verifiedAccount: activeEmail } : {}),
+      };
     }
 
     const unlockRes = await runBw(["unlock", "--raw"], { signal });
     if (unlockRes.exitCode !== 0) {
-      throw classifyBwFailure(unlockRes, options.ceremonyGate);
+      throw classifyBwFailure(unlockRes);
     }
     const token = unlockRes.stdout.trim();
     if (token.length === 0) {
       throw new BrokerRefusal("vault_locked", "Bitwarden unlock did not produce a session token");
     }
     options.ceremonyGate?.registerSecretMarker(token);
-    return { unlocked: true, sessionToken: token };
+    return {
+      unlocked: true,
+      sessionToken: token,
+      ...(activeEmail.length > 0 ? { verifiedAccount: activeEmail } : {}),
+    };
   };
 
   const ensureUnlocked = async (
     account: string | undefined,
     signal?: AbortSignal,
   ): Promise<string | undefined> => {
+    const resolvedAccount = effectiveAccount(account);
     const state = await unlockCoordinator.ensureUnlocked(
       "bitwarden",
-      account ?? options.defaultAccount,
-      (unlockSignal) => performUnlock(unlockSignal),
+      resolvedAccount,
+      (unlockSignal) => performUnlock(resolvedAccount, unlockSignal),
       {
         ...(signal !== undefined ? { signal } : {}),
         ...(options.unlockTtlMs !== undefined ? { ttlMs: options.unlockTtlMs } : {}),
       },
     );
+    if (
+      resolvedAccount !== undefined &&
+      (state.verifiedAccount === undefined ||
+        state.verifiedAccount.toLowerCase() !== resolvedAccount.toLowerCase())
+    ) {
+      unlockCoordinator.invalidate("bitwarden", resolvedAccount);
+      throw new BrokerRefusal(
+        "account_mismatch",
+        `Bitwarden CLI active account does not match requested account "${resolvedAccount}"`,
+      );
+    }
     return state.sessionToken;
   };
 
@@ -303,11 +360,12 @@ export function createBitwardenVaultProvider(
     sessionToken: string | undefined,
     signal?: AbortSignal,
   ): Promise<BwItemRecord> => {
-    const res = await runBw(["get", "item", itemSelector], { sessionToken, signal });
+    const safeItem = assertSafeCliArg("item", itemSelector);
+    const res = await runBw(["get", "item", "--", safeItem], { sessionToken, signal });
     if (res.exitCode !== 0) {
-      const err = classifyBwFailure(res, options.ceremonyGate);
+      const err = classifyBwFailure(res);
       if (err.code === "vault_locked") {
-        unlockCoordinator.invalidate("bitwarden", account ?? options.defaultAccount);
+        unlockCoordinator.invalidate("bitwarden", effectiveAccount(account));
       }
       throw err;
     }
@@ -340,7 +398,7 @@ export function createBitwardenVaultProvider(
         return { available: false, unlocked: false, reason: "Bitwarden CLI (bw) is not installed" };
       }
       if (res.exitCode !== 0) {
-        const err = classifyBwFailure(res, options.ceremonyGate);
+        const err = classifyBwFailure(res);
         return { available: true, unlocked: false, reason: err.message };
       }
       try {
@@ -358,10 +416,11 @@ export function createBitwardenVaultProvider(
     },
 
     unlock: async (opts) => {
+      const resolvedAccount = effectiveAccount(opts?.account);
       const state = await unlockCoordinator.ensureUnlocked(
         "bitwarden",
-        opts?.account ?? options.defaultAccount,
-        (unlockSignal) => performUnlock(unlockSignal),
+        resolvedAccount,
+        (unlockSignal) => performUnlock(resolvedAccount, unlockSignal),
         {
           ...(opts?.signal !== undefined ? { signal: opts.signal } : {}),
           ...(options.unlockTtlMs !== undefined ? { ttlMs: options.unlockTtlMs } : {}),
@@ -371,6 +430,7 @@ export function createBitwardenVaultProvider(
         unlocked: true,
         expiresAt: state.expiresAt,
         ...(state.sessionToken !== undefined ? { sessionToken: state.sessionToken } : {}),
+        ...(state.verifiedAccount !== undefined ? { verifiedAccount: state.verifiedAccount } : {}),
       };
     },
 
@@ -378,9 +438,9 @@ export function createBitwardenVaultProvider(
       const sessionToken = await ensureUnlocked(filter?.account, filter?.signal);
       const res = await runBw(["list", "items"], { sessionToken, signal: filter?.signal });
       if (res.exitCode !== 0) {
-        const err = classifyBwFailure(res, options.ceremonyGate);
+        const err = classifyBwFailure(res);
         if (err.code === "vault_locked") {
-          unlockCoordinator.invalidate("bitwarden", filter?.account ?? options.defaultAccount);
+          unlockCoordinator.invalidate("bitwarden", effectiveAccount(filter?.account));
         }
         throw err;
       }
@@ -425,6 +485,18 @@ export function createBitwardenVaultProvider(
 
     resolveLoginSecret: async (credentialId, topOrigin, opts) => {
       const ref = parseBitwardenRef(credentialId);
+      let targetHost: string;
+      try {
+        const parsedOrigin = new URL(topOrigin);
+        if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
+          throw new Error("unsupported protocol");
+        }
+        targetHost = parsedOrigin.hostname.toLowerCase().replace(/\.$/, "");
+        if (targetHost.length === 0) throw new Error("empty host");
+      } catch {
+        throw new BrokerRefusal("invalid_arguments", `Invalid login topOrigin: ${topOrigin}`);
+      }
+
       const sessionToken = await ensureUnlocked(opts?.account, opts?.signal);
       let item: BwItemRecord;
       try {
@@ -437,19 +509,13 @@ export function createBitwardenVaultProvider(
       }
       const { hosts } = extractBwOriginsAndHosts(item.login?.uris);
       const customPolicy = extractBwFetchPolicy(item.fields, hosts);
-      if (customPolicy.allowedHosts !== undefined && customPolicy.allowedHosts.length > 0) {
-        let targetHost: string;
-        try {
-          targetHost = new URL(topOrigin).hostname;
-        } catch {
-          throw new BrokerRefusal("invalid_arguments", `Invalid login topOrigin: ${topOrigin}`);
-        }
-        if (!hostAllowedByCredential(targetHost, customPolicy.allowedHosts)) {
-          throw new BrokerRefusal(
-            "host_not_allowed",
-            `Bitwarden credential ${credentialId} is not permitted for origin ${topOrigin}`,
-          );
-        }
+      const allowedLoginHosts = customPolicy.allowedHosts ?? [];
+      // Fail closed: never fill credentials without an explicit authorized destination host.
+      if (allowedLoginHosts.length === 0 || !hostAllowedByCredential(targetHost, allowedLoginHosts)) {
+        throw new BrokerRefusal(
+          "host_not_allowed",
+          `Bitwarden credential ${credentialId} is not authorized for origin ${topOrigin}`,
+        );
       }
       const password = item.login?.password;
       if (typeof password !== "string" || password.length === 0) return null;
@@ -465,8 +531,8 @@ export function createBitwardenVaultProvider(
       const sessionToken = await ensureUnlocked(params.account, params.signal);
       const item = await getItem(ref.item, params.account, sessionToken, params.signal);
 
-      const { hosts } = extractBwOriginsAndHosts(item.login?.uris);
-      const itemPolicy = extractBwFetchPolicy(item.fields, hosts);
+      const { hosts, urlRoutes } = extractBwOriginsAndHosts(item.login?.uris);
+      const itemPolicy = extractBwFetchPolicy(item.fields, hosts, urlRoutes);
 
       const secretMap: Record<string, string> = {};
       if (typeof item.login?.username === "string" && item.login.username.length > 0) {

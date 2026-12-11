@@ -45,8 +45,19 @@ function safeDecode(raw: string): string {
   }
 }
 
-export function parseKeychainRef(credentialId: string, defaultAccount?: string): ParsedKeychainRef {
+export function parseKeychainRef(
+  credentialId: string,
+  explicitAccount?: string,
+  defaultAccount?: string,
+): ParsedKeychainRef {
   const trimmed = assertSafeCliArg("credentialId", credentialId);
+  const validatedExplicit =
+    explicitAccount !== undefined ? assertSafeCliArg("account", explicitAccount) : undefined;
+  const validatedDefault =
+    defaultAccount !== undefined && defaultAccount.trim().length > 0
+      ? assertSafeCliArg("account", defaultAccount)
+      : undefined;
+
   if (trimmed.toLowerCase().startsWith("keychain://")) {
     const rest = trimmed.slice("keychain://".length);
     const parts = rest.split("/").filter((s) => s.length > 0).map(safeDecode);
@@ -57,22 +68,28 @@ export function parseKeychainRef(credentialId: string, defaultAccount?: string):
       );
     }
     const service = assertSafeCliArg("service", parts[0]!);
-    const account =
-      parts.length >= 2
-        ? assertSafeCliArg("account", parts.slice(1).join("/"))
-        : defaultAccount !== undefined && defaultAccount.trim().length > 0
-          ? assertSafeCliArg("account", defaultAccount)
-          : undefined;
+    const refAccount =
+      parts.length >= 2 ? assertSafeCliArg("account", parts.slice(1).join("/")) : undefined;
+    if (
+      refAccount !== undefined &&
+      validatedExplicit !== undefined &&
+      refAccount !== validatedExplicit
+    ) {
+      throw new BrokerRefusal(
+        "account_mismatch",
+        `Keychain reference account "${refAccount}" does not match explicit account "${validatedExplicit}"`,
+      );
+    }
+    const account = refAccount ?? validatedExplicit ?? validatedDefault;
     return {
       service,
       ...(account !== undefined ? { account } : {}),
     };
   }
+  const account = validatedExplicit ?? validatedDefault;
   return {
     service: trimmed,
-    ...(defaultAccount !== undefined && defaultAccount.trim().length > 0
-      ? { account: assertSafeCliArg("account", defaultAccount) }
-      : {}),
+    ...(account !== undefined ? { account } : {}),
   };
 }
 
@@ -89,7 +106,6 @@ function extractHostFromService(service: string): string | null {
 function classifyKeychainFailure(
   result: CommandRunResult,
   platform: NodeJS.Platform,
-  ceremonyGate?: CeremonyGate,
 ): BrokerRefusal {
   if (result.notFound === true) {
     const tool = platform === "darwin" ? "macOS security CLI" : "secret-tool";
@@ -135,14 +151,10 @@ function classifyKeychainFailure(
   ) {
     return new BrokerRefusal("credential_not_found", "Keychain item was not found");
   }
-  const safeReason = ceremonyGate
-    ? ceremonyGate.scrubValue(result.stderr.split(/\r?\n/)[0]?.slice(0, 160) ?? "")
-    : "";
+  // Never include raw subprocess stdout/stderr in worker-visible errors.
   return new BrokerRefusal(
     "vault_provider_error",
-    safeReason.length > 0
-      ? `OS keychain command failed (exit ${result.exitCode}): ${safeReason}`
-      : `OS keychain command failed (exit ${result.exitCode})`,
+    `OS keychain command failed (exit ${result.exitCode})`,
   );
 }
 
@@ -245,7 +257,7 @@ export function createKeychainVaultProvider(
       if (info.exitCode === 0) {
         return { unlocked: true };
       }
-      const err = classifyKeychainFailure(info, plat, options.ceremonyGate);
+      const err = classifyKeychainFailure(info, plat);
       if (err.code !== "vault_locked") {
         throw err;
       }
@@ -253,19 +265,19 @@ export function createKeychainVaultProvider(
       if (options.keychainPath !== undefined) unlockArgs.push(assertSafeCliArg("keychainPath", options.keychainPath));
       const unlocked = await runBackend(unlockArgs, { signal });
       if (unlocked.exitCode !== 0) {
-        throw classifyKeychainFailure(unlocked, plat, options.ceremonyGate);
+        throw classifyKeychainFailure(unlocked, plat);
       }
       return { unlocked: true };
     }
     // Linux libsecret: probe `secret-tool search --all service trusty-squire-probe`
     const probe = await runBackend(["search", "--all", "service", "trusty-squire-probe"], { signal });
     if (probe.notFound === true) {
-      throw classifyKeychainFailure(probe, plat, options.ceremonyGate);
+      throw classifyKeychainFailure(probe, plat);
     }
-    if (probe.exitCode === 0 || classifyKeychainFailure(probe, plat, options.ceremonyGate).code === "credential_not_found") {
+    if (probe.exitCode === 0 || classifyKeychainFailure(probe, plat).code === "credential_not_found") {
       return { unlocked: true };
     }
-    throw classifyKeychainFailure(probe, plat, options.ceremonyGate);
+    throw classifyKeychainFailure(probe, plat);
   };
 
   const ensureUnlocked = async (account?: string, signal?: AbortSignal): Promise<void> => {
@@ -304,7 +316,7 @@ export function createKeychainVaultProvider(
     }
 
     if (res.exitCode !== 0) {
-      const err = classifyKeychainFailure(res, plat, options.ceremonyGate);
+      const err = classifyKeychainFailure(res, plat);
       if (err.code === "credential_not_found") return null;
       if (err.code === "vault_locked") {
         unlockCoordinator.invalidate("keychain", ref.account ?? options.defaultAccount);
@@ -346,7 +358,7 @@ export function createKeychainVaultProvider(
         if (res.exitCode === 0) {
           return { available: true, unlocked: true };
         }
-        const err = classifyKeychainFailure(res, platform, options.ceremonyGate);
+        const err = classifyKeychainFailure(res, platform);
         if (platform === "linux" && err.code === "credential_not_found") {
           return { available: true, unlocked: true };
         }
@@ -375,7 +387,13 @@ export function createKeychainVaultProvider(
 
     list: async (filter) => {
       const plat = assertSupportedPlatform();
-      await ensureUnlocked(filter?.account, filter?.signal);
+      const targetAccount =
+        filter?.account !== undefined
+          ? assertSafeCliArg("account", filter.account)
+          : options.defaultAccount !== undefined && options.defaultAccount.trim().length > 0
+            ? assertSafeCliArg("account", options.defaultAccount)
+            : undefined;
+      await ensureUnlocked(targetAccount, filter?.signal);
       const res =
         plat === "darwin"
           ? await runBackend(
@@ -392,7 +410,7 @@ export function createKeychainVaultProvider(
             );
 
       if (res.exitCode !== 0) {
-        const err = classifyKeychainFailure(res, plat, options.ceremonyGate);
+        const err = classifyKeychainFailure(res, plat);
         if (err.code === "credential_not_found") return [];
         throw err;
       }
@@ -403,6 +421,9 @@ export function createKeychainVaultProvider(
           : parseSecretToolSearchEntries(res.stdout);
 
       return entries.filter((entry) => {
+        if (targetAccount !== undefined && entry.usernameHint !== targetAccount) {
+          return false;
+        }
         if (
           filter?.service !== undefined &&
           !entry.service.toLowerCase().includes(filter.service.toLowerCase())
@@ -420,23 +441,33 @@ export function createKeychainVaultProvider(
     },
 
     resolveLoginSecret: async (credentialId, topOrigin, opts) => {
-      const ref = parseKeychainRef(credentialId, opts?.account ?? options.defaultAccount);
-      await ensureUnlocked(ref.account, opts?.signal);
-      const serviceHost = extractHostFromService(ref.service);
-      if (serviceHost !== null) {
-        let targetHost: string;
-        try {
-          targetHost = new URL(topOrigin).hostname;
-        } catch {
-          throw new BrokerRefusal("invalid_arguments", `Invalid login topOrigin: ${topOrigin}`);
+      const ref = parseKeychainRef(credentialId, opts?.account, options.defaultAccount);
+      let targetHost: string;
+      try {
+        const parsedOrigin = new URL(topOrigin);
+        if (parsedOrigin.protocol !== "https:" && parsedOrigin.protocol !== "http:") {
+          throw new Error("unsupported protocol");
         }
-        if (!hostAllowedByCredential(targetHost, [serviceHost])) {
-          throw new BrokerRefusal(
-            "host_not_allowed",
-            `Keychain credential ${credentialId} is not permitted for origin ${topOrigin}`,
-          );
-        }
+        targetHost = parsedOrigin.hostname.toLowerCase().replace(/\.$/, "");
+        if (targetHost.length === 0) throw new Error("empty host");
+      } catch {
+        throw new BrokerRefusal("invalid_arguments", `Invalid login topOrigin: ${topOrigin}`);
       }
+
+      const serviceHost = extractHostFromService(ref.service);
+      const allowedLoginHosts = [
+        ...(serviceHost !== null ? [serviceHost] : []),
+        ...(options.fetchPolicyConfig?.allowedHosts ?? []),
+      ];
+      // Fail closed: never fill credentials without an explicit authorized destination host.
+      if (allowedLoginHosts.length === 0 || !hostAllowedByCredential(targetHost, allowedLoginHosts)) {
+        throw new BrokerRefusal(
+          "host_not_allowed",
+          `Keychain credential ${credentialId} is not authorized for origin ${topOrigin}`,
+        );
+      }
+
+      await ensureUnlocked(ref.account, opts?.signal);
       const password = await readSecret(ref, opts?.signal);
       if (password === null) return null;
       return {
@@ -446,7 +477,7 @@ export function createKeychainVaultProvider(
     },
 
     fetch: async (params) => {
-      const ref = parseKeychainRef(params.credentialId, params.account ?? options.defaultAccount);
+      const ref = parseKeychainRef(params.credentialId, params.account, options.defaultAccount);
       await ensureUnlocked(ref.account, params.signal);
       const secret = await readSecret(ref, params.signal);
       if (secret === null) {

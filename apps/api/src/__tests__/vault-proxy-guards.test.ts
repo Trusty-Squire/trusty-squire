@@ -343,4 +343,163 @@ describe("HttpProxyExecutor.execute guards", () => {
     expect(defaultResult.status).toBe(200);
     expect(defaultResult.headers["x-echo-auth"]).toBe(`Bearer ${syntheticSecret}`);
   });
+
+  it("enforces unified resolved-address SSRF, default/route/method policy, and redirect rules at cloud egress", async () => {
+    for (const ip of ["192.0.0.1", "198.18.0.1", "224.0.0.1", "::ffff:7f00:1", "ff02::1"]) {
+      expect(isBlockedAddress(ip)).toBe(true);
+    }
+    expect(isBlockedAddress("203.0.113.5", { strict: true })).toBe(true);
+    expect(isBlockedAddress("192.0.2.10", { strict: true })).toBe(true);
+    expect(isBlockedAddress("198.51.100.10", { strict: true })).toBe(true);
+
+    // Dual-record DNS containing one public IP + one private IP must fail closed.
+    const dualDnsExecutor = new HttpProxyExecutor({
+      lookupAll: async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "127.0.0.1", family: 4 },
+      ],
+      dispatch: async () => ({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        bodyStream: streamOf('{"ok":true}'),
+        truncated: false,
+      }),
+    });
+    expect(
+      await asyncCode(
+        dualDnsExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://dual.example.com/v1/x" },
+          fields: ONE,
+          policy: { strictAddressBlocking: true },
+        }),
+      ),
+    ).toBe("blocked_address");
+
+    // Default strict policy rejects non-standard methods and disallowed routes.
+    const policyExecutor = new HttpProxyExecutor({
+      lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+      dispatch: async () => ({
+        status: 200,
+        headers: { "content-type": "application/json" },
+        bodyStream: streamOf('{"ok":true}'),
+        truncated: false,
+      }),
+    });
+    expect(
+      await asyncCode(
+        policyExecutor.execute({
+          accountId: "a",
+          http: { method: "M-SEARCH", url: "https://api.example.com/v1/x" },
+          fields: ONE,
+          policy: { allowedHosts: ["api.example.com"], strictAddressBlocking: true },
+        }),
+      ),
+    ).toBe("method_not_allowed");
+    expect(
+      await asyncCode(
+        policyExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://api.example.com/admin/secret" },
+          fields: ONE,
+          policy: {
+            routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"], methods: ["GET"] }],
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("route_not_allowed");
+
+    // Redirect policy: refuses 307 cross-origin redirect carrying injected body even under strip_auth,
+    // and follows same-origin redirect to allowed route while revalidating every hop.
+    const seenUrls: string[] = [];
+    const redirectExecutor = new HttpProxyExecutor({
+      lookupAll: async (host) =>
+        host === "rebind.example.com"
+          ? [{ address: "169.254.169.254", family: 4 }]
+          : [{ address: "93.184.216.34", family: 4 }],
+      dispatch: async (input) => {
+        seenUrls.push(input.url.toString());
+        if (input.url.pathname === "/v1/submit") {
+          return {
+            status: 307,
+            headers: { location: "https://other.example.com/v1/sink" },
+            bodyStream: streamOf(""),
+            truncated: false,
+          };
+        }
+        if (input.url.pathname === "/v1/hop-same") {
+          return {
+            status: 302,
+            headers: { location: "/v1/final" },
+            bodyStream: streamOf(""),
+            truncated: false,
+          };
+        }
+        if (input.url.pathname === "/v1/hop-rebind") {
+          return {
+            status: 302,
+            headers: { location: "https://rebind.example.com/v1/meta" },
+            bodyStream: streamOf(""),
+            truncated: false,
+          };
+        }
+        return {
+          status: 200,
+          headers: { "content-type": "application/json" },
+          bodyStream: streamOf('{"done":true}'),
+          truncated: false,
+        };
+      },
+    });
+    expect(
+      await asyncCode(
+        redirectExecutor.execute({
+          accountId: "a",
+          http: {
+            method: "POST",
+            url: "https://api.example.com/v1/submit",
+            body: '{"token":"${SECRET}"}',
+          },
+          fields: ONE,
+          redactEchoes: true,
+          policy: {
+            allowedHosts: ["api.example.com", "other.example.com"],
+            crossOriginRedirectPolicy: "strip_auth",
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("redirect_not_allowed");
+    expect(seenUrls).toEqual(["https://api.example.com/v1/submit"]);
+
+    const sameOriginRes = await redirectExecutor.execute({
+      accountId: "a",
+      http: { method: "GET", url: "https://api.example.com/v1/hop-same" },
+      fields: ONE,
+      redactEchoes: true,
+      policy: {
+        routes: [{ host: "api.example.com", pathPrefixes: ["/v1/"], methods: ["GET"] }],
+        strictAddressBlocking: true,
+      },
+    });
+    expect(sameOriginRes.status).toBe(200);
+    expect(JSON.parse(sameOriginRes.body)).toEqual({ done: true });
+
+    expect(
+      await asyncCode(
+        redirectExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://api.example.com/v1/hop-rebind" },
+          fields: ONE,
+          redactEchoes: true,
+          policy: {
+            allowedHosts: ["api.example.com", "rebind.example.com"],
+            crossOriginRedirectPolicy: "strip_auth",
+            strictAddressBlocking: true,
+          },
+        }),
+      ),
+    ).toBe("blocked_address");
+  });
 });

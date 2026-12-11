@@ -13,7 +13,20 @@ import {
 import type { VaultFetchResult } from "./types.js";
 
 const RFC7230_METHOD_TOKEN = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]{1,16}$/;
+const VALID_HTTP_HEADER_NAME = /^[!#$%&'*+\-.^_`|~0-9A-Za-z]+$/;
 const UNCONDITIONALLY_BLOCKED_METHODS: ReadonlySet<string> = new Set(["TRACE", "CONNECT"]);
+export const DEFAULT_VAULT_FETCH_ALLOWED_METHODS = [
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+] as const;
+const DEFAULT_ALLOWED_METHOD_SET: ReadonlySet<string> = new Set(
+  DEFAULT_VAULT_FETCH_ALLOWED_METHODS,
+);
 const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
 const SENSITIVE_AUTH_HEADERS: ReadonlySet<string> = new Set([
   "authorization",
@@ -22,6 +35,9 @@ const SENSITIVE_AUTH_HEADERS: ReadonlySet<string> = new Set([
   "x-api-key",
 ]);
 const SECRET_PLACEHOLDER_PATTERN = /\$\{(SECRET(?:_JSON|_BASIC)?)(?:\.([A-Za-z0-9_.-]+))?\}/g;
+const JSON_TOKEN_RE =
+  /\s+|[{}\[\]:,]|"(?:\\.|[^"\\])*"|-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?|true|false|null/gy;
+const EXACT_DECIMAL_RE = /^([+-])?(\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/;
 
 export const DEFAULT_VAULT_FETCH_MAX_REDIRECTS = 5;
 export const DEFAULT_VAULT_FETCH_MAX_RESPONSE_BYTES = 1024 * 1024;
@@ -48,7 +64,7 @@ export interface VaultFetchPolicyConfig {
   readonly allowedHosts?: readonly string[];
   /** Fine-grained host/route/method allowlist rules. */
   readonly routes?: readonly VaultFetchRouteRule[];
-  /** Global allowed HTTP methods (if omitted, allows valid RFC 7230 tokens except TRACE/CONNECT). */
+  /** Global allowed HTTP methods (if omitted, defaults to standard REST methods). */
   readonly allowedMethods?: readonly string[];
   /** Maximum redirect hops to follow (default 5). */
   readonly maxRedirects?: number;
@@ -58,6 +74,18 @@ export interface VaultFetchPolicyConfig {
   readonly maxResponseBytes?: number;
   /** Upstream request timeout in ms (default 30s). */
   readonly timeoutMs?: number;
+}
+
+export interface WireCloudVaultFetchPolicy {
+  readonly routes?: ReadonlyArray<{
+    readonly host: string;
+    readonly path_prefixes?: readonly string[];
+    readonly methods?: readonly string[];
+  }>;
+  readonly allowed_methods?: readonly string[];
+  readonly max_redirects?: number;
+  readonly cross_origin_redirect_policy?: "refuse" | "strip_auth";
+  readonly strict_address_blocking: true;
 }
 
 export interface ValidatedVaultFetchTarget {
@@ -74,6 +102,7 @@ export interface VaultFetchHttpRequest {
   readonly resolvedAddress?: DnsResolvedAddress;
   readonly timeoutMs: number;
   readonly maxResponseBytes: number;
+  readonly tlsCa?: string | Buffer | readonly (string | Buffer)[];
   readonly signal?: AbortSignal;
 }
 
@@ -93,11 +122,12 @@ export interface LocalVaultFetchPolicyOptions {
   readonly httpExecutor?: VaultFetchHttpExecutor;
   readonly ceremonyGate?: CeremonyGate;
   readonly defaultPolicy?: VaultFetchPolicyConfig;
+  readonly tlsCa?: string | Buffer | readonly (string | Buffer)[];
   /**
-   * Whether `validateRequest` should run DNS resolution when invoked with
-   * `mode: "cloud"` (default: `true` when custom `dnsLookup` is provided,
-   * `false` otherwise so cloud proxy requests don't fail on mock/internal DNS).
-   * Local broker-executed `executeFetch` ALWAYS enforces DNS resolution.
+   * Whether `validateRequest` should run broker-side DNS resolution when invoked
+   * with `mode: "cloud"` (default: `true` when custom `dnsLookup` is provided,
+   * `false` otherwise because the cloud proxy itself resolves and pins DNS at
+   * egress). Local broker-executed `executeFetch` ALWAYS enforces DNS resolution.
    */
   readonly resolveDnsOnCloud?: boolean;
 }
@@ -114,6 +144,22 @@ export interface ExecuteLocalVaultFetchParams {
   readonly autoInjectAuth?: boolean;
   readonly policy?: VaultFetchPolicyConfig | readonly VaultFetchPolicyConfig[];
   readonly signal?: AbortSignal;
+}
+
+export interface ExecuteCloudVaultFetchParams {
+  readonly url: string;
+  readonly method?: string;
+  readonly headers?: Record<string, string>;
+  readonly body?: string;
+  readonly policy?: VaultFetchPolicyConfig | readonly VaultFetchPolicyConfig[];
+  readonly signal?: AbortSignal;
+  readonly dispatchCloudHop: (hop: {
+    readonly method: string;
+    readonly url: string;
+    readonly headers?: Record<string, string>;
+    readonly body?: string;
+    readonly wirePolicy: WireCloudVaultFetchPolicy;
+  }) => Promise<VaultFetchResult>;
 }
 
 /**
@@ -167,16 +213,133 @@ function escapeRegExp(literal: string): string {
   return literal.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function hasSecretPlaceholder(value: string | undefined): boolean {
+  if (value === undefined) return false;
+  SECRET_PLACEHOLDER_PATTERN.lastIndex = 0;
+  return SECRET_PLACEHOLDER_PATTERN.test(value);
+}
+
+function canonicalDecimalValue(raw: string): string | null {
+  const match = EXACT_DECIMAL_RE.exec(raw);
+  if (match === null) return null;
+  const sign = match[1] === "-" ? "-" : "";
+  const intPart = match[2]!;
+  const fracPart = match[3] ?? "";
+  const expRaw = match[4] !== undefined ? BigInt(match[4]) : 0n;
+  const digits = intPart + fracPart;
+  let firstNonZero = -1;
+  for (let i = 0; i < digits.length; i += 1) {
+    if (digits.charCodeAt(i) !== 48) {
+      firstNonZero = i;
+      break;
+    }
+  }
+  if (firstNonZero === -1) return "0";
+  let lastNonZero = digits.length - 1;
+  while (lastNonZero > firstNonZero && digits.charCodeAt(lastNonZero) === 48) {
+    lastNonZero -= 1;
+  }
+  const sig = digits.slice(firstNonZero, lastNonZero + 1);
+  const normalizedExp = expRaw + BigInt(intPart.length - firstNonZero - 1);
+  return `${sign}${sig}e${normalizedExp.toString()}`;
+}
+
+function scrubTextWithNeedles(text: string, needles: readonly string[]): string {
+  if (text.length === 0 || needles.length === 0) return text;
+  let out = text;
+  for (const needle of needles) {
+    if (needle.length > 0 && out.includes(needle)) {
+      out = out.split(needle).join(REDACTED_SECRET_MARKER);
+    }
+  }
+  return out;
+}
+
+function scrubJsonTokens(body: string, needles: readonly string[]): string | null {
+  const numericNeedleSet = new Set<string>();
+  for (const needle of needles) {
+    const canonical = canonicalDecimalValue(needle);
+    if (canonical !== null) numericNeedleSet.add(canonical);
+  }
+  JSON_TOKEN_RE.lastIndex = 0;
+  const parts: string[] = [];
+  let consumed = 0;
+  let match: RegExpExecArray | null;
+  while ((match = JSON_TOKEN_RE.exec(body)) !== null) {
+    consumed = JSON_TOKEN_RE.lastIndex;
+    const token = match[0];
+    const first = token.charCodeAt(0);
+    if (first === 34) {
+      const decoded = JSON.parse(token) as string;
+      const scrubbed = scrubTextWithNeedles(decoded, needles);
+      parts.push(scrubbed === decoded ? token : JSON.stringify(scrubbed));
+    } else if ((first >= 48 && first <= 57) || first === 45) {
+      const canonical = canonicalDecimalValue(token);
+      parts.push(
+        canonical !== null && numericNeedleSet.has(canonical)
+          ? JSON.stringify(REDACTED_SECRET_MARKER)
+          : token,
+      );
+    } else if (token === "true" || token === "false" || token === "null") {
+      parts.push(needles.includes(token) ? JSON.stringify(REDACTED_SECRET_MARKER) : token);
+    } else {
+      parts.push(token);
+    }
+  }
+  if (consumed !== body.length) return null;
+  return parts.join("");
+}
+
+function scrubResponseBody(
+  body: string,
+  needles: readonly string[],
+  contentType?: string,
+): string {
+  if (body.length === 0 || needles.length === 0) return body;
+  const trimmed = body.trimStart();
+  const isJsonLike =
+    (contentType !== undefined && /json/i.test(contentType)) ||
+    trimmed.startsWith("{") ||
+    trimmed.startsWith("[") ||
+    trimmed.startsWith('"');
+  if (isJsonLike) {
+    try {
+      JSON.parse(body);
+      const scrubbed = scrubJsonTokens(body, needles);
+      if (scrubbed !== null) return scrubbed;
+    } catch {
+      // Fall through to plain text scrubbing.
+    }
+  }
+  return scrubTextWithNeedles(body, needles);
+}
+
+function scrubResponseHeaders(
+  headers: Record<string, string>,
+  needles: readonly string[],
+): Record<string, string> {
+  if (needles.length === 0) return headers;
+  const out: Record<string, string> = {};
+  for (const [k, v] of Object.entries(headers)) {
+    let safeKey = k;
+    for (const needle of needles) {
+      if (needle.length === 0) continue;
+      const pattern = new RegExp(escapeRegExp(needle), "gi");
+      if (pattern.test(safeKey)) {
+        safeKey = safeKey.replace(pattern, "redacted");
+      }
+    }
+    if (!VALID_HTTP_HEADER_NAME.test(safeKey)) continue;
+    const safeVal = scrubTextWithNeedles(v, needles);
+    out[safeKey] = out[safeKey] !== undefined ? `${out[safeKey]}, ${safeVal}` : safeVal;
+  }
+  return out;
+}
+
 function scrubLiteralSecrets<T>(value: T, secrets: readonly string[]): T {
   if (secrets.length === 0) return value;
   if (typeof value === "string") {
-    let out: string = value;
-    for (const secret of secrets) {
-      if (secret.length >= 3 && out.includes(secret)) {
-        out = out.replace(new RegExp(escapeRegExp(secret), "g"), REDACTED_SECRET_MARKER);
-      }
-    }
-    return out as T;
+    return scrubTextWithNeedles(value, secrets) as T;
   }
   if (Array.isArray(value)) {
     return value.map((item) => scrubLiteralSecrets(item, secrets)) as T;
@@ -202,7 +365,8 @@ const defaultDnsLookup: DnsLookupFn = async (hostname) => {
 /**
  * Default broker HTTPS executor: pins the TCP connection to the pre-validated
  * DNS IP while preserving TLS SNI (`servername`) for certificate verification,
- * never follows redirects automatically, and enforces byte & timeout ceilings.
+ * strips caller-supplied `Host` overrides, never follows redirects automatically,
+ * and enforces byte & timeout ceilings.
  */
 export const defaultPinnedHttpsExecutor: VaultFetchHttpExecutor = (request) => {
   if (request.signal?.aborted) {
@@ -254,6 +418,13 @@ export const defaultPinnedHttpsExecutor: VaultFetchHttpExecutor = (request) => {
       sanitizedHeaders[k] = v;
     }
 
+    const tlsCa: string | Buffer | Array<string | Buffer> | undefined =
+      request.tlsCa === undefined
+        ? undefined
+        : Array.isArray(request.tlsCa)
+          ? [...(request.tlsCa as readonly (string | Buffer)[])]
+          : (request.tlsCa as string | Buffer);
+
     const req = https.request(
       {
         protocol: request.url.protocol,
@@ -264,6 +435,7 @@ export const defaultPinnedHttpsExecutor: VaultFetchHttpExecutor = (request) => {
         headers: sanitizedHeaders,
         servername: isIP(request.url.hostname) === 0 ? request.url.hostname : undefined,
         timeout: request.timeoutMs,
+        ...(tlsCa !== undefined ? { ca: tlsCa } : {}),
         ...(pinnedLookup !== undefined ? { lookup: pinnedLookup } : {}),
       },
       (res) => {
@@ -413,6 +585,15 @@ function normalizePolicyLayers(
     : [policy as VaultFetchPolicyConfig];
 }
 
+function hasExplicitMethodPolicy(layers: readonly VaultFetchPolicyConfig[]): boolean {
+  return layers.some(
+    (layer) =>
+      (layer.allowedMethods !== undefined && layer.allowedMethods.length > 0) ||
+      (layer.routes !== undefined &&
+        layer.routes.some((r) => r.methods !== undefined && r.methods.length > 0)),
+  );
+}
+
 function resolveTransportLimits(
   base: VaultFetchPolicyConfig | undefined,
   overrides: readonly VaultFetchPolicyConfig[],
@@ -430,7 +611,8 @@ function resolveTransportLimits(
 
   for (const layer of all) {
     if (layer.maxRedirects !== undefined) {
-      maxRedirects = maxRedirects === undefined ? layer.maxRedirects : Math.min(maxRedirects, layer.maxRedirects);
+      maxRedirects =
+        maxRedirects === undefined ? layer.maxRedirects : Math.min(maxRedirects, layer.maxRedirects);
     }
     if (layer.maxResponseBytes !== undefined) {
       maxResponseBytes =
@@ -443,7 +625,10 @@ function resolveTransportLimits(
     }
     if (layer.crossOriginRedirectPolicy === "refuse") {
       crossOriginRedirectPolicy = "refuse";
-    } else if (crossOriginRedirectPolicy === undefined && layer.crossOriginRedirectPolicy !== undefined) {
+    } else if (
+      crossOriginRedirectPolicy === undefined &&
+      layer.crossOriginRedirectPolicy !== undefined
+    ) {
       crossOriginRedirectPolicy = layer.crossOriginRedirectPolicy;
     }
   }
@@ -460,7 +645,7 @@ function lookupSecretField(
   secrets: Readonly<Record<string, string>>,
   fieldName: string,
 ): string | undefined {
-  if (fieldName in secrets) return secrets[fieldName];
+  if (Object.prototype.hasOwnProperty.call(secrets, fieldName)) return secrets[fieldName];
   const normalized = fieldName.toLowerCase().replace(/[^a-z0-9]+/g, "_");
   for (const [k, v] of Object.entries(secrets)) {
     if (k.toLowerCase() === fieldName.toLowerCase()) return v;
@@ -473,7 +658,16 @@ function pickPrimarySecret(params: ExecuteLocalVaultFetchParams): string | undef
   if (params.primarySecret !== undefined && params.primarySecret.length > 0) {
     return params.primarySecret;
   }
-  for (const key of ["value", "api_key", "apiKey", "token", "access_token", "credential", "secret", "password"]) {
+  for (const key of [
+    "value",
+    "api_key",
+    "apiKey",
+    "token",
+    "access_token",
+    "credential",
+    "secret",
+    "password",
+  ]) {
     const candidate = lookupSecretField(params.secrets, key);
     if (candidate !== undefined && candidate.length > 0) {
       return candidate;
@@ -486,29 +680,39 @@ function pickPrimarySecret(params: ExecuteLocalVaultFetchParams): string | undef
   return values.length === 1 ? values[0] : undefined;
 }
 
-function collectSecretsToScrub(
-  params: ExecuteLocalVaultFetchParams,
-  extra: readonly string[],
-): string[] {
-  const seen = new Set<string>();
-  const add = (value: string | undefined): void => {
-    if (typeof value === "string" && value.length >= 3) {
-      seen.add(value);
-      const encoded = encodeURIComponent(value);
-      if (encoded !== value && encoded.length >= 3) {
-        seen.add(encoded);
+function addSecretVariants(target: Set<string>, raw: string | undefined, minLen: number): void {
+  if (typeof raw !== "string" || raw.length < minLen) return;
+  target.add(raw);
+  const jsonEscaped = JSON.stringify(raw).slice(1, -1);
+  if (jsonEscaped.length >= minLen) target.add(jsonEscaped);
+  try {
+    const encoded = encodeURIComponent(raw);
+    if (encoded.length >= minLen) {
+      target.add(encoded);
+      if (encoded !== raw) {
+        target.add(encoded.toLowerCase());
       }
     }
-  };
-  add(params.primarySecret);
-  add(params.password);
+  } catch {
+    // Ignore malformed surrogate sequences.
+  }
+}
+
+function collectSecretsToScrub(
+  params: ExecuteLocalVaultFetchParams,
+  injectedSecrets: readonly string[],
+): string[] {
+  const seen = new Set<string>();
+  // Injected secrets of ANY length (>= 1 char, including short 1-3 char secrets) are ALWAYS scrubbed.
+  for (const v of injectedSecrets) {
+    addSecretVariants(seen, v, 1);
+  }
+  // Sibling credential fields >= 3 chars are also scrubbed defensively.
+  addSecretVariants(seen, params.primarySecret, 3);
+  addSecretVariants(seen, params.password, 3);
   for (const v of Object.values(params.secrets)) {
-    add(v);
+    addSecretVariants(seen, v, 3);
   }
-  for (const v of extra) {
-    add(v);
-  }
-  // Scrub longer secrets first so substrings don't break longer matches.
   return [...seen].sort((a, b) => b.length - a.length);
 }
 
@@ -521,6 +725,7 @@ export class LocalVaultFetchPolicy {
   private readonly httpExecutor: VaultFetchHttpExecutor;
   private readonly ceremonyGate?: CeremonyGate;
   private readonly defaultPolicy?: VaultFetchPolicyConfig;
+  private readonly tlsCa?: string | Buffer | readonly (string | Buffer)[];
   private readonly resolveDnsOnCloud: boolean;
 
   constructor(options: LocalVaultFetchPolicyOptions = {}) {
@@ -528,7 +733,61 @@ export class LocalVaultFetchPolicy {
     this.httpExecutor = options.httpExecutor ?? defaultPinnedHttpsExecutor;
     if (options.ceremonyGate !== undefined) this.ceremonyGate = options.ceremonyGate;
     if (options.defaultPolicy !== undefined) this.defaultPolicy = options.defaultPolicy;
+    if (options.tlsCa !== undefined) this.tlsCa = options.tlsCa;
     this.resolveDnsOnCloud = options.resolveDnsOnCloud ?? options.dnsLookup !== undefined;
+  }
+
+  /**
+   * Build the wire policy payload sent to Squire Cloud `/v1/vault/use` so the
+   * cloud proxy enforces the exact same route/method/redirect/IP rules at egress.
+   */
+  toWireCloudPolicy(
+    policy?: VaultFetchPolicyConfig | readonly VaultFetchPolicyConfig[],
+  ): WireCloudVaultFetchPolicy {
+    const layers = [
+      ...(this.defaultPolicy !== undefined ? [this.defaultPolicy] : []),
+      ...normalizePolicyLayers(policy),
+    ];
+    const limits = resolveTransportLimits(this.defaultPolicy, normalizePolicyLayers(policy));
+
+    // Intersect global allowedMethods across layers if multiple specify them.
+    let intersectedMethods: Set<string> | undefined;
+    for (const layer of layers) {
+      if (layer.allowedMethods !== undefined && layer.allowedMethods.length > 0) {
+        const next = new Set(layer.allowedMethods.map((m) => m.trim().toUpperCase()));
+        intersectedMethods =
+          intersectedMethods === undefined
+            ? next
+            : new Set([...intersectedMethods].filter((m) => next.has(m)));
+      }
+    }
+
+    const routes: Array<{
+      host: string;
+      path_prefixes?: readonly string[];
+      methods?: readonly string[];
+    }> = [];
+    for (const layer of layers) {
+      for (const r of layer.routes ?? []) {
+        routes.push({
+          host: r.host,
+          ...(r.pathPrefixes !== undefined ? { path_prefixes: r.pathPrefixes } : {}),
+          ...(r.methods !== undefined ? { methods: r.methods } : {}),
+        });
+      }
+    }
+
+    return {
+      ...(routes.length > 0 ? { routes } : {}),
+      ...(intersectedMethods !== undefined
+        ? { allowed_methods: [...intersectedMethods] }
+        : !hasExplicitMethodPolicy(layers)
+          ? { allowed_methods: [...DEFAULT_VAULT_FETCH_ALLOWED_METHODS] }
+          : {}),
+      max_redirects: limits.maxRedirects,
+      cross_origin_redirect_policy: limits.crossOriginRedirectPolicy,
+      strict_address_blocking: true,
+    };
   }
 
   /**
@@ -549,10 +808,25 @@ export class LocalVaultFetchPolicy {
       );
     }
 
+    const extraLayers = normalizePolicyLayers(policy);
+    const allLayers = [
+      ...(this.defaultPolicy !== undefined ? [this.defaultPolicy] : []),
+      ...extraLayers,
+    ];
+
+    // Default strict method allowlist when neither broker default nor credential policy
+    // explicitly specifies an allowed method set.
+    if (!hasExplicitMethodPolicy(allLayers) && !DEFAULT_ALLOWED_METHOD_SET.has(method)) {
+      throw new BrokerRefusal(
+        "method_not_allowed",
+        `HTTP method ${method} is not allowed by default vault.fetch policy`,
+      );
+    }
+
     // Enforce BOTH broker-wide defaultPolicy AND every per-credential policy layer monotonically:
     // a credential rule can narrow permissions but can never weaken broker policy.
     enforceSinglePolicyLayer(parsedUrl, method, this.defaultPolicy);
-    for (const layer of normalizePolicyLayers(policy)) {
+    for (const layer of extraLayers) {
       enforceSinglePolicyLayer(parsedUrl, method, layer);
     }
 
@@ -625,12 +899,122 @@ export class LocalVaultFetchPolicy {
   }
 
   /**
+   * Execute a Squire Cloud proxied `vault.fetch()` through the shared policy &
+   * redirect loop while also passing the strict policy down to cloud egress.
+   */
+  async executeCloudFetch(params: ExecuteCloudVaultFetchParams): Promise<VaultFetchResult> {
+    const policyLayers = normalizePolicyLayers(params.policy);
+    const { maxRedirects, crossOriginRedirectPolicy } = resolveTransportLimits(
+      this.defaultPolicy,
+      policyLayers,
+    );
+    const wirePolicy = this.toWireCloudPolicy(policyLayers);
+
+    const currentHeaders: Record<string, string> = { ...(params.headers ?? {}) };
+    let currentBody = params.body;
+    let bodyHasSecret = hasSecretPlaceholder(currentBody);
+    let currentUrl = params.url;
+    let currentMethod = (params.method ?? "GET").trim().toUpperCase();
+    let initialOrigin: string | null = null;
+
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const validated = await this.validateRequest(
+        { url: currentUrl, method: currentMethod },
+        policyLayers,
+        { mode: "cloud" },
+      );
+      if (initialOrigin === null) {
+        initialOrigin = validated.url.origin;
+      }
+
+      const response = await params.dispatchCloudHop({
+        method: validated.method,
+        url: validated.url.toString(),
+        ...(Object.keys(currentHeaders).length > 0 ? { headers: { ...currentHeaders } } : {}),
+        ...(currentBody !== undefined ? { body: currentBody } : {}),
+        wirePolicy,
+      });
+
+      const locationHeader = response.headers?.["location"];
+      if (
+        REDIRECT_STATUSES.has(response.status) &&
+        typeof locationHeader === "string" &&
+        locationHeader.length > 0
+      ) {
+        if (hop >= maxRedirects) {
+          throw new BrokerRefusal(
+            "too_many_redirects",
+            `vault.fetch exceeded maximum redirect hops (${maxRedirects})`,
+          );
+        }
+        let nextUrl: URL;
+        try {
+          nextUrl = new URL(locationHeader, validated.url);
+        } catch {
+          throw new BrokerRefusal("invalid_url", "vault.fetch received an invalid redirect Location header");
+        }
+        const isSameOrigin =
+          nextUrl.origin === validated.url.origin && nextUrl.origin === initialOrigin;
+        if (!isSameOrigin) {
+          if (crossOriginRedirectPolicy === "refuse") {
+            throw new BrokerRefusal(
+              "redirect_not_allowed",
+              `vault.fetch refused cross-origin redirect from ${validated.url.origin} to ${nextUrl.origin}`,
+            );
+          }
+          if (bodyHasSecret) {
+            throw new BrokerRefusal(
+              "redirect_not_allowed",
+              "vault.fetch refused cross-origin redirect for a request whose body contains an injected secret",
+            );
+          }
+          for (const headerName of Object.keys(currentHeaders)) {
+            const lower = headerName.toLowerCase();
+            if (
+              SENSITIVE_AUTH_HEADERS.has(lower) ||
+              hasSecretPlaceholder(currentHeaders[headerName])
+            ) {
+              delete currentHeaders[headerName];
+            }
+          }
+        }
+
+        if (
+          response.status === 303 ||
+          ((response.status === 301 || response.status === 302) && validated.method === "POST")
+        ) {
+          currentMethod = "GET";
+          currentBody = undefined;
+          bodyHasSecret = false;
+          for (const headerName of Object.keys(currentHeaders)) {
+            const lower = headerName.toLowerCase();
+            if (lower === "content-length" || lower === "content-type") {
+              delete currentHeaders[headerName];
+            }
+          }
+        }
+
+        currentUrl = nextUrl.toString();
+        continue;
+      }
+
+      return this.scrubOutput(response);
+    }
+
+    throw new BrokerRefusal(
+      "too_many_redirects",
+      `vault.fetch exceeded maximum redirect hops (${maxRedirects})`,
+    );
+  }
+
+  /**
    * Execute a broker-local authenticated HTTPS request for a 3rd-party vault:
-   * - Registers all secret markers in `CeremonyGate` immediately
+   * - Registers secret markers in `CeremonyGate` immediately
    * - Validates URL, DNS resolved IPs, host, route, and method before connecting
    * - Injects secrets ONLY inside broker egress headers/body
-   * - Revalidates every redirect hop and never forwards injected headers cross-origin
-   * - Scrubs response body, headers, and errors so zero plaintext secrets escape
+   * - Revalidates every redirect hop and never forwards secret-bearing headers,
+   *   body, or URL values cross-origin
+   * - Scrubs response body, headers (names + values), and errors including short secrets
    */
   async executeFetch(params: ExecuteLocalVaultFetchParams): Promise<VaultFetchResult> {
     const primarySecret = pickPrimarySecret(params);
@@ -639,21 +1023,30 @@ export class LocalVaultFetchPolicy {
         ? Buffer.from(`${params.username}:${params.password}`, "utf8").toString("base64")
         : undefined;
 
-    const secretsToScrub = collectSecretsToScrub(
+    const injectedSecretValues: string[] = [];
+    const recordInjectedSecret = (val: string | undefined): void => {
+      if (typeof val === "string" && val.length > 0) {
+        injectedSecretValues.push(val);
+        this.ceremonyGate?.registerSecretMarker(val);
+      }
+    };
+
+    // Pre-register known >=3-char secrets before anything runs.
+    for (const secret of collectSecretsToScrub(
       params,
       basicValue !== undefined ? [basicValue] : [],
-    );
-    for (const secret of secretsToScrub) {
+    )) {
       this.ceremonyGate?.registerSecretMarker(secret);
     }
 
     const scrubError = (err: unknown): never => {
+      const allSecrets = collectSecretsToScrub(params, injectedSecretValues);
       if (err instanceof BrokerRefusal) {
-        throw new BrokerRefusal(err.code, this.scrubOutput(err.message, secretsToScrub));
+        throw new BrokerRefusal(err.code, this.scrubOutput(err.message, allSecrets));
       }
       const message = this.scrubOutput(
         err instanceof Error ? err.message : String(err),
-        secretsToScrub,
+        allSecrets,
       );
       throw new BrokerRefusal("vault_fetch_failed", message);
     };
@@ -665,6 +1058,7 @@ export class LocalVaultFetchPolicy {
 
       const interpolate = (raw: string): { value: string; injected: boolean } => {
         let injected = false;
+        SECRET_PLACEHOLDER_PATTERN.lastIndex = 0;
         const value = raw.replace(
           SECRET_PLACEHOLDER_PATTERN,
           (_match, kindRaw: string, fieldName?: string) => {
@@ -677,6 +1071,8 @@ export class LocalVaultFetchPolicy {
                   "Credential does not provide username and password for ${SECRET_BASIC}",
                 );
               }
+              recordInjectedSecret(params.password);
+              recordInjectedSecret(basicValue);
               return basicValue;
             }
             const resolved =
@@ -691,6 +1087,7 @@ export class LocalVaultFetchPolicy {
                   : "Credential does not contain a primary secret value",
               );
             }
+            recordInjectedSecret(resolved);
             if (kind === "SECRET_JSON") {
               return JSON.stringify(resolved).slice(1, -1);
             }
@@ -716,11 +1113,13 @@ export class LocalVaultFetchPolicy {
       }
 
       let currentBody: string | undefined;
+      let bodyHasInjectedSecret = false;
       if (params.body !== undefined) {
         const out = interpolate(params.body);
         currentBody = out.value;
         if (out.injected) {
           anySecretInjected = true;
+          bodyHasInjectedSecret = true;
         }
       }
 
@@ -728,17 +1127,27 @@ export class LocalVaultFetchPolicy {
         (k) => k.toLowerCase() === "authorization",
       );
       if (!anySecretInjected && params.autoInjectAuth !== false && !hasAuthHeader) {
-        if (primarySecret !== undefined && primarySecret.length > 0 && params.password !== primarySecret) {
+        if (
+          primarySecret !== undefined &&
+          primarySecret.length > 0 &&
+          params.password !== primarySecret
+        ) {
+          recordInjectedSecret(primarySecret);
           currentHeaders["Authorization"] = `Bearer ${primarySecret}`;
           injectedHeaderNames.add("authorization");
         } else if (basicValue !== undefined) {
+          recordInjectedSecret(params.password);
+          recordInjectedSecret(basicValue);
           currentHeaders["Authorization"] = `Basic ${basicValue}`;
           injectedHeaderNames.add("authorization");
         } else if (primarySecret !== undefined && primarySecret.length > 0) {
+          recordInjectedSecret(primarySecret);
           currentHeaders["Authorization"] = `Bearer ${primarySecret}`;
           injectedHeaderNames.add("authorization");
         }
       }
+
+      const secretsToScrub = collectSecretsToScrub(params, injectedSecretValues);
 
       let currentUrl = params.url;
       let currentMethod = (params.method ?? "GET").trim().toUpperCase();
@@ -764,11 +1173,16 @@ export class LocalVaultFetchPolicy {
             : {}),
           timeoutMs,
           maxResponseBytes,
+          ...(this.tlsCa !== undefined ? { tlsCa: this.tlsCa } : {}),
           ...(params.signal !== undefined ? { signal: params.signal } : {}),
         });
 
         const locationHeader = response.headers["location"];
-        if (REDIRECT_STATUSES.has(response.status) && typeof locationHeader === "string" && locationHeader.length > 0) {
+        if (
+          REDIRECT_STATUSES.has(response.status) &&
+          typeof locationHeader === "string" &&
+          locationHeader.length > 0
+        ) {
           if (hop >= maxRedirects) {
             throw new BrokerRefusal(
               "too_many_redirects",
@@ -780,7 +1194,10 @@ export class LocalVaultFetchPolicy {
           try {
             nextUrl = new URL(locationHeader, validated.url);
           } catch {
-            throw new BrokerRefusal("invalid_url", "vault.fetch received an invalid redirect Location header");
+            throw new BrokerRefusal(
+              "invalid_url",
+              "vault.fetch received an invalid redirect Location header",
+            );
           }
 
           const isSameOrigin =
@@ -791,6 +1208,21 @@ export class LocalVaultFetchPolicy {
                 "redirect_not_allowed",
                 `vault.fetch refused cross-origin redirect from ${validated.url.origin} to ${nextUrl.origin}`,
               );
+            }
+            if (bodyHasInjectedSecret) {
+              throw new BrokerRefusal(
+                "redirect_not_allowed",
+                "vault.fetch refused cross-origin redirect for a request whose body contains an injected secret",
+              );
+            }
+            const nextUrlString = nextUrl.toString();
+            for (const secret of secretsToScrub) {
+              if (secret.length > 0 && nextUrlString.includes(secret)) {
+                throw new BrokerRefusal(
+                  "redirect_not_allowed",
+                  "vault.fetch refused cross-origin redirect whose target URL contains secret material",
+                );
+              }
             }
             // Strip every injected/sensitive header before cross-origin hop.
             for (const headerName of Object.keys(currentHeaders)) {
@@ -808,6 +1240,7 @@ export class LocalVaultFetchPolicy {
           ) {
             currentMethod = "GET";
             currentBody = undefined;
+            bodyHasInjectedSecret = false;
             for (const headerName of Object.keys(currentHeaders)) {
               const lower = headerName.toLowerCase();
               if (lower === "content-length" || lower === "content-type") {
@@ -820,12 +1253,25 @@ export class LocalVaultFetchPolicy {
           continue;
         }
 
-        const scrubbedHeaders = this.scrubOutput(response.headers, secretsToScrub);
-        const scrubbedBody = this.scrubOutput(response.body, secretsToScrub);
+        const headerScrubbed = scrubResponseHeaders(response.headers, secretsToScrub);
+        const bodyScrubbed = scrubResponseBody(
+          response.body,
+          secretsToScrub,
+          response.headers["content-type"],
+        );
+        const finalHeaders =
+          this.ceremonyGate !== undefined
+            ? this.ceremonyGate.scrubValue(headerScrubbed)
+            : headerScrubbed;
+        const finalBody =
+          this.ceremonyGate !== undefined
+            ? this.ceremonyGate.scrubValue(bodyScrubbed)
+            : bodyScrubbed;
+
         return {
           status: response.status,
-          headers: scrubbedHeaders,
-          body: scrubbedBody,
+          headers: finalHeaders,
+          body: finalBody,
           ...(response.truncated ? { truncated: true } : {}),
         };
       }

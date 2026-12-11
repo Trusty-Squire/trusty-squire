@@ -82,11 +82,31 @@ export type ProxyErrorCode =
   | "invalid_url"
   | "blocked_address"
   | "dns_failed"
+  | "host_not_allowed"
+  | "route_not_allowed"
+  | "method_not_allowed"
+  | "redirect_not_allowed"
+  | "too_many_redirects"
   | "response_too_large"
   | "request_too_large"
   | "unsupported_response_type"
   | "upstream_error"
   | "timeout";
+
+export interface ProxyRouteRule {
+  readonly host: string;
+  readonly pathPrefixes?: readonly string[];
+  readonly methods?: readonly string[];
+}
+
+export interface ProxyDestinationPolicy {
+  readonly allowedHosts?: readonly string[];
+  readonly routes?: readonly ProxyRouteRule[];
+  readonly allowedMethods?: readonly string[];
+  readonly maxRedirects?: number;
+  readonly crossOriginRedirectPolicy?: "refuse" | "strip_auth";
+  readonly strictAddressBlocking?: boolean;
+}
 
 export class ProxyError extends Error {
   constructor(
@@ -445,6 +465,89 @@ export function substituteSecret(
 
 // ── Pure: SSRF address blocking ────────────────────────────────
 
+const DEFAULT_STRICT_ALLOWED_METHODS: ReadonlySet<string> = new Set([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+]);
+const UNCONDITIONALLY_BLOCKED_METHODS: ReadonlySet<string> = new Set(["TRACE", "CONNECT"]);
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+const SENSITIVE_REDIRECT_HEADERS: ReadonlySet<string> = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-api-key",
+]);
+const TWO_LABEL_PUBLIC_SUFFIXES: ReadonlySet<string> = new Set([
+  "co.uk",
+  "org.uk",
+  "gov.uk",
+  "ac.uk",
+  "com.au",
+  "net.au",
+  "org.au",
+  "co.jp",
+  "co.nz",
+  "co.in",
+  "com.br",
+  "co.za",
+  "com.cn",
+  "github.io",
+  "web.app",
+  "firebaseapp.com",
+  "pages.dev",
+  "workers.dev",
+  "vercel.app",
+  "netlify.app",
+  "herokuapp.com",
+]);
+
+function proxyHostAllowed(targetHost: string, allowedHosts: readonly string[]): boolean {
+  const normalizedTarget = targetHost.toLowerCase().replace(/\.$/, "");
+  return allowedHosts.some((rawEntry) => {
+    const entry = rawEntry.trim().toLowerCase().replace(/\.$/, "");
+    if (entry.length === 0) return false;
+    if (entry === normalizedTarget) return true;
+    if (entry.startsWith("*.")) {
+      const suffix = entry.slice(2);
+      const labels = suffix.split(".");
+      return (
+        labels.length >= 2 &&
+        labels.every((l) => l.length > 0) &&
+        !TWO_LABEL_PUBLIC_SUFFIXES.has(suffix) &&
+        (normalizedTarget === suffix || normalizedTarget.endsWith(`.${suffix}`))
+      );
+    }
+    return false;
+  });
+}
+
+function matchesProxyRoutePrefix(pathname: string, rawPrefix: string): boolean {
+  const prefix = rawPrefix.trim();
+  if (prefix.length === 0 || !prefix.startsWith("/")) return false;
+  if (prefix === "/") return true;
+  if (prefix.endsWith("/")) {
+    return pathname.startsWith(prefix) || pathname === prefix.slice(0, -1);
+  }
+  return pathname === prefix || pathname.startsWith(`${prefix}/`);
+}
+
+function isBlockedHostname(hostname: string): boolean {
+  const host = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+  return (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host.endsWith(".local") ||
+    host.endsWith(".internal") ||
+    host === "metadata" ||
+    host === "metadata.google.internal"
+  );
+}
+
 function ipv4ToParts(ip: string): number[] | null {
   const parts = ip.split(".");
   if (parts.length !== 4) return null;
@@ -453,34 +556,71 @@ function ipv4ToParts(ip: string): number[] | null {
   return nums;
 }
 
-function isBlockedIpv4(ip: string): boolean {
+function isBlockedIpv4(ip: string, strict = false): boolean {
   const p = ipv4ToParts(ip);
   if (p === null) return true;
-  const [a, b] = p as [number, number, number, number];
-  if (a === 0) return true;
-  if (a === 127) return true;
-  if (a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
+  const [a, b, c] = p as [number, number, number, number];
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+  if (a >= 224) return true; // multicast & reserved
+  if (strict) {
+    if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
+    if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
+    if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
+  }
   return false;
 }
 
-export function isBlockedAddress(addr: string): boolean {
-  const kind = isIP(addr);
-  if (kind === 4) return isBlockedIpv4(addr);
+function parseMappedIpv4(hexOrDotted: string): string | null {
+  if (isIP(hexOrDotted) === 4) return hexOrDotted;
+  const groups = hexOrDotted.split(":");
+  if (groups.length === 2) {
+    const hi = parseInt(groups[0]!, 16);
+    const lo = parseInt(groups[1]!, 16);
+    if (
+      Number.isInteger(hi) &&
+      Number.isInteger(lo) &&
+      hi >= 0 &&
+      hi <= 0xffff &&
+      lo >= 0 &&
+      lo <= 0xffff
+    ) {
+      return `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    }
+  }
+  return null;
+}
+
+export function isBlockedAddress(addr: string, opts: { strict?: boolean } = {}): boolean {
+  const normalized = addr.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
+  const kind = isIP(normalized);
+  if (kind === 4) return isBlockedIpv4(normalized, opts.strict === true);
   if (kind !== 6) return true;
-  const ip = addr.toLowerCase();
-  if (ip === "::1" || ip === "::") return true;
-  if (ip.startsWith("::ffff:")) {
-    const tail = ip.slice("::ffff:".length);
-    if (isIP(tail) === 4) return isBlockedIpv4(tail);
+  if (
+    normalized === "::1" ||
+    normalized === "::" ||
+    normalized === "0:0:0:0:0:0:0:0" ||
+    normalized === "0:0:0:0:0:0:0:1"
+  ) {
     return true;
   }
-  if (ip.startsWith("64:ff9b:")) return true;
-  if (/^f[cd][0-9a-f]{0,2}:/.test(ip)) return true;
-  if (/^fe[89ab][0-9a-f]?:/.test(ip)) return true;
+  if (normalized.startsWith("::ffff:")) {
+    const mapped = parseMappedIpv4(normalized.slice("::ffff:".length));
+    return mapped === null ? true : isBlockedIpv4(mapped, opts.strict === true);
+  }
+  if (normalized.startsWith("64:ff9b:")) return true;
+  const firstGroup = parseInt(normalized.split(":")[0] || "0", 16);
+  if (!Number.isInteger(firstGroup)) return true;
+  if ((firstGroup & 0xfe00) === 0xfc00) return true; // fc00::/7 ULA
+  if ((firstGroup & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((firstGroup & 0xff00) === 0xff00) return true; // ff00::/8 multicast
   return false;
 }
 
@@ -510,6 +650,7 @@ export interface DispatchResult {
 
 export interface HttpProxyExecutorOptions {
   lookup?: (hostname: string) => Promise<{ address: string; family: number }>;
+  lookupAll?: (hostname: string) => Promise<readonly { address: string; family: number }[]>;
   dispatch?: (input: DispatchInput) => Promise<DispatchResult>;
   blockPrivate?: boolean;
   allowInsecureHttp?: boolean;
@@ -519,7 +660,9 @@ export interface HttpProxyExecutorOptions {
 }
 
 export class HttpProxyExecutor {
-  private readonly lookup: (hostname: string) => Promise<{ address: string; family: number }>;
+  private readonly lookupAll: (
+    hostname: string,
+  ) => Promise<readonly { address: string; family: number }[]>;
   private readonly dispatch: (input: DispatchInput) => Promise<DispatchResult>;
   private readonly blockPrivate: boolean;
   private readonly allowInsecureHttp: boolean;
@@ -528,7 +671,11 @@ export class HttpProxyExecutor {
   private readonly bodyTimeoutMs: number;
 
   constructor(opts: HttpProxyExecutorOptions = {}) {
-    this.lookup = opts.lookup ?? defaultLookup;
+    this.lookupAll =
+      opts.lookupAll ??
+      (opts.lookup !== undefined
+        ? async (hostname) => [await opts.lookup!(hostname)]
+        : defaultLookupAll);
     this.dispatch = opts.dispatch ?? defaultDispatch;
     this.blockPrivate = opts.blockPrivate ?? true;
     this.allowInsecureHttp = opts.allowInsecureHttp ?? false;
@@ -549,38 +696,166 @@ export class HttpProxyExecutor {
     // Opt-in for the new `vault.fetch` / `mcp fetch` path so existing
     // `use_credential` callers keep their exact upstream response behavior.
     redactEchoes?: boolean;
+    /** Optional unified destination/redirect policy enforced directly at cloud egress. */
+    policy?: ProxyDestinationPolicy;
   }): Promise<ProxyResult> {
-    const dispatchInput = await this.buildDispatchInput(input);
-    const dispatched = await this.dispatch(dispatchInput);
-    const canHaveBody = responseCanHaveBody(dispatchInput.method, dispatched);
-    try {
-      // A declared length over the cap is knowable before a byte is read; the
-      // meters below catch the undeclared and the compressed cases.
-      const declared = Number(headerValue(dispatched.headers, "content-length") ?? "0");
-      if (Number.isFinite(declared) && declared > this.maxResponseBytes) {
-        throw new ProxyError("response_too_large", "upstream Content-Length exceeds cap");
+    const policy = input.policy;
+    const maxRedirects = policy !== undefined ? Math.max(0, policy.maxRedirects ?? 5) : 0;
+    const crossOriginRedirectPolicy = policy?.crossOriginRedirectPolicy ?? "refuse";
+
+    let currentHttp: ProxyHttpRequest = {
+      method: input.http.method,
+      url: input.http.url,
+      ...(input.http.headers !== undefined ? { headers: { ...input.http.headers } } : {}),
+      ...(input.http.body !== undefined ? { body: input.http.body } : {}),
+      ...(input.http.query !== undefined ? { query: { ...input.http.query } } : {}),
+    };
+    const initialOrigin = (() => {
+      try {
+        return new URL(currentHttp.url).origin;
+      } catch {
+        return null;
       }
-      const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
-      const piped = pipeResponseBody(dispatched.bodyStream, headers, this.maxResponseBytes);
-      const body = await readBodyStream(piped.body);
-      if (input.redactEchoes !== true) {
-        return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
-      }
-      const needles = collectProxyRedactionNeedles(input.http, input.fields, {
-        ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
+    })();
+
+    const allRedactionNeedles = new Set<string>(
+      input.redactEchoes === true
+        ? collectProxyRedactionNeedles(input.http, input.fields, {
+            ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
+          })
+        : [],
+    );
+
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const dispatchInput = await this.buildDispatchInput({
+        ...input,
+        http: currentHttp,
       });
-      const safeHeaders = redactProxyHeaders(headers, needles);
-      const safeBody = redactProxyBody(body, needles, headers["content-type"]);
-      return {
-        status: dispatched.status,
-        headers: safeHeaders,
-        body: safeBody,
-        truncated: dispatched.truncated,
-      };
-    } catch (err) {
-      dispatched.bodyStream.destroy();
-      throw err;
+      const dispatched = await this.dispatch(dispatchInput);
+      const canHaveBody = responseCanHaveBody(dispatchInput.method, dispatched);
+      try {
+        const locationHeader = headerValue(dispatched.headers, "location");
+        if (
+          policy !== undefined &&
+          REDIRECT_STATUSES.has(dispatched.status) &&
+          typeof locationHeader === "string" &&
+          locationHeader.length > 0
+        ) {
+          dispatched.bodyStream.destroy();
+          if (hop >= maxRedirects) {
+            throw new ProxyError(
+              "too_many_redirects",
+              `vault.fetch exceeded maximum redirect hops (${maxRedirects})`,
+            );
+          }
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(locationHeader, dispatchInput.url);
+          } catch {
+            throw new ProxyError("invalid_url", "redirect location header is not parseable");
+          }
+          const isSameOrigin =
+            nextUrl.origin === dispatchInput.url.origin &&
+            (initialOrigin === null || nextUrl.origin === initialOrigin);
+
+          if (!isSameOrigin) {
+            if (crossOriginRedirectPolicy === "refuse") {
+              throw new ProxyError(
+                "redirect_not_allowed",
+                `refused cross-origin redirect from ${dispatchInput.url.origin} to ${nextUrl.origin}`,
+              );
+            }
+            const bodyHasSecret =
+              input.bodyVerbatim !== true &&
+              currentHttp.body !== undefined &&
+              hasToken(currentHttp.body);
+            const queryHasSecret = Object.values(currentHttp.query ?? {}).some((v) => hasToken(v));
+            if (bodyHasSecret || queryHasSecret) {
+              throw new ProxyError(
+                "redirect_not_allowed",
+                "refused cross-origin redirect for a request carrying injected secrets in body or query",
+              );
+            }
+            const nextUrlStr = nextUrl.toString();
+            for (const needle of allRedactionNeedles) {
+              if (needle.length > 0 && nextUrlStr.includes(needle)) {
+                throw new ProxyError(
+                  "redirect_not_allowed",
+                  "refused cross-origin redirect whose target URL contains secret material",
+                );
+              }
+            }
+            if (currentHttp.headers !== undefined) {
+              const stripped: Record<string, string> = {};
+              for (const [k, v] of Object.entries(currentHttp.headers)) {
+                if (SENSITIVE_REDIRECT_HEADERS.has(k.toLowerCase()) || hasToken(v)) continue;
+                stripped[k] = v;
+              }
+              currentHttp = { ...currentHttp, headers: stripped };
+            }
+          }
+
+          let nextMethod = dispatchInput.method;
+          let nextBody = currentHttp.body;
+          let nextHeaders = currentHttp.headers !== undefined ? { ...currentHttp.headers } : undefined;
+          if (
+            dispatched.status === 303 ||
+            ((dispatched.status === 301 || dispatched.status === 302) &&
+              dispatchInput.method === "POST")
+          ) {
+            nextMethod = "GET";
+            nextBody = undefined;
+            if (nextHeaders !== undefined) {
+              for (const k of Object.keys(nextHeaders)) {
+                const lower = k.toLowerCase();
+                if (lower === "content-length" || lower === "content-type") {
+                  delete nextHeaders[k];
+                }
+              }
+            }
+          }
+
+          currentHttp = {
+            method: nextMethod,
+            url: nextUrl.toString(),
+            ...(nextHeaders !== undefined ? { headers: nextHeaders } : {}),
+            ...(nextBody !== undefined ? { body: nextBody } : {}),
+            ...(isSameOrigin && currentHttp.query !== undefined ? { query: currentHttp.query } : {}),
+          };
+          continue;
+        }
+
+        // A declared length over the cap is knowable before a byte is read; the
+        // meters below catch the undeclared and the compressed cases.
+        const declared = Number(headerValue(dispatched.headers, "content-length") ?? "0");
+        if (Number.isFinite(declared) && declared > this.maxResponseBytes) {
+          throw new ProxyError("response_too_large", "upstream Content-Length exceeds cap");
+        }
+        const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
+        const piped = pipeResponseBody(dispatched.bodyStream, headers, this.maxResponseBytes);
+        const body = await readBodyStream(piped.body);
+        if (input.redactEchoes !== true) {
+          return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
+        }
+        const needles = [...allRedactionNeedles].sort((a, b) => b.length - a.length);
+        const safeHeaders = redactProxyHeaders(headers, needles);
+        const safeBody = redactProxyBody(body, needles, headers["content-type"]);
+        return {
+          status: dispatched.status,
+          headers: safeHeaders,
+          body: safeBody,
+          truncated: dispatched.truncated,
+        };
+      } catch (err) {
+        dispatched.bodyStream.destroy();
+        throw err;
+      }
     }
+
+    throw new ProxyError(
+      "too_many_redirects",
+      `vault.fetch exceeded maximum redirect hops (${maxRedirects})`,
+    );
   }
 
   // Resolves as soon as upstream headers arrive so a caller can start
@@ -624,10 +899,16 @@ export class HttpProxyExecutor {
     bodyVerbatim?: boolean;
     bodyStream?: Readable;
     maxRequestBytes?: number;
+    policy?: ProxyDestinationPolicy;
   }): Promise<DispatchInput> {
     const resolved = substituteSecret(input.http, input.fields, {
       ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
     });
+
+    const method = resolved.method.trim().toUpperCase();
+    if (UNCONDITIONALLY_BLOCKED_METHODS.has(method)) {
+      throw new ProxyError("method_not_allowed", `HTTP method ${method} is not permitted`);
+    }
 
     let url: URL;
     try {
@@ -637,6 +918,58 @@ export class HttpProxyExecutor {
     }
     if (url.protocol !== "https:" && !(this.allowInsecureHttp && url.protocol === "http:")) {
       throw new ProxyError("not_https", "only https:// targets are permitted");
+    }
+    if (url.username.length > 0 || url.password.length > 0) {
+      throw new ProxyError("invalid_url", "url must not contain embedded credentials");
+    }
+    if (this.blockPrivate && isBlockedHostname(url.hostname)) {
+      throw new ProxyError("blocked_address", `target host ${url.hostname} is in a blocked range`);
+    }
+
+    const policy = input.policy;
+    if (policy !== undefined) {
+      const hasExplicitMethods =
+        (policy.allowedMethods !== undefined && policy.allowedMethods.length > 0) ||
+        (policy.routes !== undefined &&
+          policy.routes.some((r) => r.methods !== undefined && r.methods.length > 0));
+      if (policy.allowedMethods !== undefined && policy.allowedMethods.length > 0) {
+        const allowed = new Set(policy.allowedMethods.map((m) => m.trim().toUpperCase()));
+        if (!allowed.has(method)) {
+          throw new ProxyError("method_not_allowed", `HTTP method ${method} is not allowed by policy`);
+        }
+      } else if (!hasExplicitMethods && !DEFAULT_STRICT_ALLOWED_METHODS.has(method)) {
+        throw new ProxyError("method_not_allowed", `HTTP method ${method} is not allowed by default policy`);
+      }
+
+      if (policy.allowedHosts !== undefined) {
+        if (policy.allowedHosts.length === 0 || !proxyHostAllowed(url.hostname, policy.allowedHosts)) {
+          throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not allowed`);
+        }
+      }
+      if (policy.routes !== undefined && policy.routes.length > 0) {
+        const hostMatches = policy.routes.filter((r) => proxyHostAllowed(url.hostname, [r.host]));
+        if (hostMatches.length === 0) {
+          throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not permitted by route allowlist`);
+        }
+        const pathMatches = hostMatches.filter(
+          (r) =>
+            r.pathPrefixes === undefined ||
+            r.pathPrefixes.length === 0 ||
+            r.pathPrefixes.some((p) => matchesProxyRoutePrefix(url.pathname, p)),
+        );
+        if (pathMatches.length === 0) {
+          throw new ProxyError("route_not_allowed", `target path ${url.pathname} is not permitted by route allowlist`);
+        }
+        const methodMatches = pathMatches.filter(
+          (r) =>
+            r.methods === undefined ||
+            r.methods.length === 0 ||
+            r.methods.some((m) => m.trim().toUpperCase() === method),
+        );
+        if (methodMatches.length === 0) {
+          throw new ProxyError("method_not_allowed", `HTTP method ${method} is not permitted for ${url.pathname}`);
+        }
+      }
     }
 
     // Inject the substituted query params AFTER the URL is parsed (and after
@@ -649,13 +982,16 @@ export class HttpProxyExecutor {
       }
     }
 
-    const { address, family } = await this.resolveAndPin(url.hostname);
+    const { address, family } = await this.resolveAndPin(
+      url.hostname,
+      policy?.strictAddressBlocking === true,
+    );
 
     const hasUserAgent = Object.keys(resolved.headers ?? {}).some(
       (k) => k.toLowerCase() === "user-agent",
     );
     return {
-      method: resolved.method,
+      method,
       url,
       headers: {
         ...(hasUserAgent ? {} : { "User-Agent": DEFAULT_USER_AGENT }),
@@ -672,23 +1008,32 @@ export class HttpProxyExecutor {
     };
   }
 
-  private async resolveAndPin(hostname: string): Promise<{ address: string; family: number }> {
-    if (isIP(hostname) !== 0) {
-      if (this.blockPrivate && isBlockedAddress(hostname)) {
-        throw new ProxyError("blocked_address", `target ${hostname} is in a blocked range`);
+  private async resolveAndPin(
+    hostname: string,
+    strict = false,
+  ): Promise<{ address: string; family: number }> {
+    const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (isIP(bare) !== 0) {
+      if (this.blockPrivate && isBlockedAddress(bare, { strict })) {
+        throw new ProxyError("blocked_address", `target ${bare} is in a blocked range`);
       }
-      return { address: hostname, family: isIP(hostname) };
+      return { address: bare, family: isIP(bare) };
     }
-    let resolved: { address: string; family: number };
+    let resolved: readonly { address: string; family: number }[];
     try {
-      resolved = await this.lookup(hostname);
+      resolved = await this.lookupAll(bare);
     } catch {
-      throw new ProxyError("dns_failed", `could not resolve ${hostname}`);
+      throw new ProxyError("dns_failed", `could not resolve ${bare}`);
     }
-    if (this.blockPrivate && isBlockedAddress(resolved.address)) {
-      throw new ProxyError("blocked_address", `${hostname} resolves to a blocked address`);
+    if (resolved.length === 0) {
+      throw new ProxyError("dns_failed", `could not resolve ${bare}`);
     }
-    return resolved;
+    for (const entry of resolved) {
+      if (this.blockPrivate && isBlockedAddress(entry.address, { strict })) {
+        throw new ProxyError("blocked_address", `${bare} resolves to a blocked address`);
+      }
+    }
+    return resolved[0]!;
   }
 
   private sanitiseHeaders(
@@ -735,11 +1080,13 @@ export class HttpProxyExecutor {
   }
 }
 
-function defaultLookup(hostname: string): Promise<{ address: string; family: number }> {
+function defaultLookupAll(
+  hostname: string,
+): Promise<readonly { address: string; family: number }[]> {
   return new Promise((resolve, reject) => {
-    dnsLookup(hostname, (err, address, family) => {
+    dnsLookup(hostname, { all: true, verbatim: true }, (err, addresses) => {
       if (err !== null) reject(err);
-      else resolve({ address, family });
+      else resolve(addresses.map((entry) => ({ address: entry.address, family: entry.family })));
     });
   });
 }
@@ -845,6 +1192,13 @@ function responseCanHaveBody(
   if (method.toUpperCase() === "HEAD") return false;
   const { status } = dispatched;
   if (status === 204 || status === 304) return false;
+  if (
+    REDIRECT_STATUSES.has(status) &&
+    headerValue(dispatched.headers, "location") !== undefined &&
+    headerValue(dispatched.headers, "content-type") === undefined
+  ) {
+    return false;
+  }
   return headerValue(dispatched.headers, "content-length") !== "0";
 }
 

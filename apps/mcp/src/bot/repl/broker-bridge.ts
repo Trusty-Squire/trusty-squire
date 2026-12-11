@@ -34,6 +34,7 @@ import type {
 } from "../broker/ceremony-journal.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 import {
+  assertValidVaultSelectors,
   assertVaultProviderId,
   resolveTargetProvider,
   type VaultProviderId,
@@ -2070,8 +2071,10 @@ export class ReplBrokerBridge {
 
         case "vault.list": {
           const parsed = vaultListSchema.parse(rawParams);
-          if (parsed.provider !== undefined) {
-            assertVaultProviderId(parsed.provider);
+          const targetProvider =
+            parsed.provider !== undefined ? assertVaultProviderId(parsed.provider) : "squire";
+          if (parsed.account !== undefined) {
+            assertValidVaultSelectors(targetProvider, { account: parsed.account });
           }
           result = await this.vault.list({
             ...(parsed.service !== undefined ? { service: parsed.service } : {}),
@@ -2090,9 +2093,13 @@ export class ReplBrokerBridge {
 
         case "vault.login": {
           const parsed = vaultLoginSchema.parse(rawParams);
-          resolveTargetProvider({
+          const targetProvider = resolveTargetProvider({
             provider: parsed.provider,
             ref: parsed.credentialId,
+          });
+          assertValidVaultSelectors(targetProvider, {
+            ref: parsed.credentialId,
+            account: parsed.account,
           });
           const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
           this.assertNotFenced(callSignal);
@@ -2789,9 +2796,13 @@ export class ReplBrokerBridge {
 
         case "vault.fetch": {
           const parsed = vaultFetchSchema.parse(rawParams);
-          resolveTargetProvider({
+          const targetProvider = resolveTargetProvider({
             provider: parsed.provider,
             ref: parsed.credentialId,
+          });
+          assertValidVaultSelectors(targetProvider, {
+            ref: parsed.credentialId,
+            account: parsed.account,
           });
           assertSafeVaultFetchUrl(parsed.url);
           if (this.vault.fetch === undefined) {

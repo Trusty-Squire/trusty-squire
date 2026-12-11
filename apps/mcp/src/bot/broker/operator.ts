@@ -375,11 +375,13 @@ export class OperatorBroker implements BrokerTransportPort {
 
   private createDefaultVaultRouter(
     getApi: () => ApiClient | null,
+    getAccountId: () => string | null,
     getCurrentUrl?: () => string,
   ): VaultProviderRouter {
     const squireProvider =
       this.config.vaultProviders?.squire ??
       createSquireVaultProvider(getApi, {
+        getAccountId,
         ...(getCurrentUrl !== undefined ? { getCurrentUrl } : {}),
         ...(this.config.cardReleaseOverrides !== undefined
           ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
@@ -449,7 +451,12 @@ export class OperatorBroker implements BrokerTransportPort {
     let sessionAccountId: string | null = options.accountId ?? null;
     let sessionApi: ApiClient | null = null;
     const defaultVault =
-      options.vault === undefined ? this.createDefaultVaultRouter(() => sessionApi) : null;
+      options.vault === undefined
+        ? this.createDefaultVaultRouter(
+            () => sessionApi,
+            () => sessionAccountId,
+          )
+        : null;
     const sessionId = await this.authority.open(principal, async () => ({
       targetId: options.targetId ?? "repl-opaque-target",
       invoke: async (name) => (name === "operate_finish" ? { closed: true } : { ok: true }),
@@ -640,7 +647,10 @@ export class OperatorBroker implements BrokerTransportPort {
       if (input.account !== undefined) {
         setServingAccountId(input.account.accountId);
       }
-      const defaultVault = this.createDefaultVaultRouter(() => api);
+      const defaultVault = this.createDefaultVaultRouter(
+        () => api,
+        () => input.account?.accountId ?? null,
+      );
       const vaultProvider =
         this.config.replVaultProviderFactory?.({
           principal,
@@ -847,6 +857,7 @@ export class OperatorBroker implements BrokerTransportPort {
         let sessionAccountId: string | null = account?.accountId ?? null;
         const defaultVault = this.createDefaultVaultRouter(
           () => sessionApi,
+          () => sessionAccountId,
           () => session.browser.currentUrl(),
         );
         const vaultProvider =

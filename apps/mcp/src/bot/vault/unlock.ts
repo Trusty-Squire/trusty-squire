@@ -12,10 +12,13 @@ export interface UnlockCoordinatorOptions {
 
 export interface UnlockSessionState {
   readonly provider: VaultProviderId;
-  readonly account: string;
+  /** `undefined` when unlocked under the implicit/omitted account; explicit account name otherwise. */
+  readonly account: string | undefined;
+  readonly accountScope: "implicit" | "explicit";
   readonly unlockedAt: number;
   readonly expiresAt: number;
   readonly sessionToken?: string;
+  readonly verifiedAccount?: string;
 }
 
 interface InFlightUnlock {
@@ -24,13 +27,24 @@ interface InFlightUnlock {
   readonly promise: Promise<UnlockSessionState>;
 }
 
-function normalizeAccount(account?: string): string {
-  const trimmed = account?.trim();
-  return trimmed !== undefined && trimmed.length > 0 ? trimmed : "default";
+function normalizeAccountIdentity(account?: string): {
+  readonly scope: "implicit" | "explicit";
+  readonly account: string | undefined;
+  readonly keySegment: string;
+} {
+  if (account === undefined) {
+    return { scope: "implicit", account: undefined, keySegment: "implicit" };
+  }
+  const trimmed = account.trim();
+  if (trimmed.length === 0) {
+    return { scope: "implicit", account: undefined, keySegment: "implicit" };
+  }
+  return { scope: "explicit", account: trimmed, keySegment: `explicit:${trimmed}` };
 }
 
 function unlockKey(provider: VaultProviderId, account?: string): string {
-  return JSON.stringify([provider, normalizeAccount(account)]);
+  const id = normalizeAccountIdentity(account);
+  return JSON.stringify([provider, id.scope, id.keySegment]);
 }
 
 /**
@@ -103,10 +117,10 @@ export class UnlockCoordinator {
     performUnlock: (signal: AbortSignal) => Promise<VaultUnlockResult>,
     options: { readonly signal?: AbortSignal; readonly ttlMs?: number } = {},
   ): Promise<UnlockSessionState> {
-    const normalizedAccount = normalizeAccount(account);
-    const key = unlockKey(provider, normalizedAccount);
+    const identity = normalizeAccountIdentity(account);
+    const key = unlockKey(provider, identity.account);
 
-    const cached = this.getCachedState(provider, normalizedAccount);
+    const cached = this.getCachedState(provider, identity.account);
     if (cached !== null) {
       return cached;
     }
@@ -138,10 +152,14 @@ export class UnlockCoordinator {
             result.expiresAt !== undefined ? result.expiresAt : unlockedAt + ttlMs;
           const state: UnlockSessionState = {
             provider,
-            account: normalizedAccount,
+            account: identity.account,
+            accountScope: identity.scope,
             unlockedAt,
             expiresAt,
             ...(result.sessionToken !== undefined ? { sessionToken: result.sessionToken } : {}),
+            ...(result.verifiedAccount !== undefined
+              ? { verifiedAccount: result.verifiedAccount }
+              : {}),
           };
           if (expiresAt > unlockedAt) {
             this.cache.set(key, state);

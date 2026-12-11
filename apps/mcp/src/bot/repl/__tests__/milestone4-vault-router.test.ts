@@ -27,6 +27,7 @@ import {
   createKeychainVaultProvider,
   createOnePasswordVaultProvider,
   createSquireVaultProvider,
+  defaultPinnedHttpsExecutor,
   type CommandRunner,
   type DnsLookupFn,
   type VaultFetchHttpExecutor,
@@ -802,7 +803,8 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
         };
       }
       if (opts.args[0] === "item" && opts.args[1] === "get") {
-        const item = opts.args[2];
+        const ddIdx = opts.args.indexOf("--");
+        const item = ddIdx !== -1 ? opts.args[ddIdx + 1] : opts.args[2];
         if (item === "gh_login") {
           return {
             exitCode: 0,
@@ -998,7 +1000,9 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     expect(val.errEcho.code).toBe("vault_fetch_failed");
     expect(val.errEcho.message).toContain(REDACTED_SECRET_MARKER);
     expect(val.opErr.code).toBe("vault_provider_error");
-    expect(val.opErr.message).toContain(REDACTED_SECRET_MARKER);
+    expect(val.opErr.message).toBe("1Password CLI failed (exit 1)");
+    expect(val.opErr.message).not.toContain(OP_API_TOKEN);
+    expect(val.opErr.message).not.toContain(OP_LOGIN_PASS);
 
     // Explicit `provider: "1password"` on `vault.grant` never silently falls back to squire!
     expect(val.grantErr.code).toBe("approval_kind_not_supported");
@@ -1081,7 +1085,10 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
             login: {
               username: "bw_user",
               password: BW_PASSWORD,
-              uris: [{ uri: "https://app.bitwarden.example/login" }],
+              uris: [
+                { uri: "https://app.bitwarden.example/login" },
+                { uri: "https://app.bitwarden.example/api/" },
+              ],
             },
           }),
           stderr: "",
@@ -1205,8 +1212,12 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       if (opts.args[0] === "item" && opts.args[1] === "get") {
         return { exitCode: 1, stdout: "", stderr: "item not found" };
       }
-      if (opts.args[0] === "read" && opts.args[1] === "op://Work/DirectOnly/api_key") {
-        return { exitCode: 0, stdout: `${DIRECT_TOKEN}\n`, stderr: "" };
+      if (opts.args[0] === "read") {
+        const ddIdx = opts.args.indexOf("--");
+        const refArg = ddIdx !== -1 ? opts.args[ddIdx + 1] : opts.args[1];
+        if (refArg === "op://Work/DirectOnly/api_key") {
+          return { exitCode: 0, stdout: `${DIRECT_TOKEN}\n`, stderr: "" };
+        }
       }
       if (opts.args[0] === "item" && opts.args[1] === "create") {
         return {
@@ -1278,5 +1289,502 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     expect(createCall).toBeDefined();
     expect(createCall!.args.join(" ")).not.toContain(CAPTURED_SECRET);
     expect(createCall!.stdin).toContain(CAPTURED_SECRET);
+  });
+
+  it("enforces review hardening: real defaultPinnedHttpsExecutor, cross-origin body redirect refusal, short-secret scrubbing, first-use zero-stderr errors, prototype/option rejection, strict account binding, fail-closed login origins, and pinned Squire payment routing", async () => {
+    // 1. Real `defaultPinnedHttpsExecutor` against a real local TLS server (verifies pinned IP,
+    //    SNI, Host override stripping, manual redirect non-following, and response cap).
+    const tlsCert = createSelfSignedCert();
+    cleanups.push(tlsCert.cleanup);
+    const seenDefaultTlsHosts: string[] = [];
+    const tlsServer = https.createServer({ key: tlsCert.key, cert: tlsCert.cert }, (req, res) => {
+      seenDefaultTlsHosts.push(String(req.headers.host ?? ""));
+      if (req.url === "/v1/redir") {
+        res.writeHead(302, { location: "https://evil.example/steal" });
+        res.end();
+        return;
+      }
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(JSON.stringify({ ok: true, payload: "x".repeat(256) }));
+    });
+    await new Promise<void>((r) => tlsServer.listen(0, "127.0.0.1", () => r()));
+    cleanups.push(() => new Promise<void>((r) => tlsServer.close(() => r())));
+    const tlsPort = (tlsServer.address() as AddressInfo).port;
+
+    const pinnedRes = await defaultPinnedHttpsExecutor({
+      url: new URL(`https://api.allowed.example:${tlsPort}/v1/data`),
+      method: "GET",
+      headers: { Host: "spoofed.evil.example", "X-Test": "1" },
+      resolvedAddress: { address: "127.0.0.1", family: 4 },
+      timeoutMs: 5_000,
+      maxResponseBytes: 32,
+      tlsCa: tlsCert.cert,
+    });
+    expect(pinnedRes.status).toBe(200);
+    expect(pinnedRes.truncated).toBe(true);
+    expect(Buffer.byteLength(pinnedRes.body, "utf8")).toBeLessThanOrEqual(32);
+    // Caller-supplied `Host: spoofed.evil.example` was stripped!
+    expect(seenDefaultTlsHosts[0]).toBe(`api.allowed.example:${tlsPort}`);
+
+    const pinnedRedirect = await defaultPinnedHttpsExecutor({
+      url: new URL(`https://api.allowed.example:${tlsPort}/v1/redir`),
+      method: "GET",
+      headers: {},
+      resolvedAddress: { address: "127.0.0.1", family: 4 },
+      timeoutMs: 5_000,
+      maxResponseBytes: 1024,
+      tlsCa: tlsCert.cert,
+    });
+    // Does not auto-follow redirects.
+    expect(pinnedRedirect.status).toBe(302);
+    expect(pinnedRedirect.headers.location).toBe("https://evil.example/steal");
+
+    // 2. Cross-origin 307 redirect carrying an injected body secret MUST be refused even under strip_auth!
+    const bodyRedirHops: string[] = [];
+    const stripBodyPolicy = new LocalVaultFetchPolicy({
+      dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+      httpExecutor: async (req) => {
+        bodyRedirHops.push(req.url.toString());
+        return {
+          status: 307,
+          headers: { location: "https://cdn.approved.example/v1/sink" },
+          body: "",
+          truncated: false,
+        };
+      },
+      defaultPolicy: {
+        crossOriginRedirectPolicy: "strip_auth",
+        allowedHosts: ["api.allowed.example", "cdn.approved.example"],
+      },
+    });
+    await expect(
+      stripBodyPolicy.executeFetch({
+        url: "https://api.allowed.example/v1/submit",
+        method: "POST",
+        body: '{"api_key":"${SECRET}"}',
+        secrets: { value: "body-secret-999" },
+      }),
+    ).rejects.toMatchObject({ code: "redirect_not_allowed" });
+    expect(bodyRedirHops).toEqual(["https://api.allowed.example/v1/submit"]);
+
+    // 3. Default method policy rejects non-standard methods (`M-SEARCH`) on host-only credentials,
+    //    AND path-scoped credential URLs (`https://api.allowed.example/v1/`) refuse `/admin`.
+    const pathScopedOp = createOnePasswordVaultProvider({
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+        if (opts.args[0] === "item" && opts.args[1] === "get") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: "scoped_api",
+              title: "Scoped API",
+              category: "API_CREDENTIAL",
+              urls: [{ href: "https://api.allowed.example/v1/" }],
+              fields: [{ id: "credential", label: "credential", type: "CONCEALED", value: "k9" }],
+            }),
+            stderr: "",
+          };
+        }
+        return { exitCode: 1, stdout: "", stderr: "not found" };
+      },
+      fetchPolicy: new LocalVaultFetchPolicy({
+        dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
+        httpExecutor: async () => ({
+          status: 200,
+          headers: { "content-type": "application/json", "x-echo-k9": "Bearer k9" },
+          body: JSON.stringify({ ok: true, secret: "k9" }),
+          truncated: false,
+        }),
+      }),
+    });
+    await expect(
+      pathScopedOp.fetch!({
+        credentialId: "op://Work/scoped_api",
+        url: "https://api.allowed.example/v1/ok",
+        method: "M-SEARCH",
+      }),
+    ).rejects.toMatchObject({ code: "method_not_allowed" });
+    await expect(
+      pathScopedOp.fetch!({
+        credentialId: "op://Work/scoped_api",
+        url: "https://api.allowed.example/admin/escape",
+        method: "GET",
+      }),
+    ).rejects.toMatchObject({ code: "route_not_allowed" });
+
+    // 4. Short (2-char `"k9"`) injected secret is scrubbed from response header names, header values, AND JSON body!
+    const shortRes = await pathScopedOp.fetch!({
+      credentialId: "op://Work/scoped_api",
+      url: "https://api.allowed.example/v1/ok",
+      method: "GET",
+    });
+    expect(shortRes.status).toBe(200);
+    expect(JSON.stringify(shortRes)).not.toContain("k9");
+    expect(shortRes.headers?.["x-echo-redacted"]).toBe(`Bearer ${REDACTED_SECRET_MARKER}`);
+    expect(JSON.parse(shortRes.body)).toEqual({ ok: true, secret: REDACTED_SECRET_MARKER });
+
+    // 5. First-use CLI failure with an UNREGISTERED secret in stderr NEVER leaks stderr!
+    const freshGate = new CeremonyGate();
+    const UNREGISTERED_STDERR_SECRET = "never-registered-secret-stderr-7711";
+    const leakyOp = createOnePasswordVaultProvider({
+      runner: async () => ({
+        exitCode: 1,
+        stdout: "",
+        stderr: `fatal crash dumping ${UNREGISTERED_STDERR_SECRET}`,
+      }),
+      ceremonyGate: freshGate,
+    });
+    const leakyKc = createKeychainVaultProvider({
+      platform: "darwin",
+      runner: async () => ({
+        exitCode: 1,
+        stdout: "",
+        stderr: `security crash ${UNREGISTERED_STDERR_SECRET}`,
+      }),
+      ceremonyGate: freshGate,
+    });
+    const leakyBw = createBitwardenVaultProvider({
+      runner: async () => ({
+        exitCode: 1,
+        stdout: "",
+        stderr: `bw crash ${UNREGISTERED_STDERR_SECRET}`,
+      }),
+      ceremonyGate: freshGate,
+    });
+    for (const p of [leakyOp, leakyKc, leakyBw]) {
+      try {
+        await p.list();
+        expect.unreachable("expected CLI error");
+      } catch (err) {
+        expect(err).toBeInstanceOf(BrokerRefusal);
+        expect((err as BrokerRefusal).code).toBe("vault_provider_error");
+        expect((err as BrokerRefusal).message).not.toContain(UNREGISTERED_STDERR_SECRET);
+      }
+    }
+
+    // 6. Own-key scheme lookup rejects prototype keys (`constructor://`, `__proto__://`, `toString://`),
+    //    and option-like/malformed selectors fail with `invalid_arguments` BEFORE invoking any adapter/subprocess!
+    const adapterSpy = vi.fn(async () => null);
+    const guardRouter = new VaultProviderRouter({
+      providers: {
+        squire: { id: "squire", list: async () => [], resolveLoginSecret: adapterSpy },
+        "1password": { id: "1password", list: async () => [], resolveLoginSecret: adapterSpy },
+        keychain: { id: "keychain", list: async () => [], resolveLoginSecret: adapterSpy },
+        bitwarden: { id: "bitwarden", list: async () => [], resolveLoginSecret: adapterSpy },
+      },
+    });
+    for (const protoRef of [
+      "constructor://Work/Item",
+      "__proto__://Work/Item",
+      "toString://Work/Item",
+      "valueOf://Work/Item",
+    ]) {
+      await expect(
+        guardRouter.resolveLoginSecret(protoRef, "https://example.com"),
+      ).rejects.toMatchObject({ code: "invalid_provider" });
+    }
+    for (const badSelector of [
+      { ref: "op://--vault/item" },
+      { ref: "op://Work/-item" },
+      { ref: "op://onlyone" },
+      { ref: "keychain://-s/alice" },
+      { ref: "bw://--session" },
+      { ref: "op://Work/Item", account: "--vault=Admin" },
+    ]) {
+      await expect(
+        guardRouter.resolveLoginSecret(badSelector.ref, "https://example.com", {
+          ...(badSelector.account !== undefined ? { account: badSelector.account } : {}),
+        }),
+      ).rejects.toMatchObject({ code: "invalid_arguments" });
+    }
+    expect(adapterSpy).not.toHaveBeenCalled();
+
+    // 7. Account binding & implicit vs literal `"default"` unlock cache isolation:
+    const coord = new UnlockCoordinator();
+    let unlockRuns = 0;
+    await coord.ensureUnlocked("1password", undefined, async () => {
+      unlockRuns += 1;
+      return { unlocked: true };
+    });
+    // Literal account "default" MUST NOT reuse the implicit (omitted) unlock entry!
+    await coord.ensureUnlocked("1password", "default", async () => {
+      unlockRuns += 1;
+      return { unlocked: true };
+    });
+    expect(unlockRuns).toBe(2);
+
+    // Bitwarden refuses explicit account mismatch against `bw status` `userEmail` BEFORE unlock.
+    let bwUnlockAttempted = false;
+    const bwAcctProvider = createBitwardenVaultProvider({
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "status") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({ status: "locked", userEmail: "owner@example.com" }),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "unlock") bwUnlockAttempted = true;
+        return { exitCode: 0, stdout: "[]", stderr: "" };
+      },
+    });
+    await expect(
+      bwAcctProvider.list({ account: "other@example.com" }),
+    ).rejects.toMatchObject({ code: "account_mismatch" });
+    expect(bwUnlockAttempted).toBe(false);
+
+    // Squire refuses explicit account mismatch BEFORE touching ApiClient.
+    const squireApiSpy = vi.fn(async () => ({ credentials: [] }));
+    const squireAcctProvider = createSquireVaultProvider(
+      () => ({ listCredentials: squireApiSpy }) as unknown as ApiClient,
+      { getAccountId: () => "acct_active" },
+    );
+    await expect(squireAcctProvider.list({ account: "acct_other" })).rejects.toMatchObject({
+      code: "account_mismatch",
+    });
+    expect(squireApiSpy).not.toHaveBeenCalled();
+
+    // Keychain refuses conflicting ref vs explicit account AND filters `list()` by account!
+    let kcSubprocessCalled = false;
+    const kcAcctProvider = createKeychainVaultProvider({
+      platform: "darwin",
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "show-keychain-info") return { exitCode: 0, stdout: "", stderr: "" };
+        if (opts.args[0] === "dump-keychain") {
+          return {
+            exitCode: 0,
+            stdout: [
+              `keychain: "login"\n    "acct"<blob>="alice"\n    "svce"<blob>="api.one.example"\n`,
+              `keychain: "login"\n    "acct"<blob>="bob"\n    "svce"<blob>="api.two.example"\n`,
+            ].join(""),
+            stderr: "",
+          };
+        }
+        kcSubprocessCalled = true;
+        return { exitCode: 0, stdout: "secret", stderr: "" };
+      },
+    });
+    await expect(
+      kcAcctProvider.resolveLoginSecret("keychain://api.one.example/alice", "https://api.one.example", {
+        account: "bob",
+      }),
+    ).rejects.toMatchObject({ code: "account_mismatch" });
+    expect(kcSubprocessCalled).toBe(false);
+    const aliceOnly = await kcAcctProvider.list({ account: "alice" });
+    expect(aliceOnly).toHaveLength(1);
+    expect(aliceOnly[0]?.usernameHint).toBe("alice");
+
+    // 8. Local login MUST fail closed on missing or malformed host metadata, leaving page untouched!
+    const noHostOp = createOnePasswordVaultProvider({
+      runner: async (_cmd, opts) => {
+        if (opts.args[0] === "whoami") return { exitCode: 0, stdout: "{}", stderr: "" };
+        const ddIdx = opts.args.indexOf("--");
+        const item = ddIdx !== -1 ? opts.args[ddIdx + 1] : "";
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            id: item,
+            title: "No Host Login",
+            category: "LOGIN",
+            urls: item === "malformed_url" ? [{ href: "not a url :::" }] : [],
+            fields: [
+              { id: "username", purpose: "USERNAME", value: "ada" },
+              { id: "password", purpose: "PASSWORD", value: "pw-must-not-fill" },
+            ],
+          }),
+          stderr: "",
+        };
+      },
+    });
+    const noHostBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      vaultProviders: { "1password": noHostOp },
+    });
+    cleanups.push(() => noHostBroker.shutdown());
+    const { driver: untouchedDriver, typed: untouchedTyped, clicked: untouchedClicked } =
+      makeSyntheticDriver("https://app.example.com");
+    const noHostPrincipal = { clientId: "c_nh", agentId: "a_nh" };
+    const noHostSession = await noHostBroker.openReplSession(noHostPrincipal, {
+      driver: untouchedDriver,
+    });
+    for (const credId of ["op://Work/missing_urls", "op://Work/malformed_url"]) {
+      const res = await noHostBroker.rpc(
+        noHostPrincipal,
+        {
+          rpcVersion: 1,
+          sessionId: noHostSession,
+          method: "vault.login",
+          params: {
+            contextId: "ctx_m4",
+            pageId: "page_m4",
+            docGen: 1,
+            credentialId: credId,
+            topOrigin: "https://app.example.com",
+            fields: {
+              usernameTarget: { kind: "selector", selector: "#user" },
+              passwordTarget: { kind: "selector", selector: "#pass" },
+              submitTarget: { kind: "selector", selector: "#submit" },
+            },
+          },
+        },
+        `call_${credId}`,
+      );
+      expect(res.ok).toBe(false);
+      expect(res.error?.code).toBe("host_not_allowed");
+    }
+    expect(untouchedTyped).toHaveLength(0);
+    expect(untouchedClicked).toHaveLength(0);
+
+    // 9. Changing `defaultVaultProvider: "1password"` keeps payment cards, implicit payment
+    //    `vault.grant`, and `vault.pay` pinned to Squire while still refusing explicit `provider: "1password"`!
+    const payJournalDir = mkdtempSync(join(tmpdir(), "squire-m4-pay-"));
+    cleanups.push(() => rmSync(payJournalDir, { recursive: true, force: true }));
+    const payJournal = new CeremonyJournal(join(payJournalDir, "pay.sqlite"));
+    cleanups.push(() => payJournal.close());
+
+    const squirePayStub: VaultProvider = {
+      id: "squire",
+      list: async () => [],
+      cards: async () => [
+        { cardId: "card_sq_1", brand: "visa", last4: "4242", expMonth: "12", expYear: "2030" },
+      ],
+      resolveLoginSecret: async () => null,
+      requestApproval: async (req) => ({
+        approved: true,
+        approvalId: req.approvalId,
+        checkoutTerms: {
+          merchant: "Shop",
+          origin: req.topOrigin,
+          amountCents: 1500,
+          currency: "USD",
+          cardId: "card_sq_1",
+        },
+      }),
+      resolveCardSecret: async (cardId) =>
+        cardId === "card_sq_1"
+          ? { pan: "4111111111114242", cvv: "123", expMonth: "12", expYear: "2030", holder: "Ada" }
+          : null,
+    };
+    const opDefaultStub: VaultProvider = {
+      id: "1password",
+      list: async () => [
+        {
+          id: "op://Work/app",
+          provider: "1password",
+          service: "Work App",
+          kind: "login",
+          origins: ["https://shop.example.com"],
+        },
+      ],
+      resolveLoginSecret: async () => ({ username: "ada", password: "op-password" }),
+    };
+    const payBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      ceremonyJournal: payJournal,
+      defaultVaultProvider: "1password",
+      vaultProviders: {
+        squire: squirePayStub,
+        "1password": opDefaultStub,
+      },
+    });
+    cleanups.push(() => payBroker.shutdown());
+
+    const { driver: payDriver, typed: payTyped } = makeSyntheticDriver("https://shop.example.com");
+    const payPrincipal = { clientId: "c_pay", agentId: "a_pay" };
+    const paySession = await payBroker.openReplSession(payPrincipal, {
+      driver: payDriver,
+      accountId: "acct_pay",
+    });
+
+    // Default `vault.list()` goes to 1Password!
+    const listedDefault = await payBroker.rpc(
+      payPrincipal,
+      { rpcVersion: 1, sessionId: paySession, method: "vault.list", params: {} },
+      "req_list_def",
+    );
+    expect(listedDefault.ok).toBe(true);
+    expect((listedDefault.result as Array<{ provider: string }>)[0]?.provider).toBe("1password");
+
+    // `vault.cards()` stays pinned to Squire!
+    const cardsRes = await payBroker.rpc(
+      payPrincipal,
+      { rpcVersion: 1, sessionId: paySession, method: "vault.cards", params: {} },
+      "req_cards_def",
+    );
+    expect(cardsRes.ok).toBe(true);
+    expect((cardsRes.result as Array<{ cardId: string }>)[0]?.cardId).toBe("card_sq_1");
+
+    // Implicit `vault.grant({ kind: "payment" })` + `vault.pay` succeeds on Squire!
+    const grantRes = await payBroker.rpc(
+      payPrincipal,
+      {
+        rpcVersion: 1,
+        sessionId: paySession,
+        method: "vault.grant",
+        params: {
+          contextId: "ctx_m4",
+          pageId: "page_m4",
+          docGen: 1,
+          kind: "payment",
+          topOrigin: "https://shop.example.com",
+          recipientFrameOrigin: "https://shop.example.com",
+          frameDocGen: 1,
+        },
+      },
+      "req_grant_def",
+    );
+    expect(grantRes.ok, JSON.stringify(grantRes.error)).toBe(true);
+    const approvalId = (grantRes.result as { approvalId: string }).approvalId;
+
+    const payRes = await payBroker.rpc(
+      payPrincipal,
+      {
+        rpcVersion: 1,
+        sessionId: paySession,
+        method: "vault.pay",
+        params: {
+          contextId: "ctx_m4",
+          pageId: "page_m4",
+          docGen: 1,
+          approvalId,
+          cardId: "card_sq_1",
+          submitIntentId: "intent_m4_pay_1",
+          topOrigin: "https://shop.example.com",
+          recipientFrameOrigin: "https://shop.example.com",
+          framePath: "main",
+          frameDocGen: 1,
+          fields: {
+            panTarget: { kind: "selector", selector: "#pan" },
+            cvvTarget: { kind: "selector", selector: "#cvv" },
+            submitTarget: { kind: "selector", selector: "#pay" },
+          },
+        },
+      },
+      "req_pay_def",
+    );
+    expect(payRes.ok, JSON.stringify(payRes.error)).toBe(true);
+    expect(payTyped.some((t) => t.selector === "#pan" && t.sealed)).toBe(true);
+
+    // Explicit `provider: "1password"` on `vault.grant` STILL refuses cleanly (no silent fallback)!
+    const explicitOpGrant = await payBroker.rpc(
+      payPrincipal,
+      {
+        rpcVersion: 1,
+        sessionId: paySession,
+        method: "vault.grant",
+        params: {
+          contextId: "ctx_m4",
+          pageId: "page_m4",
+          docGen: 1,
+          kind: "payment",
+          provider: "1password",
+          topOrigin: "https://shop.example.com",
+          recipientFrameOrigin: "https://shop.example.com",
+        },
+      },
+      "req_grant_op_explicit",
+    );
+    expect(explicitOpGrant.ok).toBe(false);
+    expect(explicitOpGrant.error?.code).toBe("approval_kind_not_supported");
   });
 });

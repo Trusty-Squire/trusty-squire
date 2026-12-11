@@ -15,14 +15,14 @@ export type VaultProviderId = (typeof VAULT_PROVIDER_IDS)[number];
 
 const VAULT_PROVIDER_SET: ReadonlySet<string> = new Set(VAULT_PROVIDER_IDS);
 
-const SCHEME_TO_PROVIDER: Readonly<Record<string, VaultProviderId>> = {
-  vault: "squire",
-  op: "1password",
-  keychain: "keychain",
-  bw: "bitwarden",
-};
+const SCHEME_TO_PROVIDER: ReadonlyMap<string, VaultProviderId> = new Map<string, VaultProviderId>([
+  ["vault", "squire"],
+  ["op", "1password"],
+  ["keychain", "keychain"],
+  ["bw", "bitwarden"],
+]);
 
-const REF_SCHEME_PATTERN = /^([a-z][a-z0-9+.-]*):\/\//i;
+const REF_SCHEME_PATTERN = /^([^\s/:]+):\/\//;
 
 export function isVaultProviderId(value: string): value is VaultProviderId {
   return VAULT_PROVIDER_SET.has(value);
@@ -41,14 +41,15 @@ export function assertVaultProviderId(value: string): VaultProviderId {
 
 /**
  * Inspect a credential reference for a vault provider scheme (`vault://`, `op://`,
- * `keychain://`, `bw://`). Returns `null` for bare IDs/service names with no scheme.
- * Throws `BrokerRefusal("invalid_provider", ...)` for unknown non-HTTP(S) schemes.
+ * `keychain://`, `bw://`). Uses an own-key Map lookup (never prototype properties).
+ * Returns `null` for bare IDs/service names with no scheme.
+ * Throws `BrokerRefusal("invalid_provider", ...)` for unknown schemes.
  */
 export function parseProviderSchemeFromRef(ref: string): VaultProviderId | null {
   const match = REF_SCHEME_PATTERN.exec(ref.trim());
   if (match === null) return null;
   const scheme = match[1]!.toLowerCase();
-  const mapped = SCHEME_TO_PROVIDER[scheme];
+  const mapped = SCHEME_TO_PROVIDER.get(scheme);
   if (mapped !== undefined) return mapped;
   throw new BrokerRefusal(
     "invalid_provider",
@@ -161,6 +162,7 @@ export interface VaultUnlockResult {
   readonly unlocked: true;
   readonly expiresAt?: number;
   readonly sessionToken?: string;
+  readonly verifiedAccount?: string;
 }
 
 /**
@@ -308,11 +310,98 @@ export const execFileCommandRunner: CommandRunner = (command, options) => {
   });
 };
 
-/** Reject control characters or null bytes in CLI selector arguments. */
+/**
+ * Validate a CLI selector argument before invoking any subprocess:
+ * rejects empty values, ASCII control chars / NUL / CR / LF, and option-like
+ * leading `-` values so user-supplied selectors are never parsed as flags.
+ */
 export function assertSafeCliArg(label: string, value: string): string {
   const trimmed = value.trim();
-  if (trimmed.length === 0 || /[\0\r\n]/.test(trimmed)) {
+  if (trimmed.length === 0 || /[\x00-\x1f\x7f]/.test(trimmed) || trimmed.startsWith("-")) {
     throw new BrokerRefusal("invalid_arguments", `Invalid ${label} argument`);
   }
   return trimmed;
+}
+
+function safeDecodeSelectorSegment(raw: string): string {
+  try {
+    return decodeURIComponent(raw);
+  } catch {
+    return raw;
+  }
+}
+
+/**
+ * Pre-validate provider selectors (`ref`, `account`) before invoking any adapter
+ * or subprocess so malformed or option-like inputs always fail with typed
+ * `invalid_arguments` refusals.
+ */
+export function assertValidVaultSelectors(
+  provider: VaultProviderId,
+  params: { readonly ref?: string | undefined; readonly account?: string | undefined },
+): void {
+  if (params.account !== undefined) {
+    assertSafeCliArg("account", params.account);
+  }
+  if (params.ref === undefined) return;
+  const trimmed = params.ref.trim();
+  if (trimmed.length === 0 || /[\x00-\x1f\x7f]/.test(trimmed)) {
+    throw new BrokerRefusal("invalid_arguments", "Invalid credential reference");
+  }
+  if (provider === "squire") {
+    if (trimmed.toLowerCase().startsWith("vault://")) {
+      const rest = trimmed.slice("vault://".length);
+      const parts = rest.split("/").filter((s) => s.length > 0);
+      if (parts.length < 2) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          `Invalid Squire reference "${params.ref}": expected vault://<account>/<credential>`,
+        );
+      }
+    }
+    return;
+  }
+
+  assertSafeCliArg("credentialId", trimmed);
+  const lower = trimmed.toLowerCase();
+  if (provider === "1password" && lower.startsWith("op://")) {
+    const parts = trimmed
+      .slice("op://".length)
+      .split("/")
+      .filter((s) => s.length > 0)
+      .map(safeDecodeSelectorSegment);
+    if (parts.length < 2) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid 1Password reference "${params.ref}": expected op://<vault>/<item>[/<field>]`,
+      );
+    }
+    for (const seg of parts) assertSafeCliArg("1password reference segment", seg);
+  } else if (provider === "keychain" && lower.startsWith("keychain://")) {
+    const parts = trimmed
+      .slice("keychain://".length)
+      .split("/")
+      .filter((s) => s.length > 0)
+      .map(safeDecodeSelectorSegment);
+    if (parts.length < 1) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid keychain reference "${params.ref}": expected keychain://<service>[/<account>]`,
+      );
+    }
+    for (const seg of parts) assertSafeCliArg("keychain reference segment", seg);
+  } else if (provider === "bitwarden" && lower.startsWith("bw://")) {
+    const parts = trimmed
+      .slice("bw://".length)
+      .split("/")
+      .filter((s) => s.length > 0)
+      .map(safeDecodeSelectorSegment);
+    if (parts.length < 1) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid Bitwarden reference "${params.ref}": expected bw://<item>[/<field>]`,
+      );
+    }
+    for (const seg of parts) assertSafeCliArg("bitwarden reference segment", seg);
+  }
 }

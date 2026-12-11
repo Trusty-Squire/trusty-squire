@@ -10,6 +10,7 @@ import type {
   VaultLoginSecret,
 } from "../repl/broker-bridge.js";
 import {
+  assertValidVaultSelectors,
   assertVaultProviderId,
   resolveTargetProvider,
   type VaultCaptureParams,
@@ -27,6 +28,8 @@ import type { UnlockCoordinator } from "./unlock.js";
 export interface VaultProviderRouterOptions {
   readonly providers: Partial<Record<VaultProviderId, VaultProvider>>;
   readonly defaultProvider?: VaultProviderId;
+  /** Provider owning payment cards and implicit payment approvals (defaults to `"squire"`). */
+  readonly paymentProvider?: VaultProviderId;
   readonly unlockCoordinator?: UnlockCoordinator;
   readonly ceremonyGate?: CeremonyGate;
   /**
@@ -43,10 +46,15 @@ export interface VaultProviderRouterOptions {
  * (`vault://` -> squire, `op://` -> 1password, `keychain://` -> keychain,
  * `bw://` -> bitwarden) and NEVER silently falls back across providers or
  * accounts on unlock denial, locked state, or provider unavailability.
+ *
+ * Payment operations (`cards`, `resolveCardSecret`, and implicit `kind: "payment"`
+ * approvals) remain pinned to `paymentProvider` (`"squire"` by default) even when
+ * `defaultProvider` is configured to a local 3rd-party credential provider.
  */
 export class VaultProviderRouter implements ReplVaultProvider {
   private readonly providers: Partial<Record<VaultProviderId, VaultProvider>>;
   private readonly defaultProvider: VaultProviderId;
+  private readonly paymentProvider: VaultProviderId;
   private readonly unlockCoordinator?: UnlockCoordinator;
   private readonly ceremonyGate?: CeremonyGate;
   private readonly ownUnlockCoordinator: boolean;
@@ -54,6 +62,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
   constructor(options: VaultProviderRouterOptions) {
     this.providers = { ...options.providers };
     this.defaultProvider = options.defaultProvider ?? "squire";
+    this.paymentProvider = options.paymentProvider ?? "squire";
     if (options.unlockCoordinator !== undefined) {
       this.unlockCoordinator = options.unlockCoordinator;
     }
@@ -67,19 +76,15 @@ export class VaultProviderRouter implements ReplVaultProvider {
     return this.defaultProvider;
   }
 
+  getPaymentProvider(): VaultProviderId {
+    return this.paymentProvider;
+  }
+
   getRegisteredProviders(): VaultProviderId[] {
     return Object.keys(this.providers) as VaultProviderId[];
   }
 
-  private pickProvider(params: {
-    readonly provider?: string | undefined;
-    readonly ref?: string | undefined;
-  }): VaultProvider {
-    const targetId = resolveTargetProvider({
-      provider: params.provider,
-      ref: params.ref,
-      defaultProvider: this.defaultProvider,
-    });
+  private getProviderById(targetId: VaultProviderId): VaultProvider {
     const adapter = this.providers[targetId];
     if (adapter === undefined) {
       throw new BrokerRefusal(
@@ -90,18 +95,31 @@ export class VaultProviderRouter implements ReplVaultProvider {
     return adapter;
   }
 
+  private pickProvider(params: {
+    readonly provider?: string | undefined;
+    readonly ref?: string | undefined;
+    readonly account?: string | undefined;
+    readonly fallbackDefault?: VaultProviderId;
+  }): VaultProvider {
+    const targetId = resolveTargetProvider({
+      provider: params.provider,
+      ref: params.ref,
+      defaultProvider: params.fallbackDefault ?? this.defaultProvider,
+    });
+    assertValidVaultSelectors(targetId, {
+      ref: params.ref,
+      account: params.account,
+    });
+    return this.getProviderById(targetId);
+  }
+
   async list(filter?: VaultListFilter): Promise<VaultEntrySummary[]> {
     const targetId =
       filter?.provider !== undefined
         ? assertVaultProviderId(filter.provider)
         : this.defaultProvider;
-    const adapter = this.providers[targetId];
-    if (adapter === undefined) {
-      throw new BrokerRefusal(
-        "provider_unavailable",
-        `Vault provider "${targetId}" is not configured on this broker`,
-      );
-    }
+    assertValidVaultSelectors(targetId, { account: filter?.account });
+    const adapter = this.getProviderById(targetId);
     const items = await adapter.list(filter);
     return items.map((item) => ({
       ...item,
@@ -110,7 +128,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
   }
 
   async cards(): Promise<VaultCardSummary[]> {
-    const adapter = this.pickProvider({});
+    const adapter = this.getProviderById(this.paymentProvider);
     if (adapter.cards === undefined) return [];
     return await adapter.cards();
   }
@@ -123,6 +141,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
     const adapter = this.pickProvider({
       provider: options?.provider,
       ref: credentialId,
+      account: options?.account,
     });
     const secret = await adapter.resolveLoginSecret(credentialId, topOrigin, options);
     if (secret !== null && secret.password.length > 0) {
@@ -152,13 +171,17 @@ export class VaultProviderRouter implements ReplVaultProvider {
   }
 
   async resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null> {
-    const adapter = this.pickProvider({});
+    const adapter = this.getProviderById(this.paymentProvider);
     if (adapter.resolveCardSecret === undefined) return null;
     return await adapter.resolveCardSecret(cardId, approvalId);
   }
 
   async requestApproval(request: VaultApprovalRequest): Promise<VaultApprovalDecision> {
-    const adapter = this.pickProvider({ provider: request.provider });
+    const adapter = this.pickProvider({
+      provider: request.provider,
+      account: request.account,
+      fallbackDefault: request.kind === "payment" ? this.paymentProvider : this.defaultProvider,
+    });
     if (adapter.requestApproval === undefined) {
       throw new BrokerRefusal(
         "approval_kind_not_supported",
@@ -171,7 +194,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
   async capture(
     params: VaultCaptureParams,
   ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId }> {
-    const adapter = this.pickProvider({ provider: params.provider });
+    const adapter = this.pickProvider({ provider: params.provider, account: params.account });
     if (adapter.capture === undefined) {
       throw new BrokerRefusal(
         "vault_capture_not_configured",
@@ -189,6 +212,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
     const adapter = this.pickProvider({
       provider: params.provider,
       ref: params.credentialId,
+      account: params.account,
     });
     if (adapter.fetch === undefined) {
       throw new BrokerRefusal(
@@ -203,6 +227,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
     const adapter = this.pickProvider({
       provider: params.provider,
       ref: params.ref,
+      account: params.account,
     });
     if (adapter.reveal === undefined) {
       throw new BrokerRefusal(
