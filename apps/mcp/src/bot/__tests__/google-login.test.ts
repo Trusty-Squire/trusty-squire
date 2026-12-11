@@ -5,9 +5,8 @@ import { mkdtempSync, mkdirSync, rmSync, symlinkSync } from "node:fs";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { EventEmitter } from "node:events";
-import { spawn, type ChildProcess } from "node:child_process";
+import { type ChildProcess } from "node:child_process";
 import {
-  BrowserController,
   childProcessIsRunning,
   closeLocalBrowserLaunch,
   launchCancellablePersistentContext,
@@ -15,26 +14,21 @@ import {
   resolveAttachedProfileChildIdentity,
   terminateTrackedProfileChild,
   withChromeStartupLock,
-} from "../browser.js";
-import { detectGoogleAccountEmail, detectSessionProviders } from "../oauth-login.js";
+} from "../browser-process-runtime.js";
 import {
   acquireProfileOperationGuard,
   launchWithProfileGate,
   ProfileBusyError,
 } from "../profile.js";
-import { OPERATOR_BROWSER_MARKER_ENV } from "../browser-launch-marker.js";
 import {
   classifyGoogleAuthState,
   extractGoogleHumanChallenge,
-  detectActiveProviderSessions,
   extractGoogleAccountEmail,
   extractGoogleNumberMatch,
   extractOAuthScopes,
   hasDisplay,
   scopesAreBasic,
   scrapeGoogleScopePhrases,
-  launchPersistentLoginContext,
-  type PersistentLauncher,
 } from "../google-login.js";
 
 describe("canonical profile operation guard", () => {
@@ -49,17 +43,6 @@ describe("canonical profile operation guard", () => {
       expect(() => acquireProfileOperationGuard(join(alias, "not-created"))).toThrow(
         ProfileBusyError,
       );
-    } finally {
-      lease.release();
-      rmSync(dir, { recursive: true, force: true });
-    }
-  });
-
-  it("blocks provider-session probes while publication could own the profile", async () => {
-    const dir = mkdtempSync(join(tmpdir(), "ts-google-session-guard-"));
-    const lease = acquireProfileOperationGuard(dir);
-    try {
-      await expect(detectActiveProviderSessions(dir)).rejects.toBeInstanceOf(ProfileBusyError);
     } finally {
       lease.release();
       rmSync(dir, { recursive: true, force: true });
@@ -173,146 +156,6 @@ describe("login browser lifecycle guards", () => {
     await vi.advanceTimersByTimeAsync(100);
     await expect(resolving).resolves.toEqual({ state: "unknown" });
     expect(readIdentity).toHaveBeenCalled();
-
-    const controller = new BrowserController({ profileDir });
-    const cleanupUnproven = vi.fn(async () => undefined);
-    const internals = (controller as unknown as { processOwner: unknown }).processOwner as {
-      waitForPersistentFallbackIdentity: () => Promise<{ state: "unknown" }>;
-      requirePersistentFallbackOwnership: (cleanup: () => Promise<void>) => Promise<unknown>;
-    };
-    internals.waitForPersistentFallbackIdentity = async () => ({ state: "unknown" });
-    await expect(internals.requirePersistentFallbackOwnership(cleanupUnproven)).rejects.toThrow(
-      "persistent browser launch identity could not be bound to owner custody",
-    );
-    expect(cleanupUnproven).toHaveBeenCalledOnce();
-  });
-
-  it("returns an unproven pre-launch close for quarantine", async () => {
-    const profileDir = mkdtempSync(join(tmpdir(), "ts-browser-cancel-"));
-    const controller = new BrowserController({ profileDir });
-    const internals = (controller as unknown as { processOwner: unknown }).processOwner as {
-      startBrowser: () => Promise<void>;
-      closeBrowser: () => Promise<"closed" | "force_closed_unproven" | "unknown">;
-    };
-    const startImpl = vi.fn(() => new Promise<void>(() => undefined));
-    const closeImpl = vi.fn(async () => "unknown" as const);
-    internals.startBrowser = startImpl;
-    internals.closeBrowser = closeImpl;
-
-    try {
-      void controller.start().catch(() => undefined);
-      await vi.waitFor(() => expect(startImpl).toHaveBeenCalledOnce());
-      await expect(controller.close({ cancelStart: true })).resolves.toBe("unknown");
-      await expect(controller.close()).resolves.toBe("unknown");
-      expect(closeImpl).toHaveBeenCalledOnce();
-    } finally {
-      rmSync(profileDir, { recursive: true, force: true });
-    }
-  });
-
-  it("never adopts a replacement profile holder after cancellation", async () => {
-    const profileDir = mkdtempSync(join(tmpdir(), "ts-browser-replacement-"));
-    const replacement = spawn(
-      process.execPath,
-      ["-e", "setInterval(() => undefined, 1000)", "--", `--user-data-dir=${profileDir}`],
-      {
-        argv0: "chromium",
-        env: {
-          ...process.env,
-          [OPERATOR_BROWSER_MARKER_ENV]: "v1:1:replacement",
-        },
-        stdio: "ignore",
-      },
-    );
-    try {
-      await new Promise<void>((resolve, reject) => {
-        replacement.once("spawn", resolve);
-        replacement.once("error", reject);
-      });
-      symlinkSync(`${hostname()}-${replacement.pid!}`, join(profileDir, "SingletonLock"));
-      const controller = new BrowserController({ profileDir });
-      const internals = (controller as unknown as { processOwner: unknown }).processOwner as {
-        startCancellationRequested: boolean;
-      };
-      internals.startCancellationRequested = true;
-
-      await expect(controller.forceCloseOwnedProcessTree()).resolves.toBe("unknown");
-      expect(() => process.kill(replacement.pid!, 0)).not.toThrow();
-    } finally {
-      replacement.kill("SIGKILL");
-      rmSync(profileDir, { recursive: true, force: true });
-    }
-  });
-
-  it("closes a committed launch immediately and cleans late settlement once", async () => {
-    vi.useFakeTimers();
-    const profileDir = mkdtempSync(join(tmpdir(), "ts-browser-cancel-"));
-    let releaseStart: (() => void) | undefined;
-    const startGate = new Promise<void>((resolve) => {
-      releaseStart = resolve;
-    });
-    const controller = new BrowserController({ profileDir });
-    const internals = (controller as unknown as { processOwner: unknown }).processOwner as {
-      startLaunchCommitted: boolean;
-      startBrowser: () => Promise<void>;
-      closeBrowser: () => Promise<"closed" | "force_closed_unproven" | "unknown">;
-    };
-    const startImpl = vi.fn(() => startGate);
-    const closeImpl = vi.fn(async () => "closed" as const);
-    internals.startBrowser = startImpl;
-    internals.closeBrowser = closeImpl;
-
-    try {
-      const starting = controller.start().catch((error: unknown) => error);
-      await vi.waitFor(() => expect(startImpl).toHaveBeenCalledOnce());
-      internals.startLaunchCommitted = true;
-      const closing = controller.close({ cancelStart: true });
-      await expect(closing).resolves.toBe("closed");
-      await expect(controller.close()).resolves.toBe("closed");
-
-      releaseStart?.();
-      await vi.advanceTimersByTimeAsync(25);
-      await expect(starting).resolves.toEqual(
-        expect.objectContaining({ message: "BrowserController start cancelled" }),
-      );
-      await expect(controller.close()).resolves.toBe("closed");
-    } finally {
-      rmSync(profileDir, { recursive: true, force: true });
-    }
-  });
-
-  it("settles an in-flight start once and caches the verified close result", async () => {
-    const profileDir = mkdtempSync(join(tmpdir(), "ts-browser-close-"));
-    let releaseStart: (() => void) | undefined;
-    const startGate = new Promise<void>((resolve) => {
-      releaseStart = resolve;
-    });
-    const controller = new BrowserController({ profileDir });
-    const internals = (controller as unknown as { processOwner: unknown }).processOwner as {
-      startBrowser: () => Promise<void>;
-      closeBrowser: () => Promise<"closed" | "force_closed_unproven" | "unknown">;
-    };
-    const startImpl = vi.fn(() => startGate);
-    const closeImpl = vi.fn(async () => "closed" as const);
-    internals.startBrowser = startImpl;
-    internals.closeBrowser = closeImpl;
-
-    try {
-      const starting = controller.start();
-      await vi.waitFor(() => expect(startImpl).toHaveBeenCalledOnce());
-      const firstClose = controller.close();
-      const secondClose = controller.close();
-      await Promise.resolve();
-      expect(closeImpl).not.toHaveBeenCalled();
-
-      releaseStart?.();
-      await starting;
-      await expect(Promise.all([firstClose, secondClose])).resolves.toEqual(["closed", "closed"]);
-      await expect(controller.close()).resolves.toBe("closed");
-      expect(closeImpl).toHaveBeenCalledOnce();
-    } finally {
-      rmSync(profileDir, { recursive: true, force: true });
-    }
   });
 
   it("treats signal-terminated Chrome as closed", () => {
@@ -353,113 +196,6 @@ describe("login browser lifecycle guards", () => {
 });
 
 describe("bot Chrome launch consistency", () => {
-  it("keeps persistent launch custody through bounded terminal teardown", async () => {
-    const context = { close: vi.fn(async () => undefined) };
-    const launchPersistentContext = vi.fn().mockResolvedValue(context);
-    const launcher = { launchPersistentContext } as unknown as PersistentLauncher;
-    const marker = "v1:1:persistent-login";
-    const markTerminal = vi.fn();
-    const terminate = vi.fn(async () => true);
-    const untrack = vi.fn();
-    const bindLaunch = vi.fn(() => true);
-
-    const persistent = await launchPersistentLoginContext(
-      launcher,
-      "/isolated-profile",
-      {
-        headless: true,
-        channel: "bundled",
-      },
-      {
-        registerLocalBrowserLaunch: (_profileDir, env = {}) => ({
-          marker,
-          env: { ...env, [OPERATOR_BROWSER_MARKER_ENV]: marker },
-        }),
-        markTerminal,
-        terminate,
-        untrack,
-        bindLaunch,
-      },
-    );
-
-    expect(persistent.context).toBe(context);
-    expect(bindLaunch).toHaveBeenCalledWith(marker, "/isolated-profile");
-    expect(markTerminal).not.toHaveBeenCalled();
-    expect(launchPersistentContext).toHaveBeenCalledWith(
-      "/isolated-profile",
-      expect.objectContaining({
-        headless: true,
-        channel: "chrome",
-        env: expect.objectContaining({
-          TRUSTY_SQUIRE_OPERATOR_BROWSER_MARKER: expect.stringMatching(/^v1:/),
-        }),
-      }),
-    );
-
-    await persistent.close();
-
-    expect(markTerminal).toHaveBeenCalledWith(marker);
-    expect(context.close).toHaveBeenCalledOnce();
-    expect(terminate).toHaveBeenCalledWith(marker, "/isolated-profile");
-    expect(untrack).toHaveBeenCalledWith(marker);
-  });
-
-  it("retains persistent launch custody when exact-marker closure is unproven", async () => {
-    const context = { close: vi.fn(async () => undefined) };
-    const untrack = vi.fn();
-    const persistent = await launchPersistentLoginContext(
-      { launchPersistentContext: vi.fn(async () => context as never) },
-      "/isolated-profile",
-      {},
-      {
-        registerLocalBrowserLaunch: (_profileDir, env = {}) => ({
-          marker: "v1:1:unproven-login",
-          env,
-        }),
-        markTerminal: vi.fn(),
-        terminate: vi.fn(async () => false),
-        untrack,
-        bindLaunch: () => true,
-      },
-    );
-
-    await expect(persistent.close()).rejects.toThrow("persistent login browser closure unproven");
-    expect(untrack).not.toHaveBeenCalled();
-  });
-
-  it("reaches exact-marker teardown when persistent context close hangs", async () => {
-    vi.useFakeTimers();
-    const terminate = vi.fn(async () => true);
-    const untrack = vi.fn();
-    const persistent = await launchPersistentLoginContext(
-      {
-        launchPersistentContext: vi.fn(async () => ({
-          close: async () => await new Promise<never>(() => undefined),
-        })) as never,
-      },
-      "/isolated-profile",
-      {},
-      {
-        registerLocalBrowserLaunch: (_profileDir, env = {}) => ({
-          marker: "v1:1:hung-persistent-login",
-          env,
-        }),
-        markTerminal: vi.fn(),
-        terminate,
-        untrack,
-        bindLaunch: () => true,
-        closeTimeoutMs: 10,
-      },
-    );
-
-    const closing = persistent.close();
-    await vi.advanceTimersByTimeAsync(10);
-    await closing;
-
-    expect(terminate).toHaveBeenCalledWith("v1:1:hung-persistent-login", "/isolated-profile");
-    expect(untrack).toHaveBeenCalledWith("v1:1:hung-persistent-login");
-  });
-
   it("uses exact-marker cleanup without the original login leader identity", async () => {
     const events: string[] = [];
 
@@ -613,65 +349,6 @@ describe("extractGoogleAccountEmail (PR3 capture-at-login)", () => {
 
   it("returns null when there is no email in the text", () => {
     expect(extractGoogleAccountEmail("My Account · Security · Privacy")).toBeNull();
-  });
-});
-
-describe("claimed worker Google identity", () => {
-  function controllerWithIdentityPage(finalUrl: string, identityTokens: string[]) {
-    const close = vi.fn().mockResolvedValue(undefined);
-    const page = {
-      goto: vi.fn().mockResolvedValue(undefined),
-      url: vi.fn(() => finalUrl),
-      locator: vi.fn(() => ({
-        evaluateAll: vi.fn().mockResolvedValue(identityTokens),
-      })),
-      close,
-    };
-    const controller = new BrowserController({ humanize: false });
-    (controller as unknown as { context: { newPage(): Promise<typeof page> } }).context = {
-      newPage: vi.fn().mockResolvedValue(page),
-    };
-    return { close, controller };
-  }
-
-  it("reads the account email from the live worker context", async () => {
-    const { close, controller } = controllerWithIdentityPage("https://myaccount.google.com/", [
-      "inactive-account@example.com",
-      "Google Account: Ada Lovelace (live-worker@example.com)",
-    ]);
-
-    await expect(detectGoogleAccountEmail(controller)).resolves.toBe("live-worker@example.com");
-    expect(close).toHaveBeenCalledOnce();
-  });
-
-  it("treats a sign-in redirect as unknown even when it remembers an email", async () => {
-    const { close, controller } = controllerWithIdentityPage(
-      "https://accounts.google.com/signin/v2/identifier",
-      ["remembered@example.com"],
-    );
-
-    await expect(detectGoogleAccountEmail(controller)).resolves.toBeNull();
-    expect(close).toHaveBeenCalledOnce();
-  });
-
-  it("rejects stale Google cookies when My Account redirects to sign-in", async () => {
-    const { controller } = controllerWithIdentityPage(
-      "https://accounts.google.com/v3/signin/challenge/pwd",
-      ["Google Account: Bento (bento@example.com)"],
-    );
-    (controller.context as unknown as { cookies(): Promise<unknown[]> }).cookies = vi.fn(
-      async () => [{ name: "SID", value: "stale-google-cookie-value", domain: ".google.com" }],
-    );
-
-    await expect(detectSessionProviders(controller)).resolves.toEqual([]);
-  });
-
-  it("does not mistake unrelated account-page text for the worker identity", async () => {
-    const { controller } = controllerWithIdentityPage("https://myaccount.google.com/", [
-      "inactive-account@example.com",
-    ]);
-
-    await expect(detectGoogleAccountEmail(controller)).resolves.toBeNull();
   });
 });
 

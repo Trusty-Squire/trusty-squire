@@ -1,10 +1,23 @@
-import type { Page } from "playwright";
-
 export interface CeremonyDisplayClip {
   left: number;
   top: number;
   width: number;
   height: number;
+}
+
+export interface CeremonyWindowBounds {
+  left?: number;
+  top?: number;
+  width?: number;
+  height?: number;
+  windowState?: "normal" | "minimized" | "maximized" | "fullscreen";
+}
+
+export interface CeremonyWindowCdpClient {
+  send<T = Record<string, unknown>>(
+    method: string,
+    params?: Record<string, unknown>,
+  ): Promise<T>;
 }
 
 // The broker's X screen stays desktop sized. Only the Chrome window that
@@ -18,38 +31,28 @@ export const PHONE_CEREMONY_CLIP: CeremonyDisplayClip = {
 };
 
 export async function resizeCeremonyWindow(
-  page: Page,
+  cdp: CeremonyWindowCdpClient,
+  targetId: string,
 ): Promise<{ clip: CeremonyDisplayClip; restore: () => Promise<void> }> {
-  const browser = page.context().browser();
-  if (browser === null) throw new Error("ceremony browser has no CDP connection");
-  const targetSession = await page.context().newCDPSession(page);
-  let targetId: string;
-  try {
-    targetId = (await targetSession.send("Target.getTargetInfo")).targetInfo.targetId;
-  } finally {
-    await targetSession.detach();
-  }
-  const cdp = await browser.newBrowserCDPSession();
   let restore: (() => Promise<void>) | undefined;
   let changed = false;
   try {
-    const { windowId, bounds: original } = await cdp.send("Browser.getWindowForTarget", {
+    const { windowId, bounds: original } = await cdp.send<{
+      windowId: number;
+      bounds: CeremonyWindowBounds;
+    }>("Browser.getWindowForTarget", {
       targetId,
     });
     let restored = false;
     restore = async () => {
       if (restored) return;
       restored = true;
-      try {
-        // Chrome rejects coordinates together with a non-normal state.
-        const bounds =
-          original.windowState !== undefined && original.windowState !== "normal"
-            ? { windowState: original.windowState }
-            : original;
-        await cdp.send("Browser.setWindowBounds", { windowId, bounds });
-      } finally {
-        await cdp.detach();
-      }
+      // Chrome rejects coordinates together with a non-normal state.
+      const bounds =
+        original.windowState !== undefined && original.windowState !== "normal"
+          ? { windowState: original.windowState }
+          : original;
+      await cdp.send("Browser.setWindowBounds", { windowId, bounds });
     };
     changed = true;
     if (original.windowState !== undefined && original.windowState !== "normal") {
@@ -59,7 +62,9 @@ export async function resizeCeremonyWindow(
       windowId,
       bounds: { windowState: "normal", ...PHONE_CEREMONY_CLIP },
     });
-    const actual = (await cdp.send("Browser.getWindowBounds", { windowId })).bounds;
+    const actual = (
+      await cdp.send<{ bounds: CeremonyWindowBounds }>("Browser.getWindowBounds", { windowId })
+    ).bounds;
     if (
       actual.left === undefined ||
       actual.top === undefined ||
@@ -79,7 +84,6 @@ export async function resizeCeremonyWindow(
     };
   } catch (error) {
     if (changed) await restore?.().catch(() => undefined);
-    else await cdp.detach().catch(() => undefined);
     throw error;
   }
 }

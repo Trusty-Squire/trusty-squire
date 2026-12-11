@@ -22,17 +22,14 @@ import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, relative, resolve, sep } from "node:path";
 
 export const HUB_FILES = Object.freeze([
-  "src/bot/provision-session.ts",
-  "src/bot/session/lifecycle.ts",
-  "src/bot/session/model.ts",
-  "src/bot/browser.ts",
-  "src/bot/page-driver.ts",
-  "src/bot/act/act.ts",
-  "src/bot/operate-drive.ts",
+  "src/bot/driver/squirewright/driver.ts",
+  "src/bot/driver/squirewright/launcher.ts",
+  "src/bot/repl/broker-bridge.ts",
   "src/bot/broker/daemon.ts",
   "src/bot/broker/protocol.ts",
   "src/bot/broker/operator.ts",
-  "src/tools/provision-drive.ts",
+  "src/bot/broker/runtime.ts",
+  "src/tools/repl.ts",
   "src/server.ts",
   "src/bin.ts",
 ]);
@@ -52,7 +49,6 @@ export const FIXTURE_HAND_EDGES = Object.freeze([
     },
     tests: Object.freeze([
       "src/bot/__tests__/browser-use-serializer.test.ts",
-      "src/bot/__tests__/observation-byte-efficiency.test.ts",
     ]),
   },
 ]);

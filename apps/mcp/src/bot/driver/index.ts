@@ -1,7 +1,6 @@
-// Opaque browser-driver barrel & backend selector (Milestone 3 / vNext).
+// Opaque browser-driver barrel (Squirewright-only).
 
 export * from "./types.js";
-export { OpaqueBrowserDriverAdapter, createOpaqueBrowserDriver } from "./adapter.js";
 export {
   RawCdpClient,
   PipeCdpTransport,
@@ -63,25 +62,30 @@ export {
 export {
   detectTier1CaptchaWidgets,
   attemptTier1LocalCaptcha,
+  captchaWidgetKindForFrameUrl,
+  isCaptchaFrameUrl,
+  isRecaptchaCheckboxFrameUrl,
+  type CaptchaKind,
   type DetectedCaptchaWidget,
   type DetectedCaptchaState,
   type Tier1CaptchaResult,
   type Tier1CaptchaOptions,
 } from "./squirewright/captcha-tier1.js";
 
-/** Selectable REPL driver backend implementations. */
-export type DriverBackendKind = "patchright" | "squirewright";
+/** Browser driver backend identifier (Squirewright-only in v2.0). */
+export type DriverBackendKind = "squirewright";
 
-/** Resolve the configured REPL driver backend (`"squirewright"` default, or `"patchright"` override). */
+/** Resolve the configured driver backend (always `"squirewright"`). */
 export function resolveDriverBackendKind(
   explicit?: DriverBackendKind,
   env: NodeJS.ProcessEnv = process.env,
 ): DriverBackendKind {
-  if (explicit === "squirewright" || explicit === "patchright") {
-    return explicit;
-  }
+  if (explicit === "squirewright") return "squirewright";
   const raw = (env.TRUSTY_SQUIRE_DRIVER ?? env.SQUIRE_DRIVER_BACKEND)?.trim().toLowerCase();
-  if (raw === "patchright") return "patchright";
-  if (raw === "squirewright") return "squirewright";
+  if (raw === "patchright" || raw === "playwright") {
+    throw new Error(
+      `unsupported_driver_backend: "${raw}" was removed in v2.0; Squirewright is the only browser driver`,
+    );
+  }
   return "squirewright";
 }

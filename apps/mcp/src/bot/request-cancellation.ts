@@ -1,4 +1,3 @@
-import type { CaptureEvidence } from "./credential-capture.js";
 import type { OperationReceipt } from "./operation-receipt.js";
 import { AsyncLocalStorage } from "node:async_hooks";
 
@@ -11,7 +10,6 @@ interface RequestAutomationContext {
   operationId?: string;
   onTerminal?: (receipt: OperationReceipt) => Promise<void>;
   onTerminalSettled?: () => void;
-  onCapture?: (evidence: CaptureEvidence, recovery: boolean) => Promise<void>;
 }
 
 const contexts = new AsyncLocalStorage<RequestAutomationContext>();
@@ -43,7 +41,6 @@ export async function withOperatorRequestContext<T>(
     operationId: string;
     onTerminal?: (receipt: OperationReceipt) => Promise<void>;
     onTerminalSettled?: () => void;
-    onCapture?: (evidence: CaptureEvidence, recovery: boolean) => Promise<void>;
   },
 ): Promise<T> {
   return await contexts.run(
@@ -164,14 +161,6 @@ export async function awaitOperatorPreparation<T>(
   } finally {
     signal.removeEventListener("abort", abort);
   }
-}
-
-export async function persistOperatorCaptureEvidence(
-  evidence: CaptureEvidence,
-  recovery = false,
-): Promise<void> {
-  const persist = contexts.getStore()?.onCapture;
-  await persist?.(evidence, recovery);
 }
 
 /** Delivery may time out while execution still owns its lease. Callers must

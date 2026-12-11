@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { BrokerCallReceipt, NeedsOwnerActionStatus } from "../bot/broker/protocol.js";
-import type { OperatorForwarder, OperatorRpcTransport } from "../bot/broker/forwarder.js";
+import type { OperatorRpcTransport } from "../bot/broker/forwarder.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
 import type { BrokerNotifier } from "../bot/broker/transport.js";
 import { validateNamedProfileSlug } from "../bot/profile.js";
@@ -80,8 +80,7 @@ export interface ReplToolResult {
   readonly closeError?: { readonly code: string; readonly message: string };
 }
 
-export type ReplCapableForwarder = Pick<OperatorForwarder, "invoke"> &
-  Partial<OperatorRpcTransport>;
+export type ReplCapableForwarder = Partial<OperatorRpcTransport>;
 
 export interface ReplExecutionContext {
   readonly requestId?: string;

@@ -34,7 +34,7 @@ it("recognizes every pending approval result shape, including a drive handoff", 
   const expires_at = new Date(Date.now() + 60_000).toISOString();
   const pending = { status: "approval_pending", approval_id: "approval_1", expires_at };
   for (const [tool, kind] of [
-    ["inject_card", "payment"],
+    ["repl", "payment"],
     ["fetch_credential", "credential_fetch"],
     ["edit_credential", "credential_mutation"],
     ["delete_credential", "credential_mutation"],
@@ -49,7 +49,7 @@ it("recognizes every pending approval result shape, including a drive handoff", 
     ]);
   }
   expect(
-    pendingApprovals("operate_drive", {
+    pendingApprovals("repl", {
       status: "pending_approval",
       payment: pending,
     }),
@@ -74,7 +74,7 @@ it("keeps one non-consuming payment wait outstanding and reissues after a held p
   const notification = vi.fn(async (_message: unknown) => {});
   const notifier = new ApprovalDecidedNotifier({ notification } as unknown as Server);
   notifier.watch(
-    "inject_card",
+    "repl",
     {
       status: "approval_pending",
       approval_id: "pay_1",

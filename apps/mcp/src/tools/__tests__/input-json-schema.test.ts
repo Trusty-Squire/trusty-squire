@@ -1,10 +1,10 @@
 import { describe, expect, it } from "vitest";
 import { AjvJsonSchemaValidator } from "@modelcontextprotocol/sdk/validation/ajv-provider.js";
 import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation/types.js";
-import { buildBrokerToolRegistry } from "../index.js";
+import { buildToolRegistry } from "../index.js";
 import { inputJsonSchema } from "../input-json-schema.js";
 
-const tools = buildBrokerToolRegistry({ TRUSTY_SQUIRE_DIAGNOSTICS: "1" });
+const tools = buildToolRegistry({ TRUSTY_SQUIRE_DIAGNOSTICS: "1" });
 
 function advertised(name: string) {
   const tool = tools.find((entry) => entry.name === name)!;
@@ -22,23 +22,11 @@ describe("generated tool input schemas", () => {
     }
   });
 
-  it("advertises Zod's inbox index and upload path bounds", () => {
+  it("validates repl tool input bounds", () => {
     const validator = new AjvJsonSchemaValidator();
-    const inbox = validator.getValidator(advertised("operate_read_inbox") as JsonSchemaType);
-    const upload = validator.getValidator(advertised("operate_upload") as JsonSchemaType);
-    expect(inbox({ session_id: "s", pick: 9 }).valid).toBe(true);
-    expect(inbox({ session_id: "s", pick: 10 }).valid).toBe(false);
-    expect(upload({ session_id: "s", target: "e1", path: "/tmp/file" }).valid).toBe(true);
-    expect(upload({ session_id: "s", target: "e1", path: "relative/file" }).valid).toBe(false);
-  });
-
-  it("preserves the supported capture source variants", () => {
-    const sourceVariants = (name: string) => {
-      const properties = advertised(name).properties as Record<string, unknown>;
-      const capture = properties.capture as { properties: { source: { anyOf: unknown[] } } };
-      return capture.properties.source.anyOf;
-    };
-    expect(sourceVariants("operate_click")).toHaveLength(3);
-    expect(sourceVariants("operate_extract")).toHaveLength(2);
+    const repl = validator.getValidator(advertised("repl") as JsonSchemaType);
+    expect(repl({ code: "return await page.observe();" }).valid).toBe(true);
+    expect(repl({ code: "", timeoutMs: 1000 }).valid).toBe(false);
+    expect(repl({ code: "return 1;", timeoutMs: 50 }).valid).toBe(false);
   });
 });

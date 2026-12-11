@@ -1,18 +1,61 @@
 // Tier-1 local CAPTCHA detection & human-cadence checkbox handler for Squirewright.
 //
 // Zero Patchright/Playwright imports. Zero `Runtime.enable` / `Console.enable`.
-// Reuses pure URL-based widget classification from `../../captcha.js`, performs
-// bounded raw-CDP human-cadence checkbox clicks, and escalates cleanly to
-// `needs_owner_action` on challenge walls or unsolved widgets without ever
-// hanging or injecting main-world third-party solver callbacks.
+// Uses pure URL-based widget classification, performs bounded raw-CDP
+// human-cadence checkbox clicks, and escalates cleanly to `needs_owner_action`
+// on challenge walls or unsolved widgets without ever hanging or injecting
+// main-world third-party solver callbacks.
 
-import {
-  captchaWidgetKindForFrameUrl,
-  isCaptchaFrameUrl,
-  type CaptchaKind,
-} from "../../captcha.js";
 import type { OpaqueFrameInfo, PageHandle } from "../types.js";
 import type { SquirewrightDriver } from "./driver.js";
+
+const CAPTCHA_FRAME_HOST_RE =
+  /(?:^|\.)(?:hcaptcha\.com|challenges\.cloudflare\.com|recaptcha\.net|arkoselabs\.com|funcaptcha\.com)$/i;
+const GOOGLE_RECAPTCHA_HOST_RE = /(?:^|\.)google\.com$/i;
+
+export type CaptchaKind = "turnstile" | "recaptcha" | "hcaptcha";
+
+export function isCaptchaFrameUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    return (
+      CAPTCHA_FRAME_HOST_RE.test(url.hostname) ||
+      (GOOGLE_RECAPTCHA_HOST_RE.test(url.hostname) && /^\/recaptcha(?:\/|$)/i.test(url.pathname))
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function isRecaptchaCheckboxFrameUrl(rawUrl: string): boolean {
+  try {
+    const url = new URL(rawUrl);
+    return (
+      isCaptchaFrameUrl(rawUrl) &&
+      /^\/recaptcha\/(?:api2|enterprise)\/anchor\/?$/.test(url.pathname) &&
+      url.searchParams.get("size") !== "invisible"
+    );
+  } catch {
+    return false;
+  }
+}
+
+export function captchaWidgetKindForFrameUrl(rawUrl: string): CaptchaKind | null {
+  if (isRecaptchaCheckboxFrameUrl(rawUrl)) return "recaptcha";
+  if (!isCaptchaFrameUrl(rawUrl)) return null;
+  try {
+    const url = new URL(rawUrl);
+    if (/hcaptcha/i.test(url.hostname)) {
+      return /challenge/i.test(`${url.pathname}${url.search}`) ? null : "hcaptcha";
+    }
+    if (/(?:^|\.)challenges\.cloudflare\.com$/i.test(url.hostname)) {
+      return /\/turnstile\//i.test(url.pathname) ? "turnstile" : null;
+    }
+  } catch {
+    return null;
+  }
+  return null;
+}
 
 export interface DetectedCaptchaWidget {
   kind: CaptchaKind;

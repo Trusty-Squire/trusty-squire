@@ -27,7 +27,6 @@
 // starts or reads it and returns without holding a session of its own.
 
 import { createHash } from "node:crypto";
-import type { Observation } from "../provision-session.js";
 import type {
   ActionTabLineageEntry,
   DocumentGeneration,
@@ -35,11 +34,10 @@ import type {
   OpaquePageId,
 } from "../driver/types.js";
 
-/** The wire methods: legacy Contract B operations plus versioned `rpc` and session handoff/resume for vNext REPL. */
+/** The broker wire methods: `connect`, `open`, `rpc`, `close`, `status`, `ceremony`, `handoff`, `resume`. */
 export type BrokerWireMethod =
   | "connect"
   | "open"
-  | "command"
   | "close"
   | "status"
   | "ceremony"
@@ -511,52 +509,19 @@ export interface OpenResult {
    * `needs_user` hand-back); the observation still carries its own session id.
    */
   sessionId?: string;
-  observation: Observation;
-}
-
-/** command: one operator verb against an owned session. */
-export interface CommandRequest {
-  sessionId: string;
-  name: string;
-  args: Record<string, unknown>;
-  /**
-   * Present only when this verb acts as an account. Driving a tab needs none;
-   * a verb that spends the account's credentials (a captcha key, a vault
-   * write, a card release) names the account here, at the call.
-   */
-  account?: BrokerAccount;
-  /**
-   * The embedded signup kit's own wire client keeps keys in its own vault:
-   * credentials a drive captures and logins it invents return to this caller
-   * in the result (`delivered_credentials`) and are never written to a vault.
-   * The agent-facing tools have no such field, and the MCP front ends never
-   * send it.
-   */
-  deliverCredentials?: true;
-}
-export interface CommandResult {
-  result?: unknown;
-  /**
-   * Present only when the broker proved no mutation was dispatched. The caller
-   * may retry the mutation; any other failure must not be replayed.
-   */
-  preDispatchFailure?: { error: string; dispatch: "not_dispatched" };
+  observation: Record<string, unknown>;
 }
 
 /** close: finish a session, or end the connection (the lease boundary). */
 export interface CloseRequest {
   /** Omitted to end the connection. */
   sessionId?: string;
-  /** `operate_finish` payload when closing a session. */
-  args?: Record<string, unknown>;
-  /** Present only when this finish acts as an account (a credential outcome). */
+  /** Present only when this close acts as an account. */
   account?: BrokerAccount;
 }
 export interface CloseResult {
   closed: boolean;
-  /** The `operate_finish` tool payload, when a session was finished. */
   result?: unknown;
-  preDispatchFailure?: { error: string; dispatch: "not_dispatched" };
 }
 
 /**

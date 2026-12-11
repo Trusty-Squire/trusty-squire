@@ -31,10 +31,6 @@
       "types": "./dist/browser-busy.d.ts",
       "import": "./dist/browser-busy.js"
     },
-    "./signup": {
-      "types": "./dist/signup.d.ts",
-      "import": "./dist/signup.js"
-    },
     "./client": {
       "types": "./dist/client.d.ts",
       "import": "./dist/client.js"
@@ -81,7 +77,6 @@
     "prepublishOnly": "npm run build"
   },
   "dependencies": {
-    "@anthropic-ai/sdk": "^0.32.1",
     "@clack/prompts": "^0.11.0",
     "@hpke/core": "^1.9.0",
     "@modelcontextprotocol/sdk": "^1.0.4",
@@ -95,7 +90,6 @@
     "jsonc-parser": "^3.3.1",
     "open": "^10.1.0",
     "ora": "^8.1.1",
-    "patchright": "^1.60.2",
     "sharp": "^0.34.5",
     "smol-toml": "^1.6.1",
     "tldts": "^7.0.30",
@@ -110,7 +104,6 @@
     "@types/ws": "^8.18.1",
     "@vitest/coverage-v8": "^2.1.8",
     "@vouchflow/web": "0.3.1",
-    "playwright": "^1.59.0",
     "tsx": "^4.7.0",
     "typescript": "^5.7.2",
     "vitest": "^2.1.8"

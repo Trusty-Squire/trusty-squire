@@ -10,20 +10,17 @@ import { Client } from "@modelcontextprotocol/sdk/client/index.js";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
 import { canonicalize as vouchflowCanonicalize } from "@vouchflow/web";
 import { exportJWK, SignJWT } from "jose";
-import { chromium, type Browser } from "playwright";
 import sharp from "sharp";
-import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeAll, describe, expect, it, vi } from "vitest";
 import { ApiClient } from "../../../api-client.js";
 import { CLI_EXIT_OK, CLI_EXIT_RUNTIME_ERROR } from "../../../cli/repl-cli.js";
 import { buildServer } from "../../../server.js";
 import type { SessionGuard } from "../../../session-guard.js";
-import { z, type Tool } from "../../../tools/index.js";
-import { BrowserController } from "../../browser.js";
 import { OperatorForwarder } from "../../broker/forwarder.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { listenBroker } from "../../broker/transport.js";
+import { resolveSquirewrightChromeBinary } from "../../driver/index.js";
 import { sealToRecipient } from "../../payment-hpke.js";
-import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
 
 const SYNTHETIC_LOGIN_USER = "alex@m1.example";
 const SYNTHETIC_LOGIN_PASS = "SuperSecretLogin!2026";
@@ -31,26 +28,7 @@ const SYNTHETIC_PAN = "4111111111114242";
 const SYNTHETIC_CVV = "739";
 const MCP_PKG_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 const DIST_BIN = join(MCP_PKG_ROOT, "dist", "bin.js");
-
-function resolveLocalChromiumExecutable(): string | undefined {
-  try {
-    const bundled = chromium.executablePath();
-    if (existsSync(bundled)) return bundled;
-  } catch {
-    // Fall through to system Chrome/Chromium paths.
-  }
-  for (const candidate of [
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ]) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-const CHROMIUM_EXECUTABLE = resolveLocalChromiumExecutable();
+const CHROMIUM_EXECUTABLE = resolveSquirewrightChromeBinary();
 
 async function listenHttpServer(
   handler: RequestListener,
@@ -425,7 +403,6 @@ async function createDefaultBrokerApiHarness(merchantOrigin: string) {
 }
 
 describe("Milestone 1 real-Chromium default-provider signup/login/checkout & compiled CLI session resume proof", () => {
-  let sharedBrowser: Browser | undefined;
   const cleanups: Array<() => Promise<void>> = [];
   const tempDirs: string[] = [];
 
@@ -433,13 +410,6 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
     execFileSync("pnpm", ["build"], { cwd: MCP_PKG_ROOT, stdio: "pipe" });
     if (!existsSync(DIST_BIN)) {
       throw new Error(`build did not produce ${DIST_BIN}`);
-    }
-    if (CHROMIUM_EXECUTABLE !== undefined) {
-      sharedBrowser = await chromium.launch({
-        headless: true,
-        executablePath: CHROMIUM_EXECUTABLE,
-        args: ["--no-sandbox"],
-      });
     }
   }, 120_000);
 
@@ -452,14 +422,9 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
     }
   });
 
-  afterAll(async () => {
-    await sharedBrowser?.close();
-  });
-
-  it.runIf(CHROMIUM_EXECUTABLE !== undefined)(
+  it.runIf(CHROMIUM_EXECUTABLE !== null)(
     "completes real-Chromium signup capture, encrypted login, passkey HPKE checkout through the DEFAULT broker provider, and resumes a session across two compiled dist/bin.js CLI invocations",
     async () => {
-      expect(sharedBrowser).toBeDefined();
 
       // 1. Cross-origin PCI server + merchant fixture server (login + checkout + same-origin iframe).
       const pciSubmissions: Array<{ pan: string; cvv: string }> = [];
@@ -491,6 +456,13 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
     <input id="cvv" autocomplete="cc-csc" />
     <button id="pay" type="button">Pay</button>
     <script>
+      window.addEventListener("load", () => {
+        const pan = document.getElementById("pan").getBoundingClientRect();
+        window.parent.postMessage({
+          type: "m1-pan-box",
+          pan: { x: pan.x, y: pan.y, width: pan.width, height: pan.height },
+        }, "*");
+      });
       document.getElementById("pay").addEventListener("click", async () => {
         const pan = document.getElementById("pan").value;
         const cvv = document.getElementById("cvv").value;
@@ -544,6 +516,20 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
     <h1 id="heading">Checkout Ready</h1>
     <iframe id="summary-frame" name="order-summary" src="/summary"></iframe>
     <iframe id="pci-frame" name="pci-card" src="${pci.origin}/card"></iframe>
+    <script>
+      window.__m1PanBox = null;
+      window.addEventListener("message", (ev) => {
+        if (ev.data && ev.data.type === "m1-pan-box") {
+          const rect = document.getElementById("pci-frame").getBoundingClientRect();
+          window.__m1PanBox = {
+            x: rect.x + ev.data.pan.x,
+            y: rect.y + ev.data.pan.y,
+            width: ev.data.pan.width,
+            height: ev.data.pan.height,
+          };
+        }
+      });
+    </script>
   </body>
 </html>`);
           return;
@@ -573,88 +559,28 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       });
       cleanups.push(() => new Promise((r) => merchant.server.close(() => r())));
 
-      // 2. Real OperatorBroker using the DEFAULT shipped `createBrokerApiVaultProvider`
+      // 2. Real OperatorBroker (Squirewright) using the DEFAULT shipped `createBrokerApiVaultProvider`
       //    (NO `replVaultProviderFactory` override!).
       const apiHarness = await createDefaultBrokerApiHarness(merchant.origin);
-
-      let latestRealPage!: Awaited<
-        ReturnType<Awaited<ReturnType<Browser["newContext"]>>["newPage"]>
-      >;
-      const makeControllerForPage = (
-        ctx: Awaited<ReturnType<Browser["newContext"]>>,
-        page: typeof latestRealPage,
-      ) => {
-        const ctrl = new BrowserController({ humanize: false });
-        (ctrl as unknown as { processOwner: { context: unknown } }).processOwner.context = ctx;
-        ctrl.page = page;
-        ctrl.primaryPage = page;
-        return ctrl;
-      };
 
       const dir = mkdtempSync(join(tmpdir(), "ts-m1-real-default-"));
       tempDirs.push(dir);
       const sockPath = join(dir, "broker.sock");
       const walPath = join(dir, "m1.wal.sqlite");
-      const createdInternalIds: string[] = [];
 
       const broker = new OperatorBroker({
         registryBaseUrl: "https://registry.m1.test",
-        // This M1 harness mocks Patchright's `startHarnessProvisionSession` to
-        // inspect Playwright `Page`/`Frame` handles directly; pin Patchright
-        // explicitly now that the default REPL driver is Squirewright.
-        driverBackend: "patchright",
+        defaultProfileDir: join(dir, "default-profile"),
+        squirewrightHeadless: true,
         ceremonyJournalPath: walPath,
         apiFactory: () => apiHarness.makeApi(),
         cardReleaseOverrides: apiHarness.cardReleaseOverrides,
       });
 
-      const realStartTool: Tool = {
-        name: "operate_start",
-        description: "Real-Chromium operate_start for M1",
-        inputSchema: z.object({ service_url: z.string() }).passthrough(),
-        handler: async (args: Record<string, unknown>) => {
-          const ctx = await sharedBrowser!.newContext({ viewport: { width: 640, height: 480 } });
-          cleanups.push(() => ctx.close().catch(() => undefined));
-          const page = await ctx.newPage();
-          latestRealPage = page;
-          const started = await startHarnessProvisionSession(
-            {
-              browser: makeControllerForPage(ctx, page),
-              serviceUrl: String(args.service_url),
-              initialObservation: "drive",
-            },
-            {
-              observeSession: async () => {
-                throw new Error("unused");
-              },
-              compactV2StartMetadata: () => ({}),
-            },
-          );
-          createdInternalIds.push(started.session_id);
-          return started;
-        },
-      } as unknown as Tool;
-      const realFinishTool: Tool = {
-        name: "operate_finish",
-        description: "Real-Chromium operate_finish for M1",
-        inputSchema: z
-          .object({ session_id: z.string().optional(), outcome: z.string().optional() })
-          .passthrough(),
-        handler: async (args: Record<string, unknown>) => {
-          const sid = String(args.session_id ?? "");
-          if (sid) await finishProvisionSession(sid).catch(() => undefined);
-          return { closed: true };
-        },
-      } as unknown as Tool;
-      Object.defineProperty(broker, "tools", { value: [realStartTool, realFinishTool] });
-
       const listener = await listenBroker(sockPath, broker);
       cleanups.push(async () => {
         await listener.close();
         await broker.shutdown();
-        for (const id of createdInternalIds) {
-          await finishProvisionSession(id).catch(() => undefined);
-        }
       });
 
       const forwarder = new OperatorForwarder(sockPath, guard);
@@ -747,9 +673,10 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       expect(apiHarness.storedCredentials.size).toBe(1);
       expect(JSON.stringify(turn1)).not.toContain(SYNTHETIC_LOGIN_PASS);
 
-      await latestRealPage.waitForFunction(() => document.body.dataset.signedIn === "1", null, {
-        timeout: 5_000,
-      });
+      const loginDeadline = Date.now() + 5_000;
+      while (loginSubmissions.length === 0 && Date.now() < loginDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       expect(loginSubmissions).toEqual([
         { email: SYNTHETIC_LOGIN_USER, password: SYNTHETIC_LOGIN_PASS },
       ]);
@@ -768,10 +695,18 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
             code: `
               const p = await browser.currentPage();
               const heading = await page.evaluate('document.getElementById("heading").textContent');
-              const frames = await page.frames();
-              const summary = frames.find((f) => f.frameUrl.includes("/summary"));
-              const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)});
-              if (!summary || !pci) throw new Error("expected_frames_missing");
+              let summary = null;
+              let pci = null;
+              let panBox = null;
+              for (let i = 0; i < 60; i++) {
+                const frames = await page.frames();
+                summary = frames.find((f) => f.frameUrl.includes("/summary")) ?? null;
+                pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(pci.origin)}) ?? null;
+                panBox = await page.evaluate("window.__m1PanBox");
+                if (summary && pci && panBox) break;
+                await new Promise((r) => setTimeout(r, 50));
+              }
+              if (!summary || !pci || !panBox) throw new Error("expected_frames_missing");
 
               const summaryTotal = await page.frame({ frameId: summary.frameId, framePath: summary.framePath })
                 .evaluate('document.getElementById("total").textContent');
@@ -855,6 +790,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
                 checkoutTerms: grant.checkoutTerms,
                 approvalId: grant.approvalId,
                 paid,
+                panBox,
                 shotBase64: shot.image,
               };
             `,
@@ -877,6 +813,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         };
         approvalId: string;
         paid: { submitted: boolean; approvalId: string; dispatchCount: number };
+        panBox: { x: number; y: number; width: number; height: number };
         shotBase64: string;
       };
       const nonImageText = JSON.stringify({
@@ -913,11 +850,10 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         dispatchCount: 1,
       });
 
-      const realPciFrame = latestRealPage.frames().find((f) => f.url().startsWith(pci.origin));
-      expect(realPciFrame).toBeDefined();
-      await realPciFrame!.waitForFunction(() => document.body.dataset.paid === "1", null, {
-        timeout: 5_000,
-      });
+      const payDeadline = Date.now() + 5_000;
+      while (pciSubmissions.length === 0 && Date.now() < payDeadline) {
+        await new Promise((r) => setTimeout(r, 25));
+      }
       expect(pciSubmissions).toEqual([{ pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV }]);
 
       // Verify PNG screenshot masked card fields cleanly.
@@ -927,11 +863,9 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         const idx = (Math.round(y) * info.width + Math.round(x)) * info.channels;
         return [data[idx]!, data[idx + 1]!, data[idx + 2]!];
       };
-      const panBox = await realPciFrame!.locator("#pan").boundingBox();
-      expect(panBox).not.toBeNull();
-      expect(sampleRgb(panBox!.x + panBox!.width / 2, panBox!.y + panBox!.height / 2)).toEqual([
-        232, 232, 232,
-      ]);
+      expect(
+        sampleRgb(val.panBox.x + val.panBox.width / 2, val.panBox.y + val.panBox.height / 2),
+      ).toEqual([232, 232, 232]);
       expect(sampleRgb(5, 5)).toEqual([24, 48, 96]);
 
       // Close MCP session cleanly.

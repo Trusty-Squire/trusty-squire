@@ -36,7 +36,7 @@ import {
   type SessionCaptureDestination,
   type TabLineageEntry,
 } from "../broker/protocol.js";
-import { storableCredentials } from "../capture/capture.js";
+import { storableCredentials } from "../vault/storable-credentials.js";
 import { EphemeralIdleReaper, MAX_EPHEMERAL_IDLE_TTL_MS } from "../broker/runtime.js";
 import {
   assertFrameTargetBinding,

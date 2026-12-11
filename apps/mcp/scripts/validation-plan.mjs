@@ -37,17 +37,14 @@ export const PLAN_KIND = Object.freeze({
 // and finish-consolidation oracle; a session-hub change that only ran
 // test:fast would be fail-open for that work.
 export const SESSION_HUB_FILES = Object.freeze([
-  "src/bot/provision-session.ts",
-  "src/bot/session/lifecycle.ts",
-  "src/bot/session/model.ts",
-  "src/bot/act/act.ts",
-  "src/bot/operate-drive.ts",
-  "src/bot/oauth-login.ts",
+  "src/bot/repl/broker-bridge.ts",
+  "src/bot/repl/worker-host.ts",
+  "src/bot/google-login.ts",
 ]);
 
 export const SESSION_EXTRA_TESTS = Object.freeze([
-  "src/bot/__tests__/operate-session-flow.test.ts",
-  "src/bot/__tests__/session-characterization.test.ts",
+  "src/bot/repl/__tests__/milestone0-trust-contract.test.ts",
+  "src/bot/repl/__tests__/milestone1-repl-cli.test.ts",
 ]);
 
 // A bug in the selector, the tier runner, or the planner skips tests
@@ -92,11 +89,11 @@ export function isFullSuiteCone(mcpRel) {
   if (/^vitest[.-]/.test(basename(rel)) || rel === "vitest.tiers.ts" || rel === "vitest.shared.ts") {
     return true;
   }
-  if (rel === "src/bot/browser.ts" || rel === "src/bot/page-driver.ts") return true;
+  if (rel.startsWith("src/bot/driver/squirewright/")) return true;
   if (rel.startsWith("src/bot/broker/")) return true;
   if (rel.startsWith("src/bot/browser-process-")) return true;
   if (rel.startsWith("src/bot/owner-process-reaper")) return true;
-  if (rel === "src/tools/inject-card.ts") return true;
+  if (rel === "src/bot/ceremony-window.ts") return true;
   return false;
 }
 

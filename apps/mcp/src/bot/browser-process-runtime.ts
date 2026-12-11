@@ -1,5 +1,3 @@
-import type { chromium as baseChromium } from "playwright";
-import { createRequire } from "node:module";
 import { Socket } from "node:net";
 import {
   accessSync,
@@ -45,12 +43,6 @@ import {
   untrackOwnerBrowserLaunch,
   untrackOwnerProcess,
 } from "./owner-process-reaper.js";
-
-// patchright is loaded lazily through require() so importing this module
-// stays cheap for callers that never launch a browser.
-const require = createRequire(import.meta.url);
-
-export type StealthProfile = "baseline" | "cdp_hardened";
 
 // Operator signup runs are deliberately headed. Google, Stytch, and Cloudflare
 // routinely reject a headless Chrome even when it is otherwise self-launched.
@@ -299,27 +291,6 @@ export async function closeLocalBrowserLaunch(
     throw new Error("local login browser closure unproven");
   }
   (runtime.untrack ?? untrackOwnerBrowserLaunch)(marker);
-}
-
-// The operator browser always launches through patchright, which runs
-// evaluations in an isolated world and removes the automation tells
-// (mainWorldExecution, navigator.webdriver, viewport) that Turnstile,
-// reCAPTCHA v3 and Google's consent SPA score on. See docs/ARCHITECTURE.md.
-let cachedChromium: typeof baseChromium | null = null;
-
-// The stealth profile the cached launcher represents, read back via
-// BrowserController.stealthProfile for the CaptchaEvent tag.
-let activeStealthProfile: StealthProfile = "baseline";
-
-export function activeStealthProfileValue(): StealthProfile {
-  return activeStealthProfile;
-}
-
-export function getChromium(): typeof baseChromium {
-  if (cachedChromium !== null) return cachedChromium;
-  cachedChromium = (require("patchright") as { chromium: typeof baseChromium }).chromium;
-  activeStealthProfile = "cdp_hardened";
-  return cachedChromium;
 }
 
 // Real-Chromium-family browser channels we'll prefer over the bundled

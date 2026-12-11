@@ -4,8 +4,11 @@ import { createServer } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it } from "vitest";
-import { BROWSER_QUIT_SIGNAL, quitBrowserGracefully } from "../browser-process-runtime.js";
-import { resolveChannelBinary } from "../browser.js";
+import {
+  BROWSER_QUIT_SIGNAL,
+  quitBrowserGracefully,
+  resolveChannelBinary,
+} from "../browser-process-runtime.js";
 
 // Regression: `connect` established a real Google session in the bot's Chrome
 // profile and then threw it away. Chrome routes SIGTERM to its "session

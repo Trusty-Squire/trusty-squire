@@ -1,11 +1,13 @@
-import { expect, it, vi } from "vitest";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { expect, it } from "vitest";
 import { BrokerClientRegistry, retryableBrokerShutdown } from "../broker/daemon.js";
-import { BrokerRuntime } from "../broker/runtime.js";
+import { MultiProfileBrokerCustody } from "../broker/runtime.js";
 
 it("does not count a status probe as an active broker client", () => {
   const clients = new BrokerClientRegistry();
   clients.admit("probe-1", true);
-  // A probe is admitted but does not hold a client claim.
   expect(clients.idle()).toBe(true);
   expect(clients.counts("probe-1")).toBe(false);
   clients.touch("probe-1");
@@ -46,76 +48,31 @@ it("allows a later signal to retry after cleanup cannot prove closure", async ()
   expect(attempts).toBe(2);
 });
 
-it("a close that cannot drain leaves the identity cell serving", async () => {
-  // A close is refused whenever a live session still
-  // owns the shared browser. `BrokerRuntime.close()` is what decides that, and
-  // entering the closing state on that path is what wedged the broker for good:
-  // every later acquire reads `closing` as "Identity cell is draining" and
-  // refuses, while the sessions that blocked the drain keep it alive.
-  vi.stubEnv("BOT_CDP_ENDPOINT", "http://127.0.0.1:1");
+it("a close that cannot drain while sessions remain leaves custody serving", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "ts-daemon-custody-"));
   try {
-    const runtime = new BrokerRuntime();
-    // `acquire` launches a real browser, so plant the session bookkeeping a
-    // live session would hold directly: `close()` reads only this map.
-    const sessions = (runtime as unknown as { sessions: Map<unknown, () => void> }).sessions;
-    sessions.set({}, () => undefined);
-    await expect(runtime.close()).resolves.toBe(false);
-    sessions.clear();
-    // Past the closing gate, the next launch is refused for an unrelated,
-    // real reason rather than "Identity cell is draining".
-    await expect(runtime.acquire({})).rejects.toThrow("Broker requires a locally owned browser");
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: dir,
+      preAcquiredProfiles: [dir],
+    });
+    let closed = false;
+    const handle = await custody.acquireExternalCell({
+      profileDir: dir,
+      launch: async () => ({
+        driver: { kind: "fake" },
+        proxyKey: null,
+        isClosed: () => closed,
+        isProcessExited: () => closed,
+        close: async () => {
+          closed = true;
+        },
+      }),
+    });
+    await expect(custody.close()).resolves.toBe(false);
+    expect(custody.custodyStatus().draining).toBe(false);
+    await handle.release();
+    await expect(custody.close()).resolves.toBe(true);
   } finally {
-    vi.unstubAllEnvs();
-  }
-});
-
-it("a close whose force-close cannot prove the tree died leaves the cell serving", async () => {
-  // The other exit that returns false. `closing` is the flag every later
-  // `acquire` reads as "identity cell is draining", and `resume()` — the only
-  // thing that clears it — refuses while an owner remains, so leaving it set
-  // here wedged the broker permanently: every session refused, the idle
-  // shutdown looping on the same failed close, and connect reporting a busy
-  // browser no session actually owned.
-  vi.stubEnv("BOT_CDP_ENDPOINT", "http://127.0.0.1:1");
-  try {
-    const runtime = new BrokerRuntime();
-    const internals = runtime as unknown as {
-      owner: { close: () => Promise<string>; forceCloseOwnedProcessTree: () => Promise<string> };
-    };
-    internals.owner = {
-      close: async () => "unknown",
-      forceCloseOwnedProcessTree: async () => "unknown",
-    };
-    await expect(runtime.close()).resolves.toBe(false);
-    await expect(runtime.acquire({})).rejects.toThrow("Broker requires a locally owned browser");
-  } finally {
-    vi.unstubAllEnvs();
-  }
-});
-
-it("a failed close leaves a pre-existing custody-unproven latch set", async () => {
-  // `closing` means two things. A drain sets it for the duration of the drain.
-  // The launch-failure path sets it when an owner could NOT be closed, with the
-  // owner deliberately retained, so no later acquire touches a profile whose
-  // Chrome was never proven dead. A close that fails must undo only its own
-  // drain, never that latch — the daemon reports "retaining physical custody"
-  // on exactly this path, and the runtime has to actually retain it.
-  vi.stubEnv("BOT_CDP_ENDPOINT", "http://127.0.0.1:1");
-  try {
-    const runtime = new BrokerRuntime();
-    const internals = runtime as unknown as {
-      closing: boolean;
-      owner: { close: () => Promise<string>; forceCloseOwnedProcessTree: () => Promise<string> };
-    };
-    internals.owner = {
-      close: async () => "unknown",
-      forceCloseOwnedProcessTree: async () => "unknown",
-    };
-    internals.closing = true;
-
-    await expect(runtime.close()).resolves.toBe(false);
-    await expect(runtime.acquire({})).rejects.toThrow("Identity cell is draining");
-  } finally {
-    vi.unstubAllEnvs();
+    rmSync(dir, { recursive: true, force: true });
   }
 });

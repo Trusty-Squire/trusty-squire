@@ -386,42 +386,6 @@ describe("flat operation grammar", () => {
     },
   );
 
-  it("requires each login action's own fields and keeps defaults and unknown-field stripping", () => {
-    const input = schema("operate_login");
-    for (const args of [
-      { action: "oauth", provider: "google", ref: "e1" },
-      { action: "settle_oauth" },
-      { action: "prepare_signup" },
-      { action: "store_signup", service: "amazon", login_hosts: ["amazon.com"] },
-      { action: "load_saved", reference },
-      { action: "load_saved", service: "amazon" },
-    ]) {
-      const parsed = input.parse({ session_id: "fixture", ...args });
-      expect(input.parse(parsed)).toEqual(parsed);
-    }
-    expect(
-      input.parse({
-        session_id: "fixture",
-        action: "prepare_signup",
-        provider: 123,
-        unknown: true,
-      }),
-    ).toEqual({ session_id: "fixture", action: "prepare_signup" });
-    for (const args of [
-      {},
-      { provider: "google", ref: "e1" },
-      { action: "oauth", provider: "google" },
-      { action: "store_signup", service: "amazon" },
-      { action: "store_signup", service: "amazon", login_hosts: [] },
-      { action: "prepare_signup", password_length: 10 },
-    ])
-      expect(input.safeParse({ session_id: "fixture", ...args }).success).toBe(false);
-    expect(input.parse({ session_id: "fixture", action: "load_saved", reference })).toMatchObject({
-      fields: ["login", "password"],
-      slot_prefix: "vault",
-    });
-  });
-
   it("preserves strict unknown behavior even across variant fields", () => {
     const input = flatVariants({
       start: z.object({ reference: z.string() }).strict(),

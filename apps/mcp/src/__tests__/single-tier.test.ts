@@ -1,13 +1,9 @@
-import { operatorHandlerForwarder } from "./operator-handler-forwarder.js";
 // Locks the single-tier invariant: every install is account-bound.
-// (Previously this file enforced the Tier-0-by-default invariant; that
-// product position was removed in favor of one consistent auth path.)
 //
 // Verified here:
 //   1. A buildServer(null) gates every valid tool call with instructions to
 //      connect the install to an account.
-//   2. The CLI no longer accepts `--pair` as a no-op or anything else;
-//      pairing is automatic and lives inside the `connect` command.
+//   2. Malformed arguments are rejected locally before auth checks.
 
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryTransport } from "@modelcontextprotocol/sdk/inMemory.js";
@@ -24,15 +20,16 @@ describe("single-tier account gate", () => {
     await client.connect(clientTransport);
 
     try {
-      // The tool list is still advertised — listing tools is a pure
-      // metadata operation and doesn't require auth.
       const { tools } = await client.listTools();
       const names = tools.map((t) => t.name);
-      expect(names).toContain("operate_start");
+      expect(names).toContain("repl");
+      expect(names).toContain("list_credentials");
+      expect(names).not.toContain("operate_start");
+      expect(names).not.toContain("inject_card");
       expect(names).not.toContain("provision");
       expect(names).not.toContain("check_provision_status");
 
-      const malformed = await client.callTool({ name: "operate_start", arguments: {} });
+      const malformed = await client.callTool({ name: "repl", arguments: {} });
       const malformedError = JSON.parse(
         (malformed.content as Array<{ text: string }>)[0]!.text,
       ).error;
@@ -84,13 +81,7 @@ describe("MCP client identity", () => {
       setRequestingAgent,
       listPaymentCards: vi.fn().mockResolvedValue([]),
     } as unknown as ApiClient;
-    const server = await buildServer(
-      api,
-      undefined,
-      undefined,
-      undefined,
-      operatorHandlerForwarder(api),
-    );
+    const server = await buildServer(api);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
     const client = new Client({ name: "Hermes", version: "1.0.0" });
@@ -106,83 +97,19 @@ describe("MCP client identity", () => {
 });
 
 describe("MCP tool argument validation", () => {
-  it("rejects missing card-injection arguments", async () => {
+  it("rejects malformed repl arguments cleanly", async () => {
     const api = { setRequestingAgent: vi.fn() } as unknown as ApiClient;
-    const server = await buildServer(
-      api,
-      undefined,
-      undefined,
-      undefined,
-      operatorHandlerForwarder(api),
-    );
+    const server = await buildServer(api);
     const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
     await server.connect(serverTransport);
     const client = new Client({ name: "validation-test", version: "1.0.0" });
     await client.connect(clientTransport);
 
     try {
-      const result = await client.callTool({ name: "inject_card", arguments: {} });
+      const result = await client.callTool({ name: "repl", arguments: { code: "" } });
       expect(result.isError).toBe(true);
       const { error } = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
       expect(error.code).toBe("invalid_arguments");
-      expect(error.message).toContain("merchant");
-    } finally {
-      await client.close();
-    }
-  });
-
-  it("returns repair objects for malformed action and card-target grammar", async () => {
-    const api = { setRequestingAgent: vi.fn() } as unknown as ApiClient;
-    const server = await buildServer(
-      api,
-      undefined,
-      undefined,
-      undefined,
-      operatorHandlerForwarder(api),
-    );
-    const [clientTransport, serverTransport] = InMemoryTransport.createLinkedPair();
-    await server.connect(serverTransport);
-    const client = new Client({ name: "validation-test", version: "1.0.0" });
-    await client.connect(clientTransport);
-
-    try {
-      const badKind = await client.callTool({
-        name: "operate_select",
-        arguments: { session_id: "session_1", ref: "@e:field", values: [] },
-      });
-      const missingSlot = await client.callTool({
-        name: "operate_type",
-        arguments: { session_id: "session_1", ref: "@e:field" },
-      });
-      const missingTypeTarget = await client.callTool({
-        name: "operate_type",
-        arguments: { session_id: "session_1", text: "x" },
-      });
-      const badCardTarget = await client.callTool({
-        name: "inject_card",
-        arguments: {
-          merchant: "Test merchant",
-          amount_cents: 100,
-          currency: "USD",
-          item: "Test item",
-          reason: "Test reason",
-          card_ref: "card_1",
-          fields: { pan: { ref: "" } },
-        },
-      });
-      for (const result of [badKind, missingSlot, missingTypeTarget, badCardTarget]) {
-        expect(result.isError).toBe(true);
-        const { error } = JSON.parse((result.content as Array<{ text: string }>)[0]!.text);
-        expect(error.code).toBe("invalid_arguments");
-      }
-      const missingSlotError = JSON.parse(
-        (missingSlot.content as Array<{ text: string }>)[0]!.text,
-      ).error;
-      expect(missingSlotError.message).toContain("text or slot");
-      const missingTypeTargetError = JSON.parse(
-        (missingTypeTarget.content as Array<{ text: string }>)[0]!.text,
-      ).error;
-      expect(missingTypeTargetError.message).toContain("ref");
     } finally {
       await client.close();
     }

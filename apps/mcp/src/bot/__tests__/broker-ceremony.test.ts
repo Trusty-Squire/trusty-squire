@@ -14,7 +14,6 @@ import {
   type InstallStatus,
 } from "../broker/ceremony.js";
 import { logoutProvidersThroughSession } from "../google-login.js";
-import { controlLabelV2 } from "../compact-observation-v2.js";
 import type { SessionData } from "../../session.js";
 
 const CONFIRM_URL = "https://trustysquire.ai/install?token=code-1";
@@ -84,11 +83,28 @@ function harness(overrides: Partial<CeremonyHostDeps> = {}): Harness {
       };
       tabs.push(tab);
       return {
-        command: async (name, args) => {
-          tab.commands.push({ name, args });
-          return name === "operate_ceremony_window" && args.action === "show_phone"
-            ? { left: 0, top: 0, width: 400, height: 800 }
-            : { ok: true };
+        navigate: async (url) => {
+          tab.commands.push({ name: "page.navigate", args: { url } });
+        },
+        observe: async () => {
+          tab.commands.push({ name: "page.observe", args: {} });
+          return [];
+        },
+        click: async (ref) => {
+          tab.commands.push({ name: "page.click", args: { ref } });
+        },
+        fetchText: async (url) => {
+          tab.commands.push({ name: "fetchText", args: { url } });
+          return { status: 200, finalUrl: url, bodyText: "" };
+        },
+        windowControl: {
+          showPhone: async () => {
+            tab.commands.push({ name: "windowControl", args: { action: "show_phone" } });
+            return { left: 0, top: 0, width: 400, height: 800 };
+          },
+          restore: async () => {
+            tab.commands.push({ name: "windowControl", args: { action: "restore" } });
+          },
         },
         close: tab.close,
       } satisfies CeremonyTab;
@@ -543,26 +559,47 @@ describe("pollInstallStatus", () => {
 
 describe("operatorCeremonyTab", () => {
   function fakeOperator(opened: { sessionId?: string; observation?: unknown }) {
+    const restore = vi.fn(async () => undefined);
+    const showPhone = vi.fn(async () => ({ left: 0, top: 0, width: 500, height: 932 }));
     return {
       open: vi.fn(async () => ({ observation: {}, ...opened })),
-      command: vi.fn(async () => ({ result: { url: CONFIRM_URL } })),
+      rpc: vi.fn(async (_p, req: { method: string }) =>
+        req.method === "page.observe"
+          ? {
+              rpcVersion: 1,
+              ok: true,
+              result: {
+                elements: [{ ref: "el_1", tag: "button", role: "button", visibleText: "Sign out" }],
+              },
+              receipt: {},
+            }
+          : { rpcVersion: 1, ok: true, result: { url: CONFIRM_URL }, receipt: {} },
+      ),
+      ceremonyFetchText: vi.fn(async () => ({
+        status: 200,
+        finalUrl: "https://mail.google.com/mail/u/0/feed/atom",
+        bodyText: "<title>Gmail - Inbox for user@example.com</title>",
+      })),
+      ceremonyWindowControl: vi.fn(() => ({ showPhone, restore })),
       closeSession: vi.fn(async () => ({ closed: true })),
       disconnect: vi.fn(async () => undefined),
     };
   }
 
-  it("opens the confirm page as a ceremony session and drives it with its own id", async () => {
+  it("opens the confirm page as a ceremony session and drives it via rpcV1", async () => {
     const operator = fakeOperator({ sessionId: "s-1" });
-    const tab = await operatorCeremonyTab(operator as never)(CONFIRM_URL);
+    const tab = await operatorCeremonyTab(operator as never)(CONFIRM_URL, { background: false });
     expect(operator.open).toHaveBeenCalledWith(
       expect.objectContaining({ agentId: "connect-ceremony" }),
-      { serviceUrl: CONFIRM_URL, ceremony: true },
+      { serviceUrl: CONFIRM_URL, ceremony: true, repl: true, background: false },
       expect.any(String),
     );
-    await expect(tab.command("operate_observe", {})).resolves.toEqual({ url: CONFIRM_URL });
-    expect(operator.command).toHaveBeenCalledWith(
+    await expect(tab.observe()).resolves.toEqual([
+      { ref: "el_1", role: "button", label: "Sign out" },
+    ]);
+    expect(operator.rpc).toHaveBeenCalledWith(
       expect.anything(),
-      { sessionId: "s-1", name: "operate_observe", args: { session_id: "s-1" } },
+      { rpcVersion: 1, sessionId: "s-1", method: "page.observe", params: { mode: "ax" } },
       expect.any(String),
     );
     await tab.close();
@@ -590,27 +627,30 @@ describe("operatorCeremonyTab", () => {
 });
 
 describe("logoutProvidersThroughSession", () => {
-  it("drives the deferred --force-relogin logout through the ceremony tab's own commands", async () => {
-    const signOut = controlLabelV2("Sign out")!;
-    const commands: { name: string; args: Record<string, unknown> }[] = [];
+  it("drives the deferred --force-relogin logout through Squirewright ceremony tab verbs", async () => {
+    const steps: { op: string; arg?: string }[] = [];
     await logoutProvidersThroughSession(
       {
-        command: async (name, args) => {
-          commands.push({ name, args });
-          // Rows travel the REAL wire shape — positional tuples [ref, role,
-          // facts?] with a wire role letter and the @slug alias first.
-          return name === "operate_observe" ? { safe_table: [[signOut, "b", signOut]] } : {};
+        navigate: async (url) => {
+          steps.push({ op: "navigate", arg: url });
+        },
+        observe: async () => {
+          steps.push({ op: "observe" });
+          return [{ ref: "ref_sign_out", role: "button", label: "Sign out" }];
+        },
+        click: async (ref) => {
+          steps.push({ op: "click", arg: ref });
         },
       },
       CONFIRM_URL,
       ["google", "github"],
     );
-    expect(commands).toEqual([
-      { name: "operate_navigate", args: { url: "https://accounts.google.com/Logout" } },
-      { name: "operate_navigate", args: { url: "https://github.com/logout" } },
-      { name: "operate_observe", args: {} },
-      { name: "operate_click", args: { ref: signOut } },
-      { name: "operate_navigate", args: { url: CONFIRM_URL } },
+    expect(steps).toEqual([
+      { op: "navigate", arg: "https://accounts.google.com/Logout" },
+      { op: "navigate", arg: "https://github.com/logout" },
+      { op: "observe" },
+      { op: "click", arg: "ref_sign_out" },
+      { op: "navigate", arg: CONFIRM_URL },
     ]);
   });
 });

@@ -19,6 +19,56 @@ import { ApiClient } from "../../api-client.js";
 import type { SessionGuard } from "../../session-guard.js";
 import type { SessionData } from "../../session.js";
 import type { OpenResult } from "../broker/protocol.js";
+import {
+  asDocumentGeneration,
+  asOpaqueContextId,
+  asOpaquePageId,
+  type ReplDriverBackend,
+} from "../driver/types.js";
+
+function mockReplOpen(operator: OperatorBroker, closed: string[]) {
+  vi.spyOn(operator, "open").mockImplementation(async (principal, rawParams) => {
+    const tab = randomUUID();
+    const url =
+      typeof (rawParams as { serviceUrl?: unknown })?.serviceUrl === "string"
+        ? (rawParams as { serviceUrl: string }).serviceUrl
+        : "https://example.test";
+    const handle = {
+      contextId: asOpaqueContextId(`ctx_${tab}`),
+      pageId: asOpaquePageId(`page_${tab}`),
+      docGen: asDocumentGeneration(1),
+    };
+    const driver: ReplDriverBackend = {
+      listPages: async () => [{ handle, url, origin: new URL(url).origin }],
+      currentPage: async () => ({ handle, url, origin: new URL(url).origin }),
+      newPage: async () => ({ handle, url, origin: new URL(url).origin }),
+      closePage: async () => undefined,
+      listFrames: async () => [],
+      resolveFrameInfo: async () => null,
+      navigate: async () => undefined,
+      click: async () => undefined,
+      type: async () => undefined,
+      select: async () => "",
+      press: async () => undefined,
+      scroll: async () => undefined,
+      screenshot: async () => "",
+      observe: async () => ({}) as never,
+      evaluate: async () => tab,
+      evaluateInFrame: async () => tab,
+    };
+    const sessionId = await operator.openReplSession(principal, {
+      driver,
+      targetId: tab,
+      cleanup: () => {
+        closed.push(tab);
+      },
+    });
+    return {
+      sessionId,
+      observation: { session_id: sessionId, url, tab } as OpenResult["observation"],
+    };
+  });
+}
 
 class Peer {
   private next = 1;
@@ -238,7 +288,7 @@ it("serves two profile brokers through their own relays at the same time", async
   });
   await Promise.all(clients.map(async (client, index) => await client.connect(transports[index]!)));
   const lists = await Promise.all(clients.map(async (client) => await client.listTools()));
-  expect(lists.every(({ tools }) => tools.some(({ name }) => name === "operate_start"))).toBe(true);
+  expect(lists.every(({ tools }) => tools.some(({ name }) => name === "repl"))).toBe(true);
   expect(admissions).toEqual([1, 1]);
 });
 
@@ -382,30 +432,7 @@ it("isolates concurrent socket principals, attributes vault calls, coexists with
   });
   const operator = new OperatorBroker({ registryBaseUrl: baseUrl });
   const closed: string[] = [];
-  vi.spyOn(operator, "open").mockImplementation(async (principal) => {
-    const tab = randomUUID();
-    const sessionId = await operator.authority.open(principal, async () => ({
-      targetId: tab,
-      invoke: async (_name, args) => ({
-        session_id: args.session_id,
-        tab,
-        closed: _name === "operate_finish",
-      }),
-      close: async () => {
-        closed.push(tab);
-        return true;
-      },
-      orphan: async () => undefined,
-    }));
-    return {
-      sessionId,
-      observation: {
-        session_id: sessionId,
-        url: "https://example.test",
-        tab,
-      } as OpenResult["observation"],
-    };
-  });
+  mockReplOpen(operator, closed);
   const path = join(root, "mcp.sock");
   let shared = await listenSharedMcp(operator, path, guard);
   cleanup.push(async () => await shared.close());
@@ -423,26 +450,33 @@ it("isolates concurrent socket principals, attributes vault calls, coexists with
   };
   const [alice, bob] = await Promise.all([connect("alice"), connect("bob")]);
   const [a, b] = await Promise.all([
-    alice.tool("operate_start", { service_url: "https://example.test/a" }),
-    bob.tool("operate_start", { service_url: "https://example.test/b" }),
+    alice.tool("repl", { url: "https://example.test/a", code: "return await page.evaluate('tab');" }),
+    bob.tool("repl", { url: "https://example.test/b", code: "return await page.evaluate('tab');" }),
   ]);
-  const aSession = text(a).session_id;
-  const bSession = text(b).session_id;
+  const aSession = text(a).sessionId as string;
+  const bSession = text(b).sessionId as string;
+  expect(aSession).toBeTruthy();
+  expect(bSession).toBeTruthy();
   expect(aSession).not.toBe(bSession);
-  expect(text(a).tab).not.toBe(text(b).tab);
-  expect(text(await alice.tool("operate_observe", { session_id: aSession })).tab).toBeTruthy();
-  expect(text(await bob.tool("operate_observe", { session_id: bSession })).tab).toBeTruthy();
-  expect(text(await bob.tool("operate_observe", { session_id: aSession })).error.code).toBe(
-    "stale_lease",
-  );
+  expect(text(a).value).not.toBe(text(b).value);
+  expect(
+    text(await alice.tool("repl", { sessionId: aSession, code: "return await page.evaluate('tab');" })).value,
+  ).toBe(text(a).value);
+  expect(
+    text(await bob.tool("repl", { sessionId: bSession, code: "return await page.evaluate('tab');" })).value,
+  ).toBe(text(b).value);
+  expect(
+    text(await bob.tool("repl", { sessionId: aSession, code: "return await page.evaluate('tab');" })).error.code,
+  ).toBe("stale_lease");
   await Promise.all([alice.tool("list_credentials", {}), bob.tool("list_credentials", {})]);
   expect(headers).toContain("alice");
   expect(headers).toContain("bob");
 
   const wirePath = join(root, "broker.sock");
   const wire = await listenBroker(wirePath, {
+    connected: () => operator.connected(),
     call: async (principal, method, params, id) =>
-      method === "open" || method === "command"
+      method === "open" || method === "rpc"
         ? await operator.withRegisteredRequest(
             principal,
             id,
@@ -470,27 +504,29 @@ it("isolates concurrent socket principals, attributes vault calls, coexists with
     await forwarder.close();
   });
   const stdioStart = await stdioClient.callTool({
-    name: "operate_start",
-    arguments: { service_url: "https://example.test/stdio" },
+    name: "repl",
+    arguments: { url: "https://example.test/stdio", code: "return await page.evaluate('tab');" },
   });
-  const stdioSession = text(stdioStart).session_id;
+  const stdioSession = text(stdioStart).sessionId as string;
   expect(stdioSession).toBeTruthy();
   expect(operator.authority.inventory().sessions).toBe(3);
 
   alice.close();
   await vi.waitFor(() => expect(operator.authority.inventory().sessions).toBe(2));
   expect(closed).toHaveLength(1);
-  expect(text(await bob.tool("operate_observe", { session_id: bSession })).tab).toBeTruthy();
+  expect(
+    text(await bob.tool("repl", { sessionId: bSession, code: "return await page.evaluate('tab');" })).value,
+  ).toBe(text(b).value);
   const aliceAgain = await connect("alice");
-  expect(text(await aliceAgain.tool("operate_observe", { session_id: aSession })).error.code).toBe(
-    "stale_lease",
-  );
+  expect(
+    text(await aliceAgain.tool("repl", { sessionId: aSession, code: "return await page.evaluate('tab');" })).error.code,
+  ).toBe("stale_lease");
   aliceAgain.close();
   bob.close();
   await vi.waitFor(() => expect(operator.authority.inventory().sessions).toBe(1));
   await stdioClient.callTool({
-    name: "operate_finish",
-    arguments: { session_id: stdioSession, outcome: "none" },
+    name: "repl",
+    arguments: { sessionId: stdioSession, code: "return true;", close: true },
   });
   await stdioClient.close();
   await forwarder.close();
@@ -500,7 +536,7 @@ it("isolates concurrent socket principals, attributes vault calls, coexists with
   const reconnected = await connect("alice");
   expect(
     (await reconnected.call("tools/list")).tools.some(
-      (tool: { name: string }) => tool.name === "operate_start",
+      (tool: { name: string }) => tool.name === "repl",
     ),
   ).toBe(true);
   reconnected.close();
@@ -511,22 +547,7 @@ it("refuses a second connection on the first connection's session", async () => 
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
   const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
   const closed: string[] = [];
-  vi.spyOn(operator, "open").mockImplementation(async (principal) => {
-    const tab = randomUUID();
-    const sessionId = await operator.authority.open(principal, async () => ({
-      targetId: tab,
-      invoke: async (_name, args) => ({ session_id: args.session_id, tab }),
-      close: async () => {
-        closed.push(tab);
-        return true;
-      },
-      orphan: async () => undefined,
-    }));
-    return {
-      sessionId,
-      observation: { session_id: sessionId, tab } as unknown as OpenResult["observation"],
-    };
-  });
+  mockReplOpen(operator, closed);
   const path = join(root, "mcp.sock");
   const shared = await listenSharedMcp(operator, path, () => ({
     bind: async () =>
@@ -554,25 +575,30 @@ it("refuses a second connection on the first connection's session", async () => 
   const alice = await connect("alice");
   const bob = await connect("bob");
   const aSession = text(
-    await alice.tool("operate_start", { service_url: "https://example.test/a" }),
-  ).session_id as string;
-  const bSession = text(await bob.tool("operate_start", { service_url: "https://example.test/b" }))
-    .session_id as string;
+    await alice.tool("repl", { url: "https://example.test/a", code: "return await page.evaluate('tab');" }),
+  ).sessionId as string;
+  const bSession = text(
+    await bob.tool("repl", { url: "https://example.test/b", code: "return await page.evaluate('tab');" }),
+  ).sessionId as string;
+  expect(aSession).toBeTruthy();
+  expect(bSession).toBeTruthy();
   expect(aSession).not.toBe(bSession);
-  expect(text(await bob.tool("operate_observe", { session_id: aSession })).error.code).toBe(
-    "stale_lease",
-  );
-  expect(text(await alice.tool("operate_observe", { session_id: bSession })).error.code).toBe(
-    "stale_lease",
-  );
+  expect(
+    text(await bob.tool("repl", { sessionId: aSession, code: "return await page.evaluate('tab');" })).error.code,
+  ).toBe("stale_lease");
+  expect(
+    text(await alice.tool("repl", { sessionId: bSession, code: "return await page.evaluate('tab');" })).error.code,
+  ).toBe("stale_lease");
 
   alice.close();
   await vi.waitFor(() => expect(closed).toHaveLength(1));
-  expect(text(await bob.tool("operate_observe", { session_id: bSession })).tab).toBeTruthy();
+  expect(
+    text(await bob.tool("repl", { sessionId: bSession, code: "return await page.evaluate('tab');" })).value,
+  ).toBeTruthy();
   const aliceAgain = await connect("alice");
-  expect(text(await aliceAgain.tool("operate_observe", { session_id: aSession })).error.code).toBe(
-    "stale_lease",
-  );
+  expect(
+    text(await aliceAgain.tool("repl", { sessionId: aSession, code: "return await page.evaluate('tab');" })).error.code,
+  ).toBe("stale_lease");
   aliceAgain.close();
   bob.close();
 });
@@ -582,22 +608,7 @@ it("closes the agent's session when a `server` relay process is killed", async (
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
   const operator = new OperatorBroker({ registryBaseUrl: "http://unused.test" });
   const closed: string[] = [];
-  vi.spyOn(operator, "open").mockImplementation(async (principal) => {
-    const tab = randomUUID();
-    const sessionId = await operator.authority.open(principal, async () => ({
-      targetId: tab,
-      invoke: async (_name, args) => ({ session_id: args.session_id, tab }),
-      close: async () => {
-        closed.push(tab);
-        return true;
-      },
-      orphan: async () => undefined,
-    }));
-    return {
-      sessionId,
-      observation: { session_id: sessionId, tab } as unknown as OpenResult["observation"],
-    };
-  });
+  mockReplOpen(operator, closed);
   const path = join(root, ".trusty-squire", "mcp.sock");
   const shared = await listenSharedMcp(operator, path, () => ({
     bind: async () =>
@@ -650,10 +661,10 @@ it("closes the agent's session when a `server` relay process is killed", async (
   });
   child.stdin.write(JSON.stringify({ jsonrpc: "2.0", method: "notifications/initialized" }) + "\n");
   const started = await call(2, "tools/call", {
-    name: "operate_start",
-    arguments: { service_url: "https://example.test" },
+    name: "repl",
+    arguments: { url: "https://example.test", code: "return await page.evaluate('tab');" },
   });
-  expect(text(started).session_id).toBeTruthy();
+  expect(text(started).sessionId).toBeTruthy();
   expect(operator.authority.inventory().sessions).toBe(1);
   child.kill("SIGKILL");
   await new Promise<void>((resolve) => child.once("exit", () => resolve()));

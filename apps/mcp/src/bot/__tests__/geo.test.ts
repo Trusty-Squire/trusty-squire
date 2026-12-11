@@ -6,7 +6,7 @@
 // IANA zone must come back null and let the caller keep its default.
 
 import { describe, expect, it } from "vitest";
-import { parseEgressGeo } from "../browser.js";
+import { parseEgressGeo } from "../browser-process-runtime.js";
 
 // A representative ipinfo.io/json response (Seoul / SK Broadband).
 const seoul = JSON.stringify({

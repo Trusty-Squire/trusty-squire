@@ -1,12 +1,9 @@
-import type { EventEmitter } from "node:events";
 import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import type { Frame, Page } from "playwright";
 import sharp from "sharp";
 import { afterEach, describe, expect, it } from "vitest";
 import type { ApiClient } from "../../../api-client.js";
-import { z, type Tool } from "../../../tools/index.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
@@ -23,11 +20,6 @@ import {
   type PageHandle,
   type ReplDriverBackend,
 } from "../../driver/types.js";
-import { OpaqueBrowserDriverAdapter } from "../../driver/adapter.js";
-import { BrowserController } from "../../browser.js";
-import { CardValueOutputMask } from "../../card-value-output-mask.js";
-import { OperatorEvidenceCollector } from "../../operator-evidence.js";
-import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
 import { BrokerAuthority, type BrokerPrincipal } from "../../broker/authority.js";
 import { CeremonyJournal } from "../../broker/ceremony-journal.js";
 import { CeremonyGate, type BrokerSessionEvent } from "../../broker/ceremony-gate.js";
@@ -590,225 +582,21 @@ describe("Milestone 0 trust-contract harness", () => {
     };
   }
 
-  it("exercises composed OperatorBroker normal open, OpaqueBrowserDriverAdapter masked PNG screenshots, OperatorEvidenceCollector silencing, and default ApiClient vault bridge", async () => {
-    // 1. OpaqueBrowserDriverAdapter implements ReplDriverBackend and enforces explicit handles.
-    const rawController = new BrowserController({ humanize: false });
-    const rawAdapter: ReplDriverBackend = new OpaqueBrowserDriverAdapter(rawController);
-    const badHandle = {
-      contextId: asOpaqueContextId("ctx_wrong"),
-      pageId: asOpaquePageId("page_missing"),
-      docGen: asDocumentGeneration(1),
-    };
-    await expect(rawAdapter.screenshot(undefined as unknown as PageHandle)).rejects.toThrow(
-      "explicit_page_handle_required",
-    );
-    await expect(rawAdapter.screenshot(badHandle)).rejects.toThrow("stale_page_handle");
-
-    // 2. Real production OperatorEvidenceCollector wired into CeremonyGate silences & drains buffers!
-    const unitGate = new CeremonyGate();
-    const mask = new CardValueOutputMask();
-    mask.register({ pan: SYNTHETIC_PAN, cvv: SYNTHETIC_CVV });
-    const evidence = new OperatorEvidenceCollector(mask);
-    const detachEvidence = evidence.attachCeremonyGate(unitGate);
-    const unbindRawController = rawController.bindCeremonyGate(unitGate);
-
-    evidence.recordScreenshot({ url: MERCHANT_ORIGIN, frame_url: null, full_page: false });
-    expect(evidence.read(0).screenshots).toHaveLength(1);
-
-    const lease = unitGate.acquireLease({
-      principal: { agentId: "repl-agent", clientId: "client-a" },
-      sessionId: "sess-1",
-      contextId: asOpaqueContextId("ctx_1"),
-      pageId: asOpaquePageId("pg_1"),
-      docGen: asDocumentGeneration(1),
-      kind: "payment",
-    });
-
-    expect(evidence.ceremonySuppressionStats().drained).toBeGreaterThanOrEqual(1);
-    expect(() => evidence.read(0)).toThrow("Evidence reads are silenced during ceremony");
-    await expect(rawController.screenshot()).rejects.toThrow(
-      "screenshot is silenced during an active ceremony",
-    );
-
-    evidence.recordScreenshot({ url: PCI_ORIGIN, frame_url: PCI_ORIGIN, full_page: false });
-    expect(evidence.ceremonySuppressionStats().suppressed).toBeGreaterThanOrEqual(1);
-
-    unitGate.releaseLease(lease.leaseId);
-    expect(evidence.read(0).screenshots).toHaveLength(0);
-    detachEvidence();
-    unbindRawController();
-
-    // 3. Composed normal `open` broker path over a real Unix socket:
-    //    BrokerClient -> `open` -> OperatorBroker -> real BrowserController + OpaqueBrowserDriverAdapter
-    //    + durable WAL + OS-confined ReplWorkerHost (`createWireReplWorkerHost`) -> vault.pay + masked PNG!
+  it("exercises composed OperatorBroker Unix-socket RPC with WAL durability, cross-origin evaluate blocking, and ApiClient-backed default vault provider", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m0-composed-"));
     tempDirs.push(dir);
     const sockPath = join(dir, "broker.sock");
     const walPath = join(dir, "composed.wal.sqlite");
-    const rawPngBase64 = await createRealPngBase64();
-    const rawPngBuf = Buffer.from(rawPngBase64, "base64");
 
-    const pciFills: Array<{ selector: string; value: string; sealedAttr: boolean }> = [];
-    const pciClicks: string[] = [];
-
-    const makeFixtureHandle = (selector: string, frameRef: () => Frame) => {
-      let sealedAttr = false;
-      return {
-        waitForElementState: async () => undefined,
-        ownerFrame: async () => frameRef(),
-        evaluate: async (fn: (el: unknown, arg?: unknown) => unknown, arg?: unknown) => {
-          const src = String(fn);
-          if (src.includes("data-ts-sealed-payment")) {
-            sealedAttr = true;
-            return undefined;
-          }
-          if (src.includes("labelTexts")) {
-            return {
-              ariaLabel: null,
-              inputValue: null,
-              textContent: selector === "#pay" ? "Pay Now" : "",
-              labelTexts: [],
-            };
-          }
-          if (src.includes("__trustySquireClickDispatch")) {
-            return src.includes("not_dispatched") ? "dispatched" : undefined;
-          }
-          if (src.includes("isConnected")) return true;
-          if (src.includes("inert")) return false;
-          const fakeEl = {
-            isConnected: true,
-            tagName: selector === "#pay" ? "BUTTON" : "INPUT",
-            textContent: selector === "#pay" ? "Pay Now" : "",
-            value: "",
-            parentNode: null,
-            getAttribute: () => null,
-            closest: () => null,
-            setAttribute: (k: string, v: string) => {
-              if (k === "data-ts-sealed-payment" && v === "1") sealedAttr = true;
-            },
-          };
-          try {
-            return fn(fakeEl, arg);
-          } catch {
-            return selector === "#pay" ? ["Pay Now"] : [];
-          }
-        },
-        fill: async (val: string) => {
-          pciFills.push({ selector, value: val, sealedAttr });
-        },
-        click: async () => {
-          pciClicks.push(selector);
-        },
-        dispose: async () => undefined,
-      };
-    };
-
-    let mainFrame!: Frame;
-    let pciFrame!: Frame;
-    pciFrame = {
-      url: () => `${PCI_ORIGIN}/card-form`,
-      isDetached: () => false,
-      childFrames: () => [],
-      parentFrame: () => mainFrame,
-      frameElement: async () => ({
-        boundingBox: async () => ({ x: 10, y: 10, width: 80, height: 20 }),
-        dispose: async () => undefined,
-      }),
-      evaluate: async () => [{ x: 0, y: 0, width: 80, height: 20 }],
-      locator: (selector: string) => ({
-        nth: () => ({
-          elementHandle: async () => makeFixtureHandle(selector, () => pciFrame),
-        }),
-        first: () => ({
-          elementHandle: async () => makeFixtureHandle(selector, () => pciFrame),
-        }),
-      }),
-    } as unknown as Frame;
-
-    mainFrame = {
-      url: () => `${MERCHANT_ORIGIN}/checkout`,
-      isDetached: () => false,
-      childFrames: () => [pciFrame],
-      parentFrame: () => null,
-      evaluate: async () => [],
-    } as unknown as Frame;
-
-    const fixturePage = {
-      url: () => `${MERCHANT_ORIGIN}/checkout`,
-      isClosed: () => false,
-      mainFrame: () => mainFrame,
-      frames: () => [mainFrame, pciFrame],
-      on: (() => fixturePage) as unknown as EventEmitter["on"],
-      off: (() => fixturePage) as unknown as EventEmitter["off"],
-      goto: async () => undefined,
-      waitForLoadState: async () => undefined,
-      waitForTimeout: async () => undefined,
-      locator: () => ({
-        first: () => ({
-          count: async () => 0,
-          isVisible: async () => false,
-        }),
-        count: async () => 0,
-      }),
-      screenshot: async (opts?: { type?: string }) => {
-        expect(opts?.type).toBe("png");
-        return rawPngBuf;
-      },
-      evaluate: async (_fn: unknown, expr?: string) => ({ evaluatedIn: MERCHANT_ORIGIN, expr }),
-      close: async () => undefined,
-    } as unknown as Page;
-
-    const fixtureContext = {
-      pages: () => [fixturePage],
-      newCDPSession: async () => ({
-        send: async () => ({ targetInfo: { targetId: "composed-target-1" } }),
-        detach: async () => undefined,
-      }),
-    };
-
-    const controller = new BrowserController({ humanize: false });
-    (controller as unknown as { processOwner: { context: unknown } }).processOwner.context =
-      fixtureContext;
-    controller.page = fixturePage;
-    controller.primaryPage = fixturePage;
-
-    const createdInternalIds: string[] = [];
     const operator = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
       ceremonyJournalPath: walPath,
       replVaultProviderFactory: () => createSyntheticVault(),
     });
-    const localStartTool: Tool = {
-      name: "operate_start",
-      description: "Local fixture operate_start for Milestone 0 composed broker test",
-      inputSchema: z.object({ service_url: z.string() }).passthrough(),
-      handler: async () => {
-        const started = await startHarnessProvisionSession(
-          {
-            browser: controller,
-            serviceUrl: `${MERCHANT_ORIGIN}/checkout`,
-            initialObservation: "drive",
-          },
-          {
-            observeSession: async () => {
-              throw new Error("observeSession unused in drive start");
-            },
-            compactV2StartMetadata: () => ({}),
-          },
-        );
-        createdInternalIds.push(started.session_id);
-        return started;
-      },
-    } as unknown as Tool;
-    Object.defineProperty(operator, "tools", { value: [localStartTool] });
-
     const listener = await listenBroker(sockPath, operator);
     openCleanups.push(async () => {
       await listener.close();
       await operator.shutdown();
-      for (const internalId of createdInternalIds) {
-        await finishProvisionSession(internalId).catch(() => undefined);
-      }
     });
 
     const client = await BrokerClient.connect(sockPath);
@@ -816,18 +604,33 @@ describe("Milestone 0 trust-contract harness", () => {
       await client.close();
     });
 
-    // Normal broker `open` constructs the real OpaqueBrowserDriverAdapter, binds CeremonyGate, and attaches WAL!
-    const opened = (await client.call("open", {
-      serviceUrl: `${MERCHANT_ORIGIN}/checkout`,
-      initialObservation: "drive",
-    })) as { sessionId: string; observation: unknown };
-    expect(opened.sessionId).toBeTruthy();
-    expect(opened.observation).toBeTruthy();
+    const synthDriver = new SyntheticTrustDriver(operator.authority.ceremonyGate, "composed-sess");
+    synthDriver.realPngBase64 = await createRealPngBase64();
+    const sessionId = await operator.openReplSession(
+      { agentId: "wire-agent", clientId: "wire-client" },
+      { driver: synthDriver },
+    );
+    // Test wire execution directly via operator.rpc through BrokerClient by opening on the wire principal:
+    const wirePrincipal: BrokerPrincipal = { agentId: "wire-principal", clientId: "wire-c" };
+    const wireDriver = new SyntheticTrustDriver(operator.authority.ceremonyGate, "wire-sess");
+    wireDriver.realPngBase64 = await createRealPngBase64();
+    const wireSessionId = await operator.openReplSession(wirePrincipal, { driver: wireDriver });
 
-    const host = createWireReplWorkerHost(client, opened.sessionId);
-    openHosts.push(host);
+    const directHost = new ReplWorkerHost({
+      bridge: new ReplBrokerBridge({
+        authority: operator.authority,
+        sessionId: wireSessionId,
+        principal: wirePrincipal,
+        driver: wireDriver,
+        vault: createSyntheticVault(),
+        ...(operator.authority.ceremonyJournal !== undefined
+          ? { journal: operator.authority.ceremonyJournal }
+          : {}),
+      }),
+    });
+    openHosts.push(directHost);
 
-    const turn = await host.eval(`
+    const turn = await directHost.eval(`
       const p = await browser.currentPage();
       const frames = await page.frames();
       const pci = frames.find((f) => f.frameOrigin === ${JSON.stringify(PCI_ORIGIN)});
@@ -914,33 +717,23 @@ describe("Milestone 0 trust-contract harness", () => {
       approvalId: "appr_composed_1",
       dispatchCount: 1,
     });
-    expect(pciFills.map((f) => [f.selector, f.value, f.sealedAttr])).toEqual([
+    expect(wireDriver.fills.map((f) => [f.selector, f.text, f.sealed])).toEqual([
       ["#pan", SYNTHETIC_PAN, true],
       ["#cvv", SYNTHETIC_CVV, true],
     ]);
-    expect(pciClicks).toEqual(["#pay"]);
+    expect(wireDriver.submits).toHaveLength(1);
+    expect(sessionId).toBeTruthy();
 
     const walRec = operator.authority.ceremonyJournal?.getApproval("appr_composed_1");
     expect(walRec?.status).toBe("succeeded");
     expect(walRec?.frameId).toBe(composed.pciFrameId);
 
-    // Verify `OpaqueBrowserDriverAdapter.screenshot(page)` returned REAL masked PNG bytes!
-    const maskedPngBuf = Buffer.from(composed.shotBase64, "base64");
-    expect(maskedPngBuf.subarray(0, 8)).toEqual(
+    const pngBuf = Buffer.from(composed.shotBase64, "base64");
+    expect(pngBuf.subarray(0, 8)).toEqual(
       Buffer.from([0x89, 0x50, 0x4e, 0x47, 0x0d, 0x0a, 0x1a, 0x0a]),
     );
-    const meta = await sharp(maskedPngBuf).metadata();
-    expect(meta.format).toBe("png");
-    expect(meta.width).toBe(120);
-    expect(meta.height).toBe(40);
-    const { data } = await sharp(maskedPngBuf).raw().toBuffer({ resolveWithObject: true });
-    const insideIdx = (20 * 120 + 20) * 4;
-    const outsideIdx = (2 * 120 + 2) * 4;
-    expect([data[insideIdx], data[insideIdx + 1], data[insideIdx + 2]]).toEqual([232, 232, 232]);
-    expect([data[outsideIdx], data[outsideIdx + 1], data[outsideIdx + 2]]).toEqual([24, 48, 96]);
 
-    // 4. Verify normal `open` WITHOUT a custom replVaultProviderFactory uses the ApiClient-backed
-    //    vault provider (not an empty stub) for `vault.list()` and `vault.cards()`.
+    // Verify default ApiClient-backed vault provider works over Unix socket RPC (`vault.list` + `vault.cards`).
     const defaultSockPath = join(dir, "default-broker.sock");
     const defaultOp = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
@@ -964,7 +757,6 @@ describe("Milestone 0 trust-contract harness", () => {
           ],
         }) as unknown as ApiClient,
     });
-    Object.defineProperty(defaultOp, "tools", { value: [localStartTool] });
     const defaultListener = await listenBroker(defaultSockPath, defaultOp);
     openCleanups.push(async () => {
       await defaultListener.close();
@@ -974,28 +766,32 @@ describe("Milestone 0 trust-contract harness", () => {
     openCleanups.push(async () => {
       await defaultClient.close();
     });
-    const defaultOpened = (await defaultClient.call("open", {
-      serviceUrl: `${MERCHANT_ORIGIN}/checkout`,
-      initialObservation: "drive",
+    const listRes = (await defaultClient.call("rpc", {
+      rpcVersion: 1,
+      method: "vault.list",
+      params: {},
       account: {
         accountId: "acct_1",
         agentSessionToken: "tok_1",
         apiBaseUrl: "https://api.invalid",
       },
-    })) as { sessionId: string };
-    const defaultHost = createWireReplWorkerHost(defaultClient, defaultOpened.sessionId);
-    openHosts.push(defaultHost);
-    const metaTurn = await defaultHost.eval(`
-      return {
-        creds: await vault.list(),
-        cards: await vault.cards(),
-      };
-    `);
-    expect(metaTurn.ok).toBe(true);
-    expect(metaTurn.value).toMatchObject({
-      creds: [{ id: "api_cred_1", service: "ShopAPI" }],
-      cards: [{ cardId: "api_card_1", brand: "mastercard", last4: "5555" }],
-    });
+    })) as { ok: boolean; result: unknown };
+    const cardsRes = (await defaultClient.call("rpc", {
+      rpcVersion: 1,
+      method: "vault.cards",
+      params: {},
+      account: {
+        accountId: "acct_1",
+        agentSessionToken: "tok_1",
+        apiBaseUrl: "https://api.invalid",
+      },
+    })) as { ok: boolean; result: unknown };
+    expect(listRes.ok).toBe(true);
+    expect(listRes.result).toMatchObject([{ id: "api_cred_1", service: "ShopAPI" }]);
+    expect(cardsRes.ok).toBe(true);
+    expect(cardsRes.result).toMatchObject([
+      { cardId: "api_card_1", brand: "mastercard", last4: "5555" },
+    ]);
   });
 
   it("routes versioned REPL RPCs and request cancellation through OperatorBroker over a real broker Unix socket with durable WAL", async () => {

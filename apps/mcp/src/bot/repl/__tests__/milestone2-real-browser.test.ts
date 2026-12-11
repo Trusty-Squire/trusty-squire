@@ -6,7 +6,6 @@ import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
-import { chromium } from "playwright";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
 import { CLI_EXIT_OK, CLI_EXIT_RUNTIME_ERROR, runReplCli } from "../../../cli/repl-cli.js";
@@ -26,37 +25,19 @@ import {
   type ProfileBrokerOwnerMetadata,
 } from "../../broker/runtime.js";
 import { listenBroker } from "../../broker/transport.js";
-import { stopOperateShareGateway } from "../../live-share.js";
+import { resolveSquirewrightChromeBinary, SquirewrightDriver } from "../../driver/index.js";
 import { createOperatorBrowserMarker, OPERATOR_BROWSER_MARKER_ENV } from "../../browser-launch-marker.js";
 import {
   acquireProfileOperationGuard,
   OPERATOR_BROWSER_MARKER_FLAG,
   readLockHolder,
+  resolveNamedProfileDir,
   type ProfileOperationLease,
 } from "../../profile.js";
 
 const MCP_PKG_ROOT = fileURLToPath(new URL("../../../../", import.meta.url));
 const DIST_BIN = join(MCP_PKG_ROOT, "dist", "bin.js");
-
-function resolveLocalChromiumExecutable(): string | undefined {
-  try {
-    const bundled = chromium.executablePath();
-    if (existsSync(bundled)) return bundled;
-  } catch {
-    // Fall through to system browser paths.
-  }
-  for (const candidate of [
-    "/usr/bin/google-chrome",
-    "/usr/bin/google-chrome-stable",
-    "/usr/bin/chromium",
-    "/usr/bin/chromium-browser",
-  ]) {
-    if (existsSync(candidate)) return candidate;
-  }
-  return undefined;
-}
-
-const CHROMIUM_EXECUTABLE = resolveLocalChromiumExecutable();
+const CHROMIUM_EXECUTABLE = resolveSquirewrightChromeBinary();
 
 async function listenTestServer(): Promise<{ server: Server; origin: string }> {
   const server = createServer((req, res) => {
@@ -145,7 +126,7 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
 
     beforeEach(async () => {
       workRoot = mkdtempSync(join(tmpdir(), "ts-m2-real-"));
-      if (CHROMIUM_EXECUTABLE !== undefined) {
+      if (CHROMIUM_EXECUTABLE !== null) {
         vi.stubEnv("UNIVERSAL_BOT_CHANNEL", "chrome");
         vi.stubEnv("UNIVERSAL_BOT_CHROME_BINARY", CHROMIUM_EXECUTABLE);
       }
@@ -170,7 +151,6 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         custody = undefined;
       }
       resetBrokerBrowserCustodyForTest(undefined);
-      await stopOperateShareGateway().catch(() => undefined);
       await new Promise<void>((resolve) => fixtureServer.close(() => resolve()));
       vi.unstubAllEnvs();
       rmSync(workRoot, { recursive: true, force: true });
@@ -594,6 +574,31 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
         const profilesRootDir = join(workRoot, "profiles");
         const capturedLeases: ProfileOperationLease[] = [];
 
+        const launchSquirewrightCell = (profileDir: string) =>
+          custody!.acquireExternalCell<SquirewrightDriver>({
+            profileDir,
+            background: true,
+            launch: async ({ launchMarker, onProcessSpawned, onSpawned }) => {
+              const sw = await SquirewrightDriver.launch({
+                profileDir,
+                headless: true,
+                background: true,
+                launchMarker,
+                onProcessSpawned,
+                onChromeSpawned: onSpawned,
+                humanize: false,
+              });
+              return {
+                driver: sw,
+                proxyKey: null,
+                isClosed: () => sw.client.isClosed,
+                isProcessExited: () => sw.isProcessExited,
+                chromeIdentity: () => sw.chromeIdentity,
+                close: () => sw.close(),
+              };
+            },
+          });
+
         // 1. Launch real Chrome on `crash-recovery` through MultiProfileBrokerCustody.
         const crashedCustody = new MultiProfileBrokerCustody({
           defaultProfileDir,
@@ -604,11 +609,30 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
             return lease;
           },
         });
-        const first = await crashedCustody.acquire({
-          profile: "crash-recovery",
+        const crashProfileDir = resolveNamedProfileDir("crash-recovery", { profilesRootDir });
+        await crashedCustody.acquireExternalCell<SquirewrightDriver>({
+          profileDir: crashProfileDir,
           background: true,
+          launch: async ({ launchMarker, onProcessSpawned, onSpawned }) => {
+            const sw = await SquirewrightDriver.launch({
+              profileDir: crashProfileDir,
+              headless: true,
+              background: true,
+              launchMarker,
+              onProcessSpawned,
+              onChromeSpawned: onSpawned,
+              humanize: false,
+            });
+            return {
+              driver: sw,
+              proxyKey: null,
+              isClosed: () => sw.client.isClosed,
+              isProcessExited: () => sw.isProcessExited,
+              chromeIdentity: () => sw.chromeIdentity,
+              close: () => sw.close(),
+            };
+          },
         });
-        const crashProfileDir = first.profileDir;
         const ownerFile = join(crashProfileDir, PROFILE_BROKER_OWNER_FILE);
         expect(existsSync(ownerFile)).toBe(true);
         const recorded = JSON.parse(readFileSync(ownerFile, "utf8")) as ProfileBrokerOwnerMetadata;
@@ -635,19 +659,17 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           defaultProfileDir,
           profilesRootDir,
         });
-        const recovered = await custody.acquire({
-          profile: "crash-recovery",
-          background: true,
-        });
-        expect(recovered.browser.isConnected()).toBe(true);
-        await recovered.browser.goto(`${fixtureOrigin}/set`);
-        expect(recovered.browser.currentUrl()).toContain("/set");
+        const recovered = await launchSquirewrightCell(crashProfileDir);
+        expect(recovered.driver.client.isClosed).toBe(false);
+        const page = await recovered.driver.currentPage();
+        await recovered.driver.navigate(`${fixtureOrigin}/set`, page.handle);
+        expect((await recovered.driver.currentPage()).url).toContain("/set");
         const recoveredMeta = JSON.parse(
           readFileSync(ownerFile, "utf8"),
         ) as ProfileBrokerOwnerMetadata;
         expect(recoveredMeta.chrome?.pid).toBeDefined();
         expect(recoveredMeta.chrome!.pid).not.toBe(recorded.chrome!.pid);
-        await custody.release(recovered.browser);
+        await recovered.release();
 
         // 3. Live foreign Chrome (no matching stale broker metadata) MUST be refused with `profile_busy`.
         const foreignDir = join(profilesRootDir, "foreign-live");
@@ -666,8 +688,6 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           { stdio: "ignore" },
         );
         try {
-          // Wait until Chrome writes SingletonLock on the foreign profile (`SingletonLock` is a
-          // symlink to `<host>-<pid>`, so use `readLockHolder` rather than `existsSync`).
           const deadline = Date.now() + 10_000;
           let holder = readLockHolder(foreignDir);
           while ((holder === null || holder.stale) && Date.now() < deadline) {
@@ -677,9 +697,9 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           expect(holder).not.toBeNull();
           expect(holder!.stale).toBe(false);
 
-          await expect(
-            custody.acquire({ profile: "foreign-live", background: true }),
-          ).rejects.toMatchObject({ code: "profile_busy" });
+          await expect(launchSquirewrightCell(foreignDir)).rejects.toMatchObject({
+            code: "profile_busy",
+          });
         } finally {
           foreignBrowser.kill("SIGKILL");
           await new Promise<void>((resolveExit) => {
@@ -731,12 +751,9 @@ describe.skipIf(!CHROMIUM_EXECUTABLE)(
           expect(lockHolder).not.toBeNull();
           expect(lockHolder!.stale).toBe(false);
 
-          const recoveredMidStart = await custody.acquire({
-            profile: "startup-crash",
-            background: true,
-          });
-          expect(recoveredMidStart.browser.isConnected()).toBe(true);
-          await custody.release(recoveredMidStart.browser);
+          const recoveredMidStart = await launchSquirewrightCell(startupCrashDir);
+          expect(recoveredMidStart.driver.client.isClosed).toBe(false);
+          await recoveredMidStart.release();
         } finally {
           try {
             midStartChrome.kill("SIGKILL");

@@ -10,11 +10,11 @@ function approvalKind(tool: string): ApprovalKind | null {
   if (tool === "fetch_credential") return "credential_fetch";
   if (tool === "edit_credential" || tool === "delete_credential") return "credential_mutation";
   if (tool === "edit_payment_card") return "card_mutation";
-  if (tool === "inject_card" || tool.startsWith("operate_")) return "payment";
+  if (tool === "repl") return "payment";
   return null;
 }
 
-/** Find every pending approval in the returned tool envelope, including operate_drive.payment. */
+/** Find every pending approval in the returned tool envelope. */
 export function pendingApprovals(tool: string, result: unknown): PendingApproval[] {
   const kind = approvalKind(tool);
   if (kind === null) return [];

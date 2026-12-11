@@ -1,7 +1,3 @@
-import {
-  canRunDefaultBrokerAcceptance,
-  checkDefaultBrokerAcceptance,
-} from "./broker-default-acceptance.js";
 // Smoke tests that exercise the package the way it is actually launched
 // — spawned as a process through a bin symlink — not the way the other
 // unit tests import it.
@@ -290,37 +286,26 @@ describe("launched through a bin symlink", () => {
     );
 
     const replies = await mcpConversation(link, home, [
-      // The replacement flat verbs retain malformed-input handling: an invalid
-      // select shape, a type call without text or a sealed slot, malformed
-      // card field targets, and a click without its ref.
+      // Malformed v2.0 tool arguments fail cleanly per-call without taking down stdio.
       {
-        name: "operate_select",
-        arguments: { session_id: "s1", ref: "@e:quantity", values: [] },
+        name: "repl",
+        arguments: { code: "" },
       },
       {
-        name: "operate_type",
-        arguments: { session_id: "s1", ref: "@e:card-number" },
+        name: "use_credential",
+        arguments: { credential_id: 123 },
       },
       {
-        name: "inject_card",
-        arguments: {
-          session_id: "00000000-0000-4000-8000-000000000001",
-          merchant: "Test merchant",
-          amount_cents: 100,
-          currency: "USD",
-          item: "Test cart",
-          reason: "checkout",
-          card_ref: "card_a",
-          fields: { pan: {} },
-        },
+        name: "fetch_credential",
+        arguments: { action: "resume" },
       },
-      { name: "operate_click", arguments: { session_id: "s1" } },
-      // The removed union remains unavailable rather than being retained as a
-      // compatibility adapter.
-      { name: "operate_act", arguments: { session_id: "s1", kind: "click" } },
-      // A post-error request for an unowned session must report that ownership
-      // refusal without taking down the stdio connection.
-      { name: "operate_observe", arguments: { session_id: "lost-after-restart" } },
+      {
+        name: "edit_payment_card",
+        arguments: { action: "start" },
+      },
+      // Removed legacy operate_* and inject_card tools stay unavailable.
+      { name: "operate_start", arguments: { service_url: "https://example.test" } },
+      { name: "inject_card", arguments: { session_id: "s1" } },
       { method: "tools/list", params: {} },
     ]);
 
@@ -331,16 +316,17 @@ describe("launched through a bin symlink", () => {
       };
       expect(error.error?.code).toBe("invalid_arguments");
     }
-    const removed = JSON.parse(replies[4]?.result?.content?.[0]?.text ?? "{}") as {
-      error?: { code?: string };
-    };
-    expect(removed.error?.code).toBe("unknown_tool");
-    const unowned = JSON.parse(replies[5]?.result?.content?.[0]?.text ?? "{}") as {
-      error?: { code?: string; message?: string };
-    };
-    expect(unowned.error?.code).toBe("stale_lease");
-    expect(unowned.error?.message).toMatch(/not owned by this MCP connection/i);
-    expect(replies[6]?.result?.tools?.length).toBeGreaterThan(0);
+    for (const reply of replies.slice(4, 6)) {
+      const removed = JSON.parse(reply?.result?.content?.[0]?.text ?? "{}") as {
+        error?: { code?: string };
+      };
+      expect(removed.error?.code).toBe("unknown_tool");
+    }
+    expect(
+      (replies[6]?.result?.tools as Array<{ name?: string }> | undefined)?.some(
+        (t) => t.name === "repl",
+      ),
+    ).toBe(true);
   }, 30_000);
 
   it("`mcp connect` reaches the setup flow", async () => {
@@ -630,12 +616,3 @@ function runSubcommand(scriptPath: string, args: string[]): string {
   });
   return `${r.stdout ?? ""}${r.stderr ?? ""}`;
 }
-
-// Keep compiled-artifact checks under this file's single build owner.
-it.skipIf(!canRunDefaultBrokerAcceptance)(
-  "connects concurrent MCP servers to an owned foreground broker and its replacement",
-  async () => {
-    await checkDefaultBrokerAcceptance(distBin, path.join(tmpDir, "default-broker"));
-  },
-  120_000,
-);

@@ -1,6 +1,4 @@
 import { ChildProcess, spawn } from "node:child_process";
-import { createServer } from "node:http";
-import type { AddressInfo } from "node:net";
 import {
   chmodSync,
   existsSync,
@@ -25,17 +23,10 @@ import {
 import type { SessionGuard } from "../../../session-guard.js";
 import { ReplToolRuntime } from "../../../tools/repl.js";
 import {
-  BrowserController,
   buildBackgroundBrowserLaunchArgs,
   buildBackgroundBrowserSpawnOptions,
-  buildPersistentContextIgnoreDefaultArgs,
-} from "../../browser.js";
-import { getChromium } from "../../browser-process-runtime.js";
+} from "../../browser-process-runtime.js";
 import { BrokerAuthority } from "../../broker/authority.js";
-import {
-  installBrokerBrowserCustody,
-  resetBrokerBrowserCustodyForTest,
-} from "../../broker/custody.js";
 import { CeremonyJournal } from "../../broker/ceremony-journal.js";
 import { drainStaleNamedProfilesAtStartup } from "../../broker/daemon.js";
 import { OperatorForwarder } from "../../broker/forwarder.js";
@@ -43,7 +34,6 @@ import { OperatorBroker } from "../../broker/operator.js";
 import { BROKER_CAPABILITIES } from "../../broker/protocol.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import {
-  BrokerRuntime,
   EphemeralIdleReaper,
   MAX_EPHEMERAL_IDLE_TTL_MS,
   MultiProfileBrokerCustody,
@@ -345,100 +335,6 @@ describe("Milestone 2: cross-platform silent background launch flags", () => {
     expect(keychainFlags(swLinux)).toEqual(["--password-store=basic"]);
     expect(swLinux).toContain(`${OPERATOR_BROWSER_MARKER_FLAG}marker-abc-123`);
   });
-
-  it("strips Patchright default mock-keychain flags on macOS persistent fallback launches and verifies effective argv", async () => {
-    expect(buildPersistentContextIgnoreDefaultArgs("darwin")).toEqual([
-      "--use-mock-keychain",
-      "--password-store=basic",
-    ]);
-    expect(buildPersistentContextIgnoreDefaultArgs("linux")).toBeUndefined();
-
-    // 1. Verify BrowserController's persistent-context fallback passes `ignoreDefaultArgs`
-    //    on darwin when launching with a credentialed proxy (the broker fallback path).
-    const tmpRoot = mkdtempSync(join(tmpdir(), "ts-m2-patchright-argv-"));
-    const dummyProxy = createServer((_req, res) => res.writeHead(200).end("ok"));
-    await new Promise<void>((resolve) => dummyProxy.listen(0, "127.0.0.1", resolve));
-    const dummyProxyPort = (dummyProxy.address() as AddressInfo).port;
-    try {
-      const darwinProfile = join(tmpRoot, "darwin-fallback-profile");
-      mkdirSync(darwinProfile, { recursive: true });
-      const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
-      let capturedLaunchOptions: Record<string, unknown> | undefined;
-      const chromium = getChromium();
-      const launchSpy = vi
-        .spyOn(chromium, "launchPersistentContext")
-        .mockImplementationOnce((async (_dir: string, options?: Record<string, unknown>) => {
-          capturedLaunchOptions = options;
-          throw new Error("stop_after_capturing_options");
-        }) as unknown as typeof chromium.launchPersistentContext);
-      try {
-        const ctrl = new BrowserController({
-          profileDir: darwinProfile,
-          background: true,
-          proxyUrl: `http://alice:secret@127.0.0.1:${dummyProxyPort}`,
-        });
-        await expect(ctrl.start()).rejects.toThrow("stop_after_capturing_options");
-      } finally {
-        launchSpy.mockRestore();
-        platformSpy.mockRestore();
-      }
-      expect(capturedLaunchOptions).toBeDefined();
-      expect(capturedLaunchOptions!.ignoreDefaultArgs).toEqual([
-        "--use-mock-keychain",
-        "--password-store=basic",
-      ]);
-      expect(capturedLaunchOptions!.args as string[]).not.toContain("--use-mock-keychain");
-      expect(capturedLaunchOptions!.args as string[]).not.toContain("--password-store=basic");
-
-      // 2. Verify live Patchright `launchPersistentContext` actually strips BOTH defaults
-      //    from the effective argv passed to the spawned browser executable.
-      const fakeChrome = join(tmpRoot, "dump-argv.sh");
-      const rawArgsFile = join(tmpRoot, "raw-argv.txt");
-      const filteredArgsFile = join(tmpRoot, "filtered-argv.txt");
-      writeFileSync(
-        fakeChrome,
-        '#!/bin/sh\nprintf "%s\\n" "$@" > "$DUMP_ARGV_FILE"\nexit 1\n',
-        { mode: 0o755 },
-      );
-      chmodSync(fakeChrome, 0o755);
-
-      const darwinBgArgs = buildBackgroundBrowserLaunchArgs({
-        platform: "darwin",
-        mode: "background",
-        headlessNew: true,
-      });
-
-      // Control: without ignoreDefaultArgs, Patchright injects both mock-keychain flags.
-      await expect(
-        chromium.launchPersistentContext(join(tmpRoot, "prof-raw"), {
-          executablePath: fakeChrome,
-          headless: true,
-          args: darwinBgArgs,
-          env: { ...process.env, DUMP_ARGV_FILE: rawArgsFile },
-        }),
-      ).rejects.toThrow();
-      const rawArgv = readFileSync(rawArgsFile, "utf8").split("\n").filter(Boolean);
-      expect(rawArgv).toContain("--use-mock-keychain");
-      expect(rawArgv).toContain("--password-store=basic");
-
-      // With our darwin ignoreDefaultArgs, Patchright strips BOTH flags from effective argv.
-      await expect(
-        chromium.launchPersistentContext(join(tmpRoot, "prof-filtered"), {
-          executablePath: fakeChrome,
-          headless: true,
-          ignoreDefaultArgs: buildPersistentContextIgnoreDefaultArgs("darwin") as string[],
-          args: darwinBgArgs,
-          env: { ...process.env, DUMP_ARGV_FILE: filteredArgsFile },
-        }),
-      ).rejects.toThrow();
-      const filteredArgv = readFileSync(filteredArgsFile, "utf8").split("\n").filter(Boolean);
-      expect(filteredArgv).not.toContain("--use-mock-keychain");
-      expect(filteredArgv).not.toContain("--password-store=basic");
-    } finally {
-      dummyProxy.close();
-      rmSync(tmpRoot, { recursive: true, force: true });
-    }
-  });
 });
 
 describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_busy, and idle reaper", () => {
@@ -460,24 +356,13 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     rmSync(root, { recursive: true, force: true });
   });
 
-  it("coalesces simultaneous acquires on the same durable profile under one launch & OS lease and keeps default profile backward-compatible", async () => {
-    let startCalls = 0;
+  it("coalesces simultaneous acquires on the same durable profile under one launch & OS lease and keeps default profile isolated", async () => {
+    let launchCalls = 0;
     let leaseCalls = 0;
-    let resolveStart!: () => void;
-    const startGate = new Promise<void>((r) => {
-      resolveStart = r;
+    let resolveLaunch!: () => void;
+    const launchGate = new Promise<void>((r) => {
+      resolveLaunch = r;
     });
-    const startSpy = vi.spyOn(BrowserController.prototype, "start").mockImplementation(async () => {
-      startCalls += 1;
-      if (startCalls === 1) await startGate;
-    });
-    const attachSpy = vi
-      .spyOn(BrowserController, "attachSessionPage")
-      .mockImplementation(async () => ({
-        closeOwnPagesOnly: vi.fn(async () => "closed" as const),
-      }) as unknown as BrowserController);
-    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
-    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
 
     const custody = new MultiProfileBrokerCustody({
       defaultProfileDir: defaultDir,
@@ -489,30 +374,50 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       },
     });
 
-    const p1 = custody.acquire({ profile: "work", background: true });
-    const p2 = custody.acquire({ profile: "work", background: true });
-    setTimeout(resolveStart, 20);
+    const workDir = join(profilesDir, "work");
+    const makeLauncher = (id: string) => async () => {
+      launchCalls += 1;
+      if (launchCalls === 1) await launchGate;
+      let closed = false;
+      return {
+        driver: { id },
+        proxyKey: null,
+        isClosed: () => closed,
+        close: async () => {
+          closed = true;
+        },
+      };
+    };
+
+    const p1 = custody.acquireExternalCell({
+      profileDir: workDir,
+      background: true,
+      launch: makeLauncher("work"),
+    });
+    const p2 = custody.acquireExternalCell({
+      profileDir: workDir,
+      background: true,
+      launch: makeLauncher("work"),
+    });
+    setTimeout(resolveLaunch, 20);
     const [a, b] = await Promise.all([p1, p2]);
 
-    expect(startCalls).toBe(1);
+    expect(launchCalls).toBe(1);
     expect(leaseCalls).toBe(1);
-    expect(a.profile).toBe("work");
-    expect(b.profile).toBe("work");
-    expect(a.profileDir).toBe(join(profilesDir, "work"));
-    expect(b.profileDir).toBe(join(profilesDir, "work"));
+    expect(a.driver).toBe(b.driver);
 
-    // Omitted profile routes to default profile (1.2.xx backward-compatibility) without contending with `work`.
-    const def = await custody.acquire({});
-    expect(def.profile).toBeUndefined();
-    expect(def.profileDir).toBe(defaultDir);
-    expect(startCalls).toBe(2);
-    expect(attachSpy).toHaveBeenCalledTimes(3);
+    // Default profile routes to defaultDir without contending with `work`.
+    const def = await custody.acquireExternalCell({
+      profileDir: defaultDir,
+      background: true,
+      launch: makeLauncher("default"),
+    });
+    expect(launchCalls).toBe(2);
 
-    await custody.release(a.browser);
-    await custody.release(b.browser);
-    await custody.release(def.browser);
+    await a.release();
+    await b.release();
+    await def.release();
     expect(await custody.close()).toBe(true);
-    expect(startSpy).toHaveBeenCalledTimes(2);
   });
 
   it("fences stale crashed broker metadata and dead SingletonLock, while refusing live foreign Chrome with profile_busy", async () => {
@@ -564,16 +469,17 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     });
     writeFileSync(competingOwnerFile, competingMetadata);
 
-    vi.spyOn(BrowserController.prototype, "start").mockResolvedValue(undefined);
-    vi.spyOn(BrowserController, "attachSessionPage").mockImplementation(
-      async () =>
-        ({
-          closeOwnPagesOnly: vi.fn(async () => "closed" as const),
-          ownedProcessIdentity: () => null,
-        }) as unknown as BrowserController,
-    );
-    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
-    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
+    const makeDummyLaunch = () => async () => {
+      let closed = false;
+      return {
+        driver: { id: "recovered" },
+        proxyKey: null,
+        isClosed: () => closed,
+        close: async () => {
+          closed = true;
+        },
+      };
+    };
 
     const competingLease = acquireProfileOperationGuard(workDir);
     let leaseAttempts = 0;
@@ -586,10 +492,22 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
       },
     });
     try {
-      await expect(custody.acquire({ profile: "work", background: true })).rejects.toMatchObject({
+      await expect(
+        custody.acquireExternalCell({
+          profileDir: workDir,
+          background: true,
+          launch: makeDummyLaunch(),
+        }),
+      ).rejects.toMatchObject({
         code: "profile_busy",
       });
-      await expect(custody.acquire({ profile: "work", background: true })).rejects.toMatchObject({
+      await expect(
+        custody.acquireExternalCell({
+          profileDir: workDir,
+          background: true,
+          launch: makeDummyLaunch(),
+        }),
+      ).rejects.toMatchObject({
         code: "profile_busy",
       });
       expect(leaseAttempts).toBe(2);
@@ -600,7 +518,11 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
         profilesRootDir: profilesDir,
       });
       await expect(
-        nonOwnerCustody.acquire({ profile: "work", background: true }),
+        nonOwnerCustody.acquireExternalCell({
+          profileDir: workDir,
+          background: true,
+          launch: makeDummyLaunch(),
+        }),
       ).rejects.toMatchObject({ code: "profile_busy" });
       expect(await nonOwnerCustody.close()).toBe(true);
       expect(existsSync(competingOwnerFile)).toBe(true);
@@ -610,10 +532,14 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     }
 
     // Now that the competing lease is released, retrying on the SAME custody instance MUST succeed.
-    const recovered = await custody.acquire({ profile: "work", background: true });
+    const recovered = await custody.acquireExternalCell({
+      profileDir: workDir,
+      background: true,
+      launch: makeDummyLaunch(),
+    });
     expect(leaseAttempts).toBe(3);
-    expect(recovered.profile).toBe("work");
-    await custody.release(recovered.browser);
+    expect(recovered.driver).toEqual({ id: "recovered" });
+    await recovered.release();
     expect(await custody.close()).toBe(true);
     expect(existsSync(competingOwnerFile)).toBe(false);
   });
@@ -694,7 +620,6 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(custody.hasActiveProfile(workDir)).toBe(true);
     expect(custody.hasActiveProfile(aliasDir)).toBe(true);
     expect(custody.hasActiveExternalProfile(aliasDir)).toBe(true);
-    expect(custody.hasActiveLegacyProfile(workDir)).toBe(false);
     expect(custody.custodyStatus().ownsLiveBrowser).toBe(true);
     expect(custody.activeSessionCount()).toBe(1);
 
@@ -725,11 +650,6 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(handle2.driver).toBe(handle1.driver);
     expect(handle2.claimedInitialPage).toBe(false);
     expect(custody.activeSessionCount()).toBe(2);
-
-    // Cross-driver exclusion: Patchright acquire on the symlink alias is refused while Squirewright is active.
-    await expect(
-      custody.acquire({ profileDir: aliasDir, background: true }),
-    ).rejects.toMatchObject({ code: "incompatible_runtime" });
 
     // Competing broker cannot acquire the same profile while Squirewright holds the OS SQLite lock,
     // and failing to acquire must NOT remove our owner metadata.
@@ -909,9 +829,6 @@ setInterval(() => {}, 1000);
             throw new Error("must not relaunch over live unproven process");
           },
         }),
-      ).rejects.toMatchObject({ code: "cleanup_unknown" });
-      await expect(
-        custody.acquire({ profileDir: survivorDir, background: true }),
       ).rejects.toMatchObject({ code: "cleanup_unknown" });
     } finally {
       const proc = survivorChild as ReturnType<typeof spawn> | null;
@@ -1150,128 +1067,6 @@ setInterval(() => {}, 1000);
     expect(existsSync(ownerFileB)).toBe(false);
   });
 
-  it("reserves profile custody before async Patchright account binding so concurrent Squirewright open cannot race in, and releases reservation on failure", async () => {
-    const raceDir = join(profilesDir, "cross-driver-race");
-    mkdirSync(raceDir, { recursive: true });
-
-    let releaseBindAccount!: () => void;
-    let rejectBindAccount!: (err: Error) => void;
-    let enteredBindAccount!: () => void;
-    const bindEntered = (): Promise<void> =>
-      new Promise<void>((resolve) => {
-        enteredBindAccount = resolve;
-      });
-
-    vi.spyOn(BrowserController.prototype, "start").mockResolvedValue(undefined);
-    vi.spyOn(BrowserController, "attachSessionPage").mockImplementation(
-      async () =>
-        ({
-          closeOwnPagesOnly: vi.fn(async () => "closed" as const),
-          ownedProcessIdentity: () => null,
-        }) as unknown as BrowserController,
-    );
-    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
-    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
-
-    const custody = new MultiProfileBrokerCustody({
-      defaultProfileDir: defaultDir,
-      profilesRootDir: profilesDir,
-      createRuntime: () => {
-        const runtime = new BrokerRuntime();
-        vi.spyOn(
-          runtime as unknown as { bindAccount: (dir: string, acct: string) => Promise<void> },
-          "bindAccount",
-        ).mockImplementation(async () => {
-          enteredBindAccount();
-          await new Promise<void>((resolve, reject) => {
-            releaseBindAccount = resolve;
-            rejectBindAccount = reject;
-          });
-        });
-        return runtime;
-      },
-    });
-
-    // 1. Start Patchright open and pause it inside async `bindAccount`.
-    const paused1 = bindEntered();
-    const patchrightOpen = custody.acquire(
-      { profile: "cross-driver-race", background: true },
-      "acct-alpha",
-    );
-    await paused1;
-
-    // While Patchright is paused inside account binding, Squirewright MUST be refused
-    // immediately with `incompatible_runtime` and never reach launch.
-    let swLaunchCalls = 0;
-    await expect(
-      custody.acquireExternalCell({
-        profileDir: raceDir,
-        background: true,
-        launch: async () => {
-          swLaunchCalls += 1;
-          throw new Error("Squirewright must not launch while Patchright holds reservation");
-        },
-      }),
-    ).rejects.toMatchObject({ code: "incompatible_runtime" });
-    expect(swLaunchCalls).toBe(0);
-    expect(custody.hasActiveLegacyProfile(raceDir)).toBe(true);
-    expect(await custody.close()).toBe(false);
-
-    // Resume Patchright -> succeeds cleanly, then release and close Patchright browser.
-    releaseBindAccount();
-    const acquired = await patchrightOpen;
-    await custody.release(acquired.browser);
-    expect(await custody.close()).toBe(true);
-
-    // 2. Reservation release on failure: when Patchright fails during `bindAccount`,
-    //    the reservation MUST clear so a subsequent Squirewright open succeeds cleanly.
-    const custody2 = new MultiProfileBrokerCustody({
-      defaultProfileDir: defaultDir,
-      profilesRootDir: profilesDir,
-      createRuntime: () => {
-        const runtime = new BrokerRuntime();
-        vi.spyOn(
-          runtime as unknown as { bindAccount: (dir: string, acct: string) => Promise<void> },
-          "bindAccount",
-        ).mockImplementation(async () => {
-          enteredBindAccount();
-          await new Promise<void>((resolve, reject) => {
-            releaseBindAccount = resolve;
-            rejectBindAccount = reject;
-          });
-        });
-        return runtime;
-      },
-    });
-
-    const paused2 = bindEntered();
-    const failingPatchright = custody2.acquire(
-      { profile: "cross-driver-race", background: true },
-      "acct-beta",
-    );
-    await paused2;
-    rejectBindAccount(new BrokerRefusal("account_mismatch", "simulated bindAccount refusal"));
-    await expect(failingPatchright).rejects.toMatchObject({ code: "account_mismatch" });
-
-    // Reservation released -> Squirewright open now succeeds cleanly!
-    let closedSw = false;
-    const swHandle = await custody2.acquireExternalCell({
-      profileDir: raceDir,
-      background: true,
-      launch: async () => ({
-        driver: { id: "sw-after-patchright-failure" },
-        proxyKey: null,
-        isClosed: () => closedSw,
-        close: async () => {
-          closedSw = true;
-        },
-      }),
-    });
-    expect(swHandle.driver).toEqual({ id: "sw-after-patchright-failure" });
-    await swHandle.release();
-    expect(await custody2.close()).toBe(true);
-  });
-
   it("waits for proven orphan Chrome exit (escalating SIGINT -> SIGKILL) and refuses reopen if orphan never exits", async () => {
     const workDir = join(profilesDir, "crash-recovery");
     mkdirSync(workDir, { recursive: true });
@@ -1336,27 +1131,9 @@ setInterval(() => {}, 1000);
     expect(existsSync(join(workDir, PROFILE_BROKER_OWNER_FILE))).toBe(true);
   });
 
-  it("never reuses a warm legacy headed Chrome for a background REPL open (refuses while active, recycles when idle)", async () => {
-    const startedModes: Array<boolean | undefined> = [];
-    const closeSpy = vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
-    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
-    vi.spyOn(BrowserController.prototype, "start").mockImplementation(async function (
-      this: BrowserController,
-    ) {
-      startedModes.push(
-        (this as unknown as { processOwner?: { backgroundLaunch?: boolean } }).processOwner
-          ?.backgroundLaunch,
-      );
-    });
-    const attachSpy = vi
-      .spyOn(BrowserController, "attachSessionPage")
-      .mockImplementation(
-        async () =>
-          ({
-            closeOwnPagesOnly: vi.fn(async () => "closed" as const),
-            ownedProcessIdentity: () => null,
-          }) as unknown as BrowserController,
-      );
+  it("never reuses a warm headed Squirewright cell for a background REPL open (refuses while active, recycles when idle)", async () => {
+    const startedModes: boolean[] = [];
+    let closeCalls = 0;
 
     const custody = new MultiProfileBrokerCustody({
       defaultProfileDir: defaultDir,
@@ -1364,183 +1141,49 @@ setInterval(() => {}, 1000);
       preAcquiredProfiles: [defaultDir],
     });
 
-    // 1. Legacy headed open (`background` omitted -> headed).
-    const headed = await custody.acquire({ profileDir: defaultDir });
-    expect(startedModes).toEqual([false]);
-    expect(attachSpy).toHaveBeenCalledTimes(1);
-
-    // 2. While headed session is live, a background REPL open MUST NOT attach a tab to headed Chrome.
-    await expect(
-      custody.acquire({ profileDir: defaultDir, background: true }),
-    ).rejects.toMatchObject({ code: "incompatible_runtime" });
-    expect(attachSpy).toHaveBeenCalledTimes(1);
-
-    // 3. After legacy headed session closes, background REPL open recycles headed Chrome into background mode.
-    await custody.release(headed.browser);
-    const bg = await custody.acquire({ profileDir: defaultDir, background: true });
-    expect(closeSpy).toHaveBeenCalledTimes(1);
-    expect(startedModes).toEqual([false, true]);
-    expect(attachSpy).toHaveBeenCalledTimes(2);
-
-    // 4. While background Chrome is live, an omitted-background open (legacy client or connect ceremony)
-    //    shares the live background Chrome instead of hitting `incompatible_runtime`.
-    const sharedLegacy = await custody.acquire({ profileDir: defaultDir });
-    expect(attachSpy).toHaveBeenCalledTimes(3);
-    expect(startedModes).toEqual([false, true]);
-
-    await custody.release(sharedLegacy.browser);
-    await custody.release(bg.browser);
-    expect(await custody.close()).toBe(true);
-  });
-
-  it("routes ephemeral idle reaping through broker teardown, fencing new RPCs and commands BEFORE delayed browser close completes", async () => {
-    const mockPage = {
-      isClosed: () => false,
-      url: () => "https://shop.example/",
-      mainFrame: () => ({}),
-      frames: () => [],
-      context: () => ({ pages: () => [mockPage] }),
+    const launchFor = (background: boolean) => async () => {
+      startedModes.push(background);
+      let closed = false;
+      return {
+        driver: { background, id: startedModes.length },
+        proxyKey: null,
+        isClosed: () => closed,
+        close: async () => {
+          closed = true;
+          closeCalls += 1;
+        },
+      };
     };
-    let closeCount = 0;
-    let notifyFirstCloseStarted!: () => void;
-    const firstCloseStarted = new Promise<void>((r) => {
-      notifyFirstCloseStarted = r;
+
+    // 1. Headed open (`background: false`).
+    const headed = await custody.acquireExternalCell({
+      profileDir: defaultDir,
+      background: false,
+      launch: launchFor(false),
     });
-    let releaseFirstClose!: () => void;
-    const firstCloseGate = new Promise<void>((r) => {
-      releaseFirstClose = r;
+    expect(startedModes).toEqual([false]);
+
+    // 2. While headed session is live, a background REPL open MUST NOT attach to headed Chrome.
+    await expect(
+      custody.acquireExternalCell({
+        profileDir: defaultDir,
+        background: true,
+        launch: launchFor(true),
+      }),
+    ).rejects.toMatchObject({ code: "incompatible_runtime" });
+
+    // 3. After headed session releases, background REPL open recycles headed Chrome into background mode.
+    await headed.release();
+    const bg = await custody.acquireExternalCell({
+      profileDir: defaultDir,
+      background: true,
+      launch: launchFor(true),
     });
+    expect(closeCalls).toBe(1);
+    expect(startedModes).toEqual([false, true]);
 
-    vi.spyOn(BrowserController.prototype, "start").mockResolvedValue(undefined);
-    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
-    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
-    vi.spyOn(BrowserController, "attachEphemeralContext").mockImplementation(
-      async () => {
-        const myIndex = (closeCount += 1);
-        return {
-          page: mockPage,
-          isConnected: () => true,
-          brokerTargetId: async () => `target_eph_${myIndex}`,
-          currentUrl: () => "https://shop.example/",
-          goto: async () => undefined,
-          navigate: async () => undefined,
-          nativeDialogs: {
-            blocked: false,
-            subscribe: () => () => undefined,
-            timeoutNotices: () => [],
-          },
-          dismissConsentBanner: async () => null,
-          maskOperatorOutput: <T,>(v: T) => v,
-          listOpaquePages: async () => [
-            {
-              handle: {
-                contextId: asOpaqueContextId(`ctx_eph_${myIndex}`),
-                pageId: asOpaquePageId(`page_eph_${myIndex}`),
-                docGen: asDocumentGeneration(1),
-              },
-              url: "https://shop.example/",
-              origin: "https://shop.example",
-            },
-          ],
-          currentOpaquePage: async () => ({
-            handle: {
-              contextId: asOpaqueContextId(`ctx_eph_${myIndex}`),
-              pageId: asOpaquePageId(`page_eph_${myIndex}`),
-              docGen: asDocumentGeneration(1),
-            },
-            url: "https://shop.example/",
-            origin: "https://shop.example",
-          }),
-          closeOwnPagesOnly: vi.fn(async () => {
-            if (myIndex === 1) {
-              notifyFirstCloseStarted();
-              await firstCloseGate;
-            }
-            return "closed" as const;
-          }),
-          ownedProcessIdentity: () => null,
-        } as unknown as BrowserController;
-      },
-    );
-
-    const custody = new MultiProfileBrokerCustody({
-      defaultProfileDir: defaultDir,
-      profilesRootDir: profilesDir,
-      preAcquiredProfiles: [defaultDir],
-    });
-    installBrokerBrowserCustody(custody);
-    const broker = new OperatorBroker({
-      registryBaseUrl: "https://registry.m2.test",
-      profilesRootDir: profilesDir,
-    });
-    const principal = { agentId: "agent_reap", clientId: "client_reap" };
-    try {
-      const opened = await broker.open(
-        principal,
-        {
-          serviceUrl: "https://shop.example/",
-          initialObservation: "drive",
-          ephemeral: true,
-          ephemeralIdleTtlMs: 30,
-          background: true,
-        },
-        "req_open_1",
-      );
-      expect(opened.sessionId).toBeTruthy();
-      expect(broker.authority.inventory().sessions).toBe(1);
-
-      // Wait until the deliberately delayed browser close has started (still pending!).
-      await firstCloseStarted;
-
-      // WHILE browser close is STILL pending, both new RPCs AND commands MUST already be fenced!
-      await expect(
-        broker.rpc(
-          principal,
-          { rpcVersion: 1, sessionId: opened.sessionId!, method: "browser.pages", params: {} },
-          "req_rpc_during_close",
-        ),
-      ).rejects.toMatchObject({ code: "stale_lease" });
-      await expect(
-        broker.command(
-          principal,
-          {
-            sessionId: opened.sessionId!,
-            name: "operate_observe",
-            args: { session_id: opened.sessionId! },
-          },
-          "req_cmd_during_close",
-        ),
-      ).rejects.toMatchObject({ code: "stale_lease" });
-
-      // Release the delayed browser close -> actor slot finishes retiring cleanly.
-      releaseFirstClose();
-      const deadline = Date.now() + 2_000;
-      while (broker.authority.inventory().sessions > 0 && Date.now() < deadline) {
-        await new Promise((r) => setTimeout(r, 10));
-      }
-      expect(broker.authority.inventory().sessions).toBe(0);
-
-      // Another session can immediately open and use the released slot.
-      const opened2 = await broker.open(
-        principal,
-        {
-          serviceUrl: "https://shop.example/",
-          initialObservation: "drive",
-          ephemeral: true,
-          ephemeralIdleTtlMs: 5_000,
-          background: true,
-        },
-        "req_open_2",
-      );
-      expect(opened2.sessionId).toBeTruthy();
-      expect(opened2.sessionId).not.toBe(opened.sessionId);
-      expect(broker.authority.inventory().sessions).toBe(1);
-    } finally {
-      releaseFirstClose();
-      await broker.shutdown();
-      await custody.close();
-      resetBrokerBrowserCustodyForTest(undefined);
-    }
+    await bg.release();
+    expect(await custody.close()).toBe(true);
   });
 
   it("rejects overflow and non-positive ephemeral idle TTLs in openSchema, newContext, and EphemeralIdleReaper", async () => {
@@ -1625,7 +1268,7 @@ setInterval(() => {}, 1000);
     bridge.close("done");
   });
 
-  it("persists launch_marker atomically BEFORE Chrome starts and records spawned Chrome identity BEFORE start() completes", async () => {
+  it("persists launch_marker atomically BEFORE Chrome starts and records spawned Chrome identity BEFORE launch() completes", async () => {
     const workDir = join(profilesDir, "early-meta");
     let markerSeenBeforeStart: string | undefined;
     let chromeSeenDuringStart: ProfileBrokerOwnerMetadata["chrome"] | undefined;
@@ -1636,52 +1279,45 @@ setInterval(() => {}, 1000);
       user_data_dir: workDir,
     };
 
-    vi.spyOn(BrowserController.prototype, "start").mockImplementation(async function (
-      this: BrowserController,
-    ) {
-      // At the very start of `start()` (before Chrome finishes launching), launch_marker MUST already be persisted!
-      const preMeta = JSON.parse(
-        readFileSync(join(workDir, PROFILE_BROKER_OWNER_FILE), "utf8"),
-      ) as ProfileBrokerOwnerMetadata;
-      markerSeenBeforeStart = preMeta.launch_marker;
-
-      // Simulate `onChromeSpawned` firing right after `spawn()` BEFORE `start()` resolves!
-      const owner = (
-        this as unknown as {
-          processOwner: {
-            onChromeSpawned: ((id: typeof spawnedIdentity) => Promise<void> | void) | null;
-          };
-        }
-      ).processOwner;
-      await owner.onChromeSpawned?.({
-        ...spawnedIdentity,
-        ...(markerSeenBeforeStart !== undefined ? { process_marker: markerSeenBeforeStart } : {}),
-      });
-      const midMeta = JSON.parse(
-        readFileSync(join(workDir, PROFILE_BROKER_OWNER_FILE), "utf8"),
-      ) as ProfileBrokerOwnerMetadata;
-      chromeSeenDuringStart = midMeta.chrome;
-    });
-    vi.spyOn(BrowserController, "attachSessionPage").mockImplementation(
-      async () =>
-        ({
-          closeOwnPagesOnly: vi.fn(async () => "closed" as const),
-          ownedProcessIdentity: () => spawnedIdentity,
-        }) as unknown as BrowserController,
-    );
-    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
-    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
-
     const custody = new MultiProfileBrokerCustody({
       defaultProfileDir: defaultDir,
       profilesRootDir: profilesDir,
     });
-    const acquired = await custody.acquire({ profile: "early-meta", background: true });
+    const acquired = await custody.acquireExternalCell({
+      profileDir: workDir,
+      background: true,
+      launch: async ({ launchMarker, onSpawned }) => {
+        const preMeta = JSON.parse(
+          readFileSync(join(workDir, PROFILE_BROKER_OWNER_FILE), "utf8"),
+        ) as ProfileBrokerOwnerMetadata;
+        markerSeenBeforeStart = preMeta.launch_marker;
+        expect(preMeta.launch_marker).toBe(launchMarker);
+
+        await onSpawned({
+          ...spawnedIdentity,
+          process_marker: launchMarker,
+        });
+        const midMeta = JSON.parse(
+          readFileSync(join(workDir, PROFILE_BROKER_OWNER_FILE), "utf8"),
+        ) as ProfileBrokerOwnerMetadata;
+        chromeSeenDuringStart = midMeta.chrome;
+
+        let closed = false;
+        return {
+          driver: { id: "early-meta" },
+          proxyKey: null,
+          isClosed: () => closed,
+          close: async () => {
+            closed = true;
+          },
+        };
+      },
+    });
     expect(typeof markerSeenBeforeStart).toBe("string");
     expect(markerSeenBeforeStart!.length).toBeGreaterThan(0);
     expect(chromeSeenDuringStart?.pid).toBe(515151);
 
-    await custody.release(acquired.browser);
+    await acquired.release();
     expect(await custody.close()).toBe(true);
   });
 
@@ -2751,118 +2387,8 @@ setInterval(() => {}, 1000);
     }
   });
 
-  it("reports bringToForeground focused: true ONLY with verified platform focus evidence (never bounds alone), and cleans up sessionless vault bridges", async () => {
-    const makeController = (opts: {
-      mode: "headed" | "headless";
-      bringToFrontThrows?: boolean;
-      bounds?: { windowState?: string; left?: number; top?: number };
-    }) => {
-      const controller = new BrowserController({ humanize: false });
-      (
-        controller as unknown as {
-          processOwner: {
-            launchMode: string;
-            browser: unknown;
-            ownedProcessIdentity: () => {
-              host: string;
-              pid: number;
-              start_time: string;
-              user_data_dir: string;
-            };
-          };
-        }
-      ).processOwner = {
-        launchMode: opts.mode,
-        ownedProcessIdentity: () => ({
-          host: hostname(),
-          pid: 12345,
-          start_time: "1",
-          user_data_dir: defaultDir,
-        }),
-        browser: {
-          newBrowserCDPSession: async () => ({
-            send: async (method: string) => {
-              if (method === "Browser.getWindowForTarget") {
-                return {
-                  windowId: 7,
-                  bounds: opts.bounds ?? { windowState: "normal", left: 99999, top: 99999 },
-                };
-              }
-              return {};
-            },
-            detach: async () => undefined,
-          }),
-        },
-      };
-      const fakePage = {
-        isClosed: () => false,
-        bringToFront: async () => {
-          if (opts.bringToFrontThrows) throw new Error("bringToFront failed");
-        },
-        context: () => ({
-          browser: () =>
-            (controller as unknown as { processOwner: { browser: unknown } }).processOwner.browser,
-          newCDPSession: async () => ({
-            send: async () => ({ targetInfo: { targetId: "tgt_1" } }),
-            detach: async () => undefined,
-          }),
-        }),
-      };
-      return { controller, fakePage: fakePage as never };
-    };
-
-    // Normal window positioned beyond right/bottom of displays without platform focus proof -> focused: false, tabActivated: true!
-    const offscreenRightBottom = makeController({
-      mode: "headed",
-      bounds: { windowState: "normal", left: 99999, top: 99999 },
-    });
-    expect(
-      await offscreenRightBottom.controller.bringToForeground(offscreenRightBottom.fakePage, {
-        verifyPlatformFocus: async () => false,
-      }),
-    ).toEqual({
-      tabActivated: true,
-      focused: false,
-      mode: "headed",
-    });
-
-    // Verified platform focus evidence -> focused: true, tabActivated: true.
-    const verifiedFocus = makeController({ mode: "headed" });
-    expect(
-      await verifiedFocus.controller.bringToForeground(verifiedFocus.fakePage, {
-        verifyPlatformFocus: async () => true,
-      }),
-    ).toEqual({
-      tabActivated: true,
-      focused: true,
-      mode: "headed",
-    });
-
-    // Tab activation failure -> tabActivated: false, focused: false.
-    const failedTab = makeController({ mode: "headed", bringToFrontThrows: true });
-    expect(
-      await failedTab.controller.bringToForeground(failedTab.fakePage, {
-        verifyPlatformFocus: async () => true,
-      }),
-    ).toEqual({
-      tabActivated: false,
-      focused: false,
-      mode: "headed",
-    });
-
-    // Headless mode -> tabActivated: true, focused: false.
-    const headless = makeController({ mode: "headless" });
-    expect(
-      await headless.controller.bringToForeground(headless.fakePage, {
-        verifyPlatformFocus: async () => true,
-      }),
-    ).toEqual({
-      tabActivated: true,
-      focused: false,
-      mode: "headless",
-    });
-
-    // 2. Repeated one-shot sessionless vault RPCs must NOT leak producer silencers on CeremonyGate.
+  it("cleans up sessionless vault bridges without leaking CeremonyGate silencers", async () => {
+    // Repeated one-shot sessionless vault RPCs must NOT leak producer silencers on CeremonyGate.
     const broker = new OperatorBroker({ registryBaseUrl: "https://registry.m2.test" });
     const principal = { agentId: "agent_sl", clientId: "client_sl" };
     const silencersSet = (
@@ -3014,7 +2540,6 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
       });
 
       const runtime = new ReplToolRuntime({
-        invoke: async () => ({}),
         assertRpcV1: async () => undefined,
         createRpcClient: async () => ({ call: async () => ({}), abort: async () => undefined }),
         openReplSession: async () => ({

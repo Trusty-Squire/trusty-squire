@@ -120,19 +120,13 @@ async function listenIdentityBroker(
     connected: async () => undefined,
     call: async (_principal, method, params) => {
       calls.push({ method, params });
+      if (method === "ceremony" && params.action === "probe_google") {
+        return feed === null
+          ? { status: null, final_url: null, body_text: null }
+          : { status: feed.status, final_url: GMAIL_FEED_URL, body_text: feed.body };
+      }
       if (method === "open")
         return { sessionId: "probe-session", observation: { url: signInPage } };
-      if (method === "command") {
-        if (params.name === "operate_fetch_text") {
-          return {
-            result:
-              feed === null
-                ? { status: null, final_url: null, body_text: null }
-                : { status: feed.status, final_url: GMAIL_FEED_URL, body_text: feed.body },
-          };
-        }
-        return { result: { url: signInPage } };
-      }
       return { closed: true };
     },
     disconnect: async () => undefined,
@@ -256,7 +250,9 @@ it("reports already connected while the broker owns the profile and its browser"
   expect(output.join("\n")).not.toContain("couldn't verify");
   // Nothing waited on the profile: the old probe's pre-wait alone is 15s.
   expect(elapsed).toBeLessThan(5_000);
-  expect(calls.some((call) => call.method === "open")).toBe(true);
+  expect(
+    calls.some((call) => call.method === "ceremony" && call.params.action === "probe_google"),
+  ).toBe(true);
 });
 
 it("prints the same already-connected facts as JSON without changing the human line", async () => {
@@ -322,7 +318,9 @@ it("runs Google sign-in on plain connect when stored cookies are stale", async (
 
   expect(output).not.toContain("Already connected");
   expect(output).toContain("Opening the Trusty Squire install page");
-  expect(calls.some((call) => call.method === "open")).toBe(true);
+  expect(
+    calls.some((call) => call.method === "ceremony" && call.params.action === "probe_google"),
+  ).toBe(true);
 });
 
 // Regression: a stale Google session can still serve myaccount.google.com

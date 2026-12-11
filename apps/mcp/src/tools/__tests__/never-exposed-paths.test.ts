@@ -7,7 +7,6 @@ import { inputJsonSchema } from "../input-json-schema.js";
 
 import { describe, expect, it } from "vitest";
 import type { ApiClient } from "../../api-client.js";
-import { storedExtractResult } from "../provision-drive.js";
 import { useCredentialTool } from "../use-credential.js";
 import { fetchCredentialTool } from "../fetch-credential.js";
 import { buildToolRegistry } from "../index.js";
@@ -73,30 +72,6 @@ describe("use_credential is unchanged: the agent still never sees the value", ()
     expect(
       Object.keys(inputJsonSchema(useCredentialTool.inputSchema).properties as object),
     ).not.toContain("approval_id");
-  });
-});
-
-describe("extract { store } is unchanged: vault metadata only", () => {
-  it("drops every credential value from the stored result", () => {
-    const result = storedExtractResult(
-      {
-        session_id: "sess_1",
-        url: "https://dashboard.example.test/keys",
-        credentials: { api_key: SECRET, api_secret: "another-secret" },
-      },
-      {
-        reference: "vault://a/b/c",
-        service: "Example",
-        label: "default",
-        field_names: ["api_key", "api_secret"],
-        allowed_hosts: ["api.example.test"],
-        updated: false,
-      },
-    );
-    expect(JSON.stringify(result)).not.toContain(SECRET);
-    expect(JSON.stringify(result)).not.toContain("another-secret");
-    expect(result).not.toHaveProperty("credentials");
-    expect(result.stored_credential?.field_names).toEqual(["api_key", "api_secret"]);
   });
 });
 

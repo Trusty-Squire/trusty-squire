@@ -5,7 +5,7 @@ import {
   SECURITY_CODE_MASK,
 } from "../card-value-output-mask.js";
 import type { BrowserUseNode } from "../browser-use-serializer.js";
-import type { InteractiveElement } from "../browser.js";
+import type { InteractiveElement } from "../driver/types.js";
 
 const SYNTHETIC_CARD = {
   pan: "4111111111111111",

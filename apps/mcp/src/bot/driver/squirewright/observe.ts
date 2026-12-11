@@ -11,14 +11,14 @@
 //   layout rects, paint order) + zero-`Runtime.enable` listener discovery via
 //   `DOM.resolveNode` + `DOMDebugger.getEventListeners`.
 
-import type { BrowserUseCapture, BrowserUseListenerScanStatus } from "../../browser-use-capture.js";
-import type { InteractiveElement } from "../../browser.js";
 import {
   browserUseDynamicsSignature,
+  type BrowserUseCapture,
+  type BrowserUseListenerScanStatus,
   type BrowserUseNode,
   type DOMBounds,
 } from "../../browser-use-serializer.js";
-import type { ObserveMode } from "../types.js";
+import type { InteractiveElement, ObserveMode } from "../types.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import type { RawCdpClient } from "./cdp-client.js";
 

@@ -1,14 +1,97 @@
-// Contract C — the opaque browser-driver interface (Milestone 0 / vNext).
+// Contract C — the opaque browser-driver interface.
 //
 // Zero Playwright `Page` or `ElementHandle` types appear anywhere in this
 // contract. Every handle (`ContextHandle`, `PageHandle`, `OpaqueTargetRef`) is
 // an opaque, broker-minted identifier paired with a `DocumentGeneration`, and
 // every verb — including `screenshot(page)` — requires an explicit `PageHandle`.
-//
-// `BrowserController` continues to satisfy `BrowserDriver` via contravariant
-// legacy overloads so all existing `1.2.xx` MCP tools keep working unchanged.
 
-import type { BrowserUseCapture } from "../browser-use-capture.js";
+import type { BrowserUseCapture } from "../browser-use-serializer.js";
+import type { CardMaskKind } from "../card-value-output-mask.js";
+
+export interface CompactControlNames {
+  ariaLabel: string | null;
+  labelledByText: string | null;
+  accessibleName: string | null;
+  labelText: string | null;
+  visibleText: string | null;
+  alt: string | null;
+  iconLabel: string | null;
+  title: string | null;
+  placeholder: string | null;
+  name: string | null;
+  value: string | null;
+  container: string | null;
+}
+
+export interface InteractiveElement {
+  /** Private CDP node identity; never a page-authored attribute or wire ref. */
+  observationIdentity?: string;
+  /** Opaque driver/broker target ref bound to this observation's docGen & DOM node identity. */
+  ref?: string;
+  /** Full material intent captured with that node, excluding transient state. */
+  observationIntent?: string;
+  /** Physical owner evidence for live checks; excluded from durable re-render intent. */
+  observationOwnership?: string;
+  index: number;
+  tag: string;
+  type: string | null;
+  /** Explicit normalized input type (`text`, `email`, `password`, `select`, `textarea`, etc.). */
+  inputType?: string | null;
+  id: string | null;
+  name: string | null;
+  placeholder: string | null;
+  ariaLabel: string | null;
+  compactNames?: CompactControlNames;
+  role: string | null;
+  labelText: string | null;
+  visibleText: string | null;
+  selector: string;
+  visible: boolean;
+  inViewport: boolean;
+  inConsentWidget: boolean;
+  href?: string | null;
+  iconLabel?: string | null;
+  title?: string | null;
+  testId?: string | null;
+  autocomplete?: string | null;
+  dataRole?: string | null;
+  /** Operator-authored provenance for the narrow PAN/CVV output mask. */
+  cardMaskKind?: CardMaskKind | null;
+  landmark?: string | null;
+  value?: string | null;
+  checked?: boolean | null;
+  /** Native or ARIA disabled state captured with the interactive DOM record. */
+  disabled?: boolean | null;
+  /** Authored selected state of a custom option or calendar cell. */
+  selected?: boolean | null;
+  /** Native or ARIA required state captured with the interactive DOM record. */
+  required?: boolean | null;
+  /** Per-field validation state: the browser's AX `invalid` property or authored `aria-invalid="true"`. */
+  invalid?: boolean | null;
+  /** Origin of the `invalid` bit; native constraints are not a provider verdict. */
+  invalidSource?: "aria_invalid" | "native_input" | "browser_ax_invalid";
+  /** Value-free status of a payment card field. Null means the source cannot tell. */
+  cardValidation?: {
+    source: "braintree_hosted_fields" | "native_input";
+    empty: boolean | null;
+    complete: boolean | null;
+    valid: boolean | null;
+  };
+  selectOptions?: Array<{ value: string; text: string }> | null;
+  selectedOptionText?: string | null;
+  interactedThisRun?: boolean;
+  screenPath?: string | null;
+  container?: string | null;
+  inDialog?: boolean;
+  containerId?: number | null;
+  formId?: number | null;
+  topmost?: boolean | null;
+  occludedBy?: string | null;
+  cardRadioGroup?: { id: number; position: number; total: number } | null;
+  frameOrigin?: string | null;
+  frameUrl?: string | null;
+  framePath?: string | null;
+}
 
 /** Opaque identifier for a browser context managed by the broker. */
 export type OpaqueContextId = string & { readonly __brand: "OpaqueContextId" };

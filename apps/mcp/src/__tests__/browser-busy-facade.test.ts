@@ -99,10 +99,10 @@ describe("openTab over the real broker wire", () => {
     }
   });
 
-  it("opens, navigates and closes one session with the frames Contract B defines", async () => {
+  it("opens, navigates and closes one session via rpcV1", async () => {
     const calls = await broker(({ method }) => {
       if (method === "open") return { sessionId: "sess-1", observation: { session_id: "sess-1" } };
-      if (method === "command") return { result: { url: "https://example.test/" } };
+      if (method === "rpc") return { rpcVersion: 1, ok: true, result: { url: "https://example.test/" }, receipt: {} };
       return { closed: true };
     });
 
@@ -114,16 +114,16 @@ describe("openTab over the real broker wire", () => {
     await tab.release();
 
     // `connect` is the transport's own handshake and never reaches the port.
-    expect(calls.map((call) => call.method)).toEqual(["open", "command", "close"]);
-    expect(calls[0]?.params).toEqual({ serviceUrl: "about:blank" });
+    expect(calls.map((call) => call.method)).toEqual(["open", "rpc", "close"]);
+    expect(calls[0]?.params).toEqual({ serviceUrl: "about:blank", repl: true });
     expect(calls[1]?.params).toEqual({
+      rpcVersion: 1,
       sessionId: "sess-1",
-      name: "operate_navigate",
-      args: { session_id: "sess-1", url: "https://example.test/" },
+      method: "page.navigate",
+      params: { url: "https://example.test/" },
     });
     expect(calls[2]?.params).toEqual({
       sessionId: "sess-1",
-      args: { session_id: "sess-1" },
     });
   });
 
@@ -312,14 +312,15 @@ describe("browserBusy asks the broker rather than inferring", () => {
   it("opens a tab for a machine with no enrolled account", async () => {
     const calls = await broker(({ method }) => {
       if (method === "open") return { sessionId: "sess-1", observation: { session_id: "sess-1" } };
-      if (method === "command") return { result: { url: "https://example.test/" } };
+      if (method === "rpc")
+        return { rpcVersion: 1, ok: true, result: { url: "https://example.test/" }, receipt: {} };
       return { closed: true };
     });
     await (await openSessionStorage()).clear();
     const tab = await openTab({ profile: "default", purpose: "connect:ceremony" });
     await tab.page.goto("https://example.test/");
     await tab.release();
-    expect(calls.map((call) => call.method)).toEqual(["open", "command", "close"]);
+    expect(calls.map((call) => call.method)).toEqual(["open", "rpc", "close"]);
     // No account is named on any frame: enrollment creates an account, it
     // never acts as one.
     expect(calls.every((call) => call.params.account === undefined)).toBe(true);
