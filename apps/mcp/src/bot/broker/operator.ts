@@ -50,6 +50,8 @@ import {
   assertSafeVaultFetchUrl,
   type ReplLiveShareProvider,
   type ReplVaultProvider,
+  type VaultApprovalDecision,
+  type VaultApprovalRequest,
   type VaultCardSecret,
 } from "../repl/broker-bridge.js";
 import {
@@ -308,6 +310,7 @@ function createBrokerApiVaultProvider(
     getCurrentUrl?: () => string;
     cardReleaseOverrides?: Partial<CardReleaseOverrides>;
     resolveMacOsMessagesOtpHelper?: () => MacOsMessagesOtpHelper | null;
+    otpApprovalHandler?: (request: VaultApprovalRequest) => Promise<VaultApprovalDecision>;
   } = {},
 ): ReplVaultProvider & { cleanup(): void } {
   const pendingPaymentWaits = new Map<string, PendingApprovalWait>();
@@ -507,6 +510,9 @@ function createBrokerApiVaultProvider(
               ? { challengeStart: context.challengeStart }
               : {}),
             ...(context?.timeoutMs !== undefined ? { timeoutMs: context.timeoutMs } : {}),
+            ...(context?.ownerApprovedSelection !== undefined
+              ? { ownerApprovedSelection: context.ownerApprovedSelection }
+              : {}),
             ...(context?.signal !== undefined ? { signal: context.signal } : {}),
           });
           return {
@@ -552,6 +558,15 @@ function createBrokerApiVaultProvider(
       );
     },
     requestApproval: async (request) => {
+      if (request.kind === "otp") {
+        if (options.otpApprovalHandler === undefined) {
+          throw new BrokerRefusal(
+            "approval_kind_not_supported",
+            "Authenticated owner OTP selection handler is not configured on this broker",
+          );
+        }
+        return await options.otpApprovalHandler(request);
+      }
       const api = getApi();
       if (api === null) {
         throw new BrokerRefusal(
@@ -1013,6 +1028,11 @@ export class OperatorBroker implements BrokerTransportPort {
       profilesRootDir?: string;
       /** Optional opt-in macOS Messages OTP helper or config for `vault.otp`. */
       macosMessagesOtp?: MacOsMessagesOtpConfig | MacOsMessagesOtpHelper;
+      /**
+       * Optional broker-side authenticated owner approval handler for `vault.grant({ kind: "otp" })`
+       * when an OTP candidate lacks automatic origin/account binding or is ambiguous.
+       */
+      otpApprovalHandler?: (request: VaultApprovalRequest) => Promise<VaultApprovalDecision>;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -1127,6 +1147,9 @@ export class OperatorBroker implements BrokerTransportPort {
       options.vault === undefined
         ? createBrokerApiVaultProvider(() => sessionApi, {
             resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
+            ...(this.config.otpApprovalHandler !== undefined
+              ? { otpApprovalHandler: this.config.otpApprovalHandler }
+              : {}),
             ...(this.config.cardReleaseOverrides !== undefined
               ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
               : {}),
@@ -1324,6 +1347,9 @@ export class OperatorBroker implements BrokerTransportPort {
       }
       const defaultVault = createBrokerApiVaultProvider(() => api, {
         resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
+        ...(this.config.otpApprovalHandler !== undefined
+          ? { otpApprovalHandler: this.config.otpApprovalHandler }
+          : {}),
         ...(this.config.cardReleaseOverrides !== undefined
           ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
           : {}),
@@ -1535,6 +1561,9 @@ export class OperatorBroker implements BrokerTransportPort {
         const defaultVault = createBrokerApiVaultProvider(() => sessionApi, {
           getCurrentUrl: () => session.browser.currentUrl(),
           resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
+          ...(this.config.otpApprovalHandler !== undefined
+            ? { otpApprovalHandler: this.config.otpApprovalHandler }
+            : {}),
           ...(this.config.cardReleaseOverrides !== undefined
             ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
             : {}),

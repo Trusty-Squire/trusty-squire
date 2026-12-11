@@ -185,6 +185,31 @@ function hasWordMatch(haystackLower: string, needleLower: string): boolean {
   return re.test(haystackLower);
 }
 
+/**
+ * Match a registrable-domain brand stem (e.g. `acme-cloud` from
+ * `login.acme-cloud.example`) against SMS text/sender, allowing hyphenated
+ * domain stems to match the full brand phrase separated by spaces, hyphens,
+ * underscores, or concatenated (`acme-cloud`, `acme cloud`, `acmecloud`), while
+ * still requiring the complete stem with word boundaries.
+ */
+function hasBrandStemMatch(haystackLower: string, brandStemLower: string): boolean {
+  if (brandStemLower.length === 0) return false;
+  if (!brandStemLower.includes("-")) {
+    return hasWordMatch(haystackLower, brandStemLower);
+  }
+  const parts = brandStemLower.split("-").filter((p) => p.length > 0);
+  if (parts.length <= 1) {
+    return hasWordMatch(haystackLower, brandStemLower);
+  }
+  const separatedPattern = parts.map(escapeRegExp).join("[\\s_-]+");
+  const joinedLiteral = escapeRegExp(parts.join(""));
+  const re = new RegExp(
+    `(?:^|[^a-z0-9])(?:${separatedPattern}|${joinedLiteral})(?:$|[^a-z0-9])`,
+    "i",
+  );
+  return re.test(haystackLower);
+}
+
 function sanitizeSenderLabel(raw: RawMessageRow, forbiddenCodes: ReadonlySet<string>): string {
   const candidates = [raw.chatDisplayName, raw.handleId, raw.chatIdentifier];
   for (const value of candidates) {
@@ -278,7 +303,9 @@ interface ScoredOtpCandidate {
   readonly code: string;
   readonly receivedAtMs: number;
   readonly senderKey: string;
+  readonly originScore: number;
   readonly score: number;
+  readonly ownerApproved: boolean;
 }
 
 function scoreCandidate(
@@ -288,10 +315,20 @@ function scoreCandidate(
   request: MacOsMessagesOtpRequest,
   originInfo: ParsedOriginInfo,
   boundAccountIdentifiers: ReadonlySet<string>,
-): { excluded: boolean; score: number } {
+): { excluded: boolean; originScore: number; score: number; ownerApproved: boolean } {
   // 0. Broker-verified account mismatch exclusion (never grants eligibility on its own).
   if (messageMismatchesBoundAccount(row, text, boundAccountIdentifiers)) {
-    return { excluded: true, score: -1000 };
+    return { excluded: true, originScore: 0, score: -1000, ownerApproved: false };
+  }
+
+  // 1. WebOTP / Apple Associated Domains `@domain #code` strict host binding.
+  //    A mismatched bound host is always excluded, even for owner-selected messages.
+  let originScore = 0;
+  if (webOtpDomain !== undefined) {
+    if (originInfo.host === null || !webOtpDomainMatchesHost(webOtpDomain, originInfo.host)) {
+      return { excluded: true, originScore: 0, score: -1000, ownerApproved: false };
+    }
+    originScore += 80;
   }
 
   const textLower = text.toLowerCase();
@@ -300,70 +337,79 @@ function scoreCandidate(
     .map((s) => s.trim().toLowerCase());
   const senderJoined = senderPieces.join(" ");
 
-  let score = 0;
+  const rowMsgId = `msg:${String(row.rowId)}`;
+  const canonicalMessageId = row.guid !== null && row.guid.length > 0 ? row.guid : rowMsgId;
 
-  // 1. Explicit sourceId filter (ignores generic channel aliases like "macos_messages").
+  // 2. Broker-verified authenticated owner selection (from CeremonyJournal,
+  //    never populated from unprivileged REPL parameters).
+  let ownerApproved = false;
+  if (request.ownerApprovedSelection !== undefined) {
+    const approvedId = request.ownerApprovedSelection.messageId.trim();
+    const matchesApproved =
+      approvedId.length > 0 && (canonicalMessageId === approvedId || rowMsgId === approvedId);
+    if (!matchesApproved) {
+      return { excluded: true, originScore: 0, score: -1000, ownerApproved: false };
+    }
+    ownerApproved = true;
+  }
+
+  // 3. Optional caller `sourceId` narrowing filter (ignores generic channel aliases).
+  //    Strictly narrows candidates; NEVER adds positive score or grants eligibility.
   const rawSourceId = request.sourceId?.trim();
   if (rawSourceId !== undefined && rawSourceId.length > 0) {
     const normalizedSource = rawSourceId.toLowerCase();
     if (!CHANNEL_ALIAS_SOURCE_IDS.has(normalizedSource)) {
-      const msgId = `msg:${String(row.rowId)}`;
       const matchesSource =
-        normalizedSource === msgId ||
+        normalizedSource === rowMsgId ||
         normalizedSource === String(row.rowId) ||
         (row.guid !== null && row.guid.toLowerCase() === normalizedSource) ||
         senderPieces.some((p) => p === normalizedSource || p.includes(normalizedSource));
       if (!matchesSource) {
-        return { excluded: true, score: -1000 };
+        return { excluded: true, originScore: 0, score: -1000, ownerApproved: false };
       }
-      score += 100;
     }
   }
 
-  // 2. WebOTP / Apple Associated Domains `@domain #code` strict host binding.
-  if (webOtpDomain !== undefined) {
-    if (originInfo.host === null || !webOtpDomainMatchesHost(webOtpDomain, originInfo.host)) {
-      return { excluded: true, score: -1000 };
+  // 4. Broker-verified origin host / registrable domain / brand stem matching.
+  if (originInfo.host !== null && originInfo.registrableDomain !== null) {
+    if (textLower.includes(originInfo.host) || senderJoined.includes(originInfo.host)) {
+      originScore += 50;
+    } else if (
+      textLower.includes(originInfo.registrableDomain) ||
+      senderJoined.includes(originInfo.registrableDomain)
+    ) {
+      originScore += 45;
     }
-    score += 80;
+  }
+  if (originInfo.brandStem !== null) {
+    if (
+      hasBrandStemMatch(textLower, originInfo.brandStem) ||
+      hasBrandStemMatch(senderJoined, originInfo.brandStem)
+    ) {
+      originScore += 35;
+    }
   }
 
-  // 3. Target service matching (full phrase + significant tokens).
+  // 5. Caller-supplied `service` acts ONLY as a tie-breaker when broker-verified
+  //    origin evidence (`originScore > 0`) is already present. It NEVER makes an
+  //    unrelated-origin message eligible on its own.
+  let serviceBonus = 0;
   if (request.service !== undefined && request.service.trim().length > 0) {
     const svcLower = request.service.trim().toLowerCase();
     if (hasWordMatch(textLower, svcLower) || hasWordMatch(senderJoined, svcLower)) {
-      score += 50;
+      serviceBonus = 20;
     } else {
       const tokens = svcLower
         .split(/[^a-z0-9]+/)
         .filter((t) => t.length >= 3 && !GENERIC_HOST_LABELS.has(t));
       if (tokens.some((t) => hasWordMatch(textLower, t) || hasWordMatch(senderJoined, t))) {
-        score += 35;
+        serviceBonus = 15;
       }
     }
   }
 
-  // 4. Target origin host / registrable domain / brand stem matching.
-  if (originInfo.host !== null && originInfo.registrableDomain !== null) {
-    if (textLower.includes(originInfo.host) || senderJoined.includes(originInfo.host)) {
-      score += 50;
-    } else if (
-      textLower.includes(originInfo.registrableDomain) ||
-      senderJoined.includes(originInfo.registrableDomain)
-    ) {
-      score += 45;
-    }
-  }
-  if (originInfo.brandStem !== null) {
-    if (
-      hasWordMatch(textLower, originInfo.brandStem) ||
-      hasWordMatch(senderJoined, originInfo.brandStem)
-    ) {
-      score += 35;
-    }
-  }
-
-  return { excluded: false, score };
+  const score = originScore > 0 ? originScore + serviceBonus : 0;
+  return { excluded: false, originScore, score, ownerApproved };
 }
 
 function tableHasColumn(db: Database.Database, table: string, column: string): boolean {
@@ -402,6 +448,7 @@ export class MacOsMessagesOtpHelper {
   private readonly defaultChallengeLookbackMs: number;
   private readonly maxChallengeAgeMs?: number;
   private readonly onPollEmpty?: (attempt: number) => void;
+  private readonly onReadAttempt?: (nowMs: number) => void;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
   private readonly random: () => number;
@@ -452,6 +499,9 @@ export class MacOsMessagesOtpHelper {
     if (config.onPollEmpty !== undefined) {
       this.onPollEmpty = config.onPollEmpty;
     }
+    if (config.onReadAttempt !== undefined) {
+      this.onReadAttempt = config.onReadAttempt;
+    }
     this.now = config.now ?? (() => Date.now());
     this.sleep = config.sleep ?? defaultSleep;
     this.random = config.random ?? (() => Math.random());
@@ -493,11 +543,10 @@ export class MacOsMessagesOtpHelper {
     }
 
     const activeAccount = request.accountId?.trim() ?? "";
-    const unknownAccountOnBoundHelper =
-      this.boundAccountId !== undefined && activeAccount.length === 0;
+    const hasVerifiedBrokerAccount = activeAccount.length > 0;
     if (
       this.boundAccountId !== undefined &&
-      activeAccount.length > 0 &&
+      hasVerifiedBrokerAccount &&
       activeAccount !== this.boundAccountId
     ) {
       throw new MacOsMessagesOtpError(
@@ -539,6 +588,15 @@ export class MacOsMessagesOtpHelper {
       if (request.signal?.aborted) {
         throw new BrokerRefusal("cancelled", "OTP lookup cancelled");
       }
+      // Enforce the absolute deadline strictly before every subsequent read so
+      // a poll never starts at or after `pollDeadline`, while still retaining
+      // the single immediate attempt when `timeoutMs === 0`.
+      if (pollAttempt > 0 && this.now() >= pollDeadline) {
+        throw new MacOsMessagesOtpError(
+          "no_new_code",
+          `No new unconsumed verification code received since ${new Date(effectiveChallengeStart).toISOString()} for ${request.service ?? originInfo.host ?? request.origin}`,
+        );
+      }
 
       pollAttempt += 1;
       const rows = await this.readSnapshotWithBusyRetries(
@@ -554,7 +612,7 @@ export class MacOsMessagesOtpHelper {
         originInfo,
         effectiveChallengeStart,
         this.now(),
-        unknownAccountOnBoundHelper,
+        hasVerifiedBrokerAccount,
       );
 
       if (selection.kind === "matched") {
@@ -578,7 +636,13 @@ export class MacOsMessagesOtpHelper {
             senderLabel: sanitizeSenderLabel(chosen.row, forbidden),
             receivedAtMs: chosen.receivedAtMs,
             markDelivering: () => {
-              this.ledger.markDelivering(rowId, code);
+              const transitioned = this.ledger.markDelivering(rowId, code);
+              if (!transitioned) {
+                throw new BrokerRefusal(
+                  "otp_reservation_lost",
+                  "OTP reservation was lost or already transitioned before typing",
+                );
+              }
             },
             commit: () => {
               this.ledger.commit(rowId, code);
@@ -595,21 +659,21 @@ export class MacOsMessagesOtpHelper {
         throw new MacOsMessagesOtpError("ambiguous_match", selection.message, {
           candidates: selection.candidates,
           remediation:
-            "Specify `service` or `sourceId` in vault.otp() to select the intended sender.",
+            'Obtain an authenticated owner OTP selection via vault.grant({ kind: "otp", ... }) bound to the active page/frame and pass the resulting approvalId to vault.otp().',
         });
       }
 
       this.onPollEmpty?.(pollAttempt);
 
       const remainingMs = pollDeadline - this.now();
-      if (remainingMs <= 0) {
+      if (remainingMs <= 0 || this.pollIntervalMs >= remainingMs) {
         throw new MacOsMessagesOtpError(
           "no_new_code",
           `No new unconsumed verification code received since ${new Date(effectiveChallengeStart).toISOString()} for ${request.service ?? originInfo.host ?? request.origin}`,
         );
       }
 
-      await this.sleep(Math.min(this.pollIntervalMs, remainingMs), request.signal);
+      await this.sleep(this.pollIntervalMs, request.signal);
     }
   }
 
@@ -626,6 +690,17 @@ export class MacOsMessagesOtpHelper {
       if (signal?.aborted) {
         throw new BrokerRefusal("cancelled", "OTP lookup cancelled");
       }
+      // Enforce the absolute deadline and busy budget strictly before every
+      // subsequent read so a retry never begins at or after `pollDeadlineMs`.
+      if (
+        attempt > 0 &&
+        (this.now() >= pollDeadlineMs || this.now() - busyStartMs >= this.busyRetryBudgetMs)
+      ) {
+        throw new MacOsMessagesOtpError(
+          "db_busy",
+          `macOS Messages database remained busy (SQLITE_BUSY) after ${String(attempt)} attempts`,
+        );
+      }
       try {
         return this.queryLiveWalSnapshot(dbPath, challengeStartMs);
       } catch (err) {
@@ -639,19 +714,17 @@ export class MacOsMessagesOtpHelper {
           const remainingDeadlineMs = pollDeadlineMs - nowMs;
           const allowedWaitMs = Math.min(remainingBudgetMs, remainingDeadlineMs);
 
-          if (attempt >= this.maxBusyRetries || allowedWaitMs <= 0) {
+          const rawBackoff = Math.min(250, this.busyRetryBaseMs * Math.pow(1.6, attempt));
+          const jitterFactor = 0.75 + this.random() * 0.5;
+          const delayMs = Math.max(1, Math.round(rawBackoff * jitterFactor));
+
+          if (attempt >= this.maxBusyRetries || allowedWaitMs <= 0 || delayMs >= allowedWaitMs) {
             throw new MacOsMessagesOtpError(
               "db_busy",
               `macOS Messages database remained busy (SQLITE_BUSY) after ${String(attempt + 1)} attempts`,
             );
           }
 
-          const rawBackoff = Math.min(250, this.busyRetryBaseMs * Math.pow(1.6, attempt));
-          const jitterFactor = 0.75 + this.random() * 0.5;
-          const delayMs = Math.max(
-            1,
-            Math.min(Math.round(rawBackoff * jitterFactor), allowedWaitMs),
-          );
           attempt += 1;
           await this.sleep(delayMs, signal);
           continue;
@@ -678,6 +751,7 @@ export class MacOsMessagesOtpHelper {
    * blocked from checkpointing.
    */
   private queryLiveWalSnapshot(dbPath: string, challengeStartMs: number): readonly RawMessageRow[] {
+    this.onReadAttempt?.(this.now());
     // Check filesystem readability first so EPERM/EACCES/ENOENT surface cleanly
     // with macOS Full Disk Access guidance before opening SQLite.
     try {
@@ -807,7 +881,7 @@ export class MacOsMessagesOtpHelper {
     originInfo: ParsedOriginInfo,
     challengeStartMs: number,
     nowMs: number,
-    requireExplicitOwnerChoice = false,
+    hasVerifiedBrokerAccount: boolean,
   ):
     | { readonly kind: "matched"; readonly candidate: ScoredOtpCandidate }
     | {
@@ -838,7 +912,7 @@ export class MacOsMessagesOtpHelper {
         continue;
       }
 
-      const { excluded, score } = scoreCandidate(
+      const { excluded, originScore, score, ownerApproved } = scoreCandidate(
         row,
         text,
         extracted.webOtpDomain,
@@ -861,7 +935,9 @@ export class MacOsMessagesOtpHelper {
         code: extracted.code,
         receivedAtMs,
         senderKey,
+        originScore,
         score,
+        ownerApproved,
       });
     }
 
@@ -875,23 +951,25 @@ export class MacOsMessagesOtpHelper {
         b.score - a.score || b.receivedAtMs - a.receivedAtMs || b.row.rowId - a.row.rowId,
     );
 
-    // Require positive match evidence (`score > 0`) before selecting any code.
-    // When the active broker account is unknown on an account-bound helper and
-    // the owner has not explicitly picked a `sourceId`, route through sanitized
-    // owner selection instead of blocking or silently auto-injecting.
-    const rawSourceId = request.sourceId?.trim().toLowerCase();
-    const hasExplicitSourceSelection =
-      rawSourceId !== undefined &&
-      rawSourceId.length > 0 &&
-      !CHANNEL_ALIAS_SOURCE_IDS.has(rawSourceId);
-
-    const matched = candidates.filter((c) => c.score > 0);
-    if (matched.length > 0) {
-      if (requireExplicitOwnerChoice && !hasExplicitSourceSelection) {
-        return this.buildAmbiguousResult(matched, nowMs);
+    // 1. Authenticated owner selection (verified via CeremonyJournal against the
+    //    pinned challenge): selects strictly that exact candidate even if the SMS
+    //    omitted the brand name or no broker account is enrolled.
+    if (request.ownerApprovedSelection !== undefined) {
+      const approved = candidates.filter((c) => c.ownerApproved);
+      if (approved.length === 1) {
+        return { kind: "matched", candidate: approved[0]! };
       }
-      const topScore = matched[0]!.score;
-      const topTier = matched.filter((c) => c.score === topScore);
+      return { kind: "none" };
+    }
+
+    // 2. Automatic injection requires BOTH broker-verified account identity AND
+    //    positive broker-verified origin evidence (`originScore > 0`). Caller
+    //    `service` and `sourceId` can narrow or break ties only among candidates
+    //    that already proved origin affinity.
+    const originMatched = candidates.filter((c) => c.originScore > 0);
+    if (hasVerifiedBrokerAccount && originMatched.length > 0) {
+      const topScore = originMatched[0]!.score;
+      const topTier = originMatched.filter((c) => c.score === topScore);
       const distinctSenders = new Set(topTier.map((c) => c.senderKey));
       if (distinctSenders.size === 1) {
         return { kind: "matched", candidate: topTier[0]! };
@@ -899,13 +977,11 @@ export class MacOsMessagesOtpHelper {
       return this.buildAmbiguousResult(topTier, nowMs);
     }
 
-    // Zero positive `(service, origin, sourceId)` evidence:
-    // Never auto-inject without positive evidence. Instead surface sanitized
-    // owner-selection metadata (`ambiguous_match` with selectable `messageId`,
-    // sender label, and relative age — never the OTP digits) so a legitimate
-    // generic code that omits its service name can still be chosen explicitly
-    // via `sourceId` while unrelated codes are refused unless chosen.
-    return this.buildAmbiguousResult(candidates, nowMs);
+    // Missing broker account or zero broker-verified origin evidence:
+    // Never auto-inject and never allow unprivileged REPL self-selection via
+    // `sourceId`. Surface sanitized candidate metadata (never the OTP digits)
+    // so an authenticated owner approval bound to the pinned challenge can pick.
+    return this.buildAmbiguousResult(originMatched.length > 0 ? originMatched : candidates, nowMs);
   }
 
   private buildAmbiguousResult(
@@ -933,14 +1009,14 @@ export class MacOsMessagesOtpHelper {
     const summary = sanitized
       .map(
         (c) =>
-          `${c.senderLabel} [sourceId=${c.messageId}, ${formatRelativeAge(c.relativeAgeMs)}]`,
+          `${c.senderLabel} [messageId=${c.messageId}, ${formatRelativeAge(c.relativeAgeMs)}]`,
       )
       .join(", ");
 
     let message =
       sanitized.length === 1
-        ? `Unmatched verification code candidate requires owner selection: ${summary}. Retry vault.otp with sourceId="${sanitized[0]!.messageId}" to approve injection.`
-        : `Ambiguous verification codes from ${String(sanitized.length)} senders: ${summary}. Retry vault.otp with the chosen sourceId to disambiguate.`;
+        ? `Verification code candidate requires authenticated owner selection: ${summary}. Approve via vault.grant({ kind: "otp", ... }) and pass the resulting approvalId to vault.otp().`
+        : `Ambiguous verification codes from ${String(sanitized.length)} senders: ${summary}. Approve the intended candidate via vault.grant({ kind: "otp", ... }) and pass the resulting approvalId to vault.otp().`;
     // Defense-in-depth: guarantee no candidate OTP digits ever appear in the error message.
     for (const code of forbiddenCodes) {
       if (code.length >= 3 && message.includes(code)) {

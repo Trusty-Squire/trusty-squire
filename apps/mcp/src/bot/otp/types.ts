@@ -49,15 +49,28 @@ export class MacOsMessagesOtpError extends BrokerRefusal {
   }
 }
 
+export interface BrokerApprovedOtpSelection {
+  /** Trusted `CeremonyJournal` approval ID authorized by `broker_authority`. */
+  readonly approvalId: string;
+  /** Exact `messageId` chosen by the authenticated owner for this pinned challenge. */
+  readonly messageId: string;
+}
+
 export interface MacOsMessagesOtpRequest {
   /** Broker-verified account identifier (enforced against `boundAccountId` when set). */
   readonly accountId?: string | null;
-  /** Target service name (e.g., "Stripe", "GitHub", "Acme"). */
+  /** Optional service hint (tie-breaker only; never grants eligibility without broker-verified origin evidence). */
   readonly service?: string;
   /** Broker-verified target page top origin (e.g., "https://login.stripe.com"). */
   readonly origin: string;
-  /** Optional sender/source selector for explicit disambiguation. */
+  /** Optional narrowing filter (never grants eligibility or bypasses owner approval). */
   readonly sourceId?: string;
+  /**
+   * Broker-verified owner selection bound to the active pinned challenge via
+   * `CeremonyJournal` (`authorizedBy: "broker_authority"`). NEVER populated from
+   * unprivileged REPL parameters.
+   */
+  readonly ownerApprovedSelection?: BrokerApprovedOtpSelection;
   /**
    * Earliest message timestamp (Unix epoch ms) eligible for this login
    * challenge. Messages whose normalized timestamp predates `challengeStart`
@@ -130,11 +143,12 @@ export interface OtpConsumptionLedger {
    */
   reserve(entry: OtpLedgerClaimInput): boolean;
   /**
-   * Transition a `reserved` `(messageRowId, sha256(code))` entry to
-   * `delivering` immediately before typing. If the broker crashes in this
-   * state, startup recovery promotes it to `consumed` so it cannot be replayed.
+   * Ownership-checked transition of a `reserved` `(messageRowId, sha256(code))`
+   * entry to `delivering` immediately before typing. Returns `true` ONLY when
+   * this ledger handle still owns the `reserved` row and updated it; returns
+   * `false` otherwise so typing fails closed.
    */
-  markDelivering(messageRowId: number, code: string): void;
+  markDelivering(messageRowId: number, code: string): boolean;
   /** Permanently transition a `reserved` or `delivering` entry to `consumed`. */
   commit(messageRowId: number, code: string): void;
   /**
@@ -171,8 +185,8 @@ export interface MacOsMessagesOtpConfig {
   /**
    * Broker-verified account ID authorized for automatic matching against this
    * Messages DB. Requests naming a different account are refused with
-   * `permission_denied`; requests with no broker account fall through to
-   * sanitized owner selection (`ambiguous_match` -> `sourceId`).
+   * `permission_denied`; requests with no broker account require authenticated
+   * owner selection bound to the active challenge.
    */
   readonly boundAccountId?: string;
   /**
@@ -207,6 +221,8 @@ export interface MacOsMessagesOtpConfig {
   readonly maxChallengeAgeMs?: number;
   /** Optional test/observability hook invoked after a live WAL poll finds no eligible match. */
   readonly onPollEmpty?: (attempt: number) => void;
+  /** Optional test/observability hook invoked immediately before each SQLite read attempt. */
+  readonly onReadAttempt?: (nowMs: number) => void;
   /** Clock function override for deterministic testing. */
   readonly now?: () => number;
   /** Sleep function override for deterministic testing. */

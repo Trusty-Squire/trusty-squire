@@ -21,6 +21,7 @@ export {
 export {
   MacOsMessagesOtpError,
   type AmbiguousOtpCandidate,
+  type BrokerApprovedOtpSelection,
   type MacOsMessagesOtpConfig,
   type MacOsMessagesOtpErrorCode,
   type MacOsMessagesOtpMatch,

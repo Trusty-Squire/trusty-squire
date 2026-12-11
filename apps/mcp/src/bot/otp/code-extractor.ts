@@ -2,7 +2,7 @@
  * Narrow macOS Messages OTP parsing helpers:
  * - Apple CoreData timestamp normalization (nanosecond and second scales since 2001-01-01T00:00:00Z)
  * - macOS Ventura/Sonoma/Sequoia `attributedBody` (`streamtyped` `NSAttributedString`) UTF-8 extraction
- * - Verification-code extraction (strictly requires a verification cue directly tied to the extracted value)
+ * - Verification-code extraction (strictly requires an explicit verification cue tied to the value)
  */
 
 /** Apple CoreData epoch (`2001-01-01T00:00:00.000Z`) in Unix epoch milliseconds. */
@@ -210,25 +210,43 @@ const CODE_TOKEN =
 const WEB_OTP_RE =
   /(?:^|\s)@([a-z0-9](?:[a-z0-9-]*[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]*[a-z0-9])?)+)\s+#([A-Za-z0-9]{3,4}[- ]?[A-Za-z0-9]{3,4}|[A-Za-z0-9]{4,10})\b/i;
 
-const GOOGLE_PREFIX_RE = /\bG-(\d{6})\b/;
-const GOOGLE_VERIFICATION_CUE_RE = /\b(?:google|verification|security|login|sign[- ]?in|code|otp)\b/i;
+/**
+ * Google `G-XXXXXX` verification codes MUST have a verification cue directly
+ * tied to the `G-XXXXXX` token so employee/badge IDs like `Employee ID G-482910`
+ * are never extracted as OTPs.
+ */
+const GOOGLE_CODE_BEFORE_CUE_RE =
+  /\bG-(\d{6})\s+is\s+(?:your|the)\s+(?:google\s+)?(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth)\s+(?:code|otp|passcode)\b/i;
+
+const GOOGLE_CUE_BEFORE_CODE_RE =
+  /\b(?:google\s+)?(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth)\s+(?:code|otp|passcode)\b(?:\s+is)?\s*(?::|#|-|\s)\s*G-(\d{6})\b/i;
 
 /**
- * Verification cue immediately preceding the code value:
- * e.g. "Your Stripe verification code is 482910", "Acme Cloud code: 528194",
- * "One-time passcode #A7K9P2", "Code for Acme is 482-910".
+ * Explicit OTP/verification compound cue directly preceding the value:
+ * e.g. "Your Stripe verification code is 482910", "One-time passcode: A7K9P2",
+ * "2FA code #482-910", "Your security code is 394817".
  */
-const CUE_BEFORE_CODE_RE = new RegExp(
-  `\\b(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|confirmation|access|2fa|mfa|sms|temporary|temp)\\s+){0,2}(?:code|otp|passcode|pin|one[- ]?time\\s+password)\\b(?:\\s+(?:is|for\\s+[\\w.-]+(?:\\s+[\\w.-]+)?\\s+is))?\\s*(?::|#|-|\\s)\\s*${CODE_TOKEN}\\b`,
+const EXPLICIT_CUE_BEFORE_CODE_RE = new RegExp(
+  `\\b(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|2fa|mfa|sms|temporary|temp)\\s+(?:code|otp|passcode|pin|password)|one[- ]?time\\s+password|otp|passcode)\\b(?:\\s+(?:is|for\\s+[\\w.-]+(?:\\s+[\\w.-]+)?\\s+is))?\\s*(?::|#|-|\\s)\\s*${CODE_TOKEN}\\b`,
   "i",
 );
 
 /**
- * Code value immediately preceding a verification cue:
- * e.g. "482910 is your Stripe verification code", "482-910 is your login code".
+ * Brand/service-scoped bare `code` phrasing when not in a commercial/employee
+ * message: e.g. "Your Acme Cloud code is 482910", "Acme Cloud code: 528194".
+ */
+const BRAND_CODE_BEFORE_VALUE_RE = new RegExp(
+  `(?:\\byour\\s+(?:[\\w.-]+\\s+){0,3}|(?:^|[.!?:]\\s+)(?:[\\w.-]+\\s+){1,2})code\\b(?:\\s+is|\\s*[:#])\\s*${CODE_TOKEN}\\b`,
+  "i",
+);
+
+/**
+ * Code value immediately preceding an explicit verification cue:
+ * e.g. "482910 is your Stripe verification code", "482-910 is your login code",
+ * "482910 is your Acme code".
  */
 const CODE_BEFORE_CUE_RE = new RegExp(
-  `\\b${CODE_TOKEN}\\s+is\\s+(?:your|the)\\s+(?:[\\w.-]+\\s+){0,3}(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|confirmation|access|2fa|mfa|sms|temporary|temp)\\s+)?(?:code|otp|passcode|pin|one[- ]?time\\s+password)\\b`,
+  `\\b${CODE_TOKEN}\\s+is\\s+(?:your|the)\\s+(?:[\\w.-]+\\s+){0,3}(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|confirmation|2fa|mfa|sms|temporary|temp)\\s+(?:code|otp|passcode|pin|password)|otp|passcode|code)\\b`,
   "i",
 );
 
@@ -237,16 +255,30 @@ const CODE_BEFORE_CUE_RE = new RegExp(
  * e.g. "Use 849201 to verify your login", "Enter 482-910 to sign in to Acme".
  */
 const ACTION_TIED_CODE_RE = new RegExp(
-  `\\b(?:enter|use)\\s+(?:code\\s+)?${CODE_TOKEN}\\s+(?:to\\s+(?:verify|authenticate|sign[- ]?in|log[- ]?in|complete\\s+(?:your\\s+)?(?:sign[- ]?in|log[- ]?in|verification))|as\\s+your\\s+(?:[\\w.-]+\\s+){0,2}(?:verification|security|login|sign[- ]?in|one[- ]?time|authentication)?\\s*(?:code|otp|passcode|pin))\\b`,
+  `\\b(?:enter|use)\\s+(?:code\\s+)?${CODE_TOKEN}\\s+(?:to\\s+(?:verify|authenticate|sign[- ]?in|log[- ]?in|complete\\s+(?:your\\s+)?(?:sign[- ]?in|log[- ]?in|verification))|as\\s+your\\s+(?:[\\w.-]+\\s+){0,2}(?:verification|security|login|sign[- ]?in|one[- ]?time|authentication)\\s*(?:code|otp|passcode|pin))\\b`,
   "i",
 );
 
 /**
  * Reject matches whose immediately preceding token is a non-OTP identifier noun
- * (order/reference/invoice/ticket/badge/tracking/etc.).
+ * (order/reference/invoice/ticket/badge/employee/billing/etc.).
  */
 const NON_OTP_PRECEDING_LABEL_RE =
-  /\b(?:order|invoice|ticket|ref(?:erence)?|case|receipt|booking|reservation|flight|badge|tracking|shipment|account|acct|card|ending(?:\s+in)?|ext(?:ension)?|suite|apt|unit|room|po|claim|policy|member|customer|zip|postal|deposit|amount|balance|total)\s*[:#-]?\s*$/i;
+  /\b(?:order|invoice|ticket|ref(?:erence)?|case|receipt|booking|reservation|flight|badge|employee|emp|staff|tracking|shipment|account|acct|card|ending(?:\s+in)?|ext(?:ension)?|suite|apt|unit|room|po|claim|policy|member|customer|client|vendor|billing|zip|postal|deposit|amount|balance|total|id)\s*[:#-]?\s*$/i;
+
+/**
+ * Reject non-OTP compound nouns immediately preceding a bare `code`/`pin`
+ * match (e.g. "zip code 94105", "billing code 551290", "employee code 123456").
+ */
+const NON_OTP_CODE_MODIFIER_RE =
+  /\b(?:zip|postal|area|country|promo(?:tional)?|coupon|discount|referral|gift|voucher|error|status|exit|tracking|booking|reservation|flight|door|gate|building|product|item|sku|bar|qr|color|sort|routing|swift|iban|mcc|hs|billing|invoice|employee|emp|staff|client|customer|vendor|project|department|dept|service|services|account|acct|cost|gl|tax|vat|contract|reference|ref|case|claim|member|badge|access)\s+$/i;
+
+/**
+ * Commercial/HR/administrative message cues that disqualify loose bare `code`
+ * matches (e.g. "Invoice #482910 for Acme Security Services (billing code: 551290)").
+ */
+const NON_OTP_COMMERCIAL_CONTEXT_RE =
+  /\b(?:invoice|billing|payment\s+due|amount\s+due|payroll|salary|employee\s+id|employee\s+badge|security\s+services|security\s+deposit|security\s+guard|purchase\s+order)\b/i;
 
 function normalizeCandidateCode(raw: string): ExtractedOtp | null {
   const trimmed = raw.trim();
@@ -265,13 +297,6 @@ function normalizeCandidateCode(raw: string): ExtractedOtp | null {
   return null;
 }
 
-/**
- * Reject non-OTP compound nouns immediately preceding a bare `code`/`pin`
- * match (e.g. "zip code 94105", "promo code 482910", "error code 500123").
- */
-const NON_OTP_CODE_MODIFIER_RE =
-  /\b(?:zip|postal|area|country|promo(?:tional)?|coupon|discount|referral|gift|voucher|error|status|exit|tracking|booking|reservation|flight|door|gate|building|product|item|sku|bar|qr|color|sort|routing|swift|iban|mcc|hs)\s+$/i;
-
 function hasNonOtpPrefixBeforeCapture(fullText: string, match: RegExpExecArray): boolean {
   const beforeMatch = fullText.slice(Math.max(0, match.index - 24), match.index);
   if (NON_OTP_CODE_MODIFIER_RE.test(beforeMatch)) return true;
@@ -280,8 +305,18 @@ function hasNonOtpPrefixBeforeCapture(fullText: string, match: RegExpExecArray):
   const captureOffset = match[0].indexOf(captured);
   if (captureOffset < 0) return false;
   const absoluteStart = match.index + captureOffset;
-  const before = fullText.slice(Math.max(0, absoluteStart - 32), absoluteStart);
-  return NON_OTP_PRECEDING_LABEL_RE.test(before);
+  const beforeCapture = fullText.slice(Math.max(0, absoluteStart - 32), absoluteStart);
+  if (NON_OTP_PRECEDING_LABEL_RE.test(beforeCapture)) return true;
+  // Also inspect the modifier immediately before the word `code` inside the match itself.
+  const codeWordIdx = match[0].toLowerCase().indexOf("code");
+  if (codeWordIdx > 0) {
+    const beforeCodeWord = fullText.slice(
+      Math.max(0, match.index + codeWordIdx - 24),
+      match.index + codeWordIdx,
+    );
+    if (NON_OTP_CODE_MODIFIER_RE.test(beforeCodeWord)) return true;
+  }
+  return false;
 }
 
 function isPartOfPhoneOrCurrency(fullText: string, match: RegExpExecArray): boolean {
@@ -293,7 +328,6 @@ function isPartOfPhoneOrCurrency(fullText: string, match: RegExpExecArray): bool
   const end = start + captured.length;
   const before = fullText.slice(Math.max(0, start - 6), start);
   const after = fullText.slice(end, Math.min(fullText.length, end + 6));
-  // Reject currency ($482910) or phone-number segments (-0199 / +1-800-).
   if (/[$€£¥]\s*$/.test(before)) return true;
   if (/^\s*[-.]\d{3,4}\b/.test(after) && /\d{3}\s*[-.]\s*$/.test(before)) return true;
   return false;
@@ -303,9 +337,9 @@ function isPartOfPhoneOrCurrency(fullText: string, match: RegExpExecArray): bool
  * Extract a verification code from a single SMS/iMessage body.
  *
  * Strictly narrow: requires either Apple/WebOTP `@domain #code` syntax or an
- * explicit verification/OTP cue syntactically tied to the extracted code so
- * ordinary messages containing reference, order, ticket, badge, or confirmation
- * numbers are never extracted as OTPs.
+ * explicit verification/OTP cue syntactically tied to the extracted value
+ * (including for `G-XXXXXX` Google codes), rejecting employee IDs, invoices,
+ * and ordinary numeric identifiers.
  */
 export function extractOtpFromMessageText(text: string): ExtractedOtp | null {
   const cleaned = cleanExtractedMessageText(text);
@@ -322,14 +356,23 @@ export function extractOtpFromMessageText(text: string): ExtractedOtp | null {
     }
   }
 
-  // 2. Google `G-XXXXXX` verification code format (requires Google/verification cue).
-  const googleMatch = GOOGLE_PREFIX_RE.exec(cleaned);
-  if (googleMatch !== null && GOOGLE_VERIFICATION_CUE_RE.test(cleaned)) {
-    return { code: googleMatch[1]!, format: "numeric" };
+  // 2. Google `G-XXXXXX` format ONLY when tied directly to a verification cue.
+  for (const googlePattern of [GOOGLE_CODE_BEFORE_CUE_RE, GOOGLE_CUE_BEFORE_CODE_RE]) {
+    const googleMatch = googlePattern.exec(cleaned);
+    if (googleMatch !== null && !hasNonOtpPrefixBeforeCapture(cleaned, googleMatch)) {
+      return { code: googleMatch[1]!, format: "numeric" };
+    }
   }
 
-  // 3. Cue-anchored patterns (verification cue directly tied to the extracted value).
-  for (const pattern of [CUE_BEFORE_CODE_RE, CODE_BEFORE_CUE_RE, ACTION_TIED_CODE_RE]) {
+  // 3. Explicit verification-cue anchored patterns (always require cue tied to value).
+  const isCommercialOrHrText = NON_OTP_COMMERCIAL_CONTEXT_RE.test(cleaned);
+  for (const { pattern, disallowCommercial } of [
+    { pattern: EXPLICIT_CUE_BEFORE_CODE_RE, disallowCommercial: false },
+    { pattern: CODE_BEFORE_CUE_RE, disallowCommercial: true },
+    { pattern: ACTION_TIED_CODE_RE, disallowCommercial: false },
+    { pattern: BRAND_CODE_BEFORE_VALUE_RE, disallowCommercial: true },
+  ]) {
+    if (disallowCommercial && isCommercialOrHrText) continue;
     const match = pattern.exec(cleaned);
     if (match === null) continue;
     if (hasNonOtpPrefixBeforeCapture(cleaned, match)) continue;

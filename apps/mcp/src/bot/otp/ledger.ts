@@ -1,4 +1,4 @@
-import { createHash } from "node:crypto";
+import { createHash, randomUUID } from "node:crypto";
 import { mkdirSync } from "node:fs";
 import { dirname } from "node:path";
 import type Database from "better-sqlite3";
@@ -23,10 +23,17 @@ const DEFAULT_MAX_MEMORY_ENTRIES = 10_000;
 const DEFAULT_RETENTION_MS = 24 * 60 * 60 * 1000;
 
 /**
+ * Active `SqliteOtpLedger` handles within the current OS process. Used during
+ * startup recovery so opening a second handle in the same process never clears
+ * a live reservation held by another handle in this process.
+ */
+const LIVE_SQLITE_LEDGER_INSTANCES = new Set<string>();
+
+/**
  * In-memory single-use OTP consumption ledger keyed by `(messageRowId, sha256(code))`.
- * Supports atomic `reserve` -> `commit` / `release` transitions and tracks the
- * replay protection horizon so pruned entries can never be replayed.
- * Never stores plaintext OTP digits.
+ * Supports atomic `reserve` -> `markDelivering` -> `commit` / `release`
+ * transitions and tracks the replay protection horizon so pruned entries can
+ * never be replayed. Never stores plaintext OTP digits.
  */
 export class InMemoryOtpLedger implements OtpConsumptionLedger {
   private readonly entries = new Map<string, OtpConsumptionRecord>();
@@ -107,13 +114,15 @@ export class InMemoryOtpLedger implements OtpConsumptionLedger {
     return this.claim(entry, "reserved");
   }
 
-  markDelivering(messageRowId: number, code: string): void {
+  markDelivering(messageRowId: number, code: string): boolean {
     const codeHash = hashOtpCode(code);
     const key = ledgerKey(messageRowId, codeHash);
     const existing = this.entries.get(key);
-    if (existing !== undefined && existing.status === "reserved") {
-      this.entries.set(key, { ...existing, status: "delivering" });
+    if (existing === undefined || existing.status !== "reserved") {
+      return false;
     }
+    this.entries.set(key, { ...existing, status: "delivering" });
+    return true;
   }
 
   commit(messageRowId: number, code: string): void {
@@ -163,29 +172,32 @@ function isPidAlive(pid: number): boolean {
 /**
  * Durable SQLite-backed single-use OTP consumption ledger keyed by
  * `(message_row_id, code_hash)` so consumed SMS codes cannot be replayed
- * across broker restarts. Supports atomic `reserve` -> `markDelivering` ->
- * `commit` / `release` with PID-aware startup recovery, and stores ONLY
- * `sha256(code)` — never plaintext digits.
+ * across broker restarts. Supports ownership-checked atomic `reserve` ->
+ * `markDelivering` -> `commit` / `release` with PID- and instance-aware
+ * startup recovery, and stores ONLY `sha256(code)` — never plaintext digits.
  */
 export class SqliteOtpLedger implements OtpConsumptionLedger {
   private readonly db: Database.Database;
   private readonly ownerPid: number;
+  private readonly ownerInstance: string;
   private readonly checkStmt: Database.Statement<[number, string], { found: number }>;
   private readonly insertStmt: Database.Statement<
-    [number, string, string, number, string | null, string | null, string, number]
+    [number, string, string, number, string, string | null, string | null, string, number]
   >;
-  private readonly deliveringStmt: Database.Statement<[number, string]>;
-  private readonly commitStmt: Database.Statement<[number, string]>;
-  private readonly releaseStmt: Database.Statement<[number, string]>;
+  private readonly deliveringStmt: Database.Statement<[number, string, number, string]>;
+  private readonly commitStmt: Database.Statement<[number, string, number, string]>;
+  private readonly releaseStmt: Database.Statement<[number, string, number, string]>;
 
   constructor(
     ledgerPath: string,
     options?: {
       readonly recoverStaleReservations?: boolean;
       readonly ownerPid?: number;
+      readonly ownerInstance?: string;
     },
   ) {
     this.ownerPid = options?.ownerPid ?? process.pid;
+    this.ownerInstance = options?.ownerInstance ?? randomUUID();
     if (ledgerPath !== ":memory:") {
       mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
     }
@@ -200,6 +212,7 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
         code_hash TEXT NOT NULL,
         status TEXT NOT NULL DEFAULT 'consumed',
         owner_pid INTEGER,
+        owner_instance TEXT,
         account_id TEXT,
         service TEXT,
         origin TEXT NOT NULL,
@@ -218,64 +231,96 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
     if (!columns.some((col) => col.name === "owner_pid")) {
       this.db.exec("ALTER TABLE otp_consumed_ledger ADD COLUMN owner_pid INTEGER");
     }
-    // PID-aware startup recovery:
-    // - Leave entries owned by another live broker process untouched.
-    // - Promote dead `delivering` entries to `consumed` so a crash during or
-    //   after `driver.type` can never replay a delivered code.
-    // - Delete dead `reserved` entries that never started typing so an
-    //   undelivered code is never stranded by a crash.
-    if (options?.recoverStaleReservations !== false) {
-      const recoverTx = this.db.transaction(() => {
-        const pending = this.db
-          .prepare(
-            "SELECT message_row_id, code_hash, status, owner_pid FROM otp_consumed_ledger WHERE status IN ('reserved', 'delivering')",
-          )
-          .all() as Array<{
-          message_row_id: number;
-          code_hash: string;
-          status: string;
-          owner_pid: number | null;
-        }>;
-        const promoteStmt = this.db.prepare(
-          "UPDATE otp_consumed_ledger SET status = 'consumed' WHERE message_row_id = ? AND code_hash = ? AND status = 'delivering'",
-        );
-        const deleteStmt = this.db.prepare(
-          "DELETE FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
-        );
-        for (const row of pending) {
-          if (
-            row.owner_pid !== null &&
-            row.owner_pid !== this.ownerPid &&
-            isPidAlive(row.owner_pid)
-          ) {
-            continue;
-          }
-          if (row.status === "delivering") {
-            promoteStmt.run(row.message_row_id, row.code_hash);
-          } else if (row.status === "reserved") {
-            deleteStmt.run(row.message_row_id, row.code_hash);
-          }
-        }
-      });
-      recoverTx();
+    if (!columns.some((col) => col.name === "owner_instance")) {
+      this.db.exec("ALTER TABLE otp_consumed_ledger ADD COLUMN owner_instance TEXT");
     }
-    this.checkStmt = this.db.prepare(
-      "SELECT 1 AS found FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? LIMIT 1",
-    );
-    this.insertStmt = this.db.prepare(
-      `INSERT OR IGNORE INTO otp_consumed_ledger
-        (message_row_id, code_hash, status, owner_pid, account_id, service, origin, consumed_at_ms)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
-    );
-    this.deliveringStmt = this.db.prepare(
-      "UPDATE otp_consumed_ledger SET status = 'delivering' WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
-    );
-    this.commitStmt = this.db.prepare(
-      "UPDATE otp_consumed_ledger SET status = 'consumed' WHERE message_row_id = ? AND code_hash = ? AND status IN ('reserved', 'delivering')",
-    );
-    this.releaseStmt = this.db.prepare(
-      "DELETE FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? AND status IN ('reserved', 'delivering')",
-    );
+    // Register this live handle BEFORE recovery so peer handles in the same
+    // process always see active in-process reservations.
+    LIVE_SQLITE_LEDGER_INSTANCES.add(this.ownerInstance);
+
+    try {
+      // Instance- and PID-aware startup recovery:
+      // - Preserve entries owned by any currently open handle in this process.
+      // - Preserve entries owned by another live broker process (`isPidAlive`).
+      // - Promote dead `delivering` entries to `consumed` so a crash during or
+      //   after `driver.type` can never replay a delivered code.
+      // - Delete dead `reserved` entries that never started typing so an
+      //   undelivered code is never stranded by a crash.
+      if (options?.recoverStaleReservations !== false) {
+        const recoverTx = this.db.transaction(() => {
+          const pending = this.db
+            .prepare(
+              "SELECT message_row_id, code_hash, status, owner_pid, owner_instance FROM otp_consumed_ledger WHERE status IN ('reserved', 'delivering')",
+            )
+            .all() as Array<{
+            message_row_id: number;
+            code_hash: string;
+            status: string;
+            owner_pid: number | null;
+            owner_instance: string | null;
+          }>;
+          const promoteStmt = this.db.prepare(
+            "UPDATE otp_consumed_ledger SET status = 'consumed' WHERE message_row_id = ? AND code_hash = ? AND status = 'delivering'",
+          );
+          const deleteStmt = this.db.prepare(
+            "DELETE FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'",
+          );
+          for (const row of pending) {
+            if (
+              row.owner_instance !== null &&
+              LIVE_SQLITE_LEDGER_INSTANCES.has(row.owner_instance)
+            ) {
+              continue;
+            }
+            if (
+              row.owner_pid !== null &&
+              row.owner_pid !== this.ownerPid &&
+              isPidAlive(row.owner_pid)
+            ) {
+              continue;
+            }
+            if (row.status === "delivering") {
+              promoteStmt.run(row.message_row_id, row.code_hash);
+            } else if (row.status === "reserved") {
+              deleteStmt.run(row.message_row_id, row.code_hash);
+            }
+          }
+        });
+        recoverTx();
+      }
+
+      this.checkStmt = this.db.prepare(
+        "SELECT 1 AS found FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? LIMIT 1",
+      );
+      this.insertStmt = this.db.prepare(
+        `INSERT OR IGNORE INTO otp_consumed_ledger
+          (message_row_id, code_hash, status, owner_pid, owner_instance, account_id, service, origin, consumed_at_ms)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      );
+      this.deliveringStmt = this.db.prepare(
+        `UPDATE otp_consumed_ledger
+         SET status = 'delivering'
+         WHERE message_row_id = ? AND code_hash = ? AND status = 'reserved'
+           AND owner_pid = ? AND owner_instance = ?`,
+      );
+      this.commitStmt = this.db.prepare(
+        `UPDATE otp_consumed_ledger
+         SET status = 'consumed'
+         WHERE message_row_id = ? AND code_hash = ? AND status IN ('reserved', 'delivering')
+           AND owner_pid = ? AND owner_instance = ?`,
+      );
+      this.releaseStmt = this.db.prepare(
+        `DELETE FROM otp_consumed_ledger
+         WHERE message_row_id = ? AND code_hash = ? AND status IN ('reserved', 'delivering')
+           AND owner_pid = ? AND owner_instance = ?`,
+      );
+    } catch (initErr) {
+      LIVE_SQLITE_LEDGER_INSTANCES.delete(this.ownerInstance);
+      if (this.db.open) {
+        this.db.close();
+      }
+      throw initErr;
+    }
   }
 
   getReplayHorizonMs(): number {
@@ -295,6 +340,7 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
       codeHash,
       status,
       this.ownerPid,
+      this.ownerInstance,
       entry.accountId ?? null,
       entry.service ?? null,
       entry.origin,
@@ -307,19 +353,25 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
     return this.claim(entry, "reserved");
   }
 
-  markDelivering(messageRowId: number, code: string): void {
+  markDelivering(messageRowId: number, code: string): boolean {
     const codeHash = hashOtpCode(code);
-    this.deliveringStmt.run(messageRowId, codeHash);
+    const result = this.deliveringStmt.run(
+      messageRowId,
+      codeHash,
+      this.ownerPid,
+      this.ownerInstance,
+    );
+    return result.changes === 1;
   }
 
   commit(messageRowId: number, code: string): void {
     const codeHash = hashOtpCode(code);
-    this.commitStmt.run(messageRowId, codeHash);
+    this.commitStmt.run(messageRowId, codeHash, this.ownerPid, this.ownerInstance);
   }
 
   release(messageRowId: number, code: string): void {
     const codeHash = hashOtpCode(code);
-    this.releaseStmt.run(messageRowId, codeHash);
+    this.releaseStmt.run(messageRowId, codeHash, this.ownerPid, this.ownerInstance);
   }
 
   markConsumed(entry: OtpLedgerClaimInput): boolean {
@@ -327,6 +379,7 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
   }
 
   close(): void {
+    LIVE_SQLITE_LEDGER_INSTANCES.delete(this.ownerInstance);
     if (this.db.open) {
       this.db.close();
     }
