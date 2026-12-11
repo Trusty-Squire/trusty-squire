@@ -14,7 +14,7 @@ export const CLIPBOARD_CLEAR_MS = 30_000;
 export class PasskeyNotEnrolledError extends Error {
   constructor() {
     super(
-      "Activate this device in Settings to approve vault actions with your passkey.",
+      "Enroll this device in Settings to approve vault actions with your passkey.",
     );
     this.name = "PasskeyNotEnrolledError";
   }

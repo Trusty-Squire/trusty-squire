@@ -7,7 +7,6 @@ import { AppShell } from "../components/AppShell";
 import { CardDetails } from "../components/CardDetails";
 import {
   BitwardenIcon,
-  ChromeIcon,
   ConsoleServiceIcon,
   CopyIcon,
   DotsIcon,
@@ -514,13 +513,6 @@ export default function VaultPage() {
                   <BitwardenIcon size={16} />
                   <span>Bitwarden · bw://</span>
                 </Link>
-                <Link
-                  className={styles.pmChip}
-                  href="/vault/settings?pm=google-passwords#pm-google-passwords"
-                >
-                  <ChromeIcon size={16} />
-                  <span>Google Password Manager</span>
-                </Link>
               </div>
             </div>
 
@@ -835,7 +827,7 @@ function CardRow({
               className={styles.inlineAlertLink}
               href="/vault/settings#biometric-approval"
             >
-              Activate this device
+              Enroll this device
             </Link>
           )}
         </div>
@@ -1214,7 +1206,7 @@ function CredentialRow({
               className={styles.inlineAlertLink}
               href="/vault/settings#biometric-approval"
             >
-              Activate this device
+              Enroll this device
             </Link>
           )}
         </div>
@@ -1305,7 +1297,7 @@ function DeleteModal({
           <div className="form-err" role="alert">
             {error.message}{" "}
             {error.needsEnroll && (
-              <Link href="/vault/settings#biometric-approval">Activate this device</Link>
+              <Link href="/vault/settings#biometric-approval">Enroll this device</Link>
             )}
           </div>
         )}
@@ -1366,7 +1358,7 @@ function EditMetadataModal({
       const pairing = await getPairingState();
       if (!pairing.enrolled) {
         throw new Error(
-          "Activate this device in Settings before editing credential metadata.",
+          "Enroll this device in Settings before editing credential metadata.",
         );
       }
       try {
@@ -1374,7 +1366,7 @@ function EditMetadataModal({
       } catch (claimErr) {
         if (isDeviceEnrollmentRequired(claimErr)) {
           throw new Error(
-            "Activate this device in Settings before editing credential metadata.",
+            "Enroll this device in Settings before editing credential metadata.",
           );
         }
         throw claimErr;

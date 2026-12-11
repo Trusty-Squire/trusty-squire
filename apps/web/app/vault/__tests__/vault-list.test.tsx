@@ -166,7 +166,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     });
   });
 
-  it("links to host-local password manager setup and Google Password Manager information", async () => {
+  it("links only to the host-local password manager setup guides", async () => {
     mockLists([]);
     render(<VaultPage />);
     expect(await screen.findByText(/without copying secrets to Squire Cloud/)).toBeTruthy();
@@ -174,8 +174,8 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
       .toBe("/vault/settings?pm=onepassword#pm-onepassword");
     expect(screen.getByRole("link", { name: "Bitwarden · bw://" }).getAttribute("href"))
       .toBe("/vault/settings?pm=bitwarden#pm-bitwarden");
-    expect(screen.getByRole("link", { name: "Google Password Manager" }).getAttribute("href"))
-      .toBe("/vault/settings?pm=google-passwords#pm-google-passwords");
+    expect(screen.queryByRole("link", { name: /Google Passwords|Google Password Manager/i })).toBeNull();
+    expect(screen.queryByText(/Chrome profile autofill/i)).toBeNull();
   });
 
   it("renders honest empty-spend copy when no payment audit exists for a card", async () => {
@@ -815,7 +815,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(screen.queryByText("sk_live_secret_123")).toBeNull();
   });
 
-  it("links to device activation and leaves the secret masked when a passkey is not enrolled", async () => {
+  it("links to device enrollment and leaves the secret masked when a passkey is not enrolled", async () => {
     mandate.getPairingState.mockResolvedValue({ enrolled: false, deviceId: null });
     mockLists([], [SAMPLE_CRED]);
     render(<VaultPage />);
@@ -825,7 +825,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await user.click(screen.getByRole("button", { name: "Show" }));
 
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
-    const enrollLink = screen.getByRole("link", { name: "Activate this device" });
+    const enrollLink = screen.getByRole("link", { name: "Enroll this device" });
     expect(enrollLink.getAttribute("href")).toBe("/vault/settings#biometric-approval");
     expect(api.apiPost).not.toHaveBeenCalled();
   });
@@ -938,7 +938,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await user.click(screen.getByRole("button", { name: "Save changes" }));
 
     expect(
-      await screen.findByText(/activate this device in settings before editing/i),
+      await screen.findByText(/enroll this device in settings before editing/i),
     ).toBeTruthy();
     expect(mandate.registerEnrolledDevice).toHaveBeenCalledWith({ auto: true });
     expect(claimedTokens.has("removed_browser")).toBe(false);

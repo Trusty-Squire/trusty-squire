@@ -840,7 +840,7 @@
   white-space: nowrap;
 }
 
-/* Authorized devices in Settings */
+/* Enrolled devices in Settings */
 .devicePanel {
   margin-left: 34px;
   background: var(--c-surface);

@@ -50,7 +50,7 @@ const LOCAL_DEVICE = {
   last_seen_at: "2026-07-23T12:00:00.000Z",
 };
 const OTHER_DEVICE = { ...LOCAL_DEVICE, id: OTHER_DEVICE_HASH, token_suffix: "xyz999" };
-const LAST_DEVICE_HINT = "Activate another device before removing your last authorized device.";
+const LAST_DEVICE_HINT = "Enroll another device before removing your last enrolled device.";
 let devicesResponse: Array<typeof LOCAL_DEVICE>;
 let devicesLoadError: Error | null;
 
@@ -98,7 +98,6 @@ describe("Console Settings", () => {
     expect(screen.getByRole("heading", { name: "Vouchflow Biometric Approval" })).toBeTruthy();
     expect(screen.getByText("1Password")).toBeTruthy();
     expect(screen.getByText("Bitwarden")).toBeTruthy();
-    expect(screen.getByText("Google Password Manager")).toBeTruthy();
 
     // Shipped broker routing copy for 1Password & Bitwarden, no obsolete keychain footnote.
     expect(screen.getByText("Host-local · op://")).toBeTruthy();
@@ -135,13 +134,13 @@ describe("Console Settings", () => {
     expect(screen.getByRole("button", { name: "Connect Telegram" })).toBeTruthy();
   });
 
-  it("marks the claimed device active, hides activation, and protects the last device", async () => {
+  it("marks the matching device enrolled, hides enrollment, and protects the last device", async () => {
     render(<SettingsPage />);
-    await screen.findByText("Active on this device");
-    const list = screen.getByRole("list", { name: "Authorized devices (1)" });
+    await screen.findByText("Enrolled");
+    const list = screen.getByRole("list", { name: "Enrolled devices (1)" });
     expect(within(list).getByText("···abc123")).toBeTruthy();
     expect(within(list).getByText("This device")).toBeTruthy();
-    expect(screen.queryByRole("button", { name: /activate this device|enroll this browser/i })).toBeNull();
+    expect(screen.queryByRole("button", { name: /enroll this (device|browser)/i })).toBeNull();
 
     const removeBtn = within(list).getByRole("button", { name: "Remove device ending in abc123" });
     expect((removeBtn as HTMLButtonElement).disabled).toBe(true);
@@ -149,25 +148,25 @@ describe("Console Settings", () => {
   });
 
   it.each([
-    { removed: OTHER_DEVICE, remaining: LOCAL_DEVICE, status: "Active on this device" },
-    { removed: LOCAL_DEVICE, remaining: OTHER_DEVICE, status: "Removed from account" },
+    { removed: OTHER_DEVICE, remaining: LOCAL_DEVICE, status: "Enrolled" },
+    { removed: LOCAL_DEVICE, remaining: OTHER_DEVICE, status: "Not enrolled" },
   ])(
     "removes device ending in $removed.token_suffix and shows $status",
     async ({ removed, remaining, status }) => {
       devicesResponse = [LOCAL_DEVICE, OTHER_DEVICE];
       render(<SettingsPage />);
-      await screen.findByText("Active on this device");
+      await screen.findByText("Enrolled");
 
       const remove = screen.getByRole("button", { name: `Remove device ending in ${removed.token_suffix}` });
       expect((remove as HTMLButtonElement).disabled).toBe(false);
 
       await userEvent.setup().click(remove);
 
-      await screen.findByRole("list", { name: "Authorized devices (1)" });
+      await screen.findByRole("list", { name: "Enrolled devices (1)" });
       expect(api.apiDelete).toHaveBeenCalledWith(`/v1/vouchflow/devices/${removed.id}`);
       expect(screen.queryByText(`···${removed.token_suffix}`)).toBeNull();
       expect(screen.getByText(status)).toBeTruthy();
-      expect(Boolean(screen.queryByRole("button", { name: "Activate this device" }))).toBe(
+      expect(Boolean(screen.queryByRole("button", { name: "Enroll this device" }))).toBe(
         removed === LOCAL_DEVICE,
       );
       const removeRemaining = screen.getByRole("button", {
@@ -177,7 +176,7 @@ describe("Console Settings", () => {
     },
   );
 
-  it("reports the last-device conflict and refreshes the authorized device list", async () => {
+  it("reports the last-device conflict and refreshes the enrolled device list", async () => {
     devicesResponse = [LOCAL_DEVICE, OTHER_DEVICE];
     api.apiDelete.mockImplementationOnce(async () => {
       devicesResponse = [LOCAL_DEVICE];
@@ -189,16 +188,16 @@ describe("Console Settings", () => {
     }));
 
     expect((await screen.findByRole("alert")).textContent).toBe(LAST_DEVICE_HINT);
-    expect(screen.getByRole("list", { name: "Authorized devices (1)" })).toBeTruthy();
+    expect(screen.getByRole("list", { name: "Enrolled devices (1)" })).toBeTruthy();
     expect((screen.getByRole("button", {
       name: "Remove device ending in abc123",
     }) as HTMLButtonElement).disabled).toBe(true);
   });
 
   it.each([
-    { enrolled: false, status: "Not active on this device" },
-    { enrolled: true, status: "Removed from account" },
-  ])("activates a device marked $status", async ({ enrolled, status }) => {
+    { enrolled: false, device: "a new device" },
+    { enrolled: true, device: "a locally enrolled device missing from the account" },
+  ])("enrolls $device on the account", async ({ enrolled }) => {
     devicesResponse = enrolled ? [OTHER_DEVICE] : [];
     pairing.getPairingState.mockResolvedValueOnce({
       enrolled,
@@ -209,32 +208,36 @@ describe("Console Settings", () => {
       return true;
     });
     render(<SettingsPage />);
-    await screen.findByText(status);
-    await userEvent.setup().click(screen.getByRole("button", { name: "Activate this device" }));
+    await screen.findByText("Not enrolled");
+    await userEvent.setup().click(screen.getByRole("button", { name: "Enroll this device" }));
 
-    await screen.findByText("Active on this device");
+    await screen.findByText("Enrolled");
     expect(pairing.pairDevice).toHaveBeenCalledWith({ forceNew: false });
     expect(pairing.registerEnrolledDevice).toHaveBeenCalledWith();
-    expect(screen.queryByRole("button", { name: "Activate this device" })).toBeNull();
+    expect(screen.queryByRole("button", { name: "Enroll this device" })).toBeNull();
   });
 
   it("shows the device-list error without assigning account status to the local passkey", async () => {
     devicesLoadError = new Error("Device list unavailable");
     render(<SettingsPage />);
     expect((await screen.findByRole("alert")).textContent).toBe("Device list unavailable");
-    expect(screen.queryByText(/Active on this device|Removed from account/i)).toBeNull();
-    expect(screen.queryByRole("button", { name: /activate this device|enroll this browser/i })).toBeNull();
+    expect(screen.queryByText("Enrolled")).toBeNull();
+    expect(screen.queryByText("Not enrolled")).toBeNull();
+    expect(screen.queryByRole("button", { name: /enroll this (device|browser)/i })).toBeNull();
   });
 
-  it("scrolls the Google Password Manager deep link to the row without exposing a CLI guide", async () => {
+  it("ignores the old Google Password Manager deep link", async () => {
     window.history.replaceState(null, "", "/vault/settings?pm=google-passwords");
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
     render(<SettingsPage />);
-    const row = document.getElementById("pm-google-passwords")!;
-    await waitFor(() => expect(scroll.mock.instances).toContain(row));
-    expect(within(row).getByText("No public API")).toBeTruthy();
-    expect(within(row).getByText(/Squire Vault to use them with agents/)).toBeTruthy();
-    expect(within(row).queryByRole("button")).toBeNull();
-    expect(row.querySelector("pre")).toBeNull();
+    await screen.findByText("Enrolled");
+    const passwordManagers = within(screen.getByRole("region", { name: "External Password Managers" }));
+    expect(passwordManagers.getByText("Squire Vault")).toBeTruthy();
+    expect(passwordManagers.queryByText(/Google Passwords|Google Password Manager/i)).toBeNull();
+    expect(document.getElementById("pm-google-passwords")).toBeNull();
+    expect(scroll).not.toHaveBeenCalled();
+    for (const guide of passwordManagers.getAllByRole("button", { name: "Setup guide" })) {
+      expect(guide.getAttribute("aria-expanded")).toBe("false");
+    }
   });
 });
