@@ -57,32 +57,35 @@ export function formatVaultEventMessage(event: VaultAuditEventInput): string {
   const subject = credentialName(p.service ?? null, p.label ?? "default");
   switch (event.type) {
     case VAULT_AUDIT_TYPES.stored:
-      return `Credential saved · ${subject}`;
+      return `🔑 Credential saved · ${subject}`;
     case VAULT_AUDIT_TYPES.rotated:
-      return `Credential rotated · ${subject}`;
+      return `♻️ Credential rotated · ${subject}`;
     case VAULT_AUDIT_TYPES.deleted:
       return p.purpose === "user:revoke_all"
-        ? `Credential revoked (kill-switch) · ${subject}`
-        : `Credential deleted · ${subject}`;
+        ? `🛑 Credential revoked (kill-switch) · ${subject}`
+        : `🗑️ Credential deleted · ${subject}`;
     case VAULT_AUDIT_TYPES.restored:
-      return `Credential restored · ${subject}`;
+      return `↩️ Credential restored · ${subject}`;
     case VAULT_AUDIT_TYPES.cardStored:
-      return `Card added · ${cardName({ label: p.label ?? "Card", last4: p.last4 ?? null })}`;
+      return `💳 Card added · ${cardName({ label: p.label ?? "Card", last4: p.last4 ?? null })}`;
     case VAULT_AUDIT_TYPES.cardDeleted:
-      return `Card removed · ${cardName({ label: p.label ?? "Card", last4: p.last4 ?? null })}`;
+      return `🗑️ Card removed · ${cardName({ label: p.label ?? "Card", last4: p.last4 ?? null })}`;
     case VAULT_AUDIT_TYPES.paymentExecuted: {
       const status = p.payment_status ?? "executed";
       const label = PAYMENT_STATUS_LABELS.get(status) ??
         (status.toLowerCase().replace(/^payment_/, "").replaceAll("_", " ").trim() || "executed");
+      const needsAttention = status === "payment_3ds_authenticated_pending_order" ||
+        /fail|declin|reject|outcome_unknown|needs check/i.test(status);
+      const glyph = needsAttention ? "⚠️" : "💸";
       const amount = p.amount_cents !== undefined && p.currency !== undefined
         ? ` · ${approvalAmountLabel(p.amount_cents, p.currency, p.item)}`
         : "";
-      return `Payment ${label} · ${p.merchant ?? "unknown merchant"}${amount}${p.last4 ? ` ··${p.last4}` : ""}`;
+      return `${glyph} Payment ${label} · ${p.merchant ?? "unknown merchant"}${amount}${p.last4 ? ` ··${p.last4}` : ""}`;
     }
     case VAULT_AUDIT_TYPES.grantMinted:
-      return `Egress grant minted · ${subject}`;
+      return `🔗 Egress grant minted · ${subject}`;
     case VAULT_AUDIT_TYPES.grantRevoked:
-      return `Egress grant revoked · ${subject}`;
+      return `⛔ Egress grant revoked · ${subject}`;
     default:
       return `Vault event · ${subject}`;
   }

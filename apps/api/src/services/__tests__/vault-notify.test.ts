@@ -43,7 +43,7 @@ describe("NotifyingVaultAuditStore", () => {
     expect(send).toHaveBeenCalledTimes(1);
     const [chatId, text] = send.mock.calls[0]!;
     expect(chatId).toBe("chat-42");
-    expect(text).toBe("Credential saved · openrouter");
+    expect(text).toBe("🔑 Credential saved · openrouter");
   });
 
   it("never pushes for ACCESS events (retrieved / proxy) — deliberate anti-spam", async () => {
@@ -74,21 +74,27 @@ describe("NotifyingVaultAuditStore", () => {
     expect(send).not.toHaveBeenCalled();
   });
 
-  it("formats credential and card deletions with display metadata and no raw reference", () => {
-    const credentialMsg = formatVaultEventMessage(
-      {
-        account_id: "a",
-        type: VAULT_AUDIT_TYPES.deleted,
-        payload: {
-          reference: "vault://account/subscription/credential",
-          requester: "user",
-          service: "openrouter",
-          label: "production",
-        },
+  it.each([
+    [VAULT_AUDIT_TYPES.rotated, undefined, "♻️ Credential rotated"],
+    [VAULT_AUDIT_TYPES.restored, undefined, "↩️ Credential restored"],
+    [VAULT_AUDIT_TYPES.deleted, undefined, "🗑️ Credential deleted"],
+    [VAULT_AUDIT_TYPES.deleted, "user:revoke_all", "🛑 Credential revoked (kill-switch)"],
+  ])("formats %s (purpose %s) with the display subject", (type, purpose, heading) => {
+    const message = formatVaultEventMessage({
+      account_id: "a",
+      type,
+      payload: {
+        reference: "vault://account/subscription/credential",
+        requester: "user",
+        service: "openrouter",
+        label: "production",
+        ...(purpose === undefined ? {} : { purpose }),
       },
-    );
-    expect(credentialMsg).toBe("Credential deleted · openrouter (production)");
+    });
+    expect(message).toBe(`${heading} · openrouter (production)`);
+  });
 
+  it("formats card removal with display metadata and no raw reference", () => {
     const cardMsg = formatVaultEventMessage(
       {
         account_id: "a",
@@ -101,7 +107,7 @@ describe("NotifyingVaultAuditStore", () => {
         },
       },
     );
-    expect(cardMsg).toBe("Card removed · Personal ··4242");
+    expect(cardMsg).toBe("🗑️ Card removed · Personal ··4242");
   });
 
   it("swallows a send failure — the audit write still succeeds", async () => {
@@ -129,7 +135,7 @@ describe("NotifyingVaultAuditStore", () => {
         payload: { reference: "card://c1", requester: "user", label: "Personal", last4: "4242" },
       },
     );
-    expect(cardMsg).toBe("Card added · Personal ··4242");
+    expect(cardMsg).toBe("💳 Card added · Personal ··4242");
 
     const payMsg = formatVaultEventMessage(
       {
@@ -146,7 +152,7 @@ describe("NotifyingVaultAuditStore", () => {
         },
       },
     );
-    expect(payMsg).toBe("Payment approved · Synthetic Books · USD 12.34 ··4242");
+    expect(payMsg).toBe("💸 Payment approved · Synthetic Books · USD 12.34 ··4242");
 
     const yenPayMsg = formatVaultEventMessage(
       {
@@ -167,11 +173,16 @@ describe("NotifyingVaultAuditStore", () => {
   });
 
   it.each([
-    ["merchant_order_confirmed", "Payment confirmed"],
-    ["merchant_order_failed", "Payment failed"],
-    ["payment_place_order_attempted", "Payment submitted"],
-    ["payment_3ds_authenticated_pending_order", "Payment needs check"],
-    ["manual_review_requested", "Payment manual review requested"],
+    ["merchant_order_confirmed", "💸 Payment confirmed"],
+    ["merchant_order_failed", "⚠️ Payment failed"],
+    ["payment_place_order_attempted", "💸 Payment submitted"],
+    ["payment_3ds_authenticated_pending_order", "⚠️ Payment needs check"],
+    ["PAYMENT_DECLINED", "⚠️ Payment declined"],
+    ["payment_rejected", "⚠️ Payment rejected"],
+    ["payment_outcome_unknown", "⚠️ Payment outcome unknown"],
+    ["needs check", "⚠️ Payment needs check"],
+    ["manual_review_requested", "💸 Payment manual review requested"],
+    [undefined, "💸 Payment executed"],
   ])("formats payment status %s for Telegram", (payment_status, display) => {
     const message = formatVaultEventMessage({
       account_id: "a",
@@ -182,7 +193,7 @@ describe("NotifyingVaultAuditStore", () => {
         merchant: "Synthetic Books",
         amount_cents: 1234,
         currency: "USD",
-        payment_status,
+        ...(payment_status === undefined ? {} : { payment_status }),
       },
     });
 
@@ -237,11 +248,14 @@ describe("NotifyingVaultAuditStore", () => {
     );
   });
 
-  it("formats revoked grants with service and label", () => {
+  it.each([
+    [VAULT_AUDIT_TYPES.grantMinted, "🔗 Egress grant minted"],
+    [VAULT_AUDIT_TYPES.grantRevoked, "⛔ Egress grant revoked"],
+  ])("formats %s with service and label", (type, heading) => {
     const message = formatVaultEventMessage(
       {
         account_id: "a",
-        type: VAULT_AUDIT_TYPES.grantRevoked,
+        type,
         payload: {
           reference: "vault://x",
           requester: "agent",
@@ -251,6 +265,6 @@ describe("NotifyingVaultAuditStore", () => {
         },
       },
     );
-    expect(message).toBe("Egress grant revoked · openrouter (production)");
+    expect(message).toBe(`${heading} · openrouter (production)`);
   });
 });

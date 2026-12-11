@@ -8,12 +8,11 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
-import { InMemoryVaultAuditStore, VAULT_AUDIT_TYPES } from "@trusty-squire/vault";
+import { VAULT_AUDIT_TYPES } from "@trusty-squire/vault";
 import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/session.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { buildServer } from "../server.js";
-import { NotifyingVaultAuditStore, type TelegramSend } from "../services/vault-notify.js";
 
 const SESSION_SECRET = "synthetic-card-audit-test-secret";
 
@@ -62,6 +61,8 @@ describe("card / payment / grant events on the vault audit trail", () => {
 
   afterEach(async () => {
     await server.close();
+    vi.unstubAllEnvs();
+    vi.unstubAllGlobals();
   });
 
   async function auditEvents(): Promise<AuditEvent[]> {
@@ -74,7 +75,22 @@ describe("card / payment / grant events on the vault audit trail", () => {
     return (res.json() as { events: AuditEvent[] }).events;
   }
 
-  it("records card_stored and card_deleted with display metadata only", async () => {
+  async function captureTelegramNotifications() {
+    await deps.accountStore.setTelegramChatId(accountId, "chat-42");
+    const messages: Array<{ chat_id: string; text: string }> = [];
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "synthetic-bot-token");
+    vi.stubGlobal("fetch", async (url: string, request: RequestInit) => {
+      if (url === "https://api.telegram.org/botsynthetic-bot-token/sendMessage") {
+        const { chat_id, text } = JSON.parse(String(request.body));
+        messages.push({ chat_id, text });
+      }
+      return new Response();
+    });
+    return messages;
+  }
+
+  it("records and notifies card_stored and card_deleted with display metadata only", async () => {
+    const messages = await captureTelegramNotifications();
     const create = await server.inject({
       method: "POST",
       url: "/v1/vault/e2e",
@@ -114,9 +130,18 @@ describe("card / payment / grant events on the vault audit trail", () => {
     });
     // The sealed blob never reaches the audit trail.
     expect(JSON.stringify(events)).not.toContain("synthetic-sealed");
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(messages).toEqual([
+      { chat_id: "chat-42", text: "💳 Card added · Personal Visa ··4242" },
+      { chat_id: "chat-42", text: "🗑️ Card removed · Personal Visa ··4242" },
+    ]);
   });
 
-  it("mirrors a payment execution onto the audit trail — merchant, amount, last4, never a PAN", async () => {
+  it.each([
+    ["approved", "💸 Payment approved"],
+    ["merchant_order_failed", "⚠️ Payment failed"],
+  ])("audits and notifies a payment with status %s using display metadata", async (status, heading) => {
+    const messages = await captureTelegramNotifications();
     const res = await server.inject({
       method: "POST",
       url: "/v1/vault/payments/audit",
@@ -126,7 +151,7 @@ describe("card / payment / grant events on the vault audit trail", () => {
         amountCents: 1234,
         currency: "USD",
         last4: "4242",
-        status: "approved",
+        status,
       },
     });
     expect(res.statusCode).toBe(201);
@@ -139,9 +164,13 @@ describe("card / payment / grant events on the vault audit trail", () => {
       amount_cents: 1234,
       currency: "USD",
       last4: "4242",
-      payment_status: "approved",
+      payment_status: status,
     });
     expect(String(payment!.reference)).toMatch(/^pay:\/\//);
+    await new Promise((resolve) => setImmediate(resolve));
+    expect(messages).toEqual([
+      { chat_id: "chat-42", text: `${heading} · Synthetic Books · USD 12.34 ··4242` },
+    ]);
   });
 
   it("records a caller-placed charge attempt bound to its approval — attempt semantics, card ref, never a PAN", async () => {
@@ -269,14 +298,7 @@ describe("card / payment / grant events on the vault audit trail", () => {
   });
 
   it("emits one subject-rich revoke event and notification across retries", async () => {
-    const audit = new InMemoryVaultAuditStore();
-    const send = vi.fn<Parameters<TelegramSend>, ReturnType<TelegramSend>>(async () => true);
-    await deps.accountStore.setTelegramChatId(accountId, "chat-42");
-    deps.vaultAuditStore = new NotifyingVaultAuditStore(
-      audit,
-      deps.accountStore,
-      send,
-    );
+    const messages = await captureTelegramNotifications();
 
     const cred = await server.inject({
       method: "POST",
@@ -308,7 +330,7 @@ describe("card / payment / grant events on the vault audit trail", () => {
     }
     await new Promise((resolve) => setImmediate(resolve));
 
-    const events = await audit.list(accountId);
+    const events = await deps.vaultAuditStore.list(accountId);
     expect(events.filter((event) => event.type === VAULT_AUDIT_TYPES.grantRevoked)).toHaveLength(1);
     expect(
       events.find((event) => event.type === VAULT_AUDIT_TYPES.grantMinted)?.payload,
@@ -326,11 +348,9 @@ describe("card / payment / grant events on the vault audit trail", () => {
       label: "production",
       grant_id: grantId,
     });
-    const revokeMessages = send.mock.calls
-      .map(([, message]) => message)
-      .filter((message) => message.includes("Egress grant revoked"));
-    expect(revokeMessages).toHaveLength(1);
-    expect(revokeMessages[0]).toBe("Egress grant revoked · openrouter (production)");
+    expect(messages.filter(({ text }) => text.includes("Egress grant revoked"))).toEqual([
+      { chat_id: "chat-42", text: "⛔ Egress grant revoked · openrouter (production)" },
+    ]);
   });
 
   it("card detail response carries metadata + sealed blob and never a cvv/pan field", async () => {
