@@ -803,6 +803,7 @@ describe.runIf(CHROME_BINARY !== null)(
     it("isolates action-correlated tab lineage across concurrent sessions and captures document clipboard writes and restores clipboard methods", async () => {
       const COPY_EXEC_SECRET = "sk_copy_exec_9988776655443322";
       const COPY_ITEM_SECRET = " sk_copy_item_3344556677889900 ";
+      const COPY_WHITESPACE = " \t\n ";
       const COPY_WRITE_SECRET = "sk_copy_write_1122334455667788";
 
       const server = await startServer((req, res) => {
@@ -825,6 +826,8 @@ describe.runIf(CHROME_BINARY !== null)(
           <input id="copy-src" readonly value="${COPY_EXEC_SECRET}" />
           <button id="copy-exec-btn">Copy via clipboardData.setData</button>
           <button id="copy-select-only-btn">Copy via selection only</button>
+          <button id="copy-freeze-btn">Freeze during copy</button>
+          <button id="copy-delegated-btn">Copy whitespace</button>
           <button id="copy-item-btn">Copy via ClipboardItem</button>
           <button id="copy-async-btn">Copy via writeText</button>
           <script>
@@ -847,6 +850,16 @@ describe.runIf(CHROME_BINARY !== null)(
             });
             const names = ["writeText", "write"];
             const descriptors = names.map(name => Object.getOwnPropertyDescriptor(Clipboard.prototype, name));
+            const clipboardPrototype = Object.getPrototypeOf(navigator.clipboard);
+            const frozenCaptureRestored = () =>
+              Object.getPrototypeOf(navigator.clipboard) === clipboardPrototype &&
+              Object.isFrozen(Clipboard.prototype) &&
+              names.every((name, i) => navigator.clipboard[name] === descriptors[i].value);
+            document.getElementById("copy-freeze-btn").addEventListener("click", () => {
+              Object.freeze(Object.getPrototypeOf(navigator.clipboard));
+              Object.freeze(Clipboard.prototype);
+              navigator.clipboard.writeText(${JSON.stringify(COPY_WRITE_SECRET)});
+            });
             const windowKeys = Reflect.ownKeys(window);
             const noExtraGlobals = () => Reflect.ownKeys(window).every(key => windowKeys.includes(key));
             let cleanDuringClick = true;
@@ -855,6 +868,14 @@ describe.runIf(CHROME_BINARY !== null)(
               const current = Object.getOwnPropertyDescriptor(Clipboard.prototype, name);
               return Object.keys(descriptors[i]).every(key => current[key] === descriptors[i][key]);
             }) && cleanDuringClick && noExtraGlobals();
+            document.addEventListener("pointerdown", event => {
+              if (event.target.id === "copy-delegated-btn") event.stopPropagation();
+            }, true);
+            document.addEventListener("click", event => {
+              if (event.target.id === "copy-delegated-btn") {
+                navigator.clipboard.writeText(${JSON.stringify(COPY_WHITESPACE)});
+              }
+            }, true);
             document.getElementById("copy-item-btn").addEventListener("click", () => {
               const blob = new Blob([${JSON.stringify(COPY_ITEM_SECRET)}], { type: "text/plain" });
               navigator.clipboard.write([new ClipboardItem({ "text/plain": blob })]);
@@ -942,6 +963,7 @@ describe.runIf(CHROME_BINARY !== null)(
       const copySelectOnlyRef = obsA.result!.elements.find((e) => e.id === "copy-select-only-btn")!.ref!;
       const copyAsyncRef = obsA.result!.elements.find((e) => e.id === "copy-async-btn")!.ref!;
 
+      const copyDelegatedRef = obsA.result!.elements.find((e) => e.id === "copy-delegated-btn")!.ref!;
       const copyItemRef = obsA.result!.elements.find((e) => e.id === "copy-item-btn")!.ref!;
 
       const execCap = await sessionA.vaultCaptureFromPage({
@@ -967,7 +989,7 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(selectOnlyCap.ok).toBe(false);
       expect(selectOnlyCap.error?.code).toBe("capture_unavailable");
 
-      for (const [elementRef, name] of [[copyAsyncRef, "async"], [copyItemRef, "item"]] as const) {
+      for (const [elementRef, name] of [[copyAsyncRef, "async"], [copyItemRef, "item"], [copyDelegatedRef, "delegated"]] as const) {
         const capture = await sessionA.vaultCaptureFromPage({
           ...scopeA,
           expectedOrigin: server.origin,
@@ -983,12 +1005,21 @@ describe.runIf(CHROME_BINARY !== null)(
         });
         expect(restored.result).toBe(true);
       }
-      // A frozen clipboard prototype still allows the document's ordinary copy event.
-      const freeze = await sessionA.rpc("page.evaluate", {
+      const freezeRef = obsA.result!.elements.find((e) => e.id === "copy-freeze-btn")!.ref!;
+      const duringFreeze = await sessionA.vaultCaptureFromPage({
         ...scopeA,
-        expression: "Object.freeze(Clipboard.prototype); true",
+        expectedOrigin: server.origin,
+        elementRef: freezeRef,
+        strategy: "copy_click",
+        name: "freeze-during-copy",
+        operationId: "op_freeze_during_copy",
       });
-      expect(freeze.ok).toBe(true);
+      expect(duringFreeze.ok, JSON.stringify(duringFreeze.error)).toBe(true);
+      const restoredAfterFreeze = await sessionA.rpc<boolean>("page.evaluate", {
+        ...scopeA,
+        expression: "frozenCaptureRestored()",
+      });
+      expect(restoredAfterFreeze.result).toBe(true);
       const frozen = await sessionA.vaultCaptureFromPage({
         ...scopeA,
         expectedOrigin: server.origin,
@@ -999,7 +1030,7 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       expect(frozen.ok, JSON.stringify(frozen.error)).toBe(true);
       expect(stored.map((s) => s.value)).toEqual([
-        COPY_EXEC_SECRET, COPY_WRITE_SECRET, COPY_ITEM_SECRET, COPY_EXEC_SECRET,
+        COPY_EXEC_SECRET, COPY_WRITE_SECRET, COPY_ITEM_SECRET, COPY_WHITESPACE, COPY_WRITE_SECRET, COPY_EXEC_SECRET,
       ]);
     });
 

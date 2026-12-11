@@ -924,11 +924,18 @@ export async function performReadInputValue(
 const createClipboardWriteCapture = `function() {
   const target = this;
   const view = target.ownerDocument.defaultView;
-  const arm = event => { if (event.isTrusted) active = true; };
+  const root = target.getRootNode();
+  const listenerTarget = root === target.ownerDocument ? view : root;
+  const arm = event => {
+    if (event.isTrusted && event.composedPath().includes(target)) active = true;
+  };
   let captured = null;
   let active = false;
-  const saved = [];
-  const define = Object.defineProperty;
+  let clipboard;
+  let originalPrototype;
+  let temporaryPrototype;
+  let installed = false;
+  const setPrototype = Object.setPrototypeOf;
   function record(text) {
     if (active && typeof text === "string" && text.length > 0 && text.length <= 8192) {
       captured = text;
@@ -942,14 +949,17 @@ const createClipboardWriteCapture = `function() {
   }
   return {
     install() {
-      const clipboard = view.navigator.clipboard;
-      if (!clipboard) return;
-      target.addEventListener("pointerdown", arm, true);
-      target.addEventListener("click", arm, true);
+      clipboard = view.navigator.clipboard;
+      if (!clipboard || !Object.isExtensible(clipboard)) return;
+      // Only the disposable prototype owns the temporary methods. Detaching
+      // it preserves descriptor changes (including freezing) made by the page.
+      originalPrototype = Object.getPrototypeOf(clipboard);
+      temporaryPrototype = Object.create(originalPrototype);
+      listenerTarget.addEventListener("pointerdown", arm, true);
+      listenerTarget.addEventListener("click", arm, true);
       for (const name of ["writeText", "write"]) {
-        const owner = Object.hasOwn(clipboard, name) ? clipboard : view.Clipboard?.prototype;
-        if (!owner) continue;
-        const desc = Object.getOwnPropertyDescriptor(owner, name);
+        if (Object.hasOwn(clipboard, name) || !originalPrototype) continue;
+        const desc = Object.getOwnPropertyDescriptor(originalPrototype, name);
         if (!desc?.configurable || typeof desc.value !== "function") continue;
         const original = desc.value;
         const value = function(...args) {
@@ -963,23 +973,29 @@ const createClipboardWriteCapture = `function() {
           }
           return Reflect.apply(original, this, args);
         };
-        try {
-          define(owner, name, { ...desc, value });
-          saved.push({ owner, name, desc });
-        } catch {}
+        Object.defineProperty(temporaryPrototype, name, {
+          enumerable: desc.enumerable,
+          configurable: true,
+          get() { return installed ? value : original; },
+        });
+      }
+      if (Reflect.ownKeys(temporaryPrototype).length > 0) {
+        setPrototype(clipboard, temporaryPrototype);
+        installed = true;
       }
     },
     read() { return captured; },
     cleanup() {
       active = false;
       captured = null;
-      target.removeEventListener("pointerdown", arm, true);
-      target.removeEventListener("click", arm, true);
-      let restored = true;
-      for (const { owner, name, desc } of saved) {
-        try { define(owner, name, desc); } catch { restored = false; }
+      listenerTarget.removeEventListener("pointerdown", arm, true);
+      listenerTarget.removeEventListener("click", arm, true);
+      if (!installed) return true;
+      installed = false;
+      if (Object.getPrototypeOf(clipboard) === temporaryPrototype) {
+        setPrototype(clipboard, originalPrototype);
       }
-      return restored;
+      return true;
     },
   };
 }`;
@@ -1098,10 +1114,10 @@ export async function performCaptureDocumentCopyWrite(
           sendOpts,
         );
         ctx.revalidate(pinnedFrame);
-        const value = res.result?.value;
-        if (typeof value === "string" && value.trim()) {
-          return { value: objectId === isoHandleId ? value.trim() : value };
-        }
+        const captured = res.result?.value;
+        if (typeof captured !== "string") continue;
+        const value = objectId === isoHandleId ? captured.trim() : captured;
+        if (value.length > 0) return { value };
       }
       if (Date.now() >= deadline) return null;
       await new Promise((r) => setTimeout(r, 25));
