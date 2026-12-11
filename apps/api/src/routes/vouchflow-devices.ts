@@ -79,9 +79,11 @@ export const registerVouchflowDeviceRoutes: FastifyPluginAsync<{
       if (!SHA256_HEX.test(deviceId)) {
         return reply.code(404).send({ error: "device_not_found" });
       }
+      const now = opts.deps.now?.() ?? new Date();
       const outcome = await opts.deps.vouchflowDeviceStore.removeIfNotLast(
         auth.account_id,
         deviceId,
+        now,
       );
       if (outcome === "not_found") {
         return reply.code(404).send({ error: "device_not_found" });

@@ -291,4 +291,29 @@ describe("credential mutation approval page", () => {
     await user.click(screen.getByRole("button", { name: /set up passkey/i }));
     await waitFor(() => expect(claimedTokens.has("removed_browser")).toBe(true));
   });
+
+  it("awaits an in-flight mount claim before deciding approval recovery on an immediate click", async () => {
+    let rejectClaim!: (err: unknown) => void;
+    pairing.registerEnrolledDevice.mockImplementation(
+      () =>
+        new Promise<boolean>((_resolve, reject) => {
+          rejectClaim = reject;
+        }),
+    );
+
+    render(<CredentialMutationApprovalPage />);
+    const approveBtn = await screen.findByRole("button", { name: "Approve edit" });
+
+    const clickPromise = userEvent.setup().click(approveBtn);
+    await waitFor(() => expect(pairing.registerEnrolledDevice).toHaveBeenCalledWith({ auto: true }));
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+
+    rejectClaim(new api.ApiError("device_enrollment_required", 409));
+    await clickPromise;
+
+    expect(await screen.findByText(/re-enroll this browser to approve/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /set up passkey/i })).toBeTruthy();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+    expect(router.replace).not.toHaveBeenCalled();
+  });
 });

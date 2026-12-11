@@ -231,12 +231,13 @@ describe("vouchflow devices API", () => {
     expect(otherList.json() as unknown[]).toHaveLength(1);
   });
 
-  it("preserves automatic first-time claims but refuses auto-reclaiming a removed device", async () => {
+  it("preserves first-time claims per unseen browser while keeping a removed device unclaimed until explicit re-enrollment", async () => {
     const tokenA = "vf_device_first_111111";
     const tokenB = "vf_device_second_222222";
+    const tokenC = "vf_device_third_333333";
     const idA = hashVouchflowDeviceToken(tokenA);
 
-    // Account has 0 devices -> automatic first-time claim succeeds.
+    // 1. Account has 0 devices -> automatic first-time claim succeeds.
     const firstAuto = await server.inject({
       method: "POST",
       url: "/v1/vouchflow/devices",
@@ -246,7 +247,7 @@ describe("vouchflow devices API", () => {
     expect(firstAuto.statusCode).toBe(204);
     expect(await deps.vouchflowDeviceStore.listTokensByAccount(accountId)).toEqual([tokenA]);
 
-    // Refreshing an already-claimed device via auto claim also succeeds.
+    // 2. Refreshing an already-claimed device via auto claim also succeeds.
     nowMs += 30_000;
     const refreshAuto = await server.inject({
       method: "POST",
@@ -256,7 +257,7 @@ describe("vouchflow devices API", () => {
     });
     expect(refreshAuto.statusCode).toBe(204);
 
-    // Explicitly enroll a second device, then remove the first device.
+    // 3. Explicitly enroll a second device, then remove the first device.
     const enrollB = await server.inject({
       method: "POST",
       url: "/v1/vouchflow/devices",
@@ -272,8 +273,21 @@ describe("vouchflow devices API", () => {
     });
     expect(removeA.statusCode).toBe(204);
 
-    // Opening an approval page in the removed browser sends auto: true -> refused 409,
-    // and the removed device stays unclaimed.
+    // 4. A brand-new unseen browser (Device C) STILL succeeds on automatic first-time claim
+    // even though the account already has Device B enrolled and Device A removed.
+    const unseenAutoC = await server.inject({
+      method: "POST",
+      url: "/v1/vouchflow/devices",
+      headers: { cookie: webCookie },
+      payload: { device_token: tokenC, auto: true },
+    });
+    expect(unseenAutoC.statusCode).toBe(204);
+    expect((await deps.vouchflowDeviceStore.listTokensByAccount(accountId)).sort()).toEqual(
+      [tokenB, tokenC].sort(),
+    );
+
+    // 5. Opening an approval in the removed browser (Device A) sends auto: true ->
+    // refused 409 and Device A stays unclaimed.
     const autoAfterRemove = await server.inject({
       method: "POST",
       url: "/v1/vouchflow/devices",
@@ -282,9 +296,21 @@ describe("vouchflow devices API", () => {
     });
     expect(autoAfterRemove.statusCode).toBe(409);
     expect(autoAfterRemove.json()).toEqual({ error: "device_enrollment_required" });
-    expect(await deps.vouchflowDeviceStore.listTokensByAccount(accountId)).toEqual([tokenB]);
+    expect((await deps.vouchflowDeviceStore.listTokensByAccount(accountId)).sort()).toEqual(
+      [tokenB, tokenC].sort(),
+    );
 
-    // Explicit re-enrollment (without auto: true) succeeds and restores Device A.
+    // 6. Removal is tracked per (account, device): Device A can still auto-claim on a
+    // different account where it was never removed.
+    const otherAutoA = await server.inject({
+      method: "POST",
+      url: "/v1/vouchflow/devices",
+      headers: { cookie: otherWebCookie },
+      payload: { device_token: tokenA, auto: true },
+    });
+    expect(otherAutoA.statusCode).toBe(204);
+
+    // 7. Explicit re-enrollment (without auto: true) clears the removal record and restores Device A.
     const explicitReenroll = await server.inject({
       method: "POST",
       url: "/v1/vouchflow/devices",
@@ -293,13 +319,13 @@ describe("vouchflow devices API", () => {
     });
     expect(explicitReenroll.statusCode).toBe(204);
     expect((await deps.vouchflowDeviceStore.listTokensByAccount(accountId)).sort()).toEqual(
-      [tokenA, tokenB].sort(),
+      [tokenA, tokenB, tokenC].sort(),
     );
   });
 });
 
-describe("PrismaVouchflowDeviceStore.removeIfNotLast", () => {
-  it("locks account rows FOR UPDATE inside a transaction and enforces not_found / last_device / removed", async () => {
+describe("PrismaVouchflowDeviceStore", () => {
+  it("acquires a per-account advisory lock, writes per-device tombstones on removal, and preserves unseen first-time claims", async () => {
     const rows: VouchflowDeviceRecord[] = [
       {
         device_token: "vf_prisma_token_111111",
@@ -314,8 +340,15 @@ describe("PrismaVouchflowDeviceStore.removeIfNotLast", () => {
         last_seen_at: new Date("2026-07-23T12:01:00.000Z"),
       },
     ];
-    const queryRaw = vi.fn(async (_strings: TemplateStringsArray, accountId: unknown) =>
-      rows.filter((r) => r.account_id === accountId),
+    const queryRaw = vi.fn(async (_strings: TemplateStringsArray, ..._values: unknown[]) => [
+      { locked: true },
+    ]);
+    const findMany = vi.fn(async ({ where }: { where: Record<string, unknown> }) =>
+      rows.filter(
+        (r) =>
+          r.account_id === where.account_id &&
+          (where.device_token === undefined || r.device_token === where.device_token),
+      ),
     );
     const deleteMany = vi.fn(async ({ where }: { where: Record<string, unknown> }) => {
       const idx = rows.findIndex(
@@ -327,13 +360,35 @@ describe("PrismaVouchflowDeviceStore.removeIfNotLast", () => {
       }
       return { count: 0 };
     });
+    const upsert = vi.fn(
+      async ({
+        where,
+        create,
+        update,
+      }: {
+        where: { device_token_account_id: { device_token: string; account_id: string } };
+        create: VouchflowDeviceRecord;
+        update: { last_seen_at: Date };
+      }) => {
+        const key = where.device_token_account_id;
+        const existing = rows.find(
+          (r) => r.account_id === key.account_id && r.device_token === key.device_token,
+        );
+        if (existing !== undefined) {
+          existing.last_seen_at = update.last_seen_at;
+          return existing;
+        }
+        rows.push({ ...create });
+        return create;
+      },
+    );
 
     const prisma = {
       $transaction: async <T,>(fn: (tx: ApiPrismaClient) => Promise<T>) => fn(prisma),
       $queryRaw: queryRaw,
       vouchflowDevice: {
-        upsert: vi.fn(),
-        findMany: vi.fn(),
+        upsert,
+        findMany,
         deleteMany,
       },
     } as unknown as ApiPrismaClient;
@@ -346,30 +401,50 @@ describe("PrismaVouchflowDeviceStore.removeIfNotLast", () => {
     expect(await store.removeIfNotLast("acct_1", missingId)).toBe("not_found");
     expect(deleteMany).not.toHaveBeenCalled();
 
-    expect(await store.removeIfNotLast("acct_1", id1)).toBe("removed");
-    expect(deleteMany).toHaveBeenCalledTimes(1);
-    expect(rows).toHaveLength(1);
+    // Remove token 1 -> writes a tombstone row that is hidden from listTokens/listRecords.
+    expect(await store.removeIfNotLast("acct_1", id1, new Date("2026-07-23T12:02:00.000Z"))).toBe(
+      "removed",
+    );
+    expect(await store.listTokensByAccount("acct_1")).toEqual(["vf_prisma_token_222222"]);
+    expect((await store.listRecordsByAccount("acct_1")).map((r) => r.device_token)).toEqual([
+      "vf_prisma_token_222222",
+    ]);
 
+    // Removing the last remaining active device is still refused (tombstone does not count as active).
     expect(await store.removeIfNotLast("acct_1", id2)).toBe("last_device");
-    expect(deleteMany).toHaveBeenCalledTimes(1);
-    expect(rows).toHaveLength(1);
 
-    // Ensure SQL included FOR UPDATE lock.
+    // Auto-claim refuses the removed token 1...
+    expect(
+      await store.registerAutoClaim(
+        "acct_1",
+        "vf_prisma_token_111111",
+        new Date("2026-07-23T12:03:00.000Z"),
+      ),
+    ).toBe("requires_explicit_enrollment");
+
+    // ...but allows a brand-new unseen browser token 3 on the same account!
+    expect(
+      await store.registerAutoClaim(
+        "acct_1",
+        "vf_prisma_token_333333",
+        new Date("2026-07-23T12:03:30.000Z"),
+      ),
+    ).toBe("claimed");
+    expect((await store.listTokensByAccount("acct_1")).sort()).toEqual([
+      "vf_prisma_token_222222",
+      "vf_prisma_token_333333",
+    ]);
+
+    // Explicit re-enrollment clears the tombstone and restores token 1.
+    await store.register("acct_1", "vf_prisma_token_111111", new Date("2026-07-23T12:04:00.000Z"));
+    expect((await store.listTokensByAccount("acct_1")).sort()).toEqual([
+      "vf_prisma_token_111111",
+      "vf_prisma_token_222222",
+      "vf_prisma_token_333333",
+    ]);
+
+    // Verify per-account advisory lock SQL was used (protects empty accounts too).
     const sqlText = (queryRaw.mock.calls[0]![0] as TemplateStringsArray).join(" ");
-    expect(sqlText).toContain("FOR UPDATE");
-
-    // Auto-claim refuses an unknown/removed token while another device remains enrolled,
-    // and refreshes an already-claimed token.
-    const upsert = vi.fn(async () => rows[0]!);
-    (prisma.vouchflowDevice as { upsert: unknown }).upsert = upsert;
-    expect(await store.registerAutoClaim("acct_1", "vf_prisma_token_111111", new Date())).toBe(
-      "requires_explicit_enrollment",
-    );
-    expect(upsert).not.toHaveBeenCalled();
-
-    expect(await store.registerAutoClaim("acct_1", "vf_prisma_token_222222", new Date())).toBe(
-      "claimed",
-    );
-    expect(upsert).toHaveBeenCalledTimes(1);
+    expect(sqlText).toContain("pg_advisory_xact_lock");
   });
 });

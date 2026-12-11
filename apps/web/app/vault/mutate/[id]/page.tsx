@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
 import { ApprovalFrame, useApprovalEmbed } from "../../../components/ApprovalFrame";
@@ -93,24 +93,31 @@ export default function CredentialMutationApprovalPage() {
   }, [id, inSheet, loginUrl, requireWindow, router]);
 
   // A signed-in browser opening this link attempts an automatic first-time claim
-  // (refreshes an already-claimed device or binds a legacy browser when no other
-  // device is enrolled). Removed browsers are refused by the server and stay
-  // unclaimed until explicitly re-enrolled.
+  // (refreshes an already-claimed device or binds an unseen browser). Removed
+  // browsers are refused by the server and stay unclaimed until explicitly
+  // re-enrolled. Keeping the in-flight promise lets `approve()` await it so an
+  // immediate click never acts on stale enrollment state.
+  type MountClaimOutcome = "claimed" | "unclaimed" | "enrollment_required";
+  const claimPromiseRef = useRef<Promise<MountClaimOutcome> | null>(null);
   const [deviceClaimed, setDeviceClaimed] = useState(false);
   const [deviceEnrollmentRequired, setDeviceEnrollmentRequired] = useState(false);
   useEffect(() => {
-    void registerEnrolledDevice({ auto: true }).then(
+    const promise: Promise<MountClaimOutcome> = registerEnrolledDevice({ auto: true }).then(
       (claimed) => {
         setDeviceClaimed(claimed);
         if (claimed) setDeviceEnrollmentRequired(false);
+        return claimed ? "claimed" : "unclaimed";
       },
       (caught) => {
         if (isDeviceEnrollmentRequired(caught)) {
           setDeviceClaimed(false);
           setDeviceEnrollmentRequired(true);
+          return "enrollment_required";
         }
+        return "unclaimed";
       },
     );
+    claimPromiseRef.current = promise;
   }, []);
 
   useEffect(() => {
@@ -132,12 +139,20 @@ export default function CredentialMutationApprovalPage() {
     if (ceremony === null || ceremony.status !== "pending") return;
     setBusy(true);
     setError(null);
+    let claimedNow = deviceClaimed;
+    let enrollmentRequiredNow = deviceEnrollmentRequired;
     try {
+      const mountClaim =
+        claimPromiseRef.current !== null ? await claimPromiseRef.current : "unclaimed";
+      claimedNow = deviceClaimed || mountClaim === "claimed";
+      enrollmentRequiredNow =
+        !claimedNow && (deviceEnrollmentRequired || mountClaim === "enrollment_required");
+
       if (inSheet && !passkeysAllowedHere()) {
         requireWindow();
         return;
       }
-      if (deviceEnrollmentRequired) {
+      if (enrollmentRequiredNow) {
         if (inSheet) {
           requireWindow();
         } else {
@@ -169,7 +184,7 @@ export default function CredentialMutationApprovalPage() {
       // means the session is a different account, so bouncing to login again
       // would only repeat itself.
       if (isUnlinkedSigningDevice(caught)) {
-        if (deviceEnrollmentRequired) {
+        if (enrollmentRequiredNow) {
           if (inSheet) {
             requireWindow();
           } else {
@@ -178,7 +193,7 @@ export default function CredentialMutationApprovalPage() {
           }
           return;
         }
-        if (deviceClaimed) {
+        if (claimedNow) {
           setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
           return;
         }
@@ -214,6 +229,7 @@ export default function CredentialMutationApprovalPage() {
       // a claim that lands here counts, or the next refusal would send a human
       // who already has a session back through login for nothing.
       const claimed = await registerEnrolledDevice();
+      claimPromiseRef.current = Promise.resolve(claimed ? "claimed" : "unclaimed");
       setDeviceClaimed(claimed);
       if (claimed) setDeviceEnrollmentRequired(false);
       setNeedsPasskeySetup(false);

@@ -8,9 +8,15 @@ import { ApprovalFrame, useApprovalEmbed } from "../../../components/ApprovalFra
 import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { cardUnlockError, errorText } from "../../../lib/error-text";
-import { getPairingState, pairDevice, registerEnrolledDevice } from "../../../lib/pairing";
+import {
+  getPairingState,
+  isDeviceEnrollmentRequired,
+  isUnlinkedSigningDevice,
+  pairDevice,
+  registerEnrolledDevice,
+  WRONG_ACCOUNT_DEVICE_MESSAGE,
+} from "../../../lib/pairing";
 import { evaluatePrf } from "../../../lib/passkey";
-import { isUnlinkedSigningDevice, WRONG_ACCOUNT_DEVICE_MESSAGE } from "../../../lib/pairing";
 import { getVouchflow } from "../../../lib/vouchflow";
 import { hostStatus, isFramePasskeyFailure, passkeysAllowedHere } from "../../../lib/approval-embed";
 import { CARD_TRUST_COPY, cardLast4, detectCardBrand } from "../../../lib/wallet";
@@ -141,7 +147,17 @@ export default function CardMutationApprovalPage() {
     }
     const retry = registerEnrolledDevice({ auto: true });
     claimPromiseRef.current = retry.catch(() => false);
-    return await retry.catch(() => false);
+    try {
+      return await retry;
+    } catch (caught) {
+      // Only an explicit removal / enrollment refusal maps to passkey setup;
+      // session expiry (401) and other errors must propagate so callers can
+      // redirect to sign-in or surface the failure.
+      if (isDeviceEnrollmentRequired(caught)) {
+        return false;
+      }
+      throw caught;
+    }
   }, []);
 
   useEffect(() => {

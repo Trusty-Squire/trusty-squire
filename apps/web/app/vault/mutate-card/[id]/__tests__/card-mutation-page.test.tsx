@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import type * as PairingModule from "../../../../lib/pairing";
 
 const api = vi.hoisted(() => ({
   ApiError: class ApiError extends Error {
@@ -43,7 +44,7 @@ vi.mock("../../../../lib/api", () => ({
 }));
 vi.mock("../../../../lib/vouchflow", () => ({ getVouchflow: () => vouchflow }));
 vi.mock("../../../../lib/pairing", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("../../../../lib/pairing")>()),
+  ...(await importOriginal<typeof PairingModule>()),
   ...pairing,
 }));
 vi.mock("../../../../lib/passkey", () => passkey);
@@ -434,5 +435,63 @@ describe("card mutation approval page", () => {
     expect(screen.getByText(/couldn't verify this browser's passkey/i)).toBeTruthy();
     expect(vouchflow.signPayload).not.toHaveBeenCalled();
     expect(api.apiPost).not.toHaveBeenCalled();
+  });
+
+  it("redirects to sign-in when claim retry fails with 401 instead of showing passkey setup", async () => {
+    pairing.registerEnrolledDevice.mockRejectedValue(
+      new api.ApiError("web_session_required", 401),
+    );
+
+    const deleteCeremony = {
+      ...CEREMONY,
+      operation: "delete_card" as const,
+      blob: null,
+      payload: { mutation: { operation: "card.delete_card", after: null } },
+    };
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/card-mutation-approvals/card_mutation_1/ceremony") {
+        return Promise.resolve(deleteCeremony);
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<CardMutationApprovalPage />);
+    const approveBtn = await screen.findByRole("button", { name: "Approve deletion" });
+    await userEvent.setup().click(approveBtn);
+
+    await waitFor(() =>
+      expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/mutate-card/card_mutation_1"),
+    );
+    expect(screen.queryByRole("button", { name: /set up passkey/i })).toBeNull();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+  });
+
+  it("shows passkey setup without redirecting when claim retry fails with 409 device_enrollment_required", async () => {
+    pairing.registerEnrolledDevice.mockRejectedValue(
+      new api.ApiError("device_enrollment_required", 409),
+    );
+
+    const deleteCeremony = {
+      ...CEREMONY,
+      operation: "delete_card" as const,
+      blob: null,
+      payload: { mutation: { operation: "card.delete_card", after: null } },
+    };
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/card-mutation-approvals/card_mutation_1/ceremony") {
+        return Promise.resolve(deleteCeremony);
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<CardMutationApprovalPage />);
+    const approveBtn = await screen.findByRole("button", { name: "Approve deletion" });
+    await userEvent.setup().click(approveBtn);
+
+    expect(await screen.findByRole("button", { name: /set up passkey/i })).toBeTruthy();
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
   });
 });
