@@ -316,10 +316,43 @@ function canonicalExternalRevealRef(
   return `${scheme}${trimmed}`;
 }
 
+function expectedExternalRevealService(
+  provider: "1password" | "keychain" | "bitwarden",
+  account: string | undefined,
+): string {
+  const trimmed = account?.trim();
+  return trimmed !== undefined && trimmed.length > 0 ? `${provider}:${trimmed}` : provider;
+}
+
+function matchesExternalRevealBinding(
+  approval: {
+    readonly credential: { readonly reference: string; readonly service: string | null };
+    readonly field: string | null;
+  },
+  provider: "1password" | "keychain" | "bitwarden",
+  ref: string,
+  account: string | undefined,
+  field: string | undefined,
+): boolean {
+  const canonicalRef = canonicalExternalRevealRef(provider, ref);
+  const expectedService = expectedExternalRevealService(provider, account);
+  const expectedField = field ?? null;
+  return (
+    approval.credential.service === expectedService &&
+    approval.credential.reference === canonicalRef &&
+    approval.field === expectedField
+  );
+}
+
 /**
  * Default passkey reveal approver for local 3rd-party vault providers, wired
  * directly into the same `/v1/vault/fetch-approvals` Vouchflow ceremony used by
  * Squire Cloud `vault.reveal`.
+ *
+ * `verifyApproval` performs a non-consuming status & binding check before local
+ * unlock/read, so mismatched approval IDs or failed unlocks never burn an
+ * approval; `consumeApproval` performs the atomic single-use claim only after
+ * the local value is in hand.
  */
 function createApiVaultRevealApprover(getApi: () => ApiClient | null): VaultRevealApprover {
   return {
@@ -338,9 +371,13 @@ function createApiVaultRevealApprover(getApi: () => ApiClient | null): VaultReve
         );
       }
       const canonicalRef = canonicalExternalRevealRef(context.provider, context.ref);
+      const trimmedAccount = context.account?.trim();
       try {
         const started = await api.createExternalCredentialFetchApproval({
           external_provider: context.provider,
+          ...(trimmedAccount !== undefined && trimmedAccount.length > 0
+            ? { external_account: trimmedAccount }
+            : {}),
           reference: canonicalRef,
           ...(context.field !== undefined ? { field: context.field } : {}),
           reason: context.reason,
@@ -371,19 +408,94 @@ function createApiVaultRevealApprover(getApi: () => ApiClient | null): VaultReve
           "Trusty Squire account session is required to verify vault.reveal approval",
         );
       }
-      const canonicalRef = canonicalExternalRevealRef(context.provider, context.ref);
       try {
-        const approval = await api.getCredentialFetchApproval(approvalId);
-        const expectedField = context.field ?? null;
+        // Non-consuming read: verify exact (provider, account, reference, field)
+        // binding and approved status BEFORE touching the local vault or spending
+        // the single-use approval.
+        const approval = await api.getCredentialFetchApprovalStatus(approvalId);
         if (
-          approval.credential.service !== context.provider ||
-          approval.credential.reference !== canonicalRef ||
-          approval.field !== expectedField
+          !matchesExternalRevealBinding(
+            approval,
+            context.provider,
+            context.ref,
+            context.account,
+            context.field,
+          )
         ) {
           return {
             approved: false,
             code: "approval_binding_mismatch",
-            message: "Approval does not match the requested provider, credential, or field",
+            message:
+              "Approval does not match the requested provider, account, credential, or field",
+          };
+        }
+        if (approval.status === "pending") {
+          return {
+            approved: false,
+            pending: true,
+            approvalId: approval.approval_id,
+            approvalUrl: approval.approval_url,
+          };
+        }
+        if (approval.status === "approved") {
+          return { approved: true };
+        }
+        if (approval.status === "consumed") {
+          return {
+            approved: false,
+            code: "credential_fetch_already_delivered",
+            message: "Reveal approval has already been consumed",
+          };
+        }
+        return {
+          approved: false,
+          code: approval.error ?? `credential_fetch_${approval.status}`,
+          message: `Reveal approval ended in status "${approval.status}"`,
+        };
+      } catch (err) {
+        if (err instanceof ApiCallError) {
+          return {
+            approved: false,
+            code: err.code || "reveal_denied",
+            message: err.message,
+          };
+        }
+        throw err;
+      }
+    },
+    consumeApproval: async (approvalId, context) => {
+      if (context.provider === "squire") {
+        return {
+          approved: false,
+          code: "invalid_provider",
+          message: "Squire Vault handles its own reveal approval flow directly",
+        };
+      }
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required to consume vault.reveal approval",
+        );
+      }
+      try {
+        // Authenticated, atomic single-use approved -> consumed claim, invoked
+        // ONLY once the local secret value is already in hand.
+        const approval = await api.getCredentialFetchApproval(approvalId);
+        if (
+          !matchesExternalRevealBinding(
+            approval,
+            context.provider,
+            context.ref,
+            context.account,
+            context.field,
+          )
+        ) {
+          return {
+            approved: false,
+            code: "approval_binding_mismatch",
+            message:
+              "Approval does not match the requested provider, account, credential, or field",
           };
         }
         if (approval.status === "pending") {

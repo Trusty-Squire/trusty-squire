@@ -605,10 +605,11 @@ export function createBitwardenVaultProvider(
       }
       const ref = parseBitwardenRef(params.ref);
       const account = effectiveAccount(params.account);
+      const targetField = params.field ?? ref.field;
       const approvalCtx = {
         provider: "bitwarden" as const,
         ref: params.ref,
-        ...(params.field !== undefined ? { field: params.field } : {}),
+        ...(targetField !== undefined ? { field: targetField } : {}),
         ...(account !== undefined ? { account } : {}),
         reason: params.reason,
       };
@@ -637,7 +638,6 @@ export function createBitwardenVaultProvider(
       }
       const sessionToken = await ensureUnlocked(params.account, params.signal);
       const item = await getItem(ref.item, params.account, sessionToken, params.signal);
-      const targetField = params.field ?? ref.field;
       const fields: Record<string, string> = {};
       if (typeof item.login?.username === "string" && item.login.username.length > 0) {
         fields["username"] = item.login.username;
@@ -650,6 +650,7 @@ export function createBitwardenVaultProvider(
           fields[f.name] = f.value;
         }
       }
+      let revealedValue: string;
       if (targetField !== undefined) {
         const matchedKey = Object.keys(fields).find(
           (k) => k.toLowerCase() === targetField.toLowerCase(),
@@ -660,16 +661,36 @@ export function createBitwardenVaultProvider(
             `Bitwarden credential does not contain field "${targetField}"`,
           );
         }
-        return { status: "revealed", value: fields[matchedKey]! };
+        revealedValue = fields[matchedKey]!;
+      } else {
+        const values = Object.values(fields);
+        if (values.length === 1) {
+          revealedValue = values[0]!;
+        } else {
+          throw new BrokerRefusal(
+            "invalid_arguments",
+            "vault.reveal requires `field` when a Bitwarden item has multiple fields",
+          );
+        }
       }
-      const values = Object.values(fields);
-      if (values.length === 1) {
-        return { status: "revealed", value: values[0]! };
+      if (options.revealApprover.consumeApproval !== undefined) {
+        const consumed = await options.revealApprover.consumeApproval(params.approvalId, approvalCtx);
+        if (!consumed.approved) {
+          if (consumed.pending === true) {
+            return {
+              status: "approval_pending",
+              approvalId: consumed.approvalId,
+              approvalUrl: consumed.approvalUrl,
+            };
+          }
+          return {
+            status: "denied",
+            code: consumed.code ?? "reveal_requires_approval",
+            message: consumed.message ?? "Bitwarden reveal approval denied",
+          };
+        }
       }
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        "vault.reveal requires `field` when a Bitwarden item has multiple fields",
-      );
+      return { status: "revealed", value: revealedValue };
     },
   };
 }

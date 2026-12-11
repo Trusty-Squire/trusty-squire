@@ -828,6 +828,7 @@ export function createOnePasswordVaultProvider(
       }
 
       const sessionToken = await ensureUnlocked(account, params.signal);
+      let revealedValue: string;
       if (ref.fullRef !== undefined && params.field === undefined) {
         const readRes = await runOp(["read"], {
           account,
@@ -838,34 +839,53 @@ export function createOnePasswordVaultProvider(
         if (readRes.exitCode !== 0) {
           throw classifyOpFailure(readRes);
         }
-        return { status: "revealed", value: readRes.stdout.replace(/\r?\n$/, "") };
-      }
-
-      const item = await fetchItemJson(ref, account, sessionToken, params.signal);
-      const fields = (item.fields ?? []).filter(
-        (f): f is OpItemField & { value: string } => typeof f.value === "string" && f.value.length > 0,
-      );
-      if (targetField !== undefined) {
-        const matched = fields.find(
-          (f) =>
-            f.id?.toLowerCase() === targetField.toLowerCase() ||
-            f.label?.toLowerCase() === targetField.toLowerCase(),
+        revealedValue = readRes.stdout.replace(/\r?\n$/, "");
+      } else {
+        const item = await fetchItemJson(ref, account, sessionToken, params.signal);
+        const fields = (item.fields ?? []).filter(
+          (f): f is OpItemField & { value: string } => typeof f.value === "string" && f.value.length > 0,
         );
-        if (matched === undefined) {
+        if (targetField !== undefined) {
+          const matched = fields.find(
+            (f) =>
+              f.id?.toLowerCase() === targetField.toLowerCase() ||
+              f.label?.toLowerCase() === targetField.toLowerCase(),
+          );
+          if (matched === undefined) {
+            throw new BrokerRefusal(
+              "field_not_found",
+              `1Password credential does not contain field "${targetField}"`,
+            );
+          }
+          revealedValue = matched.value;
+        } else if (fields.length === 1) {
+          revealedValue = fields[0]!.value;
+        } else {
           throw new BrokerRefusal(
-            "field_not_found",
-            `1Password credential does not contain field "${targetField}"`,
+            "invalid_arguments",
+            "vault.reveal requires `field` when a 1Password item has multiple fields",
           );
         }
-        return { status: "revealed", value: matched.value };
       }
-      if (fields.length === 1) {
-        return { status: "revealed", value: fields[0]!.value };
+
+      if (options.revealApprover.consumeApproval !== undefined) {
+        const consumed = await options.revealApprover.consumeApproval(params.approvalId, approvalCtx);
+        if (!consumed.approved) {
+          if (consumed.pending === true) {
+            return {
+              status: "approval_pending",
+              approvalId: consumed.approvalId,
+              approvalUrl: consumed.approvalUrl,
+            };
+          }
+          return {
+            status: "denied",
+            code: consumed.code ?? "reveal_requires_approval",
+            message: consumed.message ?? "1Password reveal approval denied",
+          };
+        }
       }
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        "vault.reveal requires `field` when a 1Password item has multiple fields",
-      );
+      return { status: "revealed", value: revealedValue };
     },
   };
 }

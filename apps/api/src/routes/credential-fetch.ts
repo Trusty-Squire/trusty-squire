@@ -108,6 +108,9 @@ const createBody = z
     // same Vouchflow passkey approval ceremony without storing the secret in
     // Squire's cloud vault. Absent for Squire Vault credentials.
     external_provider: z.enum(["1password", "keychain", "bitwarden"]).optional(),
+    // Optional local vault account selector bound into the signed ceremony
+    // payload and pending-approval intent hash (valid only with external_provider).
+    external_account: z.string().min(1).max(200).optional(),
     // SDK only: seal the value to this app key and let only the requesting
     // agent session claim it (POST /:id/claim). Absent, nothing changes.
     recipient_public_key: z.string().min(1).max(512).optional(),
@@ -301,11 +304,29 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
         });
         return;
       }
+      const trimmedExternalAccount = parsed.data.external_account?.trim();
+      if (parsed.data.external_account !== undefined && (trimmedExternalAccount ?? "").length === 0) {
+        reply.code(400).send({
+          error: "invalid_request",
+          message: "external_account must not be empty",
+        });
+        return;
+      }
       credentialReference = ref;
-      credentialService = parsed.data.external_provider;
+      credentialService =
+        trimmedExternalAccount !== undefined
+          ? `${parsed.data.external_provider}:${trimmedExternalAccount}`
+          : parsed.data.external_provider;
       credentialLabel = parsed.data.name ?? ref;
       fieldNames = field !== null ? [field] : [];
     } else {
+      if (parsed.data.external_account !== undefined) {
+        reply.code(400).send({
+          error: "invalid_request",
+          message: "external_account requires external_provider",
+        });
+        return;
+      }
       const resolution = await resolveCredentialForAccount(
         opts.deps.credentialStore,
         auth.account_id,
@@ -336,6 +357,9 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     const intentHash = hashVouchPayload({
       agent,
       credential_reference: credentialReference,
+      ...(parsed.data.external_provider !== undefined
+        ? { credential_service: credentialService }
+        : {}),
       field,
       purpose: "credential.reveal",
       requester_kind: requesterKind,

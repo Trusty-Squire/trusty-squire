@@ -574,6 +574,23 @@ export function createKeychainVaultProvider(
           `Keychain credential ${params.ref} was not found`,
         );
       }
+      if (options.revealApprover.consumeApproval !== undefined) {
+        const consumed = await options.revealApprover.consumeApproval(params.approvalId, approvalCtx);
+        if (!consumed.approved) {
+          if (consumed.pending === true) {
+            return {
+              status: "approval_pending",
+              approvalId: consumed.approvalId,
+              approvalUrl: consumed.approvalUrl,
+            };
+          }
+          return {
+            status: "denied",
+            code: consumed.code ?? "reveal_requires_approval",
+            message: consumed.message ?? "OS keychain reveal approval denied",
+          };
+        }
+      }
       return { status: "revealed", value: secret };
     },
   };

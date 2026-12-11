@@ -181,10 +181,19 @@ export interface VaultRevealApprovalContext {
   readonly reason: string;
 }
 
+export type VaultRevealApprovalDecision =
+  | { readonly approved: true }
+  | { readonly approved: false; readonly pending: true; readonly approvalId: string; readonly approvalUrl: string }
+  | { readonly approved: false; readonly pending?: false; readonly code?: string; readonly message?: string };
+
 /**
  * Broker-side approval authority for local 3rd-party `vault.reveal` calls.
  * Never trusts an unverified caller-supplied `approvalId`; requires explicit
  * human approval before releasing a field value.
+ *
+ * `verifyApproval` is a non-consuming pre-check (verifying binding & approved
+ * status before local unlock/read), and `consumeApproval` atomically spends
+ * the single-use approval only once the local secret value is actually in hand.
  */
 export interface VaultRevealApprover {
   requestApproval(
@@ -193,11 +202,11 @@ export interface VaultRevealApprover {
   verifyApproval(
     approvalId: string,
     context: VaultRevealApprovalContext,
-  ): Promise<
-    | { readonly approved: true }
-    | { readonly approved: false; readonly pending: true; readonly approvalId: string; readonly approvalUrl: string }
-    | { readonly approved: false; readonly pending?: false; readonly code?: string; readonly message?: string }
-  >;
+  ): Promise<VaultRevealApprovalDecision>;
+  consumeApproval?(
+    approvalId: string,
+    context: VaultRevealApprovalContext,
+  ): Promise<VaultRevealApprovalDecision>;
 }
 
 /**

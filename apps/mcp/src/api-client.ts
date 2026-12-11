@@ -235,6 +235,7 @@ export class ApiClient extends SdkApiClient {
 
   async createExternalCredentialFetchApproval(input: {
     external_provider: "1password" | "keychain" | "bitwarden";
+    external_account?: string;
     reference: string;
     field?: string;
     reason?: string;

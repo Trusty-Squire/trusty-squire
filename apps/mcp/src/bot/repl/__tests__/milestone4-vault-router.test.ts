@@ -1954,13 +1954,20 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     // vaultProviders or vaultRevealApprover overrides — exercising the real default wiring!
     const binDir = mkdtempSync(join(tmpdir(), "squire-m4-opbin-"));
     cleanups.push(() => rmSync(binDir, { recursive: true, force: true }));
+    const lockFlagPath = join(binDir, "locked.flag");
+    writeFileSync(lockFlagPath, "locked");
     const opScript = join(binDir, "op");
     writeFileSync(
       opScript,
       `#!/usr/bin/env node
+const fs = require("node:fs");
 const args = process.argv.slice(2);
+if (fs.existsSync(${JSON.stringify(lockFlagPath)})) {
+  process.stderr.write("account is not signed in");
+  process.exit(1);
+}
 if (args[0] === "whoami") {
-  process.stdout.write(JSON.stringify({ email: "owner@example.test" }));
+  process.stdout.write(JSON.stringify({ email: "work@acme.test" }));
   process.exit(0);
 }
 if (args[0] === "item" && args[1] === "get") {
@@ -1983,7 +1990,7 @@ process.exit(1);
       process.env.PATH = prevPath;
     });
 
-    // Stateful mock of `/v1/vault/fetch-approvals` mirroring the real API passkey contract.
+    // Stateful mock of `/v1/vault/fetch-approvals` + `/ceremony` mirroring the real API contract.
     interface StoredApproval {
       approval_id: string;
       approval_url: string;
@@ -1994,23 +2001,39 @@ process.exit(1);
       expires_at: string;
     }
     const approvals = new Map<string, StoredApproval>();
+    // Pre-seed an already-approved Squire approval to verify mismatched local calls NEVER burn it!
+    approvals.set("appr_squire_live", {
+      approval_id: "appr_squire_live",
+      approval_url: "https://app.squire.test/approve/fetch/appr_squire_live",
+      status: "approved",
+      credential: { reference: "vault://acct_owner_1/sub/openai", service: "OpenAI", name: "OpenAI" },
+      field: "api_key",
+      field_names: ["api_key"],
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+    });
     let seq = 0;
+    let consumeCalls = 0;
     const mockApi = {
       createExternalCredentialFetchApproval: async (input: {
         external_provider: "1password" | "keychain" | "bitwarden";
+        external_account?: string;
         reference: string;
         field?: string;
         reason?: string;
       }) => {
         seq += 1;
         const id = `appr_passkey_${seq}`;
+        const service =
+          input.external_account !== undefined
+            ? `${input.external_provider}:${input.external_account}`
+            : input.external_provider;
         const rec: StoredApproval = {
           approval_id: id,
           approval_url: `https://app.squire.test/approve/fetch/${id}`,
           status: "pending",
           credential: {
             reference: input.reference,
-            service: input.external_provider,
+            service,
             name: input.reference,
           },
           field: input.field ?? null,
@@ -2020,7 +2043,15 @@ process.exit(1);
         approvals.set(id, rec);
         return rec;
       },
+      getCredentialFetchApprovalStatus: async (id: string) => {
+        const rec = approvals.get(id);
+        if (rec === undefined) {
+          throw new ApiCallError(404, "credential_fetch_approval_not_found", "Not found");
+        }
+        return { ...rec };
+      },
       getCredentialFetchApproval: async (id: string) => {
+        consumeCalls += 1;
         const rec = approvals.get(id);
         if (rec === undefined) {
           throw new ApiCallError(404, "credential_fetch_approval_not_found", "Not found");
@@ -2054,7 +2085,7 @@ process.exit(1);
       accountId: account.accountId,
     });
 
-    // 1. First call mints a passkey approval on `/v1/vault/fetch-approvals`.
+    // 1. First call mints a passkey approval bound to (1password, work@acme.test, op://Work/GitHub, api_key).
     const step1 = await defaultBroker.rpc(
       principal,
       {
@@ -2064,6 +2095,7 @@ process.exit(1);
         method: "vault.reveal",
         params: {
           ref: "op://Work/GitHub",
+          account: "work@acme.test",
           field: "api_key",
           reason: "owner-authorized inspection",
         },
@@ -2079,8 +2111,9 @@ process.exit(1);
     expect(pendingRes.status).toBe("approval_pending");
     expect(pendingRes.approvalId).toBe("appr_passkey_1");
     expect(pendingRes.approvalUrl).toBe("https://app.squire.test/approve/fetch/appr_passkey_1");
+    expect(approvals.get("appr_passkey_1")?.credential.service).toBe("1password:work@acme.test");
 
-    // 2. Resuming before the human signs stays `approval_pending`.
+    // 2. Resuming before the human signs stays `approval_pending` without consuming.
     const step2 = await defaultBroker.rpc(
       principal,
       {
@@ -2090,6 +2123,7 @@ process.exit(1);
         method: "vault.reveal",
         params: {
           ref: "op://Work/GitHub",
+          account: "work@acme.test",
           field: "api_key",
           reason: "owner-authorized inspection",
           approvalId: pendingRes.approvalId,
@@ -2099,8 +2133,54 @@ process.exit(1);
     );
     expect(step2.ok).toBe(true);
     expect((step2.result as { status: string }).status).toBe("approval_pending");
+    expect(consumeCalls).toBe(0);
 
-    // 3. Reusing an approval for a different credential is denied (`approval_binding_mismatch`).
+    // 3. Human approves `appr_passkey_1`.
+    approvals.get(pendingRes.approvalId)!.status = "approved";
+
+    // 4. Mistakenly passing an approved Squire approvalId, a wrong ref, or a wrong local account
+    //    must fail with `approval_binding_mismatch` WITHOUT consuming any approval!
+    const mistakenSquire = await defaultBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.reveal",
+        params: {
+          ref: "op://Work/GitHub",
+          account: "work@acme.test",
+          field: "api_key",
+          reason: "mistaken approval id",
+          approvalId: "appr_squire_live",
+        },
+      },
+      "req_def_rev_squire_id",
+    );
+    expect(mistakenSquire.ok).toBe(false);
+    expect(mistakenSquire.error?.code).toBe("approval_binding_mismatch");
+    expect(approvals.get("appr_squire_live")?.status).toBe("approved");
+
+    const wrongAccount = await defaultBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.reveal",
+        params: {
+          ref: "op://Work/GitHub",
+          account: "personal@acme.test",
+          field: "api_key",
+          reason: "cross-account attempt",
+          approvalId: pendingRes.approvalId,
+        },
+      },
+      "req_def_rev_wrong_acct",
+    );
+    expect(wrongAccount.ok).toBe(false);
+    expect(wrongAccount.error?.code).toBe("approval_binding_mismatch");
+
     const wrongRef = await defaultBroker.rpc(
       principal,
       {
@@ -2110,6 +2190,7 @@ process.exit(1);
         method: "vault.reveal",
         params: {
           ref: "op://Work/OtherSecret",
+          account: "work@acme.test",
           field: "api_key",
           reason: "cross-credential attempt",
           approvalId: pendingRes.approvalId,
@@ -2119,9 +2200,36 @@ process.exit(1);
     );
     expect(wrongRef.ok).toBe(false);
     expect(wrongRef.error?.code).toBe("approval_binding_mismatch");
+    expect(consumeCalls).toBe(0);
+    expect(approvals.get(pendingRes.approvalId)?.status).toBe("approved");
 
-    // 4. Once the human completes the passkey ceremony, resuming reveals the local 1Password value!
-    approvals.get(pendingRes.approvalId)!.status = "approved";
+    // 5. While 1Password is still locked, resuming fails with `vault_locked` WITHOUT consuming
+    //    the approved passkey approval, so the reveal stays recoverable once unlocked!
+    const lockedAttempt = await defaultBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.reveal",
+        params: {
+          ref: "op://Work/GitHub",
+          account: "work@acme.test",
+          field: "api_key",
+          reason: "owner-authorized inspection",
+          approvalId: pendingRes.approvalId,
+        },
+      },
+      "req_def_rev_locked",
+    );
+    expect(lockedAttempt.ok).toBe(false);
+    expect(lockedAttempt.error?.code).toBe("vault_locked");
+    expect(consumeCalls).toBe(0);
+    expect(approvals.get(pendingRes.approvalId)?.status).toBe("approved");
+
+    // 6. Unlock 1Password and retry with the SAME approvalId: now it reads the secret, consumes
+    //    the approval exactly once, and returns the revealed value!
+    rmSync(lockFlagPath);
     const step3 = await defaultBroker.rpc(
       principal,
       {
@@ -2131,6 +2239,7 @@ process.exit(1);
         method: "vault.reveal",
         params: {
           ref: "op://Work/GitHub",
+          account: "work@acme.test",
           field: "api_key",
           reason: "owner-authorized inspection",
           approvalId: pendingRes.approvalId,
@@ -2142,8 +2251,10 @@ process.exit(1);
     expect(step3.result).toMatchObject({
       value: "op-default-passkey-secret-777",
     });
+    expect(consumeCalls).toBe(1);
+    expect(approvals.get(pendingRes.approvalId)?.status).toBe("consumed");
 
-    // 5. Replaying the single-use approvalId is denied.
+    // 7. Replaying the single-use approvalId is denied without touching 1Password or consuming again.
     const replay = await defaultBroker.rpc(
       principal,
       {
@@ -2153,6 +2264,7 @@ process.exit(1);
         method: "vault.reveal",
         params: {
           ref: "op://Work/GitHub",
+          account: "work@acme.test",
           field: "api_key",
           reason: "replay attempt",
           approvalId: pendingRes.approvalId,
@@ -2162,5 +2274,6 @@ process.exit(1);
     );
     expect(replay.ok).toBe(false);
     expect(replay.error?.code).toBe("credential_fetch_already_delivered");
+    expect(consumeCalls).toBe(1);
   });
 });
