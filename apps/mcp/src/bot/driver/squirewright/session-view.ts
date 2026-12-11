@@ -208,8 +208,12 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     return await this.driver.captureDocumentCopyWrite(page, target);
   }
 
-  beginActionLineage(actionId: string, openerPageId: OpaquePageId): () => ActionTabLineageDelta {
-    const finishRaw = this.driver.beginActionLineage(actionId, openerPageId);
+  beginActionLineage(
+    actionId: string,
+    openerPageId: OpaquePageId,
+    options?: { awaitInputDispatch?: boolean },
+  ): () => ActionTabLineageDelta {
+    const finishRaw = this.driver.beginActionLineage(actionId, openerPageId, options);
     return () => {
       const raw = finishRaw();
       const belongsToSession = (entry: {

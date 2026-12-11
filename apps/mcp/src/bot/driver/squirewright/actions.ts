@@ -1104,6 +1104,7 @@ async function assertFocusedNodeMatches(
 export async function performClick(
   ctx: ActionContext,
   target: OpaqueDriverTarget & { method: ClickMethod },
+  options?: { onBeforeClickDispatch?: () => void },
 ): Promise<void> {
   const pinnedFrame =
     target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
@@ -1112,6 +1113,7 @@ export async function performClick(
   if (target.method === "js_click") {
     ctx.revalidate(pinnedFrame);
     await ctx.withDialogInterrupt(async () => {
+      options?.onBeforeClickDispatch?.();
       await callFunctionOnBackendNodeIsolated(
         ctx.client,
         resolved.cdpSessionId,
@@ -1144,6 +1146,9 @@ export async function performClick(
         ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
         timeoutMs: ctx.timeoutMs,
         ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+        ...(options?.onBeforeClickDispatch !== undefined
+          ? { onBeforePress: options.onBeforeClickDispatch }
+          : {}),
       },
     );
     ctx.setPointer(nextPtr);

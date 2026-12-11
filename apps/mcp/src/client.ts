@@ -90,7 +90,8 @@ export type ClientCaptureDestination =
     }
   | {
       readonly kind: "caller_sink";
-      readonly sinkId?: string;
+      /** Required stable sink identifier so distinct caller sinks never share a durable namespace. */
+      readonly sinkId: string;
       /**
        * Trusted in-process sink invoked directly for captured credentials.
        * Required when using `caller_sink` over a separate-process broker socket;
@@ -152,11 +153,15 @@ export interface PageScopeParams {
   readonly docGen?: number;
 }
 
+export type PreRevealFenceOption =
+  | boolean
+  | { readonly operationId?: string; readonly targetRef?: string };
+
 export interface ObserveParams extends PageScopeParams {
   readonly settlePage?: boolean;
   readonly mode?: ObserveMode;
   readonly restricted?: boolean;
-  readonly preRevealFence?: boolean;
+  readonly preRevealFence?: PreRevealFenceOption;
   readonly maxFieldBytes?: number;
   readonly maxTotalBytes?: number;
   readonly maxElements?: number;
@@ -164,7 +169,7 @@ export interface ObserveParams extends PageScopeParams {
 
 export interface ClickParams extends PageScopeParams {
   readonly method?: "click" | "js_click";
-  readonly preRevealFence?: boolean;
+  readonly preRevealFence?: PreRevealFenceOption;
 }
 
 export type ClientDriverTarget =
@@ -438,9 +443,15 @@ function toWireCaptureDestination(
       ...(dest.account !== undefined ? { account: dest.account } : {}),
     });
   }
+  if (typeof dest.sinkId !== "string" || dest.sinkId.trim().length === 0) {
+    throw new BrokerRefusal(
+      "invalid_arguments",
+      "caller_sink capture destination requires a non-empty stable sinkId",
+    );
+  }
   return Object.freeze({
     kind: "caller_sink" as const,
-    ...(dest.sinkId !== undefined ? { sinkId: dest.sinkId } : {}),
+    sinkId: dest.sinkId.trim(),
   });
 }
 
@@ -546,10 +557,44 @@ export async function openSession(
   const sessionId = opened.sessionId;
   const frozenCaps = Object.freeze({ ...caps });
   const initialObservation = opened.observation;
+  const destinationIdentity =
+    wireDestination.kind === "vault"
+      ? `vault:${wireDestination.provider}:${wireDestination.account ?? ""}`
+      : `caller_sink:${wireDestination.sinkId}`;
+
+  const computeCaptureIntentFingerprint = (p: Record<string, unknown>): string | null => {
+    const targetObj =
+      p.target !== null && typeof p.target === "object"
+        ? (p.target as Record<string, unknown>)
+        : null;
+    const targetRef =
+      typeof p.elementRef === "string"
+        ? p.elementRef
+        : targetObj?.kind === "ref" && typeof targetObj.ref === "string"
+          ? targetObj.ref
+          : null;
+    if (targetRef === null) return null;
+    return JSON.stringify({
+      destination: destinationIdentity,
+      origin: typeof p.expectedOrigin === "string" ? p.expectedOrigin : "",
+      kind: typeof p.kind === "string" ? p.kind : "api_key",
+      name: typeof p.name === "string" ? p.name : "",
+      fieldName: typeof p.fieldName === "string" ? p.fieldName : "api_key",
+      strategy: typeof p.strategy === "string" ? p.strategy : "element",
+      targetRef,
+      frameId: typeof p.frameId === "string" ? p.frameId : "",
+      framePath: typeof p.framePath === "string" ? p.framePath : "",
+      recipientFrameOrigin:
+        typeof p.recipientFrameOrigin === "string" ? p.recipientFrameOrigin : "",
+    });
+  };
+
   const localCommittedOps = new Map<
     string,
-    { entryId: string; fieldNames: readonly string[]; origin: string }
+    { entryId: string; fieldNames: readonly string[]; origin: string; intentFingerprint: string }
   >();
+  // Tracks the exact full capture intent for wire operations initiated by this session.
+  const wireOperationIntents = new Map<string, string>();
   // Tracks wire-mode `caller_sink` broker confirmations that failed or were
   // dropped so retries/reconciliation flush confirmation to the broker before
   // reporting success (and disarm the broker fence once confirmed).
@@ -560,6 +605,7 @@ export async function openSession(
       readonly stored: boolean;
       readonly entryId?: string;
       readonly outcome: "committed" | "ambiguous" | "failed";
+      readonly paramsFingerprint?: string;
     }
   >();
   const wireConfirmTokens = new Map<string, string>();
@@ -571,8 +617,9 @@ export async function openSession(
       readonly stored: boolean;
       readonly entryId?: string;
       readonly outcome: "committed" | "ambiguous" | "failed";
+      readonly paramsFingerprint?: string;
     },
-  ): Promise<boolean> => {
+  ): Promise<{ confirmed: boolean; mismatchError?: { code: string; message: string } }> => {
     const delays = [0, 25, 75];
     for (let attempt = 0; attempt < delays.length; attempt += 1) {
       if (delays[attempt]! > 0) {
@@ -589,13 +636,19 @@ export async function openSession(
               stored: payload.stored,
               ...(payload.entryId !== undefined ? { entryId: payload.entryId } : {}),
               outcome: payload.outcome,
+              ...(payload.paramsFingerprint !== undefined
+                ? { paramsFingerprint: payload.paramsFingerprint }
+                : {}),
             },
           },
           randomUUID(),
         );
         if (ack.ok) {
           pendingBrokerConfirmations.delete(operationId);
-          return true;
+          return { confirmed: true };
+        }
+        if (ack.error?.code === "operation_parameter_mismatch") {
+          return { confirmed: false, mismatchError: ack.error };
         }
       } catch {
         // Retry on transient transport drop; fall through to pending tracking if exhausted.
@@ -606,8 +659,11 @@ export async function openSession(
       stored: payload.stored,
       ...(payload.entryId !== undefined ? { entryId: payload.entryId } : {}),
       outcome: payload.outcome,
+      ...(payload.paramsFingerprint !== undefined
+        ? { paramsFingerprint: payload.paramsFingerprint }
+        : {}),
     });
-    return false;
+    return { confirmed: false };
   };
   let closed = false;
 
@@ -659,26 +715,76 @@ export async function openSession(
             "account",
           ].includes(k),
         );
+      const currentIntentFingerprint =
+        method === "vault.captureFromPage" ? computeCaptureIntentFingerprint(params) : null;
+
       if (
         method === "vault.captureFromPage" &&
         !hasForbiddenCaptureArg &&
         localCallerSink !== undefined &&
+        currentIntentFingerprint !== null &&
         typeof params.operationId === "string" &&
         params.operationId.length > 0
       ) {
         const opId = params.operationId;
+        const priorIntent = wireOperationIntents.get(opId);
+
+        // If this operationId was already initiated in this session with a DIFFERENT full
+        // capture intent (target, strategy, name, origin, kind, fieldName, or destination),
+        // NEVER reconcile by operationId alone — reject immediately!
+        if (priorIntent !== undefined && priorIntent !== currentIntentFingerprint) {
+          const now = Date.now();
+          const msg = `Capture operation "${opId}" parameters do not match original capture intent`;
+          return {
+            rpcVersion: 1,
+            ok: false,
+            error: { code: "operation_parameter_mismatch", message: msg },
+            receipt: {
+              version: 1,
+              callId: requestId,
+              method,
+              status: "refused",
+              code: "operation_parameter_mismatch",
+              message: msg,
+              principal: { agentId: "sdk-client", clientId: sessionId },
+              startedAt: now,
+              finishedAt: now,
+            },
+          };
+        }
+
         const flushPendingConfirmOrReturnUnknown = async (
           entryId: string,
         ): Promise<ClientRpcReply<TResult> | null> => {
           const pendingConfirm = pendingBrokerConfirmations.get(opId);
           const token = pendingConfirm?.confirmToken ?? wireConfirmTokens.get(opId);
           if (pendingConfirm !== undefined || token !== undefined) {
-            const confirmed = await confirmWireCaptureWithRetry(opId, token!, {
+            const ack = await confirmWireCaptureWithRetry(opId, token!, {
               stored: true,
               entryId,
               outcome: "committed",
+              paramsFingerprint: currentIntentFingerprint,
             });
-            if (!confirmed) {
+            if (ack.mismatchError !== undefined) {
+              const now = Date.now();
+              return {
+                rpcVersion: 1,
+                ok: false,
+                error: ack.mismatchError,
+                receipt: {
+                  version: 1,
+                  callId: requestId,
+                  method,
+                  status: "refused",
+                  code: ack.mismatchError.code,
+                  message: ack.mismatchError.message,
+                  principal: { agentId: "sdk-client", clientId: sessionId },
+                  startedAt: now,
+                  finishedAt: now,
+                },
+              };
+            }
+            if (!ack.confirmed) {
               const now = Date.now();
               const msg = `Capture sink committed operation ${opId}, but broker confirmation failed; retry with the same operationId to reconcile`;
               return {
@@ -705,7 +811,7 @@ export async function openSession(
         };
 
         const cached = localCommittedOps.get(opId);
-        if (cached !== undefined) {
+        if (cached !== undefined && cached.intentFingerprint === currentIntentFingerprint) {
           const confirmErr = await flushPendingConfirmOrReturnUnknown(cached.entryId);
           if (confirmErr !== null) return confirmErr;
           const now = Date.now();
@@ -735,7 +841,14 @@ export async function openSession(
             },
           };
         }
-        if (localCallerSink.reconcile !== undefined) {
+        // Only invoke local `sink.reconcile(opId)` BEFORE broker RPC when this session
+        // previously initiated `opId` with the exact same validated capture intent!
+        // Otherwise let the broker validate the durable fingerprint and destination first.
+        if (
+          priorIntent !== undefined &&
+          priorIntent === currentIntentFingerprint &&
+          localCallerSink.reconcile !== undefined
+        ) {
           const reconciled = await localCallerSink.reconcile(opId);
           if (
             reconciled !== null &&
@@ -748,6 +861,7 @@ export async function openSession(
               entryId: reconciled.entryId,
               fieldNames: [fieldName],
               origin,
+              intentFingerprint: currentIntentFingerprint,
             });
             const confirmErr = await flushPendingConfirmOrReturnUnknown(reconciled.entryId);
             if (confirmErr !== null) return confirmErr;
@@ -786,6 +900,9 @@ export async function openSession(
 
       if (callerSinkDelivery !== undefined) {
         wireConfirmTokens.set(callerSinkDelivery.operationId, callerSinkDelivery.confirmToken);
+        if (currentIntentFingerprint !== null) {
+          wireOperationIntents.set(callerSinkDelivery.operationId, currentIntentFingerprint);
+        }
         if (localCallerSink === undefined) {
           await confirmWireCaptureWithRetry(
             callerSinkDelivery.operationId,
@@ -821,13 +938,21 @@ export async function openSession(
             entryId: stored.entryId,
             fieldNames,
             origin: callerSinkDelivery.origin,
+            intentFingerprint: currentIntentFingerprint ?? "",
           });
-          const confirmed = await confirmWireCaptureWithRetry(
+          const ack = await confirmWireCaptureWithRetry(
             callerSinkDelivery.operationId,
             callerSinkDelivery.confirmToken,
-            { stored: true, entryId: stored.entryId, outcome: "committed" },
+            {
+              stored: true,
+              entryId: stored.entryId,
+              outcome: "committed",
+              ...(currentIntentFingerprint !== null
+                ? { paramsFingerprint: currentIntentFingerprint }
+                : {}),
+            },
           );
-          if (!confirmed) {
+          if (!ack.confirmed) {
             const msg = `Capture sink committed operation ${callerSinkDelivery.operationId}, but broker confirmation failed; retry with the same operationId to reconcile`;
             return {
               rpcVersion: 1,

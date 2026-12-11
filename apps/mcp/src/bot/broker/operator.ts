@@ -869,6 +869,15 @@ export class OperatorBroker implements BrokerTransportPort {
       | { readonly kind: "caller_sink"; readonly sinkId?: string | undefined }
       | undefined,
   ): { destination: SessionCaptureDestination; explicit: boolean; sink?: CallerCaptureSink } {
+    if (
+      requested?.kind === "caller_sink" &&
+      (typeof requested.sinkId !== "string" || requested.sinkId.trim().length === 0)
+    ) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "caller_sink capture destination requires a non-empty stable sinkId",
+      );
+    }
     const destination: SessionCaptureDestination = requested
       ? requested.kind === "vault"
         ? {
@@ -878,14 +887,12 @@ export class OperatorBroker implements BrokerTransportPort {
           }
         : {
             kind: "caller_sink",
-            ...(requested.sinkId !== undefined ? { sinkId: requested.sinkId } : {}),
+            sinkId: requested.sinkId!.trim(),
           }
       : { kind: "vault", provider: this.config.defaultVaultProvider ?? "squire" };
     const sink =
       destination.kind === "caller_sink"
-        ? (destination.sinkId !== undefined
-            ? this.config.callerCaptureSinks?.[destination.sinkId]
-            : undefined) ?? this.config.callerCaptureSink
+        ? (this.config.callerCaptureSinks?.[destination.sinkId] ?? this.config.callerCaptureSink)
         : undefined;
     return {
       destination,

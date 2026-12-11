@@ -1,6 +1,7 @@
 // Milestone 6a: Real-Chrome Squirewright default, AX truncation, mid-flow
 // CAPTCHA escalation, and full adversarial signup cutover fixture.
 
+import { constants, publicEncrypt } from "node:crypto";
 import { mkdtempSync, rmSync } from "node:fs";
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
@@ -15,6 +16,7 @@ import { InProcessOperatorPrincipal } from "../../broker/mcp-principal.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { listenBroker } from "../../broker/transport.js";
 import { resolveSquirewrightChromeBinary } from "../../driver/index.js";
+import { generateTotpCode } from "../../vault/providers/squire.js";
 import type { SessionGuard } from "../../../session-guard.js";
 
 const CHROME_BINARY = resolveSquirewrightChromeBinary();
@@ -167,6 +169,16 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(largeObs.receipt.outputTruncated).toBe(true);
       expect(largeObs.result!.elements.length).toBeLessThan(120);
       expect(Buffer.byteLength(JSON.stringify(largeObs.result), "utf8")).toBeLessThanOrEqual(2048);
+
+      // Unsupported budgets below the minimum MUST be rejected explicitly (never silently raised)!
+      const tooSmallObs = await session.observe({ mode: "ax", maxTotalBytes: 256 });
+      expect(tooSmallObs.ok).toBe(false);
+      expect(tooSmallObs.error?.code).toBe("invalid_arguments");
+      const minBudgetObs = await session.observe({ mode: "ax", maxTotalBytes: 1024 });
+      expect(minBudgetObs.ok).toBe(true);
+      expect(minBudgetObs.result?.truncated).toBe(true);
+      expect(minBudgetObs.receipt.outputTruncated).toBe(true);
+      expect(Buffer.byteLength(JSON.stringify(minBudgetObs.result), "utf8")).toBeLessThanOrEqual(1024);
     });
 
     it("escalates mid-flow CAPTCHA challenge wall after click to needs_owner_action + session-bound page.share() + handback + fresh observe", async () => {
@@ -606,7 +618,7 @@ describe.runIf(CHROME_BINARY !== null)(
 
       const revealClick = await session.click(
         { kind: "ref", ref: revealBtn.ref! },
-        { ...mainPageScope, preRevealFence: true },
+        { ...mainPageScope, preRevealFence: { operationId: "op-cutover-1" } },
       );
       capturedTranscript.push(revealClick);
       expect(revealClick.ok).toBe(true);
@@ -633,8 +645,12 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(restrictedObs.result?.restricted).toBe(true);
       expect(restrictedObs.result?.notices).toEqual([]);
       expect(restrictedObs.result?.headings).toEqual([]);
-      // Restricted AX strips all page-authored free text/labels so unknown secret formats cannot leak!
+      // Restricted AX returns ONLY broker-generated refs and closed-set enumerated metadata —
+      // ZERO page-authored strings (id, name, testId, visibleText, ariaLabel, labelText, value)!
       for (const el of restrictedObs.result!.elements) {
+        expect(el.id).toBeNull();
+        expect(el.name).toBeNull();
+        expect(el.testId).toBeNull();
         expect(el.value).toBeNull();
         expect(el.visibleText).toBeNull();
         expect(el.ariaLabel).toBeNull();
@@ -649,8 +665,12 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(blockedEval.ok).toBe(false);
       expect(blockedEval.error?.code).toBe("restricted_mode_active");
 
-      const keyCodeEl = restrictedObs.result!.elements.find((e) => e.id === "api-key-code");
-      const copyTrapEl = restrictedObs.result!.elements.find((e) => e.id === "copy-trap-btn");
+      // Locate secret <code> element and copy-trap <button> strictly via enumerated tags + broker node identities!
+      const preRevealNodeIds = new Set(obs4Pre.result!.elements.map((e) => e.observationIdentity));
+      const keyCodeEl = restrictedObs.result!.elements.find((e) => e.tag === "code");
+      const copyTrapEl = restrictedObs.result!.elements.find(
+        (e) => e.tag === "button" && !preRevealNodeIds.has(e.observationIdentity),
+      );
       expect(keyCodeEl?.ref).toBeTruthy();
       expect(copyTrapEl?.ref).toBeTruthy();
 
@@ -717,8 +737,12 @@ describe.runIf(CHROME_BINARY !== null)(
         destination: "caller_sink",
       });
 
-      // Finish signup for intended account!
-      const finishBtn = restrictedObs.result!.elements.find((e) => e.id === "finish-signup-btn")!;
+      // Fence is now disarmed after authorized capture commit: fresh unrestricted observe finds finish button!
+      const postCaptureObs = await session.observe({ ...mainPageScope, mode: "ax" });
+      capturedTranscript.push(postCaptureObs);
+      expect(postCaptureObs.ok).toBe(true);
+      expect(postCaptureObs.result?.restricted).not.toBe(true);
+      const finishBtn = postCaptureObs.result!.elements.find((e) => e.id === "finish-signup-btn")!;
       const finishRes = await session.click({ kind: "ref", ref: finishBtn.ref! }, mainPageScope);
       capturedTranscript.push(finishRes);
       expect(finishRes.ok).toBe(true);
@@ -961,17 +985,43 @@ describe.runIf(CHROME_BINARY !== null)(
           res.end(`<!doctype html><html><body><h1>BG Ad</h1></body></html>`);
           return;
         }
+        if (parsed.pathname === "/unrelated-named") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body>
+            <h1>Unrelated Named Popup</h1>
+            <script>
+              window.addEventListener("message", (ev) => {
+                if (ev.data === "nav_now") location.href = "/unrelated-named-next";
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        if (parsed.pathname === "/unrelated-named-next") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+          res.end(`<!doctype html><html><body><h1>Unrelated Named Next</h1></body></html>`);
+          return;
+        }
         res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
         res.end(`<!doctype html><html><body>
           <input id="r0" maxlength="1" value="9" style="width:32px" />
           <input id="r1" maxlength="1" value="8" style="width:32px" />
           <input id="r2" maxlength="1" style="width:32px" />
           <input id="r3" maxlength="1" style="width:32px" />
+          <input id="t0" maxlength="1" style="width:24px" />
+          <input id="t1" maxlength="1" style="width:24px" />
+          <input id="t2" maxlength="1" style="width:24px" />
+          <input id="t3" maxlength="1" style="width:24px" />
+          <input id="t4" maxlength="1" style="width:24px" />
+          <input id="t5" maxlength="1" style="width:24px" />
           <button id="open-delayed-oauth" type="button">Open Delayed OAuth</button>
+          <button id="open-unrelated-named" type="button">Open Unrelated Named</button>
+          <button id="noop-click" type="button">No-op Click</button>
           <script>
             window.__otpMode = "cancel_beforeinput";
             window.__inputEventCount = 0;
             window.__sawPartialEmptyOnInput = false;
+            window.__unrelatedWin = null;
             for (const i of [0, 1, 2, 3]) {
               const el = document.getElementById("r" + i);
               el.addEventListener("beforeinput", (e) => {
@@ -992,6 +1042,13 @@ describe.runIf(CHROME_BINARY !== null)(
             }
             document.getElementById("open-delayed-oauth").addEventListener("click", () => {
               window.open("/delayed-oauth", "delayed_oauth_win", "width=320,height=320");
+            });
+            document.getElementById("open-unrelated-named").addEventListener("click", () => {
+              window.__unrelatedWin = window.open("/unrelated-named", "unrelated_named_win", "width=240,height=240");
+            });
+            document.getElementById("noop-click").addEventListener("click", () => {
+              // Trigger navigation inside an already-open unrelated named window WITHOUT window.open!
+              try { window.__unrelatedWin?.postMessage("nav_now", "*"); } catch {}
             });
             window.__spawnSameOpenerBgPopup = () => {
               setTimeout(() => window.open("/bg-ad", "bg_ad_win", "width=200,height=200"), 0);
@@ -1125,17 +1182,107 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(retainedClosed.some((p) => p.triggeringActionId === clickActionId)).toBe(true);
       expect(JSON.stringify(pagesAfterDelay)).not.toContain("DELAYED_SECRET_999");
 
-      // Case E: Default OperatorBroker (NO injected replVaultProviderFactory!) returns typed
-      // otp_unavailable instead of vault_otp_not_supported!
+      // Unrelated named window navigating during a click WITHOUT a matching Page.windowOpen
+      // event MUST remain unattributed (NOT credited to the click as reusedNamedWindow)!
+      const openUnrelatedRef = obs.result!.elements.find((e) => e.id === "open-unrelated-named")!.ref!;
+      const noopClickRef = obs.result!.elements.find((e) => e.id === "noop-click")!.ref!;
+      const openUnrelatedRes = await session.click({ kind: "ref", ref: openUnrelatedRef }, scope);
+      expect(openUnrelatedRes.ok).toBe(true);
+      await new Promise((r) => setTimeout(r, 80));
+      const noopClickRes = await session.click({ kind: "ref", ref: noopClickRef }, scope);
+      expect(noopClickRes.ok).toBe(true);
+      expect(
+        (noopClickRes.receipt.openedPages ?? []).some((p) =>
+          p.url.includes("/unrelated-named-next"),
+        ),
+      ).toBe(false);
+
+      // Case E: Default OperatorBroker (NO injected replVaultProviderFactory!) through public SDK:
+      // 1) returns typed otp_unavailable when no TOTP credential exists,
+      // 2) resolves & fills a live RFC 6238 TOTP from the default shipped Squire provider via API,
+      // 3) rejects explicit sourceId for a mismatched origin with origin_mismatch!
+      const TOTP_SEED = "JBSWY3DPEHPK3PXP";
+      let exposeTotpCred = false;
+      const mockApiServer = await startServer((req, res) => {
+        if (req.url === "/v1/vault/credentials" && req.method === "GET") {
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              credentials: exposeTotpCred
+                ? [
+                    {
+                      id: "cred_totp_local",
+                      reference: "vault://acct_def_otp/totp/1",
+                      service: "local-service",
+                      type: "login",
+                      login_hosts: ["127.0.0.1"],
+                      signin_url: server.origin,
+                      field_names: ["totp_secret"],
+                    },
+                    {
+                      id: "cred_totp_other",
+                      reference: "vault://acct_def_otp/totp/other",
+                      service: "other-bank",
+                      type: "login",
+                      login_hosts: ["bank.other.example"],
+                      signin_url: "https://bank.other.example/login",
+                      field_names: ["totp_secret"],
+                    },
+                  ]
+                : [],
+            }),
+          );
+          return;
+        }
+        if (req.url === "/v1/vault/browser-fill" && req.method === "POST") {
+          const chunks: Buffer[] = [];
+          req.on("data", (c: Buffer) => chunks.push(c));
+          req.on("end", () => {
+            const body = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+              encrypted_response_public_key: string;
+            };
+            const encrypted = publicEncrypt(
+              {
+                key: body.encrypted_response_public_key,
+                padding: constants.RSA_PKCS1_OAEP_PADDING,
+                oaepHash: "sha256",
+              },
+              Buffer.from(TOTP_SEED, "utf8"),
+            ).toString("base64");
+            res.writeHead(200, { "content-type": "application/json" });
+            res.end(
+              JSON.stringify({
+                reference: "vault://acct_def_otp/totp/1",
+                encrypted_fields: { totp_secret: encrypted },
+              }),
+            );
+          });
+          return;
+        }
+        res.writeHead(404).end();
+      });
+      cleanups.push(() => mockApiServer.close());
+
       const defaultBroker = new OperatorBroker({
         registryBaseUrl: "https://registry.trustysquire.test",
         squirewrightHeadless: true,
       });
       cleanups.push(() => defaultBroker.shutdown());
+      const defaultGuard: SessionGuard = {
+        bind: async () => ({
+          account_id: "acct_def_otp",
+          agent_session_token: "tok_default_otp",
+          api_base_url: mockApiServer.origin,
+          registry_base_url: "https://registry.trustysquire.test",
+          agent_identity: "grunt-default-otp",
+          paired_at: new Date().toISOString(),
+          saved_at: new Date().toISOString(),
+        }),
+      } as unknown as SessionGuard;
       const defaultTransport = new InProcessOperatorPrincipal(
         { clientId: "client_default_otp", agentId: "agent-default-otp" },
         defaultBroker,
-        makeFakeGuard("acct_def_otp"),
+        defaultGuard,
       );
       cleanups.push(() => defaultTransport.disconnect());
       const defaultSession = await openSession({
@@ -1146,20 +1293,63 @@ describe.runIf(CHROME_BINARY !== null)(
       cleanups.push(() => defaultSession.close());
       const defObs = await defaultSession.observe({ mode: "ax" });
       const defPage = (await defaultSession.currentPage()).result!;
-      const defTarget = defObs.result!.elements.find((e) => e.id === "r0")!.ref!;
-      const defOtpRes = await defaultSession.vaultOtp({
+      const defScope = {
         contextId: defPage.contextId as string,
         pageId: defPage.pageId as string,
         docGen: defPage.docGen as number,
+      };
+      const defTargets = [0, 1, 2, 3, 4, 5].map((i) => ({
+        kind: "ref" as const,
+        ref: defObs.result!.elements.find((e) => e.id === `t${i}`)!.ref!,
+      }));
+
+      // 1) Unavailable when no TOTP credential exists:
+      const defUnavail = await defaultSession.vaultOtp({
+        ...defScope,
         topOrigin: server.origin,
-        target: { kind: "ref", ref: defTarget },
+        targets: defTargets,
       });
-      expect(defOtpRes.ok).toBe(true);
-      expect(defOtpRes.result).toMatchObject({
+      expect(defUnavail.ok).toBe(true);
+      expect(defUnavail.result).toMatchObject({
         injected: false,
         status: "unavailable",
         code: "otp_unavailable",
       });
+
+      // 2) Successful default-provider TOTP resolution & verified 6-box fill in real Chrome!
+      exposeTotpCred = true;
+      const expectedTotp = generateTotpCode(TOTP_SEED)!;
+      const defSuccess = await defaultSession.vaultOtp({
+        ...defScope,
+        topOrigin: server.origin,
+        targets: defTargets,
+      });
+      expect(defSuccess.ok, JSON.stringify(defSuccess.error)).toBe(true);
+      expect(defSuccess.result).toMatchObject({ injected: true, status: "injected", targetsFilled: 6 });
+      // Verify exact 6-digit TOTP match in-page AND confirm raw secret readback is scrubbed!
+      const totpMatched = await defaultSession.rpc<boolean>("page.evaluate", {
+        ...defScope,
+        expression: `[0,1,2,3,4,5].map((i) => document.getElementById("t" + i).value).join("") === ${JSON.stringify(expectedTotp)}`,
+      });
+      expect(totpMatched.ok).toBe(true);
+      expect(totpMatched.result).toBe(true);
+      const rawTotpReadback = await defaultSession.rpc<string>("page.evaluate", {
+        ...defScope,
+        expression: `[0,1,2,3,4,5].map((i) => document.getElementById("t" + i).value).join("")`,
+      });
+      expect(rawTotpReadback.ok).toBe(true);
+      expect(rawTotpReadback.result).not.toContain(expectedTotp);
+      expect(JSON.stringify(defSuccess)).not.toContain(expectedTotp);
+
+      // 3) Explicit sourceId belonging to a different origin MUST be rejected (origin_mismatch)!
+      const wrongOriginSource = await defaultSession.vaultOtp({
+        ...defScope,
+        topOrigin: server.origin,
+        sourceId: "cred_totp_other",
+        targets: defTargets,
+      });
+      expect(wrongOriginSource.ok).toBe(false);
+      expect(wrongOriginSource.error?.code).toBe("origin_mismatch");
 
       // Arm one-shot preRevealFence -> verify screenshot & evaluate blocked -> navigate away -> fence disarms!
       await session.observe({ ...scope, mode: "ax", preRevealFence: true });

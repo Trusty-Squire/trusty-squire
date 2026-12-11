@@ -88,7 +88,8 @@ export type SessionCaptureDestination =
     }
   | {
       readonly kind: "caller_sink";
-      readonly sinkId?: string;
+      /** Required stable sink identifier so distinct caller sinks never share a durable namespace. */
+      readonly sinkId: string;
     };
 
 /** Tab lineage descriptor emitted on action receipts with callback query/fragment scrubbed. */

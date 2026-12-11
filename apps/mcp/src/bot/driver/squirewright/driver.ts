@@ -264,6 +264,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     readonly opened: Map<OpaquePageId, ActionTabLineageEntry>;
     readonly closed: Map<OpaquePageId, ActionTabLineageEntry>;
     readonly docGenBefore: Map<OpaquePageId, DocumentGeneration>;
+    acceptWindowOpen: boolean;
   }>();
   private readonly pendingWindowOpensByOpener = new Map<
     OpaquePageId,
@@ -820,7 +821,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
         let actionId: string | null = null;
         if (userGesture) {
           for (const scope of this.activeLineageScopes) {
-            if (scope.openerPageId === openerPage.pageId) {
+            if (scope.openerPageId === openerPage.pageId && scope.acceptWindowOpen) {
               actionId = scope.actionId;
               break;
             }
@@ -1313,7 +1314,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       }
       if (matchIdx < 0) {
         const hasActiveScope = [...this.activeLineageScopes].some(
-          (s) => s.openerPageId === openerPageId,
+          (s) => s.openerPageId === openerPageId && s.acceptWindowOpen,
         );
         if (hasActiveScope) {
           matchIdx = queue.findIndex((entry) => entry.userGesture && entry.actionId !== null);
@@ -1333,12 +1334,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
         windowName = consumed.windowName.length > 0 ? consumed.windowName : null;
         triggeringActionId = consumed.userGesture ? consumed.actionId : null;
       } else {
-        for (const scope of this.activeLineageScopes) {
-          if (scope.openerPageId === openerPageId) {
-            triggeringActionId = scope.actionId;
-            break;
-          }
-        }
+        // Leave targets with no correlated browser `Page.windowOpen` event unattributed
+        // rather than guessing by openerPageId.
+        triggeringActionId = null;
       }
     }
 
@@ -1632,8 +1630,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
         );
         continue;
       }
-      // Reused named window: only credit an already-open NAMED popup (explicit
-      // non-_blank windowName from Page.windowOpen) whose opener is the clicked page.
+      // Reused named window: ONLY credit an existing named popup's navigation if a
+      // matching `Page.windowOpen` event with `userGesture === true` targeted THAT
+      // exact `windowName` during this active action. Never guess from opener + timing.
       if (
         page.pageId !== scope.openerPageId &&
         scope.docGenBefore.has(page.pageId) &&
@@ -1642,15 +1641,33 @@ export class SquirewrightDriver implements ReplDriverBackend {
         page.windowName.length > 0 &&
         page.windowName !== "_blank"
       ) {
-        matchedScope = true;
-        page.triggeringActionId = scope.actionId;
-        scope.opened.set(
-          page.pageId,
-          this.toLineageEntry(page, {
-            reusedNamedWindow: true,
-            triggeringActionId: scope.actionId,
-          }),
+        const now = Date.now();
+        const queue = (this.pendingWindowOpensByOpener.get(scope.openerPageId) ?? []).filter(
+          (entry) => now - entry.ts < 5_000,
         );
+        const reuseIdx = queue.findIndex(
+          (entry) =>
+            entry.userGesture &&
+            entry.actionId === scope.actionId &&
+            entry.windowName === page.windowName,
+        );
+        if (reuseIdx >= 0) {
+          queue.splice(reuseIdx, 1);
+          if (queue.length > 0) {
+            this.pendingWindowOpensByOpener.set(scope.openerPageId, queue);
+          } else {
+            this.pendingWindowOpensByOpener.delete(scope.openerPageId);
+          }
+          matchedScope = true;
+          page.triggeringActionId = scope.actionId;
+          scope.opened.set(
+            page.pageId,
+            this.toLineageEntry(page, {
+              reusedNamedWindow: true,
+              triggeringActionId: scope.actionId,
+            }),
+          );
+        }
       }
     }
     if (!matchedScope && page.openerPageId !== null) {
@@ -1728,7 +1745,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return { openedPages, closedPages };
   }
 
-  beginActionLineage(actionId: string, openerPageId: OpaquePageId): () => ActionTabLineageDelta {
+  beginActionLineage(
+    actionId: string,
+    openerPageId: OpaquePageId,
+    options?: { awaitInputDispatch?: boolean },
+  ): () => ActionTabLineageDelta {
     const docGenBefore = new Map<OpaquePageId, DocumentGeneration>();
     for (const p of this.pages.values()) {
       if (!p.closed) docGenBefore.set(p.pageId, p.docGen);
@@ -1739,6 +1760,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       opened: new Map<OpaquePageId, ActionTabLineageEntry>(),
       closed: new Map<OpaquePageId, ActionTabLineageEntry>(),
       docGenBefore,
+      acceptWindowOpen: options?.awaitInputDispatch !== true,
     };
     this.activeLineageScopes.add(scope);
     let finished = false;
@@ -2381,9 +2403,23 @@ export class SquirewrightDriver implements ReplDriverBackend {
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
     this.assertNoPendingDialog(page);
-    await this.ensureTabActiveForInput(page);
-    const ctx = this.buildActionContext(page, handle);
-    await performClick(ctx, target);
+    // Pause Page.windowOpen attribution while resolving, hit-testing, and gliding
+    // the pointer so pre-click background popups (even those inheriting transient
+    // user activation from an earlier click) cannot be credited to this click.
+    const scopesForPage = [...this.activeLineageScopes].filter(
+      (s) => s.openerPageId === page.pageId,
+    );
+    for (const s of scopesForPage) s.acceptWindowOpen = false;
+    const resumeScopes = (): void => {
+      for (const s of scopesForPage) s.acceptWindowOpen = true;
+    };
+    try {
+      await this.ensureTabActiveForInput(page);
+      const ctx = this.buildActionContext(page, handle);
+      await performClick(ctx, target, { onBeforeClickDispatch: resumeScopes });
+    } finally {
+      resumeScopes();
+    }
   }
 
   async type(

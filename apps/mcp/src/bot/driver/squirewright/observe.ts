@@ -19,6 +19,7 @@ import {
   type DOMBounds,
 } from "../../browser-use-serializer.js";
 import type { ObserveMode } from "../types.js";
+import { BrokerRefusal } from "../../broker/refusal.js";
 import type { RawCdpClient } from "./cdp-client.js";
 
 const FULL_OBSERVE_STYLES = [
@@ -88,6 +89,8 @@ const DEFAULT_MAX_LISTENER_MATCHES = 500;
 export const DEFAULT_AX_MAX_FIELD_BYTES = 256;
 export const DEFAULT_AX_MAX_TOTAL_BYTES = 64 * 1024;
 export const DEFAULT_AX_MAX_ELEMENTS = 200;
+export const MIN_AX_FIELD_BYTES = 16;
+export const MIN_AX_TOTAL_BYTES = 1024;
 const DEFAULT_AX_MAX_HEADINGS = 32;
 const DEFAULT_AX_MAX_NOTICES = 16;
 const DEFAULT_AX_MAX_SELECT_OPTIONS = 8;
@@ -95,45 +98,113 @@ const DEFAULT_AX_MAX_SELECT_OPTIONS = 8;
 const HEADING_TAGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
 const LIVE_NOTICE_ROLES = new Set(["alert", "status", "log"]);
 const CAPTURABLE_SECRET_TAGS = new Set(["code", "pre", "output"]);
-const SENSITIVE_RESTRICTED_ATTRS = new Set([
-  "value",
-  "data-value",
-  "data-secret",
-  "data-key",
-  "data-token",
-  "data-api-key",
-  "data-clipboard-text",
-  "data-copy",
-  "data-copy-value",
-]);
-const SAFE_RESTRICTED_ROOT_ATTRS = new Set([
-  "id",
-  "role",
-  "type",
-  "name",
-  "aria-invalid",
-  "aria-required",
-  "aria-disabled",
-  "data-testid",
-  "data-test",
-  "data-cy",
-  "data-qa",
-  "disabled",
-  "required",
-  "readonly",
-  "autocomplete",
-]);
-const STRUCTURAL_IDENTIFIER_PATTERN = /^[a-zA-Z][a-zA-Z0-9_.:-]{0,63}$/;
-const HIGH_ENTROPY_TOKEN_PATTERN =
-  /(?:\b(?:sk|pk|rk|ak|pat|tok|key|sec|ghp|gho|ghu|ghs|xox[baprs]|AKIA|AIza)[A-Za-z0-9_\-]{8,}\b|[A-Za-z0-9_\-]{24,})/g;
 
-function allowlistRestrictedIdentifier(raw: string | null | undefined): string | null {
+// Closed-set enumerated metadata allowlists for restricted observe mode.
+// Restricted mode NEVER returns arbitrary page-authored strings (no id, name,
+// testId, labels, headings, placeholders, titles, hrefs, values, or text).
+const ENUMERATED_HTML_TAGS = new Set([
+  "a",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "option",
+  "summary",
+  "code",
+  "pre",
+  "output",
+  "form",
+  "div",
+  "span",
+  "label",
+  "iframe",
+  "body",
+  "html",
+  "main",
+  "section",
+  "article",
+  "nav",
+  "header",
+  "footer",
+  "dialog",
+  "#document",
+]);
+const ENUMERATED_INPUT_TYPES = new Set([
+  "text",
+  "password",
+  "email",
+  "number",
+  "tel",
+  "url",
+  "search",
+  "checkbox",
+  "radio",
+  "submit",
+  "button",
+  "reset",
+  "hidden",
+  "file",
+  "date",
+  "time",
+  "textarea",
+  "select",
+]);
+const ENUMERATED_ARIA_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "option",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "slider",
+  "spinbutton",
+  "treeitem",
+  "code",
+  "status",
+  "alert",
+  "region",
+  "dialog",
+  "form",
+  "main",
+  "navigation",
+  "document",
+  "rootwebarea",
+  "generic",
+]);
+const ENUMERATED_AUTOCOMPLETE_TOKENS = new Set([
+  "on",
+  "off",
+  "username",
+  "current-password",
+  "new-password",
+  "one-time-code",
+  "email",
+  "name",
+  "tel",
+  "organization",
+  "street-address",
+  "postal-code",
+  "country",
+  "cc-number",
+  "cc-exp",
+  "cc-csc",
+]);
+
+function allowlistEnumeratedToken(
+  raw: string | null | undefined,
+  allowed: ReadonlySet<string>,
+): string | null {
   if (raw === null || raw === undefined) return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || !STRUCTURAL_IDENTIFIER_PATTERN.test(trimmed)) return null;
-  HIGH_ENTROPY_TOKEN_PATTERN.lastIndex = 0;
-  if (HIGH_ENTROPY_TOKEN_PATTERN.test(trimmed)) return null;
-  return trimmed;
+  const lowered = raw.trim().toLowerCase();
+  return allowed.has(lowered) ? lowered : null;
 }
 
 const SAFE_RESTRICTED_AX_PROPS = new Set([
@@ -499,18 +570,36 @@ export async function observeSquirewrightPage(
       'restricted_observe_blocks_full: mode "full" is disallowed when restricted observe is active',
     );
   }
-  const maxFieldBytes = Math.max(
-    16,
-    Math.floor(input.maxFieldBytes ?? DEFAULT_AX_MAX_FIELD_BYTES),
-  );
-  const maxTotalBytes = Math.max(
-    512,
-    Math.floor(input.maxTotalBytes ?? DEFAULT_AX_MAX_TOTAL_BYTES),
-  );
-  const maxElements = Math.max(
-    1,
-    Math.floor(input.maxElements ?? DEFAULT_AX_MAX_ELEMENTS),
-  );
+  if (
+    input.maxFieldBytes !== undefined &&
+    (!Number.isInteger(input.maxFieldBytes) || input.maxFieldBytes < MIN_AX_FIELD_BYTES)
+  ) {
+    throw new BrokerRefusal(
+      "invalid_arguments",
+      `maxFieldBytes must be an integer >= ${MIN_AX_FIELD_BYTES} (received ${String(input.maxFieldBytes)})`,
+    );
+  }
+  if (
+    input.maxTotalBytes !== undefined &&
+    (!Number.isInteger(input.maxTotalBytes) || input.maxTotalBytes < MIN_AX_TOTAL_BYTES)
+  ) {
+    throw new BrokerRefusal(
+      "invalid_arguments",
+      `maxTotalBytes must be an integer >= ${MIN_AX_TOTAL_BYTES} (received ${String(input.maxTotalBytes)})`,
+    );
+  }
+  if (
+    input.maxElements !== undefined &&
+    (!Number.isInteger(input.maxElements) || input.maxElements < 1)
+  ) {
+    throw new BrokerRefusal(
+      "invalid_arguments",
+      `maxElements must be an integer >= 1 (received ${String(input.maxElements)})`,
+    );
+  }
+  const maxFieldBytes = input.maxFieldBytes ?? DEFAULT_AX_MAX_FIELD_BYTES;
+  const maxTotalBytes = input.maxTotalBytes ?? DEFAULT_AX_MAX_TOTAL_BYTES;
+  const maxElements = input.maxElements ?? DEFAULT_AX_MAX_ELEMENTS;
   const maxListenerMatches = input.maxListenerMatches ?? DEFAULT_MAX_LISTENER_MATCHES;
   const baseSendOpts = {
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
@@ -1095,18 +1184,9 @@ export async function observeSquirewrightPage(
         }
       }
 
-      // Sanitize BrowserUseNode attributes & text values in restricted mode using strict allowlist.
+      // In restricted mode, return ZERO page-authored attributes or string AX properties.
       const nodeAttributes: Record<string, string> = restricted
-        ? Object.fromEntries(
-            Object.entries(attrs)
-              .filter(
-                ([k]) =>
-                  !SENSITIVE_RESTRICTED_ATTRS.has(k.toLowerCase()) &&
-                  SAFE_RESTRICTED_ROOT_ATTRS.has(k.toLowerCase()),
-              )
-              .map(([k, v]) => [k, allowlistRestrictedIdentifier(v) ?? ""] as const)
-              .filter(([, v]) => v.length > 0),
-          )
+        ? {}
         : mode === "ax"
           ? Object.fromEntries(
               Object.entries(attrs).map(([k, v]) => [k, boundRequiredString(v)]),
@@ -1120,15 +1200,18 @@ export async function observeSquirewrightPage(
           : raw.nodeValue;
 
       const nodeAxProperties = (axNode?.properties ?? [])
-        .filter((p) => !restricted || SAFE_RESTRICTED_AX_PROPS.has(p.name))
+        .filter(
+          (p) =>
+            !restricted ||
+            (SAFE_RESTRICTED_AX_PROPS.has(p.name) &&
+              (typeof p.value?.value === "boolean" || typeof p.value?.value === "number")),
+        )
         .map((p) => ({
           name: p.name,
           value:
-            restricted && typeof p.value?.value === "string"
-              ? (allowlistRestrictedIdentifier(p.value.value) ?? "")
-              : mode === "ax" && typeof p.value?.value === "string"
-                ? boundRequiredString(p.value.value)
-                : (p.value?.value ?? null),
+            mode === "ax" && typeof p.value?.value === "string"
+              ? boundRequiredString(p.value.value)
+              : (p.value?.value ?? null),
         }));
 
       const node: BrowserUseNode = {
@@ -1252,60 +1335,55 @@ export async function observeSquirewrightPage(
         };
         const mintedRef = input.mintRef?.(binding);
 
-        const safeRestrictedId = allowlistRestrictedIdentifier(attrs.id ?? null);
-        const safeRestrictedName = allowlistRestrictedIdentifier(attrs.name ?? null);
-        const safeRestrictedTestId = allowlistRestrictedIdentifier(
-          attrs["data-testid"] ?? attrs["data-test"] ?? attrs["data-cy"] ?? attrs["data-qa"] ?? null,
-        );
-        const safeRestrictedSelector =
-          safeRestrictedId !== null
-            ? `#${safeRestrictedId}`
-            : safeRestrictedName !== null
-              ? `${tag}[name="${safeRestrictedName}"]`
-              : safeRestrictedTestId !== null
-                ? `${tag}[data-testid="${safeRestrictedTestId}"]`
-                : tag;
+        const safeRestrictedTag = allowlistEnumeratedToken(tag, ENUMERATED_HTML_TAGS) ?? "element";
 
         const element: InteractiveElement = {
           observationIdentity: boundRequiredString(id),
           ...(mintedRef !== undefined ? { ref: mintedRef } : {}),
           index: nextIndex,
-          tag: boundRequiredString(tag),
+          tag: boundRequiredString(restricted ? safeRestrictedTag : tag),
           type: boundField(
-            restricted ? allowlistRestrictedIdentifier(attrs.type ?? null) : (attrs.type ?? null),
+            restricted
+              ? allowlistEnumeratedToken(attrs.type ?? null, ENUMERATED_INPUT_TYPES)
+              : (attrs.type ?? null),
           ),
           inputType: boundField(
-            restricted ? allowlistRestrictedIdentifier(inputType) : inputType,
+            restricted
+              ? allowlistEnumeratedToken(inputType, ENUMERATED_INPUT_TYPES)
+              : inputType,
           ),
-          id: boundField(restricted ? safeRestrictedId : (attrs.id ?? null)),
-          name: boundField(restricted ? safeRestrictedName : (attrs.name ?? null)),
+          // Restricted mode NEVER returns page-authored ids, names, testIds, labels,
+          // placeholders, titles, hrefs, or text — only broker-generated refs and
+          // closed-set enumerated HTML/ARIA metadata.
+          id: restricted ? null : boundField(attrs.id ?? null),
+          name: restricted ? null : boundField(attrs.name ?? null),
           placeholder: restricted ? null : boundField(attrs.placeholder ?? null),
           ariaLabel: boundField(rawAriaLabel),
           role: boundField(
             restricted
-              ? allowlistRestrictedIdentifier(attrs.role ?? axRole)
+              ? allowlistEnumeratedToken(attrs.role ?? axRole, ENUMERATED_ARIA_ROLES)
               : (attrs.role ?? axRole),
           ),
           labelText: boundField(rawLabelText),
           visibleText: boundField(rawVisibleText),
-          selector: boundRequiredString(restricted ? safeRestrictedSelector : selector),
+          selector: boundRequiredString(restricted ? safeRestrictedTag : selector),
           visible: rendered,
           inViewport,
           inConsentWidget: false,
           href: restricted ? null : boundField(attrs.href ?? null),
           title: restricted ? null : boundField(attrs.title ?? null),
-          testId: boundField(
-            restricted
-              ? safeRestrictedTestId
-              : (attrs["data-testid"] ??
+          testId: restricted
+            ? null
+            : boundField(
+                attrs["data-testid"] ??
                   attrs["data-test"] ??
                   attrs["data-cy"] ??
                   attrs["data-qa"] ??
-                  null),
-          ),
+                  null,
+              ),
           autocomplete: boundField(
             restricted
-              ? allowlistRestrictedIdentifier(attrs.autocomplete ?? null)
+              ? allowlistEnumeratedToken(attrs.autocomplete ?? null, ENUMERATED_AUTOCOMPLETE_TOKENS)
               : (attrs.autocomplete ?? null),
           ),
           value: boundField(rawValue),
@@ -1491,6 +1569,13 @@ export async function observeSquirewrightPage(
         continue;
       }
       break;
+    }
+    const finalBytes = serializedBytes();
+    if (finalBytes > maxTotalBytes) {
+      throw new BrokerRefusal(
+        "observe_budget_exceeded",
+        `Serialized AX observation (${finalBytes} bytes) exceeds requested maxTotalBytes (${maxTotalBytes})`,
+      );
     }
   }
 

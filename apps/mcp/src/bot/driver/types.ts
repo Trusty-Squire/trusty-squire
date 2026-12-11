@@ -254,7 +254,11 @@ export interface ReplDriverBackend extends BrowserDriver {
     target: OpaqueDriverTarget,
   ): Promise<{ value: string } | null>;
   /** Begin action-correlated tab lineage tracking for a click or navigate RPC. */
-  beginActionLineage?(actionId: string, openerPageId: OpaquePageId): () => ActionTabLineageDelta;
+  beginActionLineage?(
+    actionId: string,
+    openerPageId: OpaquePageId,
+    options?: { awaitInputDispatch?: boolean },
+  ): () => ActionTabLineageDelta;
   /** Drain delayed popup open/navigation/close lineage events that occurred after an action receipt returned. */
   drainLineageEvents?(): {
     openedPages: ActionTabLineageEntry[];

@@ -259,6 +259,19 @@ export interface RpcDispatchResult {
   readonly callerSinkDelivery?: BrokerCallerSinkDelivery;
 }
 
+const preRevealFenceSpecSchema = z.union([
+  z.boolean(),
+  z
+    .object({
+      operationId: z.string().min(1).optional(),
+      targetRef: z.string().min(1).optional(),
+    })
+    .strict()
+    .refine((v) => v.operationId !== undefined || v.targetRef !== undefined, {
+      message: "preRevealFence object requires operationId or targetRef",
+    }),
+]);
+
 const pageScopedBase = {
   contextId: z.string().min(1).optional(),
   pageId: z.string().min(1).optional(),
@@ -271,8 +284,12 @@ const clickSchema = z
     ...pageScopedBase,
     target: opaqueDriverTargetSchema,
     method: z.enum(["click", "js_click"]).default("click"),
-    /** When true, arms the pre-reveal restricted observe fence BEFORE clicking (e.g. before revealing a newly created API key). */
-    preRevealFence: z.boolean().optional(),
+    /**
+     * Arms the pre-reveal restricted observe fence BEFORE clicking. Pass `{ operationId }`
+     * (and/or `{ targetRef }`) to authorize ONLY that specific capture to release the fence;
+     * bare `true` keeps the fence armed until the fenced document navigates away or closes.
+     */
+    preRevealFence: preRevealFenceSpecSchema.optional(),
   })
   .strict();
 const typeSchema = z
@@ -310,7 +327,7 @@ const observeSchema = z
     settlePage: z.boolean().optional(),
     mode: z.enum(["ax", "full"]).optional(),
     restricted: z.boolean().optional(),
-    preRevealFence: z.boolean().optional(),
+    preRevealFence: preRevealFenceSpecSchema.optional(),
     maxFieldBytes: z.number().int().positive().optional(),
     maxTotalBytes: z.number().int().positive().optional(),
     maxElements: z.number().int().positive().optional(),
@@ -504,6 +521,7 @@ const vaultCaptureConfirmSchema = z
     stored: z.boolean(),
     entryId: z.string().min(1).optional(),
     outcome: z.enum(["committed", "ambiguous", "failed"]).optional(),
+    paramsFingerprint: z.string().min(1).optional(),
   })
   .strict();
 
@@ -591,25 +609,104 @@ function assertNoCaptureDestinationOverride(
   }
 }
 
-const RESTRICTED_STRUCTURAL_ID_PATTERN = /^[a-zA-Z][a-zA-Z0-9_.:-]{0,63}$/;
-const RESTRICTED_HIGH_ENTROPY_PATTERN =
-  /(?:\b(?:sk|pk|rk|ak|pat|tok|key|sec|ghp|gho|ghu|ghs|xox[baprs]|AKIA|AIza)[A-Za-z0-9_-]{8,}\b|[A-Za-z0-9_-]{24,})/g;
-const SAFE_RESTRICTED_NODE_ATTRS = new Set([
-  "id",
-  "role",
-  "type",
+const MIN_AX_FIELD_BYTES_RPC = 16;
+const MIN_AX_TOTAL_BYTES_RPC = 1024;
+const DEFAULT_AX_MAX_TOTAL_BYTES_RPC = 64 * 1024;
+
+const RESTRICTED_ENUMERATED_TAGS = new Set([
+  "a",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "option",
+  "summary",
+  "code",
+  "pre",
+  "output",
+  "form",
+  "div",
+  "span",
+  "label",
+  "iframe",
+  "body",
+  "html",
+  "main",
+  "section",
+  "article",
+  "nav",
+  "header",
+  "footer",
+  "dialog",
+  "#document",
+]);
+const RESTRICTED_ENUMERATED_INPUT_TYPES = new Set([
+  "text",
+  "password",
+  "email",
+  "number",
+  "tel",
+  "url",
+  "search",
+  "checkbox",
+  "radio",
+  "submit",
+  "button",
+  "reset",
+  "hidden",
+  "file",
+  "date",
+  "time",
+  "textarea",
+  "select",
+]);
+const RESTRICTED_ENUMERATED_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "option",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "slider",
+  "spinbutton",
+  "treeitem",
+  "code",
+  "status",
+  "alert",
+  "region",
+  "dialog",
+  "form",
+  "main",
+  "navigation",
+  "document",
+  "rootwebarea",
+  "generic",
+]);
+const RESTRICTED_ENUMERATED_AUTOCOMPLETE = new Set([
+  "on",
+  "off",
+  "username",
+  "current-password",
+  "new-password",
+  "one-time-code",
+  "email",
   "name",
-  "aria-invalid",
-  "aria-required",
-  "aria-disabled",
-  "data-testid",
-  "data-test",
-  "data-cy",
-  "data-qa",
-  "disabled",
-  "required",
-  "readonly",
-  "autocomplete",
+  "tel",
+  "organization",
+  "street-address",
+  "postal-code",
+  "country",
+  "cc-number",
+  "cc-exp",
+  "cc-csc",
 ]);
 const SAFE_RESTRICTED_AX_PROPS = new Set([
   "disabled",
@@ -624,61 +721,42 @@ const SAFE_RESTRICTED_AX_PROPS = new Set([
   "level",
 ]);
 
-function allowlistRestrictedStructuralValue(raw: string | null | undefined): string | null {
+function allowlistRestrictedEnum(
+  raw: string | null | undefined,
+  allowed: ReadonlySet<string>,
+): string | null {
   if (raw === null || raw === undefined) return null;
-  const trimmed = raw.trim();
-  if (trimmed.length === 0 || !RESTRICTED_STRUCTURAL_ID_PATTERN.test(trimmed)) return null;
-  RESTRICTED_HIGH_ENTROPY_PATTERN.lastIndex = 0;
-  if (RESTRICTED_HIGH_ENTROPY_PATTERN.test(trimmed)) return null;
-  return trimmed;
+  const lowered = raw.trim().toLowerCase();
+  return allowed.has(lowered) ? lowered : null;
 }
 
 function stripRestrictedCapture(capture: PageCapture): PageCapture {
   const stripNode = (node: PageCapture["root"]): PageCapture["root"] => ({
     ...node,
     value: "",
-    attributes: Object.fromEntries(
-      Object.entries(node.attributes)
-        .filter(([k]) => SAFE_RESTRICTED_NODE_ATTRS.has(k.toLowerCase()))
-        .map(([k, v]) => [k, allowlistRestrictedStructuralValue(v) ?? ""] as const)
-        .filter(([, v]) => v.length > 0),
+    attributes: {},
+    axProperties: node.axProperties.filter(
+      (p) =>
+        SAFE_RESTRICTED_AX_PROPS.has(p.name) &&
+        (typeof p.value === "boolean" || typeof p.value === "number"),
     ),
-    axProperties: node.axProperties
-      .filter((p) => SAFE_RESTRICTED_AX_PROPS.has(p.name))
-      .map((p) => ({
-        name: p.name,
-        value:
-          typeof p.value === "string"
-            ? (allowlistRestrictedStructuralValue(p.value) ?? "")
-            : p.value,
-      })),
     children: node.children.map(stripNode),
     contentDocument: node.contentDocument !== null ? stripNode(node.contentDocument) : null,
   });
   const elements = capture.elements.map((el) => {
-    const safeId = allowlistRestrictedStructuralValue(el.id);
-    const safeName = allowlistRestrictedStructuralValue(el.name);
-    const safeTestId = allowlistRestrictedStructuralValue(el.testId);
-    const safeTag = allowlistRestrictedStructuralValue(el.tag) ?? "element";
-    const safeSelector =
-      safeId !== null
-        ? `#${safeId}`
-        : safeName !== null
-          ? `${safeTag}[name="${safeName}"]`
-          : safeTestId !== null
-            ? `${safeTag}[data-testid="${safeTestId}"]`
-            : safeTag;
+    const safeTag = allowlistRestrictedEnum(el.tag, RESTRICTED_ENUMERATED_TAGS) ?? "element";
     return {
       ...el,
       value: null,
-      id: safeId,
-      name: safeName,
-      testId: safeTestId,
-      autocomplete: allowlistRestrictedStructuralValue(el.autocomplete),
-      role: allowlistRestrictedStructuralValue(el.role),
-      type: allowlistRestrictedStructuralValue(el.type),
-      inputType: allowlistRestrictedStructuralValue(el.inputType),
-      selector: safeSelector,
+      id: null,
+      name: null,
+      testId: null,
+      tag: safeTag,
+      autocomplete: allowlistRestrictedEnum(el.autocomplete, RESTRICTED_ENUMERATED_AUTOCOMPLETE),
+      role: allowlistRestrictedEnum(el.role, RESTRICTED_ENUMERATED_ROLES),
+      type: allowlistRestrictedEnum(el.type, RESTRICTED_ENUMERATED_INPUT_TYPES),
+      inputType: allowlistRestrictedEnum(el.inputType, RESTRICTED_ENUMERATED_INPUT_TYPES),
+      selector: safeTag,
       ariaLabel: null,
       labelText: null,
       placeholder: null,
@@ -1095,16 +1173,30 @@ export class ReplBrokerBridge {
     readonly pageId: OpaquePageId;
     readonly docGen: DocumentGeneration;
   } | null = null;
+  private preRevealFenceAuth: {
+    readonly operationId?: string;
+    readonly targetRef?: string;
+  } | null = null;
   private get restrictedFenceActive(): boolean {
     return this.sessionRestrictedObserve || this.preRevealFenceActive;
   }
-  private armPreRevealFence(doc?: {
-    readonly pageId: OpaquePageId;
-    readonly docGen: DocumentGeneration;
-  }): number {
+  private armPreRevealFence(
+    spec: boolean | { readonly operationId?: string | undefined; readonly targetRef?: string | undefined },
+    doc?: {
+      readonly pageId: OpaquePageId;
+      readonly docGen: DocumentGeneration;
+    },
+  ): number {
     this.preRevealFenceEpoch += 1;
     this.preRevealFenceActive = true;
     this.preRevealFenceDoc = doc ?? null;
+    this.preRevealFenceAuth =
+      typeof spec === "object"
+        ? {
+            ...(spec.operationId !== undefined ? { operationId: spec.operationId } : {}),
+            ...(spec.targetRef !== undefined ? { targetRef: spec.targetRef } : {}),
+          }
+        : null;
     return this.preRevealFenceEpoch;
   }
   private disarmPreRevealFence(expectedEpoch?: number): void {
@@ -1114,6 +1206,7 @@ export class ReplBrokerBridge {
     }
     this.preRevealFenceActive = false;
     this.preRevealFenceDoc = null;
+    this.preRevealFenceAuth = null;
   }
   private disarmPreRevealFenceIfDocGone(pageId: OpaquePageId, nextDocGen?: DocumentGeneration): void {
     if (!this.preRevealFenceActive || this.preRevealFenceDoc === null) return;
@@ -1142,6 +1235,7 @@ export class ReplBrokerBridge {
       readonly confirmToken: string;
       readonly stored: boolean;
       readonly entryId?: string;
+      readonly paramsFingerprint: string;
       readonly fenceEpoch: number | null;
     }
   >();
@@ -1200,8 +1294,22 @@ export class ReplBrokerBridge {
       options.pendingApprovalPinTtlMs ?? DEFAULT_PENDING_APPROVAL_PIN_TTL_MS,
     );
     this.getAccountIdFn = options.getAccountId ?? (() => null);
+    if (
+      options.captureDestination?.kind === "caller_sink" &&
+      (typeof options.captureDestination.sinkId !== "string" ||
+        options.captureDestination.sinkId.trim().length === 0)
+    ) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "caller_sink capture destination requires a non-empty stable sinkId",
+      );
+    }
     this.captureDestination = options.captureDestination
-      ? Object.freeze({ ...options.captureDestination })
+      ? Object.freeze(
+          options.captureDestination.kind === "caller_sink"
+            ? { kind: "caller_sink" as const, sinkId: options.captureDestination.sinkId.trim() }
+            : { ...options.captureDestination },
+        )
       : Object.freeze({ kind: "vault" as const, provider: "squire" as const });
     this.captureDestinationExplicit = options.captureDestinationExplicit === true;
     if (options.callerCaptureSink !== undefined) {
@@ -1679,7 +1787,13 @@ export class ReplBrokerBridge {
       status: BrokerCallReceipt["status"],
       extra?: { code?: string; message?: string; reason?: string; shareUrl?: string },
     ): BrokerCallReceipt => {
-      if (typeof this.driver.drainLineageEvents === "function") {
+      // Action receipts (page.click / page.navigate) report ONLY pages correlated to
+      // that specific action; retained/delayed/unattributed lifecycle events drain on
+      // subsequent non-action receipts (e.g. browser.pages, page.observe).
+      if (
+        receiptTriggeringActionId === undefined &&
+        typeof this.driver.drainLineageEvents === "function"
+      ) {
         const drained = this.driver.drainLineageEvents();
         if (drained.openedPages.length > 0) {
           const existing = receiptOpenedPages ?? [];
@@ -2109,15 +2223,20 @@ export class ReplBrokerBridge {
               receiptOpenerPageId = handle.pageId;
               receiptTriggeringActionId = callId;
               const armedFenceEpoch =
-                parsed.preRevealFence === true
-                  ? this.armPreRevealFence({ pageId: handle.pageId, docGen: handle.docGen })
+                parsed.preRevealFence !== undefined && parsed.preRevealFence !== false
+                  ? this.armPreRevealFence(parsed.preRevealFence, {
+                      pageId: handle.pageId,
+                      docGen: handle.docGen,
+                    })
                   : null;
               const target = normalizeTarget(parsed.target);
               const pagesBefore =
                 this.driver.beginActionLineage === undefined
                   ? await this.driver.listPages()
                   : undefined;
-              const finishLineage = this.driver.beginActionLineage?.(callId, handle.pageId);
+              const finishLineage = this.driver.beginActionLineage?.(callId, handle.pageId, {
+                awaitInputDispatch: true,
+              });
               try {
                 await this.runAgentBrowserAction(
                   () =>
@@ -2451,7 +2570,22 @@ export class ReplBrokerBridge {
 
         case "page.observe": {
           const parsed = observeSchema.parse(rawParams);
-          const armedFenceEpoch = parsed.preRevealFence === true ? this.armPreRevealFence() : null;
+          if (parsed.maxFieldBytes !== undefined && parsed.maxFieldBytes < MIN_AX_FIELD_BYTES_RPC) {
+            throw new BrokerRefusal(
+              "invalid_arguments",
+              `maxFieldBytes must be >= ${MIN_AX_FIELD_BYTES_RPC} (received ${parsed.maxFieldBytes})`,
+            );
+          }
+          if (parsed.maxTotalBytes !== undefined && parsed.maxTotalBytes < MIN_AX_TOTAL_BYTES_RPC) {
+            throw new BrokerRefusal(
+              "invalid_arguments",
+              `maxTotalBytes must be >= ${MIN_AX_TOTAL_BYTES_RPC} (received ${parsed.maxTotalBytes})`,
+            );
+          }
+          const armedFenceEpoch =
+            parsed.preRevealFence !== undefined && parsed.preRevealFence !== false
+              ? this.armPreRevealFence(parsed.preRevealFence)
+              : null;
           const isRestricted = parsed.restricted === true || this.restrictedFenceActive;
           if (isRestricted && parsed.mode === "full") {
             throw new BrokerRefusal(
@@ -2514,7 +2648,18 @@ export class ReplBrokerBridge {
               if (capture.truncated === true) {
                 receiptOutputTruncated = true;
               }
-              return this.authority.ceremonyGate.scrubValue(capture);
+              const scrubbed = this.authority.ceremonyGate.scrubValue(capture);
+              if (effectiveMode === "ax") {
+                const budget = parsed.maxTotalBytes ?? DEFAULT_AX_MAX_TOTAL_BYTES_RPC;
+                const serializedBytes = Buffer.byteLength(JSON.stringify(scrubbed), "utf8");
+                if (serializedBytes > budget) {
+                  throw new BrokerRefusal(
+                    "observe_budget_exceeded",
+                    `Serialized AX observation (${serializedBytes} bytes) exceeds requested maxTotalBytes (${budget})`,
+                  );
+                }
+              }
+              return scrubbed;
             },
             { serialize: false, signal: callSignal },
           );
@@ -3237,128 +3382,44 @@ export class ReplBrokerBridge {
                 }
                 this.authority.ceremonyGate.registerSecretMarker(code);
 
-                if (typeof this.driver.fillOtpGroup === "function") {
-                  const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
-                  this.assertNotFenced(callSignal);
-                  const values = validatedTargets.length === 1 ? [code] : [...code];
-                  if (values.length !== validatedTargets.length) {
-                    throw new BrokerRefusal(
-                      "otp_length_mismatch",
-                      `OTP length (${values.length}) does not match split-box target count (${validatedTargets.length})`,
-                    );
-                  }
-                  const pinnedTargets: OpaqueDriverTarget[] = [];
-                  for (let i = 0; i < validatedTargets.length; i += 1) {
-                    const target = validatedTargets[i]!;
-                    if (
-                      target.kind === "ref" &&
-                      typeof this.driver.resolveTargetRefInfo === "function"
-                    ) {
-                      const info = await this.driver.resolveTargetRefInfo(handle, target.ref);
-                      if (info === null || info.stale === true) {
-                        throw new BrokerRefusal(
-                          "target_stale",
-                          `OTP target ${validatedTargets.length === 1 ? "target" : `targets[${i}]`} is stale or detached`,
-                        );
-                      }
-                    }
-                    pinnedTargets.push(pinTargetToLiveFrame(target, liveFrame, recipient));
-                  }
-                  await this.driver.fillOtpGroup(
-                    handle,
-                    pinnedTargets,
-                    values,
-                    recipient.recipientFrameOrigin,
+                if (typeof this.driver.fillOtpGroup !== "function") {
+                  throw new BrokerRefusal(
+                    "otp_fill_not_supported",
+                    "Active browser driver does not support verified document-bound OTP group fill",
                   );
-                } else if (validatedTargets.length === 1) {
-                  const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
-                  this.assertNotFenced(callSignal);
-                  const pinnedOtpTarget = pinTargetToLiveFrame(
-                    validatedTargets[0]!,
-                    liveFrame,
-                    recipient,
-                  );
-                  await this.driver.type(pinnedOtpTarget, code, true, handle);
-                } else {
-                  const chars = [...code];
-                  if (chars.length !== validatedTargets.length) {
-                    throw new BrokerRefusal(
-                      "otp_length_mismatch",
-                      `OTP length (${chars.length}) does not match split-box target count (${validatedTargets.length})`,
-                    );
-                  }
-                  // Pre-flight verify every split-box target is still live/valid BEFORE typing digit 0.
-                  const { liveFrame: preflightFrame } = await this.resolveLiveRecipientFrame(
-                    handle,
-                    recipient,
-                  );
-                  this.assertNotFenced(callSignal);
-                  const pinnedBoxes: Array<{ target: OpaqueDriverTarget; previousValue: string }> =
-                    [];
-                  for (let i = 0; i < validatedTargets.length; i += 1) {
-                    const target = validatedTargets[i]!;
-                    if (
-                      target.kind === "ref" &&
-                      typeof this.driver.resolveTargetRefInfo === "function"
-                    ) {
-                      const info = await this.driver.resolveTargetRefInfo(handle, target.ref);
-                      if (info === null || info.stale === true) {
-                        throw new BrokerRefusal(
-                          "target_stale",
-                          `Split-box OTP target targets[${i}] is stale or detached`,
-                        );
-                      }
-                    }
-                    const pinnedBox = pinTargetToLiveFrame(target, preflightFrame, recipient);
-                    const previousValue =
-                      typeof this.driver.readInputValue === "function"
-                        ? await this.driver.readInputValue(handle, pinnedBox)
-                        : "";
-                    pinnedBoxes.push({ target: pinnedBox, previousValue });
-                  }
-                  const attemptedBoxes: Array<{
-                    index: number;
-                    target: OpaqueDriverTarget;
-                    previousValue: string;
-                  }> = [];
-                  try {
-                    for (let i = 0; i < pinnedBoxes.length; i += 1) {
-                      const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
-                      this.assertNotFenced(callSignal);
-                      const pinnedBox = pinTargetToLiveFrame(
-                        validatedTargets[i]!,
-                        liveFrame,
-                        recipient,
-                      );
-                      // Record BEFORE typing so even a failing box that mutated the DOM is rolled back.
-                      attemptedBoxes.push({
-                        index: i,
-                        target: pinnedBox,
-                        previousValue: pinnedBoxes[i]!.previousValue,
-                      });
-                      await this.driver.type(pinnedBox, chars[i]!, true, handle);
-                    }
-                  } catch (fillErr) {
-                    // Roll back every attempted box (including the failing box) to its previous value
-                    // and surface any rollback failure as a typed refusal rather than swallowing it.
-                    const rollbackFailures: number[] = [];
-                    for (let j = attemptedBoxes.length - 1; j >= 0; j -= 1) {
-                      const entry = attemptedBoxes[j]!;
-                      try {
-                        await this.driver.type(entry.target, entry.previousValue, true, handle);
-                      } catch {
-                        rollbackFailures.push(entry.index);
-                      }
-                    }
-                    if (rollbackFailures.length > 0) {
-                      throw new BrokerRefusal(
-                        "otp_partial_fill_rollback_failed",
-                        `Split-box OTP fill failed and rollback could not restore box indices [${rollbackFailures.join(", ")}]`,
-                      );
-                    }
-                    throw fillErr;
-                  }
                 }
+                const { liveFrame } = await this.resolveLiveRecipientFrame(handle, recipient);
+                this.assertNotFenced(callSignal);
+                const values = validatedTargets.length === 1 ? [code] : [...code];
+                if (values.length !== validatedTargets.length) {
+                  throw new BrokerRefusal(
+                    "otp_length_mismatch",
+                    `OTP length (${values.length}) does not match split-box target count (${validatedTargets.length})`,
+                  );
+                }
+                const pinnedTargets: OpaqueDriverTarget[] = [];
+                for (let i = 0; i < validatedTargets.length; i += 1) {
+                  const target = validatedTargets[i]!;
+                  if (
+                    target.kind === "ref" &&
+                    typeof this.driver.resolveTargetRefInfo === "function"
+                  ) {
+                    const info = await this.driver.resolveTargetRefInfo(handle, target.ref);
+                    if (info === null || info.stale === true) {
+                      throw new BrokerRefusal(
+                        "target_stale",
+                        `OTP target ${validatedTargets.length === 1 ? "target" : `targets[${i}]`} is stale or detached`,
+                      );
+                    }
+                  }
+                  pinnedTargets.push(pinTargetToLiveFrame(target, liveFrame, recipient));
+                }
+                await this.driver.fillOtpGroup(
+                  handle,
+                  pinnedTargets,
+                  values,
+                  recipient.recipientFrameOrigin,
+                );
 
                 let submitted = false;
                 if (submitTarget !== undefined) {
@@ -3882,6 +3943,15 @@ export class ReplBrokerBridge {
               alreadyConfirmed !== undefined &&
               alreadyConfirmed.confirmToken === confirm.confirmToken
             ) {
+              if (
+                confirm.paramsFingerprint !== undefined &&
+                confirm.paramsFingerprint !== alreadyConfirmed.paramsFingerprint
+              ) {
+                throw new BrokerRefusal(
+                  "operation_parameter_mismatch",
+                  `Capture confirmation "${confirm.confirmOperationId}" parameters do not match original intent`,
+                );
+              }
               // Idempotent retry of a confirmation whose previous reply was dropped on the wire.
               // Only disarm if the fence still belongs to the exact reveal this capture owned.
               if (alreadyConfirmed.stored && alreadyConfirmed.fenceEpoch !== null) {
@@ -3902,6 +3972,15 @@ export class ReplBrokerBridge {
               throw new BrokerRefusal(
                 "invalid_arguments",
                 "Unknown or unauthorized capture confirmation token",
+              );
+            }
+            if (
+              confirm.paramsFingerprint !== undefined &&
+              confirm.paramsFingerprint !== pending.paramsFingerprint
+            ) {
+              throw new BrokerRefusal(
+                "operation_parameter_mismatch",
+                `Capture confirmation "${confirm.confirmOperationId}" parameters do not match original intent`,
               );
             }
             this.pendingWireCaptures.delete(confirm.confirmOperationId);
@@ -3931,6 +4010,7 @@ export class ReplBrokerBridge {
                 confirmToken: confirm.confirmToken,
                 stored: true,
                 entryId: confirm.entryId,
+                paramsFingerprint: pending.paramsFingerprint,
                 fenceEpoch: pending.fenceEpoch,
               });
               if (pending.fenceEpoch !== null) {
@@ -3975,6 +4055,7 @@ export class ReplBrokerBridge {
                 this.confirmedWireCaptures.set(confirm.confirmOperationId, {
                   confirmToken: confirm.confirmToken,
                   stored: false,
+                  paramsFingerprint: pending.paramsFingerprint,
                   fenceEpoch: pending.fenceEpoch,
                 });
               }
@@ -3997,16 +4078,6 @@ export class ReplBrokerBridge {
             receiptContextId = handle.contextId;
             receiptPageId = handle.pageId;
             receiptDocGen = handle.docGen;
-
-            // Sample fence epoch BEFORE reading or entering the ceremony, and bind release
-            // strictly to the exact document `{ pageId, docGen }` that armed the current fence.
-            const captureFenceEpoch =
-              this.preRevealFenceActive &&
-              this.preRevealFenceDoc !== null &&
-              this.preRevealFenceDoc.pageId === handle.pageId &&
-              this.preRevealFenceDoc.docGen === handle.docGen
-                ? this.preRevealFenceEpoch
-                : null;
 
             if (pageInfo.origin !== parsed.expectedOrigin) {
               throw new BrokerRefusal(
@@ -4038,6 +4109,21 @@ export class ReplBrokerBridge {
               );
             }
 
+            // Sample fence epoch BEFORE entering the ceremony, and authorize fence release
+            // ONLY if the armed reveal fence explicitly authorized THIS capture (matching
+            // `{ pageId, docGen }` AND the reveal's authorized `operationId` / `targetRef`).
+            const fenceAuth = this.preRevealFenceAuth;
+            const matchesAuthorizedReveal =
+              this.preRevealFenceActive &&
+              this.preRevealFenceDoc !== null &&
+              fenceAuth !== null &&
+              this.preRevealFenceDoc.pageId === handle.pageId &&
+              this.preRevealFenceDoc.docGen === handle.docGen &&
+              (fenceAuth.operationId === undefined ||
+                fenceAuth.operationId === parsed.operationId) &&
+              (fenceAuth.targetRef === undefined || fenceAuth.targetRef === String(rawTarget.ref));
+            const captureFenceEpoch = matchesAuthorizedReveal ? this.preRevealFenceEpoch : null;
+
             const validatedTarget = await validateAndUnwrapTarget(
               this.driver,
               handle,
@@ -4053,7 +4139,7 @@ export class ReplBrokerBridge {
             const destinationIdentity =
               dest.kind === "vault"
                 ? `vault:${dest.provider}:${dest.account ?? ""}`
-                : `caller_sink:${dest.sinkId ?? ""}`;
+                : `caller_sink:${dest.sinkId}`;
             const accountKey = this.currentAccountId() ?? "";
             const opScopeKey = `${this.principal.agentId}:${accountKey}:${destinationIdentity}:${parsed.operationId}`;
             const nameScopeKey = `${destinationIdentity}:${accountKey}:${parsed.expectedOrigin}:${parsed.kind}:${parsed.name}`;
@@ -4063,6 +4149,11 @@ export class ReplBrokerBridge {
               kind: parsed.kind,
               name: parsed.name,
               fieldName: parsed.fieldName,
+              strategy: parsed.strategy,
+              targetRef: String(rawTarget.ref),
+              frameId: parsed.frameId ?? "",
+              framePath: parsed.framePath ?? "",
+              recipientFrameOrigin: parsed.recipientFrameOrigin ?? "",
             });
 
             const releaseInFlightReservation = (): void => {

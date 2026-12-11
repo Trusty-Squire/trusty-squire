@@ -1035,11 +1035,57 @@ export function createOnePasswordVaultProvider(
     resolveOtpSecret: async (sourceId, topOrigin, resolveOptions) => {
       const account = effectiveAccount(resolveOptions?.account);
       const sessionToken = await ensureUnlocked(account, resolveOptions?.signal);
+      let targetHost = "";
+      try {
+        targetHost = new URL(topOrigin).hostname.toLowerCase();
+      } catch {
+        targetHost = topOrigin.trim().toLowerCase();
+      }
+      const urlMatchesTopOrigin = (rawUrl: string | undefined): boolean => {
+        if (!rawUrl || targetHost.length === 0) return false;
+        let itemHost = "";
+        try {
+          itemHost = new URL(rawUrl.includes("://") ? rawUrl : `https://${rawUrl}`).hostname.toLowerCase();
+        } catch {
+          return false;
+        }
+        return itemHost === targetHost || targetHost.endsWith(`.${itemHost}`);
+      };
+
       let itemId: string | null = null;
       if (sourceId !== undefined && sourceId.trim().length > 0) {
         const trimmed = sourceId.trim();
         const opMatch = /^op:\/\/[^/]+\/([^/]+)$/.exec(trimmed);
         itemId = opMatch !== null ? opMatch[1]! : trimmed;
+        // Enforce allowed-origin verification even for explicit item IDs!
+        const metaArgs = ["item", "get", assertSafeCliArg("itemId", itemId), "--format", "json"];
+        if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+          metaArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+        }
+        const metaRes = await runOp(metaArgs, {
+          account,
+          sessionToken,
+          signal: resolveOptions?.signal,
+        });
+        if (metaRes.exitCode !== 0 || metaRes.stdout.trim().length === 0) {
+          return {
+            status: "unavailable" as const,
+            reason: "Unable to verify 1Password item metadata for OTP origin binding",
+          };
+        }
+        let itemMeta: OpItemListRecord;
+        try {
+          itemMeta = JSON.parse(metaRes.stdout.trim()) as OpItemListRecord;
+        } catch {
+          return { status: "unavailable" as const, reason: "Malformed 1Password item JSON" };
+        }
+        const itemUrls = (itemMeta.urls ?? []).map((u) => u.href);
+        if (!itemUrls.some((u) => urlMatchesTopOrigin(u))) {
+          throw new BrokerRefusal(
+            "origin_mismatch",
+            `1Password item "${itemId}" is not authorized for origin ${topOrigin}`,
+          );
+        }
       } else {
         const listArgs = ["item", "list", "--format", "json"];
         if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
@@ -1066,20 +1112,9 @@ export function createOnePasswordVaultProvider(
         } catch {
           return { status: "unavailable" as const, reason: "Malformed 1Password list JSON" };
         }
-        let host = topOrigin.toLowerCase();
-        try {
-          host = new URL(topOrigin).hostname.toLowerCase();
-        } catch {
-          // keep raw origin string
-        }
-        const matches = items.filter((it) => {
-          const urls = (it.urls ?? []).map((u) => (u.href ?? "").toLowerCase());
-          const title = (it.title ?? "").toLowerCase();
-          return (
-            urls.some((u) => u.includes(host)) ||
-            (host.length > 0 && title.length > 0 && (title.includes(host) || host.includes(title)))
-          );
-        });
+        const matches = items.filter((it) =>
+          (it.urls ?? []).some((u) => urlMatchesTopOrigin(u.href)),
+        );
         if (matches.length === 0) {
           return { status: "unavailable" as const, reason: `No 1Password item matches ${topOrigin}` };
         }

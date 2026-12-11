@@ -395,6 +395,18 @@ export function createSquireVaultProvider(
       }
       const { credentials } = await api.listCredentials().catch(() => ({ credentials: [] }));
       const host = originHostname(topOrigin);
+      const hostMatchesAllowed = (allowedHost: string): boolean => {
+        const norm = originHostname(allowedHost);
+        if (norm.length === 0 || host.length === 0) return false;
+        return norm === host || host.endsWith(`.${norm}`);
+      };
+      const credentialMatchesOrigin = (c: (typeof credentials)[number]): boolean => {
+        const hosts = [
+          ...c.login_hosts,
+          ...(c.signin_url ? [c.signin_url] : []),
+        ];
+        return hosts.some((h) => hostMatchesAllowed(h));
+      };
       const hasOtpField = (fieldNames?: readonly string[]): boolean =>
         fieldNames === undefined ||
         fieldNames.length === 0 ||
@@ -410,19 +422,20 @@ export function createSquireVaultProvider(
             c.service === needle ||
             c.label === needle,
         );
+        if (candidates.length > 0) {
+          const originMatched = candidates.filter(credentialMatchesOrigin);
+          if (originMatched.length === 0) {
+            throw new BrokerRefusal(
+              "origin_mismatch",
+              `Explicit OTP source "${needle}" is not authorized for origin ${topOrigin}`,
+            );
+          }
+          candidates = originMatched;
+        }
       } else {
-        candidates = credentials.filter((c) => {
-          if (!hasOtpField(c.field_names)) return false;
-          const hosts = [
-            ...c.login_hosts,
-            ...(c.signin_url ? [originHostname(c.signin_url)] : []),
-          ].map((h) => h.toLowerCase());
-          const svc = (c.service ?? c.label ?? "").toLowerCase();
-          return (
-            hosts.some((h) => h === host || host.endsWith(`.${h}`) || h.endsWith(`.${host}`)) ||
-            (host.length > 0 && svc.length > 0 && (host.includes(svc) || svc.includes(host)))
-          );
-        });
+        candidates = credentials.filter(
+          (c) => hasOtpField(c.field_names) && credentialMatchesOrigin(c),
+        );
       }
 
       if (candidates.length === 0) {

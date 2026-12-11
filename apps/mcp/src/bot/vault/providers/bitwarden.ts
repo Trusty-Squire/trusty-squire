@@ -1087,10 +1087,52 @@ export function createBitwardenVaultProvider(
 
     resolveOtpSecret: async (sourceId, topOrigin, resolveOptions) => {
       const sessionToken = await ensureUnlocked(resolveOptions?.account, resolveOptions?.signal);
+      let targetHost = "";
+      try {
+        targetHost = new URL(topOrigin).hostname.toLowerCase();
+      } catch {
+        targetHost = topOrigin.trim().toLowerCase();
+      }
+      const uriMatchesTopOrigin = (rawUri: string | undefined): boolean => {
+        if (!rawUri || targetHost.length === 0) return false;
+        let itemHost = "";
+        try {
+          itemHost = new URL(rawUri.includes("://") ? rawUri : `https://${rawUri}`).hostname.toLowerCase();
+        } catch {
+          return false;
+        }
+        return itemHost === targetHost || targetHost.endsWith(`.${itemHost}`);
+      };
+
       let itemId: string | null = null;
       if (sourceId !== undefined && sourceId.trim().length > 0) {
         const trimmed = sourceId.trim();
         itemId = trimmed.startsWith("bw://") ? trimmed.slice("bw://".length) : trimmed;
+        // Enforce allowed-origin verification even for explicit item IDs!
+        const itemRes = await runBw(["get", "item", assertSafeCliArg("itemId", itemId)], {
+          account: resolveOptions?.account,
+          sessionToken,
+          signal: resolveOptions?.signal,
+        });
+        if (itemRes.exitCode !== 0 || itemRes.stdout.trim().length === 0) {
+          return {
+            status: "unavailable" as const,
+            reason: "Unable to verify Bitwarden item metadata for OTP origin binding",
+          };
+        }
+        let itemMeta: BwItemRecord;
+        try {
+          itemMeta = JSON.parse(itemRes.stdout.trim()) as BwItemRecord;
+        } catch {
+          return { status: "unavailable" as const, reason: "Malformed Bitwarden item JSON" };
+        }
+        const uris = (itemMeta.login?.uris ?? []).map((u) => u.uri);
+        if (!uris.some((u) => uriMatchesTopOrigin(u))) {
+          throw new BrokerRefusal(
+            "origin_mismatch",
+            `Bitwarden item "${itemId}" is not authorized for origin ${topOrigin}`,
+          );
+        }
       } else {
         const listRes = await runBw(["list", "items"], {
           account: resolveOptions?.account,
@@ -1113,20 +1155,9 @@ export function createBitwardenVaultProvider(
         } catch {
           return { status: "unavailable" as const, reason: "Malformed Bitwarden list JSON" };
         }
-        let host = topOrigin.toLowerCase();
-        try {
-          host = new URL(topOrigin).hostname.toLowerCase();
-        } catch {
-          // keep raw origin string
-        }
-        const matches = items.filter((it) => {
-          const uris = (it.login?.uris ?? []).map((u) => (u.uri ?? "").toLowerCase());
-          const name = (it.name ?? "").toLowerCase();
-          return (
-            uris.some((u) => u.includes(host)) ||
-            (host.length > 0 && name.length > 0 && (name.includes(host) || host.includes(name)))
-          );
-        });
+        const matches = items.filter((it) =>
+          (it.login?.uris ?? []).some((u) => uriMatchesTopOrigin(u.uri)),
+        );
         if (matches.length === 0) {
           return { status: "unavailable" as const, reason: `No Bitwarden item matches ${topOrigin}` };
         }

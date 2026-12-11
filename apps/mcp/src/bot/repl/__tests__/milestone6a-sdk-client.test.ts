@@ -97,6 +97,11 @@ function makeMinimalMockDriver(origin = "https://service.example"): {
     type: async (target, text, sealed) => {
       typedCalls.push({ target, text, sealed });
     },
+    fillOtpGroup: async (_handle, targets, values) => {
+      for (let i = 0; i < targets.length; i += 1) {
+        typedCalls.push({ target: targets[i]!, text: values[i]!, sealed: true });
+      }
+    },
     select: async () => "Option A",
     press: async () => undefined,
     scroll: async () => undefined,
@@ -407,6 +412,58 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     );
     expect(restrictedObs.ok).toBe(true);
     expect(JSON.stringify(restrictedObs)).not.toContain("sk_synth_unit_1234567890abcdef");
+    // Restricted AX strips page-authored ids/names/testIds/labels/headings, returning ONLY
+    // broker-generated refs and closed-set enumerated HTML/ARIA metadata!
+    const rCapture = restrictedObs.result as {
+      elements: Array<Record<string, unknown>>;
+      headings?: unknown[];
+      notices?: unknown[];
+    };
+    expect(rCapture.notices).toEqual([]);
+    for (const el of rCapture.elements) {
+      expect(el.id).toBeNull();
+      expect(el.name).toBeNull();
+      expect(el.testId).toBeNull();
+      expect(el.ariaLabel).toBeNull();
+      expect(el.labelText).toBeNull();
+      expect(el.visibleText).toBeNull();
+      expect(el.value).toBeNull();
+    }
+
+    // Unsupported AX budgets below minimum MUST be rejected explicitly (never silently raised)!
+    const tooSmallTotal = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "page.observe",
+        params: { mode: "ax", maxTotalBytes: 256 },
+      },
+      "req_small_total",
+    );
+    expect(tooSmallTotal.ok).toBe(false);
+    expect(tooSmallTotal.error?.code).toBe("invalid_arguments");
+
+    const tooSmallField = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "page.observe",
+        params: { mode: "ax", maxFieldBytes: 8 },
+      },
+      "req_small_field",
+    );
+    expect(tooSmallField.ok).toBe(false);
+    expect(tooSmallField.error?.code).toBe("invalid_arguments");
+
+    // caller_sink destination without a stable sinkId MUST be rejected explicitly!
+    await expect(
+      broker.openReplSession(principal, {
+        driver: mock.driver,
+        captureDestination: { kind: "caller_sink", sinkId: "   " },
+      }),
+    ).rejects.toMatchObject({ code: "invalid_arguments" });
 
     // 3. Ambient clipboard isolation: copy_click with no document write returns capture_unavailable.
     mock.setCopyWriteValue(null);
@@ -1002,14 +1059,14 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(leakedVaultCapture.ok).toBe(false);
     expect(leakedVaultCapture.error?.code).toBe("destination_override_rejected");
 
-    // 2. Wire-mode caller_sink MUST return stored:false + pendingCallerSink:true and keep preRevealFence armed until confirmed!
+    // 2. Wire-mode caller_sink MUST return stored:false + pendingCallerSink:true and keep preRevealFence armed until the AUTHORIZED capture is confirmed!
     await broker.rpc(
       principal,
       {
         rpcVersion: 1,
         sessionId: wireSinkSessionId,
         method: "page.observe",
-        params: { mode: "ax", preRevealFence: true },
+        params: { mode: "ax", preRevealFence: { operationId: "op_wire_commit_ok" } },
       },
       "req_arm_fence",
     );
@@ -1159,7 +1216,52 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(shotStillFencedAfterFailedCap.ok).toBe(false);
     expect(shotStillFencedAfterFailedCap.error?.code).toBe("restricted_mode_active");
 
-    // Disarms once storage actually commits (confirmed stored:true)!
+    // Disarms ONLY once the SPECIFIC capture authorized for this reveal commits (confirmed stored:true)!
+    // First prove an UNRELATED capture committed in the SAME document & SAME epoch does NOT clear the fence!
+    const unrelatedSameDocCap = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "unrelated-same-doc",
+          operationId: "op_unrelated_same_doc",
+        },
+      },
+      "req_unrelated_same_doc",
+    );
+    expect(unrelatedSameDocCap.ok).toBe(true);
+    const confirmUnrelated = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "vault.captureFromPage",
+        params: {
+          confirmOperationId: "op_unrelated_same_doc",
+          confirmToken: unrelatedSameDocCap.callerSinkDelivery!.confirmToken,
+          stored: true,
+          entryId: "sink_unrelated_1",
+          outcome: "committed",
+        },
+      },
+      "req_confirm_unrelated_same_doc",
+    );
+    expect(confirmUnrelated.ok).toBe(true);
+    const shotStillFencedAfterUnrelated = await broker.rpc(
+      principal,
+      { rpcVersion: 1, sessionId: wireSinkSessionId, method: "page.screenshot", params: {} },
+      "req_shot_still_fenced_after_unrelated",
+    );
+    expect(shotStillFencedAfterUnrelated.ok).toBe(false);
+    expect(shotStillFencedAfterUnrelated.error?.code).toBe("restricted_mode_active");
+
     const retryWireCap = await broker.rpc(
       principal,
       {
@@ -1233,7 +1335,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         rpcVersion: 1,
         sessionId: wireSinkSessionId,
         method: "page.observe",
-        params: { mode: "ax", preRevealFence: true },
+        params: { mode: "ax", preRevealFence: { operationId: "op_reveal_1" } },
       },
       "req_arm_reveal_1",
     );
@@ -1258,14 +1360,14 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(reveal1Cap.ok).toBe(true);
     const reveal1Token = reveal1Cap.callerSinkDelivery!.confirmToken;
 
-    // Second reveal arms a brand-new fence epoch BEFORE Reveal 1's confirmation arrives!
+    // Second reveal arms a brand-new fence epoch authorized for op_reveal_2 BEFORE Reveal 1's confirmation arrives!
     await broker.rpc(
       principal,
       {
         rpcVersion: 1,
         sessionId: wireSinkSessionId,
         method: "page.observe",
-        params: { mode: "ax", preRevealFence: true },
+        params: { mode: "ax", preRevealFence: { operationId: "op_reveal_2" } },
       },
       "req_arm_reveal_2",
     );
@@ -1446,7 +1548,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         },
       },
     });
-    await sdkSess.observe({ mode: "ax", preRevealFence: true });
+    await sdkSess.observe({ mode: "ax", preRevealFence: { operationId: "op_flaky_confirm" } });
     const firstDropRes = await sdkSess.vaultCaptureFromPage({
       contextId: page.contextId,
       pageId: page.pageId,
@@ -1464,6 +1566,33 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     const shotBeforeConfirmReconcile = await sdkSess.screenshot();
     expect(shotBeforeConfirmReconcile.ok).toBe(false);
     expect(shotBeforeConfirmReconcile.error?.code).toBe("restricted_mode_active");
+
+    // Replaying the SAME operationId with a MISMATCHED targetRef or strategy MUST fail closed
+    // (`operation_parameter_mismatch`) instead of returning a reconciled receipt!
+    const sdkTargetMismatch = await sdkSess.vaultCaptureFromPage({
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      expectedOrigin: "https://service.example",
+      elementRef: "ref_different_element",
+      name: "flaky-confirm-key",
+      operationId: "op_flaky_confirm",
+    });
+    expect(sdkTargetMismatch.ok).toBe(false);
+    expect(sdkTargetMismatch.error?.code).toBe("operation_parameter_mismatch");
+
+    const sdkStrategyMismatch = await sdkSess.vaultCaptureFromPage({
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      expectedOrigin: "https://service.example",
+      elementRef: "ref_key_1",
+      strategy: "copy_click",
+      name: "flaky-confirm-key",
+      operationId: "op_flaky_confirm",
+    });
+    expect(sdkStrategyMismatch.ok).toBe(false);
+    expect(sdkStrategyMismatch.error?.code).toBe("operation_parameter_mismatch");
 
     // Retrying with same operationId flushes the pending broker confirmation WITHOUT re-writing sink, and disarms fence!
     const reconciledConfirmRes = await sdkSess.vaultCaptureFromPage({
@@ -1509,38 +1638,10 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(acctOverride.ok).toBe(false);
     expect(acctOverride.error?.code).toBe("destination_override_rejected");
 
-    // 5. Split-box OTP rollback restores each box's PREVIOUS value (including the failing box,
-    //    even if it mutated the DOM before failing), surfaces typed `otp_partial_fill_rollback_failed`
-    //    when rollback itself fails, and allows >16 boxes!
-    const boxState = new Map<string, string>([
-      ["#otp-0", "9"],
-      ["#otp-1", ""],
-      ["#otp-2", "7"],
-      ["#otp-3", "5"],
-    ]);
-    let failOnSelector = "#otp-3";
-    let failRollbackOnSelector: string | null = null;
-    let inRollbackPhase = false;
-    const rollbackDriver: ReplDriverBackend = {
-      ...mock.driver,
-      readInputValue: async (_handle, target) => {
-        const sel = "selector" in target ? target.selector : String(target.ref);
-        return boxState.get(sel) ?? "";
-      },
-      type: async (target, text) => {
-        const sel = "selector" in target ? target.selector : String(target.ref);
-        if (inRollbackPhase && sel === failRollbackOnSelector) {
-          throw new Error("simulated_rollback_restore_failed");
-        }
-        if (!inRollbackPhase && sel === failOnSelector) {
-          // Simulate partial DOM mutation on the failing box BEFORE throwing!
-          boxState.set(sel, text);
-          inRollbackPhase = true;
-          throw new Error("simulated_box3_mutated_then_failed");
-        }
-        boxState.set(sel, text);
-      },
-    };
+    // 5. Verified OTP group fill: drivers WITHOUT `fillOtpGroup` (e.g. Patchright) MUST fail
+    //    closed with `otp_fill_not_supported` instead of falling back to unverified sequential writes!
+    const noGroupDriver: ReplDriverBackend = { ...mock.driver };
+    delete noGroupDriver.fillOtpGroup;
     let otpCode = "123456";
     const rollbackVault: ReplVaultProvider = {
       list: async () => [],
@@ -1554,16 +1655,15 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       },
       resolveCardSecret: async () => null,
     };
-    const otpSessionId = await broker.openReplSession(principal, {
-      driver: rollbackDriver,
+    const unsupportedOtpSession = await broker.openReplSession(principal, {
+      driver: noGroupDriver,
       vault: rollbackVault,
     });
-    inRollbackPhase = false;
-    const failedOtp = await broker.rpc(
+    const unsupportedOtp = await broker.rpc(
       principal,
       {
         rpcVersion: 1,
-        sessionId: otpSessionId,
+        sessionId: unsupportedOtpSession,
         method: "vault.otp",
         params: {
           contextId: page.contextId,
@@ -1573,41 +1673,16 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
           targets: [0, 1, 2, 3, 4, 5].map((i) => ({ kind: "selector", selector: `#otp-${i}` })),
         },
       },
-      "req_otp_rollback",
+      "req_otp_unsupported_driver",
     );
-    expect(failedOtp.ok).toBe(false);
-    // Earlier boxes 0, 1, 2 AND the failing box 3 MUST ALL be restored to their previous values!
-    expect(boxState.get("#otp-0")).toBe("9");
-    expect(boxState.get("#otp-1")).toBe("");
-    expect(boxState.get("#otp-2")).toBe("7");
-    expect(boxState.get("#otp-3")).toBe("5");
+    expect(unsupportedOtp.ok).toBe(false);
+    expect(unsupportedOtp.error?.code).toBe("otp_fill_not_supported");
 
-    // When rollback itself fails, surface typed `otp_partial_fill_rollback_failed` instead of swallowing!
-    inRollbackPhase = false;
-    failRollbackOnSelector = "#otp-2";
-    const rollbackFailOtp = await broker.rpc(
-      principal,
-      {
-        rpcVersion: 1,
-        sessionId: otpSessionId,
-        method: "vault.otp",
-        params: {
-          contextId: page.contextId,
-          pageId: page.pageId,
-          docGen: page.docGen,
-          topOrigin: "https://service.example",
-          targets: [0, 1, 2, 3, 4, 5].map((i) => ({ kind: "selector", selector: `#otp-${i}` })),
-        },
-      },
-      "req_otp_rollback_fail",
-    );
-    expect(rollbackFailOtp.ok).toBe(false);
-    expect(rollbackFailOtp.error?.code).toBe("otp_partial_fill_rollback_failed");
-    failRollbackOnSelector = null;
-    inRollbackPhase = false;
-
-    // Also confirm >16 split-box targets (20 boxes) are accepted without an arbitrary 16-target cap!
-    failOnSelector = "__none__";
+    // And >16 split-box targets (20 boxes) are accepted when verified `fillOtpGroup` is supported!
+    const otpSessionId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      vault: rollbackVault,
+    });
     otpCode = "12345678901234567890";
     const bigOtp = await broker.rpc(
       principal,
@@ -1800,6 +1875,17 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
             stderr: "",
           };
         }
+        if (opts.args[0] === "item" && opts.args[1] === "get" && opts.args.includes("--format")) {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: "op_totp_1",
+              title: "Service OTP",
+              urls: [{ href: "https://otp.example/login" }],
+            }),
+            stderr: "",
+          };
+        }
         if (opts.args[0] === "item" && opts.args[1] === "get" && opts.args.includes("--otp")) {
           return { exitCode: 0, stdout: "654321\n", stderr: "" };
         }
@@ -1821,6 +1907,17 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
             stdout: JSON.stringify([
               { id: "bw_totp_1", name: "Service OTP", login: { uris: [{ uri: "https://otp.example" }] } },
             ]),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "get" && opts.args[1] === "item") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: "bw_totp_1",
+              name: "Service OTP",
+              login: { uris: [{ uri: "https://otp.example" }] },
+            }),
             stderr: "",
           };
         }
@@ -1846,5 +1943,16 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         provider: "bitwarden",
       }),
     ).toEqual({ status: "available", code: "987654" });
+    // Explicit item IDs MUST still enforce allowed-origin matching (refuse mismatched origin)!
+    await expect(
+      defaultOtpRouter.resolveOtpSecret("op_totp_1", "https://evil.example", {
+        provider: "1password",
+      }),
+    ).rejects.toMatchObject({ code: "origin_mismatch" });
+    await expect(
+      defaultOtpRouter.resolveOtpSecret("bw_totp_1", "https://evil.example", {
+        provider: "bitwarden",
+      }),
+    ).rejects.toMatchObject({ code: "origin_mismatch" });
   });
 });

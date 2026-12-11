@@ -6,7 +6,9 @@
  * temporary directory, installs the packed tarball into a clean consumer package,
  * runs strict TypeScript typechecking against the published `@trusty-squire/mcp/client`
  * export, and executes the full adversarial signup cutover fixture over a real
- * Unix broker socket + headless Chrome (Squirewright default driver).
+ * Unix broker socket + headless Chrome (Squirewright default driver) with full
+ * log + transcript scanning, ambient clipboard seeding, default-provider TOTP
+ * verification, and server-side intended-account completion assertions.
  */
 
 import { execFileSync } from "node:child_process";
@@ -34,7 +36,9 @@ function packWorkspaceDir(dir, destDir) {
 
 function findPackedTarball(destDir, pkgName) {
   const slug = pkgName.replace(/^@/, "").replace(/\//g, "-");
-  const files = fs.readdirSync(destDir).filter((f) => f.startsWith(`${slug}-`) && f.endsWith(".tgz"));
+  const files = fs
+    .readdirSync(destDir)
+    .filter((f) => f.startsWith(`${slug}-`) && f.endsWith(".tgz"));
   if (files.length === 0) {
     throw new Error(`Expected packed tarball for ${pkgName} in ${destDir}`);
   }
@@ -154,6 +158,7 @@ void v; void _fn; void _otp; void _cap;
   fs.writeFileSync(
     e2eScriptPath,
     `import assert from "node:assert/strict";
+import { constants, publicEncrypt } from "node:crypto";
 import fs from "node:fs";
 import http from "node:http";
 import os from "node:os";
@@ -162,12 +167,30 @@ import { openSession, CLIENT_SDK_VERSION } from "@trusty-squire/mcp/client";
 
 assert.equal(CLIENT_SDK_VERSION, 1);
 
+// Capture ALL stdout/stderr log output emitted by the broker, driver, and SDK during the run.
+const collectedLogs = [];
+const origStdoutWrite = process.stdout.write.bind(process.stdout);
+const origStderrWrite = process.stderr.write.bind(process.stderr);
+process.stdout.write = (chunk, ...rest) => {
+  collectedLogs.push(String(chunk));
+  return origStdoutWrite(chunk, ...rest);
+};
+process.stderr.write = (chunk, ...rest) => {
+  collectedLogs.push(String(chunk));
+  return origStderrWrite(chunk, ...rest);
+};
+
 const SYNTH_KEY = "sk_packed_cutover_99112233445566778899";
 const UNKNOWN_FMT_SECRET = "OPAQUE-KEY-WITHOUT-PREFIX-424242";
-const AMBIENT_CLIP = "AMBIENT_CLIP_SENTINEL_DO_NOT_LEAK";
-const OTP_CODE = "482913";
+const AMBIENT_CLIP = "AMBIENT_CLIP_SENTINEL_DO_NOT_LEAK_777";
+const TOTP_SEED = "JBSWY3DPEHPK3PXP";
+const INTENDED_ACCOUNT = "intended-user@example.com";
 
 let mintedCount = 0;
+let otpSubmittedValue = "";
+let oauthAccountReceived = "";
+let intendedAccountCompleted = "";
+let ambientClipboardSeeded = false;
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -177,21 +200,53 @@ const server = http.createServer((req, res) => {
     res.end(JSON.stringify({ apiKey: SYNTH_KEY, headingLeak: UNKNOWN_FMT_SECRET }));
     return;
   }
+  if (url.pathname === "/api/record") {
+    const ev = url.searchParams.get("event");
+    if (ev === "oauth") oauthAccountReceived = url.searchParams.get("account") ?? "";
+    if (ev === "otp") otpSubmittedValue = url.searchParams.get("code") ?? "";
+    if (ev === "finish") intendedAccountCompleted = url.searchParams.get("account") ?? "";
+    if (ev === "ambient_seeded") ambientClipboardSeeded = true;
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(JSON.stringify({ ok: true }));
+    return;
+  }
   res.setHeader("content-type", "text/html; charset=utf-8");
   if (url.pathname === "/signup") {
     res.end(\`<!doctype html><html><body>
       <h1 id="page-title">Packed Adversarial Signup</h1>
+      <button id="seed-ambient-clip" type="button">Seed Ambient Clipboard</button>
       <button id="oauth" type="button">Continue with OAuth</button>
       <div id="spa-slot"><button id="spa-action" type="button">Old SPA Action</button></div>
       <div id="otp-wrap">
         <input id="o0" maxlength="1" /><input id="o1" maxlength="1" /><input id="o2" maxlength="1" />
         <input id="o3" maxlength="1" /><input id="o4" maxlength="1" /><input id="o5" maxlength="1" />
+        <button id="verify-otp" type="button">Verify OTP</button>
       </div>
       <button id="reveal" type="button">Reveal Key</button>
-      <code id="key-box">pending</code>
-      <button id="copy-async" type="button">Copy Async</button>
+      <div id="key-panel" style="display:none">
+        <code id="key-box" data-testid="key-box">pending</code>
+        <button id="copy-trap" type="button">Copy Trap</button>
+      </div>
+      <button id="finish-signup" type="button">Finish Signup</button>
       <script>
+        let signedInAccount = "";
         let minted = "";
+        document.getElementById("seed-ambient-clip").addEventListener("click", () => {
+          const onCopy = (e) => {
+            e.clipboardData.setData("text/plain", \${JSON.stringify(AMBIENT_CLIP)});
+            e.preventDefault();
+          };
+          document.addEventListener("copy", onCopy, { once: true });
+          document.execCommand("copy");
+          try { navigator.clipboard?.writeText?.(\${JSON.stringify(AMBIENT_CLIP)}).catch(() => {}); } catch {}
+          fetch("/api/record?event=ambient_seeded");
+        });
+        window.addEventListener("message", (ev) => {
+          if (ev.data && ev.data.type === "oauth_done") {
+            signedInAccount = ev.data.account;
+            fetch("/api/record?event=oauth&account=" + encodeURIComponent(signedInAccount));
+          }
+        });
         document.getElementById("oauth").addEventListener("click", () => {
           window.open("/oauth-callback?code=SECRET_OAUTH_TOKEN#access_token=FRAG_SECRET", "oauth_win");
         });
@@ -200,22 +255,32 @@ const server = http.createServer((req, res) => {
           const slot = document.getElementById("spa-slot");
           slot.innerHTML = '<button id="spa-action" type="button">New SPA Action</button>';
         };
+        document.getElementById("verify-otp").addEventListener("click", () => {
+          const code = [0, 1, 2, 3, 4, 5].map((i) => document.getElementById("o" + i).value).join("");
+          fetch("/api/record?event=otp&code=" + encodeURIComponent(code));
+        });
         document.getElementById("reveal").addEventListener("click", async () => {
           const r = await fetch("/api/mint-key");
           const j = await r.json();
           minted = j.apiKey;
           document.getElementById("page-title").textContent = "Key: " + j.headingLeak;
           document.getElementById("key-box").textContent = minted;
+          document.getElementById("key-panel").style.display = "block";
         });
-        document.getElementById("copy-async").addEventListener("click", () => {
-          navigator.clipboard?.writeText?.(minted).catch(() => {});
+        // Copy trap intentionally emits NO attributable clipboardData write (ambient clipboard holds AMBIENT_CLIP).
+        document.getElementById("copy-trap").addEventListener("click", () => {});
+        document.getElementById("finish-signup").addEventListener("click", () => {
+          fetch("/api/record?event=finish&account=" + encodeURIComponent(signedInAccount));
         });
       </script>
     </body></html>\`);
     return;
   }
   if (url.pathname === "/oauth-callback") {
-    res.end("<!doctype html><html><body>OAuth Done<script>setTimeout(() => window.close(), 120);</script></body></html>");
+    res.end(\`<!doctype html><html><body>OAuth Done<script>
+      try { window.opener?.postMessage({ type: "oauth_done", account: \${JSON.stringify(INTENDED_ACCOUNT)} }, "*"); } catch {}
+      setTimeout(() => window.close(), 120);
+    </script></body></html>\`);
     return;
   }
   res.end("<!doctype html><html><body>Other</body></html>");
@@ -223,26 +288,68 @@ const server = http.createServer((req, res) => {
 
 await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
 const origin = \`http://127.0.0.1:\${server.address().port}\`;
-const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "packed-e2e-broker-"));
 
+// Local mock Squire Vault API so the DEFAULT shipped OperatorBroker (NO injected
+// replVaultProviderFactory!) resolves live RFC 6238 TOTP end-to-end through the packed SDK!
+const mockApiServer = http.createServer((req, res) => {
+  if (req.url === "/v1/vault/credentials" && req.method === "GET") {
+    res.writeHead(200, { "content-type": "application/json" });
+    res.end(
+      JSON.stringify({
+        credentials: [
+          {
+            id: "cred_packed_totp",
+            reference: "vault://acct_packed/totp/1",
+            service: "packed-service",
+            type: "login",
+            login_hosts: ["127.0.0.1"],
+            signin_url: origin,
+            field_names: ["totp_secret"],
+          },
+        ],
+      }),
+    );
+    return;
+  }
+  if (req.url === "/v1/vault/browser-fill" && req.method === "POST") {
+    const chunks = [];
+    req.on("data", (c) => chunks.push(c));
+    req.on("end", () => {
+      const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
+      const encrypted = publicEncrypt(
+        {
+          key: body.encrypted_response_public_key,
+          padding: constants.RSA_PKCS1_OAEP_PADDING,
+          oaepHash: "sha256",
+        },
+        Buffer.from(TOTP_SEED, "utf8"),
+      ).toString("base64");
+      res.writeHead(200, { "content-type": "application/json" });
+      res.end(
+        JSON.stringify({
+          reference: "vault://acct_packed/totp/1",
+          encrypted_fields: { totp_secret: encrypted },
+        }),
+      );
+    });
+    return;
+  }
+  res.writeHead(404).end();
+});
+await new Promise((resolve) => mockApiServer.listen(0, "127.0.0.1", resolve));
+const apiOrigin = \`http://127.0.0.1:\${mockApiServer.address().port}\`;
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "packed-e2e-broker-"));
 const repoRoot = process.env.REPO_ROOT;
 const { OperatorBroker } = await import(path.resolve(repoRoot, "apps/mcp/dist/bot/broker/operator.js"));
 const { listenBroker } = await import(path.resolve(repoRoot, "apps/mcp/dist/bot/broker/transport.js"));
+const { generateTotpCode } = await import(path.resolve(repoRoot, "apps/mcp/dist/bot/vault/providers/squire.js"));
 
 const socketPath = path.join(tmpDir, "broker.sock");
+// Default OperatorBroker with ZERO custom replVaultProviderFactory override!
 const broker = new OperatorBroker({
   registryBaseUrl: "https://registry.trustysquire.test",
   squirewrightHeadless: true,
-  replVaultProviderFactory: () => ({
-    list: async () => [],
-    cards: async () => [],
-    resolveLoginSecret: async () => null,
-    resolveOtpSecret: async () => ({ status: "available", code: OTP_CODE }),
-    resolveCardSecret: async () => null,
-    requestApproval: async () => {
-      throw new Error("Vouchflow must not be called for vault.otp or vault.captureFromPage");
-    },
-  }),
 });
 const listener = await listenBroker(socketPath, broker);
 
@@ -250,12 +357,21 @@ let storeCount = 0;
 let dropAckOnce = true;
 const storedEntries = [];
 const transcripts = [];
+const track = (reply) => {
+  transcripts.push(reply);
+  return reply;
+};
 
 try {
   const sess = await openSession({
     url: \`\${origin}/signup\`,
     socketPath,
     ephemeral: true,
+    account: {
+      accountId: "acct_packed",
+      agentSessionToken: "tok_packed_session",
+      apiBaseUrl: apiOrigin,
+    },
     captureDestination: {
       kind: "caller_sink",
       sinkId: "packed-sink",
@@ -277,9 +393,8 @@ try {
     },
   });
 
-  const obs1 = await sess.observe({ mode: "ax" });
+  const obs1 = track(await sess.observe({ mode: "ax" }));
   assert.equal(obs1.ok, true, JSON.stringify(obs1));
-  transcripts.push(obs1);
   const scope = {
     contextId: obs1.receipt.contextId,
     pageId: obs1.receipt.pageId,
@@ -291,125 +406,189 @@ try {
     return { kind: "ref", ref: el.ref };
   };
 
+  // 0. Place AMBIENT_CLIP into the real browser clipboard before running the cutover flow!
+  const seedClick = track(await sess.click(refById(obs1, "seed-ambient-clip"), scope));
+  assert.equal(seedClick.ok, true, JSON.stringify(seedClick));
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(ambientClipboardSeeded, true, "ambient clipboard marker was not placed in browser");
+
   // 1. OAuth popup lineage + same-opener background popup isolation + delayed close + callback token scrubbing
-  await sess.rpc("page.evaluate", { ...scope, expression: "window.__spawnBgAd()" });
-  const clickOauth = await sess.click(refById(obs1, "oauth"), scope);
+  track(await sess.rpc("page.evaluate", { ...scope, expression: "window.__spawnBgAd()" }));
+  const clickOauth = track(await sess.click(refById(obs1, "oauth"), scope));
   assert.equal(clickOauth.ok, true, JSON.stringify(clickOauth));
-  transcripts.push(clickOauth);
   assert.equal((clickOauth.receipt.openedPages ?? []).some((p) => p.url.includes("/bg-ad")), false);
-  await new Promise((r) => setTimeout(r, 220));
-  const pagesRes = await sess.pages();
-  transcripts.push(pagesRes);
+  await new Promise((r) => setTimeout(r, 240));
+  const pagesRes = track(await sess.pages());
   assert.equal((pagesRes.receipt.closedPages ?? []).length >= 1, true);
-  assert.equal(JSON.stringify(pagesRes).includes("SECRET_OAUTH_TOKEN"), false);
-  assert.equal(JSON.stringify(pagesRes).includes("FRAG_SECRET"), false);
+  assert.equal(oauthAccountReceived, INTENDED_ACCOUNT);
 
   // 2. Same-document SPA replacement rejects stale ref
   const oldSpaRef = refById(obs1, "spa-action");
-  await sess.rpc("page.evaluate", { ...scope, expression: "window.__replaceSpa()" });
-  const staleClick = await sess.click(oldSpaRef, scope);
+  track(await sess.rpc("page.evaluate", { ...scope, expression: "window.__replaceSpa()" }));
+  const staleClick = track(await sess.click(oldSpaRef, scope));
   assert.equal(staleClick.ok, false);
   assert.equal(staleClick.error?.code, "target_stale");
 
-  // 3. 6-box split OTP atomically (verified document-bound group fill)
-  const otpRes = await sess.vaultOtp({
-    ...scope,
-    topOrigin: origin,
-    targets: [0, 1, 2, 3, 4, 5].map((i) => refById(obs1, \`o\${i}\`)),
-  });
+  // 3. 6-box split OTP atomically via DEFAULT shipped Squire provider (RFC 6238 TOTP) + submit verification!
+  const expectedOtpCode = generateTotpCode(TOTP_SEED);
+  assert.ok(expectedOtpCode && expectedOtpCode.length === 6);
+  const otpRes = track(
+    await sess.vaultOtp({
+      ...scope,
+      topOrigin: origin,
+      targets: [0, 1, 2, 3, 4, 5].map((i) => refById(obs1, \`o\${i}\`)),
+      submitTarget: refById(obs1, "verify-otp"),
+    }),
+  );
   assert.equal(otpRes.ok, true, JSON.stringify(otpRes));
-  transcripts.push(otpRes);
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(otpSubmittedValue, expectedOtpCode);
 
-  // 4. Restricted observe + preRevealFence -> reveal key -> blocks evaluate/screenshot/full & strips unknown-format headings/labels!
-  const revealClick = await sess.click(refById(obs1, "reveal"), { ...scope, preRevealFence: true });
+  // 4. Restricted observe + capture-bound preRevealFence -> reveal key -> blocks evaluate/screenshot/full
+  //    & returns ONLY broker-generated refs + closed-set enumerated metadata (zero page-authored strings)!
+  const obsPreReveal = track(await sess.observe({ ...scope, mode: "ax" }));
+  assert.equal(obsPreReveal.ok, true, JSON.stringify(obsPreReveal));
+  const revealClick = track(
+    await sess.click(refById(obsPreReveal, "reveal"), {
+      ...scope,
+      preRevealFence: { operationId: "op_packed_1" },
+    }),
+  );
   assert.equal(revealClick.ok, true, JSON.stringify(revealClick));
   await new Promise((r) => setTimeout(r, 120));
-  const blockedEval = await sess.rpc("page.evaluate", { ...scope, expression: "document.body.innerText" });
+  const blockedEval = track(
+    await sess.rpc("page.evaluate", { ...scope, expression: "document.body.innerText" }),
+  );
   assert.equal(blockedEval.ok, false);
   assert.equal(blockedEval.error?.code, "restricted_mode_active");
-  const obsAfter = await sess.observe({ ...scope, mode: "ax", restricted: true });
+
+  const obsAfter = track(await sess.observe({ ...scope, mode: "ax", restricted: true }));
   assert.equal(obsAfter.ok, true, JSON.stringify(obsAfter));
-  transcripts.push(obsAfter);
   assert.deepEqual(obsAfter.result.headings, []);
-  assert.equal(JSON.stringify(obsAfter).includes(SYNTH_KEY), false);
-  assert.equal(JSON.stringify(obsAfter).includes(UNKNOWN_FMT_SECRET), false);
+  assert.deepEqual(obsAfter.result.notices, []);
+  for (const el of obsAfter.result.elements) {
+    assert.equal(el.id, null);
+    assert.equal(el.name, null);
+    assert.equal(el.testId, null);
+    assert.equal(el.visibleText, null);
+    assert.equal(el.ariaLabel, null);
+    assert.equal(el.labelText, null);
+    assert.equal(el.value, null);
+  }
+
+  // Locate newly revealed <code> and copy-trap <button> strictly via enumerated tags + broker node identities!
+  const preNodeIds = new Set(obsPreReveal.result.elements.map((e) => e.observationIdentity));
+  const keyRef = obsAfter.result.elements.find((e) => e.tag === "code")?.ref;
+  const copyTrapRef = obsAfter.result.elements.find(
+    (e) => e.tag === "button" && !preNodeIds.has(e.observationIdentity),
+  )?.ref;
+  assert.ok(keyRef, "missing revealed <code> ref");
+  assert.ok(copyTrapRef, "missing revealed copy-trap <button> ref");
 
   // 5. Destination override & raw selector targets rejected
-  const keyRef = obsAfter.result.elements.find((e) => e.id === "key-box")?.ref;
-  assert.ok(keyRef, "missing key-box ref");
-  const overrideRes = await sess.rpc("vault.captureFromPage", {
-    ...scope,
-    expectedOrigin: origin,
-    elementRef: keyRef,
-    name: "bad",
-    operationId: "op_override",
-    destination: { kind: "vault", provider: "squire" },
-  });
+  const overrideRes = track(
+    await sess.rpc("vault.captureFromPage", {
+      ...scope,
+      expectedOrigin: origin,
+      elementRef: keyRef,
+      name: "bad",
+      operationId: "op_override",
+      destination: { kind: "vault", provider: "squire" },
+    }),
+  );
   assert.equal(overrideRes.ok, false);
   assert.equal(overrideRes.error?.code, "destination_override_rejected");
 
-  const selectorRes = await sess.rpc("vault.captureFromPage", {
-    ...scope,
-    expectedOrigin: origin,
-    target: { kind: "selector", selector: "#key-box" },
-    name: "bad-sel",
-    operationId: "op_sel",
-  });
+  const selectorRes = track(
+    await sess.rpc("vault.captureFromPage", {
+      ...scope,
+      expectedOrigin: origin,
+      target: { kind: "selector", selector: "#key-box" },
+      name: "bad-sel",
+      operationId: "op_sel",
+    }),
+  );
   assert.equal(selectorRes.ok, false);
   assert.equal(selectorRes.error?.code, "invalid_arguments");
 
-  // 6. Async writeText copy-capture returns capture_unavailable
-  const asyncCopyRes = await sess.vaultCaptureFromPage({
-    ...scope,
-    expectedOrigin: origin,
-    strategy: "copy_click",
-    target: refById(obs1, "copy-async"),
-    name: "async-copy",
-    operationId: "op_async_copy",
-  });
-  assert.equal(asyncCopyRes.ok, false, JSON.stringify(asyncCopyRes));
-  assert.equal(asyncCopyRes.error?.code, "capture_unavailable", JSON.stringify(asyncCopyRes));
+  // 6. Ambient clipboard trap button -> capture_unavailable; ambient marker NEVER reaches sink!
+  const copyTrapRes = track(
+    await sess.vaultCaptureFromPage({
+      ...scope,
+      expectedOrigin: origin,
+      strategy: "copy_click",
+      elementRef: copyTrapRef,
+      name: "ambient-trap",
+      operationId: "op_ambient_trap",
+    }),
+  );
+  assert.equal(copyTrapRes.ok, false, JSON.stringify(copyTrapRes));
+  assert.equal(copyTrapRes.error?.code, "capture_unavailable", JSON.stringify(copyTrapRes));
 
-  // 7. Element-backed capture with dropped ack -> outcome_unknown -> reconcile -> stored=true, exactly 1 write
-  const cap1 = await sess.vaultCaptureFromPage({
-    ...scope,
-    expectedOrigin: origin,
-    elementRef: keyRef,
-    name: "packed-api-key",
-    operationId: "op_packed_1",
-  });
+  // 7. Element-backed capture with dropped ack -> outcome_unknown -> reconcile -> stored=true, exactly 1 write, disarms fence!
+  const cap1 = track(
+    await sess.vaultCaptureFromPage({
+      ...scope,
+      expectedOrigin: origin,
+      elementRef: keyRef,
+      name: "packed-api-key",
+      operationId: "op_packed_1",
+    }),
+  );
   assert.equal(cap1.ok, false, JSON.stringify(cap1));
   assert.equal(cap1.error?.code, "outcome_unknown", JSON.stringify(cap1));
-  transcripts.push(cap1);
 
-  const cap2 = await sess.vaultCaptureFromPage({
-    ...scope,
-    expectedOrigin: origin,
-    elementRef: keyRef,
-    name: "packed-api-key",
-    operationId: "op_packed_1",
-  });
+  const cap2 = track(
+    await sess.vaultCaptureFromPage({
+      ...scope,
+      expectedOrigin: origin,
+      elementRef: keyRef,
+      name: "packed-api-key",
+      operationId: "op_packed_1",
+    }),
+  );
   assert.equal(cap2.ok, true, JSON.stringify(cap2));
   assert.equal(cap2.result?.stored, true);
   assert.equal(cap2.result?.reconciled, true);
-  transcripts.push(cap2);
 
+  // 8. Complete signup as the intended account and verify server-side completion!
+  const finishClick = track(await sess.click(refById(obs1, "finish-signup"), scope));
+  assert.equal(finishClick.ok, true, JSON.stringify(finishClick));
+  await new Promise((r) => setTimeout(r, 80));
+  assert.equal(intendedAccountCompleted, INTENDED_ACCOUNT);
+
+  // 9. Strict invariant assertions across ALL stored entries, ALL RPC responses/receipts, AND ALL collected logs!
   assert.equal(mintedCount, 1);
   assert.equal(storeCount, 1);
   assert.equal(storedEntries.length, 1);
   assert.equal(storedEntries[0].fields.api_key, SYNTH_KEY);
-  const allTranscriptJson = JSON.stringify(transcripts);
-  assert.equal(allTranscriptJson.includes(SYNTH_KEY), false);
-  assert.equal(allTranscriptJson.includes(UNKNOWN_FMT_SECRET), false);
-  assert.equal(allTranscriptJson.includes(AMBIENT_CLIP), false);
-  assert.equal(allTranscriptJson.includes(OTP_CODE), false);
+  assert.notEqual(storedEntries[0].fields.api_key, AMBIENT_CLIP);
+
+  const combinedSurface = JSON.stringify(transcripts) + "\\n" + collectedLogs.join("");
+  for (const forbidden of [
+    SYNTH_KEY,
+    UNKNOWN_FMT_SECRET,
+    AMBIENT_CLIP,
+    expectedOtpCode,
+    "SECRET_OAUTH_TOKEN",
+    "FRAG_SECRET",
+  ]) {
+    assert.equal(
+      combinedSurface.includes(forbidden),
+      false,
+      \`Secret/marker leaked into transcripts or logs: \${forbidden}\`,
+    );
+  }
 
   await sess.close();
-  console.log("PACKED_CUTOVER_E2E=PASS");
+  origStdoutWrite("PACKED_CUTOVER_E2E=PASS\\n");
 } finally {
+  process.stdout.write = origStdoutWrite;
+  process.stderr.write = origStderrWrite;
   await listener.close().catch(() => undefined);
   await broker.shutdown().catch(() => undefined);
   server.close();
+  mockApiServer.close();
   fs.rmSync(tmpDir, { recursive: true, force: true });
 }
 `,
