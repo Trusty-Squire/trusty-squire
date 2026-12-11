@@ -47,7 +47,6 @@ export {
 export {
   SquirewrightDriver,
   type SquirewrightDriverOptions,
-  type DialogPolicy,
   type SquirewrightDialogRecord,
   type SquirewrightFileChooserRecord,
   type SquirewrightDownloadRecord,

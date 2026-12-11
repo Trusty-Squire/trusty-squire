@@ -82,15 +82,14 @@ import {
   type ObserveFrameDescriptor,
 } from "./observe.js";
 
-export type DialogPolicy = "dismiss" | "accept";
-
 export interface SquirewrightDialogRecord {
+  id: string;
   pageId: OpaquePageId;
   type: string;
   message: string;
   url: string;
   defaultPrompt?: string;
-  accepted: boolean;
+  status: "pending" | "accepted" | "dismissed";
   timestamp: number;
 }
 
@@ -120,8 +119,6 @@ export interface SquirewrightDriverOptions {
   humanize?: boolean;
   /** Optional PRNG seed for deterministic humanized cadence in tests. */
   seed?: number;
-  /** Default policy when an unexpected JS alert/confirm/prompt opens (default "dismiss"). */
-  dialogPolicy?: DialogPolicy;
   /** Default host-side timeout for individual CDP actions in ms (default 10_000). */
   actionTimeoutMs?: number;
   /** Default host-side timeout for page navigations in ms (default 15_000). */
@@ -221,7 +218,6 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private readonly rng: RandomSource | undefined;
   private readonly actionTimeoutMs: number;
   private readonly navigationTimeoutMs: number;
-  private dialogPolicy: DialogPolicy;
   private readonly downloadDir: string;
   private readonly ownsDownloadDir: boolean;
   private readonly captchaOptions: Tier1CaptchaOptions | undefined;
@@ -242,6 +238,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   private activePageId: OpaquePageId | null = null;
   private readonly dialogHistory: SquirewrightDialogRecord[] = [];
+  private readonly pendingDialogsById = new Map<
+    string,
+    { record: SquirewrightDialogRecord; page: InternalPageState }
+  >();
   private readonly fileChooserHistory: SquirewrightFileChooserRecord[] = [];
   private nextFileChooserFiles: string[] | null = null;
   private readonly downloads = new Map<string, SquirewrightDownloadRecord>();
@@ -262,7 +262,6 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.client = launcher.client;
     this.humanize = options.humanize ?? true;
     this.rng = options.seed !== undefined ? createSeededRng(options.seed) : undefined;
-    this.dialogPolicy = options.dialogPolicy ?? "dismiss";
     this.actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
     this.navigationTimeoutMs = options.navigationTimeoutMs ?? 15_000;
     this.captchaOptions = options.captchaOptions;
@@ -338,8 +337,39 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return { contextId: this.defaultContextId };
   }
 
-  setDialogPolicy(policy: DialogPolicy): void {
-    this.dialogPolicy = policy;
+  pendingDialogs(pageId?: OpaquePageId): SquirewrightDialogRecord[] {
+    const out: SquirewrightDialogRecord[] = [];
+    for (const { record } of this.pendingDialogsById.values()) {
+      if (pageId === undefined || record.pageId === pageId) {
+        out.push({ ...record });
+      }
+    }
+    return out;
+  }
+
+  /** Explicitly answer a pending native JS dialog (`alert`/`confirm`/`prompt`/`beforeunload`). */
+  async answerDialog(
+    id: string,
+    action: "accept" | "dismiss",
+    promptText?: string,
+  ): Promise<void> {
+    const entry = this.pendingDialogsById.get(id);
+    if (entry === undefined) {
+      throw new Error("stale_native_dialog");
+    }
+    if (promptText !== undefined && (entry.record.type !== "prompt" || action !== "accept")) {
+      throw new Error("prompt_text_requires_prompt_accept");
+    }
+    this.pendingDialogsById.delete(id);
+    entry.record.status = action === "accept" ? "accepted" : "dismissed";
+    await this.client.send(
+      "Page.handleJavaScriptDialog",
+      {
+        accept: action === "accept",
+        ...(promptText !== undefined ? { promptText } : {}),
+      },
+      { sessionId: entry.page.cdpSessionId, timeoutMs: 3_000 },
+    );
   }
 
   getDialogHistory(pageId?: OpaquePageId): SquirewrightDialogRecord[] {
@@ -643,8 +673,12 @@ export class SquirewrightDriver implements ReplDriverBackend {
         if (sessionId === undefined) return;
         const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
         if (page === undefined) return;
-        const accept = this.dialogPolicy === "accept";
+        // Never auto-dismiss native dialogs: record as pending and interrupt any
+        // waiting action so the caller can explicitly accept or dismiss without
+        // hanging or silently cancelling legitimate confirmations.
+        const id = randomUUID();
         const record: SquirewrightDialogRecord = {
+          id,
           pageId: page.pageId,
           type: typeof params.type === "string" ? params.type : "alert",
           message: typeof params.message === "string" ? params.message : "",
@@ -652,24 +686,13 @@ export class SquirewrightDriver implements ReplDriverBackend {
           ...(typeof params.defaultPrompt === "string"
             ? { defaultPrompt: params.defaultPrompt }
             : {}),
-          accepted: accept,
+          status: "pending",
           timestamp: Date.now(),
         };
         this.dialogHistory.push(record);
+        this.pendingDialogsById.set(id, { record, page });
         page.dialogRevision += 1;
         for (const wake of [...page.dialogWaiters]) wake();
-        void this.client
-          .send(
-            "Page.handleJavaScriptDialog",
-            {
-              accept,
-              ...(accept && record.defaultPrompt !== undefined
-                ? { promptText: record.defaultPrompt }
-                : {}),
-            },
-            { sessionId: page.cdpSessionId, timeoutMs: 3_000 },
-          )
-          .catch(() => undefined);
       }),
     );
 
@@ -788,6 +811,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   private bumpPageDocGen(page: InternalPageState): void {
     page.docGen = asDocumentGeneration(page.docGen + 1);
+    for (const [dialogId, entry] of this.pendingDialogsById) {
+      if (entry.page.pageId === page.pageId) {
+        this.pendingDialogsById.delete(dialogId);
+      }
+    }
     for (const [ref, entry] of this.targetRefs) {
       if (entry.pageId === page.pageId) {
         this.targetRefs.delete(ref);
@@ -805,6 +833,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.oopifParentPage.delete(childSessionId);
     }
     page.childSessions.clear();
+    for (const [dialogId, entry] of this.pendingDialogsById) {
+      if (entry.page.pageId === page.pageId) {
+        this.pendingDialogsById.delete(dialogId);
+      }
+    }
     for (const [ref, entry] of this.targetRefs) {
       if (entry.pageId === page.pageId) {
         this.targetRefs.delete(ref);
@@ -1219,6 +1252,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
         return record;
       },
       withDialogInterrupt: async <T>(action: () => Promise<T>): Promise<T> => {
+        if (this.pendingDialogs(page.pageId).length > 0) {
+          throw new Error("native_dialog_pending: answer the observed dialog first");
+        }
         const revBefore = page.dialogRevision;
         let dialogTriggered = false;
         let wakeResolve: (() => void) | null = null;
@@ -1531,11 +1567,18 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
   }
 
+  private assertNoPendingDialog(page: InternalPageState): void {
+    if (this.pendingDialogs(page.pageId).length > 0) {
+      throw new Error("native_dialog_pending: answer the observed dialog first");
+    }
+  }
+
   async click(
     target: OpaqueDriverTarget & { method: ClickMethod },
     handle: PageHandle,
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
     const ctx = this.buildActionContext(page, handle);
     await performClick(ctx, target);
   }
@@ -1547,6 +1590,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     handle: PageHandle,
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
     const ctx = this.buildActionContext(page, handle);
     await performType(ctx, target, text, sealed === true);
   }
@@ -1557,12 +1601,14 @@ export class SquirewrightDriver implements ReplDriverBackend {
     handle: PageHandle,
   ): Promise<string> {
     const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
     const ctx = this.buildActionContext(page, handle);
     return await performSelect(ctx, target, optionMatcher);
   }
 
   async press(key: string, handle: PageHandle): Promise<void> {
     const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
     const ctx = this.buildActionContext(page, handle);
     await performPress(ctx, key);
   }
@@ -1573,6 +1619,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     element?: OpaqueDriverTarget,
   ): Promise<void> {
     const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
     const ctx = this.buildActionContext(page, handle);
     await performScroll(ctx, direction, element);
   }
@@ -1704,11 +1751,13 @@ export class SquirewrightDriver implements ReplDriverBackend {
             const sealed =
               attrs["data-ts-sealed-payment"] !== undefined ||
               attrs["data-ts-card-mask"] !== undefined;
-            const ac = (attrs.autocomplete ?? "").toLowerCase();
-            const isCardAc = ac.includes("cc-number") || ac.includes("cc-csc");
             const attrVal = attrs.value ?? "";
 
-            if (sealed || isCardAc || textMatchesNeedle(attrVal)) {
+            // Narrow mask scope (AGENTS.md §11): mask ONLY explicitly registered
+            // injected card nodes or nodes whose live value/text holds the
+            // released PAN (>=8 digit prefix) or CVV — never blank or
+            // merchant-last4 autocomplete-hinted fields.
+            if (sealed || textMatchesNeedle(attrVal)) {
               guaranteedMaskNodes.add(node.backendNodeId);
             } else if (
               tag === "input" ||

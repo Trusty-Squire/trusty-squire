@@ -489,16 +489,18 @@ describe.runIf(CHROME_BINARY !== null)(
           }
         });
 
-        it("6. JS dialogs (alert/confirm) do not hang and subsequent actions succeed", async () => {
+        it("6. JS dialogs (confirm) do not hang or auto-dismiss; explicit answer unblocks subsequent actions", async () => {
           const srv = await startServer((_req, res) => {
             res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
               <html><body>
-                <button id="trigger-dialog" type="button">Alert</button>
+                <button id="trigger-dialog" type="button">Confirm</button>
                 <button id="post-dialog" type="button">Continue</button>
                 <script>
                   document.body.dataset.continued = "0";
+                  document.body.dataset.confirmed = "pending";
                   document.getElementById("trigger-dialog").addEventListener("click", () => {
-                    window.alert("Unexpected alert!");
+                    const accepted = window.confirm("Confirm legitimate action?");
+                    document.body.dataset.confirmed = String(accepted);
                   });
                   document.getElementById("post-dialog").addEventListener("click", () => {
                     document.body.dataset.continued = String(Number(document.body.dataset.continued) + 1);
@@ -513,28 +515,37 @@ describe.runIf(CHROME_BINARY !== null)(
           await h.driver.navigate(srv.origin, p0.handle);
           const p1 = await h.driver.currentPage();
 
+          // Clicking must interrupt cleanly without hanging and WITHOUT auto-dismissing.
           await h.driver.click(
             { kind: "selector", selector: "#trigger-dialog", method: "click" },
             p1.handle,
           );
-          if (h.controller !== undefined && h.controller.nativeDialogs.blocked) {
+
+          // Both backends must refuse further clicks while the native dialog is still pending.
+          await expect(
+            h.driver.click({ kind: "selector", selector: "#post-dialog", method: "click" }, p1.handle),
+          ).rejects.toThrow(/native_dialog_pending/);
+
+          // Explicitly accept the confirmation dialog on whichever backend is active.
+          if (h.controller !== undefined) {
             const pendingDialog = h.controller.nativeDialogs.evidence()[0];
-            if (pendingDialog !== undefined) {
-              await h.controller.nativeDialogs.answer(pendingDialog.id, "dismiss");
-            }
+            expect(pendingDialog?.text).toBe("Confirm legitimate action?");
+            await h.controller.nativeDialogs.answer(pendingDialog!.id, "accept");
+          } else if (h.squirewright !== undefined) {
+            const pending = h.squirewright.pendingDialogs(p1.handle.pageId);
+            expect(pending).toHaveLength(1);
+            expect(pending[0]!.message).toBe("Confirm legitimate action?");
+            await h.squirewright.answerDialog(pending[0]!.id, "accept");
           }
+
           await h.driver.click(
             { kind: "selector", selector: "#post-dialog", method: "click" },
             p1.handle,
           );
+          expect(await h.driver.evaluate(p1.handle, "document.body.dataset.confirmed")).toBe("true");
           expect(
             await h.driver.evaluate(p1.handle, "Number(document.body.dataset.continued)"),
           ).toBe(1);
-          if (h.squirewright !== undefined) {
-            const dialogs = h.squirewright.getDialogHistory(p1.handle.pageId);
-            expect(dialogs).toHaveLength(1);
-            expect(dialogs[0]!.message).toBe("Unexpected alert!");
-          }
         });
 
         it("7. downloads trigger exact single fetch without hanging", async () => {
@@ -1423,10 +1434,12 @@ describe.runIf(CHROME_BINARY !== null)(
       const profilesRoot = join(dir, "profiles");
       const proxySock = join(dir, "proxy-broker.sock");
 
+      const defaultProfileDir = join(dir, "default-profile");
       const proxyBroker = new OperatorBroker({
         registryBaseUrl: "https://registry.invalid",
         driverBackend: "squirewright",
         profilesRootDir: profilesRoot,
+        defaultProfileDir,
       });
       const proxyListener = await listenBroker(proxySock, proxyBroker);
       cleanups.push(async () => {
@@ -1488,6 +1501,61 @@ describe.runIf(CHROME_BINARY !== null)(
       await proxyClient.call("close", {
         sessionId: opened2.sessionId!,
         args: { session_id: opened2.sessionId! },
+      });
+
+      // 1b. Default durable profile preserves login cookies across restarts AND shares
+      //     a single Chrome cell across concurrent opens on the same default profile!
+      const def1 = (await proxyClient.call("open", {
+        serviceUrl: targetSrv.origin,
+        repl: true,
+      })) as { sessionId?: string };
+      expect(def1.sessionId).toBeTruthy();
+      await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: def1.sessionId!,
+        method: "page.evaluate",
+        params: { expression: 'document.cookie = "squire_login=persisted_token; path=/; max-age=3600"' },
+      });
+
+      // Second concurrent open on default durable profile reuses the same Chrome cell.
+      const def2 = (await proxyClient.call("open", {
+        serviceUrl: targetSrv.origin,
+        repl: true,
+      })) as { sessionId?: string };
+      expect(def2.sessionId).toBeTruthy();
+      const sharedCookie = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: def2.sessionId!,
+        method: "page.evaluate",
+        params: { expression: "document.cookie" },
+      })) as { result: string };
+      expect(sharedCookie.result).toContain("squire_login=persisted_token");
+
+      await proxyClient.call("close", {
+        sessionId: def1.sessionId!,
+        args: { session_id: def1.sessionId! },
+      });
+      await proxyClient.call("close", {
+        sessionId: def2.sessionId!,
+        args: { session_id: def2.sessionId! },
+      });
+
+      // Reopen default durable profile after full Chrome shutdown -> login cookie persists!
+      const def3 = (await proxyClient.call("open", {
+        serviceUrl: targetSrv.origin,
+        repl: true,
+      })) as { sessionId?: string };
+      expect(def3.sessionId).toBeTruthy();
+      const persistedCookie = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: def3.sessionId!,
+        method: "page.evaluate",
+        params: { expression: "document.cookie" },
+      })) as { result: string };
+      expect(persistedCookie.result).toContain("squire_login=persisted_token");
+      await proxyClient.call("close", {
+        sessionId: def3.sessionId!,
+        args: { session_id: def3.sessionId! },
       });
 
       // 2. Remote CDP attach through OperatorBroker (`cdpEndpoint` over WebSocket).
@@ -1613,11 +1681,13 @@ describe.runIf(CHROME_BINARY !== null)(
       }
     });
 
-    it("masks card fields inside closed shadow roots and withholds screenshots fail-closed when mask discovery fails", async () => {
+    it("masks card fields inside closed shadow roots, preserves unmasked merchant-last4 autocomplete fields, and withholds screenshots fail-closed when mask discovery fails", async () => {
       const srv = await startServer((_req, res) => {
         res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
           <html><body style="margin:0;padding:24px;background:#102040;">
             <div id="closed-card-host"></div>
+            <input id="merchant-last4" autocomplete="cc-number" value="•••• 4242"
+                   style="width:260px;height:44px;font-size:20px;background:#ffffff;color:#000000;border:0;display:block;margin-top:16px;" />
             <script>
               const sr = document.getElementById("closed-card-host").attachShadow({ mode: "closed" });
               sr.innerHTML = '<input id="shadow-pan" style="width:260px;height:44px;font-size:20px;background:#ffffff;color:#000000;border:0;display:block;" />';
@@ -1644,11 +1714,18 @@ describe.runIf(CHROME_BINARY !== null)(
       const pngBuf = Buffer.from(pngBase64, "base64");
       const { data, info } = await sharp(pngBuf).raw().toBuffer({ resolveWithObject: true });
 
-      // Sample center of the closed-shadow input box (24 + 130 = 154, 24 + 22 = 46) — MUST be masked #e8e8e8!
+      // 1. Center of closed-shadow PAN input (24 + 130 = 154, 24 + 22 = 46) — MUST be masked #e8e8e8!
       const offset = (46 * info.width + 154) * info.channels;
       expect(data[offset]).toBe(0xe8);
       expect(data[offset + 1]).toBe(0xe8);
       expect(data[offset + 2]).toBe(0xe8);
+
+      // 2. Corner inside merchant-last4 autocomplete="cc-number" field (y = 24 + 44 + 16 + 4 = 88, x = 260)
+      //    MUST stay unmasked white (#ffffff) — autocomplete alone must NOT trigger over-masking!
+      const last4Off = (88 * info.width + 260) * info.channels;
+      expect(data[last4Off]).toBe(0xff);
+      expect(data[last4Off + 1]).toBe(0xff);
+      expect(data[last4Off + 2]).toBe(0xff);
 
       // Fail-closed: if mask discovery fails while cardMask is active, screenshot MUST be withheld!
       const origSend = sw.client.send.bind(sw.client);

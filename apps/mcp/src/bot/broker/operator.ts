@@ -36,13 +36,15 @@ import {
   stopOperateShareAndWait,
   withAgentShareControl,
 } from "../live-share.js";
-import { resolveNamedProfileDir } from "../profile.js";
+import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import {
   createOpaqueBrowserDriver,
   resolveDriverBackendKind,
   SquirewrightDriver,
   type DriverBackendKind,
+  type OpaquePageInfo,
+  type PageHandle,
   type ReplDriverBackend,
   type SquirewrightLaunchOptions,
   type Tier1CaptchaOptions,
@@ -927,6 +929,10 @@ export class OperatorBroker implements BrokerTransportPort {
     string,
     { principalId: string; controller: AbortController }
   >();
+  private readonly squirewrightCells = new Map<
+    string,
+    { driver: SquirewrightDriver; refCount: number }
+  >();
   constructor(
     private readonly config: {
       registryBaseUrl: string;
@@ -943,6 +949,8 @@ export class OperatorBroker implements BrokerTransportPort {
       shareTunnelFactory?: Parameters<typeof shareOperateSession>[1];
       /** Optional custom profiles root dir used for named profile validation/resolution. */
       profilesRootDir?: string;
+      /** Optional default durable Chrome profile dir for non-ephemeral Squirewright REPL sessions (defaults to `currentProfileDir()`). */
+      defaultProfileDir?: string;
       /** Select REPL driver backend ("patchright" default, or "squirewright" raw CDP). */
       driverBackend?: DriverBackendKind;
       /** Optional remote CDP endpoint for Squirewright (overrides `BOT_CDP_ENDPOINT`). */
@@ -1664,6 +1672,7 @@ export class OperatorBroker implements BrokerTransportPort {
     const pinnedApi = this.apiFor(principal, account);
     setServingAccountId(account?.accountId ?? null);
 
+    const isEphemeral = input.ephemeral === true;
     const profileDir =
       input.profile !== undefined
         ? resolveNamedProfileDir(
@@ -1672,7 +1681,9 @@ export class OperatorBroker implements BrokerTransportPort {
               ? { profilesRootDir: this.config.profilesRootDir }
               : undefined,
           )
-        : undefined;
+        : !isEphemeral
+          ? (this.config.defaultProfileDir ?? currentProfileDir())
+          : undefined;
 
     const effectiveCdpEndpoint =
       this.config.cdpEndpoint ??
@@ -1696,55 +1707,121 @@ export class OperatorBroker implements BrokerTransportPort {
       principal,
       async (id, signal) => {
         if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
-        const driver =
-          this.config.squirewrightDriverFactory !== undefined
-            ? await this.config.squirewrightDriverFactory({
-                principal,
-                sessionId: id,
-                serviceUrl: input.serviceUrl,
-                ...(profileDir !== undefined ? { profileDir } : {}),
-                ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-                ...(input.background !== undefined ? { background: input.background } : {}),
-                ...(input.ephemeral === true ? { ephemeral: true } : {}),
-                ...(effectiveCdpEndpoint !== undefined ? { cdpEndpoint: effectiveCdpEndpoint } : {}),
-              })
-            : effectiveCdpEndpoint !== undefined
-              ? await SquirewrightDriver.connect({
-                  cdpEndpoint: effectiveCdpEndpoint,
-                  ...(this.config.squirewrightCaptchaOptions !== undefined
-                    ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-                    : {}),
-                  signal,
-                })
-              : await SquirewrightDriver.launch({
-                  background: input.background ?? true,
+        const useSharedCell =
+          !isEphemeral &&
+          profileDir !== undefined &&
+          this.config.squirewrightDriverFactory === undefined &&
+          effectiveCdpEndpoint === undefined;
+
+        let driver: SquirewrightDriver;
+        let reusedSharedCell = false;
+        let sessionPageHandle: PageHandle | null = null;
+
+        if (useSharedCell) {
+          const existingCell = this.squirewrightCells.get(profileDir);
+          if (existingCell !== undefined && !existingCell.driver.client.isClosed) {
+            existingCell.refCount += 1;
+            driver = existingCell.driver;
+            reusedSharedCell = true;
+          } else {
+            if (existingCell !== undefined) this.squirewrightCells.delete(profileDir);
+            driver = await SquirewrightDriver.launch({
+              background: input.background ?? true,
+              profileDir,
+              ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+              ...(this.config.squirewrightProbeEgressGeo !== undefined
+                ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
+                : {}),
+              ...(this.config.squirewrightCaptchaOptions !== undefined
+                ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                : {}),
+              signal,
+            });
+            this.squirewrightCells.set(profileDir, { driver, refCount: 1 });
+          }
+        } else {
+          driver =
+            this.config.squirewrightDriverFactory !== undefined
+              ? await this.config.squirewrightDriverFactory({
+                  principal,
+                  sessionId: id,
+                  serviceUrl: input.serviceUrl,
                   ...(profileDir !== undefined ? { profileDir } : {}),
                   ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-                  ...(this.config.squirewrightProbeEgressGeo !== undefined
-                    ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
+                  ...(input.background !== undefined ? { background: input.background } : {}),
+                  ...(isEphemeral ? { ephemeral: true } : {}),
+                  ...(effectiveCdpEndpoint !== undefined
+                    ? { cdpEndpoint: effectiveCdpEndpoint }
                     : {}),
-                  ...(this.config.squirewrightCaptchaOptions !== undefined
-                    ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-                    : {}),
-                  signal,
-                });
+                })
+              : effectiveCdpEndpoint !== undefined
+                ? await SquirewrightDriver.connect({
+                    cdpEndpoint: effectiveCdpEndpoint,
+                    ...(this.config.squirewrightCaptchaOptions !== undefined
+                      ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                      : {}),
+                    signal,
+                  })
+                : await SquirewrightDriver.launch({
+                    background: input.background ?? true,
+                    ...(profileDir !== undefined ? { profileDir } : {}),
+                    ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                    ...(this.config.squirewrightProbeEgressGeo !== undefined
+                      ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
+                      : {}),
+                    ...(this.config.squirewrightCaptchaOptions !== undefined
+                      ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                      : {}),
+                    signal,
+                  });
+        }
+
+        const releaseDriver = async (): Promise<void> => {
+          if (useSharedCell && profileDir !== undefined) {
+            const cell = this.squirewrightCells.get(profileDir);
+            if (cell !== undefined && cell.driver === driver) {
+              cell.refCount = Math.max(0, cell.refCount - 1);
+              if (cell.refCount > 0) {
+                if (sessionPageHandle !== null) {
+                  await driver
+                    .closePage({
+                      contextId: sessionPageHandle.contextId,
+                      pageId: sessionPageHandle.pageId,
+                    })
+                    .catch(() => undefined);
+                }
+                return;
+              }
+              this.squirewrightCells.delete(profileDir);
+            }
+          }
+          await driver.close().catch(() => undefined);
+        };
 
         targetId =
           driver.transportKind === "websocket" ? "squirewright-remote-cdp" : "squirewright-cdp";
 
         try {
-          const initialPage = await driver.currentPage();
-          if (input.serviceUrl.length > 0 && initialPage.url !== input.serviceUrl) {
-            await driver.navigate(input.serviceUrl, initialPage.handle);
+          let landed: OpaquePageInfo;
+          if (reusedSharedCell) {
+            landed = await driver.newPage({
+              ...(input.serviceUrl.length > 0 ? { url: input.serviceUrl } : {}),
+            });
+          } else {
+            const initialPage = await driver.currentPage();
+            if (input.serviceUrl.length > 0 && initialPage.url !== input.serviceUrl) {
+              await driver.navigate(input.serviceUrl, initialPage.handle);
+            }
+            landed = await driver.currentPage();
           }
-          const landed = await driver.currentPage();
+          sessionPageHandle = landed.handle;
           currentUrl = landed.url;
           const captcha = await driver.attemptLocalCaptcha(landed.handle);
           if (captcha.status === "needs_owner_action") {
             captchaOwnerAction = captcha;
           }
         } catch (err) {
-          await driver.close().catch(() => undefined);
+          await releaseDriver();
           throw err;
         }
 
@@ -1765,7 +1842,6 @@ export class OperatorBroker implements BrokerTransportPort {
           }) ?? defaultVault;
 
         // Ephemeral session idle reaping (matching legacy BrowserCustody TTL + pin semantics).
-        const isEphemeral = input.ephemeral === true;
         const idleTtlMs = input.ephemeralIdleTtlMs ?? DEFAULT_EPHEMERAL_IDLE_TTL_MS;
         const activePins = new Set<string>();
         let idleTimer: ReturnType<typeof setTimeout> | null = null;
@@ -1785,7 +1861,7 @@ export class OperatorBroker implements BrokerTransportPort {
           activePins.clear();
           unbindGate();
           defaultVault.cleanup();
-          void driver.close().catch(() => undefined);
+          void releaseDriver();
         };
 
         const armIdleTimer = (): void => {
@@ -1879,7 +1955,7 @@ export class OperatorBroker implements BrokerTransportPort {
               activePins.clear();
               unbindGate();
               defaultVault.cleanup();
-              await driver.close().catch(() => undefined);
+              await releaseDriver();
             }
             return true;
           },
@@ -2074,6 +2150,10 @@ export class OperatorBroker implements BrokerTransportPort {
       entry.cleanup?.();
     }
     this.replBridges.clear();
+    for (const cell of this.squirewrightCells.values()) {
+      await cell.driver.close().catch(() => undefined);
+    }
+    this.squirewrightCells.clear();
     for (const request of this.requestControllers.values())
       request.controller.abort(new BrokerRefusal("broker_lost", "Broker is shutting down"));
     await this.authority.shutdown();
