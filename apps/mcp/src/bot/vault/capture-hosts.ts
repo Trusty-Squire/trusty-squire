@@ -3,7 +3,15 @@ import { getDomain } from "tldts";
 import { BrokerRefusal } from "../broker/refusal.js";
 
 const hostname =
-  /^(?:[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?$/;
+  /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+
+function isExactUrlHostname(host: string): boolean {
+  try {
+    return new URL(`https://${host}`).hostname === host;
+  } catch {
+    return false;
+  }
+}
 
 export function captureHostHints(
   origin: string,
@@ -22,19 +30,19 @@ export function captureHostHints(
   const normalized = new Set<string>();
   for (const host of hosts) {
     if (
-      host.length > 256 ||
+      host.length > 253 ||
       !hostname.test(host) ||
-      /\s/.test(host) ||
+      !isExactUrlHostname(host) ||
       isIP(host) ||
       domain === null ||
       getDomain(host, { allowPrivateDomains: true }) !== domain
     ) {
       throw new BrokerRefusal(
         "invalid_arguments",
-        "Each API host must be an exact hostname within the capture origin's registrable domain",
+        "Each API host must be an exact lowercase hostname within the capture origin's registrable domain",
       );
     }
-    normalized.add(host.toLowerCase());
+    normalized.add(host);
   }
   return { apiHosts: [...normalized].sort() };
 }

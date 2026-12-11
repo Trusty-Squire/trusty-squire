@@ -859,11 +859,18 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     };
     const ipinfo = await squireProvider.capture!({
       ...capture,
-      apiHosts: ["ipinfo.io", "API.IPINFO.IO", "api.ipinfo.io"],
+      apiHosts: ["ipinfo.io", "api.ipinfo.io", "api.ipinfo.io"],
     });
     expect(squireStoreCalls.at(-1)?.observed_hosts).toEqual(["ipinfo.io", "api.ipinfo.io"]);
     expect(ipinfo.allowedHosts).toEqual(["ipinfo.io", "api.ipinfo.io"]);
+    const longPrefix = ("a".repeat(63) + ".").repeat(3);
+    const longHost = (length: number) =>
+      longPrefix + "b".repeat(length - longPrefix.length - ".ipinfo.io".length) + ".ipinfo.io";
     for (const apiHosts of [
+      [longHost(254)],
+      [longHost(255)],
+      ["xn--a.ipinfo.io"],
+      ["API.ipinfo.io"],
       ["evil.com"],
       ["*.ipinfo.io"],
       ["https://ipinfo.io"],
@@ -891,6 +898,12 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       });
     }
     expect(squireStoreCalls).toHaveLength(2);
+    const longest = await squireProvider.capture!({
+      ...capture,
+      name: "long-host",
+      apiHosts: [longHost(253)],
+    });
+    expect(longest.allowedHosts).toContain(longHost(253));
     const tenant = await squireProvider.capture!({
       ...capture,
       name: "tenant",
@@ -1744,7 +1757,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         sinkId: "flaky-confirm",
         sink: {
           store: async (record) => {
-            expect(record.apiHosts).toEqual(["api.service.example"]);
+            expect(record.apiHosts).toEqual(["api.service.example", "data.service.example"]);
             sinkStoreInvocations += 1;
             return { entryId: "flaky_confirm_entry_1", stored: true, created: true };
           },
@@ -1767,7 +1780,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       elementRef: "ref_key_1",
       name: "flaky-confirm-key",
       operationId: "op_flaky_confirm",
-      apiHosts: ["api.service.example"],
+      apiHosts: ["api.service.example", "data.service.example"],
     };
     for (const hints of [
       { apiHosts: ["evil.com"] },
@@ -1778,7 +1791,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     }
     const firstDropRes = await sdkSess.vaultCaptureFromPage({
       ...captureParams,
-      apiHosts: ["API.service.example", "api.service.example"],
+      apiHosts: ["data.service.example", "api.service.example", "data.service.example"],
     });
     // Sink committed locally, but broker confirmation failed -> MUST return outcome_unknown and keep fence armed!
     expect(firstDropRes.ok).toBe(false);

@@ -640,29 +640,24 @@ try {
   await clipSeeder.close();
 
   // 7. Element-backed capture with dropped ack -> outcome_unknown -> reconcile -> stored=true, exactly 1 write, disarms fence!
-  const cap1 = track(
-    await sess.vaultCaptureFromPage({
-      ...scope,
-      expectedOrigin: origin,
-      elementRef: boundKeyRef,
-      name: "packed-api-key",
-      apiHosts: ["api.fixture.localhost"],
-      operationId: "op_packed_1",
-    }),
-  );
+  const capture = {
+    ...scope,
+    expectedOrigin: origin,
+    elementRef: boundKeyRef,
+    name: "packed-api-key",
+    apiHosts: ["api.fixture.localhost"],
+    operationId: "op_packed_1",
+  };
+  for (const host of ["API.fixture.localhost", "xn--a.fixture.localhost"]) {
+    const refused = track(await sess.vaultCaptureFromPage({ ...capture, apiHosts: [host] }));
+    assert.equal(refused.error?.code, "invalid_arguments");
+  }
+  assert.equal(storeCount, 0);
+  const cap1 = track(await sess.vaultCaptureFromPage(capture));
   assert.equal(cap1.ok, false, JSON.stringify(cap1));
   assert.equal(cap1.error?.code, "outcome_unknown", JSON.stringify(cap1));
 
-  const cap2 = track(
-    await sess.vaultCaptureFromPage({
-      ...scope,
-      expectedOrigin: origin,
-      elementRef: boundKeyRef,
-      name: "packed-api-key",
-      apiHosts: ["api.fixture.localhost"],
-      operationId: "op_packed_1",
-    }),
-  );
+  const cap2 = track(await sess.vaultCaptureFromPage(capture));
   assert.equal(cap2.ok, true, JSON.stringify(cap2));
   assert.equal(cap2.result?.stored, true);
   assert.equal(cap2.result?.reconciled, true);
