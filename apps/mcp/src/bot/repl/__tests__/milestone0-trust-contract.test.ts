@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import sharp from "sharp";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import type { ApiClient } from "../../../api-client.js";
 import {
   asDocumentGeneration,
@@ -1253,6 +1253,40 @@ describe("Milestone 0 trust-contract harness", () => {
     ).rejects.toThrow("Session does not name an owned live REPL session");
   });
 
+  it("defaults observation to ax and carries large full observations back to the worker", async () => {
+    const { host, driver } = await buildHarness();
+    const capture = await driver.observe();
+    const dynamics = "A".repeat(320 * 1024);
+    const observe = vi.spyOn(driver, "observe")
+      .mockResolvedValueOnce(capture)
+      .mockResolvedValueOnce({ ...capture, dynamics });
+    const result = await host.eval(`
+      const compact = await page.observe();
+      const full = await page.observe({ mode: "full" });
+      return [JSON.stringify(compact).length, full.dynamics.length];
+    `);
+    expect(result.ok).toBe(true);
+    expect(result.value).toEqual([expect.any(Number), dynamics.length]);
+    expect((result.value as number[])[0]).toBeLessThanOrEqual(64 * 1024);
+    expect(observe).toHaveBeenNthCalledWith(1, expect.anything(), undefined, "ax");
+    expect(observe).toHaveBeenNthCalledWith(2, expect.anything(), undefined, "full");
+  });
+
+  it("keeps the worker alive after a reply exceeds its configured cap", async () => {
+    const { host, driver } = await buildHarness(undefined, { maxReplyFrameBytes: 2048 });
+    await host.eval('return true');
+    const pid = host.workerPid;
+    vi.spyOn(driver, "evaluate").mockResolvedValue("x".repeat(4096));
+    const result = await host.eval(`
+      try { await page.evaluate("document.title"); }
+      catch (error) { return error.code; }
+    `);
+    expect(result.value).toBe("ipc_frame_too_large");
+    expect(result.workerRespawned).not.toBe(true);
+    expect((await host.eval("return true")).value).toBe(true);
+    expect(host.workerPid).toBe(pid);
+  });
+
   it("isolates REPL worker with OS confinement, startup reservation, turn-bound RPCs, and sync+async CPU/wall/frame/pending/output caps", async () => {
     const { dir, host } = await buildHarness(undefined, {
       maxFrameBytes: 8 * 1024,
@@ -1340,6 +1374,12 @@ describe("Milestone 0 trust-contract harness", () => {
     `);
     expect(bigPayload.ok).toBe(false);
     expect(bigPayload.error?.code).toBe("ipc_frame_too_large");
+
+    const bigRpc = await host.eval(`
+      try { await page.evaluate("A".repeat(16 * 1024)); }
+      catch (error) { return error.code; }
+    `);
+    expect(bigRpc.value).toBe("ipc_frame_too_large");
 
     // 6. Pending RPC flood rejected cleanly without breaking the broker.
     const flood = await host.eval(`

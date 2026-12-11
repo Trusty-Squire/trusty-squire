@@ -15,6 +15,7 @@ import type { CeremonyJournal } from "./ceremony-journal.js";
 /** Bounded per-session resource limits enforced across broker + REPL workers. */
 export interface SessionResourceLimits {
   readonly maxFrameBytes: number;
+  readonly maxReplyFrameBytes: number;
   readonly maxPendingPerSession: number;
   readonly turnCpuTimeoutMs: number;
   readonly turnWallTimeoutMs: number;
@@ -23,6 +24,7 @@ export interface SessionResourceLimits {
 
 export const DEFAULT_SESSION_RESOURCE_LIMITS: SessionResourceLimits = {
   maxFrameBytes: 256 * 1024,
+  maxReplyFrameBytes: 8 * 1024 * 1024,
   maxPendingPerSession: 32,
   turnCpuTimeoutMs: 5_000,
   turnWallTimeoutMs: 15_000,

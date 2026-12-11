@@ -28,6 +28,7 @@ const rawExit = process.exit.bind(process);
 const rawCpuUsage = process.cpuUsage.bind(process);
 const workerPid = process.pid;
 
+let inboundFrameLimit = DEFAULT_MAX_FRAME_BYTES;
 let activeMaxFrameBytes = DEFAULT_MAX_FRAME_BYTES;
 let activeMaxPendingCalls = DEFAULT_MAX_PENDING_CALLS;
 let activeMaxOutputBytes = DEFAULT_MAX_OUTPUT_BYTES;
@@ -338,9 +339,11 @@ async function handleEval(message: {
   cpuTimeoutMs: number;
   maxOutputBytes: number;
   maxFrameBytes: number;
+  maxReplyFrameBytes: number;
   maxPendingRpcCalls: number;
 }): Promise<void> {
   activeMaxFrameBytes = message.maxFrameBytes || DEFAULT_MAX_FRAME_BYTES;
+  inboundFrameLimit = Math.max(activeMaxFrameBytes, message.maxReplyFrameBytes);
   activeMaxPendingCalls = message.maxPendingRpcCalls || DEFAULT_MAX_PENDING_CALLS;
   activeMaxOutputBytes = message.maxOutputBytes || DEFAULT_MAX_OUTPUT_BYTES;
   activeTurnId = message.turnId;
@@ -467,6 +470,7 @@ function handleMessage(raw: unknown): void {
       code: String(msg.code ?? ""),
       cpuTimeoutMs: Number(msg.cpuTimeoutMs ?? 5_000),
       maxOutputBytes: Number(msg.maxOutputBytes ?? DEFAULT_MAX_OUTPUT_BYTES),
+      maxReplyFrameBytes: Number(msg.maxReplyFrameBytes ?? DEFAULT_MAX_FRAME_BYTES),
       maxFrameBytes: Number(msg.maxFrameBytes ?? DEFAULT_MAX_FRAME_BYTES),
       maxPendingRpcCalls: Number(msg.maxPendingRpcCalls ?? DEFAULT_MAX_PENDING_CALLS),
     });
@@ -474,18 +478,21 @@ function handleMessage(raw: unknown): void {
 }
 
 // Inbound framed binary IPC reader.
-let inbound: Buffer = Buffer.alloc(0);
-rawStdin.on("data", (chunk: Buffer) => {
-  inbound = inbound.length === 0 ? chunk : Buffer.concat([inbound, chunk]);
-  while (inbound.length >= 4) {
-    const length = inbound.readUInt32BE(0);
-    if (length === 0 || length > activeMaxFrameBytes) {
-      rawExit(2);
-      return;
+let bodyLength: number | null = null;
+rawStdin.on("readable", () => {
+  while (true) {
+    if (bodyLength === null) {
+      const header = rawStdin.read(4) as Buffer | null;
+      if (header === null) return;
+      bodyLength = header.readUInt32BE(0);
+      if (bodyLength === 0 || bodyLength > inboundFrameLimit) {
+        rawExit(2);
+        return;
+      }
     }
-    if (inbound.length < 4 + length) break;
-    const body = inbound.subarray(4, 4 + length);
-    inbound = inbound.subarray(4 + length);
+    const body = rawStdin.read(bodyLength) as Buffer | null;
+    if (body === null) return;
+    bodyLength = null;
     try {
       handleMessage(JSON.parse(body.toString("utf8")));
     } catch {
@@ -499,8 +506,6 @@ rawStdin.on("end", () => {
   clearTurnTimers();
   rawExit(0);
 });
-
-rawStdin.resume();
 
 sendFrame({
   v: PROTOCOL_VERSION,

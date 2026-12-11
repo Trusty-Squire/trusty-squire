@@ -357,8 +357,11 @@ function defaultSpawnBroker(options: {
   }
 }
 
-function brokerEntryPath(): string {
-  return fileURLToPath(new URL("../../bin.js", import.meta.url));
+export function brokerEntryPath(moduleUrl: string): string {
+  const sibling = fileURLToPath(new URL("../../bin.js", moduleUrl));
+  if (existsSync(sibling)) return sibling;
+  const built = fileURLToPath(new URL("../../../dist/bin.js", moduleUrl));
+  return existsSync(built) ? built : sibling;
 }
 
 function spawnEnv(profileDir: string): NodeJS.ProcessEnv {
@@ -496,7 +499,7 @@ async function startOnce(
     }
   }
   const child = spawnBroker({
-    entry: brokerEntryPath(),
+    entry: brokerEntryPath(import.meta.url),
     env: spawnEnv(profileDir),
     logPath,
   });

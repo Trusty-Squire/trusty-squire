@@ -404,10 +404,12 @@ export interface BrokerConnectOptions {
 
 async function maybeStartOnDemandBroker(
   profileDir: string,
+  socket: string,
   options: { onDemand?: boolean | undefined; signal?: AbortSignal | undefined } = {},
 ): Promise<void> {
   if (options.onDemand === false) return;
   if (readSystemctlUnits(profileDir).state === "live") return;
+  if (await liveUnixSocket(socket, options.signal)) return;
   const startOptions: { signal?: AbortSignal } = {};
   if (options.signal !== undefined) startOptions.signal = options.signal;
   await ensureOnDemandBroker(
@@ -424,7 +426,9 @@ export async function connectBroker(
   const profileDir = currentProfileDir();
   ensureProfileDeviceAnchor(profileDir);
   const { socket } = await brokerConnectionTarget(profileDir, path, options);
-  await maybeStartOnDemandBroker(profileDir, { onDemand: options.onDemand });
+  if (socket === brokerSocketPath(profileDir)) {
+    await maybeStartOnDemandBroker(profileDir, socket, { onDemand: options.onDemand });
+  }
   return await waitForBroker(async (remainingMs) => {
     try {
       return await BrokerClient.connect(socket, {
@@ -452,7 +456,9 @@ export async function ensureSharedMcp(
   const profileDir = currentProfileDir();
   ensureProfileDeviceAnchor(profileDir);
   await brokerConnectionTarget(profileDir, resolveBrokerSocket(profileDir));
-  await maybeStartOnDemandBroker(profileDir, { onDemand: options.onDemand, signal });
+  if (path === sharedMcpSocketPath(undefined, profileDir)) {
+    await maybeStartOnDemandBroker(profileDir, path, { onDemand: options.onDemand, signal });
+  }
   await waitForBroker(
     async () => ((await liveUnixSocket(path, signal)) ? true : undefined),
     signal,

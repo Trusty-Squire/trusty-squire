@@ -21,6 +21,7 @@ import {
   IpcFrameDecoder,
   REPL_PROTOCOL_VERSION,
   encodeIpcFrame,
+  IpcFrameTooLargeError,
   truncateUtf8,
   workerInboundMessageSchema,
   type HostToWorkerMessage,
@@ -731,8 +732,34 @@ export class ReplWorkerHost {
 
   private sendToWorker(child: ChildProcess, message: HostToWorkerMessage): void {
     if (this.child !== child || child.stdin === null || child.stdin.destroyed) return;
-    const frame = encodeIpcFrame(message, this.limits.maxFrameBytes);
-    child.stdin.write(frame);
+    if (message.type !== "rpc_reply") {
+      child.stdin.write(encodeIpcFrame(message, this.limits.maxFrameBytes));
+      return;
+    }
+    try {
+      child.stdin.write(encodeIpcFrame(message, this.limits.maxReplyFrameBytes));
+    } catch (err) {
+      if (!(err instanceof IpcFrameTooLargeError)) throw err;
+      const refusal = {
+        v: message.v,
+        type: message.type,
+        turnId: message.turnId,
+        callId: message.callId,
+        ok: false,
+        error: { code: "ipc_frame_too_large", message: err.message },
+      };
+      try {
+        const frame = encodeIpcFrame(
+          { ...refusal, receipt: message.receipt },
+          this.limits.maxReplyFrameBytes,
+        );
+        child.stdin.write(frame);
+      } catch (receiptError) {
+        if (!(receiptError instanceof IpcFrameTooLargeError)) throw receiptError;
+        // The host retains the receipt when even the error envelope cannot carry it.
+        child.stdin.write(encodeIpcFrame(refusal, this.limits.maxFrameBytes));
+      }
+    }
   }
 
   private clearTurnTimers(turn: ActiveTurn): void {
@@ -1129,6 +1156,7 @@ export class ReplWorkerHost {
           cpuTimeoutMs,
           maxOutputBytes: this.limits.maxOutputBytes,
           maxFrameBytes: this.limits.maxFrameBytes,
+          maxReplyFrameBytes: this.limits.maxReplyFrameBytes,
           maxPendingRpcCalls: this.limits.maxPendingPerSession,
         });
       } catch (err) {

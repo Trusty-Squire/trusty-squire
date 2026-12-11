@@ -3,9 +3,11 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
+import { pathToFileURL } from "node:url";
 import { symlinkSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import {
+  brokerEntryPath,
   ensureOnDemandBroker,
   onDemandStartEligible,
   onDemandStartLockPath,
@@ -70,6 +72,16 @@ describe("on-demand broker start eligibility", () => {
     const profile = await freshProfile();
     expect(onDemandStartEligible(profile, () => false)).toBe(true);
   });
+});
+
+it("resolves the built CLI when running from TypeScript source", async () => {
+  const root = await mkdtemp(join(tmpdir(), "ts-broker-entry-"));
+  roots.push(root);
+  const entry = join(root, "dist", "bin.js");
+  await mkdir(join(root, "dist"));
+  writeFileSync(entry, "");
+  const sourceModule = pathToFileURL(join(root, "src", "bot", "broker", "on-demand.ts"));
+  expect(brokerEntryPath(sourceModule.href)).toBe(entry);
 });
 
 describe("on-demand broker start lock", () => {

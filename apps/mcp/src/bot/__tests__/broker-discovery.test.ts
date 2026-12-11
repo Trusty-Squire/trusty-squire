@@ -5,10 +5,11 @@ import { tmpdir } from "node:os";
 import { randomUUID } from "node:crypto";
 import { basename, dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   brokerConnectionTarget,
   connectBroker,
+  ensureSharedMcp,
   defaultBrokerSocket,
   findLiveManagedBrokerUnit,
   liveUnixSocket,
@@ -17,6 +18,7 @@ import {
   resolveBrokerSocket,
   unitServesLiveProfile,
 } from "../broker/discovery.js";
+import * as onDemand from "../broker/on-demand.js";
 import { listenBroker } from "../broker/transport.js";
 import {
   acquireProfileOperationGuard,
@@ -166,11 +168,25 @@ describe("broker discovery", () => {
       call: async () => ({ live: true }),
       disconnect: async () => undefined,
     });
+    const start = vi.spyOn(onDemand, "ensureOnDemandBroker")
+      .mockRejectedValue(new Error("unexpected on-demand broker start"));
     try {
-      const client = await connectBroker(socket);
-      expect(await client.call("status", {})).toEqual({ live: true });
-      await client.close();
+      await withSystemctlShim(FAILING_SYSTEMCTL, async () => {
+        const client = await connectBroker(socket);
+        try {
+          expect(await client.call("status", {})).toEqual({ live: true });
+          await ensureSharedMcp(socket);
+          const controller = new AbortController();
+          controller.abort(new Error("cancel custom socket wait"));
+          await expect(ensureSharedMcp(join(root, "offline.sock"), controller.signal))
+            .rejects.toThrow("cancel custom socket wait");
+          expect(start).not.toHaveBeenCalled();
+        } finally {
+          await client.close();
+        }
+      });
     } finally {
+      start.mockRestore();
       await listener.close();
     }
   });

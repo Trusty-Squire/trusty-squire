@@ -2764,7 +2764,7 @@ export class ReplBrokerBridge {
               'mode "full" is disallowed when restricted observe is active',
             );
           }
-          const effectiveMode = parsed.mode ?? (isRestricted ? "ax" : undefined);
+          const effectiveMode = parsed.mode ?? "ax";
           result = await this.authority.executeFencedRpc(
             this.principal,
             this.sessionId,
@@ -2801,7 +2801,7 @@ export class ReplBrokerBridge {
                 parsed.maxElements !== undefined;
               const observeOpts: ObserveOptions = {
                 ...(parsed.settlePage !== undefined ? { settlePage: parsed.settlePage } : {}),
-                ...(effectiveMode !== undefined ? { mode: effectiveMode } : {}),
+                mode: effectiveMode,
                 ...(effectiveRestricted ? { restricted: true } : {}),
                 ...(parsed.maxFieldBytes !== undefined
                   ? { maxFieldBytes: parsed.maxFieldBytes }
