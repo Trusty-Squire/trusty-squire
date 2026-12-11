@@ -44,13 +44,49 @@ typography:
     fontWeight: 700
     lineHeight: 1.35
     letterSpacing: "-0.015em"
+  row-title:
+    fontFamily: "DM Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+    fontSize: "14.5px"
+    fontWeight: 600
+    lineHeight: 1.4
+    letterSpacing: "0em"
   body:
     fontFamily: "DM Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
     fontSize: "14.5px"
     fontWeight: 400
     lineHeight: 1.5
     letterSpacing: "0em"
+  nav-active:
+    fontFamily: "DM Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+    fontSize: "14px"
+    fontWeight: 600
+    lineHeight: 1.4
+    letterSpacing: "0em"
+  button:
+    fontFamily: "DM Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+    fontSize: "13.5px"
+    fontWeight: 600
+    lineHeight: 1.4
+    letterSpacing: "0em"
+  button-sm:
+    fontFamily: "DM Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+    fontSize: "13px"
+    fontWeight: 600
+    lineHeight: 1.4
+    letterSpacing: "0em"
+  toast:
+    fontFamily: "DM Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+    fontSize: "13.5px"
+    fontWeight: 400
+    lineHeight: 1.45
+    letterSpacing: "0em"
   label:
+    fontFamily: "DM Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
+    fontSize: "12px"
+    fontWeight: 600
+    lineHeight: 1.35
+    letterSpacing: "0em"
+  op-tag:
     fontFamily: "DM Sans, -apple-system, BlinkMacSystemFont, Segoe UI, sans-serif"
     fontSize: "12px"
     fontWeight: 600
@@ -60,7 +96,7 @@ typography:
     fontFamily: "var(--font-mono), ui-monospace, SFMono-Regular, Menlo, Monaco, monospace"
     fontSize: "12.5px"
     fontWeight: 400
-    lineHeight: 1.5
+    lineHeight: 1.4
     letterSpacing: "0em"
 rounded:
   xs: "4px"
@@ -82,7 +118,7 @@ components:
   button-primary:
     backgroundColor: "{colors.ink}"
     textColor: "{colors.surface}"
-    typography: "{typography.label}"
+    typography: "{typography.button}"
     rounded: "{rounded.md}"
     padding: "8px 14px"
   button-primary-hover:
@@ -91,16 +127,28 @@ components:
   button-secondary:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.ink}"
-    typography: "{typography.label}"
+    typography: "{typography.button}"
     rounded: "{rounded.md}"
     padding: "8px 14px"
   button-secondary-hover:
     backgroundColor: "{colors.surface-muted}"
     textColor: "{colors.ink}"
+  button-sm:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.ink}"
+    typography: "{typography.button-sm}"
+    rounded: "{rounded.md}"
+    padding: "6px 11px"
   button-danger:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.danger-ink}"
-    typography: "{typography.label}"
+    typography: "{typography.button}"
+    rounded: "{rounded.md}"
+    padding: "8px 14px"
+  button-danger-sm:
+    backgroundColor: "{colors.surface}"
+    textColor: "{colors.danger-ink}"
+    typography: "{typography.button-sm}"
     rounded: "{rounded.md}"
     padding: "6px 11px"
   button-danger-hover:
@@ -145,11 +193,13 @@ components:
   nav-item-active:
     backgroundColor: "{colors.surface}"
     textColor: "{colors.ink}"
+    typography: "{typography.nav-active}"
     rounded: "{rounded.md}"
     padding: "10px 12px"
   toast-banner:
     backgroundColor: "{colors.ink}"
     textColor: "{colors.surface}"
+    typography: "{typography.toast}"
     rounded: "{rounded.md}"
     padding: "12px 16px"
 ---
@@ -169,30 +219,37 @@ Every visual choice reinforces asymmetric custody: **using** existing credential
 
 ### Product Context & Authority
 
-- **Product thesis & custody line:** [`VISION.md`](../VISION.md) is the authority. Every screen must uphold its three-question PR test: zero-touch background execution without site quirks in core, asymmetric Vouchflow custody with pluggable vaults (`Squire Vault`, `1Password`, `Bitwarden`, and Chrome profile autofill), and a lean browser-location-agnostic runtime free of hosted browser farms.
-- **Security boundary:** [`SECURITY.md`](../SECURITY.md#client-encrypted-card-data) owns client-encrypted card sealing and the never-rendered CVV invariant.
+- **Product thesis & custody line:** [`VISION.md`](../VISION.md) is the authority. Every screen must uphold its three-question PR test: zero-touch background execution without site quirks in core, asymmetric Vouchflow custody with pluggable vaults matched to the stakes, and a lean browser-location-agnostic runtime free of hosted browser farms.
+- **Vault provider distinctions:**
+  - **`VISION.md` examples:** Names the free, zero-config first-party **Squire Vault** alongside illustrative external vaults users already live in (such as Google Password Manager, 1Password, and OS keychains) plus caller-supplied/exportable vaults for SDK apps.
+  - **Registered broker providers in this checkout (`apps/mcp/src/bot/vault/`):** `VaultProviderRouter` registers three concrete providers — **`squire`** (`vault://`, default and pinned payment-card provider), **`1password`** (`op://`, host-local CLI), and **`bitwarden`** (`bw://`, host-local CLI). OS-native keychain adapters are intentionally not registered in the broker to keep the vault stack OS-agnostic, and **Google Password Manager** works via signed-in Chrome profile autofill rather than a broker read API.
+- **Security boundary:** [`SECURITY.md`](../SECURITY.md#client-encrypted-card-data) owns client-encrypted card sealing and the never-rendered CVV boundary on saved-card detail views.
 
 ### Brand Mark
 
-- **Canonical mark:** The bare A1 diagonal-cut shield implemented in [`SquireMark.tsx`](../apps/web/app/components/SquireMark.tsx) (`viewBox="0 0 100 100"`, three solid `currentColor` paths forming a crisp shield bisected by a diagonal slash).
+- **Approved standard:** The bare A1 diagonal-cut shield implemented in [`SquireMark.tsx`](../apps/web/app/components/SquireMark.tsx) (`viewBox="0 0 100 100"`, three solid `currentColor` paths forming a crisp shield bisected by a diagonal slash).
 - **Wordmark lockup:** Bare `SquireMark` paired with lowercase **`trusty squire.`** in `DM Sans` Bold (`700`, `-0.03em` tracking): `24px` icon + `24px` type on the landing header (`18px` in the footer); `21px` icon + `19px` type in the console sidebar.
 - **Dark-surface knockout:** When placed over a dark avatar, badge, or high-contrast dark surface, pass `outlined` on `SquireMark` to apply the built-in `#FFFFFF` outer knockout stroke (`strokeWidth={14}`, `strokeLinejoin="round"`, `paintOrder="stroke"`) with `#111317` fill.
-- **Strict exclusivity:** Never enclose `SquireMark` in a circle, pill, or square container, and never revive retired brace marks or thin-stroke shields.
+- **Strict exclusivity:** Never enclose `SquireMark` in a circle, pill, or square container, and never introduce retired brace marks or thin-stroke shields on new or migrated surfaces.
 
-### Surface Modes
+### Surface Modes & Migration Scope
 
-Scale visual ambition to the visitor's task on each route:
+Surface modes define the **design guidance** for how visual ambition scales to the visitor's task. Today, the daylight `DM Sans` + bare A1 `SquireMark` system ships on `/` (`landing.module.css`) and the migrated Console v4 routes (`/vault`, `/vault/activity`, `/vault/settings` via `console.module.css`). All other routes listed below are **migration targets** that currently inherit global styling (`globals.css`) and/or the legacy `Shield` component and must converge onto these daylight tokens when touched rather than extending legacy stylesheets:
 
-- **Persuade (`/`):** Marketing landing page (`landing.module.css`). Full editorial clarity with one interactive focal artifact — the 2-state `LandingRail` demonstrating how auth and payment blockers move from the human to the agent — followed by concise MCP harness, SDK showcase, web-chore, benchmark ledger, and FAQ bands.
-- **Operate (`/vault`, `/vault/activity`, `/vault/settings`, `/vault/card`, `/vault/new`, `/login`, `/install`, and Vouchflow approval sheets `/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, `/vault/mutate-card/[id]`):** High-scanability daylight utility UI (`console.module.css`). Fixed left rail, hairline-ruled lists, explicit biometric gates, zero decorative motion. Routes not yet migrated onto the daylight module must converge onto these tokens rather than extending legacy stylesheets.
-- **Read (`/start`, `/services`, `/guides`, `/compare`, `/use-cases`, `/integrations`, `/blog`, `/privacy`, `/terms`):** Comprehension-first documentation and reference pages. Narrow reading measures (`60ch`–`68ch`), tabular specs, monospace install snippets, and daylight paper contrast.
+- **Persuade:**
+  - *Shipped daylight:* `/` ([`landing.module.css`](../apps/web/app/landing.module.css)). Full editorial clarity with one interactive focal artifact — the 2-state `LandingRail` demonstrating how auth and payment blockers move from the human to the agent — followed by concise MCP harness, SDK showcase, web-chore, benchmark ledger, and FAQ bands.
+- **Operate:**
+  - *Shipped daylight:* `/vault`, `/vault/activity`, `/vault/settings` ([`console.module.css`](../apps/web/app/vault/console.module.css), scoped via `CONSOLE_V4_ROUTES` in [`AppShell.tsx`](../apps/web/app/components/AppShell.tsx)). High-scanability daylight utility UI with a fixed left rail, hairline-ruled lists, explicit biometric gates, and zero decorative motion.
+  - *Migration targets:* `/vault/card`, `/vault/new`, `/agents`, `/billing`, `/login`, `/install` (still uses legacy `Shield`), and the Vouchflow approval routes (`/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, `/vault/mutate-card/[id]`).
+- **Read:**
+  - *Design guidance (all routes currently migration targets):* `/start` (still uses legacy `Shield` and inherits `globals.css`), `/services`, `/guides`, `/compare`, `/use-cases`, `/integrations`, `/blog`, `/privacy`, and `/terms`. Target comprehension-first documentation and reference pages with narrow reading measures (`60ch`–`68ch`), tabular specs, monospace install snippets, and daylight paper contrast.
 
 **Key Characteristics:**
 - Warm daylight paper canvas (`#FAFAFA`) with subtle stone rail (`#F3F3EF`) and crisp white surfaces (`#FFFFFF`).
 - Monochrome ink chrome (`#141518`) paired with strict semantic hues: `Auth` cobalt (`#1D4ED8`), `Payment` green (`#15803D`), `Danger` crimson (`#B91C1C`), and `Warn` amber (`#B45309`).
-- `DM Sans` (`--font-dm-sans`) for all UI and editorial copy; `--font-mono` strictly for machine values, commands, hosts, and code.
-- Bare A1 `SquireMark` + lowercase `trusty squire.` lockup everywhere.
-- Flat, hairline-ruled list architecture with security invariants (`30s` auto-hide/clipboard clear, zero third-party console favicons, never-rendered CVV, strict nonce CSP) built into the component grammar.
+- `DM Sans` (`--font-dm-sans`) for UI and editorial copy on shipped daylight routes; `--font-mono` strictly for machine values, commands, hosts, and code.
+- Bare A1 `SquireMark` + lowercase `trusty squire.` lockup as the approved brand standard.
+- Flat, hairline-ruled list architecture with security invariants (`30s` credential reveal auto-hide and best-effort clipboard clear, zero third-party console favicons, never-rendered CVV in saved-card detail views, strict nonce CSP) built into the component grammar.
 
 ## Colors
 
@@ -211,8 +268,8 @@ A disciplined daylight monochrome palette where ink carries all primary actions 
 
 ### Neutral
 
-- **Daylight Paper** (`#FAFAFA` · `--l-bg`, `--c-bg`): Primary viewport canvas across landing and console routes.
-- **Warm Rail** (`#F3F3EF` · `--c-rail-bg`): Left navigation sidebar plane in the authenticated console.
+- **Daylight Paper** (`#FAFAFA` · `--l-bg`, `--c-bg`): Primary viewport canvas across landing and migrated console routes.
+- **Warm Rail** (`#F3F3EF` · `--c-rail-bg`): Left navigation sidebar plane in the migrated console.
 - **Pure Surface** (`#FFFFFF` · `--l-surface`, `--c-surface`): Active nav item pill, secondary buttons, inline reveal strips, PM jump bar, empty states, showcase cards, and popover menus.
 - **Muted Well** (`#F5F5F2` · `--l-surface-muted`, `--c-surface-muted`): Segmented toggle tracks, neutral status tags, inline code pills, service monograms, and secondary button hover fills.
 - **Slate Secondary** (`#4B5260` · `--l-ink-secondary`, `--c-ink-secondary`): Subtitles, row metadata, inactive nav links, table headers, and explanatory copy.
@@ -228,25 +285,27 @@ A disciplined daylight monochrome palette where ink carries all primary actions 
 
 ## Typography
 
-**Display & UI Font:** `DM Sans` (`--font-dm-sans`, loaded via `next/font/google` in [`layout.tsx`](../apps/web/app/layout.tsx), fallback `-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`)
-**Code & Machine Font:** `--font-mono` (loaded via `next/font/google` in [`layout.tsx`](../apps/web/app/layout.tsx), fallback `ui-monospace, SFMono-Regular, Menlo, Monaco, monospace`)
+**Display & UI Font:** `DM Sans` (`--font-dm-sans`, loaded via `next/font/google` in [`layout.tsx`](../apps/web/app/layout.tsx), fallback `-apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif`) — active on `/` and the migrated console routes (`/vault`, `/vault/activity`, `/vault/settings`).
+**Code & Machine Font:** `--font-mono` (loaded via `next/font/google` in [`layout.tsx`](../apps/web/app/layout.tsx), fallback `ui-monospace, SFMono-Regular, Menlo, Monaco, monospace`).
 
 **Character:** `DM Sans` brings geometric clarity and crisp daylight legibility with `font-optical-sizing: auto` and tight negative display tracking (`-0.025em` to `-0.03em`). Monospace is reserved strictly for literal machine output — CLI commands, hostnames, `vault://` refs, SDK code, and revealed secrets.
 
 ### Hierarchy
 
-- **Display / Landing Section Title** (`700`, `26px` desktop / `22px` mobile, `1.22` line-height, `-0.025em` tracking, `text-wrap: balance`): Major editorial headings on `/`.
-- **Headline / Page Title** (`700`, `24px` desktop / `21px` mobile, `1.25` line-height, `-0.025em` tracking): Authenticated console headings (`Vault`, `Activity`, `Connections & Settings`) and the `24px` landing wordmark (`-0.03em` tracking, `1.1` line-height).
-- **Card & Pillar Title** (`700`, `18px`, `1.25`–`1.3` line-height, `-0.02em` tracking): SDK showcase brands and architecture pillar headings.
-- **Title / Block Heading** (`700`, `16px`, `1.35` line-height, `-0.015em` tracking): Console section headers (`Payment Cards`, `Credentials`, `External Password Managers`), actor labels, and `600`-weight FAQ summaries.
-- **Body / Row Title** (`400` prose / `600` row titles, `14.5px`, `1.45`–`1.55` line-height, `0` tracking): Primary copy, vault entry titles, and section leads (`15.5px` on landing). Constrain prose blocks to `58ch`–`68ch` max width with `text-wrap: pretty`.
-- **Secondary Meta** (`400`–`500`, `13px`–`13.5px`, `1.4`–`1.45` line-height, `#4B5260`): Row subtitles, timestamps, navigation links, and button labels.
-- **Label / Semantic Tag** (`600`, `12px`, `1.35` line-height, `0.02em` tracking on operation tags): `Auth`, `Payment`, `Warn`, `Danger`, and `Muted` tags, plus tabular sidebar counters (`font-variant-numeric: tabular-nums`).
-- **Code / Secret** (`400`–`500`, `12px`–`13px`, `1.4`–`1.6` line-height, `--font-mono`): Inline host pills (`12.5px`), revealed secret values (`12.5px`, `user-select: all`), CLI setup blocks (`12px`), and SDK snippets (`13px`).
+- **Display / Landing Section Title** (`700`, `26px` desktop / `22px` mobile, `1.22` line-height, `-0.025em` tracking, `text-wrap: balance`): Major editorial headings on `/` (`.secTitle`).
+- **Headline / Page Title** (`700`, `24px` desktop / `21px` mobile, `1.25` line-height, `-0.025em` tracking): Authenticated console headings (`.pageTitle`: `Vault`, `Activity`, `Connections & Settings`) and the `24px` landing wordmark (`-0.03em` tracking, `1.1` line-height; `19px` in console sidebar).
+- **Card & Pillar Title** (`700`, `18px`, `1.25`–`1.3` line-height, `-0.02em` tracking): SDK showcase brands (`.showcaseBrand`, `1.25`) and architecture pillar headings (`.pillarTitle`, `1.3`).
+- **Title / Block Heading** (`700`, `16px`, `1.35` line-height, `-0.015em` tracking): Console section headers (`.blockTitle`: `Payment Cards`, `Credentials`, `External Password Managers`), actor labels, and `600`-weight FAQ summaries (`1.4` line-height).
+- **Row Title** (`600`, `14.5px`, `1.4` line-height, `0` tracking): Vault, activity, and settings row titles (`.rowTitle`).
+- **Body & Section Lead** (`400`, `14.5px` console prose at `1.5` line-height via `.pageSub`; `15.5px` landing leads at `1.55` line-height via `.secLead`; `1.45` base line-height on `.page` and `.shell`): Primary copy. Constrain prose blocks to `58ch`–`68ch` max width with `text-wrap: pretty`.
+- **Navigation & Controls** (`14px` `.navBtn` at `500` rest / `600` active, `1.4` line-height; `13.5px` `.btn` at `600`, `1.4` line-height; `13px` `.btnSm` at `600`, `1.4` line-height; `13.5px` `.toast` at `400`, `1.45` line-height).
+- **Secondary Meta** (`400`–`500`, `13px`–`13.5px`, `1.4`–`1.45` line-height, `#4B5260`): Row subtitles (`.rowSub`, `13px` / `1.45`), timestamps, and top nav links (`13.5px` / `1.4`).
+- **Label / Semantic Tag** (`600`, `12px`, `1.35` line-height): Console `.tag` (`0` tracking, `2px 8px` padding) and landing `.opTag` (`0.02em` tracking, `1px 7px` padding) for `Auth`, `Payment`, `Warn`, `Danger`, and `Muted` tags, plus tabular sidebar counters (`font-variant-numeric: tabular-nums`).
+- **Code / Secret** (`400`–`500`, `--font-mono`): Landing install chip (`12.5px`, `1.4` line-height), inline host pills and revealed secret values (`12.5px`, `user-select: all`), CLI setup drawers (`12px`, `1.6` line-height), and SDK code blocks (`13px`, `1.6` line-height).
 
 ### Named Rules
 
-**The Tabular Ledger Rule.** Every numeric counter, countdown timer (`30s` reveal meter), currency amount, and benchmark column uses `font-variant-numeric: tabular-nums` so numbers align cleanly and never jitter while ticking.
+**The Tabular Ledger Rule.** Every numeric counter, countdown timer (`30s` credential reveal meter), currency amount, and benchmark column uses `font-variant-numeric: tabular-nums` so numbers align cleanly and never jitter while ticking.
 
 **The Machine-Only Mono Rule.** Use `--font-mono` exclusively for literal machine strings (commands, domains, `vault://` refs, field names, secrets, code). Never style prose headings or decorative eyebrows in monospace.
 
@@ -254,23 +313,23 @@ A disciplined daylight monochrome palette where ink carries all primary actions 
 
 Two disciplined spatial architectures keep marketing persuasion and operational vault management distinct while sharing the same daylight tokens.
 
-### Persuade Layout (`/`)
+### Persuade Layout (`/` — shipped daylight)
 
 - **Container:** Centered single column, `max-width: 960px`, page padding `28px 24px 64px` desktop (`20px 16px 48px` at `<= 720px`).
 - **Header:** Flex topbar (`margin-bottom: 28px`) pairing the bare A1 wordmark + tagline on the left with compact nav links (`16px` gap) and the dark install command button on the right.
 - **Split Hero Rail:** 3-column grid (`minmax(0, 1fr) 24px minmax(0, 1fr)` desktop; `16px` center spine at `<= 720px`) separating Agent (left) and Human (right) across a `1.5px` (`2px` when powered) central spine.
 - **Editorial Bands:** Separated by `1px solid #E4E4DE` top hairlines with `64px` top margin and `40px` top padding (`44px` / `28px` mobile). Multi-column grids step down cleanly at `<= 720px`: MCP harnesses `3 → 2` columns, SDK showcase `2 → 1`, architecture pillars `3 → 1`.
 
-### Operate Layout (Console & Approval Sheets)
+### Operate Layout (Migrated Console & Target Operate Routes)
 
-- **Console Shell:** 2-column desktop CSS grid (`236px minmax(0, 1fr)`): left `#F3F3EF` navigation sidebar with `1px solid #E4E4DE` right seam, and fluid `.main` column capped at `max-width: 920px` with `32px 40px 64px` padding.
+- **Console Shell (`/vault`, `/vault/activity`, `/vault/settings` — shipped daylight):** 2-column desktop CSS grid (`236px minmax(0, 1fr)`): left `#F3F3EF` navigation sidebar with `1px solid #E4E4DE` right seam, and fluid `.main` column capped at `max-width: 920px` with `32px 40px 64px` padding.
 - **Hairline List Model:** Content sections (`36px` bottom margin) render inside flat vertical lists separated by `1px solid #E4E4DE` borders (`14px 0` row padding). Nested reveal strips, setup drawers, inline alerts, and edit boxes indent `34px` on desktop to align visually with row copy past the `22px` service icon + `12px` gap.
 - **Mobile Collapse (`<= 820px`):** Grid collapses to 1 column; sidebar turns into a compact top bar with a 2-column nav grid and inline `Sign out` button; `.main` padding tightens to `20px 16px 48px`; nested strips reset left indent to `0`; row actions wrap cleanly below row titles.
-- **Vouchflow Approval Sheets (`/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, `/vault/mutate-card/[id]`):** Rendered via `ApprovalFrame` in standalone anonymous mode or chromeless `embed=sheet` mode inside an allowlisted host app. When a host iframe blocks WebAuthn passkeys or requires sign-in, `ApprovalFrame` automatically prompts a `480×720` Trusty Squire popup (or host redirect fallback) and polls every `2s` until settled.
+- **Vouchflow Approval Sheets (`/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, `/vault/mutate-card/[id]` — migration target):** Rendered via [`ApprovalFrame.tsx`](../apps/web/app/components/ApprovalFrame.tsx) in standalone anonymous mode or chromeless `embed=sheet` mode inside an allowlisted host app. When a host iframe blocks WebAuthn passkeys or needs a signed-in web session, `ApprovalFrame` displays an inline banner with a `Continue in a new window` button; clicking that button opens a `480×720` Trusty Squire popup (or posts `approval.fallback` to the host if the popup is blocked), and while the popup is open the sheet polls every `2s` until settled.
 
-### Read Layout (`/start`, `/services`, `/guides`, docs)
+### Read Layout (`/start`, `/services`, `/guides`, docs — migration target)
 
-- Narrow single-column reading measure (`60ch`–`68ch`), `1px` hairline section breaks, high-contrast daylight ink on `#FAFAFA`, and copyable dark mono command blocks.
+- Narrow single-column reading measure (`60ch`–`68ch`), `1px` hairline section breaks, high-contrast daylight ink on `#FAFAFA`, and copyable dark mono command blocks as these routes migrate off `globals.css`.
 
 ### Spacing Rhythm
 
@@ -282,7 +341,7 @@ Surfaces are **flat by default**. Depth is communicated through three subtle day
 
 ### Shadow Vocabulary
 
-Only two restrained charcoal shadows exist in the entire system:
+Only two restrained charcoal shadows exist in the daylight stylesheets:
 
 - **Focal Intent Lift** (`box-shadow: 0 4px 12px rgba(20, 21, 24, 0.06)`): Applied exclusively to the user's focal prompt card on the landing rail alongside a `1.5px solid #141518` border.
 - **Floating Popover** (`box-shadow: 0 8px 24px rgba(20, 21, 24, 0.1)`): Applied exclusively to elevated transient menus (such as the vault row `⋯` overflow popover).
@@ -307,50 +366,56 @@ Crisp, technical corners that feel tailored to a developer ledger rather than so
 
 ### Buttons
 
-Restrained, high-contrast rectangular controls (`8px` radius, `600` weight, `13.5px` default / `13px` compact `.btnSm`).
+Restrained, high-contrast rectangular controls (`8px` radius, `600` weight, `1.4` line-height: `13.5px` and `8px 14px` padding at default `.btn` size; `13px` and `6px 11px` padding in compact `.btnSm`).
 
-- **Primary:** Solid Charcoal Ink (`#141518`), white text (`#FFFFFF`), `8px 14px` padding (`6px 11px` compact). Hover lightens to `#26282E`. Reserved for the single focal action per view (`+ Add credential`, `Save`, `Approve`).
-- **Secondary (Default):** Pure Surface (`#FFFFFF`), `#141518` text, `1px solid #E4E4DE` border. Hover fills `#F5F5F2` with `#CFCFC8` border. Used for `+ Add card`, `Show`, `Copy`, `Setup guide`, `Export`, and `Cancel`.
-- **Danger:** Pure Surface (`#FFFFFF`), crimson text (`#B91C1C`), `1px solid #FECACA` border. Hover washes `#FEF2F2`. Used for `Delete card` and `Delete account`.
-- **Install Chip (Landing):** Solid Charcoal Ink (`#141518`), `#FAFAFA` monospace text (`$ npx @trusty-squire/mcp connect`), `10px 14px` padding, subtle copy icon that swaps to `Copied` for `1400ms` via `aria-live="polite"`.
+- **Primary (`.btn.btnPrimary`):** Solid Charcoal Ink (`#141518`), white text (`#FFFFFF`). Hover lightens to `#26282E`. Reserved for the single focal action per view (`+ Add credential`, `Save`, `Approve`).
+- **Secondary / Default (`.btn`):** Pure Surface (`#FFFFFF`), `#141518` text, `1px solid #E4E4DE` border. Hover fills `#F5F5F2` with `#CFCFC8` border. Used for `+ Add card`, `Show`, `Copy`, `Setup guide`, `Export`, and `Cancel`.
+- **Danger (`.btn.btnDanger`, typically paired with `.btnSm`):** Pure Surface (`#FFFFFF`), crimson text (`#B91C1C`), `1px solid #FECACA` border. Hover washes `#FEF2F2`. Used for `Delete card` and `Delete account`.
+- **Install Chip (`.install` on `/`):** Solid Charcoal Ink (`#141518`), `#FAFAFA` monospace text (`12.5px`, `1.4` line-height, `$ npx @trusty-squire/mcp connect`), `10px 14px` padding, subtle copy icon that swaps to `Copied` for `1400ms` via `aria-live="polite"`.
 - **Focus & Disabled:** `2px solid #141518` focus ring with `2px` offset (`3px` on install chip); disabled state drops to `opacity: 0.55` with default cursor.
 
 ### Semantic Tags & Filter Pills
 
-- **Semantic Tags (`5px` radius, `2px 8px` padding, `12px` `600` weight):** Strict 3-token sets (`bg` + `ink` + `1px` `border`) for `Auth` (cobalt), `Payment` (green), `Warn` (amber), `Danger` (crimson), and `Muted` (neutral stone).
-- **Filter Tabs (`999px` radius, `6px 13px` padding):** White surface with `#4B5260` ink at rest; solid `#141518` fill with `#FFFFFF` ink when active (`All`, `Auth`, `Payment` on Activity).
-- **2-State Segmented Toggle (Landing):** `#F5F5F2` pill track (`3px` padding, `1px solid #E4E4DE`) containing transparent buttons; active segment switches to solid `#141518` pill with `#FFFFFF` text (`200ms ease`).
+- **Semantic Tags (`5px` radius, `12px` `600` weight, `1.35` line-height):** Strict 3-token sets (`bg` + `ink` + `1px` `border`) for `Auth` (cobalt), `Payment` (green), `Warn` (amber), `Danger` (crimson), and `Muted` (neutral stone). Console `.tag` uses `2px 8px` padding with `0` tracking; landing `.opTag` uses `1px 7px` padding with `0.02em` tracking.
+- **Filter Tabs (`.ftab`, `999px` radius, `6px 13px` padding, `13px`):** White surface with `#4B5260` ink at rest; solid `#141518` fill with `#FFFFFF` ink when active (`All`, `Auth`, `Payment` on Activity).
+- **2-State Segmented Toggle (`.toggle` on `/`):** `#F5F5F2` pill track (`3px` padding, `1px solid #E4E4DE`) containing transparent `13.5px` buttons; active segment switches to solid `#141518` pill with `#FFFFFF` text (`200ms ease`).
 
 ### Vault Rows (Cards & Credentials)
 
 Flat hairline-ruled rows (`14px 0` padding, `1px solid #E4E4DE` dividers) with zero card chrome.
 
-- **Payment Card Row:** Leads with a green `Payment` tag, brand + masked `•••• last4` title button (expands inline `CardDetails`), muted label tag, completed-spend attribution subtitle (formatted with currency-aware `Intl.NumberFormat`), and a `⋯` overflow menu (`View details`, `Rename card`, `Delete card`). Expanding card details unlocks PAN, name, expiry, and billing via local WebAuthn PRF passkey decryption — **CVV is discarded at decrypt time and never rendered in DOM or state**. Deleting a card requires inline confirmation + live Vouchflow passkey approval.
-- **Credential Row:** Leads with a `22px` inline brand icon (`ConsoleServiceIcon` for Shopify, Stripe, Google, Cloudflare, GitHub) or a `22px` monochrome monogram tile (`#F5F5F2` fill, `1px solid #E4E4DE`, bold uppercase initial) — **never** fetches third-party favicons so vaulted domain names never leak over the network. Displays service name, cobalt `Auth` tag, optional muted label tag, amber `Rotate` tag when stale, inline mono host chip + usage count + relative last-used time, and right-aligned `Show`, `Copy`, and `⋯` (`Edit credential`, `Rotate secret`, `Check health`, `Delete`) actions.
+- **Payment Card Row:** Leads with a green `Payment` tag, brand + masked `•••• last4` title button, muted label tag, completed-spend attribution subtitle (formatted with currency-aware `Intl.NumberFormat`), and a `⋯` overflow menu (`View details`, `Rename card`, `Delete card`).
+  - **Expand vs. Reveal:** Clicking the card title or `View details` expands [`CardDetails`](../apps/web/app/components/CardDetails.tsx) inline showing **masked** particulars (`•••• •••• •••• last4` + added date) with an explicit `reveal` button. Clicking **`reveal`** runs the local WebAuthn PRF passkey ceremony to decrypt and display PAN, cardholder name, expiry, and billing address (and toggles to `hide`).
+  - **CVV boundary:** In the saved-card detail view (`CardDetails`), CVV is discarded at decrypt time and never rendered in the DOM or component state — owner included ([`SECURITY.md`](../SECURITY.md#client-encrypted-card-data)). By contrast, the card-add form ([`CardEntry.tsx`](../apps/web/app/components/CardEntry.tsx)) and the authorized card-edit approval form (`/vault/mutate-card/[id]`) legitimately include a CVV form input so cards can be sealed or re-encrypted with a valid CVV (never shown as plain text outside the form field).
+  - **Deletion:** Deleting a card requires inline confirmation + a live Vouchflow passkey ceremony (`deleteCardWithVouchflow`).
+- **Credential Row:** Leads with a `22px` inline brand icon (`ConsoleServiceIcon` for Shopify, Stripe, Google, Cloudflare, GitHub) or a `22px` monochrome monogram tile (`#F5F5F2` fill, `1px solid #E4E4DE`, bold uppercase initial) — **never** fetches third-party favicons so vaulted domain names never leak over the network. Displays service name (`14.5px`, `600`, `1.4` line-height), cobalt `Auth` tag, optional muted label tag, amber `Rotate` tag when stale, inline mono host chip + usage count + relative last-used time, and right-aligned `Show`, `Copy`, and `⋯` (`Edit credential`, `Rotate secret`, `Check health`, `Delete`) actions.
 
-### Inline 30s Reveal Strip & Auto-Clear Clipboard
+### Credential Inline 30s Reveal Strip & Auto-Clear Clipboard
+
+Implemented specifically for the **console credential row `Show` and `Copy` flow** ([`vault/page.tsx`](../apps/web/app/vault/page.tsx) + [`lib/console.ts`](../apps/web/app/lib/console.ts)):
 
 - **Biometric Gate:** Every primary `Show` or `Copy` click runs a fresh live Vouchflow fetch-approval ceremony (`/v1/vault/fetch-approvals` → `ceremony` → WebAuthn passkey sign → `approve` → single-use decrypt + audit log). Unenrolled browsers surface an inline crimson `.inlineAlert` linking directly to `/vault/settings#biometric-approval`.
-- **Reveal Strip:** White surface (`#FFFFFF`), `1px solid #E4E4DE`, `8px` radius, `10px 12px` padding, `34px` left indent on desktop (`0` mobile). Renders field names and `user-select: all` values in `12.5px` mono alongside a live `tabular-nums` countdown (`30s`). Uses an elapsed-time deadline checked every `250ms` and on `visibilitychange` so background tab throttling can never extend visibility past `30s`.
-- **Auto-Clear Clipboard:** `copySecretWithAutoClear` uses memoized `ClipboardItem` promise registration (preserving Safari/Firefox transient activation) and schedules a module-scoped `30s` best-effort clipboard wipe that survives navigation. If a browser expires activation after Face ID, the row automatically opens the `30s` reveal strip with an explicit one-tap `Copy now` button.
+- **30s Reveal Strip:** White surface (`#FFFFFF`), `1px solid #E4E4DE`, `8px` radius, `10px 12px` padding, `34px` left indent on desktop (`0` mobile). Renders field names and `user-select: all` values in `12.5px` mono alongside a live `tabular-nums` countdown (`REVEAL_TIMEOUT_SECONDS = 30`). Uses an elapsed-time deadline checked every `250ms` and on `visibilitychange` so background tab throttling can never extend credential visibility past `30s`.
+- **30s Best-Effort Auto-Clear Clipboard:** `copySecretWithAutoClear` uses memoized `ClipboardItem` promise registration (preserving Safari/Firefox transient activation) and schedules a module-scoped `30s` best-effort clipboard wipe (`CLIPBOARD_CLEAR_MS = 30_000`) that survives navigation. If a browser expires activation after Face ID, the credential row opens the `30s` reveal strip with an explicit one-tap `Copy now` button.
 
 ### Vouchflow Biometric Approval Sheets
 
-- **Routes:** `/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, and `/vault/mutate-card/[id]`.
-- **Behavior:** Signer-authenticated (not web-session-authenticated) so Telegram or embedded app links open directly in any browser. Clearly displays the requesting agent, target origin/merchant or credential reference, amount or metadata diff, and explicit `Approve` (passkey ceremony bound to the account's registered `device_token`) vs. `Deny` (no assertion required). Single-use consumption prevents replay.
+- **Routes:** `/vault/pay/[id]`, `/vault/fetch/[id]`, `/vault/mutate/[id]`, and `/vault/mutate-card/[id]` (rendered via [`ApprovalFrame.tsx`](../apps/web/app/components/ApprovalFrame.tsx); currently migration targets for daylight styling).
+- **Auth & Ceremony Behavior:** Approval links can open directly from Telegram or inside an allowlisted host app's `embed=sheet` iframe. Signing an approval is anchored to the owning account's registered Vouchflow passkey (`device_token`), with single-use consumption preventing replay. Specific operations — such as JIT card binding or denying a payment approval on `/vault/pay/[id]`, editing a card on `/vault/mutate-card/[id]`, or recovering a `401` — can still require a signed-in Trusty Squire web session.
+- **Embed Fallback:** When an embedded sheet cannot run passkeys or requires web sign-in, `ApprovalFrame` reveals an inline status banner with a **`Continue in a new window`** button. Clicking that button opens a `480×720` popup (or sends `approval.fallback` to the host if the popup is blocked), and while open the sheet polls every `2s` to report the final decision back to the host.
 
-### External Password Manager Quick-Jump Bar & Honest Host-Local Setup Guides
+### External Password Manager Quick-Jump Bar & Host-Local Setup Guides
 
 - **Vault Jump Bar (`.pmBar`):** Compact white container (`10px` radius, `13px 16px` padding, `1px solid #E4E4DE`) above the credentials list offering quick-jump chips (`8px` radius, `#F5F5F2` fill, inline `16px` brand SVGs) to `/vault/settings?pm=...` for `1Password`, `Bitwarden`, and `Google Passwords`.
-- **Settings PM Section:** Lists **`Squire Vault`** (`Default · Active`, green tag — routes `vault://` refs and holds all passkey-sealed payment cards) alongside expandable host-local setup drawers (`.cliBlock`, `#141518` fill, `#FAFAFA` `12px` mono, `#9CA3AF` comments, `#86EFAC` checkmarks) for:
-  - **`1Password`** and **`Bitwarden`:** Honestly labeled `Host CLI · Not yet in broker` (muted tag) with zero cloud mirroring claims and exact local CLI readiness commands.
-  - **`Google Password Manager`:** Honestly labeled `Chrome profile autofill` (muted tag), explaining that Chrome fills saved credentials directly when the broker attaches to a signed-in Chrome profile.
+- **Settings PM Section ([`vault/settings/page.tsx`](../apps/web/app/vault/settings/page.tsx)):** Lists **`Squire Vault`** (`Default · Active`, green tag — routes `vault://` refs and holds all passkey-sealed payment cards) alongside expandable dark CLI drawers (`.cliBlock`, `#141518` fill, `#FAFAFA` `12px` mono at `1.6` line-height, `#9CA3AF` comments, `#86EFAC` checkmarks) with zero cloud mirroring:
+  - **`1Password` (`op://`) and `Bitwarden` (`bw://`):** In this checkout, the host-local broker (`apps/mcp/src/bot/vault/`) **already registers both `1password` and `bitwarden` `VaultProvider` adapters** via `VaultProviderRouter`. The currently shipped Settings page UI copy still renders the muted status tag **`Host CLI · Not yet in broker`** and setup-drawer notes describing direct `op://` / `bw://` routing as pending — treat that label as shipped UI copy awaiting a copy sync, not as an absence of broker provider support.
+  - **`Google Password Manager`:** Displays the muted tag **`Chrome profile autofill`**, explaining accurately that Google Passwords has no public read API and works via browser autofill when the broker attaches to a signed-in Chrome profile.
 
 ### Navigation, Activity Stream & Toasts
 
-- **Console Sidebar:** `236px` `#F3F3EF` rail with bare A1 wordmark, three top-level destinations (`Vault`, `Activity`, `Connections & Settings`) using white active pills + live `tabular-nums` count badges (inverted `#141518` pill when active), and a bottom account footer with `Agents`, `Services`, optional `Billing`, and `Sign out`.
+- **Console Sidebar:** `236px` `#F3F3EF` rail with bare A1 wordmark, three top-level destinations (`Vault`, `Activity`, `Connections & Settings`) using white active pills (`14px` `600`, `1.4` line-height, `10px 12px` padding) + live `tabular-nums` count badges (inverted `#141518` pill when active), and a bottom account footer with `Agents`, `Services`, optional `Billing`, and `Sign out`.
 - **Activity Audit Stream:** Hairline rows led by `8px` circular semantic dots (`#1D4ED8` auth, `#15803D` payment, `#B45309` warn, `#B91C1C` danger/blocked, `#4B5260` neutral), filterable by `All`, `Auth`, and `Payment`, with cursor pagination (`Load older`).
-- **Toast Banner:** Dark Charcoal Ink (`#141518`), white text (`13.5px`), `8px` radius, `12px 16px` padding, `role="status"` + `aria-live="polite"`. Soft-deleted credentials surface an `8s` toast with an inline `Undo` restore button.
+- **Toast Banner (`.toast`):** Dark Charcoal Ink (`#141518`), white text (`13.5px`, `400`, `1.45` line-height), `8px` radius, `12px 16px` padding, `role="status"` + `aria-live="polite"`. Soft-deleted credentials surface an `8s` toast with an inline `Undo` restore button.
 
 ### Landing Rail & Motion
 
@@ -363,22 +428,22 @@ Flat hairline-ruled rows (`14px 0` padding, `1px solid #E4E4DE` dividers) with z
 ### Do:
 
 - **Do** read [`VISION.md`](../VISION.md) before designing any new surface so every control honors the asymmetric custody boundary (automated use/add; Vouchflow biometric spend/read/edit/delete).
-- **Do** use the bare A1 [`SquireMark`](../apps/web/app/components/SquireMark.tsx) component (`currentColor`, `outlined` only over dark backdrops) with lowercase `trusty squire.` for brand lockups.
+- **Do** use the bare A1 [`SquireMark`](../apps/web/app/components/SquireMark.tsx) component (`currentColor`, `outlined` only over dark backdrops) with lowercase `trusty squire.` as the brand lockup on all daylight and newly migrated routes.
 - **Do** keep all chrome monochrome (`#141518`, `#4B5260`, `#FAFAFA`, `#F3F3EF`, `#FFFFFF`, `#E4E4DE`) and restrict color strictly to the four semantic roles (`Auth` cobalt, `Payment` green, `Danger` crimson, `Warn` amber).
 - **Do** use `DM Sans` (`--font-dm-sans`) for UI/prose and `--font-mono` strictly for machine values, with `font-variant-numeric: tabular-nums` on every counter, timer, and financial/benchmark figure.
-- **Do** enforce the `30s` elapsed-time reveal countdown (with `visibilitychange` sync) and `30s` module-scoped clipboard auto-clear on every human secret reveal or copy.
+- **Do** enforce the `30s` elapsed-time reveal countdown (with `visibilitychange` sync) and `30s` module-scoped best-effort clipboard auto-clear on the console credential `Show` and `Copy` flow.
 - **Do** render known service icons inline (`ConsoleServiceIcon`) with a monochrome monogram fallback so the console never leaks vaulted hostnames to external favicon services.
 - **Do** preserve the strict per-request nonce Content Security Policy in [`apps/web/proxy.ts`](../apps/web/proxy.ts) (`script-src 'self' 'nonce-<nonce>' 'strict-dynamic'`, `object-src 'none'`, `frame-ancestors 'none'` everywhere except allowlisted `embed=sheet` approval routes).
-- **Do** state external password manager status honestly (`Squire Vault` active default; `1Password` / `Bitwarden` host-CLI status; `Google Password Manager` via Chrome profile autofill).
+- **Do** keep external password manager messaging accurate about zero cloud mirroring and distinguish host-local broker support (`squire`, `1password`, `bitwarden`) from browser-profile autofill (`Google Password Manager`).
 
 ### Don't:
 
-- **Don't** introduce dark-theme backgrounds, ambient radial glows, neon indigo/purple accents, or glossy card shadows on daylight surfaces.
-- **Don't** wrap `SquireMark` in a circle, square badge, or glow, and don't revive retired brace marks or old outlined-shield SVGs.
-- **Don't** ever render, store in React state, or offer a reveal toggle for card CVV — owner included ([`SECURITY.md`](../SECURITY.md#client-encrypted-card-data)).
-- **Don't** bypass Vouchflow passkey verification on `Show`, `Copy`, edit, delete, or spend actions, or reuse an already-revealed secret for a fresh primary `Copy`.
+- **Don't** introduce dark-theme backgrounds, ambient radial glows, neon indigo/purple accents, or glossy card shadows on daylight surfaces or newly migrated routes.
+- **Don't** wrap `SquireMark` in a circle, square badge, or glow, and don't add retired brace marks or legacy `Shield` SVGs to new or migrated routes.
+- **Don't** render, store in React state, or offer a reveal toggle for card CVV in the saved-card detail view (`CardDetails`) — owner included ([`SECURITY.md`](../SECURITY.md#client-encrypted-card-data)).
+- **Don't** bypass Vouchflow passkey verification on credential `Show`/`Copy`, edit, delete, or spend actions, or reuse an already-revealed credential for a fresh primary `Copy`.
 - **Don't** add inline `<script>` tags, external font/icon CDNs, or broad `frame-ancestors` relaxations that weaken the CSP in [`apps/web/proxy.ts`](../apps/web/proxy.ts).
-- **Don't** claim unsupported vault or OS-bridge features (such as direct cloud syncing of external password managers or cut local-OS SMS/keychain bridges) in UI copy.
+- **Don't** claim unsupported cloud-syncing of external password managers or removed OS-native bridges (such as OS-keychain adapters or macOS Messages SMS bridges) in UI copy.
 
 ## Decisions Log
 
@@ -386,6 +451,6 @@ Flat hairline-ruled rows (`14px 0` padding, `1px solid #E4E4DE` dividers) with z
 |------|----------|-----------|
 | 2026-05-30 | Initial web design system created | Established token-based CSS architecture (dropped unused Tailwind utilities) and hairline-ruled vault list pattern. |
 | 2026-05-31 | Editorial landing & `/start` install surface | Replaced zig-zag marketing cards with a flat editorial landing, copyable CLI install chip, and dedicated `/start` onboarding route. |
-| 2026-12-11 | Daylight v3 landing & bare A1 `SquireMark` (PR #1244) | Replaced the prior dark theme with the daylight `#FAFAFA` / `DM Sans` system, approved bare A1 diagonal-cut shield logo, `Auth` cobalt + `Payment` green semantic grammar, and interactive `LandingRail` aligned to `VISION.md`. |
-| 2026-12-11 | Console v4 daylight redesign & strict CSP (PR #1245) | Shipped daylight `#F3F3EF` rail + `#FAFAFA` console across `/vault`, `/vault/activity`, and `/vault/settings`, added Vouchflow-gated `30s` reveal/clipboard auto-clear, inline privacy-preserving service icons, honest host-local PM guides, and per-request nonce CSP. |
-| 2026-12-11 | Authoritative `DESIGN.md` rewrite via `impeccable` | Rebuilt `docs/DESIGN.md` from live CSS/TSX tokens in official `DESIGN.md` format, grounded in `VISION.md`, and linked both authorities in `AGENTS.md`, `apps/web/AGENTS.md`, and `CLAUDE.md`. |
+| 2026-12-11 | Daylight v3 landing & bare A1 `SquireMark` (PR #1244) | Replaced the prior dark theme on `/` with the daylight `#FAFAFA` / `DM Sans` system, approved bare A1 diagonal-cut shield logo, `Auth` cobalt + `Payment` green semantic grammar, and interactive `LandingRail` aligned to `VISION.md`. |
+| 2026-12-11 | Console v4 daylight redesign & strict CSP (PR #1245) | Shipped daylight `#F3F3EF` rail + `#FAFAFA` console across `/vault`, `/vault/activity`, and `/vault/settings`, added Vouchflow-gated `30s` credential reveal/clipboard auto-clear, inline privacy-preserving service icons, host-local PM guides, and per-request nonce CSP. |
+| 2026-12-11 | Authoritative `DESIGN.md` rewrite via `impeccable` | Rebuilt `docs/DESIGN.md` from live CSS/TSX tokens in official `DESIGN.md` format, grounded in `VISION.md`, explicitly scoped shipped daylight routes vs. migration targets, and linked both authorities in `AGENTS.md`, `apps/web/AGENTS.md`, and `CLAUDE.md`. |
