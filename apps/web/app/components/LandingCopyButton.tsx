@@ -1,7 +1,7 @@
 "use client";
 
 import { useEffect, useRef, useState } from "react";
-import styles from "../landing.module.css";
+import styles from "./PublicHeader.module.css";
 
 const INSTALL_CMD = "npx @trusty-squire/mcp connect";
 

@@ -4,6 +4,7 @@ import { Fragment } from "react";
 import { JsonLd } from "./components/JsonLd";
 import { LandingCopyButton } from "./components/LandingCopyButton";
 import { LandingRail } from "./components/LandingRail";
+import { PublicHeader } from "./components/PublicHeader";
 import { SquireMark } from "./components/SquireMark";
 import styles from "./landing.module.css";
 import { faqPageJsonLd, softwareApplicationJsonLd } from "./lib/structured-data";
@@ -227,33 +228,7 @@ export default function Page() {
       <JsonLd data={faqPageJsonLd(FAQS)} />
 
       <div className={styles.wrap}>
-        {/* HEADER */}
-        <header className={styles.topbar}>
-          <Link className={styles.wordmark} href="/">
-            <SquireMark size={24} />
-            <span>trusty squire.</span>
-          </Link>
-          <p className={styles.tagline}>The browser runtime for unstoppable agents.</p>
-
-          <div className={styles.topActions}>
-            <nav className={styles.topNav} aria-label="Primary">
-              <Link className={styles.topNavLink} href="/services">
-                Services
-              </Link>
-              <Link className={styles.topNavLink} href="/guides">
-                Guides
-              </Link>
-              <Link className={styles.topNavLink} href="/start">
-                Start
-              </Link>
-            </nav>
-            <LandingCopyButton ariaLabel="Copy install command" />
-          </div>
-
-          <Link className={styles.signIn} href="/login">
-            Sign in
-          </Link>
-        </header>
+        <PublicHeader embedded />
 
         {/* HERO: QUIET 2-STATE TOGGLE + ANIMATED RAIL */}
         <LandingRail />
