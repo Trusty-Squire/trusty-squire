@@ -15,7 +15,11 @@ import {
   withProfileOperationGuard,
 } from "./profile.js";
 import { type OAuthProviderId } from "./oauth-providers.js";
-import { closeBrowserContextWithin, registerLocalBrowserLaunch } from "./browser.js";
+import {
+  buildPersistentContextIgnoreDefaultArgs,
+  closeBrowserContextWithin,
+  registerLocalBrowserLaunch,
+} from "./browser.js";
 import {
   bindOwnerBrowserLaunch,
   markOwnerBrowserLaunchTerminal,
@@ -87,9 +91,11 @@ export async function clearProviderCookies(
         profileDir,
         () => {
           ownership = (runtime.registerLaunch ?? registerLocalBrowserLaunch)(profileDir);
+          const ignoreDefaultArgs = buildPersistentContextIgnoreDefaultArgs(process.platform);
           return chromium.launchPersistentContext(profileDir, {
             channel: "chrome",
             headless: true,
+            ...(ignoreDefaultArgs !== undefined ? { ignoreDefaultArgs } : {}),
             env: ownership.env,
           });
         },

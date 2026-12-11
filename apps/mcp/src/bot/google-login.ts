@@ -24,7 +24,11 @@ import {
   withProfileOperationGuard,
 } from "./profile.js";
 import { loadBetterSqlite3 } from "./sqlite-native.js";
-import { closeBrowserContextWithin, registerLocalBrowserLaunch } from "./browser.js";
+import {
+  buildPersistentContextIgnoreDefaultArgs,
+  closeBrowserContextWithin,
+  registerLocalBrowserLaunch,
+} from "./browser.js";
 import { connectBroker, resolveBrokerSocket } from "./broker/discovery.js";
 import { BrokerRefusal } from "./broker/refusal.js";
 import type { CeremonyRequest, CeremonyTab, CeremonyView } from "./broker/ceremony.js";
@@ -100,8 +104,13 @@ export async function launchPersistentLoginContext(
   );
   let context: BrowserContext | null = null;
   try {
+    const ignoreDefaultArgs = buildPersistentContextIgnoreDefaultArgs(
+      process.platform,
+      options.ignoreDefaultArgs as boolean | readonly string[] | undefined,
+    );
     context = await launcher.launchPersistentContext(userDataDir, {
       ...options,
+      ...(ignoreDefaultArgs !== undefined ? { ignoreDefaultArgs } : {}),
       env: ownership.env,
       channel: "chrome",
     });

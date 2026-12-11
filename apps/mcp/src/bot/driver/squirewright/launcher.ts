@@ -471,6 +471,10 @@ export interface SquirewrightLaunchOptions {
   extraArgs?: readonly string[];
   env?: NodeJS.ProcessEnv;
   launchTimeoutMs?: number;
+  /** How long to wait after `SIGINT` before escalating to `SIGKILL` during close (default 3000ms). */
+  gracefulQuitTimeoutMs?: number;
+  /** How long to wait after `SIGKILL` for OS process exit confirmation before failing close (default 1000ms). */
+  forceKillTimeoutMs?: number;
   signal?: AbortSignal;
 }
 
@@ -485,6 +489,8 @@ export interface LaunchedSquirewrightChrome {
   egressGeo: EgressGeoWithLocale | EgressGeo | null;
   proxy: ProxySettings | null;
   transportKind: "pipe" | "websocket";
+  /** True only once the owned OS Chrome process has confirmed exit (or the remote WS closed). */
+  isProcessExited(): boolean;
   close(): Promise<void>;
 }
 
@@ -570,6 +576,14 @@ export async function launchSquirewrightChrome(
     windowsHide: spawnOpts.windowsHide,
   });
 
+  let stderrTail = "";
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4_000);
+  });
+
+  let chromeIdentity: ProfileProcessIdentity | null = null;
+  let client: RawCdpClient | null = null;
+
   const readChromeIdentity = (): ProfileProcessIdentity | null => {
     const pid = typeof child.pid === "number" ? child.pid : currentProfileHolderPid(profileDir);
     if (pid === null) return null;
@@ -578,47 +592,31 @@ export async function launchSquirewrightChrome(
     return launchMarker !== undefined ? { ...identity, process_marker: launchMarker } : identity;
   };
 
-  let chromeIdentity = readChromeIdentity();
-  if (chromeIdentity !== null && options.onChromeSpawned !== undefined) {
-    await options.onChromeSpawned(chromeIdentity);
-  }
+  const isProcessExited = (): boolean =>
+    child.exitCode !== null || child.signalCode !== null || child.pid === undefined;
 
-  let stderrTail = "";
-  child.stderr?.on("data", (chunk: Buffer) => {
-    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4_000);
-  });
-
-  const pipeWrite = child.stdio[3] as Writable | null;
-  const pipeRead = child.stdio[4] as Readable | null;
-  if (pipeWrite === null || pipeRead === null) {
-    child.kill("SIGKILL");
-    if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
-    throw new Error("squirewright_pipe_unavailable: Chrome stdio FDs 3/4 were not opened");
-  }
-
-  const transport = new PipeCdpTransport(pipeWrite, pipeRead);
-  const client = new RawCdpClient(transport, {
-    defaultTimeoutMs: options.launchTimeoutMs ?? 15_000,
-  });
-
-  let closed = false;
-  const close = async (): Promise<void> => {
-    if (closed) return;
-    closed = true;
-    try {
-      if (!client.isClosed) {
-        await client.send("Browser.close", undefined, { timeoutMs: 2_000 }).catch(() => undefined);
+  let closePromise: Promise<void> | null = null;
+  const close = (): Promise<void> => {
+    if (closePromise !== null) return closePromise;
+    let runClose: Promise<void> | null = null;
+    runClose = (async (): Promise<void> => {
+      try {
+        if (client !== null && !client.isClosed) {
+          await client.send("Browser.close", undefined, { timeoutMs: 2_000 }).catch(() => undefined);
+        }
+      } finally {
+        if (client !== null) {
+          await client.close().catch(() => undefined);
+        }
       }
-    } finally {
-      await client.close().catch(() => undefined);
-      if (child.exitCode === null && child.signalCode === null) {
+      if (!isProcessExited()) {
         try {
           child.kill(BROWSER_QUIT_SIGNAL);
         } catch {
           // Process may have already exited.
         }
         await new Promise<void>((resolve) => {
-          if (child.exitCode !== null || child.signalCode !== null) {
+          if (isProcessExited()) {
             resolve();
             return;
           }
@@ -629,6 +627,7 @@ export async function launchSquirewrightChrome(
             settled = true;
             clearTimeout(timer);
             if (killTimer !== undefined) clearTimeout(killTimer);
+            child.removeListener("exit", finish);
             resolve();
           };
           const timer = setTimeout(() => {
@@ -637,29 +636,62 @@ export async function launchSquirewrightChrome(
             } catch {
               // Ignore.
             }
-            killTimer = setTimeout(finish, 1_000);
+            killTimer = setTimeout(finish, options.forceKillTimeoutMs ?? 1_000);
             killTimer.unref?.();
-          }, 3_000);
+          }, options.gracefulQuitTimeoutMs ?? 3_000);
           timer.unref?.();
           child.once("exit", finish);
         });
       }
+      if (!isProcessExited()) {
+        if (closePromise === runClose) closePromise = null;
+        throw new Error(
+          "squirewright_close_unproven: Chrome process did not exit within shutdown deadline",
+        );
+      }
       if (ephemeralRoot !== null) {
         rmSync(ephemeralRoot, { recursive: true, force: true });
       }
-    }
+    })();
+    closePromise = runClose;
+    return runClose;
   };
 
   try {
+    chromeIdentity = readChromeIdentity();
+    if (chromeIdentity !== null && options.onChromeSpawned !== undefined) {
+      await options.onChromeSpawned(chromeIdentity);
+    }
+
+    const pipeWrite = child.stdio[3] as Writable | null;
+    const pipeRead = child.stdio[4] as Readable | null;
+    if (pipeWrite === null || pipeRead === null) {
+      throw new Error("squirewright_pipe_unavailable: Chrome stdio FDs 3/4 were not opened");
+    }
+
+    const transport = new PipeCdpTransport(pipeWrite, pipeRead);
+    client = new RawCdpClient(transport, {
+      defaultTimeoutMs: options.launchTimeoutMs ?? 15_000,
+    });
+
     await client.send("Browser.getVersion", undefined, {
       timeoutMs: options.launchTimeoutMs ?? 15_000,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
   } catch (err) {
-    await close();
+    let closeErr: unknown;
+    try {
+      await close();
+    } catch (errOnClose) {
+      closeErr = errOnClose;
+    }
     const detail = err instanceof Error ? err.message : String(err);
+    const closeDetail =
+      closeErr !== undefined
+        ? ` (cleanup failed: ${closeErr instanceof Error ? closeErr.message : String(closeErr)})`
+        : "";
     throw new Error(
-      `squirewright_launch_failed: ${detail}${stderrTail ? `\nstderr: ${stderrTail}` : ""}`,
+      `squirewright_launch_failed: ${detail}${closeDetail}${stderrTail ? `\nstderr: ${stderrTail}` : ""}`,
     );
   }
 
@@ -676,6 +708,7 @@ export async function launchSquirewrightChrome(
     egressGeo: effectiveGeo,
     proxy,
     transportKind: "pipe",
+    isProcessExited,
     close,
   };
 }
@@ -721,6 +754,7 @@ export async function connectSquirewrightRemote(
     egressGeo: null,
     proxy: null,
     transportKind: "websocket",
+    isProcessExited: () => client.isClosed,
     close: async () => {
       await client.close().catch(() => undefined);
     },

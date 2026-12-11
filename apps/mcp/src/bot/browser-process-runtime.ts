@@ -210,6 +210,38 @@ export function buildBackgroundBrowserSpawnOptions(
   };
 }
 
+/**
+ * Patchright/Playwright `launchPersistentContext` injects both flags into
+ * Chromium's default argv. On macOS they switch Chrome off the real macOS
+ * Keychain (`Chrome Safe Storage`) store, causing AES cookie decryption
+ * mismatches against headed/self-launched profiles.
+ */
+export const DARWIN_PERSISTENT_IGNORE_DEFAULT_ARGS: readonly string[] = Object.freeze([
+  "--use-mock-keychain",
+  "--password-store=basic",
+]);
+
+/**
+ * Return `ignoreDefaultArgs` for `launchPersistentContext` so macOS persistent
+ * fallback launches (e.g. credentialed proxies) strip Patchright's default
+ * mock-keychain flags and use the same macOS Keychain store as self-launched
+ * headed and background Chrome.
+ */
+export function buildPersistentContextIgnoreDefaultArgs(
+  platform: NodeJS.Platform = process.platform,
+  existing?: boolean | readonly string[],
+): boolean | string[] | undefined {
+  if (platform !== "darwin") {
+    return typeof existing === "boolean" || existing === undefined ? existing : [...existing];
+  }
+  if (existing === true) return true;
+  const merged = new Set<string>(Array.isArray(existing) ? existing : []);
+  for (const flag of DARWIN_PERSISTENT_IGNORE_DEFAULT_ARGS) {
+    merged.add(flag);
+  }
+  return [...merged];
+}
+
 export function spawnLocalBrowser(
   binary: string,
   args: readonly string[],

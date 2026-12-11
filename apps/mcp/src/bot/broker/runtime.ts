@@ -1132,6 +1132,9 @@ interface ExternalCellState {
   readonly launchAbort: AbortController;
   launchPromise: Promise<ExternalBrowserCellLiveHandle<unknown>>;
   live: ExternalBrowserCellLiveHandle<unknown> | null;
+  spawnAttempted: boolean;
+  spawnedChrome: ProfileProcessIdentity | null;
+  closeUnproven: boolean;
   refCount: number;
   background: boolean;
   proxyKey: string | null;
@@ -1148,6 +1151,7 @@ interface ProfileCell {
   prepared: boolean;
   preparePromise: Promise<void> | null;
   recordedChromePid: number | null;
+  legacyReservations: number;
   externalCell: ExternalCellState | null;
   externalClosingPromise: Promise<void> | null;
 }
@@ -1337,6 +1341,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
       prepared: preAcquired,
       preparePromise: null,
       recordedChromePid: null,
+      legacyReservations: 0,
       externalCell: null,
       externalClosingPromise: null,
     };
@@ -1415,13 +1420,53 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     });
   }
 
+  private hasLegacyCustody(cell: ProfileCell): boolean {
+    return cell.legacyReservations > 0 || cell.runtime.hasActiveUsage();
+  }
+
   private isExternalCellActive(cell: ProfileCell): boolean {
     if (cell.externalClosingPromise !== null) return true;
     if (cell.externalCell === null) return false;
+    if (cell.externalCell.closeUnproven) return true;
     if (cell.externalCell.live !== null && cell.externalCell.live.isClosed()) {
       return false;
     }
     return true;
+  }
+
+  private confirmExternalProcessExited(
+    cell: ProfileCell,
+    target: ExternalCellState,
+  ): boolean {
+    if (target.spawnedChrome !== null) {
+      const state = profileProcessIdentityState(target.spawnedChrome, cell.profileDir);
+      if (state !== "stale") return false;
+    }
+    if (target.spawnAttempted) {
+      const marked = findMarkedProfileProcesses(cell.profileDir, target.launchMarker);
+      if (marked.length > 0) return false;
+      const holder = readLockHolder(cell.profileDir);
+      if (holder !== null && !holder.stale) return false;
+    }
+    return true;
+  }
+
+  private async waitForExternalProcessExit(
+    cell: ProfileCell,
+    target: ExternalCellState,
+    timeoutMs: number,
+  ): Promise<boolean> {
+    if (this.confirmExternalProcessExited(cell, target)) return true;
+    if (timeoutMs <= 0) return false;
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      await new Promise<void>((resolveWait) => {
+        const timer = setTimeout(resolveWait, Math.min(25, Math.max(1, deadline - Date.now())));
+        timer.unref?.();
+      });
+      if (this.confirmExternalProcessExited(cell, target)) return true;
+    }
+    return this.confirmExternalProcessExited(cell, target);
   }
 
   private async teardownExternalCell(
@@ -1440,6 +1485,13 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         live = await target.launchPromise.catch(() => null);
       }
       if (live !== null) {
+        const chromeId = live.chromeIdentity?.() ?? null;
+        if (chromeId !== null) {
+          target.spawnedChrome =
+            chromeId.process_marker === undefined
+              ? { ...chromeId, process_marker: target.launchMarker }
+              : chromeId;
+        }
         try {
           await live.close();
         } catch {
@@ -1449,22 +1501,33 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
           closedCleanly = false;
         }
       }
-      if (closedCleanly && !cell.runtime.hasActiveUsage()) {
-        if (cell.prepared && (cell.lease !== null || cell.preAcquired)) {
-          await rm(join(cell.profileDir, PROFILE_BROKER_OWNER_FILE), { force: true }).catch(
-            () => undefined,
-          );
-          cell.recordedChromePid = null;
-        }
-        if (cell.lease !== null) {
-          try {
-            cell.lease.release();
-          } catch {
-            // Best-effort lease release on external cell shutdown.
+      if (
+        closedCleanly &&
+        !(await this.waitForExternalProcessExit(cell, target, live !== null ? 1_500 : 0))
+      ) {
+        closedCleanly = false;
+      }
+      if (closedCleanly) {
+        target.closeUnproven = false;
+        if (!this.hasLegacyCustody(cell)) {
+          if (cell.prepared && (cell.lease !== null || cell.preAcquired)) {
+            await rm(join(cell.profileDir, PROFILE_BROKER_OWNER_FILE), { force: true }).catch(
+              () => undefined,
+            );
+            cell.recordedChromePid = null;
           }
-          cell.lease = null;
-          cell.prepared = cell.preAcquired;
+          if (cell.lease !== null) {
+            try {
+              cell.lease.release();
+            } catch {
+              // Best-effort lease release on external cell shutdown.
+            }
+            cell.lease = null;
+            cell.prepared = cell.preAcquired;
+          }
         }
+      } else {
+        target.closeUnproven = true;
       }
     })();
     cell.externalClosingPromise = closing;
@@ -1490,29 +1553,40 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     });
     const cell = this.getOrCreateCell(profileDir, profileName);
 
-    while (cell.externalClosingPromise !== null) {
-      await cell.externalClosingPromise;
+    for (;;) {
       if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
+      if (cell.externalClosingPromise !== null) {
+        await cell.externalClosingPromise;
+        continue;
+      }
+      if (
+        cell.externalCell !== null &&
+        !cell.externalCell.closeUnproven &&
+        cell.externalCell.live !== null &&
+        cell.externalCell.live.isClosed()
+      ) {
+        await this.teardownExternalCell(cell, cell.externalCell);
+        continue;
+      }
+      break;
     }
 
-    if (cell.runtime.hasActiveUsage()) {
+    if (this.hasLegacyCustody(cell)) {
       throw new BrokerRefusal(
         "incompatible_runtime",
         "Profile already has an active legacy browser session; close it before opening a Squirewright session on the same profile",
       );
     }
 
-    if (
-      cell.externalCell !== null &&
-      cell.externalCell.live !== null &&
-      cell.externalCell.live.isClosed()
-    ) {
-      await this.teardownExternalCell(cell, cell.externalCell);
-    }
-
     let activeCell: ExternalCellState;
     const existing = cell.externalCell;
     if (existing !== null) {
+      if (existing.closeUnproven) {
+        throw new BrokerRefusal(
+          "cleanup_unknown",
+          "Previous Squirewright browser closure is unproven; refusing to reopen profile",
+        );
+      }
       if (options.background !== undefined && existing.background !== options.background) {
         throw new BrokerRefusal(
           "incompatible_runtime",
@@ -1540,6 +1614,9 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         launchAbort,
         launchPromise: null as unknown as Promise<ExternalBrowserCellLiveHandle<unknown>>,
         live: null,
+        spawnAttempted: false,
+        spawnedChrome: null,
+        closeUnproven: false,
         refCount: 1,
         background: launchBackground,
         proxyKey: options.initialProxyKey ?? options.proxyKey ?? null,
@@ -1553,12 +1630,13 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         if (this.closing) {
           throw new BrokerRefusal("maintenance", "Broker custody is draining");
         }
-        if (cell.runtime.hasActiveUsage()) {
+        if (this.hasLegacyCustody(cell)) {
           throw new BrokerRefusal(
             "incompatible_runtime",
             "Profile already has an active legacy browser session; close it before opening a Squirewright session on the same profile",
           );
         }
+        createdCell.spawnAttempted = true;
         await writeProfileBrokerOwnerMetadata(cell.profileDir, { launchMarker });
         cell.recordedChromePid = null;
         const launched = await options.launch({
@@ -1573,15 +1651,19 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
               chrome.process_marker === undefined
                 ? { ...chrome, process_marker: launchMarker }
                 : chrome;
+            createdCell.spawnedChrome = withMarker;
             await this.recordSpawnedChromeMetadata(cell.profileDir, withMarker, launchMarker);
           },
         });
+        createdCell.live = launched;
+        createdCell.proxyKey = launched.proxyKey;
         const chromeId = launched.chromeIdentity?.() ?? null;
         if (chromeId !== null) {
           const withMarker =
             chromeId.process_marker === undefined
               ? { ...chromeId, process_marker: launchMarker }
               : chromeId;
+          createdCell.spawnedChrome = withMarker;
           await this.recordSpawnedChromeMetadata(cell.profileDir, withMarker, launchMarker);
         }
         return launched;
@@ -1651,16 +1733,28 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
     const { profileDir, profileName } = this.resolveTargetProfile(options);
     const cell = this.getOrCreateCell(profileDir, profileName);
-    while (cell.externalClosingPromise !== null) {
-      await cell.externalClosingPromise;
+    for (;;) {
       if (this.closing) throw new BrokerRefusal("maintenance", "Broker custody is draining");
+      if (cell.externalClosingPromise !== null) {
+        await cell.externalClosingPromise;
+        continue;
+      }
+      if (
+        cell.externalCell !== null &&
+        !cell.externalCell.closeUnproven &&
+        cell.externalCell.live !== null &&
+        cell.externalCell.live.isClosed()
+      ) {
+        await this.teardownExternalCell(cell, cell.externalCell);
+        continue;
+      }
+      break;
     }
-    if (
-      cell.externalCell !== null &&
-      cell.externalCell.live !== null &&
-      cell.externalCell.live.isClosed()
-    ) {
-      await this.teardownExternalCell(cell, cell.externalCell);
+    if (cell.externalCell?.closeUnproven === true) {
+      throw new BrokerRefusal(
+        "cleanup_unknown",
+        "Previous Squirewright browser closure is unproven; refusing to reopen profile",
+      );
     }
     if (this.isExternalCellActive(cell)) {
       throw new BrokerRefusal(
@@ -1668,25 +1762,33 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         "Profile already has an active Squirewright session running over a private --remote-debugging-pipe (zero TCP port); close it before opening a legacy browser session on the same profile",
       );
     }
-    await this.ensureCellPrepared(cell);
-    const acquired = await cell.runtime.acquire(
-      {
-        ...options,
-        profileDir,
-        ...(options.ephemeral === true &&
-        options.ephemeralIdleTtlMs === undefined &&
-        this.defaultEphemeralIdleTtlMs !== undefined
-          ? { ephemeralIdleTtlMs: this.defaultEphemeralIdleTtlMs }
-          : {}),
-      },
-      accountId,
-    );
-    await this.recordChromeOwnerMetadata(profileDir, acquired.browser);
-    this.browserCells.set(acquired.browser, cell);
-    return {
-      ...acquired,
-      ...(profileName !== undefined ? { profile: profileName } : {}),
-    };
+    // Synchronously reserve the cell for Patchright BEFORE any async admission
+    // step (`ensureCellPrepared`, `bindAccount`, `recycleIdentity`) so a
+    // concurrent Squirewright open cannot race in and launch a second driver.
+    cell.legacyReservations += 1;
+    try {
+      await this.ensureCellPrepared(cell);
+      const acquired = await cell.runtime.acquire(
+        {
+          ...options,
+          profileDir,
+          ...(options.ephemeral === true &&
+          options.ephemeralIdleTtlMs === undefined &&
+          this.defaultEphemeralIdleTtlMs !== undefined
+            ? { ephemeralIdleTtlMs: this.defaultEphemeralIdleTtlMs }
+            : {}),
+        },
+        accountId,
+      );
+      await this.recordChromeOwnerMetadata(profileDir, acquired.browser);
+      this.browserCells.set(acquired.browser, cell);
+      return {
+        ...acquired,
+        ...(profileName !== undefined ? { profile: profileName } : {}),
+      };
+    } finally {
+      cell.legacyReservations = Math.max(0, cell.legacyReservations - 1);
+    }
   }
 
   liveProxyUrl(profileDir?: string): string | undefined {
@@ -1715,7 +1817,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     if (cell === undefined) return false;
     return (
       cell.preparePromise !== null ||
-      cell.runtime.hasActiveUsage() ||
+      this.hasLegacyCustody(cell) ||
       this.isExternalCellActive(cell)
     );
   }
@@ -1725,7 +1827,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
     const cell = this.cells.get(key);
     if (cell === undefined) return false;
     return (
-      cell.runtime.hasActiveUsage() ||
+      this.hasLegacyCustody(cell) ||
       (cell.preparePromise !== null && cell.externalCell === null)
     );
   }
@@ -1848,7 +1950,12 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
   }
 
   async close(): Promise<boolean> {
-    if (this.activeSessionCount() > 0) return false;
+    if (
+      this.activeSessionCount() > 0 ||
+      [...this.cells.values()].some((cell) => cell.legacyReservations > 0)
+    ) {
+      return false;
+    }
     const priorClosing = this.closing;
     this.closing = true;
     let allClosed = true;

@@ -1973,7 +1973,7 @@ export class OperatorBroker implements BrokerTransportPort {
               return {
                 driver: launched,
                 proxyKey: launched.effectiveProxyUrl,
-                isClosed: () => launched.client.isClosed,
+                isClosed: () => launched.client.isClosed && launched.isProcessExited,
                 chromeIdentity: () => launched.chromeIdentity,
                 close: () => launched.close(),
               };

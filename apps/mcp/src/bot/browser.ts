@@ -342,6 +342,8 @@ export {
   BROWSER_QUIT_SIGNAL,
   buildBackgroundBrowserLaunchArgs,
   buildBackgroundBrowserSpawnOptions,
+  buildPersistentContextIgnoreDefaultArgs,
+  DARWIN_PERSISTENT_IGNORE_DEFAULT_ARGS,
   quitBrowserGracefully,
   type BackgroundBrowserLaunchOptions,
 } from "./browser-process-runtime.js";

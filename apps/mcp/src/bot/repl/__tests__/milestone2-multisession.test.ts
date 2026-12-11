@@ -1,4 +1,8 @@
+import { spawn } from "node:child_process";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import {
+  chmodSync,
   existsSync,
   mkdirSync,
   mkdtempSync,
@@ -24,7 +28,9 @@ import {
   BrowserController,
   buildBackgroundBrowserLaunchArgs,
   buildBackgroundBrowserSpawnOptions,
+  buildPersistentContextIgnoreDefaultArgs,
 } from "../../browser.js";
+import { getChromium } from "../../browser-process-runtime.js";
 import { BrokerAuthority } from "../../broker/authority.js";
 import {
   installBrokerBrowserCustody,
@@ -37,6 +43,7 @@ import { OperatorBroker } from "../../broker/operator.js";
 import { BROKER_CAPABILITIES } from "../../broker/protocol.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import {
+  BrokerRuntime,
   EphemeralIdleReaper,
   MAX_EPHEMERAL_IDLE_TTL_MS,
   MultiProfileBrokerCustody,
@@ -45,12 +52,16 @@ import {
   type ProfileBrokerOwnerMetadata,
 } from "../../broker/runtime.js";
 import { listenBroker } from "../../broker/transport.js";
-import { buildSquirewrightLaunchArgs } from "../../driver/squirewright/launcher.js";
+import {
+  buildSquirewrightLaunchArgs,
+  launchSquirewrightChrome,
+} from "../../driver/squirewright/launcher.js";
 import { asDocumentGeneration, asOpaqueContextId, asOpaquePageId } from "../../driver/types.js";
 import {
   acquireProfileOperationGuard,
   darwinPsEnv,
   findMarkedProfileProcesses,
+  isPidAlive,
   isSystemChromeDefaultProfileDir,
   OPERATOR_BROWSER_MARKER_FLAG,
   parseWindowsCommandLine,
@@ -59,6 +70,7 @@ import {
   processProfileState,
   profileDeviceIdentity,
   profileOperationIsLocked,
+  profileProcessIdentity,
   profileProcessIdentityState,
   resolveNamedProfileDir,
   signalProfileProcess,
@@ -332,6 +344,100 @@ describe("Milestone 2: cross-platform silent background launch flags", () => {
     });
     expect(keychainFlags(swLinux)).toEqual(["--password-store=basic"]);
     expect(swLinux).toContain(`${OPERATOR_BROWSER_MARKER_FLAG}marker-abc-123`);
+  });
+
+  it("strips Patchright default mock-keychain flags on macOS persistent fallback launches and verifies effective argv", async () => {
+    expect(buildPersistentContextIgnoreDefaultArgs("darwin")).toEqual([
+      "--use-mock-keychain",
+      "--password-store=basic",
+    ]);
+    expect(buildPersistentContextIgnoreDefaultArgs("linux")).toBeUndefined();
+
+    // 1. Verify BrowserController's persistent-context fallback passes `ignoreDefaultArgs`
+    //    on darwin when launching with a credentialed proxy (the broker fallback path).
+    const tmpRoot = mkdtempSync(join(tmpdir(), "ts-m2-patchright-argv-"));
+    const dummyProxy = createServer((_req, res) => res.writeHead(200).end("ok"));
+    await new Promise<void>((resolve) => dummyProxy.listen(0, "127.0.0.1", resolve));
+    const dummyProxyPort = (dummyProxy.address() as AddressInfo).port;
+    try {
+      const darwinProfile = join(tmpRoot, "darwin-fallback-profile");
+      mkdirSync(darwinProfile, { recursive: true });
+      const platformSpy = vi.spyOn(process, "platform", "get").mockReturnValue("darwin");
+      let capturedLaunchOptions: Record<string, unknown> | undefined;
+      const chromium = getChromium();
+      const launchSpy = vi
+        .spyOn(chromium, "launchPersistentContext")
+        .mockImplementationOnce((async (_dir: string, options?: Record<string, unknown>) => {
+          capturedLaunchOptions = options;
+          throw new Error("stop_after_capturing_options");
+        }) as unknown as typeof chromium.launchPersistentContext);
+      try {
+        const ctrl = new BrowserController({
+          profileDir: darwinProfile,
+          background: true,
+          proxyUrl: `http://alice:secret@127.0.0.1:${dummyProxyPort}`,
+        });
+        await expect(ctrl.start()).rejects.toThrow("stop_after_capturing_options");
+      } finally {
+        launchSpy.mockRestore();
+        platformSpy.mockRestore();
+      }
+      expect(capturedLaunchOptions).toBeDefined();
+      expect(capturedLaunchOptions!.ignoreDefaultArgs).toEqual([
+        "--use-mock-keychain",
+        "--password-store=basic",
+      ]);
+      expect(capturedLaunchOptions!.args as string[]).not.toContain("--use-mock-keychain");
+      expect(capturedLaunchOptions!.args as string[]).not.toContain("--password-store=basic");
+
+      // 2. Verify live Patchright `launchPersistentContext` actually strips BOTH defaults
+      //    from the effective argv passed to the spawned browser executable.
+      const fakeChrome = join(tmpRoot, "dump-argv.sh");
+      const rawArgsFile = join(tmpRoot, "raw-argv.txt");
+      const filteredArgsFile = join(tmpRoot, "filtered-argv.txt");
+      writeFileSync(
+        fakeChrome,
+        '#!/bin/sh\nprintf "%s\\n" "$@" > "$DUMP_ARGV_FILE"\nexit 1\n',
+        { mode: 0o755 },
+      );
+      chmodSync(fakeChrome, 0o755);
+
+      const darwinBgArgs = buildBackgroundBrowserLaunchArgs({
+        platform: "darwin",
+        mode: "background",
+        headlessNew: true,
+      });
+
+      // Control: without ignoreDefaultArgs, Patchright injects both mock-keychain flags.
+      await expect(
+        chromium.launchPersistentContext(join(tmpRoot, "prof-raw"), {
+          executablePath: fakeChrome,
+          headless: true,
+          args: darwinBgArgs,
+          env: { ...process.env, DUMP_ARGV_FILE: rawArgsFile },
+        }),
+      ).rejects.toThrow();
+      const rawArgv = readFileSync(rawArgsFile, "utf8").split("\n").filter(Boolean);
+      expect(rawArgv).toContain("--use-mock-keychain");
+      expect(rawArgv).toContain("--password-store=basic");
+
+      // With our darwin ignoreDefaultArgs, Patchright strips BOTH flags from effective argv.
+      await expect(
+        chromium.launchPersistentContext(join(tmpRoot, "prof-filtered"), {
+          executablePath: fakeChrome,
+          headless: true,
+          ignoreDefaultArgs: buildPersistentContextIgnoreDefaultArgs("darwin") as string[],
+          args: darwinBgArgs,
+          env: { ...process.env, DUMP_ARGV_FILE: filteredArgsFile },
+        }),
+      ).rejects.toThrow();
+      const filteredArgv = readFileSync(filteredArgsFile, "utf8").split("\n").filter(Boolean);
+      expect(filteredArgv).not.toContain("--use-mock-keychain");
+      expect(filteredArgv).not.toContain("--password-store=basic");
+    } finally {
+      dummyProxy.close();
+      rmSync(tmpRoot, { recursive: true, force: true });
+    }
   });
 });
 
@@ -661,6 +767,287 @@ describe("Milestone 2: multi-profile concurrency, stale-lock fencing vs profile_
     expect(custody.hasActiveProfile(workDir)).toBe(false);
     expect(custody.activeSessionCount()).toBe(0);
     expect(await custody.close()).toBe(true);
+  });
+
+  it("tears down Chrome when post-spawn onChromeSpawned fails, rejects unproven close timeout, and retains SQLite lock + owner metadata until OS process exit is confirmed", async () => {
+    const workDir = join(profilesDir, "sw-post-spawn-fail");
+    mkdirSync(workDir, { recursive: true });
+
+    // 1. Real child via launchSquirewrightChrome: when onChromeSpawned throws,
+    //    the spawned child MUST be terminated via teardown (never left running).
+    const fakePipeChrome = join(root, "fake-pipe-chrome.sh");
+    writeFileSync(
+      fakePipeChrome,
+      `#!/bin/sh\nexec "${process.execPath}" -e '
+const fs = require("node:fs");
+const r = fs.createReadStream(null, { fd: 3 });
+const w = fs.createWriteStream(null, { fd: 4 });
+let buf = "";
+r.on("data", (chunk) => {
+  buf += chunk.toString("utf8");
+  for (;;) {
+    const idx = buf.indexOf("\\0");
+    if (idx < 0) break;
+    const msg = JSON.parse(buf.slice(0, idx));
+    buf = buf.slice(idx + 1);
+    if (msg.method === "Browser.getVersion") {
+      w.write(JSON.stringify({ id: msg.id, result: { product: "FakeChrome/1.0" } }) + "\\0");
+    } else if (msg.method === "Browser.close") {
+      w.write(JSON.stringify({ id: msg.id, result: {} }) + "\\0");
+    }
+  }
+});
+setInterval(() => {}, 1000);
+' -- "$@"\n`,
+      { mode: 0o755 },
+    );
+    chmodSync(fakePipeChrome, 0o755);
+
+    let failedSpawnPid: number | null = null;
+    await expect(
+      launchSquirewrightChrome({
+        executablePath: fakePipeChrome,
+        profileDir: workDir,
+        launchMarker: "marker-post-spawn-fail",
+        onChromeSpawned: async (identity) => {
+          failedSpawnPid = identity.pid;
+          throw new Error("forced_post_spawn_metadata_failure");
+        },
+        gracefulQuitTimeoutMs: 250,
+        forceKillTimeoutMs: 250,
+      }),
+    ).rejects.toThrow(/forced_post_spawn_metadata_failure/);
+    expect(failedSpawnPid).not.toBeNull();
+    expect(isPidAlive(failedSpawnPid!)).toBe(false);
+
+    // 2. Shutdown timeout without OS exit: close() MUST reject with `squirewright_close_unproven`
+    //    and `isProcessExited()` MUST remain false even though the CDP client closed.
+    const launched = await launchSquirewrightChrome({
+      executablePath: fakePipeChrome,
+      profileDir: workDir,
+      launchMarker: "marker-close-unproven",
+      gracefulQuitTimeoutMs: 50,
+      forceKillTimeoutMs: 50,
+    });
+    const spawnedChild = launched.process!;
+    const origKill = spawnedChild.kill.bind(spawnedChild);
+    spawnedChild.kill = (() => true) as typeof spawnedChild.kill;
+    try {
+      await expect(launched.close()).rejects.toThrow(/squirewright_close_unproven/);
+      expect(launched.client.isClosed).toBe(true);
+      expect(launched.isProcessExited()).toBe(false);
+    } finally {
+      spawnedChild.kill = origKill;
+      origKill("SIGKILL");
+      await new Promise<void>((resolve) => {
+        if (spawnedChild.exitCode !== null || spawnedChild.signalCode !== null) {
+          resolve();
+          return;
+        }
+        spawnedChild.once("exit", () => resolve());
+      });
+    }
+    expect(launched.isProcessExited()).toBe(true);
+
+    // 3. MultiProfileBrokerCustody: if a spawned OS process survives a failed launch
+    //    (e.g. launcher threw without killing it) OR survives close(), custody MUST
+    //    retain the OS SQLite lock and `.trusty-squire-broker-owner.json` until OS exit!
+    const survivorDir = join(profilesDir, "sw-survivor");
+    mkdirSync(survivorDir, { recursive: true });
+    const survivorOwnerFile = join(survivorDir, PROFILE_BROKER_OWNER_FILE);
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+    });
+
+    let survivorChild: ReturnType<typeof spawn> | null = null;
+    let survivorMarker = "";
+    try {
+      await expect(
+        custody.acquireExternalCell({
+          profileDir: survivorDir,
+          background: true,
+          launch: async ({ profileDir, launchMarker, onSpawned }) => {
+            survivorMarker = launchMarker;
+            survivorChild = spawn(
+              process.execPath,
+              [
+                "-e",
+                "setInterval(() => {}, 1000);",
+                `--user-data-dir=${profileDir}`,
+                `${OPERATOR_BROWSER_MARKER_FLAG}${launchMarker}`,
+              ],
+              { stdio: "ignore" },
+            );
+            const id = profileProcessIdentity(survivorChild.pid!, profileDir);
+            expect(id).not.toBeNull();
+            await onSpawned({ ...id!, process_marker: launchMarker });
+            throw new Error("simulated_post_spawn_crash_with_live_child");
+          },
+        }),
+      ).rejects.toThrow("simulated_post_spawn_crash_with_live_child");
+
+      // Child is still alive -> lock and recovery metadata MUST stay held and reopen refused!
+      expect(isPidAlive(survivorChild!.pid!)).toBe(true);
+      expect(profileOperationIsLocked(survivorDir)).toBe(true);
+      expect(existsSync(survivorOwnerFile)).toBe(true);
+      const retainedMeta = JSON.parse(
+        readFileSync(survivorOwnerFile, "utf8"),
+      ) as ProfileBrokerOwnerMetadata;
+      expect(retainedMeta.launch_marker).toBe(survivorMarker);
+      expect(retainedMeta.chrome?.pid).toBe(survivorChild!.pid);
+      expect(await custody.close()).toBe(false);
+      await expect(
+        custody.acquireExternalCell({
+          profileDir: survivorDir,
+          launch: async () => {
+            throw new Error("must not relaunch over live unproven process");
+          },
+        }),
+      ).rejects.toMatchObject({ code: "cleanup_unknown" });
+      await expect(
+        custody.acquire({ profileDir: survivorDir, background: true }),
+      ).rejects.toMatchObject({ code: "cleanup_unknown" });
+    } finally {
+      const proc = survivorChild as ReturnType<typeof spawn> | null;
+      if (proc !== null) {
+        proc.kill("SIGKILL");
+        await new Promise<void>((resolve) => {
+          if (proc.exitCode !== null || proc.signalCode !== null) {
+            resolve();
+            return;
+          }
+          proc.once("exit", () => resolve());
+        });
+      }
+    }
+
+    // Once the OS process actually exits, custody.close() confirms exit and releases the lock!
+    expect(await custody.close()).toBe(true);
+    expect(profileOperationIsLocked(survivorDir)).toBe(false);
+    expect(existsSync(survivorOwnerFile)).toBe(false);
+  });
+
+  it("reserves profile custody before async Patchright account binding so concurrent Squirewright open cannot race in, and releases reservation on failure", async () => {
+    const raceDir = join(profilesDir, "cross-driver-race");
+    mkdirSync(raceDir, { recursive: true });
+
+    let releaseBindAccount!: () => void;
+    let rejectBindAccount!: (err: Error) => void;
+    let enteredBindAccount!: () => void;
+    const bindEntered = (): Promise<void> =>
+      new Promise<void>((resolve) => {
+        enteredBindAccount = resolve;
+      });
+
+    vi.spyOn(BrowserController.prototype, "start").mockResolvedValue(undefined);
+    vi.spyOn(BrowserController, "attachSessionPage").mockImplementation(
+      async () =>
+        ({
+          closeOwnPagesOnly: vi.fn(async () => "closed" as const),
+          ownedProcessIdentity: () => null,
+        }) as unknown as BrowserController,
+    );
+    vi.spyOn(BrowserController.prototype, "close").mockResolvedValue("closed");
+    vi.spyOn(BrowserController.prototype, "isConnected").mockReturnValue(true);
+
+    const custody = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+      createRuntime: () => {
+        const runtime = new BrokerRuntime();
+        vi.spyOn(
+          runtime as unknown as { bindAccount: (dir: string, acct: string) => Promise<void> },
+          "bindAccount",
+        ).mockImplementation(async () => {
+          enteredBindAccount();
+          await new Promise<void>((resolve, reject) => {
+            releaseBindAccount = resolve;
+            rejectBindAccount = reject;
+          });
+        });
+        return runtime;
+      },
+    });
+
+    // 1. Start Patchright open and pause it inside async `bindAccount`.
+    const paused1 = bindEntered();
+    const patchrightOpen = custody.acquire(
+      { profile: "cross-driver-race", background: true },
+      "acct-alpha",
+    );
+    await paused1;
+
+    // While Patchright is paused inside account binding, Squirewright MUST be refused
+    // immediately with `incompatible_runtime` and never reach launch.
+    let swLaunchCalls = 0;
+    await expect(
+      custody.acquireExternalCell({
+        profileDir: raceDir,
+        background: true,
+        launch: async () => {
+          swLaunchCalls += 1;
+          throw new Error("Squirewright must not launch while Patchright holds reservation");
+        },
+      }),
+    ).rejects.toMatchObject({ code: "incompatible_runtime" });
+    expect(swLaunchCalls).toBe(0);
+    expect(custody.hasActiveLegacyProfile(raceDir)).toBe(true);
+    expect(await custody.close()).toBe(false);
+
+    // Resume Patchright -> succeeds cleanly, then release and close Patchright browser.
+    releaseBindAccount();
+    const acquired = await patchrightOpen;
+    await custody.release(acquired.browser);
+    expect(await custody.close()).toBe(true);
+
+    // 2. Reservation release on failure: when Patchright fails during `bindAccount`,
+    //    the reservation MUST clear so a subsequent Squirewright open succeeds cleanly.
+    const custody2 = new MultiProfileBrokerCustody({
+      defaultProfileDir: defaultDir,
+      profilesRootDir: profilesDir,
+      createRuntime: () => {
+        const runtime = new BrokerRuntime();
+        vi.spyOn(
+          runtime as unknown as { bindAccount: (dir: string, acct: string) => Promise<void> },
+          "bindAccount",
+        ).mockImplementation(async () => {
+          enteredBindAccount();
+          await new Promise<void>((resolve, reject) => {
+            releaseBindAccount = resolve;
+            rejectBindAccount = reject;
+          });
+        });
+        return runtime;
+      },
+    });
+
+    const paused2 = bindEntered();
+    const failingPatchright = custody2.acquire(
+      { profile: "cross-driver-race", background: true },
+      "acct-beta",
+    );
+    await paused2;
+    rejectBindAccount(new BrokerRefusal("account_mismatch", "simulated bindAccount refusal"));
+    await expect(failingPatchright).rejects.toMatchObject({ code: "account_mismatch" });
+
+    // Reservation released -> Squirewright open now succeeds cleanly!
+    let closedSw = false;
+    const swHandle = await custody2.acquireExternalCell({
+      profileDir: raceDir,
+      background: true,
+      launch: async () => ({
+        driver: { id: "sw-after-patchright-failure" },
+        proxyKey: null,
+        isClosed: () => closedSw,
+        close: async () => {
+          closedSw = true;
+        },
+      }),
+    });
+    expect(swHandle.driver).toEqual({ id: "sw-after-patchright-failure" });
+    await swHandle.release();
+    expect(await custody2.close()).toBe(true);
   });
 
   it("waits for proven orphan Chrome exit (escalating SIGINT -> SIGKILL) and refuses reopen if orphan never exits", async () => {

@@ -31,6 +31,7 @@ import {
   bindOwnerBrowserLaunchBounded,
   buildBackgroundBrowserLaunchArgs,
   buildBackgroundBrowserSpawnOptions,
+  buildPersistentContextIgnoreDefaultArgs,
   canSelfLaunchWithProxy,
   captureOwnedChromeProcessTreeProof,
   chromeScopeLauncherExecutable,
@@ -775,6 +776,7 @@ export class BrowserProcessOwner {
         if (closeState === "closed") return closeState;
         return (await this.waitForOwnedProfileExit(identity, treeProof)) ? "closed" : "unknown";
       };
+      const persistentIgnoreDefaultArgs = buildPersistentContextIgnoreDefaultArgs(process.platform);
       const outcome = await (async () => {
         try {
           return await launchCancellablePersistentContext({
@@ -803,6 +805,9 @@ export class BrowserProcessOwner {
                   ? { channel }
                   : {}),
               ...persistentProxyOptions(proxy),
+              ...(persistentIgnoreDefaultArgs !== undefined
+                ? { ignoreDefaultArgs: persistentIgnoreDefaultArgs }
+                : {}),
               args: [
                 ...launchArgs,
                 `${OPERATOR_BROWSER_MARKER_FLAG}${this.operatorBrowserMarker()}`,
