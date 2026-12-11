@@ -345,8 +345,8 @@ describe("HttpProxyExecutor.execute guards", () => {
   });
 
   it("enforces unified resolved-address SSRF, default/route/method policy, and redirect rules at cloud egress", async () => {
-    for (const ip of ["192.0.0.1", "198.18.0.1", "224.0.0.1", "::ffff:7f00:1", "ff02::1"]) {
-      expect(isBlockedAddress(ip)).toBe(true);
+    for (const ip of ["192.0.0.1", "198.18.0.1", "224.0.0.1", "240.0.0.1", "::ffff:7f00:1", "ff02::1"]) {
+      expect(isBlockedAddress(ip, { strict: true })).toBe(true);
     }
     expect(isBlockedAddress("203.0.113.5", { strict: true })).toBe(true);
     expect(isBlockedAddress("192.0.2.10", { strict: true })).toBe(true);
@@ -501,5 +501,149 @@ describe("HttpProxyExecutor.execute guards", () => {
         }),
       ),
     ).toBe("blocked_address");
+  });
+
+  it("scopes new vault.fetch refusals to policy-bearing calls while keeping policy-less execute and executeStream identical to main", async () => {
+    // Legacy non-strict address check keeps main's exact range list.
+    for (const ip of ["192.0.0.1", "198.18.0.1", "224.0.0.1", "240.0.0.1", "ff02::1"]) {
+      expect(isBlockedAddress(ip)).toBe(false);
+    }
+
+    const okDispatch = async () => ({
+      status: 200,
+      headers: { "content-type": "application/json" },
+      bodyStream: streamOf('{"ok":true}'),
+      truncated: false,
+    });
+
+    // 1. Userinfo in URL: allowed on policy-less calls, rejected when policy is supplied.
+    const userinfoExecutor = new HttpProxyExecutor({
+      lookup: async () => ({ address: "93.184.216.34", family: 4 }),
+      dispatch: okDispatch,
+    });
+    const legacyUserinfo = await userinfoExecutor.execute({
+      accountId: "a",
+      http: { method: "GET", url: "https://user:pass@api.example.com/v1/ping" },
+      fields: ONE,
+    });
+    expect(legacyUserinfo.status).toBe(200);
+    const legacyStreamUserinfo = await userinfoExecutor.executeStream({
+      accountId: "a",
+      http: { method: "GET", url: "https://user:pass@api.example.com/v1/ping" },
+      fields: ONE,
+    });
+    expect(legacyStreamUserinfo.status).toBe(200);
+    legacyStreamUserinfo.body.destroy();
+    expect(
+      await asyncCode(
+        userinfoExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://user:pass@api.example.com/v1/ping" },
+          fields: ONE,
+          policy: { strictAddressBlocking: true },
+        }),
+      ),
+    ).toBe("invalid_url");
+
+    // 2. Hostnames like localhost / *.local / *.internal / metadata when DNS resolves publicly:
+    //    allowed on policy-less calls (which rely on resolved IP), blocked on policy-bearing calls.
+    for (const host of ["localhost", "svc.local", "svc.internal", "metadata"]) {
+      const legacyHostRes = await userinfoExecutor.execute({
+        accountId: "a",
+        http: { method: "GET", url: `https://${host}/v1/ping` },
+        fields: ONE,
+      });
+      expect(legacyHostRes.status).toBe(200);
+      expect(
+        await asyncCode(
+          userinfoExecutor.execute({
+            accountId: "a",
+            http: { method: "GET", url: `https://${host}/v1/ping` },
+            fields: ONE,
+            policy: { strictAddressBlocking: true },
+          }),
+        ),
+      ).toBe("blocked_address");
+    }
+
+    // 3. Multi-record DNS where the selected single IP is public but another answer is private:
+    //    policy-less uses the selected IP; policy-bearing inspects all addresses and fails closed.
+    const mixedDnsExecutor = new HttpProxyExecutor({
+      lookup: async () => ({ address: "93.184.216.34", family: 4 }),
+      lookupAll: async () => [
+        { address: "93.184.216.34", family: 4 },
+        { address: "127.0.0.1", family: 4 },
+      ],
+      dispatch: okDispatch,
+    });
+    expect(
+      (
+        await mixedDnsExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://mixed.example.com/v1/ping" },
+          fields: ONE,
+        })
+      ).status,
+    ).toBe(200);
+    expect(
+      await asyncCode(
+        mixedDnsExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://mixed.example.com/v1/ping" },
+          fields: ONE,
+          policy: { strictAddressBlocking: true },
+        }),
+      ),
+    ).toBe("blocked_address");
+
+    // 4. Added strict IP ranges (192.0.0.0/24, 198.18.0.0/15, 224.0.0.0/4, 240.0.0.0/4, ff00::/8):
+    //    allowed on policy-less calls, blocked when policy sets strictAddressBlocking.
+    for (const ip of ["192.0.0.1", "198.18.0.1", "224.0.0.1", "240.0.0.1", "ff02::1"]) {
+      const family = ip.includes(":") ? 6 : 4;
+      const rangeExecutor = new HttpProxyExecutor({
+        lookup: async () => ({ address: ip, family }),
+        lookupAll: async () => [{ address: ip, family }],
+        dispatch: okDispatch,
+      });
+      expect(
+        (
+          await rangeExecutor.execute({
+            accountId: "a",
+            http: { method: "GET", url: "https://range.example.com/v1/ping" },
+            fields: ONE,
+          })
+        ).status,
+      ).toBe(200);
+      expect(
+        await asyncCode(
+          rangeExecutor.execute({
+            accountId: "a",
+            http: { method: "GET", url: "https://range.example.com/v1/ping" },
+            fields: ONE,
+            policy: { strictAddressBlocking: true },
+          }),
+        ),
+      ).toBe("blocked_address");
+    }
+
+    // 5. 3xx response without content-type on policy-less calls keeps main's unsupported_response_type refusal.
+    const redirect302NoTypeExecutor = new HttpProxyExecutor({
+      lookup: async () => ({ address: "93.184.216.34", family: 4 }),
+      dispatch: async () => ({
+        status: 302,
+        headers: { location: "https://api.example.com/next" },
+        bodyStream: streamOf(""),
+        truncated: false,
+      }),
+    });
+    expect(
+      await asyncCode(
+        redirect302NoTypeExecutor.execute({
+          accountId: "a",
+          http: { method: "GET", url: "https://api.example.com/start" },
+          fields: ONE,
+        }),
+      ),
+    ).toBe("unsupported_response_type");
   });
 });

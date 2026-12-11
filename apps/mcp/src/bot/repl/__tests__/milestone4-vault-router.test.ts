@@ -1,12 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync } from "node:fs";
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import * as http from "node:http";
 import * as https from "node:https";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
-import type { ApiClient } from "../../../api-client.js";
+import { ApiCallError, type ApiClient } from "../../../api-client.js";
 import { BrokerAuthority } from "../../broker/authority.js";
 import { CeremonyGate, REDACTED_SECRET_MARKER } from "../../broker/ceremony-gate.js";
 import { CeremonyJournal } from "../../broker/ceremony-journal.js";
@@ -1947,5 +1947,220 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
         secrets: { value: "tok" },
       }),
     ).rejects.toMatchObject({ code: "route_not_allowed" });
+  });
+
+  it("wires default passkey approval into local vault.reveal on default OperatorBroker construction", async () => {
+    // Create an executable synthetic `op` CLI on PATH so OperatorBroker runs with ZERO
+    // vaultProviders or vaultRevealApprover overrides — exercising the real default wiring!
+    const binDir = mkdtempSync(join(tmpdir(), "squire-m4-opbin-"));
+    cleanups.push(() => rmSync(binDir, { recursive: true, force: true }));
+    const opScript = join(binDir, "op");
+    writeFileSync(
+      opScript,
+      `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === "whoami") {
+  process.stdout.write(JSON.stringify({ email: "owner@example.test" }));
+  process.exit(0);
+}
+if (args[0] === "item" && args[1] === "get") {
+  process.stdout.write(JSON.stringify({
+    id: "gh_item",
+    title: "GitHub",
+    vault: { id: "v_work", name: "Work" },
+    fields: [{ id: "api_key", label: "api_key", value: "op-default-passkey-secret-777" }],
+  }));
+  process.exit(0);
+}
+process.stderr.write("unexpected op args");
+process.exit(1);
+`,
+      { mode: 0o755 },
+    );
+    const prevPath = process.env.PATH ?? "";
+    process.env.PATH = `${binDir}:${prevPath}`;
+    cleanups.push(() => {
+      process.env.PATH = prevPath;
+    });
+
+    // Stateful mock of `/v1/vault/fetch-approvals` mirroring the real API passkey contract.
+    interface StoredApproval {
+      approval_id: string;
+      approval_url: string;
+      status: "pending" | "approved" | "consumed";
+      credential: { reference: string; service: string | null; name: string };
+      field: string | null;
+      field_names: string[];
+      expires_at: string;
+    }
+    const approvals = new Map<string, StoredApproval>();
+    let seq = 0;
+    const mockApi = {
+      createExternalCredentialFetchApproval: async (input: {
+        external_provider: "1password" | "keychain" | "bitwarden";
+        reference: string;
+        field?: string;
+        reason?: string;
+      }) => {
+        seq += 1;
+        const id = `appr_passkey_${seq}`;
+        const rec: StoredApproval = {
+          approval_id: id,
+          approval_url: `https://app.squire.test/approve/fetch/${id}`,
+          status: "pending",
+          credential: {
+            reference: input.reference,
+            service: input.external_provider,
+            name: input.reference,
+          },
+          field: input.field ?? null,
+          field_names: input.field !== undefined ? [input.field] : [],
+          expires_at: new Date(Date.now() + 600_000).toISOString(),
+        };
+        approvals.set(id, rec);
+        return rec;
+      },
+      getCredentialFetchApproval: async (id: string) => {
+        const rec = approvals.get(id);
+        if (rec === undefined) {
+          throw new ApiCallError(404, "credential_fetch_approval_not_found", "Not found");
+        }
+        if (rec.status === "consumed") {
+          throw new ApiCallError(409, "credential_fetch_already_delivered", "Already delivered");
+        }
+        if (rec.status === "approved") {
+          rec.status = "consumed";
+        }
+        return { ...rec };
+      },
+    } as unknown as ApiClient;
+
+    // Default OperatorBroker with NO vaultProviders and NO vaultRevealApprover!
+    const defaultBroker = new OperatorBroker({
+      registryBaseUrl: "https://registry.invalid",
+      apiFactory: () => mockApi,
+    });
+    cleanups.push(() => defaultBroker.shutdown());
+
+    const principal = { clientId: "c_def_rev", agentId: "a_def_rev" };
+    const account = {
+      accountId: "acct_owner_1",
+      agentSessionToken: "tok_owner_1",
+      apiBaseUrl: "https://api.squire.test",
+    };
+    const { driver } = makeSyntheticDriver("https://github.com/login");
+    const sessionId = await defaultBroker.openReplSession(principal, {
+      driver,
+      accountId: account.accountId,
+    });
+
+    // 1. First call mints a passkey approval on `/v1/vault/fetch-approvals`.
+    const step1 = await defaultBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.reveal",
+        params: {
+          ref: "op://Work/GitHub",
+          field: "api_key",
+          reason: "owner-authorized inspection",
+        },
+      },
+      "req_def_rev_1",
+    );
+    expect(step1.ok).toBe(true);
+    const pendingRes = step1.result as {
+      status: string;
+      approvalId: string;
+      approvalUrl: string;
+    };
+    expect(pendingRes.status).toBe("approval_pending");
+    expect(pendingRes.approvalId).toBe("appr_passkey_1");
+    expect(pendingRes.approvalUrl).toBe("https://app.squire.test/approve/fetch/appr_passkey_1");
+
+    // 2. Resuming before the human signs stays `approval_pending`.
+    const step2 = await defaultBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.reveal",
+        params: {
+          ref: "op://Work/GitHub",
+          field: "api_key",
+          reason: "owner-authorized inspection",
+          approvalId: pendingRes.approvalId,
+        },
+      },
+      "req_def_rev_2",
+    );
+    expect(step2.ok).toBe(true);
+    expect((step2.result as { status: string }).status).toBe("approval_pending");
+
+    // 3. Reusing an approval for a different credential is denied (`approval_binding_mismatch`).
+    const wrongRef = await defaultBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.reveal",
+        params: {
+          ref: "op://Work/OtherSecret",
+          field: "api_key",
+          reason: "cross-credential attempt",
+          approvalId: pendingRes.approvalId,
+        },
+      },
+      "req_def_rev_wrong",
+    );
+    expect(wrongRef.ok).toBe(false);
+    expect(wrongRef.error?.code).toBe("approval_binding_mismatch");
+
+    // 4. Once the human completes the passkey ceremony, resuming reveals the local 1Password value!
+    approvals.get(pendingRes.approvalId)!.status = "approved";
+    const step3 = await defaultBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.reveal",
+        params: {
+          ref: "op://Work/GitHub",
+          field: "api_key",
+          reason: "owner-authorized inspection",
+          approvalId: pendingRes.approvalId,
+        },
+      },
+      "req_def_rev_3",
+    );
+    expect(step3.ok).toBe(true);
+    expect(step3.result).toMatchObject({
+      value: "op-default-passkey-secret-777",
+    });
+
+    // 5. Replaying the single-use approvalId is denied.
+    const replay = await defaultBroker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        account,
+        method: "vault.reveal",
+        params: {
+          ref: "op://Work/GitHub",
+          field: "api_key",
+          reason: "replay attempt",
+          approvalId: pendingRes.approvalId,
+        },
+      },
+      "req_def_rev_4",
+    );
+    expect(replay.ok).toBe(false);
+    expect(replay.error?.code).toBe("credential_fetch_already_delivered");
   });
 });

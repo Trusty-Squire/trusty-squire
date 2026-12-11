@@ -233,6 +233,15 @@ export class ApiClient extends SdkApiClient {
 
   // ── fetch_credential delivery: the single-use reveal (never part of the SDK) ──
 
+  async createExternalCredentialFetchApproval(input: {
+    external_provider: "1password" | "keychain" | "bitwarden";
+    reference: string;
+    field?: string;
+    reason?: string;
+  }): Promise<CredentialFetchApproval> {
+    return this.post("/v1/vault/fetch-approvals", input);
+  }
+
   async getCredentialFetchApproval(id: string): Promise<CredentialFetchApproval> {
     return this.get(`/v1/vault/fetch-approvals/${encodeURIComponent(id)}`);
   }

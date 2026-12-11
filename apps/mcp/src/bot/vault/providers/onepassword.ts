@@ -795,10 +795,11 @@ export function createOnePasswordVaultProvider(
       }
       const account = effectiveAccount(params.account);
       const ref = parseOnePasswordRef(params.ref, options.defaultVault);
+      const targetField = params.field ?? ref.field;
       const approvalCtx = {
         provider: "1password" as const,
         ref: params.ref,
-        ...(params.field !== undefined ? { field: params.field } : {}),
+        ...(targetField !== undefined ? { field: targetField } : {}),
         ...(account !== undefined ? { account } : {}),
         reason: params.reason,
       };
@@ -827,7 +828,6 @@ export function createOnePasswordVaultProvider(
       }
 
       const sessionToken = await ensureUnlocked(account, params.signal);
-      const targetField = params.field ?? ref.field;
       if (ref.fullRef !== undefined && params.field === undefined) {
         const readRes = await runOp(["read"], {
           account,

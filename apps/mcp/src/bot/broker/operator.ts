@@ -2,7 +2,7 @@ import { brokerNotifier } from "./transport.js";
 import { withBrokerAdmission } from "./admission-context.js";
 import { brokerBrowserCustody } from "./custody.js";
 import { z } from "zod";
-import { ApiClient, type ApiClientConfig } from "../../api-client.js";
+import { ApiCallError, ApiClient, type ApiClientConfig } from "../../api-client.js";
 import { setServingAccountId } from "../../session-guard.js";
 import { buildBrokerToolRegistry, findTool } from "../../tools/index.js";
 import {
@@ -300,6 +300,122 @@ function closedResult(value: unknown): boolean {
   );
 }
 
+const EXTERNAL_REVEAL_SCHEME: Record<"1password" | "keychain" | "bitwarden", string> = {
+  "1password": "op://",
+  keychain: "keychain://",
+  bitwarden: "bw://",
+};
+
+function canonicalExternalRevealRef(
+  provider: "1password" | "keychain" | "bitwarden",
+  ref: string,
+): string {
+  const trimmed = ref.trim();
+  const scheme = EXTERNAL_REVEAL_SCHEME[provider];
+  if (trimmed.toLowerCase().startsWith(scheme)) return trimmed;
+  return `${scheme}${trimmed}`;
+}
+
+/**
+ * Default passkey reveal approver for local 3rd-party vault providers, wired
+ * directly into the same `/v1/vault/fetch-approvals` Vouchflow ceremony used by
+ * Squire Cloud `vault.reveal`.
+ */
+function createApiVaultRevealApprover(getApi: () => ApiClient | null): VaultRevealApprover {
+  return {
+    requestApproval: async (context) => {
+      if (context.provider === "squire") {
+        throw new BrokerRefusal(
+          "invalid_provider",
+          "Squire Vault handles its own reveal approval flow directly",
+        );
+      }
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required to approve vault.reveal",
+        );
+      }
+      const canonicalRef = canonicalExternalRevealRef(context.provider, context.ref);
+      try {
+        const started = await api.createExternalCredentialFetchApproval({
+          external_provider: context.provider,
+          reference: canonicalRef,
+          ...(context.field !== undefined ? { field: context.field } : {}),
+          reason: context.reason,
+        });
+        return {
+          approvalId: started.approval_id,
+          approvalUrl: started.approval_url,
+        };
+      } catch (err) {
+        if (err instanceof ApiCallError) {
+          throw new BrokerRefusal(err.code || "reveal_approval_failed", err.message);
+        }
+        throw err;
+      }
+    },
+    verifyApproval: async (approvalId, context) => {
+      if (context.provider === "squire") {
+        return {
+          approved: false,
+          code: "invalid_provider",
+          message: "Squire Vault handles its own reveal approval flow directly",
+        };
+      }
+      const api = getApi();
+      if (api === null) {
+        throw new BrokerRefusal(
+          "auth_required",
+          "Trusty Squire account session is required to verify vault.reveal approval",
+        );
+      }
+      const canonicalRef = canonicalExternalRevealRef(context.provider, context.ref);
+      try {
+        const approval = await api.getCredentialFetchApproval(approvalId);
+        const expectedField = context.field ?? null;
+        if (
+          approval.credential.service !== context.provider ||
+          approval.credential.reference !== canonicalRef ||
+          approval.field !== expectedField
+        ) {
+          return {
+            approved: false,
+            code: "approval_binding_mismatch",
+            message: "Approval does not match the requested provider, credential, or field",
+          };
+        }
+        if (approval.status === "pending") {
+          return {
+            approved: false,
+            pending: true,
+            approvalId: approval.approval_id,
+            approvalUrl: approval.approval_url,
+          };
+        }
+        if (approval.status === "consumed") {
+          return { approved: true };
+        }
+        return {
+          approved: false,
+          code: approval.error ?? "reveal_denied",
+          message: `Reveal approval ended in status "${approval.status}"`,
+        };
+      } catch (err) {
+        if (err instanceof ApiCallError) {
+          return {
+            approved: false,
+            code: err.code || "reveal_denied",
+            message: err.message,
+          };
+        }
+        throw err;
+      }
+    },
+  };
+}
+
 /** Existing handlers run inside the broker with a per-call API client and
  * capability. The broker itself holds no account: an account is named by the
  * calls that act as one, so a machine that is still being enrolled can reach
@@ -396,6 +512,8 @@ export class OperatorBroker implements BrokerTransportPort {
       }
       await this.config.onVaultUnlockPrompt?.(event);
     };
+    const revealApprover =
+      this.config.vaultRevealApprover ?? createApiVaultRevealApprover(getApi);
 
     const squireProvider =
       this.config.vaultProviders?.squire ??
@@ -415,9 +533,7 @@ export class OperatorBroker implements BrokerTransportPort {
         fetchPolicy: this.vaultFetchPolicy,
         ceremonyGate: this.authority.ceremonyGate,
         onUnlockPrompt,
-        ...(this.config.vaultRevealApprover !== undefined
-          ? { revealApprover: this.config.vaultRevealApprover }
-          : {}),
+        revealApprover,
       });
     const keychainProvider =
       this.config.vaultProviders?.keychain ??
@@ -426,9 +542,7 @@ export class OperatorBroker implements BrokerTransportPort {
         fetchPolicy: this.vaultFetchPolicy,
         ceremonyGate: this.authority.ceremonyGate,
         onUnlockPrompt,
-        ...(this.config.vaultRevealApprover !== undefined
-          ? { revealApprover: this.config.vaultRevealApprover }
-          : {}),
+        revealApprover,
       });
     const bitwardenProvider =
       this.config.vaultProviders?.bitwarden ??
@@ -437,9 +551,7 @@ export class OperatorBroker implements BrokerTransportPort {
         fetchPolicy: this.vaultFetchPolicy,
         ceremonyGate: this.authority.ceremonyGate,
         onUnlockPrompt,
-        ...(this.config.vaultRevealApprover !== undefined
-          ? { revealApprover: this.config.vaultRevealApprover }
-          : {}),
+        revealApprover,
       });
 
     return new VaultProviderRouter({

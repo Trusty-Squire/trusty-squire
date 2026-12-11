@@ -561,16 +561,16 @@ function isBlockedIpv4(ip: string, strict = false): boolean {
   if (p === null) return true;
   const [a, b, c] = p as [number, number, number, number];
   if (a === 0) return true; // 0.0.0.0/8
-  if (a === 10) return true; // 10.0.0.0/8
-  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
   if (a === 127) return true; // 127.0.0.0/8 loopback
-  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a === 10) return true; // 10.0.0.0/8
   if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
-  if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
   if (a === 192 && b === 168) return true; // 192.168.0.0/16
-  if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
-  if (a >= 224) return true; // multicast & reserved
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
   if (strict) {
+    if (a === 192 && b === 0 && c === 0) return true; // 192.0.0.0/24
+    if (a === 198 && (b === 18 || b === 19)) return true; // 198.18.0.0/15
+    if (a >= 224) return true; // multicast (224.0.0.0/4) & reserved (240.0.0.0/4)
     if (a === 192 && b === 0 && c === 2) return true; // 192.0.2.0/24 TEST-NET-1
     if (a === 198 && b === 51 && c === 100) return true; // 198.51.100.0/24 TEST-NET-2
     if (a === 203 && b === 0 && c === 113) return true; // 203.0.113.0/24 TEST-NET-3
@@ -599,9 +599,27 @@ function parseMappedIpv4(hexOrDotted: string): string | null {
 }
 
 export function isBlockedAddress(addr: string, opts: { strict?: boolean } = {}): boolean {
+  const strict = opts.strict === true;
+  if (!strict) {
+    const kind = isIP(addr);
+    if (kind === 4) return isBlockedIpv4(addr, false);
+    if (kind !== 6) return true;
+    const ip = addr.toLowerCase();
+    if (ip === "::1" || ip === "::") return true;
+    if (ip.startsWith("::ffff:")) {
+      const tail = ip.slice("::ffff:".length);
+      if (isIP(tail) === 4) return isBlockedIpv4(tail, false);
+      return true;
+    }
+    if (ip.startsWith("64:ff9b:")) return true;
+    if (/^f[cd][0-9a-f]{0,2}:/.test(ip)) return true;
+    if (/^fe[89ab][0-9a-f]?:/.test(ip)) return true;
+    return false;
+  }
+
   const normalized = addr.trim().toLowerCase().replace(/^\[|\]$/g, "").split("%")[0] ?? "";
   const kind = isIP(normalized);
-  if (kind === 4) return isBlockedIpv4(normalized, opts.strict === true);
+  if (kind === 4) return isBlockedIpv4(normalized, true);
   if (kind !== 6) return true;
   if (
     normalized === "::1" ||
@@ -613,7 +631,7 @@ export function isBlockedAddress(addr: string, opts: { strict?: boolean } = {}):
   }
   if (normalized.startsWith("::ffff:")) {
     const mapped = parseMappedIpv4(normalized.slice("::ffff:".length));
-    return mapped === null ? true : isBlockedIpv4(mapped, opts.strict === true);
+    return mapped === null ? true : isBlockedIpv4(mapped, true);
   }
   if (normalized.startsWith("64:ff9b:")) return true;
   const firstGroup = parseInt(normalized.split(":")[0] || "0", 16);
@@ -660,6 +678,7 @@ export interface HttpProxyExecutorOptions {
 }
 
 export class HttpProxyExecutor {
+  private readonly lookup: (hostname: string) => Promise<{ address: string; family: number }>;
   private readonly lookupAll: (
     hostname: string,
   ) => Promise<readonly { address: string; family: number }[]>;
@@ -671,6 +690,15 @@ export class HttpProxyExecutor {
   private readonly bodyTimeoutMs: number;
 
   constructor(opts: HttpProxyExecutorOptions = {}) {
+    this.lookup =
+      opts.lookup ??
+      (opts.lookupAll !== undefined
+        ? async (hostname) => {
+            const entries = await opts.lookupAll!(hostname);
+            if (entries.length === 0) throw new Error(`no DNS entries for ${hostname}`);
+            return entries[0]!;
+          }
+        : defaultLookup);
     this.lookupAll =
       opts.lookupAll ??
       (opts.lookup !== undefined
@@ -905,8 +933,6 @@ export class HttpProxyExecutor {
       ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
     });
 
-    const method = resolved.method.trim().toUpperCase();
-
     let url: URL;
     try {
       url = new URL(resolved.url);
@@ -916,15 +942,17 @@ export class HttpProxyExecutor {
     if (url.protocol !== "https:" && !(this.allowInsecureHttp && url.protocol === "http:")) {
       throw new ProxyError("not_https", "only https:// targets are permitted");
     }
-    if (url.username.length > 0 || url.password.length > 0) {
-      throw new ProxyError("invalid_url", "url must not contain embedded credentials");
-    }
-    if (this.blockPrivate && isBlockedHostname(url.hostname)) {
-      throw new ProxyError("blocked_address", `target host ${url.hostname} is in a blocked range`);
-    }
 
     const policy = input.policy;
+    const method = policy !== undefined ? resolved.method.trim().toUpperCase() : resolved.method;
     if (policy !== undefined) {
+      if (url.username.length > 0 || url.password.length > 0) {
+        throw new ProxyError("invalid_url", "url must not contain embedded credentials");
+      }
+      if (this.blockPrivate && isBlockedHostname(url.hostname)) {
+        throw new ProxyError("blocked_address", `target host ${url.hostname} is in a blocked range`);
+      }
+
       const hasExplicitMethods =
         (policy.allowedMethods !== undefined && policy.allowedMethods.length > 0) ||
         (policy.routes !== undefined &&
@@ -982,10 +1010,10 @@ export class HttpProxyExecutor {
       }
     }
 
-    const { address, family } = await this.resolveAndPin(
-      url.hostname,
-      policy?.strictAddressBlocking === true,
-    );
+    const { address, family } = await this.resolveAndPin(url.hostname, {
+      checkAllAddresses: policy !== undefined,
+      strict: policy?.strictAddressBlocking === true,
+    });
 
     const hasUserAgent = Object.keys(resolved.headers ?? {}).some(
       (k) => k.toLowerCase() === "user-agent",
@@ -1010,11 +1038,33 @@ export class HttpProxyExecutor {
 
   private async resolveAndPin(
     hostname: string,
-    strict = false,
+    opts: { checkAllAddresses: boolean; strict: boolean } = {
+      checkAllAddresses: false,
+      strict: false,
+    },
   ): Promise<{ address: string; family: number }> {
+    if (!opts.checkAllAddresses) {
+      if (isIP(hostname) !== 0) {
+        if (this.blockPrivate && isBlockedAddress(hostname)) {
+          throw new ProxyError("blocked_address", `target ${hostname} is in a blocked range`);
+        }
+        return { address: hostname, family: isIP(hostname) };
+      }
+      let resolved: { address: string; family: number };
+      try {
+        resolved = await this.lookup(hostname);
+      } catch {
+        throw new ProxyError("dns_failed", `could not resolve ${hostname}`);
+      }
+      if (this.blockPrivate && isBlockedAddress(resolved.address)) {
+        throw new ProxyError("blocked_address", `${hostname} resolves to a blocked address`);
+      }
+      return resolved;
+    }
+
     const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
     if (isIP(bare) !== 0) {
-      if (this.blockPrivate && isBlockedAddress(bare, { strict })) {
+      if (this.blockPrivate && isBlockedAddress(bare, { strict: opts.strict })) {
         throw new ProxyError("blocked_address", `target ${bare} is in a blocked range`);
       }
       return { address: bare, family: isIP(bare) };
@@ -1029,7 +1079,7 @@ export class HttpProxyExecutor {
       throw new ProxyError("dns_failed", `could not resolve ${bare}`);
     }
     for (const entry of resolved) {
-      if (this.blockPrivate && isBlockedAddress(entry.address, { strict })) {
+      if (this.blockPrivate && isBlockedAddress(entry.address, { strict: opts.strict })) {
         throw new ProxyError("blocked_address", `${bare} resolves to a blocked address`);
       }
     }
@@ -1078,6 +1128,15 @@ export class HttpProxyExecutor {
     }
     return headers;
   }
+}
+
+function defaultLookup(hostname: string): Promise<{ address: string; family: number }> {
+  return new Promise((resolve, reject) => {
+    dnsLookup(hostname, (err, address, family) => {
+      if (err !== null) reject(err);
+      else resolve({ address, family });
+    });
+  });
 }
 
 function defaultLookupAll(
@@ -1192,13 +1251,6 @@ function responseCanHaveBody(
   if (method.toUpperCase() === "HEAD") return false;
   const { status } = dispatched;
   if (status === 204 || status === 304) return false;
-  if (
-    REDIRECT_STATUSES.has(status) &&
-    headerValue(dispatched.headers, "location") !== undefined &&
-    headerValue(dispatched.headers, "content-type") === undefined
-  ) {
-    return false;
-  }
   return headerValue(dispatched.headers, "content-length") !== "0";
 }
 
