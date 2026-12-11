@@ -1,6 +1,5 @@
 import type { Metadata } from "next";
 import Link from "next/link";
-import { connection } from "next/server";
 import { Fragment } from "react";
 import { JsonLd } from "./components/JsonLd";
 import { LandingCopyButton } from "./components/LandingCopyButton";
@@ -220,8 +219,7 @@ const FAQS = [
   },
 ] as const;
 
-export default async function Page() {
-  await connection();
+export default function Page() {
   return (
     <main className={styles.page}>
       <JsonLd data={HOME_JSON_LD} />

@@ -55,15 +55,28 @@ interface Cred {
   stale: boolean;
 }
 
-interface PaymentAuditEntry {
+interface PaymentAuditEvent {
   id: string;
+  emitted_at: string;
+  merchant?: string;
+  amount_cents?: number;
+  currency?: string;
+  last4?: string;
+  payment_status?: string;
+  card_ref?: string;
+}
+
+interface CompletedCardSpend {
   merchant: string;
   amountCents: number;
   currency: string;
-  last4: string;
-  status: string;
-  createdAt: string;
+  emittedAt: string;
 }
+
+type CardSpendState =
+  | { kind: "spend"; spend: CompletedCardSpend }
+  | { kind: "none" }
+  | { kind: "unavailable" };
 
 interface ToastState {
   message: string;
@@ -77,32 +90,112 @@ const HOST_VALIDATION_ERRORS = new Set([
   "login_hosts_required",
 ]);
 
-function isApprovedPayment(entry: PaymentAuditEntry): boolean {
-  return !/declin|fail|reject|outcome_unknown/i.test(entry.status);
+// Explicit completed-payment allowlist: pending approvals, 3DS challenges,
+// place-order attempts, expired approvals, and merchant failures never appear
+// as completed spends on saved cards.
+const COMPLETED_PAYMENT_STATUSES = new Set([
+  "merchant_order_confirmed",
+  "approved",
+  "completed",
+  "succeeded",
+]);
+
+function isCompletedPaymentStatus(status: string | undefined): boolean {
+  if (typeof status !== "string") return false;
+  return COMPLETED_PAYMENT_STATUSES.has(status.trim().toLowerCase());
 }
 
-function latestSpendByLast4(
-  events: PaymentAuditEntry[],
-): Map<string, PaymentAuditEntry> {
-  const map = new Map<string, PaymentAuditEntry>();
+function attributeCardSpends(
+  cards: CardMeta[],
+  events: PaymentAuditEvent[] | null,
+): Map<string, CardSpendState> {
+  const result = new Map<string, CardSpendState>();
+  if (events === null) {
+    for (const card of cards) {
+      result.set(card.id, { kind: "unavailable" });
+    }
+    return result;
+  }
+
+  const latestByCardId = new Map<string, CompletedCardSpend>();
+  const latestUnattributedByLast4 = new Map<string, number>();
+  let latestUnattributedNoLast4 = Number.NEGATIVE_INFINITY;
+
   for (const event of events) {
-    if (!isApprovedPayment(event)) continue;
-    const existing = map.get(event.last4);
+    if (!isCompletedPaymentStatus(event.payment_status)) continue;
+    const merchant = typeof event.merchant === "string" ? event.merchant.trim() : "";
+    const currency = typeof event.currency === "string" ? event.currency.trim() : "";
+    const amountCents = event.amount_cents;
     if (
-      existing === undefined ||
-      Date.parse(event.createdAt) > Date.parse(existing.createdAt)
+      merchant.length === 0 ||
+      currency.length === 0 ||
+      typeof amountCents !== "number" ||
+      !Number.isFinite(amountCents)
     ) {
-      map.set(event.last4, event);
+      continue;
+    }
+
+    const emittedMs = Date.parse(event.emitted_at);
+    const cardRef = typeof event.card_ref === "string" ? event.card_ref.trim() : "";
+    if (cardRef.length > 0) {
+      const existing = latestByCardId.get(cardRef);
+      if (existing === undefined || emittedMs > Date.parse(existing.emittedAt)) {
+        latestByCardId.set(cardRef, {
+          merchant,
+          amountCents,
+          currency,
+          emittedAt: event.emitted_at,
+        });
+      }
+      continue;
+    }
+
+    // Without a stable card_ref, completed audit rows cannot be reliably
+    // attributed to a specific saved card (especially when cards share last4).
+    const last4 = typeof event.last4 === "string" ? event.last4.trim() : "";
+    if (last4.length > 0) {
+      const prev = latestUnattributedByLast4.get(last4);
+      if (prev === undefined || emittedMs > prev) {
+        latestUnattributedByLast4.set(last4, emittedMs);
+      }
+    } else if (emittedMs > latestUnattributedNoLast4) {
+      latestUnattributedNoLast4 = emittedMs;
     }
   }
-  return map;
+
+  for (const card of cards) {
+    const attributed = latestByCardId.get(card.id);
+    const attributedMs =
+      attributed !== undefined ? Date.parse(attributed.emittedAt) : Number.NEGATIVE_INFINITY;
+
+    const matchingUnattributedMs =
+      card.last4 !== null
+        ? Math.max(
+            latestUnattributedByLast4.get(card.last4) ?? Number.NEGATIVE_INFINITY,
+            latestUnattributedNoLast4,
+          )
+        : Math.max(
+            latestUnattributedNoLast4,
+            ...Array.from(latestUnattributedByLast4.values()),
+          );
+
+    if (matchingUnattributedMs >= attributedMs && matchingUnattributedMs > Number.NEGATIVE_INFINITY) {
+      result.set(card.id, { kind: "unavailable" });
+    } else if (attributed !== undefined) {
+      result.set(card.id, { kind: "spend", spend: attributed });
+    } else {
+      result.set(card.id, { kind: "none" });
+    }
+  }
+
+  return result;
 }
 
 export default function VaultPage() {
   const router = useRouter();
   const [creds, setCreds] = useState<Cred[] | null>(null);
   const [cards, setCards] = useState<CardMeta[] | null>(null);
-  const [paymentSpends, setPaymentSpends] = useState<Map<string, PaymentAuditEntry>>(new Map());
+  const [paymentSpends, setPaymentSpends] = useState<Map<string, CardSpendState>>(new Map());
   const [error, setError] = useState<string | null>(null);
   const [toast, setToast] = useState<ToastState | null>(null);
   const toastTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
@@ -129,16 +222,18 @@ export default function VaultPage() {
   }, []);
 
   const load = useCallback(async (): Promise<void> => {
-    const [credRes, cardRes, paymentAuditRes] = await Promise.all([
+    const [credRes, cardRes, paymentAuditEvents] = await Promise.all([
       apiGet<{ credentials: Cred[] }>("/v1/vault/credentials"),
       apiGet<CardMeta[]>("/v1/vault/e2e"),
-      apiGet<{ events: PaymentAuditEntry[] }>("/v1/vault/payments/audit?limit=50").catch(() => ({
-        events: [] as PaymentAuditEntry[],
-      })),
+      apiGet<{ events: PaymentAuditEvent[] }>(
+        "/v1/vault/audit?type=vault.payment_executed&limit=50",
+      )
+        .then((res) => res.events ?? [])
+        .catch(() => null),
     ]);
     setCreds(credRes.credentials);
     setCards(cardRes);
-    setPaymentSpends(latestSpendByLast4(paymentAuditRes.events ?? []));
+    setPaymentSpends(attributeCardSpends(cardRes, paymentAuditEvents));
   }, []);
 
   useEffect(() => {
@@ -297,7 +392,7 @@ export default function VaultPage() {
                   <CardRow
                     key={card.id}
                     card={card}
-                    lastSpend={card.last4 !== null ? paymentSpends.get(card.last4) ?? null : null}
+                    spendState={paymentSpends.get(card.id) ?? { kind: "none" }}
                     onDeleted={onCardDeleted}
                     onRenamed={onCardRenamed}
                     onUnauthorized={redirectToLogin}
@@ -448,13 +543,13 @@ function OverflowMenu({ items, label }: { items: RowMenuItem[]; label: string })
 
 function CardRow({
   card,
-  lastSpend,
+  spendState,
   onDeleted,
   onRenamed,
   onUnauthorized,
 }: {
   card: CardMeta;
-  lastSpend: PaymentAuditEntry | null;
+  spendState: CardSpendState;
   onDeleted: (id: string, label: string) => void;
   onRenamed: (id: string, label: string) => void;
   onUnauthorized: () => void;
@@ -525,9 +620,11 @@ function CardRow({
 
   const subText = legacy
     ? "Re-add to show ••••"
-    : lastSpend !== null
-      ? `Last approved spend ${timeAgo(lastSpend.createdAt)} · ${lastSpend.merchant} (${formatCurrencyAmount(lastSpend.amountCents, lastSpend.currency)})`
-      : "No approved spends yet";
+    : spendState.kind === "spend"
+      ? `Last approved spend ${timeAgo(spendState.spend.emittedAt)} · ${spendState.spend.merchant} (${formatCurrencyAmount(spendState.spend.amountCents, spendState.spend.currency)})`
+      : spendState.kind === "unavailable"
+        ? "Last approved spend unavailable"
+        : "No approved spends yet";
 
   return (
     <div className={styles.rowStack}>

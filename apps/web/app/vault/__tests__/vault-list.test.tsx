@@ -90,19 +90,21 @@ const SAMPLE_CRED = {
 const PAYMENT_AUDIT_EVENTS = [
   {
     id: "pay_1",
+    type: "vault.payment_executed",
+    card_ref: "card_a",
     merchant: "Shopify",
-    amountCents: 3900,
+    amount_cents: 3900,
     currency: "USD",
     last4: "4242",
-    status: "approved",
-    createdAt: "2026-07-10T00:00:00.000Z",
+    payment_status: "merchant_order_confirmed",
+    emitted_at: "2026-07-10T00:00:00.000Z",
   },
 ];
 
 function mockLists(
   cards: unknown[],
   creds: unknown[] = [],
-  paymentEvents: unknown[] = PAYMENT_AUDIT_EVENTS,
+  paymentEvents: unknown[] | Error = PAYMENT_AUDIT_EVENTS,
 ) {
   api.apiGet.mockImplementation((path: string) => {
     if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
@@ -116,7 +118,8 @@ function mockLists(
     }
     if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: creds });
     if (path === "/v1/vault/e2e") return Promise.resolve(cards);
-    if (path.startsWith("/v1/vault/payments/audit")) {
+    if (path.includes("type=vault.payment_executed")) {
+      if (paymentEvents instanceof Error) return Promise.reject(paymentEvents);
       return Promise.resolve({ events: paymentEvents, next_before: null });
     }
     if (path.startsWith("/v1/vault/audit")) {
@@ -161,6 +164,80 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     mockLists([FULL_CARD], [], []);
     render(<VaultPage />);
     await waitFor(() => expect(screen.getByText("No approved spends yet")).toBeTruthy());
+  });
+
+  it("attributes completed spends strictly by card_ref, ignores pending payments, and shows unavailable when audit lacks card_ref", async () => {
+    const secondCardSameLast4 = {
+      id: "card_b",
+      label: "Business",
+      brand: "Visa",
+      last4: "4242",
+      createdAt: "2026-07-02T00:00:00.000Z",
+    };
+
+    mockLists([FULL_CARD, secondCardSameLast4], [], [
+      {
+        id: "pay_pending",
+        type: "vault.payment_executed",
+        card_ref: "card_b",
+        merchant: "PendingShop",
+        amount_cents: 9900,
+        currency: "USD",
+        last4: "4242",
+        payment_status: "approval_pending",
+        emitted_at: "2026-07-12T00:00:00.000Z",
+      },
+      {
+        id: "pay_pending_2",
+        type: "vault.payment_executed",
+        card_ref: "card_b",
+        merchant: "InFlight",
+        amount_cents: 5000,
+        currency: "USD",
+        last4: "4242",
+        payment_status: "pending",
+        emitted_at: "2026-07-12T00:00:00.000Z",
+      },
+      {
+        id: "pay_confirmed",
+        type: "vault.payment_executed",
+        card_ref: "card_a",
+        merchant: "Shopify",
+        amount_cents: 3900,
+        currency: "USD",
+        last4: "4242",
+        payment_status: "merchant_order_confirmed",
+        emitted_at: "2026-07-10T00:00:00.000Z",
+      },
+    ]);
+    const { unmount } = render(<VaultPage />);
+    expect(await screen.findByText("Last approved spend 2d ago · Shopify ($39.00)")).toBeTruthy();
+    expect(screen.getByText("No approved spends yet")).toBeTruthy();
+    expect(screen.queryByText(/PendingShop/)).toBeNull();
+    expect(screen.queryByText(/InFlight/)).toBeNull();
+    unmount();
+
+    mockLists([FULL_CARD, secondCardSameLast4], [], [
+      {
+        id: "pay_unattributed",
+        type: "vault.payment_executed",
+        merchant: "LegacyMerchant",
+        amount_cents: 1500,
+        currency: "USD",
+        last4: "4242",
+        payment_status: "approved",
+        emitted_at: "2026-07-11T00:00:00.000Z",
+      },
+    ]);
+    const second = render(<VaultPage />);
+    const unavailableNodes = await screen.findAllByText("Last approved spend unavailable");
+    expect(unavailableNodes).toHaveLength(2);
+    expect(screen.queryByText(/LegacyMerchant/)).toBeNull();
+    second.unmount();
+
+    mockLists([FULL_CARD], [], new Error("audit unreachable"));
+    render(<VaultPage />);
+    expect(await screen.findByText("Last approved spend unavailable")).toBeTruthy();
   });
 
   it("renders a legacy card row with the re-add nudge, not a fake last4", async () => {

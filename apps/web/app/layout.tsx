@@ -1,4 +1,5 @@
 import type { Metadata } from "next";
+import { connection } from "next/server";
 import { DM_Sans, Geist, Geist_Mono } from "next/font/google";
 import "./globals.css";
 
@@ -76,7 +77,10 @@ export const metadata: Metadata = {
   },
 };
 
-export default function RootLayout({ children }: { children: React.ReactNode }) {
+export default async function RootLayout({ children }: { children: React.ReactNode }) {
+  // Dynamic rendering enables per-request CSP nonces from proxy.ts across all
+  // HTML routes without falling back to script-src 'unsafe-inline'.
+  await connection();
   return (
     <html lang="en" className={`${geist.variable} ${geistMono.variable} ${dmSans.variable}`}>
       <body>{children}</body>

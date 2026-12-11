@@ -12,7 +12,7 @@ import { getPairingState, pairDevice, registerEnrolledDevice } from "../../../li
 import { evaluatePrf } from "../../../lib/passkey";
 import { isUnlinkedSigningDevice, WRONG_ACCOUNT_DEVICE_MESSAGE } from "../../../lib/pairing";
 import { getVouchflow } from "../../../lib/vouchflow";
-import { hostStatus, passkeysAllowedHere } from "../../../lib/approval-embed";
+import { hostStatus, isFramePasskeyFailure, passkeysAllowedHere } from "../../../lib/approval-embed";
 import { CARD_TRUST_COPY, cardLast4, detectCardBrand } from "../../../lib/wallet";
 
 // edit_payment_card's human half. The ceremony endpoint hands this page the
@@ -36,13 +36,13 @@ interface CardMetadata {
 interface CardMutationCeremony {
   approval_id: string;
   status: "pending" | "approved" | "failed" | "denied" | "expired";
-  operation: "edit_card";
+  operation: "edit_card" | "delete_card";
   card: { id: string; label: string; brand: string | null; last4: string | null };
   before: CardMetadata;
   after: CardMetadata | null;
   expires_at: string;
   error?: string;
-  blob: string;
+  blob: string | null;
   payload: unknown;
   payload_sha256: string;
 }
@@ -125,6 +125,12 @@ export default function CardMutationApprovalPage() {
     router.replace(loginUrl(`/vault/mutate-card/${encodeURIComponent(id)}`));
   }, [id, inSheet, loginUrl, requireWindow, router]);
 
+  // Claim this browser's passkey automatically when already signed in so a
+  // Telegram approval link works on the first click.
+  useEffect(() => {
+    void registerEnrolledDevice().catch(() => {});
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     void fetchCeremony()
@@ -147,7 +153,14 @@ export default function CardMutationApprovalPage() {
   // Decrypt into the edit form. This is the same passkey PRF ceremony the
   // wallet's reveal uses — the only way the PAN can exist outside the blob.
   const startEditing = useCallback(async () => {
-    if (ceremony === null || ceremony.status !== "pending") return;
+    if (
+      ceremony === null ||
+      ceremony.status !== "pending" ||
+      ceremony.operation !== "edit_card" ||
+      ceremony.blob === null
+    ) {
+      return;
+    }
     setBusy(true);
     setError(null);
     try {
@@ -218,6 +231,59 @@ export default function CardMutationApprovalPage() {
     }
   }, [ceremony, inSheet, redirectToLogin, requireWindow]);
 
+  // Deleting a saved card signs the server's deletion payload directly with
+  // Vouchflow without decrypting or revealing any card details.
+  const approveDelete = useCallback(async () => {
+    if (
+      ceremony === null ||
+      ceremony.status !== "pending" ||
+      ceremony.operation !== "delete_card"
+    ) {
+      return;
+    }
+    setBusy(true);
+    setError(null);
+    try {
+      if (inSheet && !passkeysAllowedHere()) {
+        requireWindow();
+        return;
+      }
+      const pairing = await getPairingState();
+      if (!pairing.enrolled) {
+        if (inSheet) requireWindow();
+        else setNeedsPasskeySetup(true);
+        return;
+      }
+      const signed = await getVouchflow().signPayload({
+        context: "vault_credential_mutation",
+        payload: ceremony.payload,
+        minConfidence: "low",
+      });
+      await apiPost(
+        `/v1/vault/card-mutation-approvals/${encodeURIComponent(ceremony.approval_id)}/approve`,
+        { jws: signed.assertion },
+      );
+      setCeremony(await fetchCeremony());
+      setNeedsPasskeySetup(false);
+    } catch (caught) {
+      if (caught instanceof ApiError && caught.status === 401) {
+        redirectToLogin();
+        return;
+      }
+      if (inSheet && isFramePasskeyFailure(caught)) {
+        requireWindow();
+        return;
+      }
+      setError(
+        isUnlinkedSigningDevice(caught)
+          ? WRONG_ACCOUNT_DEVICE_MESSAGE
+          : errorText(caught, "Approval failed."),
+      );
+    } finally {
+      setBusy(false);
+    }
+  }, [ceremony, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
+
   const setUpPasskey = useCallback(async (forceNew: boolean) => {
     setBusy(true);
     setError(null);
@@ -225,7 +291,11 @@ export default function CardMutationApprovalPage() {
       await pairDevice({ forceNew });
       await registerEnrolledDevice();
       setNeedsPasskeySetup(false);
-      await startEditing();
+      if (ceremony?.operation === "delete_card") {
+        await approveDelete();
+      } else {
+        await startEditing();
+      }
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {
         redirectToLogin();
@@ -235,14 +305,21 @@ export default function CardMutationApprovalPage() {
     } finally {
       setBusy(false);
     }
-  }, [redirectToLogin, startEditing]);
+  }, [approveDelete, ceremony, redirectToLogin, startEditing]);
 
   // Re-encrypt with the SAME key the card was opened with, then sign the
   // ceremony payload with the edited card swapped in as `mutation.after`.
   const saveEdits = useCallback(
     async (event: React.FormEvent) => {
       event.preventDefault();
-      if (ceremony === null || decrypted === null || ceremony.status !== "pending") return;
+      if (
+        ceremony === null ||
+        decrypted === null ||
+        ceremony.status !== "pending" ||
+        ceremony.blob === null
+      ) {
+        return;
+      }
       setBusy(true);
       setError(null);
       try {
@@ -340,19 +417,24 @@ export default function CardMutationApprovalPage() {
     [ceremony, city, country, cvv, decrypted, expiry, fetchCeremony, label, line1, line2, name, pan, postalCode, redirectToLogin, state],
   );
 
+  const isDelete = ceremony?.operation === "delete_card";
   const mask = ceremony?.card.last4 !== null && ceremony?.card.last4 !== undefined && ceremony?.card.last4 !== ""
     ? `•••• •••• •••• ${ceremony.card.last4}`
     : "•••• •••• •••• ••••";
   const terminal =
     ceremony?.status === "approved"
-      ? "Approved — the card is updated. You can return to your agent session."
+      ? isDelete
+        ? "Approved — the card has been removed from your vault."
+        : "Approved — the card is updated. You can return to your agent session."
       : ceremony?.status === "denied"
         ? "Denied — no change was made."
         : ceremony?.status === "expired"
-        ? "This card edit approval has expired."
-        : ceremony?.status === "failed"
-          ? `The vault refused this edit${ceremony.error ? `: ${ceremony.error}` : "."}`
-          : null;
+          ? isDelete
+            ? "This card deletion approval has expired."
+            : "This card edit approval has expired."
+          : ceremony?.status === "failed"
+            ? `The vault refused this ${isDelete ? "deletion" : "edit"}${ceremony.error ? `: ${ceremony.error}` : "."}`
+            : null;
 
   return (
     <ApprovalFrame
@@ -362,10 +444,11 @@ export default function CardMutationApprovalPage() {
     >
       <div className="app-head">
         <div>
-          <h1 className="app-title">Edit saved card</h1>
+          <h1 className="app-title">{isDelete ? "Approve card deletion" : "Edit saved card"}</h1>
           <p className="app-sub">
-            The card opens here in your browser, decrypted with your passkey. Edit the fields and
-            confirm — your card details are re-encrypted locally and our servers never see them.
+            {isDelete
+              ? "Review the card below, then confirm with your passkey to permanently remove it from your vault. Your card details are never decrypted."
+              : "The card opens here in your browser, decrypted with your passkey. Edit the fields and confirm — your card details are re-encrypted locally and our servers never see them."}
           </p>
         </div>
       </div>
@@ -392,10 +475,26 @@ export default function CardMutationApprovalPage() {
             {ceremony.card.brand !== null ? ` · ${ceremony.card.brand}` : ""}
           </p>
 
+          {isDelete && (
+            <div className="app-banner err" style={{ marginTop: "var(--s-6)" }}>
+              This permanently removes this payment card from your vault. The card number is never
+              decrypted or shown.
+            </div>
+          )}
+
           {ceremony.status === "pending" && decrypted === null && (
             <div className="approval-actions">
               {needsPasskeySetup ? (
                 <PasskeySetup onSetup={setUpPasskey} busy={busy} cardName={ceremony.card.label} />
+              ) : isDelete ? (
+                <button
+                  className="btn-primary"
+                  type="button"
+                  onClick={() => void approveDelete()}
+                  disabled={busy}
+                >
+                  {busy ? "Deleting…" : "Approve deletion"}
+                </button>
               ) : (
                 <button
                   className="btn-primary"

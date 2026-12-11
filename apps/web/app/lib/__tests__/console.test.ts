@@ -164,8 +164,24 @@ describe("copySecretWithAutoClear", () => {
 });
 
 describe("proxy CSP and SDK approval sheet framing policy", () => {
-  it("enforces strict nonce script-src and frame-ancestors 'none' on console routes", () => {
-    for (const pathname of ["/", "/vault", "/vault/activity", "/vault/settings"]) {
+  it("enforces strict nonce script-src and frame-ancestors 'none' across console and HTML routes", () => {
+    for (const pathname of [
+      "/",
+      "/vault",
+      "/vault/activity",
+      "/vault/settings",
+      "/compare",
+      "/compare/trusty-squire-vs-1password-mcp",
+      "/services",
+      "/services/clerk",
+      "/blog",
+      "/guides",
+      "/integrations",
+      "/use-cases",
+      "/privacy",
+      "/terms",
+      "/start",
+    ]) {
       const { csp, allowFraming } = buildContentSecurityPolicy({
         pathname,
         searchParams: new URLSearchParams(),

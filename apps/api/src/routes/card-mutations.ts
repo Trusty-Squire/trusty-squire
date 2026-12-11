@@ -11,6 +11,7 @@ import {
 import {
   approvalPageUrl,
   approvalWebBaseUrl,
+  resolveApprovalMandateSigner,
   verifyApprovalMandate,
 } from "../services/approval-ceremony.js";
 import { sendTelegramMessage } from "../services/telegram.js";
@@ -323,14 +324,16 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
         record.cardId,
         req.auth!.account_id,
       );
-      if (card === null) {
+      if (record.operation !== "delete_card" && card === null) {
         reply.code(404).send({ error: "card_not_found" });
         return;
       }
       const payload = cardMutationPayload(record, null);
+      const displayMeta = card !== null ? cardMetadataOf(card) : record.before;
       return reply.code(200).send({
-        ...approvalResponse(record, now, cardMetadataOf(card)),
-        blob: card.blob,
+        ...approvalResponse(record, now, displayMeta),
+        // Deleting a card never decrypts it, so never transmit the sealed blob.
+        blob: record.operation === "delete_card" ? null : card!.blob,
         payload,
         payload_sha256: hashVouchPayload(payload).toString("base64url"),
       });
@@ -396,6 +399,17 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
         reply,
       );
       if (claims === null) return;
+
+      // Bind the passkey assertion to a Vouchflow device registered by the
+      // card owner's account so another account's or unregistered passkey
+      // cannot settle a card edit or deletion even with a stolen session.
+      const signer = await resolveApprovalMandateSigner(
+        opts.deps.vouchflowDeviceStore,
+        claims,
+        record.accountId,
+        reply,
+      );
+      if (signer === null) return;
 
       // Idempotent retries still prove possession of a valid mandate. The
       // mutation is not repeated, but an arbitrary string must never be

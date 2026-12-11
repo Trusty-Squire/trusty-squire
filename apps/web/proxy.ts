@@ -8,17 +8,8 @@ const APPROVAL_ROUTE_PREFIXES = [
   "/vault/mutate-card/",
 ];
 
-const NONCE_ROUTE_PREFIXES = ["/vault", "/login", "/install", "/agents", "/billing"];
-
 function isApprovalRoute(pathname: string): boolean {
   return APPROVAL_ROUTE_PREFIXES.some((prefix) => pathname.startsWith(prefix));
-}
-
-function usesNonceCsp(pathname: string): boolean {
-  if (pathname === "/") return true;
-  return NONCE_ROUTE_PREFIXES.some(
-    (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
-  );
 }
 
 export function resolveFramingPolicy(
@@ -58,9 +49,7 @@ export function buildContentSecurityPolicy(options: {
 }): { csp: string; allowFraming: boolean } {
   const { pathname, searchParams, nonce, isDev = false } = options;
   const { frameAncestors, allowFraming } = resolveFramingPolicy(pathname, searchParams);
-  const scriptSrc = usesNonceCsp(pathname)
-    ? `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${isDev ? " 'unsafe-eval'" : ""}`
-    : `script-src 'self' 'unsafe-inline'${isDev ? " 'unsafe-eval'" : ""}`;
+  const scriptSrc = `script-src 'self' 'nonce-${nonce}' 'strict-dynamic'${isDev ? " 'unsafe-eval'" : ""}`;
 
   const csp = [
     "default-src 'self'",

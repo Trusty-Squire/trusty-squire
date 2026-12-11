@@ -17,8 +17,6 @@ export const metadata = publicMetadata(
   "/services",
 );
 
-export const dynamic = "force-static";
-
 const groups = Array.from(
   SERVICE_PAGE_SAMPLES.reduce((index, service) => {
     const letter = service.name[0]?.toUpperCase() ?? "#";
