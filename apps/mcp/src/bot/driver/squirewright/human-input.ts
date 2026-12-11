@@ -406,3 +406,286 @@ export async function dispatchKeyPress(
     sendOpts,
   );
 }
+
+/**
+ * Generate a humanized horizontal-ish drag path from `from` to `to` with
+ * ease-out pacing (fast start, slow settle), tiny vertical wobble, and an
+ * optional natural 1–3px overshoot followed by a settle-back. The final step
+ * always lands exactly on `to`.
+ */
+export function generateHumanDragPath(
+  from: PointerPoint,
+  to: PointerPoint,
+  options: { humanize?: boolean; rng?: RandomSource; seed?: number; overshoot?: boolean } = {},
+): MouseMotionStep[] {
+  const humanize = options.humanize ?? true;
+  const dx = to.x - from.x;
+  const dy = to.y - from.y;
+  const distance = Math.hypot(dx, dy);
+  if (!humanize) {
+    // Still emit a few intermediate moves so drag listeners observe motion.
+    const steps = Math.max(2, Math.min(8, Math.round(distance / 40)));
+    const path: MouseMotionStep[] = [];
+    for (let i = 1; i <= steps; i++) {
+      const t = i / steps;
+      path.push({
+        x: i === steps ? to.x : Math.round((from.x + dx * t) * 10) / 10,
+        y: i === steps ? to.y : Math.round((from.y + dy * t) * 10) / 10,
+        delayMs: 0,
+      });
+    }
+    return path;
+  }
+
+  const rng =
+    options.rng ?? (options.seed !== undefined ? createSeededRng(options.seed) : Math.random);
+  if (distance < 1) {
+    return [{ x: to.x, y: to.y, delayMs: Math.round(10 + rng() * 20) }];
+  }
+  const steps = Math.max(10, Math.min(40, Math.round(distance / 8) + 8));
+  const wobbleAmp = 0.6 + rng() * 1.2;
+  const wobblePhase = rng() * Math.PI * 2;
+  const ux = dx / distance;
+  const uy = dy / distance;
+  const wantOvershoot = (options.overshoot ?? true) && distance > 20 && rng() < 0.85;
+  const overshootPx = wantOvershoot ? 1 + rng() * 2 : 0;
+  const peak = { x: to.x + ux * overshootPx, y: to.y + uy * overshootPx };
+
+  const path: MouseMotionStep[] = [];
+  for (let i = 1; i <= steps; i++) {
+    const rawT = i / steps;
+    // Ease-out cubic: quick initial pull, decelerating approach.
+    const t = 1 - Math.pow(1 - rawT, 3);
+    const last = i === steps;
+    const wobble = last ? 0 : Math.sin(wobblePhase + rawT * Math.PI * 2) * wobbleAmp * (1 - rawT);
+    const x = last ? peak.x : from.x + (peak.x - from.x) * t - uy * wobble;
+    const y = last ? peak.y : from.y + (peak.y - from.y) * t + ux * wobble;
+    const delayMs = Math.round((8 + rng() * 14) * (rawT > 0.75 ? 1.6 : 1));
+    path.push({ x: Math.round(x * 10) / 10, y: Math.round(y * 10) / 10, delayMs });
+  }
+  if (overshootPx > 0) {
+    // Natural settle-back from the overshoot onto the exact target.
+    path.push({
+      x: Math.round((to.x + ux * overshootPx * 0.4) * 10) / 10,
+      y: Math.round((to.y + uy * overshootPx * 0.4) * 10) / 10,
+      delayMs: Math.round(30 + rng() * 50),
+    });
+    path.push({ x: to.x, y: to.y, delayMs: Math.round(25 + rng() * 45) });
+  } else {
+    const final = path[path.length - 1]!;
+    final.x = to.x;
+    final.y = to.y;
+  }
+  return path;
+}
+
+type DispatchMouseParams = {
+  type: "mouseMoved" | "mousePressed" | "mouseReleased";
+  x: number;
+  y: number;
+  button: "none" | "left";
+  buttons: number;
+  clickCount?: number;
+};
+
+function sendOptsFor(
+  sessionId: string,
+  options: HumanInputOptions,
+  withSignal = true,
+): { sessionId: string; timeoutMs?: number; signal?: AbortSignal } {
+  return {
+    sessionId,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(withSignal && options.signal !== undefined ? { signal: options.signal } : {}),
+  };
+}
+
+async function sendMouse(
+  client: RawCdpClient,
+  sessionId: string,
+  params: DispatchMouseParams,
+  options: HumanInputOptions,
+  withSignal = true,
+): Promise<void> {
+  await client.send("Input.dispatchMouseEvent", params, sendOptsFor(sessionId, options, withSignal));
+}
+
+/**
+ * Release the left button. Never passes the caller's AbortSignal: a release must
+ * reach Chrome even when the surrounding operation was aborted, so the page never
+ * sees a stuck pressed button.
+ */
+async function releaseLeftButton(
+  client: RawCdpClient,
+  sessionId: string,
+  at: PointerPoint,
+  options: HumanInputOptions,
+): Promise<void> {
+  await sendMouse(
+    client,
+    sessionId,
+    { type: "mouseReleased", x: at.x, y: at.y, button: "left", buttons: 0, clickCount: 1 },
+    { ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}) },
+    false,
+  ).catch(() => undefined);
+}
+
+async function approachPoint(
+  client: RawCdpClient,
+  sessionId: string,
+  from: PointerPoint | undefined,
+  to: PointerPoint,
+  options: HumanInputOptions,
+  rng: RandomSource,
+): Promise<void> {
+  const humanize = options.humanize ?? true;
+  const steps =
+    from !== undefined
+      ? generateHumanMousePath(from, to, { humanize, rng })
+      : [{ x: to.x, y: to.y, delayMs: 0 }];
+  for (const step of steps) {
+    await sendMouse(
+      client,
+      sessionId,
+      { type: "mouseMoved", x: step.x, y: step.y, button: "none", buttons: 0 },
+      options,
+    );
+    if (step.delayMs > 0) await sleepAbortable(step.delayMs, options.signal);
+  }
+}
+
+/**
+ * Dispatch a humanized raw-CDP left-button drag: optional approach glide from
+ * `approachFrom`, press at `from`, short grab pause, ease-out drag with
+ * micro-wobble and natural overshoot/settle to `to`, then release.
+ * `mouseReleased` is ALWAYS dispatched once the button was pressed (including
+ * on abort, timeout, or CDP error).
+ */
+export async function dispatchHumanDrag(
+  client: RawCdpClient,
+  sessionId: string,
+  from: PointerPoint,
+  to: PointerPoint,
+  options: HumanInputOptions & { approachFrom?: PointerPoint; overshoot?: boolean } = {},
+): Promise<PointerPoint> {
+  const humanize = options.humanize ?? true;
+  const rng = getRng(options);
+  await approachPoint(client, sessionId, options.approachFrom, from, options, rng);
+
+  let last: PointerPoint = { x: from.x, y: from.y };
+  let pressed = false;
+  try {
+    pressed = true;
+    await sendMouse(
+      client,
+      sessionId,
+      { type: "mousePressed", x: from.x, y: from.y, button: "left", buttons: 1, clickCount: 1 },
+      options,
+    );
+    if (humanize) await sleepAbortable(Math.round(70 + rng() * 120), options.signal);
+    const path = generateHumanDragPath(from, to, {
+      humanize,
+      rng,
+      ...(options.overshoot !== undefined ? { overshoot: options.overshoot } : {}),
+    });
+    for (const step of path) {
+      await sendMouse(
+        client,
+        sessionId,
+        { type: "mouseMoved", x: step.x, y: step.y, button: "left", buttons: 1 },
+        options,
+      );
+      last = { x: step.x, y: step.y };
+      if (step.delayMs > 0) await sleepAbortable(step.delayMs, options.signal);
+    }
+    if (humanize) await sleepAbortable(Math.round(60 + rng() * 140), options.signal);
+  } finally {
+    if (pressed) await releaseLeftButton(client, sessionId, last, options);
+  }
+  return last;
+}
+
+export interface HumanHoldResult {
+  /** Final pointer position at release. */
+  point: PointerPoint;
+  /** Milliseconds the button was held. */
+  heldMs: number;
+  /** True when `isDone` reported completion before `holdMs`/`maxHoldMs`. */
+  earlyExit: boolean;
+}
+
+/**
+ * Dispatch a humanized press-and-hold at `at`: optional approach glide, press,
+ * sustained hold with subtle ±1–2px pointer micro-drift, optional early exit
+ * when `isDone()` resolves true, bounded by `maxHoldMs` (default 6000). The
+ * button is ALWAYS released in `finally` (solve, timeout, abort, or error).
+ */
+export async function dispatchHumanHold(
+  client: RawCdpClient,
+  sessionId: string,
+  at: PointerPoint,
+  options: HumanInputOptions & {
+    approachFrom?: PointerPoint;
+    /** Target hold duration when `isDone` never fires (default: `maxHoldMs`). */
+    holdMs?: number;
+    /** Hard cap on hold duration (default 6000ms). */
+    maxHoldMs?: number;
+    /** Early-exit predicate polled during the hold. */
+    isDone?: () => Promise<boolean>;
+    /** Poll / drift cadence in ms (default ~120–220ms jittered). */
+    pollIntervalMs?: number;
+    /** Injectable clock for tests. */
+    now?: () => number;
+  } = {},
+): Promise<HumanHoldResult> {
+  const humanize = options.humanize ?? true;
+  const rng = getRng(options);
+  const now = options.now ?? Date.now;
+  const maxHoldMs = Math.max(0, options.maxHoldMs ?? 6_000);
+  const holdMs = Math.min(maxHoldMs, Math.max(0, options.holdMs ?? maxHoldMs));
+  await approachPoint(client, sessionId, options.approachFrom, at, options, rng);
+
+  let last: PointerPoint = { x: at.x, y: at.y };
+  let pressed = false;
+  let earlyExit = false;
+  const startedAt = now();
+  try {
+    pressed = true;
+    await sendMouse(
+      client,
+      sessionId,
+      { type: "mousePressed", x: at.x, y: at.y, button: "left", buttons: 1, clickCount: 1 },
+      options,
+    );
+    while (now() - startedAt < holdMs) {
+      if (options.signal?.aborted) {
+        throw options.signal.reason ?? new Error("input_aborted");
+      }
+      const interval =
+        options.pollIntervalMs ?? (humanize ? Math.round(120 + rng() * 100) : 25);
+      const remaining = holdMs - (now() - startedAt);
+      await sleepAbortable(Math.max(1, Math.min(interval, remaining)), options.signal);
+      if (humanize) {
+        // Subtle muscle tremor: stay within ±2px of the anchor.
+        const drift = {
+          x: Math.round((at.x + (rng() - 0.5) * 4) * 10) / 10,
+          y: Math.round((at.y + (rng() - 0.5) * 4) * 10) / 10,
+        };
+        await sendMouse(
+          client,
+          sessionId,
+          { type: "mouseMoved", x: drift.x, y: drift.y, button: "left", buttons: 1 },
+          options,
+        );
+        last = drift;
+      }
+      if (options.isDone !== undefined && (await options.isDone().catch(() => false))) {
+        earlyExit = true;
+        break;
+      }
+    }
+  } finally {
+    if (pressed) await releaseLeftButton(client, sessionId, last, options);
+  }
+  return { point: last, heldMs: Math.max(0, now() - startedAt), earlyExit };
+}

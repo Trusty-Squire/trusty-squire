@@ -14,6 +14,7 @@ import type {
   ObserveMode,
   ObserveOptions,
   OpaqueContextId,
+  LocalCaptchaHookOptions,
   OpaqueDriverTarget,
   OpaqueFrameInfo,
   OpaquePageId,
@@ -350,9 +351,12 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     return await this.driver.evaluateInFrame(page, frame, expression);
   }
 
-  async attemptLocalCaptcha(page: PageHandle) {
+  async attemptLocalCaptcha(page: PageHandle, options?: LocalCaptchaHookOptions) {
     await this.assertOwnedPage(page);
-    return await this.driver.attemptLocalCaptcha(page);
+    return await this.driver.attemptLocalCaptcha(page, {
+      ...(options?.screenshotsBlocked === true ? { screenshotsBlocked: true } : {}),
+      ...(options?.lastClick !== undefined ? { lastClick: options.lastClick } : {}),
+    });
   }
 
   async listPendingDialogs(page: PageHandle) {

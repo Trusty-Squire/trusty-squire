@@ -11,6 +11,7 @@ import {
   type ClickMethod,
   type DocumentGeneration,
   type FrameTarget,
+  type LocalCaptchaVisionChallenge,
   type ObserveOptions,
   type OpaqueContextId,
   type OpaqueDriverTarget,
@@ -586,6 +587,33 @@ export function scrubPlannerVisibleUrl(rawUrl: string, forceStripQueryAndFragmen
     return rawUrl;
   }
   return `${parsed.origin}${parsed.pathname}${stripQuery ? "" : parsed.search}${stripFragment ? "" : parsed.hash}`;
+}
+
+function scrubCaptchaTarget(target: OpaqueDriverTarget): OpaqueDriverTarget {
+  if (target.kind === "frame") {
+    return { ...target, frame: { ...target.frame, frameUrl: scrubPlannerVisibleUrl(target.frame.frameUrl, true) } };
+  }
+  return target;
+}
+
+/**
+ * Planner-visible copy of a cropped CAPTCHA challenge: frame URLs lose their
+ * query/fragment (which can carry site keys and session tokens).
+ */
+export function scrubCaptchaVisionChallenge(
+  challenge: LocalCaptchaVisionChallenge,
+): LocalCaptchaVisionChallenge {
+  return {
+    ...challenge,
+    frameUrl: scrubPlannerVisibleUrl(challenge.frameUrl, true),
+    tiles: challenge.tiles.map((t) => ({ ...t, target: scrubCaptchaTarget(t.target) })),
+    ...(challenge.textInput !== undefined
+      ? { textInput: { ...challenge.textInput, target: scrubCaptchaTarget(challenge.textInput.target) } }
+      : {}),
+    ...(challenge.verify !== undefined
+      ? { verify: { ...challenge.verify, target: scrubCaptchaTarget(challenge.verify.target) } }
+      : {}),
+  };
 }
 
 function scrubLineageEntry(entry: TabLineageEntry): TabLineageEntry {
@@ -2304,8 +2332,14 @@ export class ReplBrokerBridge {
                 receiptDocGen = updated.handle.docGen;
                 this.disarmPreRevealFenceIfDocGone(updated.handle.pageId, updated.handle.docGen);
                 const scrubbedUrl = scrubPlannerVisibleUrl(updated.url);
+                let navCaptchaChallenge: LocalCaptchaVisionChallenge | undefined;
                 if (typeof this.driver.attemptLocalCaptcha === "function") {
-                  const captcha = await this.driver.attemptLocalCaptcha(updated.handle);
+                  const captcha = await this.driver.attemptLocalCaptcha(updated.handle, {
+                    screenshotsBlocked: this.restrictedFenceActive,
+                  });
+                  if (captcha.status === "vision_challenge") {
+                    navCaptchaChallenge = scrubCaptchaVisionChallenge(captcha.challenge);
+                  }
                   if (captcha.status === "needs_owner_action") {
                     return {
                       __needsOwnerAction: true as const,
@@ -2332,6 +2366,9 @@ export class ReplBrokerBridge {
                   triggeringActionId: callId,
                   openedPages: receiptOpenedPages ?? [],
                   closedPages: receiptClosedPages ?? [],
+                  ...(navCaptchaChallenge !== undefined
+                    ? { captchaVisionChallenge: navCaptchaChallenge }
+                    : {}),
                 };
               }
               receiptDocGen = handle.docGen;
@@ -2498,8 +2535,15 @@ export class ReplBrokerBridge {
                   // while preserving any fence newly armed for the navigated document.
                   this.disarmPreRevealFenceIfDocGone(live.handle.pageId, live.handle.docGen);
                 }
+                let clickCaptchaChallenge: LocalCaptchaVisionChallenge | undefined;
                 if (typeof this.driver.attemptLocalCaptcha === "function") {
-                  const captcha = await this.driver.attemptLocalCaptcha(live.handle);
+                  const captcha = await this.driver.attemptLocalCaptcha(live.handle, {
+                    screenshotsBlocked: this.restrictedFenceActive,
+                    lastClick: target,
+                  });
+                  if (captcha.status === "vision_challenge") {
+                    clickCaptchaChallenge = scrubCaptchaVisionChallenge(captcha.challenge);
+                  }
                   if (captcha.status === "needs_owner_action") {
                     return {
                       __needsOwnerAction: true as const,
@@ -2530,6 +2574,9 @@ export class ReplBrokerBridge {
                   triggeringActionId: callId,
                   openedPages: receiptOpenedPages ?? [],
                   closedPages: receiptClosedPages ?? [],
+                  ...(clickCaptchaChallenge !== undefined
+                    ? { captchaVisionChallenge: clickCaptchaChallenge }
+                    : {}),
                 };
               }
               this.disarmPreRevealFenceIfDocGone(handle.pageId);
