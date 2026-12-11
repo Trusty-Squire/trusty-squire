@@ -831,7 +831,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         if (!squireCreds.some((c) => c.reference === reference)) {
           squireCreds.push({ reference, service: String(input.service) });
         }
-        return { reference, updated: false };
+        return { reference, updated: false, allowed_hosts: input.observed_hosts };
       },
     } as unknown as ApiClient;
 
@@ -848,6 +848,69 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     });
     expect(sqCreated.entryId).toMatch(/^vault:\/\/acct_squire_1\/capture\//);
     expect(squireStoreCalls[0]?.write_id).toBe("op_squire_1");
+
+    expect(squireStoreCalls[0]?.observed_hosts).toEqual(["platform.openai.com"]);
+    const capture = {
+      name: "ipinfo",
+      kind: "api_key" as const,
+      fields: { api_key: "fixture-value" },
+      origin: "https://ipinfo.io",
+      createOnly: true,
+    };
+    const ipinfo = await squireProvider.capture!({
+      ...capture,
+      apiHosts: ["ipinfo.io", "api.ipinfo.io", "api.ipinfo.io"],
+    });
+    expect(squireStoreCalls.at(-1)?.observed_hosts).toEqual(["ipinfo.io", "api.ipinfo.io"]);
+    expect(ipinfo.allowedHosts).toEqual(["ipinfo.io", "api.ipinfo.io"]);
+    const longPrefix = ("a".repeat(63) + ".").repeat(3);
+    const longHost = (length: number) =>
+      longPrefix + "b".repeat(length - longPrefix.length - ".ipinfo.io".length) + ".ipinfo.io";
+    for (const apiHosts of [
+      [longHost(254)],
+      [longHost(255)],
+      ["xn--a.ipinfo.io"],
+      ["API.ipinfo.io"],
+      ["evil.com"],
+      ["*.ipinfo.io"],
+      ["https://ipinfo.io"],
+      ["ipinfo.io/path"],
+      ["ipinfo.io:443"],
+      [" api.ipinfo.io"],
+      ["api.ipinfo.io\n"],
+      [""],
+      ["127.0.0.1"],
+      ["[::1]"],
+      Array(11).fill("api.ipinfo.io"),
+    ]) {
+      await expect(squireProvider.capture!({ ...capture, apiHosts })).rejects.toMatchObject({
+        code: "invalid_arguments",
+      });
+    }
+    for (const params of [
+      { origin: "https://tenant1.pages.dev", apiHosts: ["tenant2.pages.dev"] },
+      { origin: "https://localhost", apiHosts: ["localhost"] },
+      { origin: "https://127.0.0.1", apiHosts: ["api.ipinfo.io"] },
+      { kind: "login" as const, apiHosts: ["api.ipinfo.io"] },
+    ]) {
+      await expect(squireProvider.capture!({ ...capture, ...params })).rejects.toMatchObject({
+        code: "invalid_arguments",
+      });
+    }
+    expect(squireStoreCalls).toHaveLength(2);
+    const longest = await squireProvider.capture!({
+      ...capture,
+      name: "long-host",
+      apiHosts: [longHost(253)],
+    });
+    expect(longest.allowedHosts).toContain(longHost(253));
+    const tenant = await squireProvider.capture!({
+      ...capture,
+      name: "tenant",
+      origin: "https://tenant1.pages.dev",
+      apiHosts: ["api.tenant1.pages.dev"],
+    });
+    expect(tenant.allowedHosts).toEqual(["tenant1.pages.dev", "api.tenant1.pages.dev"]);
 
     const sqReconciled = await squireProvider.reconcileCapture!("op_squire_1");
     expect(sqReconciled?.entryId).toBe(sqCreated.entryId);
@@ -1060,6 +1123,15 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       createOnly: true,
       operationId: "op_durable_1",
     });
+    await expect(
+      router1.capture({
+        name: "durable-key",
+        origin: "https://durable.example",
+        kind: "api_key",
+        operationId: "op_durable_1",
+        apiHosts: ["api.durable.example"],
+      }),
+    ).rejects.toMatchObject({ code: "operation_parameter_mismatch" });
     journal1.close();
 
     // Restart with a fresh router + fresh journal handle pointing at the same SQLite WAL!
@@ -1684,7 +1756,8 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         kind: "caller_sink",
         sinkId: "flaky-confirm",
         sink: {
-          store: async () => {
+          store: async (record) => {
+            expect(record.apiHosts).toEqual(["api.service.example", "data.service.example"]);
             sinkStoreInvocations += 1;
             return { entryId: "flaky_confirm_entry_1", stored: true, created: true };
           },
@@ -1699,7 +1772,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       mode: "ax",
       preRevealFence: { operationId: "op_flaky_confirm", targetRef: "ref_key_1" },
     });
-    const firstDropRes = await sdkSess.vaultCaptureFromPage({
+    const captureParams = {
       contextId: page.contextId,
       pageId: page.pageId,
       docGen: page.docGen,
@@ -1707,6 +1780,18 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
       elementRef: "ref_key_1",
       name: "flaky-confirm-key",
       operationId: "op_flaky_confirm",
+      apiHosts: ["api.service.example", "data.service.example"],
+    };
+    for (const hints of [
+      { apiHosts: ["evil.com"] },
+      { kind: "login" as const, apiHosts: ["api.service.example"] },
+    ]) {
+      const refused = await sdkSess.vaultCaptureFromPage({ ...captureParams, ...hints });
+      expect(refused.error?.code).toBe("invalid_arguments");
+    }
+    const firstDropRes = await sdkSess.vaultCaptureFromPage({
+      ...captureParams,
+      apiHosts: ["data.service.example", "api.service.example", "data.service.example"],
     });
     // Sink committed locally, but broker confirmation failed -> MUST return outcome_unknown and keep fence armed!
     expect(firstDropRes.ok).toBe(false);
@@ -1719,41 +1804,28 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
 
     // Replaying the SAME operationId with a MISMATCHED targetRef or strategy MUST fail closed
     // (`operation_parameter_mismatch`) instead of returning a reconciled receipt!
+    const changedHosts = await sdkSess.vaultCaptureFromPage({
+      ...captureParams,
+      apiHosts: ["other.service.example"],
+    });
+    expect(changedHosts.error?.code).toBe("operation_parameter_mismatch");
+
     const sdkTargetMismatch = await sdkSess.vaultCaptureFromPage({
-      contextId: page.contextId,
-      pageId: page.pageId,
-      docGen: page.docGen,
-      expectedOrigin: "https://service.example",
+      ...captureParams,
       elementRef: "ref_different_element",
-      name: "flaky-confirm-key",
-      operationId: "op_flaky_confirm",
     });
     expect(sdkTargetMismatch.ok).toBe(false);
     expect(sdkTargetMismatch.error?.code).toBe("operation_parameter_mismatch");
 
     const sdkStrategyMismatch = await sdkSess.vaultCaptureFromPage({
-      contextId: page.contextId,
-      pageId: page.pageId,
-      docGen: page.docGen,
-      expectedOrigin: "https://service.example",
-      elementRef: "ref_key_1",
+      ...captureParams,
       strategy: "copy_click",
-      name: "flaky-confirm-key",
-      operationId: "op_flaky_confirm",
     });
     expect(sdkStrategyMismatch.ok).toBe(false);
     expect(sdkStrategyMismatch.error?.code).toBe("operation_parameter_mismatch");
 
     // Retrying with same operationId flushes the pending broker confirmation WITHOUT re-writing sink, and disarms fence!
-    const reconciledConfirmRes = await sdkSess.vaultCaptureFromPage({
-      contextId: page.contextId,
-      pageId: page.pageId,
-      docGen: page.docGen,
-      expectedOrigin: "https://service.example",
-      elementRef: "ref_key_1",
-      name: "flaky-confirm-key",
-      operationId: "op_flaky_confirm",
-    });
+    const reconciledConfirmRes = await sdkSess.vaultCaptureFromPage(captureParams);
     expect(reconciledConfirmRes.ok).toBe(true);
     expect(reconciledConfirmRes.result).toMatchObject({
       stored: true,

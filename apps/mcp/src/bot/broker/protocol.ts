@@ -104,6 +104,7 @@ export interface BrokerCallerSinkDelivery {
   readonly name: string;
   readonly origin: string;
   readonly kind: "api_key" | "login" | "note";
+  readonly apiHosts?: readonly string[];
   readonly fields: Record<string, string>;
   readonly label?: string;
   readonly authShape?: string;
@@ -326,6 +327,7 @@ export function computeCanonicalCaptureFingerprint(
     typeof params.fieldName === "string" ? params.fieldName : "api_key",
     typeof params.strategy === "string" ? params.strategy : "element",
     extracted.targetRef,
+    ...(Array.isArray(params.apiHosts) && params.apiHosts.length ? [params.apiHosts] : []),
     // Appended only when set so unlabeled captures keep their original fingerprint.
     ...(label !== undefined || authShape !== undefined
       ? [{ ...(label !== undefined ? { label } : {}), ...(authShape !== undefined ? { authShape } : {}) }]

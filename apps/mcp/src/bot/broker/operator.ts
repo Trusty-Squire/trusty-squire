@@ -34,10 +34,13 @@ import {
   type ReplDriverBackend,
   type SquirewrightLaunchOptions,
   type SquirewrightShareTunnelFactory,
+  type CaptchaVisionSolver,
   type Tier1CaptchaOptions,
 } from "../driver/index.js";
+import type { LocalCaptchaVisionChallenge } from "../driver/types.js";
 import {
   ReplBrokerBridge,
+  scrubCaptchaVisionChallenge,
   type ReplLiveShareProvider,
   type ReplVaultProvider,
 } from "../repl/broker-bridge.js";
@@ -530,6 +533,12 @@ export class OperatorBroker implements BrokerTransportPort {
       squirewrightProbeEgressGeo?: SquirewrightLaunchOptions["probeEgressGeo"];
       /** Optional Tier-1 local CAPTCHA configuration for Squirewright sessions. */
       squirewrightCaptchaOptions?: Tier1CaptchaOptions;
+      /**
+       * Optional in-process vision solver for image-grid / text CAPTCHAs in
+       * Squirewright sessions (max 2 waves, never called while screenshots are
+       * blocked). Without it, challenges are surfaced to the caller instead.
+       */
+      captchaVisionSolver?: CaptchaVisionSolver;
       /** Optional headless override for Squirewright launches (e.g. headless CI testing headed-cell reuse). */
       squirewrightHeadless?: boolean;
       /** Optional factory override for Squirewright sessions in tests. */
@@ -1149,6 +1158,19 @@ export class OperatorBroker implements BrokerTransportPort {
     return this.config.defaultProfileDir ?? currentProfileDir();
   }
 
+  /** Squirewright driver CAPTCHA options (tier config plus the optional vision solver). */
+  private squirewrightCaptchaDriverOptions(): { captchaOptions?: Tier1CaptchaOptions } {
+    const base = this.config.squirewrightCaptchaOptions;
+    const solver = this.config.captchaVisionSolver;
+    if (base === undefined && solver === undefined) return {};
+    return {
+      captchaOptions: {
+        ...base,
+        ...(solver !== undefined ? { captchaVisionSolver: solver } : {}),
+      },
+    };
+  }
+
   private resolveExternalCustody(): BrokerBrowserCustody {
     const installed = brokerBrowserCustody();
     if (installed !== undefined) {
@@ -1226,6 +1248,8 @@ export class OperatorBroker implements BrokerTransportPort {
         }
       | undefined;
 
+    let captchaVisionChallenge: LocalCaptchaVisionChallenge | undefined;
+
     const sessionId = await this.authority.open(
       principal,
       async (id, signal) => {
@@ -1278,9 +1302,7 @@ export class OperatorBroker implements BrokerTransportPort {
                   ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
                   : {}),
                 withProfileLease,
-                ...(this.config.squirewrightCaptchaOptions !== undefined
-                  ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-                  : {}),
+                ...this.squirewrightCaptchaDriverOptions(),
                 signal: launchSignal,
               });
               return {
@@ -1312,9 +1334,7 @@ export class OperatorBroker implements BrokerTransportPort {
               : effectiveCdpEndpoint !== undefined
                 ? await SquirewrightDriver.connect({
                     cdpEndpoint: effectiveCdpEndpoint,
-                    ...(this.config.squirewrightCaptchaOptions !== undefined
-                      ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-                      : {}),
+                    ...this.squirewrightCaptchaDriverOptions(),
                     signal,
                   })
                 : await SquirewrightDriver.launch({
@@ -1326,9 +1346,7 @@ export class OperatorBroker implements BrokerTransportPort {
                     ...(this.config.squirewrightProbeEgressGeo !== undefined
                       ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
                       : {}),
-                    ...(this.config.squirewrightCaptchaOptions !== undefined
-                      ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-                      : {}),
+                    ...this.squirewrightCaptchaDriverOptions(),
                     signal,
                   });
         }
@@ -1377,9 +1395,13 @@ export class OperatorBroker implements BrokerTransportPort {
           sessionView = new SquirewrightSessionView(driver, landed.handle.pageId);
           currentUrl = landed.url;
           if (input.ceremony !== true) {
-            const captcha = await sessionView.attemptLocalCaptcha(landed.handle);
+            const captcha = await sessionView.attemptLocalCaptcha(landed.handle, {
+              screenshotsBlocked: input.restrictedObserve === true,
+            });
             if (captcha.status === "needs_owner_action") {
               captchaOwnerAction = captcha;
+            } else if (captcha.status === "vision_challenge") {
+              captchaVisionChallenge = scrubCaptchaVisionChallenge(captcha.challenge);
             }
           }
         } catch (err) {
@@ -1573,7 +1595,12 @@ export class OperatorBroker implements BrokerTransportPort {
                 frame_url: captchaOwnerAction.frameUrl,
               },
             }
-          : {}),
+          : captchaVisionChallenge !== undefined
+            ? {
+                status: "captcha_vision_challenge" as const,
+                captchaVisionChallenge,
+              }
+            : {}),
         broker: { targetId, pid: process.pid },
       },
     };

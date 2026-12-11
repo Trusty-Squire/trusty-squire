@@ -71,6 +71,8 @@ import {
 } from "./actions.js";
 import {
   attemptTier1LocalCaptcha,
+  type CaptchaViewportBox,
+  type CaptchaVisionSolver,
   type Tier1CaptchaOptions,
   type Tier1CaptchaResult,
 } from "./captcha-tier1.js";
@@ -78,6 +80,10 @@ import { CdpAbortedError, CdpTimeoutError, type RawCdpClient } from "./cdp-clien
 import {
   createSeededRng,
   dispatchHumanClick,
+  dispatchHumanDrag,
+  dispatchHumanHold,
+  dispatchHumanType,
+  type HumanHoldResult,
   type PointerPoint,
   type RandomSource,
 } from "./human-input.js";
@@ -149,6 +155,11 @@ export interface SquirewrightDriverOptions {
   downloadDir?: string;
   /** Optional Tier-1 local CAPTCHA configuration (e.g. synthetic classifier or timeout). */
   captchaOptions?: Tier1CaptchaOptions;
+  /**
+   * Optional in-process vision solver for image-grid / text CAPTCHAs (max 2
+   * waves). Overrides `captchaOptions.captchaVisionSolver` when both are set.
+   */
+  captchaVisionSolver?: CaptchaVisionSolver;
   /**
    * When true (used when joining a running legacy Chrome over CDP), never
    * attach to or configure pre-existing tabs — only attach to tabs created by
@@ -358,7 +369,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
     this.navigationTimeoutMs = options.navigationTimeoutMs ?? 15_000;
     this.postDclLoadGraceMs = options.postDclLoadGraceMs ?? POST_DCL_LOAD_GRACE_MS;
-    this.captchaOptions = options.captchaOptions;
+    this.captchaOptions =
+      options.captchaVisionSolver !== undefined
+        ? { ...options.captchaOptions, captchaVisionSolver: options.captchaVisionSolver }
+        : options.captchaOptions;
     this.attachOnlyOwned = options.attachOnlyOwned === true;
     if (options.downloadDir !== undefined) {
       this.downloadDir = options.downloadDir;
@@ -477,7 +491,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     handle: PageHandle,
     options?: Tier1CaptchaOptions,
   ): Promise<Tier1CaptchaResult> {
-    return await attemptTier1LocalCaptcha(this, handle, options ?? this.captchaOptions);
+    return await attemptTier1LocalCaptcha(this, handle, {
+      ...this.captchaOptions,
+      ...options,
+    });
   }
 
   contextHandle(): ContextHandle {
@@ -3517,6 +3534,276 @@ export class SquirewrightDriver implements ReplDriverBackend {
       },
     );
     page.pointer = nextPtr;
+  }
+
+  private findLiveFrame(page: InternalPageState, frameId: string): InternalFrameState {
+    const target = [...page.frames.values()].find((f) => !f.detached && f.frameId === frameId);
+    if (target === undefined) throw new Error("frame_not_found");
+    return target;
+  }
+
+  /**
+   * Viewport origin of the CDP session that owns `frame`. Box models from the
+   * main page session are already top-level viewport coordinates; OOPIF
+   * sessions report coordinates relative to their own root frame.
+   */
+  private async sessionRootOffset(
+    page: InternalPageState,
+    frame: InternalFrameState,
+    depth: number,
+  ): Promise<{ x: number; y: number }> {
+    let cur = frame;
+    while (cur.parentCdpFrameId !== null) {
+      const parent = page.frames.get(cur.parentCdpFrameId);
+      if (parent === undefined || parent.cdpSessionId !== cur.cdpSessionId) break;
+      cur = parent;
+    }
+    if (cur.cdpSessionId === page.cdpSessionId) return { x: 0, y: 0 };
+    return await this.frameContentOffset(page, cur, depth + 1);
+  }
+
+  private async frameOwnerBox(
+    page: InternalPageState,
+    frame: InternalFrameState,
+    which: "border" | "content",
+    depth: number,
+  ): Promise<{ x: number; y: number; width: number; height: number } | null> {
+    if (depth > 12) throw new Error("frame_depth_exceeded");
+    const parent =
+      frame.parentCdpFrameId !== null ? page.frames.get(frame.parentCdpFrameId) : undefined;
+    if (parent === undefined) throw new Error("frame_owner_not_found");
+    const sendOpts = { sessionId: parent.cdpSessionId, timeoutMs: this.actionTimeoutMs };
+    const owner = await this.client.send<{ backendNodeId?: number }>(
+      "DOM.getFrameOwner",
+      { frameId: frame.cdpFrameId },
+      sendOpts,
+    );
+    if (owner.backendNodeId === undefined) throw new Error("frame_owner_not_found");
+    const model = await this.client
+      .send<{ model?: { border?: number[]; content?: number[] } }>(
+        "DOM.getBoxModel",
+        { backendNodeId: owner.backendNodeId },
+        sendOpts,
+      )
+      .catch(() => null);
+    const quad = which === "content" ? model?.model?.content : model?.model?.border;
+    if (quad === undefined || quad.length < 8) return null;
+    const xs = [quad[0]!, quad[2]!, quad[4]!, quad[6]!];
+    const ys = [quad[1]!, quad[3]!, quad[5]!, quad[7]!];
+    const root = await this.sessionRootOffset(page, parent, depth);
+    return {
+      x: Math.min(...xs) + root.x,
+      y: Math.min(...ys) + root.y,
+      width: Math.max(...xs) - Math.min(...xs),
+      height: Math.max(...ys) - Math.min(...ys),
+    };
+  }
+
+  private async frameContentOffset(
+    page: InternalPageState,
+    frame: InternalFrameState,
+    depth = 0,
+  ): Promise<{ x: number; y: number }> {
+    if (frame.cdpFrameId === page.mainCdpFrameId) return { x: 0, y: 0 };
+    const box = await this.frameOwnerBox(page, frame, "content", depth);
+    if (box === null) throw new Error("element_not_visible: frame owner has no layout box");
+    return { x: box.x, y: box.y };
+  }
+
+  /** CAPTCHA helper: `<iframe>` owner border box in top-level viewport CSS px (null when not laid out). */
+  async getFrameOwnerViewportBox(
+    handle: PageHandle,
+    frameId: string,
+  ): Promise<CaptchaViewportBox | null> {
+    const page = this.resolvePageHandle(handle);
+    const frame = this.findLiveFrame(page, frameId);
+    if (frame.cdpFrameId === page.mainCdpFrameId) return null;
+    return await this.frameOwnerBox(page, frame, "border", 0);
+  }
+
+  /** CAPTCHA helper: frame content origin in top-level viewport CSS px. */
+  async getFrameViewportOffset(handle: PageHandle, frameId: string): Promise<{ x: number; y: number }> {
+    const page = this.resolvePageHandle(handle);
+    return await this.frameContentOffset(page, this.findLiveFrame(page, frameId));
+  }
+
+  /**
+   * CAPTCHA helper: find a checkbox (`input[type=checkbox]` or `[role=checkbox]`)
+   * inside `frameId` over the pierced DOM (`DOM.getDocument({ pierce: true })`),
+   * preferring ones inside open or CLOSED shadow roots, and return its center in
+   * top-level viewport CSS px. Returns null when none has a layout box.
+   */
+  async locateFrameCheckbox(handle: PageHandle, frameId: string): Promise<PointerPoint | null> {
+    const page = this.resolvePageHandle(handle);
+    const frame = this.findLiveFrame(page, frameId);
+    const sendOpts = { sessionId: frame.cdpSessionId, timeoutMs: this.actionTimeoutMs };
+
+    interface PiercedNode {
+      backendNodeId: number;
+      nodeType: number;
+      nodeName: string;
+      attributes?: string[];
+      children?: PiercedNode[];
+      shadowRoots?: PiercedNode[];
+      contentDocument?: PiercedNode;
+      frameId?: string;
+    }
+    const doc = await this.client.send<{ root: PiercedNode }>(
+      "DOM.getDocument",
+      { depth: -1, pierce: true },
+      sendOpts,
+    );
+
+    const findOwnerDoc = (node: PiercedNode): PiercedNode | null => {
+      if (node.frameId === frame.cdpFrameId && node.contentDocument !== undefined) {
+        return node.contentDocument;
+      }
+      for (const c of [...(node.children ?? []), ...(node.shadowRoots ?? [])]) {
+        const found = findOwnerDoc(c);
+        if (found !== null) return found;
+      }
+      if (node.contentDocument !== undefined) return findOwnerDoc(node.contentDocument);
+      return null;
+    };
+    const isSessionRoot =
+      frame.parentCdpFrameId === null ||
+      page.frames.get(frame.parentCdpFrameId)?.cdpSessionId !== frame.cdpSessionId;
+    const searchRoot = isSessionRoot ? doc.root : findOwnerDoc(doc.root);
+    if (searchRoot === null) return null;
+
+    const candidates: Array<{ backendNodeId: number; inShadow: boolean }> = [];
+    const walk = (node: PiercedNode, inShadow: boolean): void => {
+      if (node.nodeType === 1) {
+        const attrs: Record<string, string> = {};
+        const raw = node.attributes ?? [];
+        for (let i = 0; i + 1 < raw.length; i += 2) attrs[raw[i]!.toLowerCase()] = raw[i + 1]!;
+        const name = node.nodeName.toUpperCase();
+        if (
+          (name === "INPUT" && (attrs.type ?? "").toLowerCase() === "checkbox") ||
+          (attrs.role ?? "").toLowerCase() === "checkbox"
+        ) {
+          candidates.push({ backendNodeId: node.backendNodeId, inShadow });
+        }
+      }
+      for (const c of node.children ?? []) walk(c, inShadow);
+      for (const s of node.shadowRoots ?? []) walk(s, true);
+      // Never descend into nested frame documents: they are other frames.
+    };
+    walk(searchRoot, false);
+    candidates.sort((a, b) => Number(b.inShadow) - Number(a.inShadow));
+
+    const root = await this.sessionRootOffset(page, frame, 0);
+    for (const c of candidates.slice(0, 8)) {
+      const box = await getElementViewportBox(this.client, frame.cdpSessionId, c.backendNodeId, {
+        timeoutMs: this.actionTimeoutMs,
+      }).catch(() => null);
+      if (box === null || box.width < 4 || box.height < 4) continue;
+      return { x: root.x + box.x + box.width / 2, y: root.y + box.y + box.height / 2 };
+    }
+    return null;
+  }
+
+  private humanInputOptions(): { humanize: boolean; rng?: RandomSource; timeoutMs: number } {
+    return {
+      humanize: this.humanize,
+      ...(this.rng !== undefined ? { rng: this.rng } : {}),
+      timeoutMs: this.actionTimeoutMs,
+    };
+  }
+
+  /** CAPTCHA helper: humanized raw-CDP click at a top-level viewport point. */
+  async humanClickAt(handle: PageHandle, point: PointerPoint): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      page.pointer = await dispatchHumanClick(
+        this.client,
+        page.cdpSessionId,
+        page.pointer,
+        point,
+        this.humanInputOptions(),
+      );
+    });
+  }
+
+  /** CAPTCHA helper: humanized raw-CDP drag (button always released). */
+  async humanDrag(handle: PageHandle, from: PointerPoint, to: PointerPoint): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      page.pointer = await dispatchHumanDrag(this.client, page.cdpSessionId, from, to, {
+        ...this.humanInputOptions(),
+        approachFrom: page.pointer,
+      });
+    });
+  }
+
+  /** CAPTCHA helper: humanized press-and-hold (button always released). */
+  async humanHold(
+    handle: PageHandle,
+    at: PointerPoint,
+    options: { maxHoldMs: number; isDone: () => Promise<boolean>; signal?: AbortSignal },
+  ): Promise<HumanHoldResult> {
+    const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
+    return await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      const result = await dispatchHumanHold(this.client, page.cdpSessionId, at, {
+        ...this.humanInputOptions(),
+        approachFrom: page.pointer,
+        maxHoldMs: options.maxHoldMs,
+        isDone: options.isDone,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+      });
+      page.pointer = result.point;
+      return result;
+    });
+  }
+
+  /** CAPTCHA helper: humanized text entry into the focused control. */
+  async humanTypeText(handle: PageHandle, text: string): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    this.assertNoPendingDialog(page);
+    await this.withInputLock(async () => {
+      await this.ensureTabActiveForInput(page);
+      await dispatchHumanType(this.client, page.cdpSessionId, text, this.humanInputOptions());
+    });
+  }
+
+  /**
+   * CAPTCHA helper: PNG of a viewport region (CSS px). Refuses during ceremonies
+   * and while released card values are being masked, so a CAPTCHA crop can never
+   * carry a revealed secret. Callers must also check the broker's pre-reveal fence.
+   */
+  async captureCaptchaRegion(handle: PageHandle, clip: CaptchaViewportBox): Promise<string> {
+    this.assertNotCeremonySilenced("captcha screenshot");
+    if (this.cardMask.active) {
+      throw new Error("captcha_screenshot_withheld: card values are released");
+    }
+    const page = this.resolvePageHandle(handle);
+    const epochBefore = this.ceremonyGate?.ceremonyEpoch;
+    const shot = await this.client.send<{ data: string }>(
+      "Page.captureScreenshot",
+      {
+        format: "png",
+        fromSurface: true,
+        clip: {
+          x: Math.max(0, clip.x),
+          y: Math.max(0, clip.y),
+          width: Math.max(1, clip.width),
+          height: Math.max(1, clip.height),
+          scale: 1,
+        },
+      },
+      { sessionId: page.cdpSessionId, timeoutMs: Math.min(8_000, this.actionTimeoutMs) },
+    );
+    this.assertNotCeremonySilenced("captcha screenshot");
+    if (epochBefore !== undefined) {
+      this.ceremonyGate?.assertCeremonyEpochUnchanged(epochBefore, "Screenshot");
+    }
+    return shot.data;
   }
 
   async close(): Promise<void> {
