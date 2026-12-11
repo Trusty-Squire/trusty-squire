@@ -107,6 +107,28 @@ export interface OpaquePageInfo {
   readonly url: string;
   readonly origin: string;
   readonly title?: string;
+  readonly openerPageId?: OpaquePageId | null;
+  readonly triggeringActionId?: string | null;
+}
+
+/** Action-correlated tab lineage record emitted on click/navigate receipts. */
+export interface ActionTabLineageEntry {
+  readonly contextId: OpaqueContextId;
+  readonly pageId: OpaquePageId;
+  readonly docGen?: DocumentGeneration;
+  readonly url: string;
+  readonly origin: string;
+  readonly openerPageId?: OpaquePageId | null;
+  readonly triggeringActionId?: string;
+  readonly reusedNamedWindow?: boolean;
+  readonly closed?: boolean;
+}
+
+export interface ActionTabLineageDelta {
+  readonly openerPageId: OpaquePageId | null;
+  readonly triggeringActionId: string;
+  readonly openedPages: ActionTabLineageEntry[];
+  readonly closedPages: ActionTabLineageEntry[];
 }
 
 /**
@@ -135,6 +157,14 @@ export type ObserveMode = "ax" | "full";
 export interface ObserveOptions {
   settlePage?: boolean;
   mode?: ObserveMode;
+  /** Strip raw values, live-region text, DOM text nodes, and block `mode: "full"` fallback. */
+  restricted?: boolean;
+  /** Per-field UTF-8 byte cap for bounded AX mode (default 256). */
+  maxFieldBytes?: number;
+  /** Total UTF-8 byte cap for bounded AX output (default 65536). */
+  maxTotalBytes?: number;
+  /** Maximum number of elements retained in bounded AX mode (default 200). */
+  maxElements?: number;
 }
 
 export interface BrowserDriver {
@@ -166,7 +196,11 @@ export interface BrowserDriver {
   // 7 screenshot (explicit page required)
   screenshot(page: PageHandle): Promise<DriverScreenshot>;
   // the ONE hook into the serializer: raw capture only, never a formatted observation
-  observe(page: PageHandle, settlePage?: boolean, mode?: ObserveMode): Promise<PageCapture>;
+  observe(
+    page: PageHandle,
+    settleOrOptions?: boolean | ObserveOptions,
+    mode?: ObserveMode,
+  ): Promise<PageCapture>;
 }
 
 /**
@@ -189,7 +223,49 @@ export interface ReplDriverBackend extends BrowserDriver {
   resolveTargetRefInfo?(
     page: PageHandle,
     ref: OpaqueTargetRef,
-  ): Promise<{ selector: string; frame?: FrameTarget } | null>;
+  ): Promise<{
+    selector: string;
+    frame?: FrameTarget;
+    preserveRef?: boolean;
+    stale?: boolean;
+    /** Stable broker-internal DOM node identity for exact target matching across fresh refs. */
+    nodeIdentity?: string;
+  } | null>;
+  /** Read raw text/value of a single pinned DOM element strictly inside the broker (never exposed to planner). */
+  readCaptureElement?(
+    page: PageHandle,
+    target: OpaqueDriverTarget,
+  ): Promise<{ value: string; tag: string }>;
+  /** Read exact untrimmed current value of an input/editable element strictly inside the broker (for rollback snapshots). */
+  readInputValue?(page: PageHandle, target: OpaqueDriverTarget): Promise<string>;
+  /**
+   * Document-bound atomic OTP fill across 1..N targets in the same frame/document:
+   * pre-flights all boxes, checks cancelable `beforeinput`, writes and verifies
+   * every value BEFORE emitting `input`/`change` events, and restores prior values
+   * if any write is rejected or tampered with.
+   */
+  fillOtpGroup?(
+    page: PageHandle,
+    targets: readonly OpaqueDriverTarget[],
+    values: readonly string[],
+    expectedOrigin: string,
+  ): Promise<void>;
+  /** Click a Copy control with an isolated document-attributed write interceptor (NEVER reads ambient OS clipboard). */
+  captureDocumentCopyWrite?(
+    page: PageHandle,
+    target: OpaqueDriverTarget,
+  ): Promise<{ value: string } | null>;
+  /** Begin action-correlated tab lineage tracking for a click or navigate RPC. */
+  beginActionLineage?(
+    actionId: string,
+    openerPageId: OpaquePageId,
+    options?: { awaitInputDispatch?: boolean },
+  ): () => ActionTabLineageDelta;
+  /** Drain delayed popup open/navigation/close lineage events that occurred after an action receipt returned. */
+  drainLineageEvents?(): {
+    openedPages: ActionTabLineageEntry[];
+    closedPages: ActionTabLineageEntry[];
+  };
   evaluate(page: PageHandle, expression: string): Promise<unknown>;
   evaluateInFrame(page: PageHandle, frame: OpaqueFrameInfo, expression: string): Promise<unknown>;
   submitPayment?(

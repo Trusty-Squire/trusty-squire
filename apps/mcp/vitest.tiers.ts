@@ -123,6 +123,7 @@ export const REAL_BROWSER_FILES = [
   "src/bot/repl/__tests__/milestone1-real-browser.test.ts",
   "src/bot/repl/__tests__/milestone2-real-browser.test.ts",
   "src/bot/repl/__tests__/milestone3-squirewright-parity.test.ts",
+  "src/bot/repl/__tests__/milestone6a-real-browser.test.ts",
 ];
 
 // Tier helpers: the behavior/payment lists below document FULL coverage;

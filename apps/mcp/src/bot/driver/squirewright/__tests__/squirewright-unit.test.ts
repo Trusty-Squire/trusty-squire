@@ -449,11 +449,23 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(detected.challengeWallFrames[0]!.frameId).toBe("f-bframe");
     });
 
-    it("resolves driver backend selection from explicit option or SQUIRE_DRIVER_BACKEND env", () => {
-      expect(resolveDriverBackendKind(undefined, {})).toBe("patchright");
+    it("resolves driver backend selection defaulting to squirewright with TRUSTY_SQUIRE_DRIVER / SQUIRE_DRIVER_BACKEND patchright overrides", () => {
+      expect(resolveDriverBackendKind(undefined, {})).toBe("squirewright");
+      expect(resolveDriverBackendKind(undefined, { TRUSTY_SQUIRE_DRIVER: "patchright" })).toBe(
+        "patchright",
+      );
+      expect(resolveDriverBackendKind(undefined, { SQUIRE_DRIVER_BACKEND: "patchright" })).toBe(
+        "patchright",
+      );
       expect(resolveDriverBackendKind(undefined, { SQUIRE_DRIVER_BACKEND: "squirewright" })).toBe(
         "squirewright",
       );
+      expect(
+        resolveDriverBackendKind(undefined, {
+          TRUSTY_SQUIRE_DRIVER: "patchright",
+          SQUIRE_DRIVER_BACKEND: "squirewright",
+        }),
+      ).toBe("patchright");
       expect(resolveDriverBackendKind("squirewright", {})).toBe("squirewright");
       expect(resolveDriverBackendKind("patchright", { SQUIRE_DRIVER_BACKEND: "squirewright" })).toBe(
         "patchright",

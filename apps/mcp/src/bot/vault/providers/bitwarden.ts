@@ -48,6 +48,8 @@ interface BwStatusRecord {
 
 interface BwItemUri {
   readonly uri?: string;
+  /** Bitwarden URI match detection policy: 0=BaseDomain, 1=Host, 2=StartsWith, 3=Exact, 4=RegExp, 5=Never. */
+  readonly match?: number | null;
 }
 
 interface BwItemField {
@@ -298,12 +300,14 @@ export function createBitwardenVaultProvider(
     opts: {
       readonly account?: string | undefined;
       readonly sessionToken?: string | undefined;
+      readonly stdin?: string | undefined;
       readonly signal?: AbortSignal | undefined;
     } = {},
   ): Promise<CommandRunResult> => {
     return await runner(bwBin, {
       args,
       env: buildBwEnv(opts.sessionToken, opts.account),
+      ...(opts.stdin !== undefined ? { stdin: opts.stdin } : {}),
       ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
       ...(opts.signal !== undefined ? { signal: opts.signal } : {}),
     });
@@ -784,6 +788,212 @@ export function createBitwardenVaultProvider(
       });
     },
 
+    reconcileCapture: async (operationId, opts) => {
+      const sessionToken = await ensureUnlocked(opts?.account, opts?.signal);
+      const listRes = await runBw(["list", "items"], {
+        account: opts?.account,
+        sessionToken,
+        signal: opts?.signal,
+      });
+      if (listRes.exitCode !== 0) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "Bitwarden reconciliation list failed; reconcile before creating a new credential",
+        );
+      }
+      const rawStdout = listRes.stdout.trim();
+      if (rawStdout.length === 0) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "Bitwarden reconciliation list returned empty output; reconcile before creating a new credential",
+        );
+      }
+      let parsedList: unknown;
+      try {
+        parsedList = JSON.parse(rawStdout);
+      } catch {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "Bitwarden reconciliation list returned malformed JSON; reconcile before creating a new credential",
+        );
+      }
+      if (!Array.isArray(parsedList)) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "Bitwarden reconciliation list returned non-array JSON; reconcile before creating a new credential",
+        );
+      }
+      const items = parsedList as BwItemRecord[];
+      const found = items.find((item) =>
+        (item?.fields ?? []).some(
+          (f) => f.name === "squire_operation_id" && f.value === operationId,
+        ),
+      );
+      if (found === undefined || typeof found.id !== "string" || found.id.length === 0) {
+        return null;
+      }
+      return { entryId: `bw://${found.id}`, stored: true as const, provider: "bitwarden" as const };
+    },
+
+    capture: async (params) => {
+      if (params.fields === undefined || Object.keys(params.fields).length === 0) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          "vault.capture requires non-empty fields to persist in Bitwarden",
+        );
+      }
+      const sessionToken = await ensureUnlocked(params.account, params.signal);
+      for (const value of Object.values(params.fields)) {
+        if (value.length >= 3) {
+          options.ceremonyGate?.registerSecretMarker(value);
+        }
+      }
+
+      if (params.operationId !== undefined || params.createOnly === true) {
+        const listRes = await runBw(["list", "items"], {
+          account: params.account,
+          sessionToken,
+          signal: params.signal,
+        });
+        if (listRes.exitCode !== 0) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "Bitwarden pre-create verification list failed; reconcile before creating a new credential",
+          );
+        }
+        const rawStdout = listRes.stdout.trim();
+        if (rawStdout.length === 0) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "Bitwarden pre-create verification list returned empty output; reconcile before creating a new credential",
+          );
+        }
+        let parsedList: unknown;
+        try {
+          parsedList = JSON.parse(rawStdout);
+        } catch {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "Bitwarden pre-create verification list returned malformed JSON; reconcile before creating a new credential",
+          );
+        }
+        if (!Array.isArray(parsedList)) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "Bitwarden pre-create verification list returned non-array JSON; reconcile before creating a new credential",
+          );
+        }
+        const existingItems = parsedList as BwItemRecord[];
+        if (params.operationId !== undefined) {
+          const byOp = existingItems.find((item) =>
+            (item.fields ?? []).some(
+              (f) => f.name === "squire_operation_id" && f.value === params.operationId,
+            ),
+          );
+          if (byOp !== undefined && typeof byOp.id === "string" && byOp.id.length > 0) {
+            if (
+              typeof byOp.name === "string" &&
+              byOp.name.trim().length > 0 &&
+              byOp.name.trim().toLowerCase() !== params.name.trim().toLowerCase()
+            ) {
+              throw new BrokerRefusal(
+                "operation_parameter_mismatch",
+                `Bitwarden item tagged with operationId "${params.operationId}" belongs to a different credential intent`,
+              );
+            }
+            return {
+              entryId: `bw://${byOp.id}`,
+              stored: true,
+              provider: "bitwarden" as const,
+              created: false,
+            };
+          }
+        }
+        if (params.createOnly === true) {
+          const targetName = params.name.trim().toLowerCase();
+          const collision = existingItems.find(
+            (item) => (item.name ?? "").trim().toLowerCase() === targetName,
+          );
+          if (collision !== undefined) {
+            throw new BrokerRefusal(
+              "credential_already_exists",
+              `Create-only capture refused: Bitwarden item "${params.name}" already exists`,
+            );
+          }
+        }
+      }
+
+      const customFields: Array<{ name: string; value: string; type: number }> = [];
+      for (const [label, value] of Object.entries(params.fields)) {
+        if (params.kind === "login" && (label === "username" || label === "login" || label === "password")) {
+          continue;
+        }
+        customFields.push({
+          name: label,
+          value,
+          type: /(?:password|secret|token|key)/i.test(label) ? 1 : 0,
+        });
+      }
+      if (params.operationId !== undefined) {
+        customFields.push({
+          name: "squire_operation_id",
+          value: params.operationId,
+          type: 0,
+        });
+      }
+
+      const template =
+        params.kind === "login"
+          ? {
+              type: 1,
+              name: params.name,
+              login: {
+                username: params.fields.username ?? params.fields.login ?? null,
+                password: params.fields.password ?? null,
+                uris: [{ match: null, uri: params.origin }],
+              },
+              fields: customFields,
+            }
+          : {
+              type: 2,
+              name: params.name,
+              secureNote: { type: 0 },
+              notes: `origin: ${params.origin}`,
+              fields: customFields,
+            };
+
+      // Pass base64-encoded JSON via stdin so plaintext secrets never appear in process argv.
+      const encoded = Buffer.from(JSON.stringify(template), "utf8").toString("base64");
+      const res = await runBw(["create", "item"], {
+        account: params.account,
+        sessionToken,
+        stdin: encoded,
+        signal: params.signal,
+      });
+      if (res.exitCode !== 0) {
+        throw classifyBwFailure(res);
+      }
+      try {
+        const created = JSON.parse(res.stdout) as BwItemRecord;
+        if (typeof created.id !== "string" || created.id.length === 0) {
+          throw new Error("missing item id");
+        }
+        return {
+          entryId: `bw://${created.id}`,
+          stored: true,
+          provider: "bitwarden" as const,
+          ...(params.createOnly === true || params.operationId !== undefined
+            ? { created: true }
+            : {}),
+        };
+      } catch {
+        throw new BrokerRefusal(
+          "vault_provider_error",
+          "Bitwarden CLI returned malformed JSON after item creation",
+        );
+      }
+    },
+
     reveal: async (params) => {
       if (options.revealApprover === undefined) {
         return {
@@ -885,6 +1095,160 @@ export function createBitwardenVaultProvider(
         };
       }
       return { status: "revealed", value: revealedValue };
+    },
+
+    resolveOtpSecret: async (sourceId, topOrigin, resolveOptions) => {
+      const sessionToken = await ensureUnlocked(resolveOptions?.account, resolveOptions?.signal);
+      let targetUrl: URL | null = null;
+      try {
+        const u = new URL(topOrigin);
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          targetUrl = u;
+        }
+      } catch {
+        targetUrl = null;
+      }
+      if (targetUrl === null) {
+        return {
+          status: "unavailable" as const,
+          reason: `Invalid OTP target origin: ${topOrigin}`,
+        };
+      }
+      const targetOrigin = targetUrl.origin;
+      const targetHost = targetUrl.hostname.toLowerCase();
+      const targetPort = targetUrl.port;
+      const isLoopback =
+        targetHost === "127.0.0.1" || targetHost === "localhost" || targetHost === "[::1]";
+
+      const uriEntryMatchesTopOrigin = (entry: BwItemUri | undefined): boolean => {
+        const rawUri = entry?.uri?.trim();
+        if (!rawUri) return false;
+        // Bitwarden match policy: 5 = Never, 4 = RegExp (do not widen automatically).
+        if (entry?.match === 5 || entry?.match === 4) return false;
+        // Explicit BaseDomain policy (`match === 0`): authorize exact scheme & port + same host/subdomain.
+        if (entry?.match === 0) {
+          if (rawUri.includes("://")) {
+            try {
+              const parsed = new URL(rawUri);
+              const itemHost = parsed.hostname.toLowerCase();
+              return (
+                parsed.protocol === targetUrl.protocol &&
+                parsed.port === targetPort &&
+                (targetHost === itemHost || targetHost.endsWith(`.${itemHost}`))
+              );
+            } catch {
+              return false;
+            }
+          }
+          if (targetUrl.protocol !== "https:" && !isLoopback) return false;
+          try {
+            const parsed = new URL(`https://${rawUri}`);
+            const itemHost = parsed.hostname.toLowerCase();
+            const portOk = parsed.port.length > 0 ? parsed.port === targetPort : targetPort === "" || isLoopback;
+            return portOk && (targetHost === itemHost || targetHost.endsWith(`.${itemHost}`));
+          } catch {
+            return false;
+          }
+        }
+        // Default / Host / StartsWith / Exact: explicit URLs MUST match exact origin (scheme + hostname + port).
+        if (rawUri.includes("://")) {
+          try {
+            return new URL(rawUri).origin === targetOrigin;
+          } catch {
+            return false;
+          }
+        }
+        if (targetUrl.protocol !== "https:" && !isLoopback) return false;
+        try {
+          const parsed = new URL(`https://${rawUri}`);
+          const hostMatches = parsed.hostname.toLowerCase() === targetHost;
+          const portMatches = parsed.port.length > 0 ? parsed.port === targetPort : targetPort === "" || isLoopback;
+          return hostMatches && portMatches;
+        } catch {
+          return false;
+        }
+      };
+
+      let itemId: string | null = null;
+      if (sourceId !== undefined && sourceId.trim().length > 0) {
+        const trimmed = sourceId.trim();
+        itemId = trimmed.startsWith("bw://") ? trimmed.slice("bw://".length) : trimmed;
+        // Enforce allowed-origin verification even for explicit item IDs!
+        const itemRes = await runBw(["get", "item", assertSafeCliArg("itemId", itemId)], {
+          account: resolveOptions?.account,
+          sessionToken,
+          signal: resolveOptions?.signal,
+        });
+        if (itemRes.exitCode !== 0 || itemRes.stdout.trim().length === 0) {
+          return {
+            status: "unavailable" as const,
+            reason: "Unable to verify Bitwarden item metadata for OTP origin binding",
+          };
+        }
+        let itemMeta: BwItemRecord;
+        try {
+          itemMeta = JSON.parse(itemRes.stdout.trim()) as BwItemRecord;
+        } catch {
+          return { status: "unavailable" as const, reason: "Malformed Bitwarden item JSON" };
+        }
+        const uris = itemMeta.login?.uris ?? [];
+        if (!uris.some((u) => uriEntryMatchesTopOrigin(u))) {
+          throw new BrokerRefusal(
+            "origin_mismatch",
+            `Bitwarden item "${itemId}" is not authorized for origin ${topOrigin}`,
+          );
+        }
+      } else {
+        const listRes = await runBw(["list", "items"], {
+          account: resolveOptions?.account,
+          sessionToken,
+          signal: resolveOptions?.signal,
+        });
+        if (listRes.exitCode !== 0 || listRes.stdout.trim().length === 0) {
+          return {
+            status: "unavailable" as const,
+            reason: "Unable to list Bitwarden items for OTP resolution",
+          };
+        }
+        let items: BwItemRecord[];
+        try {
+          const parsed = JSON.parse(listRes.stdout.trim()) as unknown;
+          if (!Array.isArray(parsed)) {
+            return { status: "unavailable" as const, reason: "Unexpected Bitwarden list output" };
+          }
+          items = parsed as BwItemRecord[];
+        } catch {
+          return { status: "unavailable" as const, reason: "Malformed Bitwarden list JSON" };
+        }
+        const matches = items.filter((it) =>
+          (it.login?.uris ?? []).some((u) => uriEntryMatchesTopOrigin(u)),
+        );
+        if (matches.length === 0) {
+          return { status: "unavailable" as const, reason: `No Bitwarden item matches ${topOrigin}` };
+        }
+        if (matches.length > 1) {
+          return {
+            status: "ambiguous" as const,
+            candidateCount: matches.length,
+            reason: `Multiple Bitwarden items (${matches.length}) match ${topOrigin}; specify sourceId`,
+          };
+        }
+        itemId = matches[0]!.id;
+      }
+      const otpRes = await runBw(["get", "totp", assertSafeCliArg("itemId", itemId)], {
+        account: resolveOptions?.account,
+        sessionToken,
+        signal: resolveOptions?.signal,
+      });
+      const code = otpRes.stdout.trim();
+      if (otpRes.exitCode !== 0 || code.length === 0) {
+        return {
+          status: "unavailable" as const,
+          reason: "Bitwarden item does not have a TOTP configured",
+        };
+      }
+      options.ceremonyGate?.registerSecretMarker(code);
+      return { status: "available" as const, code };
     },
   };
 }

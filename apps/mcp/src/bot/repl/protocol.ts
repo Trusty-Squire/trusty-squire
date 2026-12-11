@@ -140,6 +140,7 @@ export const replRpcMethodSchema: z.ZodType<BrokerRpcMethod> = z.enum([
   "vault.otp",
   "vault.pay",
   "vault.capture",
+  "vault.captureFromPage",
   "vault.fetch",
   "vault.grant",
   "vault.revoke",

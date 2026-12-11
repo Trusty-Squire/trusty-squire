@@ -1197,7 +1197,7 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
   private readonly defaultProfileDir: string;
   private readonly profilesRootDir?: string;
   private readonly preAcquiredKeys = new Set<string>();
-  private readonly defaultEphemeralIdleTtlMs?: number;
+  readonly defaultEphemeralIdleTtlMs?: number;
   private readonly createRuntime: (profileDir: string) => BrokerRuntime;
   private readonly acquireProfileLease: (profileDir: string) => ProfileOperationLease;
   private readonly fenceStaleOwner: (profileDir: string) => Promise<StaleProfileFenceResult>;

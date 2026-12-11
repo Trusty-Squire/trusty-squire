@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import type { CeremonyGate } from "../../broker/ceremony-gate.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import type { VaultEntrySummary } from "../../repl/broker-bridge.js";
@@ -61,6 +62,7 @@ interface OpItemListRecord {
   readonly id: string;
   readonly title?: string;
   readonly category?: string;
+  readonly tags?: readonly string[];
   readonly vault?: { readonly id?: string; readonly name?: string };
   readonly urls?: readonly OpItemUrl[];
   readonly additional_information?: string;
@@ -721,6 +723,63 @@ export function createOnePasswordVaultProvider(
       });
     },
 
+    reconcileCapture: async (operationId, opts) => {
+      const account = effectiveAccount(opts?.account);
+      const sessionToken = await ensureUnlocked(account, opts?.signal);
+      const opTag = `trusty-squire-op:${
+        /^[a-zA-Z0-9:_-]{1,64}$/.test(operationId)
+          ? operationId
+          : createHash("sha256").update(operationId).digest("hex").slice(0, 32)
+      }`;
+      const listArgs = ["item", "list", "--tags", assertSafeCliArg("tag", opTag), "--format", "json"];
+      if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+        listArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+      }
+      const listRes = await runOp(listArgs, {
+        account,
+        sessionToken,
+        signal: opts?.signal,
+      });
+      if (listRes.exitCode !== 0) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "1Password reconciliation list failed; reconcile before creating a new credential",
+        );
+      }
+      const rawStdout = listRes.stdout.trim();
+      if (rawStdout.length === 0) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "1Password reconciliation list returned empty output; reconcile before creating a new credential",
+        );
+      }
+      let items: unknown;
+      try {
+        items = JSON.parse(rawStdout);
+      } catch {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "1Password reconciliation list returned malformed JSON; reconcile before creating a new credential",
+        );
+      }
+      if (!Array.isArray(items)) {
+        throw new BrokerRefusal(
+          "outcome_unknown",
+          "1Password reconciliation list returned non-array JSON; reconcile before creating a new credential",
+        );
+      }
+      const found = (items as OpItemListRecord[]).find(
+        (it) => typeof it?.id === "string" && it.id.length > 0,
+      );
+      if (found === undefined) return null;
+      const vaultRef = found.vault?.name ?? found.vault?.id ?? options.defaultVault ?? "Private";
+      return {
+        entryId: `op://${vaultRef}/${found.id}`,
+        stored: true as const,
+        provider: "1password" as const,
+      };
+    },
+
     capture: async (params) => {
       const account = effectiveAccount(params.account);
       if (params.fields === undefined || Object.keys(params.fields).length === 0) {
@@ -736,6 +795,91 @@ export function createOnePasswordVaultProvider(
         }
       }
 
+      const opTag =
+        params.operationId !== undefined
+          ? `trusty-squire-op:${
+              /^[a-zA-Z0-9:_-]{1,64}$/.test(params.operationId)
+                ? params.operationId
+                : createHash("sha256").update(params.operationId).digest("hex").slice(0, 32)
+            }`
+          : undefined;
+
+      if (opTag !== undefined || params.createOnly === true) {
+        const listArgs = ["item", "list", "--format", "json"];
+        if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+          listArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+        }
+        const existingRes = await runOp(listArgs, {
+          account,
+          sessionToken,
+          signal: params.signal,
+        });
+        if (existingRes.exitCode !== 0) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "1Password pre-create verification list failed; reconcile before creating a new credential",
+          );
+        }
+        const rawStdout = existingRes.stdout.trim();
+        if (rawStdout.length === 0) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "1Password pre-create verification list returned empty output; reconcile before creating a new credential",
+          );
+        }
+        let parsedList: unknown;
+        try {
+          parsedList = JSON.parse(rawStdout);
+        } catch {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "1Password pre-create verification list returned malformed JSON; reconcile before creating a new credential",
+          );
+        }
+        if (!Array.isArray(parsedList)) {
+          throw new BrokerRefusal(
+            "outcome_unknown",
+            "1Password pre-create verification list returned non-array JSON; reconcile before creating a new credential",
+          );
+        }
+        const existingItems = parsedList as OpItemListRecord[];
+        if (opTag !== undefined) {
+          const byOp = existingItems.find((it) => (it.tags ?? []).includes(opTag));
+          if (byOp !== undefined) {
+            if (
+              typeof byOp.title === "string" &&
+              byOp.title.trim().length > 0 &&
+              byOp.title.trim().toLowerCase() !== params.name.trim().toLowerCase()
+            ) {
+              throw new BrokerRefusal(
+                "operation_parameter_mismatch",
+                `1Password item tagged with operationId "${params.operationId}" belongs to a different credential intent`,
+              );
+            }
+            const vaultRef =
+              byOp.vault?.name ?? byOp.vault?.id ?? options.defaultVault ?? "Private";
+            return {
+              entryId: `op://${vaultRef}/${byOp.id}`,
+              stored: true,
+              provider: "1password" as const,
+              created: false,
+            };
+          }
+        }
+        if (params.createOnly === true) {
+          const targetName = params.name.trim().toLowerCase();
+          const collision = existingItems.find(
+            (it) => (it.title ?? "").trim().toLowerCase() === targetName,
+          );
+          if (collision !== undefined) {
+            throw new BrokerRefusal(
+              "credential_already_exists",
+              `Create-only capture refused: 1Password item "${params.name}" already exists`,
+            );
+          }
+        }
+      }
+
       const category =
         params.kind === "login"
           ? "LOGIN"
@@ -745,6 +889,7 @@ export function createOnePasswordVaultProvider(
       const template = {
         title: params.name,
         category,
+        ...(opTag !== undefined ? { tags: [opTag] } : {}),
         urls: [{ primary: true, href: params.origin }],
         fields: Object.entries(params.fields).map(([label, value]) => ({
           id: label,
@@ -777,6 +922,9 @@ export function createOnePasswordVaultProvider(
           entryId: `op://${vaultRef}/${created.id}`,
           stored: true,
           provider: "1password" as const,
+          ...(params.createOnly === true || params.operationId !== undefined
+            ? { created: true }
+            : {}),
         };
       } catch {
         throw new BrokerRefusal(
@@ -892,6 +1040,149 @@ export function createOnePasswordVaultProvider(
         };
       }
       return { status: "revealed", value: revealedValue };
+    },
+
+    resolveOtpSecret: async (sourceId, topOrigin, resolveOptions) => {
+      const account = effectiveAccount(resolveOptions?.account);
+      const sessionToken = await ensureUnlocked(account, resolveOptions?.signal);
+      let targetUrl: URL | null = null;
+      try {
+        const u = new URL(topOrigin);
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          targetUrl = u;
+        }
+      } catch {
+        targetUrl = null;
+      }
+      if (targetUrl === null) {
+        return {
+          status: "unavailable" as const,
+          reason: `Invalid OTP target origin: ${topOrigin}`,
+        };
+      }
+      const targetOrigin = targetUrl.origin;
+      const targetHost = targetUrl.hostname.toLowerCase();
+      const targetPort = targetUrl.port;
+      const isLoopback =
+        targetHost === "127.0.0.1" || targetHost === "localhost" || targetHost === "[::1]";
+
+      const urlMatchesTopOrigin = (rawUrl: string | undefined): boolean => {
+        if (!rawUrl) return false;
+        const trimmed = rawUrl.trim();
+        if (trimmed.length === 0) return false;
+        // Explicit URLs must match exact origin (scheme + hostname + port; no subdomain or port widening).
+        if (trimmed.includes("://")) {
+          try {
+            return new URL(trimmed).origin === targetOrigin;
+          } catch {
+            return false;
+          }
+        }
+        // Bare host entries (no scheme) authorize exact hostname on HTTPS (or loopback) with default/matching port.
+        if (targetUrl.protocol !== "https:" && !isLoopback) return false;
+        try {
+          const parsed = new URL(`https://${trimmed}`);
+          const hostMatches = parsed.hostname.toLowerCase() === targetHost;
+          const portMatches = parsed.port.length > 0 ? parsed.port === targetPort : targetPort === "" || isLoopback;
+          return hostMatches && portMatches;
+        } catch {
+          return false;
+        }
+      };
+
+      let itemId: string | null = null;
+      if (sourceId !== undefined && sourceId.trim().length > 0) {
+        const trimmed = sourceId.trim();
+        const opMatch = /^op:\/\/[^/]+\/([^/]+)$/.exec(trimmed);
+        itemId = opMatch !== null ? opMatch[1]! : trimmed;
+        // Enforce allowed-origin verification even for explicit item IDs!
+        const metaArgs = ["item", "get", assertSafeCliArg("itemId", itemId), "--format", "json"];
+        if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+          metaArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+        }
+        const metaRes = await runOp(metaArgs, {
+          account,
+          sessionToken,
+          signal: resolveOptions?.signal,
+        });
+        if (metaRes.exitCode !== 0 || metaRes.stdout.trim().length === 0) {
+          return {
+            status: "unavailable" as const,
+            reason: "Unable to verify 1Password item metadata for OTP origin binding",
+          };
+        }
+        let itemMeta: OpItemListRecord;
+        try {
+          itemMeta = JSON.parse(metaRes.stdout.trim()) as OpItemListRecord;
+        } catch {
+          return { status: "unavailable" as const, reason: "Malformed 1Password item JSON" };
+        }
+        const itemUrls = (itemMeta.urls ?? []).map((u) => u.href);
+        if (!itemUrls.some((u) => urlMatchesTopOrigin(u))) {
+          throw new BrokerRefusal(
+            "origin_mismatch",
+            `1Password item "${itemId}" is not authorized for origin ${topOrigin}`,
+          );
+        }
+      } else {
+        const listArgs = ["item", "list", "--format", "json"];
+        if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+          listArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+        }
+        const listRes = await runOp(listArgs, {
+          account,
+          sessionToken,
+          signal: resolveOptions?.signal,
+        });
+        if (listRes.exitCode !== 0 || listRes.stdout.trim().length === 0) {
+          return {
+            status: "unavailable" as const,
+            reason: "Unable to list 1Password items for OTP resolution",
+          };
+        }
+        let items: OpItemListRecord[];
+        try {
+          const parsed = JSON.parse(listRes.stdout.trim()) as unknown;
+          if (!Array.isArray(parsed)) {
+            return { status: "unavailable" as const, reason: "Unexpected 1Password list output" };
+          }
+          items = parsed as OpItemListRecord[];
+        } catch {
+          return { status: "unavailable" as const, reason: "Malformed 1Password list JSON" };
+        }
+        const matches = items.filter((it) =>
+          (it.urls ?? []).some((u) => urlMatchesTopOrigin(u.href)),
+        );
+        if (matches.length === 0) {
+          return { status: "unavailable" as const, reason: `No 1Password item matches ${topOrigin}` };
+        }
+        if (matches.length > 1) {
+          return {
+            status: "ambiguous" as const,
+            candidateCount: matches.length,
+            reason: `Multiple 1Password items (${matches.length}) match ${topOrigin}; specify sourceId`,
+          };
+        }
+        itemId = matches[0]!.id;
+      }
+      const otpArgs = ["item", "get", assertSafeCliArg("itemId", itemId), "--otp"];
+      if (options.defaultVault !== undefined && options.defaultVault.trim().length > 0) {
+        otpArgs.push("--vault", assertSafeCliArg("vault", options.defaultVault));
+      }
+      const otpRes = await runOp(otpArgs, {
+        account,
+        sessionToken,
+        signal: resolveOptions?.signal,
+      });
+      const code = otpRes.stdout.trim();
+      if (otpRes.exitCode !== 0 || code.length === 0) {
+        return {
+          status: "unavailable" as const,
+          reason: "1Password item does not have an OTP configured",
+        };
+      }
+      options.ceremonyGate?.registerSecretMarker(code);
+      return { status: "available" as const, code };
     },
   };
 }

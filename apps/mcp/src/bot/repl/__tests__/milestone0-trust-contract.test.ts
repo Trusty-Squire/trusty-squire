@@ -344,6 +344,16 @@ class SyntheticTrustDriver implements ReplDriverBackend {
     this.onAfterType?.(target, text);
   }
 
+  async fillOtpGroup(
+    _page: PageHandle,
+    targets: readonly OpaqueDriverTarget[],
+    values: readonly string[],
+  ): Promise<void> {
+    for (let i = 0; i < targets.length; i += 1) {
+      await this.type(targets[i]!, values[i]!, true);
+    }
+  }
+
   async select(): Promise<string> {
     return "selected";
   }

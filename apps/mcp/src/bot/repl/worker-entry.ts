@@ -224,6 +224,8 @@ function createSandboxContext(): vm.Context {
     otp: (params: Record<string, unknown>) => rpcCall("vault.otp", params),
     pay: (params: Record<string, unknown>) => rpcCall("vault.pay", params),
     capture: (params: Record<string, unknown>) => rpcCall("vault.capture", params),
+    captureFromPage: (params: Record<string, unknown>) =>
+      rpcCall("vault.captureFromPage", params),
     fetch: (params: Record<string, unknown>) => rpcCall("vault.fetch", params),
     grant: (params: Record<string, unknown>) => rpcCall("vault.grant", params),
     revoke: (params: Record<string, unknown>) => rpcCall("vault.revoke", params),

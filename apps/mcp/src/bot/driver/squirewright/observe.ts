@@ -19,6 +19,7 @@ import {
   type DOMBounds,
 } from "../../browser-use-serializer.js";
 import type { ObserveMode } from "../types.js";
+import { BrokerRefusal } from "../../broker/refusal.js";
 import type { RawCdpClient } from "./cdp-client.js";
 
 const FULL_OBSERVE_STYLES = [
@@ -85,6 +86,139 @@ const INTERACTIVE_AX_ROLES = new Set([
 ]);
 
 const DEFAULT_MAX_LISTENER_MATCHES = 500;
+export const DEFAULT_AX_MAX_FIELD_BYTES = 256;
+export const DEFAULT_AX_MAX_TOTAL_BYTES = 64 * 1024;
+export const DEFAULT_AX_MAX_ELEMENTS = 200;
+export const MIN_AX_FIELD_BYTES = 16;
+export const MIN_AX_TOTAL_BYTES = 1024;
+const DEFAULT_AX_MAX_HEADINGS = 32;
+const DEFAULT_AX_MAX_NOTICES = 16;
+const DEFAULT_AX_MAX_SELECT_OPTIONS = 8;
+
+const HEADING_TAGS = new Set(["h1", "h2", "h3", "h4", "h5", "h6"]);
+const LIVE_NOTICE_ROLES = new Set(["alert", "status", "log"]);
+const CAPTURABLE_SECRET_TAGS = new Set(["code", "pre", "output"]);
+
+// Closed-set enumerated metadata allowlists for restricted observe mode.
+// Restricted mode NEVER returns arbitrary page-authored strings (no id, name,
+// testId, labels, headings, placeholders, titles, hrefs, values, or text).
+const ENUMERATED_HTML_TAGS = new Set([
+  "a",
+  "button",
+  "input",
+  "select",
+  "textarea",
+  "option",
+  "summary",
+  "code",
+  "pre",
+  "output",
+  "form",
+  "div",
+  "span",
+  "label",
+  "iframe",
+  "body",
+  "html",
+  "main",
+  "section",
+  "article",
+  "nav",
+  "header",
+  "footer",
+  "dialog",
+  "#document",
+]);
+const ENUMERATED_INPUT_TYPES = new Set([
+  "text",
+  "password",
+  "email",
+  "number",
+  "tel",
+  "url",
+  "search",
+  "checkbox",
+  "radio",
+  "submit",
+  "button",
+  "reset",
+  "hidden",
+  "file",
+  "date",
+  "time",
+  "textarea",
+  "select",
+]);
+const ENUMERATED_ARIA_ROLES = new Set([
+  "button",
+  "link",
+  "textbox",
+  "searchbox",
+  "combobox",
+  "listbox",
+  "option",
+  "checkbox",
+  "radio",
+  "switch",
+  "tab",
+  "menuitem",
+  "menuitemcheckbox",
+  "menuitemradio",
+  "slider",
+  "spinbutton",
+  "treeitem",
+  "code",
+  "status",
+  "alert",
+  "region",
+  "dialog",
+  "form",
+  "main",
+  "navigation",
+  "document",
+  "rootwebarea",
+  "generic",
+]);
+const ENUMERATED_AUTOCOMPLETE_TOKENS = new Set([
+  "on",
+  "off",
+  "username",
+  "current-password",
+  "new-password",
+  "one-time-code",
+  "email",
+  "name",
+  "tel",
+  "organization",
+  "street-address",
+  "postal-code",
+  "country",
+  "cc-number",
+  "cc-exp",
+  "cc-csc",
+]);
+
+function allowlistEnumeratedToken(
+  raw: string | null | undefined,
+  allowed: ReadonlySet<string>,
+): string | null {
+  if (raw === null || raw === undefined) return null;
+  const lowered = raw.trim().toLowerCase();
+  return allowed.has(lowered) ? lowered : null;
+}
+
+const SAFE_RESTRICTED_AX_PROPS = new Set([
+  "disabled",
+  "required",
+  "invalid",
+  "checked",
+  "expanded",
+  "selected",
+  "readonly",
+  "focused",
+  "focusable",
+  "level",
+]);
 
 interface RawDomNode {
   nodeId: number;
@@ -150,9 +284,19 @@ export interface SquirewrightObserveInput {
   mainSessionId: string;
   frames: readonly ObserveFrameDescriptor[];
   mode: ObserveMode;
+  /** Strip raw values, live-region notices, DOM text nodes, and disallow `mode: "full"`. */
+  restricted?: boolean;
+  /** Per-field UTF-8 byte cap in AX mode (default 256). */
+  maxFieldBytes?: number;
+  /** Total UTF-8 byte cap in AX mode (default 65536). */
+  maxTotalBytes?: number;
+  /** Maximum interactive elements retained in AX mode (default 200). */
+  maxElements?: number;
   maxListenerMatches?: number;
   timeoutMs?: number;
   signal?: AbortSignal;
+  /** Optional callback to mint a driver-bound opaque target ref per observed element. */
+  mintRef?: (binding: ObservedBackendNodeBinding) => string;
   onBindings?: (bindings: readonly ObservedBackendNodeBinding[]) => void;
 }
 
@@ -219,7 +363,11 @@ function buildSelectorForRawNode(
   return `backend:${raw.backendNodeId}`;
 }
 
-function collectTextContent(raw: RawDomNode, maxChars = 160): string {
+function collectTextContent(
+  raw: RawDomNode,
+  maxChars = 160,
+  opts?: { skipCodeAndInputs?: boolean },
+): string {
   const parts: string[] = [];
   let len = 0;
   const walk = (n: RawDomNode): void => {
@@ -234,11 +382,114 @@ function collectTextContent(raw: RawDomNode, maxChars = 160): string {
     }
     const tag = n.nodeName.toLowerCase();
     if (tag === "script" || tag === "style") return;
+    if (
+      opts?.skipCodeAndInputs === true &&
+      (tag === "code" || tag === "pre" || tag === "input" || tag === "textarea" || tag === "output")
+    ) {
+      return;
+    }
     for (const child of n.children ?? []) walk(child);
     for (const shadow of n.shadowRoots ?? []) walk(shadow);
   };
   walk(raw);
   return parts.join(" ").trim().slice(0, maxChars);
+}
+
+function truncateFieldUtf8(
+  value: string,
+  maxBytes: number,
+): { text: string; truncated: boolean } {
+  const limit = Math.max(1, Math.floor(maxBytes));
+  const buf = Buffer.from(value, "utf8");
+  if (buf.byteLength <= limit) return { text: value, truncated: false };
+  const ellipsis = "...";
+  const ellipsisBytes = Buffer.byteLength(ellipsis, "utf8");
+  if (limit <= ellipsisBytes) {
+    let slice = buf.subarray(0, limit).toString("utf8");
+    while (slice.length > 0 && Buffer.byteLength(slice, "utf8") > limit) {
+      slice = slice.slice(0, -1);
+    }
+    return { text: slice, truncated: true };
+  }
+  let prefix = buf.subarray(0, limit - ellipsisBytes).toString("utf8");
+  while (prefix.length > 0 && Buffer.byteLength(prefix, "utf8") > limit - ellipsisBytes) {
+    prefix = prefix.slice(0, -1);
+  }
+  return { text: prefix + ellipsis, truncated: true };
+}
+
+function axPropValue(axNode: RawAxNode | undefined, name: string): unknown {
+  if (axNode?.properties === undefined) return undefined;
+  return axNode.properties.find((p) => p.name === name)?.value?.value;
+}
+
+function extractSelectOptions(
+  raw: RawDomNode,
+  maxOptions: number,
+  boundString: (val: string) => string,
+  onTruncated: () => void,
+): { options: Array<{ value: string; text: string }>; selectedText: string | null } {
+  const options: Array<{ value: string; text: string }> = [];
+  let selectedText: string | null = null;
+  let totalSeen = 0;
+
+  const walkOptions = (node: RawDomNode): void => {
+    for (const child of node.children ?? []) {
+      if (child.nodeType !== 1) continue;
+      const cTag = child.nodeName.toLowerCase();
+      if (cTag === "optgroup") {
+        walkOptions(child);
+        continue;
+      }
+      if (cTag !== "option") continue;
+      totalSeen += 1;
+      const optAttrs = parseAttributes(child.attributes);
+      // Read light-DOM text children only (Chrome's pierced DOM duplicates option text inside a UA shadowRoot).
+      const lightText = (child.children ?? [])
+        .filter((c) => c.nodeType === 3)
+        .map((c) => c.nodeValue.replace(/\s+/g, " ").trim())
+        .filter(Boolean)
+        .join(" ")
+        .trim();
+      const rawText = lightText.length > 0 ? lightText : collectTextContent(child, 256);
+      const boundedText = boundString(rawText);
+      const rawVal = optAttrs.value !== undefined ? optAttrs.value : rawText;
+      const boundedVal = boundString(rawVal);
+      if (optAttrs.selected !== undefined && selectedText === null) {
+        selectedText = boundedText;
+      }
+      if (options.length < maxOptions) {
+        options.push({ value: boundedVal, text: boundedText });
+      }
+    }
+  };
+  walkOptions(raw);
+  if (totalSeen > maxOptions) {
+    onTruncated();
+  }
+  if (selectedText === null && options.length > 0) {
+    selectedText = options[0]!.text;
+  }
+  return { options, selectedText };
+}
+
+function isCapturableSecretDisplayNode(
+  raw: RawDomNode,
+  attrs: Record<string, string>,
+): boolean {
+  if (raw.nodeType !== 1) return false;
+  const tag = raw.nodeName.toLowerCase();
+  const role = attrs.role?.toLowerCase();
+  if (CAPTURABLE_SECRET_TAGS.has(tag) || role === "code") {
+    return (
+      attrs.id !== undefined ||
+      attrs["data-testid"] !== undefined ||
+      attrs["data-test"] !== undefined ||
+      attrs["aria-label"] !== undefined ||
+      role === "code"
+    );
+  }
+  return false;
 }
 
 function isAxNodeExposed(axNode: RawAxNode | undefined): boolean {
@@ -313,6 +564,42 @@ export async function observeSquirewrightPage(
   input: SquirewrightObserveInput,
 ): Promise<BrowserUseCapture> {
   const { client, mainSessionId, frames, mode } = input;
+  const restricted = input.restricted === true;
+  if (restricted && mode === "full") {
+    throw new Error(
+      'restricted_observe_blocks_full: mode "full" is disallowed when restricted observe is active',
+    );
+  }
+  if (
+    input.maxFieldBytes !== undefined &&
+    (!Number.isInteger(input.maxFieldBytes) || input.maxFieldBytes < MIN_AX_FIELD_BYTES)
+  ) {
+    throw new BrokerRefusal(
+      "invalid_arguments",
+      `maxFieldBytes must be an integer >= ${MIN_AX_FIELD_BYTES} (received ${String(input.maxFieldBytes)})`,
+    );
+  }
+  if (
+    input.maxTotalBytes !== undefined &&
+    (!Number.isInteger(input.maxTotalBytes) || input.maxTotalBytes < MIN_AX_TOTAL_BYTES)
+  ) {
+    throw new BrokerRefusal(
+      "invalid_arguments",
+      `maxTotalBytes must be an integer >= ${MIN_AX_TOTAL_BYTES} (received ${String(input.maxTotalBytes)})`,
+    );
+  }
+  if (
+    input.maxElements !== undefined &&
+    (!Number.isInteger(input.maxElements) || input.maxElements < 1)
+  ) {
+    throw new BrokerRefusal(
+      "invalid_arguments",
+      `maxElements must be an integer >= 1 (received ${String(input.maxElements)})`,
+    );
+  }
+  const maxFieldBytes = input.maxFieldBytes ?? DEFAULT_AX_MAX_FIELD_BYTES;
+  const maxTotalBytes = input.maxTotalBytes ?? DEFAULT_AX_MAX_TOTAL_BYTES;
+  const maxElements = input.maxElements ?? DEFAULT_AX_MAX_ELEMENTS;
   const maxListenerMatches = input.maxListenerMatches ?? DEFAULT_MAX_LISTENER_MATCHES;
   const baseSendOpts = {
     ...(input.timeoutMs !== undefined ? { timeoutMs: input.timeoutMs } : {}),
@@ -345,6 +632,9 @@ export async function observeSquirewrightPage(
   const elements: InteractiveElement[] = [];
   const nodeElements = new Map<string, InteractiveElement>();
   const bindings: ObservedBackendNodeBinding[] = [];
+  const headings: Array<{ level: number; text: string; framePath?: string }> = [];
+  const notices: Array<{ role: string; text: string; live?: string; framePath?: string }> = [];
+  const seenNotices = new Set<string>();
   const omissions: BrowserUseCapture["omissions"] = [];
   const listenerScan: BrowserUseListenerScanStatus = {
     complete: true,
@@ -358,6 +648,22 @@ export async function observeSquirewrightPage(
   let moreAbove = false;
   let moreBelow = false;
   let nextIndex = 0;
+  let truncated = false;
+  let axAccumulatedBytes = 0;
+
+  const boundField = (value: string | null): string | null => {
+    if (value === null) return null;
+    if (mode !== "ax") return value;
+    const res = truncateFieldUtf8(value, maxFieldBytes);
+    if (res.truncated) truncated = true;
+    return res.text;
+  };
+  const boundRequiredString = (value: string): string => {
+    if (mode !== "ax") return value;
+    const res = truncateFieldUtf8(value, maxFieldBytes);
+    if (res.truncated) truncated = true;
+    return res.text;
+  };
 
   const capturedSessionRoots = new Map<string, BrowserUseNode>();
 
@@ -495,7 +801,10 @@ export async function observeSquirewrightPage(
       const collectAxCandidates = (raw: RawDomNode, currentFrame: ObserveFrameDescriptor): void => {
         const attrs = parseAttributes(raw.attributes);
         const axNode = axByBackendId.get(raw.backendNodeId);
-        if (isNodeInteractiveAx(raw, attrs, axNode)) {
+        if (
+          isNodeInteractiveAx(raw, attrs, axNode) ||
+          (restricted && isCapturableSecretDisplayNode(raw, attrs))
+        ) {
           exposedCandidates.push({
             backendNodeId: raw.backendNodeId,
             cdpFrameId: currentFrame.cdpFrameId,
@@ -706,7 +1015,32 @@ export async function observeSquirewrightPage(
       }
     }
 
+    // Pre-index <label for="..."> text and aria-errormessage target IDs so AX
+    // enrichment and restricted observe can resolve labels & validation notices
+    // without touching secret input values.
+    const labelByForId = new Map<string, string>();
+    const errorMessageTargetIds = new Set<string>();
+    const preIndexLabels = (n: RawDomNode): void => {
+      if (n.nodeType === 1) {
+        const t = n.nodeName.toLowerCase();
+        const a = parseAttributes(n.attributes);
+        if (t === "label" && a.for !== undefined && a.for.length > 0) {
+          const labelTxt = collectTextContent(n, 256, { skipCodeAndInputs: true });
+          if (labelTxt.length > 0) labelByForId.set(a.for, labelTxt);
+        }
+        if (a["aria-errormessage"] !== undefined) {
+          for (const errId of a["aria-errormessage"].split(/\s+/).filter(Boolean)) {
+            errorMessageTargetIds.add(errId);
+          }
+        }
+      }
+      for (const c of n.children ?? []) preIndexLabels(c);
+      for (const s of n.shadowRoots ?? []) preIndexLabels(s);
+    };
+    preIndexLabels(domRes.root);
+
     // 3. Build BrowserUseNode tree and InteractiveElement inventory.
+    let axRootNodeBudget = mode === "ax" ? Math.max(64, maxElements * 4) : Number.POSITIVE_INFINITY;
     const buildNode = (
       raw: RawDomNode,
       currentFrame: ObserveFrameDescriptor,
@@ -721,7 +1055,7 @@ export async function observeSquirewrightPage(
         raw.nodeType === 11 && raw.shadowRootType?.toLowerCase() === "closed";
       const childClosedShadow = inClosedShadow || isClosedShadowRoot;
 
-      if ((tag === "input" || tag === "textarea") && layout !== undefined) {
+      if (!restricted && (tag === "input" || tag === "textarea") && layout !== undefined) {
         if (layout.inputValue !== undefined) attrs.value = layout.inputValue;
         if (layout.checked === true) attrs.checked = "true";
       }
@@ -772,12 +1106,120 @@ export async function observeSquirewrightPage(
       const axRole = axNode?.role?.value !== undefined ? String(axNode.role.value) : null;
       const axName = axNode?.name?.value !== undefined ? String(axNode.name.value) : "";
 
+      // Collect bounded headings & live-region/validation notices in AX mode.
+      // In restricted mode, NEVER emit page-authored heading or notice text (unknown
+      // secrets can appear in headings or notices and cannot be pattern-redacted reliably).
+      if (mode === "ax" && !restricted && raw.nodeType === 1 && rendered) {
+        const lowerRole = (attrs.role ?? axRole ?? "").toLowerCase();
+        const isHeading = HEADING_TAGS.has(tag) || lowerRole === "heading";
+        if (isHeading) {
+          const rawHeadingText = collectTextContent(raw, maxFieldBytes * 2) || axName || null;
+          if (rawHeadingText !== null && rawHeadingText.length > 0) {
+            if (headings.length >= DEFAULT_AX_MAX_HEADINGS) {
+              truncated = true;
+            } else {
+              const boundedText = boundRequiredString(rawHeadingText);
+              const levelFromTag = HEADING_TAGS.has(tag) ? Number.parseInt(tag.slice(1), 10) : NaN;
+              const levelFromAttr = Number.parseInt(
+                attrs["aria-level"] ?? String(axPropValue(axNode, "level") ?? ""),
+                10,
+              );
+              const level = Number.isInteger(levelFromTag)
+                ? levelFromTag
+                : Number.isInteger(levelFromAttr) && levelFromAttr >= 1 && levelFromAttr <= 6
+                  ? levelFromAttr
+                  : 2;
+              const entry = {
+                level,
+                text: boundedText,
+                ...(currentFrame.isMainFrame
+                  ? {}
+                  : { framePath: boundRequiredString(currentFrame.framePath) }),
+              };
+              const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+              if (axAccumulatedBytes + entryBytes <= maxTotalBytes) {
+                axAccumulatedBytes += entryBytes;
+                headings.push(entry);
+              } else {
+                truncated = true;
+              }
+            }
+          }
+        }
+
+        const ariaLive = attrs["aria-live"]?.toLowerCase();
+        const isLiveNotice =
+          LIVE_NOTICE_ROLES.has(lowerRole) ||
+          ariaLive === "polite" ||
+          ariaLive === "assertive" ||
+          (attrs.id !== undefined && errorMessageTargetIds.has(attrs.id));
+        if (isLiveNotice) {
+          const noticeRaw = collectTextContent(raw, maxFieldBytes * 2) || axName;
+          if (noticeRaw.length > 0) {
+            const boundedNotice = boundRequiredString(noticeRaw);
+            const dedupeKey = `${lowerRole}:${boundedNotice}`;
+            if (!seenNotices.has(dedupeKey)) {
+              if (notices.length >= DEFAULT_AX_MAX_NOTICES) {
+                truncated = true;
+              } else {
+                const entry = {
+                  role: boundRequiredString(lowerRole || "status"),
+                  text: boundedNotice,
+                  ...(ariaLive !== undefined && ariaLive !== "off" ? { live: ariaLive } : {}),
+                  ...(currentFrame.isMainFrame
+                    ? {}
+                    : { framePath: boundRequiredString(currentFrame.framePath) }),
+                };
+                const entryBytes = Buffer.byteLength(JSON.stringify(entry), "utf8");
+                if (axAccumulatedBytes + entryBytes <= maxTotalBytes) {
+                  axAccumulatedBytes += entryBytes;
+                  seenNotices.add(dedupeKey);
+                  notices.push(entry);
+                } else {
+                  truncated = true;
+                }
+              }
+            }
+          }
+        }
+      }
+
+      // In restricted mode, return ZERO page-authored attributes or string AX properties.
+      const nodeAttributes: Record<string, string> = restricted
+        ? {}
+        : mode === "ax"
+          ? Object.fromEntries(
+              Object.entries(attrs).map(([k, v]) => [k, boundRequiredString(v)]),
+            )
+          : attrs;
+
+      const nodeValue = restricted
+        ? ""
+        : mode === "ax" && raw.nodeType === 3 && raw.nodeValue.length > maxFieldBytes
+          ? boundRequiredString(raw.nodeValue)
+          : raw.nodeValue;
+
+      const nodeAxProperties = (axNode?.properties ?? [])
+        .filter(
+          (p) =>
+            !restricted ||
+            (SAFE_RESTRICTED_AX_PROPS.has(p.name) &&
+              (typeof p.value?.value === "boolean" || typeof p.value?.value === "number")),
+        )
+        .map((p) => ({
+          name: p.name,
+          value:
+            mode === "ax" && typeof p.value?.value === "string"
+              ? boundRequiredString(p.value.value)
+              : (p.value?.value ?? null),
+        }));
+
       const node: BrowserUseNode = {
         id,
         nodeType: raw.nodeType,
         nodeName: raw.nodeName,
-        value: raw.nodeValue,
-        attributes: attrs,
+        value: nodeValue,
+        attributes: nodeAttributes,
         visible: rendered && inViewport,
         rendered,
         snapshot: bounds !== null,
@@ -791,10 +1233,7 @@ export async function observeSquirewrightPage(
         clickListener: hasClickListener,
         axRole,
         axIgnored: axNode?.ignored ?? !exposedAx,
-        axProperties: (axNode?.properties ?? []).map((p) => ({
-          name: p.name,
-          value: p.value?.value ?? null,
-        })),
+        axProperties: nodeAxProperties,
         axChildIds: axNode?.childIds ?? null,
         shadowType: raw.shadowRootType ?? null,
         hiddenElements: [],
@@ -803,58 +1242,86 @@ export async function observeSquirewrightPage(
         contentDocument: null,
       };
 
+      const isSecretDisplay = restricted && isCapturableSecretDisplayNode(raw, attrs) && rendered;
       const interactive =
         mode === "ax"
-          ? isNodeInteractiveAx(raw, attrs, axNode) && rendered
+          ? (isNodeInteractiveAx(raw, attrs, axNode) && rendered) || isSecretDisplay
           : isNodeInteractiveFull(raw, attrs, axNode, hasClickListener);
 
       if (interactive) {
         const selector = buildSelectorForRawNode(raw, attrs, childClosedShadow);
-        const visibleText = collectTextContent(raw) || axName || null;
-        const element: InteractiveElement = {
-          observationIdentity: id,
-          index: nextIndex++,
-          tag,
-          type: attrs.type ?? null,
-          id: attrs.id ?? null,
-          name: attrs.name ?? null,
-          placeholder: attrs.placeholder ?? null,
-          ariaLabel: attrs["aria-label"] ?? (axName.length > 0 ? axName : null),
-          role: attrs.role ?? axRole,
-          labelText: axName.length > 0 ? axName : null,
-          visibleText,
-          selector,
-          visible: rendered,
-          inViewport,
-          inConsentWidget: false,
-          href: attrs.href ?? null,
-          title: attrs.title ?? null,
-          testId:
-            attrs["data-testid"] ??
-            attrs["data-test"] ??
-            attrs["data-cy"] ??
-            attrs["data-qa"] ??
-            null,
-          autocomplete: attrs.autocomplete ?? null,
-          value:
-            layout?.inputValue ??
-            (axNode?.value?.value !== undefined ? String(axNode.value.value) : null) ??
-            attrs.value ??
-            null,
-          checked: layout?.checked ?? (attrs.checked !== undefined ? true : null),
-          disabled:
-            attrs.disabled !== undefined || attrs["aria-disabled"] === "true" ? true : null,
-          ...(currentFrame.isMainFrame
-            ? {}
-            : {
-                frameOrigin: currentFrame.frameOrigin,
-                frameUrl: currentFrame.frameUrl,
-                framePath: currentFrame.framePath,
-              }),
-        };
-        elements.push(element);
-        nodeElements.set(id, element);
-        bindings.push({
+        const explicitLabelForInput =
+          attrs.id !== undefined ? (labelByForId.get(attrs.id) ?? null) : null;
+
+        // In restricted mode, strip ALL page-authored free text (visibleText, ariaLabel,
+        // labelText, placeholder, title, href, value, selectOptions) and retain ONLY
+        // allowlisted structural metadata so unknown secret formats can never leak.
+        const rawVisibleText = restricted
+          ? null
+          : collectTextContent(raw, mode === "ax" ? maxFieldBytes * 2 : 160) || axName || null;
+        const rawAriaLabel = restricted
+          ? null
+          : (attrs["aria-label"] ?? (axName.length > 0 ? axName : null));
+        const rawLabelText = restricted
+          ? null
+          : axName.length > 0
+            ? axName
+            : explicitLabelForInput;
+
+        const inputType =
+          tag === "input"
+            ? (attrs.type ?? "text").toLowerCase()
+            : tag === "textarea"
+              ? "textarea"
+              : tag === "select"
+                ? "select"
+                : (attrs.type ?? null);
+
+        const requiredFlag =
+          attrs.required !== undefined ||
+          attrs["aria-required"] === "true" ||
+          axPropValue(axNode, "required") === true
+            ? true
+            : null;
+
+        const axInvalidProp = axPropValue(axNode, "invalid");
+        const invalidFlag =
+          attrs["aria-invalid"] === "true" ||
+          axInvalidProp === true ||
+          (typeof axInvalidProp === "string" && axInvalidProp !== "false")
+            ? true
+            : null;
+
+        const disabledFlag =
+          attrs.disabled !== undefined ||
+          attrs["aria-disabled"] === "true" ||
+          axPropValue(axNode, "disabled") === true
+            ? true
+            : null;
+
+        let selectOptions: Array<{ value: string; text: string }> | null = null;
+        let selectedOptionText: string | null = null;
+        if (tag === "select" && !restricted) {
+          const extracted = extractSelectOptions(
+            raw,
+            DEFAULT_AX_MAX_SELECT_OPTIONS,
+            boundRequiredString,
+            () => {
+              truncated = true;
+            },
+          );
+          selectOptions = extracted.options;
+          selectedOptionText = extracted.selectedText;
+        }
+
+        const rawValue = restricted
+          ? null
+          : (layout?.inputValue ??
+              (axNode?.value?.value !== undefined ? String(axNode.value.value) : null) ??
+              attrs.value ??
+              null);
+
+        const binding: ObservedBackendNodeBinding = {
           observationIdentity: id,
           backendNodeId: raw.backendNodeId,
           cdpSessionId: currentFrame.cdpSessionId,
@@ -865,24 +1332,122 @@ export async function observeSquirewrightPage(
           frameUrl: currentFrame.frameUrl,
           inClosedShadow: childClosedShadow,
           selector,
-        });
+        };
+        const mintedRef = input.mintRef?.(binding);
+
+        const safeRestrictedTag = allowlistEnumeratedToken(tag, ENUMERATED_HTML_TAGS) ?? "element";
+
+        const element: InteractiveElement = {
+          observationIdentity: boundRequiredString(id),
+          ...(mintedRef !== undefined ? { ref: mintedRef } : {}),
+          index: nextIndex,
+          tag: boundRequiredString(restricted ? safeRestrictedTag : tag),
+          type: boundField(
+            restricted
+              ? allowlistEnumeratedToken(attrs.type ?? null, ENUMERATED_INPUT_TYPES)
+              : (attrs.type ?? null),
+          ),
+          inputType: boundField(
+            restricted
+              ? allowlistEnumeratedToken(inputType, ENUMERATED_INPUT_TYPES)
+              : inputType,
+          ),
+          // Restricted mode NEVER returns page-authored ids, names, testIds, labels,
+          // placeholders, titles, hrefs, or text — only broker-generated refs and
+          // closed-set enumerated HTML/ARIA metadata.
+          id: restricted ? null : boundField(attrs.id ?? null),
+          name: restricted ? null : boundField(attrs.name ?? null),
+          placeholder: restricted ? null : boundField(attrs.placeholder ?? null),
+          ariaLabel: boundField(rawAriaLabel),
+          role: boundField(
+            restricted
+              ? allowlistEnumeratedToken(attrs.role ?? axRole, ENUMERATED_ARIA_ROLES)
+              : (attrs.role ?? axRole),
+          ),
+          labelText: boundField(rawLabelText),
+          visibleText: boundField(rawVisibleText),
+          selector: boundRequiredString(restricted ? safeRestrictedTag : selector),
+          visible: rendered,
+          inViewport,
+          inConsentWidget: false,
+          href: restricted ? null : boundField(attrs.href ?? null),
+          title: restricted ? null : boundField(attrs.title ?? null),
+          testId: restricted
+            ? null
+            : boundField(
+                attrs["data-testid"] ??
+                  attrs["data-test"] ??
+                  attrs["data-cy"] ??
+                  attrs["data-qa"] ??
+                  null,
+              ),
+          autocomplete: boundField(
+            restricted
+              ? allowlistEnumeratedToken(attrs.autocomplete ?? null, ENUMERATED_AUTOCOMPLETE_TOKENS)
+              : (attrs.autocomplete ?? null),
+          ),
+          value: boundField(rawValue),
+          checked: layout?.checked ?? (attrs.checked !== undefined ? true : null),
+          disabled: disabledFlag,
+          ...(requiredFlag !== null ? { required: requiredFlag } : {}),
+          ...(invalidFlag !== null ? { invalid: invalidFlag } : {}),
+          ...(selectOptions !== null ? { selectOptions, selectedOptionText } : {}),
+          ...(currentFrame.isMainFrame
+            ? {}
+            : {
+                frameOrigin: boundRequiredString(currentFrame.frameOrigin),
+                frameUrl: boundRequiredString(
+                  restricted ? currentFrame.frameOrigin : currentFrame.frameUrl,
+                ),
+                framePath: boundRequiredString(currentFrame.framePath),
+              }),
+        };
+
+        if (mode === "ax") {
+          const elemBytes = Buffer.byteLength(JSON.stringify(element), "utf8");
+          if (elements.length >= maxElements || axAccumulatedBytes + elemBytes > maxTotalBytes) {
+            truncated = true;
+          } else {
+            axAccumulatedBytes += elemBytes;
+            nextIndex += 1;
+            elements.push(element);
+            nodeElements.set(id, element);
+            bindings.push(binding);
+          }
+        } else {
+          nextIndex += 1;
+          elements.push(element);
+          nodeElements.set(id, element);
+          bindings.push(binding);
+        }
       }
 
       for (const child of raw.children ?? []) {
-        if (mode === "ax" && child.nodeType === 1) {
-          const childTag = child.nodeName.toLowerCase();
-          if (
-            childTag === "script" ||
-            childTag === "style" ||
-            childTag === "meta" ||
-            childTag === "link"
-          ) {
-            continue;
+        if (mode === "ax") {
+          if (axRootNodeBudget <= 0) {
+            truncated = true;
+            break;
           }
+          if (child.nodeType === 1) {
+            const childTag = child.nodeName.toLowerCase();
+            if (
+              childTag === "script" ||
+              childTag === "style" ||
+              childTag === "meta" ||
+              childTag === "link"
+            ) {
+              continue;
+            }
+          }
+          axRootNodeBudget -= 1;
         }
         node.children.push(buildNode(child, currentFrame, childClosedShadow));
       }
       for (const shadow of raw.shadowRoots ?? []) {
+        if (mode === "ax" && axRootNodeBudget <= 0) {
+          truncated = true;
+          break;
+        }
         node.children.push(buildNode(shadow, currentFrame, childClosedShadow));
       }
       if (raw.contentDocument !== undefined) {
@@ -915,27 +1480,112 @@ export async function observeSquirewrightPage(
       }
     } catch {
       const target = sessionFrames[0];
+      const safeFramePath =
+        target?.framePath !== undefined && /^(?:main|\d+(?:\/\d+)*)$/.test(target.framePath)
+          ? target.framePath
+          : null;
       omissions.push({
         kind: "frame_attach_failed",
-        framePath: target?.framePath ?? null,
-        url: target?.frameUrl ?? "",
+        framePath: safeFramePath,
+        url: restricted ? (target?.frameOrigin ?? "") : (target?.frameUrl ?? ""),
       });
     }
   }
 
   const mainSessionFrames = sessions.get(mainSessionId) ?? [mainFrame];
-  const root = await captureSession(mainSessionId, mainSessionFrames, "m:");
+  const rawRoot = await captureSession(mainSessionId, mainSessionFrames, "m:");
+  // In restricted mode, NEVER compute or return `dynamics` because it embeds
+  // raw tag names from frame and shadow trees (including custom element tags).
+  let dynamics = restricted ? "" : browserUseDynamicsSignature(rawRoot);
 
-  input.onBindings?.(bindings);
+  // In `mode: "ax"` or `restricted` mode, replace the full DOM mirror with a
+  // compact structural root stub containing ZERO page-authored node names or
+  // attributes so the complete serialized capture respects `maxTotalBytes` and
+  // cannot leak unknown-format markers.
+  const finalRoot: BrowserUseNode =
+    mode === "ax" || restricted
+      ? {
+          id: restricted ? "0" : rawRoot.id,
+          nodeType: restricted ? 9 : rawRoot.nodeType,
+          nodeName: restricted ? "#document" : rawRoot.nodeName,
+          value: "",
+          attributes: {},
+          visible: restricted ? true : rawRoot.visible,
+          ...(restricted ? {} : rawRoot.rendered !== undefined ? { rendered: rawRoot.rendered } : {}),
+          snapshot: false,
+          bounds: null,
+          cursor: null,
+          paintOrder: null,
+          computedStyles: null,
+          scrollable: restricted ? false : rawRoot.scrollable,
+          showScroll: false,
+          scrollText: "",
+          clickListener: false,
+          axRole: restricted ? "RootWebArea" : rawRoot.axRole,
+          ...(restricted ? {} : rawRoot.axIgnored !== undefined ? { axIgnored: rawRoot.axIgnored } : {}),
+          axProperties: [],
+          axChildIds: null,
+          shadowType: null,
+          hiddenElements: [],
+          hiddenContent: false,
+          children: [],
+          contentDocument: null,
+        }
+      : rawRoot;
 
-  return {
-    root,
+  const finalHeadings = restricted ? [] : headings;
+  const finalNotices = restricted ? [] : notices;
+
+  const buildCaptureResult = (): BrowserUseCapture => ({
+    root: finalRoot,
     elements,
     nodeElements,
     moreAbove,
     moreBelow,
-    dynamics: browserUseDynamicsSignature(root),
+    dynamics,
     omissions,
     ...(mode === "full" ? { listenerScan } : {}),
-  };
+    ...(mode === "ax" ? { headings: finalHeadings, notices: finalNotices, truncated } : {}),
+    ...(restricted ? { restricted: true } : {}),
+  });
+
+  if (mode === "ax") {
+    const serializedBytes = (): number => Buffer.byteLength(JSON.stringify(buildCaptureResult()), "utf8");
+    while (serializedBytes() > maxTotalBytes) {
+      truncated = true;
+      if (finalNotices.length > 0) {
+        finalNotices.pop();
+        continue;
+      }
+      if (finalHeadings.length > 0) {
+        finalHeadings.pop();
+        continue;
+      }
+      if (elements.length > 0) {
+        const dropped = elements.pop()!;
+        nodeElements.delete(dropped.observationIdentity ?? String(dropped.index));
+        bindings.pop();
+        continue;
+      }
+      if (omissions.length > 0) {
+        omissions.pop();
+        continue;
+      }
+      if (dynamics.length > 0) {
+        dynamics = "";
+        continue;
+      }
+      break;
+    }
+    const finalBytes = serializedBytes();
+    if (finalBytes > maxTotalBytes) {
+      throw new BrokerRefusal(
+        "observe_budget_exceeded",
+        `Serialized AX observation (${finalBytes} bytes) exceeds requested maxTotalBytes (${maxTotalBytes})`,
+      );
+    }
+  }
+
+  input.onBindings?.(bindings);
+  return buildCaptureResult();
 }

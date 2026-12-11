@@ -41,6 +41,7 @@ interface ActiveShareState {
   control: "agent" | "human";
   timer: ReturnType<typeof setTimeout>;
   fallbackTimer: ReturnType<typeof setInterval>;
+  tunnelWatchdog?: ReturnType<typeof setInterval>;
   offScreencast: () => void;
   offDialogs: () => void;
   offClose: () => void;
@@ -85,6 +86,9 @@ export function createSquirewrightLiveShareProvider(
     active = null;
     clearTimeout(current.timer);
     clearInterval(current.fallbackTimer);
+    if (current.tunnelWatchdog !== undefined) {
+      clearInterval(current.tunnelWatchdog);
+    }
     current.offScreencast();
     current.offDialogs();
     current.offClose();
@@ -529,6 +533,16 @@ export function createSquirewrightLiveShareProvider(
       }, SHARE_LIFETIME_MS);
       timer.unref();
 
+      const tunnelWatchdog =
+        tunnel.alive !== undefined
+          ? setInterval(() => {
+              if (!life.stopped && tunnel.alive?.() === false) {
+                void stopActive();
+              }
+            }, 50)
+          : undefined;
+      tunnelWatchdog?.unref();
+
       active = {
         server,
         wss,
@@ -539,6 +553,7 @@ export function createSquirewrightLiveShareProvider(
         control,
         timer,
         fallbackTimer,
+        ...(tunnelWatchdog !== undefined ? { tunnelWatchdog } : {}),
         offScreencast,
         offDialogs,
         offClose,

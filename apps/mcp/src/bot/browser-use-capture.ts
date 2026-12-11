@@ -185,6 +185,14 @@ export interface BrowserUseCapture {
   }>;
   /** Structured listener discovery status so truncated/failed scans differ from empty results. */
   listenerScan?: BrowserUseListenerScanStatus;
+  /** Bounded structural headings (h1-h6 / role="heading") extracted in AX observation. */
+  headings?: Array<{ level: number; text: string; framePath?: string }>;
+  /** Bounded live-region and validation notices. Always empty when `restricted: true`. */
+  notices?: Array<{ role: string; text: string; live?: string; framePath?: string }>;
+  /** True when per-field or total byte limits truncated observation output. */
+  truncated?: boolean;
+  /** True when observation ran in restricted pre-reveal mode (values, live notices, raw text stripped). */
+  restricted?: boolean;
 }
 const rect = (v: number[] | undefined): DOMBounds | null =>
   v && v.length >= 4 ? { x: v[0]!, y: v[1]!, width: v[2]!, height: v[3]! } : null;

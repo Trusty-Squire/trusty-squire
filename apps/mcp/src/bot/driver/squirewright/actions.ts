@@ -9,6 +9,7 @@
 // -> `DOM.getBoxModel` -> mandatory positive `DOM.getNodeForLocation` hit-test
 // -> active-element-bound human-cadence `Input.dispatch*`.
 
+import { BrokerRefusal } from "../../broker/refusal.js";
 import type { ClickMethod, FrameTarget, OpaqueDriverTarget, OpaqueTargetRef } from "../types.js";
 import type { RawCdpClient } from "./cdp-client.js";
 import {
@@ -337,6 +338,25 @@ export async function resolveDriverTarget(
           ? (ctx.getFrameByCdpId(record.cdpFrameId) ?? ctx.getMainFrame())
           : ctx.getMainFrame();
     if (record.backendNodeId !== undefined && record.cdpSessionId === frame.cdpSessionId) {
+      // Verify live DOM node identity before dispatch: if an SPA replaced or
+      // detached the element in-place without top-level navigation, reject
+      // immediately with `target_stale` instead of acting on a stale or wrong node.
+      const isConnected = await verifyBackendNodeConnected(
+        ctx.client,
+        frame.cdpSessionId,
+        frame.cdpFrameId,
+        record.backendNodeId,
+        {
+          timeoutMs: ctx.timeoutMs,
+          ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+        },
+      );
+      if (!isConnected) {
+        throw new BrokerRefusal(
+          "target_stale",
+          "Target ref is stale: DOM element was detached or replaced in-place",
+        );
+      }
       return {
         backendNodeId: record.backendNodeId,
         cdpSessionId: frame.cdpSessionId,
@@ -758,6 +778,282 @@ export async function callFunctionOnBackendNodeIsolated<T = unknown>(
 }
 
 /**
+ * Verify in an ephemeral isolated world that `backendNodeId` still resolves to a
+ * live, connected DOM node belonging to the frame's current `document`.
+ * Returns `false` if the element was detached or replaced in-place by an SPA.
+ */
+export async function verifyBackendNodeConnected(
+  client: RawCdpClient,
+  sessionId: string,
+  cdpFrameId: string,
+  backendNodeId: number,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<boolean> {
+  try {
+    const connected = await callFunctionOnBackendNodeIsolated<boolean>(
+      client,
+      sessionId,
+      cdpFrameId,
+      backendNodeId,
+      `function() {
+        return Boolean(this && this.isConnected === true && this.ownerDocument === document);
+      }`,
+      [],
+      {
+        timeoutMs: options.timeoutMs ?? 3_000,
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
+        worldName: "squirewright-node-check",
+      },
+    );
+    return connected === true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Read a credential value from a single resolved DOM node inside an ephemeral
+ * isolated world (zero `Runtime.enable`, never reads unrelated page text).
+ */
+export async function performReadCaptureElement(
+  ctx: ActionContext,
+  target: OpaqueDriverTarget,
+): Promise<{ value: string; tag: string }> {
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const resolved = await resolveDriverTarget(ctx, target);
+  ctx.revalidate(pinnedFrame);
+  const read = await callFunctionOnBackendNodeIsolated<{
+    connected: boolean;
+    value: string;
+    tag: string;
+  }>(
+    ctx.client,
+    resolved.cdpSessionId,
+    resolved.cdpFrameId,
+    resolved.backendNodeId,
+    `function() {
+      if (!this || this.isConnected !== true || this.ownerDocument !== document) {
+        return { connected: false, value: "", tag: "" };
+      }
+      const tag = (this.localName || this.nodeName || "").toLowerCase();
+      let raw = "";
+      if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
+        raw = typeof this.value === "string" ? this.value : "";
+      } else if (this instanceof HTMLElement) {
+        raw = typeof this.innerText === "string" && this.innerText.length > 0
+          ? this.innerText
+          : (this.textContent || "");
+      } else {
+        raw = this.textContent || "";
+      }
+      const trimmed = raw.trim();
+      return {
+        connected: true,
+        value: trimmed.length <= 8192 ? trimmed : "",
+        tag,
+      };
+    }`,
+    [],
+    {
+      timeoutMs: ctx.timeoutMs,
+      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+      worldName: "squirewright-capture-read",
+    },
+  );
+  if (!read?.connected) {
+    throw new BrokerRefusal(
+      "target_stale",
+      "Capture target element was detached or replaced before reading",
+    );
+  }
+  ctx.revalidate(pinnedFrame);
+  return { value: read.value, tag: read.tag };
+}
+
+/**
+ * Read the exact untrimmed current value of a pinned input/textarea/editable
+ * target strictly inside an isolated world (used by split-OTP rollback to
+ * restore pre-existing field values instead of blanking them).
+ */
+export async function performReadInputValue(
+  ctx: ActionContext,
+  target: OpaqueDriverTarget,
+): Promise<string> {
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const resolved = await resolveDriverTarget(ctx, target);
+  ctx.revalidate(pinnedFrame);
+
+  const read = await callFunctionOnBackendNodeIsolated<{
+    connected: boolean;
+    value: string;
+  }>(
+    ctx.client,
+    resolved.cdpSessionId,
+    resolved.cdpFrameId,
+    resolved.backendNodeId,
+    `function() {
+      if (!this || this.isConnected !== true || this.ownerDocument !== document) {
+        return { connected: false, value: "" };
+      }
+      if (this instanceof HTMLInputElement || this instanceof HTMLTextAreaElement) {
+        return { connected: true, value: typeof this.value === "string" ? this.value : "" };
+      }
+      return { connected: true, value: typeof this.textContent === "string" ? this.textContent : "" };
+    }`,
+    [],
+    {
+      timeoutMs: ctx.timeoutMs,
+      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+      worldName: "squirewright-input-snapshot",
+    },
+  );
+  if (!read?.connected) {
+    throw new BrokerRefusal(
+      "target_stale",
+      "Target input element was detached or replaced before reading",
+    );
+  }
+  ctx.revalidate(pinnedFrame);
+  return read.value;
+}
+
+/**
+ * Click a Copy button while capturing ONLY a document-attributed DOM `"copy"`
+ * write performed by that exact document during the click, strictly inside an
+ * ephemeral isolated world (`Page.createIsolatedWorld`):
+ * - Zero main-world script evaluation or patching (`navigator.clipboard.writeText`
+ *   and `document.execCommand` in the page's main world are never touched).
+ * - Zero `window` globals exposed to page scripts.
+ * - NEVER reads the ambient OS clipboard (`navigator.clipboard.readText` is never called).
+ *
+ * Returns `null` if the document did not emit a copy write during the click
+ * (callers surface `capture_unavailable` and prefer element-backed capture).
+ */
+export async function performCaptureDocumentCopyWrite(
+  ctx: ActionContext,
+  target: OpaqueDriverTarget,
+): Promise<{ value: string } | null> {
+  const pinnedFrame =
+    target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+  const resolved = await resolveDriverTarget(ctx, target);
+  ctx.revalidate(pinnedFrame);
+
+  const sendOpts = {
+    sessionId: resolved.cdpSessionId,
+    timeoutMs: Math.min(3_000, ctx.timeoutMs),
+    ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+  };
+  const objectGroup = `sw-copycap-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+  // Create an isolated world pinned strictly to the resolved target frame.
+  const world = await ctx.client.send<{ executionContextId: number }>(
+    "Page.createIsolatedWorld",
+    {
+      frameId: resolved.cdpFrameId,
+      worldName: "squirewright-copy-capture",
+      grantUniveralAccess: false,
+    },
+    sendOpts,
+  );
+
+  // Install a bubble-phase isolated-world DOM "copy" listener on `window` and return
+  // a private RemoteObject handle. We ONLY capture an explicit, trusted clipboard write
+  // populated on `ev.clipboardData` (e.g. `ev.clipboardData.setData("text/plain", ...)`
+  // by the page's own copy listener). We NEVER fall back to `window.getSelection()`,
+  // `document.activeElement.value`, or the ambient OS clipboard.
+  const isoInstall = await ctx.client.send<{ result?: { objectId?: string } }>(
+    "Runtime.evaluate",
+    {
+      contextId: world.executionContextId,
+      objectGroup,
+      returnByValue: false,
+      expression: `(() => {
+        let captured = null;
+        const record = (text) => {
+          if (typeof text === "string" && text.length > 0 && text.length <= 8192) {
+            captured = text;
+          }
+        };
+        const onCopy = (ev) => {
+          try {
+            if (!ev || ev.isTrusted !== true) return;
+            const cd = ev.clipboardData;
+            if (!cd) return;
+            const plain = typeof cd.getData === "function" ? cd.getData("text/plain") : "";
+            if (typeof plain === "string" && plain.length > 0) {
+              record(plain);
+              return;
+            }
+            const textFallback = typeof cd.getData === "function" ? cd.getData("text") : "";
+            if (typeof textFallback === "string" && textFallback.length > 0) {
+              record(textFallback);
+            }
+          } catch {}
+        };
+        window.addEventListener("copy", onCopy, false);
+        return {
+          read() { return captured; },
+          cleanup() {
+            try { window.removeEventListener("copy", onCopy, false); } catch {}
+          },
+        };
+      })()`,
+    },
+    sendOpts,
+  );
+  const isoHandleId = isoInstall.result?.objectId;
+  if (isoHandleId === undefined) {
+    return null;
+  }
+
+  try {
+    await performClick(ctx, { ...target, method: "click" });
+    const deadline = Date.now() + 300;
+    for (;;) {
+      ctx.revalidate(pinnedFrame);
+      const res = await ctx.client
+        .send<{ result?: { value?: string | null } }>(
+          "Runtime.callFunctionOn",
+          {
+            objectId: isoHandleId,
+            functionDeclaration: "function() { return this.read(); }",
+            returnByValue: true,
+          },
+          sendOpts,
+        )
+        .catch(() => null);
+      const val = res?.result?.value;
+      if (typeof val === "string" && val.trim().length > 0) {
+        return { value: val.trim() };
+      }
+      if (Date.now() >= deadline) return null;
+      await new Promise((r) => setTimeout(r, 25));
+    }
+  } finally {
+    await ctx.client
+      .send(
+        "Runtime.callFunctionOn",
+        {
+          objectId: isoHandleId,
+          functionDeclaration: "function() { this.cleanup(); }",
+          returnByValue: true,
+        },
+        { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 },
+      )
+      .catch(() => undefined);
+    await ctx.client
+      .send(
+        "Runtime.releaseObjectGroup",
+        { objectGroup },
+        { sessionId: resolved.cdpSessionId, timeoutMs: 2_000 },
+      )
+      .catch(() => undefined);
+  }
+}
+
+/**
  * Verify in an isolated world that the resolved target `backendNodeId` is still
  * connected AND holds the active keyboard focus all the way up through any
  * enclosing open/closed shadow hosts. Prevents focus-redirection attacks where
@@ -808,6 +1104,7 @@ async function assertFocusedNodeMatches(
 export async function performClick(
   ctx: ActionContext,
   target: OpaqueDriverTarget & { method: ClickMethod },
+  options?: { onBeforeClickDispatch?: () => void },
 ): Promise<void> {
   const pinnedFrame =
     target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
@@ -816,6 +1113,7 @@ export async function performClick(
   if (target.method === "js_click") {
     ctx.revalidate(pinnedFrame);
     await ctx.withDialogInterrupt(async () => {
+      options?.onBeforeClickDispatch?.();
       await callFunctionOnBackendNodeIsolated(
         ctx.client,
         resolved.cdpSessionId,
@@ -848,6 +1146,9 @@ export async function performClick(
         ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
         timeoutMs: ctx.timeoutMs,
         ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+        ...(options?.onBeforeClickDispatch !== undefined
+          ? { onBeforePress: options.onBeforeClickDispatch }
+          : {}),
       },
     );
     ctx.setPointer(nextPtr);
@@ -1468,4 +1769,357 @@ export async function performScroll(
       }
     })()`,
   });
+}
+
+/**
+ * Document-bound atomic OTP fill for 1..N targets in the same frame/document.
+ *
+ * Guarantees:
+ * - Resolves every target in the same CDP session/frame and verifies all boxes are
+ *   connected, same-document, same-origin, enabled, writable, and accept the value.
+ * - Tests cancelable `beforeinput` across ALL boxes BEFORE mutating ANY DOM value
+ *   or emitting ANY `input`/`change` event, so a canceled `beforeinput` leaves
+ *   zero partial mutations and zero partial events.
+ * - Writes all box values via the native setter and verifies every box matches its
+ *   expected value BEFORE dispatching `input`/`change` events across the group.
+ * - Re-verifies all boxes after event dispatch; if a page handler rejects, clears,
+ *   or corrupts any box, restores every box's previous value (verifying restoration)
+ *   and throws a typed `BrokerRefusal` (`otp_fill_rejected` or
+ *   `otp_partial_fill_rollback_failed`).
+ */
+export async function performFillOtpGroup(
+  ctx: ActionContext,
+  targets: readonly OpaqueDriverTarget[],
+  values: readonly string[],
+  expectedOrigin: string,
+): Promise<void> {
+  if (targets.length === 0 || targets.length !== values.length) {
+    throw new BrokerRefusal(
+      "otp_length_mismatch",
+      `OTP value count (${values.length}) does not match target count (${targets.length})`,
+    );
+  }
+
+  const resolvedList: Array<Awaited<ReturnType<typeof resolveDriverTarget>>> = [];
+  for (let i = 0; i < targets.length; i += 1) {
+    const target = targets[i]!;
+    const pinnedFrame =
+      target.kind === "frame" ? target.frame : target.kind === "ref" ? target.frame : undefined;
+    const resolved = await resolveDriverTarget(ctx, target);
+    ctx.revalidate(pinnedFrame);
+    if (
+      i > 0 &&
+      (resolved.cdpSessionId !== resolvedList[0]!.cdpSessionId ||
+        resolved.cdpFrameId !== resolvedList[0]!.cdpFrameId)
+    ) {
+      throw new BrokerRefusal(
+        "binding_mismatch",
+        `Split-box OTP target[${i}] is in a different frame/document than target[0]`,
+      );
+    }
+    resolvedList.push(resolved);
+  }
+
+  const first = resolvedList[0]!;
+  const sendOpts = {
+    sessionId: first.cdpSessionId,
+    timeoutMs: ctx.timeoutMs,
+    ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+  };
+  const objectGroup = `sw-otpgroup-${Date.now()}-${Math.random().toString(36).slice(2, 10)}`;
+
+  const world = await ctx.client.send<{ executionContextId: number }>(
+    "Page.createIsolatedWorld",
+    {
+      frameId: first.cdpFrameId,
+      worldName: "squirewright-otp-group",
+      grantUniveralAccess: false,
+    },
+    sendOpts,
+  );
+
+  try {
+    const nodeObjectIds: string[] = [];
+    for (let i = 0; i < resolvedList.length; i += 1) {
+      const nodeRes = await ctx.client.send<{ object?: { objectId?: string } }>(
+        "DOM.resolveNode",
+        {
+          backendNodeId: resolvedList[i]!.backendNodeId,
+          executionContextId: world.executionContextId,
+          objectGroup,
+        },
+        sendOpts,
+      );
+      const oid = nodeRes.object?.objectId;
+      if (oid === undefined) {
+        throw new BrokerRefusal(
+          "target_stale",
+          `OTP target[${i}] could not be resolved in the live document`,
+        );
+      }
+      nodeObjectIds.push(oid);
+    }
+
+    const holder = await ctx.client.send<{ result?: { objectId?: string } }>(
+      "Runtime.evaluate",
+      {
+        contextId: world.executionContextId,
+        objectGroup,
+        returnByValue: false,
+        expression: "[]",
+      },
+      sendOpts,
+    );
+    const holderId = holder.result?.objectId;
+    if (holderId === undefined) {
+      throw new BrokerRefusal("otp_fill_rejected", "Failed to initialize OTP group ceremony");
+    }
+    for (const oid of nodeObjectIds) {
+      await ctx.client.send(
+        "Runtime.callFunctionOn",
+        {
+          objectId: holderId,
+          functionDeclaration: "function(el) { this.push(el); }",
+          arguments: [{ objectId: oid }],
+          returnByValue: true,
+        },
+        sendOpts,
+      );
+    }
+
+    const res = await ctx.client.send<{
+      result?: {
+        value?: {
+          ok: boolean;
+          code?: string;
+          message?: string;
+          rollbackFailures?: number[];
+        };
+      };
+    }>(
+      "Runtime.callFunctionOn",
+      {
+        objectId: holderId,
+        functionDeclaration: `function(values, expectedOrigin) {
+          const els = this;
+          if (!Array.isArray(els) || els.length !== values.length) {
+            return { ok: false, code: "otp_length_mismatch", message: "Target count mismatch" };
+          }
+          if (expectedOrigin && window.location && window.location.origin !== expectedOrigin) {
+            return { ok: false, code: "binding_mismatch", message: "Document origin changed before OTP fill" };
+          }
+
+          const isFormControl = (el) =>
+            el instanceof HTMLInputElement || el instanceof HTMLTextAreaElement;
+          const readVal = (el) =>
+            isFormControl(el)
+              ? (typeof el.value === "string" ? el.value : "")
+              : (typeof el.textContent === "string" ? el.textContent : "");
+          const writeVal = (el, val) => {
+            if (isFormControl(el)) {
+              const proto =
+                el instanceof HTMLTextAreaElement
+                  ? HTMLTextAreaElement.prototype
+                  : HTMLInputElement.prototype;
+              const desc = Object.getOwnPropertyDescriptor(proto, "value");
+              if (desc && typeof desc.set === "function") {
+                desc.set.call(el, val);
+              } else {
+                el.value = val;
+              }
+            } else {
+              el.textContent = val;
+            }
+          };
+          const checkEditable = (el) => {
+            if (!el || el.isConnected !== true || el.ownerDocument !== document) {
+              return "target_stale";
+            }
+            if (el.disabled === true) return "target_disabled";
+            if (isFormControl(el)) {
+              if (
+                el.readOnly === true ||
+                (typeof el.hasAttribute === "function" && el.hasAttribute("readonly"))
+              ) {
+                return "target_readonly";
+              }
+              const maxLen = typeof el.maxLength === "number" ? el.maxLength : -1;
+              return maxLen;
+            }
+            if (!el.isContentEditable) return "target_not_editable";
+            return -1;
+          };
+
+          // Stage 1: Atomic pre-flight across every box (zero mutations, zero events).
+          const seen = new Set();
+          const prevValues = [];
+          for (let i = 0; i < els.length; i += 1) {
+            const el = els[i];
+            if (seen.has(el)) {
+              return { ok: false, code: "invalid_arguments", message: "Duplicate OTP target element at index " + i };
+            }
+            seen.add(el);
+            const editCheck = checkEditable(el);
+            if (typeof editCheck === "string") {
+              return { ok: false, code: editCheck, message: "OTP target[" + i + "] failed pre-flight: " + editCheck };
+            }
+            if (editCheck >= 0 && values[i].length > editCheck) {
+              return {
+                ok: false,
+                code: "otp_fill_rejected",
+                message: "OTP target[" + i + "] maxLength (" + editCheck + ") cannot fit value",
+              };
+            }
+            prevValues.push(readVal(el));
+          }
+
+          const restoreAll = () => {
+            const failures = [];
+            for (let i = els.length - 1; i >= 0; i -= 1) {
+              const el = els[i];
+              try {
+                if (!el || el.isConnected !== true || el.ownerDocument !== document) {
+                  failures.push(i);
+                  continue;
+                }
+                if (el.disabled === true || (isFormControl(el) && (el.readOnly === true || el.hasAttribute("readonly")))) {
+                  if (readVal(el) !== prevValues[i]) failures.push(i);
+                  continue;
+                }
+                writeVal(el, prevValues[i]);
+                if (readVal(el) !== prevValues[i]) {
+                  failures.push(i);
+                }
+              } catch {
+                failures.push(i);
+              }
+            }
+            return failures;
+          };
+
+          // Stage 2: Check cancelable beforeinput across ALL boxes BEFORE mutating ANY value
+          // or emitting ANY input/change event.
+          for (let i = 0; i < els.length; i += 1) {
+            const el = els[i];
+            try {
+              if (typeof el.setAttribute === "function") {
+                el.setAttribute("data-ts-sealed-payment", "1");
+              }
+              if (typeof el.focus === "function") el.focus();
+            } catch {}
+            let allowed = true;
+            try {
+              const bi = new InputEvent("beforeinput", {
+                bubbles: true,
+                cancelable: true,
+                data: values[i],
+                inputType: "insertText",
+              });
+              allowed = el.dispatchEvent(bi) && !bi.defaultPrevented;
+            } catch {
+              allowed = true;
+            }
+            if (!allowed) {
+              return {
+                ok: false,
+                code: "otp_fill_rejected",
+                message: "OTP target[" + i + "] rejected input via canceled beforeinput",
+              };
+            }
+            const postBi = checkEditable(el);
+            if (typeof postBi === "string") {
+              return {
+                ok: false,
+                code: "otp_fill_rejected",
+                message: "OTP target[" + i + "] became uneditable during beforeinput (" + postBi + ")",
+              };
+            }
+          }
+
+          // Stage 3: Write ALL box values and verify EVERY write BEFORE emitting input/change events.
+          for (let i = 0; i < els.length; i += 1) {
+            const el = els[i];
+            const preWrite = checkEditable(el);
+            if (typeof preWrite === "string") {
+              const rf = restoreAll();
+              return rf.length > 0
+                ? { ok: false, code: "otp_partial_fill_rollback_failed", message: "Rollback failed after write pre-check", rollbackFailures: rf }
+                : { ok: false, code: "otp_fill_rejected", message: "OTP target[" + i + "] became uneditable before write (" + preWrite + ")" };
+            }
+            writeVal(el, values[i]);
+          }
+          for (let i = 0; i < els.length; i += 1) {
+            if (readVal(els[i]) !== values[i]) {
+              const rf = restoreAll();
+              return rf.length > 0
+                ? { ok: false, code: "otp_partial_fill_rollback_failed", message: "Rollback failed after unverified write", rollbackFailures: rf }
+                : { ok: false, code: "otp_fill_rejected", message: "OTP target[" + i + "] value did not match written digit" };
+            }
+          }
+
+          // Stage 4: Emit input/change events only after the entire group holds verified values,
+          // then re-verify that no page handler cleared or corrupted any box.
+          for (let i = 0; i < els.length; i += 1) {
+            const el = els[i];
+            try {
+              el.dispatchEvent(
+                new InputEvent("input", {
+                  bubbles: true,
+                  cancelable: false,
+                  data: values[i],
+                  inputType: "insertText",
+                }),
+              );
+            } catch {
+              try { el.dispatchEvent(new Event("input", { bubbles: true })); } catch {}
+            }
+            try { el.dispatchEvent(new Event("change", { bubbles: true })); } catch {}
+          }
+
+          for (let i = 0; i < els.length; i += 1) {
+            const el = els[i];
+            if (!el || el.isConnected !== true || el.ownerDocument !== document || readVal(el) !== values[i]) {
+              const rf = restoreAll();
+              return rf.length > 0
+                ? {
+                    ok: false,
+                    code: "otp_partial_fill_rollback_failed",
+                    message: "OTP page handler rejected/corrupted target[" + i + "] and rollback failed on indices [" + rf.join(", ") + "]",
+                    rollbackFailures: rf,
+                  }
+                : {
+                    ok: false,
+                    code: "otp_fill_rejected",
+                    message: "OTP page handler rejected or altered target[" + i + "] after input",
+                  };
+            }
+          }
+
+          return { ok: true };
+        }`,
+        arguments: [{ value: [...values] }, { value: expectedOrigin }],
+        returnByValue: true,
+      },
+      sendOpts,
+    );
+
+    const outcome = res.result?.value;
+    if (!outcome?.ok) {
+      throw new BrokerRefusal(
+        outcome?.code ?? "otp_fill_rejected",
+        outcome?.message ?? "OTP group fill failed verification",
+      );
+    }
+    ctx.revalidate(
+      targets[0]!.kind === "frame"
+        ? targets[0]!.frame
+        : targets[0]!.kind === "ref"
+          ? targets[0]!.frame
+          : undefined,
+    );
+  } finally {
+    await ctx.client
+      .send("Runtime.releaseObjectGroup", { objectGroup }, sendOpts)
+      .catch(() => undefined);
+  }
 }

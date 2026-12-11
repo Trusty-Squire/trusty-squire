@@ -599,6 +599,10 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
 
       const broker = new OperatorBroker({
         registryBaseUrl: "https://registry.m1.test",
+        // This M1 harness mocks Patchright's `startHarnessProvisionSession` to
+        // inspect Playwright `Page`/`Frame` handles directly; pin Patchright
+        // explicitly now that the default REPL driver is Squirewright.
+        driverBackend: "patchright",
         ceremonyJournalPath: walPath,
         apiFactory: () => apiHarness.makeApi(),
         cardReleaseOverrides: apiHarness.cardReleaseOverrides,
@@ -688,7 +692,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
       //    - Signup capture (`vault.capture`) persists credentials to API (`storeCredential`)
       //    - `vault.list()` sees persisted credential
       //    - `vault.login()` retrieves RSA-OAEP encrypted credentials via `browserFillCredential` and submits form!
-      //    - Unsupported `vault.otp()` fails explicitly with `vault_otp_not_supported`!
+      //    - `vault.otp()` with no TOTP configured returns typed `otp_unavailable`!
       const turn1 = parseRepl(
         await mcpClient.callTool({
           name: "repl",
@@ -719,19 +723,14 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
                   submitTarget: { kind: "selector", selector: "#signin" },
                 },
               });
-              let otpErr = null;
-              try {
-                await vault.otp({
-                  contextId: p.contextId,
-                  pageId: p.pageId,
-                  docGen: p.docGen,
-                  topOrigin: p.origin,
-                  target: { kind: "selector", selector: "#email" },
-                });
-              } catch (e) {
-                otpErr = e.code;
-              }
-              return { title, captured, credsCount: creds.length, loginRes, otpErr };
+              const otpRes = await vault.otp({
+                contextId: p.contextId,
+                pageId: p.pageId,
+                docGen: p.docGen,
+                topOrigin: p.origin,
+                target: { kind: "selector", selector: "#email" },
+              });
+              return { title, captured, credsCount: creds.length, loginRes, otpRes };
             `,
           },
         }),
@@ -743,7 +742,7 @@ describe("Milestone 1 real-Chromium default-provider signup/login/checkout & com
         captured: { stored: true },
         credsCount: 1,
         loginRes: { authenticated: true, fieldsFilled: 2, submitted: true },
-        otpErr: "vault_otp_not_supported",
+        otpRes: { injected: false, status: "unavailable", code: "otp_unavailable" },
       });
       expect(apiHarness.storedCredentials.size).toBe(1);
       expect(JSON.stringify(turn1)).not.toContain(SYNTHETIC_LOGIN_PASS);

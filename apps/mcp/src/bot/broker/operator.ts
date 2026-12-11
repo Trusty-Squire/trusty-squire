@@ -75,6 +75,7 @@ import {
   hostAllowedByCredential,
   loadBrokerVaultFetchPolicyConfig,
   selectLoginBrowserFillFields,
+  type CallerCaptureSink,
   type CardReleaseOverrides,
   type VaultFetchPolicyConfig,
   type VaultProvider,
@@ -91,6 +92,7 @@ import {
   type HandoffResult,
   type OpenResult,
   type ResumeResult,
+  type SessionCaptureDestination,
 } from "./protocol.js";
 
 export {
@@ -133,6 +135,22 @@ const commandSchema = z
 // (captain ruling 031): it is set only by the connect ceremony
 // (google-login.ts) — the agent-facing `operate_start` schema has no such
 // field, and no forwarder path can inject it.
+const sessionCaptureDestinationSchema = z.discriminatedUnion("kind", [
+  z
+    .object({
+      kind: z.literal("vault"),
+      provider: z.enum(["squire", "1password", "bitwarden"]),
+      account: z.string().min(1).optional(),
+    })
+    .strict(),
+  z
+    .object({
+      kind: z.literal("caller_sink"),
+      sinkId: z.string().min(1).optional(),
+    })
+    .strict(),
+]);
+
 const openSchema = z
   .object({
     serviceUrl: z.string().min(1),
@@ -145,6 +163,8 @@ const openSchema = z
     background: z.boolean().optional(),
     initialObservation: z.literal("drive").optional(),
     repl: z.boolean().optional(),
+    captureDestination: sessionCaptureDestinationSchema.optional(),
+    restrictedObserve: z.boolean().optional(),
     ceremony: z.boolean().optional(),
     account: z
       .object({
@@ -577,6 +597,7 @@ export class OperatorBroker implements BrokerTransportPort {
     {
       principal: BrokerPrincipal;
       bridge: ReplBrokerBridge;
+      captureDestination: SessionCaptureDestination;
       getAccountId: () => string | null;
       setAccountId: (accountId: string | null) => void;
       getTopOrigin: () => Promise<string | null>;
@@ -629,7 +650,7 @@ export class OperatorBroker implements BrokerTransportPort {
       vaultRevealApprover?: VaultRevealApprover;
       /** Optional default durable Chrome profile dir for non-ephemeral Squirewright REPL sessions (defaults to `currentProfileDir()`). */
       defaultProfileDir?: string;
-      /** Select REPL driver backend ("patchright" default, or "squirewright" raw CDP). */
+      /** Select REPL driver backend ("squirewright" default, or "patchright" override). */
       driverBackend?: DriverBackendKind;
       /** Optional remote CDP endpoint for Squirewright (overrides `BOT_CDP_ENDPOINT`). */
       cdpEndpoint?: string;
@@ -655,6 +676,10 @@ export class OperatorBroker implements BrokerTransportPort {
         sessionId: string;
         api: ApiClient | null;
       }) => ReplVaultProvider;
+      /** Optional default trusted caller capture sink when sessions bind `captureDestination: { kind: "caller_sink" }`. */
+      callerCaptureSink?: CallerCaptureSink;
+      /** Optional named trusted caller capture sinks keyed by `sinkId`. */
+      callerCaptureSinks?: Record<string, CallerCaptureSink>;
     },
   ) {
     let journal = config.ceremonyJournal;
@@ -814,6 +839,9 @@ export class OperatorBroker implements BrokerTransportPort {
       defaultProvider: this.config.defaultVaultProvider ?? "squire",
       unlockCoordinator: this.vaultUnlockCoordinator,
       ceremonyGate: this.authority.ceremonyGate,
+      ...(this.authority.ceremonyJournal !== undefined
+        ? { journal: this.authority.ceremonyJournal }
+        : {}),
       ownUnlockCoordinator: false,
       ...(this.vaultFetchPolicyLoadError !== undefined
         ? { fetchPolicyError: this.vaultFetchPolicyLoadError }
@@ -831,6 +859,48 @@ export class OperatorBroker implements BrokerTransportPort {
     return { capabilities: BROKER_CAPABILITIES };
   }
 
+  private resolveBoundCaptureDestination(
+    requested?:
+      | {
+          readonly kind: "vault";
+          readonly provider: "squire" | "1password" | "bitwarden";
+          readonly account?: string | undefined;
+        }
+      | { readonly kind: "caller_sink"; readonly sinkId?: string | undefined }
+      | undefined,
+  ): { destination: SessionCaptureDestination; explicit: boolean; sink?: CallerCaptureSink } {
+    if (
+      requested?.kind === "caller_sink" &&
+      (typeof requested.sinkId !== "string" || requested.sinkId.trim().length === 0)
+    ) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "caller_sink capture destination requires a non-empty stable sinkId",
+      );
+    }
+    const destination: SessionCaptureDestination = requested
+      ? requested.kind === "vault"
+        ? {
+            kind: "vault",
+            provider: requested.provider,
+            ...(requested.account !== undefined ? { account: requested.account } : {}),
+          }
+        : {
+            kind: "caller_sink",
+            sinkId: requested.sinkId!.trim(),
+          }
+      : { kind: "vault", provider: this.config.defaultVaultProvider ?? "squire" };
+    const sink =
+      destination.kind === "caller_sink"
+        ? (this.config.callerCaptureSinks?.[destination.sinkId] ?? this.config.callerCaptureSink)
+        : undefined;
+    return {
+      destination,
+      explicit: requested !== undefined,
+      ...(sink !== undefined ? { sink } : {}),
+    };
+  }
+
   /**
    * Register an opaque REPL session directly on this broker (e.g. for
    * headless/adapter-backed REPL sessions routed over the `rpc` wire method).
@@ -846,6 +916,9 @@ export class OperatorBroker implements BrokerTransportPort {
       defaultEphemeralIdleTtlMs?: number;
       accountId?: string | null;
       targetId?: string;
+      captureDestination?: SessionCaptureDestination;
+      callerCaptureSink?: CallerCaptureSink;
+      restrictedObserve?: boolean;
       cleanup?: () => void;
     },
   ): Promise<string> {
@@ -858,6 +931,8 @@ export class OperatorBroker implements BrokerTransportPort {
             () => sessionAccountId,
           )
         : null;
+    const resolvedDest = this.resolveBoundCaptureDestination(options.captureDestination);
+    const effectiveSink = options.callerCaptureSink ?? resolvedDest.sink;
     const sessionId = await this.authority.open(principal, async () => ({
       targetId: options.targetId ?? "repl-opaque-target",
       invoke: async (name) => (name === "operate_finish" ? { closed: true } : { ok: true }),
@@ -878,6 +953,10 @@ export class OperatorBroker implements BrokerTransportPort {
       principal,
       driver: options.driver,
       vault: options.vault ?? defaultVault!,
+      captureDestination: resolvedDest.destination,
+      captureDestinationExplicit: resolvedDest.explicit,
+      ...(effectiveSink !== undefined ? { callerCaptureSink: effectiveSink } : {}),
+      ...(options.restrictedObserve === true ? { restrictedObserve: true } : {}),
       ...(options.liveShare !== undefined ? { liveShare: options.liveShare } : {}),
       ...(options.onPinSession !== undefined ? { onPinSession: options.onPinSession } : {}),
       ...(options.onTouchSession !== undefined ? { onTouchSession: options.onTouchSession } : {}),
@@ -892,6 +971,7 @@ export class OperatorBroker implements BrokerTransportPort {
     this.replBridges.set(sessionId, {
       principal: { ...principal },
       bridge,
+      captureDestination: resolvedDest.destination,
       getAccountId: () => sessionAccountId,
       setAccountId: (next) => {
         sessionAccountId = next;
@@ -1113,6 +1193,12 @@ export class OperatorBroker implements BrokerTransportPort {
       ...(dispatched.ok ? { result: dispatched.result } : {}),
       ...(dispatched.error !== undefined ? { error: dispatched.error } : {}),
       receipt: dispatched.receipt,
+      ...(dispatched.callerSinkDelivery !== undefined
+        ? { callerSinkDelivery: dispatched.callerSinkDelivery }
+        : {}),
+      ...(dispatched.callerSinkReconcile !== undefined
+        ? { callerSinkReconcile: dispatched.callerSinkReconcile }
+        : {}),
     };
   }
 
@@ -1419,12 +1505,17 @@ export class OperatorBroker implements BrokerTransportPort {
           },
           isShareLive: () => hasActiveOperateShare(session),
         };
+        const resolvedDest = this.resolveBoundCaptureDestination(input.captureDestination);
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,
           principal,
           driver: opaqueBackend,
           vault: vaultProvider,
+          captureDestination: resolvedDest.destination,
+          captureDestinationExplicit: resolvedDest.explicit,
+          ...(resolvedDest.sink !== undefined ? { callerCaptureSink: resolvedDest.sink } : {}),
+          ...(input.restrictedObserve === true ? { restrictedObserve: true } : {}),
           liveShare: liveShareProvider,
           withAgentAction: (action, actionSignal) =>
             withAgentShareControl(session, action, actionSignal),
@@ -1444,6 +1535,7 @@ export class OperatorBroker implements BrokerTransportPort {
         this.replBridges.set(id, {
           principal: { ...principal },
           bridge: replBridge,
+          captureDestination: resolvedDest.destination,
           getAccountId: () => sessionAccountId,
           setAccountId: (nextAccountId) => {
             sessionAccountId = nextAccountId;
@@ -1926,7 +2018,10 @@ export class OperatorBroker implements BrokerTransportPort {
           }) ?? defaultVault;
 
         // Ephemeral session idle reaping (matching legacy BrowserCustody TTL + pin semantics).
-        const idleTtlMs = input.ephemeralIdleTtlMs ?? DEFAULT_EPHEMERAL_IDLE_TTL_MS;
+        const idleTtlMs =
+          input.ephemeralIdleTtlMs ??
+          brokerBrowserCustody()?.defaultEphemeralIdleTtlMs ??
+          DEFAULT_EPHEMERAL_IDLE_TTL_MS;
         const activePins = new Set<string>();
         let idleTimer: ReturnType<typeof setTimeout> | null = null;
         let cleanedUp = false;
@@ -1967,12 +2062,17 @@ export class OperatorBroker implements BrokerTransportPort {
           idleTimer.unref();
         };
 
+        const resolvedDest = this.resolveBoundCaptureDestination(input.captureDestination);
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,
           principal,
           driver: sessionView,
           vault: vaultProvider,
+          captureDestination: resolvedDest.destination,
+          captureDestinationExplicit: resolvedDest.explicit,
+          ...(resolvedDest.sink !== undefined ? { callerCaptureSink: resolvedDest.sink } : {}),
+          ...(input.restrictedObserve === true ? { restrictedObserve: true } : {}),
           liveShare: liveShareProvider,
           onPinSession: (kind, pinId) => {
             const key = `${kind}:${pinId ?? randomUUID()}`;
@@ -1998,6 +2098,7 @@ export class OperatorBroker implements BrokerTransportPort {
         this.replBridges.set(id, {
           principal: { ...principal },
           bridge: replBridge,
+          captureDestination: resolvedDest.destination,
           getAccountId: () => sessionAccountId,
           setAccountId: (nextAccountId) => {
             sessionAccountId = nextAccountId;

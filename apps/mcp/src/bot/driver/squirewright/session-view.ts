@@ -6,10 +6,13 @@
 // enroll only popups opened by their own tabs.
 
 import type {
+  ActionTabLineageDelta,
+  ActionTabLineageEntry,
   ClickMethod,
   DriverScreenshot,
   FrameTarget,
   ObserveMode,
+  ObserveOptions,
   OpaqueContextId,
   OpaqueDriverTarget,
   OpaqueFrameInfo,
@@ -164,9 +167,109 @@ export class SquirewrightSessionView implements ReplDriverBackend {
   async resolveTargetRefInfo(
     page: PageHandle,
     ref: OpaqueTargetRef,
-  ): Promise<{ selector: string; frame?: FrameTarget } | null> {
+  ): Promise<{
+    selector: string;
+    frame?: FrameTarget;
+    preserveRef?: boolean;
+    stale?: boolean;
+    nodeIdentity?: string;
+  } | null> {
     await this.assertOwnedPage(page);
     return await this.driver.resolveTargetRefInfo(page, ref);
+  }
+
+  async readCaptureElement(
+    page: PageHandle,
+    target: OpaqueDriverTarget,
+  ): Promise<{ value: string; tag: string }> {
+    await this.assertOwnedPage(page);
+    return await this.driver.readCaptureElement(page, target);
+  }
+
+  async readInputValue(page: PageHandle, target: OpaqueDriverTarget): Promise<string> {
+    await this.assertOwnedPage(page);
+    return await this.driver.readInputValue(page, target);
+  }
+
+  async fillOtpGroup(
+    page: PageHandle,
+    targets: readonly OpaqueDriverTarget[],
+    values: readonly string[],
+    expectedOrigin: string,
+  ): Promise<void> {
+    await this.assertOwnedPage(page);
+    await this.driver.fillOtpGroup(page, targets, values, expectedOrigin);
+  }
+
+  async captureDocumentCopyWrite(
+    page: PageHandle,
+    target: OpaqueDriverTarget,
+  ): Promise<{ value: string } | null> {
+    await this.assertOwnedPage(page);
+    return await this.driver.captureDocumentCopyWrite(page, target);
+  }
+
+  beginActionLineage(
+    actionId: string,
+    openerPageId: OpaquePageId,
+    options?: { awaitInputDispatch?: boolean },
+  ): () => ActionTabLineageDelta {
+    const finishRaw = this.driver.beginActionLineage(actionId, openerPageId, options);
+    return () => {
+      const raw = finishRaw();
+      const belongsToSession = (entry: {
+        pageId: OpaquePageId;
+        contextId: OpaqueContextId;
+        openerPageId?: OpaquePageId | null;
+      }): boolean =>
+        this.ownedPageIds.has(entry.pageId) ||
+        this.ownedContextIds.has(entry.contextId) ||
+        (entry.openerPageId !== undefined &&
+          entry.openerPageId !== null &&
+          this.ownedPageIds.has(entry.openerPageId));
+
+      const openedPages = raw.openedPages.filter((entry) => {
+        if (belongsToSession(entry)) {
+          if (!entry.closed) this.ownedPageIds.add(entry.pageId);
+          return true;
+        }
+        return false;
+      });
+      const closedPages = raw.closedPages.filter((entry) => {
+        const match =
+          belongsToSession(entry) || openedPages.some((o) => o.pageId === entry.pageId);
+        if (match) this.ownedPageIds.delete(entry.pageId);
+        return match;
+      });
+      return {
+        openerPageId: raw.openerPageId,
+        triggeringActionId: raw.triggeringActionId,
+        openedPages,
+        closedPages,
+      };
+    };
+  }
+
+  drainLineageEvents(): {
+    openedPages: ActionTabLineageEntry[];
+    closedPages: ActionTabLineageEntry[];
+  } {
+    return this.driver.drainLineageEvents((entry) => {
+      const owned =
+        this.ownedPageIds.has(entry.pageId) ||
+        this.ownedContextIds.has(entry.contextId) ||
+        (entry.openerPageId !== undefined &&
+          entry.openerPageId !== null &&
+          this.ownedPageIds.has(entry.openerPageId));
+      if (owned) {
+        if (entry.closed) {
+          this.ownedPageIds.delete(entry.pageId);
+        } else {
+          this.ownedPageIds.add(entry.pageId);
+        }
+      }
+      return owned;
+    });
   }
 
   async navigate(url: string, page: PageHandle): Promise<void> {
@@ -222,11 +325,11 @@ export class SquirewrightSessionView implements ReplDriverBackend {
 
   async observe(
     page: PageHandle,
-    settlePage?: boolean,
+    settleOrOptions?: boolean | ObserveOptions,
     mode?: ObserveMode,
   ): Promise<PageCapture> {
     await this.assertOwnedPage(page);
-    return await this.driver.observe(page, settlePage, mode);
+    return await this.driver.observe(page, settleOrOptions, mode);
   }
 
   async evaluate(page: PageHandle, expression: string): Promise<unknown> {

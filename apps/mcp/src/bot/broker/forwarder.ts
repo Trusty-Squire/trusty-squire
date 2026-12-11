@@ -6,6 +6,7 @@ import type { BrokerClient, BrokerNotifier } from "./transport.js";
 import { BrokerRefusal } from "./refusal.js";
 import { ProvenPreDispatchMutationError } from "../mutation-dispatch-evidence.js";
 import {
+  supportsBrokerClientSdkV1,
   supportsBrokerMultiSessionV1,
   supportsBrokerRpcV1,
   type BrokerAccount,
@@ -16,6 +17,7 @@ import {
   type CloseRequest,
   type CommandRequest,
   type OpenRequest,
+  type SessionCaptureDestination,
 } from "./protocol.js";
 
 export interface BrokerRpcCallParams {
@@ -29,6 +31,9 @@ export interface OpenReplSessionOptions {
   readonly ephemeral?: boolean;
   readonly ephemeralIdleTtlMs?: number;
   readonly background?: boolean;
+  readonly proxy?: string;
+  readonly captureDestination?: SessionCaptureDestination;
+  readonly restrictedObserve?: boolean;
 }
 
 /** Shared transport contract implemented by `OperatorForwarder` and `InProcessOperatorPrincipal`. */
@@ -64,6 +69,12 @@ export interface OperatorRpcTransport {
   ): Promise<unknown>;
   hasSession(sessionId: string): boolean;
   defaultSessionId(): string | undefined;
+  handoffSession?(
+    sessionId: string,
+    requestId?: string,
+    signal?: AbortSignal,
+  ): Promise<{ sessionId: string; resumeToken: string; handedOff: true }>;
+  close?(): Promise<void>;
 }
 
 export class ForwardedResultError extends BrokerRefusal {
@@ -274,7 +285,7 @@ export class OperatorForwarder implements OperatorRpcTransport {
           typeof params.sessionId === "string" && params.sessionId.length > 0
             ? params.sessionId
             : undefined;
-        return await this.rpc(
+        const rawResp = await this.rpc(
           {
             ...(sessionId !== undefined ? { sessionId } : {}),
             method: params.method as BrokerRpcMethod,
@@ -282,6 +293,17 @@ export class OperatorForwarder implements OperatorRpcTransport {
           },
           id,
         );
+        // Never expose wire-only caller sink delivery/reconcile envelopes to an unprivileged REPL worker.
+        if (
+          rawResp.callerSinkDelivery !== undefined ||
+          rawResp.callerSinkReconcile !== undefined
+        ) {
+          const safeReply = { ...rawResp };
+          delete safeReply.callerSinkDelivery;
+          delete safeReply.callerSinkReconcile;
+          return safeReply;
+        }
+        return rawResp;
       },
       abort: async (requestId) => {
         await this.abortRpc(requestId);
@@ -305,6 +327,7 @@ export class OperatorForwarder implements OperatorRpcTransport {
       );
     }
     const supportsMultiSession = supportsBrokerMultiSessionV1(client.welcome);
+    const supportsClientSdk = supportsBrokerClientSdkV1(client.welcome);
     const requiresMultiSession =
       options?.profile !== undefined ||
       options?.ephemeral === true ||
@@ -313,6 +336,15 @@ export class OperatorForwarder implements OperatorRpcTransport {
       throw new BrokerRefusal(
         "broker_upgrade_required",
         "Connected broker does not support named profiles or ephemeral sessions; upgrade and restart the broker service",
+      );
+    }
+    if (
+      (options?.captureDestination !== undefined || options?.restrictedObserve === true) &&
+      !supportsClientSdk
+    ) {
+      throw new BrokerRefusal(
+        "broker_upgrade_required",
+        "Connected broker does not support clientSdkV1 session-bound capture destinations or restricted observe; upgrade and restart the broker service",
       );
     }
     const account = await this.callAccount();
@@ -340,6 +372,13 @@ export class OperatorForwarder implements OperatorRpcTransport {
               : {}),
             ...(supportsMultiSession && options?.background !== undefined
               ? { background: options.background }
+              : {}),
+            ...(options?.proxy !== undefined ? { proxy: options.proxy } : {}),
+            ...(supportsClientSdk && options?.captureDestination !== undefined
+              ? { captureDestination: options.captureDestination }
+              : {}),
+            ...(supportsClientSdk && options?.restrictedObserve === true
+              ? { restrictedObserve: true }
               : {}),
             ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
             ...(account === undefined ? {} : { account }),
@@ -375,6 +414,43 @@ export class OperatorForwarder implements OperatorRpcTransport {
       signal,
       notifyUser,
     );
+  }
+
+  async handoffSession(
+    sessionId: string,
+    requestId: string = randomUUID(),
+    signal?: AbortSignal,
+  ): Promise<{ sessionId: string; resumeToken: string; handedOff: true }> {
+    const client = await this.ensureClient(signal);
+    if (!this.sessions.has(sessionId)) {
+      throw new BrokerRefusal("stale_lease", "Session is not owned by this MCP connection");
+    }
+    const account = await this.callAccount();
+    const raw = await client.call(
+      "handoff",
+      {
+        sessionId,
+        ...(account === undefined ? {} : { account }),
+      },
+      requestId,
+    );
+    if (
+      !isRecord(raw) ||
+      typeof raw.sessionId !== "string" ||
+      typeof raw.resumeToken !== "string" ||
+      raw.handedOff !== true
+    ) {
+      throw new ForwardedResultError("Broker returned an invalid handoff reply", {
+        cleanup: "unknown",
+        closed: false,
+      });
+    }
+    this.sessions.delete(sessionId);
+    return {
+      sessionId: raw.sessionId,
+      resumeToken: raw.resumeToken,
+      handedOff: true,
+    };
   }
 
   hasSession(sessionId: string): boolean {

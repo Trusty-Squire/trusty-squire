@@ -4,7 +4,7 @@ import type { DocumentGeneration, OpaqueContextId, OpaquePageId } from "../drive
 import type { BrokerPrincipal } from "./authority.js";
 import { BrokerRefusal } from "./refusal.js";
 
-export type CeremonyLeaseKind = "login" | "payment" | "otp";
+export type CeremonyLeaseKind = "login" | "payment" | "otp" | "capture";
 
 export type BrokerEventCategory =
   | "network"
