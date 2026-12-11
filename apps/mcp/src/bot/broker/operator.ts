@@ -14,7 +14,7 @@ import { withBrokerAdmission } from "./admission-context.js";
 import { brokerBrowserCustody } from "./custody.js";
 import { z } from "zod";
 import { ApiCallError, ApiClient, type ApiClientConfig } from "../../api-client.js";
-import { servingAccountId, setServingAccountId } from "../../session-guard.js";
+import { setServingAccountId } from "../../session-guard.js";
 import { buildBrokerToolRegistry, findTool } from "../../tools/index.js";
 import {
   audit,
@@ -1286,14 +1286,17 @@ export class OperatorBroker implements BrokerTransportPort {
 
     const notifyUser = brokerNotifier();
     await notifyUser
-      ?.(`Owner OTP selection required (${pending.approvalId}) for ${pending.topOrigin}`, {
-        code: "otp_owner_selection_required",
-        approvalId: pending.approvalId,
-        topOrigin: pending.topOrigin,
-        recipientFrameOrigin: pending.recipientFrameOrigin,
-        challengeStart: pending.challengeStart,
-        candidates,
-      })
+      ?.(
+        `Owner OTP selection required (${pending.approvalId}) for ${pending.topOrigin}. Run \`mcp otp pending\` to inspect candidates and \`mcp otp approve ${pending.approvalId} <messageId>\` (or \`mcp otp deny ${pending.approvalId}\`) to decide.`,
+        {
+          code: "otp_owner_selection_required",
+          approvalId: pending.approvalId,
+          topOrigin: pending.topOrigin,
+          recipientFrameOrigin: pending.recipientFrameOrigin,
+          challengeStart: pending.challengeStart,
+          candidates,
+        },
+      )
       .catch(() => undefined);
 
     return {
@@ -1441,10 +1444,12 @@ export class OperatorBroker implements BrokerTransportPort {
         ? explicitEnvDbPath
         : defaultMacOsMessagesDbPath();
     const envBoundAccount = process.env[MACOS_MESSAGES_OTP_ACCOUNT_ID_ENV]?.trim();
+    // NEVER fall back to `servingAccountId()`: caller RPCs update the serving
+    // account, so adopting it here would let an unauthenticated/calling account
+    // satisfy its own inbox binding check on an unbound broker.
     const boundAccountId =
       (envBoundAccount && envBoundAccount.length > 0 ? envBoundAccount : undefined) ??
-      (this.config.boundAccountId?.trim() || undefined) ??
-      (servingAccountId()?.trim() || undefined);
+      (this.config.boundAccountId?.trim() || undefined);
     const rawAccountIds = process.env[MACOS_MESSAGES_OTP_ACCOUNT_IDENTIFIERS_ENV]?.trim();
     const boundAccountIdentifiers =
       rawAccountIds !== undefined && rawAccountIds.length > 0

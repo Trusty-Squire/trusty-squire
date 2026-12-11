@@ -774,7 +774,7 @@ export class MacOsMessagesOtpHelper {
         throw new MacOsMessagesOtpError("ambiguous_match", selection.message, {
           candidates: selection.candidates,
           remediation:
-            'Obtain an authenticated owner OTP selection via vault.grant({ kind: "otp", ... }) bound to the active page/frame, challengeStart, and target field, then pass the resulting approvalId to vault.otp().',
+            'Request owner selection via vault.grant({ kind: "otp", ... }) bound to the active page/frame, challengeStart, and target field, have the owner approve via `mcp otp pending` / `mcp otp approve <approvalId> <messageId>`, then pass the approvalId to vault.otp().',
         });
       }
 

@@ -434,9 +434,9 @@ export async function runBrokerDaemon(): Promise<void> {
     join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");
   const boundAccountId =
     session?.account_id ?? (await readBrokerAccountBinding(CHROME_PROFILE_DIR)) ?? undefined;
-  const ownerApprovalTokenPath = brokerOwnerApprovalTokenPath(
-    profilePathIdentity(CHROME_PROFILE_DIR),
-  );
+  const ownerApprovalTokenPath =
+    process.env.TRUSTY_SQUIRE_OTP_OWNER_TOKEN_PATH?.trim() ||
+    brokerOwnerApprovalTokenPath(profilePathIdentity(CHROME_PROFILE_DIR));
   const operator = new OperatorBroker({
     registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
     ceremonyJournalPath,

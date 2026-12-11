@@ -1,6 +1,7 @@
 import { chmodSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { PassThrough } from "node:stream";
 import type Database from "better-sqlite3";
 import { afterEach, describe, expect, it } from "vitest";
 import {
@@ -17,8 +18,11 @@ import {
 } from "../../driver/types.js";
 import { BrokerAuthority, type BrokerPrincipal } from "../../broker/authority.js";
 import { OperatorBroker } from "../../broker/operator.js";
+import { BrokerClient, listenBroker } from "../../broker/transport.js";
 import { ProvenPreDispatchMutationError } from "../../mutation-dispatch-evidence.js";
 import { loadBetterSqlite3 } from "../../sqlite-native.js";
+import { setServingAccountId } from "../../../session-guard.js";
+import { runOtpCli } from "../../../cli/otp-cli.js";
 import {
   APPLE_COREDATA_EPOCH_MS,
   InMemoryOtpLedger,
@@ -361,6 +365,7 @@ afterEach(async () => {
   delete process.env[MACOS_MESSAGES_OTP_ACCOUNT_ID_ENV];
   delete process.env[MACOS_MESSAGES_OTP_ACCOUNT_IDENTIFIERS_ENV];
   delete process.env[MACOS_MESSAGES_OTP_TRUSTED_SENDERS_ENV];
+  setServingAccountId(null);
 });
 
 describe("Milestone 5: macOS Messages OTP parser & timestamp normalization", () => {
@@ -2919,7 +2924,24 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
     process.env[MACOS_MESSAGES_OTP_OPT_IN_ENV] = "1";
     process.env[MACOS_MESSAGES_OTP_DB_PATH_ENV] = envFixture.dbPath;
 
-    // 6a. Unbound production broker (no boundAccountId) refuses automatic injection!
+    // 6a. Unbound production broker (no boundAccountId) MUST refuse automatic injection
+    //     even AFTER serving a caller's account (which updates `servingAccountId()`).
+    //     Serving an account must NEVER bootstrap an inbox-to-account binding!
+    await defaultBroker.rpc(
+      PRINCIPAL,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "browser.currentPage",
+        params: {},
+        account: {
+          accountId: "acc_env",
+          apiBaseUrl: "http://127.0.0.1:0",
+          agentSessionToken: "tok_caller_session",
+        },
+      },
+      "req_serve_caller_account_first",
+    );
     const unboundEnvRes = await defaultBroker.rpc(
       PRINCIPAL,
       {
@@ -2936,8 +2958,13 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
           timeoutMs: 0,
           target: { kind: "selector", selector: "#otp-env" },
         },
+        account: {
+          accountId: "acc_env",
+          apiBaseUrl: "http://127.0.0.1:0",
+          agentSessionToken: "tok_caller_session",
+        },
       },
-      "req_env_unbound_refused",
+      "req_env_unbound_after_serving_refused",
     );
     expect(unboundEnvRes.ok).toBe(false);
     expect(unboundEnvRes.error?.code).toBe("ambiguous_match");
@@ -3005,5 +3032,322 @@ describe("Milestone 5: live WAL chat.db, SQLITE_BUSY retries, binding, reservati
     expect(envRes.result).toEqual({ injected: true, length: 6, submitted: false });
     expect(JSON.stringify(envRes)).not.toContain("826419");
     expect(driver.typed).toEqual([{ selector: "#otp-env", text: "826419", sealed: true }]);
+  });
+
+  it("completes the full owner OTP selection flow over the daemon Unix socket using the `mcp otp` CLI", async () => {
+    const fixture = createMacOsChatDbFixture();
+    cleanupFns.push(() => fixture.close());
+
+    const challengeStart = Date.now();
+    const secretCode = "739154";
+    const deniedCode = "294810";
+    fixture.insertMessage({
+      sender: "729725",
+      text: `Your verification code is ${secretCode}`,
+      receivedAtMs: challengeStart + 40,
+      guid: "msg-daemon-cli-1",
+    });
+    fixture.insertMessage({
+      sender: "+14155550198",
+      text: `Your verification code is ${deniedCode}`,
+      receivedAtMs: challengeStart + 60,
+      guid: "msg-daemon-cli-2",
+    });
+
+    const socketDir = mkdtempSync(join(tmpdir(), "squire-m5-sock-"));
+    chmodSync(socketDir, 0o700);
+    cleanupFns.push(() => rmSync(socketDir, { recursive: true, force: true }));
+    const socketPath = join(socketDir, "broker.sock");
+    const tokenPath = join(socketDir, "otp-owner-approval.token");
+    const journalPath = join(socketDir, "ceremony-journal.wal.sqlite");
+
+    const driver = new OtpRecordingDriver(LOGIN_ORIGIN);
+    const operator = new OperatorBroker({
+      registryBaseUrl: "http://127.0.0.1:0",
+      ceremonyJournalPath: journalPath,
+      ownerApprovalTokenPath: tokenPath,
+      macosMessagesOtp: {
+        enabled: true,
+        dbPath: fixture.dbPath,
+        boundAccountId: "acc_daemon",
+      },
+    });
+    cleanupFns.push(() => operator.shutdown());
+
+    // Real daemon Unix socket listener matching `daemon.ts` dispatch.
+    let connectedAgentPrincipal: BrokerPrincipal | undefined;
+    const listener = await listenBroker(socketPath, {
+      connected: async (principal, params) => {
+        if (params.probe !== true) {
+          connectedAgentPrincipal = principal;
+        }
+        return operator.connected();
+      },
+      call: async (principal, method, params, id) => {
+        if (method === "otp_owner_pending" || method === "otp_owner_decide") {
+          return await operator.call(principal, method, params, id);
+        }
+        return await operator.call(principal, method, params, id);
+      },
+      abort: (principal, requestId) => operator.cancel(principal, requestId),
+      disconnect: async (principal, explicit) => {
+        await operator.disconnect(principal, explicit);
+      },
+    });
+    cleanupFns.push(() => listener.close());
+
+    const agentClient = await BrokerClient.connect(socketPath);
+    cleanupFns.push(() => agentClient.close());
+    expect(connectedAgentPrincipal).toBeDefined();
+    const sessionId = await operator.openReplSession(connectedAgentPrincipal!, {
+      driver,
+      accountId: "acc_daemon",
+    });
+
+    const runCliCapture = async (
+      args: readonly string[],
+    ): Promise<{ exitCode: number; stdout: string; stderr: string }> => {
+      const stdout = new PassThrough();
+      const stderr = new PassThrough();
+      let outText = "";
+      let errText = "";
+      stdout.on("data", (chunk: Buffer) => {
+        outText += chunk.toString("utf8");
+      });
+      stderr.on("data", (chunk: Buffer) => {
+        errText += chunk.toString("utf8");
+      });
+      const exitCode = await runOtpCli(args, { stdout, stderr, env: {} });
+      return { exitCode, stdout: outText, stderr: errText };
+    };
+
+    // 1. Agent calls `vault.otp` over the daemon socket -> `ambiguous_match` (sanitized candidates).
+    const initialOtp = (await agentClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.otp",
+      params: {
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        topOrigin: LOGIN_ORIGIN,
+        challengeStart,
+        timeoutMs: 0,
+        target: { kind: "selector", selector: "#otp-daemon" },
+      },
+    })) as {
+      ok: boolean;
+      error?: { code: string; message: string };
+      receipt: { otpCandidates?: Array<{ messageId: string }> };
+    };
+    expect(initialOtp.ok).toBe(false);
+    expect(initialOtp.error?.code).toBe("ambiguous_match");
+    expect(initialOtp.receipt.otpCandidates).toHaveLength(2);
+    expect(JSON.stringify(initialOtp)).not.toContain(secretCode);
+    expect(JSON.stringify(initialOtp)).not.toContain(deniedCode);
+
+    // 2. Agent calls `vault.grant({ kind: "otp" })` over the daemon socket -> `approval_pending`.
+    const grantStart = (await agentClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.grant",
+      params: {
+        kind: "otp",
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        topOrigin: LOGIN_ORIGIN,
+        recipientFrameOrigin: LOGIN_ORIGIN,
+        frameDocGen: driver.docGen,
+        detail: {
+          challengeStart,
+          target: { kind: "selector", selector: "#otp-daemon" },
+        },
+      },
+    })) as { ok: boolean; result?: { approved: boolean; status: string; approvalId: string } };
+    expect(grantStart.ok).toBe(true);
+    expect(grantStart.result?.status).toBe("approval_pending");
+    const approvalId = grantStart.result!.approvalId;
+    const ownerToken = readFileSync(tokenPath, "utf8").trim();
+    expect(JSON.stringify(grantStart)).not.toContain(ownerToken);
+
+    // 3. Wrong owner token file is refused over the daemon socket by the `mcp otp` CLI!
+    const badTokenPath = join(socketDir, "wrong.token");
+    writeFileSync(badTokenPath, "forged-owner-token", { mode: 0o600 });
+    const unauthCli = await runCliCapture([
+      "pending",
+      "--socket",
+      socketPath,
+      "--token-file",
+      badTokenPath,
+      "--json",
+    ]);
+    expect(unauthCli.exitCode).toBe(1);
+    expect(unauthCli.stderr).toContain("permission_denied");
+
+    // 4. Owner inspects pending OTP choices over the daemon socket via `mcp otp pending --json`.
+    const pendingCli = await runCliCapture([
+      "pending",
+      "--socket",
+      socketPath,
+      "--token-file",
+      tokenPath,
+      "--json",
+    ]);
+    expect(pendingCli.exitCode, pendingCli.stderr).toBe(0);
+    expect(pendingCli.stdout).not.toContain(secretCode);
+    expect(pendingCli.stdout).not.toContain(deniedCode);
+    expect(pendingCli.stdout).not.toContain(ownerToken);
+    const pendingPayload = JSON.parse(pendingCli.stdout) as {
+      pending: Array<{ approvalId: string; candidates: Array<{ messageId: string }> }>;
+    };
+    expect(pendingPayload.pending).toHaveLength(1);
+    expect(pendingPayload.pending[0]?.approvalId).toBe(approvalId);
+    expect(pendingPayload.pending[0]?.candidates.map((c) => c.messageId).sort()).toEqual([
+      "msg-daemon-cli-1",
+      "msg-daemon-cli-2",
+    ]);
+
+    // 5. Owner approves `msg-daemon-cli-1` over the daemon socket via `mcp otp approve`.
+    const approveCli = await runCliCapture([
+      "approve",
+      approvalId,
+      "msg-daemon-cli-1",
+      "--socket",
+      socketPath,
+      "--token-file",
+      tokenPath,
+      "--json",
+    ]);
+    expect(approveCli.exitCode, approveCli.stderr).toBe(0);
+    expect(JSON.parse(approveCli.stdout)).toEqual({
+      approvalId,
+      status: "approved",
+      selectedMessageId: "msg-daemon-cli-1",
+    });
+
+    // 6. Agent resumes `vault.grant` over the daemon socket -> approved and recorded in CeremonyJournal.
+    const grantResumed = (await agentClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.grant",
+      params: {
+        kind: "otp",
+        approvalId,
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        topOrigin: LOGIN_ORIGIN,
+        recipientFrameOrigin: LOGIN_ORIGIN,
+        frameDocGen: driver.docGen,
+        detail: {
+          challengeStart,
+          target: { kind: "selector", selector: "#otp-daemon" },
+        },
+      },
+    })) as { ok: boolean; result?: { approved: boolean; approvalId: string } };
+    expect(grantResumed.ok).toBe(true);
+    expect(grantResumed.result?.approved).toBe(true);
+
+    // 7. Changing the recipient field within the same document is refused over the daemon socket.
+    const wrongFieldOverSocket = (await agentClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.otp",
+      params: {
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        topOrigin: LOGIN_ORIGIN,
+        approvalId,
+        challengeStart,
+        timeoutMs: 0,
+        target: { kind: "selector", selector: "#other-field" },
+      },
+    })) as { ok: boolean; error?: { code: string } };
+    expect(wrongFieldOverSocket.ok).toBe(false);
+    expect(wrongFieldOverSocket.error?.code).toBe("binding_mismatch");
+    expect(driver.typed).toHaveLength(0);
+
+    // 8. Exact pinned field over the daemon socket injects `secretCode` sealed once without leaking!
+    const injectedOverSocket = (await agentClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.otp",
+      params: {
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        topOrigin: LOGIN_ORIGIN,
+        approvalId,
+        challengeStart,
+        timeoutMs: 0,
+        target: { kind: "selector", selector: "#otp-daemon" },
+      },
+    })) as { ok: boolean; result?: { injected: boolean; length: number; submitted: boolean } };
+    expect(injectedOverSocket.ok).toBe(true);
+    expect(injectedOverSocket.result).toEqual({ injected: true, length: 6, submitted: false });
+    expect(driver.typed).toEqual([{ selector: "#otp-daemon", text: secretCode, sealed: true }]);
+    expect(JSON.stringify(injectedOverSocket)).not.toContain(secretCode);
+
+    // 9. Owner denial path over the daemon socket (`mcp otp deny`).
+    const grantToDeny = (await agentClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.grant",
+      params: {
+        kind: "otp",
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        topOrigin: LOGIN_ORIGIN,
+        recipientFrameOrigin: LOGIN_ORIGIN,
+        frameDocGen: driver.docGen,
+        detail: {
+          challengeStart,
+          target: { kind: "selector", selector: "#otp-daemon" },
+        },
+      },
+    })) as { ok: boolean; result?: { approvalId: string } };
+    expect(grantToDeny.ok).toBe(true);
+    const denyApprovalId = grantToDeny.result!.approvalId;
+    const denyCli = await runCliCapture([
+      "deny",
+      denyApprovalId,
+      "--reason",
+      "not_my_login",
+      "--socket",
+      socketPath,
+      "--token-file",
+      tokenPath,
+      "--json",
+    ]);
+    expect(denyCli.exitCode, denyCli.stderr).toBe(0);
+    expect(JSON.parse(denyCli.stdout)).toEqual({
+      approvalId: denyApprovalId,
+      status: "denied",
+    });
+    const resumedDenied = (await agentClient.call("rpc", {
+      rpcVersion: 1,
+      sessionId,
+      method: "vault.grant",
+      params: {
+        kind: "otp",
+        approvalId: denyApprovalId,
+        contextId: driver.contextId,
+        pageId: driver.pageId,
+        docGen: driver.docGen,
+        topOrigin: LOGIN_ORIGIN,
+        recipientFrameOrigin: LOGIN_ORIGIN,
+        frameDocGen: driver.docGen,
+        detail: {
+          challengeStart,
+          target: { kind: "selector", selector: "#otp-daemon" },
+        },
+      },
+    })) as { ok: boolean; error?: { code: string; message: string } };
+    expect(resumedDenied.ok).toBe(false);
+    expect(resumedDenied.error?.code).toBe("approval_denied");
+    expect(resumedDenied.error?.message).toContain("not_my_login");
   });
 });
