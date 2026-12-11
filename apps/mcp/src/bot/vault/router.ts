@@ -45,9 +45,9 @@ export interface VaultProviderRouterOptions {
  * Broker-side pluggable `VaultProvider` router implementing `ReplVaultProvider`.
  *
  * Enforces strict explicit routing by `provider` parameter or reference scheme
- * (`vault://` -> squire, `op://` -> 1password, `keychain://` -> keychain,
- * `bw://` -> bitwarden) and NEVER silently falls back across providers or
- * accounts on unlock denial, locked state, or provider unavailability.
+ * (`vault://` -> squire, `op://` -> 1password, `bw://` -> bitwarden) and NEVER
+ * silently falls back across providers or accounts on unlock denial, locked
+ * state, or provider unavailability.
  *
  * Payment operations (`cards`, `resolveCardSecret`, and implicit `kind: "payment"`
  * approvals) remain pinned to `paymentProvider` (`"squire"` by default) even when

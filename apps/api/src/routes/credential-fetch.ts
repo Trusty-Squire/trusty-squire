@@ -89,12 +89,11 @@ const REASON_MAX_CHARS = 200;
 
 const EXTERNAL_REVEAL_SCHEMES = {
   "1password": "op://",
-  keychain: "keychain://",
   bitwarden: "bw://",
 } as const;
 
 function isExternalRevealReference(ref: string): boolean {
-  return /^(?:op|keychain|bw):\/\//i.test(ref);
+  return /^(?:op|bw):\/\//i.test(ref);
 }
 
 const createBody = z
@@ -104,10 +103,10 @@ const createBody = z
     name: z.string().min(1).max(60).optional(),
     field: z.string().min(1).max(120).optional(),
     reason: z.string().max(REASON_MAX_CHARS).optional(),
-    // Local 3rd-party vault providers (1Password, Keychain, Bitwarden) use the
+    // Local 3rd-party vault providers (1Password, Bitwarden) use the
     // same Vouchflow passkey approval ceremony without storing the secret in
     // Squire's cloud vault. Absent for Squire Vault credentials.
-    external_provider: z.enum(["1password", "keychain", "bitwarden"]).optional(),
+    external_provider: z.enum(["1password", "bitwarden"]).optional(),
     // Optional local vault account selector bound into the signed ceremony
     // payload and pending-approval intent hash (valid only with external_provider).
     external_account: z.string().min(1).max(200).optional(),
@@ -491,7 +490,7 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     }
 
     const record = claim.record;
-    // External 3rd-party vault providers (1Password, Keychain, Bitwarden) hold
+    // External 3rd-party vault providers (1Password, Bitwarden) hold
     // their secret material locally in the broker; the API authorizes and
     // single-use-consumes the passkey approval without touching Squire's cloud vault.
     if (isExternalRevealReference(record.credentialReference)) {

@@ -83,7 +83,6 @@ import {
   VaultProviderRouter,
   brokerVaultFetchPolicyPath,
   createBitwardenVaultProvider,
-  createKeychainVaultProvider,
   createOnePasswordVaultProvider,
   createSquireVaultProvider,
   hostAllowedByCredential,
@@ -345,14 +344,13 @@ function closedResult(value: unknown): boolean {
   );
 }
 
-const EXTERNAL_REVEAL_SCHEME: Record<"1password" | "keychain" | "bitwarden", string> = {
+const EXTERNAL_REVEAL_SCHEME: Record<"1password" | "bitwarden", string> = {
   "1password": "op://",
-  keychain: "keychain://",
   bitwarden: "bw://",
 };
 
 function canonicalExternalRevealRef(
-  provider: "1password" | "keychain" | "bitwarden",
+  provider: "1password" | "bitwarden",
   ref: string,
 ): string {
   const trimmed = ref.trim();
@@ -362,7 +360,7 @@ function canonicalExternalRevealRef(
 }
 
 function expectedExternalRevealService(
-  provider: "1password" | "keychain" | "bitwarden",
+  provider: "1password" | "bitwarden",
   account: string | undefined,
 ): string {
   const trimmed = account?.trim();
@@ -374,7 +372,7 @@ function matchesExternalRevealBinding(
     readonly credential: { readonly reference: string; readonly service: string | null };
     readonly field: string | null;
   },
-  provider: "1password" | "keychain" | "bitwarden",
+  provider: "1password" | "bitwarden",
   ref: string,
   account: string | undefined,
   field: string | undefined,
@@ -821,7 +819,7 @@ export class OperatorBroker implements BrokerTransportPort {
     const hasSharedTransportDefaults =
       sharedTransportDefaults !== undefined && Object.keys(sharedTransportDefaults).length > 0;
     const resolvedProviderPolicies: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>> = {};
-    for (const id of ["squire", "1password", "keychain", "bitwarden"] as const) {
+    for (const id of ["squire", "1password", "bitwarden"] as const) {
       const specific = rawProviderPolicies[id];
       const fallbackRoutes =
         specific?.routes === undefined && mergedDefaultPolicy?.routes !== undefined
@@ -879,7 +877,6 @@ export class OperatorBroker implements BrokerTransportPort {
 
     const squirePolicyConfig = this.vaultProviderFetchPolicies.squire;
     const opPolicyConfig = this.vaultProviderFetchPolicies["1password"];
-    const kcPolicyConfig = this.vaultProviderFetchPolicies.keychain;
     const bwPolicyConfig = this.vaultProviderFetchPolicies.bitwarden;
 
     const squireProvider =
@@ -907,16 +904,6 @@ export class OperatorBroker implements BrokerTransportPort {
         onUnlockPrompt,
         revealApprover,
       });
-    const keychainProvider =
-      this.config.vaultProviders?.keychain ??
-      createKeychainVaultProvider({
-        unlockCoordinator: this.vaultUnlockCoordinator,
-        fetchPolicy: this.vaultFetchPolicy,
-        ...(kcPolicyConfig !== undefined ? { fetchPolicyConfig: kcPolicyConfig } : {}),
-        ceremonyGate: this.authority.ceremonyGate,
-        onUnlockPrompt,
-        revealApprover,
-      });
     const bitwardenProvider =
       this.config.vaultProviders?.bitwarden ??
       createBitwardenVaultProvider({
@@ -932,7 +919,6 @@ export class OperatorBroker implements BrokerTransportPort {
       providers: {
         squire: squireProvider,
         "1password": onePasswordProvider,
-        keychain: keychainProvider,
         bitwarden: bitwardenProvider,
       },
       defaultProvider: this.config.defaultVaultProvider ?? "squire",

@@ -11,7 +11,7 @@ import type {
 } from "../repl/broker-bridge.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 
-export const VAULT_PROVIDER_IDS = ["squire", "1password", "keychain", "bitwarden"] as const;
+export const VAULT_PROVIDER_IDS = ["squire", "1password", "bitwarden"] as const;
 
 export type VaultProviderId = (typeof VAULT_PROVIDER_IDS)[number];
 
@@ -20,7 +20,6 @@ const VAULT_PROVIDER_SET: ReadonlySet<string> = new Set(VAULT_PROVIDER_IDS);
 const SCHEME_TO_PROVIDER: ReadonlyMap<string, VaultProviderId> = new Map<string, VaultProviderId>([
   ["vault", "squire"],
   ["op", "1password"],
-  ["keychain", "keychain"],
   ["bw", "bitwarden"],
 ]);
 
@@ -43,9 +42,9 @@ export function assertVaultProviderId(value: string): VaultProviderId {
 
 /**
  * Inspect a credential reference for a vault provider scheme (`vault://`, `op://`,
- * `keychain://`, `bw://`). Uses an own-key Map lookup (never prototype properties).
+ * `bw://`). Uses an own-key Map lookup (never prototype properties).
  * Returns `null` for bare IDs/service names with no scheme.
- * Throws `BrokerRefusal("invalid_provider", ...)` for unknown schemes.
+ * Throws `BrokerRefusal("invalid_provider", ...)` for unknown or unsupported schemes.
  */
 export function parseProviderSchemeFromRef(ref: string): VaultProviderId | null {
   const match = REF_SCHEME_PATTERN.exec(ref.trim());
@@ -55,7 +54,7 @@ export function parseProviderSchemeFromRef(ref: string): VaultProviderId | null 
   if (mapped !== undefined) return mapped;
   throw new BrokerRefusal(
     "invalid_provider",
-    `Unsupported vault reference scheme "${scheme}://". Supported schemes: vault://, op://, keychain://, bw://`,
+    `Unsupported vault reference scheme "${scheme}://". Supported schemes: vault://, op://, bw://`,
   );
 }
 
@@ -423,19 +422,6 @@ export function assertValidVaultSelectors(
       );
     }
     for (const seg of parts) assertSafeCliArg("1password reference segment", seg);
-  } else if (provider === "keychain" && lower.startsWith("keychain://")) {
-    const parts = trimmed
-      .slice("keychain://".length)
-      .split("/")
-      .filter((s) => s.length > 0)
-      .map(safeDecodeSelectorSegment);
-    if (parts.length < 1) {
-      throw new BrokerRefusal(
-        "invalid_arguments",
-        `Invalid keychain reference "${params.ref}": expected keychain://<service>[/<account>]`,
-      );
-    }
-    for (const seg of parts) assertSafeCliArg("keychain reference segment", seg);
   } else if (provider === "bitwarden" && lower.startsWith("bw://")) {
     const parts = trimmed
       .slice("bw://".length)

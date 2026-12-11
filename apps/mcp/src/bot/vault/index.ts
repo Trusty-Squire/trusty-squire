@@ -74,11 +74,6 @@ export {
   type OnePasswordProviderOptions,
 } from "./providers/onepassword.js";
 export {
-  createKeychainVaultProvider,
-  parseKeychainRef,
-  type KeychainProviderOptions,
-} from "./providers/keychain.js";
-export {
   createBitwardenVaultProvider,
   parseBitwardenRef,
   type BitwardenProviderOptions,

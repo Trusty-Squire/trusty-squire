@@ -25,7 +25,6 @@ import {
   VAULT_FETCH_ROUTES_ENV,
   VaultProviderRouter,
   createBitwardenVaultProvider,
-  createKeychainVaultProvider,
   createOnePasswordVaultProvider,
   createSquireVaultProvider,
   defaultPinnedHttpsExecutor,
@@ -337,14 +336,13 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     expect(squireListSpy).not.toHaveBeenCalled();
   });
 
-  it("rejects mismatched provider/scheme and unknown providers before invoking any adapter", async () => {
+  it("rejects mismatched provider/scheme and unknown/unsupported providers (including keychain) before invoking any adapter", async () => {
     const squireSpy = vi.fn(async () => null);
     const opSpy = vi.fn(async () => null);
-    const kcSpy = vi.fn(async () => null);
     const bwSpy = vi.fn(async () => null);
 
     const makeSpyProvider = (
-      id: "squire" | "1password" | "keychain" | "bitwarden",
+      id: "squire" | "1password" | "bitwarden",
       spy: ReturnType<typeof vi.fn>,
     ): VaultProvider => ({
       id,
@@ -366,7 +364,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       providers: {
         squire: makeSpyProvider("squire", squireSpy),
         "1password": makeSpyProvider("1password", opSpy),
-        keychain: makeSpyProvider("keychain", kcSpy),
         bitwarden: makeSpyProvider("bitwarden", bwSpy),
       },
     });
@@ -399,31 +396,34 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
 
     const mismatchFetch = await bridge.dispatch("call_mm_2", "vault.fetch", {
       credentialId: "bw://item_1",
-      provider: "keychain",
+      provider: "1password",
       url: "https://api.github.com/user",
     });
     expect(mismatchFetch.ok).toBe(false);
     expect(mismatchFetch.error?.code).toBe("provider_mismatch");
 
-    // Unknown provider name
-    const unknownList = await bridge.dispatch("call_unk_1", "vault.list", {
-      provider: "lastpass",
-    });
-    expect(unknownList.ok).toBe(false);
-    expect(unknownList.error?.code).toBe("invalid_provider");
+    // Unknown / unsupported provider names (including removed OS-native `keychain`)
+    for (const unsupported of ["lastpass", "keychain"]) {
+      const unknownList = await bridge.dispatch(`call_unk_${unsupported}`, "vault.list", {
+        provider: unsupported,
+      });
+      expect(unknownList.ok).toBe(false);
+      expect(unknownList.error?.code).toBe("invalid_provider");
+    }
 
-    // Unknown reference scheme
-    const unknownScheme = await bridge.dispatch("call_unk_2", "vault.fetch", {
-      credentialId: "lastpass://Work/Item",
-      url: "https://api.github.com/user",
-    });
-    expect(unknownScheme.ok).toBe(false);
-    expect(unknownScheme.error?.code).toBe("invalid_provider");
+    // Unknown / unsupported reference schemes (including `keychain://`)
+    for (const badRef of ["lastpass://Work/Item", "keychain://api.example.com/alice"]) {
+      const unknownScheme = await bridge.dispatch(`call_scheme_${badRef}`, "vault.fetch", {
+        credentialId: badRef,
+        url: "https://api.github.com/user",
+      });
+      expect(unknownScheme.ok).toBe(false);
+      expect(unknownScheme.error?.code).toBe("invalid_provider");
+    }
 
     // None of the adapters were invoked!
     expect(squireSpy).not.toHaveBeenCalled();
     expect(opSpy).not.toHaveBeenCalled();
-    expect(kcSpy).not.toHaveBeenCalled();
     expect(bwSpy).not.toHaveBeenCalled();
   });
 
@@ -1011,7 +1011,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     expect(val.grantErr.code).toBe("approval_kind_not_supported");
   });
 
-  it("routes cleanly across squire, 1password, keychain (macOS & Linux), and bitwarden (with env-only BW_SESSION)", async () => {
+  it("routes cleanly across squire, 1password, and bitwarden (with env-only BW_SESSION) while rejecting unsupported OS keychains", async () => {
     const gate = new CeremonyGate();
     const fetchPolicy = new LocalVaultFetchPolicy({
       dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
@@ -1024,32 +1024,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       ceremonyGate: gate,
     });
 
-    // 1. Keychain (macOS security CLI)
-    const kcDarwinRunner: CommandRunner = async (_cmd, opts) => {
-      if (opts.args[0] === "show-keychain-info") return { exitCode: 0, stdout: "", stderr: "" };
-      if (opts.args[0] === "dump-keychain") {
-        return {
-          exitCode: 0,
-          stdout: `keychain: "/Users/me/Library/Keychains/login.keychain-db"\n    "acct"<blob>="alice"\n    "svce"<blob>="api.keychain.example"\n`,
-          stderr: "",
-        };
-      }
-      if (opts.args[0] === "find-generic-password") {
-        return { exitCode: 0, stdout: "kc-secret-token-5555\n", stderr: "" };
-      }
-      return { exitCode: 44, stdout: "", stderr: "not found" };
-    };
-    const keychainProvider = createKeychainVaultProvider({
-      platform: "darwin",
-      runner: kcDarwinRunner,
-      fetchPolicy,
-      fetchPolicyConfig: {
-        routes: [{ host: "api.keychain.example", pathPrefixes: ["/v1/"] }],
-      },
-      ceremonyGate: gate,
-    });
-
-    // 2. Bitwarden (`bw` CLI — verifies BW_SESSION is passed ONLY via env, NEVER in args)
+    // 1. Bitwarden (`bw` CLI — verifies BW_SESSION is passed ONLY via env, NEVER in args)
     const bwObservedCalls: Array<{ args: readonly string[]; bwSessionEnv?: string }> = [];
     const BW_SESSION_TOKEN = "bw_session_secret_98765";
     const BW_PASSWORD = "bw-login-secret-332211";
@@ -1108,7 +1083,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       ceremonyGate: gate,
     });
 
-    // 3. Squire provider stub
+    // 2. Squire provider stub
     const squireProvider: VaultProvider = {
       id: "squire",
       list: async () => [
@@ -1126,7 +1101,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     const router = new VaultProviderRouter({
       providers: {
         squire: squireProvider,
-        keychain: keychainProvider,
         bitwarden: bitwardenProvider,
         "1password": createOnePasswordVaultProvider({
           runner: async () => ({ exitCode: 127, stdout: "", stderr: "ENOENT", notFound: true }),
@@ -1140,27 +1114,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     const defaultList = await router.list();
     expect(defaultList).toHaveLength(1);
     expect(defaultList[0]?.provider).toBe("squire");
-
-    // Keychain list + login + fetch
-    const kcList = await router.list({ provider: "keychain" });
-    expect(kcList).toHaveLength(1);
-    expect(kcList[0]).toMatchObject({
-      id: "keychain://api.keychain.example/alice",
-      provider: "keychain",
-      usernameHint: "alice",
-    });
-    const kcLogin = await router.resolveLoginSecret(
-      "keychain://api.keychain.example/alice",
-      "https://api.keychain.example",
-    );
-    expect(kcLogin).toEqual({ username: "alice", password: "kc-secret-token-5555" });
-    const kcFetch = await router.fetch({
-      credentialId: "keychain://api.keychain.example/alice",
-      url: "https://api.keychain.example/v1/profile",
-    });
-    expect(kcFetch.status).toBe(200);
-    expect(kcFetch.body).not.toContain("kc-secret-token-5555");
-    expect(kcFetch.body).toContain(REDACTED_SECRET_MARKER);
 
     // Bitwarden list + login + fetch, verifying BW_SESSION never appears in CLI argv
     const bwList = await router.list({ provider: "bitwarden" });
@@ -1189,19 +1142,13 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     const listCall = bwObservedCalls.find((c) => c.args[0] === "list");
     expect(listCall?.bwSessionEnv).toBe(BW_SESSION_TOKEN);
 
-    // Keychain unlock denial on Linux secret-tool returns typed `vault_unlock_denied`
-    const kcLinuxDenied = createKeychainVaultProvider({
-      platform: "linux",
-      runner: async () => ({ exitCode: 1, stdout: "", stderr: "user canceled keychain unlock" }),
+    // Unsupported OS keychain provider/scheme is rejected explicitly as `invalid_provider`
+    await expect(router.list({ provider: "keychain" })).rejects.toMatchObject({
+      code: "invalid_provider",
     });
-    await expect(kcLinuxDenied.list()).rejects.toMatchObject({ code: "vault_unlock_denied" });
-
-    // Keychain unsupported platform returns typed `provider_unavailable`
-    const kcUnsupported = createKeychainVaultProvider({
-      platform: "win32",
-    });
-    await expect(kcUnsupported.list()).rejects.toMatchObject({ code: "provider_unavailable" });
-    expect(await kcUnsupported.status!()).toMatchObject({ available: false, unlocked: false });
+    await expect(
+      router.resolveLoginSecret("keychain://api.example.com/alice", "https://api.example.com"),
+    ).rejects.toMatchObject({ code: "invalid_provider" });
   });
 
   it("supports 1Password op read field refs (fail-closed without allowedHosts) and stdin-only vault.capture", async () => {
@@ -1461,15 +1408,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       }),
       ceremonyGate: freshGate,
     });
-    const leakyKc = createKeychainVaultProvider({
-      platform: "darwin",
-      runner: async () => ({
-        exitCode: 1,
-        stdout: "",
-        stderr: `security crash ${UNREGISTERED_STDERR_SECRET}`,
-      }),
-      ceremonyGate: freshGate,
-    });
     const leakyBw = createBitwardenVaultProvider({
       runner: async () => ({
         exitCode: 1,
@@ -1478,7 +1416,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       }),
       ceremonyGate: freshGate,
     });
-    for (const p of [leakyOp, leakyKc, leakyBw]) {
+    for (const p of [leakyOp, leakyBw]) {
       try {
         await p.list();
         expect.unreachable("expected CLI error");
@@ -1496,7 +1434,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       providers: {
         squire: { id: "squire", list: async () => [], resolveLoginSecret: adapterSpy },
         "1password": { id: "1password", list: async () => [], resolveLoginSecret: adapterSpy },
-        keychain: { id: "keychain", list: async () => [], resolveLoginSecret: adapterSpy },
         bitwarden: { id: "bitwarden", list: async () => [], resolveLoginSecret: adapterSpy },
       },
     });
@@ -1505,6 +1442,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       "__proto__://Work/Item",
       "toString://Work/Item",
       "valueOf://Work/Item",
+      "keychain://api.example.com/alice",
     ]) {
       await expect(
         guardRouter.resolveLoginSecret(protoRef, "https://example.com"),
@@ -1514,7 +1452,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       { ref: "op://--vault/item" },
       { ref: "op://Work/-item" },
       { ref: "op://onlyone" },
-      { ref: "keychain://-s/alice" },
       { ref: "bw://--session" },
       { ref: "op://Work/Item", account: "--vault=Admin" },
     ]) {
@@ -1570,36 +1507,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       code: "account_mismatch",
     });
     expect(squireApiSpy).not.toHaveBeenCalled();
-
-    // Keychain refuses conflicting ref vs explicit account AND filters `list()` by account!
-    let kcSubprocessCalled = false;
-    const kcAcctProvider = createKeychainVaultProvider({
-      platform: "darwin",
-      runner: async (_cmd, opts) => {
-        if (opts.args[0] === "show-keychain-info") return { exitCode: 0, stdout: "", stderr: "" };
-        if (opts.args[0] === "dump-keychain") {
-          return {
-            exitCode: 0,
-            stdout: [
-              `keychain: "login"\n    "acct"<blob>="alice"\n    "svce"<blob>="api.one.example"\n`,
-              `keychain: "login"\n    "acct"<blob>="bob"\n    "svce"<blob>="api.two.example"\n`,
-            ].join(""),
-            stderr: "",
-          };
-        }
-        kcSubprocessCalled = true;
-        return { exitCode: 0, stdout: "secret", stderr: "" };
-      },
-    });
-    await expect(
-      kcAcctProvider.resolveLoginSecret("keychain://api.one.example/alice", "https://api.one.example", {
-        account: "bob",
-      }),
-    ).rejects.toMatchObject({ code: "account_mismatch" });
-    expect(kcSubprocessCalled).toBe(false);
-    const aliceOnly = await kcAcctProvider.list({ account: "alice" });
-    expect(aliceOnly).toHaveLength(1);
-    expect(aliceOnly[0]?.usernameHint).toBe("alice");
 
     // 8. Local login MUST fail closed on missing or malformed host metadata, leaving page untouched!
     const noHostOp = createOnePasswordVaultProvider({
@@ -1852,7 +1759,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     expect(unlockPromptEvents).toHaveLength(1);
     expect(unlockPromptEvents[0]).toMatchObject({ provider: "1password", account: "work" });
 
-    // 2. Approved local `vault.reveal` works for 1Password, Keychain, and Bitwarden when authorized,
+    // 2. Approved local `vault.reveal` works for 1Password and Bitwarden when authorized,
     //    while forged/unapproved approvalIds stay denied!
     const approvedIds = new Set<string>();
     const consumedIds = new Set<string>();
@@ -1902,17 +1809,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       },
       revealApprover: approver,
     });
-    const revealKc = createKeychainVaultProvider({
-      platform: "darwin",
-      runner: async (_cmd, opts) => {
-        if (opts.args[0] === "show-keychain-info") return { exitCode: 0, stdout: "", stderr: "" };
-        if (opts.args[0] === "find-generic-password") {
-          return { exitCode: 0, stdout: "kc-revealed-value-222\n", stderr: "" };
-        }
-        return { exitCode: 44, stdout: "", stderr: "not found" };
-      },
-      revealApprover: approver,
-    });
     const revealBw = createBitwardenVaultProvider({
       runner: async (_cmd, opts) => {
         if (opts.args[0] === "status") {
@@ -1940,7 +1836,6 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       expected: string;
     }> = [
       { provider: revealOp, ref: "op://Work/rev_1", field: "api_key", expected: "op-revealed-value-111" },
-      { provider: revealKc, ref: "keychain://api.example.com/alice", expected: "kc-revealed-value-222" },
       { provider: revealBw, ref: "bw://bw_rev", field: "password", expected: "bw-revealed-value-333" },
     ];
     for (const tc of revealCases) {
@@ -2059,7 +1954,7 @@ process.exit(1);
     let consumeCalls = 0;
     const mockApi = {
       createExternalCredentialFetchApproval: async (input: {
-        external_provider: "1password" | "keychain" | "bitwarden";
+        external_provider: "1password" | "bitwarden";
         external_account?: string;
         reference: string;
         field?: string;
@@ -2659,7 +2554,7 @@ process.exit(1);
     expect(brokenRes.status).toBe("denied");
   });
 
-  it("loads explicit broker vault.fetch routes for normally configured Squire Cloud and Keychain providers and refuses disallowed redirects", async () => {
+  it("loads explicit broker vault.fetch routes for normally configured Squire Cloud and Bitwarden providers and refuses disallowed redirects", async () => {
     const tempDir = mkdtempSync(join(tmpdir(), "squire-vault-policy-"));
     cleanups.push(() => rmSync(tempDir, { recursive: true, force: true }));
     const policyFile = join(tempDir, "vault-fetch-policy.json");
@@ -2669,8 +2564,8 @@ process.exit(1);
         routes: [{ host: "api.squire.test", pathPrefixes: ["/v1/"], methods: ["GET"] }],
         crossOriginRedirectPolicy: "refuse",
         providers: {
-          keychain: {
-            routes: [{ host: "api.keychain.test", pathPrefixes: ["/v2/"], methods: ["GET"] }],
+          bitwarden: {
+            routes: [{ host: "api.bitwarden.test", pathPrefixes: ["/v2/"], methods: ["GET"] }],
           },
         },
       }),
@@ -2786,30 +2681,31 @@ process.exit(1);
       "GET https://api.squire.test/v1/redirect-admin",
     ]);
 
-    // 2. Keychain through default OperatorBroker wiring (NO injected vaultProviders; only
-    //    vaultFetchPolicyPath supplies `providers.keychain.routes` while transport DNS/HTTPS
+    // 2. Bitwarden through default OperatorBroker wiring (NO injected vaultProviders; only
+    //    vaultFetchPolicyPath supplies `providers.bitwarden.routes` while transport DNS/HTTPS
     //    is intercepted locally so no public internet call occurs):
     //    permits `/v2/items` and refuses a redirect to `/admin/secret` without reaching upstream.
-    const kcBinDir = join(tempDir, "kc-bin");
-    const kcShim =
-      process.platform === "darwin"
-        ? `#!/bin/sh\nif [ "$1" = "show-keychain-info" ]; then exit 0; fi\nif [ "$1" = "find-generic-password" ]; then printf 'kc-prod-secret-99\\n'; exit 0; fi\nexit 44\n`
-        : `#!/bin/sh\nif [ "$1" = "search" ]; then exit 0; fi\nif [ "$1" = "lookup" ]; then printf 'kc-prod-secret-99\\n'; exit 0; fi\nexit 1\n`;
+    const bwBinDir = join(tempDir, "bw-bin");
+    const bwShim = [
+      "#!/bin/sh",
+      'if [ "$1" = "status" ]; then printf \'{"status":"unlocked","userEmail":"ops@bitwarden.test"}\\n\'; exit 0; fi',
+      'if [ "$1" = "get" ] && [ "$2" = "item" ]; then printf \'{"id":"bw_cfg_1","name":"BW API","type":1,"login":{"username":"svc","password":"bw-prod-secret-99","uris":[{"uri":"https://api.bitwarden.test"}]}}\\n\'; exit 0; fi',
+      "exit 1",
+    ].join("\n");
     const { mkdirSync, chmodSync } = await import("node:fs");
-    mkdirSync(kcBinDir, { recursive: true });
-    const shimName = process.platform === "darwin" ? "security" : "secret-tool";
-    const shimPath = join(kcBinDir, shimName);
-    writeFileSync(shimPath, kcShim, "utf8");
+    mkdirSync(bwBinDir, { recursive: true });
+    const shimPath = join(bwBinDir, "bw");
+    writeFileSync(shimPath, `${bwShim}\n`, "utf8");
     chmodSync(shimPath, 0o755);
 
-    const kcUpstreamHits: string[] = [];
-    const kcBroker = new OperatorBroker({
+    const bwUpstreamHits: string[] = [];
+    const bwBroker = new OperatorBroker({
       registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: policyFile,
       vaultFetchPolicy: new LocalVaultFetchPolicy({
         dnsLookup: async () => [{ address: "93.184.216.34", family: 4 }],
         httpExecutor: async (req) => {
-          kcUpstreamHits.push(`${req.method} ${req.url.toString()}`);
+          bwUpstreamHits.push(`${req.method} ${req.url.toString()}`);
           if (req.url.pathname === "/v2/redirect-admin") {
             return {
               status: 302,
@@ -2818,88 +2714,101 @@ process.exit(1);
               truncated: false,
             };
           }
-          expect(req.headers["Authorization"]).toBe("Bearer kc-prod-secret-99");
+          expect(req.headers["Authorization"]).toBe("Bearer bw-prod-secret-99");
           return {
             status: 200,
             headers: { "content-type": "application/json" },
-            body: JSON.stringify({ ok: true, echoed: "kc-prod-secret-99" }),
+            body: JSON.stringify({ ok: true, echoed: "bw-prod-secret-99" }),
             truncated: false,
           };
         },
       }),
     });
-    cleanups.push(() => kcBroker.shutdown());
-    const kcSessionId = await kcBroker.openReplSession(principal, {
+    cleanups.push(() => bwBroker.shutdown());
+    const bwSessionId = await bwBroker.openReplSession(principal, {
       driver,
       accountId: account.accountId,
     });
     const origPath = process.env["PATH"] ?? "";
-    process.env["PATH"] = `${kcBinDir}:${origPath}`;
+    process.env["PATH"] = `${bwBinDir}:${origPath}`;
     try {
-      const kcAllowed = await kcBroker.rpc(
+      const bwAllowed = await bwBroker.rpc(
         principal,
         {
           rpcVersion: 1,
-          sessionId: kcSessionId,
+          sessionId: bwSessionId,
           method: "vault.fetch",
           params: {
-            credentialId: "keychain://api.keychain.test/svc",
-            url: "https://api.keychain.test/v2/items",
+            credentialId: "bw://bw_cfg_1",
+            url: "https://api.bitwarden.test/v2/items",
             method: "GET",
             headers: { Authorization: "Bearer ${SECRET}" },
           },
         },
-        "req_kc_ok",
+        "req_bw_ok",
       );
-      expect(kcAllowed.ok).toBe(true);
-      const kcOkRes = kcAllowed.result as { status: number; body: string };
-      expect(kcOkRes.status).toBe(200);
-      expect(kcOkRes.body).not.toContain("kc-prod-secret-99");
-      expect(kcUpstreamHits).toEqual(["GET https://api.keychain.test/v2/items"]);
+      expect(bwAllowed.ok).toBe(true);
+      const bwOkRes = bwAllowed.result as { status: number; body: string };
+      expect(bwOkRes.status).toBe(200);
+      expect(bwOkRes.body).not.toContain("bw-prod-secret-99");
+      expect(bwUpstreamHits).toEqual(["GET https://api.bitwarden.test/v2/items"]);
 
-      const kcRefusedRedir = await kcBroker.rpc(
+      const bwRefusedRedir = await bwBroker.rpc(
         principal,
         {
           rpcVersion: 1,
-          sessionId: kcSessionId,
+          sessionId: bwSessionId,
           method: "vault.fetch",
           params: {
-            credentialId: "keychain://api.keychain.test/svc",
-            url: "https://api.keychain.test/v2/redirect-admin",
+            credentialId: "bw://bw_cfg_1",
+            url: "https://api.bitwarden.test/v2/redirect-admin",
             method: "GET",
             headers: { Authorization: "Bearer ${SECRET}" },
           },
         },
-        "req_kc_redir_refused",
+        "req_bw_redir_refused",
       );
-      expect(kcRefusedRedir.ok).toBe(false);
-      expect(kcRefusedRedir.error?.code).toBe("route_not_allowed");
-      expect(kcUpstreamHits).toEqual([
-        "GET https://api.keychain.test/v2/items",
-        "GET https://api.keychain.test/v2/redirect-admin",
+      expect(bwRefusedRedir.ok).toBe(false);
+      expect(bwRefusedRedir.error?.code).toBe("route_not_allowed");
+      expect(bwUpstreamHits).toEqual([
+        "GET https://api.bitwarden.test/v2/items",
+        "GET https://api.bitwarden.test/v2/redirect-admin",
       ]);
 
-      // Keychain cannot use Squire's route when `providers.keychain.routes` is configured.
-      const kcCrossRoute = await kcBroker.rpc(
+      // Bitwarden cannot use Squire's route when `providers.bitwarden.routes` is configured.
+      const bwCrossRoute = await bwBroker.rpc(
         principal,
         {
           rpcVersion: 1,
-          sessionId: kcSessionId,
+          sessionId: bwSessionId,
           method: "vault.fetch",
           params: {
-            credentialId: "keychain://api.squire.test/svc",
+            credentialId: "bw://bw_cfg_1",
             url: "https://api.squire.test/v1/items",
             method: "GET",
             headers: { Authorization: "Bearer ${SECRET}" },
           },
         },
-        "req_kc_cross_route",
+        "req_bw_cross_route",
       );
-      expect(kcCrossRoute.ok).toBe(false);
-      expect(kcCrossRoute.error?.code).toBe("host_not_allowed");
+      expect(bwCrossRoute.ok).toBe(false);
+      expect(bwCrossRoute.error?.code).toBe("host_not_allowed");
     } finally {
       process.env["PATH"] = origPath;
     }
+
+    // 3. Policy files naming the removed `keychain` provider fail closed (`invalid_vault_fetch_policy`).
+    const badProviderPolicyFile = join(tempDir, "bad-keychain-policy.json");
+    writeFileSync(
+      badProviderPolicyFile,
+      JSON.stringify({
+        providers: { keychain: { routes: [{ host: "api.example.test", pathPrefixes: ["/v1/"] }] } },
+      }),
+      "utf8",
+    );
+    expect(() =>
+      loadBrokerVaultFetchPolicyConfig({ policyPath: badProviderPolicyFile }),
+    ).toThrow(BrokerRefusal);
 
     // 3. Env-var shorthand (`TRUSTY_SQUIRE_VAULT_FETCH_ROUTES`) works and malformed JSON fails closed.
     const envLoaded = loadBrokerVaultFetchPolicyConfig({

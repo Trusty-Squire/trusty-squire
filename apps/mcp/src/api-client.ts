@@ -234,7 +234,7 @@ export class ApiClient extends SdkApiClient {
   // ── fetch_credential delivery: the single-use reveal (never part of the SDK) ──
 
   async createExternalCredentialFetchApproval(input: {
-    external_provider: "1password" | "keychain" | "bitwarden";
+    external_provider: "1password" | "bitwarden";
     external_account?: string;
     reference: string;
     field?: string;

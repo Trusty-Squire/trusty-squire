@@ -249,7 +249,6 @@ const fullPolicyDocumentSchema = z.union([
         .object({
           squire: singlePolicyConfigSchema.optional(),
           "1password": singlePolicyConfigSchema.optional(),
-          keychain: singlePolicyConfigSchema.optional(),
           bitwarden: singlePolicyConfigSchema.optional(),
         })
         .strict()
@@ -330,7 +329,7 @@ export function parseVaultFetchPolicyJson(
   const defaultPolicy = toVaultFetchPolicyConfig(baseFields);
   const providerPolicies: Partial<Record<VaultProviderId, VaultFetchPolicyConfig>> = {};
   if (providers !== undefined) {
-    for (const id of ["squire", "1password", "keychain", "bitwarden"] as const) {
+    for (const id of ["squire", "1password", "bitwarden"] as const) {
       const cfg = providers[id];
       if (cfg !== undefined) {
         providerPolicies[id] = toVaultFetchPolicyConfig(cfg);
