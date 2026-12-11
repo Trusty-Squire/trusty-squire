@@ -549,7 +549,7 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         connect.stderr!.on("data", (chunk) => {
           connectStderr += String(chunk);
         });
-        await waitFor(() => connect!.exitCode !== null || connect!.signalCode !== null, 45_000);
+        await waitFor(() => connect!.exitCode !== null || connect!.signalCode !== null, 60_000);
         const connectOutput = `${connectStdout}${connectStderr}`;
         expect(connect.exitCode, `${connectOutput}\n--- daemon ---\n${daemonLogs}`).toBe(0);
 

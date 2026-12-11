@@ -562,7 +562,11 @@ export async function launchSquirewrightChrome(
     ownedDisplayRig = createXvfbDisplayRig(options.windowSize ?? DEFAULT_WINDOW_SIZE);
     try {
       await startRemoteLoginDisplay(ownedDisplayRig);
-      effectiveBaseEnv = remoteLoginEnvironment(ownedDisplayRig, baseEnv);
+      const displayEnv = remoteLoginEnvironment(ownedDisplayRig, baseEnv);
+      effectiveBaseEnv =
+        !displayEnv.DBUS_SESSION_BUS_ADDRESS
+          ? { ...displayEnv, DBUS_SESSION_BUS_ADDRESS: "/dev/null" }
+          : displayEnv;
     } catch (err) {
       await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
       if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
@@ -748,7 +752,7 @@ export async function launchSquirewrightChrome(
     });
 
     await client.send("Browser.getVersion", undefined, {
-      timeoutMs: options.launchTimeoutMs ?? 15_000,
+      timeoutMs: options.launchTimeoutMs ?? 30_000,
       ...(options.signal !== undefined ? { signal: options.signal } : {}),
     });
 
