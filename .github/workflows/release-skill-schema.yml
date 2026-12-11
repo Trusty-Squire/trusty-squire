@@ -1,7 +1,7 @@
 name: Release skill-schema
 
-# Publishes @trusty-squire/skill-schema to npm whenever the version in
-# packages/skill-schema/package.json is bumped on `main`.
+# Publishes the unreleased version of @trusty-squire/skill-schema from
+# `main` when a release path changes, including the package README.
 #
 # Source of truth: packages/skill-schema/package.json `version` field.
 #   - main: must be a stable semver. Publishes `latest` tag.
@@ -29,6 +29,7 @@ on:
     branches: [main]
     paths:
       - "packages/skill-schema/package.json"
+      - "packages/skill-schema/README.md"
       - "pnpm-lock.yaml"
       - ".github/workflows/release-skill-schema.yml"
 

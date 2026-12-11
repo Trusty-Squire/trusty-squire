@@ -9,7 +9,7 @@ const packageRoot = fileURLToPath(new URL("../../", import.meta.url));
 const repoRoot = path.resolve(packageRoot, "../..");
 const script = path.join(packageRoot, "scripts", "package-readme.mjs");
 const canonicalReadme = path.join(repoRoot, "README.md");
-const tagline = "Empower agents with auth and payments.";
+const tagline = "The zero-touch browser runtime for agents.";
 
 let tmpDir: string;
 let source: string;
