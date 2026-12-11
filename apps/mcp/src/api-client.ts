@@ -436,6 +436,8 @@ export class ApiClient extends SdkApiClient {
         allowed_methods?: readonly string[];
         max_redirects?: number;
         cross_origin_redirect_policy?: "refuse" | "strip_auth";
+        max_response_bytes?: number;
+        timeout_ms?: number;
         strict_address_blocking?: boolean;
       };
     },

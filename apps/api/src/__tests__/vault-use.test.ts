@@ -9,6 +9,7 @@
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
 import { validateHeaderName } from "node:http";
+import { PassThrough } from "node:stream";
 import type { FastifyInstance } from "fastify";
 import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/session.js";
@@ -931,6 +932,196 @@ describe("POST /v1/vault/browser-fill", () => {
       });
     } finally {
       await policyServer.close();
+    }
+  });
+
+  it("enforces policy max_response_bytes and timeout_ms on POST /v1/vault/use and caps both at server limits", async () => {
+    const observedTimeouts: Array<{ headers: number; body: number }> = [];
+    let stalledBodyDestroyed = false;
+    const boundedDeps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+    const boundedServer = await buildServer({
+      deps: boundedDeps,
+      proxyExecutor: new HttpProxyExecutor({
+        maxResponseBytes: 128,
+        headersTimeoutMs: 90,
+        bodyTimeoutMs: 90,
+        lookupAll: async () => [{ address: "93.184.216.34", family: 4 }],
+        dispatch: async (input) => {
+          observedTimeouts.push({ headers: input.headersTimeoutMs, body: input.bodyTimeoutMs });
+          if (input.url.pathname === "/v1/declared-oversized") {
+            return {
+              status: 200,
+              headers: { "content-type": "application/json", "content-length": "999" },
+              bodyStream: streamOf("x".repeat(999)),
+              truncated: false,
+            };
+          }
+          if (input.url.pathname === "/v1/stream-oversized") {
+            return {
+              status: 200,
+              headers: { "content-type": "text/plain" },
+              bodyStream: streamOf("a".repeat(80)),
+              truncated: false,
+            };
+          }
+          if (input.url.pathname === "/v1/server-cap-oversized") {
+            return {
+              status: 200,
+              headers: { "content-type": "text/plain" },
+              bodyStream: streamOf("b".repeat(200)),
+              truncated: false,
+            };
+          }
+          if (input.url.pathname === "/v1/stall-headers") {
+            return await new Promise(() => undefined);
+          }
+          if (input.url.pathname === "/v1/stall-body") {
+            const pt = new PassThrough();
+            pt.write("partial-");
+            pt.once("close", () => {
+              stalledBodyDestroyed = true;
+            });
+            return {
+              status: 200,
+              headers: { "content-type": "text/plain" },
+              bodyStream: pt,
+              truncated: false,
+            };
+          }
+          return {
+            status: 200,
+            headers: { "content-type": "text/plain" },
+            bodyStream: streamOf("ok"),
+            truncated: false,
+          };
+        },
+      }),
+    });
+
+    try {
+      const account = await boundedDeps.accountStore.createAccount("bounds@example.test", "Bounds");
+      const cookie = await webCookie(boundedDeps, account.id);
+      const token = await agentToken(boundedDeps, account.id);
+      const reference = await storeCred({ server: boundedServer, deps: boundedDeps }, cookie, "OpenAI");
+
+      const basePolicy = {
+        routes: [{ host: "api.openai.com", path_prefixes: ["/v1/"], methods: ["GET"] }],
+        strict_address_blocking: true,
+      };
+
+      // 1. Small response within tighter policy `max_response_bytes: 32` succeeds.
+      const smallOk = await boundedServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy: { ...basePolicy, max_response_bytes: 32, timeout_ms: 100 },
+          http: { method: "GET", url: "https://api.openai.com/v1/ok" },
+        },
+      });
+      expect(smallOk.statusCode).toBe(200);
+      expect(observedTimeouts.at(-1)!.headers + observedTimeouts.at(-1)!.body).toBe(100);
+
+      // 2. Declared Content-Length exceeding tighter `max_response_bytes` is rejected.
+      const declaredTooBig = await boundedServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy: { ...basePolicy, max_response_bytes: 32 },
+          http: { method: "GET", url: "https://api.openai.com/v1/declared-oversized" },
+        },
+      });
+      expect(declaredTooBig.statusCode).toBe(502);
+      expect(declaredTooBig.json()).toMatchObject({ error: "response_too_large" });
+
+      // 3. Undeclared/streamed 80-byte response exceeds tighter `max_response_bytes: 32` (under server 128B cap).
+      const streamTooBig = await boundedServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy: { ...basePolicy, max_response_bytes: 32 },
+          http: { method: "GET", url: "https://api.openai.com/v1/stream-oversized" },
+        },
+      });
+      expect(streamTooBig.statusCode).toBe(502);
+      expect(streamTooBig.json()).toMatchObject({ error: "response_too_large" });
+
+      // 4. Policy asking for `max_response_bytes: 1_000_000` is capped at server's own 128B limit.
+      const serverCapTooBig = await boundedServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy: { ...basePolicy, max_response_bytes: 1_000_000 },
+          http: { method: "GET", url: "https://api.openai.com/v1/server-cap-oversized" },
+        },
+      });
+      expect(serverCapTooBig.statusCode).toBe(502);
+      expect(serverCapTooBig.json()).toMatchObject({ error: "response_too_large" });
+
+      // 5. Stalled headers honor tighter `timeout_ms: 40` and return 504 timeout.
+      const t0 = Date.now();
+      const stalledHeaders = await boundedServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy: { ...basePolicy, timeout_ms: 40 },
+          http: { method: "GET", url: "https://api.openai.com/v1/stall-headers" },
+        },
+      });
+      expect(stalledHeaders.statusCode).toBe(504);
+      expect(stalledHeaders.json()).toMatchObject({ error: "timeout" });
+      expect(Date.now() - t0).toBeLessThan(1000);
+      expect(observedTimeouts.at(-1)!.headers + observedTimeouts.at(-1)!.body).toBe(40);
+
+      // 6. Stalled body stream honors tighter `timeout_ms: 40`, returns 504 timeout, and destroys the stream.
+      const stalledBody = await boundedServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy: { ...basePolicy, timeout_ms: 40 },
+          http: { method: "GET", url: "https://api.openai.com/v1/stall-body" },
+        },
+      });
+      expect(stalledBody.statusCode).toBe(504);
+      expect(stalledBody.json()).toMatchObject({ error: "timeout" });
+      expect(stalledBodyDestroyed).toBe(true);
+
+      // 7. Policy asking for `timeout_ms: 60_000` is capped at server's own 180ms (90+90) budget.
+      const t1 = Date.now();
+      const serverCapTimeout = await boundedServer.inject({
+        method: "POST",
+        url: "/v1/vault/use",
+        headers: { authorization: `Bearer ${token}`, "content-type": "application/json" },
+        payload: {
+          reference,
+          redact_echoes: true,
+          policy: { ...basePolicy, timeout_ms: 60_000 },
+          http: { method: "GET", url: "https://api.openai.com/v1/stall-headers" },
+        },
+      });
+      expect(serverCapTimeout.statusCode).toBe(504);
+      expect(serverCapTimeout.json()).toMatchObject({ error: "timeout" });
+      expect(Date.now() - t1).toBeLessThan(1000);
+      expect(observedTimeouts.at(-1)!.headers + observedTimeouts.at(-1)!.body).toBe(180);
+    } finally {
+      await boundedServer.close();
     }
   });
 });

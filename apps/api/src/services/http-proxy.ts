@@ -114,6 +114,8 @@ export interface ProxyDestinationPolicy {
   readonly allowedMethods?: readonly string[];
   readonly maxRedirects?: number;
   readonly crossOriginRedirectPolicy?: "refuse" | "strip_auth";
+  readonly maxResponseBytes?: number;
+  readonly timeoutMs?: number;
   readonly strictAddressBlocking?: boolean;
 }
 
@@ -620,6 +622,54 @@ export class HttpProxyExecutor {
     const policy = input.policy;
     const maxRedirects = policy !== undefined ? Math.max(0, policy.maxRedirects ?? 5) : 0;
     const crossOriginRedirectPolicy = policy?.crossOriginRedirectPolicy ?? "refuse";
+    const effectiveMaxResponseBytes =
+      policy?.maxResponseBytes !== undefined &&
+      Number.isFinite(policy.maxResponseBytes) &&
+      policy.maxResponseBytes >= 1
+        ? Math.min(this.maxResponseBytes, Math.floor(policy.maxResponseBytes))
+        : this.maxResponseBytes;
+    const serverTotalTimeoutMs = this.headersTimeoutMs + this.bodyTimeoutMs;
+    const effectiveTimeoutMs =
+      policy?.timeoutMs !== undefined &&
+      Number.isFinite(policy.timeoutMs) &&
+      policy.timeoutMs >= 1
+        ? Math.min(serverTotalTimeoutMs, Math.floor(policy.timeoutMs))
+        : undefined;
+    const deadlineMs = effectiveTimeoutMs !== undefined ? Date.now() + effectiveTimeoutMs : undefined;
+
+    const remainingTimeoutMs = (): number | undefined => {
+      if (deadlineMs === undefined) return undefined;
+      return Math.max(0, deadlineMs - Date.now());
+    };
+
+    const awaitWithDeadline = async <T>(
+      promise: Promise<T>,
+      onTimeout?: () => void,
+    ): Promise<T> => {
+      if (deadlineMs === undefined) return await promise;
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        onTimeout?.();
+        void promise.catch(() => undefined);
+        throw new ProxyError("timeout", "upstream timed out");
+      }
+      return await new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          onTimeout?.();
+          reject(new ProxyError("timeout", "upstream timed out"));
+        }, remaining);
+        promise.then(
+          (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
+      });
+    };
 
     let currentHttp: ProxyHttpRequest = {
       method: input.http.method,
@@ -645,11 +695,28 @@ export class HttpProxyExecutor {
     );
 
     for (let hop = 0; hop <= maxRedirects; hop += 1) {
-      const dispatchInput = await this.buildDispatchInput({
-        ...input,
-        http: currentHttp,
+      const remainingBeforeHop = remainingTimeoutMs();
+      if (remainingBeforeHop !== undefined && remainingBeforeHop <= 0) {
+        throw new ProxyError("timeout", "upstream timed out");
+      }
+      const dispatchInput = await awaitWithDeadline(
+        this.buildDispatchInput({
+          ...input,
+          http: currentHttp,
+          ...(remainingBeforeHop !== undefined ? { timeoutBudgetMs: remainingBeforeHop } : {}),
+        }),
+      );
+      let dispatchTimedOut = false;
+      const dispatchPromise = this.dispatch(dispatchInput);
+      void dispatchPromise.then(
+        (res) => {
+          if (dispatchTimedOut) res.bodyStream.destroy();
+        },
+        () => undefined,
+      );
+      const dispatched = await awaitWithDeadline(dispatchPromise, () => {
+        dispatchTimedOut = true;
       });
-      const dispatched = await this.dispatch(dispatchInput);
       const canHaveBody = responseCanHaveBody(dispatchInput.method, dispatched);
       try {
         const locationHeader = headerValue(dispatched.headers, "location");
@@ -746,12 +813,14 @@ export class HttpProxyExecutor {
         // A declared length over the cap is knowable before a byte is read; the
         // meters below catch the undeclared and the compressed cases.
         const declared = Number(headerValue(dispatched.headers, "content-length") ?? "0");
-        if (Number.isFinite(declared) && declared > this.maxResponseBytes) {
+        if (Number.isFinite(declared) && declared > effectiveMaxResponseBytes) {
           throw new ProxyError("response_too_large", "upstream Content-Length exceeds cap");
         }
         const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
-        const piped = pipeResponseBody(dispatched.bodyStream, headers, this.maxResponseBytes);
-        const body = await readBodyStream(piped.body);
+        const piped = pipeResponseBody(dispatched.bodyStream, headers, effectiveMaxResponseBytes);
+        const body = await awaitWithDeadline(readBodyStream(piped.body), () => {
+          dispatched.bodyStream.destroy(new ProxyError("timeout", "upstream timed out"));
+        });
         if (input.redactEchoes !== true) {
           return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
         }
@@ -818,6 +887,7 @@ export class HttpProxyExecutor {
     bodyStream?: Readable;
     maxRequestBytes?: number;
     policy?: ProxyDestinationPolicy;
+    timeoutBudgetMs?: number;
   }): Promise<DispatchInput> {
     const resolved = substituteSecret(input.http, input.fields, {
       ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
@@ -942,6 +1012,19 @@ export class HttpProxyExecutor {
     const hasUserAgent = Object.keys(resolved.headers ?? {}).some(
       (k) => k.toLowerCase() === "user-agent",
     );
+    const cappedBudgetMs =
+      input.timeoutBudgetMs !== undefined
+        ? Math.min(this.headersTimeoutMs + this.bodyTimeoutMs, Math.max(1, Math.floor(input.timeoutBudgetMs)))
+        : undefined;
+    const headersTimeoutMs =
+      cappedBudgetMs !== undefined
+        ? Math.min(this.headersTimeoutMs, cappedBudgetMs)
+        : this.headersTimeoutMs;
+    const bodyTimeoutMs =
+      cappedBudgetMs !== undefined
+        ? Math.max(0, cappedBudgetMs - headersTimeoutMs)
+        : this.bodyTimeoutMs;
+
     return {
       method,
       url,
@@ -955,8 +1038,8 @@ export class HttpProxyExecutor {
       ...(input.maxRequestBytes !== undefined ? { maxRequestBytes: input.maxRequestBytes } : {}),
       pinnedAddress: address,
       family,
-      headersTimeoutMs: this.headersTimeoutMs,
-      bodyTimeoutMs: this.bodyTimeoutMs,
+      headersTimeoutMs,
+      bodyTimeoutMs,
     };
   }
 

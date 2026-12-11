@@ -95,6 +95,8 @@ export interface WireCloudVaultFetchPolicy {
   readonly allowed_methods?: readonly string[];
   readonly max_redirects?: number;
   readonly cross_origin_redirect_policy?: "refuse" | "strip_auth";
+  readonly max_response_bytes?: number;
+  readonly timeout_ms?: number;
   readonly strict_address_blocking: true;
 }
 
@@ -237,7 +239,9 @@ const singlePolicyConfigSchema = z
     crossOriginRedirectPolicy: z.enum(["refuse", "strip_auth"]).optional(),
     cross_origin_redirect_policy: z.enum(["refuse", "strip_auth"]).optional(),
     maxResponseBytes: z.number().int().positive().optional(),
+    max_response_bytes: z.number().int().positive().optional(),
     timeoutMs: z.number().int().positive().optional(),
+    timeout_ms: z.number().int().positive().optional(),
   })
   .strict();
 
@@ -274,14 +278,16 @@ function toVaultFetchPolicyConfig(
       ...(r.methods !== undefined ? { methods: r.methods } : {}),
     };
   });
+  const maxResponseBytes = parsed.maxResponseBytes ?? parsed.max_response_bytes;
+  const timeoutMs = parsed.timeoutMs ?? parsed.timeout_ms;
   return {
     ...(allowedHosts !== undefined ? { allowedHosts } : {}),
     ...(routes !== undefined ? { routes } : {}),
     ...(allowedMethods !== undefined ? { allowedMethods } : {}),
     ...(maxRedirects !== undefined ? { maxRedirects } : {}),
     ...(crossOriginRedirectPolicy !== undefined ? { crossOriginRedirectPolicy } : {}),
-    ...(parsed.maxResponseBytes !== undefined ? { maxResponseBytes: parsed.maxResponseBytes } : {}),
-    ...(parsed.timeoutMs !== undefined ? { timeoutMs: parsed.timeoutMs } : {}),
+    ...(maxResponseBytes !== undefined ? { maxResponseBytes } : {}),
+    ...(timeoutMs !== undefined ? { timeoutMs } : {}),
   };
 }
 
@@ -997,6 +1003,8 @@ export class LocalVaultFetchPolicy {
           : {}),
       max_redirects: limits.maxRedirects,
       cross_origin_redirect_policy: limits.crossOriginRedirectPolicy,
+      max_response_bytes: limits.maxResponseBytes,
+      timeout_ms: limits.timeoutMs,
       strict_address_blocking: true,
     };
   }

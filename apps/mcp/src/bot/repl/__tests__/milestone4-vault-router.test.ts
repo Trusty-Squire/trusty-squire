@@ -2563,6 +2563,8 @@ process.exit(1);
       JSON.stringify({
         routes: [{ host: "api.squire.test", pathPrefixes: ["/v1/"], methods: ["GET"] }],
         crossOriginRedirectPolicy: "refuse",
+        maxResponseBytes: 4096,
+        timeoutMs: 1200,
         providers: {
           bitwarden: {
             routes: [{ host: "api.bitwarden.test", pathPrefixes: ["/v2/"], methods: ["GET"] }],
@@ -2591,11 +2593,17 @@ process.exit(1);
       }),
       fetchWithVaultProxy: async (input: {
         http: { method: string; url: string };
-        policy?: { route_layers?: unknown[][] };
+        policy?: {
+          route_layers?: unknown[][];
+          max_response_bytes?: number;
+          timeout_ms?: number;
+        };
       }) => {
         squireUpstreamHits.push(`${input.http.method} ${input.http.url}`);
-        // Confirm the normally configured broker wired the file's route layer into the cloud request.
+        // Confirm the normally configured broker wired route, response-size, and timeout bounds into the cloud request.
         expect(input.policy?.route_layers?.length).toBeGreaterThanOrEqual(1);
+        expect(input.policy?.max_response_bytes).toBe(4096);
+        expect(input.policy?.timeout_ms).toBe(1200);
         const parsed = new URL(input.http.url);
         if (parsed.pathname === "/v1/redirect-admin") {
           return {

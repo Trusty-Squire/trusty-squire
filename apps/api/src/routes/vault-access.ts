@@ -34,6 +34,8 @@ const proxyPolicySchema = z
     allowed_methods: z.array(z.string().min(1).max(16)).optional(),
     max_redirects: z.number().int().min(0).max(10).optional(),
     cross_origin_redirect_policy: z.enum(["refuse", "strip_auth"]).optional(),
+    max_response_bytes: z.number().int().positive().optional(),
+    timeout_ms: z.number().int().positive().optional(),
     strict_address_blocking: z.boolean().optional(),
   })
   .optional();
@@ -300,6 +302,12 @@ export const registerVaultAccessRoute: FastifyPluginAsync<{
               : {}),
             ...(data.policy.cross_origin_redirect_policy !== undefined
               ? { crossOriginRedirectPolicy: data.policy.cross_origin_redirect_policy }
+              : {}),
+            ...(data.policy.max_response_bytes !== undefined
+              ? { maxResponseBytes: data.policy.max_response_bytes }
+              : {}),
+            ...(data.policy.timeout_ms !== undefined
+              ? { timeoutMs: data.policy.timeout_ms }
               : {}),
             ...(data.policy.strict_address_blocking !== undefined
               ? { strictAddressBlocking: data.policy.strict_address_blocking }
