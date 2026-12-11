@@ -71,6 +71,31 @@ function validLoginHost(host: string): boolean {
   );
 }
 
+export function isRegistrableDomain(suffix: string): boolean {
+  return getDomain(suffix, { allowPrivateDomains: true }) !== null;
+}
+
+export function hostAllowedByCredential(
+  targetHost: string,
+  allowedHosts: readonly string[],
+): boolean {
+  const normalizedTarget = targetHost.trim().toLowerCase().replace(/\.$/, "");
+  if (normalizedTarget.length === 0) return false;
+  return allowedHosts.some((rawEntry) => {
+    const entry = rawEntry.trim().toLowerCase().replace(/\.$/, "");
+    if (entry.length === 0) return false;
+    if (entry === normalizedTarget) return true;
+    if (entry.startsWith("*.")) {
+      const suffix = entry.slice(2);
+      return (
+        isRegistrableDomain(suffix) &&
+        (normalizedTarget === suffix || normalizedTarget.endsWith(`.${suffix}`))
+      );
+    }
+    return false;
+  });
+}
+
 export function normalizeCredentialHosts(
   rawHosts: readonly string[],
   kind: "allowed" | "login",

@@ -27,7 +27,13 @@ import { request as httpRequest } from "node:http";
 import { isIP } from "node:net";
 import { PassThrough, Transform, pipeline } from "node:stream";
 import type { Readable } from "node:stream";
-import type { ProxyBodyOutcome } from "@trusty-squire/vault";
+import {
+  isBlockedVaultFetchAddress,
+  isBlockedVaultFetchHostname,
+  isVaultFetchHostAllowed,
+  matchesVaultFetchRoutePrefix,
+} from "@trusty-squire/skill-schema";
+import { isRegistrableDomain, type ProxyBodyOutcome } from "@trusty-squire/vault";
 import { createBrotliDecompress, createGunzip, createInflate } from "node:zlib";
 
 // node:https/node:http send no User-Agent by default, and some providers
@@ -82,11 +88,36 @@ export type ProxyErrorCode =
   | "invalid_url"
   | "blocked_address"
   | "dns_failed"
+  | "host_not_allowed"
+  | "route_not_allowed"
+  | "method_not_allowed"
+  | "redirect_not_allowed"
+  | "too_many_redirects"
   | "response_too_large"
   | "request_too_large"
   | "unsupported_response_type"
   | "upstream_error"
   | "timeout";
+
+export interface ProxyRouteRule {
+  readonly host: string;
+  readonly paths?: readonly string[];
+  readonly pathPrefixes?: readonly string[];
+  readonly methods?: readonly string[];
+}
+
+export interface ProxyDestinationPolicy {
+  readonly allowedHosts?: readonly string[];
+  readonly allowedHostLayers?: readonly (readonly string[])[];
+  readonly routes?: readonly ProxyRouteRule[];
+  readonly routeLayers?: readonly (readonly ProxyRouteRule[])[];
+  readonly allowedMethods?: readonly string[];
+  readonly maxRedirects?: number;
+  readonly crossOriginRedirectPolicy?: "refuse" | "strip_auth";
+  readonly maxResponseBytes?: number;
+  readonly timeoutMs?: number;
+  readonly strictAddressBlocking?: boolean;
+}
 
 export class ProxyError extends Error {
   constructor(
@@ -445,6 +476,22 @@ export function substituteSecret(
 
 // ── Pure: SSRF address blocking ────────────────────────────────
 
+const DEFAULT_STRICT_ALLOWED_METHODS: ReadonlySet<string> = new Set([
+  "GET",
+  "HEAD",
+  "POST",
+  "PUT",
+  "PATCH",
+  "DELETE",
+  "OPTIONS",
+]);
+const REDIRECT_STATUSES: ReadonlySet<number> = new Set([301, 302, 303, 307, 308]);
+const SENSITIVE_REDIRECT_HEADERS: ReadonlySet<string> = new Set([
+  "authorization",
+  "proxy-authorization",
+  "cookie",
+  "x-api-key",
+]);
 function ipv4ToParts(ip: string): number[] | null {
   const parts = ip.split(".");
   if (parts.length !== 4) return null;
@@ -453,29 +500,32 @@ function ipv4ToParts(ip: string): number[] | null {
   return nums;
 }
 
-function isBlockedIpv4(ip: string): boolean {
+function isLegacyBlockedIpv4(ip: string): boolean {
   const p = ipv4ToParts(ip);
   if (p === null) return true;
   const [a, b] = p as [number, number, number, number];
-  if (a === 0) return true;
-  if (a === 127) return true;
-  if (a === 10) return true;
-  if (a === 172 && b >= 16 && b <= 31) return true;
-  if (a === 192 && b === 168) return true;
-  if (a === 169 && b === 254) return true;
-  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a === 0) return true; // 0.0.0.0/8
+  if (a === 127) return true; // 127.0.0.0/8 loopback
+  if (a === 10) return true; // 10.0.0.0/8
+  if (a === 172 && b >= 16 && b <= 31) return true; // 172.16.0.0/12
+  if (a === 192 && b === 168) return true; // 192.168.0.0/16
+  if (a === 169 && b === 254) return true; // 169.254.0.0/16 link-local / metadata
+  if (a === 100 && b >= 64 && b <= 127) return true; // 100.64.0.0/10 CGNAT
   return false;
 }
 
-export function isBlockedAddress(addr: string): boolean {
+export function isBlockedAddress(addr: string, opts: { strict?: boolean } = {}): boolean {
+  if (opts.strict === true) {
+    return isBlockedVaultFetchAddress(addr);
+  }
   const kind = isIP(addr);
-  if (kind === 4) return isBlockedIpv4(addr);
+  if (kind === 4) return isLegacyBlockedIpv4(addr);
   if (kind !== 6) return true;
   const ip = addr.toLowerCase();
   if (ip === "::1" || ip === "::") return true;
   if (ip.startsWith("::ffff:")) {
     const tail = ip.slice("::ffff:".length);
-    if (isIP(tail) === 4) return isBlockedIpv4(tail);
+    if (isIP(tail) === 4) return isLegacyBlockedIpv4(tail);
     return true;
   }
   if (ip.startsWith("64:ff9b:")) return true;
@@ -497,6 +547,7 @@ export interface DispatchInput {
   family: number;
   headersTimeoutMs: number;
   bodyTimeoutMs: number;
+  signal?: AbortSignal;
 }
 
 export interface DispatchResult {
@@ -510,6 +561,7 @@ export interface DispatchResult {
 
 export interface HttpProxyExecutorOptions {
   lookup?: (hostname: string) => Promise<{ address: string; family: number }>;
+  lookupAll?: (hostname: string) => Promise<readonly { address: string; family: number }[]>;
   dispatch?: (input: DispatchInput) => Promise<DispatchResult>;
   blockPrivate?: boolean;
   allowInsecureHttp?: boolean;
@@ -520,6 +572,9 @@ export interface HttpProxyExecutorOptions {
 
 export class HttpProxyExecutor {
   private readonly lookup: (hostname: string) => Promise<{ address: string; family: number }>;
+  private readonly lookupAll: (
+    hostname: string,
+  ) => Promise<readonly { address: string; family: number }[]>;
   private readonly dispatch: (input: DispatchInput) => Promise<DispatchResult>;
   private readonly blockPrivate: boolean;
   private readonly allowInsecureHttp: boolean;
@@ -528,7 +583,20 @@ export class HttpProxyExecutor {
   private readonly bodyTimeoutMs: number;
 
   constructor(opts: HttpProxyExecutorOptions = {}) {
-    this.lookup = opts.lookup ?? defaultLookup;
+    this.lookup =
+      opts.lookup ??
+      (opts.lookupAll !== undefined
+        ? async (hostname) => {
+            const entries = await opts.lookupAll!(hostname);
+            if (entries.length === 0) throw new Error(`no DNS entries for ${hostname}`);
+            return entries[0]!;
+          }
+        : defaultLookup);
+    this.lookupAll =
+      opts.lookupAll ??
+      (opts.lookup !== undefined
+        ? async (hostname) => [await opts.lookup!(hostname)]
+        : defaultLookupAll);
     this.dispatch = opts.dispatch ?? defaultDispatch;
     this.blockPrivate = opts.blockPrivate ?? true;
     this.allowInsecureHttp = opts.allowInsecureHttp ?? false;
@@ -549,38 +617,243 @@ export class HttpProxyExecutor {
     // Opt-in for the new `vault.fetch` / `mcp fetch` path so existing
     // `use_credential` callers keep their exact upstream response behavior.
     redactEchoes?: boolean;
+    /** Optional unified destination/redirect policy enforced directly at cloud egress. */
+    policy?: ProxyDestinationPolicy;
   }): Promise<ProxyResult> {
-    const dispatchInput = await this.buildDispatchInput(input);
-    const dispatched = await this.dispatch(dispatchInput);
-    const canHaveBody = responseCanHaveBody(dispatchInput.method, dispatched);
-    try {
-      // A declared length over the cap is knowable before a byte is read; the
-      // meters below catch the undeclared and the compressed cases.
-      const declared = Number(headerValue(dispatched.headers, "content-length") ?? "0");
-      if (Number.isFinite(declared) && declared > this.maxResponseBytes) {
-        throw new ProxyError("response_too_large", "upstream Content-Length exceeds cap");
+    const policy = input.policy;
+    const maxRedirects = policy !== undefined ? Math.max(0, policy.maxRedirects ?? 5) : 0;
+    const crossOriginRedirectPolicy = policy?.crossOriginRedirectPolicy ?? "refuse";
+    const effectiveMaxResponseBytes =
+      policy?.maxResponseBytes !== undefined &&
+      Number.isFinite(policy.maxResponseBytes) &&
+      policy.maxResponseBytes >= 1
+        ? Math.min(this.maxResponseBytes, Math.floor(policy.maxResponseBytes))
+        : this.maxResponseBytes;
+    const serverTotalTimeoutMs = this.headersTimeoutMs + this.bodyTimeoutMs;
+    const effectiveTimeoutMs =
+      policy?.timeoutMs !== undefined &&
+      Number.isFinite(policy.timeoutMs) &&
+      policy.timeoutMs >= 1
+        ? Math.min(serverTotalTimeoutMs, Math.floor(policy.timeoutMs))
+        : undefined;
+    const deadlineMs = effectiveTimeoutMs !== undefined ? Date.now() + effectiveTimeoutMs : undefined;
+    const deadlineController = deadlineMs !== undefined ? new AbortController() : undefined;
+
+    const abortForTimeout = (): void => {
+      if (deadlineController !== undefined && !deadlineController.signal.aborted) {
+        deadlineController.abort(new ProxyError("timeout", "upstream timed out"));
       }
-      const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
-      const piped = pipeResponseBody(dispatched.bodyStream, headers, this.maxResponseBytes);
-      const body = await readBodyStream(piped.body);
-      if (input.redactEchoes !== true) {
-        return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
+    };
+
+    const remainingTimeoutMs = (): number | undefined => {
+      if (deadlineMs === undefined) return undefined;
+      return Math.max(0, deadlineMs - Date.now());
+    };
+
+    const awaitWithDeadline = async <T>(
+      promise: Promise<T>,
+      onTimeout?: () => void,
+    ): Promise<T> => {
+      if (deadlineMs === undefined) return await promise;
+      const remaining = deadlineMs - Date.now();
+      if (remaining <= 0) {
+        abortForTimeout();
+        onTimeout?.();
+        void promise.catch(() => undefined);
+        throw new ProxyError("timeout", "upstream timed out");
       }
-      const needles = collectProxyRedactionNeedles(input.http, input.fields, {
-        ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
+      return await new Promise<T>((resolve, reject) => {
+        const timer = setTimeout(() => {
+          abortForTimeout();
+          onTimeout?.();
+          reject(new ProxyError("timeout", "upstream timed out"));
+        }, remaining);
+        promise.then(
+          (val) => {
+            clearTimeout(timer);
+            resolve(val);
+          },
+          (err) => {
+            clearTimeout(timer);
+            reject(err);
+          },
+        );
       });
-      const safeHeaders = redactProxyHeaders(headers, needles);
-      const safeBody = redactProxyBody(body, needles, headers["content-type"]);
-      return {
-        status: dispatched.status,
-        headers: safeHeaders,
-        body: safeBody,
-        truncated: dispatched.truncated,
-      };
-    } catch (err) {
-      dispatched.bodyStream.destroy();
-      throw err;
+    };
+
+    let currentHttp: ProxyHttpRequest = {
+      method: input.http.method,
+      url: input.http.url,
+      ...(input.http.headers !== undefined ? { headers: { ...input.http.headers } } : {}),
+      ...(input.http.body !== undefined ? { body: input.http.body } : {}),
+      ...(input.http.query !== undefined ? { query: { ...input.http.query } } : {}),
+    };
+    const initialOrigin = (() => {
+      try {
+        return new URL(currentHttp.url).origin;
+      } catch {
+        return null;
+      }
+    })();
+
+    const allRedactionNeedles = new Set<string>(
+      input.redactEchoes === true
+        ? collectProxyRedactionNeedles(input.http, input.fields, {
+            ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
+          })
+        : [],
+    );
+
+    for (let hop = 0; hop <= maxRedirects; hop += 1) {
+      const remainingBeforeHop = remainingTimeoutMs();
+      if (remainingBeforeHop !== undefined && remainingBeforeHop <= 0) {
+        throw new ProxyError("timeout", "upstream timed out");
+      }
+      const dispatchInput = await awaitWithDeadline(
+        this.buildDispatchInput({
+          ...input,
+          http: currentHttp,
+          ...(remainingBeforeHop !== undefined ? { timeoutBudgetMs: remainingBeforeHop } : {}),
+          ...(deadlineController !== undefined ? { signal: deadlineController.signal } : {}),
+        }),
+      );
+      let dispatchTimedOut = false;
+      const dispatchPromise = this.dispatch(dispatchInput);
+      void dispatchPromise.then(
+        (res) => {
+          if (dispatchTimedOut) res.bodyStream.destroy();
+        },
+        () => undefined,
+      );
+      const dispatched = await awaitWithDeadline(dispatchPromise, () => {
+        dispatchTimedOut = true;
+      });
+      const canHaveBody = responseCanHaveBody(dispatchInput.method, dispatched);
+      try {
+        const locationHeader = headerValue(dispatched.headers, "location");
+        if (
+          policy !== undefined &&
+          REDIRECT_STATUSES.has(dispatched.status) &&
+          typeof locationHeader === "string" &&
+          locationHeader.length > 0
+        ) {
+          dispatched.bodyStream.destroy();
+          if (hop >= maxRedirects) {
+            throw new ProxyError(
+              "too_many_redirects",
+              `vault.fetch exceeded maximum redirect hops (${maxRedirects})`,
+            );
+          }
+          let nextUrl: URL;
+          try {
+            nextUrl = new URL(locationHeader, dispatchInput.url);
+          } catch {
+            throw new ProxyError("invalid_url", "redirect location header is not parseable");
+          }
+          const isSameOrigin =
+            nextUrl.origin === dispatchInput.url.origin &&
+            (initialOrigin === null || nextUrl.origin === initialOrigin);
+
+          if (!isSameOrigin) {
+            if (crossOriginRedirectPolicy === "refuse") {
+              throw new ProxyError(
+                "redirect_not_allowed",
+                `refused cross-origin redirect from ${dispatchInput.url.origin} to ${nextUrl.origin}`,
+              );
+            }
+            const bodyHasSecret =
+              input.bodyVerbatim !== true &&
+              currentHttp.body !== undefined &&
+              hasToken(currentHttp.body);
+            const queryHasSecret = Object.values(currentHttp.query ?? {}).some((v) => hasToken(v));
+            if (bodyHasSecret || queryHasSecret) {
+              throw new ProxyError(
+                "redirect_not_allowed",
+                "refused cross-origin redirect for a request carrying injected secrets in body or query",
+              );
+            }
+            const nextUrlStr = nextUrl.toString();
+            for (const needle of allRedactionNeedles) {
+              if (needle.length > 0 && nextUrlStr.includes(needle)) {
+                throw new ProxyError(
+                  "redirect_not_allowed",
+                  "refused cross-origin redirect whose target URL contains secret material",
+                );
+              }
+            }
+            if (currentHttp.headers !== undefined) {
+              const stripped: Record<string, string> = {};
+              for (const [k, v] of Object.entries(currentHttp.headers)) {
+                if (SENSITIVE_REDIRECT_HEADERS.has(k.toLowerCase()) || hasToken(v)) continue;
+                stripped[k] = v;
+              }
+              currentHttp = { ...currentHttp, headers: stripped };
+            }
+          }
+
+          let nextMethod = dispatchInput.method;
+          let nextBody = currentHttp.body;
+          let nextHeaders = currentHttp.headers !== undefined ? { ...currentHttp.headers } : undefined;
+          if (
+            dispatched.status === 303 ||
+            ((dispatched.status === 301 || dispatched.status === 302) &&
+              dispatchInput.method === "POST")
+          ) {
+            nextMethod = "GET";
+            nextBody = undefined;
+            if (nextHeaders !== undefined) {
+              for (const k of Object.keys(nextHeaders)) {
+                const lower = k.toLowerCase();
+                if (lower === "content-length" || lower === "content-type") {
+                  delete nextHeaders[k];
+                }
+              }
+            }
+          }
+
+          currentHttp = {
+            method: nextMethod,
+            url: nextUrl.toString(),
+            ...(nextHeaders !== undefined ? { headers: nextHeaders } : {}),
+            ...(nextBody !== undefined ? { body: nextBody } : {}),
+            ...(isSameOrigin && currentHttp.query !== undefined ? { query: currentHttp.query } : {}),
+          };
+          continue;
+        }
+
+        // A declared length over the cap is knowable before a byte is read; the
+        // meters below catch the undeclared and the compressed cases.
+        const declared = Number(headerValue(dispatched.headers, "content-length") ?? "0");
+        if (Number.isFinite(declared) && declared > effectiveMaxResponseBytes) {
+          throw new ProxyError("response_too_large", "upstream Content-Length exceeds cap");
+        }
+        const headers = this.sanitiseHeaders(dispatched.headers, { canHaveBody });
+        const piped = pipeResponseBody(dispatched.bodyStream, headers, effectiveMaxResponseBytes);
+        const body = await awaitWithDeadline(readBodyStream(piped.body), () => {
+          dispatched.bodyStream.destroy(new ProxyError("timeout", "upstream timed out"));
+        });
+        if (input.redactEchoes !== true) {
+          return { status: dispatched.status, headers, body, truncated: dispatched.truncated };
+        }
+        const needles = [...allRedactionNeedles].sort((a, b) => b.length - a.length);
+        const safeHeaders = redactProxyHeaders(headers, needles);
+        const safeBody = redactProxyBody(body, needles, headers["content-type"]);
+        return {
+          status: dispatched.status,
+          headers: safeHeaders,
+          body: safeBody,
+          truncated: dispatched.truncated,
+        };
+      } catch (err) {
+        dispatched.bodyStream.destroy();
+        throw err;
+      }
     }
+
+    throw new ProxyError(
+      "too_many_redirects",
+      `vault.fetch exceeded maximum redirect hops (${maxRedirects})`,
+    );
   }
 
   // Resolves as soon as upstream headers arrive so a caller can start
@@ -624,6 +897,9 @@ export class HttpProxyExecutor {
     bodyVerbatim?: boolean;
     bodyStream?: Readable;
     maxRequestBytes?: number;
+    policy?: ProxyDestinationPolicy;
+    timeoutBudgetMs?: number;
+    signal?: AbortSignal;
   }): Promise<DispatchInput> {
     const resolved = substituteSecret(input.http, input.fields, {
       ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
@@ -639,6 +915,81 @@ export class HttpProxyExecutor {
       throw new ProxyError("not_https", "only https:// targets are permitted");
     }
 
+    const policy = input.policy;
+    const method = policy !== undefined ? resolved.method.trim().toUpperCase() : resolved.method;
+    if (policy !== undefined) {
+      if (url.username.length > 0 || url.password.length > 0) {
+        throw new ProxyError("invalid_url", "url must not contain embedded credentials");
+      }
+      if (this.blockPrivate && isBlockedVaultFetchHostname(url.hostname)) {
+        throw new ProxyError("blocked_address", `target host ${url.hostname} is in a blocked range`);
+      }
+
+      const routeLayers: Array<readonly ProxyRouteRule[]> = [
+        ...(policy.routes !== undefined && policy.routes.length > 0 ? [policy.routes] : []),
+        ...(policy.routeLayers !== undefined
+          ? policy.routeLayers.filter((layer) => layer.length > 0)
+          : []),
+      ];
+
+      const hasExplicitMethods =
+        (policy.allowedMethods !== undefined && policy.allowedMethods.length > 0) ||
+        routeLayers.some((layer) =>
+          layer.some((r) => r.methods !== undefined && r.methods.length > 0),
+        );
+      if (policy.allowedMethods !== undefined && policy.allowedMethods.length > 0) {
+        const allowed = new Set(policy.allowedMethods.map((m) => m.trim().toUpperCase()));
+        if (!allowed.has(method)) {
+          throw new ProxyError("method_not_allowed", `HTTP method ${method} is not allowed by policy`);
+        }
+      } else if (!hasExplicitMethods && !DEFAULT_STRICT_ALLOWED_METHODS.has(method)) {
+        throw new ProxyError("method_not_allowed", `HTTP method ${method} is not allowed by default policy`);
+      }
+
+      const hostLayers: Array<readonly string[]> = [
+        ...(policy.allowedHosts !== undefined ? [policy.allowedHosts] : []),
+        ...(policy.allowedHostLayers !== undefined ? policy.allowedHostLayers : []),
+      ];
+      for (const hosts of hostLayers) {
+        if (hosts.length === 0 || !isVaultFetchHostAllowed(url.hostname, hosts, isRegistrableDomain)) {
+          throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not allowed`);
+        }
+      }
+
+      // Enforce every configured route layer monotonically (intersection across layers).
+      // When no route layers are configured, host-only credentials continue to work on
+      // their allowlisted hosts (preserving Milestone 1 / main compatibility).
+      for (const layerRoutes of routeLayers) {
+        const hostMatches = layerRoutes.filter((r) =>
+          isVaultFetchHostAllowed(url.hostname, [r.host], isRegistrableDomain),
+        );
+        if (hostMatches.length === 0) {
+          throw new ProxyError("host_not_allowed", `target host ${url.hostname} is not permitted by route allowlist`);
+        }
+        const pathMatches = hostMatches.filter((r) => {
+          const hasExact = r.paths !== undefined && r.paths.length > 0;
+          const hasPrefixes = r.pathPrefixes !== undefined && r.pathPrefixes.length > 0;
+          if (!hasExact && !hasPrefixes) return true;
+          const exactMatch = hasExact && r.paths!.some((p) => url.pathname === p.trim());
+          const prefixMatch =
+            hasPrefixes && r.pathPrefixes!.some((p) => matchesVaultFetchRoutePrefix(url.pathname, p));
+          return exactMatch || prefixMatch;
+        });
+        if (pathMatches.length === 0) {
+          throw new ProxyError("route_not_allowed", `target path ${url.pathname} is not permitted by route allowlist`);
+        }
+        const methodMatches = pathMatches.filter(
+          (r) =>
+            r.methods === undefined ||
+            r.methods.length === 0 ||
+            r.methods.some((m) => m.trim().toUpperCase() === method),
+        );
+        if (methodMatches.length === 0) {
+          throw new ProxyError("method_not_allowed", `HTTP method ${method} is not permitted for ${url.pathname}`);
+        }
+      }
+    }
+
     // Inject the substituted query params AFTER the URL is parsed (and after
     // the caller's host allowlist check, which ran on the secret-free url).
     // searchParams.set handles encoding; the secret lands only in the
@@ -649,13 +1000,29 @@ export class HttpProxyExecutor {
       }
     }
 
-    const { address, family } = await this.resolveAndPin(url.hostname);
+    const { address, family } = await this.resolveAndPin(url.hostname, {
+      checkAllAddresses: policy !== undefined,
+      strict: policy?.strictAddressBlocking === true,
+    });
 
     const hasUserAgent = Object.keys(resolved.headers ?? {}).some(
       (k) => k.toLowerCase() === "user-agent",
     );
+    const cappedBudgetMs =
+      input.timeoutBudgetMs !== undefined
+        ? Math.min(this.headersTimeoutMs + this.bodyTimeoutMs, Math.max(1, Math.floor(input.timeoutBudgetMs)))
+        : undefined;
+    const headersTimeoutMs =
+      cappedBudgetMs !== undefined
+        ? Math.min(this.headersTimeoutMs, cappedBudgetMs)
+        : this.headersTimeoutMs;
+    const bodyTimeoutMs =
+      cappedBudgetMs !== undefined
+        ? Math.max(0, cappedBudgetMs - headersTimeoutMs)
+        : this.bodyTimeoutMs;
+
     return {
-      method: resolved.method,
+      method,
       url,
       headers: {
         ...(hasUserAgent ? {} : { "User-Agent": DEFAULT_USER_AGENT }),
@@ -667,28 +1034,60 @@ export class HttpProxyExecutor {
       ...(input.maxRequestBytes !== undefined ? { maxRequestBytes: input.maxRequestBytes } : {}),
       pinnedAddress: address,
       family,
-      headersTimeoutMs: this.headersTimeoutMs,
-      bodyTimeoutMs: this.bodyTimeoutMs,
+      headersTimeoutMs,
+      bodyTimeoutMs,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
     };
   }
 
-  private async resolveAndPin(hostname: string): Promise<{ address: string; family: number }> {
-    if (isIP(hostname) !== 0) {
-      if (this.blockPrivate && isBlockedAddress(hostname)) {
-        throw new ProxyError("blocked_address", `target ${hostname} is in a blocked range`);
+  private async resolveAndPin(
+    hostname: string,
+    opts: { checkAllAddresses: boolean; strict: boolean } = {
+      checkAllAddresses: false,
+      strict: false,
+    },
+  ): Promise<{ address: string; family: number }> {
+    if (!opts.checkAllAddresses) {
+      if (isIP(hostname) !== 0) {
+        if (this.blockPrivate && isBlockedAddress(hostname)) {
+          throw new ProxyError("blocked_address", `target ${hostname} is in a blocked range`);
+        }
+        return { address: hostname, family: isIP(hostname) };
       }
-      return { address: hostname, family: isIP(hostname) };
+      let resolved: { address: string; family: number };
+      try {
+        resolved = await this.lookup(hostname);
+      } catch {
+        throw new ProxyError("dns_failed", `could not resolve ${hostname}`);
+      }
+      if (this.blockPrivate && isBlockedAddress(resolved.address)) {
+        throw new ProxyError("blocked_address", `${hostname} resolves to a blocked address`);
+      }
+      return resolved;
     }
-    let resolved: { address: string; family: number };
+
+    const bare = hostname.toLowerCase().replace(/^\[|\]$/g, "").replace(/\.$/, "");
+    if (isIP(bare) !== 0) {
+      if (this.blockPrivate && isBlockedAddress(bare, { strict: opts.strict })) {
+        throw new ProxyError("blocked_address", `target ${bare} is in a blocked range`);
+      }
+      return { address: bare, family: isIP(bare) };
+    }
+    let resolved: readonly { address: string; family: number }[];
     try {
-      resolved = await this.lookup(hostname);
+      resolved = await this.lookupAll(bare);
     } catch {
-      throw new ProxyError("dns_failed", `could not resolve ${hostname}`);
+      throw new ProxyError("dns_failed", `could not resolve ${bare}`);
     }
-    if (this.blockPrivate && isBlockedAddress(resolved.address)) {
-      throw new ProxyError("blocked_address", `${hostname} resolves to a blocked address`);
+    if (resolved.length === 0) {
+      throw new ProxyError("dns_failed", `could not resolve ${bare}`);
     }
-    return resolved;
+    for (const entry of resolved) {
+      if (this.blockPrivate && isBlockedAddress(entry.address, { strict: opts.strict })) {
+        throw new ProxyError("blocked_address", `${bare} resolves to a blocked address`);
+      }
+    }
+    return resolved[0]!;
   }
 
   private sanitiseHeaders(
@@ -744,7 +1143,25 @@ function defaultLookup(hostname: string): Promise<{ address: string; family: num
   });
 }
 
+function defaultLookupAll(
+  hostname: string,
+): Promise<readonly { address: string; family: number }[]> {
+  return new Promise((resolve, reject) => {
+    dnsLookup(hostname, { all: true, verbatim: true }, (err, addresses) => {
+      if (err !== null) reject(err);
+      else resolve(addresses.map((entry) => ({ address: entry.address, family: entry.family })));
+    });
+  });
+}
+
 function defaultDispatch(input: DispatchInput): Promise<DispatchResult> {
+  const signalTimeoutError = (): ProxyError =>
+    input.signal?.reason instanceof ProxyError
+      ? input.signal.reason
+      : new ProxyError("timeout", "upstream timed out");
+  if (input.signal?.aborted) {
+    return Promise.reject(signalTimeoutError());
+  }
   const requestFn = input.url.protocol === "http:" ? httpRequest : httpsRequest;
   return new Promise<DispatchResult>((resolve, reject) => {
     const req = requestFn(
@@ -755,6 +1172,7 @@ function defaultDispatch(input: DispatchInput): Promise<DispatchResult> {
         port: input.url.port !== "" ? Number(input.url.port) : undefined,
         path: `${input.url.pathname}${input.url.search}`,
         headers: input.headers,
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
         // We resolve + SSRF-validate ONE address and pin it here. Happy
         // Eyeballs (autoSelectFamily, default true since Node 20) calls
         // a custom lookup with { all: true } and expects an ARRAY of
@@ -777,7 +1195,15 @@ function defaultDispatch(input: DispatchInput): Promise<DispatchResult> {
         // it onto the body instead, or a body-phase stall reaches the caller as
         // Node's generic "aborted" (502) rather than as the timeout (504) the
         // budget exists to report.
-        req.once("error", (err) => res.destroy(err));
+        req.once("error", (err) => {
+          const mapped =
+            err instanceof ProxyError
+              ? err
+              : input.signal?.aborted
+                ? signalTimeoutError()
+                : err;
+          res.destroy(mapped);
+        });
         // Resolve on headers so executeStream can start forwarding. IncomingMessage
         // stays paused until the consumer attaches; decode + metering happen there,
         // which is also where the buffered path's size bound lives — one owner.
@@ -793,7 +1219,13 @@ function defaultDispatch(input: DispatchInput): Promise<DispatchResult> {
       req.destroy(new ProxyError("timeout", "upstream timed out"));
     });
     req.on("error", (err) => {
-      reject(err instanceof ProxyError ? err : new ProxyError("upstream_error", err.message));
+      if (err instanceof ProxyError) {
+        reject(err);
+      } else if (input.signal?.aborted) {
+        reject(signalTimeoutError());
+      } else {
+        reject(new ProxyError("upstream_error", err.message));
+      }
     });
     if (input.bodyStream !== undefined) {
       const source = input.bodyStream;

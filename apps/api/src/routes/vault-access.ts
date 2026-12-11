@@ -19,12 +19,34 @@ import type { ApiDeps } from "../services/deps.js";
 import { HttpProxyExecutor, ProxyError } from "../services/http-proxy.js";
 import { resolveCredentialForAccount } from "../services/credential-resolution.js";
 
+const proxyRouteRuleSchema = z.object({
+  host: z.string().min(1).max(255),
+  paths: z.array(z.string().min(1).max(512)).optional(),
+  path_prefixes: z.array(z.string().min(1).max(512)).optional(),
+  methods: z.array(z.string().min(1).max(16)).optional(),
+});
+
+const proxyPolicySchema = z
+  .object({
+    routes: z.array(proxyRouteRuleSchema).optional(),
+    route_layers: z.array(z.array(proxyRouteRuleSchema)).optional(),
+    allowed_host_layers: z.array(z.array(z.string().min(1).max(255))).optional(),
+    allowed_methods: z.array(z.string().min(1).max(16)).optional(),
+    max_redirects: z.number().int().min(0).max(10).optional(),
+    cross_origin_redirect_policy: z.enum(["refuse", "strip_auth"]).optional(),
+    max_response_bytes: z.number().int().positive().optional(),
+    timeout_ms: z.number().int().positive().optional(),
+    strict_address_blocking: z.boolean().optional(),
+  })
+  .optional();
+
 const useBody = z
   .object({
     reference: z.string().min(1).max(400).optional(),
     service: z.string().min(1).max(120).optional(),
     name: z.string().min(1).max(60).optional(),
     redact_echoes: z.boolean().optional(),
+    policy: proxyPolicySchema,
     http: z.object({
       method: z.string().min(1).max(16),
       url: z.string().min(1).max(2048),
@@ -156,7 +178,12 @@ function proxyErrorStatus(code: ProxyError["code"]): number {
       return 400;
     case "not_https":
     case "blocked_address":
+    case "host_not_allowed":
+    case "route_not_allowed":
+    case "redirect_not_allowed":
       return 403;
+    case "method_not_allowed":
+      return 405;
     case "timeout":
       return 504;
     default:
@@ -242,6 +269,52 @@ export const registerVaultAccessRoute: FastifyPluginAsync<{
       ...(data.http.query !== undefined ? { query: data.http.query } : {}),
     };
 
+    const mapWireRoute = (r: {
+      host: string;
+      paths?: string[] | undefined;
+      path_prefixes?: string[] | undefined;
+      methods?: string[] | undefined;
+    }) => ({
+      host: r.host,
+      ...(r.paths !== undefined ? { paths: r.paths } : {}),
+      ...(r.path_prefixes !== undefined ? { pathPrefixes: r.path_prefixes } : {}),
+      ...(r.methods !== undefined ? { methods: r.methods } : {}),
+    });
+
+    const effectivePolicy =
+      data.policy !== undefined
+        ? {
+            allowedHosts: selected.allowed_hosts,
+            ...(data.policy.allowed_host_layers !== undefined
+              ? { allowedHostLayers: data.policy.allowed_host_layers }
+              : {}),
+            ...(data.policy.routes !== undefined
+              ? { routes: data.policy.routes.map(mapWireRoute) }
+              : {}),
+            ...(data.policy.route_layers !== undefined
+              ? { routeLayers: data.policy.route_layers.map((layer) => layer.map(mapWireRoute)) }
+              : {}),
+            ...(data.policy.allowed_methods !== undefined
+              ? { allowedMethods: data.policy.allowed_methods }
+              : {}),
+            ...(data.policy.max_redirects !== undefined
+              ? { maxRedirects: data.policy.max_redirects }
+              : {}),
+            ...(data.policy.cross_origin_redirect_policy !== undefined
+              ? { crossOriginRedirectPolicy: data.policy.cross_origin_redirect_policy }
+              : {}),
+            ...(data.policy.max_response_bytes !== undefined
+              ? { maxResponseBytes: data.policy.max_response_bytes }
+              : {}),
+            ...(data.policy.timeout_ms !== undefined
+              ? { timeoutMs: data.policy.timeout_ms }
+              : {}),
+            ...(data.policy.strict_address_blocking !== undefined
+              ? { strictAddressBlocking: data.policy.strict_address_blocking }
+              : {}),
+          }
+        : undefined;
+
     try {
       const response = await opts.deps.vault.proxy(
         selected.reference,
@@ -251,6 +324,7 @@ export const registerVaultAccessRoute: FastifyPluginAsync<{
           executor.execute({
             ...input,
             ...(data.redact_echoes === true ? { redactEchoes: true } : {}),
+            ...(effectivePolicy !== undefined ? { policy: effectivePolicy } : {}),
           }),
       );
       return reply.code(200).send({ response });

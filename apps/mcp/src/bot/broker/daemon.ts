@@ -29,7 +29,7 @@ import {
   PROFILE_BROKER_OWNER_FILE,
 } from "./runtime.js";
 import { stopBrowserScope } from "../browser-scope.js";
-import { OperatorBroker } from "./operator.js";
+import { OperatorBroker, brokerVaultFetchPolicyPath } from "./operator.js";
 import { BrokerRefusal } from "./refusal.js";
 import { listenBroker } from "./transport.js";
 import { listenSharedMcp } from "./mcp-socket.js";
@@ -431,9 +431,13 @@ export async function runBrokerDaemon(): Promise<void> {
   const ceremonyJournalPath =
     process.env.TRUSTY_SQUIRE_CEREMONY_JOURNAL_PATH ||
     join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");
+  const vaultFetchPolicyPath =
+    process.env.TRUSTY_SQUIRE_VAULT_FETCH_POLICY_PATH?.trim() ||
+    brokerVaultFetchPolicyPath(profilePathIdentity(CHROME_PROFILE_DIR));
   const operator = new OperatorBroker({
     registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
     ceremonyJournalPath,
+    vaultFetchPolicyPath,
   });
   const clients = new BrokerClientRegistry();
   // connect's sign-in runs here, in the process that outlives it.
