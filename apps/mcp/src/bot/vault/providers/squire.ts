@@ -8,6 +8,7 @@ import {
 } from "node:crypto";
 import { ApiCallError, type ApiClient } from "../../../api-client.js";
 import type { CeremonyGate } from "../../broker/ceremony-gate.js";
+import { captureHostHints } from "../capture-hosts.js";
 import { BrokerRefusal } from "../../broker/refusal.js";
 import { brokerNotifier } from "../../broker/transport.js";
 import {
@@ -815,6 +816,7 @@ export function createSquireVaultProvider(
       } catch {
         throw new BrokerRefusal("invalid_arguments", `Invalid capture origin: ${params.origin}`);
       }
+      const hints = captureHostHints(params.origin, params.kind, params.apiHosts);
       const writeId =
         params.operationId !== undefined
           ? /^[a-zA-Z0-9:_-]{1,128}$/.test(params.operationId)
@@ -837,11 +839,12 @@ export function createSquireVaultProvider(
               }
             : {
                 ...(params.kind === "api_key" ? { auth_strategy: "api_key" as const } : {}),
-                observed_hosts: [originHost],
+                observed_hosts: [...new Set([originHost.toLowerCase(), ...(hints.apiHosts ?? [])])],
               }),
         });
         return {
           entryId: res.reference,
+          ...(res.allowed_hosts ? { allowedHosts: res.allowed_hosts } : {}),
           stored: true,
           provider: "squire" as const,
           ...(params.createOnly === true || params.operationId !== undefined

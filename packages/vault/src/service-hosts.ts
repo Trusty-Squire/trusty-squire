@@ -21,7 +21,7 @@ export const KNOWN_SERVICE_HOSTS: Readonly<Record<string, readonly string[]>> = 
   resend: ["api.resend.com"],
   sentry: ["sentry.io"],
   openrouter: ["openrouter.ai"],
-  ipinfo: ["ipinfo.io"],
+  ipinfo: ["ipinfo.io", "api.ipinfo.io"],
   postmark: ["api.postmarkapp.com"],
   render: ["api.render.com"],
   vercel: ["api.vercel.com"],

@@ -112,6 +112,7 @@ export interface VaultCaptureParams {
   readonly name: string;
   readonly origin: string;
   readonly kind: "login" | "api_key" | "note";
+  readonly apiHosts?: readonly string[];
   readonly fields?: Record<string, string>;
   readonly provider?: string;
   readonly account?: string;
@@ -120,6 +121,14 @@ export interface VaultCaptureParams {
   /** Idempotency key for dropped-ack reconciliation before minting/creating a duplicate secret. */
   readonly operationId?: string;
   readonly signal?: AbortSignal;
+}
+
+export interface VaultCaptureResult {
+  readonly entryId: string;
+  readonly stored: true;
+  readonly provider?: VaultProviderId;
+  readonly created?: boolean;
+  readonly allowedHosts?: readonly string[];
 }
 
 export type VaultOtpOutcome =
@@ -137,6 +146,7 @@ export interface CallerCaptureSink {
     readonly name: string;
     readonly origin: string;
     readonly kind: "api_key" | "login" | "note";
+    readonly apiHosts?: readonly string[];
     readonly fields: Record<string, string>;
     readonly createOnly: true;
   }): Promise<{ readonly entryId: string; readonly stored: true; readonly created?: boolean }>;
@@ -262,9 +272,7 @@ export interface VaultProvider {
   ): Promise<VaultOtpResolution>;
   resolveCardSecret?(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
-  capture?(
-    params: VaultCaptureParams,
-  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId; created?: boolean }>;
+  capture?(params: VaultCaptureParams): Promise<VaultCaptureResult>;
   reconcileCapture?(
     operationId: string,
     options?: { readonly provider?: string; readonly account?: string; readonly signal?: AbortSignal },

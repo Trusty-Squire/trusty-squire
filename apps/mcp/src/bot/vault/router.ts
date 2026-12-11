@@ -1,5 +1,6 @@
 import type { CeremonyGate } from "../broker/ceremony-gate.js";
 import type { CeremonyJournal } from "../broker/ceremony-journal.js";
+import { captureHostHints } from "./capture-hosts.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 import type {
   ReplVaultProvider,
@@ -15,6 +16,7 @@ import {
   assertVaultProviderId,
   resolveTargetProvider,
   type VaultCaptureParams,
+  type VaultCaptureResult,
   type VaultFetchParams,
   type VaultFetchResult,
   type VaultListFilter,
@@ -261,9 +263,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
     return null;
   }
 
-  async capture(
-    params: VaultCaptureParams,
-  ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId; created?: boolean }> {
+  async capture(params: VaultCaptureParams): Promise<VaultCaptureResult> {
     const adapter = this.pickProvider({ provider: params.provider, account: params.account });
     if (adapter.capture === undefined) {
       throw new BrokerRefusal(
@@ -283,7 +283,9 @@ export class VaultProviderRouter implements ReplVaultProvider {
       params.kind,
       params.name,
     ]);
+    const hints = captureHostHints(params.origin, params.kind, params.apiHosts);
     const paramsFingerprint = JSON.stringify({
+      ...hints,
       destination: JSON.stringify(["router", adapter.id, params.account ?? ""]),
       origin: params.origin,
       kind: params.kind,
@@ -409,9 +411,9 @@ export class VaultProviderRouter implements ReplVaultProvider {
     if (opKey !== undefined && params.operationId !== undefined && this.journal === undefined) {
       // No SQLite journal: nothing to upsert here.
     }
-    let stored: { entryId: string; stored: true; provider?: VaultProviderId; created?: boolean };
+    let stored: VaultCaptureResult;
     try {
-      stored = await adapter.capture(params);
+      stored = await adapter.capture({ ...params, ...hints });
     } catch (err) {
       if (opKey !== undefined && params.operationId !== undefined) {
         if (err instanceof BrokerRefusal && err.code === "credential_already_exists") {

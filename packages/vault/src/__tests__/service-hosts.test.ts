@@ -6,6 +6,7 @@ import { deriveAllowedHosts, KNOWN_SERVICE_HOSTS } from "../service-hosts.js";
 describe("deriveAllowedHosts", () => {
   it("maps a known service to its hosts", () => {
     expect(deriveAllowedHosts("openai")).toEqual(["api.openai.com"]);
+    expect(deriveAllowedHosts("IPinfo")).toEqual(["ipinfo.io", "api.ipinfo.io"]);
     expect(deriveAllowedHosts("github")).toEqual(["api.github.com"]);
   });
 
