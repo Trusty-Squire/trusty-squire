@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
 import type { BrokerCallReceipt, NeedsOwnerActionStatus } from "../bot/broker/protocol.js";
+import type { ReplTurnDispatchSummary } from "../bot/repl/protocol.js";
 import type { OperatorRpcTransport } from "../bot/broker/forwarder.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
 import type { BrokerNotifier } from "../bot/broker/transport.js";
@@ -74,6 +75,7 @@ export interface ReplToolResult {
   readonly output: string;
   readonly outputTruncated: boolean;
   readonly receipts: readonly BrokerCallReceipt[];
+  readonly dispatchSummary?: ReplTurnDispatchSummary;
   readonly workerRespawned?: boolean;
   readonly closed: boolean;
   readonly sessionExpired?: boolean;
@@ -451,6 +453,7 @@ export class ReplToolRuntime {
       output: turn.output,
       outputTruncated: turn.outputTruncated,
       receipts: turn.receipts,
+      ...(turn.dispatchSummary !== undefined ? { dispatchSummary: turn.dispatchSummary } : {}),
       ...(turn.workerRespawned === true ? { workerRespawned: true } : {}),
       closed,
       ...(sessionExpired ? { sessionExpired: true } : {}),

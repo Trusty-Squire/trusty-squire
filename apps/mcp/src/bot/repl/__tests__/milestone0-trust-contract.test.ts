@@ -2688,4 +2688,158 @@ describe("Milestone 0 trust-contract harness", () => {
     expect(deliveryFenced.receipt.dispatchCount).toBeUndefined();
     expect(deliveryFenced.receipt.reconciliationRequired).toBe(true);
   });
+
+  it("emits turn-level dispatchSummary proving mutation/pending state across truncated receipts and parallel in-flight RPCs", async () => {
+    const otherPrincipal = { agentId: "other-agent", clientId: "client-b" };
+    const leaseReq = {
+      kind: "capture" as const,
+      principal: otherPrincipal,
+      sessionId: "sess_other",
+      contextId: asOpaqueContextId("ctx_other"),
+      pageId: asOpaquePageId("page_other"),
+      docGen: asDocumentGeneration(1),
+    };
+
+    // 1. Genuine pre-dispatch fence: zero mutations dispatched and zero pending RPCs.
+    {
+      const { host, authority } = await buildHarness();
+      const lease = authority.ceremonyGate.acquireLease(leaseReq);
+      const fencedTurn = await host.eval(`
+        await page.click({ kind: "selector", selector: "#create" });
+      `);
+      authority.ceremonyGate.releaseLease(lease.leaseId);
+
+      expect(fencedTurn.ok).toBe(false);
+      expect(fencedTurn.error?.code).toBe("ceremony_active");
+      expect(fencedTurn.dispatchSummary).toEqual({
+        noMutationDispatched: true,
+        pendingRpcCount: 0,
+        preDispatchCeremonyFence: true,
+        receiptsTruncated: false,
+      });
+    }
+
+    // 2. Truncated receipts drop an earlier successful `page.click` Create receipt,
+    // leaving ONLY the later `vault.captureFromPage` pre-dispatch refusal in `receipts`.
+    // Turn-level `dispatchSummary.noMutationDispatched` MUST still be `false`!
+    {
+      const { host, bridge, authority, driver } = await buildHarness(undefined, {
+        maxOutputBytes: 420,
+      });
+      driver.registerTargetRef("e1", { selector: "#key" });
+      const origDispatch = bridge.dispatch.bind(bridge);
+      let activeLeaseId: string | null = null;
+      bridge.dispatch = async (...args: Parameters<typeof bridge.dispatch>) => {
+        const res = await origDispatch(...args);
+        if (args[1] === "page.click" && res.ok) {
+          // Right after Create succeeds, start a competing ceremony so the subsequent
+          // `vault.captureFromPage` fails pre-dispatch with `ceremony_active` (`dispatchCount: 0`).
+          activeLeaseId = authority.ceremonyGate.acquireLease(leaseReq).leaseId;
+        }
+        return res;
+      };
+      try {
+        const truncatedTurn = await host.eval(`
+          const p = await browser.currentPage();
+          await page.click({ kind: "selector", selector: "#create" });
+          return await vault.captureFromPage({
+            contextId: p.contextId,
+            pageId: p.pageId,
+            docGen: p.docGen,
+            expectedOrigin: p.origin,
+            target: { kind: "ref", ref: "e1" },
+            name: "run-key",
+            kind: "api_key",
+            operationId: "op-trunc-1",
+          });
+        `);
+        expect(truncatedTurn.ok).toBe(false);
+        expect(truncatedTurn.error?.code).toBe("ceremony_active");
+        expect(truncatedTurn.outputTruncated).toBe(true);
+        // Earlier Create receipt was dropped by budget truncation, leaving only the later refusal.
+        expect(truncatedTurn.receipts.some((r) => r.method === "page.click")).toBe(false);
+        expect(
+          truncatedTurn.receipts.some(
+            (r) =>
+              r.method === "vault.captureFromPage" &&
+              r.status === "refused" &&
+              r.code === "ceremony_active" &&
+              r.dispatchCount === 0,
+          ),
+        ).toBe(true);
+        expect(truncatedTurn.dispatchSummary).toEqual({
+          noMutationDispatched: false,
+          pendingRpcCount: 0,
+          preDispatchCeremonyFence: true,
+          receiptsTruncated: true,
+        });
+      } finally {
+        if (activeLeaseId !== null) authority.ceremonyGate.releaseLease(activeLeaseId);
+      }
+    }
+
+    // 3. Turn completes with a pre-dispatch `ceremony_active` refusal while a parallel
+    // `page.click` Create RPC is STILL pending in flight. `receipts` contains ONLY the
+    // capture refusal, yet `dispatchSummary` MUST report `pendingRpcCount >= 1` and
+    // `noMutationDispatched: false`!
+    {
+      const { host, authority, driver } = await buildHarness();
+      driver.registerTargetRef("e1", { selector: "#key" });
+      const origClick = driver.click.bind(driver);
+      let releaseClick!: () => void;
+      const clickGate = new Promise<void>((r) => {
+        releaseClick = r;
+      });
+      let clickStarted!: () => void;
+      const clickStartedPromise = new Promise<void>((r) => {
+        clickStarted = r;
+      });
+      let activeLeaseId: string | null = null;
+      driver.click = async (...args: Parameters<typeof driver.click>) => {
+        clickStarted();
+        activeLeaseId = authority.ceremonyGate.acquireLease(leaseReq).leaseId;
+        await clickGate;
+        return await origClick(...args);
+      };
+      try {
+        const evalPromise = host.eval(`
+          const p = await browser.currentPage();
+          const inFlightCreate = page.click({ kind: "selector", selector: "#create" });
+          void inFlightCreate.catch(() => {});
+          await new Promise((r) => setTimeout(r, 40));
+          return await vault.captureFromPage({
+            contextId: p.contextId,
+            pageId: p.pageId,
+            docGen: p.docGen,
+            expectedOrigin: p.origin,
+            target: { kind: "ref", ref: "e1" },
+            name: "run-key",
+            kind: "api_key",
+            operationId: "op-parallel-1",
+          });
+        `);
+        await clickStartedPromise;
+        const parallelTurn = await evalPromise;
+        expect(parallelTurn.ok).toBe(false);
+        expect(parallelTurn.error?.code).toBe("ceremony_active");
+        // Only the settled capture refusal (and initial currentPage) appear in receipts — not the still-pending click!
+        expect(parallelTurn.receipts.some((r) => r.method === "page.click")).toBe(false);
+        expect(
+          parallelTurn.receipts.some(
+            (r) =>
+              r.method === "vault.captureFromPage" &&
+              r.status === "refused" &&
+              r.code === "ceremony_active" &&
+              r.dispatchCount === 0,
+          ),
+        ).toBe(true);
+        expect(parallelTurn.dispatchSummary?.noMutationDispatched).toBe(false);
+        expect(parallelTurn.dispatchSummary?.pendingRpcCount).toBeGreaterThanOrEqual(1);
+        expect(parallelTurn.dispatchSummary?.preDispatchCeremonyFence).toBe(true);
+      } finally {
+        releaseClick();
+        if (activeLeaseId !== null) authority.ceremonyGate.releaseLease(activeLeaseId);
+      }
+    }
+  });
 });

@@ -222,6 +222,21 @@ export type HostToWorkerMessage =
       type: "shutdown";
     };
 
+/**
+ * Host/broker-owned turn-level mutation accounting computed BEFORE any receipt
+ * truncation and accounting for in-flight RPCs at turn completion.
+ */
+export interface ReplTurnDispatchSummary {
+  /** True ONLY when zero RPCs remained pending and every RPC in the turn was proven non-mutating before any truncation. */
+  readonly noMutationDispatched: boolean;
+  /** Number of RPCs still pending when the turn settled (0 when all RPCs settled). */
+  readonly pendingRpcCount: number;
+  /** True when the turn observed at least one pre-dispatch broker `ceremony_active` refusal (`dispatchCount === 0`, `reconciliationRequired !== true`). */
+  readonly preDispatchCeremonyFence: boolean;
+  /** True when any receipt from this turn was compacted or dropped due to output budget limits. */
+  readonly receiptsTruncated: boolean;
+}
+
 export interface ReplTurnResult {
   readonly ok: boolean;
   readonly value?: unknown;
@@ -229,6 +244,7 @@ export interface ReplTurnResult {
   readonly output: string;
   readonly outputTruncated: boolean;
   readonly receipts: readonly BrokerCallReceipt[];
+  readonly dispatchSummary?: ReplTurnDispatchSummary;
   readonly workerRespawned?: boolean;
 }
 

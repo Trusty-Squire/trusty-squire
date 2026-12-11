@@ -22,32 +22,37 @@ function isCeremonyFenceError(result) {
 }
 
 /**
- * Return true ONLY when broker receipts affirmatively prove that zero mutating
- * RPCs dispatched during this REPL turn (every receipt is either a completed
- * read-only RPC or a pre-dispatch `refused` receipt with `dispatchCount === 0`
- * and `reconciliationRequired !== true`). Delivery fences, mid-flight aborts,
- * `ceremony_drain_timeout`, or earlier completed mutations return false so the
- * driver never replays a Create/Revoke click.
+ * Return true ONLY when the broker/host-owned turn-level `dispatchSummary`
+ * affirmatively proves that:
+ *   1. Zero RPCs remained pending when the turn settled (`pendingRpcCount === 0`),
+ *   2. Zero mutating RPCs dispatched during the turn (tracked BEFORE any receipt
+ *      truncation could drop earlier receipts, `noMutationDispatched === true`),
+ *   3. The broker observed a pre-dispatch `ceremony_active` refusal
+ *      (`preDispatchCeremonyFence === true`).
+ *
+ * When `dispatchSummary` is missing or any returned receipt indicates a
+ * mutation or `reconciliationRequired`, this returns false so the driver NEVER
+ * replays a mutating turn and instead falls back to `on_fence_resume`
+ * observation + capture recovery (or fails closed).
  */
 export function provedNoMutationDispatched(result) {
   if (result?.ok !== false) return false;
   if (result?.error?.code !== "ceremony_active") return false;
-  const receipts = result?.receipts;
-  if (!Array.isArray(receipts) || receipts.length === 0) return false;
-  let sawPreDispatchFence = false;
-  for (const r of receipts) {
-    if (!r || typeof r !== "object") return false;
-    if (r.reconciliationRequired === true) return false;
-    if (r.status === "refused" && r.dispatchCount === 0) {
-      if (r.code === "ceremony_active") sawPreDispatchFence = true;
-      continue;
+  const summary = result?.dispatchSummary;
+  if (!summary || typeof summary !== "object") return false;
+  if (summary.noMutationDispatched !== true) return false;
+  if (summary.pendingRpcCount !== 0) return false;
+  if (summary.preDispatchCeremonyFence !== true) return false;
+  if (Array.isArray(result.receipts)) {
+    for (const r of result.receipts) {
+      if (!r || typeof r !== "object") return false;
+      if (r.reconciliationRequired === true) return false;
+      if (r.status === "refused" && r.dispatchCount === 0) continue;
+      if (r.status === "ok" && READ_ONLY_RPC_METHODS.has(r.method)) continue;
+      return false;
     }
-    if (r.status === "ok" && READ_ONLY_RPC_METHODS.has(r.method)) {
-      continue;
-    }
-    return false;
   }
-  return sawPreDispatchFence;
+  return true;
 }
 
 function interpolate(value, bindings, results) {

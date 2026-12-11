@@ -221,13 +221,19 @@ describe("bounded credential driver", () => {
       },
     });
 
-    // 1. Pre-dispatch fence (dispatchCount: 0, no reconciliationRequired) -> retries Create safely.
+    // 1. Pre-dispatch fence with broker-owned turn-level proof (`noMutationDispatched: true`, `pendingRpcCount: 0`) -> retries Create safely.
     const preDispatchCall = vi
       .fn()
       .mockResolvedValueOnce({
         ok: false,
         error: { code: "ceremony_active", message: "Broker RPC is blocked by an exclusive capture ceremony" },
         receipts: [{ method: "page.click", status: "refused", code: "ceremony_active", dispatchCount: 0 }],
+        dispatchSummary: {
+          noMutationDispatched: true,
+          pendingRpcCount: 0,
+          preDispatchCeremonyFence: true,
+          receiptsTruncated: false,
+        },
       })
       .mockResolvedValueOnce({ ok: true, value: { entryId: "vault://pre-dispatch-ok" } })
       .mockResolvedValueOnce({ ok: true, value: { text: "id=new-key created=2026-09-09T20:00:00Z" } });
@@ -242,6 +248,12 @@ describe("bounded credential driver", () => {
         ok: false,
         error: { code: "ceremony_active", message: "Broker RPC delivery overlapped an exclusive ceremony" },
         receipts: [{ method: "page.click", status: "refused", code: "ceremony_active", reconciliationRequired: true }],
+        dispatchSummary: {
+          noMutationDispatched: false,
+          pendingRpcCount: 0,
+          preDispatchCeremonyFence: false,
+          receiptsTruncated: false,
+        },
       })
       .mockResolvedValueOnce({ ok: true, value: { entryId: "vault://resumed-after-delivery-fence" } })
       .mockResolvedValueOnce({ ok: true, value: { text: "id=new-key created=2026-09-09T20:00:00Z" } });
@@ -250,44 +262,108 @@ describe("bounded credential driver", () => {
     expect(deliveryFenceCall.mock.calls.filter(([, args]) => args.code.includes("page.click"))).toHaveLength(1);
     expect(deliveryFenceCall.mock.calls.filter(([, args]) => args.code.includes("page.observe"))).toHaveLength(1);
 
-    // 3. Create click succeeded, then capture was fenced before dispatch -> MUST NOT replay Create; runs on_fence_resume.
-    const midTurnFenceCall = vi
+    // 3. Truncated receipts dropped an earlier successful Create receipt, leaving ONLY the
+    // later capture pre-dispatch refusal (`dispatchCount: 0`) in `receipts` -> MUST NOT replay Create!
+    const truncatedReceiptsCall = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: "ceremony_active", message: "Exclusive ceremony lease already held" },
+        outputTruncated: true,
+        receipts: [
+          { method: "vault.captureFromPage", status: "refused", code: "ceremony_active", dispatchCount: 0 },
+        ],
+        dispatchSummary: {
+          noMutationDispatched: false,
+          pendingRpcCount: 0,
+          preDispatchCeremonyFence: true,
+          receiptsTruncated: true,
+        },
+      })
+      .mockResolvedValueOnce({ ok: true, value: { entryId: "vault://resumed-after-truncated-receipts" } })
+      .mockResolvedValueOnce({ ok: true, value: { text: "id=new-key created=2026-09-09T20:00:00Z" } });
+    const res3 = await provision({ call: truncatedReceiptsCall, sessionId: "s3", run, service: makeService(true) });
+    expect(res3.vault_reference).toBe("vault://resumed-after-truncated-receipts");
+    expect(truncatedReceiptsCall.mock.calls.filter(([, args]) => args.code.includes("page.click"))).toHaveLength(1);
+    expect(truncatedReceiptsCall.mock.calls.filter(([, args]) => args.code.includes("page.observe"))).toHaveLength(1);
+
+    // 4. Turn returned while a parallel Create RPC was still pending (`pendingRpcCount: 1`),
+    // leaving ONLY the later capture pre-dispatch refusal in `receipts` -> MUST NOT replay Create!
+    const parallelPendingCall = vi
       .fn()
       .mockResolvedValueOnce({
         ok: false,
         error: { code: "ceremony_active", message: "Exclusive ceremony lease already held" },
         receipts: [
-          { method: "page.click", status: "ok" },
+          { method: "vault.captureFromPage", status: "refused", code: "ceremony_active", dispatchCount: 0 },
+        ],
+        dispatchSummary: {
+          noMutationDispatched: false,
+          pendingRpcCount: 1,
+          preDispatchCeremonyFence: true,
+          receiptsTruncated: false,
+        },
+      })
+      .mockResolvedValueOnce({ ok: true, value: { entryId: "vault://resumed-after-parallel-pending" } })
+      .mockResolvedValueOnce({ ok: true, value: { text: "id=new-key created=2026-09-09T20:00:00Z" } });
+    const res4 = await provision({ call: parallelPendingCall, sessionId: "s4", run, service: makeService(true) });
+    expect(res4.vault_reference).toBe("vault://resumed-after-parallel-pending");
+    expect(parallelPendingCall.mock.calls.filter(([, args]) => args.code.includes("page.click"))).toHaveLength(1);
+    expect(parallelPendingCall.mock.calls.filter(([, args]) => args.code.includes("page.observe"))).toHaveLength(1);
+
+    // 5. Missing turn-level `dispatchSummary` -> fails closed (uses on_fence_resume, never replays Create).
+    const missingSummaryCall = vi
+      .fn()
+      .mockResolvedValueOnce({
+        ok: false,
+        error: { code: "ceremony_active", message: "Exclusive ceremony lease already held" },
+        receipts: [
           { method: "vault.captureFromPage", status: "refused", code: "ceremony_active", dispatchCount: 0 },
         ],
       })
-      .mockResolvedValueOnce({ ok: true, value: { entryId: "vault://resumed-after-click" } })
+      .mockResolvedValueOnce({ ok: true, value: { entryId: "vault://resumed-when-proof-absent" } })
       .mockResolvedValueOnce({ ok: true, value: { text: "id=new-key created=2026-09-09T20:00:00Z" } });
-    const res3 = await provision({ call: midTurnFenceCall, sessionId: "s3", run, service: makeService(true) });
-    expect(res3.vault_reference).toBe("vault://resumed-after-click");
-    expect(midTurnFenceCall.mock.calls.filter(([, args]) => args.code.includes("page.click"))).toHaveLength(1);
-    expect(midTurnFenceCall.mock.calls.filter(([, args]) => args.code.includes("page.observe"))).toHaveLength(1);
+    const res5 = await provision({ call: missingSummaryCall, sessionId: "s5", run, service: makeService(true) });
+    expect(res5.vault_reference).toBe("vault://resumed-when-proof-absent");
+    expect(missingSummaryCall.mock.calls.filter(([, args]) => args.code.includes("page.click"))).toHaveLength(1);
+    expect(missingSummaryCall.mock.calls.filter(([, args]) => args.code.includes("page.observe"))).toHaveLength(1);
 
-    // 4. Delivery fence without on_fence_resume -> fails closed without replaying Create.
+    // 6. Delivery fence without on_fence_resume -> fails closed without replaying Create.
     const noResumeCall = vi.fn().mockResolvedValueOnce({
       ok: false,
       error: { code: "ceremony_active", message: "RPC delivery fenced by ceremony" },
       receipts: [{ method: "page.click", status: "refused", code: "ceremony_active", reconciliationRequired: true }],
+      dispatchSummary: {
+        noMutationDispatched: false,
+        pendingRpcCount: 0,
+        preDispatchCeremonyFence: false,
+        receiptsTruncated: false,
+      },
     });
     await expect(
-      provision({ call: noResumeCall, sessionId: "s4", run, service: makeService(false) }),
+      provision({ call: noResumeCall, sessionId: "s6", run, service: makeService(false) }),
     ).rejects.toThrow(/refusing to replay mutation/);
     expect(noResumeCall).toHaveBeenCalledTimes(1);
 
-    // 5. Missing receipts or ceremony_drain_timeout never count as proven undispatched.
+    // 7. Missing dispatchSummary or ceremony_drain_timeout never count as proven undispatched.
     expect(
-      provedNoMutationDispatched({ ok: false, error: { code: "ceremony_active", message: "blocked" }, receipts: [] }),
+      provedNoMutationDispatched({
+        ok: false,
+        error: { code: "ceremony_active", message: "blocked" },
+        receipts: [{ method: "page.click", status: "refused", code: "ceremony_active", dispatchCount: 0 }],
+      }),
     ).toBe(false);
     expect(
       provedNoMutationDispatched({
         ok: false,
         error: { code: "ceremony_drain_timeout", message: "drain timeout" },
         receipts: [{ method: "page.click", status: "refused", code: "ceremony_drain_timeout", dispatchCount: 0 }],
+        dispatchSummary: {
+          noMutationDispatched: true,
+          pendingRpcCount: 0,
+          preDispatchCeremonyFence: true,
+          receiptsTruncated: false,
+        },
       }),
     ).toBe(false);
   });
