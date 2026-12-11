@@ -2,6 +2,14 @@
 
 > If you are an AI agent (Claude, Goose, Codex, Cursor, Cline, Continue, …) working in this repo, read this file fully before taking any action that publishes, deploys, or modifies external state. Re-read it before claiming any such action succeeded.
 
+## Architecture & Design Authorities
+
+Read these authoritative documents before changing product scope, architecture, or web UI:
+
+- [`VISION.md`](VISION.md) — product thesis (zero-touch background browser runtime for agents), asymmetric Vouchflow custody (automated use/add; biometric spend/read/edit/delete), pluggable vaults, and the 3-question PR test. Read before any product, SDK, runtime, or feature-scope change.
+- [`docs/DESIGN.md`](docs/DESIGN.md) — authoritative daylight design system (`DM Sans` + mono, bare A1 `SquireMark` logo, strict semantic `Auth`/`Payment`/`Danger`/`Warn` tokens, Persuade/Operate/Read surface modes, component patterns, and security/CSP UI invariants). Read before any visual, layout, copy, or UI change in `apps/web`.
+- [`SECURITY.md`](SECURITY.md) — credential custody boundaries, client-encrypted payment cards, and Vouchflow approval contracts.
+
 **Browser model:** One broker per profile owns one Chrome and one MCP service.
 Every agent-facing `mcp server` is a relay onto that shared socket — not a
 server per session. A session belongs to the connection that opened it and

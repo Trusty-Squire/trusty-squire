@@ -5,7 +5,9 @@ repository. Concise and precise. Keep it current.
 
 ## Project Overview
 
-[`docs/PRODUCT.md`](docs/PRODUCT.md) owns product positioning and audiences. The
+[`VISION.md`](VISION.md) owns the product thesis, asymmetric Vouchflow custody
+boundary, and 3-question PR test; [`docs/DESIGN.md`](docs/DESIGN.md) owns the
+daylight web design system and bare A1 `SquireMark` brand mark. The
 [README install section](README.md#install) owns the canonical supported-target
 list, and [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) owns the system overview
 and data flows. The MCP server runs on the user's machine; an API on Fly.io
@@ -904,8 +906,11 @@ Key routing rules:
 
 ## Design System
 
-Read `docs/DESIGN.md` before any visual or UI change to `apps/web`.
-Fonts (Geist + JetBrains Mono), the color ramp, spacing/type/radius scales,
-component patterns, and motion are defined there. Don't deviate without
-explicit approval; flag any code that diverges. The vault is mono-forward
-(machine values in `--font-mono`); the app is Linear-leaning polished dark.
+Read [`docs/DESIGN.md`](docs/DESIGN.md) and [`VISION.md`](VISION.md) before any
+visual or UI change to `apps/web`. The daylight palette (`#FAFAFA` canvas,
+`#F3F3EF` rail, `#FFFFFF` surfaces, `#141518` ink, strict `Auth` cobalt /
+`Payment` green / `Danger` red / `Warn` amber semantic hues), typography
+(`DM Sans` via `--font-dm-sans` + monospace via `--font-mono`), bare A1
+`SquireMark` logo, surface modes (Persuade / Operate / Read), component
+patterns, motion, and security/CSP UI invariants are defined there. Don't
+deviate without explicit approval; flag any code that diverges.
