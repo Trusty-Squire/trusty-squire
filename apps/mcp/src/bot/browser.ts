@@ -1650,6 +1650,9 @@ export class BrowserController implements BrowserDriver {
   isConnected(): boolean {
     return this.processOwner.isConnected();
   }
+  get cdpEndpoint(): string | null {
+    return this.processOwner.cdpEndpoint;
+  }
   get channel(): string | null {
     return this.processOwner.channel;
   }

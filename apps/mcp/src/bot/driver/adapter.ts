@@ -5,6 +5,7 @@ import {
   type ContextHandle,
   type DriverScreenshot,
   type FrameTarget,
+  type ObserveMode,
   type OpaqueContextId,
   type OpaqueDriverTarget,
   type OpaqueFrameInfo,
@@ -147,8 +148,42 @@ export class OpaqueBrowserDriverAdapter implements ReplDriverBackend {
     return await this.controller.captureMaskedScreenshot(assertExplicitPageHandle(page));
   }
 
-  async observe(page: PageHandle, settlePage?: boolean): Promise<PageCapture> {
+  async observe(
+    page: PageHandle,
+    settlePage?: boolean,
+    _mode?: ObserveMode,
+  ): Promise<PageCapture> {
     return await this.controller.observe(assertExplicitPageHandle(page), settlePage);
+  }
+
+  async listPendingDialogs(
+    page: PageHandle,
+  ): Promise<Array<{ id: string; type: string; message: string; defaultPrompt?: string }>> {
+    assertExplicitPageHandle(page);
+    return this.controller.nativeDialogs.evidence().map((d) => ({
+      id: d.id,
+      type: d.type,
+      message: d.text,
+      ...(d.default_value.length > 0 ? { defaultPrompt: d.default_value } : {}),
+    }));
+  }
+
+  async answerPendingDialog(
+    page: PageHandle,
+    action: "accept" | "dismiss",
+    options?: { dialogId?: string; promptText?: string },
+  ): Promise<{ dialogId: string; action: "accept" | "dismiss" }> {
+    assertExplicitPageHandle(page);
+    const pending = this.controller.nativeDialogs.evidence();
+    const target =
+      options?.dialogId !== undefined
+        ? pending.find((d) => d.id === options.dialogId)
+        : pending[0];
+    if (target === undefined) {
+      throw new Error("stale_native_dialog");
+    }
+    await this.controller.nativeDialogs.answer(target.id, action, options?.promptText);
+    return { dialogId: target.id, action };
   }
 }
 

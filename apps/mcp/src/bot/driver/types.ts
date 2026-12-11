@@ -129,6 +129,14 @@ export type DriverScreenshot = string;
 /** Raw serializer capture returned by `observe` (Contract D input). */
 export type PageCapture = BrowserUseCapture;
 
+/** Observation depth mode: fast pruned AX tree (`"ax"`) or deep layout/listener capture (`"full"`). */
+export type ObserveMode = "ax" | "full";
+
+export interface ObserveOptions {
+  settlePage?: boolean;
+  mode?: ObserveMode;
+}
+
 export interface BrowserDriver {
   // 1 navigate
   navigate(url: string, page: PageHandle): Promise<void>;
@@ -158,7 +166,7 @@ export interface BrowserDriver {
   // 7 screenshot (explicit page required)
   screenshot(page: PageHandle): Promise<DriverScreenshot>;
   // the ONE hook into the serializer: raw capture only, never a formatted observation
-  observe(page: PageHandle, settlePage?: boolean): Promise<PageCapture>;
+  observe(page: PageHandle, settlePage?: boolean, mode?: ObserveMode): Promise<PageCapture>;
 }
 
 /**
@@ -189,4 +197,28 @@ export interface ReplDriverBackend extends BrowserDriver {
     target: OpaqueDriverTarget,
     meta: { approvalId: string; submitIntentId: string },
   ): Promise<unknown>;
+  attemptLocalCaptcha?(page: PageHandle): Promise<
+    | { status: "none" }
+    | { status: "solved"; kind: string; attempts: number; frameUrl: string }
+    | {
+        status: "needs_owner_action";
+        kind: string;
+        reason: "captcha_challenge_wall" | "captcha_unsolved";
+        attempts: number;
+        frameUrl: string;
+      }
+  >;
+  listPendingDialogs?(page: PageHandle): Promise<
+    Array<{
+      id: string;
+      type: string;
+      message: string;
+      defaultPrompt?: string;
+    }>
+  >;
+  answerPendingDialog?(
+    page: PageHandle,
+    action: "accept" | "dismiss",
+    options?: { dialogId?: string; promptText?: string },
+  ): Promise<{ dialogId: string; action: "accept" | "dismiss" }>;
 }

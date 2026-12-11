@@ -1,0 +1,673 @@
+// Stock Chrome launcher & remote CDP connector for Squirewright.
+//
+// Zero Patchright/Playwright imports.
+// Local launches always use `--remote-debugging-pipe` (stdio FDs 3/4, zero
+// localhost TCP port), clean launch flags without `--enable-automation`,
+// exit-IP-coherent timezone + locale alignment (automatically probed through
+// the effective proxy when proxied), sticky profile proxies preserving proxy
+// authentication, and full CSS/font/image loading enabled by default.
+
+import { spawn, type ChildProcess } from "node:child_process";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { request as httpRequest } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { Readable, Writable } from "node:stream";
+import {
+  BASE_OPERATOR_LAUNCH_ARGS,
+  BROWSER_QUIT_SIGNAL,
+  buildBackgroundBrowserLaunchArgs,
+  buildBackgroundBrowserSpawnOptions,
+  buildEgressGeoEnvironment,
+  parseEgressGeoWithLocale,
+  parseProxyUrl,
+  resolvePlaywrightChromiumExecutable,
+  type EgressGeo,
+  type EgressGeoWithLocale,
+  type ProxySettings,
+} from "../../browser-process-runtime.js";
+import { brokerBrowserCustody } from "../../broker/custody.js";
+import {
+  acquireProfileOperationGuard,
+  readLockHolder,
+} from "../../profile.js";
+import {
+  connectWebSocketTransport,
+  PipeCdpTransport,
+  RawCdpClient,
+} from "./cdp-client.js";
+
+const DEFAULT_WINDOW_SIZE = { width: 1280, height: 1024 };
+const STICKY_PROXY_FILENAME = "squirewright-sticky-proxy.json";
+const DEFAULT_EGRESS_GEO_PROBE_URL = "http://ipinfo.io/json";
+
+const SYSTEM_CHROME_CANDIDATES: Readonly<Record<string, readonly string[]>> = {
+  linux: [
+    "/usr/bin/google-chrome",
+    "/usr/bin/google-chrome-stable",
+    "/usr/bin/chromium",
+    "/usr/bin/chromium-browser",
+    "/snap/bin/chromium",
+  ],
+  darwin: [
+    "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome",
+    "/Applications/Chromium.app/Contents/MacOS/Chromium",
+  ],
+  win32: [
+    "C:\\Program Files\\Google\\Chrome\\Application\\chrome.exe",
+    "C:\\Program Files (x86)\\Google\\Chrome\\Application\\chrome.exe",
+  ],
+};
+
+/** Resolve a local stock Chrome/Chromium executable without importing Playwright/Patchright. */
+export function resolveSquirewrightChromeBinary(
+  explicitPath?: string,
+  env: NodeJS.ProcessEnv = process.env,
+): string | null {
+  if (explicitPath !== undefined && explicitPath.trim().length > 0) {
+    return existsSync(explicitPath) ? explicitPath : null;
+  }
+  const envPath = env.SQUIRE_CHROME_PATH ?? env.CHROME_PATH;
+  if (envPath !== undefined && envPath.trim().length > 0 && existsSync(envPath)) {
+    return envPath;
+  }
+  const platformCandidates = SYSTEM_CHROME_CANDIDATES[process.platform] ?? [];
+  for (const candidate of platformCandidates) {
+    if (existsSync(candidate)) return candidate;
+  }
+  return resolvePlaywrightChromiumExecutable(env);
+}
+
+export interface StickyProfileProxyRecord {
+  server: string;
+  username?: string;
+  password?: string;
+  pinnedAt: string;
+}
+
+/**
+ * Pure read-only lookup of a durable profile's persisted sticky proxy (never
+ * mutates disk; safe to call before admitting or rejecting a session).
+ */
+export function peekStickyProxyForProfile(profileDir: string): ProxySettings | null {
+  const markerPath = join(profileDir, STICKY_PROXY_FILENAME);
+  if (!existsSync(markerPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as Partial<StickyProfileProxyRecord>;
+    if (typeof parsed.server === "string" && parsed.server.length > 0) {
+      const base = parseProxyUrl(parsed.server);
+      return {
+        ...base,
+        ...(typeof parsed.username === "string" ? { username: parsed.username } : {}),
+        ...(typeof parsed.password === "string" ? { password: parsed.password } : {}),
+      };
+    }
+  } catch {
+    // Malformed sticky proxy file falls back to direct egress.
+  }
+  return null;
+}
+
+/** Canonical proxy comparison key (`server|username|password`) for cell reuse checks. */
+export function canonicalProxyKey(
+  proxy: ProxySettings | string | null | undefined,
+): string | null {
+  if (proxy === null || proxy === undefined) return null;
+  const parsed = typeof proxy === "string" ? parseProxyUrl(proxy) : proxy;
+  return `${parsed.server}|${parsed.username ?? ""}|${parsed.password ?? ""}`;
+}
+
+/**
+ * Resolve or persist a sticky proxy (including proxy authentication when
+ * present) per durable profile directory so reopening a durable profile keeps
+ * both the proxy endpoint and its credentials coherent.
+ */
+export function resolveStickyProxyForProfile(
+  profileDir: string,
+  explicitProxy?: ProxySettings | string | null,
+): ProxySettings | null {
+  const parsedExplicit =
+    typeof explicitProxy === "string"
+      ? parseProxyUrl(explicitProxy)
+      : (explicitProxy ?? null);
+
+  const markerPath = join(profileDir, STICKY_PROXY_FILENAME);
+  if (parsedExplicit !== null) {
+    try {
+      mkdirSync(profileDir, { recursive: true });
+      const record: StickyProfileProxyRecord = {
+        server: parsedExplicit.server,
+        ...(parsedExplicit.username !== undefined ? { username: parsedExplicit.username } : {}),
+        ...(parsedExplicit.password !== undefined ? { password: parsedExplicit.password } : {}),
+        pinnedAt: new Date().toISOString(),
+      };
+      writeFileSync(markerPath, JSON.stringify(record, null, 2), { encoding: "utf8", mode: 0o600 });
+    } catch {
+      // Best-effort persistence for durable profiles.
+    }
+    return parsedExplicit;
+  }
+
+  return peekStickyProxyForProfile(profileDir);
+}
+
+/**
+ * Probe exit-IP timezone + locale through the effective HTTP proxy (forwarding
+ * `Proxy-Authorization` when proxy credentials exist). Returns `null` on probe
+ * failure or non-HTTP proxy schemes without throwing.
+ */
+export async function probeSquirewrightEgressGeo(
+  proxy: ProxySettings | null,
+  options: { probeUrl?: string; timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<EgressGeoWithLocale | null> {
+  if (proxy === null) return null;
+  const probeUrl = options.probeUrl ?? DEFAULT_EGRESS_GEO_PROBE_URL;
+  const timeoutMs = options.timeoutMs ?? 4_000;
+
+  let proxyUrl: URL;
+  try {
+    proxyUrl = new URL(proxy.server);
+  } catch {
+    return null;
+  }
+  if (proxyUrl.protocol !== "http:") {
+    return null;
+  }
+
+  let targetUrl: URL;
+  try {
+    targetUrl = new URL(probeUrl);
+  } catch {
+    return null;
+  }
+
+  const headers: Record<string, string> = {
+    Host: targetUrl.host,
+    Accept: "application/json",
+    "User-Agent": "trusty-squire/geo-probe",
+  };
+  if (proxy.username !== undefined) {
+    const token = Buffer.from(`${proxy.username}:${proxy.password ?? ""}`, "utf8").toString(
+      "base64",
+    );
+    headers["Proxy-Authorization"] = `Basic ${token}`;
+  }
+
+  return await new Promise<EgressGeoWithLocale | null>((resolve) => {
+    if (options.signal?.aborted) {
+      resolve(null);
+      return;
+    }
+    let settled = false;
+    const done = (geo: EgressGeoWithLocale | null): void => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      options.signal?.removeEventListener("abort", onAbort);
+      resolve(geo);
+    };
+
+    const req = httpRequest(
+      {
+        host: proxyUrl.hostname,
+        port: Number(proxyUrl.port) || 80,
+        method: "GET",
+        path: targetUrl.toString(),
+        headers,
+      },
+      (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          done(null);
+          return;
+        }
+        let body = "";
+        res.setEncoding("utf8");
+        res.on("data", (chunk: string) => {
+          body += chunk;
+          if (body.length > 64 * 1024) {
+            req.destroy();
+            done(null);
+          }
+        });
+        res.on("end", () => {
+          done(parseEgressGeoWithLocale(body));
+        });
+        res.on("error", () => done(null));
+      },
+    );
+
+    const onAbort = (): void => {
+      req.destroy();
+      done(null);
+    };
+    const timer = setTimeout(() => {
+      req.destroy();
+      done(null);
+    }, timeoutMs);
+
+    options.signal?.addEventListener("abort", onAbort, { once: true });
+    req.on("error", () => done(null));
+    req.end();
+  });
+}
+
+export interface SquirewrightLaunchArgOptions {
+  profileDir: string;
+  headless?: boolean;
+  background?: boolean;
+  windowSize?: { width: number; height: number };
+  locale?: string;
+  egressGeo?: EgressGeoWithLocale | EgressGeo | null;
+  proxy?: ProxySettings | null;
+  extraArgs?: readonly string[];
+  platform?: NodeJS.Platform;
+}
+
+/** Build Chrome preferred-languages list (e.g. `"ja-JP"` -> `"ja-JP,ja"`). */
+export function buildAcceptLanguagesHeader(locale: string): string {
+  const clean = locale.trim();
+  if (clean.length === 0) return "en-US,en";
+  const base = clean.split("-")[0]?.trim();
+  if (base !== undefined && base.length > 0 && base.toLowerCase() !== clean.toLowerCase()) {
+    return `${clean},${base}`;
+  }
+  return clean;
+}
+
+export interface WriteProfilePreferredLanguagesOptions {
+  /**
+   * Optional profile-custody wrapper supplied by a broker that already holds
+   * the profile's operation guard (e.g. daemon election `preAcquiredProfiles`).
+   */
+  withProfileLease?: <T>(profileDir: string, fn: () => T) => T;
+}
+
+/**
+ * Persist Chrome's native preferred-languages settings (`intl.accept_languages`
+ * and `intl.selected_languages`) into `<profileDir>/Default/Preferences` before
+ * spawn so `navigator.language`, `navigator.languages`, and `Accept-Language`
+ * align with the resolved egress locale across Linux/macOS/Windows without JS spoofing.
+ *
+ * Safety invariants:
+ * - Requires exclusive profile custody: runs under the broker's existing custody
+ *   lease (`withProfileLease` or installed `brokerBrowserCustody().withProfileOperationLease`)
+ *   when this broker owns the profile, and otherwise acquires/releases
+ *   `acquireProfileOperationGuard(profileDir)` (refusing competing owners).
+ * - Also refuses if a live Chrome already holds `SingletonLock`.
+ * - Never discards or overwrites an unreadable or non-JSON/non-object existing Preferences file.
+ * - Uses atomic write-to-temp + rename so readers never observe a half-written file.
+ */
+export function writeProfilePreferredLanguages(
+  profileDir: string,
+  locale: string,
+  options: WriteProfilePreferredLanguagesOptions = {},
+): boolean {
+  const executeWrite = (): boolean => {
+    const holder = readLockHolder(profileDir);
+    if (holder !== null && !holder.stale) {
+      return false;
+    }
+    const acceptLang = buildAcceptLanguagesHeader(locale);
+    const defaultDir = join(profileDir, "Default");
+    const prefsPath = join(defaultDir, "Preferences");
+    let tmpPath: string | null = null;
+    try {
+      mkdirSync(defaultDir, { recursive: true });
+      let prefs: Record<string, unknown> = {};
+      if (existsSync(prefsPath)) {
+        const raw = readFileSync(prefsPath, "utf8");
+        const parsed = JSON.parse(raw) as unknown;
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          return false;
+        }
+        prefs = parsed as Record<string, unknown>;
+      }
+      const existingIntl =
+        prefs.intl !== null && typeof prefs.intl === "object" && !Array.isArray(prefs.intl)
+          ? (prefs.intl as Record<string, unknown>)
+          : {};
+      prefs.intl = {
+        ...existingIntl,
+        accept_languages: acceptLang,
+        selected_languages: acceptLang,
+      };
+      tmpPath = `${prefsPath}.tmp-${process.pid}-${randomUUID()}`;
+      writeFileSync(tmpPath, JSON.stringify(prefs), { encoding: "utf8", mode: 0o600 });
+      renameSync(tmpPath, prefsPath);
+      tmpPath = null;
+      return true;
+    } catch {
+      if (tmpPath !== null) {
+        try {
+          unlinkSync(tmpPath);
+        } catch {
+          // Ignore cleanup failure.
+        }
+      }
+      return false;
+    }
+  };
+
+  try {
+    if (options.withProfileLease !== undefined) {
+      return options.withProfileLease(profileDir, executeWrite);
+    }
+    const custody = brokerBrowserCustody();
+    if (custody?.withProfileOperationLease !== undefined) {
+      return custody.withProfileOperationLease(profileDir, executeWrite);
+    }
+    const lease = acquireProfileOperationGuard(profileDir);
+    try {
+      return executeWrite();
+    } finally {
+      lease.release();
+    }
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Build clean stock-Chrome launch arguments for `--remote-debugging-pipe`.
+ *
+ * Stealth invariants enforced:
+ * - Uses `--remote-debugging-pipe` (stdio FDs 3/4) — ZERO TCP debugging port.
+ * - Never includes `--enable-automation`.
+ * - Aligns `--lang=<locale>` with `egressGeo` when proxied.
+ * - Never disables CSS, fonts, or images.
+ */
+export function buildSquirewrightLaunchArgs(options: SquirewrightLaunchArgOptions): string[] {
+  const platform = options.platform ?? process.platform;
+  const background = options.background ?? options.headless ?? true;
+  const headless = options.headless ?? background;
+  const windowSize = options.windowSize ?? DEFAULT_WINDOW_SIZE;
+  const geoEnv = buildEgressGeoEnvironment(options.egressGeo);
+  const locale = options.locale ?? geoEnv.locale;
+
+  const baseArgs = background
+    ? buildBackgroundBrowserLaunchArgs({
+        platform,
+        mode: "background",
+        headlessNew: headless,
+      })
+    : [...BASE_OPERATOR_LAUNCH_ARGS, ...(headless ? ["--headless=new"] : [])];
+
+  const dedupedBase = baseArgs.filter(
+    (flag) =>
+      flag !== "--no-first-run" &&
+      flag !== "--no-default-browser-check" &&
+      flag !== "--password-store=basic" &&
+      !flag.startsWith("--remote-debugging-port") &&
+      !flag.startsWith("--remote-debugging-address") &&
+      flag !== "--enable-automation",
+  );
+
+  const extraSafe = (options.extraArgs ?? []).filter(
+    (flag) =>
+      !flag.startsWith("--remote-debugging-port") &&
+      !flag.startsWith("--remote-debugging-address") &&
+      flag !== "--enable-automation",
+  );
+
+  return [
+    "--remote-debugging-pipe",
+    `--user-data-dir=${options.profileDir}`,
+    "--no-first-run",
+    "--no-default-browser-check",
+    ...(platform === "darwin" ? [] : ["--password-store=basic"]),
+    ...(background ? [] : ["--window-position=0,0"]),
+    `--window-size=${windowSize.width},${windowSize.height}`,
+    `--lang=${locale}`,
+    `--accept-lang=${buildAcceptLanguagesHeader(locale)}`,
+    ...dedupedBase,
+    ...extraSafe,
+    ...(options.proxy !== null && options.proxy !== undefined
+      ? [`--proxy-server=${options.proxy.server}`]
+      : []),
+    "about:blank",
+  ];
+}
+
+export interface SquirewrightLaunchOptions {
+  executablePath?: string;
+  profileDir?: string;
+  headless?: boolean;
+  background?: boolean;
+  windowSize?: { width: number; height: number };
+  locale?: string;
+  egressGeo?: EgressGeoWithLocale | EgressGeo | null;
+  /** Optional custom geo prober (defaults to `probeSquirewrightEgressGeo` when proxied). */
+  probeEgressGeo?: (
+    proxy: ProxySettings,
+    signal?: AbortSignal,
+  ) => Promise<EgressGeoWithLocale | EgressGeo | null>;
+  /** Optional profile-custody wrapper for pre-spawn `Default/Preferences` updates. */
+  withProfileLease?: <T>(profileDir: string, fn: () => T) => T;
+  proxy?: ProxySettings | string | null;
+  extraArgs?: readonly string[];
+  env?: NodeJS.ProcessEnv;
+  launchTimeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+export interface LaunchedSquirewrightChrome {
+  client: RawCdpClient;
+  process: ChildProcess | null;
+  profileDir: string | null;
+  locale: string;
+  timezoneId: string;
+  egressGeo: EgressGeoWithLocale | EgressGeo | null;
+  proxy: ProxySettings | null;
+  transportKind: "pipe" | "websocket";
+  close(): Promise<void>;
+}
+
+/**
+ * Spawn stock Chrome locally attached via `--remote-debugging-pipe` (FDs 3/4)
+ * with zero localhost TCP debugging port.
+ */
+export async function launchSquirewrightChrome(
+  options: SquirewrightLaunchOptions = {},
+): Promise<LaunchedSquirewrightChrome> {
+  const binary = resolveSquirewrightChromeBinary(options.executablePath, options.env);
+  if (binary === null) {
+    throw new Error("squirewright_chrome_not_found: unable to locate Chrome/Chromium executable");
+  }
+
+  const ephemeralRoot =
+    options.profileDir === undefined
+      ? mkdtempSync(join(tmpdir(), "squirewright-profile-"))
+      : null;
+  const ephemeralProfile = ephemeralRoot !== null;
+  const profileDir =
+    options.profileDir ?? join(ephemeralRoot!, "profile");
+  mkdirSync(profileDir, { recursive: true });
+
+  const proxy = ephemeralProfile
+    ? typeof options.proxy === "string"
+      ? parseProxyUrl(options.proxy)
+      : (options.proxy ?? null)
+    : resolveStickyProxyForProfile(profileDir, options.proxy);
+
+  // When a proxy is active and no explicit egressGeo was supplied, probe exit
+  // IP geo through the effective proxy so TZ + --lang align automatically.
+  let effectiveGeo: EgressGeoWithLocale | EgressGeo | null = options.egressGeo ?? null;
+  if (effectiveGeo === null && proxy !== null) {
+    const prober =
+      options.probeEgressGeo ??
+      ((p: ProxySettings, sig?: AbortSignal) =>
+        probeSquirewrightEgressGeo(p, { ...(sig !== undefined ? { signal: sig } : {}) }));
+    effectiveGeo = await prober(proxy, options.signal).catch(() => null);
+  }
+
+  const geoEnv = buildEgressGeoEnvironment(effectiveGeo, options.env ?? process.env);
+  const locale = options.locale ?? geoEnv.locale;
+  if (options.locale !== undefined || effectiveGeo !== null) {
+    writeProfilePreferredLanguages(profileDir, locale, {
+      ...(options.withProfileLease !== undefined
+        ? { withProfileLease: options.withProfileLease }
+        : {}),
+    });
+  }
+  const args = buildSquirewrightLaunchArgs({
+    profileDir,
+    ...(options.headless !== undefined ? { headless: options.headless } : {}),
+    ...(options.background !== undefined ? { background: options.background } : {}),
+    ...(options.windowSize !== undefined ? { windowSize: options.windowSize } : {}),
+    locale,
+    egressGeo: effectiveGeo,
+    proxy,
+    ...(options.extraArgs !== undefined ? { extraArgs: options.extraArgs } : {}),
+  });
+
+  const spawnOpts = buildBackgroundBrowserSpawnOptions(process.platform);
+  const child = spawn(binary, args, {
+    env: geoEnv.env,
+    // FD 0/1 ignored, FD 2 stderr diagnostics, FD 3 pipe write -> Chrome, FD 4 pipe read <- Chrome.
+    stdio: ["ignore", "ignore", "pipe", "pipe", "pipe"],
+    detached: spawnOpts.detached,
+    windowsHide: spawnOpts.windowsHide,
+  });
+
+  let stderrTail = "";
+  child.stderr?.on("data", (chunk: Buffer) => {
+    stderrTail = (stderrTail + chunk.toString("utf8")).slice(-4_000);
+  });
+
+  const pipeWrite = child.stdio[3] as Writable | null;
+  const pipeRead = child.stdio[4] as Readable | null;
+  if (pipeWrite === null || pipeRead === null) {
+    child.kill("SIGKILL");
+    if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
+    throw new Error("squirewright_pipe_unavailable: Chrome stdio FDs 3/4 were not opened");
+  }
+
+  const transport = new PipeCdpTransport(pipeWrite, pipeRead);
+  const client = new RawCdpClient(transport, {
+    defaultTimeoutMs: options.launchTimeoutMs ?? 15_000,
+  });
+
+  let closed = false;
+  const close = async (): Promise<void> => {
+    if (closed) return;
+    closed = true;
+    try {
+      if (!client.isClosed) {
+        await client.send("Browser.close", undefined, { timeoutMs: 2_000 }).catch(() => undefined);
+      }
+    } finally {
+      await client.close().catch(() => undefined);
+      if (child.exitCode === null && child.signalCode === null) {
+        try {
+          child.kill(BROWSER_QUIT_SIGNAL);
+        } catch {
+          // Process may have already exited.
+        }
+        await new Promise<void>((resolve) => {
+          if (child.exitCode !== null || child.signalCode !== null) {
+            resolve();
+            return;
+          }
+          const timer = setTimeout(() => {
+            try {
+              child.kill("SIGKILL");
+            } catch {
+              // Ignore.
+            }
+            resolve();
+          }, 3_000);
+          child.once("exit", () => {
+            clearTimeout(timer);
+            resolve();
+          });
+        });
+      }
+      if (ephemeralRoot !== null) {
+        rmSync(ephemeralRoot, { recursive: true, force: true });
+      }
+    }
+  };
+
+  try {
+    await client.send("Browser.getVersion", undefined, {
+      timeoutMs: options.launchTimeoutMs ?? 15_000,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+  } catch (err) {
+    await close();
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new Error(
+      `squirewright_launch_failed: ${detail}${stderrTail ? `\nstderr: ${stderrTail}` : ""}`,
+    );
+  }
+
+  return {
+    client,
+    process: child,
+    profileDir,
+    locale,
+    timezoneId: geoEnv.timezoneId,
+    egressGeo: effectiveGeo,
+    proxy,
+    transportKind: "pipe",
+    close,
+  };
+}
+
+export interface SquirewrightRemoteConnectOptions {
+  cdpEndpoint?: string;
+  timeoutMs?: number;
+  signal?: AbortSignal;
+}
+
+/** Connect Squirewright to an existing remote CDP endpoint over `ws` WebSocket. */
+export async function connectSquirewrightRemote(
+  options: SquirewrightRemoteConnectOptions = {},
+): Promise<LaunchedSquirewrightChrome> {
+  const endpoint = options.cdpEndpoint ?? process.env.BOT_CDP_ENDPOINT;
+  if (endpoint === undefined || endpoint.trim().length === 0) {
+    throw new Error("squirewright_missing_cdp_endpoint: cdpEndpoint or BOT_CDP_ENDPOINT is required");
+  }
+  const transport = await connectWebSocketTransport(endpoint, {
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  });
+  const client = new RawCdpClient(transport, {
+    defaultTimeoutMs: options.timeoutMs ?? 15_000,
+  });
+
+  try {
+    await client.send("Browser.getVersion", undefined, {
+      timeoutMs: options.timeoutMs ?? 15_000,
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+  } catch (err) {
+    await client.close().catch(() => undefined);
+    throw err;
+  }
+
+  return {
+    client,
+    process: null,
+    profileDir: null,
+    locale: "en-US",
+    timezoneId: "America/New_York",
+    egressGeo: null,
+    proxy: null,
+    transportKind: "websocket",
+    close: async () => {
+      await client.close().catch(() => undefined);
+    },
+  };
+}

@@ -294,6 +294,7 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
                   {
                     serviceUrl: url,
                     initialObservation: "drive",
+                    repl: true,
                     ...(options?.profile !== undefined ? { profile: options.profile } : {}),
                     ...(options?.ephemeral === true ? { ephemeral: true } : {}),
                     ...(options?.ephemeralIdleTtlMs !== undefined

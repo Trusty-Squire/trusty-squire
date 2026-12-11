@@ -212,6 +212,9 @@ function createSandboxContext(): vm.Context {
       }),
     share: (opts: Record<string, unknown> = {}) => rpcCall("page.share", opts),
     stopShare: (opts: Record<string, unknown> = {}) => rpcCall("page.stopShare", opts),
+    dialogs: (opts: Record<string, unknown> = {}) => rpcCall("page.dialogs", opts),
+    answerDialog: (action: "accept" | "dismiss", opts: Record<string, unknown> = {}) =>
+      rpcCall("page.answerDialog", { action, ...opts }),
   });
 
   const vaultApi = Object.freeze({
