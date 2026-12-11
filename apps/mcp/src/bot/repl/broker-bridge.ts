@@ -2362,23 +2362,16 @@ export class ReplBrokerBridge {
               this.assertNotFenced(callSignal);
               pinTargetToLiveFrame(otpTarget, prePollFrame, recipient);
 
-              // Bind `challengeStart` to the broker-observed login challenge when
-              // `vault.login` ran on this page/origin so REPL JS cannot fish for
-              // codes that predated the active login challenge.
+              // Default `challengeStart` to the broker-observed `vault.login` start
+              // time on this page/origin when the caller omits it, while honoring any
+              // explicit caller `challengeStart` (e.g. a phone signup code requested
+              // prior to a same-origin `vault.login`).
               const activeLogin = this.lastLoginChallengeByPage.get(handle.pageId);
-              let boundChallengeStart = parsed.challengeStart;
-              if (activeLogin !== undefined && activeLogin.origin === prePollPage.origin) {
-                if (
-                  parsed.challengeStart !== undefined &&
-                  parsed.challengeStart < activeLogin.startedAtMs
-                ) {
-                  throw new BrokerRefusal(
-                    "invalid_arguments",
-                    "challengeStart predates the active login challenge on this page",
-                  );
-                }
-                boundChallengeStart = parsed.challengeStart ?? activeLogin.startedAtMs;
-              }
+              const boundChallengeStart =
+                parsed.challengeStart ??
+                (activeLogin !== undefined && activeLogin.origin === prePollPage.origin
+                  ? activeLogin.startedAtMs
+                  : undefined);
 
               const otp = await this.vault.resolveOtpSecret(
                 parsed.sourceId,

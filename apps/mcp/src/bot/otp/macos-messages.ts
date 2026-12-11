@@ -56,7 +56,6 @@ const DEFAULT_MAX_BUSY_RETRIES = 6;
 const DEFAULT_BUSY_RETRY_BUDGET_MS = 1_500;
 const DEFAULT_BUSY_RETRY_BASE_MS = 25;
 const DEFAULT_CHALLENGE_LOOKBACK_MS = 60_000;
-const DEFAULT_MAX_CHALLENGE_AGE_MS = 15 * 60 * 1000;
 
 export function isMacOsMessagesOtpEnvEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
   const raw = env[MACOS_MESSAGES_OTP_OPT_IN_ENV]?.trim().toLowerCase();
@@ -401,7 +400,7 @@ export class MacOsMessagesOtpHelper {
   private readonly busyRetryBaseMs: number;
   private readonly maxRowsPerPoll?: number;
   private readonly defaultChallengeLookbackMs: number;
-  private readonly maxChallengeAgeMs: number;
+  private readonly maxChallengeAgeMs?: number;
   private readonly onPollEmpty?: (attempt: number) => void;
   private readonly now: () => number;
   private readonly sleep: (ms: number, signal?: AbortSignal) => Promise<void>;
@@ -442,14 +441,14 @@ export class MacOsMessagesOtpHelper {
     if (config.maxRowsPerPoll !== undefined) {
       this.maxRowsPerPoll = Math.max(1, config.maxRowsPerPoll);
     }
-    this.maxChallengeAgeMs = Math.max(
-      1_000,
-      config.maxChallengeAgeMs ?? DEFAULT_MAX_CHALLENGE_AGE_MS,
-    );
-    this.defaultChallengeLookbackMs = Math.min(
-      this.maxChallengeAgeMs,
-      Math.max(0, config.defaultChallengeLookbackMs ?? DEFAULT_CHALLENGE_LOOKBACK_MS),
-    );
+    if (config.maxChallengeAgeMs !== undefined) {
+      this.maxChallengeAgeMs = Math.max(1_000, config.maxChallengeAgeMs);
+    }
+    const rawLookback = Math.max(0, config.defaultChallengeLookbackMs ?? DEFAULT_CHALLENGE_LOOKBACK_MS);
+    this.defaultChallengeLookbackMs =
+      this.maxChallengeAgeMs !== undefined
+        ? Math.min(this.maxChallengeAgeMs, rawLookback)
+        : rawLookback;
     if (config.onPollEmpty !== undefined) {
       this.onPollEmpty = config.onPollEmpty;
     }
@@ -493,21 +492,25 @@ export class MacOsMessagesOtpHelper {
       );
     }
 
-    if (this.boundAccountId !== undefined) {
-      const activeAccount = request.accountId?.trim() ?? "";
-      if (activeAccount.length === 0 || activeAccount !== this.boundAccountId) {
-        throw new MacOsMessagesOtpError(
-          "permission_denied",
-          "Active broker account is not authorized for this macOS Messages OTP source",
-        );
-      }
+    const activeAccount = request.accountId?.trim() ?? "";
+    const unknownAccountOnBoundHelper =
+      this.boundAccountId !== undefined && activeAccount.length === 0;
+    if (
+      this.boundAccountId !== undefined &&
+      activeAccount.length > 0 &&
+      activeAccount !== this.boundAccountId
+    ) {
+      throw new MacOsMessagesOtpError(
+        "permission_denied",
+        "Active broker account is not authorized for this macOS Messages OTP source",
+      );
     }
 
     const dbPath = this.explicitDbPath ?? defaultMacOsMessagesDbPath();
     const startMs = this.now();
     const minAllowedChallengeStart = Math.max(
       0,
-      startMs - this.maxChallengeAgeMs,
+      this.maxChallengeAgeMs !== undefined ? startMs - this.maxChallengeAgeMs : 0,
       this.ledger.getReplayHorizonMs(startMs),
     );
 
@@ -551,6 +554,7 @@ export class MacOsMessagesOtpHelper {
         originInfo,
         effectiveChallengeStart,
         this.now(),
+        unknownAccountOnBoundHelper,
       );
 
       if (selection.kind === "matched") {
@@ -800,6 +804,7 @@ export class MacOsMessagesOtpHelper {
     originInfo: ParsedOriginInfo,
     challengeStartMs: number,
     nowMs: number,
+    requireExplicitOwnerChoice = false,
   ):
     | { readonly kind: "matched"; readonly candidate: ScoredOtpCandidate }
     | {
@@ -868,8 +873,20 @@ export class MacOsMessagesOtpHelper {
     );
 
     // Require positive match evidence (`score > 0`) before selecting any code.
+    // When the active broker account is unknown on an account-bound helper and
+    // the owner has not explicitly picked a `sourceId`, route through sanitized
+    // owner selection instead of blocking or silently auto-injecting.
+    const rawSourceId = request.sourceId?.trim().toLowerCase();
+    const hasExplicitSourceSelection =
+      rawSourceId !== undefined &&
+      rawSourceId.length > 0 &&
+      !CHANNEL_ALIAS_SOURCE_IDS.has(rawSourceId);
+
     const matched = candidates.filter((c) => c.score > 0);
     if (matched.length > 0) {
+      if (requireExplicitOwnerChoice && !hasExplicitSourceSelection) {
+        return this.buildAmbiguousResult(matched, nowMs);
+      }
       const topScore = matched[0]!.score;
       const topTier = matched.filter((c) => c.score === topScore);
       const distinctSenders = new Set(topTier.map((c) => c.senderKey));

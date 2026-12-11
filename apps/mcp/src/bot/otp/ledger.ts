@@ -149,7 +149,10 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
   private readonly commitStmt: Database.Statement<[number, string]>;
   private readonly releaseStmt: Database.Statement<[number, string]>;
 
-  constructor(ledgerPath: string) {
+  constructor(
+    ledgerPath: string,
+    options?: { readonly recoverStaleReservations?: boolean },
+  ) {
     if (ledgerPath !== ":memory:") {
       mkdirSync(dirname(ledgerPath), { recursive: true, mode: 0o700 });
     }
@@ -177,6 +180,12 @@ export class SqliteOtpLedger implements OtpConsumptionLedger {
       this.db.exec(
         "ALTER TABLE otp_consumed_ledger ADD COLUMN status TEXT NOT NULL DEFAULT 'consumed'",
       );
+    }
+    // Release any uncommitted reservations stranded by a prior crashed broker
+    // process at startup so good codes that never completed fill are not lost,
+    // while permanently retaining all committed `consumed` entries.
+    if (options?.recoverStaleReservations !== false) {
+      this.db.exec("DELETE FROM otp_consumed_ledger WHERE status = 'reserved'");
     }
     this.checkStmt = this.db.prepare(
       "SELECT 1 AS found FROM otp_consumed_ledger WHERE message_row_id = ? AND code_hash = ? LIMIT 1",

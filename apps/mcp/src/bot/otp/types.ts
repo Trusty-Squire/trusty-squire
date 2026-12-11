@@ -158,8 +158,10 @@ export interface MacOsMessagesOtpConfig {
   /** Override platform check (defaults to `process.platform`). */
   readonly platform?: NodeJS.Platform;
   /**
-   * Broker-verified account ID authorized to read this Messages DB. When set,
-   * requests for any other (or missing) account are refused with `permission_denied`.
+   * Broker-verified account ID authorized for automatic matching against this
+   * Messages DB. Requests naming a different account are refused with
+   * `permission_denied`; requests with no broker account fall through to
+   * sanitized owner selection (`ambiguous_match` -> `sourceId`).
    */
   readonly boundAccountId?: string;
   /**
@@ -190,7 +192,7 @@ export interface MacOsMessagesOtpConfig {
   readonly maxRowsPerPoll?: number;
   /** Default lookback window in ms when caller omits `challengeStart` (default 60_000). */
   readonly defaultChallengeLookbackMs?: number;
-  /** Maximum age in ms accepted for caller-provided `challengeStart` (default 15 minutes). */
+  /** Optional maximum age in ms accepted for caller-provided `challengeStart`. */
   readonly maxChallengeAgeMs?: number;
   /** Optional test/observability hook invoked after a live WAL poll finds no eligible match. */
   readonly onPollEmpty?: (attempt: number) => void;
