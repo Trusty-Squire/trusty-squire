@@ -1,5 +1,10 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.0-rc.2 (2026-12-11)
+
+- Default REPL/RPC `page.observe()` to compact `ax` mode (64 KiB limit). Raise the host-to-worker `rpc_reply` frame limit (`maxReplyFrameBytes`) to 8 MiB and handle oversized replies without terminating the session. Worker-to-host frames stay capped at 256 KiB (#1262).
+- Avoid starting unrelated on-demand brokers when connecting to an explicit custom socket (#1262).
+
 ## 1.4.0-rc.1 (2026-12-11)
 
 - Make the raw-CDP Squirewright browser driver the default engine: zero `Runtime.enable`, closed shadow DOM and OOPIF targeting, and a short post-DOMContentLoaded grace settle when slow subresources stall `load` (#1255).
