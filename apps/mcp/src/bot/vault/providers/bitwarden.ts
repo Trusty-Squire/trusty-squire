@@ -48,6 +48,8 @@ interface BwStatusRecord {
 
 interface BwItemUri {
   readonly uri?: string;
+  /** Bitwarden URI match detection policy: 0=BaseDomain, 1=Host, 2=StartsWith, 3=Exact, 4=RegExp, 5=Never. */
+  readonly match?: number | null;
 }
 
 interface BwItemField {
@@ -1087,21 +1089,74 @@ export function createBitwardenVaultProvider(
 
     resolveOtpSecret: async (sourceId, topOrigin, resolveOptions) => {
       const sessionToken = await ensureUnlocked(resolveOptions?.account, resolveOptions?.signal);
-      let targetHost = "";
+      let targetUrl: URL | null = null;
       try {
-        targetHost = new URL(topOrigin).hostname.toLowerCase();
+        const u = new URL(topOrigin);
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          targetUrl = u;
+        }
       } catch {
-        targetHost = topOrigin.trim().toLowerCase();
+        targetUrl = null;
       }
-      const uriMatchesTopOrigin = (rawUri: string | undefined): boolean => {
-        if (!rawUri || targetHost.length === 0) return false;
-        let itemHost = "";
+      if (targetUrl === null) {
+        return {
+          status: "unavailable" as const,
+          reason: `Invalid OTP target origin: ${topOrigin}`,
+        };
+      }
+      const targetOrigin = targetUrl.origin;
+      const targetHost = targetUrl.hostname.toLowerCase();
+      const targetPort = targetUrl.port;
+      const isLoopback =
+        targetHost === "127.0.0.1" || targetHost === "localhost" || targetHost === "[::1]";
+
+      const uriEntryMatchesTopOrigin = (entry: BwItemUri | undefined): boolean => {
+        const rawUri = entry?.uri?.trim();
+        if (!rawUri) return false;
+        // Bitwarden match policy: 5 = Never, 4 = RegExp (do not widen automatically).
+        if (entry?.match === 5 || entry?.match === 4) return false;
+        // Explicit BaseDomain policy (`match === 0`): authorize exact scheme & port + same host/subdomain.
+        if (entry?.match === 0) {
+          if (rawUri.includes("://")) {
+            try {
+              const parsed = new URL(rawUri);
+              const itemHost = parsed.hostname.toLowerCase();
+              return (
+                parsed.protocol === targetUrl.protocol &&
+                parsed.port === targetPort &&
+                (targetHost === itemHost || targetHost.endsWith(`.${itemHost}`))
+              );
+            } catch {
+              return false;
+            }
+          }
+          if (targetUrl.protocol !== "https:" && !isLoopback) return false;
+          try {
+            const parsed = new URL(`https://${rawUri}`);
+            const itemHost = parsed.hostname.toLowerCase();
+            const portOk = parsed.port.length > 0 ? parsed.port === targetPort : targetPort === "" || isLoopback;
+            return portOk && (targetHost === itemHost || targetHost.endsWith(`.${itemHost}`));
+          } catch {
+            return false;
+          }
+        }
+        // Default / Host / StartsWith / Exact: explicit URLs MUST match exact origin (scheme + hostname + port).
+        if (rawUri.includes("://")) {
+          try {
+            return new URL(rawUri).origin === targetOrigin;
+          } catch {
+            return false;
+          }
+        }
+        if (targetUrl.protocol !== "https:" && !isLoopback) return false;
         try {
-          itemHost = new URL(rawUri.includes("://") ? rawUri : `https://${rawUri}`).hostname.toLowerCase();
+          const parsed = new URL(`https://${rawUri}`);
+          const hostMatches = parsed.hostname.toLowerCase() === targetHost;
+          const portMatches = parsed.port.length > 0 ? parsed.port === targetPort : targetPort === "" || isLoopback;
+          return hostMatches && portMatches;
         } catch {
           return false;
         }
-        return itemHost === targetHost || targetHost.endsWith(`.${itemHost}`);
       };
 
       let itemId: string | null = null;
@@ -1126,8 +1181,8 @@ export function createBitwardenVaultProvider(
         } catch {
           return { status: "unavailable" as const, reason: "Malformed Bitwarden item JSON" };
         }
-        const uris = (itemMeta.login?.uris ?? []).map((u) => u.uri);
-        if (!uris.some((u) => uriMatchesTopOrigin(u))) {
+        const uris = itemMeta.login?.uris ?? [];
+        if (!uris.some((u) => uriEntryMatchesTopOrigin(u))) {
           throw new BrokerRefusal(
             "origin_mismatch",
             `Bitwarden item "${itemId}" is not authorized for origin ${topOrigin}`,
@@ -1156,7 +1211,7 @@ export function createBitwardenVaultProvider(
           return { status: "unavailable" as const, reason: "Malformed Bitwarden list JSON" };
         }
         const matches = items.filter((it) =>
-          (it.login?.uris ?? []).some((u) => uriMatchesTopOrigin(u.uri)),
+          (it.login?.uris ?? []).some((u) => uriEntryMatchesTopOrigin(u)),
         );
         if (matches.length === 0) {
           return { status: "unavailable" as const, reason: `No Bitwarden item matches ${topOrigin}` };

@@ -23,6 +23,7 @@ import {
   asOpaqueTargetRef,
   resolveDriverBackendKind,
   type OpaquePageInfo,
+  type PageCapture,
   type ReplDriverBackend,
 } from "../../driver/index.js";
 import {
@@ -1060,13 +1061,30 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(leakedVaultCapture.error?.code).toBe("destination_override_rejected");
 
     // 2. Wire-mode caller_sink MUST return stored:false + pendingCallerSink:true and keep preRevealFence armed until the AUTHORIZED capture is confirmed!
-    await broker.rpc(
+    // Operation-ID-only preRevealFence MUST be rejected so an unrelated target cannot lift the fence!
+    const opOnlyFenceReject = await broker.rpc(
       principal,
       {
         rpcVersion: 1,
         sessionId: wireSinkSessionId,
         method: "page.observe",
         params: { mode: "ax", preRevealFence: { operationId: "op_wire_commit_ok" } },
+      },
+      "req_arm_fence_op_only",
+    );
+    expect(opOnlyFenceReject.ok).toBe(false);
+    expect(opOnlyFenceReject.error?.code).toBe("invalid_arguments");
+
+    await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: wireSinkSessionId,
+        method: "page.observe",
+        params: {
+          mode: "ax",
+          preRevealFence: { operationId: "op_wire_commit_ok", targetRef: "ref_key_1" },
+        },
       },
       "req_arm_fence",
     );
@@ -1335,7 +1353,10 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         rpcVersion: 1,
         sessionId: wireSinkSessionId,
         method: "page.observe",
-        params: { mode: "ax", preRevealFence: { operationId: "op_reveal_1" } },
+        params: {
+          mode: "ax",
+          preRevealFence: { operationId: "op_reveal_1", targetRef: "ref_key_1" },
+        },
       },
       "req_arm_reveal_1",
     );
@@ -1360,14 +1381,17 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(reveal1Cap.ok).toBe(true);
     const reveal1Token = reveal1Cap.callerSinkDelivery!.confirmToken;
 
-    // Second reveal arms a brand-new fence epoch authorized for op_reveal_2 BEFORE Reveal 1's confirmation arrives!
+    // Second reveal arms a brand-new fence epoch authorized for op_reveal_2 + ref_key_1 BEFORE Reveal 1's confirmation arrives!
     await broker.rpc(
       principal,
       {
         rpcVersion: 1,
         sessionId: wireSinkSessionId,
         method: "page.observe",
-        params: { mode: "ax", preRevealFence: { operationId: "op_reveal_2" } },
+        params: {
+          mode: "ax",
+          preRevealFence: { operationId: "op_reveal_2", targetRef: "ref_key_1" },
+        },
       },
       "req_arm_reveal_2",
     );
@@ -1548,7 +1572,10 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         },
       },
     });
-    await sdkSess.observe({ mode: "ax", preRevealFence: { operationId: "op_flaky_confirm" } });
+    await sdkSess.observe({
+      mode: "ax",
+      preRevealFence: { operationId: "op_flaky_confirm", targetRef: "ref_key_1" },
+    });
     const firstDropRes = await sdkSess.vaultCaptureFromPage({
       contextId: page.contextId,
       pageId: page.pageId,
@@ -1943,16 +1970,329 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
         provider: "bitwarden",
       }),
     ).toEqual({ status: "available", code: "987654" });
-    // Explicit item IDs MUST still enforce allowed-origin matching (refuse mismatched origin)!
+    // Explicit item IDs MUST still enforce strict exact-origin matching:
+    // reject different host, HTTP scheme downgrade, alternate port, and subdomain!
+    for (const badOrigin of [
+      "https://evil.example",
+      "http://otp.example",
+      "https://otp.example:8443",
+      "https://sub.otp.example",
+    ]) {
+      await expect(
+        defaultOtpRouter.resolveOtpSecret("op_totp_1", badOrigin, {
+          provider: "1password",
+        }),
+      ).rejects.toMatchObject({ code: "origin_mismatch" });
+      await expect(
+        defaultOtpRouter.resolveOtpSecret("bw_totp_1", badOrigin, {
+          provider: "bitwarden",
+        }),
+      ).rejects.toMatchObject({ code: "origin_mismatch" });
+    }
+
+    // Bitwarden explicit BaseDomain policy (match === 0) authorizes same-scheme/port subdomain,
+    // while still rejecting HTTP downgrade or alternate port!
+    const bwBaseDomain = createBitwardenVaultProvider({
+      runner: async (_bin, opts) => {
+        if (opts.args[0] === "status") {
+          return { exitCode: 0, stdout: JSON.stringify({ status: "unlocked" }), stderr: "" };
+        }
+        if (opts.args[0] === "get" && opts.args[1] === "item") {
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              id: "bw_base_1",
+              login: { uris: [{ uri: "https://otp.example", match: 0 }] },
+            }),
+            stderr: "",
+          };
+        }
+        if (opts.args[0] === "get" && opts.args[1] === "totp") {
+          return { exitCode: 0, stdout: "112233\n", stderr: "" };
+        }
+        return { exitCode: 1, stdout: "", stderr: "unexpected" };
+      },
+    });
+    expect(await bwBaseDomain.resolveOtpSecret!("bw_base_1", "https://sub.otp.example")).toEqual({
+      status: "available",
+      code: "112233",
+    });
     await expect(
-      defaultOtpRouter.resolveOtpSecret("op_totp_1", "https://evil.example", {
-        provider: "1password",
-      }),
+      bwBaseDomain.resolveOtpSecret!("bw_base_1", "http://sub.otp.example"),
     ).rejects.toMatchObject({ code: "origin_mismatch" });
     await expect(
-      defaultOtpRouter.resolveOtpSecret("bw_totp_1", "https://evil.example", {
-        provider: "bitwarden",
-      }),
+      bwBaseDomain.resolveOtpSecret!("bw_base_1", "https://sub.otp.example:8443"),
     ).rejects.toMatchObject({ code: "origin_mismatch" });
+
+    // 9. Broker-boundary restricted observe allowlist: strip `dynamics` (shadow/frame tags),
+    //    omission `source`, and raw extra node metadata even from a Patchright-style driver!
+    const SHADOW_DYN_MARKER = "x-shadow-host-secret-8844";
+    const FRAME_DYN_MARKER = "x-frame-tag-secret-7733";
+    const EXTRA_META_MARKER = "RAW-NODE-METADATA-LEAK-6622";
+    const rawMetaDriver: ReplDriverBackend = {
+      ...mock.driver,
+      observe: async () =>
+        ({
+          root: {
+            id: "1",
+            nodeType: 1,
+            nodeName: SHADOW_DYN_MARKER.toUpperCase(),
+            value: EXTRA_META_MARKER,
+            attributes: { "data-secret": EXTRA_META_MARKER },
+            visible: true,
+            snapshot: false,
+            bounds: null,
+            cursor: null,
+            paintOrder: null,
+            computedStyles: null,
+            scrollable: false,
+            showScroll: false,
+            scrollText: "",
+            clickListener: false,
+            axRole: "RootWebArea",
+            axProperties: [],
+            axChildIds: null,
+            shadowType: "closed",
+            hiddenElements: [],
+            hiddenContent: false,
+            children: [],
+            contentDocument: null,
+          },
+          elements: [
+            {
+              index: 0,
+              ref: "ref_safe_1",
+              observationIdentity: "m:42",
+              tag: SHADOW_DYN_MARKER,
+              type: "text",
+              id: EXTRA_META_MARKER,
+              name: EXTRA_META_MARKER,
+              placeholder: EXTRA_META_MARKER,
+              ariaLabel: EXTRA_META_MARKER,
+              role: "textbox",
+              labelText: EXTRA_META_MARKER,
+              visibleText: EXTRA_META_MARKER,
+              selector: `#${EXTRA_META_MARKER}`,
+              visible: true,
+              inViewport: true,
+              inConsentWidget: false,
+              iconLabel: EXTRA_META_MARKER,
+              dataRole: EXTRA_META_MARKER,
+              extraUnlistedField: EXTRA_META_MARKER,
+              frameOrigin: "https://service.example",
+              frameUrl: `https://service.example/path?leak=${EXTRA_META_MARKER}`,
+            } as unknown as PageCapture["elements"][number],
+          ],
+          nodeElements: new Map(),
+          moreAbove: false,
+          moreBelow: false,
+          dynamics: `shadow:${SHADOW_DYN_MARKER}|frame:${FRAME_DYN_MARKER}`,
+          omissions: [
+            {
+              kind: "frame_attach_failed",
+              framePath: "0",
+              url: `https://frame.example/secret?token=${EXTRA_META_MARKER}`,
+              source: {
+                src: `https://frame.example/${FRAME_DYN_MARKER}`,
+                id: FRAME_DYN_MARKER,
+                name: FRAME_DYN_MARKER,
+                title: FRAME_DYN_MARKER,
+              },
+            },
+          ],
+        }) as PageCapture,
+    };
+    const rawMetaSessId = await broker.openReplSession(principal, { driver: rawMetaDriver });
+    const strictRestrictedRes = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: rawMetaSessId,
+        method: "page.observe",
+        params: { mode: "ax", restricted: true },
+      },
+      "req_strict_restricted_allowlist",
+    );
+    expect(strictRestrictedRes.ok).toBe(true);
+    const serializedRestricted = JSON.stringify(strictRestrictedRes);
+    expect((strictRestrictedRes.result as PageCapture).dynamics).toBe("");
+    expect(serializedRestricted).not.toContain(SHADOW_DYN_MARKER);
+    expect(serializedRestricted).not.toContain(SHADOW_DYN_MARKER.toUpperCase());
+    expect(serializedRestricted).not.toContain(FRAME_DYN_MARKER);
+    expect(serializedRestricted).not.toContain(EXTRA_META_MARKER);
+    expect((strictRestrictedRes.result as PageCapture).elements[0]?.tag).toBe("element");
+
+    // 10. Single-target form enforcement (`elementRef` XOR `target`), broker-first scope/docGen validation,
+    //     and delimiter-collision-proof structured tuple journal keys!
+    const bothTargetForms = await sdkSess.rpc("vault.captureFromPage", {
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      expectedOrigin: "https://service.example",
+      elementRef: "ref_key_1",
+      target: { kind: "ref", ref: "ref_key_2" },
+      name: "both-forms",
+      operationId: "op_both_forms",
+    });
+    expect(bothTargetForms.ok).toBe(false);
+    expect(bothTargetForms.error?.code).toBe("invalid_arguments");
+
+    // Even after `op_flaky_confirm` is in SDK's localCommittedOps, replaying with a stale/changed
+    // `docGen` or `frameDocGen` MUST be validated by the broker FIRST and rejected!
+    const staleDocGenReplay = await sdkSess.vaultCaptureFromPage({
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen + 1,
+      expectedOrigin: "https://service.example",
+      elementRef: "ref_key_1",
+      name: "flaky-confirm-key",
+      operationId: "op_flaky_confirm",
+    });
+    expect(staleDocGenReplay.ok).toBe(false);
+    expect(["stale_doc_gen", "operation_parameter_mismatch", "stale_page_handle"]).toContain(
+      staleDocGenReplay.error?.code,
+    );
+
+    const changedFrameDocGenReplay = await sdkSess.vaultCaptureFromPage({
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      frameDocGen: page.docGen + 99,
+      expectedOrigin: "https://service.example",
+      elementRef: "ref_key_1",
+      name: "flaky-confirm-key",
+      operationId: "op_flaky_confirm",
+    });
+    expect(changedFrameDocGenReplay.ok).toBe(false);
+    expect(["operation_parameter_mismatch", "frame_doc_gen_mismatch", "target_binding_mismatch"]).toContain(
+      changedFrameDocGenReplay.error?.code,
+    );
+
+    // Delimiter collision isolation: sinkId="a:b" + opId="c" vs sinkId="a" + opId="b:c"
+    const delimSink1Writes: string[] = [];
+    const delimSink2Writes: string[] = [];
+    const delimSess1 = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "a:b" },
+      callerCaptureSink: {
+        store: async (input) => {
+          delimSink1Writes.push(input.operationId);
+          return { entryId: "delim_entry_1", stored: true, created: true };
+        },
+      },
+    });
+    const delimSess2 = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      captureDestination: { kind: "caller_sink", sinkId: "a" },
+      callerCaptureSink: {
+        store: async (input) => {
+          delimSink2Writes.push(input.operationId);
+          return { entryId: "delim_entry_2", stored: true, created: true };
+        },
+      },
+    });
+    const d1 = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: delimSess1,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "delim-key",
+          operationId: "c",
+        },
+      },
+      "req_delim_1",
+    );
+    const d2 = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: delimSess2,
+        method: "vault.captureFromPage",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          expectedOrigin: "https://service.example",
+          elementRef: "ref_key_1",
+          name: "delim-key",
+          operationId: "b:c",
+        },
+      },
+      "req_delim_2",
+    );
+    expect(d1.ok).toBe(true);
+    expect(d2.ok).toBe(true);
+    expect(d1.result).toMatchObject({ entryId: "delim_entry_1", reconciled: false });
+    expect(d2.result).toMatchObject({ entryId: "delim_entry_2", reconciled: false });
+    expect(delimSink1Writes).toEqual(["c"]);
+    expect(delimSink2Writes).toEqual(["b:c"]);
+
+    // 11. Driver without `fillOtpGroup` (Patchright override): single-field OTP succeeds while
+    //     split-box OTP groups still fail closed with typed `otp_fill_not_supported`!
+    const singleFieldTyped: string[] = [];
+    const { fillOtpGroup: _omitFillOtpGroup, ...driverWithoutOtpGroup } = mock.driver;
+    void _omitFillOtpGroup;
+    const patchrightLikeDriver: ReplDriverBackend = {
+      ...driverWithoutOtpGroup,
+      readInputValue: async () => singleFieldTyped[singleFieldTyped.length - 1] ?? "",
+      type: async (_target, text) => {
+        singleFieldTyped.push(text);
+      },
+    };
+    const prOtpSessId = await broker.openReplSession(principal, {
+      driver: patchrightLikeDriver,
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveCardSecret: async () => null,
+        resolveOtpSecret: async () => ({ status: "available", code: "739152" }),
+      },
+    });
+    const prSingleOtp = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: prOtpSessId,
+        method: "vault.otp",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          topOrigin: "https://service.example",
+          target: { kind: "selector", selector: "#otp-single" },
+        },
+      },
+      "req_pr_single_otp",
+    );
+    expect(prSingleOtp.ok).toBe(true);
+    expect(prSingleOtp.result).toMatchObject({ injected: true, length: 6 });
+    expect(singleFieldTyped).toEqual(["739152"]);
+
+    const prSplitOtp = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId: prOtpSessId,
+        method: "vault.otp",
+        params: {
+          contextId: page.contextId,
+          pageId: page.pageId,
+          docGen: page.docGen,
+          topOrigin: "https://service.example",
+          targets: [0, 1, 2, 3, 4, 5].map((i) => ({ kind: "selector", selector: `#o${i}` })),
+        },
+      },
+      "req_pr_split_otp",
+    );
+    expect(prSplitOtp.ok).toBe(false);
+    expect(prSplitOtp.error?.code).toBe("otp_fill_not_supported");
   });
 });

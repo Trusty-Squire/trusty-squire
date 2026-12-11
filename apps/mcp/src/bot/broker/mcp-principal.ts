@@ -259,9 +259,13 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
           },
           id,
         );
-        if (rawResp.callerSinkDelivery !== undefined) {
+        if (
+          rawResp.callerSinkDelivery !== undefined ||
+          rawResp.callerSinkReconcile !== undefined
+        ) {
           const safeReply = { ...rawResp };
           delete safeReply.callerSinkDelivery;
+          delete safeReply.callerSinkReconcile;
           return safeReply;
         }
         return rawResp;

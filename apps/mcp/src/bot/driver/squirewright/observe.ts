@@ -1480,9 +1480,13 @@ export async function observeSquirewrightPage(
       }
     } catch {
       const target = sessionFrames[0];
+      const safeFramePath =
+        target?.framePath !== undefined && /^(?:main|\d+(?:\/\d+)*)$/.test(target.framePath)
+          ? target.framePath
+          : null;
       omissions.push({
         kind: "frame_attach_failed",
-        framePath: target?.framePath ?? null,
+        framePath: safeFramePath,
         url: restricted ? (target?.frameOrigin ?? "") : (target?.frameUrl ?? ""),
       });
     }
@@ -1490,32 +1494,35 @@ export async function observeSquirewrightPage(
 
   const mainSessionFrames = sessions.get(mainSessionId) ?? [mainFrame];
   const rawRoot = await captureSession(mainSessionId, mainSessionFrames, "m:");
-  let dynamics = browserUseDynamicsSignature(rawRoot);
+  // In restricted mode, NEVER compute or return `dynamics` because it embeds
+  // raw tag names from frame and shadow trees (including custom element tags).
+  let dynamics = restricted ? "" : browserUseDynamicsSignature(rawRoot);
 
-  // In `mode: "ax"`, replace the full DOM mirror with a compact structural root stub
-  // so the complete serialized PageCapture (not just the `elements` array) respects
-  // `maxTotalBytes` strictly.
+  // In `mode: "ax"` or `restricted` mode, replace the full DOM mirror with a
+  // compact structural root stub containing ZERO page-authored node names or
+  // attributes so the complete serialized capture respects `maxTotalBytes` and
+  // cannot leak unknown-format markers.
   const finalRoot: BrowserUseNode =
-    mode === "ax"
+    mode === "ax" || restricted
       ? {
-          id: rawRoot.id,
-          nodeType: rawRoot.nodeType,
-          nodeName: rawRoot.nodeName,
+          id: restricted ? "0" : rawRoot.id,
+          nodeType: restricted ? 9 : rawRoot.nodeType,
+          nodeName: restricted ? "#document" : rawRoot.nodeName,
           value: "",
           attributes: {},
-          visible: rawRoot.visible,
-          ...(rawRoot.rendered !== undefined ? { rendered: rawRoot.rendered } : {}),
+          visible: restricted ? true : rawRoot.visible,
+          ...(restricted ? {} : rawRoot.rendered !== undefined ? { rendered: rawRoot.rendered } : {}),
           snapshot: false,
           bounds: null,
           cursor: null,
           paintOrder: null,
           computedStyles: null,
-          scrollable: rawRoot.scrollable,
+          scrollable: restricted ? false : rawRoot.scrollable,
           showScroll: false,
           scrollText: "",
           clickListener: false,
-          axRole: rawRoot.axRole,
-          ...(rawRoot.axIgnored !== undefined ? { axIgnored: rawRoot.axIgnored } : {}),
+          axRole: restricted ? "RootWebArea" : rawRoot.axRole,
+          ...(restricted ? {} : rawRoot.axIgnored !== undefined ? { axIgnored: rawRoot.axIgnored } : {}),
           axProperties: [],
           axChildIds: null,
           shadowType: null,

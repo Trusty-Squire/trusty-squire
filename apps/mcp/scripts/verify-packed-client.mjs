@@ -182,6 +182,8 @@ process.stderr.write = (chunk, ...rest) => {
 
 const SYNTH_KEY = "sk_packed_cutover_99112233445566778899";
 const UNKNOWN_FMT_SECRET = "OPAQUE-KEY-WITHOUT-PREFIX-424242";
+const SHADOW_TAG_MARKER = "x-shadow-secret-998877";
+const FRAME_TAG_MARKER = "x-frame-secret-665544";
 const AMBIENT_CLIP = "AMBIENT_CLIP_SENTINEL_DO_NOT_LEAK_777";
 const TOTP_SEED = "JBSWY3DPEHPK3PXP";
 const INTENDED_ACCOUNT = "intended-user@example.com";
@@ -190,7 +192,6 @@ let mintedCount = 0;
 let otpSubmittedValue = "";
 let oauthAccountReceived = "";
 let intendedAccountCompleted = "";
-let ambientClipboardSeeded = false;
 
 const server = http.createServer((req, res) => {
   const url = new URL(req.url ?? "/", "http://127.0.0.1");
@@ -205,16 +206,38 @@ const server = http.createServer((req, res) => {
     if (ev === "oauth") oauthAccountReceived = url.searchParams.get("account") ?? "";
     if (ev === "otp") otpSubmittedValue = url.searchParams.get("code") ?? "";
     if (ev === "finish") intendedAccountCompleted = url.searchParams.get("account") ?? "";
-    if (ev === "ambient_seeded") ambientClipboardSeeded = true;
     res.writeHead(200, { "content-type": "application/json" });
     res.end(JSON.stringify({ ok: true }));
     return;
   }
   res.setHeader("content-type", "text/html; charset=utf-8");
+  if (url.pathname === "/clip-seeder") {
+    res.end(\`<!doctype html><html><body>
+      <textarea id="clip-src">\${AMBIENT_CLIP}</textarea>
+      <button id="do-copy" type="button">Copy Marker</button>
+      <textarea id="clip-probe"></textarea>
+      <textarea id="clip-probe-after"></textarea>
+      <script>
+        window.__copyOk = false;
+        document.getElementById("do-copy").addEventListener("click", () => {
+          const el = document.getElementById("clip-src");
+          el.focus();
+          el.select();
+          window.__copyOk = document.execCommand("copy");
+        });
+      </script>
+    </body></html>\`);
+    return;
+  }
+  if (url.pathname === "/nested-frame") {
+    res.end(\`<!doctype html><html><body><\${FRAME_TAG_MARKER}>frame-marker</\${FRAME_TAG_MARKER}></body></html>\`);
+    return;
+  }
   if (url.pathname === "/signup") {
     res.end(\`<!doctype html><html><body>
       <h1 id="page-title">Packed Adversarial Signup</h1>
-      <button id="seed-ambient-clip" type="button">Seed Ambient Clipboard</button>
+      <div id="shadow-mount"></div>
+      <iframe src="/nested-frame" title="nested"></iframe>
       <button id="oauth" type="button">Continue with OAuth</button>
       <div id="spa-slot"><button id="spa-action" type="button">Old SPA Action</button></div>
       <div id="otp-wrap">
@@ -229,18 +252,12 @@ const server = http.createServer((req, res) => {
       </div>
       <button id="finish-signup" type="button">Finish Signup</button>
       <script>
+        const sh = document.createElement(\${JSON.stringify(SHADOW_TAG_MARKER)});
+        const sr = sh.attachShadow({ mode: "closed" });
+        sr.innerHTML = "<span>closed-shadow-secret</span>";
+        document.getElementById("shadow-mount").appendChild(sh);
         let signedInAccount = "";
         let minted = "";
-        document.getElementById("seed-ambient-clip").addEventListener("click", () => {
-          const onCopy = (e) => {
-            e.clipboardData.setData("text/plain", \${JSON.stringify(AMBIENT_CLIP)});
-            e.preventDefault();
-          };
-          document.addEventListener("copy", onCopy, { once: true });
-          document.execCommand("copy");
-          try { navigator.clipboard?.writeText?.(\${JSON.stringify(AMBIENT_CLIP)}).catch(() => {}); } catch {}
-          fetch("/api/record?event=ambient_seeded");
-        });
         window.addEventListener("message", (ev) => {
           if (ev.data && ev.data.type === "oauth_done") {
             signedInAccount = ev.data.account;
@@ -349,6 +366,7 @@ const socketPath = path.join(tmpDir, "broker.sock");
 // Default OperatorBroker with ZERO custom replVaultProviderFactory override!
 const broker = new OperatorBroker({
   registryBaseUrl: "https://registry.trustysquire.test",
+  defaultProfileDir: path.join(tmpDir, "profile"),
   squirewrightHeadless: true,
 });
 const listener = await listenBroker(socketPath, broker);
@@ -406,11 +424,50 @@ try {
     return { kind: "ref", ref: el.ref };
   };
 
-  // 0. Place AMBIENT_CLIP into the real browser clipboard before running the cutover flow!
-  const seedClick = track(await sess.click(refById(obs1, "seed-ambient-clip"), scope));
-  assert.equal(seedClick.ok, true, JSON.stringify(seedClick));
-  await new Promise((r) => setTimeout(r, 80));
-  assert.equal(ambientClipboardSeeded, true, "ambient clipboard marker was not placed in browser");
+  // 0. Seed AMBIENT_CLIP from a SEPARATE ephemeral browser context and VERIFY through the
+  //    test harness that Chrome's real clipboard actually contains AMBIENT_CLIP!
+  const clipSeeder = await openSession({
+    url: \`\${origin}/clip-seeder\`,
+    socketPath,
+    ephemeral: true,
+  });
+  const clipObs = await clipSeeder.observe({ mode: "ax" });
+  assert.equal(clipObs.ok, true, JSON.stringify(clipObs));
+  const clipScope = {
+    contextId: clipObs.receipt.contextId,
+    pageId: clipObs.receipt.pageId,
+    docGen: clipObs.receipt.docGen,
+  };
+  // Grant clipboard read/write ONLY to the separate test-harness seeder context so we can
+  // read back Chrome's real clipboard contents and prove AMBIENT_CLIP is present before/after.
+  const seederEntry = broker.replBridges.get(clipSeeder.sessionId);
+  const seederSwDriver = seederEntry?.bridge?.driver?.driver;
+  assert.ok(seederSwDriver?.client, "missing harness CDP client for clipboard verification");
+  const seederBrowserContextId = seederSwDriver.contexts?.get?.(clipScope.contextId)?.browserContextId;
+  await seederSwDriver.client.send("Browser.grantPermissions", {
+    permissions: ["clipboardReadWrite", "clipboardSanitizedWrite"],
+    origin,
+    ...(seederBrowserContextId ? { browserContextId: seederBrowserContextId } : {}),
+  });
+
+  const clipCopyClick = await clipSeeder.click(refById(clipObs, "do-copy"), clipScope);
+  assert.equal(clipCopyClick.ok, true, JSON.stringify(clipCopyClick));
+  const copyCmdRes = await clipSeeder.rpc("page.evaluate", {
+    ...clipScope,
+    expression: "window.__copyOk === true",
+  });
+  assert.equal(copyCmdRes.ok, true);
+  assert.equal(copyCmdRes.result, true, "execCommand('copy') failed in clipboard seeder context");
+  const verifyClipBefore = await clipSeeder.rpc("page.evaluate", {
+    ...clipScope,
+    expression: "navigator.clipboard.readText()",
+  });
+  assert.equal(verifyClipBefore.ok, true, JSON.stringify(verifyClipBefore));
+  assert.equal(
+    verifyClipBefore.result,
+    AMBIENT_CLIP,
+    \`Clipboard verification failed before copy trap: got \${JSON.stringify(verifyClipBefore.result)}\`,
+  );
 
   // 1. OAuth popup lineage + same-opener background popup isolation + delayed close + callback token scrubbing
   track(await sess.rpc("page.evaluate", { ...scope, expression: "window.__spawnBgAd()" }));
@@ -444,14 +501,25 @@ try {
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(otpSubmittedValue, expectedOtpCode);
 
-  // 4. Restricted observe + capture-bound preRevealFence -> reveal key -> blocks evaluate/screenshot/full
-  //    & returns ONLY broker-generated refs + closed-set enumerated metadata (zero page-authored strings)!
+  // 4. Restricted observe + target-and-operation-bound preRevealFence -> reveal key -> blocks evaluate/screenshot/full
+  //    & returns ONLY allowlisted broker-generated refs + enumerated metadata (zero page-authored strings, zero dynamics)!
   const obsPreReveal = track(await sess.observe({ ...scope, mode: "ax" }));
   assert.equal(obsPreReveal.ok, true, JSON.stringify(obsPreReveal));
+  // Operation-ID-only preRevealFence MUST be rejected so an unrelated target cannot lift the fence!
+  const opOnlyFence = track(
+    await sess.rpc("page.click", {
+      ...scope,
+      target: refById(obsPreReveal, "reveal"),
+      preRevealFence: { operationId: "op_packed_1" },
+    }),
+  );
+  assert.equal(opOnlyFence.ok, false);
+  assert.equal(opOnlyFence.error?.code, "invalid_arguments");
+
   const revealClick = track(
     await sess.click(refById(obsPreReveal, "reveal"), {
       ...scope,
-      preRevealFence: { operationId: "op_packed_1" },
+      preRevealFence: true,
     }),
   );
   assert.equal(revealClick.ok, true, JSON.stringify(revealClick));
@@ -464,6 +532,7 @@ try {
 
   const obsAfter = track(await sess.observe({ ...scope, mode: "ax", restricted: true }));
   assert.equal(obsAfter.ok, true, JSON.stringify(obsAfter));
+  assert.equal(obsAfter.result.dynamics, "");
   assert.deepEqual(obsAfter.result.headings, []);
   assert.deepEqual(obsAfter.result.notices, []);
   for (const el of obsAfter.result.elements) {
@@ -484,6 +553,19 @@ try {
   )?.ref;
   assert.ok(keyRef, "missing revealed <code> ref");
   assert.ok(copyTrapRef, "missing revealed copy-trap <button> ref");
+
+  // Bind fence release strictly to BOTH operationId AND the exact authorized targetRef!
+  const bindFence = track(
+    await sess.observe({
+      ...scope,
+      mode: "ax",
+      restricted: true,
+      preRevealFence: { operationId: "op_packed_1", targetRef: keyRef },
+    }),
+  );
+  assert.equal(bindFence.ok, true, JSON.stringify(bindFence));
+  const boundKeyRef = bindFence.result.elements.find((e) => e.tag === "code")?.ref;
+  assert.ok(boundKeyRef, "missing bound revealed <code> ref");
 
   // 5. Destination override & raw selector targets rejected
   const overrideRes = track(
@@ -511,7 +593,7 @@ try {
   assert.equal(selectorRes.ok, false);
   assert.equal(selectorRes.error?.code, "invalid_arguments");
 
-  // 6. Ambient clipboard trap button -> capture_unavailable; ambient marker NEVER reaches sink!
+  // 6. Ambient clipboard trap button -> capture_unavailable; ambient marker STILL in clipboard and NEVER reaches sink!
   const copyTrapRes = track(
     await sess.vaultCaptureFromPage({
       ...scope,
@@ -525,12 +607,21 @@ try {
   assert.equal(copyTrapRes.ok, false, JSON.stringify(copyTrapRes));
   assert.equal(copyTrapRes.error?.code, "capture_unavailable", JSON.stringify(copyTrapRes));
 
+  // Re-verify through the separate harness context that Chrome's clipboard STILL holds AMBIENT_CLIP!
+  const verifyClipAfter = await clipSeeder.rpc("page.evaluate", {
+    ...clipScope,
+    expression: "navigator.clipboard.readText()",
+  });
+  assert.equal(verifyClipAfter.ok, true, JSON.stringify(verifyClipAfter));
+  assert.equal(verifyClipAfter.result, AMBIENT_CLIP);
+  await clipSeeder.close();
+
   // 7. Element-backed capture with dropped ack -> outcome_unknown -> reconcile -> stored=true, exactly 1 write, disarms fence!
   const cap1 = track(
     await sess.vaultCaptureFromPage({
       ...scope,
       expectedOrigin: origin,
-      elementRef: keyRef,
+      elementRef: boundKeyRef,
       name: "packed-api-key",
       operationId: "op_packed_1",
     }),
@@ -542,7 +633,7 @@ try {
     await sess.vaultCaptureFromPage({
       ...scope,
       expectedOrigin: origin,
-      elementRef: keyRef,
+      elementRef: boundKeyRef,
       name: "packed-api-key",
       operationId: "op_packed_1",
     }),
@@ -550,6 +641,13 @@ try {
   assert.equal(cap2.ok, true, JSON.stringify(cap2));
   assert.equal(cap2.result?.stored, true);
   assert.equal(cap2.result?.reconciled, true);
+
+  // Confirm fence disarmed after the exact authorized capture committed!
+  const evalAfterCapture = track(
+    await sess.rpc("page.evaluate", { ...scope, expression: "1 + 1" }),
+  );
+  assert.equal(evalAfterCapture.ok, true, JSON.stringify(evalAfterCapture));
+  assert.equal(evalAfterCapture.result, 2);
 
   // 8. Complete signup as the intended account and verify server-side completion!
   const finishClick = track(await sess.click(refById(obs1, "finish-signup"), scope));
@@ -568,6 +666,8 @@ try {
   for (const forbidden of [
     SYNTH_KEY,
     UNKNOWN_FMT_SECRET,
+    SHADOW_TAG_MARKER,
+    FRAME_TAG_MARKER,
     AMBIENT_CLIP,
     expectedOtpCode,
     "SECRET_OAUTH_TOKEN",

@@ -1196,6 +1196,9 @@ export class OperatorBroker implements BrokerTransportPort {
       ...(dispatched.callerSinkDelivery !== undefined
         ? { callerSinkDelivery: dispatched.callerSinkDelivery }
         : {}),
+      ...(dispatched.callerSinkReconcile !== undefined
+        ? { callerSinkReconcile: dispatched.callerSinkReconcile }
+        : {}),
     };
   }
 

@@ -103,14 +103,6 @@ export function generateTotpCode(secretOrUri: string, nowMs = Date.now()): strin
   return String(binary % 10 ** digits).padStart(digits, "0");
 }
 
-function originHostname(originOrUrl: string): string {
-  try {
-    return new URL(originOrUrl).hostname.toLowerCase();
-  } catch {
-    return originOrUrl.trim().toLowerCase();
-  }
-}
-
 export function selectLoginBrowserFillFields(fieldNames?: readonly string[]): string[] {
   if (fieldNames === undefined || fieldNames.length === 0) {
     return ["login", "password"];
@@ -394,18 +386,68 @@ export function createSquireVaultProvider(
         };
       }
       const { credentials } = await api.listCredentials().catch(() => ({ credentials: [] }));
-      const host = originHostname(topOrigin);
-      const hostMatchesAllowed = (allowedHost: string): boolean => {
-        const norm = originHostname(allowedHost);
-        if (norm.length === 0 || host.length === 0) return false;
-        return norm === host || host.endsWith(`.${norm}`);
+      let targetUrl: URL | null = null;
+      try {
+        const u = new URL(topOrigin);
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          targetUrl = u;
+        }
+      } catch {
+        targetUrl = null;
+      }
+      if (targetUrl === null) {
+        return {
+          status: "unavailable" as const,
+          reason: `Invalid OTP target origin: ${topOrigin}`,
+        };
+      }
+      const targetOrigin = targetUrl.origin;
+      const targetHost = targetUrl.hostname.toLowerCase();
+      const targetPort = targetUrl.port;
+      const isLoopback =
+        targetHost === "127.0.0.1" || targetHost === "localhost" || targetHost === "[::1]";
+
+      const explicitUrlMatchesOrigin = (rawUrl: string): boolean => {
+        try {
+          const parsed = new URL(rawUrl.trim());
+          return parsed.origin === targetOrigin;
+        } catch {
+          return false;
+        }
       };
+
+      const loginHostPolicyMatches = (rawHost: string): boolean => {
+        const trimmed = rawHost.trim().toLowerCase();
+        if (trimmed.length === 0) return false;
+        if (trimmed.includes("://")) {
+          return explicitUrlMatchesOrigin(trimmed);
+        }
+        // Bare host entries authorize HTTPS (or loopback for local dev/test) only.
+        if (targetUrl.protocol !== "https:" && !isLoopback) {
+          return false;
+        }
+        // Explicit wildcard host policy (`*.example.com`)
+        if (trimmed.startsWith("*.")) {
+          const rest = trimmed.slice(2);
+          if (rest.length === 0 || rest.includes("/") || rest.includes(":")) return false;
+          return targetPort === "" && targetHost.endsWith(`.${rest}`);
+        }
+        // Optional explicit host:port entry
+        const colonIdx = trimmed.lastIndexOf(":");
+        if (colonIdx > 0 && !trimmed.includes("]")) {
+          const h = trimmed.slice(0, colonIdx);
+          const p = trimmed.slice(colonIdx + 1);
+          return h === targetHost && p === targetPort;
+        }
+        if (trimmed !== targetHost) return false;
+        return isLoopback || targetPort === "";
+      };
+
       const credentialMatchesOrigin = (c: (typeof credentials)[number]): boolean => {
-        const hosts = [
-          ...c.login_hosts,
-          ...(c.signin_url ? [c.signin_url] : []),
-        ];
-        return hosts.some((h) => hostMatchesAllowed(h));
+        if (typeof c.signin_url === "string" && c.signin_url.trim().length > 0) {
+          if (explicitUrlMatchesOrigin(c.signin_url)) return true;
+        }
+        return c.login_hosts.some((h) => loginHostPolicyMatches(h));
       };
       const hasOtpField = (fieldNames?: readonly string[]): boolean =>
         fieldNames === undefined ||

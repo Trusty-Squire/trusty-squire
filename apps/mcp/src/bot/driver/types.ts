@@ -228,6 +228,8 @@ export interface ReplDriverBackend extends BrowserDriver {
     frame?: FrameTarget;
     preserveRef?: boolean;
     stale?: boolean;
+    /** Stable broker-internal DOM node identity for exact target matching across fresh refs. */
+    nodeIdentity?: string;
   } | null>;
   /** Read raw text/value of a single pinned DOM element strictly inside the broker (never exposed to planner). */
   readCaptureElement?(

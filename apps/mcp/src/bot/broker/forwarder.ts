@@ -293,10 +293,14 @@ export class OperatorForwarder implements OperatorRpcTransport {
           },
           id,
         );
-        // Never expose wire-only caller sink delivery payloads to an unprivileged REPL worker.
-        if (rawResp.callerSinkDelivery !== undefined) {
+        // Never expose wire-only caller sink delivery/reconcile envelopes to an unprivileged REPL worker.
+        if (
+          rawResp.callerSinkDelivery !== undefined ||
+          rawResp.callerSinkReconcile !== undefined
+        ) {
           const safeReply = { ...rawResp };
           delete safeReply.callerSinkDelivery;
+          delete safeReply.callerSinkReconcile;
           return safeReply;
         }
         return rawResp;

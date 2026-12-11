@@ -618,7 +618,7 @@ describe.runIf(CHROME_BINARY !== null)(
 
       const revealClick = await session.click(
         { kind: "ref", ref: revealBtn.ref! },
-        { ...mainPageScope, preRevealFence: { operationId: "op-cutover-1" } },
+        { ...mainPageScope, preRevealFence: true },
       );
       capturedTranscript.push(revealClick);
       expect(revealClick.ok).toBe(true);
@@ -643,6 +643,7 @@ describe.runIf(CHROME_BINARY !== null)(
       capturedTranscript.push(restrictedObs);
       expect(restrictedObs.ok).toBe(true);
       expect(restrictedObs.result?.restricted).toBe(true);
+      expect(restrictedObs.result?.dynamics).toBe("");
       expect(restrictedObs.result?.notices).toEqual([]);
       expect(restrictedObs.result?.headings).toEqual([]);
       // Restricted AX returns ONLY broker-generated refs and closed-set enumerated metadata —
@@ -673,6 +674,16 @@ describe.runIf(CHROME_BINARY !== null)(
       );
       expect(keyCodeEl?.ref).toBeTruthy();
       expect(copyTrapEl?.ref).toBeTruthy();
+
+      // Bind fence release strictly to BOTH operationId AND the exact authorized key target!
+      const bindFenceObs = await session.observe({
+        ...mainPageScope,
+        mode: "ax",
+        restricted: true,
+        preRevealFence: { operationId: "op-cutover-1", targetRef: keyCodeEl!.ref! },
+      });
+      capturedTranscript.push(bindFenceObs);
+      expect(bindFenceObs.ok).toBe(true);
 
       // Page/planner destination override attempt -> REJECTED!
       const overrideAttempt = await session.rpc("vault.captureFromPage", {
@@ -1366,6 +1377,54 @@ describe.runIf(CHROME_BINARY !== null)(
         docGen: nextPage.docGen as number,
       });
       expect(unblockedShot.ok).toBe(true);
+
+      // Competing blank (`about:blank`) and unmatched popups opening while a real click
+      // `Page.windowOpen` is queued MUST stay unattributed and MUST NOT steal the click's actionId!
+      const lineageServer = await startServer((req, res) => {
+        const url = new URL(req.url ?? "/", "http://127.0.0.1");
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" });
+        if (url.pathname === "/compete") {
+          res.end(`<!doctype html><html><body>
+            <button id="real-click" type="button">Open Real Popup</button>
+            <script>
+              window.__spawnCompetingTargets = () => {
+                setTimeout(() => { window.open("about:blank", "blank_win"); }, 0);
+                setTimeout(() => { window.open("/unmatched-popup", "unmatched_win"); }, 5);
+              };
+              document.getElementById("real-click").addEventListener("click", () => {
+                window.open("/real-target", "real_win");
+              });
+            </script>
+          </body></html>`);
+          return;
+        }
+        res.end("<!doctype html><html><body>target</body></html>");
+      });
+      cleanups.push(() => lineageServer.close());
+      await session.navigate(`${lineageServer.origin}/compete`, {
+        contextId: nextPage.contextId as string,
+        pageId: nextPage.pageId as string,
+        docGen: nextPage.docGen as number,
+      });
+      const competePage = (await session.currentPage()).result!;
+      const competeScope = {
+        contextId: competePage.contextId as string,
+        pageId: competePage.pageId as string,
+        docGen: competePage.docGen as number,
+      };
+      const competeObs = await session.observe({ ...competeScope, mode: "ax" });
+      const realBtn = competeObs.result!.elements.find((e) => e.id === "real-click")!;
+      await session.rpc("page.evaluate", {
+        ...competeScope,
+        expression: "window.__spawnCompetingTargets()",
+      });
+      const competeClick = await session.click({ kind: "ref", ref: realBtn.ref! }, competeScope);
+      expect(competeClick.ok).toBe(true);
+      const openedUrls = (competeClick.receipt.openedPages ?? []).map((p) => p.url);
+      // Blank and unmatched competing targets stay unattributed, while the real click target IS attributed!
+      expect(openedUrls.some((u) => u === "" || u === "about:blank")).toBe(false);
+      expect(openedUrls.some((u) => u.includes("/unmatched-popup"))).toBe(false);
+      expect(openedUrls.some((u) => u.endsWith("/real-target"))).toBe(true);
     });
   },
 );

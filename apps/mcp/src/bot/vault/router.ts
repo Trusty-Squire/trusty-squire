@@ -223,7 +223,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
     options?: { readonly provider?: string; readonly account?: string; readonly signal?: AbortSignal },
   ): Promise<{ entryId: string; stored: true; provider?: VaultProviderId } | null> {
     const adapter = this.pickProvider({ provider: options?.provider, account: options?.account });
-    const opKey = `router:${adapter.id}:${options?.account ?? ""}:${operationId}`;
+    const opKey = JSON.stringify(["router_op", adapter.id, options?.account ?? "", operationId]);
     const cached = this.committedCaptureOps.get(opKey);
     if (cached !== undefined) return cached;
     const durable = this.journal?.getCaptureOperation(opKey);
@@ -273,11 +273,18 @@ export class VaultProviderRouter implements ReplVaultProvider {
     }
     const opKey =
       params.operationId !== undefined
-        ? `router:${adapter.id}:${params.account ?? ""}:${params.operationId}`
+        ? JSON.stringify(["router_op", adapter.id, params.account ?? "", params.operationId])
         : undefined;
-    const nameKey = `router:${adapter.id}:${params.account ?? ""}:${params.origin}:${params.kind}:${params.name}`;
+    const nameKey = JSON.stringify([
+      "router_name",
+      adapter.id,
+      params.account ?? "",
+      params.origin,
+      params.kind,
+      params.name,
+    ]);
     const paramsFingerprint = JSON.stringify({
-      destination: `router:${adapter.id}:${params.account ?? ""}`,
+      destination: JSON.stringify(["router", adapter.id, params.account ?? ""]),
       origin: params.origin,
       kind: params.kind,
       name: params.name,

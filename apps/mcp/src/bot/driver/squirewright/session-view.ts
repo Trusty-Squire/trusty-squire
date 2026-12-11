@@ -172,6 +172,7 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     frame?: FrameTarget;
     preserveRef?: boolean;
     stale?: boolean;
+    nodeIdentity?: string;
   } | null> {
     await this.assertOwnedPage(page);
     return await this.driver.resolveTargetRefInfo(page, ref);

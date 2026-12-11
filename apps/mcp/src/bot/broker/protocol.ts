@@ -108,6 +108,16 @@ export interface BrokerCallerSinkDelivery {
   readonly sinkId?: string;
 }
 
+/** Private wire-only sink reconciliation envelope stripped by the trusted SDK client before returning opaque receipts. */
+export interface BrokerCallerSinkReconcile {
+  readonly operationId: string;
+  readonly confirmToken: string;
+  readonly paramsFingerprint: string;
+  readonly origin: string;
+  readonly fieldNames: readonly string[];
+  readonly sinkId?: string;
+}
+
 /** Versioned `rpc` wire reply carrying the structured per-call receipt. */
 export interface BrokerRpcResponse {
   readonly rpcVersion: 1;
@@ -117,6 +127,182 @@ export interface BrokerRpcResponse {
   readonly receipt: BrokerCallReceipt;
   /** Present ONLY on wire replies for sessions opened with `captureDestination: { kind: "caller_sink" }` and stripped before planner/REPL visibility. */
   readonly callerSinkDelivery?: BrokerCallerSinkDelivery;
+  /** Present ONLY on wire replies when an ambiguous/in-flight `caller_sink` capture passed broker scope/fingerprint checks and requires local sink reconciliation. */
+  readonly callerSinkReconcile?: BrokerCallerSinkReconcile;
+}
+
+/** Encode a session-bound capture destination as a collision-proof structured JSON tuple. */
+export function encodeCaptureDestinationIdentity(dest: SessionCaptureDestination): string {
+  if (dest.kind === "vault") {
+    return JSON.stringify(["vault", dest.provider, dest.account ?? ""]);
+  }
+  return JSON.stringify(["caller_sink", dest.sinkId]);
+}
+
+/** Encode a capture operation journal scope key as a collision-proof structured JSON tuple. */
+export function encodeCaptureOpScopeKey(parts: {
+  readonly agentId: string;
+  readonly accountId: string;
+  readonly destinationIdentity: string;
+  readonly operationId: string;
+}): string {
+  return JSON.stringify([
+    "capture_op",
+    parts.agentId,
+    parts.accountId,
+    parts.destinationIdentity,
+    parts.operationId,
+  ]);
+}
+
+/** Encode a create-only capture name lock scope key as a collision-proof structured JSON tuple. */
+export function encodeCaptureNameScopeKey(parts: {
+  readonly destinationIdentity: string;
+  readonly accountId: string;
+  readonly origin: string;
+  readonly kind: string;
+  readonly name: string;
+}): string {
+  return JSON.stringify([
+    "capture_name",
+    parts.destinationIdentity,
+    parts.accountId,
+    parts.origin,
+    parts.kind,
+    parts.name,
+  ]);
+}
+
+/**
+ * Extract the single canonical opaque ref from `vault.captureFromPage` parameters.
+ * Rejects requests that specify BOTH `elementRef` and `target` (or neither, or non-ref targets).
+ */
+export function extractSingleCaptureTargetRef(params: {
+  readonly elementRef?: unknown;
+  readonly target?: unknown;
+}):
+  | {
+      readonly ok: true;
+      readonly targetRef: string;
+      readonly targetFrame?: {
+        readonly frameId?: string;
+        readonly framePath?: string;
+        readonly frameDocGen?: number;
+        readonly frameOrigin?: string;
+      };
+    }
+  | { readonly ok: false; readonly reason: string } {
+  const hasElementRef = params.elementRef !== undefined;
+  const hasTarget = params.target !== undefined;
+  if (hasElementRef && hasTarget) {
+    return { ok: false, reason: "Provide exactly one of elementRef or target (not both)" };
+  }
+  if (!hasElementRef && !hasTarget) {
+    return { ok: false, reason: "Provide exactly one of elementRef or target" };
+  }
+  if (hasElementRef) {
+    if (typeof params.elementRef !== "string" || params.elementRef.length === 0) {
+      return { ok: false, reason: "elementRef must be a non-empty string" };
+    }
+    return { ok: true, targetRef: params.elementRef };
+  }
+  const targetObj =
+    params.target !== null && typeof params.target === "object"
+      ? (params.target as Record<string, unknown>)
+      : null;
+  if (targetObj === null || targetObj.kind !== "ref" || typeof targetObj.ref !== "string" || targetObj.ref.length === 0) {
+    return {
+      ok: false,
+      reason: "vault.captureFromPage requires a document-bound opaque element ref (not a raw selector)",
+    };
+  }
+  const rawFrame =
+    targetObj.frame !== null && typeof targetObj.frame === "object"
+      ? (targetObj.frame as Record<string, unknown>)
+      : null;
+  return {
+    ok: true,
+    targetRef: targetObj.ref,
+    ...(rawFrame !== null
+      ? {
+          targetFrame: {
+            ...(typeof rawFrame.frameId === "string" ? { frameId: rawFrame.frameId } : {}),
+            ...(typeof rawFrame.framePath === "string" ? { framePath: rawFrame.framePath } : {}),
+            ...(typeof rawFrame.frameDocGen === "number" ? { frameDocGen: rawFrame.frameDocGen } : {}),
+            ...(typeof rawFrame.frameOrigin === "string" ? { frameOrigin: rawFrame.frameOrigin } : {}),
+          },
+        }
+      : {}),
+  };
+}
+
+/**
+ * Shared canonical capture-intent fingerprint used identically by both the broker
+ * and the `@trusty-squire/mcp/client` SDK. Covers bound destination, full document
+ * scope (`contextId`, `pageId`, `docGen`, `frameDocGen`), target ref, and strategy.
+ */
+export function computeCanonicalCaptureFingerprint(
+  destinationIdentity: string,
+  params: Record<string, unknown>,
+): string | null {
+  const extracted = extractSingleCaptureTargetRef({
+    elementRef: params.elementRef,
+    target: params.target,
+  });
+  if (!extracted.ok) return null;
+  if (
+    typeof params.contextId !== "string" ||
+    params.contextId.length === 0 ||
+    typeof params.pageId !== "string" ||
+    params.pageId.length === 0 ||
+    typeof params.docGen !== "number" ||
+    !Number.isInteger(params.docGen) ||
+    params.docGen < 0 ||
+    typeof params.expectedOrigin !== "string" ||
+    params.expectedOrigin.length === 0 ||
+    typeof params.name !== "string" ||
+    params.name.length === 0
+  ) {
+    return null;
+  }
+  const explicitFrameDocGen =
+    typeof params.frameDocGen === "number"
+      ? params.frameDocGen
+      : extracted.targetFrame?.frameDocGen;
+  const frameDocGen =
+    typeof explicitFrameDocGen === "number" && Number.isInteger(explicitFrameDocGen)
+      ? explicitFrameDocGen
+      : params.docGen;
+  const frameId =
+    typeof params.frameId === "string"
+      ? params.frameId
+      : (extracted.targetFrame?.frameId ?? "");
+  const framePath =
+    typeof params.framePath === "string"
+      ? params.framePath
+      : (extracted.targetFrame?.framePath ?? "main");
+  const recipientFrameOrigin =
+    typeof params.recipientFrameOrigin === "string"
+      ? params.recipientFrameOrigin
+      : (extracted.targetFrame?.frameOrigin ?? params.expectedOrigin);
+
+  return JSON.stringify([
+    "capture_intent_v2",
+    destinationIdentity,
+    params.contextId,
+    params.pageId,
+    params.docGen,
+    frameDocGen,
+    params.expectedOrigin,
+    recipientFrameOrigin,
+    frameId,
+    framePath,
+    typeof params.kind === "string" ? params.kind : "api_key",
+    params.name,
+    typeof params.fieldName === "string" ? params.fieldName : "api_key",
+    typeof params.strategy === "string" ? params.strategy : "element",
+    extracted.targetRef,
+  ]);
 }
 
 /** Versioned vNext broker RPC methods exposed to the unprivileged REPL worker. */

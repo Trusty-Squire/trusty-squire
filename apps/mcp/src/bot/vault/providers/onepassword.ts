@@ -1035,21 +1035,49 @@ export function createOnePasswordVaultProvider(
     resolveOtpSecret: async (sourceId, topOrigin, resolveOptions) => {
       const account = effectiveAccount(resolveOptions?.account);
       const sessionToken = await ensureUnlocked(account, resolveOptions?.signal);
-      let targetHost = "";
+      let targetUrl: URL | null = null;
       try {
-        targetHost = new URL(topOrigin).hostname.toLowerCase();
+        const u = new URL(topOrigin);
+        if (u.protocol === "http:" || u.protocol === "https:") {
+          targetUrl = u;
+        }
       } catch {
-        targetHost = topOrigin.trim().toLowerCase();
+        targetUrl = null;
       }
+      if (targetUrl === null) {
+        return {
+          status: "unavailable" as const,
+          reason: `Invalid OTP target origin: ${topOrigin}`,
+        };
+      }
+      const targetOrigin = targetUrl.origin;
+      const targetHost = targetUrl.hostname.toLowerCase();
+      const targetPort = targetUrl.port;
+      const isLoopback =
+        targetHost === "127.0.0.1" || targetHost === "localhost" || targetHost === "[::1]";
+
       const urlMatchesTopOrigin = (rawUrl: string | undefined): boolean => {
-        if (!rawUrl || targetHost.length === 0) return false;
-        let itemHost = "";
+        if (!rawUrl) return false;
+        const trimmed = rawUrl.trim();
+        if (trimmed.length === 0) return false;
+        // Explicit URLs must match exact origin (scheme + hostname + port; no subdomain or port widening).
+        if (trimmed.includes("://")) {
+          try {
+            return new URL(trimmed).origin === targetOrigin;
+          } catch {
+            return false;
+          }
+        }
+        // Bare host entries (no scheme) authorize exact hostname on HTTPS (or loopback) with default/matching port.
+        if (targetUrl.protocol !== "https:" && !isLoopback) return false;
         try {
-          itemHost = new URL(rawUrl.includes("://") ? rawUrl : `https://${rawUrl}`).hostname.toLowerCase();
+          const parsed = new URL(`https://${trimmed}`);
+          const hostMatches = parsed.hostname.toLowerCase() === targetHost;
+          const portMatches = parsed.port.length > 0 ? parsed.port === targetPort : targetPort === "" || isLoopback;
+          return hostMatches && portMatches;
         } catch {
           return false;
         }
-        return itemHost === targetHost || targetHost.endsWith(`.${itemHost}`);
       };
 
       let itemId: string | null = null;
