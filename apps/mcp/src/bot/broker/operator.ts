@@ -1,4 +1,11 @@
-import { constants, generateKeyPairSync, privateDecrypt } from "node:crypto";
+import {
+  constants,
+  generateKeyPairSync,
+  privateDecrypt,
+  randomBytes,
+  timingSafeEqual,
+} from "node:crypto";
+import { mkdirSync, rmSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { getDomain } from "tldts";
@@ -7,7 +14,7 @@ import { withBrokerAdmission } from "./admission-context.js";
 import { brokerBrowserCustody } from "./custody.js";
 import { z } from "zod";
 import { ApiCallError, ApiClient, type ApiClientConfig } from "../../api-client.js";
-import { setServingAccountId } from "../../session-guard.js";
+import { servingAccountId, setServingAccountId } from "../../session-guard.js";
 import { buildBrokerToolRegistry, findTool } from "../../tools/index.js";
 import {
   audit,
@@ -55,11 +62,16 @@ import {
   type VaultCardSecret,
 } from "../repl/broker-bridge.js";
 import {
+  MACOS_MESSAGES_OTP_ACCOUNT_ID_ENV,
+  MACOS_MESSAGES_OTP_ACCOUNT_IDENTIFIERS_ENV,
   MACOS_MESSAGES_OTP_DB_PATH_ENV,
+  MACOS_MESSAGES_OTP_TRUSTED_SENDERS_ENV,
   MacOsMessagesOtpError,
   MacOsMessagesOtpHelper,
   defaultMacOsMessagesDbPath,
   isMacOsMessagesOtpEnvEnabled,
+  parseTrustedSenderOriginsEnv,
+  type AmbiguousOtpCandidate,
   type MacOsMessagesOtpConfig,
 } from "../otp/index.js";
 import { replRpcMethodSchema } from "../repl/protocol.js";
@@ -976,6 +988,50 @@ function closedResult(value: unknown): boolean {
   );
 }
 
+/** Canonical mode-0600 path inside the broker's private 0700 state dir holding
+ * the daemon's random per-run owner approval token for authenticated OTP selection. */
+export function brokerOwnerApprovalTokenPath(profileDir: string): string {
+  return join(dirname(profileDir), "otp-owner-approval.token");
+}
+
+const DEFAULT_PENDING_OTP_APPROVAL_TTL_MS = 10 * 60_000;
+
+interface PendingOtpOwnerApproval {
+  readonly approvalId: string;
+  readonly principal: BrokerPrincipal;
+  readonly accountId: string | null;
+  readonly contextId: string;
+  readonly pageId: string;
+  readonly docGen: number;
+  readonly topOrigin: string;
+  readonly recipientFrameOrigin: string;
+  readonly frameId: string | null;
+  readonly frameDocGen: number | null;
+  readonly challengeStart: number;
+  readonly recipientFieldKey: string;
+  readonly candidates: readonly AmbiguousOtpCandidate[];
+  status: "pending" | "approved" | "denied";
+  selectedMessageId?: string;
+  denyReason?: string;
+  readonly createdAtMs: number;
+}
+
+const otpOwnerPendingSchema = z
+  .object({
+    ownerToken: z.string().min(1),
+  })
+  .strict();
+
+const otpOwnerDecideSchema = z
+  .object({
+    ownerToken: z.string().min(1),
+    approvalId: z.string().min(1),
+    decision: z.enum(["approve", "deny"]),
+    selectedMessageId: z.string().min(1).optional(),
+    reason: z.string().min(1).max(256).optional(),
+  })
+  .strict();
+
 /** Existing handlers run inside the broker with a per-call API client and
  * capability. The broker itself holds no account: an account is named by the
  * calls that act as one, so a machine that is still being enrolled can reach
@@ -985,7 +1041,10 @@ export class OperatorBroker implements BrokerTransportPort {
   private readonly ownedJournal?: CeremonyJournal;
   private readonly configuredOtpHelper?: MacOsMessagesOtpHelper;
   private readonly ownsConfiguredOtpHelper: boolean = false;
-  private envOtpHelper: { dbPath: string; helper: MacOsMessagesOtpHelper } | undefined;
+  private envOtpHelper: { cacheKey: string; helper: MacOsMessagesOtpHelper } | undefined;
+  private readonly ownerApprovalToken: string = randomBytes(32).toString("hex");
+  private readonly ownerApprovalTokenPath?: string;
+  private readonly pendingOtpApprovals = new Map<string, PendingOtpOwnerApproval>();
   private readonly apis = new Map<string, Map<string, ApiClient>>();
   private readonly tools = buildBrokerToolRegistry();
   private readonly replBridges = new Map<
@@ -1029,8 +1088,19 @@ export class OperatorBroker implements BrokerTransportPort {
       /** Optional opt-in macOS Messages OTP helper or config for `vault.otp`. */
       macosMessagesOtp?: MacOsMessagesOtpConfig | MacOsMessagesOtpHelper;
       /**
-       * Optional broker-side authenticated owner approval handler for `vault.grant({ kind: "otp" })`
-       * when an OTP candidate lacks automatic origin/account binding or is ambiguous.
+       * Verified broker-enrolled account ID used to bind the production
+       * env-enabled macOS Messages OTP source to a single account.
+       */
+      boundAccountId?: string;
+      /**
+       * Optional mode-0600 file path where the broker writes its per-run
+       * authenticated owner approval token (never exposed to REPL workers).
+       */
+      ownerApprovalTokenPath?: string;
+      /**
+       * Optional broker-side authenticated owner approval handler override for
+       * `vault.grant({ kind: "otp" })`. When omitted, `OperatorBroker` uses its
+       * built-in token-authenticated owner selection coordinator.
        */
       otpApprovalHandler?: (request: VaultApprovalRequest) => Promise<VaultApprovalDecision>;
       replVaultProviderFactory?: (ctx: {
@@ -1065,6 +1135,273 @@ export class OperatorBroker implements BrokerTransportPort {
       ...(config.ceremonyGate !== undefined ? { ceremonyGate: config.ceremonyGate } : {}),
       ...(journal !== undefined ? { ceremonyJournal: journal } : {}),
     });
+    if (
+      config.ownerApprovalTokenPath !== undefined &&
+      config.ownerApprovalTokenPath.trim().length > 0
+    ) {
+      const tokenPath = config.ownerApprovalTokenPath.trim();
+      mkdirSync(dirname(tokenPath), { recursive: true, mode: 0o700 });
+      writeFileSync(tokenPath, this.ownerApprovalToken, { encoding: "utf8", mode: 0o600 });
+      this.ownerApprovalTokenPath = tokenPath;
+    }
+  }
+
+  private verifyOwnerApprovalToken(provided: string): void {
+    const expectedBuf = Buffer.from(this.ownerApprovalToken, "utf8");
+    const providedBuf = Buffer.from(provided, "utf8");
+    if (
+      expectedBuf.length !== providedBuf.length ||
+      !timingSafeEqual(expectedBuf, providedBuf)
+    ) {
+      throw new BrokerRefusal(
+        "permission_denied",
+        "Valid broker owner approval token is required for OTP owner selection",
+      );
+    }
+  }
+
+  private pruneExpiredOtpApprovals(nowMs: number): void {
+    for (const [id, entry] of this.pendingOtpApprovals) {
+      if (nowMs - entry.createdAtMs > DEFAULT_PENDING_OTP_APPROVAL_TTL_MS) {
+        this.pendingOtpApprovals.delete(id);
+      }
+    }
+  }
+
+  private async handleBuiltInOtpApproval(
+    request: VaultApprovalRequest,
+  ): Promise<VaultApprovalDecision> {
+    const nowMs = Date.now();
+    this.pruneExpiredOtpApprovals(nowMs);
+    if (request.challengeStart === undefined || request.recipientFieldKey === undefined) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "OTP owner approval requires broker-verified challengeStart and recipientFieldKey",
+      );
+    }
+    const requestAccountId = request.accountId ?? null;
+    const requestFrameId = request.frameId ?? null;
+    const requestFrameDocGen = request.frameDocGen ?? null;
+
+    if (request.explicitApprovalId === true) {
+      const existing = this.pendingOtpApprovals.get(request.approvalId);
+      if (existing === undefined) {
+        throw new BrokerRefusal(
+          "approval_not_found",
+          `No pending OTP owner selection ${request.approvalId} is active in this broker`,
+        );
+      }
+      if (
+        existing.principal.clientId !== request.principal.clientId ||
+        existing.principal.agentId !== request.principal.agentId ||
+        existing.accountId !== requestAccountId ||
+        existing.contextId !== request.contextId ||
+        existing.pageId !== request.pageId ||
+        existing.docGen !== request.docGen ||
+        existing.topOrigin !== request.topOrigin ||
+        existing.recipientFrameOrigin !== request.recipientFrameOrigin ||
+        existing.frameId !== requestFrameId ||
+        existing.frameDocGen !== requestFrameDocGen ||
+        existing.challengeStart !== request.challengeStart ||
+        existing.recipientFieldKey !== request.recipientFieldKey
+      ) {
+        throw new BrokerRefusal(
+          "binding_mismatch",
+          `OTP owner selection ${request.approvalId} does not match the live challenge binding`,
+        );
+      }
+      if (existing.status === "pending") {
+        return {
+          approved: false,
+          pending: true,
+          approvalId: existing.approvalId,
+          message: `Awaiting authenticated owner OTP selection for ${existing.approvalId}`,
+        };
+      }
+      this.pendingOtpApprovals.delete(existing.approvalId);
+      if (existing.status === "denied") {
+        return {
+          approved: false,
+          code: "approval_denied",
+          message: existing.denyReason ?? "Owner denied OTP candidate selection",
+        };
+      }
+      return {
+        approved: true,
+        approvalId: existing.approvalId,
+        ...(existing.selectedMessageId !== undefined
+          ? { selectedMessageId: existing.selectedMessageId }
+          : {}),
+      };
+    }
+
+    const helper = this.resolveMacOsMessagesOtpHelper();
+    if (helper === null) {
+      if (!isMacOsMessagesOtpEnvEnabled()) {
+        throw new MacOsMessagesOtpError(
+          "otp_opt_in_required",
+          "macOS Messages OTP reading is disabled by default. Opt in explicitly via TRUSTY_SQUIRE_MACOS_MESSAGES_OTP=1 (or broker config) before requesting owner OTP selection.",
+        );
+      }
+      throw new BrokerRefusal(
+        "vault_otp_not_supported",
+        "macOS Messages OTP helper is not available on this broker",
+      );
+    }
+
+    const candidates = await helper.listSanitizedCandidates({
+      accountId: requestAccountId,
+      origin: request.topOrigin,
+      challengeStart: request.challengeStart,
+      ...(typeof request.detail?.service === "string" && request.detail.service.trim().length > 0
+        ? { service: request.detail.service.trim() }
+        : {}),
+      ...(request.signal !== undefined ? { signal: request.signal } : {}),
+    });
+    if (candidates.length === 0) {
+      throw new MacOsMessagesOtpError(
+        "no_new_code",
+        `No fresh unconsumed verification code candidates available since ${new Date(request.challengeStart).toISOString()} for owner selection`,
+      );
+    }
+
+    const pending: PendingOtpOwnerApproval = {
+      approvalId: request.approvalId,
+      principal: { ...request.principal },
+      accountId: requestAccountId,
+      contextId: request.contextId,
+      pageId: request.pageId,
+      docGen: request.docGen,
+      topOrigin: request.topOrigin,
+      recipientFrameOrigin: request.recipientFrameOrigin,
+      frameId: requestFrameId,
+      frameDocGen: requestFrameDocGen,
+      challengeStart: request.challengeStart,
+      recipientFieldKey: request.recipientFieldKey,
+      candidates,
+      status: "pending",
+      createdAtMs: nowMs,
+    };
+    this.pendingOtpApprovals.set(pending.approvalId, pending);
+
+    const notifyUser = brokerNotifier();
+    await notifyUser
+      ?.(`Owner OTP selection required (${pending.approvalId}) for ${pending.topOrigin}`, {
+        code: "otp_owner_selection_required",
+        approvalId: pending.approvalId,
+        topOrigin: pending.topOrigin,
+        recipientFrameOrigin: pending.recipientFrameOrigin,
+        challengeStart: pending.challengeStart,
+        candidates,
+      })
+      .catch(() => undefined);
+
+    return {
+      approved: false,
+      pending: true,
+      approvalId: pending.approvalId,
+      message: `Awaiting authenticated owner OTP selection for ${pending.approvalId}`,
+    };
+  }
+
+  /**
+   * Authenticated owner read of pending OTP candidate selections. Requires the
+   * broker's mode-0600 `ownerToken`; never returns plaintext OTP digits.
+   */
+  listPendingOtpApprovals(params: Record<string, unknown>): {
+    pending: Array<{
+      approvalId: string;
+      topOrigin: string;
+      recipientFrameOrigin: string;
+      challengeStart: number;
+      recipientFieldKey: string;
+      candidates: readonly AmbiguousOtpCandidate[];
+      status: "pending" | "approved" | "denied";
+      createdAtMs: number;
+    }>;
+  } {
+    const parsed = otpOwnerPendingSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid otp_owner_pending payload: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+    this.verifyOwnerApprovalToken(parsed.data.ownerToken);
+    this.pruneExpiredOtpApprovals(Date.now());
+    return {
+      pending: Array.from(this.pendingOtpApprovals.values()).map((entry) => ({
+        approvalId: entry.approvalId,
+        topOrigin: entry.topOrigin,
+        recipientFrameOrigin: entry.recipientFrameOrigin,
+        challengeStart: entry.challengeStart,
+        recipientFieldKey: entry.recipientFieldKey,
+        candidates: entry.candidates,
+        status: entry.status,
+        createdAtMs: entry.createdAtMs,
+      })),
+    };
+  }
+
+  /**
+   * Authenticated owner decision for a pending OTP selection (`approve` with a
+   * broker-observed `selectedMessageId`, or `deny`). Requires the daemon's
+   * mode-0600 `ownerToken` — unreachable from unprivileged REPL JS.
+   */
+  decideOwnerOtpApproval(params: Record<string, unknown>): {
+    approvalId: string;
+    status: "approved" | "denied";
+    selectedMessageId?: string;
+  } {
+    const parsed = otpOwnerDecideSchema.safeParse(params);
+    if (!parsed.success) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `Invalid otp_owner_decide payload: ${parsed.error.issues.map((i) => i.message).join("; ")}`,
+      );
+    }
+    this.verifyOwnerApprovalToken(parsed.data.ownerToken);
+    this.pruneExpiredOtpApprovals(Date.now());
+    const entry = this.pendingOtpApprovals.get(parsed.data.approvalId);
+    if (entry === undefined) {
+      throw new BrokerRefusal(
+        "approval_not_found",
+        `No pending OTP owner selection ${parsed.data.approvalId} found`,
+      );
+    }
+    if (entry.status !== "pending") {
+      throw new BrokerRefusal(
+        "approval_already_decided",
+        `OTP owner selection ${entry.approvalId} is already ${entry.status}`,
+      );
+    }
+    if (parsed.data.decision === "deny") {
+      entry.status = "denied";
+      if (parsed.data.reason !== undefined) {
+        entry.denyReason = parsed.data.reason;
+      }
+      return { approvalId: entry.approvalId, status: "denied" };
+    }
+    const selectedId = parsed.data.selectedMessageId?.trim();
+    if (selectedId === undefined || selectedId.length === 0) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        "Approving an OTP owner selection requires selectedMessageId",
+      );
+    }
+    if (!entry.candidates.some((c) => c.messageId === selectedId)) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        `selectedMessageId ${selectedId} is not among the broker-observed candidates for ${entry.approvalId}`,
+      );
+    }
+    entry.status = "approved";
+    entry.selectedMessageId = selectedId;
+    return {
+      approvalId: entry.approvalId,
+      status: "approved",
+      selectedMessageId: selectedId,
+    };
   }
 
   private resolveDefaultOtpLedgerPath(allowConfigHomeFallback: boolean): string | undefined {
@@ -1103,14 +1440,39 @@ export class OperatorBroker implements BrokerTransportPort {
       explicitEnvDbPath !== undefined && explicitEnvDbPath.length > 0
         ? explicitEnvDbPath
         : defaultMacOsMessagesDbPath();
-    if (this.envOtpHelper === undefined || this.envOtpHelper.dbPath !== resolvedPath) {
+    const envBoundAccount = process.env[MACOS_MESSAGES_OTP_ACCOUNT_ID_ENV]?.trim();
+    const boundAccountId =
+      (envBoundAccount && envBoundAccount.length > 0 ? envBoundAccount : undefined) ??
+      (this.config.boundAccountId?.trim() || undefined) ??
+      (servingAccountId()?.trim() || undefined);
+    const rawAccountIds = process.env[MACOS_MESSAGES_OTP_ACCOUNT_IDENTIFIERS_ENV]?.trim();
+    const boundAccountIdentifiers =
+      rawAccountIds !== undefined && rawAccountIds.length > 0
+        ? rawAccountIds
+            .split(",")
+            .map((part) => part.trim())
+            .filter((part) => part.length > 0)
+        : undefined;
+    const trustedSenderOrigins = parseTrustedSenderOriginsEnv(
+      process.env[MACOS_MESSAGES_OTP_TRUSTED_SENDERS_ENV],
+    );
+    const cacheKey = JSON.stringify([
+      resolvedPath,
+      boundAccountId ?? null,
+      boundAccountIdentifiers ?? null,
+      trustedSenderOrigins ?? null,
+    ]);
+    if (this.envOtpHelper === undefined || this.envOtpHelper.cacheKey !== cacheKey) {
       this.envOtpHelper?.helper.close();
       const ledgerPath = this.resolveDefaultOtpLedgerPath(true);
       this.envOtpHelper = {
-        dbPath: resolvedPath,
+        cacheKey,
         helper: new MacOsMessagesOtpHelper({
           enabled: true,
           dbPath: resolvedPath,
+          ...(boundAccountId !== undefined ? { boundAccountId } : {}),
+          ...(boundAccountIdentifiers !== undefined ? { boundAccountIdentifiers } : {}),
+          ...(trustedSenderOrigins !== undefined ? { trustedSenderOrigins } : {}),
           ...(ledgerPath !== undefined ? { ledgerPath } : {}),
         }),
       };
@@ -1147,9 +1509,9 @@ export class OperatorBroker implements BrokerTransportPort {
       options.vault === undefined
         ? createBrokerApiVaultProvider(() => sessionApi, {
             resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
-            ...(this.config.otpApprovalHandler !== undefined
-              ? { otpApprovalHandler: this.config.otpApprovalHandler }
-              : {}),
+            otpApprovalHandler:
+              this.config.otpApprovalHandler ??
+              ((req) => this.handleBuiltInOtpApproval(req)),
             ...(this.config.cardReleaseOverrides !== undefined
               ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
               : {}),
@@ -1257,6 +1619,8 @@ export class OperatorBroker implements BrokerTransportPort {
       if (method === "rpc") return await this.rpc(principal, params, requestId, signal);
       if (method === "handoff") return await this.handoffSession(principal, params);
       if (method === "resume") return await this.resumeSession(principal, params);
+      if (method === "otp_owner_pending") return this.listPendingOtpApprovals(params);
+      if (method === "otp_owner_decide") return this.decideOwnerOtpApproval(params);
       throw new BrokerRefusal("unknown_method", "Unknown broker method");
     };
     if (
@@ -1347,9 +1711,8 @@ export class OperatorBroker implements BrokerTransportPort {
       }
       const defaultVault = createBrokerApiVaultProvider(() => api, {
         resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
-        ...(this.config.otpApprovalHandler !== undefined
-          ? { otpApprovalHandler: this.config.otpApprovalHandler }
-          : {}),
+        otpApprovalHandler:
+          this.config.otpApprovalHandler ?? ((req) => this.handleBuiltInOtpApproval(req)),
         ...(this.config.cardReleaseOverrides !== undefined
           ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
           : {}),
@@ -1561,9 +1924,8 @@ export class OperatorBroker implements BrokerTransportPort {
         const defaultVault = createBrokerApiVaultProvider(() => sessionApi, {
           getCurrentUrl: () => session.browser.currentUrl(),
           resolveMacOsMessagesOtpHelper: () => this.resolveMacOsMessagesOtpHelper(),
-          ...(this.config.otpApprovalHandler !== undefined
-            ? { otpApprovalHandler: this.config.otpApprovalHandler }
-            : {}),
+          otpApprovalHandler:
+            this.config.otpApprovalHandler ?? ((req) => this.handleBuiltInOtpApproval(req)),
           ...(this.config.cardReleaseOverrides !== undefined
             ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
             : {}),
@@ -1954,6 +2316,14 @@ export class OperatorBroker implements BrokerTransportPort {
     }
     this.envOtpHelper?.helper.close();
     this.envOtpHelper = undefined;
+    this.pendingOtpApprovals.clear();
+    if (this.ownerApprovalTokenPath !== undefined) {
+      try {
+        rmSync(this.ownerApprovalTokenPath, { force: true });
+      } catch {
+        // Best-effort cleanup of per-run owner approval token file.
+      }
+    }
     this.ownedJournal?.close();
   }
 }

@@ -195,6 +195,15 @@ export interface MacOsMessagesOtpConfig {
    * addressed to a different account; never grants eligibility on its own.
    */
   readonly boundAccountIdentifiers?: readonly string[];
+  /**
+   * Optional broker-trusted mapping from sender handle/chat identifier (e.g.
+   * short code `"729725"` or E.164 `"+14155550199"`) to exact allowed origins
+   * (e.g. `["https://login.acme-cloud.example"]`). Automatic injection requires
+   * EITHER exact WebOTP host binding (`@exact-host #code`) OR a matching
+   * broker-trusted sender-to-origin entry — never brand mentions or hostname
+   * substrings in free-form message text.
+   */
+  readonly trustedSenderOrigins?: Readonly<Record<string, readonly string[]>>;
   /** Single-use consumption ledger (defaults to an in-memory hashed ledger). */
   readonly ledger?: OtpConsumptionLedger;
   /** Optional durable SQLite path for the single-use consumption ledger. */

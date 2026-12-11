@@ -225,6 +225,9 @@ const GOOGLE_CUE_BEFORE_CODE_RE =
  * Explicit OTP/verification compound cue directly preceding the value:
  * e.g. "Your Stripe verification code is 482910", "One-time passcode: A7K9P2",
  * "2FA code #482-910", "Your security code is 394817".
+ *
+ * Bare `code` without an explicit verification/OTP modifier (e.g. "Your Acme
+ * locker code is 274819") is intentionally NOT matched here.
  */
 const EXPLICIT_CUE_BEFORE_CODE_RE = new RegExp(
   `\\b(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|2fa|mfa|sms|temporary|temp)\\s+(?:code|otp|passcode|pin|password)|one[- ]?time\\s+password|otp|passcode)\\b(?:\\s+(?:is|for\\s+[\\w.-]+(?:\\s+[\\w.-]+)?\\s+is))?\\s*(?::|#|-|\\s)\\s*${CODE_TOKEN}\\b`,
@@ -232,21 +235,15 @@ const EXPLICIT_CUE_BEFORE_CODE_RE = new RegExp(
 );
 
 /**
- * Brand/service-scoped bare `code` phrasing when not in a commercial/employee
- * message: e.g. "Your Acme Cloud code is 482910", "Acme Cloud code: 528194".
- */
-const BRAND_CODE_BEFORE_VALUE_RE = new RegExp(
-  `(?:\\byour\\s+(?:[\\w.-]+\\s+){0,3}|(?:^|[.!?:]\\s+)(?:[\\w.-]+\\s+){1,2})code\\b(?:\\s+is|\\s*[:#])\\s*${CODE_TOKEN}\\b`,
-  "i",
-);
-
-/**
  * Code value immediately preceding an explicit verification cue:
  * e.g. "482910 is your Stripe verification code", "482-910 is your login code",
- * "482910 is your Acme code".
+ * "482910 is your one-time passcode".
+ *
+ * Bare `code` without a verification cue (e.g. "274819 is your Acme locker code")
+ * and generic booking `confirmation code` are intentionally NOT matched.
  */
 const CODE_BEFORE_CUE_RE = new RegExp(
-  `\\b${CODE_TOKEN}\\s+is\\s+(?:your|the)\\s+(?:[\\w.-]+\\s+){0,3}(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|confirmation|2fa|mfa|sms|temporary|temp)\\s+(?:code|otp|passcode|pin|password)|otp|passcode|code)\\b`,
+  `\\b${CODE_TOKEN}\\s+is\\s+(?:your|the)\\s+(?:[\\w.-]+\\s+){0,3}(?:(?:verification|security|login|log[- ]?in|sign[- ]?in|one[- ]?time|authentication|auth|2fa|mfa|sms|temporary|temp)\\s+(?:code|otp|passcode|pin|password)|one[- ]?time\\s+password|otp|passcode)\\b`,
   "i",
 );
 
@@ -336,12 +333,16 @@ function isPartOfPhoneOrCurrency(fullText: string, match: RegExpExecArray): bool
 /**
  * Extract a verification code from a single SMS/iMessage body.
  *
- * Strictly narrow: requires either Apple/WebOTP `@domain #code` syntax or an
- * explicit verification/OTP cue syntactically tied to the extracted value
- * (including for `G-XXXXXX` Google codes), rejecting employee IDs, invoices,
- * and ordinary numeric identifiers.
+ * Strictly narrow: requires Apple/WebOTP `@domain #code` syntax, an explicit
+ * verification/OTP cue syntactically tied to the extracted value (including
+ * for `G-XXXXXX` Google codes), or an optional broker-configured trusted sender
+ * template. Bare `code` without a verification cue (e.g. locker/billing/promo
+ * codes), employee IDs, and invoices are rejected.
  */
-export function extractOtpFromMessageText(text: string): ExtractedOtp | null {
+export function extractOtpFromMessageText(
+  text: string,
+  options?: { readonly trustedSenderTemplates?: readonly RegExp[] },
+): ExtractedOtp | null {
   const cleaned = cleanExtractedMessageText(text);
   if (cleaned === null) return null;
 
@@ -370,7 +371,6 @@ export function extractOtpFromMessageText(text: string): ExtractedOtp | null {
     { pattern: EXPLICIT_CUE_BEFORE_CODE_RE, disallowCommercial: false },
     { pattern: CODE_BEFORE_CUE_RE, disallowCommercial: true },
     { pattern: ACTION_TIED_CODE_RE, disallowCommercial: false },
-    { pattern: BRAND_CODE_BEFORE_VALUE_RE, disallowCommercial: true },
   ]) {
     if (disallowCommercial && isCommercialOrHrText) continue;
     const match = pattern.exec(cleaned);
@@ -379,6 +379,18 @@ export function extractOtpFromMessageText(text: string): ExtractedOtp | null {
     if (isPartOfPhoneOrCurrency(cleaned, match)) continue;
     const normalized = normalizeCandidateCode(match[1]!);
     if (normalized !== null) return normalized;
+  }
+
+  // 4. Optional broker-configured trusted sender templates (never enabled for arbitrary senders).
+  if (options?.trustedSenderTemplates !== undefined) {
+    for (const template of options.trustedSenderTemplates) {
+      const match = template.exec(cleaned);
+      if (match === null || match[1] === undefined) continue;
+      if (hasNonOtpPrefixBeforeCapture(cleaned, match)) continue;
+      if (isPartOfPhoneOrCurrency(cleaned, match)) continue;
+      const normalized = normalizeCandidateCode(match[1]);
+      if (normalized !== null) return normalized;
+    }
   }
 
   return null;
