@@ -354,4 +354,57 @@ describe("card mutation approval page", () => {
       { jws: "signed-card-mutation-jws" },
     );
   });
+
+  it("awaits delayed passkey device registration before signing and submitting delete_card", async () => {
+    let resolveClaim!: (claimed: boolean) => void;
+    pairing.registerEnrolledDevice.mockImplementation(
+      () =>
+        new Promise<boolean>((resolve) => {
+          resolveClaim = resolve;
+        }),
+    );
+
+    let deleted = false;
+    const deleteCeremony = {
+      ...CEREMONY,
+      operation: "delete_card" as const,
+      blob: null,
+      payload: { mutation: { operation: "card.delete_card", after: null } },
+    };
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/card-mutation-approvals/card_mutation_1/ceremony") {
+        return Promise.resolve({
+          ...deleteCeremony,
+          status: deleted ? "approved" : "pending",
+        });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/card-mutation-approvals/card_mutation_1/approve") {
+        deleted = true;
+        return Promise.resolve({ status: "approved", operation: "delete_card" });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    render(<CardMutationApprovalPage />);
+    const approveBtn = await screen.findByRole("button", { name: "Approve deletion" });
+    const user = userEvent.setup();
+    await user.click(approveBtn);
+
+    // Registration is still in flight — signing and approval MUST wait for it.
+    await waitFor(() => expect(pairing.registerEnrolledDevice).toHaveBeenCalledTimes(1));
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+    expect(api.apiPost).not.toHaveBeenCalled();
+
+    resolveClaim(true);
+    expect(await screen.findByText(/card has been removed/i)).toBeTruthy();
+    expect(vouchflow.signPayload).toHaveBeenCalledTimes(1);
+    expect(api.apiPost).toHaveBeenCalledWith(
+      "/v1/vault/card-mutation-approvals/card_mutation_1/approve",
+      { jws: "signed-card-mutation-jws" },
+    );
+  });
 });

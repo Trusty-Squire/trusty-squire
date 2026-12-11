@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { decryptCard, encryptCard, type E2EBlob } from "@trusty-squire/vault/e2e";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
@@ -126,9 +126,21 @@ export default function CardMutationApprovalPage() {
   }, [id, inSheet, loginUrl, requireWindow, router]);
 
   // Claim this browser's passkey automatically when already signed in so a
-  // Telegram approval link works on the first click.
+  // Telegram approval link works on the first click, and keep the in-flight
+  // promise so an immediate click on Approve awaits registration before signing.
+  const claimPromiseRef = useRef<Promise<boolean> | null>(null);
   useEffect(() => {
-    void registerEnrolledDevice().catch(() => {});
+    claimPromiseRef.current = registerEnrolledDevice().catch(() => false);
+  }, []);
+
+  const ensureDeviceClaimed = useCallback(async (): Promise<void> => {
+    if (claimPromiseRef.current !== null) {
+      const claimed = await claimPromiseRef.current;
+      if (claimed) return;
+    }
+    const retry = registerEnrolledDevice();
+    claimPromiseRef.current = retry.catch(() => false);
+    await retry;
   }, []);
 
   useEffect(() => {
@@ -254,6 +266,7 @@ export default function CardMutationApprovalPage() {
         else setNeedsPasskeySetup(true);
         return;
       }
+      await ensureDeviceClaimed();
       const signed = await getVouchflow().signPayload({
         context: "vault_credential_mutation",
         payload: ceremony.payload,
@@ -282,7 +295,7 @@ export default function CardMutationApprovalPage() {
     } finally {
       setBusy(false);
     }
-  }, [ceremony, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
+  }, [ceremony, ensureDeviceClaimed, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
 
   const setUpPasskey = useCallback(async (forceNew: boolean) => {
     setBusy(true);
@@ -379,6 +392,7 @@ export default function CardMutationApprovalPage() {
               after: { label, blob, brand, last4 },
             },
           };
+          await ensureDeviceClaimed();
           const signed = await getVouchflow().signPayload({
             context: "vault_credential_mutation",
             payload,
@@ -414,7 +428,7 @@ export default function CardMutationApprovalPage() {
         setBusy(false);
       }
     },
-    [ceremony, city, country, cvv, decrypted, expiry, fetchCeremony, label, line1, line2, name, pan, postalCode, redirectToLogin, state],
+    [ceremony, city, country, cvv, decrypted, ensureDeviceClaimed, expiry, fetchCeremony, label, line1, line2, name, pan, postalCode, redirectToLogin, state],
   );
 
   const isDelete = ceremony?.operation === "delete_card";

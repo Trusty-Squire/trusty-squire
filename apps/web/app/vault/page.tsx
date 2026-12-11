@@ -105,9 +105,17 @@ function isCompletedPaymentStatus(status: string | undefined): boolean {
   return COMPLETED_PAYMENT_STATUSES.has(status.trim().toLowerCase());
 }
 
+interface PaymentAuditPage {
+  events?: PaymentAuditEvent[];
+  next_before?: string | null;
+}
+
+const MAX_PAYMENT_AUDIT_PAGES = 10;
+
 function attributeCardSpends(
   cards: CardMeta[],
   events: PaymentAuditEvent[] | null,
+  hasMore = false,
 ): Map<string, CardSpendState> {
   const result = new Map<string, CardSpendState>();
   if (events === null) {
@@ -183,12 +191,21 @@ function attributeCardSpends(
       result.set(card.id, { kind: "unavailable" });
     } else if (attributed !== undefined) {
       result.set(card.id, { kind: "spend", spend: attributed });
+    } else if (hasMore) {
+      result.set(card.id, { kind: "unavailable" });
     } else {
       result.set(card.id, { kind: "none" });
     }
   }
 
   return result;
+}
+
+function hasUnresolvedCard(cards: CardMeta[], spends: Map<string, CardSpendState>): boolean {
+  return cards.some((card) => {
+    const state = spends.get(card.id);
+    return state === undefined || state.kind === "none";
+  });
 }
 
 export default function VaultPage() {
@@ -222,18 +239,57 @@ export default function VaultPage() {
   }, []);
 
   const load = useCallback(async (): Promise<void> => {
-    const [credRes, cardRes, paymentAuditEvents] = await Promise.all([
+    const [credRes, cardRes, firstPaymentPage] = await Promise.all([
       apiGet<{ credentials: Cred[] }>("/v1/vault/credentials"),
       apiGet<CardMeta[]>("/v1/vault/e2e"),
-      apiGet<{ events: PaymentAuditEvent[] }>(
-        "/v1/vault/audit?type=vault.payment_executed&limit=50",
-      )
-        .then((res) => res.events ?? [])
-        .catch(() => null),
+      apiGet<PaymentAuditPage>("/v1/vault/audit?type=vault.payment_executed&limit=50").catch(
+        () => null,
+      ),
     ]);
     setCreds(credRes.credentials);
     setCards(cardRes);
-    setPaymentSpends(attributeCardSpends(cardRes, paymentAuditEvents));
+
+    if (firstPaymentPage === null) {
+      setPaymentSpends(attributeCardSpends(cardRes, null));
+      return;
+    }
+
+    const allEvents: PaymentAuditEvent[] = [...(firstPaymentPage.events ?? [])];
+    let nextBefore = firstPaymentPage.next_before ?? null;
+    let pagesRead = 1;
+    let spends = attributeCardSpends(cardRes, allEvents, false);
+
+    // Follow next_before while older pages exist and at least one saved card
+    // still has no confirmed/unattributed spend in the pages read so far.
+    while (
+      cardRes.length > 0 &&
+      nextBefore !== null &&
+      hasUnresolvedCard(cardRes, spends) &&
+      pagesRead < MAX_PAYMENT_AUDIT_PAGES
+    ) {
+      const cursor = nextBefore;
+      const page = await apiGet<PaymentAuditPage>(
+        `/v1/vault/audit?type=vault.payment_executed&limit=50&before=${encodeURIComponent(cursor)}`,
+      ).catch(() => null);
+      if (page === null) {
+        // Incomplete history: keep spends already resolved on earlier pages,
+        // and show unavailable for any card still unresolved.
+        setPaymentSpends(attributeCardSpends(cardRes, allEvents, true));
+        return;
+      }
+      allEvents.push(...(page.events ?? []));
+      const nextCursor = page.next_before ?? null;
+      pagesRead += 1;
+      if (nextCursor === cursor) {
+        // Defensive guard against a stuck cursor looping forever.
+        setPaymentSpends(attributeCardSpends(cardRes, allEvents, true));
+        return;
+      }
+      nextBefore = nextCursor;
+      spends = attributeCardSpends(cardRes, allEvents, false);
+    }
+
+    setPaymentSpends(attributeCardSpends(cardRes, allEvents, nextBefore !== null));
   }, []);
 
   useEffect(() => {
