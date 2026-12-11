@@ -35,8 +35,13 @@ import {
 } from "../live-share.js";
 import { resolveNamedProfileDir } from "../profile.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
-import { createOpaqueBrowserDriver } from "../driver/adapter.js";
-import type { ReplDriverBackend } from "../driver/types.js";
+import {
+  createOpaqueBrowserDriver,
+  resolveDriverBackendKind,
+  SquirewrightDriver,
+  type DriverBackendKind,
+  type ReplDriverBackend,
+} from "../driver/index.js";
 import {
   executeCardReleaseApproval,
   type PendingApprovalWait,
@@ -932,6 +937,17 @@ export class OperatorBroker implements BrokerTransportPort {
       shareTunnelFactory?: Parameters<typeof shareOperateSession>[1];
       /** Optional custom profiles root dir used for named profile validation/resolution. */
       profilesRootDir?: string;
+      /** Select REPL driver backend ("patchright" default, or "squirewright" raw CDP). */
+      driverBackend?: DriverBackendKind;
+      /** Optional factory used when `driverBackend === "squirewright"` opens a session. */
+      squirewrightDriverFactory?: (ctx: {
+        principal: BrokerPrincipal;
+        sessionId: string;
+        serviceUrl: string;
+        profileDir?: string;
+        proxy?: string;
+        background?: boolean;
+      }) => Promise<SquirewrightDriver>;
       replVaultProviderFactory?: (ctx: {
         principal: BrokerPrincipal;
         sessionId: string;
@@ -948,6 +964,11 @@ export class OperatorBroker implements BrokerTransportPort {
       ...(config.ceremonyGate !== undefined ? { ceremonyGate: config.ceremonyGate } : {}),
       ...(journal !== undefined ? { ceremonyJournal: journal } : {}),
     });
+  }
+
+  /** Active REPL driver backend selection (`"patchright"` or `"squirewright"`). */
+  get driverBackend(): DriverBackendKind {
+    return resolveDriverBackendKind(this.config.driverBackend);
   }
 
   /** Advertise additive broker capability flags in `ConnectResult`. */
@@ -1299,6 +1320,10 @@ export class OperatorBroker implements BrokerTransportPort {
           : undefined,
       );
     }
+    const selectedBackend = this.driverBackend;
+    if (selectedBackend === "squirewright" && input.ceremony !== true) {
+      return await this.openSquirewrightSession(principal, input, requestSignal);
+    }
     const tool = findTool("operate_start", this.tools);
     if (tool === null || !isOperatorCommand(tool.name))
       throw new BrokerRefusal("unknown_tool", "Tool is not an operator command");
@@ -1607,6 +1632,160 @@ export class OperatorBroker implements BrokerTransportPort {
       sessionId,
       observation: {
         ...result,
+        broker: { targetId, pid: process.pid },
+      } as unknown as OpenResult["observation"],
+    };
+  }
+
+  private async openSquirewrightSession(
+    principal: BrokerPrincipal,
+    input: z.infer<typeof openSchema>,
+    requestSignal?: AbortSignal,
+  ): Promise<OpenResult> {
+    if (requestSignal?.aborted) throw requestSignal.reason;
+    const account = input.account;
+    const pinnedApi = this.apiFor(principal, account);
+    setServingAccountId(account?.accountId ?? null);
+
+    const profileDir =
+      input.profile !== undefined
+        ? resolveNamedProfileDir(
+            input.profile,
+            this.config.profilesRootDir !== undefined
+              ? { profilesRootDir: this.config.profilesRootDir }
+              : undefined,
+          )
+        : undefined;
+
+    let currentUrl = input.serviceUrl;
+    const targetId = "squirewright-cdp";
+    const sessionId = await this.authority.open(
+      principal,
+      async (id, signal) => {
+        if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
+        const driver =
+          this.config.squirewrightDriverFactory !== undefined
+            ? await this.config.squirewrightDriverFactory({
+                principal,
+                sessionId: id,
+                serviceUrl: input.serviceUrl,
+                ...(profileDir !== undefined ? { profileDir } : {}),
+                ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                ...(input.background !== undefined ? { background: input.background } : {}),
+              })
+            : await SquirewrightDriver.launch({
+                background: input.background ?? true,
+                ...(profileDir !== undefined ? { profileDir } : {}),
+                ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                signal,
+              });
+
+        try {
+          const initialPage = await driver.currentPage();
+          if (input.serviceUrl.length > 0 && initialPage.url !== input.serviceUrl) {
+            await driver.navigate(input.serviceUrl, initialPage.handle);
+          }
+          currentUrl = (await driver.currentPage()).url;
+        } catch (err) {
+          await driver.close().catch(() => undefined);
+          throw err;
+        }
+
+        const unbindGate = driver.bindCeremonyGate(this.authority.ceremonyGate);
+        let sessionApi: ApiClient | null = pinnedApi;
+        let sessionAccountId: string | null = account?.accountId ?? null;
+        const defaultVault = createBrokerApiVaultProvider(() => sessionApi, {
+          getCurrentUrl: () => currentUrl,
+          ...(this.config.cardReleaseOverrides !== undefined
+            ? { cardReleaseOverrides: this.config.cardReleaseOverrides }
+            : {}),
+        });
+        const vaultProvider =
+          this.config.replVaultProviderFactory?.({
+            principal,
+            sessionId: id,
+            api: pinnedApi,
+          }) ?? defaultVault;
+
+        const replBridge = new ReplBrokerBridge({
+          authority: this.authority,
+          sessionId: id,
+          principal,
+          driver,
+          vault: vaultProvider,
+          ...(input.ephemeralIdleTtlMs !== undefined
+            ? { defaultEphemeralIdleTtlMs: input.ephemeralIdleTtlMs }
+            : {}),
+          getAccountId: () => sessionAccountId,
+          ...(this.authority.ceremonyJournal !== undefined
+            ? { journal: this.authority.ceremonyJournal }
+            : {}),
+        });
+
+        let cleanedUp = false;
+        const cleanup = (): void => {
+          if (cleanedUp) return;
+          cleanedUp = true;
+          unbindGate();
+          defaultVault.cleanup();
+          void driver.close().catch(() => undefined);
+        };
+
+        this.replBridges.set(id, {
+          principal: { ...principal },
+          bridge: replBridge,
+          getAccountId: () => sessionAccountId,
+          setAccountId: (nextAccountId) => {
+            sessionAccountId = nextAccountId;
+          },
+          getTopOrigin: async () => {
+            try {
+              const info = await driver.currentPage();
+              currentUrl = info.url;
+              return info.origin || null;
+            } catch {
+              return safeOriginFromUrl(currentUrl);
+            }
+          },
+          setApi: (nextApi) => {
+            sessionApi = nextApi;
+          },
+          cleanup,
+        });
+
+        return {
+          targetId,
+          deliverCredentials: input.deliverCredentials === true,
+          invoke: async (name) =>
+            name === "operate_finish" ? { closed: true } : { ok: true, driver: "squirewright" },
+          close: async (reason) => {
+            const bridgeEntry = this.replBridges.get(id);
+            if (bridgeEntry !== undefined) {
+              bridgeEntry.bridge.close(`session_close_${reason ?? "finish"}`);
+              this.replBridges.delete(id);
+            }
+            if (!cleanedUp) {
+              cleanedUp = true;
+              unbindGate();
+              defaultVault.cleanup();
+              await driver.close().catch(() => undefined);
+            }
+            return true;
+          },
+          orphan: async () => undefined,
+        };
+      },
+      async () => true,
+      async () => undefined,
+      requestSignal,
+    );
+
+    return {
+      sessionId,
+      observation: {
+        session_id: sessionId,
+        url: currentUrl,
+        driver: "squirewright",
         broker: { targetId, pid: process.pid },
       } as unknown as OpenResult["observation"],
     };

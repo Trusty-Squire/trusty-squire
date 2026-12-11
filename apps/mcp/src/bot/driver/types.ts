@@ -129,6 +129,14 @@ export type DriverScreenshot = string;
 /** Raw serializer capture returned by `observe` (Contract D input). */
 export type PageCapture = BrowserUseCapture;
 
+/** Observation depth mode: fast pruned AX tree (`"ax"`) or deep layout/listener capture (`"full"`). */
+export type ObserveMode = "ax" | "full";
+
+export interface ObserveOptions {
+  settlePage?: boolean;
+  mode?: ObserveMode;
+}
+
 export interface BrowserDriver {
   // 1 navigate
   navigate(url: string, page: PageHandle): Promise<void>;
@@ -158,7 +166,7 @@ export interface BrowserDriver {
   // 7 screenshot (explicit page required)
   screenshot(page: PageHandle): Promise<DriverScreenshot>;
   // the ONE hook into the serializer: raw capture only, never a formatted observation
-  observe(page: PageHandle, settlePage?: boolean): Promise<PageCapture>;
+  observe(page: PageHandle, settlePage?: boolean, mode?: ObserveMode): Promise<PageCapture>;
 }
 
 /**

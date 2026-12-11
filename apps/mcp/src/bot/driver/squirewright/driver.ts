@@ -1,0 +1,1803 @@
+// Squirewright raw-CDP browser driver implementing `ReplDriverBackend`.
+//
+// Zero Patchright/Playwright imports anywhere in this module tree.
+// Enforces all Foil stealth invariants:
+// - Zero `Runtime.enable` and zero `Console.enable` (hard-enforced by `RawCdpClient`)
+// - Zero HTML/CSP rewriting and zero JS fingerprint spoofing
+// - Local stock Chrome via `--remote-debugging-pipe` (zero TCP port) or remote `ws`
+// - Direct `backendNodeId` dispatch across closed shadow roots and OOPIFs
+// - Hybrid `observe({ mode: "ax" | "full" })`
+// - Native CDP dialogs, popups, file-chooser cancel, downloads, and masked PNGs
+
+import { randomUUID } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import type { CeremonyGate } from "../../broker/ceremony-gate.js";
+import { BrokerRefusal } from "../../broker/refusal.js";
+import {
+  CardValueOutputMask,
+  compositePngCardMasks,
+  type CardMaskRegistration,
+  type PixelMaskRect,
+} from "../../card-value-output-mask.js";
+import { currentOperatorRequestSignal } from "../../request-cancellation.js";
+import {
+  asDocumentGeneration,
+  asOpaqueContextId,
+  asOpaquePageId,
+  asOpaqueTargetRef,
+  isPageHandle,
+  type ClickMethod,
+  type ContextHandle,
+  type DocumentGeneration,
+  type DriverScreenshot,
+  type FrameTarget,
+  type ObserveMode,
+  type ObserveOptions,
+  type OpaqueContextId,
+  type OpaqueDriverTarget,
+  type OpaqueFrameInfo,
+  type OpaquePageId,
+  type OpaquePageInfo,
+  type OpaqueTargetRef,
+  type PageCapture,
+  type PageHandle,
+  type ReplDriverBackend,
+} from "../types.js";
+import {
+  computeFrameViewportOffset,
+  getElementViewportBox,
+  performClick,
+  performPress,
+  performScroll,
+  performSelect,
+  performType,
+  type ActionContext,
+  type LiveFrameRecord,
+} from "./actions.js";
+import type { RawCdpClient } from "./cdp-client.js";
+import {
+  createSeededRng,
+  dispatchHumanClick,
+  type PointerPoint,
+  type RandomSource,
+} from "./human-input.js";
+import {
+  connectSquirewrightRemote,
+  launchSquirewrightChrome,
+  type LaunchedSquirewrightChrome,
+  type SquirewrightLaunchOptions,
+  type SquirewrightRemoteConnectOptions,
+} from "./launcher.js";
+import {
+  observeSquirewrightPage,
+  type ObservedBackendNodeBinding,
+  type ObserveFrameDescriptor,
+} from "./observe.js";
+
+export type DialogPolicy = "dismiss" | "accept";
+
+export interface SquirewrightDialogRecord {
+  pageId: OpaquePageId;
+  type: string;
+  message: string;
+  url: string;
+  defaultPrompt?: string;
+  accepted: boolean;
+  timestamp: number;
+}
+
+export interface SquirewrightFileChooserRecord {
+  pageId: OpaquePageId;
+  frameId: string;
+  mode: string;
+  backendNodeId?: number;
+  handledFiles: string[] | null;
+  timestamp: number;
+}
+
+export interface SquirewrightDownloadRecord {
+  guid: string;
+  url: string;
+  suggestedFilename: string;
+  state: "inProgress" | "completed" | "canceled";
+  receivedBytes: number;
+  totalBytes: number;
+  filePath: string;
+  startedAt: number;
+  completedAt?: number;
+}
+
+export interface SquirewrightDriverOptions {
+  /** Enable human-cadence Bezier pointer motion and keystroke jitter (default true). */
+  humanize?: boolean;
+  /** Optional PRNG seed for deterministic humanized cadence in tests. */
+  seed?: number;
+  /** Default policy when an unexpected JS alert/confirm/prompt opens (default "dismiss"). */
+  dialogPolicy?: DialogPolicy;
+  /** Default host-side timeout for individual CDP actions in ms (default 10_000). */
+  actionTimeoutMs?: number;
+  /** Default host-side timeout for page navigations in ms (default 15_000). */
+  navigationTimeoutMs?: number;
+  /** Optional download directory; defaults to a private temporary directory cleaned on close. */
+  downloadDir?: string;
+}
+
+interface InternalFrameState {
+  cdpFrameId: string;
+  frameId: string;
+  parentCdpFrameId: string | null;
+  cdpSessionId: string;
+  url: string;
+  origin: string;
+  frameDocGen: DocumentGeneration;
+  childOrder: string[];
+  detached: boolean;
+}
+
+interface InternalPageState {
+  pageId: OpaquePageId;
+  contextId: OpaqueContextId;
+  browserContextId: string | null;
+  targetId: string;
+  cdpSessionId: string;
+  docGen: DocumentGeneration;
+  url: string;
+  origin: string;
+  title: string;
+  closed: boolean;
+  openerTargetId: string | null;
+  pointer: PointerPoint;
+  mainCdpFrameId: string;
+  frames: Map<string, InternalFrameState>;
+  childSessions: Set<string>;
+  dialogRevision: number;
+  dialogWaiters: Set<() => void>;
+}
+
+interface StoredTargetRef {
+  pageId: OpaquePageId;
+  docGen: DocumentGeneration;
+  selector: string;
+  backendNodeId?: number;
+  cdpSessionId?: string;
+  cdpFrameId?: string;
+  frame?: FrameTarget;
+}
+
+interface CdpFrameTree {
+  frame: { id: string; parentId?: string; url: string; securityOrigin?: string };
+  childFrames?: CdpFrameTree[];
+}
+
+function safeOriginFromUrl(rawUrl: string): string {
+  if (!rawUrl || rawUrl === ":" || rawUrl === "about:blank") return "null";
+  try {
+    return new URL(rawUrl).origin;
+  } catch {
+    return "null";
+  }
+}
+
+function assertExplicitPageHandle(page: PageHandle): PageHandle {
+  if (!isPageHandle(page)) {
+    throw new Error("explicit_page_handle_required");
+  }
+  return page;
+}
+
+function assertSameOriginEvaluate(topOrigin: string, frameOrigin: string): void {
+  if (
+    topOrigin.length === 0 ||
+    topOrigin === "null" ||
+    frameOrigin.length === 0 ||
+    frameOrigin === "null" ||
+    topOrigin !== frameOrigin
+  ) {
+    throw new BrokerRefusal(
+      "cross_origin_evaluate",
+      `Same-origin evaluation refused: frame origin "${frameOrigin}" differs from top origin "${topOrigin}"`,
+    );
+  }
+}
+
+/**
+ * Raw-CDP browser driver implementing `ReplDriverBackend` with zero
+ * Patchright/Playwright dependencies.
+ */
+export class SquirewrightDriver implements ReplDriverBackend {
+  readonly client: RawCdpClient;
+  private readonly launcher: LaunchedSquirewrightChrome;
+  private readonly humanize: boolean;
+  private readonly rng: RandomSource | undefined;
+  private readonly actionTimeoutMs: number;
+  private readonly navigationTimeoutMs: number;
+  private dialogPolicy: DialogPolicy;
+  private readonly downloadDir: string;
+  private readonly ownsDownloadDir: boolean;
+
+  private readonly defaultContextId: OpaqueContextId = asOpaqueContextId(`ctx_${randomUUID()}`);
+  private readonly extraContexts = new Map<
+    OpaqueContextId,
+    { browserContextId: string; ephemeral: boolean }
+  >();
+  private readonly contextIdByBrowserContext = new Map<string, OpaqueContextId>();
+
+  private readonly pages = new Map<OpaquePageId, InternalPageState>();
+  private readonly pageByTargetId = new Map<string, InternalPageState>();
+  private readonly pageBySessionId = new Map<string, InternalPageState>();
+  private readonly oopifParentPage = new Map<string, InternalPageState>();
+  private readonly targetRefs = new Map<OpaqueTargetRef, StoredTargetRef>();
+  private readonly observedBindings = new Map<string, ObservedBackendNodeBinding>();
+
+  private activePageId: OpaquePageId | null = null;
+  private readonly dialogHistory: SquirewrightDialogRecord[] = [];
+  private readonly fileChooserHistory: SquirewrightFileChooserRecord[] = [];
+  private nextFileChooserFiles: string[] | null = null;
+  private readonly downloads = new Map<string, SquirewrightDownloadRecord>();
+  private readonly downloadWaiters = new Set<() => void>();
+
+  private readonly cardMask = new CardValueOutputMask();
+  private ceremonyGate: CeremonyGate | null = null;
+  private unbindCeremonyGateFn: (() => void) | null = null;
+
+  private readonly unsubscribers: Array<() => void> = [];
+  private closed = false;
+
+  private constructor(
+    launcher: LaunchedSquirewrightChrome,
+    options: SquirewrightDriverOptions = {},
+  ) {
+    this.launcher = launcher;
+    this.client = launcher.client;
+    this.humanize = options.humanize ?? true;
+    this.rng = options.seed !== undefined ? createSeededRng(options.seed) : undefined;
+    this.dialogPolicy = options.dialogPolicy ?? "dismiss";
+    this.actionTimeoutMs = options.actionTimeoutMs ?? 10_000;
+    this.navigationTimeoutMs = options.navigationTimeoutMs ?? 15_000;
+    if (options.downloadDir !== undefined) {
+      this.downloadDir = options.downloadDir;
+      this.ownsDownloadDir = false;
+    } else {
+      this.downloadDir = mkdtempSync(join(tmpdir(), "squirewright-downloads-"));
+      this.ownsDownloadDir = true;
+    }
+  }
+
+  /** Launch a local stock Chrome over `--remote-debugging-pipe` and attach Squirewright. */
+  static async launch(
+    options: SquirewrightLaunchOptions & SquirewrightDriverOptions = {},
+  ): Promise<SquirewrightDriver> {
+    const launched = await launchSquirewrightChrome(options);
+    const driver = new SquirewrightDriver(launched, options);
+    try {
+      await driver.initialize();
+      return driver;
+    } catch (err) {
+      await driver.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  /** Connect Squirewright to an existing remote Chrome CDP endpoint over WebSocket. */
+  static async connect(
+    options: SquirewrightRemoteConnectOptions & SquirewrightDriverOptions = {},
+  ): Promise<SquirewrightDriver> {
+    const connected = await connectSquirewrightRemote(options);
+    const driver = new SquirewrightDriver(connected, options);
+    try {
+      await driver.initialize();
+      return driver;
+    } catch (err) {
+      await driver.close().catch(() => undefined);
+      throw err;
+    }
+  }
+
+  get transportKind(): "pipe" | "websocket" {
+    return this.launcher.transportKind;
+  }
+
+  get locale(): string {
+    return this.launcher.locale;
+  }
+
+  get timezoneId(): string {
+    return this.launcher.timezoneId;
+  }
+
+  contextHandle(): ContextHandle {
+    return { contextId: this.defaultContextId };
+  }
+
+  setDialogPolicy(policy: DialogPolicy): void {
+    this.dialogPolicy = policy;
+  }
+
+  getDialogHistory(pageId?: OpaquePageId): SquirewrightDialogRecord[] {
+    if (pageId === undefined) return [...this.dialogHistory];
+    return this.dialogHistory.filter((d) => d.pageId === pageId);
+  }
+
+  getFileChooserEvents(pageId?: OpaquePageId): SquirewrightFileChooserRecord[] {
+    if (pageId === undefined) return [...this.fileChooserHistory];
+    return this.fileChooserHistory.filter((f) => f.pageId === pageId);
+  }
+
+  /** Queue files for the next intercepted file chooser (or null to cancel). */
+  setNextFileChooserFiles(files: string[] | null): void {
+    this.nextFileChooserFiles = files === null ? null : [...files];
+  }
+
+  getDownloads(): SquirewrightDownloadRecord[] {
+    return [...this.downloads.values()];
+  }
+
+  async waitForDownload(
+    predicate: (d: SquirewrightDownloadRecord) => boolean = (d) => d.state === "completed",
+    timeoutMs = 10_000,
+  ): Promise<SquirewrightDownloadRecord> {
+    for (const d of this.downloads.values()) {
+      if (predicate(d)) return d;
+    }
+    return await new Promise<SquirewrightDownloadRecord>((resolve, reject) => {
+      const timer = setTimeout(() => {
+        this.downloadWaiters.delete(check);
+        reject(new Error(`download_timeout: no matching download within ${timeoutMs}ms`));
+      }, timeoutMs);
+      const check = (): void => {
+        for (const d of this.downloads.values()) {
+          if (predicate(d)) {
+            clearTimeout(timer);
+            this.downloadWaiters.delete(check);
+            resolve(d);
+            return;
+          }
+        }
+      };
+      this.downloadWaiters.add(check);
+    });
+  }
+
+  registerCardValueOutputMask(card: CardMaskRegistration): void {
+    this.cardMask.register(card);
+  }
+
+  bindCeremonyGate(gate: CeremonyGate): () => void {
+    this.unbindCeremonyGateFn?.();
+    this.ceremonyGate = gate;
+    const unsubscribe = gate.onCardMaskRegistered((card) => {
+      this.registerCardValueOutputMask(card);
+    });
+    this.unbindCeremonyGateFn = () => {
+      unsubscribe();
+      this.ceremonyGate = null;
+      this.unbindCeremonyGateFn = null;
+    };
+    return this.unbindCeremonyGateFn;
+  }
+
+  private assertNotCeremonySilenced(surface: string): void {
+    if (this.ceremonyGate?.isCeremonyActive() === true) {
+      throw new BrokerRefusal(
+        "ceremony_active",
+        `${surface} is silenced during an active ceremony`,
+      );
+    }
+  }
+
+  private async initialize(): Promise<void> {
+    this.installCdpEventHandlers();
+
+    await this.client
+      .send("Browser.setDownloadBehavior", {
+        behavior: "allowAndName",
+        downloadPath: this.downloadDir,
+        eventsEnabled: true,
+      })
+      .catch(() => undefined);
+
+    await this.client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
+    await this.client.enableFlatAutoAttach();
+
+    const targetsRes = await this.client.send<{
+      targetInfos: Array<{
+        targetId: string;
+        type: string;
+        title?: string;
+        url?: string;
+        browserContextId?: string;
+        openerId?: string;
+      }>;
+    }>("Target.getTargets");
+
+    const existingPages = targetsRes.targetInfos.filter((t) => t.type === "page");
+    if (existingPages.length === 0) {
+      const created = await this.client.send<{ targetId: string }>("Target.createTarget", {
+        url: "about:blank",
+      });
+      await this.attachPageTarget(created.targetId, null, null, "about:blank", "");
+    } else {
+      const first = existingPages[0]!;
+      await this.attachPageTarget(
+        first.targetId,
+        first.browserContextId ?? null,
+        first.openerId ?? null,
+        first.url ?? "about:blank",
+        first.title ?? "",
+      );
+    }
+  }
+
+  private installCdpEventHandlers(): void {
+    this.unsubscribers.push(
+      this.client.onEvent("Target.attachedToTarget", (params, parentSessionId) => {
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        const info = params.targetInfo as
+          | {
+              targetId?: string;
+              type?: string;
+              url?: string;
+              title?: string;
+              browserContextId?: string;
+              openerId?: string;
+            }
+          | undefined;
+        if (sessionId === undefined || info?.targetId === undefined) return;
+
+        if (info.type === "page") {
+          if (this.pageByTargetId.has(info.targetId)) return;
+          void this.registerAttachedPageSession(
+            info.targetId,
+            sessionId,
+            info.browserContextId ?? null,
+            info.openerId ?? null,
+            info.url ?? "about:blank",
+            info.title ?? "",
+          ).catch(() => undefined);
+          return;
+        }
+
+        if (info.type === "iframe") {
+          const parentPage =
+            parentSessionId !== undefined
+              ? (this.pageBySessionId.get(parentSessionId) ??
+                this.oopifParentPage.get(parentSessionId))
+              : undefined;
+          if (parentPage !== undefined) {
+            void this.registerAttachedOopifSession(parentPage, sessionId, info.targetId).catch(
+              () => undefined,
+            );
+          }
+        }
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Target.detachedFromTarget", (params) => {
+        const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        if (sessionId === undefined) return;
+
+        const page = this.pageBySessionId.get(sessionId);
+        if (page !== undefined) {
+          this.markPageClosed(page);
+          return;
+        }
+
+        const ownerPage = this.oopifParentPage.get(sessionId);
+        if (ownerPage !== undefined) {
+          this.oopifParentPage.delete(sessionId);
+          ownerPage.childSessions.delete(sessionId);
+          for (const frame of ownerPage.frames.values()) {
+            if (frame.cdpSessionId === sessionId) {
+              frame.detached = true;
+              frame.frameDocGen = asDocumentGeneration(frame.frameDocGen + 1);
+            }
+          }
+        }
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Target.targetDestroyed", (params) => {
+        const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
+        if (targetId === undefined) return;
+        const page = this.pageByTargetId.get(targetId);
+        if (page !== undefined) {
+          this.markPageClosed(page);
+        }
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Target.targetInfoChanged", (params) => {
+        const info = params.targetInfo as
+          | { targetId?: string; url?: string; title?: string }
+          | undefined;
+        if (info?.targetId === undefined) return;
+        const page = this.pageByTargetId.get(info.targetId);
+        if (page !== undefined && !page.closed) {
+          if (typeof info.title === "string") page.title = info.title;
+          if (typeof info.url === "string" && info.url.length > 0 && page.url === "about:blank") {
+            page.url = info.url;
+            page.origin = safeOriginFromUrl(info.url);
+          }
+        }
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.frameAttached", (params, sessionId) => {
+        if (sessionId === undefined) return;
+        const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+        if (page === undefined || page.closed) return;
+        const cdpFrameId = typeof params.frameId === "string" ? params.frameId : undefined;
+        const parentFrameId =
+          typeof params.parentFrameId === "string" ? params.parentFrameId : null;
+        if (cdpFrameId === undefined) return;
+        this.upsertFrame(page, cdpFrameId, parentFrameId, sessionId, "", false);
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.frameNavigated", (params, sessionId) => {
+        if (sessionId === undefined) return;
+        const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+        if (page === undefined || page.closed) return;
+        const frameInfo = params.frame as
+          | { id?: string; parentId?: string; url?: string; urlFragment?: string }
+          | undefined;
+        if (frameInfo?.id === undefined) return;
+        const fullUrl = `${frameInfo.url ?? ""}${frameInfo.urlFragment ?? ""}`;
+        const existing = page.frames.get(frameInfo.id);
+        const parentId = frameInfo.parentId ?? existing?.parentCdpFrameId ?? null;
+        this.upsertFrame(page, frameInfo.id, parentId, sessionId, fullUrl, true);
+
+        if (frameInfo.id === page.mainCdpFrameId || (parentId === null && sessionId === page.cdpSessionId)) {
+          page.mainCdpFrameId = frameInfo.id;
+          page.url = fullUrl;
+          page.origin = safeOriginFromUrl(fullUrl);
+          this.bumpPageDocGen(page);
+        }
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.navigatedWithinDocument", (params, sessionId) => {
+        if (sessionId === undefined) return;
+        const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+        if (page === undefined || page.closed) return;
+        const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+        const url = typeof params.url === "string" ? params.url : undefined;
+        if (frameId === undefined || url === undefined) return;
+        const frame = page.frames.get(frameId);
+        if (frame !== undefined) {
+          frame.url = url;
+          frame.origin = safeOriginFromUrl(url);
+        }
+        if (frameId === page.mainCdpFrameId) {
+          page.url = url;
+          page.origin = safeOriginFromUrl(url);
+        }
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.frameDetached", (params, sessionId) => {
+        if (sessionId === undefined) return;
+        const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+        if (page === undefined) return;
+        const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+        const reason = typeof params.reason === "string" ? params.reason : "remove";
+        if (frameId === undefined) return;
+        const frame = page.frames.get(frameId);
+        if (frame === undefined) return;
+        if (reason === "swap") {
+          // Cross-process swap: bump docGen so any pre-swap pinned frame handle is rejected,
+          // while allowing the incoming OOPIF session to bind cleanly under the same frameId.
+          frame.frameDocGen = asDocumentGeneration(frame.frameDocGen + 1);
+          return;
+        }
+        frame.detached = true;
+        frame.frameDocGen = asDocumentGeneration(frame.frameDocGen + 1);
+        if (frame.parentCdpFrameId !== null) {
+          const parent = page.frames.get(frame.parentCdpFrameId);
+          if (parent !== undefined) {
+            parent.childOrder = parent.childOrder.filter((id) => id !== frameId);
+          }
+        }
+        page.frames.delete(frameId);
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.javascriptDialogOpening", (params, sessionId) => {
+        if (sessionId === undefined) return;
+        const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+        if (page === undefined) return;
+        const accept = this.dialogPolicy === "accept";
+        const record: SquirewrightDialogRecord = {
+          pageId: page.pageId,
+          type: typeof params.type === "string" ? params.type : "alert",
+          message: typeof params.message === "string" ? params.message : "",
+          url: typeof params.url === "string" ? params.url : page.url,
+          ...(typeof params.defaultPrompt === "string"
+            ? { defaultPrompt: params.defaultPrompt }
+            : {}),
+          accepted: accept,
+          timestamp: Date.now(),
+        };
+        this.dialogHistory.push(record);
+        page.dialogRevision += 1;
+        for (const wake of [...page.dialogWaiters]) wake();
+        void this.client
+          .send(
+            "Page.handleJavaScriptDialog",
+            {
+              accept,
+              ...(accept && record.defaultPrompt !== undefined
+                ? { promptText: record.defaultPrompt }
+                : {}),
+            },
+            { sessionId: page.cdpSessionId, timeoutMs: 3_000 },
+          )
+          .catch(() => undefined);
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.fileChooserOpened", (params, sessionId) => {
+        if (sessionId === undefined) return;
+        const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+        if (page === undefined) return;
+        const frameId = typeof params.frameId === "string" ? params.frameId : page.mainCdpFrameId;
+        const mode = typeof params.mode === "string" ? params.mode : "selectSingle";
+        const backendNodeId =
+          typeof params.backendNodeId === "number" ? params.backendNodeId : undefined;
+        const queuedFiles = this.nextFileChooserFiles;
+        this.nextFileChooserFiles = null;
+
+        this.fileChooserHistory.push({
+          pageId: page.pageId,
+          frameId,
+          mode,
+          ...(backendNodeId !== undefined ? { backendNodeId } : {}),
+          handledFiles: queuedFiles,
+          timestamp: Date.now(),
+        });
+
+        // If files were queued, supply them via DOM.setFileInputFiles; otherwise
+        // leave the chooser cleanly cancelled (zero OS modal, zero selected files).
+        if (queuedFiles !== null && backendNodeId !== undefined) {
+          void this.client
+            .send(
+              "DOM.setFileInputFiles",
+              { backendNodeId, files: queuedFiles },
+              { sessionId, timeoutMs: 3_000 },
+            )
+            .catch(() => undefined);
+        }
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Browser.downloadWillBegin", (params) => {
+        const guid = typeof params.guid === "string" ? params.guid : undefined;
+        if (guid === undefined) return;
+        const suggestedFilename =
+          typeof params.suggestedFilename === "string" ? params.suggestedFilename : "download";
+        const record: SquirewrightDownloadRecord = {
+          guid,
+          url: typeof params.url === "string" ? params.url : "",
+          suggestedFilename,
+          state: "inProgress",
+          receivedBytes: 0,
+          totalBytes: 0,
+          filePath: join(this.downloadDir, guid),
+          startedAt: Date.now(),
+        };
+        this.downloads.set(guid, record);
+        for (const notify of [...this.downloadWaiters]) notify();
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Browser.downloadProgress", (params) => {
+        const guid = typeof params.guid === "string" ? params.guid : undefined;
+        if (guid === undefined) return;
+        const record = this.downloads.get(guid);
+        if (record === undefined) return;
+        if (typeof params.receivedBytes === "number") record.receivedBytes = params.receivedBytes;
+        if (typeof params.totalBytes === "number") record.totalBytes = params.totalBytes;
+        if (
+          params.state === "inProgress" ||
+          params.state === "completed" ||
+          params.state === "canceled"
+        ) {
+          record.state = params.state;
+          if (params.state === "completed" || params.state === "canceled") {
+            record.completedAt = Date.now();
+          }
+        }
+        for (const notify of [...this.downloadWaiters]) notify();
+      }),
+    );
+  }
+
+  private bumpPageDocGen(page: InternalPageState): void {
+    page.docGen = asDocumentGeneration(page.docGen + 1);
+    for (const [ref, entry] of this.targetRefs) {
+      if (entry.pageId === page.pageId) {
+        this.targetRefs.delete(ref);
+      }
+    }
+  }
+
+  private markPageClosed(page: InternalPageState): void {
+    if (page.closed) return;
+    page.closed = true;
+    this.pages.delete(page.pageId);
+    this.pageByTargetId.delete(page.targetId);
+    this.pageBySessionId.delete(page.cdpSessionId);
+    for (const childSessionId of page.childSessions) {
+      this.oopifParentPage.delete(childSessionId);
+    }
+    page.childSessions.clear();
+    for (const [ref, entry] of this.targetRefs) {
+      if (entry.pageId === page.pageId) {
+        this.targetRefs.delete(ref);
+      }
+    }
+    if (this.activePageId === page.pageId) {
+      const next = [...this.pages.values()].find((p) => !p.closed);
+      this.activePageId = next?.pageId ?? null;
+    }
+  }
+
+  private upsertFrame(
+    page: InternalPageState,
+    cdpFrameId: string,
+    parentCdpFrameId: string | null,
+    cdpSessionId: string,
+    url: string,
+    bumpGen: boolean,
+  ): InternalFrameState {
+    const existing = page.frames.get(cdpFrameId);
+    const origin = safeOriginFromUrl(url);
+    if (existing !== undefined) {
+      const resolvedParent = parentCdpFrameId ?? existing.parentCdpFrameId;
+      existing.parentCdpFrameId = resolvedParent;
+      existing.cdpSessionId = cdpSessionId;
+      if (url.length > 0 || existing.url.length === 0) {
+        existing.url = url;
+        existing.origin = origin;
+      }
+      existing.detached = false;
+      if (bumpGen) {
+        existing.frameDocGen = asDocumentGeneration(existing.frameDocGen + 1);
+      }
+      if (resolvedParent !== null) {
+        const parent = page.frames.get(resolvedParent);
+        if (parent !== undefined && !parent.childOrder.includes(cdpFrameId)) {
+          parent.childOrder.push(cdpFrameId);
+        }
+      }
+      return existing;
+    }
+
+    const created: InternalFrameState = {
+      cdpFrameId,
+      frameId: `frame_${randomUUID()}`,
+      parentCdpFrameId,
+      cdpSessionId,
+      url,
+      origin,
+      frameDocGen: asDocumentGeneration(1),
+      childOrder: [],
+      detached: false,
+    };
+    page.frames.set(cdpFrameId, created);
+    if (parentCdpFrameId !== null) {
+      const parent = page.frames.get(parentCdpFrameId);
+      if (parent !== undefined && !parent.childOrder.includes(cdpFrameId)) {
+        parent.childOrder.push(cdpFrameId);
+      }
+    }
+    return created;
+  }
+
+  private syncFrameTree(
+    page: InternalPageState,
+    tree: CdpFrameTree,
+    cdpSessionId: string,
+    fallbackParentId: string | null,
+  ): void {
+    const parentId = tree.frame.parentId ?? fallbackParentId;
+    this.upsertFrame(page, tree.frame.id, parentId, cdpSessionId, tree.frame.url, false);
+    for (const child of tree.childFrames ?? []) {
+      this.syncFrameTree(page, child, cdpSessionId, tree.frame.id);
+    }
+  }
+
+  private async attachPageTarget(
+    targetId: string,
+    browserContextId: string | null,
+    openerTargetId: string | null,
+    initialUrl: string,
+    initialTitle: string,
+    contextIdOverride?: OpaqueContextId,
+  ): Promise<InternalPageState> {
+    const existing = this.pageByTargetId.get(targetId);
+    if (existing !== undefined && !existing.closed) return existing;
+
+    const attachRes = await this.client.send<{ sessionId: string }>("Target.attachToTarget", {
+      targetId,
+      flatten: true,
+    });
+    return await this.registerAttachedPageSession(
+      targetId,
+      attachRes.sessionId,
+      browserContextId,
+      openerTargetId,
+      initialUrl,
+      initialTitle,
+      contextIdOverride,
+    );
+  }
+
+  private async registerAttachedPageSession(
+    targetId: string,
+    sessionId: string,
+    browserContextId: string | null,
+    openerTargetId: string | null,
+    initialUrl: string,
+    initialTitle: string,
+    contextIdOverride?: OpaqueContextId,
+  ): Promise<InternalPageState> {
+    const existing = this.pageByTargetId.get(targetId);
+    if (existing !== undefined && !existing.closed) return existing;
+
+    const contextId =
+      contextIdOverride ??
+      (browserContextId !== null ? this.contextIdByBrowserContext.get(browserContextId) : undefined) ??
+      (openerTargetId !== null ? this.pageByTargetId.get(openerTargetId)?.contextId : undefined) ??
+      this.defaultContextId;
+
+    const pageId = asOpaquePageId(`page_${randomUUID()}`);
+    const page: InternalPageState = {
+      pageId,
+      contextId,
+      browserContextId,
+      targetId,
+      cdpSessionId: sessionId,
+      docGen: asDocumentGeneration(1),
+      url: initialUrl,
+      origin: safeOriginFromUrl(initialUrl),
+      title: initialTitle,
+      closed: false,
+      openerTargetId,
+      pointer: { x: 24, y: 24 },
+      mainCdpFrameId: "",
+      frames: new Map(),
+      childSessions: new Set(),
+      dialogRevision: 0,
+      dialogWaiters: new Set(),
+    };
+
+    this.pages.set(pageId, page);
+    this.pageByTargetId.set(targetId, page);
+    this.pageBySessionId.set(sessionId, page);
+    if (this.activePageId === null) {
+      this.activePageId = pageId;
+    }
+
+    // Enable safe domains ONLY (NEVER Runtime.enable / Console.enable).
+    await Promise.all([
+      this.client.send("Page.enable", undefined, { sessionId }),
+      this.client.send("DOM.enable", undefined, { sessionId }),
+      this.client.send("Accessibility.enable", undefined, { sessionId }).catch(() => undefined),
+      this.client
+        .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
+        .catch(() => undefined),
+      this.client.enableFlatAutoAttach(sessionId),
+    ]);
+
+    const treeRes = await this.client.send<{ frameTree: CdpFrameTree }>(
+      "Page.getFrameTree",
+      undefined,
+      { sessionId },
+    );
+    page.mainCdpFrameId = treeRes.frameTree.frame.id;
+    page.url = treeRes.frameTree.frame.url || initialUrl;
+    page.origin = safeOriginFromUrl(page.url);
+    this.syncFrameTree(page, treeRes.frameTree, sessionId, null);
+
+    return page;
+  }
+
+  private async registerAttachedOopifSession(
+    ownerPage: InternalPageState,
+    sessionId: string,
+    targetId: string,
+  ): Promise<void> {
+    if (ownerPage.closed) return;
+    ownerPage.childSessions.add(sessionId);
+    this.oopifParentPage.set(sessionId, ownerPage);
+
+    await Promise.all([
+      this.client.send("Page.enable", undefined, { sessionId }).catch(() => undefined),
+      this.client.send("DOM.enable", undefined, { sessionId }).catch(() => undefined),
+      this.client.send("Accessibility.enable", undefined, { sessionId }).catch(() => undefined),
+      this.client
+        .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
+        .catch(() => undefined),
+      this.client.enableFlatAutoAttach(sessionId).catch(() => undefined),
+    ]);
+
+    const treeRes = await this.client
+      .send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, { sessionId })
+      .catch(() => null);
+    if (treeRes === null) return;
+
+    const rootFrameId = treeRes.frameTree.frame.id || targetId;
+    const existing = ownerPage.frames.get(rootFrameId);
+    const parentId =
+      treeRes.frameTree.frame.parentId ?? existing?.parentCdpFrameId ?? ownerPage.mainCdpFrameId;
+    this.syncFrameTree(ownerPage, treeRes.frameTree, sessionId, parentId);
+  }
+
+  private computeFramePath(page: InternalPageState, frame: InternalFrameState): string {
+    if (frame.cdpFrameId === page.mainCdpFrameId) return "main";
+    const segments: string[] = [];
+    let cursor: InternalFrameState | undefined = frame;
+    const visited = new Set<string>();
+    while (cursor !== undefined && cursor.cdpFrameId !== page.mainCdpFrameId) {
+      if (visited.has(cursor.cdpFrameId)) break;
+      visited.add(cursor.cdpFrameId);
+      const parentId = cursor.parentCdpFrameId ?? page.mainCdpFrameId;
+      const parent = page.frames.get(parentId);
+      if (parent === undefined) break;
+      const liveChildren = parent.childOrder.filter((id) => {
+        const f = page.frames.get(id);
+        return f !== undefined && !f.detached;
+      });
+      const idx = liveChildren.indexOf(cursor.cdpFrameId);
+      if (idx < 0) {
+        parent.childOrder.push(cursor.cdpFrameId);
+        segments.unshift(String(liveChildren.length));
+      } else {
+        segments.unshift(String(idx));
+      }
+      cursor = parent;
+    }
+    return segments.join("/") || "0";
+  }
+
+  private toOpaquePageInfo(page: InternalPageState): OpaquePageInfo {
+    return {
+      handle: {
+        contextId: page.contextId,
+        pageId: page.pageId,
+        docGen: page.docGen,
+      },
+      url: page.url,
+      origin: page.origin,
+      ...(page.title.length > 0 ? { title: page.title } : {}),
+    };
+  }
+
+  private toLiveFrameRecord(page: InternalPageState, frame: InternalFrameState): LiveFrameRecord {
+    return {
+      cdpFrameId: frame.cdpFrameId,
+      frameId: frame.frameId,
+      parentCdpFrameId: frame.parentCdpFrameId,
+      cdpSessionId: frame.cdpSessionId,
+      url: frame.url,
+      origin: frame.origin,
+      framePath: this.computeFramePath(page, frame),
+      frameDocGen: frame.frameDocGen,
+      isMainFrame: frame.cdpFrameId === page.mainCdpFrameId,
+    };
+  }
+
+  private resolvePageHandle(handle: PageHandle): InternalPageState {
+    assertExplicitPageHandle(handle);
+    const page = this.pages.get(handle.pageId);
+    if (page === undefined || page.closed) {
+      throw new Error("stale_page_handle: unknown or closed pageId");
+    }
+    if (page.contextId !== handle.contextId) {
+      throw new Error("stale_page_handle: contextId mismatch");
+    }
+    if (handle.docGen !== undefined && handle.docGen !== page.docGen) {
+      throw new Error(
+        `stale_doc_gen: expected ${String(handle.docGen)}, live ${String(page.docGen)}`,
+      );
+    }
+    return page;
+  }
+
+  private resolvePinnedFrame(page: InternalPageState, target: FrameTarget): LiveFrameRecord {
+    const pinned = target.frameDocGen !== undefined || target.frameId !== undefined;
+    const allLive = [...page.frames.values()]
+      .filter((f) => !f.detached)
+      .map((f) => this.toLiveFrameRecord(page, f));
+
+    let match: LiveFrameRecord | undefined;
+    if (target.frameId !== undefined) {
+      match = allLive.find((f) => f.frameId === target.frameId);
+    } else if (target.framePath === "main") {
+      match = allLive.find((f) => f.isMainFrame);
+    } else {
+      match = allLive.find((f) => f.framePath === target.framePath);
+    }
+
+    if (match === undefined) {
+      if (pinned) {
+        throw new BrokerRefusal("frame_replaced_mid_fill", "Pinned frame detached or replaced");
+      }
+      throw new Error(`frame_not_found: ${target.framePath}`);
+    }
+
+    if (pinned) {
+      if (target.frameId !== undefined && match.frameId !== target.frameId) {
+        throw new BrokerRefusal("frame_replaced_mid_fill", "Pinned frameId mismatch");
+      }
+      if (target.frameDocGen !== undefined && match.frameDocGen !== target.frameDocGen) {
+        throw new BrokerRefusal("frame_replaced_mid_fill", "Pinned frameDocGen changed mid-fill");
+      }
+      if (target.frameOrigin !== undefined && match.origin !== target.frameOrigin) {
+        throw new BrokerRefusal("frame_replaced_mid_fill", "Pinned frameOrigin changed mid-fill");
+      }
+    } else if (target.frameOrigin && match.origin !== target.frameOrigin) {
+      throw new BrokerRefusal("frame_replaced_mid_fill", "Target frame origin mismatch");
+    }
+
+    return match;
+  }
+
+  private buildActionContext(
+    page: InternalPageState,
+    handle: PageHandle,
+    timeoutMs = this.actionTimeoutMs,
+  ): ActionContext {
+    const signal = currentOperatorRequestSignal();
+    return {
+      client: this.client,
+      mainSessionId: page.cdpSessionId,
+      mainCdpFrameId: page.mainCdpFrameId,
+      humanize: this.humanize,
+      ...(this.rng !== undefined ? { rng: this.rng } : {}),
+      timeoutMs,
+      ...(signal !== undefined ? { signal } : {}),
+      getPointer: () => page.pointer,
+      setPointer: (next) => {
+        page.pointer = next;
+      },
+      revalidate: (pinnedFrame) => {
+        this.resolvePageHandle(handle);
+        if (pinnedFrame !== undefined) {
+          this.resolvePinnedFrame(page, pinnedFrame);
+        }
+      },
+      resolveFrame: (target) => this.resolvePinnedFrame(page, target),
+      getMainFrame: () => {
+        const main = page.frames.get(page.mainCdpFrameId);
+        if (main === undefined || main.detached) {
+          throw new Error("stale_page_handle: main frame unavailable");
+        }
+        return this.toLiveFrameRecord(page, main);
+      },
+      getFrameByCdpId: (cdpFrameId) => {
+        const f = page.frames.get(cdpFrameId);
+        return f !== undefined && !f.detached ? this.toLiveFrameRecord(page, f) : undefined;
+      },
+      resolveRef: (ref) => {
+        const record = this.targetRefs.get(ref);
+        if (record === undefined) throw new Error("stale_ref");
+        if (record.pageId !== page.pageId || record.docGen !== page.docGen) {
+          throw new Error("stale_ref");
+        }
+        return record;
+      },
+      withDialogInterrupt: async <T>(action: () => Promise<T>): Promise<T> => {
+        const revBefore = page.dialogRevision;
+        let dialogTriggered = false;
+        let wakeResolve: (() => void) | null = null;
+        const onDialog = (): void => {
+          if (page.dialogRevision !== revBefore) {
+            dialogTriggered = true;
+            wakeResolve?.();
+          }
+        };
+        page.dialogWaiters.add(onDialog);
+        try {
+          const actionPromise = action();
+          const dialogPromise = new Promise<void>((resolve) => {
+            wakeResolve = resolve;
+            if (page.dialogRevision !== revBefore) {
+              dialogTriggered = true;
+              resolve();
+            }
+          });
+          const result = await Promise.race([
+            actionPromise.then((value) => ({ kind: "action" as const, value })),
+            dialogPromise.then(() => ({ kind: "dialog" as const })),
+          ]);
+          if (result.kind === "dialog" || dialogTriggered) {
+            // Suppress unhandled rejection if the underlying CDP call cancels after dialog dismiss.
+            void actionPromise.catch(() => undefined);
+            return undefined as T;
+          }
+          return result.value;
+        } finally {
+          page.dialogWaiters.delete(onDialog);
+        }
+      },
+    };
+  }
+
+  /** Mint an opaque target ref bound to a page's current `docGen` (and optional `backendNodeId`). */
+  registerTargetRef(
+    pageHandle: PageHandle,
+    target: { selector: string; frame?: FrameTarget; observationIdentity?: string },
+  ): OpaqueTargetRef {
+    const page = this.resolvePageHandle(pageHandle);
+    const ref = asOpaqueTargetRef(`ref_${randomUUID()}`);
+    const binding =
+      target.observationIdentity !== undefined
+        ? this.observedBindings.get(target.observationIdentity)
+        : undefined;
+    this.targetRefs.set(ref, {
+      pageId: page.pageId,
+      docGen: page.docGen,
+      selector: target.selector,
+      ...(binding !== undefined
+        ? {
+            backendNodeId: binding.backendNodeId,
+            cdpSessionId: binding.cdpSessionId,
+            cdpFrameId: binding.cdpFrameId,
+          }
+        : {}),
+      ...(target.frame !== undefined ? { frame: { ...target.frame } } : {}),
+    });
+    return ref;
+  }
+
+  // ---- ReplDriverBackend surface ----
+
+  async listPages(): Promise<OpaquePageInfo[]> {
+    return [...this.pages.values()]
+      .filter((p) => !p.closed)
+      .map((p) => this.toOpaquePageInfo(p));
+  }
+
+  async currentPage(): Promise<OpaquePageInfo> {
+    if (this.activePageId !== null) {
+      const active = this.pages.get(this.activePageId);
+      if (active !== undefined && !active.closed) {
+        return this.toOpaquePageInfo(active);
+      }
+    }
+    const first = [...this.pages.values()].find((p) => !p.closed);
+    if (first === undefined) {
+      throw new Error("Browser not started");
+    }
+    this.activePageId = first.pageId;
+    return this.toOpaquePageInfo(first);
+  }
+
+  async newPage(opts?: { url?: string }): Promise<OpaquePageInfo> {
+    const created = await this.client.send<{ targetId: string }>("Target.createTarget", {
+      url: "about:blank",
+    });
+    const page = await this.attachPageTarget(created.targetId, null, null, "about:blank", "");
+    this.activePageId = page.pageId;
+    if (opts?.url !== undefined) {
+      await this.navigate(opts.url, this.toOpaquePageInfo(page).handle);
+    }
+    return this.toOpaquePageInfo(page);
+  }
+
+  async closePage(handle: PageHandle): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    const contextId = page.contextId;
+    this.markPageClosed(page);
+    await this.client
+      .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 3_000 })
+      .catch(() => undefined);
+
+    const extra = this.extraContexts.get(contextId);
+    if (extra !== undefined && extra.ephemeral) {
+      const remaining = [...this.pages.values()].some(
+        (p) => !p.closed && p.contextId === contextId,
+      );
+      if (!remaining) {
+        await this.closeContext(contextId);
+      }
+    }
+  }
+
+  async newContext(opts?: { ephemeral?: boolean; url?: string }): Promise<OpaquePageInfo> {
+    const createdCtx = await this.client.send<{ browserContextId: string }>(
+      "Target.createBrowserContext",
+      { disposeOnDetach: true },
+    );
+    const contextId = asOpaqueContextId(`ctx_${randomUUID()}`);
+    this.extraContexts.set(contextId, {
+      browserContextId: createdCtx.browserContextId,
+      ephemeral: opts?.ephemeral !== false,
+    });
+    this.contextIdByBrowserContext.set(createdCtx.browserContextId, contextId);
+
+    try {
+      const target = await this.client.send<{ targetId: string }>("Target.createTarget", {
+        url: "about:blank",
+        browserContextId: createdCtx.browserContextId,
+      });
+      const page = await this.attachPageTarget(
+        target.targetId,
+        createdCtx.browserContextId,
+        null,
+        "about:blank",
+        "",
+        contextId,
+      );
+      if (opts?.url !== undefined) {
+        await this.navigate(opts.url, this.toOpaquePageInfo(page).handle);
+      }
+      return this.toOpaquePageInfo(page);
+    } catch (err) {
+      await this.closeContext(contextId).catch(() => undefined);
+      throw err;
+    }
+  }
+
+  async closeContext(contextId: OpaqueContextId): Promise<boolean> {
+    const extra = this.extraContexts.get(contextId);
+    if (extra === undefined) return false;
+    this.extraContexts.delete(contextId);
+    this.contextIdByBrowserContext.delete(extra.browserContextId);
+
+    for (const page of [...this.pages.values()]) {
+      if (page.contextId === contextId) {
+        this.markPageClosed(page);
+        await this.client
+          .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 2_000 })
+          .catch(() => undefined);
+      }
+    }
+    await this.client
+      .send(
+        "Target.disposeBrowserContext",
+        { browserContextId: extra.browserContextId },
+        { timeoutMs: 3_000 },
+      )
+      .catch(() => undefined);
+    return true;
+  }
+
+  async listFrames(handle: PageHandle): Promise<OpaqueFrameInfo[]> {
+    const page = this.resolvePageHandle(handle);
+    // Refresh main session frame tree so same-process dynamic iframes are up to date.
+    const treeRes = await this.client
+      .send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, {
+        sessionId: page.cdpSessionId,
+        timeoutMs: this.actionTimeoutMs,
+      })
+      .catch(() => null);
+    if (treeRes !== null) {
+      this.syncFrameTree(page, treeRes.frameTree, page.cdpSessionId, null);
+    }
+
+    const topOrigin = page.origin;
+    const out: OpaqueFrameInfo[] = [];
+    for (const frame of page.frames.values()) {
+      if (frame.detached) continue;
+      const live = this.toLiveFrameRecord(page, frame);
+      out.push({
+        frameId: live.frameId,
+        framePath: live.framePath,
+        frameOrigin: live.origin,
+        frameUrl: live.url,
+        frameDocGen: asDocumentGeneration(live.frameDocGen),
+        isMainFrame: live.isMainFrame,
+        isCrossOrigin: live.origin !== topOrigin,
+      });
+    }
+    return out;
+  }
+
+  async resolveFrameInfo(
+    handle: PageHandle,
+    frameRef: { frameId?: string; framePath?: string },
+  ): Promise<OpaqueFrameInfo | null> {
+    const frames = await this.listFrames(handle);
+    return (
+      frames.find(
+        (f) =>
+          (frameRef.frameId !== undefined && f.frameId === frameRef.frameId) ||
+          (frameRef.framePath !== undefined && f.framePath === frameRef.framePath),
+      ) ?? null
+    );
+  }
+
+  async resolveTargetRefInfo(
+    handle: PageHandle,
+    ref: OpaqueTargetRef,
+  ): Promise<{ selector: string; frame?: FrameTarget } | null> {
+    const page = this.resolvePageHandle(handle);
+    const record = this.targetRefs.get(ref);
+    if (record === undefined || record.pageId !== page.pageId || record.docGen !== page.docGen) {
+      return null;
+    }
+    return {
+      selector: record.selector,
+      ...(record.frame !== undefined ? { frame: { ...record.frame } } : {}),
+    };
+  }
+
+  async navigate(url: string, handle: PageHandle): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    const signal = currentOperatorRequestSignal();
+    const docGenBefore = page.docGen;
+    const sendOpts = {
+      sessionId: page.cdpSessionId,
+      timeoutMs: this.navigationTimeoutMs,
+      ...(signal !== undefined ? { signal } : {}),
+    };
+
+    const loadPromise = this.client
+      .waitForEvent("Page.loadEventFired", () => true, {
+        sessionId: page.cdpSessionId,
+        timeoutMs: this.navigationTimeoutMs,
+        ...(signal !== undefined ? { signal } : {}),
+      })
+      .catch(() => null);
+
+    const navRes = await this.client.send<{ frameId?: string; errorText?: string }>(
+      "Page.navigate",
+      { url },
+      sendOpts,
+    );
+    if (navRes.errorText !== undefined && navRes.errorText.length > 0) {
+      throw new Error(`navigation_failed: ${navRes.errorText}`);
+    }
+
+    await loadPromise;
+
+    const treeRes = await this.client
+      .send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, {
+        sessionId: page.cdpSessionId,
+        timeoutMs: this.actionTimeoutMs,
+      })
+      .catch(() => null);
+    if (treeRes !== null) {
+      page.mainCdpFrameId = treeRes.frameTree.frame.id;
+      page.url = treeRes.frameTree.frame.url || url;
+      page.origin = safeOriginFromUrl(page.url);
+      this.syncFrameTree(page, treeRes.frameTree, page.cdpSessionId, null);
+    } else {
+      page.url = url;
+      page.origin = safeOriginFromUrl(url);
+    }
+
+    // Ensure docGen monotonically advances on explicit navigate() even if URL
+    // was already committed via fragment/same-url reload.
+    if (page.docGen === docGenBefore) {
+      this.bumpPageDocGen(page);
+    }
+  }
+
+  async click(
+    target: OpaqueDriverTarget & { method: ClickMethod },
+    handle: PageHandle,
+  ): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    const ctx = this.buildActionContext(page, handle);
+    await performClick(ctx, target);
+  }
+
+  async type(
+    target: OpaqueDriverTarget,
+    text: string,
+    sealed: boolean | undefined,
+    handle: PageHandle,
+  ): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    const ctx = this.buildActionContext(page, handle);
+    await performType(ctx, target, text, sealed === true);
+  }
+
+  async select(
+    target: OpaqueDriverTarget,
+    optionMatcher: string | undefined,
+    handle: PageHandle,
+  ): Promise<string> {
+    const page = this.resolvePageHandle(handle);
+    const ctx = this.buildActionContext(page, handle);
+    return await performSelect(ctx, target, optionMatcher);
+  }
+
+  async press(key: string, handle: PageHandle): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    const ctx = this.buildActionContext(page, handle);
+    await performPress(ctx, key);
+  }
+
+  async scroll(
+    direction: "up" | "down" | "top" | "bottom",
+    handle: PageHandle,
+    element?: OpaqueDriverTarget,
+  ): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    const ctx = this.buildActionContext(page, handle);
+    await performScroll(ctx, direction, element);
+  }
+
+  async screenshot(handle: PageHandle): Promise<DriverScreenshot> {
+    this.assertNotCeremonySilenced("screenshot");
+    const page = this.resolvePageHandle(handle);
+    const epochBefore = this.ceremonyGate?.ceremonyEpoch;
+    const signal = currentOperatorRequestSignal();
+
+    const rectsBefore = await this.collectCardMaskRects(page);
+    const shot = await this.client.send<{ data: string }>(
+      "Page.captureScreenshot",
+      { format: "png", fromSurface: true },
+      {
+        sessionId: page.cdpSessionId,
+        timeoutMs: Math.min(8_000, this.actionTimeoutMs),
+        ...(signal !== undefined ? { signal } : {}),
+      },
+    );
+    let base64 = shot.data;
+    const rectsAfter = await this.collectCardMaskRects(page);
+    const rects = [...rectsBefore, ...rectsAfter];
+    if (rects.length > 0) {
+      base64 = await compositePngCardMasks(base64, rects);
+    }
+
+    this.assertNotCeremonySilenced("screenshot");
+    if (epochBefore !== undefined) {
+      this.ceremonyGate?.assertCeremonyEpochUnchanged(epochBefore, "Screenshot");
+    }
+    return base64;
+  }
+
+  private async collectCardMaskRects(page: InternalPageState): Promise<PixelMaskRect[]> {
+    if (!this.cardMask.active) return [];
+    const needles = this.cardMask.screenshotNeedles();
+    const rects: PixelMaskRect[] = [];
+    const ctx = this.buildActionContext(page, this.toOpaquePageInfo(page).handle, 3_000);
+
+    for (const frame of page.frames.values()) {
+      if (frame.detached) continue;
+      const live = this.toLiveFrameRecord(page, frame);
+      let offsetX = 0;
+      let offsetY = 0;
+      if (!live.isMainFrame) {
+        const off = await computeFrameViewportOffset(ctx, live).catch(() => ({
+          offsetX: 0,
+          offsetY: 0,
+          topOwnerBackendNodeId: null,
+        }));
+        offsetX = off.offsetX;
+        offsetY = off.offsetY;
+      }
+
+      const frameRects = await this.client
+        .evaluateInIsolatedWorld<PixelMaskRect[]>({
+          sessionId: live.cdpSessionId,
+          frameId: live.cdpFrameId,
+          worldName: "squirewright-card-mask",
+          timeoutMs: 2_000,
+          expression: `(() => {
+            const pans = ${JSON.stringify(needles.pans)};
+            const cvvs = ${JSON.stringify(needles.cvvs)};
+            const out = [];
+            const dpr = window.devicePixelRatio || 1;
+            for (const el of document.querySelectorAll("input, textarea, [data-ts-sealed-payment], [data-ts-card-mask]")) {
+              const sealed = el.hasAttribute("data-ts-sealed-payment") || el.hasAttribute("data-ts-card-mask");
+              const ac = (el.getAttribute("autocomplete") || "").toLowerCase();
+              const isCardAc = ac.includes("cc-number") || ac.includes("cc-csc");
+              const val = typeof el.value === "string" ? el.value : (el.textContent || "");
+              const digits = val.replace(/\\D+/g, "");
+              const hitsPan = pans.some((p) => p.length >= 8 && digits.includes(p.slice(0, 8)));
+              const hitsCvv = cvvs.some((c) => c.length >= 3 && digits === c);
+              if (sealed || isCardAc || hitsPan || hitsCvv) {
+                const r = el.getBoundingClientRect();
+                if (r.width > 0 && r.height > 0) {
+                  out.push({ x: r.x * dpr, y: r.y * dpr, width: r.width * dpr, height: r.height * dpr });
+                }
+              }
+            }
+            return out;
+          })()`,
+        })
+        .catch(() => []);
+
+      for (const r of frameRects) {
+        rects.push({
+          x: r.x + offsetX,
+          y: r.y + offsetY,
+          width: r.width,
+          height: r.height,
+        });
+      }
+    }
+    return rects;
+  }
+
+  async observe(
+    handle: PageHandle,
+    settleOrOptions?: boolean | ObserveOptions,
+    modeArg?: ObserveMode,
+  ): Promise<PageCapture> {
+    const page = this.resolvePageHandle(handle);
+    const mode: ObserveMode =
+      typeof settleOrOptions === "object" && settleOrOptions !== null
+        ? (settleOrOptions.mode ?? modeArg ?? "full")
+        : (modeArg ?? "full");
+    const settlePage =
+      typeof settleOrOptions === "object" && settleOrOptions !== null
+        ? settleOrOptions.settlePage === true
+        : settleOrOptions === true;
+
+    if (settlePage) {
+      await new Promise<void>((resolve) => setTimeout(resolve, 60));
+    }
+
+    await this.listFrames(handle);
+
+    const frameDescriptors: ObserveFrameDescriptor[] = [];
+    for (const frame of page.frames.values()) {
+      if (frame.detached) continue;
+      const live = this.toLiveFrameRecord(page, frame);
+      frameDescriptors.push({
+        cdpFrameId: live.cdpFrameId,
+        frameId: live.frameId,
+        framePath: live.framePath,
+        frameOrigin: live.origin,
+        frameUrl: live.url,
+        cdpSessionId: live.cdpSessionId,
+        isMainFrame: live.isMainFrame,
+      });
+    }
+
+    const signal = currentOperatorRequestSignal();
+    const capture = await observeSquirewrightPage({
+      client: this.client,
+      mainSessionId: page.cdpSessionId,
+      frames: frameDescriptors,
+      mode,
+      timeoutMs: this.actionTimeoutMs,
+      ...(signal !== undefined ? { signal } : {}),
+      onBindings: (newBindings) => {
+        for (const b of newBindings) {
+          this.observedBindings.set(b.observationIdentity, b);
+        }
+      },
+    });
+
+    return this.cardMask.active ? this.cardMask.maskCapture(capture) : capture;
+  }
+
+  async evaluate(handle: PageHandle, expression: string): Promise<unknown> {
+    this.assertNotCeremonySilenced("page.evaluate");
+    const page = this.resolvePageHandle(handle);
+    const signal = currentOperatorRequestSignal();
+    const res = await this.client.send<{
+      result?: { value?: unknown };
+      exceptionDetails?: { text?: string; exception?: { description?: string } };
+    }>(
+      "Runtime.evaluate",
+      {
+        expression: `(0, eval)(${JSON.stringify(expression)})`,
+        returnByValue: true,
+        awaitPromise: true,
+      },
+      {
+        sessionId: page.cdpSessionId,
+        timeoutMs: this.actionTimeoutMs,
+        ...(signal !== undefined ? { signal } : {}),
+      },
+    );
+    if (res.exceptionDetails !== undefined) {
+      throw new Error(
+        res.exceptionDetails.exception?.description ??
+          res.exceptionDetails.text ??
+          "page_evaluate_failed",
+      );
+    }
+    return res.result?.value;
+  }
+
+  async evaluateInFrame(
+    handle: PageHandle,
+    frameInfo: OpaqueFrameInfo,
+    expression: string,
+  ): Promise<unknown> {
+    this.assertNotCeremonySilenced("page.frame.evaluate");
+    const page = this.resolvePageHandle(handle);
+    assertSameOriginEvaluate(page.origin, frameInfo.frameOrigin);
+
+    const live = this.resolvePinnedFrame(page, {
+      frameId: frameInfo.frameId,
+      framePath: frameInfo.framePath,
+      frameOrigin: frameInfo.frameOrigin,
+      frameUrl: frameInfo.frameUrl,
+      frameDocGen: frameInfo.frameDocGen,
+    });
+    assertSameOriginEvaluate(page.origin, live.origin);
+
+    const signal = currentOperatorRequestSignal();
+    const sendOpts = {
+      sessionId: live.cdpSessionId,
+      timeoutMs: this.actionTimeoutMs,
+      ...(signal !== undefined ? { signal } : {}),
+    };
+
+    if (live.isMainFrame || live.cdpSessionId !== page.cdpSessionId) {
+      const res = await this.client.send<{
+        result?: { value?: unknown };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>(
+        "Runtime.evaluate",
+        {
+          expression: `(0, eval)(${JSON.stringify(expression)})`,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        sendOpts,
+      );
+      if (res.exceptionDetails !== undefined) {
+        throw new Error(
+          res.exceptionDetails.exception?.description ??
+            res.exceptionDetails.text ??
+            "frame_evaluate_failed",
+        );
+      }
+      return res.result?.value;
+    }
+
+    // Same-process child frame: resolve contentDocument in its own main world
+    // via `DOM.getFrameOwner` + `DOM.describeNode` + `DOM.resolveNode`, then
+    // evaluate on `defaultView` with zero `Runtime.enable`.
+    const owner = await this.client.send<{ backendNodeId?: number }>(
+      "DOM.getFrameOwner",
+      { frameId: live.cdpFrameId },
+      sendOpts,
+    );
+    if (owner.backendNodeId === undefined) {
+      throw new BrokerRefusal("frame_replaced_mid_fill", "Frame owner unavailable");
+    }
+    const desc = await this.client.send<{
+      node: { contentDocument?: { backendNodeId: number } };
+    }>("DOM.describeNode", { backendNodeId: owner.backendNodeId, depth: 1 }, sendOpts);
+    const docBackendId = desc.node.contentDocument?.backendNodeId;
+    if (docBackendId === undefined) {
+      throw new BrokerRefusal("frame_replaced_mid_fill", "Frame document unavailable");
+    }
+    const resolvedDoc = await this.client.send<{ object?: { objectId?: string } }>(
+      "DOM.resolveNode",
+      { backendNodeId: docBackendId },
+      sendOpts,
+    );
+    const objectId = resolvedDoc.object?.objectId;
+    if (objectId === undefined) {
+      throw new BrokerRefusal("frame_replaced_mid_fill", "Frame document object unavailable");
+    }
+    try {
+      const res = await this.client.send<{
+        result?: { value?: unknown };
+        exceptionDetails?: { text?: string; exception?: { description?: string } };
+      }>(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          functionDeclaration: `function(expr) { return this.defaultView.eval(expr); }`,
+          arguments: [{ value: expression }],
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        sendOpts,
+      );
+      if (res.exceptionDetails !== undefined) {
+        throw new Error(
+          res.exceptionDetails.exception?.description ??
+            res.exceptionDetails.text ??
+            "frame_evaluate_failed",
+        );
+      }
+      return res.result?.value;
+    } finally {
+      await this.client
+        .send("Runtime.releaseObject", { objectId }, {
+          sessionId: live.cdpSessionId,
+          timeoutMs: 2_000,
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  /** Helper for internal Tier-1 CAPTCHA probing in an isolated world (zero `Runtime.enable`). */
+  async probeFrameIsolatedWorld<T = unknown>(
+    handle: PageHandle,
+    frameId: string,
+    expression: string,
+  ): Promise<T> {
+    const page = this.resolvePageHandle(handle);
+    const target = [...page.frames.values()].find((f) => !f.detached && f.frameId === frameId);
+    if (target === undefined) {
+      throw new Error("frame_not_found");
+    }
+    return await this.client.evaluateInIsolatedWorld<T>({
+      sessionId: target.cdpSessionId,
+      frameId: target.cdpFrameId,
+      worldName: "squirewright-probe",
+      expression,
+      timeoutMs: 3_000,
+    });
+  }
+
+  /** Helper for Tier-1 CAPTCHA: click the center of an iframe element on the parent page. */
+  async clickFrameCenter(handle: PageHandle, frameId: string): Promise<void> {
+    const page = this.resolvePageHandle(handle);
+    const target = [...page.frames.values()].find((f) => !f.detached && f.frameId === frameId);
+    if (target === undefined) throw new Error("frame_not_found");
+    const live = this.toLiveFrameRecord(page, target);
+    const parent =
+      live.parentCdpFrameId !== null ? page.frames.get(live.parentCdpFrameId) : undefined;
+    if (parent === undefined) throw new Error("frame_owner_not_found");
+
+    const owner = await this.client.send<{ backendNodeId?: number }>(
+      "DOM.getFrameOwner",
+      { frameId: live.cdpFrameId },
+      { sessionId: parent.cdpSessionId, timeoutMs: this.actionTimeoutMs },
+    );
+    if (owner.backendNodeId === undefined) throw new Error("frame_owner_not_found");
+
+    const box = await getElementViewportBox(
+      this.client,
+      parent.cdpSessionId,
+      owner.backendNodeId,
+      { timeoutMs: this.actionTimeoutMs },
+    );
+    const ctx = this.buildActionContext(page, handle);
+    const parentLive = this.toLiveFrameRecord(page, parent);
+    const parentOffset = parentLive.isMainFrame
+      ? { offsetX: 0, offsetY: 0 }
+      : await computeFrameViewportOffset(ctx, parentLive);
+
+    const point: PointerPoint = {
+      x: parentOffset.offsetX + box.x + Math.min(36, box.width / 2),
+      y: parentOffset.offsetY + box.y + box.height / 2,
+    };
+    const nextPtr = await dispatchHumanClick(
+      this.client,
+      page.cdpSessionId,
+      page.pointer,
+      point,
+      {
+        humanize: this.humanize,
+        ...(this.rng !== undefined ? { rng: this.rng } : {}),
+        timeoutMs: this.actionTimeoutMs,
+      },
+    );
+    page.pointer = nextPtr;
+  }
+
+  async close(): Promise<void> {
+    if (this.closed) return;
+    this.closed = true;
+    this.unbindCeremonyGateFn?.();
+    for (const unsub of this.unsubscribers) unsub();
+    this.unsubscribers.length = 0;
+    await this.launcher.close().catch(() => undefined);
+    if (this.ownsDownloadDir) {
+      rmSync(this.downloadDir, { recursive: true, force: true });
+    }
+  }
+}

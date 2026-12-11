@@ -1298,6 +1298,180 @@ export interface EgressGeo {
   geolocation?: { latitude: number; longitude: number };
 }
 
+export interface EgressGeoWithLocale extends EgressGeo {
+  countryCode?: string;
+  locale: string;
+}
+
+const COUNTRY_TO_LOCALE: Readonly<Record<string, string>> = Object.freeze({
+  AR: "es-AR",
+  AT: "de-AT",
+  AU: "en-AU",
+  BE: "nl-BE",
+  BR: "pt-BR",
+  CA: "en-CA",
+  CH: "de-CH",
+  CL: "es-CL",
+  CN: "zh-CN",
+  CO: "es-CO",
+  CZ: "cs-CZ",
+  DE: "de-DE",
+  DK: "da-DK",
+  ES: "es-ES",
+  FI: "fi-FI",
+  FR: "fr-FR",
+  GB: "en-GB",
+  HK: "zh-HK",
+  ID: "id-ID",
+  IE: "en-IE",
+  IL: "he-IL",
+  IN: "en-IN",
+  IT: "it-IT",
+  JP: "ja-JP",
+  KR: "ko-KR",
+  MX: "es-MX",
+  MY: "ms-MY",
+  NL: "nl-NL",
+  NO: "nb-NO",
+  NZ: "en-NZ",
+  PH: "en-PH",
+  PL: "pl-PL",
+  PT: "pt-PT",
+  RO: "ro-RO",
+  SE: "sv-SE",
+  SG: "en-SG",
+  TH: "th-TH",
+  TR: "tr-TR",
+  TW: "zh-TW",
+  UA: "uk-UA",
+  UK: "en-GB",
+  US: "en-US",
+  VN: "vi-VN",
+  ZA: "en-ZA",
+});
+
+const TIMEZONE_TO_LOCALE: Readonly<Record<string, string>> = Object.freeze({
+  "America/Argentina/Buenos_Aires": "es-AR",
+  "America/Bogota": "es-CO",
+  "America/Chicago": "en-US",
+  "America/Denver": "en-US",
+  "America/Los_Angeles": "en-US",
+  "America/Mexico_City": "es-MX",
+  "America/New_York": "en-US",
+  "America/Phoenix": "en-US",
+  "America/Santiago": "es-CL",
+  "America/Sao_Paulo": "pt-BR",
+  "America/Toronto": "en-CA",
+  "America/Vancouver": "en-CA",
+  "Asia/Bangkok": "th-TH",
+  "Asia/Ho_Chi_Minh": "vi-VN",
+  "Asia/Hong_Kong": "zh-HK",
+  "Asia/Jakarta": "id-ID",
+  "Asia/Jerusalem": "he-IL",
+  "Asia/Kolkata": "en-IN",
+  "Asia/Kuala_Lumpur": "ms-MY",
+  "Asia/Manila": "en-PH",
+  "Asia/Seoul": "ko-KR",
+  "Asia/Shanghai": "zh-CN",
+  "Asia/Singapore": "en-SG",
+  "Asia/Taipei": "zh-TW",
+  "Asia/Tokyo": "ja-JP",
+  "Australia/Melbourne": "en-AU",
+  "Australia/Sydney": "en-AU",
+  "Europe/Amsterdam": "nl-NL",
+  "Europe/Berlin": "de-DE",
+  "Europe/Brussels": "nl-BE",
+  "Europe/Bucharest": "ro-RO",
+  "Europe/Copenhagen": "da-DK",
+  "Europe/Dublin": "en-IE",
+  "Europe/Helsinki": "fi-FI",
+  "Europe/Istanbul": "tr-TR",
+  "Europe/Kyiv": "uk-UA",
+  "Europe/Lisbon": "pt-PT",
+  "Europe/London": "en-GB",
+  "Europe/Madrid": "es-ES",
+  "Europe/Oslo": "nb-NO",
+  "Europe/Paris": "fr-FR",
+  "Europe/Prague": "cs-CZ",
+  "Europe/Rome": "it-IT",
+  "Europe/Stockholm": "sv-SE",
+  "Europe/Vienna": "de-AT",
+  "Europe/Warsaw": "pl-PL",
+  "Europe/Zurich": "de-CH",
+  "Pacific/Auckland": "en-NZ",
+});
+
+/**
+ * Derive a BCP-47 browser locale coherent with an exit-IP geo record so
+ * proxied launches never pair a foreign exit IP/timezone with an incoherent
+ * `en-US` locale.
+ */
+export function deriveLocaleForEgressGeo(
+  geo: EgressGeo | null | undefined,
+  countryCode?: string | null,
+): string {
+  if (typeof countryCode === "string") {
+    const normalized = countryCode.trim().toUpperCase();
+    const mapped = COUNTRY_TO_LOCALE[normalized];
+    if (mapped !== undefined) return mapped;
+  }
+  if (geo !== null && geo !== undefined) {
+    const exactTz = TIMEZONE_TO_LOCALE[geo.timezoneId];
+    if (exactTz !== undefined) return exactTz;
+    if (geo.timezoneId.startsWith("America/")) return "en-US";
+    if (geo.timezoneId.startsWith("Australia/")) return "en-AU";
+  }
+  return "en-US";
+}
+
+/**
+ * Parse an ipinfo.io/json body into an `EgressGeoWithLocale` including an
+ * exit-IP-coherent BCP-47 locale derived from `country` and `timezone`.
+ */
+export function parseEgressGeoWithLocale(text: string): EgressGeoWithLocale | null {
+  const base = parseEgressGeo(text);
+  if (base === null) return null;
+  let countryCode: string | undefined;
+  try {
+    const parsed = JSON.parse(text) as Record<string, unknown>;
+    if (typeof parsed.country === "string" && /^[A-Za-z]{2}$/.test(parsed.country.trim())) {
+      countryCode = parsed.country.trim().toUpperCase();
+    }
+  } catch {
+    // Already validated by parseEgressGeo.
+  }
+  const locale = deriveLocaleForEgressGeo(base, countryCode);
+  return {
+    ...base,
+    ...(countryCode !== undefined ? { countryCode } : {}),
+    locale,
+  };
+}
+
+/**
+ * Build process environment + locale/timezone settings coherent with an egress
+ * geo record. Defaults to `America/New_York` + `en-US` when no geo is supplied.
+ */
+export function buildEgressGeoEnvironment(
+  geo: EgressGeoWithLocale | EgressGeo | null | undefined,
+  baseEnv: NodeJS.ProcessEnv = process.env,
+): { env: NodeJS.ProcessEnv; timezoneId: string; locale: string } {
+  const timezoneId = geo?.timezoneId ?? "America/New_York";
+  const locale =
+    geo !== null && geo !== undefined && "locale" in geo && typeof geo.locale === "string"
+      ? geo.locale
+      : deriveLocaleForEgressGeo(geo);
+  const env: NodeJS.ProcessEnv = {
+    ...baseEnv,
+    TZ: timezoneId,
+  };
+  if (process.platform !== "win32") {
+    const posixLocale = `${locale.replace("-", "_")}.UTF-8`;
+    env.LANG = posixLocale;
+  }
+  return { env, timezoneId, locale };
+}
+
 // Parse an ipinfo.io/json response body into EgressGeo. Returns null
 // when the timezone is absent or not a plausible IANA zone — the
 // caller then keeps a default rather than handing Playwright a bad

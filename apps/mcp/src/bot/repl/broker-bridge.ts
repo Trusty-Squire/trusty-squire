@@ -235,7 +235,13 @@ const scrollSchema = z
   })
   .strict();
 const screenshotSchema = z.object({ ...pageScopedBase }).strict();
-const observeSchema = z.object({ ...pageScopedBase, settlePage: z.boolean().optional() }).strict();
+const observeSchema = z
+  .object({
+    ...pageScopedBase,
+    settlePage: z.boolean().optional(),
+    mode: z.enum(["ax", "full"]).optional(),
+  })
+  .strict();
 const framesSchema = z.object({ ...pageScopedBase }).strict();
 const evaluateSchema = z.object({ ...pageScopedBase, expression: z.string().min(1) }).strict();
 const frameRefSchema = z
@@ -1723,7 +1729,7 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-              const capture = await this.driver.observe(handle, parsed.settlePage);
+              const capture = await this.driver.observe(handle, parsed.settlePage, parsed.mode);
               this.assertNotFenced(signal);
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,

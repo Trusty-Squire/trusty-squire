@@ -5,6 +5,7 @@ import {
   type ContextHandle,
   type DriverScreenshot,
   type FrameTarget,
+  type ObserveMode,
   type OpaqueContextId,
   type OpaqueDriverTarget,
   type OpaqueFrameInfo,
@@ -147,7 +148,11 @@ export class OpaqueBrowserDriverAdapter implements ReplDriverBackend {
     return await this.controller.captureMaskedScreenshot(assertExplicitPageHandle(page));
   }
 
-  async observe(page: PageHandle, settlePage?: boolean): Promise<PageCapture> {
+  async observe(
+    page: PageHandle,
+    settlePage?: boolean,
+    _mode?: ObserveMode,
+  ): Promise<PageCapture> {
     return await this.controller.observe(assertExplicitPageHandle(page), settlePage);
   }
 }
