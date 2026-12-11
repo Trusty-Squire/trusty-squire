@@ -416,4 +416,58 @@ describe("credential fetch approval page", () => {
     const setup = await screen.findByRole("button", { name: /set up passkey/i });
     expect(setup.classList.contains("btn-primary")).toBe(true);
   });
+
+  it("keeps a removed browser unclaimed on mount and requires explicit re-enrollment", async () => {
+    const claimedTokens = new Set(["other_device"]);
+    pairing.registerEnrolledDevice.mockImplementation(async (opts?: { auto?: boolean }) => {
+      if (opts?.auto === true && !claimedTokens.has("removed_browser") && claimedTokens.size > 0) {
+        throw new api.ApiError("device_enrollment_required", 409);
+      }
+      claimedTokens.add("removed_browser");
+      return true;
+    });
+
+    render(<CredentialFetchApprovalPage />);
+    const approveBtn = await screen.findByRole("button", { name: "Approve reveal" });
+
+    expect(pairing.registerEnrolledDevice).toHaveBeenCalledWith({ auto: true });
+    expect(claimedTokens.has("removed_browser")).toBe(false);
+
+    const user = userEvent.setup();
+    await user.click(approveBtn);
+    expect(await screen.findByText(/re-enroll this browser to approve/i)).toBeTruthy();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+    expect(router.replace).not.toHaveBeenCalled();
+    expect(claimedTokens.has("removed_browser")).toBe(false);
+
+    await user.click(screen.getByRole("button", { name: /set up passkey/i }));
+    await waitFor(() => expect(claimedTokens.has("removed_browser")).toBe(true));
+  });
+
+  it("awaits an in-flight mount claim before deciding approval recovery on an immediate click", async () => {
+    let rejectClaim!: (err: unknown) => void;
+    pairing.registerEnrolledDevice.mockImplementation(
+      () =>
+        new Promise<boolean>((_resolve, reject) => {
+          rejectClaim = reject;
+        }),
+    );
+
+    render(<CredentialFetchApprovalPage />);
+    const approveBtn = await screen.findByRole("button", { name: "Approve reveal" });
+
+    // Click Approve while mount claim is still pending.
+    const clickPromise = userEvent.setup().click(approveBtn);
+    await waitFor(() => expect(pairing.registerEnrolledDevice).toHaveBeenCalledWith({ auto: true }));
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+
+    // Now the mount claim settles with 409 device_enrollment_required.
+    rejectClaim(new api.ApiError("device_enrollment_required", 409));
+    await clickPromise;
+
+    expect(await screen.findByText(/re-enroll this browser to approve/i)).toBeTruthy();
+    expect(screen.getByRole("button", { name: /set up passkey/i })).toBeTruthy();
+    expect(vouchflow.signPayload).not.toHaveBeenCalled();
+    expect(router.replace).not.toHaveBeenCalled();
+  });
 });

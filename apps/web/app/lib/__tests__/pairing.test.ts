@@ -46,6 +46,16 @@ describe("pairDevice", () => {
     });
   });
 
+  it("marks mount-time automatic claims with auto: true", async () => {
+    client.getEnrollmentState.mockResolvedValue({ enrolled: true, deviceId: "existing_token" });
+    apiPost.mockResolvedValue({});
+    expect(await registerEnrolledDevice({ auto: true })).toBe(true);
+    expect(apiPost).toHaveBeenCalledWith("/v1/vouchflow/devices", {
+      device_token: "existing_token",
+      auto: true,
+    });
+  });
+
   it("does not turn a cancelled recovery into a new enrollment", async () => {
     client.getEnrollmentState.mockResolvedValue({ enrolled: false, deviceId: null });
     const recoveryRequired = Object.assign(new Error("Recovery required"), {

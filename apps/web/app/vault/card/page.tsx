@@ -3,6 +3,7 @@
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
 import { CardEntry } from "../../components/CardEntry";
+import styles from "../console.module.css";
 
 // Add-only. Viewing, renaming, and deleting a saved card now live inline in
 // the vault list's Wallet section — this page is just the add flow. The
@@ -13,14 +14,16 @@ export default function CardPage() {
   const router = useRouter();
   return (
     <AppShell>
-      <div className="app-head">
+      <div className={styles.pageHead}>
         <div>
-          <h1 className="app-title">Add card</h1>
-          <p className="app-sub">Save a card so your agents can pay on your behalf.</p>
+          <h1 className={styles.pageTitle}>Add card</h1>
+          <p className={styles.pageSub}>Save a card so your agents can pay on your behalf.</p>
         </div>
       </div>
 
-      <CardEntry onSaved={() => router.push("/vault")} />
+      <div className={styles.formSurface}>
+        <CardEntry onSaved={() => router.push("/vault")} />
+      </div>
     </AppShell>
   );
 }

@@ -19,7 +19,8 @@ import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { ApiError, apiGet, apiPost } from "../lib/api";
 import { useQueryParam } from "../lib/use-query-param";
-import { Shield } from "../components/Shield";
+import { SquireMark } from "../components/SquireMark";
+import styles from "../daylight.module.css";
 import {
   clearInstallCompletionProviders,
   finishInstallCeremony,
@@ -301,10 +302,11 @@ export default function InstallPage() {
   if (token === null) {
     return (
       <Shell>
-        <h1>Invalid install link</h1>
-        <p className="auth-sub">
-          This link is missing its setup token. Run <code>npx @trusty-squire/mcp connect</code>{" "}
-          again for a fresh one.
+        <h1 className={styles.installTitle}>Invalid install link</h1>
+        <p className={styles.installSub}>
+          This link is missing its setup token. Run{" "}
+          <code className={styles.codeInline}>npx @trusty-squire/mcp connect</code> again for a
+          fresh one.
         </p>
       </Shell>
     );
@@ -313,8 +315,8 @@ export default function InstallPage() {
   if (page === "loading") {
     return (
       <Shell>
-        <p className="auth-sub" style={loadingStyle}>
-          <span className="spinner" /> Loading install request…
+        <p className={styles.installLoading}>
+          <span className={styles.spinner} aria-hidden="true" /> Loading install request…
         </p>
       </Shell>
     );
@@ -323,9 +325,10 @@ export default function InstallPage() {
   if (page === "expired") {
     return (
       <Shell>
-        <h1>Install link expired</h1>
-        <p className="auth-sub">
-          Install links last 10 minutes. Run <code>npx @trusty-squire/mcp connect</code> again for a
+        <h1 className={styles.installTitle}>Install link expired</h1>
+        <p className={styles.installSub}>
+          Install links last 10 minutes. Run{" "}
+          <code className={styles.codeInline}>npx @trusty-squire/mcp connect</code> again for a
           fresh one.
         </p>
       </Shell>
@@ -335,8 +338,8 @@ export default function InstallPage() {
   if (page === "error") {
     return (
       <Shell>
-        <h1>Something went wrong</h1>
-        <p className="auth-sub">{errorText}</p>
+        <h1 className={styles.installTitle}>Something went wrong</h1>
+        <p className={styles.installSub}>{errorText}</p>
       </Shell>
     );
   }
@@ -352,14 +355,14 @@ export default function InstallPage() {
 
   return (
     <Shell>
-      <h1>Set up Trusty Squire</h1>
-      <p className="auth-sub">
+      <h1 className={styles.installTitle}>Set up Trusty Squire</h1>
+      <p className={styles.installSub}>
         {agent === null
           ? "Connect your coding agent to your account."
           : `Connect ${agent} to your account.`}
       </p>
 
-      <div className="provider-state" aria-label="Provider connection status">
+      <div className={styles.providerState} aria-label="Provider connection status">
         <StatusPill label="Google" connected={identities.includes("google")} />
         <StatusPill
           label="GitHub"
@@ -385,7 +388,7 @@ export default function InstallPage() {
         }
       />
 
-      <ol className="wizard">
+      <ol className={styles.wizard}>
         <WizardStep
           number={1}
           title="Sign in with Google"
@@ -393,7 +396,11 @@ export default function InstallPage() {
           status={step1Done ? "done" : "pending"}
         >
           {!step1Done && (
-            <button className="btn-primary" type="button" onClick={startGoogle}>
+            <button
+              className={`${styles.btn} ${styles.btnInk}`}
+              type="button"
+              onClick={startGoogle}
+            >
               Continue with Google
             </button>
           )}
@@ -407,28 +414,32 @@ export default function InstallPage() {
           disabled={!step1Done}
         >
           {step1Done && !step2Done && !step2Skipped && (
-            <div className="wizard-actions">
+            <div className={styles.wizardActions}>
               {/* Account-linked but no live bot session: the link persists
                   across sessions while the bot's github.com cookie expires,
                   so a re-sign-in here is what actually lets the bot act. */}
               {githubLinked && (
-                <span className="wizard-step-hint">
+                <span className={styles.wizardStepHint}>
                   GitHub is linked to your account, but the bot needs its own GitHub sign-in to act
                   on it. Sign in here to establish (or refresh) that session.
                 </span>
               )}
-              <button className="btn-primary" type="button" onClick={startGithub}>
+              <button
+                className={`${styles.btn} ${styles.btnInk}`}
+                type="button"
+                onClick={startGithub}
+              >
                 {githubLinked ? "Sign in to GitHub" : "Connect GitHub"}
               </button>
-              <button className="btn-secondary" type="button" onClick={skipGithub}>
+              <button className={styles.btn} type="button" onClick={skipGithub}>
                 Skip for now
               </button>
             </div>
           )}
           {step1Done && step2Done && (
-            <div className="wizard-actions">
-              <span className="wizard-step-hint">The bot has a working GitHub session.</span>
-              <button className="btn-secondary" type="button" onClick={startGithub}>
+            <div className={styles.wizardActions}>
+              <span className={styles.wizardStepHint}>The bot has a working GitHub session.</span>
+              <button className={styles.btn} type="button" onClick={startGithub}>
                 Re-sign in to GitHub
               </button>
             </div>
@@ -436,10 +447,14 @@ export default function InstallPage() {
         </WizardStep>
       </ol>
 
-      {finishError && <p role="alert">{finishError}</p>}
+      {finishError && (
+        <p className={`${styles.banner} ${styles.bannerErr}`} role="alert">
+          {finishError}
+        </p>
+      )}
       {canFinish && (
         <button
-          className="btn-primary wizard-finish"
+          className={`${styles.btn} ${styles.btnInk} ${styles.wizardFinish}`}
           type="button"
           onClick={finish}
           disabled={finishing}
@@ -453,19 +468,15 @@ export default function InstallPage() {
 
 // ---- Sub-components --------------------------------------------------
 
-const loadingStyle = {
-  display: "flex",
-  alignItems: "center",
-  justifyContent: "center",
-  gap: "var(--s-2)",
-} as const;
-
 function Shell({ children }: { children: React.ReactNode }) {
   return (
-    <main className="auth-wrap">
-      <div className="auth-card">
-        <div className="mark">
-          <Shield glyph />
+    <main className={`${styles.daylight} ${styles.installWrap}`}>
+      <div className={styles.installCard}>
+        <div className={styles.installBrand}>
+          <span className={styles.brand}>
+            <SquireMark size={24} />
+            <span>trusty squire.</span>
+          </span>
         </div>
         {children}
       </div>
@@ -485,8 +496,11 @@ function StatusPill({
   offLabel?: string;
 }) {
   return (
-    <span className={`status-pill ${connected ? "on" : ""}`}>
-      <span className={`status-dot ${connected ? "on" : ""}`} />
+    <span className={`${styles.statusPill}${connected ? ` ${styles.statusPillOn}` : ""}`}>
+      <span
+        className={`${styles.statusDot}${connected ? ` ${styles.statusDotOn}` : ""}`}
+        aria-hidden="true"
+      />
       {label}: {connected ? "connected" : offLabel}
     </span>
   );
@@ -510,14 +524,19 @@ function AdvancedInstallSettings({
   onOtpChange: (value: boolean) => void;
 }) {
   return (
-    <section className="install-advanced" aria-label="Advanced install settings">
-      <button type="button" className="advanced-toggle" onClick={onToggle} disabled={disabled}>
+    <section className={styles.installAdvanced} aria-label="Advanced install settings">
+      <button
+        type="button"
+        className={styles.advancedToggle}
+        onClick={onToggle}
+        disabled={disabled}
+      >
         Advanced settings
         <span>{open ? "Hide" : "Show"}</span>
       </button>
       {open && (
-        <div className="advanced-panel">
-          <label className="check-row">
+        <div className={styles.advancedPanel}>
+          <label className={styles.checkRow}>
             <input
               type="checkbox"
               checked={registryEnabled}
@@ -530,7 +549,7 @@ function AdvancedInstallSettings({
               registry.
             </span>
           </label>
-          <label className="check-row">
+          <label className={styles.checkRow}>
             <input
               type="checkbox"
               checked={otpEnabled}
@@ -545,6 +564,24 @@ function AdvancedInstallSettings({
         </div>
       )}
     </section>
+  );
+}
+
+function StepCheckIcon() {
+  return (
+    <svg
+      width={14}
+      height={14}
+      viewBox="0 0 16 16"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={2.2}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
+      <path d="M3.5 8.5 6.5 11.5 12.5 4.5" />
+    </svg>
   );
 }
 
@@ -566,22 +603,24 @@ function WizardStep({
   children?: React.ReactNode;
 }) {
   return (
-    <li className={`wizard-step wizard-step--${status}${disabled ? " wizard-step--disabled" : ""}`}>
-      <div className="wizard-step-head">
-        <span className="wizard-step-num" aria-hidden="true">
-          {status === "done" ? "✓" : status === "skipped" ? "—" : number}
+    <li
+      className={`${styles.wizardStep}${status === "done" ? ` ${styles.wizardStepDone}` : ""}${disabled ? ` ${styles.wizardStepDisabled}` : ""}`}
+    >
+      <div className={styles.wizardStepHead}>
+        <span className={styles.wizardStepNum} aria-hidden="true">
+          {status === "done" ? <StepCheckIcon /> : status === "skipped" ? "–" : number}
         </span>
-        <div className="wizard-step-body">
-          <div className="wizard-step-title">
+        <div className={styles.wizardStepBody}>
+          <div className={styles.wizardStepTitle}>
             {title}
-            <span className="wizard-step-tag">
+            <span className={styles.wizardStepTag}>
               {required ? "Required" : status === "skipped" ? "Skipped" : "Optional"}
             </span>
           </div>
-          {hint !== undefined && <div className="wizard-step-hint">{hint}</div>}
+          {hint !== undefined && <div className={styles.wizardStepHint}>{hint}</div>}
         </div>
       </div>
-      {children !== undefined && <div className="wizard-step-actions">{children}</div>}
+      {children !== undefined && <div className={styles.wizardStepActions}>{children}</div>}
     </li>
   );
 }

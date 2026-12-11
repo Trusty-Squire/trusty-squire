@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
 import { ApprovalFrame, useApprovalEmbed } from "../../../components/ApprovalFrame";
@@ -9,7 +9,9 @@ import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { errorText } from "../../../lib/error-text";
 import {
   approvalErrorMessage,
+  DEVICE_ENROLLMENT_REQUIRED_MESSAGE,
   getPairingState,
+  isDeviceEnrollmentRequired,
   isUnlinkedSigningDevice,
   pairDevice,
   registerEnrolledDevice,
@@ -22,6 +24,7 @@ import {
   passkeysAllowedHere,
 } from "../../../lib/approval-embed";
 import { consequenceLine, revealQuestion } from "./copy";
+import styles from "../../../daylight.module.css";
 
 interface FetchCeremony {
   approval_id: string;
@@ -65,12 +68,32 @@ export default function CredentialFetchApprovalPage() {
     router.replace(loginUrl(`/vault/fetch/${encodeURIComponent(id)}`));
   }, [id, inSheet, loginUrl, requireWindow, router]);
 
-  // A signed-in browser opening this link claims its passkey here, so an
-  // already-enrolled owner never has to detour through the vault to answer an
-  // approval. Without a session the endpoint refuses and nothing is claimed.
+  // A signed-in browser opening this link attempts an automatic first-time claim
+  // (refreshes an already-claimed device or binds an unseen browser). Removed
+  // browsers are refused by the server and stay unclaimed until explicitly
+  // re-enrolled. Keeping the in-flight promise lets `approve()` await it so an
+  // immediate click never acts on stale enrollment state.
+  type MountClaimOutcome = "claimed" | "unclaimed" | "enrollment_required";
+  const claimPromiseRef = useRef<Promise<MountClaimOutcome> | null>(null);
   const [deviceClaimed, setDeviceClaimed] = useState(false);
+  const [deviceEnrollmentRequired, setDeviceEnrollmentRequired] = useState(false);
   useEffect(() => {
-    void registerEnrolledDevice().then(setDeviceClaimed, () => {});
+    const promise: Promise<MountClaimOutcome> = registerEnrolledDevice({ auto: true }).then(
+      (claimed) => {
+        setDeviceClaimed(claimed);
+        if (claimed) setDeviceEnrollmentRequired(false);
+        return claimed ? "claimed" : "unclaimed";
+      },
+      (caught) => {
+        if (isDeviceEnrollmentRequired(caught)) {
+          setDeviceClaimed(false);
+          setDeviceEnrollmentRequired(true);
+          return "enrollment_required";
+        }
+        return "unclaimed";
+      },
+    );
+    claimPromiseRef.current = promise;
   }, []);
 
   useEffect(() => {
@@ -92,9 +115,26 @@ export default function CredentialFetchApprovalPage() {
     if (ceremony === null || ceremony.status !== "pending") return;
     setBusy(true);
     setError(null);
+    let claimedNow = deviceClaimed;
+    let enrollmentRequiredNow = deviceEnrollmentRequired;
     try {
+      const mountClaim =
+        claimPromiseRef.current !== null ? await claimPromiseRef.current : "unclaimed";
+      claimedNow = deviceClaimed || mountClaim === "claimed";
+      enrollmentRequiredNow =
+        !claimedNow && (deviceEnrollmentRequired || mountClaim === "enrollment_required");
+
       if (inSheet && !passkeysAllowedHere()) {
         requireWindow();
+        return;
+      }
+      if (enrollmentRequiredNow) {
+        if (inSheet) {
+          requireWindow();
+        } else {
+          setNeedsPasskeySetup(true);
+          setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+        }
         return;
       }
       const pairing = await getPairingState();
@@ -120,7 +160,16 @@ export default function CredentialFetchApprovalPage() {
       // means the session is a different account, so bouncing to login again
       // would only repeat itself.
       if (isUnlinkedSigningDevice(caught)) {
-        if (deviceClaimed) {
+        if (enrollmentRequiredNow) {
+          if (inSheet) {
+            requireWindow();
+          } else {
+            setNeedsPasskeySetup(true);
+            setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+          }
+          return;
+        }
+        if (claimedNow) {
           setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
           return;
         }
@@ -135,7 +184,15 @@ export default function CredentialFetchApprovalPage() {
     } finally {
       setBusy(false);
     }
-  }, [ceremony, deviceClaimed, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
+  }, [
+    ceremony,
+    deviceClaimed,
+    deviceEnrollmentRequired,
+    fetchCeremony,
+    inSheet,
+    redirectToLogin,
+    requireWindow,
+  ]);
 
   const deny = useCallback(async () => {
     if (ceremony === null || ceremony.status !== "pending") return;
@@ -164,7 +221,10 @@ export default function CredentialFetchApprovalPage() {
       // this is the moment the new device can be claimed for the account — and
       // a claim that lands here counts, or the next refusal would send a human
       // who already has a session back through login for nothing.
-      setDeviceClaimed(await registerEnrolledDevice());
+      const claimed = await registerEnrolledDevice();
+      claimPromiseRef.current = Promise.resolve(claimed ? "claimed" : "unclaimed");
+      setDeviceClaimed(claimed);
+      if (claimed) setDeviceEnrollmentRequired(false);
       setNeedsPasskeySetup(false);
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {
@@ -204,48 +264,56 @@ export default function CredentialFetchApprovalPage() {
       status={ceremony === null ? null : hostStatus("credential_fetch", ceremony.status)}
     >
       {pending && question !== null && (
-        <div className="app-head">
-          <div>
-            <h1 className="app-title approval-question" id="credential-target">
-              {question}
-            </h1>
-          </div>
+        <div className={styles.approvalHead}>
+          <h1
+            className={`${styles.approvalTitle} ${styles.approvalQuestion}`}
+            id="credential-target"
+          >
+            {question}
+          </h1>
         </div>
       )}
 
       {error === WRONG_ACCOUNT_DEVICE_MESSAGE ? (
         <WrongAccountNotice approvalPath={`/vault/fetch/${encodeURIComponent(id)}`} />
       ) : error !== null ? (
-        <div className="app-banner err">{error}</div>
+        <div className={`app-banner err ${styles.banner} ${styles.bannerErr}`} role="alert">
+          {error}
+        </div>
       ) : null}
-      {ceremony === null && error === null && <p className="app-sub">Loading…</p>}
+      {ceremony === null && error === null && <p className={styles.approvalSub}>Loading…</p>}
       {terminal !== null && (
-        <h1 className={`app-banner ${ceremony?.status === "approved" ? "ok" : ""}`}>{terminal}</h1>
+        <h1
+          className={`${styles.banner} ${styles.bannerHeading}${ceremony?.status === "approved" ? ` ${styles.bannerOk}` : ""}`}
+        >
+          {terminal}
+        </h1>
       )}
 
       {pending && ceremony !== null && (
-        <section className="app-card" aria-labelledby="credential-target">
-          <p className="app-sub" style={{ marginTop: 0, overflowWrap: "anywhere" }}>
-            Requested by {ceremony.agent}
-          </p>
+        <section className={styles.approvalCard} aria-labelledby="credential-target">
+          <div className={styles.approvalCardHead}>
+            <p className={styles.approvalMetaLine}>Requested by {ceremony.agent}</p>
+            <span className={`${styles.tag} ${styles.tagAuth}`}>Credential reveal</span>
+          </div>
           {ceremony.reason !== null && (
-            <dl className="app-sub" style={{ margin: "var(--s-3) 0 0" }}>
-              <dt>Reason given</dt>
-              <dd className="mono" style={{ margin: "var(--s-2) 0 0", overflowWrap: "anywhere" }}>
-                “{ceremony.reason}”
-              </dd>
+            <dl className={styles.reasonBox}>
+              <dt className={styles.reasonLabel}>Reason given</dt>
+              <dd className={styles.reasonText}>“{ceremony.reason}”</dd>
             </dl>
           )}
-          <p className="app-sub" style={{ marginTop: "var(--s-3)" }}>
+          <p className={styles.consequenceText}>
             {consequenceLine(ceremony.expires_at, Date.now(), releasedFieldCount)}
           </p>
 
           {needsPasskeySetup ? (
-            <PasskeySetup onSetup={setUpPasskey} busy={busy} />
+            <div className={styles.actions}>
+              <PasskeySetup onSetup={setUpPasskey} busy={busy} />
+            </div>
           ) : (
-            <div className="approval-actions">
+            <div className={styles.actions}>
               <button
-                className="btn-primary"
+                className={`btn-primary ${styles.btn} ${styles.btnAuth}`}
                 type="button"
                 onClick={() => void approve()}
                 disabled={busy}
@@ -253,7 +321,7 @@ export default function CredentialFetchApprovalPage() {
                 {busy ? "Approving…" : "Approve reveal"}
               </button>
               <button
-                className="btn-deny"
+                className={`btn-deny ${styles.btn} ${styles.btnDangerOutline}`}
                 type="button"
                 onClick={() => void deny()}
                 disabled={busy}

@@ -15,7 +15,7 @@ import {
 import { Modal } from "../../components/Modal";
 import { PasskeySetup } from "../../components/PasskeySetup";
 import { SquireMark } from "../../components/SquireMark";
-import { ApiError, apiDelete, apiGet, apiPost } from "../../lib/api";
+import { ApiError, apiDelete, apiGet, apiPost, timeAgo } from "../../lib/api";
 import { detectBrowserLabel } from "../../lib/console";
 import { errorText } from "../../lib/error-text";
 import {
@@ -36,6 +36,26 @@ interface WhoamiState {
   identities: string[];
 }
 
+interface VouchflowDeviceItem {
+  id: string;
+  token_suffix: string;
+  first_seen_at: string;
+  last_seen_at: string;
+}
+
+async function sha256Hex(value: string): Promise<string | null> {
+  if (typeof globalThis.crypto?.subtle?.digest !== "function") return null;
+  try {
+    const bytes = new TextEncoder().encode(value);
+    const digest = await globalThis.crypto.subtle.digest("SHA-256", bytes);
+    return Array.from(new Uint8Array(digest))
+      .map((byte) => byte.toString(16).padStart(2, "0"))
+      .join("");
+  } catch {
+    return null;
+  }
+}
+
 type PmKey = "onepassword" | "bitwarden" | "google-passwords";
 
 const TG_POLL_INTERVAL_MS = 3000;
@@ -49,16 +69,21 @@ export default function SettingsPage() {
   // Telegram
   const [tgConnected, setTgConnected] = useState<boolean | null>(null);
   const [tgBusy, setTgBusy] = useState(false);
+  const [tgDisconnecting, setTgDisconnecting] = useState(false);
   const [tgError, setTgError] = useState<string | null>(null);
   const tgPollRef = useRef<ReturnType<typeof setTimeout> | undefined>(undefined);
 
-  // Browser biometric passkey
+  // Browser biometric passkey & enrolled devices
   const browserLabel = useSyncExternalStore(
     noopSubscribe,
     detectBrowserLabel,
     () => "This browser",
   );
   const [passkeyEnrolled, setPasskeyEnrolled] = useState<boolean | null>(null);
+  const [localDeviceHash, setLocalDeviceHash] = useState<string | null>(null);
+  const [devices, setDevices] = useState<VouchflowDeviceItem[] | null>(null);
+  const [devicesError, setDevicesError] = useState<string | null>(null);
+  const [removingDeviceId, setRemovingDeviceId] = useState<string | null>(null);
   const [passkeyBusy, setPasskeyBusy] = useState(false);
   const [passkeyError, setPasskeyError] = useState<string | null>(null);
   const [showPasskeyRecovery, setShowPasskeyRecovery] = useState(false);
@@ -117,6 +142,12 @@ export default function SettingsPage() {
     return res.connected;
   }, []);
 
+  const loadDevices = useCallback(async (): Promise<void> => {
+    const res = await apiGet<VouchflowDeviceItem[]>("/v1/vouchflow/devices");
+    setDevices(res);
+    setDevicesError(null);
+  }, []);
+
   useEffect(() => {
     let cancelled = false;
     void (async () => {
@@ -132,6 +163,25 @@ export default function SettingsPage() {
       }
     })();
 
+    void (async () => {
+      try {
+        const res = await apiGet<VouchflowDeviceItem[]>("/v1/vouchflow/devices");
+        if (!cancelled) {
+          setDevices(res);
+          setDevicesError(null);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login?next=/vault/settings");
+          return;
+        }
+        setDevicesError(
+          err instanceof Error ? err.message : "Failed to load enrolled biometric devices.",
+        );
+      }
+    })();
+
     void apiGet<WhoamiState>("/v1/auth/whoami")
       .then((res) => {
         if (!cancelled) setWhoami(res);
@@ -141,17 +191,42 @@ export default function SettingsPage() {
       });
 
     void getPairingState()
-      .then((state) => {
-        if (!cancelled) setPasskeyEnrolled(state.enrolled);
+      .then(async (state) => {
+        if (cancelled) return;
+        setPasskeyEnrolled(state.enrolled);
+        const hash = state.deviceId !== null ? await sha256Hex(state.deviceId) : null;
+        if (!cancelled) setLocalDeviceHash(hash);
       })
       .catch(() => {
-        if (!cancelled) setPasskeyEnrolled(false);
+        if (!cancelled) {
+          setPasskeyEnrolled(false);
+          setLocalDeviceHash(null);
+        }
       });
 
     return () => {
       cancelled = true;
     };
   }, [checkTelegramStatus, router]);
+
+  const disconnectTelegram = useCallback(async () => {
+    setTgDisconnecting(true);
+    setTgError(null);
+    try {
+      await apiDelete("/v1/telegram/link");
+      clearTimeout(tgPollRef.current);
+      setTgConnected(false);
+      showToast("Telegram disconnected.");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login?next=/vault/settings");
+        return;
+      }
+      setTgError(err instanceof Error ? err.message : "Couldn't disconnect Telegram.");
+    } finally {
+      setTgDisconnecting(false);
+    }
+  }, [router, showToast]);
 
   const linkTelegram = useCallback(async () => {
     setTgBusy(true);
@@ -195,6 +270,13 @@ export default function SettingsPage() {
         }
         setPasskeyEnrolled(true);
         setShowPasskeyRecovery(false);
+        const state = await getPairingState().catch(() => ({ enrolled: true, deviceId: null }));
+        if (state.deviceId !== null) {
+          setLocalDeviceHash(await sha256Hex(state.deviceId));
+        }
+        await loadDevices().catch(() => {
+          /* keep enrollment success visible even if list refresh fails */
+        });
         showToast("Passkey enrolled and claimed for this browser.");
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
@@ -211,7 +293,35 @@ export default function SettingsPage() {
         setPasskeyBusy(false);
       }
     },
-    [router, showToast],
+    [loadDevices, router, showToast],
+  );
+
+  const removeDevice = useCallback(
+    async (deviceId: string) => {
+      setRemovingDeviceId(deviceId);
+      setDevicesError(null);
+      try {
+        await apiDelete(`/v1/vouchflow/devices/${encodeURIComponent(deviceId)}`);
+        setDevices((prev) => (prev === null ? prev : prev.filter((d) => d.id !== deviceId)));
+        showToast("Passkey device removed.");
+      } catch (err) {
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login?next=/vault/settings");
+          return;
+        }
+        if (err instanceof ApiError && err.status === 409) {
+          setDevicesError(
+            "You can't remove your last enrolled passkey device. Enroll another browser first.",
+          );
+          void loadDevices().catch(() => {});
+          return;
+        }
+        setDevicesError(errorText(err, "Failed to remove passkey device."));
+      } finally {
+        setRemovingDeviceId(null);
+      }
+    },
+    [loadDevices, router, showToast],
   );
 
   const toggleDrawer = useCallback(
@@ -290,7 +400,7 @@ export default function SettingsPage() {
                   type="button"
                   className={`${styles.btn} ${styles.btnSm}`}
                   onClick={() => void linkTelegram()}
-                  disabled={tgBusy}
+                  disabled={tgBusy || tgDisconnecting}
                 >
                   {tgBusy
                     ? "Opening…"
@@ -298,6 +408,16 @@ export default function SettingsPage() {
                       ? "Re-link Telegram"
                       : "Connect Telegram"}
                 </button>
+                {tgConnected === true && (
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
+                    onClick={() => void disconnectTelegram()}
+                    disabled={tgBusy || tgDisconnecting}
+                  >
+                    {tgDisconnecting ? "Disconnecting…" : "Disconnect"}
+                  </button>
+                )}
               </div>
             </div>
             {tgError !== null && <div className={styles.inlineAlert}>{tgError}</div>}
@@ -347,6 +467,80 @@ export default function SettingsPage() {
                 />
               </div>
             )}
+
+            <div className={styles.devicePanel} aria-label="Enrolled biometric devices">
+              <div className={styles.devicePanelHead}>
+                <span className={styles.devicePanelTitle}>
+                  Enrolled biometric devices{devices !== null ? ` (${devices.length})` : ""}
+                </span>
+                {devices !== null && devices.length === 1 && (
+                  <span className={styles.devicePanelHint}>
+                    Enroll another browser before removing your last passkey device.
+                  </span>
+                )}
+              </div>
+
+              {devicesError !== null && (
+                <div className={styles.inlineAlert} role="alert">
+                  {devicesError}
+                </div>
+              )}
+
+              {devices === null && devicesError === null && (
+                <span className={styles.devicePanelHint}>Loading enrolled devices…</span>
+              )}
+
+              {devices !== null && devices.length === 0 && (
+                <span className={styles.devicePanelHint}>
+                  No passkey devices are claimed on your account yet. Enroll this browser above to
+                  approve spends and vault changes.
+                </span>
+              )}
+
+              {devices !== null && devices.length > 0 && (
+                <div className={styles.deviceList}>
+                  {devices.map((device) => {
+                    const isThisBrowser =
+                      localDeviceHash !== null && device.id === localDeviceHash;
+                    const isLastDevice = devices.length <= 1;
+                    const isRemoving = removingDeviceId === device.id;
+                    return (
+                      <div className={styles.deviceRow} key={device.id}>
+                        <div className={styles.deviceMeta}>
+                          <div className={styles.deviceName}>
+                            <span>Passkey device</span>
+                            <span className={styles.codeInline}>···{device.token_suffix}</span>
+                            {isThisBrowser && (
+                              <span className={`${styles.tag} ${styles.tagAuth}`}>
+                                This browser
+                              </span>
+                            )}
+                          </div>
+                          <div className={styles.deviceDates}>
+                            Added {timeAgo(device.first_seen_at)} · Last active{" "}
+                            {timeAgo(device.last_seen_at)}
+                          </div>
+                        </div>
+                        <button
+                          type="button"
+                          className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
+                          disabled={isLastDevice || removingDeviceId !== null}
+                          title={
+                            isLastDevice
+                              ? "Enroll another browser before removing your last passkey device."
+                              : undefined
+                          }
+                          aria-label={`Remove device ending in ${device.token_suffix}`}
+                          onClick={() => void removeDevice(device.id)}
+                        >
+                          {isRemoving ? "Removing…" : "Remove"}
+                        </button>
+                      </div>
+                    );
+                  })}
+                </div>
+              )}
+            </div>
           </div>
         </div>
       </section>
@@ -390,15 +584,14 @@ export default function SettingsPage() {
                 <div className={styles.rowCopy}>
                   <div className={styles.rowTitle}>
                     <span>1Password</span>
-                    <span className={`${styles.tag} ${styles.tagMuted}`}>
-                      Host CLI · Not yet in broker
+                    <span className={`${styles.tag} ${styles.tagAuth}`}>
+                      Host-local · op://
                     </span>
                   </div>
                   <div className={styles.rowSub}>
-                    Nothing is copied to Squire Cloud. Direct{" "}
-                    <span className={styles.codeInline}>op://</span> broker routing is not yet
-                    available in this broker build — prepare your host CLI below, or store
-                    credentials in Squire Vault today.
+                    Nothing is copied to Squire Cloud. Your local broker routes{" "}
+                    <span className={styles.codeInline}>op://</span> references directly through
+                    the 1Password CLI on your host.
                   </div>
                 </div>
               </div>
@@ -418,13 +611,13 @@ export default function SettingsPage() {
                 <pre className={styles.cliBlock}>
                   <code>
                     <span className={styles.cliDim}>
-                      # Verified host-side setup (macOS / Linux):
+                      # Host-local setup (macOS / Linux):
                     </span>
                     {"\n$ op signin\n$ npx @trusty-squire/mcp connect\n"}
+                    <span className={styles.cliOk}>✓</span>
+                    {" Broker routes op://<vault>/<item>[/<field>] locally via the 1Password CLI\n"}
                     <span className={styles.cliDim}>
-                      # Not yet available: direct op:// resolution inside the shipped broker.
-                      {"\n"}# Until it ships, store logins in Squire Vault or use Chrome profile
-                      autofill.
+                      # Secrets stay in 1Password and are never uploaded to Squire Cloud.
                     </span>
                   </code>
                 </pre>
@@ -441,15 +634,14 @@ export default function SettingsPage() {
                 <div className={styles.rowCopy}>
                   <div className={styles.rowTitle}>
                     <span>Bitwarden</span>
-                    <span className={`${styles.tag} ${styles.tagMuted}`}>
-                      Host CLI · Not yet in broker
+                    <span className={`${styles.tag} ${styles.tagAuth}`}>
+                      Host-local · bw://
                     </span>
                   </div>
                   <div className={styles.rowSub}>
-                    Nothing is copied to Squire Cloud. Direct{" "}
-                    <span className={styles.codeInline}>bw://</span> broker routing is not yet
-                    available in this broker build — prepare your host CLI below, or store
-                    credentials in Squire Vault today.
+                    Nothing is copied to Squire Cloud. Your local broker routes{" "}
+                    <span className={styles.codeInline}>bw://</span> references directly through
+                    the Bitwarden CLI on your host.
                   </div>
                 </div>
               </div>
@@ -469,13 +661,13 @@ export default function SettingsPage() {
                 <pre className={styles.cliBlock}>
                   <code>
                     <span className={styles.cliDim}>
-                      # Verified host-side setup (Linux / macOS):
+                      # Host-local setup (Linux / macOS):
                     </span>
                     {'\n$ bw login && export BW_SESSION="$(bw unlock --raw)"\n$ npx @trusty-squire/mcp connect\n'}
+                    <span className={styles.cliOk}>✓</span>
+                    {" Broker routes bw://<item>[/<field>] locally via the Bitwarden CLI\n"}
                     <span className={styles.cliDim}>
-                      # Not yet available: direct bw:// resolution inside the shipped broker.
-                      {"\n"}# Until it ships, store logins in Squire Vault or use Chrome profile
-                      autofill.
+                      # Secrets stay in Bitwarden and are never uploaded to Squire Cloud.
                     </span>
                   </code>
                 </pre>
@@ -533,12 +725,6 @@ export default function SettingsPage() {
             )}
           </div>
         </div>
-
-        <p className={styles.blockFoot}>
-          macOS Keychain (<span className={styles.codeInline}>keychain://</span>) is host-local
-          only — web consoles cannot access OS keychains, and direct broker routing is not yet
-          available in this broker build.
-        </p>
       </section>
 
       {/* 3. Account & Sign-in */}

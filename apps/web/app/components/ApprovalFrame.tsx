@@ -1,7 +1,9 @@
 "use client";
 
+import Link from "next/link";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
-import { AppShell } from "./AppShell";
+import { SquireMark } from "./SquireMark";
+import styles from "../daylight.module.css";
 import {
   popupUrl,
   postToHost,
@@ -138,29 +140,45 @@ export function ApprovalFrame({
     return;
   }, [approvalId, embed, status]);
 
-  if (embed === null) return <AppShell anonymous>{children}</AppShell>;
+  if (embed === null) {
+    return (
+      <div className={`${styles.daylight} ${styles.approvalShell}`}>
+        <header className={styles.approvalHeader}>
+          <Link className={styles.brand} href="/" aria-label="Trusty Squire">
+            <SquireMark size={21} />
+            <span aria-hidden="true">trusty squire.</span>
+          </Link>
+        </header>
+        <main className={styles.approvalMain}>{children}</main>
+      </div>
+    );
+  }
 
   const decided = status !== null && status !== "pending";
   const canReturn = embed.mode !== "redirect" || embed.returnTo !== null;
 
   return (
-    <div className="approval-embed">
-      <main className="approval-embed-main">
+    <div className={`${styles.daylight} ${styles.approvalEmbed}`}>
+      <main className={styles.approvalEmbedMain}>
         {children}
         {needsWindow && !decided && (
-          <div className="app-banner" role="status" ref={fallbackRef}>
+          <div className={`${styles.banner} ${styles.bannerWarn}`} role="status" ref={fallbackRef}>
             This app&apos;s window can&apos;t use your passkey. Continue on Trusty Squire in a new
             window.
-            <div className="approval-actions">
-              <button className="btn-secondary" type="button" onClick={openWindow}>
+            <div className={styles.actions}>
+              <button className={styles.btn} type="button" onClick={openWindow}>
                 Continue in a new window
               </button>
             </div>
           </div>
         )}
         {decided && canReturn && (
-          <div className="approval-actions">
-            <button className="btn-primary" type="button" onClick={() => leave(status)}>
+          <div className={styles.actions}>
+            <button
+              className={`${styles.btn} ${styles.btnInk}`}
+              type="button"
+              onClick={() => leave(status)}
+            >
               Return to app
             </button>
           </div>

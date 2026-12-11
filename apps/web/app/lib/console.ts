@@ -1,5 +1,10 @@
 import { apiGet, apiPost } from "./api";
-import { approvalErrorMessage, getPairingState, registerEnrolledDevice } from "./pairing";
+import {
+  approvalErrorMessage,
+  getPairingState,
+  isDeviceEnrollmentRequired,
+  registerEnrolledDevice,
+} from "./pairing";
 import { getVouchflow } from "./vouchflow";
 
 export const REVEAL_TIMEOUT_SECONDS = 30;
@@ -114,7 +119,15 @@ async function ensureClaimedPasskey(d: VouchflowCeremonyDeps): Promise<void> {
   if (!pairing.enrolled) {
     throw new PasskeyNotEnrolledError();
   }
-  const claimed = await d.registerEnrolledDevice();
+  let claimed: boolean;
+  try {
+    claimed = await d.registerEnrolledDevice({ auto: true });
+  } catch (err) {
+    if (isDeviceEnrollmentRequired(err)) {
+      throw new PasskeyNotEnrolledError();
+    }
+    throw err;
+  }
   if (!claimed) {
     throw new PasskeyNotEnrolledError();
   }

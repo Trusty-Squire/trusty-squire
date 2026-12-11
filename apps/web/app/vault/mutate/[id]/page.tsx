@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
 import { ApprovalFrame, useApprovalEmbed } from "../../../components/ApprovalFrame";
@@ -9,7 +9,9 @@ import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { errorText } from "../../../lib/error-text";
 import {
   approvalErrorMessage,
+  DEVICE_ENROLLMENT_REQUIRED_MESSAGE,
   getPairingState,
+  isDeviceEnrollmentRequired,
   isUnlinkedSigningDevice,
   pairDevice,
   registerEnrolledDevice,
@@ -21,6 +23,7 @@ import {
   isFramePasskeyFailure,
   passkeysAllowedHere,
 } from "../../../lib/approval-embed";
+import styles from "../../../daylight.module.css";
 
 interface EditableMetadata {
   label: string;
@@ -44,26 +47,16 @@ interface MutationCeremony {
 
 function Metadata({ value }: { value: EditableMetadata }) {
   return (
-    <dl className="app-sub" style={{ margin: 0 }}>
+    <dl className={styles.kvList}>
       {[
         ["Name", value.label],
         ["Allowed hosts", value.allowed_hosts.join(", ") || "—"],
         ["Login hosts", value.login_hosts.join(", ") || "—"],
         ["Authentication", value.auth_strategy ?? "—"],
       ].map(([label, content]) => (
-        <div
-          key={label}
-          style={{
-            display: "grid",
-            gridTemplateColumns: "max-content minmax(0, 1fr)",
-            gap: "var(--s-2)",
-            marginTop: "var(--s-2)",
-          }}
-        >
-          <dt>{label}</dt>
-          <dd className="mono" style={{ margin: 0, overflowWrap: "anywhere" }}>
-            {content}
-          </dd>
+        <div key={label} className={styles.kvRow}>
+          <dt className={styles.kvKey}>{label}</dt>
+          <dd className={styles.kvValMono}>{content}</dd>
         </div>
       ))}
     </dl>
@@ -99,12 +92,32 @@ export default function CredentialMutationApprovalPage() {
     router.replace(loginUrl(`/vault/mutate/${encodeURIComponent(id)}`));
   }, [id, inSheet, loginUrl, requireWindow, router]);
 
-  // A signed-in browser opening this link claims its passkey here, so an
-  // already-enrolled owner never has to detour through the vault to answer an
-  // approval. Without a session the endpoint refuses and nothing is claimed.
+  // A signed-in browser opening this link attempts an automatic first-time claim
+  // (refreshes an already-claimed device or binds an unseen browser). Removed
+  // browsers are refused by the server and stay unclaimed until explicitly
+  // re-enrolled. Keeping the in-flight promise lets `approve()` await it so an
+  // immediate click never acts on stale enrollment state.
+  type MountClaimOutcome = "claimed" | "unclaimed" | "enrollment_required";
+  const claimPromiseRef = useRef<Promise<MountClaimOutcome> | null>(null);
   const [deviceClaimed, setDeviceClaimed] = useState(false);
+  const [deviceEnrollmentRequired, setDeviceEnrollmentRequired] = useState(false);
   useEffect(() => {
-    void registerEnrolledDevice().then(setDeviceClaimed, () => {});
+    const promise: Promise<MountClaimOutcome> = registerEnrolledDevice({ auto: true }).then(
+      (claimed) => {
+        setDeviceClaimed(claimed);
+        if (claimed) setDeviceEnrollmentRequired(false);
+        return claimed ? "claimed" : "unclaimed";
+      },
+      (caught) => {
+        if (isDeviceEnrollmentRequired(caught)) {
+          setDeviceClaimed(false);
+          setDeviceEnrollmentRequired(true);
+          return "enrollment_required";
+        }
+        return "unclaimed";
+      },
+    );
+    claimPromiseRef.current = promise;
   }, []);
 
   useEffect(() => {
@@ -126,9 +139,26 @@ export default function CredentialMutationApprovalPage() {
     if (ceremony === null || ceremony.status !== "pending") return;
     setBusy(true);
     setError(null);
+    let claimedNow = deviceClaimed;
+    let enrollmentRequiredNow = deviceEnrollmentRequired;
     try {
+      const mountClaim =
+        claimPromiseRef.current !== null ? await claimPromiseRef.current : "unclaimed";
+      claimedNow = deviceClaimed || mountClaim === "claimed";
+      enrollmentRequiredNow =
+        !claimedNow && (deviceEnrollmentRequired || mountClaim === "enrollment_required");
+
       if (inSheet && !passkeysAllowedHere()) {
         requireWindow();
+        return;
+      }
+      if (enrollmentRequiredNow) {
+        if (inSheet) {
+          requireWindow();
+        } else {
+          setNeedsPasskeySetup(true);
+          setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+        }
         return;
       }
       const pairing = await getPairingState();
@@ -154,7 +184,16 @@ export default function CredentialMutationApprovalPage() {
       // means the session is a different account, so bouncing to login again
       // would only repeat itself.
       if (isUnlinkedSigningDevice(caught)) {
-        if (deviceClaimed) {
+        if (enrollmentRequiredNow) {
+          if (inSheet) {
+            requireWindow();
+          } else {
+            setNeedsPasskeySetup(true);
+            setError(DEVICE_ENROLLMENT_REQUIRED_MESSAGE);
+          }
+          return;
+        }
+        if (claimedNow) {
           setError(WRONG_ACCOUNT_DEVICE_MESSAGE);
           return;
         }
@@ -169,7 +208,15 @@ export default function CredentialMutationApprovalPage() {
     } finally {
       setBusy(false);
     }
-  }, [ceremony, deviceClaimed, fetchCeremony, inSheet, redirectToLogin, requireWindow]);
+  }, [
+    ceremony,
+    deviceClaimed,
+    deviceEnrollmentRequired,
+    fetchCeremony,
+    inSheet,
+    redirectToLogin,
+    requireWindow,
+  ]);
 
   const setUpPasskey = useCallback(async (forceNew: boolean) => {
     setBusy(true);
@@ -181,7 +228,10 @@ export default function CredentialMutationApprovalPage() {
       // this is the moment the new device can be claimed for the account — and
       // a claim that lands here counts, or the next refusal would send a human
       // who already has a session back through login for nothing.
-      setDeviceClaimed(await registerEnrolledDevice());
+      const claimed = await registerEnrolledDevice();
+      claimPromiseRef.current = Promise.resolve(claimed ? "claimed" : "unclaimed");
+      setDeviceClaimed(claimed);
+      if (claimed) setDeviceEnrollmentRequired(false);
       setNeedsPasskeySetup(false);
     } catch (caught) {
       if (caught instanceof ApiError && caught.status === 401) {
@@ -213,60 +263,69 @@ export default function CredentialMutationApprovalPage() {
       approvalId={id}
       status={ceremony === null ? null : hostStatus("credential_mutation", ceremony.status)}
     >
-      <div className="app-head">
-        <div>
-          <h1 className="app-title">{title}</h1>
-          <p className="app-sub">
-            Review the exact target and metadata change, then confirm with your passkey.
-          </p>
-        </div>
+      <div className={styles.approvalHead}>
+        <h1 className={styles.approvalTitle}>{title}</h1>
+        <p className={styles.approvalSub}>
+          Review the exact target and metadata change, then confirm with your passkey.
+        </p>
       </div>
 
       {error === WRONG_ACCOUNT_DEVICE_MESSAGE ? (
         <WrongAccountNotice approvalPath={`/vault/mutate/${encodeURIComponent(id)}`} />
       ) : error !== null ? (
-        <div className="app-banner err">{error}</div>
+        <div className={`${styles.banner} ${styles.bannerErr}`} role="alert">
+          {error}
+        </div>
       ) : null}
-      {ceremony === null && error === null && <p className="app-sub">Loading…</p>}
+      {ceremony === null && error === null && <p className={styles.approvalSub}>Loading…</p>}
       {terminal !== null && (
-        <div className={`app-banner ${ceremony?.status === "approved" ? "ok" : ""}`}>
+        <div
+          className={`${styles.banner}${ceremony?.status === "approved" ? ` ${styles.bannerOk}` : ""}`}
+        >
           {terminal}
         </div>
       )}
 
       {ceremony !== null && (
-        <section className="app-card" aria-labelledby="credential-target">
-          <h2 className="app-title" id="credential-target" style={{ fontSize: "var(--t-lg)" }}>
-            {ceremony.credential.service ?? "Credential"} · {ceremony.credential.name}
-          </h2>
-          <p className="mono app-sub" style={{ overflowWrap: "anywhere", marginTop: "var(--s-3)" }}>
-            {ceremony.credential.reference}
+        <section className={styles.approvalCard} aria-labelledby="credential-target">
+          <div className={styles.approvalCardHead}>
+            <h2 className={styles.approvalTarget} id="credential-target">
+              {ceremony.credential.service ?? "Credential"} · {ceremony.credential.name}
+            </h2>
+            <span
+              className={`${styles.tag} ${ceremony.operation === "delete" ? styles.tagDanger : styles.tagAuth}`}
+            >
+              {ceremony.operation === "delete" ? "Delete" : "Edit"}
+            </span>
+          </div>
+          <p className={styles.approvalMetaLine}>
+            <span className={styles.codeInline}>{ceremony.credential.reference}</span>
           </p>
 
-          <div style={{ marginTop: "var(--s-6)" }}>
-            <p className="sect-label">Before</p>
+          <div className={styles.diffBlock}>
+            <p className={styles.diffHeading}>Before</p>
             <Metadata value={ceremony.before} />
           </div>
           {ceremony.after !== null && (
-            <div style={{ marginTop: "var(--s-6)" }}>
-              <p className="sect-label">After</p>
+            <div className={styles.diffBlock}>
+              <p className={styles.diffHeading}>After</p>
               <Metadata value={ceremony.after} />
             </div>
           )}
           {ceremony.operation === "delete" && (
-            <div className="app-banner err" style={{ marginTop: "var(--s-6)" }}>
+            <div className={`${styles.banner} ${styles.bannerErr}`}>
               This removes the credential from agent use. The secret value is never shown.
             </div>
           )}
 
           {ceremony.status === "pending" && (
             <>
-              <div className="approval-actions">
+              <div className={styles.actions}>
                 {needsPasskeySetup ? (
                   <PasskeySetup onSetup={setUpPasskey} busy={busy} />
                 ) : (
                   <button
-                    className="btn-primary"
+                    className={`${styles.btn} ${ceremony.operation === "delete" ? styles.btnDangerSolid : styles.btnAuth}`}
                     type="button"
                     onClick={() => void approve()}
                     disabled={busy}
@@ -279,7 +338,7 @@ export default function CredentialMutationApprovalPage() {
                   </button>
                 )}
                 <button
-                  className="btn-secondary"
+                  className={styles.btn}
                   type="button"
                   onClick={() => {
                     if (!leave("pending")) router.push("/");
@@ -289,7 +348,7 @@ export default function CredentialMutationApprovalPage() {
                   Cancel
                 </button>
               </div>
-              <p className="app-sub">Cancel leaves this request pending until it expires.</p>
+              <p className={styles.cancelNote}>Cancel leaves this request pending until it expires.</p>
             </>
           )}
         </section>

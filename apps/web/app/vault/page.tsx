@@ -29,7 +29,11 @@ import {
   revealCredentialWithVouchflow,
 } from "../lib/console";
 import { parseHostList } from "../lib/hosts";
-import { getPairingState, registerEnrolledDevice } from "../lib/pairing";
+import {
+  getPairingState,
+  isDeviceEnrollmentRequired,
+  registerEnrolledDevice,
+} from "../lib/pairing";
 import { getVouchflow } from "../lib/vouchflow";
 import { type CardMeta, isLegacyCard } from "../lib/wallet";
 import styles from "./console.module.css";
@@ -1365,7 +1369,16 @@ function EditMetadataModal({
           "Enroll this browser's passkey in Connections & Settings before editing credential metadata.",
         );
       }
-      await registerEnrolledDevice();
+      try {
+        await registerEnrolledDevice({ auto: true });
+      } catch (claimErr) {
+        if (isDeviceEnrollmentRequired(claimErr)) {
+          throw new Error(
+            "This browser isn't enrolled for your account (or was removed). Enroll it in Connections & Settings before editing credential metadata.",
+          );
+        }
+        throw claimErr;
+      }
       const approval = await apiPost<{ approval_id: string }>("/v1/vault/mutation-approvals", {
         operation: "edit",
         reference: cred.reference,

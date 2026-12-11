@@ -52,12 +52,32 @@ export async function getPairingState(): Promise<{ enrolled: boolean; deviceId: 
  * browser that DID claim is therefore a wrong-account session, not a missing
  * one, and signing in again cannot fix it.
  */
-export async function registerEnrolledDevice(): Promise<boolean> {
+export async function registerEnrolledDevice(options?: { auto?: boolean }): Promise<boolean> {
   const { enrolled, deviceId } = await getPairingState();
   if (!enrolled || deviceId === null) return false;
-  await apiPost("/v1/vouchflow/devices", { device_token: deviceId });
+  await apiPost(
+    "/v1/vouchflow/devices",
+    options?.auto === true ? { device_token: deviceId, auto: true } : { device_token: deviceId },
+  );
   return true;
 }
+
+/**
+ * The server refused an automatic mount-time claim because this account
+ * already has other enrolled device(s) and this browser is not among them
+ * (for example, it was explicitly removed from Settings). Explicit re-enrollment
+ * is required before this browser can approve requests again.
+ */
+export function isDeviceEnrollmentRequired(caught: unknown): boolean {
+  return (
+    caught instanceof ApiError &&
+    caught.status === 409 &&
+    caught.message === "device_enrollment_required"
+  );
+}
+
+export const DEVICE_ENROLLMENT_REQUIRED_MESSAGE =
+  "This browser isn't enrolled for your account (or was removed). Re-enroll this browser to approve.";
 
 /**
  * The passkey that signed was never claimed by the account whose approval it

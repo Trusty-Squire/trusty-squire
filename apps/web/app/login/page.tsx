@@ -1,6 +1,9 @@
 "use client";
 
+import Link from "next/link";
 import { OAuthButtons } from "../components/OAuthButtons";
+import { SquireMark } from "../components/SquireMark";
+import styles from "../daylight.module.css";
 import { useQueryParam } from "../lib/use-query-param";
 
 const ERRORS: Record<string, string> = {
@@ -18,32 +21,35 @@ export default function LoginPage() {
       : null;
 
   return (
-    <main className="login">
-      {/* left — anchored auth column with a border-right hairline */}
-      <section className="auth">
-        <div className="glow" />
-        {/* refined { } mark — hairline square, mono accent (replaces the
-            old shield+text SVG) */}
-        <div className="mark">
-          <span className="mono">{"{ }"}</span>
+    <main className={`${styles.daylight} ${styles.login}`}>
+      <section className={styles.loginAuth}>
+        <div className={styles.loginBrand}>
+          <Link className={styles.brand} href="/" aria-label="Trusty Squire">
+            <SquireMark size={24} />
+            <span aria-hidden="true">trusty squire.</span>
+          </Link>
         </div>
-        <h1>Sign in</h1>
-        <p className="subt">Your vault and connected agents, in one place.</p>
+        <h1 className={styles.loginTitle}>Sign in</h1>
+        <p className={styles.loginSub}>Your vault and connected agents, in one place.</p>
         <OAuthButtons next={next} />
-        {error !== null && <p className="auth-err">{error}</p>}
-        <div className="foot">secured · oauth only · no passwords stored</div>
+        {error !== null && (
+          <p className={styles.loginError} role="alert">
+            {error}
+          </p>
+        )}
+        <div className={styles.loginFoot}>Secured · OAuth only · No passwords stored</div>
       </section>
 
-      {/* right — quiet statement over a faint masked grid + glow */}
-      <section className="stage" aria-hidden="true">
-        <div className="grid" />
-        <div className="glow" />
-        <div className="statement">
-          <div className="lead">
+      <section className={styles.loginStage} aria-hidden="true">
+        <div className={styles.loginGrid} />
+        <div className={styles.loginStatement}>
+          <div className={styles.loginLead}>
             Your keys, <em>collected by your squire,</em> handled like a tool.
           </div>
-          <div className="tag">
-            encrypted · used only via the proxy · never shown to an agent
+          <div className={styles.loginGuarantees}>
+            <span className={styles.loginChip}>Encrypted at rest</span>
+            <span className={styles.loginChip}>Used only via the proxy</span>
+            <span className={styles.loginChip}>Never shown to an agent</span>
           </div>
         </div>
       </section>

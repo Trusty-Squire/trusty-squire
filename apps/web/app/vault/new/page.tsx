@@ -7,6 +7,7 @@ import { CardEntry } from "../../components/CardEntry";
 import { CredentialFields, type FieldsResult } from "../../components/CredentialFields";
 import { deriveLoginTarget, parseHostList } from "../../lib/hosts";
 import { ApiError, apiPost } from "../../lib/api";
+import styles from "../console.module.css";
 
 type Kind = "api_key" | "login" | "card";
 
@@ -97,10 +98,10 @@ export default function NewCredentialPage() {
 
   return (
     <AppShell>
-      <div className="app-head">
+      <div className={styles.pageHead}>
         <div>
-          <h1 className="app-title">New credential</h1>
-          <p className="app-sub">
+          <h1 className={styles.pageTitle}>New credential</h1>
+          <p className={styles.pageSub}>
             {kind === "login"
               ? "Encrypted; filled into sign-in pages for you, never shown to an agent."
               : kind === "card"
@@ -109,6 +110,8 @@ export default function NewCredentialPage() {
           </p>
         </div>
       </div>
+
+      <div className={styles.formSurface}>
 
       <div className="seg" role="group" aria-label="Credential kind">
         <button type="button" aria-pressed={kind === "api_key"} onClick={() => setKind("api_key")}>
@@ -245,6 +248,7 @@ export default function NewCredentialPage() {
           </div>
         </form>
       )}
+      </div>
     </AppShell>
   );
 }

@@ -23,7 +23,13 @@ interface WhoamiPayload {
   display_name: string | null;
 }
 
-const CONSOLE_V4_ROUTES = new Set(["/vault", "/vault/activity", "/vault/settings"]);
+const CONSOLE_V4_ROUTES = new Set([
+  "/vault",
+  "/vault/activity",
+  "/vault/settings",
+  "/vault/new",
+  "/vault/card",
+]);
 
 function isPro(status: PlanStatus | null): boolean {
   return (
@@ -148,9 +154,9 @@ export function AppShell({
     router.push("/");
   }
 
-  // Strictly scope Console v4 to /vault, /vault/activity, and /vault/settings.
-  // Anonymous approval pages (/vault/pay/*, /vault/fetch/*, /vault/mutate*) and
-  // other routes (/agents, /billing, /vault/new, /vault/card) keep the original shell.
+  // Strictly scope Console v4 to authenticated vault routes (/vault, /vault/activity,
+  // /vault/settings, /vault/new, /vault/card). Out-of-scope routes (/agents, /billing)
+  // keep the original shell. Approval routes use ApprovalFrame's daylight layout.
   if (!isConsoleV4) {
     return (
       <div className="app-shell">
@@ -268,7 +274,7 @@ export function AppShell({
     );
   }
 
-  const onVault = pathname === "/vault";
+  const onVault = pathname === "/vault" || pathname === "/vault/new" || pathname === "/vault/card";
   const onActivity = pathname === "/vault/activity";
   const onSettings = pathname === "/vault/settings";
 

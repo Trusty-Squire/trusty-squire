@@ -43,6 +43,10 @@ vi.mock("../../lib/pairing", () => ({
   approvalErrorMessage: (err: unknown, fallback: string) =>
     err instanceof Error ? err.message : fallback,
   getPairingState: mandate.getPairingState,
+  isDeviceEnrollmentRequired: (err: unknown) =>
+    err instanceof api.ApiError &&
+    err.status === 409 &&
+    err.message === "device_enrollment_required",
   registerEnrolledDevice: mandate.registerEnrolledDevice,
 }));
 vi.mock("../../lib/vouchflow", () => ({
@@ -873,7 +877,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(api.apiPost).not.toHaveBeenCalled();
   });
 
-  it("keeps out-of-scope routes (/agents, /vault/card) on the original shell and provides mobile Sign out on /vault", async () => {
+  it("keeps out-of-scope routes (/agents, /billing) on the original shell and provides mobile Sign out on /vault", async () => {
     mockLists([FULL_CARD]);
     nav.pathname = "/agents";
     const { container, unmount } = render(
@@ -895,5 +899,38 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(signOutButtons.length).toBeGreaterThanOrEqual(2);
     expect(screen.getAllByRole("link", { name: "Agents" }).length).toBeGreaterThanOrEqual(1);
     expect(screen.getAllByRole("link", { name: "Services" }).length).toBeGreaterThanOrEqual(1);
+  });
+
+  it("keeps a removed browser unclaimed when saving a credential metadata edit from /vault", async () => {
+    mockLists([], [SAMPLE_CRED]);
+    const removedTokens = new Set(["removed_browser"]);
+    const claimedTokens = new Set(["other_device"]);
+    mandate.registerEnrolledDevice.mockImplementation(async (opts?: { auto?: boolean }) => {
+      if (opts?.auto === true && removedTokens.has("removed_browser")) {
+        throw new api.ApiError("device_enrollment_required", 409);
+      }
+      claimedTokens.add("removed_browser");
+      return true;
+    });
+
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit credential" }));
+
+    const labelInput = screen.getByLabelText("Label");
+    await user.clear(labelInput);
+    await user.type(labelInput, "prod-renamed");
+    await user.click(screen.getByRole("button", { name: "Save changes" }));
+
+    expect(
+      await screen.findByText(/enroll it in connections & settings before editing/i),
+    ).toBeTruthy();
+    expect(mandate.registerEnrolledDevice).toHaveBeenCalledWith({ auto: true });
+    expect(claimedTokens.has("removed_browser")).toBe(false);
+    expect(api.apiPost).not.toHaveBeenCalled();
+    expect(mandate.signPayload).not.toHaveBeenCalled();
   });
 });

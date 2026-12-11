@@ -3,6 +3,7 @@
 
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
+import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, SESSION_COOKIE_NAME, signSessionJwt } from "../auth/session.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import { buildServer } from "../server.js";
@@ -160,5 +161,63 @@ describe("telegram linking + webhook", () => {
     });
     expect(after.statusCode).toBe(200);
     expect(after.json()).toEqual({ connected: true });
+  });
+
+  it("unlinks Telegram idempotently via DELETE /v1/telegram/link and rejects agent tokens", async () => {
+    const token = await mintLinkToken();
+    await server.inject({
+      method: "POST",
+      url: "/v1/telegram/webhook",
+      headers: { "x-telegram-bot-api-secret-token": WEBHOOK_SECRET },
+      payload: { message: { text: `/start ${token}`, chat: { id: 777 } } },
+    });
+
+    // Agent bearer token must be rejected by requireWeb.
+    const agent = issueAgentSession({
+      account_id: accountId,
+      agent_identity: "claude-code",
+      agent_version: "1.0.0",
+      now: new Date(nowMs),
+    });
+    await deps.agentSessionStore.insert(agent.record);
+    const agentRes = await server.inject({
+      method: "DELETE",
+      url: "/v1/telegram/link",
+      headers: { authorization: `Bearer ${agent.raw_token}` },
+    });
+    expect([401, 403]).toContain(agentRes.statusCode);
+    expect((await deps.accountStore.findAccountById(accountId))?.telegram_chat_id).toBe("777");
+
+    // Unauthenticated call rejected.
+    const anonRes = await server.inject({
+      method: "DELETE",
+      url: "/v1/telegram/link",
+    });
+    expect(anonRes.statusCode).toBe(401);
+
+    // Web session unlinks -> 204 and status becomes disconnected.
+    const unlinkRes = await server.inject({
+      method: "DELETE",
+      url: "/v1/telegram/link",
+      headers: { cookie: webCookie },
+    });
+    expect(unlinkRes.statusCode).toBe(204);
+    expect((await deps.accountStore.findAccountById(accountId))?.telegram_chat_id).toBeNull();
+
+    const statusAfter = await server.inject({
+      method: "GET",
+      url: "/v1/telegram/status",
+      headers: { cookie: webCookie },
+    });
+    expect(statusAfter.statusCode).toBe(200);
+    expect(statusAfter.json()).toEqual({ connected: false });
+
+    // Repeat unlink is idempotent -> still 204.
+    const repeatRes = await server.inject({
+      method: "DELETE",
+      url: "/v1/telegram/link",
+      headers: { cookie: webCookie },
+    });
+    expect(repeatRes.statusCode).toBe(204);
   });
 });
