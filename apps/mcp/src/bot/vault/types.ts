@@ -6,6 +6,8 @@ import type {
   VaultCardSummary,
   VaultEntrySummary,
   VaultLoginSecret,
+  VaultOtpResolveContext,
+  VaultOtpSecret,
 } from "../repl/broker-bridge.js";
 import { BrokerRefusal } from "../broker/refusal.js";
 
@@ -227,8 +229,8 @@ export interface VaultProvider {
   resolveOtpSecret?(
     sourceId: string | undefined,
     topOrigin: string,
-    options?: VaultOtpResolveOptions,
-  ): Promise<{ code: string } | null>;
+    context?: VaultOtpResolveContext & VaultOtpResolveOptions,
+  ): Promise<VaultOtpSecret | null>;
   resolveCardSecret?(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(

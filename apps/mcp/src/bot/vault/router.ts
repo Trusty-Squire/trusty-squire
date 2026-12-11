@@ -8,6 +8,8 @@ import type {
   VaultCardSummary,
   VaultEntrySummary,
   VaultLoginSecret,
+  VaultOtpResolveContext,
+  VaultOtpSecret,
 } from "../repl/broker-bridge.js";
 import {
   assertValidVaultSelectors,
@@ -153,9 +155,11 @@ export class VaultProviderRouter implements ReplVaultProvider {
   async resolveOtpSecret(
     sourceId: string | undefined,
     topOrigin: string,
-  ): Promise<{ code: string } | null> {
+    context?: VaultOtpResolveContext,
+  ): Promise<VaultOtpSecret | null> {
     const adapter = this.pickProvider({
       ref: sourceId,
+      fallbackDefault: this.paymentProvider,
     });
     if (adapter.resolveOtpSecret === undefined) {
       throw new BrokerRefusal(
@@ -163,7 +167,7 @@ export class VaultProviderRouter implements ReplVaultProvider {
         `vault.otp is not supported by vault provider "${adapter.id}"`,
       );
     }
-    const otp = await adapter.resolveOtpSecret(sourceId, topOrigin);
+    const otp = await adapter.resolveOtpSecret(sourceId, topOrigin, context);
     if (otp !== null && otp.code.length > 0) {
       this.ceremonyGate?.registerSecretMarker(otp.code);
     }
@@ -180,7 +184,10 @@ export class VaultProviderRouter implements ReplVaultProvider {
     const adapter = this.pickProvider({
       provider: request.provider,
       account: request.account,
-      fallbackDefault: request.kind === "payment" ? this.paymentProvider : this.defaultProvider,
+      fallbackDefault:
+        request.kind === "payment" || request.kind === "otp"
+          ? this.paymentProvider
+          : this.defaultProvider,
     });
     if (adapter.requestApproval === undefined) {
       throw new BrokerRefusal(

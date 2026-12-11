@@ -9,7 +9,16 @@ import {
   type ReleasedCardApproval,
 } from "../../card-release-approval.js";
 import type { CheckoutCard } from "../../checkout.js";
-import type { VaultCardSecret } from "../../repl/broker-bridge.js";
+import type {
+  VaultApprovalDecision,
+  VaultApprovalRequest,
+  VaultCardSecret,
+} from "../../repl/broker-bridge.js";
+import {
+  MacOsMessagesOtpError,
+  type MacOsMessagesOtpHelper,
+  isMacOsMessagesOtpEnvEnabled,
+} from "../../otp/index.js";
 import {
   LocalVaultFetchPolicy,
   type VaultFetchPolicyConfig,
@@ -57,6 +66,8 @@ export interface SquireVaultProviderOptions {
   readonly fetchPolicy?: LocalVaultFetchPolicy;
   readonly fetchPolicyConfig?: VaultFetchPolicyConfig;
   readonly ceremonyGate?: CeremonyGate;
+  readonly resolveMacOsMessagesOtpHelper?: () => MacOsMessagesOtpHelper | null;
+  readonly otpApprovalHandler?: (request: VaultApprovalRequest) => Promise<VaultApprovalDecision>;
 }
 
 /**
@@ -297,13 +308,84 @@ export function createSquireVaultProvider(
         throw err;
       }
     },
-    resolveOtpSecret: async () => {
+    resolveOtpSecret: async (sourceId, topOrigin, context) => {
+      const requestedChannel = context?.channel;
+      if (requestedChannel === "email" || requestedChannel === "totp") {
+        throw new BrokerRefusal(
+          "vault_otp_not_supported",
+          `OTP channel "${requestedChannel}" is not supported by the default broker vault provider`,
+        );
+      }
+
+      const helper = options.resolveMacOsMessagesOtpHelper?.() ?? null;
+      if (helper !== null) {
+        try {
+          const match = await helper.resolveOtp({
+            origin: topOrigin,
+            ...(sourceId !== undefined ? { sourceId } : {}),
+            ...(context?.accountId !== undefined ? { accountId: context.accountId } : {}),
+            ...(context?.service !== undefined ? { service: context.service } : {}),
+            ...(context?.challengeStart !== undefined
+              ? { challengeStart: context.challengeStart }
+              : {}),
+            ...(context?.timeoutMs !== undefined ? { timeoutMs: context.timeoutMs } : {}),
+            ...(context?.ownerApprovedSelection !== undefined
+              ? { ownerApprovedSelection: context.ownerApprovedSelection }
+              : {}),
+            ...(context?.signal !== undefined ? { signal: context.signal } : {}),
+          });
+          return {
+            code: match.code,
+            messageId: match.messageId,
+            senderLabel: match.senderLabel,
+            receivedAtMs: match.receivedAtMs,
+            markDelivering: match.markDelivering,
+            commit: match.commit,
+            release: match.release,
+          };
+        } catch (err) {
+          if (
+            err instanceof MacOsMessagesOtpError &&
+            err.code === "ambiguous_match" &&
+            err.candidates !== undefined
+          ) {
+            const notifyUser = brokerNotifier();
+            await notifyUser
+              ?.(err.message, {
+                code: "ambiguous_match",
+                candidates: err.candidates,
+              })
+              .catch(() => undefined);
+          }
+          throw err;
+        }
+      }
+
+      if (
+        !isMacOsMessagesOtpEnvEnabled() &&
+        (requestedChannel === "macos_messages" || sourceId === "macos_messages")
+      ) {
+        throw new MacOsMessagesOtpError(
+          "otp_opt_in_required",
+          "macOS Messages OTP reading is disabled by default. Opt in explicitly via TRUSTY_SQUIRE_MACOS_MESSAGES_OTP=1 (or broker config) and grant macOS Full Disk Access.",
+        );
+      }
+
       throw new BrokerRefusal(
         "vault_otp_not_supported",
         "vault.otp is not supported by the default broker vault provider",
       );
     },
     requestApproval: async (request) => {
+      if (request.kind === "otp") {
+        if (options.otpApprovalHandler === undefined) {
+          throw new BrokerRefusal(
+            "approval_kind_not_supported",
+            "Authenticated owner OTP selection handler is not configured on this broker",
+          );
+        }
+        return await options.otpApprovalHandler(request);
+      }
       assertExplicitAccountMatches(request.account);
       const api = getApi();
       if (api === null) {
