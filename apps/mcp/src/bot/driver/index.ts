@@ -25,6 +25,8 @@ export {
   probeSquirewrightEgressGeo,
   resolveSquirewrightChromeBinary,
   resolveStickyProxyForProfile,
+  peekStickyProxyForProfile,
+  canonicalProxyKey,
   type SquirewrightLaunchOptions,
   type SquirewrightLaunchArgOptions,
   type SquirewrightRemoteConnectOptions,

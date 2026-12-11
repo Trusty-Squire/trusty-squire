@@ -240,8 +240,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private readonly dialogHistory: SquirewrightDialogRecord[] = [];
   private readonly pendingDialogsById = new Map<
     string,
-    { record: SquirewrightDialogRecord; page: InternalPageState }
+    { record: SquirewrightDialogRecord; page: InternalPageState; answering?: boolean }
   >();
+  private readonly dialogChangeListeners = new Set<(pageId: OpaquePageId) => void>();
+  private readonly ceremonyGateTokens = new Set<symbol>();
   private readonly fileChooserHistory: SquirewrightFileChooserRecord[] = [];
   private nextFileChooserFiles: string[] | null = null;
   private readonly downloads = new Map<string, SquirewrightDownloadRecord>();
@@ -320,10 +322,33 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return this.launcher.proxy?.server ?? null;
   }
 
-  get proxyHasCredentials(): boolean {
-    return (
-      this.launcher.proxy?.username !== undefined || this.launcher.proxy?.password !== undefined
-    );
+  get effectiveProxyUrl(): string | null {
+    const p = this.launcher.proxy;
+    if (p === null) return null;
+    return `${p.server}|${p.username ?? ""}|${p.password ?? ""}`;
+  }
+
+  /** Subscribe to dialog open/close/answer transitions (used by raw-CDP live share). */
+  onDialogsChanged(listener: (pageId: OpaquePageId) => void): () => void {
+    this.dialogChangeListeners.add(listener);
+    return () => {
+      this.dialogChangeListeners.delete(listener);
+    };
+  }
+
+  private notifyDialogsChanged(pageId: OpaquePageId): void {
+    for (const listener of [...this.dialogChangeListeners]) {
+      try {
+        listener(pageId);
+      } catch {
+        // Never allow listener errors to disrupt driver event flow.
+      }
+    }
+  }
+
+  /** Mask any released PAN/CVV substrings in text before sharing with viewers. */
+  maskOutput(text: string): string {
+    return this.cardMask.maskText(text);
   }
 
   async attemptLocalCaptcha(
@@ -357,19 +382,33 @@ export class SquirewrightDriver implements ReplDriverBackend {
     if (entry === undefined) {
       throw new Error("stale_native_dialog");
     }
+    if (entry.answering === true) {
+      throw new Error("native_dialog_answer_in_flight");
+    }
     if (promptText !== undefined && (entry.record.type !== "prompt" || action !== "accept")) {
       throw new Error("prompt_text_requires_prompt_accept");
     }
+    entry.answering = true;
+    try {
+      await this.client.send(
+        "Page.handleJavaScriptDialog",
+        {
+          accept: action === "accept",
+          ...(promptText !== undefined ? { promptText } : {}),
+        },
+        { sessionId: entry.page.cdpSessionId, timeoutMs: 3_000 },
+      );
+    } catch (err) {
+      entry.answering = false;
+      throw err;
+    }
+    // Only clear after Chrome acknowledges `Page.handleJavaScriptDialog` so a
+    // failed/timed-out answer never hides a still-live prompt.
     this.pendingDialogsById.delete(id);
     entry.record.status = action === "accept" ? "accepted" : "dismissed";
-    await this.client.send(
-      "Page.handleJavaScriptDialog",
-      {
-        accept: action === "accept",
-        ...(promptText !== undefined ? { promptText } : {}),
-      },
-      { sessionId: entry.page.cdpSessionId, timeoutMs: 3_000 },
-    );
+    entry.page.dialogRevision += 1;
+    for (const wake of [...entry.page.dialogWaiters]) wake();
+    this.notifyDialogsChanged(entry.page.pageId);
   }
 
   getDialogHistory(pageId?: OpaquePageId): SquirewrightDialogRecord[] {
@@ -466,17 +505,34 @@ export class SquirewrightDriver implements ReplDriverBackend {
   }
 
   bindCeremonyGate(gate: CeremonyGate): () => void {
-    this.unbindCeremonyGateFn?.();
-    this.ceremonyGate = gate;
-    const unsubscribe = gate.onCardMaskRegistered((card) => {
-      this.registerCardValueOutputMask(card);
-    });
-    this.unbindCeremonyGateFn = () => {
-      unsubscribe();
-      this.ceremonyGate = null;
-      this.unbindCeremonyGateFn = null;
+    // Reference-count bindings on a shared driver so closing one sibling
+    // session never detaches the card-mask listener while another session on
+    // the same Chrome cell is still alive.
+    if (this.ceremonyGate !== gate) {
+      this.unbindCeremonyGateFn?.();
+      this.ceremonyGateTokens.clear();
+      this.ceremonyGate = gate;
+      const unsubscribe = gate.onCardMaskRegistered((card) => {
+        this.registerCardValueOutputMask(card);
+      });
+      this.unbindCeremonyGateFn = () => {
+        unsubscribe();
+        this.ceremonyGate = null;
+        this.unbindCeremonyGateFn = null;
+        this.ceremonyGateTokens.clear();
+      };
+    }
+    const token = Symbol("ceremony-gate-binding");
+    this.ceremonyGateTokens.add(token);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.ceremonyGateTokens.delete(token);
+      if (this.ceremonyGateTokens.size === 0) {
+        this.unbindCeremonyGateFn?.();
+      }
     };
-    return this.unbindCeremonyGateFn;
   }
 
   private assertNotCeremonySilenced(surface: string): void {
@@ -737,6 +793,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
         this.pendingDialogsById.set(id, { record, page });
         page.dialogRevision += 1;
         for (const wake of [...page.dialogWaiters]) wake();
+        this.notifyDialogsChanged(page.pageId);
       }),
     );
 
@@ -754,6 +811,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
         }
         page.dialogRevision += 1;
         for (const wake of [...page.dialogWaiters]) wake();
+        this.notifyDialogsChanged(page.pageId);
       }),
     );
 

@@ -37,10 +37,13 @@ import {
   withAgentShareControl,
 } from "../live-share.js";
 import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
+import { profilePathIdentity } from "../profile-path.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import {
+  canonicalProxyKey,
   createOpaqueBrowserDriver,
   createSquirewrightLiveShareProvider,
+  peekStickyProxyForProfile,
   resolveDriverBackendKind,
   SquirewrightDriver,
   SquirewrightSessionView,
@@ -937,10 +940,11 @@ export class OperatorBroker implements BrokerTransportPort {
       driver: SquirewrightDriver | null;
       refCount: number;
       background: boolean;
-      proxy: string | null;
+      proxyKey: string | null;
       initialPageClaimed: boolean;
     }
   >();
+  private readonly legacyActiveProfiles = new Map<string, number>();
   constructor(
     private readonly config: {
       registryBaseUrl: string;
@@ -967,6 +971,8 @@ export class OperatorBroker implements BrokerTransportPort {
       squirewrightProbeEgressGeo?: SquirewrightLaunchOptions["probeEgressGeo"];
       /** Optional Tier-1 local CAPTCHA configuration for Squirewright sessions. */
       squirewrightCaptchaOptions?: Tier1CaptchaOptions;
+      /** Optional headless override for Squirewright launches (e.g. headless CI testing headed-cell reuse). */
+      squirewrightHeadless?: boolean;
       /** Optional factory used when `driverBackend === "squirewright"` opens a REPL session. */
       squirewrightDriverFactory?: (ctx: {
         principal: BrokerPrincipal;
@@ -1327,6 +1333,50 @@ export class OperatorBroker implements BrokerTransportPort {
     return this.cancel(principal, requestId);
   }
 
+  /** Resolve normalized durable profile path (or undefined for ephemeral opens). */
+  private resolveDurableProfileDir(input: {
+    profile?: string | undefined;
+    ephemeral?: boolean | undefined;
+  }): string | undefined {
+    if (input.ephemeral === true) return undefined;
+    if (input.profile !== undefined) {
+      return resolveNamedProfileDir(
+        input.profile,
+        this.config.profilesRootDir !== undefined
+          ? { profilesRootDir: this.config.profilesRootDir }
+          : undefined,
+      );
+    }
+    return this.config.defaultProfileDir ?? currentProfileDir();
+  }
+
+  private hasActiveSquirewrightCell(profileKey: string): boolean {
+    const existing = this.squirewrightCells.get(profileKey);
+    if (existing === undefined) return false;
+    if (existing.driver?.client.isClosed === true) {
+      this.squirewrightCells.delete(profileKey);
+      return false;
+    }
+    return true;
+  }
+
+  private hasActiveLegacyProfile(profileKey: string): boolean {
+    if ((this.legacyActiveProfiles.get(profileKey) ?? 0) > 0) return true;
+    return brokerBrowserCustody()?.hasActiveProfile?.(profileKey) === true;
+  }
+
+  private claimLegacyProfile(profileKey: string): () => void {
+    this.legacyActiveProfiles.set(profileKey, (this.legacyActiveProfiles.get(profileKey) ?? 0) + 1);
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const next = (this.legacyActiveProfiles.get(profileKey) ?? 1) - 1;
+      if (next <= 0) this.legacyActiveProfiles.delete(profileKey);
+      else this.legacyActiveProfiles.set(profileKey, next);
+    };
+  }
+
   /** open: start one operator session on the shared browser. */
   async open(
     principal: BrokerPrincipal,
@@ -1357,6 +1407,15 @@ export class OperatorBroker implements BrokerTransportPort {
     if (selectedBackend === "squirewright" && input.repl === true && input.ceremony !== true) {
       return await this.openSquirewrightSession(principal, input, requestSignal);
     }
+    const legacyProfileDir = this.resolveDurableProfileDir(input);
+    const legacyProfileKey =
+      legacyProfileDir !== undefined ? profilePathIdentity(legacyProfileDir) : undefined;
+    if (legacyProfileKey !== undefined && this.hasActiveSquirewrightCell(legacyProfileKey)) {
+      throw new BrokerRefusal(
+        "incompatible_runtime",
+        "Profile already has an active Squirewright session; close it before opening a legacy browser session on the same profile",
+      );
+    }
     const tool = findTool("operate_start", this.tools);
     if (tool === null || !isOperatorCommand(tool.name))
       throw new BrokerRefusal("unknown_tool", "Tool is not an operator command");
@@ -1379,59 +1438,69 @@ export class OperatorBroker implements BrokerTransportPort {
     let internalId = "";
     let targetId = "no-page";
     let reapedDuringOpen = false;
-    const sessionId = await this.authority.open(
-      principal,
-      async (id, signal) => {
-        if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
-        observation = await withOperatorRequestContext(
-          signal,
-          async () =>
-            // The connect re-auth ceremony needs no admission carve-out: starts
-            // are deliberately not Google-gated at all.
-            await withBrokerAdmission(
-              { sessionId: id, ...(account === undefined ? {} : { account }) },
-              async () =>
-                await tool.handler(args, pinnedApi, {
-                  ...(input.initialObservation === undefined
-                    ? {}
-                    : { initialObservation: input.initialObservation }),
-                  ...(input.profile === undefined ? {} : { profile: input.profile }),
-                  ...(input.ephemeral === true
-                    ? {
-                        ephemeral: true,
-                        onEphemeralReaped: async () => {
-                          reapedDuringOpen = true;
-                          const bridgeEntry = this.replBridges.get(id);
-                          if (bridgeEntry !== undefined) {
-                            bridgeEntry.bridge.close("ephemeral_idle_reaped");
-                            bridgeEntry.cleanup?.();
-                            this.replBridges.delete(id);
-                          }
-                          await this.authority.expireSession(id);
-                        },
-                      }
-                    : {}),
-                  ...(input.ephemeralIdleTtlMs === undefined
-                    ? {}
-                    : { ephemeralIdleTtlMs: input.ephemeralIdleTtlMs }),
-                  ...(input.background === undefined ? {} : { background: input.background }),
-                }),
-            ),
-        );
-        if (signal.aborted) throw signal.reason ?? new Error("operator_request_cancelled");
-        internalId = String((observation as { session_id: string }).session_id);
-        const session = sessionForCall(internalId);
-        if (session === undefined) {
-          await finishProvisionSession(internalId);
-          return {
-            targetId: "no-page",
-            invoke: async () => {
-              throw new BrokerRefusal("auth_required", "Connect before starting");
-            },
-            close: async () => true,
-            orphan: async () => undefined,
-          };
-        }
+    const releaseLegacyProfile =
+      legacyProfileKey !== undefined ? this.claimLegacyProfile(legacyProfileKey) : () => undefined;
+    let sessionId: string;
+    try {
+      sessionId = await this.authority.open(
+        principal,
+        async (id, signal) => {
+          if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
+          observation = await withOperatorRequestContext(
+            signal,
+            async () =>
+              // The connect re-auth ceremony needs no admission carve-out: starts
+              // are deliberately not Google-gated at all.
+              await withBrokerAdmission(
+                { sessionId: id, ...(account === undefined ? {} : { account }) },
+                async () =>
+                  await tool.handler(args, pinnedApi, {
+                    ...(input.initialObservation === undefined
+                      ? {}
+                      : { initialObservation: input.initialObservation }),
+                    ...(input.profile === undefined ? {} : { profile: input.profile }),
+                    ...(input.ephemeral === true
+                      ? {
+                          ephemeral: true,
+                          onEphemeralReaped: async () => {
+                            reapedDuringOpen = true;
+                            const bridgeEntry = this.replBridges.get(id);
+                            if (bridgeEntry !== undefined) {
+                              bridgeEntry.bridge.close("ephemeral_idle_reaped");
+                              bridgeEntry.cleanup?.();
+                              this.replBridges.delete(id);
+                            }
+                            await this.authority.expireSession(id);
+                          },
+                        }
+                      : {}),
+                    ...(input.ephemeralIdleTtlMs === undefined
+                      ? {}
+                      : { ephemeralIdleTtlMs: input.ephemeralIdleTtlMs }),
+                    ...(input.background === undefined ? {} : { background: input.background }),
+                  }),
+              ),
+          );
+          if (signal.aborted) throw signal.reason ?? new Error("operator_request_cancelled");
+          internalId = String((observation as { session_id: string }).session_id);
+          const session = sessionForCall(internalId);
+          if (session === undefined) {
+            await finishProvisionSession(internalId);
+            releaseLegacyProfile();
+            return {
+              targetId: "no-page",
+              invoke: async () => {
+                throw new BrokerRefusal("auth_required", "Connect before starting");
+              },
+              close: async () => {
+                releaseLegacyProfile();
+                return true;
+              },
+              orphan: async () => {
+                releaseLegacyProfile();
+              },
+            };
+          }
         targetId = await session.browser.brokerTargetId();
         const unbindGate =
           typeof session.browser.bindCeremonyGate === "function"
@@ -1518,6 +1587,7 @@ export class OperatorBroker implements BrokerTransportPort {
             stopOperateShare(session);
             defaultVault.cleanup();
             unbindGate?.();
+            releaseLegacyProfile();
           },
         });
         return {
@@ -1595,7 +1665,11 @@ export class OperatorBroker implements BrokerTransportPort {
                           : await executeOwned(),
                       signal,
                     );
-              return maskSessionOutput(session, remapSession(result, internalId, id));
+              const mapped = maskSessionOutput(session, remapSession(result, internalId, id));
+              if (name === "operate_finish" && closedResult(result)) {
+                releaseLegacyProfile();
+              }
+              return mapped;
             } catch (error) {
               const preDispatch = provenPreDispatchMutationFailure(error);
               if (!dispatchAttempted && preDispatch !== null)
@@ -1615,41 +1689,63 @@ export class OperatorBroker implements BrokerTransportPort {
             }
           },
           close: async (reason) => {
-            const bridgeEntry = this.replBridges.get(id);
-            if (bridgeEntry !== undefined) {
-              bridgeEntry.bridge.close(`session_close_${reason ?? "finish"}`);
-              bridgeEntry.cleanup?.();
-              this.replBridges.delete(id);
+            try {
+              const bridgeEntry = this.replBridges.get(id);
+              if (bridgeEntry !== undefined) {
+                bridgeEntry.bridge.close(`session_close_${reason ?? "finish"}`);
+                bridgeEntry.cleanup?.();
+                this.replBridges.delete(id);
+              }
+              if (sessionForCall(internalId) === undefined) {
+                await brokerBrowserCustody()?.release(session.browser);
+                return true;
+              }
+              if (reason === "expiry") return await forceFinishProvisionSession(internalId);
+              const result = await finishProvisionSession(internalId);
+              return result.closed;
+            } finally {
+              releaseLegacyProfile();
             }
-            if (sessionForCall(internalId) === undefined) {
-              await brokerBrowserCustody()?.release(session.browser);
-              return true;
-            }
-            if (reason === "expiry") return await forceFinishProvisionSession(internalId);
-            const result = await finishProvisionSession(internalId);
-            return result.closed;
           },
-          orphan: async () => await brokerBrowserCustody()?.orphan(session.browser),
+          orphan: async () => {
+            try {
+              await brokerBrowserCustody()?.orphan(session.browser);
+            } finally {
+              releaseLegacyProfile();
+            }
+          },
         };
       },
       async (id) => {
-        const sessionId = internalId === "" ? id : internalId;
-        const session = sessionForCall(sessionId);
-        if (session !== undefined && !(await finishProvisionSession(sessionId)).closed)
-          return false;
-        return (await brokerBrowserCustody()?.cleanupAdmission(id)) ?? false;
+        try {
+          const sessionId = internalId === "" ? id : internalId;
+          const session = sessionForCall(sessionId);
+          if (session !== undefined && !(await finishProvisionSession(sessionId)).closed)
+            return false;
+          return (await brokerBrowserCustody()?.cleanupAdmission(id)) ?? false;
+        } finally {
+          releaseLegacyProfile();
+        }
       },
       async (id) => {
-        const sessionId = internalId === "" ? id : internalId;
-        const session = sessionForCall(sessionId);
-        if (session !== undefined) {
-          await brokerBrowserCustody()?.orphan(session.browser);
-          return;
+        try {
+          const sessionId = internalId === "" ? id : internalId;
+          const session = sessionForCall(sessionId);
+          if (session !== undefined) {
+            await brokerBrowserCustody()?.orphan(session.browser);
+            return;
+          }
+          await brokerBrowserCustody()?.orphanAdmission(id);
+        } finally {
+          releaseLegacyProfile();
         }
-        await brokerBrowserCustody()?.orphanAdmission(id);
       },
       requestSignal,
     );
+    } catch (err) {
+      releaseLegacyProfile();
+      throw err;
+    }
     if (reapedDuringOpen) {
       await this.authority.expireSession(sessionId);
       throw new BrokerRefusal("stale_lease", "Ephemeral session expired during startup");
@@ -1681,23 +1777,26 @@ export class OperatorBroker implements BrokerTransportPort {
     setServingAccountId(account?.accountId ?? null);
 
     const isEphemeral = input.ephemeral === true;
-    const profileDir =
-      input.profile !== undefined
-        ? resolveNamedProfileDir(
-            input.profile,
-            this.config.profilesRootDir !== undefined
-              ? { profilesRootDir: this.config.profilesRootDir }
-              : undefined,
-          )
-        : !isEphemeral
-          ? (this.config.defaultProfileDir ?? currentProfileDir())
-          : undefined;
+    const profileDir = this.resolveDurableProfileDir(input);
+    const profileKey = profileDir !== undefined ? profilePathIdentity(profileDir) : undefined;
 
     const effectiveCdpEndpoint =
       this.config.cdpEndpoint ??
       (process.env.BOT_CDP_ENDPOINT !== undefined && process.env.BOT_CDP_ENDPOINT.trim().length > 0
         ? process.env.BOT_CDP_ENDPOINT.trim()
         : undefined);
+
+    if (
+      !isEphemeral &&
+      profileKey !== undefined &&
+      effectiveCdpEndpoint === undefined &&
+      this.hasActiveLegacyProfile(profileKey)
+    ) {
+      throw new BrokerRefusal(
+        "incompatible_runtime",
+        "Profile already has an active legacy browser session; close it before opening a Squirewright session on the same profile",
+      );
+    }
 
     let currentUrl = input.serviceUrl;
     let targetId = effectiveCdpEndpoint !== undefined ? "squirewright-remote-cdp" : "squirewright-cdp";
@@ -1715,11 +1814,16 @@ export class OperatorBroker implements BrokerTransportPort {
       principal,
       async (id, signal) => {
         if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
-        const requestedBackground = input.background ?? true;
-        const requestedProxy = input.proxy ?? null;
+        // Preserve omitted `background` mode on cell reuse (matching Milestone 2
+        // `runtime.ts:660-665`): an omitted mode adopts the active cell's mode,
+        // while an explicit conflicting mode is refused with `incompatible_runtime`.
+        const requestedBackground = input.background;
+        const requestedProxyKey =
+          input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
         const useSharedCell =
           !isEphemeral &&
           profileDir !== undefined &&
+          profileKey !== undefined &&
           this.config.squirewrightDriverFactory === undefined &&
           effectiveCdpEndpoint === undefined;
 
@@ -1730,7 +1834,7 @@ export class OperatorBroker implements BrokerTransportPort {
               driver: SquirewrightDriver | null;
               refCount: number;
               background: boolean;
-              proxy: string | null;
+              proxyKey: string | null;
               initialPageClaimed: boolean;
             }
           | undefined;
@@ -1760,19 +1864,25 @@ export class OperatorBroker implements BrokerTransportPort {
         };
 
         if (useSharedCell) {
-          const existingCell = this.squirewrightCells.get(profileDir);
-          if (existingCell !== undefined && existingCell.driver?.client.isClosed === true) {
-            this.squirewrightCells.delete(profileDir);
+          if (this.hasActiveLegacyProfile(profileKey)) {
+            throw new BrokerRefusal(
+              "incompatible_runtime",
+              "Profile already has an active legacy browser session; close it before opening a Squirewright session on the same profile",
+            );
           }
-          const liveCell = this.squirewrightCells.get(profileDir);
+          const existingCell = this.squirewrightCells.get(profileKey);
+          if (existingCell !== undefined && existingCell.driver?.client.isClosed === true) {
+            this.squirewrightCells.delete(profileKey);
+          }
+          const liveCell = this.squirewrightCells.get(profileKey);
           if (liveCell !== undefined) {
-            if (liveCell.background !== requestedBackground) {
+            if (requestedBackground !== undefined && liveCell.background !== requestedBackground) {
               throw new BrokerRefusal(
                 "incompatible_runtime",
                 `Profile already has an active ${liveCell.background ? "background" : "headed"} Squirewright session; close it before opening a ${requestedBackground ? "background" : "headed"} session`,
               );
             }
-            if (requestedProxy !== null && requestedProxy !== liveCell.proxy) {
+            if (requestedProxyKey !== null && requestedProxyKey !== liveCell.proxyKey) {
               throw new BrokerRefusal(
                 "incompatible_runtime",
                 "Profile already has an active Squirewright session with a different proxy configuration",
@@ -1781,8 +1891,14 @@ export class OperatorBroker implements BrokerTransportPort {
             liveCell.refCount += 1;
             activeCell = liveCell;
           } else {
+            const launchBackground = requestedBackground ?? true;
+            const effectiveProxyKey =
+              requestedProxyKey ?? canonicalProxyKey(peekStickyProxyForProfile(profileDir));
             const launchPromise = SquirewrightDriver.launch({
-              background: requestedBackground,
+              background: launchBackground,
+              ...(this.config.squirewrightHeadless !== undefined
+                ? { headless: this.config.squirewrightHeadless }
+                : {}),
               profileDir,
               ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
               ...(this.config.squirewrightProbeEgressGeo !== undefined
@@ -1797,26 +1913,27 @@ export class OperatorBroker implements BrokerTransportPort {
               driver: SquirewrightDriver | null;
               refCount: number;
               background: boolean;
-              proxy: string | null;
+              proxyKey: string | null;
               initialPageClaimed: boolean;
             } = {
               launchPromise,
               driver: null,
               refCount: 1,
-              background: requestedBackground,
-              proxy: requestedProxy,
+              background: launchBackground,
+              proxyKey: effectiveProxyKey,
               initialPageClaimed: false,
             };
             // Publish single-flight entry synchronously before awaiting launch
             // so concurrent first opens on the same durable profile share one Chrome cell.
-            this.squirewrightCells.set(profileDir, createdCell);
+            this.squirewrightCells.set(profileKey, createdCell);
             void launchPromise.then(
               (launched) => {
                 createdCell.driver = launched;
+                createdCell.proxyKey = launched.effectiveProxyUrl;
               },
               () => {
-                if (this.squirewrightCells.get(profileDir) === createdCell) {
-                  this.squirewrightCells.delete(profileDir);
+                if (this.squirewrightCells.get(profileKey) === createdCell) {
+                  this.squirewrightCells.delete(profileKey);
                 }
               },
             );
@@ -1826,11 +1943,12 @@ export class OperatorBroker implements BrokerTransportPort {
           try {
             driver = await awaitWithAbort(activeCell.launchPromise);
             activeCell.driver = driver;
+            activeCell.proxyKey = driver.effectiveProxyUrl;
           } catch (err) {
             activeCell.refCount = Math.max(0, activeCell.refCount - 1);
             if (activeCell.refCount === 0) {
-              if (this.squirewrightCells.get(profileDir) === activeCell) {
-                this.squirewrightCells.delete(profileDir);
+              if (this.squirewrightCells.get(profileKey) === activeCell) {
+                this.squirewrightCells.delete(profileKey);
               }
               void activeCell.launchPromise.then(
                 (launched) => launched.close().catch(() => undefined),
@@ -1863,7 +1981,10 @@ export class OperatorBroker implements BrokerTransportPort {
                     signal,
                   })
                 : await SquirewrightDriver.launch({
-                    background: requestedBackground,
+                    background: requestedBackground ?? true,
+                    ...(this.config.squirewrightHeadless !== undefined
+                      ? { headless: this.config.squirewrightHeadless }
+                      : {}),
                     ...(profileDir !== undefined ? { profileDir } : {}),
                     ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
                     ...(this.config.squirewrightProbeEgressGeo !== undefined
@@ -1879,8 +2000,8 @@ export class OperatorBroker implements BrokerTransportPort {
         const releaseDriver = async (): Promise<void> => {
           if (released) return;
           released = true;
-          if (useSharedCell && profileDir !== undefined && activeCell !== undefined) {
-            const cell = this.squirewrightCells.get(profileDir);
+          if (useSharedCell && profileKey !== undefined && activeCell !== undefined) {
+            const cell = this.squirewrightCells.get(profileKey);
             if (cell === activeCell) {
               cell.refCount = Math.max(0, cell.refCount - 1);
               if (cell.refCount > 0) {
@@ -1889,7 +2010,7 @@ export class OperatorBroker implements BrokerTransportPort {
                 }
                 return;
               }
-              this.squirewrightCells.delete(profileDir);
+              this.squirewrightCells.delete(profileKey);
             }
           }
           await driver.close().catch(() => undefined);
@@ -2270,6 +2391,7 @@ export class OperatorBroker implements BrokerTransportPort {
       }
     }
     this.squirewrightCells.clear();
+    this.legacyActiveProfiles.clear();
     for (const request of this.requestControllers.values())
       request.controller.abort(new BrokerRefusal("broker_lost", "Broker is shutting down"));
     await this.authority.shutdown();

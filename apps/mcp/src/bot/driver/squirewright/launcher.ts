@@ -81,6 +81,38 @@ export interface StickyProfileProxyRecord {
 }
 
 /**
+ * Pure read-only lookup of a durable profile's persisted sticky proxy (never
+ * mutates disk; safe to call before admitting or rejecting a session).
+ */
+export function peekStickyProxyForProfile(profileDir: string): ProxySettings | null {
+  const markerPath = join(profileDir, STICKY_PROXY_FILENAME);
+  if (!existsSync(markerPath)) return null;
+  try {
+    const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as Partial<StickyProfileProxyRecord>;
+    if (typeof parsed.server === "string" && parsed.server.length > 0) {
+      const base = parseProxyUrl(parsed.server);
+      return {
+        ...base,
+        ...(typeof parsed.username === "string" ? { username: parsed.username } : {}),
+        ...(typeof parsed.password === "string" ? { password: parsed.password } : {}),
+      };
+    }
+  } catch {
+    // Malformed sticky proxy file falls back to direct egress.
+  }
+  return null;
+}
+
+/** Canonical proxy comparison key (`server|username|password`) for cell reuse checks. */
+export function canonicalProxyKey(
+  proxy: ProxySettings | string | null | undefined,
+): string | null {
+  if (proxy === null || proxy === undefined) return null;
+  const parsed = typeof proxy === "string" ? parseProxyUrl(proxy) : proxy;
+  return `${parsed.server}|${parsed.username ?? ""}|${parsed.password ?? ""}`;
+}
+
+/**
  * Resolve or persist a sticky proxy (including proxy authentication when
  * present) per durable profile directory so reopening a durable profile keeps
  * both the proxy endpoint and its credentials coherent.
@@ -111,22 +143,7 @@ export function resolveStickyProxyForProfile(
     return parsedExplicit;
   }
 
-  if (existsSync(markerPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as Partial<StickyProfileProxyRecord>;
-      if (typeof parsed.server === "string" && parsed.server.length > 0) {
-        const base = parseProxyUrl(parsed.server);
-        return {
-          ...base,
-          ...(typeof parsed.username === "string" ? { username: parsed.username } : {}),
-          ...(typeof parsed.password === "string" ? { password: parsed.password } : {}),
-        };
-      }
-    } catch {
-      // Malformed sticky proxy file falls back to direct egress.
-    }
-  }
-  return null;
+  return peekStickyProxyForProfile(profileDir);
 }
 
 /**
@@ -265,7 +282,7 @@ export function buildSquirewrightLaunchArgs(options: SquirewrightLaunchArgOption
         mode: "background",
         headlessNew: headless,
       })
-    : [...BASE_OPERATOR_LAUNCH_ARGS];
+    : [...BASE_OPERATOR_LAUNCH_ARGS, ...(headless ? ["--headless=new"] : [])];
 
   const dedupedBase = baseArgs.filter(
     (flag) =>

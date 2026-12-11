@@ -821,6 +821,15 @@ export class BrokerRuntime implements BrokerBrowserCustody {
     return this.runtimeIdentity.liveSettings()?.proxyUrl;
   }
 
+  /** True when this profile runtime currently holds an active browser or open. */
+  hasActiveUsage(): boolean {
+    return (
+      this.sessions.size > 0 ||
+      this.pending > 0 ||
+      (this.owner !== undefined && this.owner.isConnected())
+    );
+  }
+
   /** Clean IN-BAND identity recycle for a compatible-profile settings change
    * (notably a new proxy): prove the live Chrome closed, release the profile
    * browser, then forget so the next acquire launches fresh. The broker process
@@ -1285,6 +1294,13 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
   liveProxyUrl(profileDir?: string): string | undefined {
     const key = profileDeviceIdentity(profilePathIdentity(profileDir ?? this.defaultProfileDir));
     return this.cells.get(key)?.runtime.liveProxyUrl();
+  }
+
+  hasActiveProfile(profileDir: string): boolean {
+    const key = profileDeviceIdentity(profilePathIdentity(profileDir));
+    const cell = this.cells.get(key);
+    if (cell === undefined) return false;
+    return cell.preparePromise !== null || cell.runtime.hasActiveUsage();
   }
 
   pinSession(
