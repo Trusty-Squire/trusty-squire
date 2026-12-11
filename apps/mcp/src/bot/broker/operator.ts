@@ -1,7 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { brokerNotifier } from "./transport.js";
 import { withBrokerAdmission } from "./admission-context.js";
-import { brokerBrowserCustody } from "./custody.js";
+import {
+  brokerBrowserCustody,
+  type BrokerBrowserCustody,
+  type ExternalBrowserCellHandle,
+} from "./custody.js";
 import { z } from "zod";
 import { ApiCallError, ApiClient, type ApiClientConfig } from "../../api-client.js";
 import { setServingAccountId } from "../../session-guard.js";
@@ -26,6 +30,7 @@ import {
   assertProfileAccountBinding,
   DEFAULT_EPHEMERAL_IDLE_TTL_MS,
   MAX_EPHEMERAL_IDLE_TTL_MS,
+  MultiProfileBrokerCustody,
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import { provenPreDispatchMutationFailure } from "../mutation-dispatch-evidence.js";
@@ -37,7 +42,7 @@ import {
   withAgentShareControl,
 } from "../live-share.js";
 import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
-import { profilePathIdentity } from "../profile-path.js";
+import { profileDeviceIdentity } from "../profile-path.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import {
   canonicalProxyKey,
@@ -583,17 +588,7 @@ export class OperatorBroker implements BrokerTransportPort {
     string,
     { principalId: string; controller: AbortController }
   >();
-  private readonly squirewrightCells = new Map<
-    string,
-    {
-      launchPromise: Promise<SquirewrightDriver>;
-      driver: SquirewrightDriver | null;
-      refCount: number;
-      background: boolean;
-      proxyKey: string | null;
-      initialPageClaimed: boolean;
-    }
-  >();
+  private fallbackCustody: MultiProfileBrokerCustody | undefined;
   private readonly legacyActiveProfiles = new Map<
     string,
     { count: number; endpoints: Map<symbol, string> }
@@ -1172,23 +1167,45 @@ export class OperatorBroker implements BrokerTransportPort {
     return this.config.defaultProfileDir ?? currentProfileDir();
   }
 
-  private hasActiveSquirewrightCell(profileKey: string): boolean {
-    const existing = this.squirewrightCells.get(profileKey);
-    if (existing === undefined) return false;
-    if (existing.driver?.client.isClosed === true) {
-      this.squirewrightCells.delete(profileKey);
-      return false;
+  private resolveExternalCustody(): BrokerBrowserCustody &
+    Required<Pick<BrokerBrowserCustody, "acquireExternalCell" | "hasActiveExternalProfile">> {
+    const installed = brokerBrowserCustody();
+    if (
+      installed?.acquireExternalCell !== undefined &&
+      installed.hasActiveExternalProfile !== undefined
+    ) {
+      return installed as BrokerBrowserCustody &
+        Required<Pick<BrokerBrowserCustody, "acquireExternalCell" | "hasActiveExternalProfile">>;
     }
-    return true;
+    if (this.fallbackCustody === undefined) {
+      this.fallbackCustody = new MultiProfileBrokerCustody({
+        defaultProfileDir: this.config.defaultProfileDir ?? currentProfileDir(),
+        ...(this.config.profilesRootDir !== undefined
+          ? { profilesRootDir: this.config.profilesRootDir }
+          : {}),
+      });
+    }
+    return this.fallbackCustody;
   }
 
-  private hasActiveLegacyProfile(profileKey: string): boolean {
+  private hasActiveSquirewrightCell(profileDir: string): boolean {
+    const installed = brokerBrowserCustody();
+    if (installed?.hasActiveExternalProfile?.(profileDir) === true) return true;
+    return this.fallbackCustody?.hasActiveExternalProfile(profileDir) === true;
+  }
+
+  private hasActiveLegacyProfile(profileDir: string): boolean {
+    const profileKey = profileDeviceIdentity(profileDir);
     if ((this.legacyActiveProfiles.get(profileKey)?.count ?? 0) > 0) return true;
-    return brokerBrowserCustody()?.hasActiveProfile?.(profileKey) === true;
+    const custody = brokerBrowserCustody();
+    if (custody?.hasActiveLegacyProfile !== undefined) {
+      return custody.hasActiveLegacyProfile(profileDir);
+    }
+    return custody?.hasActiveProfile?.(profileDir) === true;
   }
 
-  private resolveLiveLegacyCdpEndpoint(profileKey: string): string | undefined {
-    const entry = this.legacyActiveProfiles.get(profileKey);
+  private resolveLiveLegacyCdpEndpoint(profileDir: string): string | undefined {
+    const entry = this.legacyActiveProfiles.get(profileDeviceIdentity(profileDir));
     if (entry !== undefined) {
       for (const ep of entry.endpoints.values()) {
         if (ep.length > 0) return ep;
@@ -1197,10 +1214,11 @@ export class OperatorBroker implements BrokerTransportPort {
     return undefined;
   }
 
-  private claimLegacyProfile(profileKey: string): {
+  private claimLegacyProfile(profileDir: string): {
     release: () => void;
     setCdpEndpoint: (endpoint: string | null) => void;
   } {
+    const profileKey = profileDeviceIdentity(profileDir);
     const token = Symbol("legacy-profile-claim");
     const existing = this.legacyActiveProfiles.get(profileKey);
     const entry = existing ?? { count: 0, endpoints: new Map<symbol, string>() };
@@ -1254,9 +1272,7 @@ export class OperatorBroker implements BrokerTransportPort {
       return await this.openSquirewrightSession(principal, input, requestSignal);
     }
     const legacyProfileDir = this.resolveDurableProfileDir(input);
-    const legacyProfileKey =
-      legacyProfileDir !== undefined ? profilePathIdentity(legacyProfileDir) : undefined;
-    if (legacyProfileKey !== undefined && this.hasActiveSquirewrightCell(legacyProfileKey)) {
+    if (legacyProfileDir !== undefined && this.hasActiveSquirewrightCell(legacyProfileDir)) {
       throw new BrokerRefusal(
         "incompatible_runtime",
         "Profile already has an active Squirewright session running over a private --remote-debugging-pipe (zero TCP port); close it before opening a legacy browser session on the same profile",
@@ -1288,8 +1304,8 @@ export class OperatorBroker implements BrokerTransportPort {
       await assertProfileAccountBinding(legacyProfileDir, input.account.accountId);
     }
     const legacyClaim =
-      legacyProfileKey !== undefined
-        ? this.claimLegacyProfile(legacyProfileKey)
+      legacyProfileDir !== undefined
+        ? this.claimLegacyProfile(legacyProfileDir)
         : { release: () => undefined, setCdpEndpoint: () => undefined };
     const releaseLegacyProfile = legacyClaim.release;
     let sessionId: string;
@@ -1631,7 +1647,6 @@ export class OperatorBroker implements BrokerTransportPort {
 
     const isEphemeral = input.ephemeral === true;
     const profileDir = this.resolveDurableProfileDir(input);
-    const profileKey = profileDir !== undefined ? profilePathIdentity(profileDir) : undefined;
 
     const effectiveCdpEndpoint =
       this.config.cdpEndpoint ??
@@ -1643,7 +1658,7 @@ export class OperatorBroker implements BrokerTransportPort {
     // proxy compatibility, live endpoint selection, and recycle pinning BEFORE
     // touching Chrome.
     let joinedLegacyAdmission: { cdpEndpoint: string; release: () => void } | null = null;
-    if (!isEphemeral && profileDir !== undefined && profileKey !== undefined && effectiveCdpEndpoint === undefined) {
+    if (!isEphemeral && profileDir !== undefined && effectiveCdpEndpoint === undefined) {
       const custody = brokerBrowserCustody();
       if (typeof custody?.joinProfileForExternalCdp === "function") {
         const joined = await custody.joinProfileForExternalCdp(
@@ -1662,15 +1677,15 @@ export class OperatorBroker implements BrokerTransportPort {
         if (account?.accountId !== undefined) {
           await assertProfileAccountBinding(profileDir, account.accountId);
         }
-        if (this.hasActiveLegacyProfile(profileKey)) {
-          const legacyEp = this.resolveLiveLegacyCdpEndpoint(profileKey);
+        if (this.hasActiveLegacyProfile(profileDir)) {
+          const legacyEp = this.resolveLiveLegacyCdpEndpoint(profileDir);
           if (legacyEp === undefined) {
             throw new BrokerRefusal(
               "incompatible_runtime",
               "Profile already has an active legacy browser session without an attachable CDP endpoint; close it before opening a Squirewright session on the same profile",
             );
           }
-          const liveLegacyProxy = custody?.liveProxyUrl?.(profileKey);
+          const liveLegacyProxy = custody?.liveProxyUrl?.(profileDir);
           if (
             input.proxy !== undefined &&
             canonicalProxyKey(input.proxy) !== canonicalProxyKey(liveLegacyProxy ?? null)
@@ -1719,45 +1734,13 @@ export class OperatorBroker implements BrokerTransportPort {
           !isEphemeral &&
           !joinedLegacyChrome &&
           profileDir !== undefined &&
-          profileKey !== undefined &&
           this.config.squirewrightDriverFactory === undefined &&
           effectiveCdpEndpoint === undefined;
 
         let driver: SquirewrightDriver;
-        let activeCell:
-          | {
-              launchPromise: Promise<SquirewrightDriver>;
-              driver: SquirewrightDriver | null;
-              refCount: number;
-              background: boolean;
-              proxyKey: string | null;
-              initialPageClaimed: boolean;
-            }
-          | undefined;
+        let externalCellHandle: ExternalBrowserCellHandle<SquirewrightDriver> | null = null;
         let sessionView: SquirewrightSessionView | null = null;
-        let released = false;
-
-        const awaitWithAbort = async <T>(promise: Promise<T>): Promise<T> => {
-          if (signal.aborted) {
-            throw new BrokerRefusal("cancelled", "Start cancelled");
-          }
-          return await new Promise<T>((resolve, reject) => {
-            const onAbort = (): void => {
-              reject(new BrokerRefusal("cancelled", "Start cancelled"));
-            };
-            signal.addEventListener("abort", onAbort, { once: true });
-            promise.then(
-              (val) => {
-                signal.removeEventListener("abort", onAbort);
-                resolve(val);
-              },
-              (err) => {
-                signal.removeEventListener("abort", onAbort);
-                reject(err);
-              },
-            );
-          });
-        };
+        let releaseDriverPromise: Promise<void> | null = null;
 
         if (joinedLegacyChrome) {
           driver = await SquirewrightDriver.connect({
@@ -1769,100 +1752,55 @@ export class OperatorBroker implements BrokerTransportPort {
             signal,
           });
         } else if (useSharedCell) {
-          const existingCell = this.squirewrightCells.get(profileKey);
-          if (existingCell !== undefined && existingCell.driver?.client.isClosed === true) {
-            this.squirewrightCells.delete(profileKey);
-          }
-          const liveCell = this.squirewrightCells.get(profileKey);
-          if (liveCell !== undefined) {
-            if (requestedBackground !== undefined && liveCell.background !== requestedBackground) {
-              throw new BrokerRefusal(
-                "incompatible_runtime",
-                `Profile already has an active ${liveCell.background ? "background" : "headed"} Squirewright session; close it before opening a ${requestedBackground ? "background" : "headed"} session`,
-              );
-            }
-            if (requestedProxyKey !== null && requestedProxyKey !== liveCell.proxyKey) {
-              throw new BrokerRefusal(
-                "incompatible_runtime",
-                "Profile already has an active Squirewright session with a different proxy configuration",
-              );
-            }
-            liveCell.refCount += 1;
-            activeCell = liveCell;
-          } else {
-            const launchBackground = requestedBackground ?? true;
-            const effectiveProxyKey =
-              requestedProxyKey ?? canonicalProxyKey(peekStickyProxyForProfile(profileDir));
-            const custodyForLaunch = brokerBrowserCustody();
-            const launchPromise = SquirewrightDriver.launch({
+          const effectiveProxyKey =
+            requestedProxyKey ?? canonicalProxyKey(peekStickyProxyForProfile(profileDir));
+          const externalCustody = this.resolveExternalCustody();
+          externalCellHandle = await externalCustody.acquireExternalCell<SquirewrightDriver>({
+            profileDir,
+            ...(input.profile !== undefined ? { profile: input.profile } : {}),
+            ...(requestedBackground !== undefined ? { background: requestedBackground } : {}),
+            proxyKey: requestedProxyKey,
+            initialProxyKey: effectiveProxyKey,
+            signal,
+            launch: async ({
+              profileDir: cellProfileDir,
               background: launchBackground,
-              ...(this.config.squirewrightHeadless !== undefined
-                ? { headless: this.config.squirewrightHeadless }
-                : {}),
-              profileDir,
-              ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-              ...(this.config.squirewrightProbeEgressGeo !== undefined
-                ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
-                : {}),
-              ...(custodyForLaunch?.withProfileOperationLease !== undefined
-                ? {
-                    withProfileLease: <T>(dir: string, fn: () => T): T =>
-                      custodyForLaunch.withProfileOperationLease!(dir, fn),
-                  }
-                : {}),
-              ...(this.config.squirewrightCaptchaOptions !== undefined
-                ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-                : {}),
-            });
-            const createdCell: {
-              launchPromise: Promise<SquirewrightDriver>;
-              driver: SquirewrightDriver | null;
-              refCount: number;
-              background: boolean;
-              proxyKey: string | null;
-              initialPageClaimed: boolean;
-            } = {
-              launchPromise,
-              driver: null,
-              refCount: 1,
-              background: launchBackground,
-              proxyKey: effectiveProxyKey,
-              initialPageClaimed: false,
-            };
-            // Publish single-flight entry synchronously before awaiting launch
-            // so concurrent first opens on the same durable profile share one Chrome cell.
-            this.squirewrightCells.set(profileKey, createdCell);
-            void launchPromise.then(
-              (launched) => {
-                createdCell.driver = launched;
-                createdCell.proxyKey = launched.effectiveProxyUrl;
-              },
-              () => {
-                if (this.squirewrightCells.get(profileKey) === createdCell) {
-                  this.squirewrightCells.delete(profileKey);
-                }
-              },
-            );
-            activeCell = createdCell;
-          }
-
-          try {
-            driver = await awaitWithAbort(activeCell.launchPromise);
-            activeCell.driver = driver;
-            activeCell.proxyKey = driver.effectiveProxyUrl;
-          } catch (err) {
-            activeCell.refCount = Math.max(0, activeCell.refCount - 1);
-            if (activeCell.refCount === 0) {
-              if (this.squirewrightCells.get(profileKey) === activeCell) {
-                this.squirewrightCells.delete(profileKey);
-              }
-              void activeCell.launchPromise.then(
-                (launched) => launched.close().catch(() => undefined),
-                () => undefined,
-              );
-            }
-            throw err;
-          }
+              launchMarker,
+              signal: launchSignal,
+              withProfileLease,
+              onProcessSpawned,
+              onSpawned,
+            }) => {
+              const launched = await SquirewrightDriver.launch({
+                background: launchBackground,
+                ...(this.config.squirewrightHeadless !== undefined
+                  ? { headless: this.config.squirewrightHeadless }
+                  : {}),
+                profileDir: cellProfileDir,
+                launchMarker,
+                onProcessSpawned,
+                onChromeSpawned: onSpawned,
+                ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                ...(this.config.squirewrightProbeEgressGeo !== undefined
+                  ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
+                  : {}),
+                withProfileLease,
+                ...(this.config.squirewrightCaptchaOptions !== undefined
+                  ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                  : {}),
+                signal: launchSignal,
+              });
+              return {
+                driver: launched,
+                proxyKey: launched.effectiveProxyUrl,
+                isClosed: () => launched.client.isClosed,
+                isProcessExited: () => launched.isProcessExited,
+                chromeIdentity: () => launched.chromeIdentity,
+                close: () => launched.close(),
+              };
+            },
+          });
+          driver = externalCellHandle.driver;
         } else {
           driver =
             this.config.squirewrightDriverFactory !== undefined
@@ -1886,60 +1824,47 @@ export class OperatorBroker implements BrokerTransportPort {
                       : {}),
                     signal,
                   })
-                : await (() => {
-                    const custodyForLaunch = brokerBrowserCustody();
-                    return SquirewrightDriver.launch({
-                      background: requestedBackground ?? true,
-                      ...(this.config.squirewrightHeadless !== undefined
-                        ? { headless: this.config.squirewrightHeadless }
-                        : {}),
-                      ...(profileDir !== undefined ? { profileDir } : {}),
-                      ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-                      ...(this.config.squirewrightProbeEgressGeo !== undefined
-                        ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
-                        : {}),
-                      ...(custodyForLaunch?.withProfileOperationLease !== undefined
-                        ? {
-                            withProfileLease: <T>(dir: string, fn: () => T): T =>
-                              custodyForLaunch.withProfileOperationLease!(dir, fn),
-                          }
-                        : {}),
-                      ...(this.config.squirewrightCaptchaOptions !== undefined
-                        ? { captchaOptions: this.config.squirewrightCaptchaOptions }
-                        : {}),
-                      signal,
-                    });
-                  })();
+                : await SquirewrightDriver.launch({
+                    background: requestedBackground ?? true,
+                    ...(this.config.squirewrightHeadless !== undefined
+                      ? { headless: this.config.squirewrightHeadless }
+                      : {}),
+                    ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                    ...(this.config.squirewrightProbeEgressGeo !== undefined
+                      ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
+                      : {}),
+                    ...(this.config.squirewrightCaptchaOptions !== undefined
+                      ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                      : {}),
+                    signal,
+                  });
         }
 
-        const releaseDriver = async (): Promise<void> => {
-          if (released) return;
-          released = true;
-          try {
-            if (joinedLegacyChrome) {
-              if (sessionView !== null) {
-                await sessionView.closeOwnedPages().catch(() => undefined);
+        const releaseDriver = (): Promise<void> => {
+          if (releaseDriverPromise !== null) return releaseDriverPromise;
+          releaseDriverPromise = (async () => {
+            try {
+              if (joinedLegacyChrome) {
+                if (sessionView !== null) {
+                  await sessionView.closeOwnedPages().catch(() => undefined);
+                }
+                await driver.close().catch(() => undefined);
+                return;
               }
-              await driver.close().catch(() => undefined);
-              return;
-            }
-            if (useSharedCell && profileKey !== undefined && activeCell !== undefined) {
-              const cell = this.squirewrightCells.get(profileKey);
-              if (cell === activeCell) {
-                cell.refCount = Math.max(0, cell.refCount - 1);
-                if (cell.refCount > 0) {
+              if (externalCellHandle !== null) {
+                await externalCellHandle.release(async () => {
                   if (sessionView !== null) {
                     await sessionView.closeOwnedPages().catch(() => undefined);
                   }
-                  return;
-                }
-                this.squirewrightCells.delete(profileKey);
+                });
+                return;
               }
+              await driver.close().catch(() => undefined);
+            } finally {
+              releaseLegacyPin();
             }
-            await driver.close().catch(() => undefined);
-          } finally {
-            releaseLegacyPin();
-          }
+          })();
+          return releaseDriverPromise;
         };
 
         targetId =
@@ -1947,11 +1872,11 @@ export class OperatorBroker implements BrokerTransportPort {
 
         try {
           let landed: OpaquePageInfo;
-          const claimInitialPage =
-            joinedLegacyChrome ? false : activeCell === undefined ? true : !activeCell.initialPageClaimed;
-          if (activeCell !== undefined && claimInitialPage) {
-            activeCell.initialPageClaimed = true;
-          }
+          const claimInitialPage = joinedLegacyChrome
+            ? false
+            : externalCellHandle !== null
+              ? externalCellHandle.claimedInitialPage
+              : true;
           if (!claimInitialPage) {
             landed = await withOperatorRequestContext(signal, () =>
               driver.newPage({
@@ -2117,8 +2042,8 @@ export class OperatorBroker implements BrokerTransportPort {
               unbindGate();
               defaultVault.cleanup();
               await liveShareProvider.stopShare().catch(() => undefined);
-              await releaseDriver();
             }
+            await releaseDriver();
             return true;
           },
           orphan: async () => undefined,
@@ -2316,18 +2241,14 @@ export class OperatorBroker implements BrokerTransportPort {
       entry.cleanup?.();
     }
     this.replBridges.clear();
-    for (const cell of this.squirewrightCells.values()) {
-      if (cell.driver !== null) {
-        await cell.driver.close().catch(() => undefined);
-      } else {
-        await cell.launchPromise.then((d) => d.close().catch(() => undefined), () => undefined);
-      }
-    }
-    this.squirewrightCells.clear();
     this.legacyActiveProfiles.clear();
     for (const request of this.requestControllers.values())
       request.controller.abort(new BrokerRefusal("broker_lost", "Broker is shutting down"));
     await this.authority.shutdown();
+    if (this.fallbackCustody !== undefined) {
+      await this.fallbackCustody.close().catch(() => undefined);
+      this.fallbackCustody = undefined;
+    }
     if (this.ownsUnlockCoordinator) {
       this.vaultUnlockCoordinator.clear();
     }

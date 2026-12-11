@@ -22,6 +22,7 @@ import {
   type PixelMaskRect,
 } from "../../card-value-output-mask.js";
 import { currentOperatorRequestSignal } from "../../request-cancellation.js";
+import type { ProfileProcessIdentity } from "../../profile.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
@@ -339,6 +340,20 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const p = this.launcher.proxy;
     if (p === null) return null;
     return `${p.server}|${p.username ?? ""}|${p.password ?? ""}`;
+  }
+
+  get chromeIdentity(): ProfileProcessIdentity | null {
+    return this.launcher.chromeIdentity ?? null;
+  }
+
+  get isProcessExited(): boolean {
+    if (typeof this.launcher.isProcessExited === "function") {
+      return this.launcher.isProcessExited();
+    }
+    if (this.launcher.process !== null) {
+      return this.launcher.process.exitCode !== null || this.launcher.process.signalCode !== null;
+    }
+    return this.client.isClosed;
   }
 
   /** Subscribe to dialog open/close/answer transitions (used by raw-CDP live share). */
@@ -2483,19 +2498,29 @@ export class SquirewrightDriver implements ReplDriverBackend {
   }
 
   async close(): Promise<void> {
-    if (this.closed) return;
-    this.closed = true;
-    this.unbindCeremonyGateFn?.();
-    if (this.attachOnlyOwned && this.createdTargetIds.size > 0 && !this.client.isClosed) {
-      for (const targetId of [...this.createdTargetIds]) {
-        await this.closeCreatedTarget(targetId);
+    if (this.closed && this.isProcessExited) return;
+    if (!this.closed) {
+      this.closed = true;
+      this.unbindCeremonyGateFn?.();
+      if (this.attachOnlyOwned && this.createdTargetIds.size > 0 && !this.client.isClosed) {
+        for (const targetId of [...this.createdTargetIds]) {
+          await this.closeCreatedTarget(targetId);
+        }
       }
+      for (const unsub of this.unsubscribers) unsub();
+      this.unsubscribers.length = 0;
     }
-    for (const unsub of this.unsubscribers) unsub();
-    this.unsubscribers.length = 0;
-    await this.launcher.close().catch(() => undefined);
-    if (this.ownsDownloadDir) {
+    let closeError: unknown;
+    try {
+      await this.launcher.close();
+    } catch (error) {
+      closeError = error;
+    }
+    if (this.ownsDownloadDir && closeError === undefined) {
       rmSync(this.downloadDir, { recursive: true, force: true });
+    }
+    if (closeError !== undefined) {
+      throw closeError;
     }
   }
 }
