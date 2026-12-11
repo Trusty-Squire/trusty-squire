@@ -547,6 +547,7 @@ export interface DispatchInput {
   family: number;
   headersTimeoutMs: number;
   bodyTimeoutMs: number;
+  signal?: AbortSignal;
 }
 
 export interface DispatchResult {
@@ -636,6 +637,13 @@ export class HttpProxyExecutor {
         ? Math.min(serverTotalTimeoutMs, Math.floor(policy.timeoutMs))
         : undefined;
     const deadlineMs = effectiveTimeoutMs !== undefined ? Date.now() + effectiveTimeoutMs : undefined;
+    const deadlineController = deadlineMs !== undefined ? new AbortController() : undefined;
+
+    const abortForTimeout = (): void => {
+      if (deadlineController !== undefined && !deadlineController.signal.aborted) {
+        deadlineController.abort(new ProxyError("timeout", "upstream timed out"));
+      }
+    };
 
     const remainingTimeoutMs = (): number | undefined => {
       if (deadlineMs === undefined) return undefined;
@@ -649,12 +657,14 @@ export class HttpProxyExecutor {
       if (deadlineMs === undefined) return await promise;
       const remaining = deadlineMs - Date.now();
       if (remaining <= 0) {
+        abortForTimeout();
         onTimeout?.();
         void promise.catch(() => undefined);
         throw new ProxyError("timeout", "upstream timed out");
       }
       return await new Promise<T>((resolve, reject) => {
         const timer = setTimeout(() => {
+          abortForTimeout();
           onTimeout?.();
           reject(new ProxyError("timeout", "upstream timed out"));
         }, remaining);
@@ -704,6 +714,7 @@ export class HttpProxyExecutor {
           ...input,
           http: currentHttp,
           ...(remainingBeforeHop !== undefined ? { timeoutBudgetMs: remainingBeforeHop } : {}),
+          ...(deadlineController !== undefined ? { signal: deadlineController.signal } : {}),
         }),
       );
       let dispatchTimedOut = false;
@@ -888,6 +899,7 @@ export class HttpProxyExecutor {
     maxRequestBytes?: number;
     policy?: ProxyDestinationPolicy;
     timeoutBudgetMs?: number;
+    signal?: AbortSignal;
   }): Promise<DispatchInput> {
     const resolved = substituteSecret(input.http, input.fields, {
       ...(input.bodyVerbatim !== undefined ? { bodyVerbatim: input.bodyVerbatim } : {}),
@@ -1024,6 +1036,7 @@ export class HttpProxyExecutor {
       family,
       headersTimeoutMs,
       bodyTimeoutMs,
+      ...(input.signal !== undefined ? { signal: input.signal } : {}),
     };
   }
 
@@ -1142,6 +1155,13 @@ function defaultLookupAll(
 }
 
 function defaultDispatch(input: DispatchInput): Promise<DispatchResult> {
+  const signalTimeoutError = (): ProxyError =>
+    input.signal?.reason instanceof ProxyError
+      ? input.signal.reason
+      : new ProxyError("timeout", "upstream timed out");
+  if (input.signal?.aborted) {
+    return Promise.reject(signalTimeoutError());
+  }
   const requestFn = input.url.protocol === "http:" ? httpRequest : httpsRequest;
   return new Promise<DispatchResult>((resolve, reject) => {
     const req = requestFn(
@@ -1152,6 +1172,7 @@ function defaultDispatch(input: DispatchInput): Promise<DispatchResult> {
         port: input.url.port !== "" ? Number(input.url.port) : undefined,
         path: `${input.url.pathname}${input.url.search}`,
         headers: input.headers,
+        ...(input.signal !== undefined ? { signal: input.signal } : {}),
         // We resolve + SSRF-validate ONE address and pin it here. Happy
         // Eyeballs (autoSelectFamily, default true since Node 20) calls
         // a custom lookup with { all: true } and expects an ARRAY of
@@ -1174,7 +1195,15 @@ function defaultDispatch(input: DispatchInput): Promise<DispatchResult> {
         // it onto the body instead, or a body-phase stall reaches the caller as
         // Node's generic "aborted" (502) rather than as the timeout (504) the
         // budget exists to report.
-        req.once("error", (err) => res.destroy(err));
+        req.once("error", (err) => {
+          const mapped =
+            err instanceof ProxyError
+              ? err
+              : input.signal?.aborted
+                ? signalTimeoutError()
+                : err;
+          res.destroy(mapped);
+        });
         // Resolve on headers so executeStream can start forwarding. IncomingMessage
         // stays paused until the consumer attaches; decode + metering happen there,
         // which is also where the buffered path's size bound lives — one owner.
@@ -1190,7 +1219,13 @@ function defaultDispatch(input: DispatchInput): Promise<DispatchResult> {
       req.destroy(new ProxyError("timeout", "upstream timed out"));
     });
     req.on("error", (err) => {
-      reject(err instanceof ProxyError ? err : new ProxyError("upstream_error", err.message));
+      if (err instanceof ProxyError) {
+        reject(err);
+      } else if (input.signal?.aborted) {
+        reject(signalTimeoutError());
+      } else {
+        reject(new ProxyError("upstream_error", err.message));
+      }
     });
     if (input.bodyStream !== undefined) {
       const source = input.bodyStream;
