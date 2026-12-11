@@ -8,7 +8,17 @@
 // authentication, and full CSS/font/image loading enabled by default.
 
 import { spawn, type ChildProcess } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import {
+  existsSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  unlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { request as httpRequest } from "node:http";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -26,6 +36,7 @@ import {
   type EgressGeoWithLocale,
   type ProxySettings,
 } from "../../browser-process-runtime.js";
+import { readLockHolder } from "../../profile.js";
 import {
   connectWebSocketTransport,
   PipeCdpTransport,
@@ -275,23 +286,31 @@ export function buildAcceptLanguagesHeader(locale: string): string {
  * and `intl.selected_languages`) into `<profileDir>/Default/Preferences` before
  * spawn so `navigator.language`, `navigator.languages`, and `Accept-Language`
  * align with the resolved egress locale across Linux/macOS/Windows without JS spoofing.
+ *
+ * Safety invariants:
+ * - Only writes under exclusive profile custody (skips if a live Chrome holds SingletonLock).
+ * - Never discards or overwrites an unreadable or non-JSON/non-object existing Preferences file.
+ * - Uses atomic write-to-temp + rename so readers never observe a half-written file.
  */
-export function writeProfilePreferredLanguages(profileDir: string, locale: string): void {
+export function writeProfilePreferredLanguages(profileDir: string, locale: string): boolean {
+  const holder = readLockHolder(profileDir);
+  if (holder !== null && !holder.stale) {
+    return false;
+  }
   const acceptLang = buildAcceptLanguagesHeader(locale);
   const defaultDir = join(profileDir, "Default");
   const prefsPath = join(defaultDir, "Preferences");
+  let tmpPath: string | null = null;
   try {
     mkdirSync(defaultDir, { recursive: true });
     let prefs: Record<string, unknown> = {};
     if (existsSync(prefsPath)) {
-      try {
-        const parsed = JSON.parse(readFileSync(prefsPath, "utf8")) as unknown;
-        if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
-          prefs = parsed as Record<string, unknown>;
-        }
-      } catch {
-        prefs = {};
+      const raw = readFileSync(prefsPath, "utf8");
+      const parsed = JSON.parse(raw) as unknown;
+      if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+        return false;
       }
+      prefs = parsed as Record<string, unknown>;
     }
     const existingIntl =
       prefs.intl !== null && typeof prefs.intl === "object" && !Array.isArray(prefs.intl)
@@ -302,9 +321,20 @@ export function writeProfilePreferredLanguages(profileDir: string, locale: strin
       accept_languages: acceptLang,
       selected_languages: acceptLang,
     };
-    writeFileSync(prefsPath, JSON.stringify(prefs), { encoding: "utf8", mode: 0o600 });
+    tmpPath = `${prefsPath}.tmp-${process.pid}-${randomUUID()}`;
+    writeFileSync(tmpPath, JSON.stringify(prefs), { encoding: "utf8", mode: 0o600 });
+    renameSync(tmpPath, prefsPath);
+    tmpPath = null;
+    return true;
   } catch {
-    // Best-effort native Preferences update.
+    if (tmpPath !== null) {
+      try {
+        unlinkSync(tmpPath);
+      } catch {
+        // Ignore cleanup failure.
+      }
+    }
+    return false;
   }
 }
 

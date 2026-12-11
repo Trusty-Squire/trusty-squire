@@ -27,6 +27,7 @@ export {
   resolveStickyProxyForProfile,
   peekStickyProxyForProfile,
   canonicalProxyKey,
+  writeProfilePreferredLanguages,
   type SquirewrightLaunchOptions,
   type SquirewrightLaunchArgOptions,
   type SquirewrightRemoteConnectOptions,

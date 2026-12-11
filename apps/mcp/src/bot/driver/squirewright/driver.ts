@@ -10,7 +10,7 @@
 // - Native CDP dialogs, popups, file-chooser cancel, downloads, and masked PNGs
 
 import { randomUUID } from "node:crypto";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { CeremonyGate } from "../../broker/ceremony-gate.js";
@@ -109,7 +109,7 @@ export interface SquirewrightDownloadRecord {
   state: "inProgress" | "completed" | "canceled";
   receivedBytes: number;
   totalBytes: number;
-  filePath: string;
+  filePath?: string;
   startedAt: number;
   completedAt?: number;
 }
@@ -230,6 +230,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private readonly ownsDownloadDir: boolean;
   private readonly captchaOptions: Tier1CaptchaOptions | undefined;
   private readonly attachOnlyOwned: boolean;
+  private configuredDownloadBehavior = false;
   private readonly ownedTargetIds = new Set<string>();
   private readonly createdTargetIds = new Set<string>();
 
@@ -566,17 +567,16 @@ export class SquirewrightDriver implements ReplDriverBackend {
           downloadPath: this.downloadDir,
           eventsEnabled: true,
         })
-        .catch(() => undefined);
-    } else {
-      // Enable download event tracking on remote/joined WebSocket connections
-      // WITHOUT altering the host/legacy browser's download policy or path.
-      await this.client
-        .send("Browser.setDownloadBehavior", {
-          behavior: "default",
-          eventsEnabled: true,
+        .then(() => {
+          this.configuredDownloadBehavior = true;
         })
         .catch(() => undefined);
     }
+    // On remote/joined WebSocket connections (`ownsDownloadDir === true`),
+    // NEVER call `Browser.setDownloadBehavior` — calling even `behavior: "default"`
+    // would overwrite the host browser's preconfigured download directory.
+    // Owned tabs automatically emit `Page.downloadWillBegin` / `Page.downloadProgress`
+    // via `Page.enable`, preserving the host download policy intact.
 
     await this.client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
 
@@ -964,46 +964,102 @@ export class SquirewrightDriver implements ReplDriverBackend {
       }),
     );
 
+    const isOwnedDownloadSource = (
+      frameId: string | undefined,
+      sessionId: string | undefined,
+    ): boolean => {
+      if (sessionId !== undefined) {
+        return this.pageBySessionId.has(sessionId) || this.oopifParentPage.has(sessionId);
+      }
+      if (frameId !== undefined) {
+        for (const page of this.pages.values()) {
+          if (!page.closed && (page.mainCdpFrameId === frameId || page.frames.has(frameId))) {
+            return true;
+          }
+        }
+        return false;
+      }
+      return !this.attachOnlyOwned;
+    };
+
+    const handleDownloadWillBegin = (
+      params: Record<string, unknown>,
+      sessionId?: string,
+    ): void => {
+      const guid = typeof params.guid === "string" ? params.guid : undefined;
+      if (guid === undefined) return;
+      const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
+      if (!isOwnedDownloadSource(frameId, sessionId)) return;
+      if (this.downloads.has(guid)) return;
+      const suggestedFilename =
+        typeof params.suggestedFilename === "string" ? params.suggestedFilename : "download";
+      const record: SquirewrightDownloadRecord = {
+        guid,
+        url: typeof params.url === "string" ? params.url : "",
+        suggestedFilename,
+        state: "inProgress",
+        receivedBytes: 0,
+        totalBytes: 0,
+        startedAt: Date.now(),
+      };
+      this.downloads.set(guid, record);
+      for (const notify of [...this.downloadWaiters]) notify();
+    };
+
+    const handleDownloadProgress = (params: Record<string, unknown>): void => {
+      const guid = typeof params.guid === "string" ? params.guid : undefined;
+      if (guid === undefined) return;
+      const record = this.downloads.get(guid);
+      if (record === undefined) return;
+      if (typeof params.receivedBytes === "number") record.receivedBytes = params.receivedBytes;
+      if (typeof params.totalBytes === "number") record.totalBytes = params.totalBytes;
+      if (typeof params.filePath === "string" && params.filePath.length > 0) {
+        record.filePath = params.filePath;
+      }
+      if (
+        params.state === "inProgress" ||
+        params.state === "completed" ||
+        params.state === "canceled"
+      ) {
+        record.state = params.state;
+        if (params.state === "completed" || params.state === "canceled") {
+          record.completedAt = Date.now();
+          if (
+            params.state === "completed" &&
+            record.filePath === undefined &&
+            this.configuredDownloadBehavior
+          ) {
+            const candidate = join(this.downloadDir, guid);
+            if (existsSync(candidate)) {
+              record.filePath = candidate;
+            }
+          }
+        }
+      }
+      for (const notify of [...this.downloadWaiters]) notify();
+    };
+
     this.unsubscribers.push(
-      this.client.onEvent("Browser.downloadWillBegin", (params) => {
-        const guid = typeof params.guid === "string" ? params.guid : undefined;
-        if (guid === undefined) return;
-        const suggestedFilename =
-          typeof params.suggestedFilename === "string" ? params.suggestedFilename : "download";
-        const record: SquirewrightDownloadRecord = {
-          guid,
-          url: typeof params.url === "string" ? params.url : "",
-          suggestedFilename,
-          state: "inProgress",
-          receivedBytes: 0,
-          totalBytes: 0,
-          filePath: join(this.downloadDir, guid),
-          startedAt: Date.now(),
-        };
-        this.downloads.set(guid, record);
-        for (const notify of [...this.downloadWaiters]) notify();
+      this.client.onEvent("Browser.downloadWillBegin", (params, sessionId) => {
+        handleDownloadWillBegin(params, sessionId);
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.downloadWillBegin", (params, sessionId) => {
+        handleDownloadWillBegin(params, sessionId);
       }),
     );
 
     this.unsubscribers.push(
       this.client.onEvent("Browser.downloadProgress", (params) => {
-        const guid = typeof params.guid === "string" ? params.guid : undefined;
-        if (guid === undefined) return;
-        const record = this.downloads.get(guid);
-        if (record === undefined) return;
-        if (typeof params.receivedBytes === "number") record.receivedBytes = params.receivedBytes;
-        if (typeof params.totalBytes === "number") record.totalBytes = params.totalBytes;
-        if (
-          params.state === "inProgress" ||
-          params.state === "completed" ||
-          params.state === "canceled"
-        ) {
-          record.state = params.state;
-          if (params.state === "completed" || params.state === "canceled") {
-            record.completedAt = Date.now();
-          }
-        }
-        for (const notify of [...this.downloadWaiters]) notify();
+        handleDownloadProgress(params);
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onEvent("Page.downloadProgress", (params) => {
+        handleDownloadProgress(params);
       }),
     );
   }
@@ -1639,6 +1695,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
         url: "about:blank",
         browserContextId: createdCtx.browserContextId,
       });
+      // Register ownership BEFORE attachment/navigation so popups opened from
+      // this new context enroll in joined sessions and close with the session.
+      this.ownedTargetIds.add(target.targetId);
+      this.createdTargetIds.add(target.targetId);
       const page = await this.attachPageTarget(
         target.targetId,
         createdCtx.browserContextId,
@@ -1665,10 +1725,22 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     for (const page of [...this.pages.values()]) {
       if (page.contextId === contextId) {
+        this.ownedTargetIds.delete(page.targetId);
+        this.createdTargetIds.delete(page.targetId);
         this.markPageClosed(page);
-        await this.client
-          .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 2_000 })
-          .catch(() => undefined);
+        if (!this.client.isClosed) {
+          const destroyed = this.client
+            .waitForEvent(
+              "Target.targetDestroyed",
+              (params) => params.targetId === page.targetId,
+              { timeoutMs: 1_500 },
+            )
+            .catch(() => undefined);
+          await this.client
+            .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 2_000 })
+            .catch(() => undefined);
+          await destroyed;
+        }
       }
     }
     await this.client

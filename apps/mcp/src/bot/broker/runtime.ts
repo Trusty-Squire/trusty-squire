@@ -549,9 +549,10 @@ export interface BrokerRuntimeOptions {
 }
 
 /**
- * Bind or verify the physical profile's durable account ownership file before
- * opening or joining a browser on `profileDir`. Throws `BrokerRefusal("wrong_account")`
- * if a different account already owns the profile.
+ * Single authoritative account-binding validator for durable Chrome profiles
+ * (used by both legacy `BrokerRuntime` and Squirewright broker admission).
+ * Throws `BrokerRefusal("account_mismatch")` on a different account OR any
+ * unsupported binding schema version.
  */
 export async function assertProfileAccountBinding(
   profileDir: string,
@@ -567,14 +568,11 @@ export async function assertProfileAccountBinding(
   } catch (error) {
     if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
     const binding = JSON.parse(await readFile(bindingPath, "utf8")) as {
-      version: number;
-      accountId: string;
+      version?: unknown;
+      accountId?: unknown;
     };
-    if (binding.accountId !== accountId) {
-      throw new BrokerRefusal(
-        "wrong_account",
-        `Browser profile is bound to account ${binding.accountId}, not ${accountId}`,
-      );
+    if (binding.version !== 1 || binding.accountId !== accountId) {
+      throw new BrokerRefusal("account_mismatch", "Profile is enrolled to a different account");
     }
   }
 }
@@ -646,22 +644,7 @@ export class BrokerRuntime implements BrokerBrowserCustody {
    * binding is written the first time a call acts as one.
    */
   private async bindAccount(profileDir: string, accountId: string): Promise<void> {
-    await mkdir(profileDir, { recursive: true, mode: 0o700 });
-    const bindingPath = brokerAccountBindingPath(profileDir);
-    try {
-      await writeFile(bindingPath, JSON.stringify({ version: 1, accountId }), {
-        flag: "wx",
-        mode: 0o600,
-      });
-    } catch (error) {
-      if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
-      const binding = JSON.parse(await readFile(bindingPath, "utf8")) as {
-        version: number;
-        accountId: string;
-      };
-      if (binding.version !== 1 || binding.accountId !== accountId)
-        throw new BrokerRefusal("account_mismatch", "Profile is enrolled to a different account");
-    }
+    await assertProfileAccountBinding(profileDir, accountId);
   }
 
   async acquire(
@@ -883,10 +866,27 @@ export class BrokerRuntime implements BrokerBrowserCustody {
     accountId?: string,
   ): Promise<{ cdpEndpoint: string; profileDir: string; release: () => void } | null> {
     if (this.closing) throw new BrokerRefusal("maintenance", "Identity cell is draining");
+    if (this.recycling) {
+      throw new BrokerRefusal(
+        "incompatible_runtime",
+        "A proxy/identity recycle is already in progress; retry open",
+      );
+    }
     if (!this.hasActiveUsage()) return null;
     if (accountId !== undefined) {
       await this.bindAccount(profileDir, accountId);
     }
+    // Re-check custody state synchronously right before selecting and pinning
+    // the endpoint so an in-flight drain or recycle that began during `bindAccount`
+    // is never pinned.
+    if (this.closing) throw new BrokerRefusal("maintenance", "Identity cell is draining");
+    if (this.recycling) {
+      throw new BrokerRefusal(
+        "incompatible_runtime",
+        "A proxy/identity recycle is already in progress; retry open",
+      );
+    }
+    if (!this.hasActiveUsage()) return null;
     const liveProxy = this.liveProxyUrl();
     if (
       options.proxyUrl !== undefined &&

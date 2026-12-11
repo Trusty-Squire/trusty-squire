@@ -978,11 +978,12 @@ export async function performType(
         chunk: string,
         clearBefore: boolean,
         emitChange: boolean,
-      ): Promise<void> => {
+      ): Promise<boolean> => {
         throwIfMidFillAborted();
         const res = await callFunctionOnBackendNodeIsolated<{
           ok: boolean;
           reason?: string;
+          mutated?: boolean;
         }>(
           ctx.client,
           resolved.cdpSessionId,
@@ -1007,54 +1008,123 @@ export async function performType(
                 break;
               }
             }
-            if (typeof this.value === "string") {
-              const nextVal = (clearBefore ? "" : this.value) + chunk;
+            if (this.disabled === true) {
+              return { ok: false, reason: "target_disabled" };
+            }
+            const isFormControl = typeof this.value === "string";
+            if (isFormControl) {
+              if (
+                this.readOnly === true ||
+                (typeof this.hasAttribute === "function" && this.hasAttribute("readonly"))
+              ) {
+                return { ok: false, reason: "target_readonly" };
+              }
+            } else if (!this.isContentEditable) {
+              return { ok: false, reason: "target_not_editable" };
+            }
+
+            const dispatchBeforeInput = (data, inputType) => {
+              try {
+                const ev = new InputEvent("beforeinput", {
+                  bubbles: true,
+                  cancelable: true,
+                  data,
+                  inputType,
+                });
+                const notCancelled = this.dispatchEvent(ev);
+                return notCancelled && !ev.defaultPrevented;
+              } catch {
+                return true;
+              }
+            };
+            const dispatchInput = (data, inputType) => {
+              try {
+                this.dispatchEvent(
+                  new InputEvent("input", {
+                    bubbles: true,
+                    cancelable: false,
+                    data,
+                    inputType,
+                  }),
+                );
+              } catch {
+                this.dispatchEvent(new Event("input", { bubbles: true }));
+              }
+            };
+            const setFormValue = (val) => {
               const proto =
                 this instanceof HTMLTextAreaElement
                   ? HTMLTextAreaElement.prototype
                   : HTMLInputElement.prototype;
               const desc = Object.getOwnPropertyDescriptor(proto, "value");
               if (desc && typeof desc.set === "function") {
-                desc.set.call(this, nextVal);
+                desc.set.call(this, val);
               } else {
-                this.value = nextVal;
+                this.value = val;
               }
               try {
                 if (typeof this.setSelectionRange === "function") {
-                  this.setSelectionRange(nextVal.length, nextVal.length);
+                  this.setSelectionRange(val.length, val.length);
                 }
               } catch {}
-            } else if (this.isContentEditable) {
-              this.textContent = (clearBefore ? "" : (this.textContent || "")) + chunk;
+            };
+
+            let mutated = false;
+            if (isFormControl) {
+              if (clearBefore && this.value.length > 0) {
+                if (!dispatchBeforeInput(null, "deleteContentBackward")) {
+                  return { ok: true, mutated: false };
+                }
+                setFormValue("");
+                mutated = true;
+                if (chunk.length === 0) {
+                  dispatchInput(null, "deleteContentBackward");
+                }
+              }
+              if (chunk.length > 0) {
+                const maxLen = typeof this.maxLength === "number" ? this.maxLength : -1;
+                let allowedChunk = chunk;
+                if (maxLen >= 0) {
+                  const remaining = maxLen - this.value.length;
+                  if (remaining <= 0) {
+                    if (emitChange && mutated) {
+                      this.dispatchEvent(new Event("change", { bubbles: true }));
+                    }
+                    return { ok: true, mutated };
+                  }
+                  allowedChunk = chunk.slice(0, remaining);
+                }
+                if (!dispatchBeforeInput(allowedChunk, "insertText")) {
+                  return { ok: true, mutated };
+                }
+                setFormValue(this.value + allowedChunk);
+                mutated = true;
+                dispatchInput(allowedChunk, "insertText");
+              }
             } else {
-              return { ok: false, reason: "target_not_editable" };
+              if (clearBefore && (this.textContent || "").length > 0) {
+                if (!dispatchBeforeInput(null, "deleteContentBackward")) {
+                  return { ok: true, mutated: false };
+                }
+                this.textContent = "";
+                mutated = true;
+                if (chunk.length === 0) {
+                  dispatchInput(null, "deleteContentBackward");
+                }
+              }
+              if (chunk.length > 0) {
+                if (!dispatchBeforeInput(chunk, "insertText")) {
+                  return { ok: true, mutated };
+                }
+                this.textContent = (this.textContent || "") + chunk;
+                mutated = true;
+                dispatchInput(chunk, "insertText");
+              }
             }
-            try {
-              this.dispatchEvent(
-                new InputEvent("beforeinput", {
-                  bubbles: true,
-                  cancelable: true,
-                  data: chunk,
-                  inputType: chunk.length === 0 ? "deleteContentBackward" : "insertText",
-                }),
-              );
-            } catch {}
-            try {
-              this.dispatchEvent(
-                new InputEvent("input", {
-                  bubbles: true,
-                  cancelable: false,
-                  data: chunk,
-                  inputType: chunk.length === 0 ? "deleteContentBackward" : "insertText",
-                }),
-              );
-            } catch {
-              this.dispatchEvent(new Event("input", { bubbles: true }));
-            }
-            if (emitChange) {
+            if (emitChange && mutated) {
               this.dispatchEvent(new Event("change", { bubbles: true }));
             }
-            return { ok: true };
+            return { ok: true, mutated };
           }`,
           [chunk, clearBefore, emitChange, expectedOrigin],
           {
@@ -1065,15 +1135,17 @@ export async function performType(
         );
         if (!res?.ok) {
           throw new Error(
-            `${res?.reason ?? "focus_redirected"}: sealed recipient changed at write time`,
+            `${res?.reason ?? "focus_redirected"}: sealed recipient rejected write`,
           );
         }
         throwIfMidFillAborted();
+        return res.mutated === true;
       };
 
       if (chars.length === 0) {
         await writeSealedChunk("", true, true);
       } else {
+        let anyMutated = false;
         for (let i = 0; i < chars.length; i++) {
           if (i > 0 && ctx.humanize) {
             const delayMs = delays[i] ?? 0;
@@ -1095,7 +1167,27 @@ export async function performType(
               });
             }
           }
-          await writeSealedChunk(chars[i]!, i === 0, i === chars.length - 1);
+          const mutated = await writeSealedChunk(chars[i]!, i === 0, false);
+          if (mutated) anyMutated = true;
+        }
+        if (anyMutated) {
+          await callFunctionOnBackendNodeIsolated(
+            ctx.client,
+            resolved.cdpSessionId,
+            resolved.cdpFrameId,
+            resolved.backendNodeId,
+            `function() {
+              if (this && this.isConnected) {
+                this.dispatchEvent(new Event("change", { bubbles: true }));
+              }
+            }`,
+            [],
+            {
+              timeoutMs: ctx.timeoutMs,
+              signal: midFillAbort.signal,
+              worldName: "squirewright-sealed-write",
+            },
+          ).catch(() => undefined);
         }
       }
       return;

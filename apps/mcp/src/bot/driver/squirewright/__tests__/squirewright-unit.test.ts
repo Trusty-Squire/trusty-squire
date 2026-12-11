@@ -1,9 +1,20 @@
-import { mkdtempSync, readdirSync, readFileSync, rmSync, statSync } from "node:fs";
-import { tmpdir } from "node:os";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  statSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
+import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
 import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
+import { assertProfileAccountBinding, BrokerRuntime } from "../../../broker/runtime.js";
+import { brokerAccountBindingPath } from "../../../broker/account-binding.js";
 import {
   buildEgressGeoEnvironment,
   deriveLocaleForEgressGeo,
@@ -28,6 +39,7 @@ import {
 import {
   buildSquirewrightLaunchArgs,
   resolveStickyProxyForProfile,
+  writeProfilePreferredLanguages,
 } from "../launcher.js";
 import { detectTier1CaptchaWidgets } from "../captcha-tier1.js";
 import { asDocumentGeneration } from "../../types.js";
@@ -286,6 +298,92 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(args.some((a) => /imagesEnabled=false|disable-images|disable-remote-fonts/i.test(a))).toBe(
         false,
       );
+    });
+
+    it("preserves unreadable Preferences, refuses writes under active SingletonLock, and atomically merges valid Preferences", () => {
+      // 1. Corrupt / non-JSON Preferences must NEVER be overwritten or discarded.
+      const corruptDir = mkdtempSync(join(tmpdir(), "ts-sw-prefs-corrupt-"));
+      tempDirs.push(corruptDir);
+      mkdirSync(join(corruptDir, "Default"), { recursive: true });
+      const corruptPath = join(corruptDir, "Default", "Preferences");
+      writeFileSync(corruptPath, "{not-valid-json", "utf8");
+      expect(writeProfilePreferredLanguages(corruptDir, "ja-JP")).toBe(false);
+      expect(readFileSync(corruptPath, "utf8")).toBe("{not-valid-json");
+
+      // 2. Active SingletonLock (live PID) skips writing Preferences cleanly.
+      const lockedDir = mkdtempSync(join(tmpdir(), "ts-sw-prefs-locked-"));
+      tempDirs.push(lockedDir);
+      mkdirSync(join(lockedDir, "Default"), { recursive: true });
+      const lockedPath = join(lockedDir, "Default", "Preferences");
+      const origPrefs = JSON.stringify({ profile: { name: "Locked" } });
+      writeFileSync(lockedPath, origPrefs, "utf8");
+      symlinkSync(`${hostname()}-${process.pid}`, join(lockedDir, "SingletonLock"));
+      expect(writeProfilePreferredLanguages(lockedDir, "ja-JP")).toBe(false);
+      expect(readFileSync(lockedPath, "utf8")).toBe(origPrefs);
+
+      // 3. Valid Preferences with exclusive custody merges intl atomically without leaving temp files.
+      const validDir = mkdtempSync(join(tmpdir(), "ts-sw-prefs-valid-"));
+      tempDirs.push(validDir);
+      mkdirSync(join(validDir, "Default"), { recursive: true });
+      const validPath = join(validDir, "Default", "Preferences");
+      writeFileSync(
+        validPath,
+        JSON.stringify({ profile: { name: "KeepMe" }, intl: { existing_key: 42 } }),
+        "utf8",
+      );
+      expect(writeProfilePreferredLanguages(validDir, "ja-JP")).toBe(true);
+      const merged = JSON.parse(readFileSync(validPath, "utf8")) as {
+        profile: { name: string };
+        intl: { existing_key: number; accept_languages: string; selected_languages: string };
+      };
+      expect(merged.profile.name).toBe("KeepMe");
+      expect(merged.intl.existing_key).toBe(42);
+      expect(merged.intl.accept_languages).toBe("ja-JP,ja");
+      expect(merged.intl.selected_languages).toBe("ja-JP,ja");
+      expect(readdirSync(join(validDir, "Default"))).toEqual(["Preferences"]);
+    });
+
+    it("enforces unified account binding version check and refuses join racing with in-band recycle", async () => {
+      // 1. Unsupported binding version is rejected with the exact legacy `account_mismatch` code.
+      const dir = mkdtempSync(join(tmpdir(), "ts-sw-binding-ver-"));
+      tempDirs.push(dir);
+      writeFileSync(
+        brokerAccountBindingPath(dir),
+        JSON.stringify({ version: 99, accountId: "acct-alpha" }),
+        "utf8",
+      );
+      await expect(assertProfileAccountBinding(dir, "acct-alpha")).rejects.toMatchObject({
+        code: "account_mismatch",
+      });
+
+      // 2. Join racing with an in-band recycle (starting during bindAccount) refuses with
+      //    `incompatible_runtime` and NEVER pins the recycling runtime.
+      const dir2 = mkdtempSync(join(tmpdir(), "ts-sw-join-recycle-"));
+      tempDirs.push(dir2);
+      await assertProfileAccountBinding(dir2, "acct-alpha");
+
+      const rt = new BrokerRuntime();
+      const rtInternal = rt as unknown as {
+        owner: { isConnected: () => boolean; cdpEndpoint: string };
+        recycling: boolean;
+        externalAttachments: number;
+        bindAccount: (p: string, a: string) => Promise<void>;
+      };
+      rtInternal.owner = {
+        isConnected: () => true,
+        cdpEndpoint: "ws://127.0.0.1:9999/devtools/browser/fake",
+      };
+      const origBind = rtInternal.bindAccount.bind(rt);
+      rtInternal.bindAccount = async (p: string, a: string) => {
+        await origBind(p, a);
+        // Simulate an in-band recycle starting while bindAccount was awaited!
+        rtInternal.recycling = true;
+      };
+
+      await expect(rt.joinForExternalCdp(dir2, {}, "acct-alpha")).rejects.toMatchObject({
+        code: "incompatible_runtime",
+      });
+      expect(rtInternal.externalAttachments).toBe(0);
     });
   });
 

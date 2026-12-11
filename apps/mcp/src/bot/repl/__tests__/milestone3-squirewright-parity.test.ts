@@ -21,7 +21,7 @@
 //      fail-closed withholding when mask discovery fails
 
 import { spawn } from "node:child_process";
-import { mkdtempSync, rmSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { createServer, request as httpRequest, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
@@ -43,6 +43,8 @@ import {
   type ReplDriverBackend,
 } from "../../driver/index.js";
 import { withOperatorRequestContext } from "../../request-cancellation.js";
+import { brokerAccountBindingPath } from "../../broker/account-binding.js";
+import { resolveNamedProfileDir } from "../../profile.js";
 import { finishProvisionSession, startHarnessProvisionSession } from "../../session/lifecycle.js";
 
 const CHROME_BINARY = resolveSquirewrightChromeBinary();
@@ -705,6 +707,76 @@ describe.runIf(CHROME_BINARY !== null)(
               'document.getElementById("healthy")?.textContent',
             ),
           ).toBe("OK");
+        });
+
+        it("9. sealed typing honors readonly, canceled beforeinput, and maxlength form constraints", async () => {
+          const srv = await startServer((_req, res) => {
+            res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+              <html><body>
+                <input id="ro-in" value="fixed" readonly style="width:160px;height:28px;display:block;margin-bottom:8px" />
+                <input id="cancel-in" value="" style="width:160px;height:28px;display:block;margin-bottom:8px" />
+                <input id="max-in" value="" maxlength="4" style="width:160px;height:28px;display:block" />
+                <script>
+                  document.body.dataset.beforeInputCount = "0";
+                  document.getElementById("cancel-in").addEventListener("beforeinput", (e) => {
+                    document.body.dataset.beforeInputCount = String(Number(document.body.dataset.beforeInputCount) + 1);
+                    e.preventDefault();
+                  });
+                </script>
+              </body></html>`);
+          });
+          cleanups.push(() => srv.close());
+
+          // Use humanize=true on patchright so real keyboard input fires `beforeinput`
+          // and native maxlength; test fast-path node-bound sealed typing on squirewright.
+          const h = await createHarness(backendKind, {
+            humanize: backendKind === "patchright",
+            actionTimeoutMs: 2_000,
+          });
+          const p0 = await h.driver.currentPage();
+          await h.driver.navigate(srv.origin, p0.handle);
+          const p1 = await h.driver.currentPage();
+
+          // 1. Read-only input MUST NOT be modified!
+          const roAttempt = h.driver.type(
+            { kind: "selector", selector: "#ro-in" },
+            "changed",
+            true,
+            p1.handle,
+          );
+          if (backendKind === "squirewright") {
+            await expect(roAttempt).rejects.toThrow(/target_readonly/);
+          } else {
+            await roAttempt.catch(() => undefined);
+          }
+          expect(await h.driver.evaluate(p1.handle, 'document.getElementById("ro-in").value')).toBe(
+            "fixed",
+          );
+
+          // 2. Canceled `beforeinput` MUST prevent mutation!
+          await h.driver.type(
+            { kind: "selector", selector: "#cancel-in" },
+            "blocked",
+            true,
+            p1.handle,
+          );
+          expect(
+            await h.driver.evaluate(p1.handle, "Number(document.body.dataset.beforeInputCount)"),
+          ).toBeGreaterThanOrEqual(1);
+          expect(
+            await h.driver.evaluate(p1.handle, 'document.getElementById("cancel-in").value'),
+          ).toBe("");
+
+          // 3. `maxlength="4"` MUST cap sealed input at 4 characters!
+          await h.driver.type(
+            { kind: "selector", selector: "#max-in" },
+            "123456",
+            true,
+            p1.handle,
+          );
+          expect(await h.driver.evaluate(p1.handle, 'document.getElementById("max-in").value')).toBe(
+            "1234",
+          );
         });
       },
     );
@@ -1962,11 +2034,32 @@ describe.runIf(CHROME_BINARY !== null)(
           res.end("remote-cdp-download-payload");
           return;
         }
+        if (req.url === "/unrelated-report.txt") {
+          res.writeHead(200, {
+            "content-type": "text/plain",
+            "content-disposition": 'attachment; filename="unrelated-report.txt"',
+          });
+          res.end("unrelated-tab-download-payload");
+          return;
+        }
         if (req.url === "/remote-dl-page") {
           res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
             <html><body>
               <a id="remote-dl" href="/remote-report.txt" download="remote-report.txt">Download Remote</a>
+              <a id="unrelated-dl" href="/unrelated-report.txt" download="unrelated-report.txt">Download Unrelated</a>
             </body></html>`);
+          return;
+        }
+        if (req.url === "/ctx-popup-opener") {
+          res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+            <html><body>
+              <button id="open-ctx-popup" type="button" onclick="window.open('/ctx-popup-child', '_blank')">Open Ctx Popup</button>
+            </body></html>`);
+          return;
+        }
+        if (req.url === "/ctx-popup-child") {
+          res.writeHead(200, { "content-type": "text/html" }).end(`<!doctype html>
+            <html><body><div id="ctx-child-ok">popup-child</div></body></html>`);
           return;
         }
         if (req.url === "/legacy-tab") {
@@ -2473,7 +2566,7 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(legacyJoinOpen.sessionId).toBeTruthy();
 
       const pageCountBeforeWrongAccount = legacyJoinCtrl.page!.context().pages().length;
-      // Different account MUST be refused with `wrong_account` BEFORE touching Chrome!
+      // Different account MUST be refused with `account_mismatch` BEFORE touching Chrome!
       await expect(
         proxyClient.call("open", {
           serviceUrl: `${targetSrv.origin}/sw-wrong-acct`,
@@ -2481,8 +2574,25 @@ describe.runIf(CHROME_BINARY !== null)(
           account: acctBeta,
           repl: true,
         }),
-      ).rejects.toMatchObject({ code: "wrong_account" });
+      ).rejects.toMatchObject({ code: "account_mismatch" });
       expect(legacyJoinCtrl.page!.context().pages().length).toBe(pageCountBeforeWrongAccount);
+
+      // Unsupported binding version on a durable profile MUST also be refused with `account_mismatch`!
+      const badVerDir = resolveNamedProfileDir("bad-ver-profile", { profilesRootDir: profilesRoot });
+      mkdirSync(badVerDir, { recursive: true });
+      writeFileSync(
+        brokerAccountBindingPath(badVerDir),
+        JSON.stringify({ version: 99, accountId: acctAlpha.accountId }),
+        "utf8",
+      );
+      await expect(
+        proxyClient.call("open", {
+          serviceUrl: `${targetSrv.origin}/bad-ver`,
+          profile: "bad-ver-profile",
+          account: acctAlpha,
+          repl: true,
+        }),
+      ).rejects.toMatchObject({ code: "account_mismatch" });
 
       // A failed joined open (refused navigation) MUST clean up its created tab with 0 orphans!
       await expect(
@@ -2541,7 +2651,43 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(swJoinedCookie.ok).toBe(true);
       expect(swJoinedCookie.result).toContain("legacy_shared=from_legacy");
 
-      // Closing Squirewright closes ONLY its own tab and WebSocket; Legacy Chrome + tab stay live!
+      // Popups opened from a joined session's `browser.newContext` MUST enroll in the
+      // joined session and close cleanly when the joined session closes!
+      const ctxOpenRes = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: swJoinedOpen.sessionId!,
+        method: "browser.newContext",
+        params: { url: `${targetSrv.origin}/ctx-popup-opener` },
+      })) as { ok: boolean; result: { pageId: string; contextId: string } };
+      expect(ctxOpenRes.ok).toBe(true);
+      await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: swJoinedOpen.sessionId!,
+        method: "page.click",
+        params: {
+          pageId: ctxOpenRes.result.pageId,
+          contextId: ctxOpenRes.result.contextId,
+          target: { kind: "selector", selector: "#open-ctx-popup" },
+        },
+      });
+      let ctxPopupFound = false;
+      for (let i = 0; i < 30; i++) {
+        const listed = (await proxyClient.call("rpc", {
+          rpcVersion: 1,
+          sessionId: swJoinedOpen.sessionId!,
+          method: "browser.pages",
+          params: {},
+        })) as { ok: boolean; result: Array<{ pageId: string; url: string }> };
+        if (listed.result.some((p) => p.url.includes("/ctx-popup-child"))) {
+          ctxPopupFound = true;
+          break;
+        }
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(ctxPopupFound).toBe(true);
+
+      // Closing Squirewright closes ONLY its own tabs (including newContext + its popup)
+      // and WebSocket; Legacy Chrome + tab stay live!
       await proxyClient.call("close", {
         sessionId: swJoinedOpen.sessionId!,
         args: { session_id: swJoinedOpen.sessionId! },
@@ -2557,19 +2703,36 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(legacyJoinCtrl.page!.url()).toContain("/legacy-tab");
       expect(legacyJoinCtrl.page!.context().pages().length).toBe(pageCountBeforeWrongAccount);
 
-      await proxyClient.call("close", {
-        sessionId: legacyJoinOpen.sessionId!,
-        args: { session_id: legacyJoinOpen.sessionId! },
+      // 1d. Joined WebSocket download tracking preserves host's preconfigured download dir,
+      //     ignores downloads from unrelated tabs, and never reports a nonexistent `filePath`!
+      const hostDownloadDir = mkdtempSync(join(tmpdir(), "ts-m3-host-dl-"));
+      cleanups.push(async () => rmSync(hostDownloadDir, { recursive: true, force: true }));
+      const hostCdp = await legacyJoinCtrl.page!.context().browser()!.newBrowserCDPSession();
+      await hostCdp.send("Browser.setDownloadBehavior", {
+        behavior: "allow",
+        downloadPath: hostDownloadDir,
+        eventsEnabled: true,
       });
-      activeLegacyCtrl = custodyLegacyCtrl;
 
-      // 1d. Remote WebSocket download tracking works without altering host download policy!
       const remoteDlDriver = await SquirewrightDriver.connect({
         cdpEndpoint: wsUrl,
         attachOnlyOwned: true,
         humanize: false,
       });
       cleanups.push(async () => remoteDlDriver.close().catch(() => undefined));
+
+      // Trigger a download on the UNRELATED legacy tab -> Squirewright MUST NOT record it,
+      // and the file MUST still land in `hostDownloadDir`!
+      await legacyJoinCtrl.page!.goto(`${targetSrv.origin}/remote-dl-page`, { waitUntil: "load" });
+      await legacyJoinCtrl.page!.click("#unrelated-dl");
+      for (let i = 0; i < 40 && !existsSync(join(hostDownloadDir, "unrelated-report.txt")); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(existsSync(join(hostDownloadDir, "unrelated-report.txt"))).toBe(true);
+      expect(remoteDlDriver.getDownloads()).toEqual([]);
+
+      // Trigger a download on Squirewright's OWNED tab -> recorded once, host dir preserved,
+      // and `filePath` is either undefined or verified to exist on disk!
       const dlPage = await remoteDlDriver.newPage({ url: `${targetSrv.origin}/remote-dl-page` });
       await remoteDlDriver.click(
         { kind: "selector", selector: "#remote-dl", method: "click" },
@@ -2582,7 +2745,21 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(remoteDownloadHits).toBe(1);
       expect(remoteDl.suggestedFilename).toBe("remote-report.txt");
       expect(remoteDl.receivedBytes).toBeGreaterThan(0);
+      if (remoteDl.filePath !== undefined) {
+        expect(existsSync(remoteDl.filePath)).toBe(true);
+      }
+      for (let i = 0; i < 40 && !existsSync(join(hostDownloadDir, "remote-report.txt")); i++) {
+        await new Promise((r) => setTimeout(r, 50));
+      }
+      expect(existsSync(join(hostDownloadDir, "remote-report.txt"))).toBe(true);
       await remoteDlDriver.close();
+      await hostCdp.detach().catch(() => undefined);
+
+      await proxyClient.call("close", {
+        sessionId: legacyJoinOpen.sessionId!,
+        args: { session_id: legacyJoinOpen.sessionId! },
+      });
+      activeLegacyCtrl = custodyLegacyCtrl;
 
       const remoteSock = join(dir, "remote-broker.sock");
       const remoteBroker = new OperatorBroker({
