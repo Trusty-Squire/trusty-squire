@@ -159,6 +159,7 @@ interface InternalPageState {
   childSessions: Set<string>;
   dialogRevision: number;
   dialogWaiters: Set<() => void>;
+  readyPromise?: Promise<void>;
 }
 
 interface StoredTargetRef {
@@ -547,13 +548,15 @@ export class SquirewrightDriver implements ReplDriverBackend {
   private async initialize(): Promise<void> {
     this.installCdpEventHandlers();
 
-    await this.client
-      .send("Browser.setDownloadBehavior", {
-        behavior: "allowAndName",
-        downloadPath: this.downloadDir,
-        eventsEnabled: true,
-      })
-      .catch(() => undefined);
+    if (this.launcher.transportKind === "pipe" || !this.ownsDownloadDir) {
+      await this.client
+        .send("Browser.setDownloadBehavior", {
+          behavior: "allowAndName",
+          downloadPath: this.downloadDir,
+          eventsEnabled: true,
+        })
+        .catch(() => undefined);
+    }
 
     await this.client.send("Target.setDiscoverTargets", { discover: true }).catch(() => undefined);
     await this.client.enableFlatAutoAttach();
@@ -1042,7 +1045,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     contextIdOverride?: OpaqueContextId,
   ): Promise<InternalPageState> {
     const existing = this.pageByTargetId.get(targetId);
-    if (existing !== undefined && !existing.closed) return existing;
+    if (existing !== undefined && !existing.closed) {
+      if (existing.readyPromise !== undefined) await existing.readyPromise;
+      return existing;
+    }
 
     const attachRes = await this.client.send<{ sessionId: string }>("Target.attachToTarget", {
       targetId,
@@ -1069,7 +1075,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     contextIdOverride?: OpaqueContextId,
   ): Promise<InternalPageState> {
     const existing = this.pageByTargetId.get(targetId);
-    if (existing !== undefined && !existing.closed) return existing;
+    if (existing !== undefined && !existing.closed) {
+      if (existing.readyPromise !== undefined) await existing.readyPromise;
+      return existing;
+    }
 
     const contextId =
       contextIdOverride ??
@@ -1105,71 +1114,74 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.activePageId = pageId;
     }
 
-    // Enable safe domains ONLY (NEVER Runtime.enable / Console.enable).
-    const setupCalls: Array<Promise<unknown>> = [
-      this.client.send("Page.enable", undefined, { sessionId }),
-      this.client.send("DOM.enable", undefined, { sessionId }),
-      this.client.send("Accessibility.enable", undefined, { sessionId }).catch(() => undefined),
-      this.client
-        .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
-        .catch(() => undefined),
-      this.client.enableFlatAutoAttach(sessionId),
-    ];
-    if (this.launcher.proxy?.username !== undefined) {
-      // Proxy auth ONLY: `Fetch.requestPaused` always immediately calls
-      // `Fetch.continueRequest` unmodified (zero HTML/CSP rewriting), while
-      // `handleAuthRequests: true` answers HTTP 407 proxy auth challenges.
-      setupCalls.push(
+    const ready = (async (): Promise<void> => {
+      // Enable safe domains ONLY (NEVER Runtime.enable / Console.enable).
+      const setupCalls: Array<Promise<unknown>> = [
+        this.client.send("Page.enable", undefined, { sessionId }),
+        this.client.send("DOM.enable", undefined, { sessionId }),
+        this.client.send("Accessibility.enable", undefined, { sessionId }).catch(() => undefined),
         this.client
-          .send(
-            "Fetch.enable",
-            { patterns: [{ urlPattern: "*" }], handleAuthRequests: true },
-            { sessionId },
-          )
+          .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
           .catch(() => undefined),
-      );
-    }
-    if (this.launcher.egressGeo !== null) {
-      setupCalls.push(
-        this.client
-          .send(
-            "Emulation.setTimezoneOverride",
-            { timezoneId: this.launcher.timezoneId },
-            { sessionId },
-          )
-          .catch(() => undefined),
-        this.client
-          .send("Emulation.setLocaleOverride", { locale: this.launcher.locale }, { sessionId })
-          .catch(() => undefined),
-      );
-      if (this.launcher.egressGeo.geolocation !== undefined) {
+        this.client.enableFlatAutoAttach(sessionId),
+      ];
+      if (this.launcher.proxy?.username !== undefined) {
+        // Proxy auth ONLY: `Fetch.requestPaused` always immediately calls
+        // `Fetch.continueRequest` unmodified (zero HTML/CSP rewriting), while
+        // `handleAuthRequests: true` answers HTTP 407 proxy auth challenges.
         setupCalls.push(
           this.client
             .send(
-              "Emulation.setGeolocationOverride",
-              {
-                latitude: this.launcher.egressGeo.geolocation.latitude,
-                longitude: this.launcher.egressGeo.geolocation.longitude,
-                accuracy: 50,
-              },
+              "Fetch.enable",
+              { patterns: [{ urlPattern: "*" }], handleAuthRequests: true },
               { sessionId },
             )
             .catch(() => undefined),
         );
       }
-    }
-    await Promise.all(setupCalls);
+      if (this.launcher.egressGeo !== null) {
+        setupCalls.push(
+          this.client
+            .send(
+              "Emulation.setTimezoneOverride",
+              { timezoneId: this.launcher.timezoneId },
+              { sessionId },
+            )
+            .catch(() => undefined),
+          this.client
+            .send("Emulation.setLocaleOverride", { locale: this.launcher.locale }, { sessionId })
+            .catch(() => undefined),
+        );
+        if (this.launcher.egressGeo.geolocation !== undefined) {
+          setupCalls.push(
+            this.client
+              .send(
+                "Emulation.setGeolocationOverride",
+                {
+                  latitude: this.launcher.egressGeo.geolocation.latitude,
+                  longitude: this.launcher.egressGeo.geolocation.longitude,
+                  accuracy: 50,
+                },
+                { sessionId },
+              )
+              .catch(() => undefined),
+          );
+        }
+      }
+      await Promise.all(setupCalls);
 
-    const treeRes = await this.client.send<{ frameTree: CdpFrameTree }>(
-      "Page.getFrameTree",
-      undefined,
-      { sessionId },
-    );
-    page.mainCdpFrameId = treeRes.frameTree.frame.id;
-    page.url = treeRes.frameTree.frame.url || initialUrl;
-    page.origin = safeOriginFromUrl(page.url);
-    this.syncFrameTree(page, treeRes.frameTree, sessionId, null);
-
+      const treeRes = await this.client.send<{ frameTree: CdpFrameTree }>(
+        "Page.getFrameTree",
+        undefined,
+        { sessionId },
+      );
+      page.mainCdpFrameId = treeRes.frameTree.frame.id;
+      page.url = treeRes.frameTree.frame.url || initialUrl;
+      page.origin = safeOriginFromUrl(page.url);
+      this.syncFrameTree(page, treeRes.frameTree, sessionId, null);
+    })();
+    page.readyPromise = ready;
+    await ready;
     return page;
   }
 

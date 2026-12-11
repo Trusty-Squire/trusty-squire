@@ -944,7 +944,10 @@ export class OperatorBroker implements BrokerTransportPort {
       initialPageClaimed: boolean;
     }
   >();
-  private readonly legacyActiveProfiles = new Map<string, number>();
+  private readonly legacyActiveProfiles = new Map<
+    string,
+    { count: number; endpoints: Map<symbol, string> }
+  >();
   constructor(
     private readonly config: {
       registryBaseUrl: string;
@@ -1361,19 +1364,45 @@ export class OperatorBroker implements BrokerTransportPort {
   }
 
   private hasActiveLegacyProfile(profileKey: string): boolean {
-    if ((this.legacyActiveProfiles.get(profileKey) ?? 0) > 0) return true;
+    if ((this.legacyActiveProfiles.get(profileKey)?.count ?? 0) > 0) return true;
     return brokerBrowserCustody()?.hasActiveProfile?.(profileKey) === true;
   }
 
-  private claimLegacyProfile(profileKey: string): () => void {
-    this.legacyActiveProfiles.set(profileKey, (this.legacyActiveProfiles.get(profileKey) ?? 0) + 1);
+  private resolveLiveLegacyCdpEndpoint(profileKey: string): string | undefined {
+    const fromCustody = brokerBrowserCustody()?.liveCdpEndpoint?.(profileKey);
+    if (fromCustody !== undefined && fromCustody.length > 0) return fromCustody;
+    const entry = this.legacyActiveProfiles.get(profileKey);
+    if (entry !== undefined) {
+      for (const ep of entry.endpoints.values()) {
+        if (ep.length > 0) return ep;
+      }
+    }
+    return undefined;
+  }
+
+  private claimLegacyProfile(profileKey: string): {
+    release: () => void;
+    setCdpEndpoint: (endpoint: string | null) => void;
+  } {
+    const token = Symbol("legacy-profile-claim");
+    const existing = this.legacyActiveProfiles.get(profileKey);
+    const entry = existing ?? { count: 0, endpoints: new Map<symbol, string>() };
+    entry.count += 1;
+    this.legacyActiveProfiles.set(profileKey, entry);
     let released = false;
-    return () => {
-      if (released) return;
-      released = true;
-      const next = (this.legacyActiveProfiles.get(profileKey) ?? 1) - 1;
-      if (next <= 0) this.legacyActiveProfiles.delete(profileKey);
-      else this.legacyActiveProfiles.set(profileKey, next);
+    return {
+      setCdpEndpoint: (endpoint: string | null) => {
+        if (released) return;
+        if (endpoint !== null && endpoint.length > 0) entry.endpoints.set(token, endpoint);
+        else entry.endpoints.delete(token);
+      },
+      release: () => {
+        if (released) return;
+        released = true;
+        entry.endpoints.delete(token);
+        entry.count = Math.max(0, entry.count - 1);
+        if (entry.count === 0) this.legacyActiveProfiles.delete(profileKey);
+      },
     };
   }
 
@@ -1413,7 +1442,7 @@ export class OperatorBroker implements BrokerTransportPort {
     if (legacyProfileKey !== undefined && this.hasActiveSquirewrightCell(legacyProfileKey)) {
       throw new BrokerRefusal(
         "incompatible_runtime",
-        "Profile already has an active Squirewright session; close it before opening a legacy browser session on the same profile",
+        "Profile already has an active Squirewright session running over a private --remote-debugging-pipe (zero TCP port); close it before opening a legacy browser session on the same profile",
       );
     }
     const tool = findTool("operate_start", this.tools);
@@ -1438,8 +1467,11 @@ export class OperatorBroker implements BrokerTransportPort {
     let internalId = "";
     let targetId = "no-page";
     let reapedDuringOpen = false;
-    const releaseLegacyProfile =
-      legacyProfileKey !== undefined ? this.claimLegacyProfile(legacyProfileKey) : () => undefined;
+    const legacyClaim =
+      legacyProfileKey !== undefined
+        ? this.claimLegacyProfile(legacyProfileKey)
+        : { release: () => undefined, setCdpEndpoint: () => undefined };
+    const releaseLegacyProfile = legacyClaim.release;
     let sessionId: string;
     try {
       sessionId = await this.authority.open(
@@ -1502,6 +1534,7 @@ export class OperatorBroker implements BrokerTransportPort {
             };
           }
         targetId = await session.browser.brokerTargetId();
+        legacyClaim.setCdpEndpoint(session.browser.cdpEndpoint ?? null);
         const unbindGate =
           typeof session.browser.bindCeremonyGate === "function"
             ? session.browser.bindCeremonyGate(this.authority.ceremonyGate)
@@ -1786,20 +1819,38 @@ export class OperatorBroker implements BrokerTransportPort {
         ? process.env.BOT_CDP_ENDPOINT.trim()
         : undefined);
 
+    let joinedLegacyCdpEndpoint: string | undefined;
     if (
       !isEphemeral &&
       profileKey !== undefined &&
       effectiveCdpEndpoint === undefined &&
       this.hasActiveLegacyProfile(profileKey)
     ) {
-      throw new BrokerRefusal(
-        "incompatible_runtime",
-        "Profile already has an active legacy browser session; close it before opening a Squirewright session on the same profile",
-      );
+      const legacyEp = this.resolveLiveLegacyCdpEndpoint(profileKey);
+      if (legacyEp === undefined) {
+        throw new BrokerRefusal(
+          "incompatible_runtime",
+          "Profile already has an active legacy browser session without an attachable CDP endpoint; close it before opening a Squirewright session on the same profile",
+        );
+      }
+      const liveLegacyProxy = brokerBrowserCustody()?.liveProxyUrl?.(profileKey);
+      if (
+        input.proxy !== undefined &&
+        canonicalProxyKey(input.proxy) !== canonicalProxyKey(liveLegacyProxy ?? null)
+      ) {
+        throw new BrokerRefusal(
+          "incompatible_runtime",
+          "Profile already has an active legacy browser session with a different proxy configuration",
+        );
+      }
+      joinedLegacyCdpEndpoint = legacyEp;
     }
 
     let currentUrl = input.serviceUrl;
-    let targetId = effectiveCdpEndpoint !== undefined ? "squirewright-remote-cdp" : "squirewright-cdp";
+    let targetId =
+      effectiveCdpEndpoint !== undefined || joinedLegacyCdpEndpoint !== undefined
+        ? "squirewright-remote-cdp"
+        : "squirewright-cdp";
     let captchaOwnerAction:
       | {
           status: "needs_owner_action";
@@ -1820,8 +1871,27 @@ export class OperatorBroker implements BrokerTransportPort {
         const requestedBackground = input.background;
         const requestedProxyKey =
           input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
+        let legacyCdpAttach = joinedLegacyCdpEndpoint;
+        if (
+          legacyCdpAttach === undefined &&
+          !isEphemeral &&
+          profileKey !== undefined &&
+          effectiveCdpEndpoint === undefined &&
+          this.hasActiveLegacyProfile(profileKey)
+        ) {
+          const liveEp = this.resolveLiveLegacyCdpEndpoint(profileKey);
+          if (liveEp === undefined) {
+            throw new BrokerRefusal(
+              "incompatible_runtime",
+              "Profile already has an active legacy browser session without an attachable CDP endpoint; close it before opening a Squirewright session on the same profile",
+            );
+          }
+          legacyCdpAttach = liveEp;
+        }
+        const joinedLegacyChrome = legacyCdpAttach !== undefined;
         const useSharedCell =
           !isEphemeral &&
+          !joinedLegacyChrome &&
           profileDir !== undefined &&
           profileKey !== undefined &&
           this.config.squirewrightDriverFactory === undefined &&
@@ -1839,6 +1909,7 @@ export class OperatorBroker implements BrokerTransportPort {
             }
           | undefined;
         let sessionView: SquirewrightSessionView | null = null;
+        let releaseLegacyPin: () => void = () => undefined;
         let released = false;
 
         const awaitWithAbort = async <T>(promise: Promise<T>): Promise<T> => {
@@ -1863,13 +1934,24 @@ export class OperatorBroker implements BrokerTransportPort {
           });
         };
 
-        if (useSharedCell) {
-          if (this.hasActiveLegacyProfile(profileKey)) {
-            throw new BrokerRefusal(
-              "incompatible_runtime",
-              "Profile already has an active legacy browser session; close it before opening a Squirewright session on the same profile",
-            );
+        if (joinedLegacyChrome) {
+          releaseLegacyPin =
+            profileKey !== undefined
+              ? (brokerBrowserCustody()?.retainProfile?.(profileKey) ?? (() => undefined))
+              : () => undefined;
+          try {
+            driver = await SquirewrightDriver.connect({
+              cdpEndpoint: legacyCdpAttach!,
+              ...(this.config.squirewrightCaptchaOptions !== undefined
+                ? { captchaOptions: this.config.squirewrightCaptchaOptions }
+                : {}),
+              signal,
+            });
+          } catch (err) {
+            releaseLegacyPin();
+            throw err;
           }
+        } else if (useSharedCell) {
           const existingCell = this.squirewrightCells.get(profileKey);
           if (existingCell !== undefined && existingCell.driver?.client.isClosed === true) {
             this.squirewrightCells.delete(profileKey);
@@ -2000,20 +2082,31 @@ export class OperatorBroker implements BrokerTransportPort {
         const releaseDriver = async (): Promise<void> => {
           if (released) return;
           released = true;
-          if (useSharedCell && profileKey !== undefined && activeCell !== undefined) {
-            const cell = this.squirewrightCells.get(profileKey);
-            if (cell === activeCell) {
-              cell.refCount = Math.max(0, cell.refCount - 1);
-              if (cell.refCount > 0) {
-                if (sessionView !== null) {
-                  await sessionView.closeOwnedPages().catch(() => undefined);
-                }
-                return;
+          try {
+            if (joinedLegacyChrome) {
+              if (sessionView !== null) {
+                await sessionView.closeOwnedPages().catch(() => undefined);
               }
-              this.squirewrightCells.delete(profileKey);
+              await driver.close().catch(() => undefined);
+              return;
             }
+            if (useSharedCell && profileKey !== undefined && activeCell !== undefined) {
+              const cell = this.squirewrightCells.get(profileKey);
+              if (cell === activeCell) {
+                cell.refCount = Math.max(0, cell.refCount - 1);
+                if (cell.refCount > 0) {
+                  if (sessionView !== null) {
+                    await sessionView.closeOwnedPages().catch(() => undefined);
+                  }
+                  return;
+                }
+                this.squirewrightCells.delete(profileKey);
+              }
+            }
+            await driver.close().catch(() => undefined);
+          } finally {
+            releaseLegacyPin();
           }
-          await driver.close().catch(() => undefined);
         };
 
         targetId =
@@ -2022,7 +2115,7 @@ export class OperatorBroker implements BrokerTransportPort {
         try {
           let landed: OpaquePageInfo;
           const claimInitialPage =
-            activeCell === undefined ? true : !activeCell.initialPageClaimed;
+            joinedLegacyChrome ? false : activeCell === undefined ? true : !activeCell.initialPageClaimed;
           if (activeCell !== undefined && claimInitialPage) {
             activeCell.initialPageClaimed = true;
           }

@@ -668,7 +668,7 @@ export class BrokerRuntime implements BrokerBrowserCustody {
           "incompatible_runtime",
           "A proxy/identity recycle is already in progress; retry operate_start",
         );
-      if (this.sessions.size > 0 || this.pending > 0)
+      if (this.sessions.size > 0 || this.pending > 0 || this.externalAttachments > 0)
         throw new BrokerRefusal(
           "incompatible_runtime",
           "A proxy or identity change requires no other active sessions on the broker " +
@@ -821,11 +821,31 @@ export class BrokerRuntime implements BrokerBrowserCustody {
     return this.runtimeIdentity.liveSettings()?.proxyUrl;
   }
 
+  private externalAttachments = 0;
+
+  /** Live CDP WebSocket endpoint of the running legacy Chrome, if exposed. */
+  liveCdpEndpoint(): string | undefined {
+    if (this.owner === undefined || !this.owner.isConnected()) return undefined;
+    return this.owner.cdpEndpoint ?? undefined;
+  }
+
+  /** Pin this runtime against in-band identity recycle while an attached Squirewright session uses it. */
+  retainExternalAttachment(): () => void {
+    this.externalAttachments += 1;
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      this.externalAttachments = Math.max(0, this.externalAttachments - 1);
+    };
+  }
+
   /** True when this profile runtime currently holds an active browser or open. */
   hasActiveUsage(): boolean {
     return (
       this.sessions.size > 0 ||
       this.pending > 0 ||
+      this.externalAttachments > 0 ||
       (this.owner !== undefined && this.owner.isConnected())
     );
   }
@@ -1294,6 +1314,18 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
   liveProxyUrl(profileDir?: string): string | undefined {
     const key = profileDeviceIdentity(profilePathIdentity(profileDir ?? this.defaultProfileDir));
     return this.cells.get(key)?.runtime.liveProxyUrl();
+  }
+
+  liveCdpEndpoint(profileDir?: string): string | undefined {
+    const key = profileDeviceIdentity(profilePathIdentity(profileDir ?? this.defaultProfileDir));
+    return this.cells.get(key)?.runtime.liveCdpEndpoint();
+  }
+
+  retainProfile(profileDir: string): () => void {
+    const key = profileDeviceIdentity(profilePathIdentity(profileDir));
+    const cell = this.cells.get(key);
+    if (cell === undefined) return () => undefined;
+    return cell.runtime.retainExternalAttachment();
   }
 
   hasActiveProfile(profileDir: string): boolean {

@@ -1818,6 +1818,7 @@ describe.runIf(CHROME_BINARY !== null)(
         custodyLegacyCtx as unknown as PlaywrightBrowserContext;
       custodyLegacyCtrl.page = custodyLegacyPage as unknown as PlaywrightPage;
       custodyLegacyCtrl.primaryPage = custodyLegacyPage as unknown as PlaywrightPage;
+      let activeLegacyCtrl: BrowserController = custodyLegacyCtrl;
       const custodyInternalIds: string[] = [];
       Object.defineProperty(proxyBroker, "tools", {
         value: [
@@ -1828,7 +1829,7 @@ describe.runIf(CHROME_BINARY !== null)(
             handler: async (args: Record<string, unknown>) => {
               const started = await startHarnessProvisionSession(
                 {
-                  browser: custodyLegacyCtrl,
+                  browser: activeLegacyCtrl,
                   serviceUrl: String(args.service_url),
                   initialObservation: "drive",
                 },
@@ -2178,6 +2179,71 @@ describe.runIf(CHROME_BINARY !== null)(
           reject(new Error(`remote chrome exited early: ${stderr}`));
         });
       });
+
+      // 1c. Concurrent Legacy + Squirewright on the SAME profile:
+      //     When a legacy session runs on an attachable Chrome (self-launched or remote CDP),
+      //     a Squirewright REPL open on that same profile JOINS the running Chrome over CDP
+      //     with its own isolated tab, sharing cookies without interfering with Legacy's tab!
+      const legacyJoinCtrl = new BrowserController({ cdpEndpoint: wsUrl, humanize: false });
+      await legacyJoinCtrl.start();
+      cleanups.push(async () => {
+        await legacyJoinCtrl.close().catch(() => undefined);
+      });
+      await legacyJoinCtrl.page!.goto(`${targetSrv.origin}/legacy-tab`, { waitUntil: "load" });
+      await legacyJoinCtrl.page!.evaluate(() => {
+        document.cookie = "legacy_shared=from_legacy; path=/; max-age=3600";
+      });
+      expect(legacyJoinCtrl.cdpEndpoint).toBe(wsUrl);
+
+      activeLegacyCtrl = legacyJoinCtrl;
+      const legacyJoinOpen = (await proxyClient.call("open", {
+        serviceUrl: `${targetSrv.origin}/legacy-tab`,
+        profile: "legacy-join",
+      })) as { sessionId?: string };
+      expect(legacyJoinOpen.sessionId).toBeTruthy();
+
+      const swJoinedOpen = (await proxyClient.call("open", {
+        serviceUrl: `${targetSrv.origin}/sw-joined`,
+        profile: "legacy-join",
+        repl: true,
+      })) as { sessionId?: string; observation?: { broker?: { targetId?: string } } };
+      expect(swJoinedOpen.sessionId).toBeTruthy();
+      expect(swJoinedOpen.observation?.broker?.targetId).toBe("squirewright-remote-cdp");
+
+      // Squirewright sees ONLY its own newly opened tab (Legacy's tab stays isolated),
+      // yet immediately shares Legacy's live Chrome profile cookies!
+      const swJoinedPages = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: swJoinedOpen.sessionId!,
+        method: "browser.pages",
+        params: {},
+      })) as { ok: boolean; result: Array<{ pageId: string; url: string }> };
+      expect(swJoinedPages.ok).toBe(true);
+      expect(swJoinedPages.result).toHaveLength(1);
+      expect(swJoinedPages.result[0]!.url).toContain("/sw-joined");
+
+      const swJoinedCookie = (await proxyClient.call("rpc", {
+        rpcVersion: 1,
+        sessionId: swJoinedOpen.sessionId!,
+        method: "page.evaluate",
+        params: { expression: "document.cookie" },
+      })) as { ok: boolean; result: string };
+      expect(swJoinedCookie.ok).toBe(true);
+      expect(swJoinedCookie.result).toContain("legacy_shared=from_legacy");
+
+      // Closing Squirewright closes ONLY its own tab and WebSocket; Legacy Chrome + tab stay live!
+      await proxyClient.call("close", {
+        sessionId: swJoinedOpen.sessionId!,
+        args: { session_id: swJoinedOpen.sessionId! },
+      });
+      expect(legacyJoinCtrl.isConnected()).toBe(true);
+      expect(legacyJoinCtrl.page!.url()).toContain("/legacy-tab");
+
+      await proxyClient.call("close", {
+        sessionId: legacyJoinOpen.sessionId!,
+        args: { session_id: legacyJoinOpen.sessionId! },
+      });
+      activeLegacyCtrl = custodyLegacyCtrl;
 
       const remoteSock = join(dir, "remote-broker.sock");
       const remoteBroker = new OperatorBroker({

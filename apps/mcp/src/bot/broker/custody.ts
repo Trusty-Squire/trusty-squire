@@ -35,6 +35,12 @@ export interface BrokerBrowserCustody {
    * or undefined when none is live or the browser runs bare. Optional: only
    * the real browser-owning broker provides it. */
   liveProxyUrl?(profileDir?: string): string | undefined;
+  /** Live CDP WebSocket endpoint of the running legacy Chrome for `profileDir`,
+   * allowing Squirewright REPL sessions on the same profile to join it. */
+  liveCdpEndpoint?(profileDir?: string): string | undefined;
+  /** Pin `profileDir`'s running legacy Chrome against in-band identity recycle
+   * while an attached Squirewright session shares it. Returns an idempotent unpin. */
+  retainProfile?(profileDir: string): () => void;
   /** True when this custody pool currently owns an active browser or pending
    * session on `profileDir` (used to prevent cross-driver profile collisions). */
   hasActiveProfile?(profileDir: string): boolean;
