@@ -131,6 +131,22 @@ describe("credential mutation approval page", () => {
     expect(screen.queryByText(/vault:\/\//)).toBeNull();
   });
 
+  it("shows a rename to an em dash alongside a host change", async () => {
+    const before = { ...ceremony.before, label: "default", allowed_hosts: ["api.stripe.com"] };
+    api.apiGet.mockResolvedValue({
+      ...ceremony,
+      credential: { ...ceremony.credential, service: "Stripe", name: "default" },
+      before,
+      after: { ...before, label: "—", allowed_hosts: ["api.stripe.com", "files.stripe.com"] },
+    });
+    render(<CredentialMutationApprovalPage />);
+
+    expect(await screen.findByRole("heading", { name: "Stripe", level: 2 })).toBeTruthy();
+    expect(screen.getByText("Unnamed → “—”")).toBeTruthy();
+    expect(screen.getByText("api.stripe.com → api.stripe.com, files.stripe.com")).toBeTruthy();
+    expect(screen.queryByText("Login hosts")).toBeNull();
+  });
+
   it("shows current metadata without a default name when an edit has no diff", async () => {
     const before = { ...ceremony.before, label: "default" };
     api.apiGet.mockResolvedValue({

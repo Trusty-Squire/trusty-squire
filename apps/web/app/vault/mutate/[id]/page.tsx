@@ -3,7 +3,12 @@
 import { useCallback, useEffect, useRef, useState } from "react";
 import { useParams, useRouter } from "next/navigation";
 import { WrongAccountNotice } from "../../../components/WrongAccountNotice";
-import { ApprovalFrame, ApprovalRows, useApprovalEmbed } from "../../../components/ApprovalFrame";
+import {
+  ApprovalFrame,
+  ApprovalRows,
+  useApprovalEmbed,
+  type ApprovalRow,
+} from "../../../components/ApprovalFrame";
 import { PasskeySetup } from "../../../components/PasskeySetup";
 import { ApiError, apiGet, apiPost } from "../../../lib/api";
 import { credentialDisplayName } from "../../../lib/approval-display";
@@ -46,24 +51,56 @@ interface MutationCeremony {
   payload_sha256: string;
 }
 
-function metadataRows({ label, allowed_hosts, login_hosts, auth_strategy }: EditableMetadata) {
+const hostRows = [
+  ["allowed_hosts", "Allowed hosts"],
+  ["login_hosts", "Login hosts"],
+] as const;
+
+function formatHosts(hosts: string[]): string {
+  return hosts.join(", ") || "None";
+}
+
+function formatAuthentication(strategy: string | null): string {
+  return strategy?.replaceAll("_", " ") ?? "—";
+}
+
+function metadataRows(metadata: EditableMetadata): ApprovalRow[] {
   return [
-    { label: "Name", value: label === "default" ? "—" : label },
-    { label: "Allowed hosts", value: allowed_hosts.join(", ") || "None", mono: true },
-    { label: "Login hosts", value: login_hosts.join(", ") || "None", mono: true },
-    { label: "Authentication", value: auth_strategy?.replaceAll("_", " ") ?? "—" },
+    ...(metadata.label === "default" ? [] : [{ label: "Name", value: metadata.label }]),
+    ...hostRows.map(([key, label]) => ({ label, value: formatHosts(metadata[key]), mono: true })),
+    { label: "Authentication", value: formatAuthentication(metadata.auth_strategy) },
   ];
 }
 
-function metadataChanges({ before, after }: MutationCeremony) {
-  const current = metadataRows(before);
-  const visible = current.filter((row) => row.label !== "Name" || before.label !== "default");
-  if (after === null) return visible;
-  const next = metadataRows(after);
-  const changes = current.flatMap((row, index) =>
-    row.value === next[index].value ? [] : [{ ...row, value: `${row.value} → ${next[index].value}` }],
-  );
-  return changes.length > 0 ? changes : visible;
+function metadataChanges({ before, after }: MutationCeremony): ApprovalRow[] {
+  if (after === null) return metadataRows(before);
+
+  const changes: ApprovalRow[] = [];
+  if (before.label !== after.label) {
+    const name = (label: string) => (label === "default" ? "Unnamed" : `“${label}”`);
+    changes.push({ label: "Name", value: `${name(before.label)} → ${name(after.label)}` });
+  }
+  for (const [key, label] of hostRows) {
+    const previous = before[key];
+    const proposed = after[key];
+    if (
+      previous.length !== proposed.length ||
+      previous.some((host, index) => host !== proposed[index])
+    ) {
+      changes.push({
+        label,
+        value: `${formatHosts(previous)} → ${formatHosts(proposed)}`,
+        mono: true,
+      });
+    }
+  }
+  if (before.auth_strategy !== after.auth_strategy) {
+    changes.push({
+      label: "Authentication",
+      value: `${formatAuthentication(before.auth_strategy)} → ${formatAuthentication(after.auth_strategy)}`,
+    });
+  }
+  return changes.length > 0 ? changes : metadataRows(before);
 }
 
 export default function CredentialMutationApprovalPage() {

@@ -559,6 +559,30 @@ describe("vouch-gated credential mutations", () => {
     expect(messages[0]).not.toContain(reference);
   });
 
+  it("shows a rename to an em dash alongside a host change in Telegram and the approval card", async () => {
+    const reference = await storeCredential("Stripe");
+    const messages = await captureTelegramMessages();
+
+    const created = await createMutation({
+      operation: "edit",
+      reference,
+      changes: { label: "—", allowed_hosts: { mode: "add", hosts: ["files.stripe.com"] } },
+    });
+
+    expect(created.statusCode).toBe(201);
+    const { approval, approval_id } = created.json();
+    const hosts = "api.stripe.com → api.stripe.com, files.stripe.com";
+    expect(approval.details).toEqual([
+      { label: "Credential", value: "Stripe" },
+      { label: "Name", value: "Unnamed → “—”" },
+      { label: "Allowed hosts", value: hosts },
+      { label: "Requested by", value: "codex" },
+    ]);
+    expect(messages).toEqual([
+      `Approve credential edit · Stripe\nName: Unnamed → “—” · Hosts: ${hosts} · By codex\nhttps://trustysquire.ai/vault/mutate/${approval_id}`,
+    ]);
+  });
+
   it("summarizes only changed hosts within Telegram's limit and preserves the final URL", async () => {
     const reference = await storeCredential();
     const messages = await captureTelegramMessages();

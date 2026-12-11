@@ -37,7 +37,7 @@ export function credentialMetadataDiff(
   formatList = (values: readonly string[]) => values.join(", "),
 ): { label: string; value: string }[] {
   const changes: { label: string; value: string }[] = [];
-  const name = (label: string) => (label === "default" ? "—" : label);
+  const name = (label: string) => (label === "default" ? "Unnamed" : `“${label}”`);
   if (before.label !== after.label) {
     changes.push({ label: "Name", value: `${name(before.label)} → ${name(after.label)}` });
   }
@@ -45,10 +45,15 @@ export function credentialMetadataDiff(
     ["allowed_hosts", "Allowed hosts"],
     ["login_hosts", "Login hosts"],
   ] as const) {
-    if (before[key].join(", ") !== after[key].join(", ")) {
+    const previous = before[key];
+    const proposed = after[key];
+    if (
+      previous.length !== proposed.length ||
+      previous.some((host, index) => host !== proposed[index])
+    ) {
       changes.push({
         label,
-        value: `${formatList(before[key]) || "none"} → ${formatList(after[key]) || "none"}`,
+        value: `${formatList(previous) || "none"} → ${formatList(proposed) || "none"}`,
       });
     }
   }
