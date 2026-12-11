@@ -37,6 +37,8 @@ async function request<T>(
     method,
     signal,
     credentials: "include",
+    // Vault state and the audit trail change constantly; skip the HTTP cache.
+    cache: "no-store",
     headers: body !== undefined ? { "content-type": "application/json" } : {},
     body: body !== undefined ? JSON.stringify(body) : null,
   });

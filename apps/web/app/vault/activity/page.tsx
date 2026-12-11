@@ -3,35 +3,19 @@
 import { useCallback, useEffect, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
-import { ApiError, apiGet, timeAgo } from "../../lib/api";
+import { ApiError, timeAgo } from "../../lib/api";
+import {
+  type ActivityItem,
+  type AuditEvent,
+  type ProxyDailyTotal,
+  fetchAuditPage,
+  fetchDailyPage,
+  mergeActivity,
+} from "../../lib/activity-feed";
 import styles from "../console.module.css";
-
-interface AuditEvent {
-  id: string;
-  type: string;
-  emitted_at: string;
-  reference?: string;
-  requester?: string;
-  purpose?: string;
-  outcome?: string;
-  service?: string;
-  label?: string;
-  target_host?: string;
-  response_status?: number;
-  brand?: string;
-  last4?: string;
-  merchant?: string;
-  amount_cents?: number;
-  currency?: string;
-  payment_status?: string;
-  item?: string;
-  grant_id?: string;
-}
 
 type EventFilter = "all" | "auth" | "payment";
 type EventTone = "auth" | "payment" | "warn" | "err" | "neutral";
-
-const PAGE = 50;
 
 function formatAmount(amountCents: number, currency: string): string {
   try {
@@ -246,6 +230,37 @@ function describeEvent(e: AuditEvent): {
   }
 }
 
+function statusSummary(breakdown: Record<string, number>): string | null {
+  const parts = Object.entries(breakdown)
+    .filter(([, n]) => typeof n === "number" && n > 0)
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([status, n]) => `HTTP ${status} ×${n}`);
+  return parts.length > 0 ? parts.join(", ") : null;
+}
+
+// One row per host/requester/day of successful proxied calls.
+function describeDaily(t: ProxyDailyTotal): ReturnType<typeof describeEvent> {
+  const sub = [`${t.calls} ${t.calls === 1 ? "call" : "calls"}`];
+  if (t.requester !== "") sub.push(t.requester);
+  const statuses = statusSummary(t.status_breakdown ?? {});
+  if (statuses !== null) sub.push(statuses);
+  return {
+    category: "auth",
+    tone: "auth",
+    label: "Used",
+    detail: t.target_host !== "" ? t.target_host : refTail(t.reference),
+    sub,
+  };
+}
+
+function describeItem(i: ActivityItem): ReturnType<typeof describeEvent> {
+  return i.kind === "event" ? describeEvent(i.event) : describeDaily(i.total);
+}
+
+function isPaymentItem(i: ActivityItem): boolean {
+  return i.kind === "event" && isPaymentEvent(i.event);
+}
+
 function dotClass(tone: EventTone): string {
   switch (tone) {
     case "payment":
@@ -264,26 +279,23 @@ function dotClass(tone: EventTone): string {
 export default function ActivityPage() {
   const router = useRouter();
   const [events, setEvents] = useState<AuditEvent[] | null>(null);
-  const [cursor, setCursor] = useState<string | null>(null);
+  const [totals, setTotals] = useState<ProxyDailyTotal[]>([]);
+  const [auditCursor, setAuditCursor] = useState<string | null>(null);
+  const [dailyCursor, setDailyCursor] = useState<string | null>(null);
   const [filter, setFilter] = useState<EventFilter>("all");
   const [loadingMore, setLoadingMore] = useState(false);
   const [error, setError] = useState<string | null>(null);
-
-  const fetchPage = useCallback(async (before?: string): Promise<void> => {
-    const qs = new URLSearchParams({ limit: String(PAGE) });
-    if (before !== undefined) qs.set("before", before);
-    const res = await apiGet<{ events: AuditEvent[]; next_before: string | null }>(
-      `/v1/vault/audit?${qs.toString()}`,
-    );
-    setEvents((prev) => (before === undefined ? res.events : [...(prev ?? []), ...res.events]));
-    setCursor(res.next_before);
-  }, []);
 
   useEffect(() => {
     let cancelled = false;
     void (async () => {
       try {
-        await fetchPage();
+        const [audit, daily] = await Promise.all([fetchAuditPage(), fetchDailyPage()]);
+        if (cancelled) return;
+        setEvents(audit.events);
+        setAuditCursor(audit.next_before);
+        setTotals(daily.totals);
+        setDailyCursor(daily.next_before);
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 401) {
@@ -296,30 +308,46 @@ export default function ActivityPage() {
     return () => {
       cancelled = true;
     };
-  }, [router, fetchPage]);
+  }, [router]);
 
+  // Advance whichever stream is holding the merged feed back (the one whose
+  // oldest fetched row is newest); the other stream's rows past that point
+  // are already buffered.
   const more = useCallback(async () => {
-    if (cursor === null) return;
+    if (auditCursor === null && dailyCursor === null) return;
+    const advanceAudit =
+      auditCursor !== null &&
+      (dailyCursor === null || Date.parse(auditCursor) >= Date.parse(dailyCursor));
     setLoadingMore(true);
     try {
-      await fetchPage(cursor);
+      if (advanceAudit) {
+        const page = await fetchAuditPage(auditCursor);
+        setEvents((prev) => [...(prev ?? []), ...page.events]);
+        setAuditCursor(page.next_before);
+      } else if (dailyCursor !== null) {
+        const page = await fetchDailyPage(dailyCursor);
+        setTotals((prev) => [...prev, ...page.totals]);
+        setDailyCursor(page.next_before);
+      }
     } catch {
       /* keep what we have */
     } finally {
       setLoadingMore(false);
     }
-  }, [cursor, fetchPage]);
+  }, [auditCursor, dailyCursor]);
 
-  const allEvents = events ?? [];
-  const authCount = allEvents.filter((e) => !isPaymentEvent(e)).length;
-  const payCount = allEvents.filter((e) => isPaymentEvent(e)).length;
-  const visible = allEvents.filter((e) => {
+  const items = events === null ? null : mergeActivity(events, totals, auditCursor, dailyCursor);
+  const allItems = items ?? [];
+  const hasMore = auditCursor !== null || dailyCursor !== null;
+  const authCount = allItems.filter((i) => !isPaymentItem(i)).length;
+  const payCount = allItems.filter((i) => isPaymentItem(i)).length;
+  const visible = allItems.filter((i) => {
     if (filter === "all") return true;
-    return filter === "payment" ? isPaymentEvent(e) : !isPaymentEvent(e);
+    return filter === "payment" ? isPaymentItem(i) : !isPaymentItem(i);
   });
 
   return (
-    <AppShell activityCount={events !== null ? events.length : undefined}>
+    <AppShell activityCount={items !== null ? items.length : undefined}>
       <div className={styles.pageHead}>
         <div>
           <h1 className={styles.pageTitle}>Activity</h1>
@@ -348,7 +376,7 @@ export default function ActivityPage() {
         </div>
       )}
 
-      {events !== null && events.length === 0 && (
+      {items !== null && items.length === 0 && (
         <div className={styles.emptyBox}>
           <p className={styles.emptyCopy}>
             Nothing yet — activity shows up here as your squire stores, reveals, or spends.
@@ -356,7 +384,7 @@ export default function ActivityPage() {
         </div>
       )}
 
-      {events !== null && events.length > 0 && (
+      {items !== null && items.length > 0 && (
         <>
           <div className={styles.filterBar} role="group" aria-label="Filter activity events">
             <button
@@ -365,7 +393,7 @@ export default function ActivityPage() {
               aria-pressed={filter === "all"}
               onClick={() => setFilter("all")}
             >
-              All ({events.length})
+              All ({items.length})
             </button>
             <button
               type="button"
@@ -391,10 +419,15 @@ export default function ActivityPage() {
             </div>
           ) : (
             <div className={styles.list}>
-              {visible.map((e) => {
-                const d = describeEvent(e);
+              {visible.map((item) => {
+                const d = describeItem(item);
                 return (
-                  <div className={styles.row} key={e.id} data-tone={d.tone}>
+                  <div
+                    className={styles.row}
+                    key={item.key}
+                    data-tone={d.tone}
+                    data-kind={item.kind}
+                  >
                     <div className={styles.rowMain}>
                       <span className={dotClass(d.tone)} data-dot-tone={d.tone} aria-hidden="true" />
                       <div className={styles.rowCopy}>
@@ -422,10 +455,10 @@ export default function ActivityPage() {
                     <div className={styles.rowEnd}>
                       <time
                         className={styles.blockNote}
-                        dateTime={e.emitted_at}
-                        title={new Date(e.emitted_at).toLocaleString()}
+                        dateTime={item.at}
+                        title={new Date(item.at).toLocaleString()}
                       >
-                        {timeAgo(e.emitted_at)}
+                        {timeAgo(item.at)}
                       </time>
                     </div>
                   </div>
@@ -434,7 +467,7 @@ export default function ActivityPage() {
             </div>
           )}
 
-          {cursor !== null && (
+          {hasMore && (
             <div className={styles.loadMoreWrap}>
               <button
                 className={`${styles.btn} ${styles.btnSm}`}

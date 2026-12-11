@@ -245,4 +245,91 @@ describe("activity timeline — Console v4 filters and events", () => {
     expect(container.querySelector('[data-dot-tone="neutral"]')).toBeTruthy();
     expect(container.querySelector('[data-dot-tone="payment"]')).toBeNull();
   });
+
+  describe("daily successful proxy usage", () => {
+    const DAILY = [
+      {
+        day: "2026-07-21",
+        reference: "vault://a/s/REF",
+        target_host: "api.openrouter.ai",
+        requester: "agent",
+        grant_id: "",
+        calls: 14,
+        status_breakdown: { "200": 12, "201": 2 },
+        total_bytes: 4096,
+        first_at: "2026-07-21T08:00:00.000Z",
+        last_at: "2026-07-21T09:00:00.000Z",
+      },
+    ];
+
+    function mockStreams(daily: () => Promise<unknown>, events: unknown[] = EVENTS): void {
+      api.apiGet.mockImplementation((path: string) => {
+        if (path === "/v1/auth/whoami") {
+          return Promise.resolve({ signed_in: true, email: null, display_name: null, identities: [] });
+        }
+        if (path.startsWith("/v1/vault/audit/daily")) return daily();
+        if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events, next_before: null });
+        return Promise.reject(new Error(`unexpected GET ${path}`));
+      });
+    }
+
+    it("puts the newest daily rollup at the top and files it under Auth, not Payments", async () => {
+      mockStreams(() => Promise.resolve({ totals: DAILY, next_before: null }));
+      const { container } = render(<ActivityPage />);
+      await waitFor(() => expect(screen.getByRole("button", { name: "All (6)" })).toBeTruthy());
+
+      const first = container.querySelector('[data-kind]');
+      expect(first?.getAttribute("data-kind")).toBe("daily");
+      expect(first?.textContent).toContain("Used");
+      expect(first?.textContent).toContain("api.openrouter.ai");
+      expect(first?.textContent).toContain("14 calls");
+      expect(first?.textContent).toContain("HTTP 200 ×12, HTTP 201 ×2");
+
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "Auth (2)" }));
+      expect(screen.getByText("api.openrouter.ai")).toBeTruthy();
+      await user.click(screen.getByRole("button", { name: "Payments (4)" }));
+      expect(screen.queryByText("api.openrouter.ai")).toBeNull();
+    });
+
+    it("redirects to login when the daily route says the session expired", async () => {
+      mockStreams(() => Promise.reject(new api.ApiError("unauthorized", 401)));
+      render(<ActivityPage />);
+      await waitFor(() =>
+        expect(router.replace).toHaveBeenCalledWith("/login?next=/vault/activity"),
+      );
+    });
+
+    it("pages the stream that holds the feed back and keeps newest-first order", async () => {
+      const older = { ...DAILY[0]!, day: "2026-07-19", last_at: "2026-07-19T09:00:00.000Z" };
+      api.apiGet.mockImplementation((path: string) => {
+        if (path === "/v1/auth/whoami") {
+          return Promise.resolve({ signed_in: true, email: null, display_name: null, identities: [] });
+        }
+        if (path.startsWith("/v1/vault/audit/daily")) {
+          return Promise.resolve(
+            path.includes("before=")
+              ? { totals: [older], next_before: null }
+              : { totals: DAILY, next_before: DAILY[0]!.last_at },
+          );
+        }
+        if (path.startsWith("/v1/vault/audit")) {
+          return Promise.resolve({ events: EVENTS, next_before: null });
+        }
+        return Promise.reject(new Error(`unexpected GET ${path}`));
+      });
+      const { container } = render(<ActivityPage />);
+      // Audit rows are all older than the daily cursor, so they wait.
+      await waitFor(() => expect(screen.getByRole("button", { name: "All (1)" })).toBeTruthy());
+
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: "Load more" }));
+      await waitFor(() => expect(screen.getByRole("button", { name: "All (7)" })).toBeTruthy());
+      const kinds = [...container.querySelectorAll("[data-kind]")].map((n) =>
+        n.getAttribute("data-kind"),
+      );
+      expect(kinds).toEqual(["daily", "event", "event", "event", "event", "event", "daily"]);
+      expect(screen.queryByRole("button", { name: "Load more" })).toBeNull();
+    });
+  });
 });

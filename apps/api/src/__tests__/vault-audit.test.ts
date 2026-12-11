@@ -93,6 +93,7 @@ describe("GET /v1/vault/audit", () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ totals: [total], next_before: total.last_at });
+    expect(res.headers["cache-control"]).toBe("no-store, private");
     expect(list).toHaveBeenCalledWith(account.id, { limit: 1, reference: total.reference });
     expect(
       (await h.server.inject({ method: "GET", url: "/v1/vault/audit/daily" })).statusCode,
@@ -107,6 +108,7 @@ describe("GET /v1/vault/audit", () => {
 
     const res = await h.server.inject({ method: "GET", url: "/v1/vault/audit", headers: { cookie } });
     expect(res.statusCode).toBe(200);
+    expect(res.headers["cache-control"]).toBe("no-store, private");
     const events = (res.json() as { events: AuditEvent[] }).events;
     const types = events.map((e) => e.type);
     expect(types).toContain("vault.credential_stored");

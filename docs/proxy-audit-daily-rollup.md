@@ -34,8 +34,10 @@ horizon.
 The MCP `audit_log` ledger reads daily totals and retains failed calls as
 anomalies. `expand` returns daily totals; old per-call successes may still
 appear until backfill finishes. The `raw` view remains the individual-event
-stream and therefore omits rolled-up successes. The web Activity page also
-shows only individual events. Per-call drill-down and intra-day burst detail
+stream and therefore omits rolled-up successes. The web Activity page merges
+`GET /v1/vault/audit` with `GET /v1/vault/audit/daily`, showing each daily
+total as one "Used" row (call count and status summary) at its `last_at`.
+Both audit routes send `Cache-Control: no-store, private`. Per-call drill-down and intra-day burst detail
 for successful traffic are intentionally no longer available.
 The account export includes the daily totals alongside individual audit events.
 

@@ -51,24 +51,24 @@
   flex-direction: column;
 }
 
-/* Header */
+/* Header: wordmark + tagline left, nav + install, then the Sign in pill
+   pinned to the top-right corner. */
 .topbar {
   width: 100%;
-  display: flex;
-  flex-wrap: wrap;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  grid-template-areas:
+    "wordmark actions signin"
+    "tagline actions signin";
   align-items: center;
-  justify-content: space-between;
-  gap: 16px;
+  column-gap: 20px;
+  row-gap: 4px;
   margin-bottom: 28px;
 }
 
-.brand {
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
 .wordmark {
+  grid-area: wordmark;
+  justify-self: start;
   display: inline-flex;
   align-items: center;
   gap: 10px;
@@ -87,6 +87,7 @@
 }
 
 .tagline {
+  grid-area: tagline;
   font-size: 15px;
   font-weight: 400;
   color: var(--l-ink-secondary);
@@ -94,29 +95,53 @@
 }
 
 .topActions {
+  grid-area: actions;
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 18px;
+  gap: 20px;
 }
 
 .topNav {
   display: inline-flex;
   align-items: center;
-  gap: 16px;
+  gap: 18px;
 }
 
 .topNavLink {
-  font-size: 13.5px;
+  font-size: 14.5px;
   font-weight: 500;
-  color: var(--l-ink-secondary);
+  color: var(--l-ink);
   text-decoration: none;
+  text-underline-offset: 4px;
   line-height: 1.4;
-  transition: color 160ms ease;
 }
 
 .topNavLink:hover {
+  text-decoration: underline;
+}
+
+.signIn {
+  grid-area: signin;
+  justify-self: end;
+  display: inline-flex;
+  align-items: center;
+  border: 1.5px solid var(--l-ink);
+  background: var(--l-surface);
   color: var(--l-ink);
+  border-radius: 999px;
+  padding: 7px 16px;
+  font-size: 14px;
+  font-weight: 600;
+  line-height: 1.2;
+  text-decoration: none;
+  white-space: nowrap;
+  transition: background 160ms ease, color 160ms ease;
+}
+
+.signIn:hover {
+  background: var(--l-ink);
+  color: #ffffff;
 }
 
 .install {
@@ -1128,7 +1153,17 @@
   }
   .topbar {
     margin-bottom: 20px;
-    gap: 12px;
+    grid-template-columns: minmax(0, 1fr) auto;
+    grid-template-areas:
+      "wordmark signin"
+      "tagline tagline"
+      "actions actions";
+    column-gap: 12px;
+    row-gap: 6px;
+  }
+  .signIn {
+    padding: 6px 14px;
+    font-size: 13.5px;
   }
   .wordmark {
     font-size: 21px;
@@ -1141,6 +1176,7 @@
     flex-direction: column;
     align-items: stretch;
     gap: 10px;
+    margin-top: 6px;
   }
   .topNav {
     gap: 14px;

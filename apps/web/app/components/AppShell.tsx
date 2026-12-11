@@ -4,6 +4,7 @@ import Link from "next/link";
 import { usePathname, useRouter } from "next/navigation";
 import { useEffect, useState, type ReactNode } from "react";
 import { apiGet, apiPost } from "../lib/api";
+import { fetchFirstActivity, mergeActivity } from "../lib/activity-feed";
 import styles from "../vault/console.module.css";
 import { Shield } from "./Shield";
 import { SquireMark } from "./SquireMark";
@@ -131,10 +132,15 @@ export function AppShell({
         });
     }
     if (activityCount === undefined) {
-      apiGet<{ events: unknown[] }>("/v1/vault/audit?limit=50")
-        .then((res) => {
-          if (!stopped && Array.isArray(res?.events)) {
-            setFetchedActivityCount(res.events.length);
+      // Same merged first page the Activity page shows, so successful daily
+      // proxy usage counts too.
+      fetchFirstActivity()
+        .then(({ audit, daily }) => {
+          if (!stopped) {
+            setFetchedActivityCount(
+              mergeActivity(audit.events, daily.totals, audit.next_before, daily.next_before)
+                .length,
+            );
           }
         })
         .catch(() => {
