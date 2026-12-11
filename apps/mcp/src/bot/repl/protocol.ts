@@ -10,12 +10,15 @@ export interface ReplResourceLimits extends SessionResourceLimits {
 
 export const DEFAULT_REPL_RESOURCE_LIMITS: ReplResourceLimits = {
   maxFrameBytes: 256 * 1024,
+  maxReplyFrameBytes: 8 * 1024 * 1024,
   maxPendingPerSession: 16,
   turnCpuTimeoutMs: 5_000,
   turnWallTimeoutMs: 15_000,
   maxOutputBytes: 64 * 1024,
   startupTimeoutMs: 5_000,
 };
+
+export class IpcFrameTooLargeError extends Error {}
 
 /**
  * Framed binary IPC: 4-byte unsigned big-endian payload length followed by
@@ -25,7 +28,7 @@ export function encodeIpcFrame(message: unknown, maxFrameBytes: number): Buffer 
   const json = JSON.stringify(message);
   const body = Buffer.from(json, "utf8");
   if (body.byteLength > maxFrameBytes) {
-    throw new Error(
+    throw new IpcFrameTooLargeError(
       `ipc_frame_too_large: frame ${body.byteLength} bytes exceeds cap ${maxFrameBytes}`,
     );
   }
@@ -197,6 +200,7 @@ export type HostToWorkerMessage =
       cpuTimeoutMs: number;
       maxOutputBytes: number;
       maxFrameBytes: number;
+      maxReplyFrameBytes: number;
       maxPendingRpcCalls: number;
     }
   | {

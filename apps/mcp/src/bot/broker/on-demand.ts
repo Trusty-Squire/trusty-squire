@@ -358,7 +358,10 @@ function defaultSpawnBroker(options: {
 }
 
 function brokerEntryPath(): string {
-  return fileURLToPath(new URL("../../bin.js", import.meta.url));
+  const sibling = fileURLToPath(new URL("../../bin.js", import.meta.url));
+  if (existsSync(sibling)) return sibling;
+  const built = fileURLToPath(new URL("../../../dist/bin.js", import.meta.url));
+  return existsSync(built) ? built : sibling;
 }
 
 function spawnEnv(profileDir: string): NodeJS.ProcessEnv {

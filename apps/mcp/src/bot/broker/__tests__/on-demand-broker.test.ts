@@ -3,7 +3,8 @@ import { EventEmitter } from "node:events";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { tmpdir, hostname } from "node:os";
 import { join } from "node:path";
-import { symlinkSync, writeFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
+import { existsSync, symlinkSync, writeFileSync } from "node:fs";
 import { afterEach, describe, expect, it } from "vitest";
 import {
   ensureOnDemandBroker,
@@ -82,7 +83,9 @@ describe("on-demand broker start lock", () => {
       managerAvailable: () => false,
       liveSocket: async () => live,
       reapOrphanedChrome: async () => undefined,
-      spawnBroker: () => {
+      spawnBroker: ({ entry }) => {
+        expect(entry).toBe(fileURLToPath(new URL("../../../../dist/bin.js", import.meta.url)));
+        expect(existsSync(entry)).toBe(true);
         spawns += 1;
         const child = new FakeChild();
         setTimeout(() => {
