@@ -52,6 +52,16 @@ export interface SubscriptionPatch {
   cancel_at?: Date | null;
 }
 
+export interface AccountPreferencesSnapshot {
+  registry_enabled: boolean;
+  consent_operator_inbox_otp: boolean;
+  revision: number;
+}
+
+export type UpdatePreferencesResult =
+  | { ok: true; preferences: AccountPreferencesSnapshot }
+  | { ok: false; current: AccountPreferencesSnapshot };
+
 export interface AccountStore {
   createAccount(email: string, displayName: string): Promise<AccountRecord>;
   findAccountByEmail(email: string): Promise<AccountRecord | null>;
@@ -67,13 +77,14 @@ export interface AccountStore {
   setTelegramChatId(accountId: string, chatId: string | null): Promise<void>;
   // Record explicit onboarding Terms & permissions acceptance.
   recordOnboardingConsent?(accountId: string, patch: OnboardingConsentPatch): Promise<void>;
-  // Update mutable install preferences (e.g. from `mcp settings`) without
-  // touching ToS acceptance timestamps or captcha consent. Returns the
-  // resulting preferences_revision.
+  // Atomically update mutable install preferences only when the account's
+  // current preferences_revision equals expectedRevision. Never touches ToS
+  // acceptance timestamps or captcha consent.
   updatePreferences?(
     accountId: string,
     patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
-  ): Promise<number>;
+    expectedRevision: number,
+  ): Promise<UpdatePreferencesResult>;
   // Irreversibly delete the account identity. In Postgres this cascades to
   // OAuth identities and web/agent sessions (FK onDelete: Cascade).
   // Idempotent — deleting a missing account is a no-op.
@@ -152,13 +163,12 @@ export class InMemoryAccountStore implements AccountStore {
   async recordOnboardingConsent(accountId: string, patch: OnboardingConsentPatch): Promise<void> {
     const acc = this.accounts.get(accountId);
     if (acc === undefined) return;
-    const inboxChanged =
-      acc.consent_inbox_otp !== null &&
-      acc.consent_inbox_otp !== undefined &&
-      acc.consent_inbox_otp !== patch.consent_inbox_otp;
+    const prevInbox = acc.consent_inbox_otp !== false;
+    const prevRegistry = acc.consent_registry_enabled === true;
+    const inboxChanged = prevInbox !== patch.consent_inbox_otp;
     const registryChanged =
       patch.consent_registry_enabled !== undefined &&
-      acc.consent_registry_enabled !== patch.consent_registry_enabled;
+      prevRegistry !== patch.consent_registry_enabled;
     acc.tos_accepted_at = patch.tos_accepted_at;
     acc.tos_version = patch.tos_version;
     acc.consent_inbox_otp = patch.consent_inbox_otp;
@@ -174,28 +184,41 @@ export class InMemoryAccountStore implements AccountStore {
   async updatePreferences(
     accountId: string,
     patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
-  ): Promise<number> {
+    expectedRevision: number,
+  ): Promise<UpdatePreferencesResult> {
     const acc = this.accounts.get(accountId);
-    if (acc === undefined) return 0;
-    let changed = false;
-    if (
-      patch.consent_registry_enabled !== undefined &&
-      acc.consent_registry_enabled !== patch.consent_registry_enabled
-    ) {
-      acc.consent_registry_enabled = patch.consent_registry_enabled;
-      changed = true;
+    if (acc === undefined) {
+      return {
+        ok: false,
+        current: { registry_enabled: false, consent_operator_inbox_otp: true, revision: 0 },
+      };
     }
-    if (
-      patch.consent_inbox_otp !== undefined &&
-      acc.consent_inbox_otp !== patch.consent_inbox_otp
-    ) {
+    const currentRevision = acc.preferences_revision ?? 0;
+    const snapshot = (): AccountPreferencesSnapshot => ({
+      registry_enabled: acc.consent_registry_enabled === true,
+      consent_operator_inbox_otp: acc.consent_inbox_otp !== false,
+      revision: acc.preferences_revision ?? 0,
+    });
+    if (currentRevision !== expectedRevision) {
+      return { ok: false, current: snapshot() };
+    }
+    let changed = false;
+    if (patch.consent_registry_enabled !== undefined) {
+      if ((acc.consent_registry_enabled === true) !== patch.consent_registry_enabled) {
+        changed = true;
+      }
+      acc.consent_registry_enabled = patch.consent_registry_enabled;
+    }
+    if (patch.consent_inbox_otp !== undefined) {
+      if ((acc.consent_inbox_otp !== false) !== patch.consent_inbox_otp) {
+        changed = true;
+      }
       acc.consent_inbox_otp = patch.consent_inbox_otp;
-      changed = true;
     }
     if (changed) {
-      acc.preferences_revision = (acc.preferences_revision ?? 0) + 1;
+      acc.preferences_revision = currentRevision + 1;
     }
-    return acc.preferences_revision ?? 0;
+    return { ok: true, preferences: snapshot() };
   }
 
   async deleteAccount(accountId: string): Promise<void> {

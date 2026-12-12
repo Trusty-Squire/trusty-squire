@@ -1541,7 +1541,7 @@ describe("connect --target=<agent> writes a valid config", () => {
     expect(syncCalls).toEqual([
       {
         url: "https://test.invalid/v1/mcp/install/preferences",
-        body: JSON.stringify({ registry_enabled: false }),
+        body: JSON.stringify({ expected_revision: 1, registry_enabled: false }),
       },
     ]);
     expectSquireConfig(
@@ -1553,8 +1553,7 @@ describe("connect --target=<agent> writes a valid config", () => {
     const offlineSaved = await storage.read("acct_settings_optout");
     expect(offlineSaved?.consent_skillify_telemetry).toBe(false);
     expect(offlineSaved?.pending_preferences).toEqual({
-      base_revision: 1,
-      registry_enabled: false,
+      registry_enabled: { value: false, base_revision: 1 },
     });
 
     // 3. Re-pair with the REAL claim response shape where the server is still at revision 1.
@@ -1571,7 +1570,18 @@ describe("connect --target=<agent> writes a valid config", () => {
     const repairSyncCalls: Array<{ url: string; body: string }> = [];
     const repairFetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
       repairSyncCalls.push({ url: String(input), body: String(init?.body ?? "") });
-      return new Response('{"ok":true,"revision":2}', { status: 200 });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          revision: 2,
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: true,
+            revision: 2,
+          },
+        }),
+        { status: 200 },
+      );
     });
     try {
       await connect({
@@ -1601,7 +1611,7 @@ describe("connect --target=<agent> writes a valid config", () => {
     expect(repairSyncCalls).toEqual([
       {
         url: "https://test.invalid/v1/mcp/install/preferences",
-        body: JSON.stringify({ registry_enabled: false }),
+        body: JSON.stringify({ expected_revision: 1, registry_enabled: false }),
       },
     ]);
   });
@@ -1680,7 +1690,7 @@ describe("connect --target=<agent> writes a valid config", () => {
       ...afterRemoteOptOut!,
       consent_skillify_telemetry: true,
       preferences_revision: 2,
-      pending_preferences: { base_revision: 2, registry_enabled: true },
+      pending_preferences: { registry_enabled: { value: true, base_revision: 2 } },
     });
     vi.mocked(installPoll).mockResolvedValueOnce({
       status: "claimed",
@@ -1717,5 +1727,212 @@ describe("connect --target=<agent> writes a valid config", () => {
     expect(afterNewerRemoteOptOut?.consent_skillify_telemetry).toBe(false);
     expect(afterNewerRemoteOptOut?.preferences_revision).toBe(3);
     expect(afterNewerRemoteOptOut?.pending_preferences).toBeUndefined();
+  });
+
+  it("reconciles 409 revision conflicts on concurrent changes to both preferences and never promotes an unchecked pending edit", async () => {
+    const storage = await openSessionStorage();
+
+    // Part A: Machine A has pending offline opt-out of registry at base_revision 1,
+    // and an unrelated pending enable of inbox OTP at base_revision 1.
+    // On re-pair, /status sees revision 1, so Machine A sends expected_revision: 1
+    // for registry_enabled: false. Meanwhile the owner updated BOTH preferences on
+    // the server (rev 2: registry_enabled: true, consent_operator_inbox_otp: false),
+    // so PUT returns 409 with the authoritative rev 2 snapshot.
+    await storage.write({
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "tsm_conflict",
+      agent_session_token: "ts_agent_conflict_old",
+      account_id: "acct_concurrent_prefs",
+      consent_skillify_telemetry: false,
+      consent_operator_inbox_otp: true,
+      preferences_revision: 1,
+      pending_preferences: {
+        registry_enabled: { value: false, base_revision: 1 },
+        consent_operator_inbox_otp: { value: true, base_revision: 1 },
+      },
+    });
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_conflict_new",
+      account_id: "acct_concurrent_prefs",
+      install_preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: false,
+        revision: 1,
+      },
+    } as never);
+    const conflictCalls: Array<Record<string, unknown>> = [];
+    const conflictFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      conflictCalls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          error: "revision_conflict",
+          preferences: {
+            registry_enabled: true,
+            consent_operator_inbox_otp: false,
+            revision: 2,
+          },
+        }),
+        { status: 409 },
+      );
+    });
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: true,
+        noRegistry: false,
+        noInteractive: true,
+      });
+    } finally {
+      conflictFetch.mockRestore();
+    }
+    expect(conflictCalls).toEqual([{ expected_revision: 1, registry_enabled: false }]);
+    const reconciledConflict = await storage.read("acct_concurrent_prefs");
+    expect(reconciledConflict?.consent_skillify_telemetry).toBe(true);
+    expect(reconciledConflict?.consent_operator_inbox_otp).toBe(false);
+    expect(reconciledConflict?.preferences_revision).toBe(2);
+    expect(reconciledConflict?.pending_preferences).toBeUndefined();
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      true,
+      "acct_concurrent_prefs",
+    );
+
+    // Part B: Successful write of registry_enabled: false (rev 2 -> rev 3) MUST NOT
+    // promote an unrelated unchecked pending edit (consent_operator_inbox_otp: true
+    // based on rev 2) onto rev 3.
+    const origStdinTTY = process.stdin.isTTY;
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    vi.mocked(confirm)
+      .mockResolvedValueOnce(false) // disable registry (synced over agent bearer)
+      .mockResolvedValueOnce(true) // attempt to enable inbox OTP locally (NOT sent over agent bearer)
+      .mockResolvedValueOnce(true); // Save these settings?
+    const settingsFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          revision: 3,
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: false,
+            revision: 3,
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    try {
+      await settings({
+        command: "settings",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY, configurable: true });
+      settingsFetch.mockRestore();
+    }
+    const afterPartialSync = await storage.read("acct_concurrent_prefs");
+    expect(afterPartialSync?.preferences_revision).toBe(3);
+    expect(afterPartialSync?.pending_preferences).toEqual({
+      // Unchecked edit stays pinned to base_revision 2, NEVER promoted to 3!
+      consent_operator_inbox_otp: { value: true, base_revision: 2 },
+    });
+
+    // On subsequent re-pair at server rev 3, the unchecked rev-2 edit is superseded by rev 3.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_after_partial",
+      account_id: "acct_concurrent_prefs",
+      install_preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: false,
+        revision: 3,
+      },
+    } as never);
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: true,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    const afterSupersede = await storage.read("acct_concurrent_prefs");
+    expect(afterSupersede?.consent_skillify_telemetry).toBe(false);
+    expect(afterSupersede?.consent_operator_inbox_otp).toBe(false);
+    expect(afterSupersede?.preferences_revision).toBe(3);
+    expect(afterSupersede?.pending_preferences).toBeUndefined();
+
+    // Part C: `settings` hitting a direct 409 revision conflict reconciles BOTH
+    // preferences and MCP config against the authoritative server snapshot.
+    await storage.write({
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "tsm_conflict",
+      agent_session_token: "ts_agent_after_partial",
+      account_id: "acct_concurrent_prefs",
+      consent_skillify_telemetry: true,
+      consent_operator_inbox_otp: true,
+      preferences_revision: 3,
+    });
+    const origStdinTTY2 = process.stdin.isTTY;
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    vi.mocked(confirm)
+      .mockResolvedValueOnce(false) // opt out of registry based on rev 3
+      .mockResolvedValueOnce(true) // keep inbox OTP on
+      .mockResolvedValueOnce(true); // Save these settings?
+    const settingsConflictPayloads: Array<Record<string, unknown>> = [];
+    const settingsConflictFetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        settingsConflictPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            error: "revision_conflict",
+            preferences: {
+              registry_enabled: true,
+              consent_operator_inbox_otp: false,
+              revision: 4,
+            },
+          }),
+          { status: 409 },
+        );
+      });
+    try {
+      await settings({
+        command: "settings",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY2, configurable: true });
+      settingsConflictFetch.mockRestore();
+    }
+    expect(settingsConflictPayloads).toEqual([{ expected_revision: 3, registry_enabled: false }]);
+    const afterSettingsConflict = await storage.read("acct_concurrent_prefs");
+    expect(afterSettingsConflict?.consent_skillify_telemetry).toBe(true);
+    expect(afterSettingsConflict?.consent_operator_inbox_otp).toBe(false);
+    expect(afterSettingsConflict?.preferences_revision).toBe(4);
+    expect(afterSettingsConflict?.pending_preferences).toBeUndefined();
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      true,
+      "acct_concurrent_prefs",
+    );
   });
 });

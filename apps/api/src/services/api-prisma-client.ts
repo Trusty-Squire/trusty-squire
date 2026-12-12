@@ -418,6 +418,10 @@ export interface ApiPrismaClient {
     // Billing: the Stripe webhook flips subscription_status (+ the
     // customer/subscription ids) on the mapped account.
     update(args: { where: { id: string }; data: Record<string, unknown> }): Promise<AccountRow>;
+    updateMany?(args: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }): Promise<{ count: number }>;
     // Hard delete — cascades OAuthIdentity, WebSession, AgentSession via
     // FK onDelete: Cascade.
     delete(args: { where: { id: string } }): Promise<AccountRow>;

@@ -4,6 +4,8 @@ import { issueAgentSession } from "../auth/agent.js";
 import { issueSession, SESSION_COOKIE_NAME, signSessionJwt } from "../auth/session.js";
 import { buildInMemoryDeps, type ApiDeps } from "../services/deps.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
+import type { ApiPrismaClient } from "../services/api-prisma-client.js";
+import { PrismaAccountStore } from "../services/prisma-account-store.js";
 import { buildServer } from "../server.js";
 
 const SESSION_SECRET = "onboarding-channels-test-secret";
@@ -552,97 +554,246 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     expect(repairInStatus.json().install_preferences.registry_enabled).toBe(true);
 
     // 4. Ordinary agent sessions CANNOT enable registry or inbox OTP permissions,
-    //    but CAN attenuate (opt out) and increment preferences_revision.
+    //    but CAN attenuate (opt out) with atomic expected_revision CAS.
     const inAgentTok = (repairInStatus.json() as { agent_session_token: string })
       .agent_session_token;
     const revBeforeOptOut = repairInStatus.json().install_preferences.revision as number;
     expect(revBeforeOptOut).toBeGreaterThanOrEqual(1);
+
+    // Missing expected_revision is rejected with 400.
+    const missingRev = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+      payload: { registry_enabled: false },
+    });
+    expect(missingRev.statusCode).toBe(400);
 
     // Agent trying to pass consent_operator_inbox_otp: true alongside registry_enabled: false is denied.
     const mixedAgentAttempt = await app.inject({
       method: "PUT",
       url: "/v1/mcp/install/preferences",
       headers: { authorization: `Bearer ${inAgentTok}` },
-      payload: { registry_enabled: false, consent_operator_inbox_otp: true },
+      payload: {
+        expected_revision: revBeforeOptOut,
+        registry_enabled: false,
+        consent_operator_inbox_otp: true,
+      },
     });
     expect(mixedAgentAttempt.statusCode).toBe(403);
     expect(mixedAgentAttempt.json()).toEqual({ error: "owner_authorization_required" });
 
-    // Agent opting out strictly (false only) succeeds and advances revision.
+    // Agent opting out strictly (false only) with matching expected_revision succeeds.
     const prefUpdate = await app.inject({
       method: "PUT",
       url: "/v1/mcp/install/preferences",
       headers: { authorization: `Bearer ${inAgentTok}` },
-      payload: { registry_enabled: false },
+      payload: { expected_revision: revBeforeOptOut, registry_enabled: false },
     });
     expect(prefUpdate.statusCode).toBe(200);
-    expect(prefUpdate.json()).toEqual({ ok: true, revision: revBeforeOptOut + 1 });
+    expect(prefUpdate.json()).toEqual({
+      ok: true,
+      revision: revBeforeOptOut + 1,
+      preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: true,
+        revision: revBeforeOptOut + 1,
+      },
+    });
+
+    // Stale expected_revision is rejected atomically with 409 and returns current snapshot.
+    const staleWrite = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+      payload: { expected_revision: revBeforeOptOut, consent_operator_inbox_otp: false },
+    });
+    expect(staleWrite.statusCode).toBe(409);
+    expect(staleWrite.json()).toEqual({
+      error: "revision_conflict",
+      preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: true,
+        revision: revBeforeOptOut + 1,
+      },
+    });
 
     // Agent trying to turn registry_enabled or consent_operator_inbox_otp back ON is denied.
     const enableRegistryAsAgent = await app.inject({
       method: "PUT",
       url: "/v1/mcp/install/preferences",
       headers: { authorization: `Bearer ${inAgentTok}` },
-      payload: { registry_enabled: true },
+      payload: { expected_revision: revBeforeOptOut + 1, registry_enabled: true },
     });
     expect(enableRegistryAsAgent.statusCode).toBe(403);
     expect(enableRegistryAsAgent.json()).toEqual({ error: "owner_authorization_required" });
 
-    // Opt out of inbox OTP via agent, then verify agent cannot re-enable inbox OTP either.
+    // Opt out of inbox OTP via agent at current revision, then verify agent cannot re-enable it.
     const disableOtpAsAgent = await app.inject({
       method: "PUT",
       url: "/v1/mcp/install/preferences",
       headers: { authorization: `Bearer ${inAgentTok}` },
-      payload: { consent_operator_inbox_otp: false },
+      payload: { expected_revision: revBeforeOptOut + 1, consent_operator_inbox_otp: false },
     });
     expect(disableOtpAsAgent.statusCode).toBe(200);
-    expect(disableOtpAsAgent.json()).toEqual({ ok: true, revision: revBeforeOptOut + 2 });
+    expect(disableOtpAsAgent.json()).toEqual({
+      ok: true,
+      revision: revBeforeOptOut + 2,
+      preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: false,
+        revision: revBeforeOptOut + 2,
+      },
+    });
 
     const enableOtpAsAgent = await app.inject({
       method: "PUT",
       url: "/v1/mcp/install/preferences",
       headers: { authorization: `Bearer ${inAgentTok}` },
-      payload: { consent_operator_inbox_otp: true },
+      payload: { expected_revision: revBeforeOptOut + 2, consent_operator_inbox_otp: true },
     });
     expect(enableOtpAsAgent.statusCode).toBe(403);
     expect(enableOtpAsAgent.json()).toEqual({ error: "owner_authorization_required" });
 
-    // Verify re-pair reports the updated revision and opt-out.
-    const initIn3 = await app.inject({
-      method: "POST",
-      url: "/v1/mcp/install/initiate",
-      payload: {},
-    });
-    const codeIn3 = (initIn3.json() as { setup_code: string }).setup_code;
-    await app.inject({
-      method: "POST",
-      url: `/v1/mcp/install/${codeIn3}/claim`,
-      headers: { cookie: optInCookie },
-      payload: {
-        tos_version: "2026-12",
-        consent_operator_inbox_otp: false,
-        consent_captcha_solver: true,
-      },
-    });
-    const repairAfterSettingsStatus = await app.inject({
-      method: "GET",
-      url: `/v1/mcp/install/${codeIn3}/status`,
-    });
-    expect(repairAfterSettingsStatus.json().install_preferences).toEqual({
-      registry_enabled: false,
-      consent_operator_inbox_otp: false,
-      revision: revBeforeOptOut + 2,
-    });
-
-    // Owner web session CAN re-enable either permission and advances revision.
+    // Owner web session CAN re-enable either permission with expected_revision.
     const ownerEnable = await app.inject({
       method: "PUT",
       url: "/v1/mcp/install/preferences",
       headers: { cookie: optInCookie },
-      payload: { registry_enabled: true, consent_operator_inbox_otp: true },
+      payload: {
+        expected_revision: revBeforeOptOut + 2,
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+      },
     });
     expect(ownerEnable.statusCode).toBe(200);
-    expect(ownerEnable.json()).toEqual({ ok: true, revision: revBeforeOptOut + 3 });
+    expect(ownerEnable.json()).toEqual({
+      ok: true,
+      revision: revBeforeOptOut + 3,
+      preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+        revision: revBeforeOptOut + 3,
+      },
+    });
+
+    // 5. Opt-out BETWEEN /claim and /status: /status MUST return values and revision
+    //    from the SAME live account snapshot (never stale registry_enabled: true with the
+    //    newer revision).
+    const initRace = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      payload: {},
+    });
+    const raceCode = (initRace.json() as { setup_code: string }).setup_code;
+    const raceClaim = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${raceCode}/claim`,
+      headers: { cookie: optInCookie },
+      payload: {
+        tos_version: "2026-12",
+        consent_operator_inbox_otp: true,
+        consent_captcha_solver: true,
+      },
+    });
+    expect(raceClaim.statusCode).toBe(200);
+
+    // Opt out AFTER /claim succeeded and BEFORE broker polls /status.
+    const optOutBetween = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+      payload: { expected_revision: revBeforeOptOut + 3, registry_enabled: false },
+    });
+    expect(optOutBetween.statusCode).toBe(200);
+
+    const raceStatus = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${raceCode}/status`,
+    });
+    expect(raceStatus.statusCode).toBe(200);
+    expect(raceStatus.json().install_preferences).toEqual({
+      registry_enabled: false,
+      consent_operator_inbox_otp: true,
+      revision: revBeforeOptOut + 4,
+    });
+
+    // 6. PrismaAccountStore enforces atomic revision CAS via updateMany and
+    //    returns the latest snapshot when a concurrent writer wins the race.
+    let dbRow = {
+      id: "acct_prisma_cas",
+      email: "cas@example.test",
+      display_name: "CAS",
+      created_at: new Date(nowMs),
+      consent_registry_enabled: true,
+      consent_inbox_otp: true,
+      preferences_revision: 4,
+    };
+    const updateManyCalls: Array<{ where: Record<string, unknown>; data: Record<string, unknown> }> =
+      [];
+    const fakePrisma = {
+      account: {
+        findUnique: vi.fn(async () => ({ ...dbRow })),
+        updateMany: vi.fn(
+          async (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+            updateManyCalls.push(args);
+            // Simulate a concurrent owner update landing between findUnique and updateMany.
+            if (args.where.preferences_revision === 4 && updateManyCalls.length === 1) {
+              dbRow = {
+                ...dbRow,
+                consent_registry_enabled: true,
+                consent_inbox_otp: false,
+                preferences_revision: 5,
+              };
+              return { count: 0 };
+            }
+            if (args.where.preferences_revision !== dbRow.preferences_revision) {
+              return { count: 0 };
+            }
+            dbRow = {
+              ...dbRow,
+              ...(typeof args.data.consent_registry_enabled === "boolean"
+                ? { consent_registry_enabled: args.data.consent_registry_enabled }
+                : {}),
+              ...(typeof args.data.consent_inbox_otp === "boolean"
+                ? { consent_inbox_otp: args.data.consent_inbox_otp }
+                : {}),
+              preferences_revision: dbRow.preferences_revision + 1,
+            };
+            return { count: 1 };
+          },
+        ),
+        update: vi.fn(),
+      },
+    } as unknown as ApiPrismaClient;
+    const prismaStore = new PrismaAccountStore(fakePrisma);
+
+    const raced = await prismaStore.updatePreferences(
+      "acct_prisma_cas",
+      { consent_registry_enabled: false },
+      4,
+    );
+    expect(raced).toEqual({
+      ok: false,
+      current: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: false,
+        revision: 5,
+      },
+    });
+    const succeeded = await prismaStore.updatePreferences(
+      "acct_prisma_cas",
+      { consent_registry_enabled: false },
+      5,
+    );
+    expect(succeeded).toEqual({
+      ok: true,
+      preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: false,
+        revision: 6,
+      },
+    });
   });
 
   it("forces biometric approval when a Vouchflow device enrolls before an auto-commit finishes", async () => {

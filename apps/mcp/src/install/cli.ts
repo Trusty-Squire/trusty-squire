@@ -36,11 +36,14 @@ import { loadHarvesterEnvFile } from "../operator-env.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import {
   applyInstallPreferences,
+  cleanPendingPreferences,
+  reconcilePendingAgainstSnapshot,
   syncAccountPreferences,
   writeAgentConfig,
   writeCeremonyAgentConfigs,
   type AgentConfigPlan,
   type InstallClaim,
+  type SyncAccountPreferencesResult,
 } from "./ceremony-finalize.js";
 import { openSessionStorage, type SessionData } from "../session.js";
 import { AGENTS, detectInstalledAgents, type AgentDefinition, type AgentTarget } from "./agents.js";
@@ -477,55 +480,105 @@ async function settings(args: Argv): Promise<void> {
 
   const target = await resolveTarget(args.target);
   const agent = AGENTS[target];
-  const desiredRegistry = !args.noRegistry;
-  const desiredInboxOtp = args.consentOperatorInboxOtp !== false;
-  const baseRevision =
-    session.pending_preferences?.base_revision ?? session.preferences_revision ?? 0;
+  let desiredRegistry = !args.noRegistry;
+  let desiredInboxOtp = args.consentOperatorInboxOtp !== false;
+  const cachedRevision = session.preferences_revision ?? 0;
   const registryChanged = session.consent_skillify_telemetry !== desiredRegistry;
   const inboxChanged = session.consent_operator_inbox_otp !== desiredInboxOtp;
   const optOutPatch: { registry_enabled?: false; consent_operator_inbox_otp?: false } = {};
-  if (desiredRegistry === false && (registryChanged || session.pending_preferences?.registry_enabled === false)) {
+  if (
+    desiredRegistry === false &&
+    (registryChanged || session.pending_preferences?.registry_enabled?.value === false)
+  ) {
     optOutPatch.registry_enabled = false;
   }
   if (
     desiredInboxOtp === false &&
-    (inboxChanged || session.pending_preferences?.consent_operator_inbox_otp === false)
+    (inboxChanged || session.pending_preferences?.consent_operator_inbox_otp?.value === false)
   ) {
     optOutPatch.consent_operator_inbox_otp = false;
   }
-  const syncResult =
-    Object.keys(optOutPatch).length > 0
-      ? await syncAccountPreferences(session, optOutPatch)
-      : { synced: false };
 
-  const nextRevision =
-    syncResult.synced && syncResult.revision !== undefined ? syncResult.revision : baseRevision;
+  // Carry forward any pre-existing pending edits at their ORIGINAL base_revision
+  // so a successful write of one field never falsely promotes an unchecked edit.
   const nextPending: NonNullable<SessionData["pending_preferences"]> = {
-    base_revision: nextRevision,
     ...(session.pending_preferences?.registry_enabled !== undefined
-      ? { registry_enabled: session.pending_preferences.registry_enabled }
+      ? { registry_enabled: { ...session.pending_preferences.registry_enabled } }
       : {}),
     ...(session.pending_preferences?.consent_operator_inbox_otp !== undefined
-      ? { consent_operator_inbox_otp: session.pending_preferences.consent_operator_inbox_otp }
+      ? { consent_operator_inbox_otp: { ...session.pending_preferences.consent_operator_inbox_otp } }
       : {}),
   };
-  if (registryChanged || optOutPatch.registry_enabled === false) {
-    if (optOutPatch.registry_enabled === false && syncResult.synced) {
-      delete nextPending.registry_enabled;
-    } else {
-      nextPending.registry_enabled = desiredRegistry;
-    }
+  if (registryChanged) {
+    nextPending.registry_enabled = { value: desiredRegistry, base_revision: cachedRevision };
   }
-  if (inboxChanged || optOutPatch.consent_operator_inbox_otp === false) {
-    if (optOutPatch.consent_operator_inbox_otp === false && syncResult.synced) {
+  if (inboxChanged) {
+    nextPending.consent_operator_inbox_otp = {
+      value: desiredInboxOtp,
+      base_revision: cachedRevision,
+    };
+  }
+
+  const optOutBaseRevisions: number[] = [];
+  if (optOutPatch.registry_enabled === false && nextPending.registry_enabled !== undefined) {
+    optOutBaseRevisions.push(nextPending.registry_enabled.base_revision);
+  }
+  if (
+    optOutPatch.consent_operator_inbox_otp === false &&
+    nextPending.consent_operator_inbox_otp !== undefined
+  ) {
+    optOutBaseRevisions.push(nextPending.consent_operator_inbox_otp.base_revision);
+  }
+  const syncExpectedRevision =
+    optOutBaseRevisions.length > 0 ? Math.min(...optOutBaseRevisions) : cachedRevision;
+
+  const syncResult: SyncAccountPreferencesResult =
+    Object.keys(optOutPatch).length > 0
+      ? await syncAccountPreferences(session, syncExpectedRevision, optOutPatch)
+      : { status: "failed" };
+
+  let nextRevision = cachedRevision;
+  let finalPending: SessionData["pending_preferences"] = cleanPendingPreferences(nextPending);
+
+  if (syncResult.status === "synced") {
+    if (syncResult.revision !== undefined) nextRevision = syncResult.revision;
+    if (optOutPatch.registry_enabled === false) delete nextPending.registry_enabled;
+    if (optOutPatch.consent_operator_inbox_otp === false) {
       delete nextPending.consent_operator_inbox_otp;
-    } else {
-      nextPending.consent_operator_inbox_otp = desiredInboxOtp;
     }
+    if (syncResult.preferences !== undefined) {
+      if (
+        nextPending.registry_enabled !== undefined &&
+        nextPending.registry_enabled.value === syncResult.preferences.registry_enabled
+      ) {
+        delete nextPending.registry_enabled;
+      }
+      if (
+        nextPending.consent_operator_inbox_otp !== undefined &&
+        nextPending.consent_operator_inbox_otp.value ===
+          syncResult.preferences.consent_operator_inbox_otp
+      ) {
+        delete nextPending.consent_operator_inbox_otp;
+      }
+    }
+    // Any unrelated pending edit keeps its original base_revision untouched.
+    finalPending = cleanPendingPreferences(nextPending);
+  } else if (syncResult.status === "conflict") {
+    // Reconcile against the current authoritative server state rather than
+    // overwriting a concurrent owner/other-machine preference change.
+    const current = syncResult.current;
+    nextRevision = current.revision;
+    finalPending = reconcilePendingAgainstSnapshot(nextPending, current);
+    desiredRegistry =
+      finalPending?.registry_enabled !== undefined
+        ? finalPending.registry_enabled.value
+        : current.registry_enabled;
+    desiredInboxOtp =
+      finalPending?.consent_operator_inbox_otp !== undefined
+        ? finalPending.consent_operator_inbox_otp.value
+        : current.consent_operator_inbox_otp;
+    ui.warn("Preferences were updated elsewhere; reconciled with the latest account settings.");
   }
-  const hasPending =
-    nextPending.registry_enabled !== undefined ||
-    nextPending.consent_operator_inbox_otp !== undefined;
 
   const updated: SessionData = {
     ...session,
@@ -533,13 +586,13 @@ async function settings(args: Argv): Promise<void> {
     consent_skillify_telemetry: desiredRegistry,
     consent_operator_inbox_otp: desiredInboxOtp,
     preferences_revision: nextRevision,
-    ...(hasPending ? { pending_preferences: nextPending } : {}),
+    ...(finalPending !== undefined ? { pending_preferences: finalPending } : {}),
   };
-  if (!hasPending) {
+  if (finalPending === undefined) {
     delete updated.pending_preferences;
   }
   await storage.write(updated);
-  await writeAgentConfig({ target }, updated, args.noRegistry);
+  await writeAgentConfig({ target }, updated, !desiredRegistry);
   ui.success(`${agent.display_name} settings saved.`);
 }
 

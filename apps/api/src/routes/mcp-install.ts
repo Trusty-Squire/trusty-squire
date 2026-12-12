@@ -80,6 +80,7 @@ const handoffExchangeBody = z
 
 const preferencesBody = z
   .object({
+    expected_revision: z.number().int().min(0),
     registry_enabled: z.boolean().optional(),
     consent_operator_inbox_otp: z.boolean().optional(),
   })
@@ -198,6 +199,20 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         record.account_id !== null
           ? await opts.deps.accountStore.findAccountById(record.account_id)
           : null;
+      // Read both preference values and revision from the SAME account snapshot
+      // so an opt-out occurring between /claim and /status can never be paired
+      // with a stale opt-in value labeled with the newer revision.
+      const snapshotPrefs =
+        account !== null
+          ? installPreferences(
+              {
+                registry_enabled: account.consent_registry_enabled ?? record.registry_enabled,
+                consent_operator_inbox_otp:
+                  account.consent_inbox_otp ?? record.consent_operator_inbox_otp,
+              },
+              account.preferences_revision ?? 0,
+            )
+          : installPreferences(record, 0);
       // First poll after claim — deliver the raw token (exactly once).
       const raw = await opts.deps.pairingTokenStore.deliverAndMarkUsed(req.params.code, now);
       if (raw === null) {
@@ -209,7 +224,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         agent_session_token: raw,
         account_id: record.account_id,
         ...(googleEmail !== undefined ? { google_email: googleEmail } : {}),
-        install_preferences: installPreferences(record, account?.preferences_revision ?? 0),
+        install_preferences: snapshotPrefs,
         finished: record.finished_at !== null,
       });
     }
@@ -380,7 +395,8 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     },
   );
 
-  // Update mutable install preferences (registry contribution and inbox OTP).
+  // Atomically update mutable install preferences (registry contribution and
+  // inbox OTP) with optimistic concurrency (`expected_revision`).
   // Enabling either permission requires owner web-session authorization; an
   // ordinary agent bearer may only attenuate (opt out / set false).
   const prefGuard = opts.requireAny ?? opts.requireWeb;
@@ -402,18 +418,41 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         reply.code(403).send({ error: "owner_authorization_required" });
         return;
       }
-      let revision = 0;
-      if (opts.deps.accountStore.updatePreferences !== undefined) {
-        revision = await opts.deps.accountStore.updatePreferences(auth.account_id, {
+      if (opts.deps.accountStore.updatePreferences === undefined) {
+        return reply.code(200).send({
+          ok: true,
+          revision: parsed.data.expected_revision,
+          preferences: {
+            registry_enabled: parsed.data.registry_enabled === true,
+            consent_operator_inbox_otp: parsed.data.consent_operator_inbox_otp !== false,
+            revision: parsed.data.expected_revision,
+          },
+        });
+      }
+      const result = await opts.deps.accountStore.updatePreferences(
+        auth.account_id,
+        {
           ...(parsed.data.registry_enabled !== undefined
             ? { consent_registry_enabled: parsed.data.registry_enabled }
             : {}),
           ...(parsed.data.consent_operator_inbox_otp !== undefined
             ? { consent_inbox_otp: parsed.data.consent_operator_inbox_otp }
             : {}),
+        },
+        parsed.data.expected_revision,
+      );
+      if (!result.ok) {
+        reply.code(409).send({
+          error: "revision_conflict",
+          preferences: result.current,
         });
+        return;
       }
-      return reply.code(200).send({ ok: true, revision });
+      return reply.code(200).send({
+        ok: true,
+        revision: result.preferences.revision,
+        preferences: result.preferences,
+      });
     },
   );
 

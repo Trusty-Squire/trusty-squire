@@ -43,10 +43,14 @@ function resolveConfigDir(): string {
 // entry with just machine_token while the browser claim is in flight. At
 // tool-call time, every field is required — missing fields surface a
 // "re-install" message.
-export interface PendingLocalPreferences {
+export interface PendingPreferenceEdit {
+  value: boolean;
   base_revision: number;
-  registry_enabled?: boolean;
-  consent_operator_inbox_otp?: boolean;
+}
+
+export interface PendingLocalPreferences {
+  registry_enabled?: PendingPreferenceEdit;
+  consent_operator_inbox_otp?: PendingPreferenceEdit;
 }
 
 export interface SessionData {
