@@ -456,6 +456,7 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     expect(freshStatus.json().install_preferences).toEqual({
       registry_enabled: false,
       consent_operator_inbox_otp: true,
+      revision: 0,
     });
 
     // 2. Explicit opt-out followed by a re-pair omitting registry_enabled preserves OFF.
@@ -550,18 +551,63 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     });
     expect(repairInStatus.json().install_preferences.registry_enabled).toBe(true);
 
-    // 4. Disabling via PUT /v1/mcp/install/preferences (`mcp settings`) updates
-    //    the server preference so subsequent re-pairs keep contribution OFF.
+    // 4. Ordinary agent sessions CANNOT enable registry or inbox OTP permissions,
+    //    but CAN attenuate (opt out) and increment preferences_revision.
     const inAgentTok = (repairInStatus.json() as { agent_session_token: string })
       .agent_session_token;
-    const prefUpdate = await app.inject({
+    const revBeforeOptOut = repairInStatus.json().install_preferences.revision as number;
+    expect(revBeforeOptOut).toBeGreaterThanOrEqual(1);
+
+    // Agent trying to pass consent_operator_inbox_otp: true alongside registry_enabled: false is denied.
+    const mixedAgentAttempt = await app.inject({
       method: "PUT",
       url: "/v1/mcp/install/preferences",
       headers: { authorization: `Bearer ${inAgentTok}` },
       payload: { registry_enabled: false, consent_operator_inbox_otp: true },
     });
-    expect(prefUpdate.statusCode).toBe(200);
+    expect(mixedAgentAttempt.statusCode).toBe(403);
+    expect(mixedAgentAttempt.json()).toEqual({ error: "owner_authorization_required" });
 
+    // Agent opting out strictly (false only) succeeds and advances revision.
+    const prefUpdate = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+      payload: { registry_enabled: false },
+    });
+    expect(prefUpdate.statusCode).toBe(200);
+    expect(prefUpdate.json()).toEqual({ ok: true, revision: revBeforeOptOut + 1 });
+
+    // Agent trying to turn registry_enabled or consent_operator_inbox_otp back ON is denied.
+    const enableRegistryAsAgent = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+      payload: { registry_enabled: true },
+    });
+    expect(enableRegistryAsAgent.statusCode).toBe(403);
+    expect(enableRegistryAsAgent.json()).toEqual({ error: "owner_authorization_required" });
+
+    // Opt out of inbox OTP via agent, then verify agent cannot re-enable inbox OTP either.
+    const disableOtpAsAgent = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+      payload: { consent_operator_inbox_otp: false },
+    });
+    expect(disableOtpAsAgent.statusCode).toBe(200);
+    expect(disableOtpAsAgent.json()).toEqual({ ok: true, revision: revBeforeOptOut + 2 });
+
+    const enableOtpAsAgent = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+      payload: { consent_operator_inbox_otp: true },
+    });
+    expect(enableOtpAsAgent.statusCode).toBe(403);
+    expect(enableOtpAsAgent.json()).toEqual({ error: "owner_authorization_required" });
+
+    // Verify re-pair reports the updated revision and opt-out.
     const initIn3 = await app.inject({
       method: "POST",
       url: "/v1/mcp/install/initiate",
@@ -574,7 +620,7 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       headers: { cookie: optInCookie },
       payload: {
         tos_version: "2026-12",
-        consent_operator_inbox_otp: true,
+        consent_operator_inbox_otp: false,
         consent_captcha_solver: true,
       },
     });
@@ -582,7 +628,21 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       method: "GET",
       url: `/v1/mcp/install/${codeIn3}/status`,
     });
-    expect(repairAfterSettingsStatus.json().install_preferences.registry_enabled).toBe(false);
+    expect(repairAfterSettingsStatus.json().install_preferences).toEqual({
+      registry_enabled: false,
+      consent_operator_inbox_otp: false,
+      revision: revBeforeOptOut + 2,
+    });
+
+    // Owner web session CAN re-enable either permission and advances revision.
+    const ownerEnable = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { cookie: optInCookie },
+      payload: { registry_enabled: true, consent_operator_inbox_otp: true },
+    });
+    expect(ownerEnable.statusCode).toBe(200);
+    expect(ownerEnable.json()).toEqual({ ok: true, revision: revBeforeOptOut + 3 });
   });
 
   it("forces biometric approval when a Vouchflow device enrolls before an auto-commit finishes", async () => {

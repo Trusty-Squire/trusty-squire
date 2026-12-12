@@ -29,6 +29,7 @@ export interface AccountRecord {
   consent_inbox_otp?: boolean | null;
   consent_captcha_solver?: boolean | null;
   consent_registry_enabled?: boolean | null;
+  preferences_revision?: number;
 }
 
 export interface OnboardingConsentPatch {
@@ -67,11 +68,12 @@ export interface AccountStore {
   // Record explicit onboarding Terms & permissions acceptance.
   recordOnboardingConsent?(accountId: string, patch: OnboardingConsentPatch): Promise<void>;
   // Update mutable install preferences (e.g. from `mcp settings`) without
-  // touching ToS acceptance timestamps or captcha consent.
+  // touching ToS acceptance timestamps or captcha consent. Returns the
+  // resulting preferences_revision.
   updatePreferences?(
     accountId: string,
     patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
-  ): Promise<void>;
+  ): Promise<number>;
   // Irreversibly delete the account identity. In Postgres this cascades to
   // OAuth identities and web/agent sessions (FK onDelete: Cascade).
   // Idempotent — deleting a missing account is a no-op.
@@ -105,6 +107,7 @@ export class InMemoryAccountStore implements AccountStore {
       consent_inbox_otp: null,
       consent_captcha_solver: null,
       consent_registry_enabled: null,
+      preferences_revision: 0,
     };
     this.accounts.set(acc.id, acc);
     this.accountsByEmail.set(email.toLowerCase(), acc.id);
@@ -149,6 +152,13 @@ export class InMemoryAccountStore implements AccountStore {
   async recordOnboardingConsent(accountId: string, patch: OnboardingConsentPatch): Promise<void> {
     const acc = this.accounts.get(accountId);
     if (acc === undefined) return;
+    const inboxChanged =
+      acc.consent_inbox_otp !== null &&
+      acc.consent_inbox_otp !== undefined &&
+      acc.consent_inbox_otp !== patch.consent_inbox_otp;
+    const registryChanged =
+      patch.consent_registry_enabled !== undefined &&
+      acc.consent_registry_enabled !== patch.consent_registry_enabled;
     acc.tos_accepted_at = patch.tos_accepted_at;
     acc.tos_version = patch.tos_version;
     acc.consent_inbox_otp = patch.consent_inbox_otp;
@@ -156,20 +166,36 @@ export class InMemoryAccountStore implements AccountStore {
     if (patch.consent_registry_enabled !== undefined) {
       acc.consent_registry_enabled = patch.consent_registry_enabled;
     }
+    if (inboxChanged || registryChanged) {
+      acc.preferences_revision = (acc.preferences_revision ?? 0) + 1;
+    }
   }
 
   async updatePreferences(
     accountId: string,
     patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
-  ): Promise<void> {
+  ): Promise<number> {
     const acc = this.accounts.get(accountId);
-    if (acc === undefined) return;
-    if (patch.consent_registry_enabled !== undefined) {
+    if (acc === undefined) return 0;
+    let changed = false;
+    if (
+      patch.consent_registry_enabled !== undefined &&
+      acc.consent_registry_enabled !== patch.consent_registry_enabled
+    ) {
       acc.consent_registry_enabled = patch.consent_registry_enabled;
+      changed = true;
     }
-    if (patch.consent_inbox_otp !== undefined) {
+    if (
+      patch.consent_inbox_otp !== undefined &&
+      acc.consent_inbox_otp !== patch.consent_inbox_otp
+    ) {
       acc.consent_inbox_otp = patch.consent_inbox_otp;
+      changed = true;
     }
+    if (changed) {
+      acc.preferences_revision = (acc.preferences_revision ?? 0) + 1;
+    }
+    return acc.preferences_revision ?? 0;
   }
 
   async deleteAccount(accountId: string): Promise<void> {

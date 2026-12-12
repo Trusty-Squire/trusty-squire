@@ -367,6 +367,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     deps,
     requireWeb: auth.requireWeb,
     requireAgent: auth.requireAgent,
+    requireAny: auth.requireAny,
     resolveAuth: auth.resolveAuth,
     installBaseUrl,
   });

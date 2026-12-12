@@ -477,14 +477,68 @@ async function settings(args: Argv): Promise<void> {
 
   const target = await resolveTarget(args.target);
   const agent = AGENTS[target];
+  const desiredRegistry = !args.noRegistry;
+  const desiredInboxOtp = args.consentOperatorInboxOtp !== false;
+  const baseRevision =
+    session.pending_preferences?.base_revision ?? session.preferences_revision ?? 0;
+  const registryChanged = session.consent_skillify_telemetry !== desiredRegistry;
+  const inboxChanged = session.consent_operator_inbox_otp !== desiredInboxOtp;
+  const optOutPatch: { registry_enabled?: false; consent_operator_inbox_otp?: false } = {};
+  if (desiredRegistry === false && (registryChanged || session.pending_preferences?.registry_enabled === false)) {
+    optOutPatch.registry_enabled = false;
+  }
+  if (
+    desiredInboxOtp === false &&
+    (inboxChanged || session.pending_preferences?.consent_operator_inbox_otp === false)
+  ) {
+    optOutPatch.consent_operator_inbox_otp = false;
+  }
+  const syncResult =
+    Object.keys(optOutPatch).length > 0
+      ? await syncAccountPreferences(session, optOutPatch)
+      : { synced: false };
+
+  const nextRevision =
+    syncResult.synced && syncResult.revision !== undefined ? syncResult.revision : baseRevision;
+  const nextPending: NonNullable<SessionData["pending_preferences"]> = {
+    base_revision: nextRevision,
+    ...(session.pending_preferences?.registry_enabled !== undefined
+      ? { registry_enabled: session.pending_preferences.registry_enabled }
+      : {}),
+    ...(session.pending_preferences?.consent_operator_inbox_otp !== undefined
+      ? { consent_operator_inbox_otp: session.pending_preferences.consent_operator_inbox_otp }
+      : {}),
+  };
+  if (registryChanged || optOutPatch.registry_enabled === false) {
+    if (optOutPatch.registry_enabled === false && syncResult.synced) {
+      delete nextPending.registry_enabled;
+    } else {
+      nextPending.registry_enabled = desiredRegistry;
+    }
+  }
+  if (inboxChanged || optOutPatch.consent_operator_inbox_otp === false) {
+    if (optOutPatch.consent_operator_inbox_otp === false && syncResult.synced) {
+      delete nextPending.consent_operator_inbox_otp;
+    } else {
+      nextPending.consent_operator_inbox_otp = desiredInboxOtp;
+    }
+  }
+  const hasPending =
+    nextPending.registry_enabled !== undefined ||
+    nextPending.consent_operator_inbox_otp !== undefined;
+
   const updated: SessionData = {
     ...session,
     saved_at: new Date().toISOString(),
-    consent_skillify_telemetry: !args.noRegistry,
-    consent_operator_inbox_otp: args.consentOperatorInboxOtp !== false,
+    consent_skillify_telemetry: desiredRegistry,
+    consent_operator_inbox_otp: desiredInboxOtp,
+    preferences_revision: nextRevision,
+    ...(hasPending ? { pending_preferences: nextPending } : {}),
   };
+  if (!hasPending) {
+    delete updated.pending_preferences;
+  }
   await storage.write(updated);
-  await syncAccountPreferences(updated);
   await writeAgentConfig({ target }, updated, args.noRegistry);
   ui.success(`${agent.display_name} settings saved.`);
 }

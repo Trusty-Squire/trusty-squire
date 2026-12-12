@@ -49,6 +49,7 @@ interface AccountRow {
   consent_inbox_otp?: boolean | null;
   consent_captcha_solver?: boolean | null;
   consent_registry_enabled?: boolean | null;
+  preferences_revision?: number;
 }
 
 interface TelegramLinkTokenRow {

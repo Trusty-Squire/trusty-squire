@@ -43,6 +43,12 @@ function resolveConfigDir(): string {
 // entry with just machine_token while the browser claim is in flight. At
 // tool-call time, every field is required — missing fields surface a
 // "re-install" message.
+export interface PendingLocalPreferences {
+  base_revision: number;
+  registry_enabled?: boolean;
+  consent_operator_inbox_otp?: boolean;
+}
+
 export interface SessionData {
   api_base_url: string;
   saved_at: string;
@@ -53,6 +59,12 @@ export interface SessionData {
   // field is missing; explicit false remains the opt-out.
   consent_skillify_telemetry?: boolean;
   consent_operator_inbox_otp?: boolean;
+  // Server-side preference revision last observed or synced for this account.
+  preferences_revision?: number;
+  // Unsynced local preference edits made via `settings` (distinct from a
+  // cached server preference) so re-pair reconciles by revision instead of
+  // letting a stale cached opt-in overwrite a newer opt-out from another machine.
+  pending_preferences?: PendingLocalPreferences;
 }
 
 /**

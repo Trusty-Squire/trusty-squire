@@ -85,13 +85,17 @@ const preferencesBody = z
   })
   .strict();
 
-function installPreferences(record: {
-  registry_enabled: boolean | null;
-  consent_operator_inbox_otp: boolean | null;
-}) {
+function installPreferences(
+  record: {
+    registry_enabled: boolean | null;
+    consent_operator_inbox_otp: boolean | null;
+  },
+  revision = 0,
+) {
   return {
     registry_enabled: record.registry_enabled === true,
     consent_operator_inbox_otp: record.consent_operator_inbox_otp !== false,
+    revision,
   };
 }
 
@@ -99,6 +103,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
   deps: ApiDeps;
   requireWeb: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   requireAgent?: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  requireAny?: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   resolveAuth?: (req: FastifyRequest) => Promise<void>;
   installBaseUrl?: string;
 }> = async (fastify, opts) => {
@@ -189,6 +194,10 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
           googleEmail = googleEmails[0];
         }
       }
+      const account =
+        record.account_id !== null
+          ? await opts.deps.accountStore.findAccountById(record.account_id)
+          : null;
       // First poll after claim — deliver the raw token (exactly once).
       const raw = await opts.deps.pairingTokenStore.deliverAndMarkUsed(req.params.code, now);
       if (raw === null) {
@@ -200,7 +209,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         agent_session_token: raw,
         account_id: record.account_id,
         ...(googleEmail !== undefined ? { google_email: googleEmail } : {}),
-        install_preferences: installPreferences(record),
+        install_preferences: installPreferences(record, account?.preferences_revision ?? 0),
         finished: record.finished_at !== null,
       });
     }
@@ -371,35 +380,42 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     },
   );
 
-  // Sync mutable install preferences (such as opting out of skill registry
-  // contribution via `npx @trusty-squire/mcp settings`) back to the Account
-  // record so subsequent re-pairs across machines preserve the latest choice.
-  if (opts.requireAgent !== undefined) {
-    fastify.put(
-      "/v1/mcp/install/preferences",
-      { preHandler: opts.requireAgent },
-      async (req, reply) => {
-        const auth = req.auth!;
-        if (auth.kind !== "agent") return;
-        const parsed = preferencesBody.safeParse(req.body ?? {});
-        if (!parsed.success) {
-          reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
-          return;
-        }
-        if (opts.deps.accountStore.updatePreferences !== undefined) {
-          await opts.deps.accountStore.updatePreferences(auth.account_id, {
-            ...(parsed.data.registry_enabled !== undefined
-              ? { consent_registry_enabled: parsed.data.registry_enabled }
-              : {}),
-            ...(parsed.data.consent_operator_inbox_otp !== undefined
-              ? { consent_inbox_otp: parsed.data.consent_operator_inbox_otp }
-              : {}),
-          });
-        }
-        return reply.code(200).send({ ok: true });
-      },
-    );
-  }
+  // Update mutable install preferences (registry contribution and inbox OTP).
+  // Enabling either permission requires owner web-session authorization; an
+  // ordinary agent bearer may only attenuate (opt out / set false).
+  const prefGuard = opts.requireAny ?? opts.requireWeb;
+  fastify.put(
+    "/v1/mcp/install/preferences",
+    { preHandler: prefGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const parsed = preferencesBody.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+        return;
+      }
+      if (
+        auth.kind === "agent" &&
+        (parsed.data.registry_enabled === true ||
+          parsed.data.consent_operator_inbox_otp === true)
+      ) {
+        reply.code(403).send({ error: "owner_authorization_required" });
+        return;
+      }
+      let revision = 0;
+      if (opts.deps.accountStore.updatePreferences !== undefined) {
+        revision = await opts.deps.accountStore.updatePreferences(auth.account_id, {
+          ...(parsed.data.registry_enabled !== undefined
+            ? { consent_registry_enabled: parsed.data.registry_enabled }
+            : {}),
+          ...(parsed.data.consent_operator_inbox_otp !== undefined
+            ? { consent_inbox_otp: parsed.data.consent_operator_inbox_otp }
+            : {}),
+        });
+      }
+      return reply.code(200).send({ ok: true, revision });
+    },
+  );
 
   // Single-use 5-minute onboarding handoff exchange. Allows the user's real
   // browser (via noVNC outer-page transition or local OS browser auto-open) to

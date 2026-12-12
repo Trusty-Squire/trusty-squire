@@ -83,6 +83,16 @@ export class PrismaAccountStore implements AccountStore {
   }
 
   async recordOnboardingConsent(accountId: string, patch: OnboardingConsentPatch): Promise<void> {
+    const existing = await this.prisma.account.findUnique({ where: { id: accountId } });
+    const inboxChanged =
+      existing !== null &&
+      existing.consent_inbox_otp !== null &&
+      existing.consent_inbox_otp !== undefined &&
+      existing.consent_inbox_otp !== patch.consent_inbox_otp;
+    const registryChanged =
+      existing !== null &&
+      patch.consent_registry_enabled !== undefined &&
+      existing.consent_registry_enabled !== patch.consent_registry_enabled;
     await this.prisma.account.update({
       where: { id: accountId },
       data: {
@@ -93,6 +103,9 @@ export class PrismaAccountStore implements AccountStore {
         ...(patch.consent_registry_enabled !== undefined
           ? { consent_registry_enabled: patch.consent_registry_enabled }
           : {}),
+        ...(inboxChanged || registryChanged
+          ? { preferences_revision: { increment: 1 } }
+          : {}),
       },
     });
   }
@@ -100,19 +113,33 @@ export class PrismaAccountStore implements AccountStore {
   async updatePreferences(
     accountId: string,
     patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
-  ): Promise<void> {
+  ): Promise<number> {
+    const existing = await this.prisma.account.findUnique({ where: { id: accountId } });
+    if (existing === null) return 0;
     const data: Record<string, unknown> = {};
-    if (patch.consent_registry_enabled !== undefined) {
+    if (
+      patch.consent_registry_enabled !== undefined &&
+      existing.consent_registry_enabled !== patch.consent_registry_enabled
+    ) {
       data.consent_registry_enabled = patch.consent_registry_enabled;
     }
-    if (patch.consent_inbox_otp !== undefined) {
+    if (
+      patch.consent_inbox_otp !== undefined &&
+      existing.consent_inbox_otp !== patch.consent_inbox_otp
+    ) {
       data.consent_inbox_otp = patch.consent_inbox_otp;
     }
-    if (Object.keys(data).length === 0) return;
-    await this.prisma.account.update({
+    if (Object.keys(data).length === 0) {
+      return existing.preferences_revision ?? 0;
+    }
+    const updated = await this.prisma.account.update({
       where: { id: accountId },
-      data,
+      data: {
+        ...data,
+        preferences_revision: { increment: 1 },
+      },
     });
+    return updated.preferences_revision ?? (existing.preferences_revision ?? 0) + 1;
   }
 
   async deleteAccount(accountId: string): Promise<void> {
@@ -148,6 +175,7 @@ export class PrismaAccountStore implements AccountStore {
     consent_inbox_otp?: boolean | null;
     consent_captcha_solver?: boolean | null;
     consent_registry_enabled?: boolean | null;
+    preferences_revision?: number;
   }): AccountRecord {
     return {
       id: row.id,
@@ -166,6 +194,7 @@ export class PrismaAccountStore implements AccountStore {
       consent_inbox_otp: row.consent_inbox_otp ?? null,
       consent_captcha_solver: row.consent_captcha_solver ?? null,
       consent_registry_enabled: row.consent_registry_enabled ?? null,
+      preferences_revision: row.preferences_revision ?? 0,
     };
   }
 }
