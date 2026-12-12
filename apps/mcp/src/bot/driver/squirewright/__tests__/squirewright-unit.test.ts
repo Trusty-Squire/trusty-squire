@@ -50,9 +50,13 @@ import {
   resolveStickyProxyForProfile,
   writeProfilePreferredLanguages,
 } from "../launcher.js";
-import { performScroll, type ActionContext, type LiveFrameRecord } from "../actions.js";
 import { detectTier1CaptchaWidgets } from "../captcha-tier1.js";
-import { performClick, type ActionContext, type LiveFrameRecord } from "../actions.js";
+import {
+  performClick,
+  performScroll,
+  type ActionContext,
+  type LiveFrameRecord,
+} from "../actions.js";
 import { SquirewrightDriver } from "../driver.js";
 import { observeSquirewrightPage } from "../observe.js";
 import { asDocumentGeneration, type OpaqueTargetRef } from "../../types.js";
