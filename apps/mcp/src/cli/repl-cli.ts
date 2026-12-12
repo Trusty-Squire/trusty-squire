@@ -604,7 +604,12 @@ function turnHasPendingApproval(turn: ReplTurnResult): boolean {
 }
 
 type CliOpenSessionResult =
-  | { readonly ok: true; readonly sessionId: string }
+  | {
+      readonly ok: true;
+      readonly sessionId: string;
+      /** Owner action the broker reported on a session it still opened (e.g. a captcha hand-off on landing). */
+      readonly landingOwnerAction?: NeedsOwnerActionStatus;
+    }
   | {
       readonly ok: false;
       readonly code: string;
@@ -713,6 +718,32 @@ function writeOpenOwnerActionOutput(
   }
 }
 
+/** Announce an owner action reported on open before the first interactive turn. */
+function writeLandingOwnerAction(
+  sessionId: string,
+  needsOwnerAction: NeedsOwnerActionStatus,
+  jsonMode: boolean,
+  stdout: Writable,
+  stderr: Writable,
+): void {
+  if (jsonMode) {
+    stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        event: "needs_owner_action",
+        status: "needs_owner_action" as const,
+        sessionId,
+        needsOwnerAction,
+      })}\n`,
+    );
+    return;
+  }
+  stderr.write(`[needs_owner_action] ${needsOwnerAction.reason}\n`);
+  if (needsOwnerAction.shareUrl !== undefined) {
+    stderr.write(`Share URL: ${needsOwnerAction.shareUrl}\n`);
+  }
+}
+
 async function openBrokerSessionForCli(
   client: BrokerClient,
   url: string,
@@ -744,6 +775,14 @@ async function openBrokerSessionForCli(
       code: ownerAction.code,
       needsOwnerAction: ownerAction.needsOwnerAction,
       ...(ownerAction.observation !== undefined ? { observation: ownerAction.observation } : {}),
+    };
+  }
+  const obs = isRecord(raw.observation) ? raw.observation : undefined;
+  if (obs !== undefined && (obs.status === "needs_owner_action" || isRecord(obs.needsOwnerAction))) {
+    return {
+      ok: true,
+      sessionId: raw.sessionId,
+      landingOwnerAction: extractOpenOwnerAction(raw).needsOwnerAction,
     };
   }
   return { ok: true, sessionId: raw.sessionId };
@@ -890,6 +929,7 @@ async function executeScriptAgainstBroker(params: {
   let sessionClosed = false;
   let nextResumeToken: string | undefined;
   let keepAliveForPendingApproval = false;
+  let landingOwnerAction: NeedsOwnerActionStatus | undefined;
   try {
     if (sessionId.length > 0) {
       await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
@@ -909,6 +949,7 @@ async function executeScriptAgainstBroker(params: {
       }
       sessionId = opened.sessionId;
       ownsSession = true;
+      landingOwnerAction = opened.landingOwnerAction;
     }
     host = createWireReplWorkerHost(
       wrapAccountRpcClient(client, account),
@@ -927,7 +968,7 @@ async function executeScriptAgainstBroker(params: {
     await host.close().catch(() => undefined);
     host = undefined;
     const ownerActionProbe = await resolveLiveOwnerActionForCli(
-      turnNeedsOwnerAction(turn),
+      turnNeedsOwnerAction(turn, landingOwnerAction),
       client,
       sessionId,
       account,
@@ -1100,6 +1141,10 @@ async function runInteractiveRepl(params: {
       }
       sessionId = opened.sessionId;
       ownsSession = true;
+      if (opened.landingOwnerAction !== undefined) {
+        activeOwnerAction = opened.landingOwnerAction;
+        writeLandingOwnerAction(sessionId, activeOwnerAction, params.json, params.io.stdout, params.io.stderr);
+      }
     }
     host = createWireReplWorkerHost(
       wrapAccountRpcClient(client, account),

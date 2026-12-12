@@ -105,11 +105,48 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
 }
 
+/**
+ * The owner action a broker `open` reported for a session it still returned
+ * live (e.g. a captcha hand-off found on landing), or undefined.
+ */
+function landingOwnerAction(
+  observation: unknown,
+  receiptId: string,
+): NeedsOwnerActionStatus | undefined {
+  if (!isRecord(observation)) return undefined;
+  const direct = isRecord(observation.needsOwnerAction) ? observation.needsOwnerAction : undefined;
+  const needsUser = isRecord(observation.needs_user) ? observation.needs_user : undefined;
+  if (observation.status !== "needs_owner_action" && direct === undefined) return undefined;
+  const reason =
+    (typeof direct?.reason === "string" && direct.reason.length > 0 ? direct.reason : undefined) ??
+    (typeof needsUser?.reason === "string" && needsUser.reason.length > 0
+      ? needsUser.reason
+      : undefined) ??
+    "owner_action_required";
+  const shareUrl =
+    (typeof direct?.shareUrl === "string" && direct.shareUrl.length > 0
+      ? direct.shareUrl
+      : undefined) ??
+    (typeof needsUser?.share_url === "string" && needsUser.share_url.length > 0
+      ? needsUser.share_url
+      : undefined);
+  return {
+    status: "needs_owner_action",
+    reason,
+    ...(shareUrl !== undefined ? { shareUrl } : {}),
+    receiptId,
+  };
+}
+
 function extractNeedsOwnerAction(
   value: unknown,
   receipts: readonly BrokerCallReceipt[],
+  prior?: NeedsOwnerActionStatus,
 ): NeedsOwnerActionStatus | undefined {
   let activeShareOwnerAction: NeedsOwnerActionStatus | undefined;
+  // An owner action carried in from before this turn (e.g. reported on open)
+  // stays pending unless this turn stops the share or reports a newer one.
+  let carriedOwnerAction = prior;
   let otherOwnerAction: NeedsOwnerActionStatus | undefined;
   let sawShareLifecycleReceipt = false;
   for (const r of receipts) {
@@ -124,6 +161,7 @@ function extractNeedsOwnerAction(
     } else if (r.method === "page.stopShare" && r.status === "ok") {
       sawShareLifecycleReceipt = true;
       activeShareOwnerAction = undefined;
+      carriedOwnerAction = undefined;
     } else if (r.status === "needs_owner_action") {
       otherOwnerAction = {
         status: "needs_owner_action",
@@ -146,7 +184,7 @@ function extractNeedsOwnerAction(
           : receipts[receipts.length - 1]?.callId ?? "repl_turn",
     };
   }
-  return undefined;
+  return carriedOwnerAction;
 }
 
 /**
@@ -237,8 +275,12 @@ export class ReplToolRuntime {
     }
     await this.transport.assertRpcV1(ctx.signal);
 
-    // 2. Resolve or open broker session.
+    // 2. Resolve or open broker session. Receipts and owner actions produced
+    //    before the turn (navigation to `url`, open landing) are carried into
+    //    the turn result so a captcha hand-off is never dropped.
     let sessionId = "";
+    const preTurnReceipts: BrokerCallReceipt[] = [];
+    let openOwnerAction: NeedsOwnerActionStatus | undefined;
     if (args.sessionId !== undefined) {
       this.assertNotClosing(args.sessionId);
       if (this.transport.hasSession !== undefined && !this.transport.hasSession(args.sessionId)) {
@@ -257,6 +299,7 @@ export class ReplToolRuntime {
             navReply.error?.message ?? `Failed to navigate session ${sessionId} to ${args.url}`,
           );
         }
+        preTurnReceipts.push(navReply.receipt);
       }
     } else if (args.url !== undefined || args.profile !== undefined || args.ephemeral === true) {
       if (this.transport.openReplSession === undefined) {
@@ -329,6 +372,7 @@ export class ReplToolRuntime {
         };
       }
       sessionId = opened.sessionId;
+      openOwnerAction = landingOwnerAction(opened.observation, `${requestId}:open`);
     } else {
       sessionId = this.transport.defaultSessionId?.() ?? "";
     }
@@ -407,7 +451,8 @@ export class ReplToolRuntime {
     }
 
     let sessionExpired = false;
-    let needsOwnerAction = extractNeedsOwnerAction(turn.value, turn.receipts);
+    const receipts = [...preTurnReceipts, ...turn.receipts];
+    let needsOwnerAction = extractNeedsOwnerAction(turn.value, receipts, openOwnerAction);
     if (
       !closed &&
       needsOwnerAction !== undefined &&
@@ -454,7 +499,7 @@ export class ReplToolRuntime {
       ...(turn.error !== undefined ? { error: turn.error } : {}),
       output: turn.output,
       outputTruncated: turn.outputTruncated,
-      receipts: turn.receipts,
+      receipts,
       ...(turn.dispatchSummary !== undefined ? { dispatchSummary: turn.dispatchSummary } : {}),
       ...(turn.workerRespawned === true ? { workerRespawned: true } : {}),
       closed,

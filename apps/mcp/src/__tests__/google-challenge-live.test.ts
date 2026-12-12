@@ -156,6 +156,75 @@ describe("live Google challenge detection -> notifyHeightenedAuth + sealed noVNC
     }
   });
 
+  it("follows a linkless captcha alert once with the alert carrying the share link, then dedupes repeats", async () => {
+    const authority = new BrokerAuthority();
+    const principal = { clientId: "c1", agentId: "a1" };
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "t1",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    let shareUp = false;
+    const sent: HeightenedAuthNotificationInput[] = [];
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver: {} as ReplDriverBackend,
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => ({ status: "unavailable" as const }),
+        resolveCardSecret: async () => null,
+      },
+      liveShare: {
+        startShare: async () => {
+          if (!shareUp) throw new Error("tunnel_unavailable");
+          return {
+            url: "https://share.test/s/late/",
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            control: "human" as const,
+          };
+        },
+        stopShare: async () => ({ stopped: true }),
+      },
+      notifyHeightenedAuth: async (payload) => {
+        sent.push(payload);
+        return { sent: true };
+      },
+    });
+    const handle = {
+      contextId: asOpaqueContextId("ctx_1"),
+      pageId: asOpaquePageId("page_1"),
+      docGen: asDocumentGeneration(1),
+    };
+    const captcha = { kind: "turnstile", reason: "captcha_unsolved", pageUrl: "https://beatapi.io/sign-in" };
+    const signal = new AbortController().signal;
+
+    // Share startup fails: the owner still gets an alert, without a link.
+    expect(await bridge.escalateCaptchaOwnerAction(handle, captcha, signal)).toEqual({});
+    await vi.waitFor(() => expect(sent).toHaveLength(1));
+    expect(sent[0]).toMatchObject({ service: "beatapi.io", prompt_kind: "captcha" });
+    expect(sent[0]!.share_url).toBeUndefined();
+    // A repeat without a link is deduped.
+    await bridge.escalateCaptchaOwnerAction(handle, captcha, signal);
+
+    // Startup later succeeds on the same document: the link-bearing alert goes out once.
+    shareUp = true;
+    const linked = await bridge.escalateCaptchaOwnerAction(handle, captcha, signal);
+    expect(linked.shareUrl).toBe("https://share.test/s/late/");
+    await vi.waitFor(() => expect(sent).toHaveLength(2));
+    expect(sent[1]).toMatchObject({ prompt_kind: "captcha", share_url: "https://share.test/s/late/" });
+    await bridge.escalateCaptchaOwnerAction(handle, captcha, signal);
+    shareUp = false;
+    await bridge.escalateCaptchaOwnerAction(handle, captcha, signal);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(sent).toHaveLength(2);
+    bridge.close();
+  });
+
   it("seals noVNC handoff with AES-256-GCM decryptable only with both viewer secret and VNC password", async () => {
     const vncPassword = generateVncPassword();
     const handoffSecret = generateHandoffSecret();

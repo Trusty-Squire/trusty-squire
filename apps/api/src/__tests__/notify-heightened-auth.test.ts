@@ -256,6 +256,19 @@ describe("POST /v1/notify/heightened-auth", () => {
     expect(forwarder.calls).toHaveLength(1);
   });
 
+  it("follows a delivered linkless captcha alert once with the link-bearing alert", async () => {
+    const token = await issueAccountToken("user@example.com");
+    const base = { service: "beatapi.io", digit: null, prompt_kind: "captcha" };
+    const link = { ...base, share_url: "https://share.trustysquire.ai/s/late/" };
+    expect((await post(token, base)).json()).toMatchObject({ sent: true });
+    expect((await post(token, base)).json()).toMatchObject({ sent: false, deduped: true });
+    expect((await post(token, link)).json()).toMatchObject({ sent: true });
+    expect((await post(token, link)).json()).toMatchObject({ sent: false, deduped: true });
+    expect((await post(token, base)).json()).toMatchObject({ sent: false, deduped: true });
+    expect(forwarder.calls).toHaveLength(2);
+    expect(forwarder.calls[1]?.text ?? "").toContain("https://share.trustysquire.ai/s/late/");
+  });
+
   it("rejects a non-http(s) share link", async () => {
     const token = await issueAccountToken("user@example.com");
     const res = await post(token, {

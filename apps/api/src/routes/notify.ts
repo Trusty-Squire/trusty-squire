@@ -242,9 +242,24 @@ export async function registerNotifyRoute(
 
       const nowMs = now().getTime();
       pruneDedupe(nowMs);
-      const dedupeKey = JSON.stringify([account.id, attemptId, challengeRevision]);
-      const prior = recentSends.get(dedupeKey);
-      if (prior !== undefined && nowMs - prior.sentAt < DEDUPE_WINDOW_MS) {
+      // A captcha alert sent without a share link may be followed once by the
+      // alert that carries the link; a delivered link alert dedupes both.
+      const captchaLink =
+        promptKind === "captcha" ? (shareUrl !== null ? "link" : "linkless") : null;
+      const keyFor = (link: string | null): string =>
+        JSON.stringify(
+          link === null
+            ? [account.id, attemptId, challengeRevision]
+            : [account.id, attemptId, challengeRevision, link],
+        );
+      const dedupeKey = keyFor(captchaLink);
+      const freshSend = (key: string) => {
+        const entry = recentSends.get(key);
+        return entry !== undefined && nowMs - entry.sentAt < DEDUPE_WINDOW_MS ? entry : undefined;
+      };
+      const prior =
+        freshSend(dedupeKey) ?? (captchaLink === "linkless" ? freshSend(keyFor("link")) : undefined);
+      if (prior !== undefined) {
         reply.code(200).send({
           ...prior.result,
           sent: false,

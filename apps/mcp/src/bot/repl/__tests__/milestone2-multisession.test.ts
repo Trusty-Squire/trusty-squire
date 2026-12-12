@@ -2862,4 +2862,148 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("surfaces a captcha hand-off reported on open or on navigate to a URL, keeps the session, and continues after the human check (CLI + MCP)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m2-captcha-handoff-"));
+    const sock = join(dir, "broker.sock");
+    const landingShare = "https://share.test/s/landing/";
+    const navShare = "https://share.test/s/nav/";
+    let opened = 0;
+    let shareLive = true;
+    const handoffs: string[] = [];
+    const closes: string[] = [];
+    const receipt = (callId: string, method: string, extra: Record<string, unknown> = {}) => ({
+      version: 1,
+      callId,
+      method,
+      status: "ok",
+      principal: { agentId: "a", clientId: "c" },
+      startedAt: Date.now(),
+      finishedAt: Date.now(),
+      ...extra,
+    });
+    const listener = await listenBroker(sock, {
+      connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+      call: async (_principal, method, params) => {
+        if (method === "open") {
+          opened += 1;
+          const sessionId = `sess_cap_${opened}`;
+          return {
+            sessionId,
+            observation: {
+              session_id: sessionId,
+              status: "needs_owner_action",
+              needsOwnerAction: {
+                status: "needs_owner_action",
+                reason: "captcha_unsolved",
+                kind: "turnstile",
+                shareUrl: landingShare,
+              },
+              needs_user: { wall: "captcha_unsolved", reason: "captcha_unsolved", share_url: landingShare },
+            },
+          };
+        }
+        if (method === "rpc") {
+          if (params.method === "page.shareStatus") {
+            return { rpcVersion: 1, ok: true, result: { active: shareLive }, receipt: receipt("r_status", "page.shareStatus") };
+          }
+          if (params.method === "page.navigate") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: { status: "needs_owner_action", reason: "captcha_unsolved", shareUrl: navShare },
+              receipt: receipt("r_nav", "page.navigate", {
+                status: "needs_owner_action",
+                code: "needs_owner_action",
+                reason: "captcha_unsolved",
+                shareUrl: navShare,
+              }),
+            };
+          }
+        }
+        if (method === "handoff") {
+          handoffs.push(String(params.sessionId));
+          return { sessionId: params.sessionId, resumeToken: "tok_cap", handedOff: true };
+        }
+        if (method === "resume") return { resumed: true };
+        if (method === "close") {
+          if (typeof params.sessionId === "string") closes.push(params.sessionId);
+          return { closed: true };
+        }
+        throw new BrokerRefusal("unknown_method", method);
+      },
+      abort: () => false,
+      disconnect: async () => undefined,
+    });
+    const forwarder = new OperatorForwarder(sock, testGuard);
+    const mcpRuntime = new ReplToolRuntime(forwarder);
+    try {
+      // 1. CLI exec: the landing hand-off is reported with its link and the
+      //    session is handed off (not closed) for resumption.
+      const out = captureStream();
+      const code = await runReplCli(
+        ["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", `return "landed";`],
+        { stdout: out.stream, stderr: captureStream().stream, isTTY: false, guard: testGuard },
+      );
+      expect(code).toBe(0);
+      const landed = JSON.parse(out.read()) as Record<string, unknown>;
+      expect(landed).toMatchObject({
+        ok: true,
+        value: "landed",
+        status: "needs_owner_action",
+        needsOwnerAction: { reason: "captcha_unsolved", shareUrl: landingShare },
+        sessionId: "sess_cap_1",
+        resumeToken: "tok_cap",
+      });
+      expect(handoffs).toEqual(["sess_cap_1"]);
+      expect(closes).toEqual([]);
+
+      // 2. After the person clears the check, the agent resumes the same session.
+      shareLive = false;
+      const out2 = captureStream();
+      const code2 = await runReplCli(
+        ["exec", "--socket", sock, "--session", "sess_cap_1", "--resume-token", "tok_cap", "--json", "-e", `return "continued";`],
+        { stdout: out2.stream, stderr: captureStream().stream, isTTY: false, guard: testGuard },
+      );
+      expect(code2).toBe(0);
+      const continued = JSON.parse(out2.read()) as Record<string, unknown>;
+      expect(continued).toMatchObject({ ok: true, value: "continued", sessionId: "sess_cap_1" });
+      expect(continued.needsOwnerAction).toBeUndefined();
+
+      // 3. MCP repl: the landing hand-off is surfaced and the session stays open.
+      shareLive = true;
+      const first = await mcpRuntime.execute({ url: "https://example.com", code: `return "landed";` });
+      expect(first).toMatchObject({
+        ok: true,
+        status: "needs_owner_action",
+        needsOwnerAction: { reason: "captcha_unsolved", shareUrl: landingShare },
+        sessionId: "sess_cap_2",
+        closed: false,
+      });
+
+      // 4. MCP repl with an existing session and a url: the navigate receipt is kept.
+      const nav = await mcpRuntime.execute({
+        sessionId: "sess_cap_2",
+        url: "https://example.com/next",
+        code: `return "navigated";`,
+      });
+      expect(nav).toMatchObject({
+        ok: true,
+        status: "needs_owner_action",
+        needsOwnerAction: { reason: "captcha_unsolved", shareUrl: navShare, receiptId: "r_nav" },
+      });
+      expect(nav.receipts.map((r) => r.method)).toContain("page.navigate");
+
+      // 5. After the human check the agent carries on in the same session.
+      shareLive = false;
+      const after = await mcpRuntime.execute({ sessionId: "sess_cap_2", code: `return "continued";` });
+      expect(after).toMatchObject({ ok: true, value: "continued", sessionId: "sess_cap_2", closed: false });
+      expect(after.status).toBeUndefined();
+    } finally {
+      await mcpRuntime.closeAll().catch(() => undefined);
+      await forwarder.close().catch(() => undefined);
+      await listener.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

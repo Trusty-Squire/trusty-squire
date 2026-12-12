@@ -1335,7 +1335,7 @@ export class ReplBrokerBridge {
     signal?: AbortSignal,
   ) => Promise<unknown>;
   private readonly notifiedGoogleChallenges = new Set<string>();
-  private readonly notifiedCaptchaOwnerActions = new Set<string>();
+  private readonly notifiedCaptchaOwnerActions = new Map<string, "link" | "linkless">();
   private readonly onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
   private readonly onTouchSession?: () => void;
   private readonly defaultEphemeralIdleTtlMs?: number;
@@ -1503,6 +1503,23 @@ export class ReplBrokerBridge {
         this.releaseSharePin(sharePinId);
         throw new BrokerRefusal("live_share_ended", "Live share ended before startup completed");
       }
+      // Keep exactly one pin per live share. A provider that reused the
+      // current share never calls this call's onEnded, so drop the new pin and
+      // keep the share's original one; a replacement share retires the old pin.
+      const previous = this.currentShare;
+      if (
+        previous !== undefined &&
+        previous.pinId !== sharePinId &&
+        this.activeSharePins.has(previous.pinId)
+      ) {
+        if (previous.url === shared.url) {
+          this.releaseSharePin(sharePinId);
+          this.shareActive = true;
+          return shared;
+        }
+        this.releaseSharePin(previous.pinId);
+      }
+      this.currentShare = { pinId: sharePinId, url: shared.url };
       this.shareActive = true;
       return shared;
     } catch (error) {
@@ -1536,7 +1553,7 @@ export class ReplBrokerBridge {
       !this.authority.ceremonyGate.isCeremonyActive()
     ) {
       shared = await this.startLiveShareForPage(handle, {
-        pinId: `share:${handle.pageId}:captcha:${String(handle.docGen)}`,
+        pinId: `share:${handle.pageId}:captcha:${String(++this.captchaSharePinSeq)}`,
         reason: "captcha_needs_human",
         epochBefore: this.authority.ceremonyGate.ceremonyEpoch,
         signal,
@@ -1561,10 +1578,14 @@ export class ReplBrokerBridge {
     const revision = `${handle.pageId}:${String(handle.docGen)}:captcha`;
     const attemptId = this.sessionId || "session";
     const dedupeKey = `${attemptId}:${revision}`;
-    if (this.notifiedCaptchaOwnerActions.has(dedupeKey)) return;
-    this.notifiedCaptchaOwnerActions.add(dedupeKey);
+    // One alert per page document, except that an alert sent without a link
+    // (share startup failed) may be followed once by the alert carrying it.
+    const sent = shared !== undefined ? "link" : "linkless";
+    const prior = this.notifiedCaptchaOwnerActions.get(dedupeKey);
+    if (prior === "link" || prior === sent) return;
+    this.notifiedCaptchaOwnerActions.set(dedupeKey, sent);
     if (this.notifiedCaptchaOwnerActions.size > 200) {
-      const oldest = this.notifiedCaptchaOwnerActions.values().next().value as string | undefined;
+      const oldest = this.notifiedCaptchaOwnerActions.keys().next().value as string | undefined;
       if (oldest !== undefined) this.notifiedCaptchaOwnerActions.delete(oldest);
     }
     const now = new Date();
@@ -1587,7 +1608,9 @@ export class ReplBrokerBridge {
       signal,
     ).catch(() => {
       // Allow retry on the next escalation if the notification transport failed.
-      this.notifiedCaptchaOwnerActions.delete(dedupeKey);
+      if (this.notifiedCaptchaOwnerActions.get(dedupeKey) !== sent) return;
+      if (prior === undefined) this.notifiedCaptchaOwnerActions.delete(dedupeKey);
+      else this.notifiedCaptchaOwnerActions.set(dedupeKey, prior);
     });
   }
 
@@ -1770,6 +1793,9 @@ export class ReplBrokerBridge {
   private readonly recordedApprovalIds = new Set<string>();
   private readonly ephemeralContextReaper = new EphemeralIdleReaper();
   private readonly activeSharePins = new Map<string, () => void>();
+  /** The pin and link of the live share currently held; one pin per share. */
+  private currentShare: { pinId: string; url: string } | undefined;
+  private captchaSharePinSeq = 0;
   private readonly pendingApprovalPins = new Map<
     string,
     { unpin: () => void; timer: ReturnType<typeof setTimeout> }
@@ -1877,6 +1903,7 @@ export class ReplBrokerBridge {
   }
 
   private releaseSharePin(sharePinId: string): void {
+    if (this.currentShare?.pinId === sharePinId) this.currentShare = undefined;
     const unpin = this.activeSharePins.get(sharePinId);
     if (unpin !== undefined) {
       this.activeSharePins.delete(sharePinId);
@@ -1929,6 +1956,7 @@ export class ReplBrokerBridge {
 
   private releaseAllSharePins(): void {
     this.shareActive = false;
+    this.currentShare = undefined;
     const entries = [...this.activeSharePins.values()];
     this.activeSharePins.clear();
     for (const unpin of entries) {

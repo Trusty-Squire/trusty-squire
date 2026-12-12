@@ -16,6 +16,7 @@ import type { HeightenedAuthNotificationInput } from "../../../api-client.js";
 import { BrokerAuthority } from "../../broker/authority.js";
 import {
   attemptTier1LocalCaptcha,
+  createSquirewrightLiveShareProvider,
   decodePng,
   resolveSquirewrightChromeBinary,
   SquirewrightDriver,
@@ -549,5 +550,103 @@ describe.runIf(CHROME_BINARY !== null)("Squirewright CAPTCHA parity (real Chrome
     const page = await sessionView.currentPage();
     expect(page.url.startsWith(srv.origin)).toBe(true);
     expect(await sw.evaluate(page.handle, 'document.querySelector("[name=cf-turnstile-response]").value')).toBe("");
+  }, 60_000);
+
+  it("(f) binds the captcha share to the gated tab and keeps one pin per share across repeat escalations", async () => {
+    const srv = await startServer((req, res) => {
+      if (req.url === "/ts-widget-refused") return html(res, REFUSING_TURNSTILE_WIDGET);
+      if (req.url === "/other") return html(res, "<html><body>Another tab</body></html>");
+      html(
+        res,
+        `<html><body style="margin:0;padding:24px">
+          <iframe src="http://${WIDGET_HOST}:${String(req.socket.localPort ?? 0)}/ts-widget-refused" style="width:300px;height:65px;border:0"></iframe>
+        </body></html>`,
+      );
+    });
+    cleanups.push(() => srv.close());
+    const { sw } = await launch({
+      captchaOptions: { classifyFrameUrl: syntheticClassify, verifyTimeoutMs: 400, maxAttempts: 1 },
+    });
+    const liveShare = createSquirewrightLiveShareProvider(sw, async (port) => ({
+      url: `http://127.0.0.1:${port}`,
+      close: async () => undefined,
+    }));
+    cleanups.push(async () => {
+      await liveShare.stopShare();
+    });
+
+    const gated = await sw.currentPage();
+    // A share is already open on another tab.
+    const other = await sw.newPage({ url: `${srv.origin}/other` });
+    let otherEnded = false;
+    const otherShare = await liveShare.startShare({
+      handle: other.handle,
+      onEnded: () => {
+        otherEnded = true;
+      },
+    });
+
+    const sessionView = new SquirewrightSessionView(sw, gated.handle.pageId);
+    const authority = new BrokerAuthority();
+    const principal = { clientId: "c1", agentId: "a1" };
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "t1",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const pins = new Set<string>();
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver: sessionView,
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => ({ status: "unavailable" as const }),
+        resolveCardSecret: async () => null,
+      },
+      liveShare,
+      onPinSession: (kind, pinId) => {
+        const key = `${kind}:${pinId ?? "anon"}`;
+        pins.add(key);
+        return () => {
+          pins.delete(key);
+        };
+      },
+    });
+    cleanups.push(async () => {
+      bridge.close();
+    });
+
+    const reply = await bridge.dispatch("nav-1", "page.navigate", {
+      pageId: gated.handle.pageId,
+      url: `${srv.origin}/`,
+    });
+    expect(reply.ok).toBe(true);
+    const result = reply.result as { status: string; shareUrl?: string; pageId: string; docGen: number };
+    expect(result.status).toBe("needs_owner_action");
+    // The other tab's share was ended and a new one opened for the gated tab.
+    expect(otherEnded).toBe(true);
+    expect(result.shareUrl).toBeDefined();
+    expect(result.shareUrl).not.toBe(otherShare.url);
+    expect((await fetch(result.shareUrl!)).status).toBe(200);
+    expect(pins.size).toBe(1);
+
+    // Repeated escalation on the same page reuses the share and its single pin.
+    const handle = (await sessionView.currentPage()).handle;
+    const again = await bridge.escalateCaptchaOwnerAction(
+      handle,
+      { kind: "turnstile", reason: "captcha_unsolved", pageUrl: `${srv.origin}/` },
+      new AbortController().signal,
+    );
+    expect(again.shareUrl).toBe(result.shareUrl);
+    expect(pins.size).toBe(1);
+
+    // When the share ends, its pin is released.
+    await liveShare.stopShare();
+    expect(pins.size).toBe(0);
   }, 60_000);
 });
