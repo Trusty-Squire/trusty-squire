@@ -6,7 +6,7 @@
 // (broker/ceremony.ts) and completes it on server-side facts: the claim and
 // the person's Finish, both read from the install `/status`.
 
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -298,7 +298,12 @@ export type CeremonyBrowserPlacement =
   | { kind: "unreachable"; reason: string };
 
 export type SharedCeremonyExposure =
-  | { kind: "exposed"; url: string; stop: () => Promise<void> }
+  | {
+      kind: "exposed";
+      url: string;
+      stop: () => Promise<void>;
+      publishHandoff?: (handoffUrl: string) => void;
+    }
   | { kind: "already_visible"; reason: string }
   | { kind: "unshowable"; reason: string };
 
@@ -358,6 +363,18 @@ export async function exposeSharedBrokerCeremonyDisplay(
   return {
     kind: "exposed",
     url,
+    publishHandoff: (handoffUrl: string) => {
+      if (exposureRig.webDir === undefined) return;
+      try {
+        writeFileSync(
+          join(exposureRig.webDir, "ceremony-handoff.json"),
+          JSON.stringify({ finished: true, handoff_url: handoffUrl }),
+          { mode: 0o600 },
+        );
+      } catch {
+        // Best-effort handoff signal for the outer noVNC page.
+      }
+    },
     stop: async () => {
       // Helpers only: the display and the browser belong to the broker daemon.
       removeCleanup();

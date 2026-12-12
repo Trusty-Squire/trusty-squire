@@ -73,7 +73,7 @@ const ceremonyRequestSchema = z.union([
   ceremonyStartSchema,
   z.object({ action: z.literal("get") }).strict(),
   z
-    .object({ action: z.literal("join"), agentConfigs: z.array(agentConfigPlanSchema).min(1) })
+    .object({ action: z.literal("join"), agentConfigs: z.array(agentConfigPlanSchema) })
     .strict(),
   z.object({ action: z.literal("probe_google") }).strict(),
 ]);
@@ -109,8 +109,9 @@ export type InstallStatus =
       account_id: string;
       install_preferences?: InstallClaim["preferences"];
       finished: boolean;
+      handoff_url?: string;
     }
-  | { status: "delivered"; finished: boolean };
+  | { status: "delivered"; finished: boolean; handoff_url?: string };
 
 export interface CeremonyObservedControl {
   ref: string;
@@ -164,6 +165,8 @@ export interface CeremonyHostDeps {
   now?: () => number;
   sleep?: (ms: number) => Promise<void>;
   pollIntervalMs?: number;
+  handoffGraceMs?: number;
+  openExternalUrl?: (url: string) => Promise<void>;
 }
 
 interface LiveCeremony {
@@ -172,6 +175,7 @@ interface LiveCeremony {
   view: Extract<CeremonyView, { state: "live" }>;
   tab: CeremonyTab;
   stopExposure: (() => Promise<void>) | null;
+  publishHandoff: ((handoffUrl: string) => void) | null;
   deadline: number;
   claim: InstallClaim | null;
   session: SessionData | null;
@@ -179,6 +183,7 @@ interface LiveCeremony {
 }
 
 const POLL_INTERVAL_MS = 3_000;
+const HANDOFF_GRACE_MS = 2_000;
 
 function sameConfig(a: AgentConfigPlan, b: AgentConfigPlan): boolean {
   return (
@@ -207,11 +212,24 @@ export class BrokerCeremonyHost {
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly pollIntervalMs: number;
+  private readonly handoffGraceMs: number;
+  private readonly openExternalUrl: (url: string) => Promise<void>;
 
   constructor(private readonly deps: CeremonyHostDeps) {
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.pollIntervalMs = deps.pollIntervalMs ?? POLL_INTERVAL_MS;
+    this.handoffGraceMs = deps.handoffGraceMs ?? HANDOFF_GRACE_MS;
+    this.openExternalUrl =
+      deps.openExternalUrl ??
+      (async (url: string) => {
+        try {
+          const openMod = await import("open");
+          await openMod.default(url);
+        } catch {
+          // Best-effort OS default browser handoff.
+        }
+      });
   }
 
   /** The broker wire's `ceremony` method. */
@@ -360,6 +378,7 @@ export class BrokerCeremonyHost {
         },
         tab,
         stopExposure: exposure.kind === "exposed" ? exposure.stop : null,
+        publishHandoff: exposure.kind === "exposed" ? (exposure.publishHandoff ?? null) : null,
         deadline,
         claim: null,
         session: null,
@@ -421,7 +440,13 @@ export class BrokerCeremonyHost {
           (status.status === "claimed" || status.status === "delivered") &&
           status.finished;
         if (finished && live.session !== null && (await this.requestedProviderPresent(live))) {
-          await this.end(live, "finished");
+          const handoffUrl =
+            status !== null &&
+            (status.status === "claimed" || status.status === "delivered") &&
+            typeof status.handoff_url === "string"
+              ? status.handoff_url
+              : undefined;
+          await this.end(live, "finished", handoffUrl);
           return;
         }
         await this.sleep(this.pollIntervalMs);
@@ -465,8 +490,19 @@ export class BrokerCeremonyHost {
     return providers.includes("github");
   }
 
-  private end(live: LiveCeremony, reason: string): Promise<void> {
+  private end(live: LiveCeremony, reason: string, handoffUrl?: string): Promise<void> {
     live.ended ??= (async () => {
+      if (handoffUrl !== undefined) {
+        if (live.publishHandoff !== null) {
+          // Path A (noVNC): serve ceremony-handoff.json so the outer real-browser
+          // tab transitions smoothly into /install/channels before websockify stops.
+          live.publishHandoff(handoffUrl);
+          if (this.handoffGraceMs > 0) await this.sleep(this.handoffGraceMs);
+        } else if (live.view.browser_location.kind === "host_screen") {
+          // Path B (local desktop): open /install/channels in the OS default browser.
+          void this.openExternalUrl(handoffUrl).catch(() => undefined);
+        }
+      }
       // Helpers first (they are the daemon's own children); then the tab.
       // The display and the browser stay with the broker.
       await live.stopExposure?.().catch(() => undefined);
@@ -492,6 +528,7 @@ export async function pollInstallStatus(
   if (!res.ok) throw new Error(`install status poll failed (HTTP ${res.status})`);
   const body = (await res.json()) as Record<string, unknown>;
   const finished = body.finished === true;
+  const handoffUrl = typeof body.handoff_url === "string" ? body.handoff_url : undefined;
   if (body.status === "claimed" && typeof body.agent_session_token === "string") {
     const preferences = body.install_preferences;
     return {
@@ -502,9 +539,16 @@ export async function pollInstallStatus(
         ? { install_preferences: preferences as InstallClaim["preferences"] }
         : {}),
       finished,
+      ...(handoffUrl !== undefined ? { handoff_url: handoffUrl } : {}),
     };
   }
-  if (body.status === "delivered") return { status: "delivered", finished };
+  if (body.status === "delivered") {
+    return {
+      status: "delivered",
+      finished,
+      ...(handoffUrl !== undefined ? { handoff_url: handoffUrl } : {}),
+    };
+  }
   if (body.status === "expired") return { status: "expired" };
   return { status: "pending" };
 }

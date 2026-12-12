@@ -24,6 +24,9 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
         registry_enabled: record.registry_enabled,
         consent_operator_inbox_otp: record.consent_operator_inbox_otp,
         finished_at: record.finished_at,
+        handoff_token: record.handoff_token ?? null,
+        handoff_expires_at: record.handoff_expires_at ?? null,
+        handoff_consumed_at: record.handoff_consumed_at ?? null,
       },
     });
   }
@@ -94,6 +97,52 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     return row !== null && row.finished_at !== null;
   }
 
+  async issueHandoffToken(
+    token: string,
+    handoffToken: string,
+    expiresAt: Date,
+  ): Promise<string | null> {
+    await this.prisma.pairingToken.updateMany({
+      where: {
+        token,
+        status: { in: ["claimed", "delivered"] },
+        handoff_token: null,
+      } as Record<string, unknown>,
+      data: {
+        handoff_token: handoffToken,
+        handoff_expires_at: expiresAt,
+      },
+    });
+    const row = await this.prisma.pairingToken.findUnique({ where: { token } });
+    return row?.handoff_token ?? null;
+  }
+
+  async consumeHandoffToken(
+    handoffToken: string,
+    now: Date,
+  ): Promise<{ account_id: string } | null> {
+    if (this.prisma.pairingToken.findFirst === undefined) return null;
+    const row = await this.prisma.pairingToken.findFirst({
+      where: {
+        handoff_token: handoffToken,
+        handoff_consumed_at: null,
+        handoff_expires_at: { gt: now },
+      },
+    });
+    if (row === null || row.account_id === null) return null;
+    const updated = await this.prisma.pairingToken.updateMany({
+      where: {
+        token: row.token,
+        handoff_token: handoffToken,
+        handoff_consumed_at: null,
+        handoff_expires_at: { gt: now },
+      } as Record<string, unknown>,
+      data: { handoff_consumed_at: now },
+    });
+    if (updated.count === 0) return null;
+    return { account_id: row.account_id };
+  }
+
   // Background cleanup. Run from the retention cron; deletes rows
   // older than 1h regardless of status. (Delivered + expired records
   // have no further use; pending past expiry is already dead.)
@@ -117,6 +166,9 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     registry_enabled?: boolean | null;
     consent_operator_inbox_otp?: boolean | null;
     finished_at?: Date | null;
+    handoff_token?: string | null;
+    handoff_expires_at?: Date | null;
+    handoff_consumed_at?: Date | null;
   }): PairingTokenRecord {
     return {
       token: row.token,
@@ -130,6 +182,9 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
       registry_enabled: row.registry_enabled ?? null,
       consent_operator_inbox_otp: row.consent_operator_inbox_otp ?? null,
       finished_at: row.finished_at ?? null,
+      handoff_token: row.handoff_token ?? null,
+      handoff_expires_at: row.handoff_expires_at ?? null,
+      handoff_consumed_at: row.handoff_consumed_at ?? null,
     };
   }
 }

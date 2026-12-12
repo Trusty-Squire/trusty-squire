@@ -28,9 +28,11 @@ import type {
 } from "@trusty-squire/vault";
 import { VAULT_AUDIT_TYPES } from "@trusty-squire/vault";
 import type { AccountStore } from "./in-memory-account-store.js";
+import type { EmailForwarder } from "./email-forwarder.js";
 import { cardName, credentialName } from "./approval-display.js";
 import { approvalAmountLabel } from "./money.js";
 import { sendTelegramMessage } from "./telegram.js";
+import { notifyAccountUser } from "./user-notify.js";
 
 const NOTIFY_TYPES: ReadonlySet<VaultAuditType> = new Set([
   VAULT_AUDIT_TYPES.stored,
@@ -131,6 +133,7 @@ export class NotifyingVaultAuditStore implements VaultAuditStore {
     private readonly inner: VaultAuditStore,
     private readonly accounts: AccountStore,
     private readonly send: TelegramSend = sendTelegramMessage,
+    private readonly emailForwarder?: EmailForwarder,
   ) {}
 
   async record(event: VaultAuditEventInput): Promise<void> {
@@ -145,8 +148,20 @@ export class NotifyingVaultAuditStore implements VaultAuditStore {
 
   private async notify(event: VaultAuditEventInput): Promise<void> {
     const account = await this.accounts.findAccountById(event.account_id);
-    if (account?.telegram_chat_id == null) return;
-    await this.send(account.telegram_chat_id, formatVaultEventMessage(event));
+    if (account === null) return;
+    const message = formatVaultEventMessage(event);
+    await notifyAccountUser(
+      {
+        account,
+        telegramText: message,
+        emailSubject: `Trusty Squire: ${message.replace(/^[^\p{L}\p{N}]+/u, "")}`,
+        emailText: `${message}\n\nManage notifications or pair an approval device in your Trusty Squire Vault settings.\n\n— Trusty Squire`,
+      },
+      {
+        telegramSender: this.send,
+        ...(this.emailForwarder !== undefined ? { emailForwarder: this.emailForwarder } : {}),
+      },
+    );
   }
 
   amend(id: string, patch: Partial<VaultAuditPayload>): Promise<void> {

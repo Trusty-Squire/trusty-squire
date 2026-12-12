@@ -43,7 +43,7 @@ export function readInstallCompletionProviders(token: string): InstallCompletion
 
 export async function finishInstallCeremony(
   token: string,
-  navigateDone: () => void,
+  navigateDone: (handoffUrl?: string) => void,
   post: (path: string, body?: unknown, signal?: AbortSignal) => Promise<unknown>,
   sleep: (ms: number) => Promise<void> = (ms) => new Promise((r) => setTimeout(r, ms)),
 ): Promise<boolean> {
@@ -51,15 +51,23 @@ export async function finishInstallCeremony(
   for (let attempt = 1; attempt <= FINISH_ATTEMPTS; attempt += 1) {
     const controller = new AbortController();
     const timeout = setTimeout(() => controller.abort(), 5_000);
+    let response: unknown;
     try {
-      await post(path, undefined, controller.signal);
+      response = await post(path, undefined, controller.signal);
     } catch {
       if (attempt < FINISH_ATTEMPTS) await sleep(FINISH_RETRY_MS);
       continue;
     } finally {
       clearTimeout(timeout);
     }
-    navigateDone();
+    const handoffUrl =
+      response !== null &&
+      typeof response === "object" &&
+      "handoff_url" in response &&
+      typeof (response as { handoff_url?: unknown }).handoff_url === "string"
+        ? (response as { handoff_url: string }).handoff_url
+        : undefined;
+    navigateDone(handoffUrl);
     return true;
   }
   return false;

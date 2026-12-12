@@ -16,7 +16,7 @@ export default function TermsPage() {
 
       <section className="wrap legal">
         <h1>Terms of Service</h1>
-        <p className="legal-meta">Last updated 29 June 2026 · Beta</p>
+        <p className="legal-meta">Last updated December 2026 · v2026-12</p>
 
         <p>
           These terms govern your use of Trusty Squire (the &ldquo;Service&rdquo;).
@@ -42,6 +42,21 @@ export default function TermsPage() {
           automated sign-ups or account creation. Some services restrict
           automation; deciding to provision them is your call and your
           responsibility.
+        </p>
+
+        <h2>Scoped verification email reading</h2>
+        <p>
+          When enabled during setup, Trusty Squire reads only one-time passcodes (OTPs) and signup
+          verification emails matching third-party services you explicitly ask your agent to create
+          or sign into. We do not scan, index, or retain unrelated personal email.
+        </p>
+
+        <h2>Captcha &amp; human-solver handling</h2>
+        <p>
+          Automated signups may encounter anti-bot challenges or captchas. When enabled, Trusty
+          Squire may attempt automated resolution, hand off interactive challenges to you (such as
+          Google number-tap prompts or live browser takeover), or route supported challenges through
+          a human-solving flow. You authorize only the challenge context needed to clear the gate.
         </p>
 
         <h2>Your responsibilities</h2>

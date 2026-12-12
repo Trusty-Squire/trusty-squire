@@ -29,6 +29,8 @@ import { PrismaAccountStore } from "./prisma-account-store.js";
 import { PrismaCredentialStore } from "./prisma-credential-store.js";
 import { PrismaVaultAuditStore } from "./prisma-vault-audit-store.js";
 import { NotifyingVaultAuditStore } from "./vault-notify.js";
+import type { EmailForwarder } from "./email-forwarder.js";
+import { buildEmailForwarder } from "./webhook-forwarder.js";
 import { PrismaEgressGrantStore } from "./prisma-egress-grant-store.js";
 import { InMemoryEgressGrantStore, type EgressGrantStore } from "./egress-grant.js";
 import {
@@ -175,6 +177,8 @@ export interface ApiDeps {
 
   // Test injection
   now?: () => Date;
+  // Shared email forwarder for Telegram → Email notification fallback.
+  emailForwarder?: EmailForwarder;
 }
 
 export type DbProbeFailureClass = "timeout" | "database_error" | "unknown_error";
@@ -198,6 +202,7 @@ export type DbProbeObserver = (result: DbProbeAttempt) => void | Promise<void>;
 export interface BuildInMemoryDepsOpts {
   sessionSecret: string;
   now?: () => Date;
+  emailForwarder?: EmailForwarder;
   // Inbox poll cadence in ms. Tests run with 1ms to keep wait loops fast;
   // omit in prod to use the default 2000ms.
   pollIntervalMs?: number;
@@ -319,14 +324,17 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
 
   const credentialStore: CredentialStore =
     authPrisma !== null ? new PrismaCredentialStore(authPrisma) : new InMemoryCredentialStore();
-  // Telegram lifecycle notifications ride the audit write (vault-notify.ts):
-  // wrapping here means every audit producer — the vault package AND the
-  // card/payment/grant routes — shares one notification choke point.
+  const emailForwarder = buildEmailForwarder(opts.emailForwarder);
+  // Lifecycle notifications ride the audit write (vault-notify.ts) via
+  // Telegram primary → Email fallback: wrapping here means every audit producer
+  // shares one notification choke point.
   const persistedVaultAuditStore: VaultAuditStore =
     authPrisma !== null ? new PrismaVaultAuditStore(authPrisma) : new InMemoryVaultAuditStore();
   const vaultAuditStore: VaultAuditStore = new NotifyingVaultAuditStore(
     persistedVaultAuditStore,
     accountStore,
+    undefined,
+    emailForwarder,
   );
   let e2eCredentialStore: E2ECredentialStore;
   let pendingPaymentApprovalStore: PendingPaymentApprovalStore;
@@ -522,6 +530,7 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     decisionEventStore,
     retentionCron,
     sessionSecret: opts.sessionSecret,
+    emailForwarder,
     pingDb,
     ...(collectMetricsFn !== undefined ? { collectMetrics: collectMetricsFn } : {}),
     ...(opts.now !== undefined ? { now: opts.now } : {}),

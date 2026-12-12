@@ -15,7 +15,8 @@ import {
 } from "../services/approval-card.js";
 import { approvalPageUrl } from "../services/approval-ceremony.js";
 import { cardName, requesterName } from "../services/approval-display.js";
-import { sendTelegramMessage, telegramApprovalPrompt } from "../services/telegram.js";
+import { telegramApprovalPrompt } from "../services/telegram.js";
+import { notifyAccountUser } from "../services/user-notify.js";
 import {
   PAYMENT_VOUCH_CONTEXT,
   VouchMandateVerificationError,
@@ -393,7 +394,7 @@ export const registerPayApprovalsRoute: FastifyPluginAsync<{
     });
 
     const account = await opts.deps.accountStore.findAccountById(auth.account_id);
-    if (account?.telegram_chat_id != null) {
+    if (account !== null) {
       const amount = approvalAmountLabel(
         parsed.data.amount_cents,
         parsed.data.currency,
@@ -415,8 +416,16 @@ export const registerPayApprovalsRoute: FastifyPluginAsync<{
         approvalPageUrl("pay", id),
         { context: cardSummary },
       );
-      const sent = await sendTelegramMessage(account.telegram_chat_id, text);
-      if (!sent) {
+      const delivery = await notifyAccountUser(
+        {
+          account,
+          telegramText: text,
+          emailSubject: `Trusty Squire: Approve payment (${amount} to ${parsed.data.merchant})`,
+          emailText: `${text}\n\n— Trusty Squire`,
+        },
+        { ...(opts.deps.emailForwarder !== undefined ? { emailForwarder: opts.deps.emailForwarder } : {}) },
+      );
+      if (account.telegram_chat_id != null && !delivery.sent) {
         await opts.deps.vaultAuditStore.record({
           account_id: auth.account_id,
           type: VAULT_AUDIT_TYPES.paymentApprovalDeliveryFailed,
@@ -480,13 +489,22 @@ export const registerPayApprovalsRoute: FastifyPluginAsync<{
       }
       const account = await opts.deps.accountStore.findAccountById(auth.account_id);
       let sent = false;
-      if (account?.telegram_chat_id != null) {
+      if (account !== null) {
         const amount = approvalAmountLabel(record.amountCents, record.currency, record.item);
         const text =
           parsed.data.mode === "detected_challenge"
             ? `3-D Secure required — approve the ${amount} payment to ${record.merchant} in your bank app to finish checkout.`
             : `Authentication may be happening out of band for the ${amount} payment to ${record.merchant}. Check your bank app for an approval request to finish checkout.`;
-        sent = await sendTelegramMessage(account.telegram_chat_id, text);
+        const delivery = await notifyAccountUser(
+          {
+            account,
+            telegramText: text,
+            emailSubject: `Trusty Squire: 3-D Secure check (${amount} to ${record.merchant})`,
+            emailText: `${text}\n\n— Trusty Squire`,
+          },
+          { ...(opts.deps.emailForwarder !== undefined ? { emailForwarder: opts.deps.emailForwarder } : {}) },
+        );
+        sent = delivery.sent;
       }
       return reply.code(200).send({ sent });
     },

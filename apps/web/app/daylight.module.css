@@ -1130,8 +1130,223 @@
   border-color: #fca5a5;
 }
 
+/* ── Minimized onboarding & /install/channels ──────────────────────── */
+.installCardWide {
+  max-width: 720px;
+}
+
+.progressBar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  margin-bottom: 16px;
+  font-size: 12px;
+  font-weight: 600;
+}
+
+.progressStep {
+  padding: 3px 10px;
+  border-radius: 999px;
+  border: 1px solid var(--c-border);
+  background: var(--c-bg);
+  color: var(--c-ink-secondary);
+}
+
+.progressStepActive {
+  background: var(--c-ink);
+  color: #ffffff;
+  border-color: var(--c-ink);
+}
+
+.progressStepDone {
+  background: var(--c-pay-bg);
+  color: var(--c-pay-ink);
+  border-color: var(--c-pay-border);
+}
+
+.progressSep {
+  color: var(--c-border-strong);
+}
+
+.consentBox {
+  margin-top: 18px;
+  background: var(--c-bg);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  padding: 12px 14px;
+  text-align: left;
+}
+
+.consentHeading {
+  font-size: 11.5px;
+  font-weight: 700;
+  text-transform: uppercase;
+  letter-spacing: 0.03em;
+  color: var(--c-ink-secondary);
+  margin-bottom: 6px;
+}
+
+.consentLegal {
+  margin-top: 6px;
+  padding-top: 8px;
+  border-top: 1px solid var(--c-border-subtle);
+  font-size: 12px;
+  color: var(--c-ink-secondary);
+  line-height: 1.45;
+}
+
+.consentLegal a {
+  color: var(--c-ink);
+  font-weight: 600;
+  text-decoration: underline;
+  text-underline-offset: 2px;
+}
+
+.channelsGrid {
+  margin-top: 20px;
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+}
+
+.channelCard {
+  background: var(--c-bg);
+  border: 1px solid var(--c-border);
+  border-radius: 10px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  justify-content: space-between;
+  gap: 12px;
+  text-align: left;
+}
+
+.channelCardHead {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+}
+
+.channelCardTitle {
+  font-size: 15px;
+  font-weight: 700;
+  color: var(--c-ink);
+}
+
+.channelCardSub {
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--c-ink-secondary);
+  line-height: 1.45;
+}
+
+.qrPanel {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 10px;
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+}
+
+.qrWrap {
+  flex: 0 0 auto;
+  padding: 4px;
+  background: #ffffff;
+  border: 1px solid var(--c-border);
+  border-radius: 6px;
+  line-height: 0;
+}
+
+.qrText {
+  font-size: 12px;
+  color: var(--c-ink-secondary);
+  line-height: 1.4;
+  min-width: 0;
+}
+
+.qrText b {
+  display: block;
+  color: var(--c-ink);
+  font-size: 12.5px;
+  margin-bottom: 2px;
+}
+
+.callout {
+  border-radius: 8px;
+  padding: 9px 11px;
+  font-size: 12.5px;
+  line-height: 1.45;
+  border: 1px solid transparent;
+}
+
+.calloutWarn {
+  background: var(--c-warn-bg);
+  color: var(--c-warn-ink);
+  border-color: var(--c-warn-border);
+}
+
+.calloutPay {
+  background: var(--c-pay-bg);
+  color: var(--c-pay-ink);
+  border-color: var(--c-pay-border);
+}
+
+.calloutAuth {
+  background: var(--c-auth-bg);
+  color: var(--c-auth-ink);
+  border-color: var(--c-auth-border);
+}
+
+.channelsFooter {
+  margin-top: 20px;
+  padding-top: 16px;
+  border-top: 1px solid var(--c-border-subtle);
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.channelsFooterNote {
+  font-size: 12.5px;
+  color: var(--c-ink-secondary);
+}
+
+.channelsFooterActions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
+
+.channelsFooterActions > a,
+.channelsFooterActions > button {
+  width: auto;
+  flex: 0 0 auto;
+}
+
 /* ── Responsive ────────────────────────────────────────────────────── */
 @media (max-width: 820px) {
+  .channelsGrid {
+    grid-template-columns: 1fr;
+  }
+  .channelsFooter {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .channelsFooterActions {
+    flex-direction: column;
+  }
+  .channelsFooterActions > * {
+    width: 100%;
+    text-align: center;
+  }
   .login {
     flex-direction: column;
   }

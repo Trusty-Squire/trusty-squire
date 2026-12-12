@@ -170,13 +170,16 @@ describe("single-tier install handshake", () => {
       url: `/v1/mcp/install/${setup_code}/finish`,
     });
     expect(finish.statusCode).toBe(200);
-    expect(finish.json()).toEqual({ ok: true });
-    // A second press is harmless.
+    const finishBody = finish.json() as { ok: boolean; handoff_url?: string };
+    expect(finishBody.ok).toBe(true);
+    expect(finishBody.handoff_url).toMatch(/\/install\/channels\?handoff=/);
+    // A second press is harmless and returns the same handoff_url.
     const again = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/finish`,
     });
     expect(again.statusCode).toBe(200);
+    expect(again.json()).toEqual(finishBody);
 
     const finished = await app.inject({
       method: "GET",
@@ -186,6 +189,7 @@ describe("single-tier install handshake", () => {
       status: "delivered",
       account_id: "acct-finish",
       finished: true,
+      handoff_url: finishBody.handoff_url,
     });
     expect(finished.json()).not.toHaveProperty("agent_session_token");
   });

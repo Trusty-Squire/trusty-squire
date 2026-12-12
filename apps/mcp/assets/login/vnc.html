@@ -76,6 +76,74 @@
         pointer-events: none;
         z-index: 9;
       }
+      #handoff {
+        position: fixed;
+        inset: 0;
+        display: none;
+        align-items: center;
+        justify-content: center;
+        padding: 20px;
+        background: rgba(15, 17, 21, 0.84);
+        backdrop-filter: blur(4px);
+        z-index: 30;
+      }
+      #handoff.show {
+        display: flex;
+      }
+      .handoff-card {
+        width: 100%;
+        max-width: 400px;
+        background: #ffffff;
+        color: #141518;
+        border: 1px solid #e4e4de;
+        border-radius: 12px;
+        padding: 24px 22px;
+        box-shadow: 0 20px 44px rgba(0, 0, 0, 0.45);
+      }
+      .handoff-badge {
+        display: inline-block;
+        font-size: 12px;
+        font-weight: 600;
+        color: #15803d;
+        background: #ecfdf5;
+        border: 1px solid #bbf7d0;
+        border-radius: 999px;
+        padding: 3px 10px;
+        margin-bottom: 10px;
+      }
+      .handoff-card h2 {
+        margin: 0 0 6px;
+        font-size: 19px;
+        letter-spacing: -0.02em;
+      }
+      .handoff-card p {
+        margin: 0 0 16px;
+        font-size: 14px;
+        color: #4b5260;
+        line-height: 1.5;
+      }
+      .handoff-cta {
+        display: block;
+        width: 100%;
+        box-sizing: border-box;
+        text-align: center;
+        text-decoration: none;
+        background: #141518;
+        color: #ffffff;
+        border-radius: 9px;
+        padding: 12px 16px;
+        font-size: 14px;
+        font-weight: 600;
+      }
+      .handoff-cta:hover {
+        background: #26282e;
+      }
+      .handoff-sub {
+        margin-top: 10px;
+        text-align: center;
+        font-size: 12px;
+        color: #6b7280;
+      }
       #kb {
         position: fixed;
         right: 16px;
@@ -125,10 +193,22 @@
     <div id="bar">
       <span id="dot"></span>
       <b>Trusty Squire</b>
-      <span class="sub">— sign in to your account, then return to your terminal.</span>
+      <span id="barSub" class="sub">— sign in with Google, then continue to approvals &amp; alerts.</span>
     </div>
     <div id="screen"></div>
     <div id="msg">Connecting to the secure login window&hellip;</div>
+    <div id="handoff" role="dialog" aria-modal="true" aria-labelledby="handoffTitle">
+      <div class="handoff-card">
+        <span class="handoff-badge">&#10003; Accounts connected</span>
+        <h2 id="handoffTitle">One last step in your browser</h2>
+        <p>
+          Your coding agents are connected. Continue here to optionally pair a biometric approval
+          device or Telegram alerts.
+        </p>
+        <a id="handoffBtn" class="handoff-cta" href="#">Continue to Approvals &amp; Alerts &rarr;</a>
+        <div id="handoffCountdown" class="handoff-sub">Redirecting automatically in 3 seconds&hellip;</div>
+      </div>
+    </div>
     <input
       id="kbInput"
       type="text"
@@ -153,8 +233,81 @@
       const screen = document.getElementById("screen");
       const kbBtn = document.getElementById("kb");
       const kbInput = document.getElementById("kbInput");
+      const handoffEl = document.getElementById("handoff");
+      const handoffBtn = document.getElementById("handoffBtn");
+      const handoffCountdown = document.getElementById("handoffCountdown");
+      const barSub = document.getElementById("barSub");
       const wsUrl =
         (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/websockify";
+
+      let handoffTriggered = false;
+      let handoffPollTimer = null;
+
+      function isSafeHandoffUrl(raw) {
+        if (typeof raw !== "string") return false;
+        try {
+          const parsed = new URL(raw);
+          if (parsed.protocol === "https:") return true;
+          if (
+            parsed.protocol === "http:" &&
+            (parsed.hostname === "localhost" || parsed.hostname === "127.0.0.1")
+          ) {
+            return true;
+          }
+          return false;
+        } catch {
+          return false;
+        }
+      }
+
+      function showHandoff(url) {
+        if (handoffTriggered || !isSafeHandoffUrl(url)) return;
+        handoffTriggered = true;
+        if (handoffPollTimer !== null) clearInterval(handoffPollTimer);
+        dot.className = "ok";
+        barSub.textContent = "— accounts connected. Continuing to approvals & alerts.";
+        msg.style.display = "none";
+        kbBtn.style.display = "none";
+        handoffBtn.href = url;
+        handoffEl.classList.add("show");
+        let remaining = 3;
+        const tick = setInterval(() => {
+          remaining -= 1;
+          if (remaining <= 0) {
+            clearInterval(tick);
+            window.location.href = url;
+          } else {
+            handoffCountdown.textContent =
+              "Redirecting automatically in " +
+              remaining +
+              " second" +
+              (remaining === 1 ? "" : "s") +
+              "…";
+          }
+        }, 1000);
+      }
+
+      async function checkHandoff() {
+        if (handoffTriggered) return false;
+        try {
+          const res = await fetch("./ceremony-handoff.json?t=" + Date.now(), {
+            cache: "no-store",
+          });
+          if (!res.ok) return false;
+          const data = await res.json();
+          if (data && data.finished === true && isSafeHandoffUrl(data.handoff_url)) {
+            showHandoff(data.handoff_url);
+            return true;
+          }
+        } catch {
+          // Not written yet or websockify already shut down.
+        }
+        return false;
+      }
+
+      handoffPollTimer = setInterval(() => {
+        void checkHandoff();
+      }, 1500);
 
       let rfb;
       try {
@@ -171,7 +324,9 @@
           dot.className = "ok";
           msg.style.display = "none";
         });
-        rfb.addEventListener("disconnect", () => {
+        rfb.addEventListener("disconnect", async () => {
+          const handedOff = await checkHandoff();
+          if (handedOff || handoffTriggered) return;
           dot.className = "err";
           msg.style.display = "";
           msg.textContent =

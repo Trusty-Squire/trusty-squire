@@ -502,6 +502,52 @@ describe("broker-owned connect ceremony", () => {
     expect(h.tabs[0]!.close).toHaveBeenCalled();
   });
 
+  it("publishes handoff_url to the outer noVNC wrapper before closing a virtual ceremony", async () => {
+    const publishHandoff = vi.fn();
+    const stop = vi.fn(async () => undefined);
+    const h = harness({
+      handoffGraceMs: 0,
+      expose: async () => ({
+        kind: "exposed",
+        url: VNC_URL,
+        publishHandoff,
+        stop,
+      }),
+    });
+    await h.host.call(startRequest());
+    h.setStatus({
+      ...CLAIMED,
+      finished: true,
+      handoff_url: "https://trustysquire.ai/install/channels?handoff=hf_novnc_1",
+    });
+    await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalled());
+    expect(publishHandoff).toHaveBeenCalledWith(
+      "https://trustysquire.ai/install/channels?handoff=hf_novnc_1",
+    );
+    expect(publishHandoff.mock.invocationCallOrder[0]!).toBeLessThan(
+      stop.mock.invocationCallOrder[0]!,
+    );
+  });
+
+  it("opens handoff_url in the OS default browser after a local host_screen ceremony finishes", async () => {
+    const openExternalUrl = vi.fn(async () => undefined);
+    const h = harness({
+      handoffGraceMs: 0,
+      openExternalUrl,
+      expose: async () => ({ kind: "already_visible", reason: "own screen" }),
+    });
+    await h.host.call(startRequest({ callerHasDisplay: true }));
+    h.setStatus({
+      ...CLAIMED,
+      finished: true,
+      handoff_url: "https://trustysquire.ai/install/channels?handoff=hf_local_1",
+    });
+    await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalled());
+    expect(openExternalUrl).toHaveBeenCalledWith(
+      "https://trustysquire.ai/install/channels?handoff=hf_local_1",
+    );
+  });
+
   it("rejects a malformed request before opening anything", async () => {
     const h = harness();
     await expect(h.host.call({ action: "start", confirmUrl: "not a url" })).rejects.toThrow();

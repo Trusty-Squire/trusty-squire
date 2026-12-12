@@ -10,6 +10,7 @@ import type { ApiPrismaClient } from "./api-prisma-client.js";
 import type {
   AccountRecord,
   AccountStore,
+  OnboardingConsentPatch,
   SubscriptionPatch,
 } from "./in-memory-account-store.js";
 
@@ -81,6 +82,18 @@ export class PrismaAccountStore implements AccountStore {
     });
   }
 
+  async recordOnboardingConsent(accountId: string, patch: OnboardingConsentPatch): Promise<void> {
+    await this.prisma.account.update({
+      where: { id: accountId },
+      data: {
+        tos_accepted_at: patch.tos_accepted_at,
+        tos_version: patch.tos_version,
+        consent_inbox_otp: patch.consent_inbox_otp,
+        consent_captcha_solver: patch.consent_captcha_solver,
+      },
+    });
+  }
+
   async deleteAccount(accountId: string): Promise<void> {
     // The schema declares onDelete: Cascade from Account on OAuthIdentity,
     // WebSession, and AgentSession — deleting the row tears those down with
@@ -109,6 +122,10 @@ export class PrismaAccountStore implements AccountStore {
     current_period_end: Date | null;
     cancel_at: Date | null;
     telegram_chat_id: string | null;
+    tos_accepted_at?: Date | null;
+    tos_version?: string | null;
+    consent_inbox_otp?: boolean | null;
+    consent_captcha_solver?: boolean | null;
   }): AccountRecord {
     return {
       id: row.id,
@@ -122,6 +139,10 @@ export class PrismaAccountStore implements AccountStore {
       current_period_end: row.current_period_end,
       cancel_at: row.cancel_at,
       telegram_chat_id: row.telegram_chat_id,
+      tos_accepted_at: row.tos_accepted_at ?? null,
+      tos_version: row.tos_version ?? null,
+      consent_inbox_otp: row.consent_inbox_otp ?? null,
+      consent_captcha_solver: row.consent_captcha_solver ?? null,
     };
   }
 }

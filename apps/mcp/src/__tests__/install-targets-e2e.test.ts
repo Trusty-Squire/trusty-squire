@@ -437,10 +437,10 @@ describe("connect --target=<agent> writes a valid config", () => {
     expect(session?.agent_session_token).toBe("ts_agent_test_token");
   });
 
-  it("keeps inbox reading on when interactive connect accepts the defaults", async () => {
+  it("defers onboarding preferences to the web wizard without terminal prompts", async () => {
     const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
     Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-    vi.mocked(confirm).mockImplementation(async ({ initialValue }) => initialValue ?? false);
+    vi.mocked(confirm).mockClear();
     vi.mocked(installPoll).mockResolvedValueOnce({
       status: "claimed",
       agent_session_token: "ts_agent_test_token",
@@ -458,12 +458,59 @@ describe("connect --target=<agent> writes a valid config", () => {
         noRegistry: false,
         noInteractive: false,
       });
-      expect(lastCeremonyStart().finalize.applyServerPrefs).toBe(false);
-      expect((await (await openSessionStorage()).read())?.consent_operator_inbox_otp).toBe(true);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(lastCeremonyStart().finalize.applyServerPrefs).toBe(true);
+      expect((await (await openSessionStorage()).read())?.consent_operator_inbox_otp).toBe(false);
     } finally {
-      vi.mocked(confirm).mockRestore();
       if (tty === undefined) Reflect.deleteProperty(process.stdin, "isTTY");
       else Object.defineProperty(process.stdin, "isTTY", tty);
+    }
+  });
+
+  it("auto-configures all detected harnesses when --target is omitted", async () => {
+    const spies = Object.values(AGENTS).map((agent) =>
+      vi
+        .spyOn(agent, "detect")
+        .mockResolvedValue(agent.target === "claude-code" || agent.target === "cursor"),
+    );
+    try {
+      await connect({
+        command: "connect",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+
+      const configuredTargets = lastCeremonyStart().finalize.agentConfigs.map((c) => c.target).sort();
+      expect(configuredTargets).toEqual(["claude-code", "cursor"]);
+      expectSquireConfig(await readSquireConfig("claude-code"), "claude-code", true);
+      expectSquireConfig(await readSquireConfig("cursor"), "cursor", true);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
+  it("succeeds with zero detected harnesses for autonomous agent installs", async () => {
+    const spies = Object.values(AGENTS).map((agent) =>
+      vi.spyOn(agent, "detect").mockResolvedValue(false),
+    );
+    try {
+      await connect({
+        command: "connect",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+
+      expect(lastCeremonyStart().finalize.agentConfigs).toEqual([]);
+      const session = await (await openSessionStorage()).read();
+      expect(session?.account_id).toBe("acct_test");
+    } finally {
+      for (const spy of spies) spy.mockRestore();
     }
   });
 
@@ -715,35 +762,19 @@ describe("connect --target=<agent> writes a valid config", () => {
       });
       return ["google"];
     });
-    const vaultFetch = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(new Response(null, { status: 201 }));
 
-    try {
-      await connect({
-        command: "connect",
-        target: "claude-code",
-        apiBase: "https://test.invalid",
-        skipBrowser: true,
-        forceRelogin: false,
-        noRegistry: false,
-        noInteractive: false,
-        twoCaptchaKey: "captcha-key",
-      });
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: true,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: false,
+    });
 
-      expectSquireConfig(await readSquireConfig("claude-code"), "claude-code", true);
-      const vaultCall = vaultFetch.mock.calls.find(([url]) =>
-        String(url).endsWith("/v1/vault/credentials"),
-      );
-      expect(vaultCall).toBeDefined();
-      expect(vaultCall![0]).toBe("https://test.invalid/v1/vault/credentials");
-      expect(vaultCall![1]).toMatchObject({
-        headers: { authorization: "Bearer ts_agent_test_token" },
-      });
-      expect((await (await openSessionStorage()).read())?.account_id).toBe("acct_other");
-    } finally {
-      vaultFetch.mockRestore();
-    }
+    expectSquireConfig(await readSquireConfig("claude-code"), "claude-code", true);
+    expect((await (await openSessionStorage()).read())?.account_id).toBe("acct_other");
   });
 
   it("reconnects Hermes in its recorded profile from lock through browser", async () => {

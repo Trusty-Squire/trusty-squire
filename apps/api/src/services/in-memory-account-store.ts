@@ -24,6 +24,17 @@ export interface AccountRecord {
   // Telegram chat linked via /v1/telegram/link + the bot's /start deep
   // link. null = not linked.
   telegram_chat_id: string | null;
+  tos_accepted_at?: Date | null;
+  tos_version?: string | null;
+  consent_inbox_otp?: boolean | null;
+  consent_captcha_solver?: boolean | null;
+}
+
+export interface OnboardingConsentPatch {
+  tos_accepted_at: Date;
+  tos_version: string;
+  consent_inbox_otp: boolean;
+  consent_captcha_solver: boolean;
 }
 
 // The subset of billing fields the Stripe webhook updates. `subscription_status`
@@ -51,6 +62,8 @@ export interface AccountStore {
   // is consumed; DELETE /v1/telegram/link clears it back to null.
   // Idempotent: setting the same value (including null) is a no-op re-set.
   setTelegramChatId(accountId: string, chatId: string | null): Promise<void>;
+  // Record explicit onboarding Terms & permissions acceptance.
+  recordOnboardingConsent?(accountId: string, patch: OnboardingConsentPatch): Promise<void>;
   // Irreversibly delete the account identity. In Postgres this cascades to
   // OAuth identities and web/agent sessions (FK onDelete: Cascade).
   // Idempotent — deleting a missing account is a no-op.
@@ -79,6 +92,10 @@ export class InMemoryAccountStore implements AccountStore {
       current_period_end: null,
       cancel_at: null,
       telegram_chat_id: null,
+      tos_accepted_at: null,
+      tos_version: null,
+      consent_inbox_otp: null,
+      consent_captcha_solver: null,
     };
     this.accounts.set(acc.id, acc);
     this.accountsByEmail.set(email.toLowerCase(), acc.id);
@@ -118,6 +135,15 @@ export class InMemoryAccountStore implements AccountStore {
     const acc = this.accounts.get(accountId);
     if (acc === undefined) return;
     acc.telegram_chat_id = chatId;
+  }
+
+  async recordOnboardingConsent(accountId: string, patch: OnboardingConsentPatch): Promise<void> {
+    const acc = this.accounts.get(accountId);
+    if (acc === undefined) return;
+    acc.tos_accepted_at = patch.tos_accepted_at;
+    acc.tos_version = patch.tos_version;
+    acc.consent_inbox_otp = patch.consent_inbox_otp;
+    acc.consent_captcha_solver = patch.consent_captcha_solver;
   }
 
   async deleteAccount(accountId: string): Promise<void> {

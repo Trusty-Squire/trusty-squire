@@ -1,21 +1,16 @@
 "use client";
 
-// Install wizard — one browser session, three steps.
+// Screen 1 of web-first onboarding — runs inside the bot's Chrome so Google
+// (and optionally GitHub) sign-ins seed the bot profile.
 //
-//   1. Sign in with Google   (required — also binds the trustysquire
-//                             account so the install can be claimed)
-//   2. Connect GitHub        (recommended, skippable — most dev tools
-//                             accept GitHub OAuth; some only accept
-//                             GitHub)
-//   3. Add payment method    (future — slot wired but hidden)
-//
-// State is derived from /v1/auth/whoami + /v1/mcp/install/<token>/state,
-// polled every 3s after each redirect-return. The bot's Chrome stays
-// on this page until the user clicks Finish, which records Finish on the
-// server (the broker reads it from /status and closes the window) and
-// navigates to /install/done.
+// Every step after Google sign-in is strictly optional: /claim runs as soon as
+// Google returns so the CLI/agent is immediately connected and usable even if
+// the user closes the tab. Clicking Skip/Continue records Finish so the broker
+// closes the bot window and hands off to Screen 2 (/install/channels) in the
+// user's real browser or phone.
 
 import { useCallback, useEffect, useState } from "react";
+import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { ApiError, apiGet, apiPost } from "../lib/api";
 import { useQueryParam } from "../lib/use-query-param";
@@ -31,6 +26,8 @@ import {
 type Provider = "google" | "github";
 type InstallPairingStatus = "pending" | "claimed" | "delivered" | "expired";
 
+const TOS_VERSION = "2026-12";
+
 interface InstallStatus {
   status: InstallPairingStatus;
   agent_identity?: string | null;
@@ -39,18 +36,19 @@ interface InstallStatus {
 interface WhoamiResponse {
   signed_in: boolean;
   account_id?: string;
+  email?: string | null;
   identities: Provider[];
 }
 
-interface InstallPreferences {
-  registry_enabled: boolean;
+interface OnboardingConsents {
   consent_operator_inbox_otp: boolean;
+  consent_captcha_solver: boolean;
 }
 
-function readStoredInstallPreferences(): InstallPreferences {
-  const fallback: InstallPreferences = {
-    registry_enabled: false,
+function readStoredConsents(): OnboardingConsents {
+  const fallback: OnboardingConsents = {
     consent_operator_inbox_otp: true,
+    consent_captcha_solver: true,
   };
   if (typeof window === "undefined") return fallback;
   const token = new URLSearchParams(window.location.search).get("token");
@@ -58,20 +56,16 @@ function readStoredInstallPreferences(): InstallPreferences {
   try {
     const raw = window.localStorage.getItem(`ts-install-prefs:${token}`);
     if (raw === null) return fallback;
-    const parsed = JSON.parse(raw) as Partial<InstallPreferences>;
+    const parsed = JSON.parse(raw) as Partial<OnboardingConsents>;
     return {
-      registry_enabled: parsed.registry_enabled === true,
       consent_operator_inbox_otp: parsed.consent_operator_inbox_otp !== false,
+      consent_captcha_solver: parsed.consent_captcha_solver !== false,
     };
   } catch {
     return fallback;
   }
 }
 
-// Page-level state machine. Most renders are determined by `step` +
-// the wizard step states; the rarer ones (loading the page, expired
-// install, server error) get their own branches. The missing-token
-// case is derived from `token` at render, not tracked here.
 type PageState = "loading" | "wizard" | "expired" | "error";
 
 function isInstallConfirmed(status: InstallStatus["status"]): boolean {
@@ -83,37 +77,25 @@ export default function InstallPage() {
   const token = useQueryParam("token");
   const [page, setPage] = useState<PageState>("loading");
   const [agent, setAgent] = useState<string | null>(null);
+  const [email, setEmail] = useState<string | null>(null);
   const [identities, setIdentities] = useState<Provider[]>([]);
   const [installClaimed, setInstallClaimed] = useState(false);
-  const [skippedGithub, setSkippedGithub] = useState(false);
   const [errorText, setErrorText] = useState("");
   const [finishing, setFinishing] = useState(false);
   const [finishError, setFinishError] = useState("");
-  const [showAdvanced, setShowAdvanced] = useState(false);
-  const [preferences, setPreferences] = useState<InstallPreferences>(readStoredInstallPreferences);
-  const registryEnabled = preferences.registry_enabled;
-  const otpEnabled = preferences.consent_operator_inbox_otp;
+  const [consents, setConsents] = useState<OnboardingConsents>(readStoredConsents);
 
-  // Returning from the OAuth round-trip — fire the claim if we
-  // weren't already claimed. The wizard then continues to step 2.
   const returnedFromAuth = useQueryParam("claim") === "1";
-  // Returning specifically from a GitHub sign-in done in THIS browser
-  // (the bot's Chrome). Account-binding alone (whoami.identities) does NOT
-  // mean the bot has a live github.com session — that link persists across
-  // sessions while the bot's cookie expires. So GitHub step 2 only counts
-  // as done when the OAuth ran here this session, which is what actually
-  // (re)establishes the bot's github.com login.
   const returnedFromGithub = useQueryParam("gh") === "1";
   const [githubSessionFresh, setGithubSessionFresh] = useState(false);
 
   useEffect(() => {
     if (token === null) return;
-    if (readInstallCompletionProviders(token).includes("github"))
+    if (readInstallCompletionProviders(token).includes("github")) {
       void Promise.resolve().then(() => setGithubSessionFresh(true));
+    }
   }, [token]);
 
-  // Initial load: fetch state + whoami in parallel. A missing token is
-  // handled at render (see below), so just bail here without touching state.
   useEffect(() => {
     if (token === null) return;
     let cancelled = false;
@@ -129,6 +111,7 @@ export default function InstallPage() {
           return;
         }
         setAgent(state.agent_identity ?? null);
+        setEmail(whoami.email ?? null);
         setIdentities(whoami.identities);
         setInstallClaimed(isInstallConfirmed(state.status));
         setPage("wizard");
@@ -145,22 +128,13 @@ export default function InstallPage() {
 
   useEffect(() => {
     if (token === null) return;
-    const prefs: InstallPreferences = {
-      registry_enabled: registryEnabled,
-      consent_operator_inbox_otp: otpEnabled,
-    };
     try {
-      window.localStorage.setItem(`ts-install-prefs:${token}`, JSON.stringify(prefs));
+      window.localStorage.setItem(`ts-install-prefs:${token}`, JSON.stringify(consents));
     } catch {
-      /* storage is advisory; the live React state still drives claim */
+      /* advisory only */
     }
-  }, [token, registryEnabled, otpEnabled]);
+  }, [token, consents]);
 
-  // Auto-claim after the OAuth round-trip returns. The wizard's
-  // step 1 ✓ depends on BOTH whoami.identities ⊇ ["google"] AND the
-  // install being claimed. Once the CLI receives the agent token, the
-  // server state moves from `claimed` to `delivered`; both are confirmed
-  // from the browser's point of view.
   useEffect(() => {
     if (
       !returnedFromAuth ||
@@ -168,28 +142,24 @@ export default function InstallPage() {
       page !== "wizard" ||
       installClaimed ||
       !identities.includes("google")
-    )
+    ) {
       return;
+    }
     let cancelled = false;
     void (async () => {
       try {
         await apiPost(`/v1/mcp/install/${encodeURIComponent(token)}/claim`, {
           ...(agent !== null ? { agent_identity: agent } : {}),
-          registry_enabled: registryEnabled,
-          consent_operator_inbox_otp: otpEnabled,
+          tos_version: TOS_VERSION,
+          consent_operator_inbox_otp: consents.consent_operator_inbox_otp,
+          consent_captcha_solver: consents.consent_captcha_solver,
         });
         if (cancelled) return;
         setInstallClaimed(true);
-        // Strip the claim=1 marker so a page refresh doesn't try to
-        // claim again (the API would reject the duplicate cleanly,
-        // but the URL noise serves no purpose).
         router.replace(`/install?token=${encodeURIComponent(token)}`);
       } catch (err) {
         if (cancelled) return;
         if (err instanceof ApiError && err.status === 401) {
-          // Race: whoami said signed-in but the cookie wasn't accepted.
-          // Fall through to the wizard — step 1 will still surface
-          // Continue-with-Google.
           return;
         }
         if (err instanceof ApiError && err.status === 409) {
@@ -222,22 +192,20 @@ export default function InstallPage() {
     identities,
     agent,
     router,
-    registryEnabled,
-    otpEnabled,
+    consents,
   ]);
 
-  // Light polling on whoami — covers the case where the user does
-  // step 2 (GitHub) and the round-trip's redirect re-renders the
-  // page. Poll only while the wizard is active and step 2 hasn't
-  // landed yet, then stop.
   useEffect(() => {
     if (page !== "wizard") return;
-    if (identities.includes("github") || skippedGithub) return;
+    if (identities.includes("github")) return;
     let cancelled = false;
     const tick = async () => {
       try {
         const whoami = await apiGet<WhoamiResponse>(`/v1/auth/whoami`);
-        if (!cancelled) setIdentities(whoami.identities);
+        if (!cancelled) {
+          setIdentities(whoami.identities);
+          if (whoami.email !== undefined) setEmail(whoami.email);
+        }
       } catch {
         // Ignore transient poll errors.
       }
@@ -247,7 +215,7 @@ export default function InstallPage() {
       cancelled = true;
       window.clearInterval(id);
     };
-  }, [page, identities, skippedGithub]);
+  }, [page, identities]);
 
   const startGoogle = useCallback(() => {
     if (token === null) return;
@@ -260,8 +228,6 @@ export default function InstallPage() {
     if (token === null) return;
     window.location.href =
       `/v1/auth/oauth/github/start?next=` +
-      // `gh=1` marks the return so we know the bot's github.com session was
-      // just (re)established here, vs. a stale account-only link.
       encodeURIComponent(`/install?token=${encodeURIComponent(token)}&gh=1`);
   }, [token]);
 
@@ -271,10 +237,6 @@ export default function InstallPage() {
       void Promise.resolve().then(() => setGithubSessionFresh(true));
     }
   }, [token, returnedFromGithub, identities]);
-
-  const skipGithub = useCallback(() => {
-    setSkippedGithub(true);
-  }, []);
 
   const finish = useCallback(async () => {
     if (token === null || finishing) return;
@@ -291,14 +253,10 @@ export default function InstallPage() {
       },
       apiPost,
     );
-    if (!recorded) setFinishError("Couldn't finish setup. Please press Finish to retry.");
+    if (!recorded) setFinishError("Couldn't finish setup. Please try again.");
     setFinishing(false);
   }, [router, token, finishing]);
 
-  // ---- Render branches -----------------------------------------------
-
-  // Missing token — derived directly from the query param, so no effect
-  // has to set a "page" state to reach this branch.
   if (token === null) {
     return (
       <Shell>
@@ -316,7 +274,7 @@ export default function InstallPage() {
     return (
       <Shell>
         <p className={styles.installLoading}>
-          <span className={styles.spinner} aria-hidden="true" /> Loading install request…
+          <span className={styles.spinner} aria-hidden="true" /> Loading setup&hellip;
         </p>
       </Shell>
     );
@@ -344,129 +302,166 @@ export default function InstallPage() {
     );
   }
 
-  // page === "wizard"
   const step1Done = installClaimed && identities.includes("google");
-  // GitHub: linked = bound to the account (may be a stale link); done = the
-  // bot's github.com session was (re)established here this session.
   const githubLinked = identities.includes("github");
   const step2Done = githubSessionFresh;
-  const step2Skipped = skippedGithub && !step2Done;
-  const canFinish = step1Done; // step 2 is optional
 
   return (
     <Shell>
-      <h1 className={styles.installTitle}>Set up Trusty Squire</h1>
-      <p className={styles.installSub}>
-        {agent === null
-          ? "Connect your coding agent to your account."
-          : `Connect ${agent} to your account.`}
-      </p>
-
-      <div className={styles.providerState} aria-label="Provider connection status">
-        <StatusPill label="Google" connected={identities.includes("google")} />
-        <StatusPill
-          label="GitHub"
-          connected={step2Done}
-          offLabel={githubLinked ? "linked — sign in to enable" : "not connected"}
-        />
+      <div className={styles.progressBar} aria-label="Onboarding progress">
+        <span className={`${styles.progressStep} ${styles.progressStepActive}`}>
+          1. Accounts &amp; Terms
+        </span>
+        <span className={styles.progressSep} aria-hidden="true">
+          &rarr;
+        </span>
+        <span className={styles.progressStep}>2. Approvals &amp; Alerts</span>
       </div>
 
-      <AdvancedInstallSettings
-        open={showAdvanced}
-        disabled={installClaimed}
-        registryEnabled={registryEnabled}
-        otpEnabled={otpEnabled}
-        onToggle={() => setShowAdvanced((v) => !v)}
-        onRegistryChange={(value) =>
-          setPreferences((current) => ({ ...current, registry_enabled: value }))
-        }
-        onOtpChange={(value) =>
-          setPreferences((current) => ({
-            ...current,
-            consent_operator_inbox_otp: value,
-          }))
-        }
-      />
+      <h1 className={styles.installTitle}>Set up Trusty Squire</h1>
+      <p className={styles.installSub}>
+        Sign in once with Google so your agents can create accounts under your identity. Every step
+        after Google is optional.
+      </p>
 
-      <ol className={styles.wizard}>
-        <WizardStep
-          number={1}
-          title="Sign in with Google"
-          required
-          status={step1Done ? "done" : "pending"}
-        >
-          {!step1Done && (
-            <button
-              className={`${styles.btn} ${styles.btnInk}`}
-              type="button"
-              onClick={startGoogle}
+      {!step1Done ? (
+        <>
+          <section className={styles.consentBox} aria-label="Permissions and terms">
+            <div className={styles.consentHeading}>Permissions &amp; Terms</div>
+            <label className={styles.checkRow}>
+              <input
+                type="checkbox"
+                checked={consents.consent_operator_inbox_otp}
+                onChange={(event) =>
+                  setConsents((c) => ({
+                    ...c,
+                    consent_operator_inbox_otp: event.currentTarget.checked,
+                  }))
+                }
+              />
+              <span>
+                <b>Verification code reading</b>
+                Read only OTP and signup verification emails matching services you ask your agent to
+                handle.
+              </span>
+            </label>
+            <label className={styles.checkRow}>
+              <input
+                type="checkbox"
+                checked={consents.consent_captcha_solver}
+                onChange={(event) =>
+                  setConsents((c) => ({
+                    ...c,
+                    consent_captcha_solver: event.currentTarget.checked,
+                  }))
+                }
+              />
+              <span>
+                <b>Captcha &amp; human-solver handling</b>
+                Clear routine captchas and route hard challenges for resolution under our Terms and
+                Privacy Policy.
+              </span>
+            </label>
+            <p className={styles.consentLegal}>
+              By continuing, you agree to the{" "}
+              <Link href="/terms" target="_blank" rel="noreferrer">
+                Terms of Service
+              </Link>{" "}
+              and{" "}
+              <Link href="/privacy" target="_blank" rel="noreferrer">
+                Privacy Policy
+              </Link>{" "}
+              (v{TOS_VERSION}).
+            </p>
+          </section>
+
+          <button
+            className={`${styles.btn} ${styles.btnInk} ${styles.wizardFinish}`}
+            type="button"
+            onClick={startGoogle}
+          >
+            Agree &amp; Continue with Google
+          </button>
+        </>
+      ) : (
+        <>
+          <ol className={styles.wizard}>
+            <WizardStep
+              number={1}
+              title="Google & Terms"
+              hint={
+                email !== null
+                  ? `${email} · Terms v${TOS_VERSION} accepted`
+                  : `Connected · Terms v${TOS_VERSION} accepted`
+              }
+              required
+              status="done"
+            />
+
+            <WizardStep
+              number={2}
+              title="Add GitHub account"
+              hint="Optional — recommended so your agent can sign up for dev tools like Vercel, Railway, and Supabase."
+              status={step2Done ? "done" : "pending"}
             >
-              Continue with Google
-            </button>
-          )}
-        </WizardStep>
-
-        <WizardStep
-          number={2}
-          title="Connect GitHub"
-          hint="Highly recommended — some services (Railway, Vercel) only accept GitHub."
-          status={step2Done ? "done" : step2Skipped ? "skipped" : "pending"}
-          disabled={!step1Done}
-        >
-          {step1Done && !step2Done && !step2Skipped && (
-            <div className={styles.wizardActions}>
-              {/* Account-linked but no live bot session: the link persists
-                  across sessions while the bot's github.com cookie expires,
-                  so a re-sign-in here is what actually lets the bot act. */}
-              {githubLinked && (
-                <span className={styles.wizardStepHint}>
-                  GitHub is linked to your account, but the bot needs its own GitHub sign-in to act
-                  on it. Sign in here to establish (or refresh) that session.
-                </span>
+              {!step2Done ? (
+                <div className={styles.wizardActions}>
+                  {githubLinked && (
+                    <span className={styles.wizardStepHint}>
+                      GitHub is linked to your account. Sign in here to refresh the bot&apos;s
+                      GitHub session.
+                    </span>
+                  )}
+                  <button
+                    className={`${styles.btn} ${styles.btnInk}`}
+                    type="button"
+                    onClick={startGithub}
+                  >
+                    {githubLinked ? "Sign in to GitHub" : "Connect GitHub"}
+                  </button>
+                  <button
+                    className={styles.btn}
+                    type="button"
+                    onClick={finish}
+                    disabled={finishing}
+                  >
+                    Skip &amp; continue &rarr;
+                  </button>
+                </div>
+              ) : (
+                <div className={styles.wizardActions}>
+                  <span className={styles.wizardStepHint}>GitHub session ready.</span>
+                  <button className={styles.btn} type="button" onClick={startGithub}>
+                    Re-sign in to GitHub
+                  </button>
+                </div>
               )}
-              <button
-                className={`${styles.btn} ${styles.btnInk}`}
-                type="button"
-                onClick={startGithub}
-              >
-                {githubLinked ? "Sign in to GitHub" : "Connect GitHub"}
-              </button>
-              <button className={styles.btn} type="button" onClick={skipGithub}>
-                Skip for now
-              </button>
-            </div>
-          )}
-          {step1Done && step2Done && (
-            <div className={styles.wizardActions}>
-              <span className={styles.wizardStepHint}>The bot has a working GitHub session.</span>
-              <button className={styles.btn} type="button" onClick={startGithub}>
-                Re-sign in to GitHub
-              </button>
-            </div>
-          )}
-        </WizardStep>
-      </ol>
+            </WizardStep>
+          </ol>
 
-      {finishError && (
-        <p className={`${styles.banner} ${styles.bannerErr}`} role="alert">
-          {finishError}
-        </p>
-      )}
-      {canFinish && (
-        <button
-          className={`${styles.btn} ${styles.btnInk} ${styles.wizardFinish}`}
-          type="button"
-          onClick={finish}
-          disabled={finishing}
-        >
-          Finish
-        </button>
+          <p className={`${styles.callout} ${styles.calloutAuth}`} style={{ marginTop: 14 }}>
+            Next: this window closes and moves you to your own browser for optional biometric
+            approvals and Telegram alerts.
+          </p>
+
+          {finishError && (
+            <p className={`${styles.banner} ${styles.bannerErr}`} role="alert">
+              {finishError}
+            </p>
+          )}
+          <button
+            className={`${styles.btn} ${styles.btnInk} ${styles.wizardFinish}`}
+            type="button"
+            onClick={finish}
+            disabled={finishing}
+          >
+            {step2Done ? "Continue to Approvals & Alerts →" : "Finish without GitHub"}
+          </button>
+        </>
       )}
     </Shell>
   );
 }
-
-// ---- Sub-components --------------------------------------------------
 
 function Shell({ children }: { children: React.ReactNode }) {
   return (
@@ -485,87 +480,6 @@ function Shell({ children }: { children: React.ReactNode }) {
 }
 
 type StepStatus = "pending" | "done" | "skipped";
-
-function StatusPill({
-  label,
-  connected,
-  offLabel = "not connected",
-}: {
-  label: string;
-  connected: boolean;
-  offLabel?: string;
-}) {
-  return (
-    <span className={`${styles.statusPill}${connected ? ` ${styles.statusPillOn}` : ""}`}>
-      <span
-        className={`${styles.statusDot}${connected ? ` ${styles.statusDotOn}` : ""}`}
-        aria-hidden="true"
-      />
-      {label}: {connected ? "connected" : offLabel}
-    </span>
-  );
-}
-
-function AdvancedInstallSettings({
-  open,
-  disabled,
-  registryEnabled,
-  otpEnabled,
-  onToggle,
-  onRegistryChange,
-  onOtpChange,
-}: {
-  open: boolean;
-  disabled: boolean;
-  registryEnabled: boolean;
-  otpEnabled: boolean;
-  onToggle: () => void;
-  onRegistryChange: (value: boolean) => void;
-  onOtpChange: (value: boolean) => void;
-}) {
-  return (
-    <section className={styles.installAdvanced} aria-label="Advanced install settings">
-      <button
-        type="button"
-        className={styles.advancedToggle}
-        onClick={onToggle}
-        disabled={disabled}
-      >
-        Advanced settings
-        <span>{open ? "Hide" : "Show"}</span>
-      </button>
-      {open && (
-        <div className={styles.advancedPanel}>
-          <label className={styles.checkRow}>
-            <input
-              type="checkbox"
-              checked={registryEnabled}
-              disabled={disabled}
-              onChange={(event) => onRegistryChange(event.currentTarget.checked)}
-            />
-            <span>
-              <b>Managed skill registry</b>
-              Reuse shared signup recipes and let successful non-personal recipes improve the
-              registry.
-            </span>
-          </label>
-          <label className={styles.checkRow}>
-            <input
-              type="checkbox"
-              checked={otpEnabled}
-              disabled={disabled}
-              onChange={(event) => onOtpChange(event.currentTarget.checked)}
-            />
-            <span>
-              <b>Email verification polling</b>
-              Allow polling only for OTP messages matching services you ask the squire to handle.
-            </span>
-          </label>
-        </div>
-      )}
-    </section>
-  );
-}
 
 function StepCheckIcon() {
   return (
@@ -591,7 +505,6 @@ function WizardStep({
   hint,
   required,
   status,
-  disabled,
   children,
 }: {
   number: number;
@@ -599,23 +512,18 @@ function WizardStep({
   hint?: string;
   required?: boolean;
   status: StepStatus;
-  disabled?: boolean;
   children?: React.ReactNode;
 }) {
   return (
-    <li
-      className={`${styles.wizardStep}${status === "done" ? ` ${styles.wizardStepDone}` : ""}${disabled ? ` ${styles.wizardStepDisabled}` : ""}`}
-    >
+    <li className={`${styles.wizardStep}${status === "done" ? ` ${styles.wizardStepDone}` : ""}`}>
       <div className={styles.wizardStepHead}>
         <span className={styles.wizardStepNum} aria-hidden="true">
-          {status === "done" ? <StepCheckIcon /> : status === "skipped" ? "–" : number}
+          {status === "done" ? <StepCheckIcon /> : number}
         </span>
         <div className={styles.wizardStepBody}>
           <div className={styles.wizardStepTitle}>
             {title}
-            <span className={styles.wizardStepTag}>
-              {required ? "Required" : status === "skipped" ? "Skipped" : "Optional"}
-            </span>
+            <span className={styles.wizardStepTag}>{required ? "Done" : "Optional"}</span>
           </div>
           {hint !== undefined && <div className={styles.wizardStepHint}>{hint}</div>}
         </div>

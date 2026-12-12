@@ -44,6 +44,10 @@ interface AccountRow {
   current_period_end: Date | null;
   cancel_at: Date | null;
   telegram_chat_id: string | null;
+  tos_accepted_at?: Date | null;
+  tos_version?: string | null;
+  consent_inbox_otp?: boolean | null;
+  consent_captcha_solver?: boolean | null;
 }
 
 interface TelegramLinkTokenRow {
@@ -351,6 +355,25 @@ export interface ApiPrismaClient {
       registry_enabled?: boolean | null;
       consent_operator_inbox_otp?: boolean | null;
       finished_at?: Date | null;
+      handoff_token?: string | null;
+      handoff_expires_at?: Date | null;
+      handoff_consumed_at?: Date | null;
+    } | null>;
+    findFirst?(args: { where: Record<string, unknown> }): Promise<{
+      token: string;
+      created_at: Date;
+      expires_at: Date;
+      status: string;
+      agent_identity: string | null;
+      agent_session_raw_token: string | null;
+      account_id: string | null;
+      machine_token: string | null;
+      registry_enabled?: boolean | null;
+      consent_operator_inbox_otp?: boolean | null;
+      finished_at?: Date | null;
+      handoff_token?: string | null;
+      handoff_expires_at?: Date | null;
+      handoff_consumed_at?: Date | null;
     } | null>;
     update(args: { where: { token: string }; data: Record<string, unknown> }): Promise<{
       token: string;
