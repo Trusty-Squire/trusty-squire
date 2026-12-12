@@ -1334,8 +1334,29 @@ export class OperatorBroker implements BrokerTransportPort {
     }
     const cacheKey = accountId ?? "__default__";
     try {
-      const response = await api.getBrowserProxy({ signal, timeoutMs: 3_000 });
-      if (!response.configured) {
+      const rawResponse: unknown = await api.getBrowserProxy({ signal, timeoutMs: 3_000 });
+      if (
+        rawResponse === null ||
+        typeof rawResponse !== "object" ||
+        Array.isArray(rawResponse) ||
+        typeof (rawResponse as { configured?: unknown }).configured !== "boolean"
+      ) {
+        throw new BrokerRefusal(
+          "invalid_proxy_config",
+          "Account browser proxy response is malformed; refusing direct egress.",
+        );
+      }
+      const response = rawResponse as {
+        configured: boolean;
+        proxy_url?: unknown;
+      };
+      if (response.configured === false) {
+        if (response.proxy_url !== undefined && response.proxy_url !== null) {
+          throw new BrokerRefusal(
+            "invalid_proxy_config",
+            "Account browser proxy response is malformed; refusing direct egress.",
+          );
+        }
         this.observedAccountProxy.set(cacheKey, false);
         return null;
       }
@@ -1427,9 +1448,15 @@ export class OperatorBroker implements BrokerTransportPort {
           effectiveCdpEndpoint === undefined && input.proxy === undefined
             ? parseEnvProxyOverride()
             : { kind: "unset" as const };
-        const overrideProxy = envProxyOverride.kind === "proxy" ? envProxyOverride.proxy : null;
+        const overrideProxy: ProxySettings | "direct" | null =
+          envProxyOverride.kind === "direct"
+            ? "direct"
+            : envProxyOverride.kind === "proxy"
+              ? envProxyOverride.proxy
+              : null;
+        const requireDirectProxy = input.proxy === undefined && overrideProxy === "direct";
         const stickyProxy =
-          !isEphemeral && profileDir !== undefined
+          !isEphemeral && profileDir !== undefined && overrideProxy === null
             ? peekStickyProxyForProfile(profileDir)
             : null;
         const accountDefaultProxy =
@@ -1451,17 +1478,23 @@ export class OperatorBroker implements BrokerTransportPort {
         let releaseDriverPromise: Promise<void> | null = null;
 
         if (useSharedCell) {
-          const effectiveProxyKey =
-            requestedProxyKey ??
-            canonicalProxyKey(overrideProxy) ??
-            canonicalProxyKey(stickyProxy) ??
-            canonicalProxyKey(accountDefaultProxy);
+          const overrideProxyKey =
+            overrideProxy !== null && overrideProxy !== "direct"
+              ? canonicalProxyKey(overrideProxy)
+              : null;
+          const requestedOrOverrideProxyKey = requestedProxyKey ?? overrideProxyKey;
+          const effectiveProxyKey = requireDirectProxy
+            ? null
+            : (requestedOrOverrideProxyKey ??
+              canonicalProxyKey(stickyProxy) ??
+              canonicalProxyKey(accountDefaultProxy));
           const externalCustody = this.resolveExternalCustody();
           externalCellHandle = await externalCustody.acquireExternalCell<SquirewrightDriver>({
             profileDir,
             ...(activeProfileName !== null ? { profile: activeProfileName } : {}),
             ...(requestedBackground !== undefined ? { background: requestedBackground } : {}),
-            proxyKey: requestedProxyKey,
+            proxyKey: requestedOrOverrideProxyKey,
+            ...(requireDirectProxy ? { requireDirectProxy: true } : {}),
             initialProxyKey: effectiveProxyKey,
             signal,
             launch: async ({
@@ -1506,13 +1539,15 @@ export class OperatorBroker implements BrokerTransportPort {
         } else {
           const resolvedFactoryProxy =
             input.proxy ??
-            (overrideProxy !== null
-              ? proxySettingsToUrl(overrideProxy)
-              : stickyProxy !== null
-                ? proxySettingsToUrl(stickyProxy)
-                : accountDefaultProxy !== null
-                  ? proxySettingsToUrl(accountDefaultProxy)
-                  : undefined);
+            (overrideProxy === "direct"
+              ? undefined
+              : overrideProxy !== null
+                ? proxySettingsToUrl(overrideProxy)
+                : stickyProxy !== null
+                  ? proxySettingsToUrl(stickyProxy)
+                  : accountDefaultProxy !== null
+                    ? proxySettingsToUrl(accountDefaultProxy)
+                    : undefined);
           driver =
             this.config.squirewrightDriverFactory !== undefined
               ? await this.config.squirewrightDriverFactory({

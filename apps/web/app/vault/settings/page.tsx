@@ -106,6 +106,7 @@ export default function SettingsPage() {
   const [proxySaving, setProxySaving] = useState(false);
   const [proxyClearing, setProxyClearing] = useState(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
+  const proxyEpochRef = useRef(0);
 
   // Account & OAuth identities
   const [whoami, setWhoami] = useState<WhoamiState | null>(null);
@@ -186,19 +187,20 @@ export default function SettingsPage() {
       }
     })();
 
+    const loadEpoch = proxyEpochRef.current;
     void apiGet<BrowserProxyState>("/v1/account/proxy")
       .then((res) => {
-        if (!cancelled) {
-          setProxyState(res);
-          setProxyError(null);
-        }
+        if (cancelled || proxyEpochRef.current !== loadEpoch) return;
+        setProxyState(res);
+        setProxyError(null);
       })
       .catch((err: unknown) => {
-        if (cancelled) return;
+        if (cancelled || proxyEpochRef.current !== loadEpoch) return;
         if (err instanceof ApiError && err.status === 401) {
           router.replace("/login?next=/vault/settings");
           return;
         }
+        setProxyState(null);
         setProxyError(errorText(err, "Failed to load browser proxy setting."));
       });
 
@@ -342,42 +344,52 @@ export default function SettingsPage() {
   const saveProxy = useCallback(async () => {
     const trimmed = proxyInput.trim();
     if (trimmed.length === 0) return;
+    const opEpoch = ++proxyEpochRef.current;
     setProxySaving(true);
     setProxyError(null);
     try {
       const updated = await apiPut<BrowserProxyState>("/v1/account/proxy", {
         proxy_url: trimmed,
       });
+      if (proxyEpochRef.current !== opEpoch) return;
       setProxyState(updated);
       setProxyInput("");
       showToast("Browser proxy saved.");
     } catch (err) {
+      if (proxyEpochRef.current !== opEpoch) return;
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login?next=/vault/settings");
         return;
       }
       setProxyError(errorText(err, "Couldn't save browser proxy."));
     } finally {
-      setProxySaving(false);
+      if (proxyEpochRef.current === opEpoch) {
+        setProxySaving(false);
+      }
     }
   }, [proxyInput, router, showToast]);
 
   const clearProxy = useCallback(async () => {
+    const opEpoch = ++proxyEpochRef.current;
     setProxyClearing(true);
     setProxyError(null);
     try {
       await apiDelete("/v1/account/proxy");
+      if (proxyEpochRef.current !== opEpoch) return;
       setProxyState({ configured: false, display_server: null, has_credentials: false });
       setProxyInput("");
       showToast("Browser proxy cleared.");
     } catch (err) {
+      if (proxyEpochRef.current !== opEpoch) return;
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login?next=/vault/settings");
         return;
       }
       setProxyError(errorText(err, "Couldn't clear browser proxy."));
     } finally {
-      setProxyClearing(false);
+      if (proxyEpochRef.current === opEpoch) {
+        setProxyClearing(false);
+      }
     }
   }, [router, showToast]);
 
@@ -760,9 +772,24 @@ export default function SettingsPage() {
                     {proxyState?.configured === false && (
                       <span className={`${styles.tag} ${styles.tagMuted}`}>Direct</span>
                     )}
+                    {proxyState === null && proxyError === null && (
+                      <span className={`${styles.tag} ${styles.tagMuted}`}>Loading…</span>
+                    )}
+                    {proxyState === null && proxyError !== null && (
+                      <span className={`${styles.tag} ${styles.tagMuted}`}>Unknown</span>
+                    )}
                   </div>
                   <div className={styles.rowSub}>
-                    {proxyState?.configured === true && proxyState.display_server !== null ? (
+                    {proxyState === null ? (
+                      proxyError === null ? (
+                        <>Checking current browser proxy setting…</>
+                      ) : (
+                        <>
+                          Couldn&apos;t confirm the current browser proxy setting. Save a new URL
+                          below to update it.
+                        </>
+                      )
+                    ) : proxyState.configured && proxyState.display_server !== null ? (
                       <>
                         Routing via{" "}
                         <span className={styles.codeInline}>{proxyState.display_server}</span>

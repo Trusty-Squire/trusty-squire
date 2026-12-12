@@ -26,6 +26,7 @@ export {
   resolveSquirewrightChromeBinary,
   resolveStickyProxyForProfile,
   resolveLaunchProxy,
+  formatChromeProxyServerArg,
   peekStickyProxyForProfile,
   canonicalProxyKey,
   writeProfilePreferredLanguages,

@@ -299,4 +299,89 @@ describe("Console Settings", () => {
     await proxySection.findByText("Direct");
     expect(proxySection.queryByRole("button", { name: "Clear" })).toBeNull();
   });
+
+  it("shows an unknown state while loading or after a load failure and ignores stale GETs after a save", async () => {
+    let resolveInitialGet!: (value: typeof proxyResponse) => void;
+    const pendingInitialGet = new Promise<typeof proxyResponse>((resolve) => {
+      resolveInitialGet = resolve;
+    });
+
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/account/proxy") return pendingInitialGet;
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "lunchbox@gmail.com",
+          display_name: "lunchboxfortwo",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path === "/v1/vault/audit?limit=50") return Promise.resolve({ events: [] });
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<SettingsPage />);
+    const proxySection = within(screen.getByRole("region", { name: "Browser Proxy" }));
+
+    // While initial GET is in flight, must NOT claim Direct.
+    expect(proxySection.getByText("Loading…")).toBeTruthy();
+    expect(proxySection.queryByText("Direct")).toBeNull();
+    expect(proxySection.queryByText(/connect directly/i)).toBeNull();
+
+    // Save a proxy BEFORE the slow initial GET resolves.
+    api.apiPut.mockResolvedValueOnce({
+      configured: true,
+      display_server: "socks5h://donymac:1080",
+      has_credentials: false,
+    });
+    const user = userEvent.setup();
+    await user.type(proxySection.getByLabelText("Browser proxy URL"), "socks5h://donymac:1080");
+    await user.click(proxySection.getByRole("button", { name: "Save" }));
+
+    await proxySection.findByText("Configured");
+    expect(proxySection.getByText("socks5h://donymac:1080")).toBeTruthy();
+    expect(proxySection.getByRole("button", { name: "Clear" })).toBeTruthy();
+
+    // Now release the stale earlier GET returning Direct — must NOT clobber Configured or hide Clear!
+    resolveInitialGet({ configured: false, display_server: null, has_credentials: false });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(proxySection.getByText("Configured")).toBeTruthy();
+    expect(proxySection.queryByText("Direct")).toBeNull();
+    expect(proxySection.getByRole("button", { name: "Clear" })).toBeTruthy();
+
+    // Verify load failure renders Unknown state + alert (not Direct).
+    cleanup();
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/account/proxy") return Promise.reject(new Error("Proxy service offline"));
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "lunchbox@gmail.com",
+          display_name: "lunchboxfortwo",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path === "/v1/vault/audit?limit=50") return Promise.resolve({ events: [] });
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<SettingsPage />);
+    const failedProxySection = within(screen.getByRole("region", { name: "Browser Proxy" }));
+    expect((await failedProxySection.findByRole("alert")).textContent).toBe("Proxy service offline");
+    expect(failedProxySection.getByText("Unknown")).toBeTruthy();
+    expect(failedProxySection.queryByText("Direct")).toBeNull();
+    expect(failedProxySection.queryByText(/connect directly/i)).toBeNull();
+  });
 });

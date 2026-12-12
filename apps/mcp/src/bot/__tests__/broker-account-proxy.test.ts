@@ -455,4 +455,133 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     expect(launchCalls[2]).toEqual({});
     await broker.closeSession(principal, { sessionId: s3.sessionId }, "req-cell-3-close");
   });
+
+  it("refuses malformed 200 responses (such as {}) without clearing observed proxy state before a subsequent outage", async () => {
+    let responseMode: "configured" | "empty_obj" | "bad_false_payload" | "503" = "configured";
+    const getBrowserProxy = vi.fn<() => Promise<AccountBrowserProxyResponse>>(async () => {
+      if (responseMode === "configured") {
+        return {
+          configured: true,
+          display_server: "socks5://donymac:1080",
+          has_credentials: false,
+          proxy_url: "socks5://donymac:1080",
+        };
+      }
+      if (responseMode === "empty_obj") {
+        return {} as AccountBrowserProxyResponse;
+      }
+      if (responseMode === "bad_false_payload") {
+        return {
+          configured: false,
+          display_server: null,
+          has_credentials: false,
+          proxy_url: "socks5://unexpected:1080",
+        };
+      }
+      throw new ApiCallError(503, "service_unavailable", "Service unavailable");
+    });
+
+    const broker = new OperatorBroker({
+      registryBaseUrl: "http://unused.test",
+      defaultProfileDir: profileDir,
+      pinDefaultProfileDir: true,
+      apiFactory: () => ({ getBrowserProxy }) as unknown as ApiClient,
+      squirewrightDriverFactory: async (ctx) =>
+        await createMockDriver({
+          ...(ctx.proxy !== undefined ? { proxy: ctx.proxy } : {}),
+        }),
+    });
+    brokers.push(broker);
+
+    // 1. Observe a valid configured proxy.
+    const s1 = await broker.open(
+      principal,
+      { serviceUrl: "https://example.test/", account },
+      "req-malformed-1",
+    );
+    await broker.closeSession(principal, { sessionId: s1.sessionId }, "req-malformed-1-close");
+
+    // 2. Empty JSON object {} must throw invalid_proxy_config and NOT clear observed state.
+    responseMode = "empty_obj";
+    await expect(
+      broker.open(principal, { serviceUrl: "https://example.test/", account }, "req-malformed-2"),
+    ).rejects.toMatchObject({
+      name: "BrokerRefusal",
+      code: "invalid_proxy_config",
+    });
+
+    // 3. Contradictory { configured: false, proxy_url: "..." } also throws invalid_proxy_config.
+    responseMode = "bad_false_payload";
+    await expect(
+      broker.open(principal, { serviceUrl: "https://example.test/", account }, "req-malformed-3"),
+    ).rejects.toMatchObject({
+      name: "BrokerRefusal",
+      code: "invalid_proxy_config",
+    });
+
+    // 4. Subsequent outage must STILL fail closed instead of dropping to direct egress.
+    responseMode = "503";
+    await expect(
+      broker.open(principal, { serviceUrl: "https://example.test/", account }, "req-malformed-4"),
+    ).rejects.toMatchObject({
+      name: "BrokerRefusal",
+      code: "proxy_config_unavailable",
+    });
+  });
+
+  it.each(["direct", "none"])(
+    "carries TRUSTY_SQUIRE_PROXY_URL=%s past sticky profiles and shared-cell compatibility, while explicit input.proxy still wins",
+    async (alias) => {
+      // Pin a sticky proxy on the durable profile.
+      resolveStickyProxyForProfile(profileDir, "http://sticky-u:sticky-p@sticky.example:8080");
+
+      const launchedProxies: Array<string | null> = [];
+      vi.spyOn(SquirewrightDriver, "launch").mockImplementation(async (options = {}) => {
+        const driver = await createMockDriver(options);
+        launchedProxies.push(driver.effectiveProxyUrl);
+        return driver;
+      });
+
+      const broker = new OperatorBroker({
+        registryBaseUrl: "http://unused.test",
+        defaultProfileDir: profileDir,
+        pinDefaultProfileDir: true,
+      });
+      brokers.push(broker);
+
+      // 1. With TRUSTY_SQUIRE_PROXY_URL=direct|none, durable launch ignores sticky proxy and runs direct.
+      process.env.TRUSTY_SQUIRE_PROXY_URL = alias;
+      const sDirect = await broker.open(
+        principal,
+        { serviceUrl: "https://example.test/" },
+        `req-${alias}-1`,
+      );
+      expect(launchedProxies.at(-1)).toBeNull();
+      // Sticky file on disk stays untouched.
+      expect(peekStickyProxyForProfile(profileDir)?.server).toBe("http://sticky.example:8080");
+      await broker.closeSession(principal, { sessionId: sDirect.sessionId }, `req-${alias}-1-close`);
+
+      // 2. Explicit input.proxy still wins over TRUSTY_SQUIRE_PROXY_URL=direct|none.
+      const sExplicit = await broker.open(
+        principal,
+        { serviceUrl: "https://example.test/", proxy: "http://explicit.example:9090" },
+        `req-${alias}-2`,
+      );
+      expect(launchedProxies.at(-1)).toBe("http://explicit.example:9090||");
+
+      // 3. While that proxied cell is still active, a direct-override open must NOT reuse it.
+      await expect(
+        broker.open(principal, { serviceUrl: "https://example.test/" }, `req-${alias}-3`),
+      ).rejects.toMatchObject({
+        name: "BrokerRefusal",
+        code: "incompatible_runtime",
+      });
+
+      await broker.closeSession(
+        principal,
+        { sessionId: sExplicit.sessionId },
+        `req-${alias}-2-close`,
+      );
+    },
+  );
 });

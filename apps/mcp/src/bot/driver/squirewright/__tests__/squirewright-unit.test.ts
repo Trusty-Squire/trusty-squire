@@ -47,6 +47,7 @@ import {
 } from "../human-input.js";
 import {
   buildSquirewrightLaunchArgs,
+  formatChromeProxyServerArg,
   peekStickyProxyForProfile,
   resolveLaunchProxy,
   resolveSquirewrightDisplayLaunch,
@@ -966,6 +967,40 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         }),
       ).toEqual(hostOverride);
       expect(peekStickyProxyForProfile(dir)).toEqual(explicit);
+
+      // Direct host opt-out bypasses both sticky-proxy and defaultProxy without erasing sticky-proxy.
+      expect(
+        resolveLaunchProxy({
+          profileDir: dir,
+          ephemeralProfile: false,
+          overrideProxy: "direct",
+          defaultProxy: machineDefault,
+        }),
+      ).toBeNull();
+      expect(peekStickyProxyForProfile(dir)).toEqual(explicit);
+
+      // Explicit session proxy still beats direct host opt-out.
+      expect(
+        resolveLaunchProxy({
+          profileDir: dir,
+          ephemeralProfile: false,
+          proxy: "http://explicit-wins:9090",
+          overrideProxy: "direct",
+          defaultProxy: machineDefault,
+        }),
+      ).toEqual({ server: "http://explicit-wins:9090" });
+
+      // Chrome rejects socks5h:// with ERR_NO_SUPPORTED_PROXIES; launch args must emit socks5://.
+      expect(formatChromeProxyServerArg("socks5h://donymac:1080")).toBe("socks5://donymac:1080");
+      expect(formatChromeProxyServerArg("SOCKS5H://donymac:1080")).toBe("socks5://donymac:1080");
+      expect(formatChromeProxyServerArg("http://donymac:8080")).toBe("http://donymac:8080");
+      const socks5hArgs = buildSquirewrightLaunchArgs({
+        profileDir: dir,
+        proxy: { server: "socks5h://donymac:1080" },
+        headless: true,
+      });
+      expect(socks5hArgs).toContain("--proxy-server=socks5://donymac:1080");
+      expect(socks5hArgs).not.toContain("--proxy-server=socks5h://donymac:1080");
 
       // Ephemeral sessions use defaultProxy when no explicit proxy is passed,
       // and prefer explicit proxy when passed.
