@@ -1,5 +1,14 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.3 (2026-12-12)
+
+- Retry a Turnstile checkbox that renders after landing on `page.observe`, and never re-click a widget that already passed (#1282).
+- Browser Proxy: new sessions use the account default proxy from `/vault/settings`, with a host `TRUSTY_SQUIRE_PROXY_URL` override (#1281).
+- Keep trailing modal controls in AX observations and surface `target_occluded` refusals (#1280).
+- Expose signed-in provider identities over rpcV1 and resolve multi-account Gmail slots (#1279).
+- Web-first onboarding, unified notification channels, and multi-harness CLI (#1278).
+- Enforce a single latest broker on install, upgrade, and startup (#1277).
+
 ## 1.4.1-rc.2 (2026-12-11)
 
 - Restore clean bot-detection resistance on Squirewright: real `keyDown`/`keyUp` typing, CDP `mouseWheel` scrolling, hover-to-click dwell, headed-offscreen / auto-Xvfb default with `--headless=new` fallback when `Xvfb` is absent, and document-coordinate iframe wheel hit-testing after parent scroll (#1274).
