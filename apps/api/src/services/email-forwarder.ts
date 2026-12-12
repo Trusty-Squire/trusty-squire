@@ -66,7 +66,7 @@ export class EmailForwarder {
     html?: string;
   }): Promise<{ success: boolean; error?: string }> {
     if (this.resendApiKey === null) {
-      console.log(
+      console.warn(
         `[Email Forwarder] sendDirect — RESEND_API_KEY unset, would send to ${params.to}: ${params.subject}`,
       );
       return { success: false, error: "resend_not_configured" };
@@ -95,7 +95,7 @@ export class EmailForwarder {
       return { success: false, error: "no_alias_match" };
     }
     if (this.resendApiKey === null) {
-      console.log(
+      console.warn(
         `[Email Forwarder] forward — RESEND_API_KEY unset, would forward ${params.from} → ${forwardTo} via alias ${params.to}: ${params.subject}`,
       );
       return { success: false, error: "resend_not_configured" };

@@ -25,15 +25,24 @@ describe("EmailForwarder.sendDirect", () => {
     vi.unstubAllGlobals();
   });
 
-  it("no-ops cleanly when no API key is configured", async () => {
-    const fwd = new EmailForwarder(TEST_ALIASES, {});
-    const res = await fwd.sendDirect({
-      to: "x@y.com",
-      subject: "hi",
-      text: "test",
-    });
-    expect(res).toEqual({ success: false, error: "resend_not_configured" });
-    expect(fetchMock).not.toHaveBeenCalled();
+  it("no-ops cleanly when no API key is configured without writing to stdout", async () => {
+    const logSpy = vi.spyOn(console, "log").mockImplementation(() => {});
+    const warnSpy = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      const fwd = new EmailForwarder(TEST_ALIASES, {});
+      const res = await fwd.sendDirect({
+        to: "x@y.com",
+        subject: "hi",
+        text: "test",
+      });
+      expect(res).toEqual({ success: false, error: "resend_not_configured" });
+      expect(fetchMock).not.toHaveBeenCalled();
+      expect(logSpy).not.toHaveBeenCalled();
+      expect(warnSpy).toHaveBeenCalledTimes(1);
+    } finally {
+      logSpy.mockRestore();
+      warnSpy.mockRestore();
+    }
   });
 
   it("POSTs to resend with auth + correct body shape", async () => {
