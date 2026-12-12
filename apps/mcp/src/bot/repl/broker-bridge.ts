@@ -63,6 +63,7 @@ import {
   type GmailVerificationReader,
   type GmailVerificationResult,
 } from "../gmail-verification.js";
+import type { ProfileProviderIdentities } from "../provider-identity.js";
 import {
   assertValidVaultSelectors,
   assertVaultProviderId,
@@ -236,6 +237,10 @@ export interface ReplBrokerBridgeOptions {
   driver: ReplDriverBackend;
   vault: ReplVaultProvider;
   gmail?: { contextId: OpaqueContextId; read: GmailVerificationReader };
+  identities?: {
+    contextId: OpaqueContextId;
+    read: (signal: AbortSignal) => Promise<ProfileProviderIdentities>;
+  };
   liveShare?: ReplLiveShareProvider;
   /** Optional human/agent share input arbitration hook (reuses `withAgentShareControl`). */
   withAgentAction?: <T>(action: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
@@ -1299,6 +1304,7 @@ export class ReplBrokerBridge {
   private readonly driver: ReplDriverBackend;
   private readonly vault: ReplVaultProvider;
   private readonly gmail: ReplBrokerBridgeOptions["gmail"];
+  private readonly identities: ReplBrokerBridgeOptions["identities"];
   private readonly liveShare?: ReplLiveShareProvider;
   private readonly withAgentAction?: <T>(
     action: () => Promise<T>,
@@ -1525,6 +1531,7 @@ export class ReplBrokerBridge {
     this.driver = options.driver;
     this.vault = options.vault;
     this.gmail = options.gmail;
+    this.identities = options.identities;
     if (options.liveShare !== undefined) this.liveShare = options.liveShare;
     if (options.withAgentAction !== undefined) this.withAgentAction = options.withAgentAction;
     if (options.onPinSession !== undefined) this.onPinSession = options.onPinSession;
@@ -2345,6 +2352,44 @@ export class ReplBrokerBridge {
               };
             },
             { serialize: true, signal: callSignal },
+          );
+          break;
+        }
+
+        case "browser.identities": {
+          z.object({}).strict().parse(rawParams);
+          result = await this.authority.executeFencedRpc(
+            this.principal,
+            this.sessionId,
+            async (signal) => {
+              this.assertNotFenced(signal);
+              if (this.identities === undefined) {
+                return {
+                  profile: null,
+                  ephemeral: false,
+                  google: [],
+                  defaultGoogleEmail: null,
+                  github: [],
+                  defaultGitHubUsername: null,
+                } satisfies ProfileProviderIdentities;
+              }
+              const current = await this.driver.currentPage().catch(() => null);
+              this.assertNotFenced(signal);
+              if (current !== null && current.handle.contextId !== this.identities.contextId) {
+                return {
+                  profile: null,
+                  ephemeral: true,
+                  google: [],
+                  defaultGoogleEmail: null,
+                  github: [],
+                  defaultGitHubUsername: null,
+                } satisfies ProfileProviderIdentities;
+              }
+              const identities = await this.identities.read(signal);
+              this.assertNotFenced(signal);
+              return identities;
+            },
+            { serialize: false, signal: callSignal },
           );
           break;
         }

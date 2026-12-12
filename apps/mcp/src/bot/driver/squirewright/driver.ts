@@ -30,6 +30,12 @@ import {
   withOperatorRequestContext,
 } from "../../request-cancellation.js";
 import { readGmailVerification, type GmailVerificationReader } from "../../gmail-verification.js";
+import {
+  buildProfileProviderIdentities,
+  discoverGoogleAccounts,
+  extractGitHubUsernameFromCookies,
+  type DiscoveredGoogleAccount,
+} from "../../provider-identity.js";
 import type { ProfileProcessIdentity } from "../../profile.js";
 import {
   asDocumentGeneration,
@@ -2501,6 +2507,54 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
   }
 
+  /** Broker-only provider identity reader. Opens a private background tab in the
+   * profile's default context, probes signed-in Google multi-login slots and
+   * GitHub's non-secret `dotcom_user` cookie, and never joins a caller's page
+   * family or exposes raw cookies/HTML. */
+  async readProviderIdentities(
+    signal?: AbortSignal,
+    options?: { readonly gmailOrigin?: string; readonly myAccountOrigin?: string },
+  ): Promise<{
+    readonly google: readonly DiscoveredGoogleAccount[];
+    readonly github: readonly string[];
+  }> {
+    const deadline = signal
+      ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
+      : AbortSignal.timeout(10_000);
+    const tab = await this.newPage({ background: true });
+    const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
+    try {
+      const google = await withOperatorRequestContext(deadline, () =>
+        discoverGoogleAccounts((url) => this.fetchText(handle, url, 3_000), {
+          ...(options?.gmailOrigin !== undefined ? { gmailOrigin: options.gmailOrigin } : {}),
+          ...(options?.myAccountOrigin !== undefined
+            ? { myAccountOrigin: options.myAccountOrigin }
+            : {}),
+          signal: deadline,
+        }),
+      );
+      let github: string[] = [];
+      if (!deadline.aborted) {
+        const cookieRes = await this.client
+          .send<{
+            cookies?: Array<{ name?: string; value?: string; domain?: string; expires?: number }>;
+          }>("Storage.getCookies", {}, { timeoutMs: 3_000 })
+          .catch(() => null);
+        const cookies = (cookieRes?.cookies ?? []).filter(
+          (c): c is { name: string; value: string; domain: string; expires?: number } =>
+            typeof c.name === "string" &&
+            typeof c.value === "string" &&
+            typeof c.domain === "string",
+        );
+        const username = extractGitHubUsernameFromCookies(cookies);
+        if (username !== null) github = [username];
+      }
+      return { google, github };
+    } finally {
+      await this.closePage(handle).catch(() => undefined);
+    }
+  }
+
   /** Broker-only reader. A background tab in the profile's default context
    * uses the existing Gmail sign-in and never joins a caller's page family. */
   readonly readGmailVerification: GmailVerificationReader = async (kind, origin, options, signal) => {
@@ -2509,6 +2563,23 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
     try {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+      let accounts = options.accounts;
+      if (accounts === undefined) {
+        const probeDeadline = AbortSignal.any([deadline, AbortSignal.timeout(4_000)]);
+        const discovered = await withOperatorRequestContext(probeDeadline, () =>
+          discoverGoogleAccounts((url) => this.fetchText(handle, url, 2_000), {
+            signal: probeDeadline,
+          }),
+        ).catch(() => []);
+        if (discovered.length > 0) {
+          accounts = buildProfileProviderIdentities({
+            profile: null,
+            ephemeral: false,
+            googleAccounts: discovered,
+            githubUsernames: [],
+          }).google;
+        }
+      }
       return await withOperatorRequestContext(deadline, () =>
         readGmailVerification(
           {
@@ -2518,7 +2589,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
           },
           kind,
           origin,
-          options,
+          { ...options, ...(accounts !== undefined ? { accounts } : {}) },
           async (selector) => {
             await this.evaluate(handle, `if (location.origin === "https://mail.google.com") {
               const row = document.querySelector(${JSON.stringify(selector)});

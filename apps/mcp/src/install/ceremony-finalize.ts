@@ -8,6 +8,7 @@
 // reuse the same config writer.
 
 import { z } from "zod";
+import { recordProfileSignIn } from "../bot/provider-identity.js";
 import { openSessionStorage, type SessionData } from "../session.js";
 import { AGENTS, writeClaudeCodePermissions, type AgentTarget } from "./agents.js";
 import { rebindBrokerProfileAccount } from "./broker-service.js";
@@ -209,6 +210,10 @@ export async function finalizeCeremonyClaim(
   // broker kept its old profile binding through a deferred provider logout;
   // replace it before new agent calls arrive.
   if (claim.account_id.length > 0) await rebindBrokerProfileAccount(profileDir, claim.account_id);
+  await recordProfileSignIn(profileDir, {
+    signedInAt: session.saved_at,
+    ...(claim.account_id.length > 0 ? { accountId: claim.account_id } : {}),
+  }).catch(() => undefined);
   const storage = await openSessionStorage();
   await storage.write(session);
   await writeCeremonyAgentConfigs(plan.agentConfigs, session);

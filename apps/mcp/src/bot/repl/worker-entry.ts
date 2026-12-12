@@ -171,6 +171,7 @@ function createSandboxContext(): vm.Context {
     newPage: (opts: Record<string, unknown> = {}) => rpcCall("browser.newPage", opts),
     closePage: (pageId: string) => rpcCall("browser.closePage", { pageId }),
     newContext: (opts: Record<string, unknown> = {}) => rpcCall("browser.newContext", opts),
+    identities: () => rpcCall("browser.identities", {}),
   });
 
   const pageApi = Object.freeze({

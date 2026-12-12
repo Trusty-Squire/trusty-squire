@@ -93,7 +93,7 @@ export interface ReplExecutionContext {
 const DESCRIPTION = `Execute an async JavaScript snippet inside Trusty Squire's OS-confined, unprivileged REPL worker over the versioned broker RPC channel.
 
 The worker exposes only \`browser\`, \`page\`, and \`vault\` globals (plus bounded \`console\` and timers) with zero direct filesystem, network, env, or secret access:
-- \`browser\`: \`pages()\`, \`currentPage()\`, \`newPage({ url? })\`, \`closePage(pageId)\`, \`newContext({ ephemeral?, url? })\`
+- \`browser\`: \`pages()\`, \`currentPage()\`, \`newPage({ url? })\`, \`closePage(pageId)\`, \`newContext({ ephemeral?, url? })\`, \`identities()\`
 - \`page\`: \`handle()\`, \`navigate(url)\`, \`observe()\`, \`frames()\`, \`click(target)\`, \`type(target, text)\`, \`select(target, option?)\`, \`press(key)\`, \`scroll(dir)\`, \`screenshot()\`, \`evaluate(expr)\`, \`frame(ref).evaluate(expr)\`, \`share({ pageId?, reason? })\`, \`stopShare({ pageId? })\`, \`dialogs()\`, \`answerDialog(action, { dialogId?, promptText? })\` (action: "accept" | "dismiss")
 - \`vault\`: \`list(filter?)\`, \`cards()\`, \`login(params)\`, \`otp(params)\`, \`pay(params)\`, \`capture(params)\`, \`captureFromPage({ contextId, pageId, docGen, expectedOrigin, target, strategy?, name, label?, kind?, fieldName?, authShape?, operationId })\`, \`fetch(params)\`, \`grant(params)\`, \`revoke(params)\`, \`reveal(params)\`
 
