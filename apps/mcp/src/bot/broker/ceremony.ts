@@ -108,6 +108,7 @@ export type InstallStatus =
       status: "claimed";
       agent_session_token: string;
       account_id: string;
+      account_email?: string;
       install_preferences?: InstallClaim["preferences"];
       finished: boolean;
     }
@@ -419,6 +420,7 @@ export class BrokerCeremonyHost {
           live.claim = {
             token: status.agent_session_token,
             account_id: status.account_id,
+            ...(status.account_email !== undefined ? { account_email: status.account_email } : {}),
             ...(status.install_preferences !== undefined
               ? { preferences: status.install_preferences }
               : {}),
@@ -476,36 +478,63 @@ export class BrokerCeremonyHost {
     return providers.includes("github");
   }
 
+  private async readAuthenticatedClaimEmail(live: LiveCeremony): Promise<string | null> {
+    const claimedEmail = live.claim?.account_email?.trim();
+    if (claimedEmail !== undefined && claimedEmail.length > 0) {
+      return claimedEmail;
+    }
+    const apiBase = live.request.apiBase.replace(/\/+$/, "");
+    const whoami = await live.tab.fetchText(`${apiBase}/v1/auth/whoami`).catch(() => null);
+    if (whoami === null || whoami.status !== 200) return null;
+    try {
+      const parsed = JSON.parse(whoami.bodyText) as Record<string, unknown>;
+      if (parsed.signed_in === true && typeof parsed.email === "string") {
+        const email = parsed.email.trim();
+        if (email.length > 0) return email;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
   private async recordCeremonyIdentityRecency(live: LiveCeremony): Promise<void> {
-    if (live.session === null || typeof live.tab.readIdentities !== "function") return;
-    const after = await live.tab.readIdentities().catch(() => null);
-    if (after === null) return;
+    if (live.session === null) return;
+    const after =
+      typeof live.tab.readIdentities === "function"
+        ? await live.tab.readIdentities().catch(() => null)
+        : null;
     const beforeGoogle = new Set(
       (live.beforeIdentities?.google ?? []).map((a) => a.email.toLowerCase()),
     );
-    const addedGoogle = after.google
+    const addedGoogle = (after?.google ?? [])
       .filter((a) => !beforeGoogle.has(a.email.toLowerCase()))
       .map((a) => a.email);
-    let signedInGoogleEmails: string[] = addedGoogle;
-    if (signedInGoogleEmails.length === 0 && after.google.length > 0) {
-      if (after.google.length === 1) {
-        signedInGoogleEmails = [after.google[0]!.email];
-      } else {
-        // Re-signing into an existing lower slot keeps its slot index unchanged;
-        // match a single live Google email shown on the finished confirm page.
-        const controls = await live.tab.observe().catch(() => []);
-        const observedText = controls.map((c) => c.label.toLowerCase()).join("\n");
-        const matched = after.google.filter((a) => observedText.includes(a.email.toLowerCase()));
-        if (matched.length === 1) {
-          signedInGoogleEmails = [matched[0]!.email];
-        }
+    const authenticatedEmail = await this.readAuthenticatedClaimEmail(live);
+    const signedInGoogleEmails: string[] = [...addedGoogle];
+    const addGoogleEmail = (email: string | null | undefined) => {
+      const trimmed = email?.trim();
+      if (!trimmed) return;
+      if (!signedInGoogleEmails.some((e) => e.toLowerCase() === trimmed.toLowerCase())) {
+        signedInGoogleEmails.push(trimmed);
       }
+    };
+    if (authenticatedEmail !== null) {
+      // Carry the authenticated account email through completion so re-signing
+      // into an existing lower Google slot updates its recency timestamp.
+      const matchingLive = (after?.google ?? []).find(
+        (a) => a.email.toLowerCase() === authenticatedEmail.toLowerCase(),
+      );
+      addGoogleEmail(matchingLive?.email ?? authenticatedEmail);
+    } else if (signedInGoogleEmails.length === 0 && (after?.google.length ?? 0) === 1) {
+      addGoogleEmail(after!.google[0]!.email);
     }
 
     const beforeGitHub = new Set((live.beforeIdentities?.github ?? []).map((u) => u.toLowerCase()));
-    const addedGitHub = after.github.filter((u) => !beforeGitHub.has(u.toLowerCase()));
+    const addedGitHub = (after?.github ?? []).filter((u) => !beforeGitHub.has(u.toLowerCase()));
     const signedInGitHubUsernames: string[] = [...addedGitHub];
     if (
+      after !== null &&
       after.activeGitHubUsername !== null &&
       !signedInGitHubUsernames.some(
         (u) => u.toLowerCase() === after.activeGitHubUsername!.toLowerCase(),
@@ -556,10 +585,15 @@ export async function pollInstallStatus(
   const finished = body.finished === true;
   if (body.status === "claimed" && typeof body.agent_session_token === "string") {
     const preferences = body.install_preferences;
+    const accountEmail =
+      typeof body.account_email === "string" && body.account_email.trim().length > 0
+        ? body.account_email.trim()
+        : undefined;
     return {
       status: "claimed",
       agent_session_token: body.agent_session_token,
       account_id: typeof body.account_id === "string" ? body.account_id : "",
+      ...(accountEmail !== undefined ? { account_email: accountEmail } : {}),
       ...(preferences !== null && typeof preferences === "object"
         ? { install_preferences: preferences as InstallClaim["preferences"] }
         : {}),

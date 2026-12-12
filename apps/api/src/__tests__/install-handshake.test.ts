@@ -61,7 +61,8 @@ describe("single-tier install handshake", () => {
     expect(record?.machine_token).toBe(machine_token);
   });
 
-  it("returns browser install preferences with the one-time agent token", async () => {
+  it("returns browser install preferences and account_email with the one-time agent token", async () => {
+    const account = await deps.accountStore.createAccount("lower-slot@gmail.com", "Lower Slot");
     const initiate = await app.inject({
       method: "POST",
       url: "/v1/mcp/install/initiate",
@@ -70,7 +71,7 @@ describe("single-tier install handshake", () => {
     });
     const { setup_code } = initiate.json() as { setup_code: string };
 
-    await deps.pairingTokenStore.claim(setup_code, "acct-pref", "agent_raw", new Date(), {
+    await deps.pairingTokenStore.claim(setup_code, account.id, "agent_raw", new Date(), {
       registry_enabled: true,
       consent_operator_inbox_otp: true,
     });
@@ -83,7 +84,8 @@ describe("single-tier install handshake", () => {
     expect(status.json()).toMatchObject({
       status: "claimed",
       agent_session_token: "agent_raw",
-      account_id: "acct-pref",
+      account_id: account.id,
+      account_email: "lower-slot@gmail.com",
       install_preferences: {
         registry_enabled: true,
         consent_operator_inbox_otp: true,

@@ -102,7 +102,6 @@ export interface ProviderIdentityCookie {
 
 export const PROFILE_SIGNIN_RECORD_FILENAME = "trusty-squire-profile-signin.json";
 export const MAX_GOOGLE_ACCOUNT_SLOTS = 10;
-export const DEFAULT_MAX_CONSECUTIVE_INCONCLUSIVE_GOOGLE_SLOTS = 2;
 
 const GITHUB_USERNAME_RE = /^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,38})$/;
 const EMAIL_RE = /^[^\s@]+@[^\s@]+\.[^\s@]+$/;
@@ -407,27 +406,20 @@ function mailSlotIndexFromUrl(rawUrl: string): number | null {
  *
  * Early termination is reserved for confirmed end-of-list responses (signed-out
  * redirect/401/403 on MyAccount, out-of-range slot bounce, or duplicate email).
- * Inconclusive probes (network/5xx/unknown) continue bounded probing so a
- * transient failure in one slot never hides working accounts in later slots.
+ * Inconclusive probes (network/5xx/unknown) continue until a confirmed
+ * end-of-list response, `maxSlots`, or `signal` abort so transient failures
+ * across consecutive slots never hide healthy accounts in later slots.
  */
 export async function discoverGoogleAccounts(
   fetchText: ProviderIdentityFetcher,
   options: {
     readonly maxSlots?: number;
-    readonly maxConsecutiveInconclusive?: number;
     readonly gmailOrigin?: string;
     readonly myAccountOrigin?: string;
     readonly signal?: AbortSignal;
   } = {},
 ): Promise<DiscoveredGoogleAccount[]> {
   const maxSlots = Math.max(1, Math.min(options.maxSlots ?? MAX_GOOGLE_ACCOUNT_SLOTS, 20));
-  const maxConsecutiveInconclusive = Math.max(
-    1,
-    Math.min(
-      options.maxConsecutiveInconclusive ?? DEFAULT_MAX_CONSECUTIVE_INCONCLUSIVE_GOOGLE_SLOTS,
-      maxSlots,
-    ),
-  );
   const gmailOrigin = (options.gmailOrigin ?? "https://mail.google.com").replace(/\/+$/, "");
   const myAccountOrigin = (options.myAccountOrigin ?? "https://myaccount.google.com").replace(
     /\/+$/,
@@ -435,7 +427,6 @@ export async function discoverGoogleAccounts(
   );
   const accounts: DiscoveredGoogleAccount[] = [];
   const seenEmails = new Set<string>();
-  let consecutiveInconclusive = 0;
 
   for (let index = 0; index < maxSlots; index += 1) {
     if (options.signal?.aborted) break;
@@ -460,11 +451,7 @@ export async function discoverGoogleAccounts(
         `${myAccountOrigin}/u/${index}/personal-info?hl=en`,
       ).catch(() => null);
       if (options.signal?.aborted) break;
-      if (accountPage === null) {
-        consecutiveInconclusive += 1;
-        if (consecutiveInconclusive >= maxConsecutiveInconclusive) break;
-        continue;
-      }
+      if (accountPage === null) continue;
       const probed = googleAccountFromAccountPage(
         accountPage.status,
         accountPage.finalUrl,
@@ -472,16 +459,11 @@ export async function discoverGoogleAccounts(
         myAccountOrigin,
       );
       if (probed.state === "signed_out") break;
-      if (probed.state === "unknown") {
-        consecutiveInconclusive += 1;
-        if (consecutiveInconclusive >= maxConsecutiveInconclusive) break;
-        continue;
-      }
+      if (probed.state === "unknown") continue;
       if (index > 0 && probed.authUserIndex !== index) break;
       resolvedEmail = probed.email;
     }
 
-    consecutiveInconclusive = 0;
     const normalized = resolvedEmail.trim().toLowerCase();
     if (seenEmails.has(normalized)) break;
     seenEmails.add(normalized);
@@ -534,11 +516,167 @@ function hasGitHubSessionCookie(
   return false;
 }
 
+export interface ParsedGitHubSwitcherHtml {
+  readonly confirmedSwitcher: boolean;
+  readonly usernames: readonly string[];
+  readonly excludedUsernames: readonly string[];
+}
+
+const GITHUB_ENTRY_PATTERNS: readonly RegExp[] = [
+  /<(?:input|button)\b[^>]*\bname=["']login["'][^>]*\bvalue=["']([^"']+)["']/gi,
+  /<(?:input|button)\b[^>]*\bvalue=["']([^"']+)["'][^>]*\bname=["']login["']/gi,
+  /\bdata-(?:account-)?login=["']([^"']+)["']/gi,
+  /\baria-label=["'](?:Switch to|Continue as)\s+@?([^"'\s]+)["']/gi,
+];
+
+const GITHUB_DISABLED_OR_REAUTH_RE =
+  /<(?:button|input|fieldset|a|li)\b[^>]*\b(?:disabled(?:\s*=\s*(?:["'][^"']*["']|[^\s>]+))?(?=[\s/>])|aria-disabled=["']true["'])/i;
+const GITHUB_REAUTH_COPY_RE =
+  /\b(?:re-?authenticat(?:e|ion)|sign\s+in\s+again|log\s+in\s+again|session\s+expired|expired|needs?\s+reauth)\b/i;
+const GITHUB_LOGIN_REAUTH_TARGET_RE =
+  /\b(?:action|href)=["'](?:https?:\/\/[^"']+)?\/login(?:\?[^"']*)?["']/i;
+const GITHUB_SWITCHER_MARKUP_RE =
+  /account_switcher|select_account|\baria-label=["'](?:Switch to|Continue as)\s+|\bdata-account-login=/i;
+
+function extractCandidateHandlesInOrder(html: string): Array<{ index: number; username: string }> {
+  const matches: Array<{ index: number; username: string }> = [];
+  for (const pattern of GITHUB_ENTRY_PATTERNS) {
+    for (const match of html.matchAll(pattern)) {
+      const clean = sanitizeOptionalGitHubUsername(match[1]);
+      if (clean !== undefined) {
+        matches.push({ index: match.index ?? 0, username: clean });
+      }
+    }
+  }
+  matches.sort((a, b) => a.index - b.index);
+  const dedup: Array<{ index: number; username: string }> = [];
+  const seen = new Set<string>();
+  for (const item of matches) {
+    const key = item.username.toLowerCase();
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dedup.push(item);
+  }
+  return dedup;
+}
+
+function isDisabledOrReauthEntry(html: string): boolean {
+  return (
+    GITHUB_DISABLED_OR_REAUTH_RE.test(html) ||
+    GITHUB_REAUTH_COPY_RE.test(html) ||
+    GITHUB_LOGIN_REAUTH_TARGET_RE.test(html)
+  );
+}
+
 /**
- * Extract signed-in GitHub usernames from a server-rendered GitHub account
- * switcher or device `select_account` HTML document. Never inspects tokens or
- * secrets; strictly validates every extracted handle against GitHub's username
- * grammar.
+ * Parse a server-rendered GitHub account switcher or device `select_account`
+ * HTML document. Only confirmed switcher responses are parsed; entries that are
+ * disabled or require reauthentication are excluded rather than returned as
+ * active switchable identities.
+ */
+export function parseGitHubSwitcherHtml(
+  status: number,
+  finalUrl: string,
+  bodyText: string,
+  expectedOrigin = "https://github.com",
+): ParsedGitHubSwitcherHtml {
+  if (status !== 200) {
+    return { confirmedSwitcher: false, usernames: [], excludedUsernames: [] };
+  }
+  let parsedUrl: URL;
+  try {
+    parsedUrl = new URL(finalUrl);
+  } catch {
+    return { confirmedSwitcher: false, usernames: [], excludedUsernames: [] };
+  }
+  if (parsedUrl.origin !== expectedOrigin.replace(/\/+$/, "")) {
+    return { confirmedSwitcher: false, usernames: [], excludedUsernames: [] };
+  }
+  const path = parsedUrl.pathname.toLowerCase();
+  if (path === "/login" || path === "/session") {
+    return { confirmedSwitcher: false, usernames: [], excludedUsernames: [] };
+  }
+  const isSwitcherPath =
+    path === "/account_switcher" ||
+    path === "/sessions/account_switcher" ||
+    path === "/login/device/select_account";
+  const hasSwitcherMarkup = GITHUB_SWITCHER_MARKUP_RE.test(bodyText);
+  if (!isSwitcherPath || !hasSwitcherMarkup) {
+    return { confirmedSwitcher: false, usernames: [], excludedUsernames: [] };
+  }
+
+  const validOrdered: Array<{ index: number; username: string }> = [];
+  const excludedSet = new Set<string>();
+  const excludedOrdered: string[] = [];
+
+  const markExcluded = (username: string) => {
+    const key = username.toLowerCase();
+    if (excludedSet.has(key)) return;
+    excludedSet.add(key);
+    excludedOrdered.push(username);
+  };
+
+  // Evaluate structured per-account containers first (`<form>`, `<li>`),
+  // falling back to individual interactive elements (`<button>`, `<a>`,
+  // `<input>`, `<div data-login=...>`) when one form wraps multiple entries.
+  const evaluateBlock = (blockHtml: string, baseOffset: number): boolean => {
+    const handles = extractCandidateHandlesInOrder(blockHtml);
+    if (handles.length === 0) return false;
+    if (handles.length === 1) {
+      const handle = handles[0]!;
+      if (isDisabledOrReauthEntry(blockHtml)) {
+        markExcluded(handle.username);
+      } else {
+        validOrdered.push({ index: baseOffset + handle.index, username: handle.username });
+      }
+      return true;
+    }
+    return false;
+  };
+
+  const consumedRanges: Array<{ start: number; end: number }> = [];
+  const insideConsumed = (offset: number): boolean =>
+    consumedRanges.some((range) => offset >= range.start && offset < range.end);
+
+  for (const containerRe of [/<form\b[\s\S]*?<\/form>/gi, /<li\b[\s\S]*?<\/li>/gi]) {
+    for (const match of bodyText.matchAll(containerRe)) {
+      const start = match.index ?? 0;
+      const html = match[0];
+      if (insideConsumed(start)) continue;
+      if (evaluateBlock(html, start)) {
+        consumedRanges.push({ start, end: start + html.length });
+      }
+    }
+  }
+
+  const leafRe =
+    /<button\b[\s\S]*?<\/button>|<a\b[\s\S]*?<\/a>|<div\b[^>]*\bdata-(?:account-)?login=[^>]*>[\s\S]*?<\/div>|<input\b[^>]*>/gi;
+  for (const match of bodyText.matchAll(leafRe)) {
+    const start = match.index ?? 0;
+    if (insideConsumed(start)) continue;
+    evaluateBlock(match[0], start);
+  }
+
+  validOrdered.sort((a, b) => a.index - b.index);
+  const usernames: string[] = [];
+  const seenValid = new Set<string>();
+  for (const item of validOrdered) {
+    const key = item.username.toLowerCase();
+    if (excludedSet.has(key) || seenValid.has(key)) continue;
+    seenValid.add(key);
+    usernames.push(item.username);
+  }
+
+  return {
+    confirmedSwitcher: true,
+    usernames,
+    excludedUsernames: excludedOrdered,
+  };
+}
+
+/**
+ * Extract signed-in switchable GitHub usernames from a confirmed server-rendered
+ * GitHub account switcher or device `select_account` HTML document.
  */
 export function extractGitHubAccountsFromSwitcherHtml(
   status: number,
@@ -546,57 +684,15 @@ export function extractGitHubAccountsFromSwitcherHtml(
   bodyText: string,
   expectedOrigin = "https://github.com",
 ): string[] {
-  if (status !== 200) return [];
-  let parsedUrl: URL;
-  try {
-    parsedUrl = new URL(finalUrl);
-  } catch {
-    return [];
-  }
-  if (parsedUrl.origin !== expectedOrigin.replace(/\/+$/, "")) return [];
-  const path = parsedUrl.pathname.toLowerCase();
-  if (path === "/login" || path.startsWith("/session")) return [];
-
-  const found: string[] = [];
-  const seen = new Set<string>();
-  const add = (raw: string | undefined) => {
-    const clean = sanitizeOptionalGitHubUsername(raw);
-    if (clean === undefined) return;
-    const key = clean.toLowerCase();
-    if (seen.has(key)) return;
-    seen.add(key);
-    found.push(clean);
-  };
-
-  // Match explicit login/account-switcher attributes and inputs in GitHub's
-  // `/account_switcher` and `/login/device/select_account` markup, preserving
-  // HTML document order.
-  const patterns: RegExp[] = [
-    /<(?:input|button)\b[^>]*\bname=["']login["'][^>]*\bvalue=["']([^"']+)["']/gi,
-    /<(?:input|button)\b[^>]*\bvalue=["']([^"']+)["'][^>]*\bname=["']login["']/gi,
-    /\bdata-(?:account-)?login=["']([^"']+)["']/gi,
-    /\baria-label=["'](?:Switch to|Continue as)\s+@?([^"'\s]+)["']/gi,
-    /<meta\b[^>]*\bname=["']user-login["'][^>]*\bcontent=["']([^"']+)["']/gi,
-    /<meta\b[^>]*\bcontent=["']([^"']+)["'][^>]*\bname=["']user-login["']/gi,
-  ];
-  const matches: Array<{ index: number; value: string }> = [];
-  for (const pattern of patterns) {
-    for (const match of bodyText.matchAll(pattern)) {
-      if (match[1] !== undefined) {
-        matches.push({ index: match.index ?? 0, value: match[1] });
-      }
-    }
-  }
-  matches.sort((a, b) => a.index - b.index);
-  for (const item of matches) add(item.value);
-  return found;
+  return [...parseGitHubSwitcherHtml(status, finalUrl, bodyText, expectedOrigin).usernames];
 }
 
 /**
  * Discover all signed-in GitHub accounts in the browser profile by combining
- * the active `dotcom_user` cookie with GitHub's server-rendered account
- * switcher / `select_account` pages. Makes zero network calls when no GitHub
- * session cookie is present (unless a custom test `githubOrigin` is provided).
+ * the active `dotcom_user` cookie with confirmed GitHub account switcher /
+ * `select_account` responses. Continues to the next discovery source if a
+ * response is unconfirmed or identifies only the active account, and excludes
+ * any switcher entry marked disabled or requiring reauthentication.
  */
 export async function discoverGitHubAccounts(
   fetchText: ProviderIdentityFetcher,
@@ -613,11 +709,12 @@ export async function discoverGitHubAccounts(
 
   const usernames: string[] = [];
   const seen = new Set<string>();
+  const excluded = new Set<string>();
   const add = (raw: string | null | undefined) => {
     const clean = sanitizeOptionalGitHubUsername(raw);
     if (clean === undefined) return;
     const key = clean.toLowerCase();
-    if (seen.has(key)) return;
+    if (excluded.has(key) || seen.has(key)) return;
     seen.add(key);
     usernames.push(clean);
   };
@@ -627,19 +724,26 @@ export async function discoverGitHubAccounts(
       if (options.signal?.aborted) break;
       const res = await fetchText(`${githubOrigin}${path}`).catch(() => null);
       if (res === null) continue;
-      const extracted = extractGitHubAccountsFromSwitcherHtml(
-        res.status,
-        res.finalUrl,
-        res.bodyText,
-        githubOrigin,
+      const parsed = parseGitHubSwitcherHtml(res.status, res.finalUrl, res.bodyText, githubOrigin);
+      if (!parsed.confirmedSwitcher) continue;
+      for (const name of parsed.excludedUsernames) {
+        excluded.add(name.toLowerCase());
+      }
+      for (const name of parsed.usernames) add(name);
+      const foundNonActive = parsed.usernames.some(
+        (name) => activeUsername === null || name.toLowerCase() !== activeUsername.toLowerCase(),
       );
-      for (const name of extracted) add(name);
-      if (extracted.length > 0) break;
+      if (parsed.usernames.length > 1 || (foundNonActive && parsed.usernames.length > 0)) {
+        break;
+      }
     }
   }
 
   add(activeUsername);
-  return { usernames, activeUsername };
+  const filteredUsernames = usernames.filter((u) => !excluded.has(u.toLowerCase()));
+  const effectiveActive =
+    activeUsername !== null && !excluded.has(activeUsername.toLowerCase()) ? activeUsername : null;
+  return { usernames: filteredUsernames, activeUsername: effectiveActive };
 }
 
 function selectByRecency<T>(

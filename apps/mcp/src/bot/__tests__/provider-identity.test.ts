@@ -8,8 +8,9 @@ import {
   type ProfileProviderIdentities,
 } from "../../client.js";
 import { ReplToolRuntime } from "../../tools/repl.js";
-import { brokerAccountBindingPath } from "../broker/account-binding.js";
-import { BrokerCeremonyHost, type CeremonyTab } from "../broker/ceremony.js";
+import { brokerAccountBindingPath, readBrokerAccountBinding } from "../broker/account-binding.js";
+import { BrokerCeremonyHost, operatorCeremonyTab, type CeremonyTab } from "../broker/ceremony.js";
+import { finalizeCeremonyClaim } from "../../install/ceremony-finalize.js";
 import { OperatorBroker } from "../broker/operator.js";
 import { BROKER_CAPABILITIES, type BrokerRpcResponse } from "../broker/protocol.js";
 import {
@@ -138,29 +139,37 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(pinned.google[1]?.isDefault).toBe(true);
   });
 
-  it("continues bounded probing past inconclusive Google slot probes and stops on confirmed end-of-list", async () => {
+  it("continues probing past consecutive inconclusive Google slots using slot and signal bounds", async () => {
     const fetched: string[] = [];
     const accounts = await discoverGoogleAccounts(async (url) => {
       fetched.push(url);
-      if (url === "https://mail.google.com/mail/u/0/feed/atom") {
-        // Failed Atom request on slot 0.
-        return null;
-      }
+      // 3 consecutive inconclusive slots (0, 1, 2) before healthy slot 3!
+      if (url === "https://mail.google.com/mail/u/0/feed/atom") return null;
       if (url === "https://myaccount.google.com/u/0/personal-info?hl=en") {
-        // Inconclusive MyAccount response (503 / missing chip) must not hide slot 1.
         return { status: 503, finalUrl: url, bodyText: "Service Unavailable" };
       }
       if (url === "https://mail.google.com/mail/u/1/feed/atom") {
-        return {
-          status: 200,
-          finalUrl: url,
-          bodyText: "<feed><title>Gmail - Inbox for recovered@gmail.com</title></feed>",
-        };
+        return { status: 500, finalUrl: url, bodyText: "Error" };
       }
+      if (url === "https://myaccount.google.com/u/1/personal-info?hl=en") return null;
       if (url === "https://mail.google.com/mail/u/2/feed/atom") {
         return { status: 401, finalUrl: url, bodyText: "Unauthorized" };
       }
       if (url === "https://myaccount.google.com/u/2/personal-info?hl=en") {
+        // 200 without account chip -> "unknown" (inconclusive).
+        return { status: 200, finalUrl: url, bodyText: "<html><body>Loading...</body></html>" };
+      }
+      if (url === "https://mail.google.com/mail/u/3/feed/atom") {
+        return {
+          status: 200,
+          finalUrl: url,
+          bodyText: "<feed><title>Gmail - Inbox for recovered-slot-3@gmail.com</title></feed>",
+        };
+      }
+      if (url === "https://mail.google.com/mail/u/4/feed/atom") {
+        return { status: 401, finalUrl: url, bodyText: "Unauthorized" };
+      }
+      if (url === "https://myaccount.google.com/u/4/personal-info?hl=en") {
         // Confirmed signed-out terminates discovery immediately.
         return {
           status: 200,
@@ -171,31 +180,33 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       return null;
     });
 
-    expect(accounts).toEqual([{ email: "recovered@gmail.com", authUserIndex: 1 }]);
+    expect(accounts).toEqual([{ email: "recovered-slot-3@gmail.com", authUserIndex: 3 }]);
     expect(fetched).toEqual([
       "https://mail.google.com/mail/u/0/feed/atom",
       "https://myaccount.google.com/u/0/personal-info?hl=en",
       "https://mail.google.com/mail/u/1/feed/atom",
+      "https://myaccount.google.com/u/1/personal-info?hl=en",
       "https://mail.google.com/mail/u/2/feed/atom",
       "https://myaccount.google.com/u/2/personal-info?hl=en",
+      "https://mail.google.com/mail/u/3/feed/atom",
+      "https://mail.google.com/mail/u/4/feed/atom",
+      "https://myaccount.google.com/u/4/personal-info?hl=en",
     ]);
 
-    // Consecutive inconclusive slots stop at the bound (2) rather than scanning all 10 slots.
+    // Bounded by overall maxSlots and AbortSignal when all probes fail.
     const offlineFetched: string[] = [];
-    const offline = await discoverGoogleAccounts(async (url) => {
-      offlineFetched.push(url);
-      return null;
-    });
+    const offline = await discoverGoogleAccounts(
+      async (url) => {
+        offlineFetched.push(url);
+        return null;
+      },
+      { maxSlots: 3 },
+    );
     expect(offline).toEqual([]);
-    expect(offlineFetched).toEqual([
-      "https://mail.google.com/mail/u/0/feed/atom",
-      "https://myaccount.google.com/u/0/personal-info?hl=en",
-      "https://mail.google.com/mail/u/1/feed/atom",
-      "https://myaccount.google.com/u/1/personal-info?hl=en",
-    ]);
+    expect(offlineFetched.length).toBe(6);
   });
 
-  it("discovers multiple signed-in GitHub identities and selects the most recent sign-in as default", async () => {
+  it("discovers multiple switchable GitHub identities, excludes reauth-required entries, and continues past active-only pages", async () => {
     const now = 2_000_000_000;
     const cookies = [
       { name: "user_session", value: "secret_token", domain: ".github.com", expires: now + 60 },
@@ -210,7 +221,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       ]),
     ).toBeNull();
 
-    // Multi-account switcher HTML extraction rejects /login redirects and invalid handles.
+    // Unconfirmed pages and /login redirects yield no accounts.
     expect(
       extractGitHubAccountsFromSwitcherHtml(
         200,
@@ -218,7 +229,16 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         '<input name="login" value="ignored">',
       ),
     ).toEqual([]);
+    expect(
+      extractGitHubAccountsFromSwitcherHtml(
+        200,
+        "https://github.com/account_switcher",
+        '<html><head><meta name="user-login" content="lunchboxfortwo"></head><body>Plain page</body></html>',
+      ),
+    ).toEqual([]);
 
+    // First source only identifies active account -> must continue to `/login/device/select_account`.
+    // Disabled / reauthentication-required entries must be excluded even if they have a newer timestamp.
     const switcherUrls: string[] = [];
     const discovered = await discoverGitHubAccounts(
       async (url) => {
@@ -228,12 +248,40 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
             status: 200,
             finalUrl: url,
             bodyText: `
-              <form action="/sessions/account_switcher">
-                <input type="hidden" name="login" value="methoxine-debug" />
-                <button type="submit" aria-label="Switch to jellybean-beeline-test">Switch</button>
-                <div data-login="lunchboxfortwo">Active</div>
+              <div class="account_switcher">
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="lunchboxfortwo" />
+                  <button type="submit">Current</button>
+                </form>
+              </div>
+            `,
+          };
+        }
+        if (url === "https://github.com/login/device/select_account") {
+          return {
+            status: 200,
+            finalUrl: url,
+            bodyText: `
+              <div class="select_account">
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="methoxine-debug" />
+                  <button type="submit" aria-label="Switch to methoxine-debug">Switch</button>
+                </form>
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="expired-account" />
+                  <button type="submit" disabled aria-label="Switch to expired-account">Sign in again</button>
+                </form>
+                <li data-account-login="reauth-needed">Reauthenticate to use this account</li>
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="jellybean-beeline-test" />
+                  <button type="submit" aria-label="Continue as jellybean-beeline-test">Continue</button>
+                </form>
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="lunchboxfortwo" />
+                  <button type="submit">Active</button>
+                </form>
                 <input type="hidden" name="login" value="not valid/handle" />
-              </form>
+              </div>
             `,
           };
         }
@@ -243,11 +291,14 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       { nowSec: now },
     );
 
+    expect(switcherUrls).toEqual([
+      "https://github.com/account_switcher",
+      "https://github.com/login/device/select_account",
+    ]);
     expect(discovered).toEqual({
-      usernames: ["methoxine-debug", "jellybean-beeline-test", "lunchboxfortwo"],
+      usernames: ["lunchboxfortwo", "methoxine-debug", "jellybean-beeline-test"],
       activeUsername: "lunchboxfortwo",
     });
-    expect(switcherUrls).toEqual(["https://github.com/account_switcher"]);
 
     // No network calls when no GitHub session cookies are present.
     let calledWhenSignedOut = false;
@@ -262,7 +313,8 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(empty).toEqual({ usernames: [], activeUsername: null });
     expect(calledWhenSignedOut).toBe(false);
 
-    // Most recent per-identity GitHub sign-in wins over active dotcom_user.
+    // Even if an excluded expired account has the newest stored timestamp, it is never selected;
+    // the newest valid switchable account (`jellybean-beeline-test`) becomes default.
     const byRecency = buildProfileProviderIdentities({
       profile: "work",
       ephemeral: false,
@@ -270,6 +322,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       githubUsernames: discovered.usernames,
       activeGitHubUsername: discovered.activeUsername,
       githubSignIns: {
+        "expired-account": "2026-12-11T16:00:00.000Z",
         lunchboxfortwo: "2026-12-10T10:00:00.000Z",
         "jellybean-beeline-test": "2026-12-11T14:00:00.000Z",
         "methoxine-debug": "2026-12-11T09:00:00.000Z",
@@ -277,9 +330,9 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     });
     expect(byRecency.defaultGitHubUsername).toBe("jellybean-beeline-test");
     expect(byRecency.github).toEqual([
+      { username: "lunchboxfortwo", isDefault: false },
       { username: "methoxine-debug", isDefault: false },
       { username: "jellybean-beeline-test", isDefault: true },
-      { username: "lunchboxfortwo", isDefault: false },
     ]);
 
     // Fallback when no githubSignIns metadata exists: active dotcom_user wins.
@@ -377,51 +430,268 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(pinned.profile).toBeNull();
   });
 
-  it("records per-identity Google and GitHub recency when a connect ceremony completes on an existing lower slot", async () => {
-    const profileDir = makeTempDir("ts-ceremony-recency-");
-    await recordProfileSignIn(profileDir, {
+  it("keeps connect ceremonies on the requested startup profile and carries authenticated Google identity through completion (even when the finish page shows no email)", async () => {
+    const root = makeTempDir("ts-ceremony-same-profile-");
+    const homeDir = join(root, "home");
+    const startupProfile = join(homeDir, ".trusty-squire", "chrome-profile");
+    const profilesRoot = join(homeDir, ".trusty-squire", "profiles");
+    const newerNamedProfile = join(profilesRoot, "work");
+    mkdirSync(startupProfile, { recursive: true });
+    mkdirSync(newerNamedProfile, { recursive: true });
+    vi.stubEnv("HOME", homeDir);
+    vi.stubEnv("XDG_CONFIG_HOME", join(homeDir, ".config"));
+    vi.stubEnv("TRUSTY_SQUIRE_PROFILE_DIR", startupProfile);
+    vi.stubEnv("TRUSTY_SQUIRE_PROFILES_DIR", profilesRoot);
+
+    // Seed an older higher-slot Google sign-in on startupProfile, AND a newer named profile `work`.
+    await recordProfileSignIn(startupProfile, {
       signedInAt: "2026-12-10T10:00:00.000Z",
       signedInGoogleEmail: "higher-slot@gmail.com",
       signedInGitHubUsername: "older-gh",
     });
+    await recordProfileSignIn(newerNamedProfile, {
+      signedInAt: "2026-12-11T12:00:00.000Z",
+      signedInGoogleEmail: "work@company.com",
+    });
 
-    let snapshotCount = 0;
-    const tab: CeremonyTab = {
-      navigate: async () => undefined,
-      observe: async () => [
-        { ref: "r1", role: "text", label: "Signed in as lower-slot@gmail.com" },
-      ],
-      click: async () => undefined,
-      fetchText: async () => null,
-      readIdentities: async () => {
-        snapshotCount += 1;
-        if (snapshotCount === 1) {
-          return {
+    const openedDirs: Array<string | undefined> = [];
+    const seenGmailOptions: GmailVerificationOptions[] = [];
+    const broker = new OperatorBroker({
+      registryBaseUrl: "https://registry.test",
+      defaultProfileDir: startupProfile,
+      profilesRootDir: profilesRoot,
+      squirewrightDriverFactory: async (ctx) => {
+        openedDirs.push(ctx.profileDir);
+        const pageInfo: OpaquePageInfo = {
+          handle: {
+            contextId: asOpaqueContextId(`ctx_${openedDirs.length}`),
+            pageId: asOpaquePageId(`page_${openedDirs.length}`),
+            docGen: asDocumentGeneration(1),
+          },
+          url: ctx.serviceUrl,
+          origin: "https://trustysquire.ai",
+        };
+        return {
+          transportKind: "pipe",
+          listPages: async () => [pageInfo],
+          currentPage: async () => pageInfo,
+          newPage: async () => pageInfo,
+          closePage: async () => undefined,
+          navigate: async () => undefined,
+          click: async () => undefined,
+          type: async () => undefined,
+          select: async () => "",
+          press: async () => undefined,
+          scroll: async () => undefined,
+          screenshot: async () => "",
+          // Realistic finish page: NO email anywhere in the UI controls!
+          observe: async () => ({
+            root: { id: "m:1", tag: "body", visible: true, children: [] },
+            elements: [
+              {
+                index: 0,
+                tag: "button",
+                type: "button",
+                id: "finish",
+                name: null,
+                placeholder: null,
+                ariaLabel: null,
+                role: "button",
+                labelText: null,
+                visibleText: "Finish",
+                selector: "#finish",
+                visible: true,
+                inViewport: true,
+                inConsentWidget: false,
+                ref: "r1",
+              },
+            ],
+            url: pageInfo.url,
+            origin: pageInfo.origin,
+            title: "All set",
+            mode: "ax",
+            truncated: false,
+          }),
+          listFrames: async () => [],
+          resolveFrameInfo: async () => null,
+          evaluate: async () => null,
+          evaluateInFrame: async () => null,
+          fetchText: async (_handle: unknown, url: string) => {
+            if (url === "https://api.invalid/v1/auth/whoami") {
+              return {
+                status: 200,
+                finalUrl: url,
+                bodyText: JSON.stringify({
+                  signed_in: true,
+                  email: "lower-slot@gmail.com",
+                  account_id: "acct_startup",
+                }),
+              };
+            }
+            return null;
+          },
+          attemptLocalCaptcha: async () => ({ status: "none" }),
+          bindCeremonyGate: () => () => undefined,
+          getPageOwnershipInfo: () => ({ targetId: "target_1", openerTargetId: null }),
+          drainLineageEvents: () => ({ openedPages: [], closedPages: [] }),
+          close: async () => undefined,
+          readProviderIdentities: async () => ({
             google: [
               { email: "lower-slot@gmail.com", authUserIndex: 0 },
               { email: "higher-slot@gmail.com", authUserIndex: 1 },
             ],
-            github: ["older-gh"],
-            activeGitHubUsername: "older-gh",
-          };
-        }
-        return {
-          google: [
-            { email: "lower-slot@gmail.com", authUserIndex: 0 },
-            { email: "higher-slot@gmail.com", authUserIndex: 1 },
-          ],
-          github: ["older-gh", "newer-gh"],
-          activeGitHubUsername: "newer-gh",
-        };
+            github: ["older-gh", "newer-gh"],
+            activeGitHubUsername: "newer-gh",
+          }),
+          readGmailVerification: async (
+            _kind: "code" | "link",
+            _origin: string,
+            options: GmailVerificationOptions,
+          ) => {
+            seenGmailOptions.push(options);
+            return { status: "available", value: "https://trustysquire.ai/verify?ok=1" };
+          },
+        } as unknown as SquirewrightDriver;
       },
+    });
+
+    const nowMs = Date.parse("2026-12-11T15:30:00.000Z");
+    const host = new BrokerCeremonyHost({
+      profileDir: startupProfile,
+      openTab: operatorCeremonyTab(broker),
+      logoutProviders: async () => undefined,
+      expose: async () => ({ kind: "already_visible", reason: "test" }),
+      // Simulate older API server without `account_email` so whoami fallback runs too.
+      pollStatus: async () => ({
+        status: "claimed",
+        agent_session_token: "tok_ceremony",
+        account_id: "acct_startup",
+        finished: true,
+      }),
+      finalize: finalizeCeremonyClaim,
+      writeAgentConfigs: async () => undefined,
+      detectProviders: async () => ["google", "github"],
+      log: () => undefined,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      pollIntervalMs: 1,
+    });
+
+    try {
+      await host.start({
+        action: "start",
+        confirmUrl: "https://trustysquire.ai/install?token=abc",
+        setupCode: "abc",
+        apiBase: "https://api.invalid",
+        ttlMs: 60_000,
+        callerHasDisplay: true,
+        finalize: {
+          baseSession: {
+            api_base_url: "https://api.invalid",
+            saved_at: new Date(nowMs).toISOString(),
+          },
+          applyServerPrefs: false,
+          agentConfigs: [],
+        },
+      });
+      await vi.waitFor(() => expect(host.current()).toEqual({ state: "none" }));
+
+      // 1. Browser tab, account binding, and recency record all targeted `startupProfile` (NOT `work`).
+      expect(openedDirs[0]).toBe(startupProfile);
+      expect(await readBrokerAccountBinding(startupProfile)).toBe("acct_startup");
+      expect(await readBrokerAccountBinding(newerNamedProfile)).toBeNull();
+      const record = await readProfileSignInRecord(startupProfile);
+      expect(record?.googleSignIns?.["lower-slot@gmail.com"]).toBe("2026-12-11T15:30:00.000Z");
+      expect(record?.googleSignIns?.["higher-slot@gmail.com"]).toBe("2026-12-10T10:00:00.000Z");
+
+      // 2. Subsequent SDK session & Gmail verification now pick `startupProfile` (newest sign-in)
+      //    and choose the re-authenticated lower slot (`lower-slot@gmail.com`, slot 0) as default!
+      const principal = { agentId: "after-ceremony", clientId: "c1" };
+      const owned = new Set<string>();
+      const transport: OperatorRpcTransport = {
+        capabilities: async () => BROKER_CAPABILITIES,
+        assertRpcV1: async () => undefined,
+        hasSession: (id) => owned.has(id),
+        defaultSessionId: () => [...owned][0],
+        openReplSession: async (url, reqId, sig) => {
+          const res = await broker.open(
+            principal,
+            { serviceUrl: url, repl: true },
+            reqId ?? "open",
+            sig,
+          );
+          if (res.sessionId) owned.add(res.sessionId);
+          return res;
+        },
+        closeReplSession: async (sid, reqId) => {
+          owned.delete(sid);
+          return await broker.closeSession(principal, { sessionId: sid }, reqId ?? "close");
+        },
+        rpc: async (req, reqId, sig) =>
+          await broker.rpc(principal, { rpcVersion: 1, ...req }, reqId ?? "rpc", sig),
+        abortRpc: async (reqId) => {
+          broker.abort(principal, reqId);
+        },
+        createRpcClient: async () => ({
+          call: async (_m, p, id) => await broker.rpc(principal, p, id ?? "r"),
+          abort: async (id) => {
+            broker.abort(principal, id);
+          },
+        }),
+      };
+
+      const session = await openSession({ url: "https://trustysquire.ai/app", transport });
+      expect(openedDirs[1]).toBe(startupProfile);
+      const idReply = await session.identities();
+      expect(idReply.result?.defaultGoogleEmail).toBe("lower-slot@gmail.com");
+      expect(idReply.result?.google).toEqual([
+        { email: "lower-slot@gmail.com", authUserIndex: 0, isDefault: true },
+        { email: "higher-slot@gmail.com", authUserIndex: 1, isDefault: false },
+      ]);
+      const page = await session.currentPage();
+      await session.vaultVerifyEmail({
+        contextId: page.result!.contextId as never,
+        pageId: page.result!.pageId as never,
+        docGen: page.result!.docGen as never,
+        topOrigin: "https://trustysquire.ai",
+      });
+      expect(seenGmailOptions[0]?.accounts?.[0]).toEqual({
+        email: "lower-slot@gmail.com",
+        authUserIndex: 0,
+        isDefault: true,
+      });
+      await session.close();
+    } finally {
+      await broker.shutdown();
+    }
+  });
+
+  it("also records authenticated Google email directly when InstallStatus carries account_email", async () => {
+    const profileDir = makeTempDir("ts-ceremony-claim-email-");
+    await recordProfileSignIn(profileDir, {
+      signedInAt: "2026-12-10T10:00:00.000Z",
+      signedInGoogleEmail: "higher-slot@gmail.com",
+    });
+    const tab: CeremonyTab = {
+      navigate: async () => undefined,
+      observe: async () => [{ ref: "r1", role: "button", label: "Finish" }],
+      click: async () => undefined,
+      fetchText: async () => null,
+      readIdentities: async () => ({
+        google: [
+          { email: "lower-slot@gmail.com", authUserIndex: 0 },
+          { email: "higher-slot@gmail.com", authUserIndex: 1 },
+        ],
+        github: [],
+        activeGitHubUsername: null,
+      }),
       windowControl: {
         showPhone: async () => ({ left: 0, top: 0, width: 400, height: 800 }),
         restore: async () => undefined,
       },
       close: async () => undefined,
     };
-
-    const nowMs = Date.parse("2026-12-11T15:30:00.000Z");
+    const nowMs = Date.parse("2026-12-11T16:00:00.000Z");
     const host = new BrokerCeremonyHost({
       profileDir,
       openTab: async () => tab,
@@ -429,8 +699,9 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       expose: async () => ({ kind: "already_visible", reason: "test" }),
       pollStatus: async () => ({
         status: "claimed",
-        agent_session_token: "tok_ceremony",
+        agent_session_token: "tok_claim_email",
         account_id: "acct_1",
+        account_email: "lower-slot@gmail.com",
         finished: true,
       }),
       finalize: async (_plan, claim) => ({
@@ -440,13 +711,12 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         account_id: claim.account_id,
       }),
       writeAgentConfigs: async () => undefined,
-      detectProviders: async () => ["google", "github"],
+      detectProviders: async () => ["google"],
       log: () => undefined,
       now: () => nowMs,
       sleep: async () => undefined,
       pollIntervalMs: 1,
     });
-
     await host.start({
       action: "start",
       confirmUrl: "https://trustysquire.ai/install?token=abc",
@@ -464,12 +734,9 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       },
     });
     await vi.waitFor(() => expect(host.current()).toEqual({ state: "none" }));
-
     const record = await readProfileSignInRecord(profileDir);
-    expect(record?.googleSignIns?.["lower-slot@gmail.com"]).toBe("2026-12-11T15:30:00.000Z");
+    expect(record?.googleSignIns?.["lower-slot@gmail.com"]).toBe("2026-12-11T16:00:00.000Z");
     expect(record?.googleSignIns?.["higher-slot@gmail.com"]).toBe("2026-12-10T10:00:00.000Z");
-    expect(record?.githubSignIns?.["newer-gh"]).toBe("2026-12-11T15:30:00.000Z");
-    expect(record?.githubSignIns?.["older-gh"]).toBe("2026-12-10T10:00:00.000Z");
   });
 
   it("exposes browser.identities over rpcV1, @trusty-squire/mcp/client, and REPL with startup env support, lower-slot recency in Gmail, and strict ephemeral isolation", async () => {

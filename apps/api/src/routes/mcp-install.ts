@@ -110,10 +110,17 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         reply.code(410).send({ status: "expired" });
         return;
       }
+      const account =
+        record.account_id !== null
+          ? await opts.deps.accountStore.findAccountById(record.account_id)
+          : null;
       return reply.code(200).send({
         status: "claimed",
         agent_session_token: raw,
         account_id: record.account_id,
+        ...(typeof account?.email === "string" && account.email.trim().length > 0
+          ? { account_email: account.email.trim() }
+          : {}),
         install_preferences: installPreferences(record),
         finished: record.finished_at !== null,
       });
