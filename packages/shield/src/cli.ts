@@ -4,7 +4,7 @@ import { fileURLToPath } from "node:url";
 import { formatComparativeScorecard } from "./format.js";
 import {
   DEFAULT_RUNNERS,
-  isSupportedRunnerId,
+  normalizeRunnerId,
   runTargetById,
   type SupportedRunnerId,
 } from "./runners.js";
@@ -79,12 +79,13 @@ export function parseCliArgs(argv: readonly string[]): ParsedCliArgs {
       if (parts.length === 0) throw new Error("--runners list cannot be empty");
       const validated: SupportedRunnerId[] = [];
       for (const p of parts) {
-        if (!isSupportedRunnerId(p)) {
+        const normalized = normalizeRunnerId(p);
+        if (normalized === null) {
           throw new Error(
             `Unknown runner "${p}". Supported: ${DEFAULT_RUNNERS.join(", ")}`,
           );
         }
-        validated.push(p);
+        validated.push(normalized);
       }
       runners = validated;
       continue;
@@ -129,7 +130,7 @@ export function renderUsage(): string {
     "",
     "Options:",
     "  -p, --port <port>          Loopback port on 127.0.0.1 (default: 0 = ephemeral)",
-    "  -r, --runners <list>       Comma-separated runners: vanilla-playwright,squire-tool,squire-drive",
+    `  -r, --runners <list>       Comma-separated runners: ${DEFAULT_RUNNERS.join(",")}`,
     "  -b, --baseline <path>      Human baseline JSON path to load (run) or save (human)",
     "  -o, --out <path>           Write full comparative JSON report to file",
     "      --json                 Print raw JSON report to stdout instead of formatted table",

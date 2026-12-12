@@ -22,6 +22,7 @@ import type { BrokerTransportPort } from "./transport.js";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
+import type { GmailVerificationReader } from "../gmail-verification.js";
 import {
   canonicalProxyKey,
   createSquirewrightLiveShareProvider,
@@ -30,6 +31,7 @@ import {
   SquirewrightDriver,
   SquirewrightSessionView,
   type DriverBackendKind,
+  type OpaqueContextId,
   type OpaquePageInfo,
   type ReplDriverBackend,
   type SquirewrightLaunchOptions,
@@ -785,6 +787,7 @@ export class OperatorBroker implements BrokerTransportPort {
     options: {
       driver: ReplDriverBackend;
       vault?: ReplVaultProvider;
+      gmail?: { contextId: OpaqueContextId; read: GmailVerificationReader };
       liveShare?: ReplLiveShareProvider;
       onPinSession?: (kind: "ceremony" | "share", pinId?: string) => () => void;
       onTouchSession?: () => void;
@@ -828,6 +831,7 @@ export class OperatorBroker implements BrokerTransportPort {
       principal,
       driver: options.driver,
       vault: options.vault ?? defaultVault!,
+      ...(options.gmail !== undefined ? { gmail: options.gmail } : {}),
       captureDestination: resolvedDest.destination,
       captureDestinationExplicit: resolvedDest.explicit,
       ...(effectiveSink !== undefined ? { callerCaptureSink: effectiveSink } : {}),
@@ -1370,8 +1374,8 @@ export class OperatorBroker implements BrokerTransportPort {
         targetId =
           driver.transportKind === "websocket" ? "squirewright-remote-cdp" : "squirewright-cdp";
 
+        let landed: OpaquePageInfo;
         try {
-          let landed: OpaquePageInfo;
           const claimInitialPage =
             externalCellHandle !== null ? externalCellHandle.claimedInitialPage : true;
           if (!claimInitialPage) {
@@ -1479,6 +1483,9 @@ export class OperatorBroker implements BrokerTransportPort {
           principal,
           driver: sessionView,
           vault: vaultProvider,
+          ...(!isEphemeral
+            ? { gmail: { contextId: landed.handle.contextId, read: driver.readGmailVerification } }
+            : {}),
           captureDestination: resolvedDest.destination,
           captureDestinationExplicit: resolvedDest.explicit,
           ...(resolvedDest.sink !== undefined ? { callerCaptureSink: resolvedDest.sink } : {}),

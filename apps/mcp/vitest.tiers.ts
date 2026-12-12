@@ -19,6 +19,7 @@ export const SLOW_POST_MERGE_FILES = [
 export const REAL_BROWSER_FILES = [
   "scripts/broker-live-acceptance-real-browser.test.mjs",
   "src/bot/__tests__/connect-finish-real-chrome.test.ts",
+  "src/bot/driver/squirewright/__tests__/scrolled-hittest-real-browser.test.ts",
   "src/bot/repl/__tests__/captcha-parity-real-browser.test.ts",
   "src/bot/repl/__tests__/milestone0-real-browser.test.ts",
   "src/bot/repl/__tests__/milestone1-real-browser.test.ts",
@@ -58,6 +59,7 @@ export const REQUIRED_BEHAVIOR_FILES = [
   "src/bot/repl/__tests__/milestone2-multisession.test.ts",
   "src/bot/repl/__tests__/milestone4-vault-router.test.ts",
   "src/bot/repl/__tests__/milestone6a-sdk-client.test.ts",
+  "src/bot/__tests__/gmail-verification.test.ts",
   "src/install/__tests__/broker-service.test.ts",
 ];
 

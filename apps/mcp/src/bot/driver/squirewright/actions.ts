@@ -554,6 +554,38 @@ async function isHitNodeSameOrDescendant(
 }
 
 /**
+ * Read the layout-viewport scroll offset (`pageX`, `pageY`) for a CDP session.
+ * `DOM.getBoxModel` / `DOM.getContentQuads` return viewport-relative CSS
+ * coordinates, whereas `DOM.getNodeForLocation` expects document-space
+ * coordinates (`viewport + scrollOffset`). Falls back to `{ pageX: 0, pageY: 0 }`
+ * when a minimal test stub does not implement `Page.getLayoutMetrics`.
+ */
+async function getSessionScrollOffset(
+  client: RawCdpClient,
+  sessionId: string,
+  options: { timeoutMs?: number; signal?: AbortSignal } = {},
+): Promise<{ pageX: number; pageY: number }> {
+  try {
+    const metrics = await client.send<{
+      cssLayoutViewport?: { pageX?: number; pageY?: number };
+      layoutViewport?: { pageX?: number; pageY?: number };
+    }>("Page.getLayoutMetrics", undefined, {
+      sessionId,
+      ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+      ...(options.signal !== undefined ? { signal: options.signal } : {}),
+    });
+    const rawX = metrics?.cssLayoutViewport?.pageX ?? metrics?.layoutViewport?.pageX;
+    const rawY = metrics?.cssLayoutViewport?.pageY ?? metrics?.layoutViewport?.pageY;
+    const pageX = typeof rawX === "number" && Number.isFinite(rawX) ? rawX : 0;
+    const pageY = typeof rawY === "number" && Number.isFinite(rawY) ? rawY : 0;
+    return { pageX, pageY };
+  } catch (err) {
+    if (options.signal?.aborted) throw err;
+    return { pageX: 0, pageY: 0 };
+  }
+}
+
+/**
  * Scroll target into view, resolve its viewport box, translate across frames,
  * and verify a MANDATORY POSITIVE hit-test via `DOM.getNodeForLocation`.
  * Fails closed on occlusion, missing hit-test nodes, or hit-test protocol errors.
@@ -611,15 +643,27 @@ export async function resolveActionablePoint(
   }
 
   // Mandatory positive hit-test inside the target's own session (fail closed on
-  // missing backendNodeId OR protocol error).
+  // missing backendNodeId OR protocol error). `DOM.getNodeForLocation` operates
+  // in document coordinates, so add the session's layout-viewport scroll offset
+  // while keeping returned `pagePoint`/`framePoint` in viewport coordinates.
   const sessionHitPoint = isOopifChild ? framePoint : pagePoint;
+  const sessionScroll = await getSessionScrollOffset(
+    ctx.client,
+    resolved.cdpSessionId,
+    {
+      timeoutMs: ctx.timeoutMs,
+      ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+    },
+  );
+  const sessionHitX = Math.round(sessionHitPoint.x + sessionScroll.pageX);
+  const sessionHitY = Math.round(sessionHitPoint.y + sessionScroll.pageY);
   let hit: { backendNodeId?: number };
   try {
     hit = await ctx.client.send<{ backendNodeId?: number }>(
       "DOM.getNodeForLocation",
       {
-        x: Math.round(sessionHitPoint.x),
-        y: Math.round(sessionHitPoint.y),
+        x: sessionHitX,
+        y: sessionHitY,
         includeUserAgentShadowDOM: false,
         ignorePointerEventsNone: false,
       },
@@ -632,7 +676,7 @@ export async function resolveActionablePoint(
 
   if (hit.backendNodeId === undefined) {
     throw new Error(
-      `target_hit_test_failed: DOM.getNodeForLocation returned no node at (${Math.round(sessionHitPoint.x)}, ${Math.round(sessionHitPoint.y)})`,
+      `target_hit_test_failed: DOM.getNodeForLocation returned no node at (${sessionHitX}, ${sessionHitY})`,
     );
   }
 
@@ -648,7 +692,7 @@ export async function resolveActionablePoint(
   );
   if (!ok) {
     throw new Error(
-      `target_occluded: hit-test at (${Math.round(sessionHitPoint.x)}, ${Math.round(sessionHitPoint.y)}) intercepted by backendNodeId ${hit.backendNodeId}`,
+      `target_occluded: hit-test at (${sessionHitX}, ${sessionHitY}) intercepted by backendNodeId ${hit.backendNodeId}`,
     );
   }
 
@@ -658,13 +702,23 @@ export async function resolveActionablePoint(
     if (topOwnerBackendNodeId === null) {
       throw new Error("target_hit_test_failed: unable to resolve top-level OOPIF owner");
     }
+    const topScroll = await getSessionScrollOffset(
+      ctx.client,
+      ctx.mainSessionId,
+      {
+        timeoutMs: ctx.timeoutMs,
+        ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+      },
+    );
+    const topHitX = Math.round(pagePoint.x + topScroll.pageX);
+    const topHitY = Math.round(pagePoint.y + topScroll.pageY);
     let topHit: { backendNodeId?: number };
     try {
       topHit = await ctx.client.send<{ backendNodeId?: number }>(
         "DOM.getNodeForLocation",
         {
-          x: Math.round(pagePoint.x),
-          y: Math.round(pagePoint.y),
+          x: topHitX,
+          y: topHitY,
           includeUserAgentShadowDOM: false,
           ignorePointerEventsNone: false,
         },
@@ -693,7 +747,7 @@ export async function resolveActionablePoint(
     );
     if (!ownerOk) {
       throw new Error(
-        `target_occluded: iframe occluded on top page at (${Math.round(pagePoint.x)}, ${Math.round(pagePoint.y)}) by backendNodeId ${topHit.backendNodeId}`,
+        `target_occluded: iframe occluded on top page at (${topHitX}, ${topHitY}) by backendNodeId ${topHit.backendNodeId}`,
       );
     }
   }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { parseCliArgs, renderUsage } from "../cli.js";
 import { formatComparativeScorecard } from "../format.js";
+import { loadSquirewrightDriverModule } from "../runners.js";
 import type { ComparativeReport } from "../types.js";
 
 describe("shield CLI argument parser", () => {
@@ -11,13 +12,18 @@ describe("shield CLI argument parser", () => {
       port: 0,
       outPath: null,
       baselinePath: null,
-      runners: ["vanilla-playwright", "squire-tool", "squire-drive"],
+      runners: [
+        "vanilla-playwright",
+        "squirewright-ax",
+        "squirewright-full",
+        "squirewright-fast",
+      ],
       jsonOutput: false,
       help: false,
     });
   });
 
-  it("parses subcommands and flags", () => {
+  it("parses subcommands, runners, aliases, and flags", () => {
     const args = parseCliArgs([
       "human",
       "--port",
@@ -27,14 +33,19 @@ describe("shield CLI argument parser", () => {
       "--out",
       "./report.json",
       "--runners",
-      "vanilla-playwright,squire-tool",
+      "playwright,squirewright,squirewright-full,squirewright-fast",
       "--json",
     ]);
     expect(args.command).toBe("human");
     expect(args.port).toBe(4789);
     expect(args.baselinePath).toBe("./my-baseline.json");
     expect(args.outPath).toBe("./report.json");
-    expect(args.runners).toEqual(["vanilla-playwright", "squire-tool"]);
+    expect(args.runners).toEqual([
+      "vanilla-playwright",
+      "squirewright-ax",
+      "squirewright-full",
+      "squirewright-fast",
+    ]);
     expect(args.jsonOutput).toBe(true);
   });
 
@@ -45,11 +56,26 @@ describe("shield CLI argument parser", () => {
     expect(() => parseCliArgs(["--mystery"])).toThrow(/Unknown option/);
   });
 
-  it("renders usage text", () => {
+  it("rejects inherited Object.prototype property names passed to --runners", () => {
+    for (const protoProp of ["constructor", "toString", "__proto__"]) {
+      expect(() => parseCliArgs(["--runners", protoProp])).toThrow(/Unknown runner/);
+    }
+  });
+
+  it("renders usage text with Squirewright runners", () => {
     const text = renderUsage();
     expect(text).toContain("run");
     expect(text).toContain("human");
     expect(text).toContain("serve");
+    expect(text).toContain("squirewright-ax");
+    expect(text).toContain("squirewright-full");
+    expect(text).toContain("squirewright-fast");
+  });
+
+  it("throws an actionable build hint when apps/mcp driver dist is missing", async () => {
+    await expect(
+      loadSquirewrightDriverModule(new URL("./does-not-exist-driver.js", import.meta.url)),
+    ).rejects.toThrow(/pnpm --filter @trusty-squire\/mcp build/);
   });
 });
 
@@ -151,7 +177,7 @@ describe("comparative scorecard formatter", () => {
           },
         },
         {
-          runnerName: "squire-tool",
+          runnerName: "squirewright-ax",
           durationMs: 450,
           error: "simulated runner error",
         },

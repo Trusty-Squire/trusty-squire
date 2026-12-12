@@ -1,5 +1,11 @@
 export type ShieldMode = "run" | "human" | "serve";
 
+export type ShieldRunnerId =
+  | "vanilla-playwright"
+  | "squirewright-ax"
+  | "squirewright-full"
+  | "squirewright-fast";
+
 export type CheckSeverity = "pass" | "warn" | "fail";
 
 export type OverallVerdict =

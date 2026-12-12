@@ -52,6 +52,7 @@ import {
 } from "../launcher.js";
 import { performScroll, type ActionContext, type LiveFrameRecord } from "../actions.js";
 import { detectTier1CaptchaWidgets } from "../captcha-tier1.js";
+import { performClick, type ActionContext, type LiveFrameRecord } from "../actions.js";
 import { SquirewrightDriver } from "../driver.js";
 import { observeSquirewrightPage } from "../observe.js";
 import { asDocumentGeneration, type OpaqueTargetRef } from "../../types.js";
@@ -1469,6 +1470,240 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       }
     });
 
+  });
+
+  describe("resolveActionablePoint scrolled-page hit-test coordinates", () => {
+    interface HitCall {
+      sessionId: string | undefined;
+      x: number;
+      y: number;
+    }
+
+    interface MouseCall {
+      sessionId: string | undefined;
+      type: string;
+      x: number;
+      y: number;
+    }
+
+    function createActionHarness(options: {
+      mainScroll?: { css?: { pageX?: number; pageY?: number }; layout?: { pageX?: number; pageY?: number } } | "reject";
+      oopifScroll?: { css?: { pageX?: number; pageY?: number }; layout?: { pageX?: number; pageY?: number } } | "reject";
+      hitOverrides?: {
+        main?: number;
+        oopif?: number;
+      };
+    }) {
+      const hitCalls: HitCall[] = [];
+      const mouseCalls: MouseCall[] = [];
+
+      const mainFrame: LiveFrameRecord = {
+        cdpFrameId: "frame_main",
+        frameId: "f_main",
+        parentCdpFrameId: null,
+        cdpSessionId: "sess_main",
+        url: "https://parent.example/form",
+        origin: "https://parent.example",
+        framePath: "main",
+        frameDocGen: 1,
+        isMainFrame: true,
+      };
+      const oopifFrame: LiveFrameRecord = {
+        cdpFrameId: "frame_oopif",
+        frameId: "f_oopif",
+        parentCdpFrameId: "frame_main",
+        cdpSessionId: "sess_oopif",
+        url: "https://child.example/iframe",
+        origin: "https://child.example",
+        framePath: "0",
+        frameDocGen: 1,
+        isMainFrame: false,
+      };
+
+      const client = {
+        async send(
+          method: string,
+          params?: Record<string, unknown>,
+          opts?: { sessionId?: string },
+        ): Promise<unknown> {
+          const sessionId = opts?.sessionId;
+          if (method === "DOM.scrollIntoViewIfNeeded") {
+            return {};
+          }
+          if (method === "DOM.getFrameOwner") {
+            return { backendNodeId: 200 };
+          }
+          if (method === "DOM.getBoxModel") {
+            const backendNodeId = params?.backendNodeId;
+            if (sessionId === "sess_main" && backendNodeId === 200) {
+              // OOPIF owner <iframe> viewport box: (100, 200) size 400x300
+              return { model: { border: [100, 200, 500, 200, 500, 500, 100, 500] } };
+            }
+            if (sessionId === "sess_oopif" && backendNodeId === 301) {
+              // Target inside OOPIF viewport box: (50, 60) size 80x20 -> center (90, 70)
+              return { model: { border: [50, 60, 130, 60, 130, 80, 50, 80] } };
+            }
+            // Main-frame target viewport box: (300, 500) size 100x40 -> center (350, 520)
+            return { model: { border: [300, 500, 400, 500, 400, 540, 300, 540] } };
+          }
+          if (method === "Page.getLayoutMetrics") {
+            const cfg = sessionId === "sess_oopif" ? options.oopifScroll : options.mainScroll;
+            if (cfg === "reject") {
+              throw new Error("Page.getLayoutMetrics unsupported in stub");
+            }
+            if (cfg === undefined) return {};
+            return {
+              ...(cfg.css !== undefined ? { cssLayoutViewport: cfg.css } : {}),
+              ...(cfg.layout !== undefined ? { layoutViewport: cfg.layout } : {}),
+            };
+          }
+          if (method === "DOM.getNodeForLocation") {
+            hitCalls.push({
+              sessionId,
+              x: Number(params?.x),
+              y: Number(params?.y),
+            });
+            if (sessionId === "sess_oopif") {
+              return { backendNodeId: options.hitOverrides?.oopif ?? 301 };
+            }
+            return { backendNodeId: options.hitOverrides?.main ?? 101 };
+          }
+          if (method === "DOM.describeNode") {
+            const id = Number(params?.backendNodeId ?? 0);
+            return { node: { backendNodeId: id, nodeType: 1, nodeName: "DIV" } };
+          }
+          if (method === "Input.dispatchMouseEvent") {
+            mouseCalls.push({
+              sessionId,
+              type: String(params?.type ?? ""),
+              x: Number(params?.x),
+              y: Number(params?.y),
+            });
+            return {};
+          }
+          if (method === "Page.createIsolatedWorld") {
+            return { executionContextId: 7 };
+          }
+          if (method === "DOM.resolveNode") {
+            return { object: { objectId: "obj_1" } };
+          }
+          if (method === "Runtime.callFunctionOn") {
+            return { result: { value: true } };
+          }
+          if (method === "Runtime.releaseObjectGroup") {
+            return {};
+          }
+          return {};
+        },
+      } as unknown as RawCdpClient;
+
+      let pointer = { x: 0, y: 0 };
+      const ctx: ActionContext = {
+        client,
+        mainSessionId: "sess_main",
+        mainCdpFrameId: "frame_main",
+        humanize: false,
+        timeoutMs: 2_000,
+        getPointer: () => pointer,
+        setPointer: (next) => {
+          pointer = next;
+        },
+        revalidate: () => undefined,
+        resolveFrame: (target) => (target.framePath === "0" ? oopifFrame : mainFrame),
+        getMainFrame: () => mainFrame,
+        getFrameByCdpId: (id) => (id === "frame_oopif" ? oopifFrame : id === "frame_main" ? mainFrame : undefined),
+        resolveRef: (ref) => {
+          if (ref === "ref_oopif") {
+            return {
+              selector: "#iframe-code",
+              backendNodeId: 301,
+              cdpSessionId: "sess_oopif",
+              cdpFrameId: "frame_oopif",
+              frame: {
+                framePath: "0",
+                frameOrigin: "https://child.example",
+                frameUrl: "https://child.example/iframe",
+              },
+            };
+          }
+          return {
+            selector: "#terms",
+            backendNodeId: 101,
+            cdpSessionId: "sess_main",
+            cdpFrameId: "frame_main",
+          };
+        },
+        withDialogInterrupt: async (action) => await action(),
+      };
+
+      return { ctx, hitCalls, mouseCalls };
+    }
+
+    it("adds cssLayoutViewport scroll offset to DOM.getNodeForLocation while dispatching Input.dispatchMouseEvent in viewport coords", async () => {
+      const { ctx, hitCalls, mouseCalls } = createActionHarness({
+        mainScroll: { css: { pageX: 40, pageY: 504 } },
+      });
+
+      await performClick(ctx, { kind: "ref", ref: "ref_main" as never, method: "click" });
+
+      expect(hitCalls).toEqual([{ sessionId: "sess_main", x: 390, y: 1024 }]);
+      const presses = mouseCalls.filter((m) => m.type === "mousePressed" || m.type === "mouseReleased");
+      expect(presses.length).toBeGreaterThanOrEqual(2);
+      for (const ev of presses) {
+        expect(ev.sessionId).toBe("sess_main");
+        expect(ev.x).toBe(350);
+        expect(ev.y).toBe(520);
+      }
+    });
+
+    it("falls back to layoutViewport scroll offset when cssLayoutViewport is omitted", async () => {
+      const { ctx, hitCalls, mouseCalls } = createActionHarness({
+        mainScroll: { layout: { pageX: 12, pageY: 220 } },
+      });
+
+      await performClick(ctx, { kind: "ref", ref: "ref_main" as never, method: "click" });
+
+      expect(hitCalls).toEqual([{ sessionId: "sess_main", x: 362, y: 740 }]);
+      expect(mouseCalls.find((m) => m.type === "mousePressed")).toMatchObject({ x: 350, y: 520 });
+    });
+
+    it("offsets both OOPIF-session and top-page hit-tests by their own scroll offsets while clicking in viewport coords", async () => {
+      const { ctx, hitCalls, mouseCalls } = createActionHarness({
+        mainScroll: { css: { pageX: 15, pageY: 504 } },
+        oopifScroll: { css: { pageX: 10, pageY: 80 } },
+        hitOverrides: { oopif: 301, main: 200 },
+      });
+
+      await performClick(ctx, { kind: "ref", ref: "ref_oopif" as never, method: "click" });
+
+      // OOPIF framePoint is (90, 70); owner offset is (100, 200) -> viewport pagePoint is (190, 270).
+      expect(hitCalls).toEqual([
+        { sessionId: "sess_oopif", x: 100, y: 150 },
+        { sessionId: "sess_main", x: 205, y: 774 },
+      ]);
+      const presses = mouseCalls.filter((m) => m.type === "mousePressed" || m.type === "mouseReleased");
+      expect(presses.length).toBeGreaterThanOrEqual(2);
+      for (const ev of presses) {
+        expect(ev.sessionId).toBe("sess_main");
+        expect(ev.x).toBe(190);
+        expect(ev.y).toBe(270);
+      }
+    });
+
+    it("falls back to { pageX: 0, pageY: 0 } when Page.getLayoutMetrics is unsupported without weakening fail-closed occlusion", async () => {
+      const okHarness = createActionHarness({ mainScroll: "reject" });
+      await performClick(okHarness.ctx, { kind: "ref", ref: "ref_main" as never, method: "click" });
+      expect(okHarness.hitCalls).toEqual([{ sessionId: "sess_main", x: 350, y: 520 }]);
+
+      const occludedHarness = createActionHarness({
+        mainScroll: "reject",
+        hitOverrides: { main: 999 },
+      });
+      await expect(
+        performClick(occludedHarness.ctx, { kind: "ref", ref: "ref_main" as never, method: "click" }),
+      ).rejects.toThrow(/target_occluded/);
+      expect(occludedHarness.mouseCalls).toEqual([]);
+    });
   });
 
   describe("static zero-Patchright / zero-Playwright import boundary", () => {
