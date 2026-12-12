@@ -143,28 +143,34 @@ function extractNeedsOwnerAction(
   receipts: readonly BrokerCallReceipt[],
   prior?: NeedsOwnerActionStatus,
 ): NeedsOwnerActionStatus | undefined {
-  // The newest owner action wins: one reported in this turn supersedes one
-  // carried in from before it (e.g. reported on open), and a successful
-  // page.stopShare clears any share-backed one before it.
-  let latest: NeedsOwnerActionStatus | undefined;
-  let carried = prior;
+  // Share-backed and linkless owner actions are tracked apart. A newer
+  // share-backed action (e.g. a captcha hand-off link) replaces an older one,
+  // including one carried in from before the turn; a later linkless action
+  // (e.g. vault_locked) never hides a live share URL. A successful
+  // page.stopShare clears the share-backed ones before it.
+  let shareBacked: NeedsOwnerActionStatus | undefined =
+    prior?.shareUrl !== undefined ? prior : undefined;
+  let linkless: NeedsOwnerActionStatus | undefined;
+  const carriedLinkless = prior?.shareUrl === undefined ? prior : undefined;
   let sawShareLifecycleReceipt = false;
   for (const r of receipts) {
     if (r.status === "needs_owner_action") {
       if (r.method === "page.share") sawShareLifecycleReceipt = true;
-      latest = {
+      const action: NeedsOwnerActionStatus = {
         status: "needs_owner_action",
         reason: r.reason ?? r.message ?? "owner_action_required",
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
         receiptId: r.callId,
       };
+      if (action.shareUrl !== undefined) shareBacked = action;
+      else linkless = action;
     } else if (r.method === "page.stopShare" && r.status === "ok") {
       sawShareLifecycleReceipt = true;
-      if (latest?.shareUrl !== undefined) latest = undefined;
-      if (carried?.shareUrl !== undefined) carried = undefined;
+      shareBacked = undefined;
     }
   }
-  if (latest !== undefined) return latest;
+  if (shareBacked !== undefined) return shareBacked;
+  if (linkless !== undefined) return linkless;
   if (!sawShareLifecycleReceipt && isRecord(value) && value.status === "needs_owner_action") {
     return {
       status: "needs_owner_action",
@@ -176,7 +182,7 @@ function extractNeedsOwnerAction(
           : receipts[receipts.length - 1]?.callId ?? "repl_turn",
     };
   }
-  return carried;
+  return carriedLinkless;
 }
 
 /**

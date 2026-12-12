@@ -2863,6 +2863,104 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
     }
   });
 
+  it("keeps a live page.share URL when a later vault_locked in the same turn has no link (CLI + MCP)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m2-share-vault-locked-"));
+    const sock = join(dir, "broker.sock");
+    const shareUrl = "https://share.test/s/live/";
+    let opened = 0;
+    const receipt = (callId: string, method: string, extra: Record<string, unknown> = {}) => ({
+      version: 1,
+      callId,
+      method,
+      status: "ok",
+      principal: { agentId: "a", clientId: "c" },
+      startedAt: Date.now(),
+      finishedAt: Date.now(),
+      ...extra,
+    });
+    const listener = await listenBroker(sock, {
+      connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+      call: async (_principal, method, params) => {
+        if (method === "open") {
+          opened += 1;
+          return { sessionId: `sess_vl_${opened}`, observation: { session_id: `sess_vl_${opened}` } };
+        }
+        if (method === "rpc") {
+          if (params.method === "page.share") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: { status: "needs_owner_action", reason: "Finish sign-in", shareUrl, receiptId: "r_share" },
+              receipt: receipt("r_share", "page.share", {
+                status: "needs_owner_action",
+                reason: "Finish sign-in",
+                shareUrl,
+              }),
+            };
+          }
+          if (params.method === "vault.list") {
+            return {
+              rpcVersion: 1,
+              ok: false,
+              error: { code: "vault_locked", message: "Vault locked" },
+              receipt: receipt("r_vault", "vault.list", {
+                status: "needs_owner_action",
+                code: "vault_locked",
+                message: "Vault locked",
+              }),
+            };
+          }
+          if (params.method === "page.shareStatus") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: { active: true, shareUrl },
+              receipt: receipt("r_status", "page.shareStatus"),
+            };
+          }
+        }
+        if (method === "handoff") return { sessionId: params.sessionId, resumeToken: "tok_vl", handedOff: true };
+        if (method === "close") return { closed: true };
+        throw new BrokerRefusal("unknown_method", method);
+      },
+      abort: () => false,
+      disconnect: async () => undefined,
+    });
+    const forwarder = new OperatorForwarder(sock, testGuard);
+    const mcpRuntime = new ReplToolRuntime(forwarder);
+    const code = `await page.share({ reason: "Finish sign-in" }); try { await vault.list(); } catch {} return "done";`;
+    try {
+      const out = captureStream();
+      expect(
+        await runReplCli(["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", code], {
+          stdout: out.stream,
+          stderr: captureStream().stream,
+          isTTY: false,
+          guard: testGuard,
+        }),
+      ).toBe(0);
+      const cli = JSON.parse(out.read()) as Record<string, unknown>;
+      expect(cli).toMatchObject({
+        status: "needs_owner_action",
+        needsOwnerAction: { shareUrl, receiptId: "r_share" },
+        resumeToken: "tok_vl",
+      });
+      expect((cli.receipts as Array<{ code?: string }>).some((r) => r.code === "vault_locked")).toBe(true);
+
+      const mcp = await mcpRuntime.execute({ url: "https://example.com", code });
+      expect(mcp).toMatchObject({
+        status: "needs_owner_action",
+        needsOwnerAction: { shareUrl, receiptId: "r_share" },
+        closed: false,
+      });
+    } finally {
+      await mcpRuntime.closeAll().catch(() => undefined);
+      await forwarder.close().catch(() => undefined);
+      await listener.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
   it("surfaces a captcha hand-off reported on open or on navigate to a URL, keeps the session, and continues after the human check (CLI + MCP)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m2-captcha-handoff-"));
     const sock = join(dir, "broker.sock");
