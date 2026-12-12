@@ -668,3 +668,28 @@ model SealedApprovalClaim {
   @@index([created_at])
   @@map("sealed_approval_claims")
 }
+
+// Authenticated human-takeover relay attempts. Notifications carry ONLY the
+// stable `https://trustysquire.ai/t/<id>` relay link — never the broker's raw
+// tunnel URL — and opening requires the owning web session plus an explicit
+// single-use POST redemption. Also backs cross-instance dedupe and burst caps.
+model HumanTakeoverAttempt {
+  id                  String    @id
+  account_id          String    @db.VarChar(26)
+  profile_id          String
+  session_id          String
+  registrable_origin  String
+  real_origin         String
+  service             String
+  quoted_reason       String?
+  upstream_ticket_url String
+  expires_at          DateTime
+  redeemed_at         DateTime?
+  revoked_at          DateTime?
+  created_at          DateTime  @default(now())
+
+  @@index([account_id, profile_id, registrable_origin, expires_at])
+  @@index([account_id, created_at])
+  @@index([expires_at])
+  @@map("human_takeover_attempts")
+}

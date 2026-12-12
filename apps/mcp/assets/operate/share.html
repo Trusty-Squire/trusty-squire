@@ -22,8 +22,52 @@
         overflow: hidden;
       }
       #bar {
+        display: flex;
+        flex-wrap: wrap;
+        align-items: center;
+        gap: 8px;
         padding: 8px 12px;
-        background: #222;
+        background: #1f2229;
+        border-bottom: 1px solid #303642;
+      }
+      #origin-bar {
+        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-size: 12px;
+        padding: 3px 8px;
+        border-radius: 6px;
+        background: #111318;
+        color: #93c5fd;
+        border: 1px solid #334155;
+        max-width: 45vw;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      #state {
+        flex: 1;
+        min-width: 140px;
+        font-size: 13px;
+        color: #e5e7eb;
+      }
+      #paste-panel {
+        display: flex;
+        align-items: center;
+        gap: 6px;
+        padding: 8px 12px;
+        background: #272b34;
+        border-bottom: 1px solid #374151;
+      }
+      #paste-panel[hidden] {
+        display: none;
+      }
+      #paste-input {
+        flex: 1;
+        padding: 6px 8px;
+        border-radius: 6px;
+        border: 1px solid #4b5563;
+        background: #111827;
+        color: #fff;
+        font: inherit;
       }
       #screen {
         flex: 1;
@@ -46,13 +90,46 @@
         left: -1000px;
       }
       button {
-        margin-left: 12px;
+        padding: 5px 10px;
+        border-radius: 6px;
+        border: 1px solid #4b5563;
+        background: #374151;
+        color: #fff;
+        font-size: 13px;
+        cursor: pointer;
+      }
+      button:hover {
+        background: #4b5563;
+      }
+      #handback {
+        background: #047857;
+        border-color: #059669;
+        font-weight: 600;
+      }
+      #handback:hover {
+        background: #059669;
       }
     </style>
   </head>
-  <body>
+  <body data-handoff-base="__SQUIRE_HANDOFF_BASE__">
     <div id="bar">
-      <span id="state">Connecting…</span><button id="focus" type="button">Show keyboard</button>
+      <span id="origin-bar" title="Verified browser origin">Connecting…</span>
+      <span id="state">Connecting…</span>
+      <button id="focus" type="button">Keyboard</button>
+      <button id="paste-toggle" type="button">Paste</button>
+      <button id="handback" type="button">Done — return to agent</button>
+    </div>
+    <div id="paste-panel" hidden>
+      <input
+        id="paste-input"
+        type="password"
+        autocomplete="off"
+        autocapitalize="off"
+        spellcheck="false"
+        placeholder="Paste password or 2FA code here, then press Send"
+      />
+      <button id="paste-send" type="button">Send</button>
+      <button id="paste-close" type="button">Close</button>
     </div>
     <section
       id="native-dialog"
@@ -74,7 +151,14 @@
     <script>
       const canvas = document.getElementById("canvas");
       const state = document.getElementById("state");
+      const originBar = document.getElementById("origin-bar");
       const keyboard = document.getElementById("keyboard");
+      const handbackBtn = document.getElementById("handback");
+      const pasteToggle = document.getElementById("paste-toggle");
+      const pastePanel = document.getElementById("paste-panel");
+      const pasteInput = document.getElementById("paste-input");
+      const pasteSend = document.getElementById("paste-send");
+      const pasteClose = document.getElementById("paste-close");
       const context = canvas.getContext("2d");
       const endpoint = new URL("stream", location.href);
       endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
@@ -156,11 +240,34 @@
           nextFrame = null;
           context.clearRect(0, 0, canvas.width, canvas.height);
         }
-        if (message.type === "control")
+        if (message.type === "navigation") {
+          const verifiedOrigin = typeof message.origin === "string" && message.origin ? message.origin : "";
+          const verifiedUrl = typeof message.url === "string" ? message.url : "";
+          originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
+          originBar.title = verifiedUrl || verifiedOrigin;
+        }
+        if (message.type === "control") {
           state.textContent =
             message.state === "human"
               ? "You are controlling the browser"
               : "Watching — touch to take control";
+          handbackBtn.hidden = message.state !== "human";
+        }
+        if (message.type === "handoff") {
+          // Zero-URL handoff: navigate strictly to the fixed `/install/channels`
+          // path on the server-baked install origin — never trust a URL over WS.
+          const rawBase = document.body.getAttribute("data-handoff-base") || "";
+          if (rawBase && !rawBase.startsWith("__SQUIRE_")) {
+            try {
+              const target = new URL("/install/channels", rawBase);
+              if (target.protocol === "https:" || target.hostname === "127.0.0.1" || target.hostname === "localhost") {
+                location.assign(target.toString());
+              }
+            } catch {
+              // Ignore malformed base.
+            }
+          }
+        }
       };
       socket.onclose = () => {
         state.textContent = "Live view ended";
@@ -219,6 +326,11 @@
       );
       canvas.addEventListener("keydown", (event) => {
         if ((event.ctrlKey || event.metaKey || event.altKey) && /^[a-z]$/i.test(event.key)) {
+          // Do NOT suppress Cmd/Ctrl+V (paste) so the browser fires the native
+          // `paste` event and delivers clipboard text cleanly via `{type:"text"}`.
+          if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "v") {
+            return;
+          }
           event.preventDefault();
           send({
             type: "key",
@@ -251,6 +363,38 @@
         }
       });
       document.getElementById("focus").onclick = () => keyboard.focus();
+      handbackBtn.onclick = () => {
+        send({ type: "handback" });
+        state.textContent = "Returned control to agent";
+        handbackBtn.hidden = true;
+      };
+      pasteToggle.onclick = () => {
+        pastePanel.hidden = !pastePanel.hidden;
+        if (!pastePanel.hidden) {
+          pasteInput.value = "";
+          pasteInput.focus();
+        }
+      };
+      pasteSend.onclick = () => {
+        if (pasteInput.value) sendText(pasteInput.value);
+        pasteInput.value = "";
+        pastePanel.hidden = true;
+        canvas.focus();
+      };
+      pasteClose.onclick = () => {
+        pasteInput.value = "";
+        pastePanel.hidden = true;
+        canvas.focus();
+      };
+      pasteInput.addEventListener("keydown", (event) => {
+        if (event.key === "Enter") {
+          event.preventDefault();
+          pasteSend.click();
+        } else if (event.key === "Escape") {
+          event.preventDefault();
+          pasteClose.click();
+        }
+      });
       keyboard.addEventListener("input", () => {
         if (keyboard.value) sendText(keyboard.value);
         keyboard.value = "";
@@ -274,7 +418,7 @@
         }
       });
       document.addEventListener("paste", (event) => {
-        if (document.activeElement !== canvas) return;
+        if (document.activeElement !== canvas && document.activeElement !== keyboard) return;
         const text = event.clipboardData?.getData("text/plain");
         if (text) {
           event.preventDefault();

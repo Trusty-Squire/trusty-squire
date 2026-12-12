@@ -40,6 +40,7 @@ import type { VouchMandateVerifier } from "./services/vouch-mandate.js";
 import { registerMcpInstallRoute } from "./routes/mcp-install.js";
 import { registerMcpSessionsRoute } from "./routes/mcp-sessions.js";
 import { registerNotifyRoute } from "./routes/notify.js";
+import { registerHumanTakeoverRoutes } from "./routes/human-takeover.js";
 import { registerOperatorOtpRoute } from "./routes/operator-otp.js";
 import { registerWorkspaceInboxRoute } from "./routes/workspace-inbox.js";
 import { buildInMemoryDeps, type ApiDeps, type BuildInMemoryDepsOpts } from "./services/deps.js";
@@ -121,6 +122,8 @@ export const SECRET_REDACT_PATHS: readonly string[] = [
   "api_key",
   "apiKey",
   "proxy_url",
+  "upstream_ticket_url",
+  "share_url",
   "*.token",
   "*.secret",
   "*.password",
@@ -131,6 +134,8 @@ export const SECRET_REDACT_PATHS: readonly string[] = [
   "*.api_key",
   "*.apiKey",
   "*.proxy_url",
+  "*.upstream_ticket_url",
+  "*.share_url",
   // Request/response bodies can carry secrets (use_credential payloads,
   // browser-fill responses) — never log them.
   "body",
@@ -247,13 +252,22 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     },
   });
   const notifyEmailForwarder = opts.emailForwarder ?? deps.emailForwarder;
+  const pwaBaseUrl = defaultPwaBaseUrl();
   await fastify.register(registerNotifyRoute, {
     requireAgent: auth.requireAgent,
     deps: {
       accountStore: deps.accountStore,
+      humanTakeoverStore: deps.humanTakeoverStore,
+      relayBaseUrl: pwaBaseUrl,
       ...(notifyEmailForwarder !== undefined ? { emailForwarder: notifyEmailForwarder } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     },
+  });
+  await fastify.register(registerHumanTakeoverRoutes, {
+    humanTakeoverStore: deps.humanTakeoverStore,
+    requireAgent: auth.requireAgent,
+    webBaseUrl: pwaBaseUrl,
+    ...(deps.now !== undefined ? { now: deps.now } : {}),
   });
   await fastify.register(registerOperatorOtpRoute, {
     deps: { machineTokenStore: deps.machineTokenStore },

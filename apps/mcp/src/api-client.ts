@@ -120,6 +120,32 @@ export interface HeightenedAuthNotificationResult {
   };
 }
 
+export interface HumanTakeoverNotificationInput {
+  prompt_kind: "human_takeover";
+  service: string;
+  profile_id: string;
+  session_id: string;
+  registrable_origin: string;
+  real_origin: string;
+  upstream_ticket_url: string;
+  expires_at: string;
+  quoted_reason?: string;
+  notify_channel?: "none" | "auto" | "telegram" | "email";
+}
+
+export interface HumanTakeoverNotificationResult {
+  sent: boolean;
+  deduped: boolean;
+  attempt_id: string;
+  relay_url: string;
+  expires_at: string;
+  delivery: {
+    channel: "telegram" | "email" | null;
+    status: "sent" | "failed";
+    error?: string;
+  };
+}
+
 export class ApiClient extends SdkApiClient {
   constructor(private readonly mcpConfig: ApiClientConfig) {
     super(mcpConfig);
@@ -250,6 +276,36 @@ export class ApiClient extends SdkApiClient {
     signal?: AbortSignal,
   ): Promise<HeightenedAuthNotificationResult> {
     return this.post<HeightenedAuthNotificationResult>("/v1/notify/heightened-auth", input, signal);
+  }
+
+  async notifyHumanTakeover(
+    input: HumanTakeoverNotificationInput,
+    signal?: AbortSignal,
+  ): Promise<HumanTakeoverNotificationResult> {
+    return this.post<HumanTakeoverNotificationResult>("/v1/notify/heightened-auth", input, signal);
+  }
+
+  async updateTakeoverUpstream(
+    attemptId: string,
+    upstreamTicketUrl: string,
+    expiresAt?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const url = `${this.mcpConfig.apiBaseUrl}/v1/takeovers/${encodeURIComponent(attemptId)}/upstream`;
+    const res = await this.fetchImpl(url, {
+      method: "PATCH",
+      headers: this.headers(),
+      body: JSON.stringify({
+        upstream_ticket_url: upstreamTicketUrl,
+        ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+      }),
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    await this.handleResponse(res, "PATCH", `/v1/takeovers/${attemptId}/upstream`);
+  }
+
+  async revokeTakeover(attemptId: string, signal?: AbortSignal): Promise<void> {
+    await this.post(`/v1/takeovers/${encodeURIComponent(attemptId)}/revoke`, {}, signal);
   }
 
   async auditPayment(input: {

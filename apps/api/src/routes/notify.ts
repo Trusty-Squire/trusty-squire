@@ -1,15 +1,29 @@
+import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import type { AccountStore } from "../services/in-memory-account-store.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
+import type { HumanTakeoverStore } from "../services/human-takeover-store.js";
 import { buildEmailForwarder } from "../services/webhook-forwarder.js";
 import { notifyAccountUser, type TelegramSender } from "../services/user-notify.js";
+import {
+  TAKEOVER_DEFAULT_TTL_MS,
+  TAKEOVER_MAX_TTL_MS,
+  validateRealOrigin,
+  validateRegistrableOrigin,
+  validateUpstreamTicketUrl,
+} from "./human-takeover.js";
 
 export interface NotifyRouteDeps {
   accountStore: AccountStore;
+  humanTakeoverStore?: HumanTakeoverStore;
+  relayBaseUrl?: string;
   emailForwarder?: EmailForwarder;
   telegramSender?: TelegramSender;
   now?: () => Date;
 }
+
+const TAKEOVER_BURST_WINDOW_MS = 15 * 60 * 1000;
+const TAKEOVER_BURST_CAP = 10;
 
 // Five-minute dedupe — the bot's number-match detector fires once per
 // challenge page render but the planner re-reads the page on each loop
@@ -145,6 +159,184 @@ export async function registerNotifyRoute(
           : null;
       if (service === null) {
         reply.code(400).send({ error: "missing_service" });
+        return;
+      }
+
+      if (b.prompt_kind === "human_takeover") {
+        if (opts.deps.humanTakeoverStore === undefined) {
+          reply.code(503).send({ error: "takeover_store_unavailable" });
+          return;
+        }
+        const realOrigin = validateRealOrigin(b.real_origin);
+        const registrableOrigin = validateRegistrableOrigin(b.registrable_origin);
+        const upstreamTicketUrl = validateUpstreamTicketUrl(b.upstream_ticket_url);
+        const profileId =
+          typeof b.profile_id === "string" && b.profile_id.trim().length > 0 && b.profile_id.length <= 128
+            ? b.profile_id.trim()
+            : null;
+        const sessionId =
+          typeof b.session_id === "string" && b.session_id.trim().length > 0 && b.session_id.length <= 128
+            ? b.session_id.trim()
+            : null;
+        if (
+          realOrigin === null ||
+          registrableOrigin === null ||
+          upstreamTicketUrl === null ||
+          profileId === null ||
+          sessionId === null
+        ) {
+          reply.code(400).send({ error: "invalid_takeover_payload" });
+          return;
+        }
+        const rawReason = typeof b.quoted_reason === "string" ? b.quoted_reason.trim() : "";
+        const quotedReason =
+          rawReason.length > 0 ? rawReason.replace(/\s+/g, " ").slice(0, 240) : null;
+        const current = now();
+        let expiresAt = new Date(current.getTime() + TAKEOVER_DEFAULT_TTL_MS);
+        if (b.expires_at !== undefined && b.expires_at !== null) {
+          if (typeof b.expires_at !== "string" || !Number.isFinite(Date.parse(b.expires_at))) {
+            reply.code(400).send({ error: "invalid_expires_at" });
+            return;
+          }
+          const parsed = new Date(b.expires_at);
+          if (
+            parsed.getTime() <= current.getTime() ||
+            parsed.getTime() - current.getTime() > TAKEOVER_MAX_TTL_MS
+          ) {
+            reply.code(400).send({ error: "invalid_expires_at" });
+            return;
+          }
+          expiresAt = parsed;
+        }
+        const relayBase = (opts.deps.relayBaseUrl ?? "https://trustysquire.ai").replace(/\/$/, "");
+        const notifyChannel =
+          b.notify_channel === "none" ||
+          b.notify_channel === "telegram" ||
+          b.notify_channel === "email" ||
+          b.notify_channel === "auto"
+            ? b.notify_channel
+            : "auto";
+
+        const existing = await opts.deps.humanTakeoverStore.findActiveCoalesced({
+          accountId: account.id,
+          profileId,
+          registrableOrigin,
+          now: current,
+          dedupeWindowMs: DEDUPE_WINDOW_MS,
+        });
+        if (existing !== null) {
+          await opts.deps.humanTakeoverStore.updateUpstreamUrl({
+            id: existing.id,
+            accountId: account.id,
+            upstreamTicketUrl,
+            expiresAt,
+            now: current,
+          });
+          reply.code(200).send({
+            sent: false,
+            deduped: true,
+            attempt_id: existing.id,
+            relay_url: `${relayBase}/t/${existing.id}`,
+            expires_at: expiresAt.toISOString(),
+            delivery: { channel: null, status: "sent" },
+          });
+          return;
+        }
+
+        const recentCount = await opts.deps.humanTakeoverStore.countRecentByAccount(
+          account.id,
+          new Date(current.getTime() - TAKEOVER_BURST_WINDOW_MS),
+        );
+        if (recentCount >= TAKEOVER_BURST_CAP) {
+          reply.code(429).send({ error: "takeover_rate_limited" });
+          return;
+        }
+
+        const attemptId = randomBytes(16).toString("base64url");
+        await opts.deps.humanTakeoverStore.create({
+          id: attemptId,
+          account_id: account.id,
+          profile_id: profileId,
+          session_id: sessionId,
+          registrable_origin: registrableOrigin,
+          real_origin: realOrigin,
+          service,
+          quoted_reason: quotedReason,
+          upstream_ticket_url: upstreamTicketUrl,
+          expires_at: expiresAt,
+          created_at: current,
+        });
+        const relayUrl = `${relayBase}/t/${attemptId}`;
+
+        if (notifyChannel === "none") {
+          reply.code(200).send({
+            sent: false,
+            deduped: false,
+            attempt_id: attemptId,
+            relay_url: relayUrl,
+            expires_at: expiresAt.toISOString(),
+            delivery: { channel: null, status: "sent" },
+          });
+          return;
+        }
+
+        const reasonLine =
+          quotedReason !== null
+            ? `\nAgent note (untrusted): "${quotedReason}"`
+            : "";
+        const text = [
+          `Trusty Squire: sign-in help needed on ${service}`,
+          `Verified site: ${realOrigin}${reasonLine}`,
+          ``,
+          `Open single-use handoff (requires your Trusty Squire sign-in):`,
+          relayUrl,
+          ``,
+          `Expires: ${expiresAt.toISOString()}`,
+        ].join("\n");
+        const subject = `Trusty Squire: browser sign-in needed for ${service}`;
+
+        const accountForNotify =
+          notifyChannel === "email"
+            ? { email: account.email, telegram_chat_id: null }
+            : notifyChannel === "telegram"
+              ? { email: "", telegram_chat_id: account.telegram_chat_id }
+              : account;
+        const outcome = await notifyAccountUser(
+          {
+            account: accountForNotify,
+            telegramText: text,
+            emailSubject: subject,
+            emailText: text,
+          },
+          {
+            ...(notifyChannel !== "telegram" ? { emailForwarder: forwarder } : {}),
+            ...(telegramSender !== undefined ? { telegramSender } : {}),
+          },
+        );
+        if (!outcome.sent) {
+          reply.code(503).send({
+            sent: false,
+            deduped: false,
+            attempt_id: attemptId,
+            relay_url: relayUrl,
+            expires_at: expiresAt.toISOString(),
+            delivery: {
+              channel: outcome.channel,
+              status: "failed",
+              error: outcome.error ?? "send_failed",
+            },
+            error: outcome.error ?? "send_failed",
+          });
+          return;
+        }
+        reply.code(200).send({
+          sent: true,
+          deduped: false,
+          attempt_id: attemptId,
+          relay_url: relayUrl,
+          expires_at: expiresAt.toISOString(),
+          delivery: { channel: outcome.channel, status: "sent" },
+        });
         return;
       }
 

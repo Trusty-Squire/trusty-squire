@@ -410,7 +410,12 @@ export interface SquireClientSession {
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<OpaqueFrameInfo[]>>;
   share(
-    params?: PageScopeParams & { readonly reason?: string; readonly foreground?: boolean },
+    params?: PageScopeParams & {
+      readonly reason?: string;
+      readonly foreground?: boolean;
+      readonly mode?: "watch" | "takeover";
+      readonly notify?: "none" | "auto" | "telegram" | "email";
+    },
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<Record<string, unknown>>>;
   stopShare(

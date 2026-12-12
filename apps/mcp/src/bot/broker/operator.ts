@@ -40,6 +40,7 @@ import {
   createSquirewrightLiveShareProvider,
   peekStickyProxyForProfile,
   resolveDriverBackendKind,
+  ShareGateway,
   SquirewrightDriver,
   SquirewrightSessionView,
   type DriverBackendKind,
@@ -51,6 +52,12 @@ import {
   type CaptchaVisionSolver,
   type Tier1CaptchaOptions,
 } from "../driver/index.js";
+import {
+  CookieFlushHoldTracker,
+  loadCookieJournal,
+  saveCookieJournal,
+} from "../cookie-journal.js";
+import { BrokerTakeoverCoordinator } from "./takeover-coordinator.js";
 import type { LocalCaptchaVisionChallenge } from "../driver/types.js";
 import {
   ReplBrokerBridge,
@@ -507,6 +514,9 @@ export class OperatorBroker implements BrokerTransportPort {
     { principalId: string; controller: AbortController }
   >();
   private fallbackCustody: MultiProfileBrokerCustody | undefined;
+  private readonly shareGateway: ShareGateway;
+  private readonly takeoverCoordinator = new BrokerTakeoverCoordinator();
+  private readonly cookieFlushHold = new CookieFlushHoldTracker();
 
   constructor(
     private readonly config: {
@@ -586,6 +596,11 @@ export class OperatorBroker implements BrokerTransportPort {
       callerCaptureSinks?: Record<string, CallerCaptureSink>;
     },
   ) {
+    this.shareGateway = new ShareGateway({
+      ...(config.shareTunnelFactory !== undefined
+        ? { tunnelFactory: config.shareTunnelFactory }
+        : {}),
+    });
     let journal = config.ceremonyJournal;
     if (journal === undefined && config.ceremonyJournalPath !== undefined) {
       journal = new CeremonyJournal(config.ceremonyJournalPath);
@@ -1513,6 +1528,7 @@ export class OperatorBroker implements BrokerTransportPort {
                   : {}),
                 profileDir: cellProfileDir,
                 launchMarker,
+                gracefulQuitTimeoutMs: () => this.cookieFlushHold.effectiveGracefulQuitTimeoutMs(3_000),
                 onProcessSpawned,
                 onChromeSpawned: onSpawned,
                 ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
@@ -1525,13 +1541,31 @@ export class OperatorBroker implements BrokerTransportPort {
                 ...this.squirewrightCaptchaDriverOptions(),
                 signal: launchSignal,
               });
+              // Restore persisted session cookies from the encrypted local journal
+              // before admitting agent sessions (recovers session-only cookies lost
+              // on Chrome restart/crash).
+              const savedJournal = loadCookieJournal(cellProfileDir);
+              if (savedJournal !== null && savedJournal.cookies.length > 0) {
+                await launched.restoreCookies(savedJournal.cookies).catch(() => undefined);
+              }
               return {
                 driver: launched,
                 proxyKey: launched.effectiveProxyUrl,
                 isClosed: () => launched.client.isClosed,
                 isProcessExited: () => launched.isProcessExited,
                 chromeIdentity: () => launched.chromeIdentity,
-                close: () => launched.close(),
+                close: async () => {
+                  // Snapshot cookies into encrypted journal before graceful quit.
+                  const cookies = await launched.exportCookies().catch(() => null);
+                  if (cookies !== null && cookies.length > 0) {
+                    try {
+                      saveCookieJournal(cellProfileDir, cookies);
+                    } catch {
+                      // Best-effort local cookie journal persistence.
+                    }
+                  }
+                  await launched.close();
+                },
               };
             },
           });
@@ -1611,6 +1645,10 @@ export class OperatorBroker implements BrokerTransportPort {
             landed = await withOperatorRequestContext(signal, () =>
               driver.newPage({
                 ...(input.serviceUrl.length > 0 ? { url: input.serviceUrl } : {}),
+                // Give concurrent sessions on the shared profile their own top-level
+                // Chrome window so simultaneous live-share screencasts don't starve
+                // background tabs or fight over focus.
+                newWindow: true,
               }),
             );
           } else {
@@ -1642,10 +1680,27 @@ export class OperatorBroker implements BrokerTransportPort {
           throw err;
         }
 
-        const liveShareProvider = createSquirewrightLiveShareProvider(
-          driver,
-          this.config.shareTunnelFactory,
-        );
+        let replBridgeRef: ReplBrokerBridge | null = null;
+        const liveShareProvider = createSquirewrightLiveShareProvider(driver, {
+          gateway: this.shareGateway,
+          waitForAtomicOperation: async () => {
+            await replBridgeRef?.waitForAtomicVaultOperation();
+          },
+          onHandback: async () => {
+            this.cookieFlushHold.markHandback();
+            if (!isEphemeral && profileDir !== undefined) {
+              const cookies = await driver.exportCookies().catch(() => null);
+              if (cookies !== null && cookies.length > 0) {
+                try {
+                  saveCookieJournal(profileDir, cookies);
+                } catch {
+                  // Best-effort local cookie journal persistence.
+                }
+              }
+            }
+            await this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+          },
+        });
         const unbindGate = driver.bindCeremonyGate(this.authority.ceremonyGate);
         let sessionApi: ApiClient | null = pinnedApi;
         let sessionAccountId: string | null = account?.accountId ?? null;
@@ -1684,6 +1739,7 @@ export class OperatorBroker implements BrokerTransportPort {
           unbindGate();
           defaultVault.cleanup();
           void liveShareProvider.stopShare().catch(() => undefined);
+          void this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
           void releaseDriver();
         };
 
@@ -1818,10 +1874,31 @@ export class OperatorBroker implements BrokerTransportPort {
             if (sessionApi === null) return undefined;
             return await sessionApi.notifyHeightenedAuth(payload, signal);
           },
+          notifyHumanTakeover: async (takeoverInput, signal) => {
+            if (sessionApi === null) return undefined;
+            return await this.takeoverCoordinator.registerOrCoalesce({
+              profileId: profileDir ?? "default",
+              sessionId: takeoverInput.sessionId,
+              realOrigin: takeoverInput.realOrigin,
+              service: takeoverInput.service,
+              upstreamTicketUrl: takeoverInput.upstreamTicketUrl,
+              expiresAt: takeoverInput.expiresAt,
+              ...(takeoverInput.quotedReason !== undefined
+                ? { quotedReason: takeoverInput.quotedReason }
+                : {}),
+              notifyChannel: takeoverInput.notifyChannel,
+              api: sessionApi,
+              ...(signal !== undefined ? { signal } : {}),
+            });
+          },
+          onShareStopped: async () => {
+            await this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+          },
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
             : {}),
         });
+        replBridgeRef = replBridge;
 
         this.replBridges.set(id, {
           principal: { ...principal },
@@ -1968,6 +2045,7 @@ export class OperatorBroker implements BrokerTransportPort {
     if (this.ownsUnlockCoordinator) {
       this.vaultUnlockCoordinator.clear();
     }
+    await this.shareGateway.close().catch(() => undefined);
     this.ownedJournal?.close();
   }
 }
