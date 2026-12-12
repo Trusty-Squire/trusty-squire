@@ -356,6 +356,7 @@ export default function InstallPage() {
                   <button
                     className={styles.btn}
                     type="button"
+                    data-install-finish="true"
                     onClick={finish}
                     disabled={finishing}
                   >
@@ -387,6 +388,7 @@ export default function InstallPage() {
             <button
               className={`${styles.btn} ${styles.btnInk} ${styles.wizardFinish}`}
               type="button"
+              data-install-finish="true"
               onClick={finish}
               disabled={finishing}
             >

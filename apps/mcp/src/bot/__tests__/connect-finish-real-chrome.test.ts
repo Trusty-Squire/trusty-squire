@@ -153,10 +153,20 @@ function buildTestDriverJs(): string {
   if (typeof window === "undefined" || window.__tsFinishHarnessInstalled) return;
   window.__tsFinishHarnessInstalled = true;
   const findFinish = () =>
-    [...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "Finish") || null;
+    [...document.querySelectorAll("button")].find((b) => {
+      const label = (b.textContent || "").trim();
+      return (
+        b.dataset.installFinish === "true" ||
+        label === "Finish" ||
+        label.startsWith("Skip & continue") ||
+        label.startsWith("Continue to Approvals & Alerts")
+      );
+    }) || null;
   const findRetryAlert = () => {
     const alerts = [...document.querySelectorAll('[role="alert"]')];
-    const match = alerts.find((el) => (el.textContent || "").includes("Please press Finish to retry"));
+    const match = alerts.find((el) =>
+      /Please try again|Please press Finish to retry/i.test(el.textContent || ""),
+    );
     return match ? (match.textContent || "") : "";
   };
   let busy = false;
@@ -625,8 +635,9 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         pendingActions.push("click_finish");
         await waitFor(
           () =>
-            Boolean(latestDomState?.retryAlertText.includes("Please press Finish to retry")) &&
-            latestDomState?.finishEnabled === true,
+            /Please try again|Please press Finish to retry/i.test(
+              latestDomState?.retryAlertText ?? "",
+            ) && latestDomState?.finishEnabled === true,
           30_000,
         );
         expect(failedPosts).toBe(3);
