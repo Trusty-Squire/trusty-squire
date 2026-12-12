@@ -1,5 +1,12 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.1 (2026-12-11)
+
+- Solve checkbox/Turnstile, slider and press-and-hold CAPTCHAs locally in Squirewright, with a bounded vision handoff for image challenges and no third-party solver (#1260).
+- Restore broker-side Gmail signup verification: fill emailed one-time codes and open verification links without returning them to the caller (#1273).
+- Fix scrolled hit-test coordinates and port the shield to the Squirewright driver (#1272).
+- REPL ergonomics: page metadata on observe, label and auth shape on capture, documented `captureFromPage` (#1270); allow same-domain API hosts on vault capture (#1269).
+
 ## 1.4.0-rc.2 (2026-12-11)
 
 - Default REPL/RPC `page.observe()` to compact `ax` mode (64 KiB limit). Raise the host-to-worker `rpc_reply` frame limit (`maxReplyFrameBytes`) to 8 MiB and handle oversized replies without terminating the session. Worker-to-host frames stay capped at 256 KiB (#1262).
