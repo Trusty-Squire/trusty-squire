@@ -61,6 +61,9 @@ export const ceremonyStartSchema = z
     // Present only for `--force-relogin=github`: the window stays open until
     // the GitHub session reaches the profile, not only until Finish.
     requestedProvider: z.literal("github").optional(),
+    // Link-only mode (`connect --skip-browser`): track the claim in the
+    // background without opening Chrome or starting noVNC.
+    skipBrowser: z.boolean().optional(),
     // Old provider sessions to sign out in the ceremony tab first, because
     // the standalone cookie clear found the profile busy.
     forceReloginProviders: z.array(oauthProvider).optional(),
@@ -85,7 +88,9 @@ export type CeremonyView =
   | {
       state: "live";
       confirm_url: string;
-      browser_location: Exclude<CeremonyBrowserPlacement, { kind: "unreachable" }>;
+      browser_location:
+        | Exclude<CeremonyBrowserPlacement, { kind: "unreachable" }>
+        | { kind: "none" };
       // True when this call joined a ceremony that was already running.
       reused: boolean;
     }
@@ -109,9 +114,8 @@ export type InstallStatus =
       account_id: string;
       install_preferences?: InstallClaim["preferences"];
       finished: boolean;
-      handoff_url?: string;
     }
-  | { status: "delivered"; finished: boolean; handoff_url?: string };
+  | { status: "delivered"; finished: boolean };
 
 export interface CeremonyObservedControl {
   ref: string;
@@ -154,6 +158,11 @@ export interface CeremonyHostDeps {
     windowControl: { showPhone: () => Promise<CeremonyDisplayClip>; restore: () => Promise<void> };
   }): Promise<SharedCeremonyExposure>;
   pollStatus(apiBase: string, setupCode: string): Promise<InstallStatus>;
+  fetchHandoff?: (
+    apiBase: string,
+    setupCode: string,
+    agentSessionToken: string,
+  ) => Promise<string | undefined>;
   finalize(
     plan: CeremonyFinalizePlan,
     claim: InstallClaim,
@@ -173,7 +182,7 @@ interface LiveCeremony {
   request: CeremonyStartRequest;
   finalize: CeremonyFinalizePlan;
   view: Extract<CeremonyView, { state: "live" }>;
-  tab: CeremonyTab;
+  tab: CeremonyTab | null;
   stopExposure: (() => Promise<void>) | null;
   publishHandoff: ((handoffUrl: string) => void) | null;
   deadline: number;
@@ -214,12 +223,18 @@ export class BrokerCeremonyHost {
   private readonly pollIntervalMs: number;
   private readonly handoffGraceMs: number;
   private readonly openExternalUrl: (url: string) => Promise<void>;
+  private readonly fetchHandoff: (
+    apiBase: string,
+    setupCode: string,
+    agentSessionToken: string,
+  ) => Promise<string | undefined>;
 
   constructor(private readonly deps: CeremonyHostDeps) {
     this.now = deps.now ?? Date.now;
     this.sleep = deps.sleep ?? ((ms) => new Promise((resolve) => setTimeout(resolve, ms)));
     this.pollIntervalMs = deps.pollIntervalMs ?? POLL_INTERVAL_MS;
     this.handoffGraceMs = deps.handoffGraceMs ?? HANDOFF_GRACE_MS;
+    this.fetchHandoff = deps.fetchHandoff ?? fetchInstallHandoff;
     this.openExternalUrl =
       deps.openExternalUrl ??
       (async (url: string) => {
@@ -332,6 +347,29 @@ export class BrokerCeremonyHost {
 
   private async open(request: CeremonyStartRequest): Promise<CeremonyView> {
     const deadline = this.now() + request.ttlMs;
+    if (request.skipBrowser === true) {
+      const live: LiveCeremony = {
+        request,
+        finalize: request.finalize,
+        view: {
+          state: "live",
+          confirm_url: request.confirmUrl,
+          browser_location: { kind: "none" },
+          reused: false,
+        },
+        tab: null,
+        stopExposure: null,
+        publishHandoff: null,
+        deadline,
+        claim: null,
+        session: null,
+        ended: null,
+      };
+      this.live = live;
+      this.deps.log("[ceremony] link-only sign-in open (no browser); waiting for the claim");
+      void this.run(this.live);
+      return this.live.view;
+    }
     const tab = await this.deps.openTab(request.confirmUrl, { background: false });
     let exposure: SharedCeremonyExposure;
     try {
@@ -441,10 +479,12 @@ export class BrokerCeremonyHost {
           status.finished;
         if (finished && live.session !== null && (await this.requestedProviderPresent(live))) {
           const handoffUrl =
-            status !== null &&
-            (status.status === "claimed" || status.status === "delivered") &&
-            typeof status.handoff_url === "string"
-              ? status.handoff_url
+            live.request.skipBrowser !== true && live.session.agent_session_token !== undefined
+              ? await this.fetchHandoff(
+                  live.request.apiBase,
+                  live.request.setupCode,
+                  live.session.agent_session_token,
+                ).catch(() => undefined)
               : undefined;
           await this.end(live, "finished", handoffUrl);
           return;
@@ -506,7 +546,7 @@ export class BrokerCeremonyHost {
       // Helpers first (they are the daemon's own children); then the tab.
       // The display and the browser stay with the broker.
       await live.stopExposure?.().catch(() => undefined);
-      await live.tab.close().catch(() => undefined);
+      await live.tab?.close().catch(() => undefined);
       if (this.live === live) this.live = null;
       this.deps.log(
         `[ceremony] sign-in window closed: ${reason}` +
@@ -528,7 +568,6 @@ export async function pollInstallStatus(
   if (!res.ok) throw new Error(`install status poll failed (HTTP ${res.status})`);
   const body = (await res.json()) as Record<string, unknown>;
   const finished = body.finished === true;
-  const handoffUrl = typeof body.handoff_url === "string" ? body.handoff_url : undefined;
   if (body.status === "claimed" && typeof body.agent_session_token === "string") {
     const preferences = body.install_preferences;
     return {
@@ -539,18 +578,38 @@ export async function pollInstallStatus(
         ? { install_preferences: preferences as InstallClaim["preferences"] }
         : {}),
       finished,
-      ...(handoffUrl !== undefined ? { handoff_url: handoffUrl } : {}),
     };
   }
   if (body.status === "delivered") {
     return {
       status: "delivered",
       finished,
-      ...(handoffUrl !== undefined ? { handoff_url: handoffUrl } : {}),
     };
   }
   if (body.status === "expired") return { status: "expired" };
   return { status: "pending" };
+}
+
+/** Authenticated handoff URL lookup for the claimed broker daemon. */
+export async function fetchInstallHandoff(
+  apiBase: string,
+  setupCode: string,
+  agentSessionToken: string,
+  fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+): Promise<string | undefined> {
+  const res = await fetchImpl(
+    `${apiBase}/v1/mcp/install/${encodeURIComponent(setupCode)}/handoff`,
+    {
+      method: "POST",
+      headers: {
+        Authorization: `Bearer ${agentSessionToken}`,
+        Accept: "application/json",
+      },
+    },
+  );
+  if (!res.ok) return undefined;
+  const body = (await res.json()) as Record<string, unknown>;
+  return typeof body.handoff_url === "string" ? body.handoff_url : undefined;
 }
 
 function controlRoleFromElement(el: InteractiveElement): string | null {

@@ -85,16 +85,62 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
   }
 
   async markFinished(token: string, now: Date): Promise<boolean> {
-    // Only the first Finish sets the time; a repeated press still succeeds.
+    // Only the first Finish sets the time; a repeated press still succeeds
+    // while within the install window.
     await this.prisma.pairingToken.updateMany({
-      where: { token, status: { in: ["claimed", "delivered"] }, finished_at: null } as Record<
-        string,
-        unknown
-      >,
+      where: {
+        token,
+        status: { in: ["claimed", "delivered"] },
+        expires_at: { gt: now },
+        finished_at: null,
+      } as Record<string, unknown>,
       data: { finished_at: now },
     });
     const row = await this.prisma.pairingToken.findUnique({ where: { token } });
-    return row !== null && row.finished_at !== null;
+    return row !== null && row.finished_at !== null && now <= row.expires_at;
+  }
+
+  async finishAndIssueHandoff(
+    token: string,
+    now: Date,
+    handoffToken: string,
+    handoffExpiresAt: Date,
+  ): Promise<
+    | { status: "ok"; account_id: string; handoff_token: string | null }
+    | { status: "expired" }
+    | { status: "not_claimed" }
+    | { status: "not_found" }
+  > {
+    // Single atomic update: publish finished_at and handoff_token together so
+    // no poller can ever observe finished=true before handoff_token is stored.
+    await this.prisma.pairingToken.updateMany({
+      where: {
+        token,
+        status: { in: ["claimed", "delivered"] },
+        expires_at: { gt: now },
+        finished_at: null,
+      } as Record<string, unknown>,
+      data: {
+        finished_at: now,
+        handoff_token: handoffToken,
+        handoff_expires_at: handoffExpiresAt,
+      },
+    });
+    const row = await this.prisma.pairingToken.findUnique({ where: { token } });
+    if (row === null) return { status: "not_found" };
+    if (now > row.expires_at) return { status: "expired" };
+    if ((row.status !== "claimed" && row.status !== "delivered") || row.account_id === null) {
+      return { status: "not_claimed" };
+    }
+    if (row.finished_at === null) return { status: "not_claimed" };
+    const activeToken =
+      row.handoff_token != null &&
+      row.handoff_consumed_at == null &&
+      row.handoff_expires_at != null &&
+      now <= row.handoff_expires_at
+        ? row.handoff_token
+        : null;
+    return { status: "ok", account_id: row.account_id, handoff_token: activeToken };
   }
 
   async issueHandoffToken(

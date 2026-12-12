@@ -228,6 +228,7 @@
 
       const params = new URLSearchParams(location.hash.replace(/^#/, ""));
       const password = params.get("p") || params.get("password") || "";
+      const handoffSecret = params.get("h") || "";
       const dot = document.getElementById("dot");
       const msg = document.getElementById("msg");
       const screen = document.getElementById("screen");
@@ -240,8 +241,49 @@
       const wsUrl =
         (location.protocol === "https:" ? "wss://" : "ws://") + location.host + "/websockify";
 
+      let vncAuthorized = false;
       let handoffTriggered = false;
       let handoffPollTimer = null;
+      let handoffContextPromise = null;
+
+      function decodeBase64(b64) {
+        const bin = atob(b64);
+        const bytes = new Uint8Array(bin.length);
+        for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+        return bytes;
+      }
+
+      function bytesToHex(bytes) {
+        return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+      }
+
+      function getHandoffContext() {
+        if (!handoffSecret || !password || !globalThis.crypto?.subtle) return null;
+        if (handoffContextPromise === null) {
+          const enc = new TextEncoder();
+          handoffContextPromise = (async () => {
+            const pathHash = new Uint8Array(
+              await crypto.subtle.digest(
+                "SHA-256",
+                enc.encode("ts-handoff-path-v1:" + handoffSecret + ":" + password),
+              ),
+            );
+            const keyBytes = await crypto.subtle.digest(
+              "SHA-256",
+              enc.encode("ts-handoff-key-v1:" + handoffSecret + ":" + password),
+            );
+            const cryptoKey = await crypto.subtle.importKey(
+              "raw",
+              keyBytes,
+              { name: "AES-GCM" },
+              false,
+              ["decrypt"],
+            );
+            return { artifactPath: "./handoff-" + bytesToHex(pathHash) + ".json", cryptoKey };
+          })();
+        }
+        return handoffContextPromise;
+      }
 
       function isSafeHandoffUrl(raw) {
         if (typeof raw !== "string") return false;
@@ -288,26 +330,40 @@
       }
 
       async function checkHandoff() {
-        if (handoffTriggered) return false;
+        if (handoffTriggered || !vncAuthorized) return false;
+        const ctxPromise = getHandoffContext();
+        if (ctxPromise === null) return false;
         try {
-          const res = await fetch("./ceremony-handoff.json?t=" + Date.now(), {
+          const { artifactPath, cryptoKey } = await ctxPromise;
+          const res = await fetch(artifactPath + "?t=" + Date.now(), {
             cache: "no-store",
           });
           if (!res.ok) return false;
-          const data = await res.json();
+          const sealed = await res.json();
+          if (
+            !sealed ||
+            sealed.v !== 1 ||
+            sealed.alg !== "A256GCM" ||
+            typeof sealed.iv !== "string" ||
+            typeof sealed.ct !== "string"
+          ) {
+            return false;
+          }
+          const plainBuf = await crypto.subtle.decrypt(
+            { name: "AES-GCM", iv: decodeBase64(sealed.iv) },
+            cryptoKey,
+            decodeBase64(sealed.ct),
+          );
+          const data = JSON.parse(new TextDecoder().decode(plainBuf));
           if (data && data.finished === true && isSafeHandoffUrl(data.handoff_url)) {
             showHandoff(data.handoff_url);
             return true;
           }
         } catch {
-          // Not written yet or websockify already shut down.
+          // Not written yet, auth mismatch, or websockify already shut down.
         }
         return false;
       }
-
-      handoffPollTimer = setInterval(() => {
-        void checkHandoff();
-      }, 1500);
 
       let rfb;
       try {
@@ -321,8 +377,14 @@
 
       if (rfb) {
         rfb.addEventListener("connect", () => {
+          vncAuthorized = true;
           dot.className = "ok";
           msg.style.display = "none";
+          if (handoffPollTimer === null) {
+            handoffPollTimer = setInterval(() => {
+              void checkHandoff();
+            }, 1500);
+          }
         });
         rfb.addEventListener("disconnect", async () => {
           const handedOff = await checkHandoff();

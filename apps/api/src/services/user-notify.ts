@@ -61,7 +61,7 @@ export async function notifyAccountUser(
     }
     return {
       sent: false,
-      channel: telegramAttempted ? "telegram" : "email",
+      channel: "email",
       telegramAttempted,
       ...(emailResult.error !== undefined ? { error: emailResult.error } : {}),
     };

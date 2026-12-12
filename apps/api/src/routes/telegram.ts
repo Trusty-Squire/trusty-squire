@@ -30,7 +30,10 @@ export const registerTelegramRoute: FastifyPluginAsync<{
     const expiresAt = new Date(now.getTime() + LINK_TTL_MS);
     await opts.deps.telegramLinkTokenStore.create(auth.account_id, token, expiresAt);
     const username = process.env.TELEGRAM_BOT_USERNAME ?? "trusty_squire_bot";
-    return reply.code(201).send({ url: `https://t.me/${username}?start=${token}` });
+    return reply.code(201).send({
+      url: `https://t.me/${username}?start=${token}`,
+      expires_at: expiresAt.toISOString(),
+    });
   });
 
   fastify.delete("/v1/telegram/link", { preHandler: opts.requireWeb }, async (req, reply) => {

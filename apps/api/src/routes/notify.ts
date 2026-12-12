@@ -2,9 +2,7 @@ import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
 import type { AccountStore } from "../services/in-memory-account-store.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
 import { buildEmailForwarder } from "../services/webhook-forwarder.js";
-import { sendTelegramMessage } from "../services/telegram.js";
-
-type TelegramSender = (chatId: string, text: string) => Promise<boolean>;
+import { notifyAccountUser, type TelegramSender } from "../services/user-notify.js";
 
 export interface NotifyRouteDeps {
   accountStore: AccountStore;
@@ -45,6 +43,7 @@ function pruneDedupe(nowMs: number): void {
 
 function buildEmail(opts: {
   digit: string | null;
+  promptKind: "number_match" | "tap_confirm" | "unreadable";
   service: string;
   windowSeconds: number;
   attemptId: string;
@@ -73,6 +72,24 @@ function buildEmail(opts: {
       ].join("\n"),
     };
   }
+  if (opts.promptKind === "tap_confirm") {
+    return {
+      subject: `Trusty Squire: tap to confirm it's you on Google (${opts.service})`,
+      text: [
+        `Google is asking you to confirm it's you on your phone to complete the ${opts.service} sign-in.`,
+        ``,
+        `Open the Google prompt on your phone (or any device signed into your Google account) and tap Yes to confirm it's you.`,
+        ``,
+        `You have about ${minutes} minute${minutes === 1 ? "" : "s"}.`,
+        `This applies only while the matching prompt is still visible.`,
+        `Observed: ${opts.observedAt}`,
+        `Expires: ${opts.expiresAt ?? "unknown; use only while the prompt remains visible"}`,
+        `Attempt: ${opts.attemptId} / ${opts.challengeRevision}`,
+        ``,
+        `— Trusty Squire`,
+      ].join("\n"),
+    };
+  }
   return {
     subject: `Trusty Squire: Google challenge — number unreadable (${opts.service})`,
     text: [
@@ -80,7 +97,7 @@ function buildEmail(opts: {
       ``,
       `You have about ${minutes} minute${minutes === 1 ? "" : "s"}.`,
       ``,
-      `Open the Google app on your phone — it will show the number to tap.`,
+      `Open the Google app on your phone — tap Yes or the matching number to confirm it's you.`,
       `This applies only while the matching prompt is still visible.`,
       `Observed: ${opts.observedAt}`,
       `Expires: ${opts.expiresAt ?? "unknown; use only while the prompt remains visible"}`,
@@ -100,7 +117,7 @@ export async function registerNotifyRoute(
 ): Promise<void> {
   const now = (): Date => opts.deps.now?.() ?? new Date();
   const forwarder = buildEmailForwarder(opts.deps.emailForwarder);
-  const sendTelegram = opts.deps.telegramSender ?? sendTelegramMessage;
+  const telegramSender = opts.deps.telegramSender;
 
   fastify.post(
     "/v1/notify/heightened-auth",
@@ -131,11 +148,16 @@ export async function registerNotifyRoute(
         return;
       }
 
-      // digit is optional — null means "Google challenge but extractor
-      // didn't recognize the number". The email body is different but
-      // the route shape is the same.
+      // digit is optional — null means either tap-to-confirm ("verify it's you")
+      // or an unreadable number-match challenge.
       const rawDigit = b.digit;
       const digit = typeof rawDigit === "string" && /^\d{1,3}$/.test(rawDigit) ? rawDigit : null;
+      const promptKind: "number_match" | "tap_confirm" | "unreadable" =
+        digit !== null
+          ? "number_match"
+          : b.prompt_kind === "tap_confirm" || b.challenge_kind === "verification"
+            ? "tap_confirm"
+            : "unreadable";
 
       const rawWindow = b.window_seconds;
       const windowSeconds =
@@ -210,6 +232,7 @@ export async function registerNotifyRoute(
         (async (): Promise<DeliveryResult> => {
           const { subject, text } = buildEmail({
             digit,
+            promptKind,
             service,
             windowSeconds,
             attemptId,
@@ -217,24 +240,30 @@ export async function registerNotifyRoute(
             observedAt,
             expiresAt,
           });
-          if (account.telegram_chat_id !== null) {
-            const telegramSent = await sendTelegram(account.telegram_chat_id, text).catch(
-              () => false,
-            );
-            if (telegramSent) {
-              return { sent: true, delivery: { channel: "telegram", status: "sent" } };
-            }
-          }
-          const result = await forwarder.sendDirect({ to: account.email, subject, text });
-          if (result.success) {
-            return { sent: true, delivery: { channel: "email", status: "sent" } };
+          const outcome = await notifyAccountUser(
+            {
+              account,
+              telegramText: text,
+              emailSubject: subject,
+              emailText: text,
+            },
+            {
+              emailForwarder: forwarder,
+              ...(telegramSender !== undefined ? { telegramSender } : {}),
+            },
+          );
+          if (outcome.sent) {
+            return {
+              sent: true,
+              delivery: { channel: outcome.channel, status: "sent" },
+            };
           }
           return {
             sent: false,
             delivery: {
-              channel: "email",
+              channel: outcome.channel,
               status: "failed",
-              error: result.error ?? "send_failed",
+              error: outcome.error ?? "send_failed",
             },
           };
         })();

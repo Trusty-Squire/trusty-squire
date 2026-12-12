@@ -129,6 +129,7 @@ function harness(overrides: Partial<CeremonyHostDeps> = {}): Harness {
         current = { status: "delivered", finished: current.finished };
       return answer;
     },
+    fetchHandoff: async () => undefined,
     finalize,
     writeAgentConfigs,
     detectProviders: async () => ["google"],
@@ -502,11 +503,15 @@ describe("broker-owned connect ceremony", () => {
     expect(h.tabs[0]!.close).toHaveBeenCalled();
   });
 
-  it("publishes handoff_url to the outer noVNC wrapper before closing a virtual ceremony", async () => {
+  it("fetches handoff_url with agent token and publishes to the outer noVNC wrapper before closing", async () => {
     const publishHandoff = vi.fn();
     const stop = vi.fn(async () => undefined);
+    const fetchHandoff = vi.fn(
+      async () => "https://trustysquire.ai/install/channels?handoff=hf_novnc_1",
+    );
     const h = harness({
       handoffGraceMs: 0,
+      fetchHandoff,
       expose: async () => ({
         kind: "exposed",
         url: VNC_URL,
@@ -518,9 +523,13 @@ describe("broker-owned connect ceremony", () => {
     h.setStatus({
       ...CLAIMED,
       finished: true,
-      handoff_url: "https://trustysquire.ai/install/channels?handoff=hf_novnc_1",
     });
     await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalled());
+    expect(fetchHandoff).toHaveBeenCalledWith(
+      "https://api.invalid",
+      "code-1",
+      CLAIMED.agent_session_token,
+    );
     expect(publishHandoff).toHaveBeenCalledWith(
       "https://trustysquire.ai/install/channels?handoff=hf_novnc_1",
     );
@@ -531,21 +540,43 @@ describe("broker-owned connect ceremony", () => {
 
   it("opens handoff_url in the OS default browser after a local host_screen ceremony finishes", async () => {
     const openExternalUrl = vi.fn(async () => undefined);
+    const fetchHandoff = vi.fn(
+      async () => "https://trustysquire.ai/install/channels?handoff=hf_local_1",
+    );
     const h = harness({
       handoffGraceMs: 0,
       openExternalUrl,
+      fetchHandoff,
       expose: async () => ({ kind: "already_visible", reason: "own screen" }),
     });
     await h.host.call(startRequest({ callerHasDisplay: true }));
     h.setStatus({
       ...CLAIMED,
       finished: true,
-      handoff_url: "https://trustysquire.ai/install/channels?handoff=hf_local_1",
     });
     await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalled());
     expect(openExternalUrl).toHaveBeenCalledWith(
       "https://trustysquire.ai/install/channels?handoff=hf_local_1",
     );
+  });
+
+  it("completes a link-only skipBrowser ceremony in the background without opening a browser", async () => {
+    const expose = vi.fn();
+    const h = harness({ expose });
+    const view = await h.host.call(startRequest({ skipBrowser: true }));
+    expect(view).toEqual({
+      state: "live",
+      confirm_url: "https://trustysquire.ai/install?token=code-1",
+      browser_location: { kind: "none" },
+      reused: false,
+    });
+    expect(h.tabs).toHaveLength(0);
+    expect(expose).not.toHaveBeenCalled();
+
+    // Claim lands asynchronously after connect has already returned.
+    h.setStatus({ ...CLAIMED, finished: true });
+    await vi.waitFor(() => expect(h.finalize).toHaveBeenCalledTimes(1));
+    await vi.waitFor(() => expect(h.host.current()).toEqual({ state: "none" }));
   });
 
   it("rejects a malformed request before opening anything", async () => {

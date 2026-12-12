@@ -27,9 +27,11 @@ import {
   createRemoteLoginRig,
   createRemoteLoginVncSecrets,
   exposeRemoteLoginDisplay,
+  handoffArtifactName,
   namedTunnelConfig,
   type NamedLoginTunnel,
   registerRemoteLoginRigCleanup,
+  sealCeremonyHandoff,
   teardownRemoteLoginRig,
   type RemoteLoginRig,
 } from "./remote-login-display.js";
@@ -364,15 +366,23 @@ export async function exposeSharedBrokerCeremonyDisplay(
     kind: "exposed",
     url,
     publishHandoff: (handoffUrl: string) => {
-      if (exposureRig.webDir === undefined) return;
+      if (
+        exposureRig.webDir === undefined ||
+        exposureRig.handoffSecret === undefined ||
+        exposureRig.vncPassword === undefined
+      ) {
+        return;
+      }
       try {
-        writeFileSync(
-          join(exposureRig.webDir, "ceremony-handoff.json"),
-          JSON.stringify({ finished: true, handoff_url: handoffUrl }),
-          { mode: 0o600 },
+        const artifact = handoffArtifactName(exposureRig.handoffSecret, exposureRig.vncPassword);
+        const sealed = sealCeremonyHandoff(
+          handoffUrl,
+          exposureRig.handoffSecret,
+          exposureRig.vncPassword,
         );
+        writeFileSync(join(exposureRig.webDir, artifact), JSON.stringify(sealed), { mode: 0o600 });
       } catch {
-        // Best-effort handoff signal for the outer noVNC page.
+        // Best-effort sealed handoff signal for the authenticated noVNC viewer.
       }
     },
     stop: async () => {

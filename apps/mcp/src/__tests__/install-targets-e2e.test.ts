@@ -126,6 +126,7 @@ vi.mock("../bot/profile.js", async (importOriginal) => {
 // install/cli.ts module pulls in api-client + bot at top level, so
 // this ordering is load-bearing.
 import {
+  confirmLiveGoogleProviderSnapshot,
   detectProviderSessionsFromProfile,
   probeProviderSessionsAfterCeremony,
   requestBrokerCeremony,
@@ -286,7 +287,8 @@ async function emulateBrokerCeremony(
   return {
     state: "live",
     confirm_url: request.confirmUrl,
-    browser_location: { kind: "virtual", url: TUNNEL_URL },
+    browser_location:
+      request.skipBrowser === true ? { kind: "none" } : { kind: "virtual", url: TUNNEL_URL },
     reused: false,
   };
 }
@@ -662,28 +664,29 @@ describe("connect --target=<agent> writes a valid config", () => {
     expect(lastCeremonyStart().setupCode).toBe("test_setup_code");
   });
 
-  it("still checks the bot profile after a --skip-browser claim", async () => {
-    vi.mocked(probeProviderSessionsAfterCeremony).mockClear();
-    vi.mocked(probeProviderSessionsAfterCeremony).mockResolvedValueOnce([]);
+  it("hands --skip-browser off to the broker without opening a browser or blocking while claim is pending", async () => {
+    const openMod = await import("open");
+    vi.mocked(openMod.default).mockClear();
+    vi.mocked(installPoll).mockResolvedValueOnce({ status: "pending" });
     const channel = captureMachineChannel();
     try {
-      await expect(
-        connect({
-          command: "connect",
-          target: "hermes",
-          apiBase: "https://test.invalid",
-          skipBrowser: true,
-          forceRelogin: false,
-          noRegistry: false,
-          noInteractive: true,
-          json: true,
-        }),
-      ).rejects.toThrow('process.exit unexpectedly called with "1"');
-      expect(probeProviderSessionsAfterCeremony).toHaveBeenCalledOnce();
+      await connect({
+        command: "connect",
+        target: "hermes",
+        apiBase: "https://test.invalid",
+        skipBrowser: true,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: true,
+        json: true,
+      });
+      expect(openMod.default).not.toHaveBeenCalled();
+      expect(lastCeremonyStart().skipBrowser).toBe(true);
       expect(channel.terminal()).toMatchObject({
-        state: "no-browser",
-        reason: "provider_session_missing",
-        account: { providers: [] },
+        terminal: true,
+        state: "needs-sign-in",
+        sign_in_url: "https://test.invalid/install?token=test_setup_code",
+        browser_location: { kind: "none" },
       });
     } finally {
       channel.restore();
@@ -751,7 +754,8 @@ describe("connect --target=<agent> writes a valid config", () => {
   });
 
   it("uses the claimed account after another connect moves the pointer", async () => {
-    vi.mocked(probeProviderSessionsAfterCeremony).mockImplementationOnce(async () => {
+    vi.mocked(requestBrokerCeremony).mockImplementationOnce(async (profileDir, request) => {
+      const view = await emulateBrokerCeremony(profileDir, request);
       const storage = await openSessionStorage();
       await storage.write({
         api_base_url: "https://other-account.invalid",
@@ -760,7 +764,7 @@ describe("connect --target=<agent> writes a valid config", () => {
         agent_session_token: "other-agent-token",
         account_id: "acct_other",
       });
-      return ["google"];
+      return view;
     });
 
     await connect({
@@ -1229,10 +1233,9 @@ describe("connect --target=<agent> writes a valid config", () => {
     }
   });
 
-  // `open()` puts a real browser on the user's screen. Reporting "no browser
-  // was opened" there is an assumption standing in for an observation; Squire
-  // did not place that window and cannot say where it went.
-  it("does not claim no browser opened when --skip-browser handed off the link", async () => {
+  it("reports browser_location none and never calls open() on --skip-browser handoff", async () => {
+    const openMod = await import("open");
+    vi.mocked(openMod.default).mockClear();
     const machine = captureMachineChannel();
     try {
       await connect({
@@ -1246,12 +1249,110 @@ describe("connect --target=<agent> writes a valid config", () => {
         json: true,
       });
       const report = machine.terminal<{
-        browser_location: { kind: string; reason?: string };
+        state: string;
+        terminal: boolean;
+        browser_location: { kind: string };
       }>();
-      expect(report.browser_location.kind).toBe("unknown");
-      expect(report.browser_location.reason).toContain("default browser");
+      expect(openMod.default).not.toHaveBeenCalled();
+      expect(report.terminal).toBe(true);
+      expect(report.state).toBe("needs-sign-in");
+      expect(report.browser_location.kind).toBe("none");
     } finally {
       machine.restore();
+    }
+  });
+
+  it("replaces stale GitHub TTY reconnect prompt with a non-blocking hint", async () => {
+    const storage = await openSessionStorage();
+    await storage.write({
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "tsm_existing",
+      agent_session_token: "ts_existing_valid",
+      account_id: "acct_tty_hint",
+      consent_skillify_telemetry: true,
+      consent_operator_inbox_otp: true,
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("[]", { status: 200 }),
+    );
+    vi.mocked(detectProviderSessionsFromProfile).mockResolvedValueOnce(["google"]);
+    vi.mocked(confirmLiveGoogleProviderSnapshot).mockResolvedValueOnce(["google"]);
+    vi.mocked(confirm).mockClear();
+    const origIsTTY = process.stdout.isTTY;
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+      expect(confirm).not.toHaveBeenCalled();
+      expect(warn.mock.calls.flat().join("\n")).toContain("--force-relogin=github");
+    } finally {
+      Object.defineProperty(process.stdout, "isTTY", { value: origIsTTY, configurable: true });
+      fetchSpy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("preserves existing explicit account bindings when two detected harnesses belong to different accounts", async () => {
+    const alphaProfile = path.join(tmpHome, "profiles", "alpha");
+    const betaProfile = path.join(tmpHome, "profiles", "beta");
+    await AGENTS["claude-code"].writeConfig({
+      command: "npx",
+      args: ["-y", "@trusty-squire/mcp@latest", "server"],
+      env: {
+        TRUSTY_SQUIRE_AGENT_IDENTITY: "claude-code",
+        TRUSTY_SQUIRE_ACCOUNT_ID: "acct_alpha",
+        TRUSTY_SQUIRE_PROFILE_DIR: alphaProfile,
+      },
+    });
+    await AGENTS.cursor.writeConfig({
+      command: "npx",
+      args: ["-y", "@trusty-squire/mcp@latest", "server"],
+      env: {
+        TRUSTY_SQUIRE_AGENT_IDENTITY: "cursor",
+        TRUSTY_SQUIRE_ACCOUNT_ID: "acct_beta",
+        TRUSTY_SQUIRE_PROFILE_DIR: betaProfile,
+      },
+    });
+    const detectSpies = Object.values(AGENTS).map((a) =>
+      vi
+        .spyOn(a, "detect")
+        .mockResolvedValue(a.target === "claude-code" || a.target === "cursor"),
+    );
+    const prevProfile = process.env.TRUSTY_SQUIRE_PROFILE_DIR;
+    const prevAccount = process.env.TRUSTY_SQUIRE_ACCOUNT_ID;
+    const prevIdentity = process.env.TRUSTY_SQUIRE_AGENT_IDENTITY;
+    delete process.env.TRUSTY_SQUIRE_PROFILE_DIR;
+    delete process.env.TRUSTY_SQUIRE_ACCOUNT_ID;
+    delete process.env.TRUSTY_SQUIRE_AGENT_IDENTITY;
+    try {
+      await connect({
+        command: "connect",
+        apiBase: "https://test.invalid",
+        skipBrowser: true,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+      const claudeEnv = (await readSquireConfig("claude-code")).env as Record<string, string>;
+      const cursorEnv = (await readSquireConfig("cursor")).env as Record<string, string>;
+      expect(claudeEnv.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("acct_alpha");
+      expect(claudeEnv.TRUSTY_SQUIRE_PROFILE_DIR).toBe(alphaProfile);
+      expect(cursorEnv.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("acct_beta");
+      expect(cursorEnv.TRUSTY_SQUIRE_PROFILE_DIR).toBe(betaProfile);
+    } finally {
+      detectSpies.forEach((s) => s.mockRestore());
+      if (prevProfile !== undefined) process.env.TRUSTY_SQUIRE_PROFILE_DIR = prevProfile;
+      if (prevAccount !== undefined) process.env.TRUSTY_SQUIRE_ACCOUNT_ID = prevAccount;
+      if (prevIdentity !== undefined) process.env.TRUSTY_SQUIRE_AGENT_IDENTITY = prevIdentity;
     }
   });
 

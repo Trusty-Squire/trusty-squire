@@ -97,11 +97,24 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     const finish = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
     });
     expect(finish.statusCode).toBe(200);
     const { handoff_url } = finish.json() as { ok: boolean; handoff_url: string };
     const handoffToken = new URL(handoff_url).searchParams.get("handoff")!;
     expect(handoffToken.length).toBeGreaterThan(16);
+
+    // Claim preserves default-on registry preference.
+    const statusRes = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${setup_code}/status`,
+    });
+    expect(statusRes.statusCode).toBe(200);
+    expect(statusRes.json()).toMatchObject({
+      status: "claimed",
+      install_preferences: { registry_enabled: true, consent_operator_inbox_otp: true },
+    });
+    expect(statusRes.json()).not.toHaveProperty("handoff_url");
 
     // First exchange on the user's real browser sets the session cookie.
     const exchange = await app.inject({
@@ -140,9 +153,13 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/claim`,
       headers: { cookie },
-      payload: {},
+      payload: { tos_version: "2026-12", consent_captcha_solver: true },
     });
-    const finish = await app.inject({ method: "POST", url: `/v1/mcp/install/${setup_code}/finish` });
+    const finish = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
+    });
     const handoffToken = new URL((finish.json() as { handoff_url: string }).handoff_url).searchParams.get("handoff")!;
 
     const exchange = await app.inject({
@@ -169,9 +186,13 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/claim`,
       headers: { cookie },
-      payload: {},
+      payload: { tos_version: "2026-12", consent_captcha_solver: true },
     });
-    const finish = await app.inject({ method: "POST", url: `/v1/mcp/install/${setup_code}/finish` });
+    const finish = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
+    });
     const handoffToken = new URL((finish.json() as { handoff_url: string }).handoff_url).searchParams.get("handoff")!;
 
     nowMs += 5 * 60 * 1000 + 1;
@@ -181,6 +202,208 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       payload: { token: handoffToken },
     });
     expect(exchange.statusCode).toBe(410);
+  });
+
+  it("rejects finish and handoff after the install window expires and enforces terms consent on legacy claims", async () => {
+    const freshAccount = await deps.accountStore.createAccount("unaccepted@example.test", "Unaccepted");
+    const freshCookie = await webCookieFor(freshAccount.id);
+
+    const init1 = await app.inject({ method: "POST", url: "/v1/mcp/install/initiate", payload: {} });
+    const code1 = (init1.json() as { setup_code: string }).setup_code;
+
+    // Legacy claim {} with no prior acceptance is refused and never fabricates consent.
+    const rejectedLegacy = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${code1}/claim`,
+      headers: { cookie: freshCookie },
+      payload: {},
+    });
+    expect(rejectedLegacy.statusCode).toBe(400);
+    expect(rejectedLegacy.json()).toMatchObject({ error: "terms_acceptance_required" });
+    const untouched = await deps.accountStore.findAccountById(freshAccount.id);
+    expect(untouched?.tos_accepted_at).toBeNull();
+    expect(untouched?.consent_captcha_solver).toBeNull();
+
+    // Explicitly accept current terms with inbox OTP disabled; verify persisted BEFORE claim.
+    const order: string[] = [];
+    const origRecordConsent = deps.accountStore.recordOnboardingConsent!.bind(deps.accountStore);
+    const origClaim = deps.pairingTokenStore.claim.bind(deps.pairingTokenStore);
+    deps.accountStore.recordOnboardingConsent = async (...args) => {
+      order.push("consent");
+      return await origRecordConsent(...args);
+    };
+    deps.pairingTokenStore.claim = async (...args) => {
+      order.push("claim");
+      return await origClaim(...args);
+    };
+
+    const accepted = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${code1}/claim`,
+      headers: { cookie: freshCookie },
+      payload: {
+        tos_version: "2026-12",
+        consent_operator_inbox_otp: false,
+        consent_captcha_solver: true,
+      },
+    });
+    expect(accepted.statusCode).toBe(200);
+    expect(order).toEqual(["consent", "claim"]);
+
+    // Subsequent legacy claim preserves previously recorded choices (does not flip inbox OTP back to true).
+    const acceptedAt = (await deps.accountStore.findAccountById(freshAccount.id))!.tos_accepted_at!;
+    nowMs += 60_000;
+    const init2 = await app.inject({ method: "POST", url: "/v1/mcp/install/initiate", payload: {} });
+    const code2 = (init2.json() as { setup_code: string }).setup_code;
+    const legacyAfterAccept = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${code2}/claim`,
+      headers: { cookie: freshCookie },
+      payload: {},
+    });
+    expect(legacyAfterAccept.statusCode).toBe(200);
+    const preserved = await deps.accountStore.findAccountById(freshAccount.id);
+    expect(preserved?.tos_accepted_at?.getTime()).toBe(acceptedAt.getTime());
+    expect(preserved?.consent_inbox_otp).toBe(false);
+
+    // Advance past the 10-minute install window: Finish & /handoff must refuse 410 and mint nothing.
+    const statusBeforeExpiry = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${code2}/status`,
+    });
+    const agentTok = (statusBeforeExpiry.json() as { agent_session_token: string }).agent_session_token;
+    nowMs += 11 * 60 * 1000;
+    const expiredFinish = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${code2}/finish`,
+      headers: { cookie: freshCookie },
+    });
+    expect(expiredFinish.statusCode).toBe(410);
+    const expiredHandoff = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${code2}/handoff`,
+      headers: { authorization: `Bearer ${agentTok}` },
+    });
+    expect(expiredHandoff.statusCode).toBe(410);
+  });
+
+  it("forces biometric approval when a Vouchflow device enrolls before an auto-commit finishes", async () => {
+    const account = await deps.accountStore.createAccount("race@example.test", "Race User");
+    const agentToken = await agentTokenFor(account.id);
+
+    const storeRes = await app.inject({
+      method: "POST",
+      url: "/v1/vault/credentials",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: { service: "Stripe", label: "default", value: "sk_test_123" },
+    });
+    const { reference } = storeRes.json() as { reference: string };
+
+    // Intercept approval creation to simulate a Vouchflow device enrolling
+    // after the initial 0-device check and right before commit executes.
+    const origCreate = deps.credentialMutationApprovalStore.create.bind(
+      deps.credentialMutationApprovalStore,
+    );
+    deps.credentialMutationApprovalStore.create = async (...args) => {
+      const id = await origCreate(...args);
+      await deps.vouchflowDeviceStore.register(account.id, "dev_raced_token", new Date(nowMs));
+      return id;
+    };
+
+    const deleteRes = await app.inject({
+      method: "POST",
+      url: "/v1/vault/mutation-approvals",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: { operation: "delete", reference },
+    });
+    expect(deleteRes.statusCode).toBe(201);
+    const body = deleteRes.json() as { status: string; auto_approved?: boolean };
+    expect(body.status).toBe("pending");
+    expect(body.auto_approved).toBeUndefined();
+    // Credential must remain intact (not deleted).
+    const stillThere = await deps.credentialStore.findByReferenceIncludingDeleted(reference);
+    expect(stillThere).not.toBeNull();
+    expect(stillThere?.deleted_at).toBeNull();
+  });
+
+  it("delivers both number-match and tap-to-confirm Google challenges through the shared router with Telegram failure falling back to email", async () => {
+    const telegramFetch = vi.fn(async () => new Response("{}", { status: 503 }));
+    vi.stubEnv("TELEGRAM_BOT_TOKEN", "test-bot-token");
+    vi.stubGlobal("fetch", telegramFetch);
+    const account = await deps.accountStore.createAccount("challenge@example.test", "Challenge User");
+    await deps.accountStore.setTelegramChatId(account.id, "tg-chat-99");
+    const agentToken = await agentTokenFor(account.id);
+
+    try {
+      // 1. Number-match challenge
+      const numRes = await app.inject({
+        method: "POST",
+        url: "/v1/notify/heightened-auth",
+        headers: { authorization: `Bearer ${agentToken}` },
+        payload: {
+          service: "Vercel",
+          digit: "42",
+          prompt_kind: "number_match",
+          attempt_id: "att-num-1",
+          challenge_revision: "rev-1",
+          observed_at: new Date(nowMs).toISOString(),
+          window_seconds: 120,
+        },
+      });
+      expect(numRes.statusCode).toBe(200);
+      expect(numRes.json()).toMatchObject({
+        sent: true,
+        deduped: false,
+        delivery: { channel: "email", status: "sent" },
+      });
+      expect(telegramFetch).toHaveBeenCalledTimes(1);
+      expect(sentEmails.at(-1)?.subject).toContain("tap 42");
+
+      // Duplicate of same number-match is deduped.
+      const dupRes = await app.inject({
+        method: "POST",
+        url: "/v1/notify/heightened-auth",
+        headers: { authorization: `Bearer ${agentToken}` },
+        payload: {
+          service: "Vercel",
+          digit: "42",
+          prompt_kind: "number_match",
+          attempt_id: "att-num-1",
+          challenge_revision: "rev-1",
+          observed_at: new Date(nowMs).toISOString(),
+          window_seconds: 120,
+        },
+      });
+      expect(dupRes.statusCode).toBe(200);
+      expect(dupRes.json()).toMatchObject({ sent: false, deduped: true });
+      expect(telegramFetch).toHaveBeenCalledTimes(1);
+
+      // 2. Tap-to-confirm challenge ("verify it's you")
+      const tapRes = await app.inject({
+        method: "POST",
+        url: "/v1/notify/heightened-auth",
+        headers: { authorization: `Bearer ${agentToken}` },
+        payload: {
+          service: "Vercel",
+          digit: null,
+          prompt_kind: "tap_confirm",
+          attempt_id: "att-tap-1",
+          challenge_revision: "rev-2",
+          observed_at: new Date(nowMs).toISOString(),
+          window_seconds: 120,
+        },
+      });
+      expect(tapRes.statusCode).toBe(200);
+      expect(tapRes.json()).toMatchObject({
+        sent: true,
+        deduped: false,
+        delivery: { channel: "email", status: "sent" },
+      });
+      expect(telegramFetch).toHaveBeenCalledTimes(2);
+      expect(sentEmails.at(-1)?.subject).toContain("confirm it's you");
+    } finally {
+      vi.unstubAllGlobals();
+    }
   });
 
   it("auto-commits credential mutations with an email alert when zero Vouchflow devices are enrolled, while keeping payments and secret fetches gated", async () => {

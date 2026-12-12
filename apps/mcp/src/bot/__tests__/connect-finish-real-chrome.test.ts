@@ -5,7 +5,9 @@ import {
 } from "node:http";
 import { connect as netConnect, createServer } from "node:net";
 import { createRequire } from "node:module";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFile);
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -583,6 +585,10 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
 
         const browserLocation = terminalReport?.browser_location as { kind: string; url?: string };
         expect(browserLocation.url).toContain("finish-proof.invalid");
+        // Verify fragment carries both VNC password and 256-bit viewer handoff secret.
+        const noVncFrag = new URLSearchParams(new URL(browserLocation.url!).hash.replace(/^#/, ""));
+        expect(noVncFrag.get("p")).toBeTruthy();
+        expect((noVncFrag.get("h") ?? "").length).toBeGreaterThanOrEqual(32);
         if (evidenceDir) await writeFile(join(evidenceDir, "finish-connect.txt"), connectOutput);
 
         // Verify the production daemon spawned real Chrome, owned Xvfb, x11vnc, and websockify/noVNC.
@@ -594,6 +600,9 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
               .catch(() => false),
           15_000,
         );
+        // Unauthenticated static handoff file must never be served on the public noVNC tunnel.
+        const unauthHandoff = await fetch(`${noVncOrigin}/ceremony-handoff.json`);
+        expect(unauthHandoff.status).toBe(404);
         const liveProcs = findOwnedCeremonyProcesses(profileDir, home, vncPort);
         expect(liveProcs.chrome.length, daemonLogs).toBe(1);
         expect(liveProcs.xvfb.length, daemonLogs).toBeGreaterThanOrEqual(1);
@@ -646,9 +655,22 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         expect((await deps.pairingTokenStore.find(code)).finished_at).toBeNull();
         expect(latestDomState!.finishEnabled).toBe(true);
 
-        // Clear the outage and retry Finish via the real Finish button.
+        // Clear the outage and retry Finish via the real Continue button.
         failFinishPosts = false;
         pendingActions.push("click_finish");
+
+        // Verify Continue routes to /install/channels in real Chrome before teardown.
+        await waitFor(
+          () => {
+            if (!latestDomState?.url) return false;
+            try {
+              return new URL(latestDomState.url).pathname === "/install/channels";
+            } catch {
+              return false;
+            }
+          },
+          30_000,
+        );
 
         await waitFor(async () => {
           const state = (await client!.call("ceremony", { action: "get" })) as CeremonyView;
@@ -695,6 +717,197 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             after.websockify.length === 0
           );
         }, 15_000);
+      },
+    );
+
+    it(
+      "exchanges handoff in real Chrome on /install/channels without reverting to Sign in to continue when a signed-out whoami arrives late",
+      { timeout: 120_000 },
+      async () => {
+        const { buildServer } = await import(`${apiDir}server.ts`);
+        const { buildInMemoryDeps } = await import(`${apiDir}services/deps.ts`);
+        const { issueSession, signSessionJwt, SESSION_COOKIE_NAME } = await import(
+          `${apiDir}auth/session.ts`
+        );
+
+        const nextPort = await unusedPort();
+        const nextOrigin = `http://127.0.0.1:${nextPort}`;
+        const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+        const account = await deps.accountStore.createAccount(
+          "handoff-chrome@example.test",
+          "Handoff User",
+        );
+        const { record, jwt } = issueSession({
+          account_id: account.id,
+          ip: null,
+          user_agent: null,
+          now: new Date(),
+        });
+        await deps.sessionStore.insert(record);
+        const ownerCookie = `${SESSION_COOKIE_NAME}=${signSessionJwt(jwt, SESSION_SECRET)}`;
+
+        const app = await buildServer({
+          deps,
+          installBaseUrl: `${nextOrigin}/install`,
+        });
+        await app.listen({ host: "127.0.0.1", port: 0 });
+        closeApi = async () => await app.close();
+        const apiAddr = app.server.address();
+        if (apiAddr === null || typeof apiAddr === "string") throw new Error("missing api addr");
+        const apiOrigin = `http://127.0.0.1:${apiAddr.port}`;
+
+        // Issue, claim, and finish an install to obtain a real single-use handoff URL.
+        const initRes = await app.inject({
+          method: "POST",
+          url: "/v1/mcp/install/initiate",
+          payload: {},
+        });
+        const { setup_code } = initRes.json() as { setup_code: string };
+        const claimRes = await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${setup_code}/claim`,
+          headers: { cookie: ownerCookie },
+          payload: {
+            tos_version: "2026-12",
+            registry_enabled: true,
+            consent_operator_inbox_otp: true,
+            consent_captcha_solver: true,
+          },
+        });
+        expect(claimRes.statusCode).toBe(200);
+        const finishRes = await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${setup_code}/finish`,
+          headers: { cookie: ownerCookie },
+        });
+        expect(finishRes.statusCode).toBe(200);
+        const { handoff_url } = finishRes.json() as { ok: boolean; handoff_url: string };
+        expect(handoff_url).toContain("/install/channels?handoff=");
+
+        let exchangeCount = 0;
+        let whoamiCount = 0;
+        let tgLinkSuccess = 0;
+        apiProxy = createHttpServer((req, res) => {
+          const path = req.url ?? "/";
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const isUnauthedWhoami =
+              req.method === "GET" &&
+              path.startsWith("/v1/auth/whoami") &&
+              !(req.headers.cookie ?? "").includes(`${SESSION_COOKIE_NAME}=`);
+            const run = async () => {
+              if (isUnauthedWhoami) {
+                whoamiCount += 1;
+                // Deliberately delay any signed-out whoami so it would arrive
+                // after the handoff exchange finishes if it ever fired.
+                await new Promise((r) => setTimeout(r, 500));
+              }
+              const headers = new Headers();
+              for (const [k, v] of Object.entries(req.headers)) {
+                if (v === undefined || k === "host" || k === "content-length") continue;
+                headers.set(k, Array.isArray(v) ? v.join(", ") : v);
+              }
+              const upstream = await fetch(`${apiOrigin}${path}`, {
+                method: req.method ?? "GET",
+                headers,
+                ...(req.method !== "GET" && req.method !== "HEAD" && body.length > 0
+                  ? { body }
+                  : {}),
+              });
+              if (path === "/v1/mcp/install/handoff/exchange" && upstream.status === 200) {
+                exchangeCount += 1;
+              }
+              if (path === "/v1/telegram/link" && upstream.status === 201) {
+                tgLinkSuccess += 1;
+              }
+              const respBuf = Buffer.from(await upstream.arrayBuffer());
+              const outHeaders: Record<string, string | string[]> = {};
+              const setCookies =
+                typeof upstream.headers.getSetCookie === "function"
+                  ? upstream.headers.getSetCookie()
+                  : [];
+              upstream.headers.forEach((value, key) => {
+                if (key === "content-length" || key === "transfer-encoding" || key === "set-cookie") {
+                  return;
+                }
+                outHeaders[key] = value;
+              });
+              if (setCookies.length > 0) outHeaders["set-cookie"] = setCookies;
+              outHeaders["content-length"] = String(respBuf.length);
+              res.writeHead(upstream.status, outHeaders);
+              res.end(respBuf);
+            };
+            void run().catch((err) => {
+              res.writeHead(502, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: String(err) }));
+            });
+          });
+        });
+        await new Promise<void>((resolve) => apiProxy!.listen(0, "127.0.0.1", resolve));
+        const proxyAddr = apiProxy.address();
+        if (proxyAddr === null || typeof proxyAddr === "string") throw new Error("missing proxy");
+        const proxyOrigin = `http://127.0.0.1:${proxyAddr.port}`;
+
+        const requireWeb = createRequire(join(webDir, "package.json"));
+        let webLogs = "";
+        web = spawn(
+          process.execPath,
+          [
+            requireWeb.resolve("next/dist/bin/next"),
+            "dev",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            String(nextPort),
+          ],
+          {
+            cwd: webDir,
+            env: {
+              ...process.env,
+              NODE_ENV: "development",
+              API_PROXY_TARGET: proxyOrigin,
+              NEXT_TELEMETRY_DISABLED: "1",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        web.stdout!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        web.stderr!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        await waitFor(async () => {
+          if (web!.exitCode !== null) throw new Error(webLogs);
+          return fetch(`${nextOrigin}/install/channels`)
+            .then((r) => r.ok)
+            .catch(() => false);
+        }, 120_000);
+
+        const chromeBin = resolveSquirewrightChromeBinary()!;
+        const freshProfile = join(home, "clean-real-browser-profile");
+        await mkdir(freshProfile, { recursive: true, mode: 0o700 });
+        const { stdout: dom } = await execFileAsync(
+          chromeBin,
+          [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${freshProfile}`,
+            "--virtual-time-budget=6000",
+            "--dump-dom",
+            handoff_url,
+          ],
+          { encoding: "utf8", timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+        );
+        expect(exchangeCount).toBe(1);
+        expect(whoamiCount).toBe(0);
+        expect(tgLinkSuccess).toBeGreaterThanOrEqual(1);
+        expect(dom).toContain("Set up approvals");
+        expect(dom).toContain("handoff-chrome@example.test");
+        expect(dom).not.toContain("Sign in to continue");
       },
     );
   },

@@ -26,6 +26,9 @@ export const agentConfigPlanSchema = z
     configPath: z.string().min(1).optional(),
     agentIdentity: z.string().min(1).optional(),
     profileDir: z.string().min(1).optional(),
+    // Auto-detected harnesses preserve any pre-existing explicit binding to a
+    // different account/profile rather than silently rewriting it.
+    preserveExistingBinding: z.boolean().optional(),
   })
   .strict();
 export type AgentConfigPlan = z.infer<typeof agentConfigPlanSchema>;
@@ -179,6 +182,30 @@ export async function writeCeremonyAgentConfigs(
   session: SessionData,
 ): Promise<void> {
   for (const config of configs) {
+    if (config.preserveExistingBinding === true) {
+      const agent = AGENTS[config.target];
+      const existing = (await agent.readConfigEnv().catch(() => null)) ?? {};
+      const existingAccount = existing.TRUSTY_SQUIRE_ACCOUNT_ID?.trim();
+      const existingProfile = existing.TRUSTY_SQUIRE_PROFILE_DIR?.trim();
+      const accountConflict =
+        existingAccount !== undefined &&
+        existingAccount.length > 0 &&
+        session.account_id !== undefined &&
+        session.account_id.length > 0 &&
+        existingAccount !== session.account_id;
+      const profileConflict =
+        existingProfile !== undefined &&
+        existingProfile.length > 0 &&
+        config.profileDir !== undefined &&
+        config.profileDir.length > 0 &&
+        existingProfile !== config.profileDir;
+      if (accountConflict || profileConflict) {
+        ui.info(
+          `Preserving existing ${agent.display_name} binding; pass --target=${config.target} to reconfigure it.`,
+        );
+        continue;
+      }
+    }
     await writeAgentConfig(config, session, session.consent_skillify_telemetry !== true);
   }
 }

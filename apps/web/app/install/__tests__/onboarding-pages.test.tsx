@@ -130,7 +130,38 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
         expect.any(AbortSignal),
       ),
     );
-    expect(router.push).toHaveBeenCalledWith("/install/done");
+    expect(router.push).toHaveBeenCalledWith("/install/channels");
+  });
+
+  it("sends registry_enabled: true on /install claim after Google OAuth return", async () => {
+    window.history.replaceState({}, "", "/install?token=tok_reg&claim=1");
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/tok_reg/state") {
+        return Promise.resolve({ status: "pending", agent_identity: "claude-code" });
+      }
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "alex@gmail.com",
+          identities: ["google"],
+        });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockResolvedValue({ ok: true });
+
+    render(<InstallPage />);
+    await waitFor(() =>
+      expect(api.apiPost).toHaveBeenCalledWith(
+        "/v1/mcp/install/tok_reg/claim",
+        expect.objectContaining({
+          registry_enabled: true,
+          tos_version: "2026-12",
+          consent_operator_inbox_otp: true,
+          consent_captcha_solver: true,
+        }),
+      ),
+    );
   });
 
   it("exchanges handoff token on /install/channels and renders Vouchflow + Telegram QR with Email fallback", async () => {
@@ -175,6 +206,109 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: /Enable Face ID \/ Touch ID here/ }));
     await waitFor(() => expect(screen.getByText(/Approval device paired/)).toBeTruthy());
+  });
+
+  it("ignores a late signed-out whoami response after a successful handoff exchange", async () => {
+    window.history.replaceState({}, "", "/install/channels?handoff=hf_race_token_123456");
+    let resolveLateWhoami!: (v: unknown) => void;
+    const lateWhoami = new Promise((resolve) => {
+      resolveLateWhoami = resolve;
+    });
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/auth/whoami") return lateWhoami;
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: false });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve([]);
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/handoff/exchange") {
+        return Promise.resolve({
+          ok: true,
+          requires_login: false,
+          account_id: "acct_race",
+          email: "race@gmail.com",
+          telegram_connected: false,
+          vouchflow_enrolled: false,
+        });
+      }
+      if (path === "/v1/telegram/link") {
+        return Promise.resolve({ url: "https://t.me/trusty_squire_bot?start=race1" });
+      }
+      if (path === "/v1/mcp/install/handoff/phone") {
+        return Promise.resolve({
+          url: "https://trustysquire.ai/install/channels?handoff=hf_phone_race&mobile=1",
+          requires_login: false,
+        });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    const { rerender } = render(<InstallChannelsPage />);
+    rerender(<InstallChannelsPage />);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: /Set up approvals & alerts/ })).toBeTruthy(),
+    );
+
+    // Even if an earlier signed-out whoami resolves afterward, the page stays ready.
+    resolveLateWhoami({ signed_in: false, identities: [] });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(screen.getByRole("heading", { name: /Set up approvals & alerts/ })).toBeTruthy();
+    expect(screen.queryByRole("heading", { name: "Sign in to continue" })).toBeNull();
+  });
+
+  it("refreshes expiring phone and Telegram QR links so scanning after expiry uses fresh URLs", async () => {
+    window.history.replaceState({}, "", "/install/channels?handoff=hf_qr_refresh_123456");
+    let phoneMintCount = 0;
+    let tgMintCount = 0;
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/handoff/exchange") {
+        return Promise.resolve({
+          ok: true,
+          requires_login: false,
+          account_id: "acct_qr",
+          email: "qr@gmail.com",
+          telegram_connected: false,
+          vouchflow_enrolled: false,
+        });
+      }
+      if (path === "/v1/telegram/link") {
+        tgMintCount += 1;
+        return Promise.resolve({
+          url: `https://t.me/trusty_squire_bot?start=tg_tok_${tgMintCount}`,
+          // Short expiry on first mint so auto-refresh triggers immediately.
+          expires_at: new Date(Date.now() + (tgMintCount === 1 ? 50 : 900_000)).toISOString(),
+        });
+      }
+      if (path === "/v1/mcp/install/handoff/phone") {
+        phoneMintCount += 1;
+        return Promise.resolve({
+          url: `https://trustysquire.ai/install/channels?handoff=hf_phone_${phoneMintCount}&mobile=1`,
+          expires_at: new Date(Date.now() + (phoneMintCount === 1 ? 50 : 300_000)).toISOString(),
+          requires_login: false,
+        });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    render(<InstallChannelsPage />);
+    await waitFor(() =>
+      expect(screen.getByRole("heading", { name: /Set up approvals & alerts/ })).toBeTruthy(),
+    );
+
+    // Wait for automatic refresh to replace both expiring QRs with fresh tokens.
+    await waitFor(() => {
+      expect(phoneMintCount).toBeGreaterThanOrEqual(2);
+      expect(tgMintCount).toBeGreaterThanOrEqual(2);
+    });
+
+    // Explicit Refresh QR buttons also mint fresh links on demand.
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: "Refresh phone QR" }));
+    await user.click(screen.getByRole("button", { name: "Refresh Telegram QR" }));
+    await waitFor(() => {
+      expect(phoneMintCount).toBeGreaterThanOrEqual(3);
+      expect(tgMintCount).toBeGreaterThanOrEqual(3);
+    });
   });
 
   it("prompts sign-in on /install/channels when handoff requires login for an already-paired account", async () => {

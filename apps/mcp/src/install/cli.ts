@@ -76,7 +76,6 @@ import {
   showOutro,
 } from "./interactive.js";
 import chalk from "chalk";
-import { confirm, isCancel } from "@clack/prompts";
 import {
   alreadyConnectedMessage,
   beginConnectRun,
@@ -511,38 +510,114 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
   try {
     await ensureLatestVersion(argv);
     const { agents, wantInteractive } = await prepareConnect(args);
-    const primaryAgent = agents[0];
-    const context =
-      primaryAgent !== undefined
-        ? await resolveConnectTargetContext(primaryAgent.target, primaryAgent)
-        : {
-            profileDir:
-              contextValue(process.env, "TRUSTY_SQUIRE_PROFILE_DIR", "caller environment") ??
-              CHROME_PROFILE_DIR,
-            ...(contextValue(process.env, "TRUSTY_SQUIRE_ACCOUNT_ID", "caller environment") !==
-            undefined
-              ? {
-                  accountId: contextValue(
-                    process.env,
-                    "TRUSTY_SQUIRE_ACCOUNT_ID",
-                    "caller environment",
-                  )!,
-                }
-              : {}),
-            agentIdentity:
-              contextValue(process.env, "TRUSTY_SQUIRE_AGENT_IDENTITY", "caller environment") ??
-              "squire",
+    const explicitTarget = args.target !== undefined;
+    let context: ConnectTargetContext;
+    let targetAgents: AgentDefinition[] = agents;
+    if (explicitTarget && agents[0] !== undefined) {
+      context = await resolveConnectTargetContext(agents[0].target, agents[0]);
+    } else {
+      const callerProfile = contextValue(
+        process.env,
+        "TRUSTY_SQUIRE_PROFILE_DIR",
+        "caller environment",
+      );
+      const callerAccount = contextValue(
+        process.env,
+        "TRUSTY_SQUIRE_ACCOUNT_ID",
+        "caller environment",
+      );
+      const callerIdentity = contextValue(
+        process.env,
+        "TRUSTY_SQUIRE_AGENT_IDENTITY",
+        "caller environment",
+      );
+
+      const inspected = await Promise.all(
+        agents.map(async (agent) => {
+          const env = (await agent.readConfigEnv().catch(() => null)) ?? {};
+          const rawProfile = contextValue(
+            env,
+            "TRUSTY_SQUIRE_PROFILE_DIR",
+            `${agent.display_name} config`,
+          );
+          const rawAccount = contextValue(
+            env,
+            "TRUSTY_SQUIRE_ACCOUNT_ID",
+            `${agent.display_name} config`,
+          );
+          const rawIdentity = contextValue(
+            env,
+            "TRUSTY_SQUIRE_AGENT_IDENTITY",
+            `${agent.display_name} config`,
+          );
+          return {
+            agent,
+            profileDir: rawProfile !== undefined ? profilePathIdentity(rawProfile) : undefined,
+            accountId: rawAccount,
+            agentIdentity: rawIdentity,
           };
+        }),
+      );
+
+      const distinctAccounts = new Set(
+        inspected.map((i) => i.accountId).filter((v): v is string => v !== undefined),
+      );
+      const distinctProfiles = new Set(
+        inspected.map((i) => i.profileDir).filter((v): v is string => v !== undefined),
+      );
+      const hasConflictingBindings = distinctAccounts.size > 1 || distinctProfiles.size > 1;
+
+      const chosenProfile =
+        callerProfile !== undefined
+          ? profilePathIdentity(callerProfile)
+          : !hasConflictingBindings && distinctProfiles.size === 1
+            ? [...distinctProfiles][0]!
+            : profilePathIdentity(CHROME_PROFILE_DIR);
+      const chosenAccount =
+        callerAccount !== undefined
+          ? callerAccount
+          : !hasConflictingBindings && distinctAccounts.size === 1
+            ? [...distinctAccounts][0]
+            : undefined;
+      const chosenIdentity =
+        callerIdentity ??
+        (agents.length === 1 ? (inspected[0]?.agentIdentity ?? agents[0]!.target) : "squire");
+
+      context = {
+        profileDir: chosenProfile,
+        ...(chosenAccount !== undefined ? { accountId: chosenAccount } : {}),
+        agentIdentity: chosenIdentity,
+      };
+
+      // Preserve any harness explicitly bound to a different account/profile
+      // (or any bound harness when detected harnesses disagree) so auto-detect
+      // never rewrites another harness's account binding.
+      targetAgents = [];
+      for (const entry of inspected) {
+        const accountDiffers =
+          entry.accountId !== undefined &&
+          (chosenAccount === undefined || entry.accountId !== chosenAccount);
+        const profileDiffers =
+          entry.profileDir !== undefined && entry.profileDir !== chosenProfile;
+        if (accountDiffers || profileDiffers) {
+          ui.info(
+            `Preserving existing ${entry.agent.display_name} binding; pass --target=${entry.agent.target} to reconfigure it.`,
+          );
+          continue;
+        }
+        targetAgents.push(entry.agent);
+      }
+    }
     const canonicalProfileDir = profilePathIdentity(context.profileDir);
     reportProfileDir = canonicalProfileDir;
-    const agentConfigs: AgentConfigPlan[] = agents.map((agent) => ({
+    const agentConfigs: AgentConfigPlan[] = targetAgents.map((agent) => ({
       target: agent.target,
       configPath: agent.config_path(),
       profileDir: canonicalProfileDir,
-      agentIdentity:
-        agents.length === 1 ? context.agentIdentity : agent.target,
+      agentIdentity: targetAgents.length === 1 ? context.agentIdentity : agent.target,
+      ...(!explicitTarget ? { preserveExistingBinding: true } : {}),
     }));
-    const targetsLabel = formatTargetsLabel(agents);
+    const targetsLabel = formatTargetsLabel(targetAgents);
     await withConnectTargetEnvironment(
       {
         profileDir: canonicalProfileDir,
@@ -560,19 +635,17 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           done: "Browser service ready",
           task: () => installBrokerService(canonicalProfileDir),
         });
-        if (!args.skipBrowser) {
-          const live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
-          if (live !== null) {
-            reportCeremonyHandedOff(
-              args,
-              targetsLabel,
-              canonicalProfileDir,
-              wantInteractive,
-              live,
-              placed,
-            );
-            return;
-          }
+        const live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
+        if (live !== null) {
+          reportCeremonyHandedOff(
+            args,
+            targetsLabel,
+            canonicalProfileDir,
+            wantInteractive,
+            live,
+            placed,
+          );
+          return;
         }
         if (
           await settleAlreadyConnected(
@@ -1044,6 +1117,11 @@ function reportCeremonyHandedOff(
   if (ceremony.reused) ui.info("A sign-in is already open on this machine — use that window.");
   if (ceremony.browser_location.kind === "virtual") {
     printRemoteLoginBanner(ceremony.browser_location.url);
+  } else if (ceremony.browser_location.kind === "none") {
+    ui.panel(`Open this URL to sign in and confirm:\n\n  ${ui.link(ceremony.confirm_url)}`, {
+      color: "wine",
+      title: "sign in",
+    });
   } else {
     console.error(
       `\n[login] The install page is open as a tab in the shared browser on this ` +
@@ -1217,28 +1295,12 @@ async function checkAlreadyProvisioned(
 }
 
 // Connect short-circuited (Google valid + bound) but the bot's GitHub session
-// validated DEAD. GitHub is optional, but a dead session is exactly why a user
-// re-runs connect (GitHub-OAuth signups were failing), so PROACTIVELY offer to
-// fix it rather than just noticing. Returns true when the caller should fall
-// through into the normal ceremony with a GitHub-scoped relogin — there is one
-// sign-in pathway, so "yes" continues this run rather than starting a second
-// command. Skippable; non-interactive notices so scripted installs never block.
-async function offerGithubReloginIfDead(args: Argv): Promise<boolean> {
+// is inactive. GitHub is optional; print a non-blocking hint instead of
+// prompting through Clack so `connect` never blocks on terminal Q&A.
+async function offerGithubReloginIfDead(_args: Argv): Promise<boolean> {
   const reconnectHint = `run ${ui.code("npx @trusty-squire/mcp connect --force-relogin=github")} when a service needs GitHub`;
-  if (process.stdout.isTTY !== true || args.noInteractive) {
-    ui.hint(`GitHub session is not active — ${reconnectHint}.`);
-    return false;
-  }
-  const answer = await confirm({
-    message:
-      "Your GitHub session looks dead (GitHub-only signups will fail). Reconnect GitHub now? This opens a browser sign-in window.",
-    initialValue: true,
-  });
-  if (isCancel(answer) || answer !== true) {
-    ui.hint(`Skipped GitHub — ${reconnectHint}.`);
-    return false;
-  }
-  return true;
+  ui.hint(`GitHub session is not active — ${reconnectHint}.`);
+  return false;
 }
 
 function consentFromArgs(args: Argv): InstallConsent {
@@ -1332,71 +1394,18 @@ async function runInstallClaim(
   // The link is valid from here on. Say so now rather than at settle.
   options.reportSignInOpen(initiate.confirm_url, options.placed.value ?? { kind: "none" });
 
-  if (skipBrowser) {
-    // CI / scripted: best-effort open() into the user's default browser,
-    // poll the API directly. Bot Chrome stays unbothered. This is the
-    // ONLY branch that prints the trustysquire URL — in the default
-    // branch the bot's Chrome opens it for the user, and printing it
-    // here too would suggest "sign in here OR there" and the user
-    // would sign in twice (or sign in via their laptop, leaving the
-    // bot's Chrome profile empty — no Google session for future OAuth
-    // signups).
-    ui.panel(`Open this URL to sign in and confirm:\n\n  ${ui.link(initiate.confirm_url)}`, {
-      color: "wine",
-      title: "sign in",
-    });
-    let handedOff = false;
-    try {
-      const openMod = await import("open");
-      await openMod.default(initiate.confirm_url);
-      handedOff = true;
-    } catch {
-      // ignore — user copies the URL
-    }
-    // A spawned default browser is a browser that opened; Squire just did not
-    // place it and cannot say where it went.
-    options.placed.value = handedOff
-      ? {
-          kind: "unknown",
-          reason: "handed to this machine's default browser; Squire did not place it",
-        }
-      : { kind: "none" };
-    const handoff: ConnectBrowserLocation = options.placed.value;
-    options.reportSignInOpen(initiate.confirm_url, handoff);
-    const ok = await pollForClaim(apiBase, initiate.setup_code);
-    if (ok === "expired") return { kind: "expired", browser_location: handoff };
-    if (ok === null) {
-      return {
-        kind: "unclaimed",
-        confirm_url: initiate.confirm_url,
-        browser_location: handoff,
-      };
-    }
-    return {
-      kind: "claimed",
-      browser_location: handoff,
-      session: {
-        ...applyInstallPreferences(baseSession, ok.preferences, options.applyServerPrefs),
-        api_base_url: apiBase,
-        saved_at: new Date().toISOString(),
-        agent_session_token: ok.token,
-        account_id: ok.account_id,
-      },
-    };
-  }
-
-  const namedTunnel = namedTunnelConfig();
-  // Default: the broker daemon runs the confirm INSIDE the bot's Chrome. The
-  // person's one sign-in there claims the install and gives the bot profile
-  // its provider session. The wizard page reads provider state from
-  // /v1/auth/whoami, so no CLI-side hint is needed.
+  const namedTunnel = skipBrowser ? null : namedTunnelConfig();
+  // Both default and `--skip-browser` hand the ceremony off to the broker
+  // daemon so `connect` never opens a browser under `--skip-browser` and never
+  // blocks in the foreground waiting for a pending claim.
   const view = await requestBrokerCeremony(options.profileDir, {
     action: "start",
     confirmUrl: initiate.confirm_url,
     setupCode: initiate.setup_code,
     apiBase,
     ttlMs: Math.max(1, ceremonyDeadline - Date.now()),
-    callerHasDisplay: hasDisplay(),
+    callerHasDisplay: skipBrowser ? false : hasDisplay(),
+    ...(skipBrowser ? { skipBrowser: true } : {}),
     ...(namedTunnel !== null ? { namedTunnel } : {}),
     ...(options.requestedProvider === "github" ? { requestedProvider: "github" as const } : {}),
     ...(options.forceReloginProviders?.length

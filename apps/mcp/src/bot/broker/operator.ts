@@ -843,6 +843,10 @@ export class OperatorBroker implements BrokerTransportPort {
         ? { defaultEphemeralIdleTtlMs: options.defaultEphemeralIdleTtlMs }
         : {}),
       getAccountId: () => sessionAccountId,
+      notifyHeightenedAuth: async (payload, signal) => {
+        if (sessionApi === null) return undefined;
+        return await sessionApi.notifyHeightenedAuth(payload, signal);
+      },
       ...(this.authority.ceremonyJournal !== undefined
         ? { journal: this.authority.ceremonyJournal }
         : {}),
@@ -1507,6 +1511,10 @@ export class OperatorBroker implements BrokerTransportPort {
             ? { defaultEphemeralIdleTtlMs: input.ephemeralIdleTtlMs }
             : {}),
           getAccountId: () => sessionAccountId,
+          notifyHeightenedAuth: async (payload, signal) => {
+            if (sessionApi === null) return undefined;
+            return await sessionApi.notifyHeightenedAuth(payload, signal);
+          },
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
             : {}),

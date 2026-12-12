@@ -37,9 +37,26 @@ interface VouchflowDeviceItem {
 type PageState = "loading" | "ready" | "needs_login" | "error";
 
 const POLL_MS = 3_000;
+const PHONE_QR_DEFAULT_TTL_MS = 5 * 60 * 1000;
+const TG_QR_DEFAULT_TTL_MS = 15 * 60 * 1000;
+const QR_REFRESH_LEAD_MS = 30 * 1000;
+
+type HandoffOutcome =
+  | { kind: "ready"; email: string | null; telegramConnected: boolean; deviceEnrolled: boolean }
+  | { kind: "requires_login"; email: string | null }
+  | { kind: "fallback_whoami" }
+  | { kind: "error"; message: string };
+
+function parseExpiryMs(iso: string | undefined, fallbackTtlMs: number): number {
+  if (typeof iso === "string") {
+    const parsed = Date.parse(iso);
+    if (Number.isFinite(parsed)) return parsed;
+  }
+  return Date.now() + fallbackTtlMs;
+}
 
 export default function InstallChannelsPage() {
-  const handoff = useQueryParam("handoff");
+  const handoffParam = useQueryParam("handoff");
   const isMobileHandoff = useQueryParam("mobile") === "1";
 
   const [page, setPage] = useState<PageState>("loading");
@@ -51,21 +68,36 @@ export default function InstallChannelsPage() {
   const [pairBusy, setPairBusy] = useState(false);
   const [pairError, setPairError] = useState<string | null>(null);
   const [phoneQrUrl, setPhoneQrUrl] = useState<string | null>(null);
+  const [phoneQrExpiresAt, setPhoneQrExpiresAt] = useState<number | null>(null);
+  const [phoneQrExpired, setPhoneQrExpired] = useState(false);
+  const [phoneQrBusy, setPhoneQrBusy] = useState(false);
 
   // Telegram state
   const [tgConnected, setTgConnected] = useState(false);
   const [tgUrl, setTgUrl] = useState<string | null>(null);
+  const [tgExpiresAt, setTgExpiresAt] = useState<number | null>(null);
+  const [tgExpired, setTgExpired] = useState(false);
   const [tgBusy, setTgBusy] = useState(false);
   const [tgError, setTgError] = useState<string | null>(null);
 
-  const exchangedRef = useRef<string | null>(null);
+  // Single-flight handoff exchange promise keyed by token so React StrictMode
+  // or query-param updates never skip awaiting the exchange or race whoami.
+  const handoffPromiseRef = useRef<{ token: string; promise: Promise<HandoffOutcome> } | null>(
+    null,
+  );
+  // Monotonic generation counter: any stale/late response from an earlier load
+  // is discarded before mutating component state.
+  const loadGenRef = useRef(0);
 
-  const loadAccountChannels = useCallback(async () => {
+  const loadAccountChannels = useCallback(async (gen: number, isCancelled: () => boolean) => {
     const [whoami, tg, devices] = await Promise.all([
       apiGet<WhoamiResponse>("/v1/auth/whoami"),
       apiGet<{ connected: boolean }>("/v1/telegram/status").catch(() => ({ connected: false })),
-      apiGet<VouchflowDeviceItem[]>("/v1/vouchflow/devices").catch(() => [] as VouchflowDeviceItem[]),
+      apiGet<VouchflowDeviceItem[]>("/v1/vouchflow/devices").catch(
+        () => [] as VouchflowDeviceItem[],
+      ),
     ]);
+    if (isCancelled() || loadGenRef.current !== gen) return;
     if (!whoami.signed_in) {
       setPage("needs_login");
       return;
@@ -76,51 +108,130 @@ export default function InstallChannelsPage() {
     setPage("ready");
   }, []);
 
+  const refreshTelegramLink = useCallback(async (): Promise<string | null> => {
+    setTgBusy(true);
+    try {
+      const res = await apiPost<{ url: string; expires_at?: string }>("/v1/telegram/link", {});
+      setTgUrl(res.url);
+      setTgExpiresAt(parseExpiryMs(res.expires_at, TG_QR_DEFAULT_TTL_MS));
+      setTgExpired(false);
+      setTgError(null);
+      return res.url;
+    } catch {
+      if (tgExpiresAt !== null && Date.now() >= tgExpiresAt) {
+        setTgExpired(true);
+      }
+      return null;
+    } finally {
+      setTgBusy(false);
+    }
+  }, [tgExpiresAt]);
+
+  const refreshPhoneQrLink = useCallback(async (): Promise<void> => {
+    setPhoneQrBusy(true);
+    try {
+      const res = await apiPost<{ url: string; expires_at?: string; requires_login?: boolean }>(
+        "/v1/mcp/install/handoff/phone",
+        {},
+      );
+      if (res.requires_login === true) {
+        setPhoneQrUrl(null);
+        setPhoneQrExpiresAt(null);
+        setPhoneQrExpired(false);
+        return;
+      }
+      setPhoneQrUrl(res.url);
+      setPhoneQrExpiresAt(parseExpiryMs(res.expires_at, PHONE_QR_DEFAULT_TTL_MS));
+      setPhoneQrExpired(false);
+    } catch {
+      if (phoneQrExpiresAt !== null && Date.now() >= phoneQrExpiresAt) {
+        setPhoneQrExpired(true);
+      }
+    } finally {
+      setPhoneQrBusy(false);
+    }
+  }, [phoneQrExpiresAt]);
+
   useEffect(() => {
     let cancelled = false;
+    const gen = ++loadGenRef.current;
+    const isStale = () => cancelled || loadGenRef.current !== gen;
+    // Read synchronously from location.search as well so we always resolve
+    // ?handoff= before issuing any signed-out /v1/auth/whoami request.
+    const liveHandoff =
+      handoffParam ??
+      (typeof window !== "undefined"
+        ? new URLSearchParams(window.location.search).get("handoff")
+        : null);
+
     void (async () => {
       try {
-        if (handoff !== null && handoff.length > 0 && exchangedRef.current !== handoff) {
-          exchangedRef.current = handoff;
-          try {
-            const exchanged = await apiPost<HandoffExchangeResponse>(
+        if (liveHandoff !== null && liveHandoff.length > 0) {
+          let entry = handoffPromiseRef.current;
+          if (entry === null || entry.token !== liveHandoff) {
+            const promise: Promise<HandoffOutcome> = apiPost<HandoffExchangeResponse>(
               "/v1/mcp/install/handoff/exchange",
-              { token: handoff },
-            );
-            if (cancelled) return;
-            if (exchanged.requires_login) {
-              setEmail(exchanged.email ?? null);
-              const whoami = await apiGet<WhoamiResponse>("/v1/auth/whoami");
-              if (cancelled) return;
-              if (whoami.signed_in) {
-                await loadAccountChannels();
-              } else {
-                setPage("needs_login");
-              }
-              return;
+              { token: liveHandoff },
+            )
+              .then((exchanged): HandoffOutcome => {
+                if (exchanged.requires_login) {
+                  return { kind: "requires_login", email: exchanged.email ?? null };
+                }
+                if (exchanged.ok) {
+                  return {
+                    kind: "ready",
+                    email: exchanged.email ?? null,
+                    telegramConnected: exchanged.telegram_connected === true,
+                    deviceEnrolled: exchanged.vouchflow_enrolled === true,
+                  };
+                }
+                return { kind: "fallback_whoami" };
+              })
+              .catch((err): HandoffOutcome => {
+                if (err instanceof ApiError && (err.status === 410 || err.status === 400)) {
+                  return { kind: "fallback_whoami" };
+                }
+                return {
+                  kind: "error",
+                  message: errorText(err, "Couldn't load your onboarding handoff."),
+                };
+              });
+            entry = { token: liveHandoff, promise };
+            handoffPromiseRef.current = entry;
+          }
+
+          const outcome = await entry.promise;
+          if (isStale()) return;
+
+          if (outcome.kind === "ready") {
+            setEmail(outcome.email);
+            setTgConnected(outcome.telegramConnected);
+            setDeviceEnrolled(outcome.deviceEnrolled);
+            setPage("ready");
+            return;
+          }
+          if (outcome.kind === "requires_login") {
+            setEmail(outcome.email);
+            const whoami = await apiGet<WhoamiResponse>("/v1/auth/whoami");
+            if (isStale()) return;
+            if (whoami.signed_in) {
+              await loadAccountChannels(gen, () => cancelled);
+            } else {
+              setPage("needs_login");
             }
-            if (exchanged.ok) {
-              setEmail(exchanged.email ?? null);
-              setTgConnected(exchanged.telegram_connected === true);
-              setDeviceEnrolled(exchanged.vouchflow_enrolled === true);
-              setPage("ready");
-              return;
-            }
-          } catch (err) {
-            if (cancelled) return;
-            // Expired/used handoff token: fall through to existing web session if signed in.
-            if (!(err instanceof ApiError && (err.status === 410 || err.status === 400))) {
-              setPage("error");
-              setErrorMsg(errorText(err, "Couldn't load your onboarding handoff."));
-              return;
-            }
+            return;
+          }
+          if (outcome.kind === "error") {
+            setPage("error");
+            setErrorMsg(outcome.message);
+            return;
           }
         }
-        if (!cancelled) {
-          await loadAccountChannels();
+        if (!isStale()) {
+          await loadAccountChannels(gen, () => cancelled);
         }
       } catch (err) {
-        if (cancelled) return;
+        if (isStale()) return;
         setPage("error");
         setErrorMsg(errorText(err, "Couldn't load setup status."));
       }
@@ -128,25 +239,34 @@ export default function InstallChannelsPage() {
     return () => {
       cancelled = true;
     };
-  }, [handoff, loadAccountChannels]);
+  }, [handoffParam, loadAccountChannels]);
 
   // Pre-mint Telegram deep link + optional desktop-to-phone Vouchflow QR once ready.
   useEffect(() => {
     if (page !== "ready") return;
     let cancelled = false;
-    if (!tgConnected && tgUrl === null) {
-      void apiPost<{ url: string }>("/v1/telegram/link", {})
+    if (!tgConnected && tgUrl === null && !tgExpired) {
+      void apiPost<{ url: string; expires_at?: string }>("/v1/telegram/link", {})
         .then((res) => {
-          if (!cancelled) setTgUrl(res.url);
+          if (cancelled) return;
+          setTgUrl(res.url);
+          setTgExpiresAt(parseExpiryMs(res.expires_at, TG_QR_DEFAULT_TTL_MS));
+          setTgExpired(false);
         })
         .catch(() => {
           /* user can still click Connect Telegram to retry */
         });
     }
-    if (!deviceEnrolled && !isMobileHandoff && phoneQrUrl === null) {
-      void apiPost<{ url: string; requires_login?: boolean }>("/v1/mcp/install/handoff/phone", {})
+    if (!deviceEnrolled && !isMobileHandoff && phoneQrUrl === null && !phoneQrExpired) {
+      void apiPost<{ url: string; expires_at?: string; requires_login?: boolean }>(
+        "/v1/mcp/install/handoff/phone",
+        {},
+      )
         .then((res) => {
-          if (!cancelled && res.requires_login !== true) setPhoneQrUrl(res.url);
+          if (cancelled || res.requires_login === true) return;
+          setPhoneQrUrl(res.url);
+          setPhoneQrExpiresAt(parseExpiryMs(res.expires_at, PHONE_QR_DEFAULT_TTL_MS));
+          setPhoneQrExpired(false);
         })
         .catch(() => {
           /* best-effort QR */
@@ -155,7 +275,83 @@ export default function InstallChannelsPage() {
     return () => {
       cancelled = true;
     };
-  }, [page, tgConnected, tgUrl, deviceEnrolled, isMobileHandoff, phoneQrUrl]);
+  }, [
+    page,
+    tgConnected,
+    tgUrl,
+    tgExpired,
+    deviceEnrolled,
+    isMobileHandoff,
+    phoneQrUrl,
+    phoneQrExpired,
+  ]);
+
+  // Auto-refresh phone pairing QR before expiry, and mark expired if refresh fails before deadline.
+  useEffect(() => {
+    if (page !== "ready" || deviceEnrolled || isMobileHandoff || phoneQrExpiresAt === null) {
+      return;
+    }
+    const msUntilRefresh = Math.max(0, phoneQrExpiresAt - Date.now() - QR_REFRESH_LEAD_MS);
+    const msUntilExpire = Math.max(0, phoneQrExpiresAt - Date.now());
+    const refreshId = window.setTimeout(() => {
+      void refreshPhoneQrLink();
+    }, msUntilRefresh);
+    const expireId = window.setTimeout(() => {
+      setPhoneQrExpired(true);
+    }, msUntilExpire);
+    return () => {
+      window.clearTimeout(refreshId);
+      window.clearTimeout(expireId);
+    };
+  }, [page, deviceEnrolled, isMobileHandoff, phoneQrExpiresAt, refreshPhoneQrLink]);
+
+  // Auto-refresh Telegram deep-link QR before expiry, and mark expired if refresh fails before deadline.
+  useEffect(() => {
+    if (page !== "ready" || tgConnected || tgExpiresAt === null) return;
+    const msUntilRefresh = Math.max(0, tgExpiresAt - Date.now() - QR_REFRESH_LEAD_MS);
+    const msUntilExpire = Math.max(0, tgExpiresAt - Date.now());
+    const refreshId = window.setTimeout(() => {
+      void refreshTelegramLink();
+    }, msUntilRefresh);
+    const expireId = window.setTimeout(() => {
+      setTgExpired(true);
+    }, msUntilExpire);
+    return () => {
+      window.clearTimeout(refreshId);
+      window.clearTimeout(expireId);
+    };
+  }, [page, tgConnected, tgExpiresAt, refreshTelegramLink]);
+
+  // If the tab slept past a QR expiry, refresh immediately upon returning.
+  useEffect(() => {
+    if (page !== "ready") return;
+    const onVisible = () => {
+      if (document.visibilityState !== "visible") return;
+      const now = Date.now();
+      if (
+        !deviceEnrolled &&
+        !isMobileHandoff &&
+        phoneQrExpiresAt !== null &&
+        now >= phoneQrExpiresAt - QR_REFRESH_LEAD_MS
+      ) {
+        void refreshPhoneQrLink();
+      }
+      if (!tgConnected && tgExpiresAt !== null && now >= tgExpiresAt - QR_REFRESH_LEAD_MS) {
+        void refreshTelegramLink();
+      }
+    };
+    document.addEventListener("visibilitychange", onVisible);
+    return () => document.removeEventListener("visibilitychange", onVisible);
+  }, [
+    page,
+    deviceEnrolled,
+    isMobileHandoff,
+    phoneQrExpiresAt,
+    refreshPhoneQrLink,
+    tgConnected,
+    tgExpiresAt,
+    refreshTelegramLink,
+  ]);
 
   // Poll Telegram & Vouchflow status every 3s while either is pending so
   // scanning a QR code on a phone checks off desktop automatically.
@@ -210,15 +406,24 @@ export default function InstallChannelsPage() {
     setTgBusy(true);
     setTgError(null);
     try {
-      const url = tgUrl ?? (await apiPost<{ url: string }>("/v1/telegram/link", {})).url;
-      setTgUrl(url);
-      window.open(url, "_blank", "noopener,noreferrer");
+      const stale = tgUrl === null || tgExpired || (tgExpiresAt !== null && Date.now() >= tgExpiresAt);
+      let url = tgUrl;
+      if (stale) {
+        const res = await apiPost<{ url: string; expires_at?: string }>("/v1/telegram/link", {});
+        url = res.url;
+        setTgUrl(res.url);
+        setTgExpiresAt(parseExpiryMs(res.expires_at, TG_QR_DEFAULT_TTL_MS));
+        setTgExpired(false);
+      }
+      if (url !== null) {
+        window.open(url, "_blank", "noopener,noreferrer");
+      }
     } catch (err) {
       setTgError(errorText(err, "Couldn't start Telegram linking."));
     } finally {
       setTgBusy(false);
     }
-  }, [tgBusy, tgUrl]);
+  }, [tgBusy, tgUrl, tgExpired, tgExpiresAt]);
 
   if (page === "loading") {
     return (
@@ -320,12 +525,27 @@ export default function InstallChannelsPage() {
               )}
               {phoneQrUrl !== null && !isMobileHandoff && (
                 <div className={styles.qrPanel}>
-                  <div className={styles.qrWrap}>
-                    <QrCodeSvg value={phoneQrUrl} size={84} label="QR code to pair your phone" />
-                  </div>
+                  {!phoneQrExpired ? (
+                    <div className={styles.qrWrap}>
+                      <QrCodeSvg value={phoneQrUrl} size={84} label="QR code to pair your phone" />
+                    </div>
+                  ) : null}
                   <div className={styles.qrText}>
-                    <b>Prefer your phone?</b>
-                    Scan to enroll Face ID on mobile. This page checks off automatically.
+                    <b>{phoneQrExpired ? "Phone pairing QR expired" : "Prefer your phone?"}</b>
+                    {phoneQrExpired
+                      ? "Generate a fresh QR code to pair your phone."
+                      : "Scan to enroll Face ID on mobile. This page checks off automatically."}
+                    <div>
+                      <button
+                        className={styles.btn}
+                        type="button"
+                        disabled={phoneQrBusy}
+                        onClick={() => void refreshPhoneQrLink()}
+                        style={{ marginTop: 6, padding: "4px 10px", fontSize: 12 }}
+                      >
+                        {phoneQrBusy ? "Refreshing…" : "Refresh phone QR"}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}
@@ -378,12 +598,27 @@ export default function InstallChannelsPage() {
               )}
               {tgUrl !== null && (
                 <div className={styles.qrPanel}>
-                  <div className={styles.qrWrap}>
-                    <QrCodeSvg value={tgUrl} size={84} label="QR code to connect Telegram bot" />
-                  </div>
+                  {!tgExpired ? (
+                    <div className={styles.qrWrap}>
+                      <QrCodeSvg value={tgUrl} size={84} label="QR code to connect Telegram bot" />
+                    </div>
+                  ) : null}
                   <div className={styles.qrText}>
-                    <b>Or scan with your phone</b>
-                    Opens Trusty Squire in Telegram &rarr; tap Start. Checks off live here.
+                    <b>{tgExpired ? "Telegram QR expired" : "Or scan with your phone"}</b>
+                    {tgExpired
+                      ? "Generate a fresh Telegram link to scan."
+                      : "Opens Trusty Squire in Telegram → tap Start. Checks off live here."}
+                    <div>
+                      <button
+                        className={styles.btn}
+                        type="button"
+                        disabled={tgBusy}
+                        onClick={() => void refreshTelegramLink()}
+                        style={{ marginTop: 6, padding: "4px 10px", fontSize: 12 }}
+                      >
+                        {tgBusy ? "Refreshing…" : "Refresh Telegram QR"}
+                      </button>
+                    </div>
                   </div>
                 </div>
               )}

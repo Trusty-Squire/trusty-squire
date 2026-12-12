@@ -337,6 +337,10 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     emailForwarder,
   );
   let e2eCredentialStore: E2ECredentialStore;
+  const vouchflowDeviceStore: VouchflowDeviceStore =
+    authPrisma !== null
+      ? new PrismaVouchflowDeviceStore(authPrisma)
+      : new InMemoryVouchflowDeviceStore();
   let pendingPaymentApprovalStore: PendingPaymentApprovalStore;
   let credentialMutationApprovalStore: CredentialMutationApprovalStore;
   let cardMutationApprovalStore: CardMutationApprovalStore;
@@ -361,6 +365,7 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
       credentialStore,
       persistedVaultAuditStore,
       opts.now ?? (() => new Date()),
+      vouchflowDeviceStore,
     );
     cardMutationApprovalStore = new InMemoryCardMutationApprovalStore(
       inMemoryE2ECredentialStore,
@@ -379,10 +384,6 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     authPrisma !== null
       ? new PrismaTelegramLinkTokenStore(authPrisma)
       : new InMemoryTelegramLinkTokenStore(opts.now);
-  const vouchflowDeviceStore: VouchflowDeviceStore =
-    authPrisma !== null
-      ? new PrismaVouchflowDeviceStore(authPrisma)
-      : new InMemoryVouchflowDeviceStore();
   // Panel 1 funnel: Prisma-backed when the auth DB is wired, else a
   // zero store (the funnel is a prod operator feature).
   const funnelStatsStore: FunnelStatsStore =

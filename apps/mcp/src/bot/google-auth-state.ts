@@ -15,6 +15,9 @@ export function classifyGoogleAuthState(url: string, bodyText: string): GoogleAu
     (path.includes("/challenge/") && !path.includes("/challenge/pwd")) ||
     text.includes("verify it's you") ||
     text.includes("verify it’s you") ||
+    text.includes("confirm it's you") ||
+    text.includes("confirm it’s you") ||
+    text.includes("tap yes on your phone") ||
     text.includes("2-step verification")
   ) {
     return "challenge";

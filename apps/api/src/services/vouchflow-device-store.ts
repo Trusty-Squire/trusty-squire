@@ -74,6 +74,10 @@ export interface VouchflowDeviceStore {
     deviceIdHash: string,
     now?: Date,
   ): Promise<RemoveVouchflowDeviceResult>;
+  // Optional per-account critical section used by in-memory stores to coordinate
+  // device enrollment with zero-device auto-commits (Postgres coordinates via
+  // `pg_advisory_xact_lock(hashtext('vouchflow_devices'), hashtext(accountId))`).
+  withAccountLock?<T>(accountId: string, fn: () => Promise<T>): Promise<T>;
 }
 
 export class InMemoryVouchflowDeviceStore implements VouchflowDeviceStore {
@@ -82,21 +86,43 @@ export class InMemoryVouchflowDeviceStore implements VouchflowDeviceStore {
   private readonly rows = new Map<string, VouchflowDeviceRecord>();
   // Per-(account, deviceIdHash) removal tombstones.
   private readonly removed = new Set<string>();
+  private readonly accountLocks = new Map<string, Promise<void>>();
+
+  async withAccountLock<T>(accountId: string, fn: () => Promise<T>): Promise<T> {
+    const previous = this.accountLocks.get(accountId) ?? Promise.resolve();
+    let release!: () => void;
+    const current = new Promise<void>((resolve) => {
+      release = resolve;
+    });
+    const tail = previous.then(() => current);
+    this.accountLocks.set(accountId, tail);
+    await previous;
+    try {
+      return await fn();
+    } finally {
+      release();
+      if (this.accountLocks.get(accountId) === tail) {
+        this.accountLocks.delete(accountId);
+      }
+    }
+  }
 
   async register(accountId: string, deviceToken: string, now: Date): Promise<void> {
-    const deviceIdHash = hashVouchflowDeviceToken(deviceToken);
-    this.removed.delete(`${accountId}:${deviceIdHash}`);
-    const key = `${accountId}:${deviceToken}`;
-    const existing = this.rows.get(key);
-    if (existing !== undefined) {
-      existing.last_seen_at = now;
-      return;
-    }
-    this.rows.set(key, {
-      device_token: deviceToken,
-      account_id: accountId,
-      first_seen_at: now,
-      last_seen_at: now,
+    await this.withAccountLock(accountId, async () => {
+      const deviceIdHash = hashVouchflowDeviceToken(deviceToken);
+      this.removed.delete(`${accountId}:${deviceIdHash}`);
+      const key = `${accountId}:${deviceToken}`;
+      const existing = this.rows.get(key);
+      if (existing !== undefined) {
+        existing.last_seen_at = now;
+        return;
+      }
+      this.rows.set(key, {
+        device_token: deviceToken,
+        account_id: accountId,
+        first_seen_at: now,
+        last_seen_at: now,
+      });
     });
   }
 
@@ -105,23 +131,25 @@ export class InMemoryVouchflowDeviceStore implements VouchflowDeviceStore {
     deviceToken: string,
     now: Date,
   ): Promise<RegisterAutoClaimResult> {
-    const deviceIdHash = hashVouchflowDeviceToken(deviceToken);
-    if (this.removed.has(`${accountId}:${deviceIdHash}`)) {
-      return "requires_explicit_enrollment";
-    }
-    const key = `${accountId}:${deviceToken}`;
-    const existing = this.rows.get(key);
-    if (existing !== undefined) {
-      existing.last_seen_at = now;
+    return await this.withAccountLock(accountId, async () => {
+      const deviceIdHash = hashVouchflowDeviceToken(deviceToken);
+      if (this.removed.has(`${accountId}:${deviceIdHash}`)) {
+        return "requires_explicit_enrollment";
+      }
+      const key = `${accountId}:${deviceToken}`;
+      const existing = this.rows.get(key);
+      if (existing !== undefined) {
+        existing.last_seen_at = now;
+        return "claimed";
+      }
+      this.rows.set(key, {
+        device_token: deviceToken,
+        account_id: accountId,
+        first_seen_at: now,
+        last_seen_at: now,
+      });
       return "claimed";
-    }
-    this.rows.set(key, {
-      device_token: deviceToken,
-      account_id: accountId,
-      first_seen_at: now,
-      last_seen_at: now,
     });
-    return "claimed";
   }
 
   async listTokensByAccount(accountId: string): Promise<string[]> {
@@ -141,13 +169,17 @@ export class InMemoryVouchflowDeviceStore implements VouchflowDeviceStore {
     accountId: string,
     deviceIdHash: string,
   ): Promise<RemoveVouchflowDeviceResult> {
-    const owned = [...this.rows.values()].filter((row) => row.account_id === accountId);
-    const target = owned.find((row) => hashVouchflowDeviceToken(row.device_token) === deviceIdHash);
-    if (target === undefined) return "not_found";
-    if (owned.length <= 1) return "last_device";
-    this.rows.delete(`${accountId}:${target.device_token}`);
-    this.removed.add(`${accountId}:${deviceIdHash}`);
-    return "removed";
+    return await this.withAccountLock(accountId, async () => {
+      const owned = [...this.rows.values()].filter((row) => row.account_id === accountId);
+      const target = owned.find(
+        (row) => hashVouchflowDeviceToken(row.device_token) === deviceIdHash,
+      );
+      if (target === undefined) return "not_found";
+      if (owned.length <= 1) return "last_device";
+      this.rows.delete(`${accountId}:${target.device_token}`);
+      this.removed.add(`${accountId}:${deviceIdHash}`);
+      return "removed";
+    });
   }
 }
 

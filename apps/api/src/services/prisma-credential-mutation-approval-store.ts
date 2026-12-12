@@ -2,12 +2,14 @@ import type { ApiPrismaClient } from "./api-prisma-client.js";
 import type { CredentialMutationMetadata } from "./credential-metadata.js";
 import {
   type MutationDenyResult,
+  type CredentialMutationCommitOptions,
   type CredentialMutationCommitResult,
   type CredentialMutationApprovalInput,
   type CredentialMutationApprovalRecord,
   type CredentialMutationApprovalStore,
   mutationAuditEvent,
 } from "./credential-mutation-approval-store.js";
+import { isRemovedVouchflowDeviceTombstone } from "./vouchflow-device-store.js";
 import { ulid } from "ulid";
 
 export class PrismaCredentialMutationApprovalStore implements CredentialMutationApprovalStore {
@@ -72,6 +74,7 @@ export class PrismaCredentialMutationApprovalStore implements CredentialMutation
     id: string,
     mandateId: string | null,
     signingDeviceId: string | null,
+    options?: CredentialMutationCommitOptions,
   ): Promise<CredentialMutationCommitResult> {
     try {
       return await this.prisma.$transaction(async (tx) => {
@@ -95,6 +98,22 @@ export class PrismaCredentialMutationApprovalStore implements CredentialMutation
         if (now === undefined) throw new Error("credential mutation transaction clock unavailable");
         if (record.expiresAt <= now) return "expired";
         if (record.status !== "pending") return "not_pending";
+
+        if (options?.requireZeroEnrolledDevices === true) {
+          // Coordinate on the exact per-account advisory lock used by
+          // PrismaVouchflowDeviceStore.register / registerAutoClaim so an
+          // enrollment racing with auto-commit forces biometric approval.
+          await tx.$queryRaw`
+            SELECT pg_advisory_xact_lock(hashtext('vouchflow_devices'), hashtext(${record.accountId})) IS NOT NULL AS locked
+          `;
+          const enrolledRows = await tx.vouchflowDevice.findMany({
+            where: { account_id: record.accountId },
+          });
+          const activeCount = enrolledRows.filter(
+            (device) => !isRemovedVouchflowDeviceTombstone(device.device_token),
+          ).length;
+          if (activeCount > 0) return "vouchflow_device_enrolled";
+        }
 
         const credentials = await tx.$queryRaw<SafeCredentialRow[]>`
           SELECT reference, account_id, label, allowed_hosts, metadata, deleted_at

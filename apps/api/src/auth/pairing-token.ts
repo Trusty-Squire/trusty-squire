@@ -73,6 +73,20 @@ export interface PairingTokenStore {
   // Records Finish on a claimed or delivered record. Returns false when the
   // record is missing or has not been claimed.
   markFinished(token: string, now: Date): Promise<boolean>;
+  // Atomically records Finish AND stores the single-use handoff token in one
+  // write, enforcing install expiry (`now <= expires_at`). Returns the stored
+  // handoff token (existing if already finished, null if already consumed).
+  finishAndIssueHandoff?(
+    token: string,
+    now: Date,
+    handoffToken: string,
+    handoffExpiresAt: Date,
+  ): Promise<
+    | { status: "ok"; account_id: string; handoff_token: string | null }
+    | { status: "expired" }
+    | { status: "not_claimed" }
+    | { status: "not_found" }
+  >;
   // Issue (or return existing) single-use handoff token for a claimed/delivered
   // install so the user's real browser can open /install/channels.
   issueHandoffToken?(token: string, handoffToken: string, expiresAt: Date): Promise<string | null>;
@@ -160,8 +174,45 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
   async markFinished(token: string, now: Date): Promise<boolean> {
     const r = this.rows.get(token);
     if (r === undefined || (r.status !== "claimed" && r.status !== "delivered")) return false;
+    if (now > r.expires_at) return false;
     r.finished_at ??= now;
     return true;
+  }
+
+  async finishAndIssueHandoff(
+    token: string,
+    now: Date,
+    handoffToken: string,
+    handoffExpiresAt: Date,
+  ): Promise<
+    | { status: "ok"; account_id: string; handoff_token: string | null }
+    | { status: "expired" }
+    | { status: "not_claimed" }
+    | { status: "not_found" }
+  > {
+    const r = this.rows.get(token);
+    if (r === undefined) return { status: "not_found" };
+    if (now > r.expires_at) {
+      if (r.status !== "delivered") r.status = "expired";
+      return { status: "expired" };
+    }
+    if ((r.status !== "claimed" && r.status !== "delivered") || r.account_id === null) {
+      return { status: "not_claimed" };
+    }
+    if (r.finished_at === null) {
+      r.finished_at = now;
+      r.handoff_token = handoffToken;
+      r.handoff_expires_at = handoffExpiresAt;
+      r.handoff_consumed_at = null;
+    }
+    const activeToken =
+      r.handoff_token != null &&
+      r.handoff_consumed_at == null &&
+      r.handoff_expires_at != null &&
+      now <= r.handoff_expires_at
+        ? r.handoff_token
+        : null;
+    return { status: "ok", account_id: r.account_id, handoff_token: activeToken };
   }
 
   async issueHandoffToken(

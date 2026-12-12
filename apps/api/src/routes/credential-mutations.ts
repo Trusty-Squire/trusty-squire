@@ -278,9 +278,8 @@ export const registerCredentialMutationRoutes: FastifyPluginAsync<{
       );
       if (enrolledDevices.length === 0) {
         // Default-allow credential edits/deletes when zero Vouchflow devices
-        // are enrolled: commit immediately, write the audit row, and alert the
-        // owner over Telegram / Email fallback. Payments, card mutations, and
-        // raw secret disclosure remain strictly Vouchflow-gated.
+        // are enrolled: coordinate enrollment with the commit so a device
+        // enrolled before the commit still forces biometric approval.
         const id = await opts.deps.credentialMutationApprovalStore.create(auth.account_id, {
           operation: parsed.data.operation,
           credentialReference: credential.reference,
@@ -295,7 +294,27 @@ export const registerCredentialMutationRoutes: FastifyPluginAsync<{
           intentHash,
           expiresAt: new Date(now.getTime() + 10 * 60 * 1000),
         });
-        const commitResult = await opts.deps.credentialMutationApprovalStore.commit(id, null, null);
+        const commitResult = await opts.deps.credentialMutationApprovalStore.commit(id, null, null, {
+          requireZeroEnrolledDevices: true,
+        });
+        if (commitResult === "vouchflow_device_enrolled") {
+          const pendingRecord = await opts.deps.credentialMutationApprovalStore.getById(id);
+          if (pendingRecord === null) {
+            throw new Error("credential mutation approval disappeared after enrollment race");
+          }
+          await sendMutationNotification(opts.deps, pendingRecord);
+          await opts.deps.approvalWebhooks.track({
+            kind: "credential_mutation",
+            approvalId: pendingRecord.id,
+            accountId: auth.account_id,
+            agentSessionId: auth.kind === "agent" ? auth.agent_session_id : null,
+            expiresAt: pendingRecord.expiresAt,
+          });
+          return reply.code(201).send({
+            ...approvalResponse(pendingRecord, now),
+            approval: credentialMutationApprovalCard(pendingRecord, now),
+          });
+        }
         if (commitResult === "credential_not_found") {
           reply.code(404).send({ error: "credential_not_found" });
           return;

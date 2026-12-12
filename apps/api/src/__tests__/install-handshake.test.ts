@@ -165,22 +165,34 @@ describe("single-tier install handshake", () => {
       finished: false,
     });
 
-    const finish = await app.inject({
+    const finishUnauth = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/finish`,
     });
-    expect(finish.statusCode).toBe(200);
-    const finishBody = finish.json() as { ok: boolean; handoff_url?: string };
+    expect(finishUnauth.statusCode).toBe(200);
+    // Unauthenticated setup-code callers never receive a web-session handoff URL.
+    expect(finishUnauth.json()).toEqual({ ok: true });
+
+    // Authenticated web owner receives the handoff URL on Finish.
+    const finishAuthed = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
+    });
+    expect(finishAuthed.statusCode).toBe(200);
+    const finishBody = finishAuthed.json() as { ok: boolean; handoff_url?: string };
     expect(finishBody.ok).toBe(true);
     expect(finishBody.handoff_url).toMatch(/\/install\/channels\?handoff=/);
     // A second press is harmless and returns the same handoff_url.
     const again = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
     });
     expect(again.statusCode).toBe(200);
     expect(again.json()).toEqual(finishBody);
 
+    // /status never leaks handoff_url to unauthenticated setup-code holders.
     const finished = await app.inject({
       method: "GET",
       url: `/v1/mcp/install/${setup_code}/status`,
@@ -189,9 +201,19 @@ describe("single-tier install handshake", () => {
       status: "delivered",
       account_id: "acct-finish",
       finished: true,
-      handoff_url: finishBody.handoff_url,
     });
     expect(finished.json()).not.toHaveProperty("agent_session_token");
+    expect(finished.json()).not.toHaveProperty("handoff_url");
+
+    // Claimed broker daemon retrieves handoff_url via authenticated /handoff.
+    const agentToken = delivered.json().agent_session_token as string;
+    const brokerHandoff = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/handoff`,
+      headers: { authorization: `Bearer ${agentToken}` },
+    });
+    expect(brokerHandoff.statusCode).toBe(200);
+    expect(brokerHandoff.json()).toEqual({ handoff_url: finishBody.handoff_url });
   });
 
   it("reports a Finish pressed before the first poll alongside the token", async () => {
