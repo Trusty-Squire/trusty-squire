@@ -74,6 +74,7 @@ interface ActiveShareState {
   readonly ownedPages: OwnedPageEntry[];
   activePageId: OpaquePageId;
   activeCdpSessionId: string;
+  pendingTargetPageId: OpaquePageId | null;
   url: string;
   expiresAt: string;
   control: "agent" | "human";
@@ -234,6 +235,7 @@ export function createSquirewrightLiveShareProvider(
       let lastBlankedSent = false;
       let streamGeneration = 0;
       let readyGeneration = 0;
+      let stopScreencastPromise: Promise<void> | null = null;
       const life = { stopped: false };
       const isTargetReady = (): boolean => !life.stopped && readyGeneration === streamGeneration;
       const resolvedHandoffBaseUrl =
@@ -354,29 +356,66 @@ export function createSquirewrightLiveShareProvider(
       ): Promise<void> => {
         const current = active;
         if (current === null || life.stopped) return;
-        if (current.activeCdpSessionId === nextCdpSessionId) return;
+        if (!current.ownedPages.some((p) => p.pageId === nextPageId)) return;
+        if (
+          current.activeCdpSessionId === nextCdpSessionId &&
+          current.pendingTargetPageId === null &&
+          readyGeneration === streamGeneration
+        ) {
+          return;
+        }
         const prevCdpSessionId = current.activeCdpSessionId;
-        // Increment streamGeneration immediately so readyGeneration !== streamGeneration:
-        // zero frames or input for either the old or new target can slip through
-        // until the new target's verified origin/navigation event is broadcast.
+        // Increment streamGeneration and track pendingTargetPageId immediately
+        // so zero frames or input for either the old or new target can slip
+        // through until the new target's verified origin/navigation event is
+        // broadcast, and closing the pending target invalidates this switch.
         const nextGen = ++streamGeneration;
+        current.pendingTargetPageId = nextPageId;
         latestFrameData = null;
         broadcast({ type: "blank" });
-        await driver.client
-          .send("Page.stopScreencast", undefined, {
-            sessionId: prevCdpSessionId,
-            timeoutMs: 2_000,
-          })
-          .catch(() => undefined);
-        if (life.stopped || active !== current || streamGeneration !== nextGen) return;
+        if (prevCdpSessionId !== nextCdpSessionId) {
+          const stopPromise = driver.client
+            .send("Page.stopScreencast", undefined, {
+              sessionId: prevCdpSessionId,
+              timeoutMs: 2_000,
+            })
+            .then(
+              () => undefined,
+              () => undefined,
+            );
+          stopScreencastPromise = stopPromise;
+          await stopPromise;
+          if (stopScreencastPromise === stopPromise) {
+            stopScreencastPromise = null;
+          }
+        } else if (stopScreencastPromise !== null) {
+          await stopScreencastPromise;
+        }
+        const isSwitchStillValid = (): boolean =>
+          !life.stopped &&
+          active === current &&
+          streamGeneration === nextGen &&
+          current.ownedPages.some((p) => p.pageId === nextPageId);
+        if (!isSwitchStillValid()) {
+          if (current.pendingTargetPageId === nextPageId && streamGeneration === nextGen) {
+            current.pendingTargetPageId = null;
+          }
+          return;
+        }
         current.activePageId = nextPageId;
         current.activeCdpSessionId = nextCdpSessionId;
         await syncViewportGeometry(nextCdpSessionId);
-        if (life.stopped || active !== current || streamGeneration !== nextGen) return;
+        if (!isSwitchStillValid()) {
+          if (current.pendingTargetPageId === nextPageId && streamGeneration === nextGen) {
+            current.pendingTargetPageId = null;
+          }
+          return;
+        }
         // Broadcast the new target's verified origin and dialogs BEFORE permitting
         // frames or viewer input for the new target.
         broadcast(buildNavigationPayload());
         broadcast(buildDialogsPayload());
+        current.pendingTargetPageId = null;
         readyGeneration = nextGen;
         await driver.client
           .send(
@@ -387,9 +426,20 @@ export function createSquirewrightLiveShareProvider(
           .catch(() => undefined);
       };
 
-      const handleViewerInput = async (raw: string, sourceSocket: WebSocket): Promise<void> => {
+      const handleViewerInput = async (
+        raw: string,
+        sourceSocket: WebSocket,
+        expectedGen: number,
+      ): Promise<void> => {
         const isCurrentSocket = (): boolean =>
           !life.stopped && active !== null && active.controllingSocket === sourceSocket;
+        const isTargetStillValid = (expectedCdpSid?: string): boolean =>
+          isCurrentSocket() &&
+          expectedGen >= 0 &&
+          isTargetReady() &&
+          streamGeneration === expectedGen &&
+          readyGeneration === expectedGen &&
+          (expectedCdpSid === undefined || getActiveCdpSessionId() === expectedCdpSid);
         if (!isCurrentSocket() || raw.length > MAX_INPUT_BYTES) return;
         let msg: unknown;
         try {
@@ -403,7 +453,8 @@ export function createSquirewrightLiveShareProvider(
           releaseHumanControl();
           return;
         }
-        if (!isTargetReady()) return;
+        if (!isTargetStillValid()) return;
+        const boundCdpSid = getActiveCdpSessionId();
 
         if (
           msg.type === "pointer" &&
@@ -413,8 +464,7 @@ export function createSquirewrightLiveShareProvider(
           const phase = String(msg.phase);
           if (phase !== "down" && phase !== "move" && phase !== "up") return;
           await claimHumanControl();
-          if (!isCurrentSocket()) return;
-          const cdpSid = getActiveCdpSessionId();
+          if (!isTargetStillValid(boundCdpSid)) return;
           const button =
             msg.button === "middle" || msg.button === "right" ? msg.button : "left";
           const eventType =
@@ -428,7 +478,7 @@ export function createSquirewrightLiveShareProvider(
               button: phase === "move" ? "none" : button,
               clickCount: phase === "move" ? 0 : 1,
             },
-            { sessionId: cdpSid, timeoutMs: 2_000 },
+            { sessionId: boundCdpSid, timeoutMs: 2_000 },
           );
           return;
         }
@@ -443,8 +493,7 @@ export function createSquirewrightLiveShareProvider(
           Number.isFinite(msg.delta_y)
         ) {
           await claimHumanControl();
-          if (!isCurrentSocket()) return;
-          const cdpSid = getActiveCdpSessionId();
+          if (!isTargetStillValid(boundCdpSid)) return;
           await driver.client.send(
             "Input.dispatchMouseEvent",
             {
@@ -454,7 +503,7 @@ export function createSquirewrightLiveShareProvider(
               deltaX: Math.max(-2_000, Math.min(2_000, msg.delta_x)),
               deltaY: Math.max(-2_000, Math.min(2_000, msg.delta_y)),
             },
-            { sessionId: cdpSid, timeoutMs: 2_000 },
+            { sessionId: boundCdpSid, timeoutMs: 2_000 },
           );
           return;
         }
@@ -467,8 +516,7 @@ export function createSquirewrightLiveShareProvider(
           const phase = String(msg.phase);
           if (phase !== "start" && phase !== "move" && phase !== "end") return;
           await claimHumanControl();
-          if (!isCurrentSocket()) return;
-          const cdpSid = getActiveCdpSessionId();
+          if (!isTargetStillValid(boundCdpSid)) return;
           await driver.client.send(
             "Input.dispatchTouchEvent",
             {
@@ -477,17 +525,16 @@ export function createSquirewrightLiveShareProvider(
               touchPoints:
                 phase === "end" ? [] : [{ x: msg.x * frameWidth, y: msg.y * frameHeight }],
             },
-            { sessionId: cdpSid, timeoutMs: 2_000 },
+            { sessionId: boundCdpSid, timeoutMs: 2_000 },
           );
           return;
         }
 
         if (msg.type === "text" && typeof msg.text === "string" && msg.text.length <= 500) {
           await claimHumanControl();
-          if (!isCurrentSocket()) return;
+          if (!isTargetStillValid(boundCdpSid)) return;
           for (const character of msg.text.replace(/\r\n/g, "\n")) {
-            if (!isCurrentSocket()) return;
-            const cdpSid = getActiveCdpSessionId();
+            if (!isTargetStillValid(boundCdpSid)) return;
             const enter = character === "\n" || character === "\r";
             const key = enter ? "Enter" : character;
             const text = enter ? "\r" : character;
@@ -502,22 +549,22 @@ export function createSquirewrightLiveShareProvider(
                   unmodifiedText: text,
                   ...keyCode,
                 },
-                { sessionId: cdpSid, timeoutMs: 2_000 },
+                { sessionId: boundCdpSid, timeoutMs: 2_000 },
               );
             } catch {
-              if (!isCurrentSocket()) return;
+              if (!isTargetStillValid(boundCdpSid)) return;
               await driver.client.send(
                 "Input.insertText",
                 { text: character },
-                { sessionId: cdpSid, timeoutMs: 2_000 },
+                { sessionId: boundCdpSid, timeoutMs: 2_000 },
               );
               continue;
             }
-            if (!isCurrentSocket()) return;
+            if (!isTargetStillValid(boundCdpSid)) return;
             await driver.client.send(
               "Input.dispatchKeyEvent",
               { type: "keyUp", key, ...keyCode },
-              { sessionId: cdpSid, timeoutMs: 2_000 },
+              { sessionId: boundCdpSid, timeoutMs: 2_000 },
             );
           }
           return;
@@ -529,8 +576,7 @@ export function createSquirewrightLiveShareProvider(
           const code = KEY_CODES[key] ?? letter;
           if (code === undefined) return;
           await claimHumanControl();
-          if (!isCurrentSocket()) return;
-          const cdpSid = getActiveCdpSessionId();
+          if (!isTargetStillValid(boundCdpSid)) return;
           const modifiers =
             (msg.alt === true ? 1 : 0) +
             (msg.ctrl === true ? 2 : 0) +
@@ -544,9 +590,9 @@ export function createSquirewrightLiveShareProvider(
               windowsVirtualKeyCode: code,
               modifiers,
             },
-            { sessionId: cdpSid, timeoutMs: 2_000 },
+            { sessionId: boundCdpSid, timeoutMs: 2_000 },
           );
-          if (!isCurrentSocket()) return;
+          if (!isTargetStillValid(boundCdpSid)) return;
           await driver.client.send(
             "Input.dispatchKeyEvent",
             {
@@ -555,7 +601,7 @@ export function createSquirewrightLiveShareProvider(
               windowsVirtualKeyCode: code,
               modifiers,
             },
-            { sessionId: cdpSid, timeoutMs: 2_000 },
+            { sessionId: boundCdpSid, timeoutMs: 2_000 },
           );
         }
       };
@@ -635,17 +681,21 @@ export function createSquirewrightLiveShareProvider(
             clearGraceTimer(current);
             current.controllingSocket = ws;
 
-            ws.send(JSON.stringify(buildDialogsPayload()));
-            ws.send(JSON.stringify(buildNavigationPayload()));
             ws.send(JSON.stringify({ type: "control", state: current.control }));
-            if (isFrameBlanked()) {
-              latestFrameData = null;
-              lastBlankedSent = true;
+            if (!isTargetReady()) {
               ws.send(JSON.stringify({ type: "blank" }));
-            } else if (latestFrameData !== null) {
-              ws.send(JSON.stringify({ type: "frame", data: latestFrameData }));
             } else {
-              void captureFallbackFrame();
+              ws.send(JSON.stringify(buildDialogsPayload()));
+              ws.send(JSON.stringify(buildNavigationPayload()));
+              if (isFrameBlanked()) {
+                latestFrameData = null;
+                lastBlankedSent = true;
+                ws.send(JSON.stringify({ type: "blank" }));
+              } else if (latestFrameData !== null) {
+                ws.send(JSON.stringify({ type: "frame", data: latestFrameData }));
+              } else {
+                void captureFallbackFrame();
+              }
             }
 
             ws.on("close", () => {
@@ -675,6 +725,11 @@ export function createSquirewrightLiveShareProvider(
             ws.on("message", (data) => {
               if (current.controllingSocket !== ws || life.stopped) return;
               const raw = String(data);
+              // Bind every queued input to the target generation visible when
+              // the message arrived so opener input can never reach a popup
+              // adopted while the message was waiting in the queue or awaiting
+              // claimHumanControl().
+              const expectedGen = isTargetReady() ? readyGeneration : -1;
               // Handle `native_dialog` out-of-band because a prior pointer-up
               // input may be blocked on that dialog in the browser.
               if (raw.length <= MAX_DIALOG_INPUT_BYTES) {
@@ -688,9 +743,17 @@ export function createSquirewrightLiveShareProvider(
                     (parsed.text === undefined ||
                       (typeof parsed.text === "string" && parsed.text.length <= 4_096))
                   ) {
+                    if (expectedGen < 0) return;
                     void claimHumanControl()
                       .then(() => {
-                        if (life.stopped || active !== current || current.controllingSocket !== ws) {
+                        if (
+                          life.stopped ||
+                          active !== current ||
+                          current.controllingSocket !== ws ||
+                          !isTargetReady() ||
+                          streamGeneration !== expectedGen ||
+                          readyGeneration !== expectedGen
+                        ) {
                           return;
                         }
                         return driver.answerDialog(
@@ -710,7 +773,7 @@ export function createSquirewrightLiveShareProvider(
               }
 
               inputTail = inputTail
-                .then(() => handleViewerInput(raw, ws))
+                .then(() => handleViewerInput(raw, ws, expectedGen))
                 .catch(() => {
                   if (current.controllingSocket === ws && ws.readyState === WebSocket.OPEN) {
                     ws.close(1011);
@@ -803,25 +866,23 @@ export function createSquirewrightLiveShareProvider(
               entry.openerPageId = closedOpenerId;
             }
           }
-          if (current.activePageId === event.pageId) {
-            // Walk ONLY the closed page's actual opener chain to find its
-            // nearest surviving ancestor. If no live owned opener remains, end
-            // the stream cleanly rather than jumping to an unrelated sibling.
-            let target: OwnedPageEntry | undefined;
-            let cursor: OpaquePageId | null = closedOpenerId;
-            const visited = new Set<OpaquePageId>();
-            while (cursor !== null && !visited.has(cursor)) {
-              visited.add(cursor);
-              const found = current.ownedPages.find((p) => p.pageId === cursor);
-              if (found !== undefined) {
-                target = found;
-                break;
-              }
-              break;
+          const currentTargetPageId = current.pendingTargetPageId ?? current.activePageId;
+          if (currentTargetPageId === event.pageId) {
+            if (current.pendingTargetPageId === event.pageId) {
+              current.pendingTargetPageId = null;
             }
+            // Walk ONLY the closed page's actual opener chain to find its
+            // nearest surviving ancestor. If no live owned opener remains,
+            // invalidate any in-flight switch and end the stream cleanly
+            // rather than jumping to an unrelated sibling.
+            const target =
+              closedOpenerId !== null
+                ? current.ownedPages.find((p) => p.pageId === closedOpenerId)
+                : undefined;
             if (target !== undefined) {
               void switchStreamTarget(target.pageId, target.cdpSessionId);
             } else {
+              ++streamGeneration;
               void stopActive();
             }
           }
@@ -852,6 +913,7 @@ export function createSquirewrightLiveShareProvider(
         ],
         activePageId: handle.pageId,
         activeCdpSessionId: initialCdpSessionId,
+        pendingTargetPageId: null,
         url: shareUrl,
         expiresAt,
         control: initialControl,

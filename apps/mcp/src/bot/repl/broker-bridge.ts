@@ -273,6 +273,7 @@ export interface ReplCoordinatedTakeoverResult {
   readonly relayUrl?: string;
   readonly coalesced: boolean;
   readonly sent: boolean;
+  readonly ended?: boolean;
   readonly expiresAt: string;
   readonly waitForCompletion: (signal?: AbortSignal) => Promise<void>;
 }
@@ -1669,6 +1670,11 @@ export class ReplBrokerBridge {
           return undefined;
         });
         if (coordinated !== undefined) {
+          if (coordinated.ended === true) {
+            // Owner's coordinated takeover ended/handed back while this call
+            // was pending; never publish or reuse a dead share link.
+            return {};
+          }
           shared = coordinated.share;
           relayUrl = coordinated.relayUrl;
           attemptId = coordinated.attemptId;
@@ -3849,6 +3855,8 @@ export class ReplBrokerBridge {
               let shared: LiveShareStarted;
               let takeoverRelay: ReplHumanTakeoverNotifyResult | undefined;
               let waitForCompletion: ((waitSignal?: AbortSignal) => Promise<void>) | undefined;
+              let shareEnded = false;
+              let coalescedEnded = false;
               const isolatedContextId =
                 this.ephemeralContextReaper.has(handle.contextId) ||
                 this.isolatedContextIds.has(handle.contextId)
@@ -3875,7 +3883,13 @@ export class ReplBrokerBridge {
                 );
                 shared = coordinated.share;
                 waitForCompletion = coordinated.waitForCompletion;
-                if (coordinated.attemptId !== undefined && coordinated.relayUrl !== undefined) {
+                if (coordinated.ended === true) {
+                  shareEnded = true;
+                  coalescedEnded = coordinated.coalesced;
+                } else if (
+                  coordinated.attemptId !== undefined &&
+                  coordinated.relayUrl !== undefined
+                ) {
                   takeoverRelay = {
                     attemptId: coordinated.attemptId,
                     relayUrl: coordinated.relayUrl,
@@ -3932,10 +3946,34 @@ export class ReplBrokerBridge {
                   }
                 }
               }
-              return { handle, shared, takeoverRelay, waitForCompletion };
+              return { handle, shared, takeoverRelay, waitForCompletion, shareEnded, coalescedEnded };
             },
             { serialize: true, signal: callSignal },
           );
+          const trimmedReason = parsed.reason?.trim();
+          const reason =
+            trimmedReason !== undefined && trimmedReason.length > 0
+              ? trimmedReason
+              : "owner_action_required";
+          if (shareOut.shareEnded) {
+            const receipt = recordReceipt("ok", {
+              reason: "share_ended",
+            });
+            const payload = this.authority.ceremonyGate.scrubValue({
+              status: "share_ended" as const,
+              ended: true,
+              reason,
+              control: "agent" as const,
+              coalesced: shareOut.coalescedEnded,
+              notified: false,
+              handbackCompleted: true,
+              contextId: shareOut.handle.contextId,
+              pageId: shareOut.handle.pageId,
+              docGen: shareOut.handle.docGen,
+              receiptId: receipt.callId,
+            });
+            return { ok: true, result: payload, receipt };
+          }
           let handbackCompleted = false;
           if (parsed.waitForHandback === true && shareOut.waitForCompletion !== undefined) {
             try {
@@ -3949,11 +3987,6 @@ export class ReplBrokerBridge {
               );
             }
           }
-          const trimmedReason = parsed.reason?.trim();
-          const reason =
-            trimmedReason !== undefined && trimmedReason.length > 0
-              ? trimmedReason
-              : "owner_action_required";
           const receipt = recordReceipt("needs_owner_action", {
             code: "needs_owner_action",
             message: reason,

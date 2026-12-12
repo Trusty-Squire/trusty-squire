@@ -84,6 +84,8 @@ export interface CoordinatedTakeoverResult {
   readonly registrableOrigin: string;
   readonly coalesced: boolean;
   readonly sent: boolean;
+  /** True when the owner's share ended / handed back before this call finished. */
+  readonly ended: boolean;
   readonly expiresAt: string;
   readonly waitForCompletion: (signal?: AbortSignal) => Promise<void>;
 }
@@ -111,6 +113,7 @@ interface ActiveCoalescedTakeover {
   api: TakeoverApiAdapter | null;
   ready: Promise<void>;
   notifyPromise: Promise<boolean> | null;
+  readonly notifyAbort: AbortController;
   share: CoordinatedShareStarted | null;
   attemptId?: string;
   relayUrl?: string;
@@ -155,6 +158,32 @@ export class BrokerTakeoverCoordinator {
     return `${accountId}::${profileId}::${registrableOrigin}`;
   }
 
+  private isEntryEnded(entry: ActiveCoalescedTakeover): boolean {
+    return (
+      entry.completed ||
+      this.activeBySession.get(entry.ownerSessionId) !== entry ||
+      (entry.share !== null && entry.expiresAtMs <= this.now())
+    );
+  }
+
+  private buildEndedResult(
+    entry: ActiveCoalescedTakeover,
+    share: CoordinatedShareStarted,
+    coalesced: boolean,
+  ): CoordinatedTakeoverResult {
+    return {
+      ownerSessionId: entry.ownerSessionId,
+      share: { ...share, control: "agent" },
+      realOrigin: entry.realOrigin,
+      registrableOrigin: entry.registrableOrigin,
+      coalesced,
+      sent: false,
+      ended: true,
+      expiresAt: entry.expiresAt,
+      waitForCompletion: () => Promise.resolve(),
+    };
+  }
+
   private pruneExpired(): void {
     const nowMs = this.now();
     for (const [key, entry] of this.activeByKey.entries()) {
@@ -164,6 +193,7 @@ export class BrokerTakeoverCoordinator {
           this.activeBySession.delete(entry.ownerSessionId);
         }
         entry.completed = true;
+        entry.notifyAbort.abort(new Error("takeover_ended"));
         for (const wake of entry.waiters) wake();
         entry.waiters.clear();
       }
@@ -188,9 +218,15 @@ export class BrokerTakeoverCoordinator {
       if (existing.share === null) {
         throw new Error("takeover_owner_failed");
       }
+      if (this.isEntryEnded(existing)) {
+        return this.buildEndedResult(existing, existing.share, true);
+      }
       // If the existing share was started with `notify: "none"` (no relay
       // notification yet) and this caller requests a notification, upgrade the
       // existing share once so the requested notification is never silently dropped.
+      // Fence notification completion against the owner's share lifecycle: if the
+      // owner hands back while the API request is in flight, immediately revoke
+      // the dead attempt and return an ended-share result.
       let upgradedSent = false;
       if (
         existing.attemptId === undefined &&
@@ -201,23 +237,39 @@ export class BrokerTakeoverCoordinator {
           const upgradeApi = req.api;
           const shareForNotify = existing.share;
           existing.notifyPromise = (async (): Promise<boolean> => {
-            const res = await upgradeApi.notifyHumanTakeover(
-              {
-                prompt_kind: "human_takeover",
-                service: req.service,
-                profile_id: existing.profileId,
-                session_id: existing.ownerSessionId,
-                registrable_origin: existing.registrableOrigin,
-                real_origin: existing.realOrigin,
-                upstream_ticket_url: shareForNotify.url,
-                expires_at: existing.expiresAt,
-                notify_channel: req.notifyChannel,
-                ...(req.quotedReason !== undefined && req.quotedReason.length > 0
-                  ? { quoted_reason: req.quotedReason }
-                  : {}),
-              },
-              req.signal,
-            );
+            let res: HumanTakeoverNotificationResult;
+            try {
+              res = await upgradeApi.notifyHumanTakeover(
+                {
+                  prompt_kind: "human_takeover",
+                  service: req.service,
+                  profile_id: existing.profileId,
+                  session_id: existing.ownerSessionId,
+                  registrable_origin: existing.registrableOrigin,
+                  real_origin: existing.realOrigin,
+                  upstream_ticket_url: shareForNotify.url,
+                  expires_at: existing.expiresAt,
+                  notify_channel: req.notifyChannel,
+                  ...(req.quotedReason !== undefined && req.quotedReason.length > 0
+                    ? { quoted_reason: req.quotedReason }
+                    : {}),
+                },
+                existing.notifyAbort.signal,
+              );
+            } catch (error) {
+              if (this.isEntryEnded(existing)) {
+                return false;
+              }
+              throw error;
+            }
+            if (this.isEntryEnded(existing)) {
+              // Owner handed back while notification was pending — revoke the
+              // newly created attempt so a dead handoff link is never published.
+              await upgradeApi
+                .revokeTakeover(res.attempt_id, existing.ownerSessionId)
+                .catch(() => undefined);
+              return false;
+            }
             existing.api = upgradeApi;
             existing.attemptId = res.attempt_id;
             existing.relayUrl = res.relay_url;
@@ -235,6 +287,9 @@ export class BrokerTakeoverCoordinator {
           await awaitWithAbort(existing.notifyPromise, req.signal);
         }
       }
+      if (this.isEntryEnded(existing)) {
+        return this.buildEndedResult(existing, existing.share, true);
+      }
       return {
         ownerSessionId: existing.ownerSessionId,
         share: existing.share,
@@ -244,6 +299,7 @@ export class BrokerTakeoverCoordinator {
         registrableOrigin: existing.registrableOrigin,
         coalesced: true,
         sent: upgradedSent,
+        ended: false,
         expiresAt: existing.expiresAt,
         waitForCompletion: (waitSignal?: AbortSignal) => this.waitForEntry(existing, waitSignal),
       };
@@ -272,6 +328,7 @@ export class BrokerTakeoverCoordinator {
       api: req.api,
       ready,
       notifyPromise: null,
+      notifyAbort: new AbortController(),
       share: null,
       expiresAt: new Date(this.now() + 10 * 60_000).toISOString(),
       expiresAtMs: this.now() + 10 * 60_000,
@@ -296,32 +353,56 @@ export class BrokerTakeoverCoordinator {
       }
 
       if (req.api !== null && req.notifyChannel !== "none") {
-        const res = await req.api.notifyHumanTakeover(
-          {
-            prompt_kind: "human_takeover",
-            service: req.service,
-            profile_id: req.profileId,
-            session_id: req.sessionId,
-            registrable_origin: registrableOrigin,
-            real_origin: req.realOrigin,
-            upstream_ticket_url: started.url,
-            expires_at: started.expiresAt,
-            notify_channel: req.notifyChannel,
-            ...(req.quotedReason !== undefined && req.quotedReason.length > 0
-              ? { quoted_reason: req.quotedReason }
-              : {}),
-          },
-          req.signal,
-        );
-        entry.attemptId = res.attempt_id;
-        entry.relayUrl = res.relay_url;
-        entry.expiresAt = res.expires_at;
-        const parsedExp = Date.parse(res.expires_at);
-        if (Number.isFinite(parsedExp)) {
-          entry.expiresAtMs = parsedExp;
+        let res: HumanTakeoverNotificationResult | null = null;
+        try {
+          res = await awaitWithAbort(
+            req.api.notifyHumanTakeover(
+              {
+                prompt_kind: "human_takeover",
+                service: req.service,
+                profile_id: req.profileId,
+                session_id: req.sessionId,
+                registrable_origin: registrableOrigin,
+                real_origin: req.realOrigin,
+                upstream_ticket_url: started.url,
+                expires_at: started.expiresAt,
+                notify_channel: req.notifyChannel,
+                ...(req.quotedReason !== undefined && req.quotedReason.length > 0
+                  ? { quoted_reason: req.quotedReason }
+                  : {}),
+              },
+              entry.notifyAbort.signal,
+            ),
+            req.signal,
+          );
+        } catch (error) {
+          if (!this.isEntryEnded(entry)) throw error;
         }
-        sent = res.sent;
-        serverDeduped = res.deduped === true;
+        if (this.isEntryEnded(entry)) {
+          if (res !== null) {
+            await req.api
+              .revokeTakeover(res.attempt_id, entry.ownerSessionId)
+              .catch(() => undefined);
+          }
+          resolveReady();
+          return this.buildEndedResult(entry, started, false);
+        }
+        if (res !== null) {
+          entry.attemptId = res.attempt_id;
+          entry.relayUrl = res.relay_url;
+          entry.expiresAt = res.expires_at;
+          const parsedExp = Date.parse(res.expires_at);
+          if (Number.isFinite(parsedExp)) {
+            entry.expiresAtMs = parsedExp;
+          }
+          sent = res.sent;
+          serverDeduped = res.deduped === true;
+        }
+      }
+
+      if (this.isEntryEnded(entry)) {
+        resolveReady();
+        return this.buildEndedResult(entry, started, false);
       }
 
       resolveReady();
@@ -334,6 +415,7 @@ export class BrokerTakeoverCoordinator {
         registrableOrigin: entry.registrableOrigin,
         coalesced: serverDeduped,
         sent,
+        ended: false,
         expiresAt: entry.expiresAt,
         waitForCompletion: (waitSignal?: AbortSignal) => this.waitForEntry(entry, waitSignal),
       };
@@ -451,6 +533,7 @@ export class BrokerTakeoverCoordinator {
       this.activeByKey.delete(entry.key);
     }
     entry.completed = true;
+    entry.notifyAbort.abort(new Error("takeover_ended"));
     for (const wake of entry.waiters) wake();
     entry.waiters.clear();
     if (options.revoke !== false && entry.api !== null && entry.attemptId !== undefined) {
