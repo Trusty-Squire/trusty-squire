@@ -86,8 +86,10 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     await waitFor(() =>
       expect(screen.getByRole("heading", { name: "Set up Trusty Squire" })).toBeTruthy(),
     );
-    expect(screen.getByText("Verification code reading")).toBeTruthy();
-    expect(screen.getByText(/Captcha & human-solver handling/)).toBeTruthy();
+    expect(screen.getByText("With Trusty Squire, your agent may:")).toBeTruthy();
+    expect(screen.getByText("solve captchas or human challenges on your behalf")).toBeTruthy();
+    expect(screen.getByText("poll your email inbox for 2FA or OTP codes")).toBeTruthy();
+    expect(screen.getByText("create and use credentials")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Agree & Continue with Google/ })).toBeTruthy();
     expect(screen.queryByText(/2Captcha/i)).toBeNull();
   });

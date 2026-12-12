@@ -40,32 +40,6 @@ interface WhoamiResponse {
   identities: Provider[];
 }
 
-interface OnboardingConsents {
-  consent_operator_inbox_otp: boolean;
-  consent_captcha_solver: boolean;
-}
-
-function readStoredConsents(): OnboardingConsents {
-  const fallback: OnboardingConsents = {
-    consent_operator_inbox_otp: true,
-    consent_captcha_solver: true,
-  };
-  if (typeof window === "undefined") return fallback;
-  const token = new URLSearchParams(window.location.search).get("token");
-  if (token === null) return fallback;
-  try {
-    const raw = window.localStorage.getItem(`ts-install-prefs:${token}`);
-    if (raw === null) return fallback;
-    const parsed = JSON.parse(raw) as Partial<OnboardingConsents>;
-    return {
-      consent_operator_inbox_otp: parsed.consent_operator_inbox_otp !== false,
-      consent_captcha_solver: parsed.consent_captcha_solver !== false,
-    };
-  } catch {
-    return fallback;
-  }
-}
-
 type PageState = "loading" | "wizard" | "expired" | "error";
 
 function isInstallConfirmed(status: InstallStatus["status"]): boolean {
@@ -83,7 +57,6 @@ export default function InstallPage() {
   const [errorText, setErrorText] = useState("");
   const [finishing, setFinishing] = useState(false);
   const [finishError, setFinishError] = useState("");
-  const [consents, setConsents] = useState<OnboardingConsents>(readStoredConsents);
 
   const returnedFromAuth = useQueryParam("claim") === "1";
   const returnedFromGithub = useQueryParam("gh") === "1";
@@ -127,15 +100,6 @@ export default function InstallPage() {
   }, [token]);
 
   useEffect(() => {
-    if (token === null) return;
-    try {
-      window.localStorage.setItem(`ts-install-prefs:${token}`, JSON.stringify(consents));
-    } catch {
-      /* advisory only */
-    }
-  }, [token, consents]);
-
-  useEffect(() => {
     if (
       !returnedFromAuth ||
       token === null ||
@@ -151,8 +115,8 @@ export default function InstallPage() {
         await apiPost(`/v1/mcp/install/${encodeURIComponent(token)}/claim`, {
           ...(agent !== null ? { agent_identity: agent } : {}),
           tos_version: TOS_VERSION,
-          consent_operator_inbox_otp: consents.consent_operator_inbox_otp,
-          consent_captcha_solver: consents.consent_captcha_solver,
+          consent_operator_inbox_otp: true,
+          consent_captcha_solver: true,
         });
         if (cancelled) return;
         setInstallClaimed(true);
@@ -192,7 +156,6 @@ export default function InstallPage() {
     identities,
     agent,
     router,
-    consents,
   ]);
 
   useEffect(() => {
@@ -327,41 +290,12 @@ export default function InstallPage() {
       {!step1Done ? (
         <>
           <section className={styles.consentBox} aria-label="Permissions and terms">
-            <div className={styles.consentHeading}>Permissions &amp; Terms</div>
-            <label className={styles.checkRow}>
-              <input
-                type="checkbox"
-                checked={consents.consent_operator_inbox_otp}
-                onChange={(event) =>
-                  setConsents((c) => ({
-                    ...c,
-                    consent_operator_inbox_otp: event.currentTarget.checked,
-                  }))
-                }
-              />
-              <span>
-                <b>Verification code reading</b>
-                Read only OTP and signup verification emails matching services you ask your agent to
-                handle.
-              </span>
-            </label>
-            <label className={styles.checkRow}>
-              <input
-                type="checkbox"
-                checked={consents.consent_captcha_solver}
-                onChange={(event) =>
-                  setConsents((c) => ({
-                    ...c,
-                    consent_captcha_solver: event.currentTarget.checked,
-                  }))
-                }
-              />
-              <span>
-                <b>Captcha &amp; human-solver handling</b>
-                Clear routine captchas and route hard challenges for resolution under our Terms and
-                Privacy Policy.
-              </span>
-            </label>
+            <div className={styles.consentHeading}>With Trusty Squire, your agent may:</div>
+            <ul className={styles.consentList}>
+              <li>solve captchas or human challenges on your behalf</li>
+              <li>poll your email inbox for 2FA or OTP codes</li>
+              <li>create and use credentials</li>
+            </ul>
             <p className={styles.consentLegal}>
               By continuing, you agree to the{" "}
               <Link href="/terms" target="_blank" rel="noreferrer">
