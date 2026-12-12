@@ -114,6 +114,11 @@ import {
   PrismaVouchflowDeviceStore,
   type VouchflowDeviceStore,
 } from "./vouchflow-device-store.js";
+import {
+  InMemoryHumanTakeoverStore,
+  PrismaHumanTakeoverStore,
+  type HumanTakeoverStore,
+} from "./human-takeover-store.js";
 
 export interface ApiDeps {
   // Identity / auth
@@ -145,6 +150,7 @@ export interface ApiDeps {
   // Separate from the mutation store on purpose (see its module header).
   credentialFetchApprovalStore: CredentialFetchApprovalStore;
   telegramLinkTokenStore: TelegramLinkTokenStore;
+  humanTakeoverStore: HumanTakeoverStore;
   // Which Vouchflow signing devices belong to which account — what the
   // sessionless approval ceremonies check the assertion's signer against.
   vouchflowDeviceStore: VouchflowDeviceStore;
@@ -385,6 +391,10 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     authPrisma !== null
       ? new PrismaTelegramLinkTokenStore(authPrisma)
       : new InMemoryTelegramLinkTokenStore(opts.now);
+  const humanTakeoverStore: HumanTakeoverStore =
+    authPrisma !== null
+      ? new PrismaHumanTakeoverStore(authPrisma)
+      : new InMemoryHumanTakeoverStore();
   // Panel 1 funnel: Prisma-backed when the auth DB is wired, else a
   // zero store (the funnel is a prod operator feature).
   const funnelStatsStore: FunnelStatsStore =
@@ -526,6 +536,7 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     cardMutationApprovalStore,
     credentialFetchApprovalStore,
     telegramLinkTokenStore,
+    humanTakeoverStore,
     vouchflowDeviceStore,
     egressGrantStore,
     machineTokenStore,

@@ -452,6 +452,7 @@ export interface BrokerAccount {
   accountId: string;
   agentSessionToken: string;
   apiBaseUrl: string;
+  machineToken?: string | undefined;
 }
 
 /** connect: admit the local MCP process and mint its connection id.

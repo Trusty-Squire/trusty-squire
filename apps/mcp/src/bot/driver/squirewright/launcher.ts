@@ -541,7 +541,7 @@ export interface SquirewrightLaunchOptions {
   env?: NodeJS.ProcessEnv;
   launchTimeoutMs?: number;
   /** How long to wait after `SIGINT` before escalating to `SIGKILL` during close (default 3000ms). */
-  gracefulQuitTimeoutMs?: number;
+  gracefulQuitTimeoutMs?: number | (() => number);
   /** How long to wait after `SIGKILL` for OS process exit confirmation before failing close (default 1000ms). */
   forceKillTimeoutMs?: number;
   signal?: AbortSignal;
@@ -839,7 +839,9 @@ export async function launchSquirewrightChrome(
             }
             killTimer = setTimeout(finish, options.forceKillTimeoutMs ?? 1_000);
             killTimer.unref?.();
-          }, options.gracefulQuitTimeoutMs ?? 3_000);
+          }, typeof options.gracefulQuitTimeoutMs === "function"
+            ? options.gracefulQuitTimeoutMs()
+            : (options.gracefulQuitTimeoutMs ?? 3_000));
           timer.unref?.();
           child.once("exit", finish);
         });

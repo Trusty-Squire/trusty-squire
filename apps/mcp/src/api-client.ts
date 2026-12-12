@@ -47,6 +47,8 @@ export interface ApiClientConfig extends SdkApiClientConfig {
   // a paired account; the registry falls back to "anonymous"
   // when this header is missing.
   accountId?: string;
+  /** Local broker's paired machine token (`tsm_...`) used for broker-authenticated takeover relay calls. */
+  machineToken?: string;
 }
 
 // fetch_credential's approval record. `fields` is present ONLY on the single
@@ -99,6 +101,10 @@ export interface HeightenedAuthNotificationInput {
   prompt_kind?: "number_match" | "tap_confirm" | "unreadable" | "captcha";
   /** Live browser share link the owner opens to complete a `captcha` prompt. */
   share_url?: string;
+  /** Broker-observed page origin for authenticated CAPTCHA takeover relay. */
+  real_origin?: string;
+  /** Broker-resolved browser profile identifier. */
+  profile_id?: string;
   observed_at: string;
   expires_at: string | null;
   window_seconds: number;
@@ -116,6 +122,36 @@ export interface HeightenedAuthNotificationResult {
   deduped: boolean;
   attempt_id: string;
   challenge_revision: string;
+  relay_url?: string;
+  takeover_attempt_id?: string;
+  delivery: {
+    channel: "telegram" | "email" | null;
+    status: "sent" | "failed";
+    error?: string;
+  };
+}
+
+export interface HumanTakeoverNotificationInput {
+  prompt_kind: "human_takeover";
+  /** Optional broker-generated URL-safe attempt ID known before dispatch so handback can revoke mid-flight. */
+  attempt_id?: string;
+  service: string;
+  profile_id: string;
+  session_id: string;
+  registrable_origin: string;
+  real_origin: string;
+  upstream_ticket_url: string;
+  expires_at: string;
+  quoted_reason?: string;
+  notify_channel?: "none" | "auto" | "telegram" | "email";
+}
+
+export interface HumanTakeoverNotificationResult {
+  sent: boolean;
+  deduped: boolean;
+  attempt_id: string;
+  relay_url: string;
+  expires_at: string;
   delivery: {
     channel: "telegram" | "email" | null;
     status: "sent" | "failed";
@@ -252,7 +288,68 @@ export class ApiClient extends SdkApiClient {
     input: HeightenedAuthNotificationInput,
     signal?: AbortSignal,
   ): Promise<HeightenedAuthNotificationResult> {
-    return this.post<HeightenedAuthNotificationResult>("/v1/notify/heightened-auth", input, signal);
+    const url = `${this.mcpConfig.apiBaseUrl}/v1/notify/heightened-auth`;
+    const res = await this.fetchImpl(url, {
+      method: "POST",
+      headers: this.brokerHeaders(input.attempt_id),
+      body: JSON.stringify(input),
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    return (await this.handleResponse(
+      res,
+      "POST",
+      "/v1/notify/heightened-auth",
+    )) as HeightenedAuthNotificationResult;
+  }
+
+  async notifyHumanTakeover(
+    input: HumanTakeoverNotificationInput,
+    signal?: AbortSignal,
+  ): Promise<HumanTakeoverNotificationResult> {
+    const url = `${this.mcpConfig.apiBaseUrl}/v1/notify/heightened-auth`;
+    const res = await this.fetchImpl(url, {
+      method: "POST",
+      headers: this.brokerHeaders(input.session_id),
+      body: JSON.stringify(input),
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    return (await this.handleResponse(
+      res,
+      "POST",
+      "/v1/notify/heightened-auth",
+    )) as HumanTakeoverNotificationResult;
+  }
+
+  async updateTakeoverUpstream(
+    attemptId: string,
+    sessionId: string,
+    upstreamTicketUrl: string,
+    expiresAt?: string,
+    signal?: AbortSignal,
+  ): Promise<void> {
+    const url = `${this.mcpConfig.apiBaseUrl}/v1/takeovers/${encodeURIComponent(attemptId)}/upstream`;
+    const res = await this.fetchImpl(url, {
+      method: "PATCH",
+      headers: this.brokerHeaders(sessionId),
+      body: JSON.stringify({
+        session_id: sessionId,
+        upstream_ticket_url: upstreamTicketUrl,
+        ...(expiresAt !== undefined ? { expires_at: expiresAt } : {}),
+      }),
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    await this.handleResponse(res, "PATCH", `/v1/takeovers/${attemptId}/upstream`);
+  }
+
+  async revokeTakeover(attemptId: string, sessionId: string, signal?: AbortSignal): Promise<void> {
+    const url = `${this.mcpConfig.apiBaseUrl}/v1/takeovers/${encodeURIComponent(attemptId)}/revoke`;
+    const res = await this.fetchImpl(url, {
+      method: "POST",
+      headers: this.brokerHeaders(sessionId),
+      body: JSON.stringify({ session_id: sessionId }),
+      ...(signal !== undefined ? { signal } : {}),
+    });
+    await this.handleResponse(res, "POST", `/v1/takeovers/${attemptId}/revoke`);
   }
 
   async auditPayment(input: {
@@ -502,6 +599,17 @@ export class ApiClient extends SdkApiClient {
     // ignores unknown headers, so it's safe to always send.
     if (this.mcpConfig.accountId !== undefined) {
       h["x-account-id"] = this.mcpConfig.accountId;
+    }
+    return h;
+  }
+
+  private brokerHeaders(sessionId?: string): Record<string, string> {
+    const h = this.headers();
+    if (this.mcpConfig.machineToken !== undefined && this.mcpConfig.machineToken.length > 0) {
+      h["x-machine-token"] = this.mcpConfig.machineToken;
+    }
+    if (sessionId !== undefined && sessionId.length > 0) {
+      h["x-broker-session-id"] = sessionId;
     }
     return h;
   }

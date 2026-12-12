@@ -6,6 +6,9 @@ import { brokerAccountBindingPath } from "./account-binding.js";
 import { createOperatorBrowserMarker } from "../browser-launch-marker.js";
 import { linuxBrowserUsesScope, stopBrowserScope } from "../browser-scope.js";
 import {
+  readCookieFlushHoldRemainingMs,
+} from "../cookie-journal.js";
+import {
   acquireProfileOperationGuard,
   CHROME_PROFILE_DIR,
   findMarkedProfileProcesses,
@@ -71,6 +74,8 @@ export interface StaleProfileFenceDeps {
   gracefulExitTimeoutMs?: number;
   forceExitTimeoutMs?: number;
   pollIntervalMs?: number;
+  usesScope?: () => boolean;
+  stopScope?: (profileDir: string, graceMs: number) => Promise<void>;
 }
 
 export interface StaleProfileFenceResult {
@@ -112,6 +117,21 @@ export async function fenceStaleProfileOwner(
   const gracefulTimeoutMs = deps.gracefulExitTimeoutMs ?? 5_000;
   const forceTimeoutMs = deps.forceExitTimeoutMs ?? 3_000;
   const pollIntervalMs = deps.pollIntervalMs ?? 50;
+  const usesScope =
+    deps.usesScope ??
+    (() =>
+      deps.identityState === undefined &&
+      deps.processInspection === undefined &&
+      linuxBrowserUsesScope());
+  const stopScope = deps.stopScope ?? stopBrowserScope;
+  const effectiveGracefulTimeoutMs = (): number =>
+    Math.max(gracefulTimeoutMs, readCookieFlushHoldRemainingMs(profileDir));
+  let scopeStopped = false;
+  const stopScopeWithFlushHold = async (): Promise<void> => {
+    if (scopeStopped || !usesScope()) return;
+    scopeStopped = true;
+    await stopScope(profileDir, effectiveGracefulTimeoutMs()).catch(() => undefined);
+  };
   const ownerFile = join(profileDir, PROFILE_BROKER_OWNER_FILE);
   let fencedStaleMetadata = false;
   let signalledOrphanChrome = false;
@@ -170,13 +190,7 @@ export async function fenceStaleProfileOwner(
       }
       if (parsed.launch_marker !== undefined) {
         const marker = parsed.launch_marker;
-        if (
-          deps.identityState === undefined &&
-          deps.processInspection === undefined &&
-          linuxBrowserUsesScope()
-        ) {
-          await stopBrowserScope(profileDir).catch(() => undefined);
-        }
+        await stopScopeWithFlushHold();
         const liveHolder = readHolder(profileDir);
         if (
           liveHolder !== null &&
@@ -275,17 +289,12 @@ export async function fenceStaleProfileOwner(
           );
         }
         if (initialChromeState === "matching") {
-          if (
-            deps.identityState === undefined &&
-            deps.processInspection === undefined &&
-            linuxBrowserUsesScope()
-          ) {
-            await stopBrowserScope(profileDir).catch(() => undefined);
-          }
+          await stopScopeWithFlushHold();
           signalledOrphanChrome = sendChromeSignal("SIGINT") || signalledOrphanChrome;
+          const effectiveGracefulMs = effectiveGracefulTimeoutMs();
           let exited = await waitForOrphanChromeExit(
             isOrphanExited,
-            gracefulTimeoutMs,
+            effectiveGracefulMs,
             pollIntervalMs,
           );
           if (!exited) {
@@ -577,6 +586,8 @@ interface ExternalCellState {
   background: boolean;
   proxyKey: string | null;
   initialPageClaimed: boolean;
+  deferIdleTeardownMs?: (profileDir: string) => number;
+  deferredTeardownTimer: ReturnType<typeof setTimeout> | null;
 }
 
 interface ProfileCell {
@@ -963,6 +974,13 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
           "Profile already has an active Squirewright session with a different proxy configuration",
         );
       }
+      if (existing.deferredTeardownTimer !== null) {
+        clearTimeout(existing.deferredTeardownTimer);
+        existing.deferredTeardownTimer = null;
+      }
+      if (options.deferIdleTeardownMs !== undefined) {
+        existing.deferIdleTeardownMs = options.deferIdleTeardownMs;
+      }
       existing.refCount += 1;
       activeCell = existing;
     } else {
@@ -982,6 +1000,10 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         background: launchBackground,
         proxyKey: options.initialProxyKey ?? options.proxyKey ?? null,
         initialPageClaimed: false,
+        ...(options.deferIdleTeardownMs !== undefined
+          ? { deferIdleTeardownMs: options.deferIdleTeardownMs }
+          : {}),
+        deferredTeardownTimer: null,
       };
       const launchPromise = (async (): Promise<ExternalBrowserCellLiveHandle<unknown>> => {
         await Promise.resolve();
@@ -1072,6 +1094,20 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
           }
           return;
         }
+        const deferMs = activeCell.deferIdleTeardownMs?.(cell.profileDir) ?? 0;
+        if (deferMs > 0 && !this.closing) {
+          if (activeCell.deferredTeardownTimer !== null) {
+            clearTimeout(activeCell.deferredTeardownTimer);
+          }
+          activeCell.deferredTeardownTimer = setTimeout(() => {
+            activeCell.deferredTeardownTimer = null;
+            if (cell.externalCell === activeCell && activeCell.refCount === 0) {
+              void this.teardownExternalCell(cell, activeCell);
+            }
+          }, deferMs);
+          activeCell.deferredTeardownTimer.unref?.();
+          return;
+        }
         await this.teardownExternalCell(cell, activeCell);
       },
     };
@@ -1152,6 +1188,17 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
         await cell.externalClosingPromise.catch(() => undefined);
       }
       if (cell.externalCell !== null) {
+        if (cell.externalCell.deferredTeardownTimer !== null) {
+          clearTimeout(cell.externalCell.deferredTeardownTimer);
+          cell.externalCell.deferredTeardownTimer = null;
+        }
+        const holdRemainingMs = cell.externalCell.deferIdleTeardownMs?.(cell.profileDir) ?? 0;
+        if (holdRemainingMs > 0) {
+          await new Promise<void>((resolveWait) => {
+            const t = setTimeout(resolveWait, holdRemainingMs);
+            t.unref?.();
+          });
+        }
         await this.teardownExternalCell(cell, cell.externalCell);
         if (cell.externalCell !== null) {
           allClosed = false;

@@ -44,6 +44,8 @@ export interface ExternalBrowserCellAcquireOptions<TDriver> {
   requireDirectProxy?: boolean;
   /** Effective proxy key when creating a new cell (e.g. sticky proxy from disk). */
   initialProxyKey?: string | null;
+  /** Optional hook returning remaining cookie-flush hold ms to defer idle teardown after the last session releases. */
+  deferIdleTeardownMs?: (profileDir: string) => number;
   signal?: AbortSignal;
   launch: (
     ctx: ExternalBrowserCellLaunchContext,

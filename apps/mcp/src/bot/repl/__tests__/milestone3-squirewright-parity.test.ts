@@ -1610,10 +1610,20 @@ describe.runIf(CHROME_BINARY !== null)(
       const viewerResp = await fetch(shareStart.result.shareUrl);
       expect(viewerResp.status).toBe(200);
       expect(await viewerResp.text()).toContain("<!doctype html>");
+      const rawSetCookie = viewerResp.headers.get("set-cookie") ?? "";
+      expect(rawSetCookie).toContain("ts_share_session=");
+      expect(rawSetCookie).toContain("HttpOnly");
+      expect(rawSetCookie).toContain("SameSite=Strict");
+      const shareCookie = rawSetCookie.split(";")[0]!;
+      // Replaying the single-use URL without the bound session cookie is refused (410 Gone).
+      const replayResp = await fetch(shareStart.result.shareUrl);
+      expect(replayResp.status).toBe(410);
 
-      // Connect a real WebSocket client to `<shareUrl>stream` (matching `share.html:79`).
+      // Connect a real WebSocket client to `<shareUrl>stream` (matching `share.html:79`)
+      // carrying the single-use swapped cookie and matching origin.
       const streamUrl = new URL("stream", shareStart.result.shareUrl);
       streamUrl.protocol = "ws:";
+      const shareOrigin = new URL(shareStart.result.shareUrl).origin;
       const viewerMessages: Array<Record<string, unknown>> = [];
       const viewerWaiters = new Set<() => void>();
       const waitForViewerMsg = async (
@@ -1639,7 +1649,9 @@ describe.runIf(CHROME_BINARY !== null)(
         });
       };
 
-      const viewerWs = new WebSocket(streamUrl.toString());
+      const viewerWs = new WebSocket(streamUrl.toString(), {
+        headers: { cookie: shareCookie, origin: shareOrigin },
+      });
       cleanups.push(async () => {
         try {
           viewerWs.close();
@@ -1663,15 +1675,46 @@ describe.runIf(CHROME_BINARY !== null)(
 
       const initControl = await waitForViewerMsg((m) => m.type === "control");
       expect(initControl).toEqual({ type: "control", state: "human" });
+      const initNav = await waitForViewerMsg((m) => m.type === "navigation");
+      expect(initNav.origin).toBe(srv.origin);
       const initDialogs = await waitForViewerMsg((m) => m.type === "native_dialogs");
       expect(initDialogs.dialogs).toEqual([]);
       const firstFrame = await waitForViewerMsg((m) => m.type === "frame");
       expect(typeof firstFrame.data).toBe("string");
       expect(String(firstFrame.data).length).toBeGreaterThan(50);
 
-      // Dispatch real viewer normalized `pointer` down+up onto `#viewer-btn` (top-left).
+      // While human holds control, mutating RPCs fail fast (`human_control_active`) and
+      // `page.observe` pauses without returning DOM/input values.
+      const blockedEval = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.evaluate",
+        params: { expression: "1 + 1" },
+      })) as { ok: boolean; error?: { code: string } };
+      expect(blockedEval.ok).toBe(false);
+      expect(blockedEval.error?.code).toBe("human_control_active");
+
+      const pausedObserve = (await client.call("rpc", {
+        rpcVersion: 1,
+        sessionId: replOpened.sessionId!,
+        method: "page.observe",
+        params: {},
+      })) as { ok: boolean; result: { status: string; control: string } };
+      expect(pausedObserve.ok).toBe(true);
+      expect(pausedObserve.result).toEqual({ status: "human_control", control: "human" });
+
+      // Dispatch real viewer normalized `pointer` down+up onto `#viewer-btn` (top-left),
+      // then explicitly hand back control so agent RPCs can verify and trigger dialogs.
       viewerWs.send(JSON.stringify({ type: "pointer", phase: "down", button: "left", x: 0.08, y: 0.08 }));
       viewerWs.send(JSON.stringify({ type: "pointer", phase: "up", button: "left", x: 0.08, y: 0.08 }));
+      await new Promise((r) => setTimeout(r, 120));
+      viewerMessages.length = 0;
+      viewerWs.send(JSON.stringify({ type: "handback" }));
+      const backToAgent = await waitForViewerMsg(
+        (m) => m.type === "control" && m.state === "agent",
+      );
+      expect(backToAgent).toEqual({ type: "control", state: "agent" });
+
       let viewerClickCount = 0;
       for (let i = 0; i < 30; i++) {
         const res = (await client.call("rpc", {
@@ -1709,6 +1752,9 @@ describe.runIf(CHROME_BINARY !== null)(
       await waitForViewerMsg(
         (m) => m.type === "native_dialogs" && Array.isArray(m.dialogs) && m.dialogs.length === 0,
       );
+      // Answering the native dialog claimed human control; hand back before page.evaluate.
+      viewerWs.send(JSON.stringify({ type: "handback" }));
+      await waitForViewerMsg((m) => m.type === "control" && m.state === "agent");
       const viewerConfirmed = (await client.call("rpc", {
         rpcVersion: 1,
         sessionId: replOpened.sessionId!,

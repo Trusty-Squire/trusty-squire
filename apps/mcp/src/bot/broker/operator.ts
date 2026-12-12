@@ -20,7 +20,7 @@ import {
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
-import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
+import { currentProfileDir, profilePathIdentity, resolveNamedProfileDir } from "../profile.js";
 import type { ProxySettings } from "../browser-process-runtime.js";
 import {
   parseEnvProxyOverride,
@@ -40,6 +40,7 @@ import {
   createSquirewrightLiveShareProvider,
   peekStickyProxyForProfile,
   resolveDriverBackendKind,
+  ShareGateway,
   SquirewrightDriver,
   SquirewrightSessionView,
   type DriverBackendKind,
@@ -51,6 +52,12 @@ import {
   type CaptchaVisionSolver,
   type Tier1CaptchaOptions,
 } from "../driver/index.js";
+import {
+  CookieFlushHoldTracker,
+  loadCookieJournal,
+  saveCookieJournal,
+} from "../cookie-journal.js";
+import { BrokerTakeoverCoordinator } from "./takeover-coordinator.js";
 import type { LocalCaptchaVisionChallenge } from "../driver/types.js";
 import {
   ReplBrokerBridge,
@@ -132,6 +139,7 @@ const openSchema = z
         accountId: z.string().min(1),
         agentSessionToken: z.string().min(1),
         apiBaseUrl: z.string().min(1),
+        machineToken: z.string().min(1).optional(),
       })
       .optional(),
   })
@@ -146,6 +154,7 @@ const closeSchema = z
         accountId: z.string().min(1),
         agentSessionToken: z.string().min(1),
         apiBaseUrl: z.string().min(1),
+        machineToken: z.string().min(1).optional(),
       })
       .optional(),
   })
@@ -162,6 +171,7 @@ const rpcWireSchema = z
         accountId: z.string().min(1),
         agentSessionToken: z.string().min(1),
         apiBaseUrl: z.string().min(1),
+        machineToken: z.string().min(1).optional(),
       })
       .optional(),
   })
@@ -175,6 +185,7 @@ const handoffWireSchema = z
         accountId: z.string().min(1),
         agentSessionToken: z.string().min(1),
         apiBaseUrl: z.string().min(1),
+        machineToken: z.string().min(1).optional(),
       })
       .optional(),
   })
@@ -189,6 +200,7 @@ const resumeWireSchema = z
         accountId: z.string().min(1),
         agentSessionToken: z.string().min(1),
         apiBaseUrl: z.string().min(1),
+        machineToken: z.string().min(1).optional(),
       })
       .optional(),
   })
@@ -507,6 +519,9 @@ export class OperatorBroker implements BrokerTransportPort {
     { principalId: string; controller: AbortController }
   >();
   private fallbackCustody: MultiProfileBrokerCustody | undefined;
+  private readonly shareGateway: ShareGateway;
+  private readonly takeoverCoordinator = new BrokerTakeoverCoordinator();
+  private readonly cookieFlushHold: CookieFlushHoldTracker;
 
   constructor(
     private readonly config: {
@@ -518,6 +533,10 @@ export class OperatorBroker implements BrokerTransportPort {
       cardReleaseOverrides?: Partial<CardReleaseOverrides>;
       /** Optional tunnel factory override for `page.share` (defaults to `startQuickViewTunnel`). */
       shareTunnelFactory?: SquirewrightShareTunnelFactory;
+      /** Optional fixed base URL for zero-URL `{type:"handoff"}` viewer redirects (defaults to `TRUSTY_SQUIRE_WEB_URL` or `https://trustysquire.ai`). */
+      handoffBaseUrl?: string;
+      /** Optional override for the post-handback cookie flush hold duration in ms (default 30s). */
+      cookieFlushHoldMs?: number;
       /** Optional custom profiles root dir used for named profile validation/resolution. */
       profilesRootDir?: string;
       /** Default vault provider when callers omit `provider` and pass bare credential IDs (default `"squire"`). */
@@ -586,6 +605,14 @@ export class OperatorBroker implements BrokerTransportPort {
       callerCaptureSinks?: Record<string, CallerCaptureSink>;
     },
   ) {
+    this.shareGateway = new ShareGateway({
+      ...(config.shareTunnelFactory !== undefined
+        ? { tunnelFactory: config.shareTunnelFactory }
+        : {}),
+    });
+    this.cookieFlushHold = new CookieFlushHoldTracker({
+      ...(config.cookieFlushHoldMs !== undefined ? { holdMs: config.cookieFlushHoldMs } : {}),
+    });
     let journal = config.ceremonyJournal;
     if (journal === undefined && config.ceremonyJournalPath !== undefined) {
       journal = new CeremonyJournal(config.ceremonyJournalPath);
@@ -901,7 +928,12 @@ export class OperatorBroker implements BrokerTransportPort {
 
   private apiFor(principal: BrokerPrincipal, account: BrokerAccount | undefined): ApiClient | null {
     if (account === undefined) return null;
-    const key = JSON.stringify([account.accountId, account.agentSessionToken, account.apiBaseUrl]);
+    const key = JSON.stringify([
+      account.accountId,
+      account.agentSessionToken,
+      account.apiBaseUrl,
+      account.machineToken ?? "",
+    ]);
     let owned = this.apis.get(principal.clientId);
     if (owned === undefined) {
       owned = new Map<string, ApiClient>();
@@ -916,6 +948,7 @@ export class OperatorBroker implements BrokerTransportPort {
         agentSessionToken: account.agentSessionToken,
         accountId: account.accountId,
         agentIdentity: principal.agentId,
+        ...(account.machineToken !== undefined ? { machineToken: account.machineToken } : {}),
       });
       owned.set(key, api);
     }
@@ -1498,6 +1531,7 @@ export class OperatorBroker implements BrokerTransportPort {
             ...(requireDirectProxy ? { requireDirectProxy: true } : {}),
             initialProxyKey: effectiveProxyKey,
             signal,
+            deferIdleTeardownMs: (cellDir) => this.cookieFlushHold.remainingHoldMs(cellDir),
             launch: async ({
               profileDir: cellProfileDir,
               background: launchBackground,
@@ -1514,6 +1548,8 @@ export class OperatorBroker implements BrokerTransportPort {
                   : {}),
                 profileDir: cellProfileDir,
                 launchMarker,
+                gracefulQuitTimeoutMs: () =>
+                  this.cookieFlushHold.effectiveGracefulQuitTimeoutMs(3_000, cellProfileDir),
                 onProcessSpawned,
                 onChromeSpawned: onSpawned,
                 ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
@@ -1526,13 +1562,33 @@ export class OperatorBroker implements BrokerTransportPort {
                 ...this.squirewrightCaptchaDriverOptions(),
                 signal: launchSignal,
               });
+              // Restore persisted session-only cookies from the encrypted local
+              // journal before admitting agent sessions (persistent cookies stay
+              // owned by Chrome's own SQLite Cookies DB).
+              const savedJournal = loadCookieJournal(cellProfileDir);
+              if (savedJournal !== null && savedJournal.cookies.length > 0) {
+                await launched.restoreCookies(savedJournal.cookies).catch(() => undefined);
+              }
               return {
                 driver: launched,
                 proxyKey: launched.effectiveProxyUrl,
                 isClosed: () => launched.client.isClosed,
                 isProcessExited: () => launched.isProcessExited,
                 chromeIdentity: () => launched.chromeIdentity,
-                close: () => launched.close(),
+                close: async () => {
+                  // Snapshot session cookies into encrypted journal before graceful quit;
+                  // always replace the journal on a successful read (even when empty) so
+                  // cleared/logged-out cookies are never resurrected on next launch.
+                  const cookies = await launched.exportCookies().catch(() => null);
+                  if (cookies !== null) {
+                    try {
+                      saveCookieJournal(cellProfileDir, cookies);
+                    } catch {
+                      // Best-effort local cookie journal persistence.
+                    }
+                  }
+                  await launched.close();
+                },
               };
             },
           });
@@ -1612,6 +1668,10 @@ export class OperatorBroker implements BrokerTransportPort {
             landed = await withOperatorRequestContext(signal, () =>
               driver.newPage({
                 ...(input.serviceUrl.length > 0 ? { url: input.serviceUrl } : {}),
+                // Give concurrent sessions on the shared profile their own top-level
+                // Chrome window so simultaneous live-share screencasts don't starve
+                // background tabs or fight over focus.
+                newWindow: true,
               }),
             );
           } else {
@@ -1643,10 +1703,42 @@ export class OperatorBroker implements BrokerTransportPort {
           throw err;
         }
 
-        const liveShareProvider = createSquirewrightLiveShareProvider(
-          driver,
-          this.config.shareTunnelFactory,
-        );
+        const resolvedProfileDir = externalCellHandle?.profileDir ?? profileDir;
+        const resolvedHandoffBaseUrl =
+          this.config.handoffBaseUrl ??
+          process.env.TRUSTY_SQUIRE_WEB_URL ??
+          process.env.TRUSTY_SQUIRE_INSTALL_BASE_URL ??
+          "https://trustysquire.ai";
+        let replBridgeRef: ReplBrokerBridge | null = null;
+        const liveShareProvider = createSquirewrightLiveShareProvider(driver, {
+          gateway: this.shareGateway,
+          handoffBaseUrl: resolvedHandoffBaseUrl,
+          waitForAtomicOperation: async () => {
+            await replBridgeRef?.waitForAtomicVaultOperation();
+          },
+          onControlChanged: (state) => {
+            replBridgeRef?.noteHumanControlChanged(state);
+          },
+          onTunnelRecovered: (newUrl, expiresAt) => {
+            void this.takeoverCoordinator
+              .updateUpstreamForSession(id, newUrl, expiresAt)
+              .catch(() => undefined);
+          },
+          onHandback: async () => {
+            this.cookieFlushHold.markHandback(resolvedProfileDir);
+            if (!isEphemeral && resolvedProfileDir !== undefined) {
+              const cookies = await driver.exportCookies().catch(() => null);
+              if (cookies !== null) {
+                try {
+                  saveCookieJournal(resolvedProfileDir, cookies);
+                } catch {
+                  // Best-effort local cookie journal persistence.
+                }
+              }
+            }
+            await this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+          },
+        });
         const unbindGate = driver.bindCeremonyGate(this.authority.ceremonyGate);
         let sessionApi: ApiClient | null = pinnedApi;
         let sessionAccountId: string | null = account?.accountId ?? null;
@@ -1685,6 +1777,7 @@ export class OperatorBroker implements BrokerTransportPort {
           unbindGate();
           defaultVault.cleanup();
           void liveShareProvider.stopShare().catch(() => undefined);
+          void this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
           void releaseDriver();
         };
 
@@ -1819,10 +1912,62 @@ export class OperatorBroker implements BrokerTransportPort {
             if (sessionApi === null) return undefined;
             return await sessionApi.notifyHeightenedAuth(payload, signal);
           },
+          acquireCoordinatedTakeover: async (takeoverInput, signal) => {
+            const baseProfileKey = isEphemeral
+              ? `ephemeral:${id}`
+              : resolvedProfileDir !== undefined
+                ? profilePathIdentity(resolvedProfileDir)
+                : `isolated:${id}`;
+            const scopedProfileKey =
+              takeoverInput.isolatedContextId !== undefined
+                ? `${baseProfileKey}::ctx:${takeoverInput.isolatedContextId}`
+                : baseProfileKey;
+            return await this.takeoverCoordinator.acquireOrCoalesce({
+              accountId: sessionAccountId ?? "local",
+              profileId: scopedProfileKey,
+              sessionId: takeoverInput.sessionId,
+              realOrigin: takeoverInput.realOrigin,
+              service: takeoverInput.service,
+              ...(takeoverInput.quotedReason !== undefined
+                ? { quotedReason: takeoverInput.quotedReason }
+                : {}),
+              notifyChannel: takeoverInput.notifyChannel,
+              api: sessionApi,
+              startShare: takeoverInput.startShare,
+              ...(signal !== undefined ? { signal } : {}),
+            });
+          },
+          notifyHumanTakeover: async (takeoverInput, signal) => {
+            if (sessionApi === null) return undefined;
+            const baseProfileKey = isEphemeral
+              ? `ephemeral:${id}`
+              : resolvedProfileDir !== undefined
+                ? profilePathIdentity(resolvedProfileDir)
+                : `isolated:${id}`;
+            return await this.takeoverCoordinator.registerOrCoalesce({
+              accountId: sessionAccountId ?? "local",
+              profileId: baseProfileKey,
+              sessionId: takeoverInput.sessionId,
+              realOrigin: takeoverInput.realOrigin,
+              service: takeoverInput.service,
+              upstreamTicketUrl: takeoverInput.upstreamTicketUrl,
+              expiresAt: takeoverInput.expiresAt,
+              ...(takeoverInput.quotedReason !== undefined
+                ? { quotedReason: takeoverInput.quotedReason }
+                : {}),
+              notifyChannel: takeoverInput.notifyChannel,
+              api: sessionApi,
+              ...(signal !== undefined ? { signal } : {}),
+            });
+          },
+          onShareStopped: async () => {
+            await this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+          },
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
             : {}),
         });
+        replBridgeRef = replBridge;
 
         this.replBridges.set(id, {
           principal: { ...principal },
@@ -1991,6 +2136,7 @@ export class OperatorBroker implements BrokerTransportPort {
     if (this.ownsUnlockCoordinator) {
       this.vaultUnlockCoordinator.clear();
     }
+    await this.shareGateway.close().catch(() => undefined);
     this.ownedJournal?.close();
   }
 }

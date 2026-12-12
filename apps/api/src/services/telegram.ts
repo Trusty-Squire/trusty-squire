@@ -22,7 +22,9 @@ export async function sendTelegramMessage(
       body: JSON.stringify({
         chat_id: chatId,
         text,
-        disable_web_page_preview: false,
+        // Disable server-side link previews so Telegram never pre-fetches or
+        // records approval / human-takeover relay URLs.
+        disable_web_page_preview: true,
       }),
     });
     return res.ok;

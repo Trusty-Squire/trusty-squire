@@ -35,6 +35,7 @@ const nextConfig: NextConfig = {
         : "http://localhost:3000");
     return [
       { source: "/v1/:path*", destination: `${apiTarget}/v1/:path*` },
+      { source: "/t/:path*", destination: `${apiTarget}/t/:path*` },
       { source: "/health", destination: `${apiTarget}/health` },
     ];
   },

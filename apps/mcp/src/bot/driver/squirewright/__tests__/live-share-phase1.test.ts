@@ -1,0 +1,2076 @@
+import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { WebSocket } from "ws";
+import { ApiClient } from "../../../../api-client.js";
+import {
+  asDocumentGeneration,
+  asOpaqueContextId,
+  asOpaquePageId,
+  type OpaquePageId,
+} from "../../types.js";
+import {
+  createSquirewrightLiveShareProvider,
+  ShareGateway,
+  type CdpCookie,
+  type SquirewrightDriver,
+  type SquirewrightPageLifecycleEvent,
+} from "../../index.js";
+import {
+  CookieFlushHoldTracker,
+  loadCookieJournal,
+  readCookieFlushHoldRemainingMs,
+  saveCookieJournal,
+  writeCookieFlushHold,
+} from "../../../cookie-journal.js";
+import { findFreeLoginPort } from "../../../remote-login-display.js";
+import {
+  fenceStaleProfileOwner,
+  PROFILE_BROKER_OWNER_FILE,
+} from "../../../broker/runtime.js";
+import {
+  BrokerTakeoverCoordinator,
+  deriveRegistrableOrigin,
+  type TakeoverApiAdapter,
+} from "../../../broker/takeover-coordinator.js";
+import { BrokerAuthority } from "../../../broker/authority.js";
+import { ReplBrokerBridge, type ReplVaultProvider } from "../../../repl/broker-bridge.js";
+import type { ReplDriverBackend } from "../../types.js";
+
+function createFakeDriver() {
+  const cdpEvents = new Map<string, Set<(params: Record<string, unknown>, sid?: string) => void>>();
+  const lifecycleListeners = new Set<(event: SquirewrightPageLifecycleEvent) => void>();
+  const dialogListeners = new Set<(pageId: OpaquePageId) => void>();
+  const closeListeners = new Set<() => void>();
+  const sentCdp: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const pageUrls = new Map<string, { url: string; origin: string }>();
+  const pageSessions = new Map<string, string>();
+  let cardMaskActive = false;
+  let ceremonySilenced = false;
+
+  const driver = {
+    transportKind: "pipe" as const,
+    client: {
+      send: async (
+        method: string,
+        params?: Record<string, unknown>,
+        opts?: { sessionId?: string },
+      ) => {
+        sentCdp.push({
+          method,
+          ...(params !== undefined ? { params } : {}),
+          ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
+        });
+        if (method === "Page.getLayoutMetrics") {
+          return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 } };
+        }
+        if (method === "Page.captureScreenshot") {
+          return { data: Buffer.from("fake-jpeg-bytes").toString("base64") };
+        }
+        return {};
+      },
+      onEvent: (
+        name: string,
+        handler: (params: Record<string, unknown>, sid?: string) => void,
+      ) => {
+        let set = cdpEvents.get(name);
+        if (set === undefined) {
+          set = new Set();
+          cdpEvents.set(name, set);
+        }
+        set.add(handler);
+        return () => {
+          set?.delete(handler);
+        };
+      },
+      onClose: (handler: () => void) => {
+        closeListeners.add(handler);
+        return () => closeListeners.delete(handler);
+      },
+    },
+    getPageCdpSessionId: (handle: { pageId: OpaquePageId }) =>
+      pageSessions.get(handle.pageId) ?? "cdp-main",
+    getPageUrlAndOrigin: (pageId: OpaquePageId) =>
+      pageUrls.get(pageId) ?? { url: "https://app.example/login", origin: "https://app.example" },
+    pendingDialogs: () => [],
+    maskOutput: (s: string) => s,
+    isCardMaskActive: () => cardMaskActive,
+    isCeremonySilenced: () => ceremonySilenced,
+    onDialogsChanged: (fn: (pageId: OpaquePageId) => void) => {
+      dialogListeners.add(fn);
+      return () => dialogListeners.delete(fn);
+    },
+    onPageLifecycle: (fn: (event: SquirewrightPageLifecycleEvent) => void) => {
+      lifecycleListeners.add(fn);
+      return () => lifecycleListeners.delete(fn);
+    },
+    answerDialog: async () => undefined,
+  };
+
+  return {
+    driver: driver as unknown as SquirewrightDriver,
+    sentCdp,
+    setCardMaskActive: (v: boolean) => {
+      cardMaskActive = v;
+    },
+    setCeremonySilenced: (v: boolean) => {
+      ceremonySilenced = v;
+    },
+    setPageMeta: (pageId: OpaquePageId, cdpSessionId: string, url: string, origin: string) => {
+      pageSessions.set(pageId, cdpSessionId);
+      pageUrls.set(pageId, { url, origin });
+    },
+    emitScreencastFrame: (sid: string, data: string, sessionId = 1) => {
+      for (const fn of cdpEvents.get("Page.screencastFrame") ?? []) {
+        fn({ data, sessionId, metadata: { deviceWidth: 1280, deviceHeight: 720 } }, sid);
+      }
+    },
+    emitLifecycle: (event: SquirewrightPageLifecycleEvent) => {
+      if (event.kind === "created" || event.kind === "navigated") {
+        pageUrls.set(event.pageId, { url: event.url, origin: event.origin });
+      }
+      for (const fn of lifecycleListeners) fn(event);
+    },
+  };
+}
+
+async function openViewer(shareUrl: string) {
+  const res = await fetch(shareUrl);
+  expect(res.status).toBe(200);
+  const html = await res.text();
+  const cookieHeader = (res.headers.get("set-cookie") ?? "").split(";")[0]!;
+  const streamUrl = new URL("stream", shareUrl);
+  streamUrl.protocol = "ws:";
+  const origin = new URL(shareUrl).origin;
+  const ws = new WebSocket(streamUrl.toString(), {
+    headers: { cookie: cookieHeader, origin },
+  });
+  const messages: Array<Record<string, unknown>> = [];
+  const waiters = new Set<() => void>();
+  ws.on("message", (raw) => {
+    messages.push(JSON.parse(String(raw)) as Record<string, unknown>);
+    for (const w of [...waiters]) w();
+  });
+  await new Promise<void>((resolve, reject) => {
+    ws.once("open", () => resolve());
+    ws.once("error", reject);
+  });
+  const waitFor = async (
+    pred: (m: Record<string, unknown>) => boolean,
+    timeoutMs = 2_000,
+  ): Promise<Record<string, unknown>> => {
+    const existing = messages.find(pred);
+    if (existing !== undefined) return existing;
+    return await new Promise((resolve, reject) => {
+      const t = setTimeout(
+        () => reject(new Error(`timeout; got ${JSON.stringify(messages.map((m) => m.type))}`)),
+        timeoutMs,
+      );
+      const check = () => {
+        const match = messages.find(pred);
+        if (match !== undefined) {
+          clearTimeout(t);
+          waiters.delete(check);
+          resolve(match);
+        }
+      };
+      waiters.add(check);
+    });
+  };
+  return { res, html, cookieHeader, streamUrl, origin, ws, messages, waitFor };
+}
+
+describe("Model B Phase 1 — Live share security, popup adoption, cookie journal & coalescing", () => {
+  const cleanups: Array<() => Promise<void> | void> = [];
+
+  afterEach(async () => {
+    while (cleanups.length > 0) {
+      await cleanups.pop()?.();
+    }
+  });
+
+  it("enforces single-use URL cookie swap, Origin check, single controller, and share.html paste/handback/handoff", async () => {
+    const fake = createFakeDriver();
+    const pageId = asOpaquePageId("p1");
+    fake.setPageMeta(pageId, "cdp-main", "https://linear.app/login", "https://linear.app");
+    const gateway = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => gateway.close());
+
+    const provider = createSquirewrightLiveShareProvider(fake.driver, {
+      gateway,
+      handoffBaseUrl: "https://trustysquire.ai",
+      disconnectGraceMs: 500,
+    });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+
+    const started = await provider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c1"),
+        pageId,
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "takeover",
+    });
+
+    // First GET succeeds and sets HttpOnly SameSite=Strict cookie.
+    const viewer = await openViewer(started.url);
+    cleanups.push(() => {
+      viewer.ws.close();
+    });
+    expect(viewer.res.headers.get("set-cookie")).toContain("HttpOnly; SameSite=Strict");
+    // share.html includes verified origin bar, handback button, paste panel, and exempts Cmd/Ctrl+C/X/V.
+    expect(viewer.html).toContain('id="origin-bar"');
+    expect(viewer.html).toContain('id="handback"');
+    expect(viewer.html).toContain('id="paste-panel"');
+    expect(viewer.html).toContain('["c", "v", "x"].includes(event.key.toLowerCase())');
+    expect(viewer.html).toContain('data-handoff-base="https://trustysquire.ai"');
+
+    // Missing Origin and scheme-mismatched Origin upgrades are rejected 403.
+    const missingOriginStatus = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(viewer.streamUrl.toString(), {
+        headers: { cookie: viewer.cookieHeader },
+      });
+      ws.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+      ws.once("open", () => {
+        ws.close();
+        resolve(101);
+      });
+    });
+    expect(missingOriginStatus).toBe(403);
+
+    const wrongSchemeOrigin = viewer.origin.replace(/^http:/, "https:");
+    const wrongSchemeStatus = await new Promise<number>((resolve) => {
+      const ws = new WebSocket(viewer.streamUrl.toString(), {
+        headers: { cookie: viewer.cookieHeader, origin: wrongSchemeOrigin },
+      });
+      ws.once("unexpected-response", (_req, res) => resolve(res.statusCode ?? 0));
+      ws.once("open", () => {
+        ws.close();
+        resolve(101);
+      });
+    });
+    expect(wrongSchemeStatus).toBe(403);
+
+    // Production provider without explicit handoffBaseUrl still bakes fixed default handoff origin.
+    const defaultHandoffProvider = createSquirewrightLiveShareProvider(fake.driver, {
+      gateway,
+      disconnectGraceMs: 500,
+    });
+    cleanups.push(async () => {
+      await defaultHandoffProvider.stopShare();
+    });
+    const startedDefault = await defaultHandoffProvider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c1"),
+        pageId: asOpaquePageId("p-default-handoff"),
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "watch",
+    });
+    const defaultHtml = await (await fetch(startedDefault.url)).text();
+    expect(defaultHtml).toContain('data-handoff-base="https://trustysquire.ai"');
+    await defaultHandoffProvider.stopShare();
+
+    // Replaying bare URL without cookie returns 410 Gone.
+    const replay = await fetch(started.url);
+    expect(replay.status).toBe(410);
+
+    // Reloading WITH cookie succeeds (200).
+    const reload = await fetch(started.url, { headers: { cookie: viewer.cookieHeader } });
+    expect(reload.status).toBe(200);
+
+    // WebSocket upgrade without cookie fails (401).
+    const noCookieStatus = await new Promise<number>((resolve) => {
+      const badWs = new WebSocket(viewer.streamUrl.toString(), {
+        headers: { origin: viewer.origin },
+      });
+      badWs.once("unexpected-response", (_req, resp) => resolve(resp.statusCode ?? 0));
+      badWs.once("error", () => undefined);
+    });
+    expect(noCookieStatus).toBe(401);
+
+    // WebSocket upgrade with cross-site Origin fails (403).
+    const badOriginStatus = await new Promise<number>((resolve) => {
+      const badWs = new WebSocket(viewer.streamUrl.toString(), {
+        headers: { cookie: viewer.cookieHeader, origin: "https://evil.example" },
+      });
+      badWs.once("unexpected-response", (_req, resp) => resolve(resp.statusCode ?? 0));
+      badWs.once("error", () => undefined);
+    });
+    expect(badOriginStatus).toBe(403);
+
+    // Zero-URL handoff message carries no URL field.
+    viewer.messages.length = 0;
+    expect(provider.sendHandoff()).toBe(true);
+    const handoffMsg = await viewer.waitFor((m) => m.type === "handoff");
+    expect(handoffMsg).toEqual({ type: "handoff" });
+  });
+
+  it("blanks every screencast and fallback frame when card mask activates mid-share", async () => {
+    const fake = createFakeDriver();
+    const pageId = asOpaquePageId("p-card");
+    fake.setPageMeta(pageId, "cdp-main", "https://shop.example/checkout", "https://shop.example");
+    const gateway = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => gateway.close());
+
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+
+    const started = await provider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c1"),
+        pageId,
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "watch",
+    });
+    const viewer = await openViewer(started.url);
+    cleanups.push(() => viewer.ws.close());
+
+    // Normal frame arrives before card release.
+    fake.emitScreencastFrame("cdp-main", "FRAME_BEFORE_CARD", 1);
+    const f1 = await viewer.waitFor((m) => m.type === "frame" && m.data === "FRAME_BEFORE_CARD");
+    expect(f1.data).toBe("FRAME_BEFORE_CARD");
+
+    // Card mask activates MID-SHARE -> next frame is suppressed and `{type:"blank"}` is broadcast!
+    viewer.messages.length = 0;
+    fake.setCardMaskActive(true);
+    fake.emitScreencastFrame("cdp-main", "SECRET_CARD_PIXELS", 2);
+    const blankMsg = await viewer.waitFor((m) => m.type === "blank");
+    expect(blankMsg).toEqual({ type: "blank" });
+    expect(viewer.messages.some((m) => m.type === "frame" && m.data === "SECRET_CARD_PIXELS")).toBe(
+      false,
+    );
+  });
+
+  it("waits for atomic vault op before human claim, keeps 90s disconnect grace, and adopts session-owned popups", async () => {
+    const fake = createFakeDriver();
+    const openerId = asOpaquePageId("p-opener");
+    const popupId = asOpaquePageId("p-popup");
+    const unownedId = asOpaquePageId("p-other");
+    fake.setPageMeta(openerId, "cdp-opener", "https://app.example/login", "https://app.example");
+    fake.setPageMeta(popupId, "cdp-popup", "https://accounts.google.com/o/oauth2", "https://accounts.google.com");
+
+    let releaseAtomic!: () => void;
+    const atomicGate = new Promise<void>((resolve) => {
+      releaseAtomic = resolve;
+    });
+    let handbacks = 0;
+
+    const gateway = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => gateway.close());
+
+    const provider = createSquirewrightLiveShareProvider(fake.driver, {
+      gateway,
+      disconnectGraceMs: 120,
+      waitForAtomicOperation: () => atomicGate,
+      onHandback: () => {
+        handbacks += 1;
+      },
+    });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+
+    const started = await provider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c1"),
+        pageId: openerId,
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "watch",
+    });
+    expect(started.control).toBe("agent");
+    expect(provider.getControlState()).toBe("agent");
+
+    const viewer = await openViewer(started.url);
+    cleanups.push(() => viewer.ws.close());
+
+    // Viewer clicks while atomic vault op is in flight -> control stays "agent" until atomic op completes.
+    viewer.ws.send(JSON.stringify({ type: "pointer", phase: "down", button: "left", x: 0.5, y: 0.5 }));
+    await new Promise((r) => setTimeout(r, 30));
+    expect(provider.getControlState()).toBe("agent");
+
+    releaseAtomic();
+    const claimed = await viewer.waitFor((m) => m.type === "control" && m.state === "human");
+    expect(claimed).toEqual({ type: "control", state: "human" });
+    expect(provider.getControlState()).toBe("human");
+
+    // Unowned sibling tab is ignored; session-owned OAuth popup is adopted and returned on close.
+    viewer.messages.length = 0;
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: unownedId,
+      openerPageId: null,
+      cdpSessionId: "cdp-other",
+      url: "https://sibling.example",
+      origin: "https://sibling.example",
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    expect(viewer.messages.some((m) => m.type === "navigation" && m.origin === "https://sibling.example")).toBe(false);
+
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: popupId,
+      openerPageId: openerId,
+      cdpSessionId: "cdp-popup",
+      url: "https://accounts.google.com/o/oauth2",
+      origin: "https://accounts.google.com",
+    });
+    const popupNav = await viewer.waitFor(
+      (m) => m.type === "navigation" && m.origin === "https://accounts.google.com",
+    );
+    expect(popupNav.origin).toBe("https://accounts.google.com");
+
+    fake.emitLifecycle({
+      kind: "closed",
+      pageId: popupId,
+      openerPageId: openerId,
+      cdpSessionId: "cdp-popup",
+    });
+    const backNav = await viewer.waitFor(
+      (m) => m.type === "navigation" && m.origin === "https://app.example",
+    );
+    expect(backNav.origin).toBe("https://app.example");
+
+    // Disconnect grace: closing WS does NOT immediately hand back control!
+    viewer.ws.close();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(provider.getControlState()).toBe("human");
+    expect(handbacks).toBe(0);
+
+    // After grace expires without reconnect, control returns to "agent" and triggers handback.
+    await new Promise((r) => setTimeout(r, 140));
+    expect(provider.getControlState()).toBe("agent");
+    expect(handbacks).toBe(1);
+  });
+
+  it("persists and restores encrypted session-only cookies, rejects tampering, and enforces 30s flush hold", () => {
+    const dir = mkdtempSync(join(tmpdir(), "squire-cookie-journal-"));
+    cleanups.push(() => rmSync(dir, { recursive: true, force: true }));
+
+    const cookies: CdpCookie[] = [
+      {
+        name: "SID_SESSION",
+        value: "ephemeral-sso-secret",
+        domain: ".bank.example",
+        path: "/",
+        httpOnly: true,
+        secure: true,
+        session: true,
+        sameSite: "Lax",
+      },
+      {
+        name: "PERSISTENT_PREF",
+        value: "owned-by-chrome-sqlite",
+        domain: ".bank.example",
+        path: "/",
+        httpOnly: false,
+        secure: true,
+        session: false,
+        expires: Math.floor(Date.now() / 1000) + 86_400,
+        sameSite: "Lax",
+      },
+    ];
+    saveCookieJournal(dir, cookies);
+    expect(statSync(join(dir, ".squire-cookie-journal.key")).mode & 0o777).toBe(0o600);
+    expect(statSync(join(dir, ".squire-cookie-journal.enc")).mode & 0o777).toBe(0o600);
+
+    // Only session-only cookies are persisted/replayed; persistent cookies remain owned by Chrome.
+    const loaded = loadCookieJournal(dir);
+    expect(loaded).not.toBeNull();
+    expect(loaded!.cookies).toEqual([cookies[0]]);
+
+    // Replacing with an empty snapshot overwrites previously journaled session cookies (logout safety).
+    saveCookieJournal(dir, []);
+    const afterLogout = loadCookieJournal(dir);
+    expect(afterLogout).not.toBeNull();
+    expect(afterLogout!.cookies).toEqual([]);
+
+    // Tampered ciphertext fails closed cleanly (returns null).
+    writeFileSync(join(dir, ".squire-cookie-journal.enc"), Buffer.from("corrupted-bytes-123456789012345678901234567890"));
+    expect(loadCookieJournal(dir)).toBeNull();
+
+    // 30-second flush hold tracker extends graceful quit timeout AND writes on-disk hold marker.
+    let nowMs = 1_000_000;
+    const hold = new CookieFlushHoldTracker({ now: () => nowMs });
+    expect(hold.isHoldActive(dir)).toBe(false);
+    expect(hold.effectiveGracefulQuitTimeoutMs(3_000, dir)).toBe(3_000);
+    hold.markHandback(dir);
+    expect(hold.isHoldActive(dir)).toBe(true);
+    expect(hold.effectiveGracefulQuitTimeoutMs(3_000, dir)).toBe(30_000);
+    expect(readCookieFlushHoldRemainingMs(dir, nowMs)).toBe(30_000);
+    nowMs += 31_000;
+    expect(hold.isHoldActive(dir)).toBe(false);
+    expect(hold.effectiveGracefulQuitTimeoutMs(3_000, dir)).toBe(3_000);
+    expect(readCookieFlushHoldRemainingMs(dir, nowMs)).toBe(0);
+  });
+
+  it("coalesces concurrent takeovers per (profile, registrableOrigin) and tears down idle quick tunnels", async () => {
+    expect(deriveRegistrableOrigin("https://accounts.google.com/signin")).toBe("google.com");
+    expect(deriveRegistrableOrigin("https://mail.google.com/mail")).toBe("google.com");
+    expect(deriveRegistrableOrigin("https://login.shop.co.uk/auth")).toBe("shop.co.uk");
+    expect(deriveRegistrableOrigin("https://foo.github.io/app")).toBe("foo.github.io");
+    expect(deriveRegistrableOrigin("https://bar.github.io/app")).toBe("bar.github.io");
+
+    const api: TakeoverApiAdapter = {
+      notifyHumanTakeover: vi.fn(async () => ({
+        sent: true,
+        deduped: false,
+        attempt_id: "att_123456789012",
+        relay_url: "https://trustysquire.ai/t/att_123456789012",
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+        delivery: { channel: "telegram" as const, status: "sent" as const },
+      })),
+      updateTakeoverUpstream: vi.fn(async () => undefined),
+      revokeTakeover: vi.fn(async () => undefined),
+    };
+
+    // Concurrent acquireOrCoalesce reserves BEFORE starting a second share!
+    const coordinator = new BrokerTakeoverCoordinator();
+    const startShareSpy = vi.fn(async () => {
+      await new Promise((r) => setTimeout(r, 25));
+      return {
+        url: "https://t1.trycloudflare.com/s/11111111111111111111/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human" as const,
+      };
+    });
+    const [first, second] = await Promise.all([
+      coordinator.acquireOrCoalesce({
+        accountId: "acct-1",
+        profileId: "/profiles/work",
+        sessionId: "sess-1",
+        realOrigin: "https://accounts.google.com",
+        service: "Google",
+        notifyChannel: "auto",
+        api,
+        startShare: startShareSpy,
+      }),
+      coordinator.acquireOrCoalesce({
+        accountId: "acct-1",
+        profileId: "/profiles/work",
+        sessionId: "sess-2",
+        realOrigin: "https://mail.google.com",
+        service: "Google",
+        notifyChannel: "auto",
+        api,
+        startShare: startShareSpy,
+      }),
+    ]);
+
+    expect(first.coalesced).toBe(false);
+    expect(second.coalesced).toBe(true);
+    expect(second.attemptId).toBe(first.attemptId);
+    expect(startShareSpy).toHaveBeenCalledTimes(1);
+    expect(api.notifyHumanTakeover).toHaveBeenCalledTimes(1);
+
+    // Different account or different profile does NOT coalesce onto acct-1's work profile.
+    const otherProfile = await coordinator.acquireOrCoalesce({
+      accountId: "acct-1",
+      profileId: "/profiles/personal",
+      sessionId: "sess-3",
+      realOrigin: "https://accounts.google.com",
+      service: "Google",
+      notifyChannel: "auto",
+      api,
+      startShare: startShareSpy,
+    });
+    expect(otherProfile.coalesced).toBe(false);
+    expect(startShareSpy).toHaveBeenCalledTimes(2);
+
+    let waiterWoke = false;
+    const waiting = second.waitForCompletion().then(() => {
+      waiterWoke = true;
+    });
+    await coordinator.completeForSession("sess-1", { revoke: true });
+    await waiting;
+    expect(waiterWoke).toBe(true);
+    expect(api.revokeTakeover).toHaveBeenCalledWith("att_123456789012", "sess-1");
+
+    // Local-only ShareGateway starts zero external tunnels.
+    const localGateway = new ShareGateway({
+      env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" },
+    });
+    cleanups.push(() => localGateway.close());
+    const reg = await localGateway.registerShare({
+      token: "localtoken1234567890",
+      html: "<html></html>",
+      onViewerConnected: () => undefined,
+    });
+    expect(reg.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/s\/localtoken1234567890\/$/);
+    reg.unregister();
+  });
+
+  it("enforces fail-fast human_control_active, paused observe/screenshot, and vault-fill refusal in ReplBrokerBridge", async () => {
+    const authority = new BrokerAuthority();
+    const principal = { agentId: "agent-phase1", clientId: "client-phase1" };
+    const ctxId = asOpaqueContextId("ctx-p1");
+    const pageId = asOpaquePageId("page-p1");
+    const docGen = asDocumentGeneration(1);
+    const pageInfo = {
+      handle: { contextId: ctxId, pageId, docGen },
+      url: "https://app.example/login",
+      origin: "https://app.example",
+      title: "Login",
+    };
+
+    const fakeDriver: Partial<ReplDriverBackend> = {
+      listPages: async () => [pageInfo],
+      currentPage: async () => pageInfo,
+      observe: vi.fn(async () => ({ text: "SHOULD_NEVER_BE_CALLED" }) as never),
+      screenshot: vi.fn(async () => "BASE64_SHOULD_NEVER_BE_CALLED"),
+      click: vi.fn(async () => undefined as never),
+      listFrames: async () => [],
+    };
+    const fakeVault: ReplVaultProvider = {
+      list: async () => [],
+      cards: async () => [],
+      resolveLoginSecret: vi.fn(async () => ({ username: "u", password: "p" })),
+      resolveOtpSecret: vi.fn(async () => null),
+      resolveCardSecret: vi.fn(async () => null),
+      requestApproval: vi.fn(async () => ({ approved: false as const, pending: false as const })),
+      capture: vi.fn(async () => ({ entryId: "e1", stored: true as const })),
+    };
+
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "target-p1",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+
+    let shareLive = false;
+    let controlState: "agent" | "human" | null = null;
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver: fakeDriver as ReplDriverBackend,
+      vault: fakeVault,
+      liveShare: {
+        startShare: async ({ mode }) => {
+          shareLive = true;
+          controlState = mode === "watch" ? "agent" : "human";
+          return {
+            url: "https://relay.example/s/ticket1234567890abcd/",
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            control: controlState,
+          };
+        },
+        stopShare: async () => {
+          shareLive = false;
+          controlState = null;
+          return { stopped: true };
+        },
+        isShareLive: () => shareLive,
+        getControlState: () => controlState,
+      },
+    });
+    cleanups.push(() => {
+      bridge.close("test_done");
+    });
+
+    // 1. Start takeover share (`control: "human"`).
+    const startTakeover = await bridge.dispatch("c1", "page.share", {
+      contextId: ctxId,
+      pageId,
+      mode: "takeover",
+      reason: "Enter 2FA code",
+    });
+    expect(startTakeover.ok).toBe(true);
+
+    // Observe and screenshot pause without touching DOM/pixels.
+    const obs = await bridge.dispatch("c2", "page.observe", { contextId: ctxId, pageId });
+    expect(obs.ok).toBe(true);
+    expect(obs.result).toEqual({ status: "human_control", control: "human" });
+    expect(fakeDriver.observe).not.toHaveBeenCalled();
+
+    const shot = await bridge.dispatch("c3", "page.screenshot", { contextId: ctxId, pageId });
+    expect(shot.ok).toBe(true);
+    expect(shot.result).toEqual({ status: "human_control", control: "human" });
+    expect(fakeDriver.screenshot).not.toHaveBeenCalled();
+
+    // Mutating page.click fails fast with human_control_active.
+    const clickRes = await bridge.dispatch("c4", "page.click", {
+      contextId: ctxId,
+      pageId,
+      target: { kind: "selector", selector: "#btn" },
+    });
+    expect(clickRes.ok).toBe(false);
+    expect(clickRes.error?.code).toBe("human_control_active");
+    expect(fakeDriver.click).not.toHaveBeenCalled();
+
+    // vault.login and vault.pay both refuse while human holds control.
+    const loginWhileHuman = await bridge.dispatch("c5", "vault.login", {
+      contextId: ctxId,
+      pageId,
+      docGen: 1,
+      credentialId: "cred-1",
+      topOrigin: "https://app.example",
+      fields: { passwordTarget: { kind: "selector", selector: "#pw" } },
+    });
+    expect(loginWhileHuman.ok).toBe(false);
+    expect(loginWhileHuman.error?.code).toBe("human_control_active");
+
+    const payWhileHuman = await bridge.dispatch("c6", "vault.pay", {
+      contextId: ctxId,
+      pageId,
+      docGen: 1,
+      cardId: "card-1",
+      approvalId: "appr-1",
+      submitIntentId: "intent-1",
+      topOrigin: "https://app.example",
+      fields: {},
+    });
+    expect(payWhileHuman.ok).toBe(false);
+    expect(payWhileHuman.error?.code).toBe("human_control_active");
+
+    // 2. Switch to watch-only share (`control: "agent"`): vault.login STILL refuses (`share_active_refused`).
+    await bridge.dispatch("c7", "page.stopShare", {});
+    await bridge.dispatch("c8", "page.share", {
+      contextId: ctxId,
+      pageId,
+      mode: "watch",
+    });
+    const loginWhileWatch = await bridge.dispatch("c9", "vault.login", {
+      contextId: ctxId,
+      pageId,
+      docGen: 1,
+      credentialId: "cred-1",
+      topOrigin: "https://app.example",
+      fields: { passwordTarget: { kind: "selector", selector: "#pw" } },
+    });
+    expect(loginWhileWatch.ok).toBe(false);
+    expect(loginWhileWatch.error?.code).toBe("share_active_refused");
+  });
+
+  it("binds named tunnels to TS_LOGIN_LOCAL_PORT and recovers dead quick tunnels in place without revoking unredeemed attempts", async () => {
+    // 1. Simultaneous first shares on a fresh named-tunnel ShareGateway share one
+    //    listener startup (no EADDRINUSE) and both viewer URLs work through the ingress.
+    const configuredPort = await findFreeLoginPort();
+    const namedGateway = new ShareGateway({
+      env: {
+        TS_LOGIN_PUBLIC_HOSTNAME: "squire-share.example.test",
+        TS_LOGIN_LOCAL_PORT: String(configuredPort),
+      },
+    });
+    cleanups.push(() => namedGateway.close());
+    const [namedRegA, namedRegB] = await Promise.all([
+      namedGateway.registerShare({
+        token: "namedtokenA_1234567890",
+        html: "<html><body>named-A-ok</body></html>",
+        onViewerConnected: (ws) => ws.send(JSON.stringify({ type: "hello", id: "A" })),
+      }),
+      namedGateway.registerShare({
+        token: "namedtokenB_1234567890",
+        html: "<html><body>named-B-ok</body></html>",
+        onViewerConnected: (ws) => ws.send(JSON.stringify({ type: "hello", id: "B" })),
+      }),
+    ]);
+    expect(namedGateway.listeningPort()).toBe(configuredPort);
+    expect(namedRegA.url).toBe("https://squire-share.example.test/s/namedtokenA_1234567890/");
+    expect(namedRegB.url).toBe("https://squire-share.example.test/s/namedtokenB_1234567890/");
+    for (const [token, expectedBody] of [
+      ["namedtokenA_1234567890", "named-A-ok"],
+      ["namedtokenB_1234567890", "named-B-ok"],
+    ] as const) {
+      const directRes = await fetch(`http://127.0.0.1:${configuredPort}/s/${token}/`);
+      expect(directRes.status).toBe(200);
+      expect(await directRes.text()).toContain(expectedBody);
+      const cookie = (directRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const ws = new WebSocket(`ws://127.0.0.1:${configuredPort}/s/${token}/stream`, {
+        headers: {
+          cookie,
+          origin: "https://squire-share.example.test",
+          "x-forwarded-host": "squire-share.example.test",
+          "x-forwarded-proto": "https",
+        },
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      ws.close();
+    }
+    namedRegA.unregister();
+    namedRegB.unregister();
+
+    // 2. Quick tunnel death recovers in place, rotates the unredeemed ticket URL, and fires onTunnelRecovered (NOT onTunnelDied).
+    let tunnelAlive = true;
+    let launchCount = 0;
+    const recoveryGateway = new ShareGateway({
+      tunnelFactory: async (port) => {
+        launchCount += 1;
+        const currentLaunch = launchCount;
+        return {
+          url: `http://127.0.0.1:${port}`,
+          alive: () => (currentLaunch === 1 ? tunnelAlive : true),
+          close: async () => undefined,
+        };
+      },
+    });
+    cleanups.push(() => recoveryGateway.close());
+
+    const fake = createFakeDriver();
+    const pageId = asOpaquePageId("p-rec");
+    fake.setPageMeta(pageId, "cdp-rec", "https://app.example/auth", "https://app.example");
+    const recoveredUrls: string[] = [];
+    let diedCount = 0;
+    const provider = createSquirewrightLiveShareProvider(fake.driver, {
+      gateway: recoveryGateway,
+      onTunnelRecovered: (newUrl) => recoveredUrls.push(newUrl),
+      onTunnelDied: () => {
+        diedCount += 1;
+      },
+    });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+    const started = await provider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c-rec"),
+        pageId,
+        docGen: asDocumentGeneration(1),
+      },
+    });
+
+    // Kill the first tunnel before the viewer redeems; watchdog recovers automatically.
+    tunnelAlive = false;
+    await vi.waitFor(() => expect(recoveredUrls).toHaveLength(1), { timeout: 2_000 });
+    expect(diedCount).toBe(0);
+    expect(launchCount).toBe(2);
+    expect(recoveredUrls[0]).not.toBe(started.url);
+    expect(provider.isShareLive?.()).toBe(true);
+    // The recovered ticket URL opens cleanly while the dead token returns 404.
+    expect((await fetch(started.url)).status).toBe(404);
+    expect((await fetch(recoveredUrls[0]!)).status).toBe(200);
+  });
+
+  it("discards queued input from a replaced socket, drops stale popup fallback frames, and follows the popup opener chain", async () => {
+    const fake = createFakeDriver();
+    const rootPageId = asOpaquePageId("p-root");
+    const popup1Id = asOpaquePageId("p-sib-1");
+    const popup2Id = asOpaquePageId("p-sib-2");
+    fake.setPageMeta(rootPageId, "cdp-root", "https://root.example/", "https://root.example");
+    fake.setPageMeta(popup1Id, "cdp-sib-1", "https://sib1.example/", "https://sib1.example");
+    fake.setPageMeta(popup2Id, "cdp-sib-2", "https://sib2.example/", "https://sib2.example");
+
+    // Control fallback capture resolution so we can adopt popup1 while root's capture is in flight.
+    let resolveSlowShot!: (v: { data: string }) => void;
+    let slowShotPending = false;
+    const origSend = fake.driver.client.send.bind(fake.driver.client);
+    (fake.driver.client as unknown as { send: typeof origSend }).send = (async (
+      method: string,
+      params?: Record<string, unknown>,
+      opts?: { sessionId?: string },
+    ) => {
+      if (method === "Page.captureScreenshot" && opts?.sessionId === "cdp-root" && !slowShotPending) {
+        slowShotPending = true;
+        return await new Promise<{ data: string }>((resolve) => {
+          resolveSlowShot = resolve;
+        });
+      }
+      return await origSend(method, params, opts);
+    }) as typeof origSend;
+
+    const gateway = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => gateway.close());
+
+    let releaseAtomic!: () => void;
+    const atomicGate = new Promise<void>((resolve) => {
+      releaseAtomic = resolve;
+    });
+    let gateUsed = false;
+
+    const provider = createSquirewrightLiveShareProvider(fake.driver, {
+      gateway,
+      disconnectGraceMs: 500,
+      waitForAtomicOperation: async () => {
+        if (!gateUsed) {
+          gateUsed = true;
+          await atomicGate;
+        }
+      },
+    });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+
+    const started = await provider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c1"),
+        pageId: rootPageId,
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "watch",
+    });
+
+    const viewer1 = await openViewer(started.url);
+    cleanups.push(() => viewer1.ws.close());
+    await viewer1.waitFor((m) => m.type === "navigation");
+
+    // 1. Stale fallback frame started on root resolves AFTER popup1 is adopted -> must be discarded!
+    await vi.waitFor(() => expect(slowShotPending).toBe(true), { timeout: 1_000 });
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: popup1Id,
+      cdpSessionId: "cdp-sib-1",
+      openerPageId: rootPageId,
+      url: "https://sib1.example/oauth",
+      origin: "https://sib1.example",
+    });
+    await viewer1.waitFor((m) => m.type === "navigation" && m.origin === "https://sib1.example");
+    const staleFrameMarker = Buffer.from("STALE_ROOT_PIXELS").toString("base64");
+    resolveSlowShot({ data: staleFrameMarker });
+    await new Promise((r) => setTimeout(r, 30));
+    expect(viewer1.messages.some((m) => m.type === "frame" && m.data === staleFrameMarker)).toBe(false);
+
+    // 2. Root opens a second sibling popup2; closing popup2 must return to root (its actual opener), NOT sibling popup1!
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: popup2Id,
+      cdpSessionId: "cdp-sib-2",
+      openerPageId: rootPageId,
+      url: "https://sib2.example/oauth",
+      origin: "https://sib2.example",
+    });
+    await viewer1.waitFor((m) => m.type === "navigation" && m.origin === "https://sib2.example");
+    fake.emitLifecycle({
+      kind: "closed",
+      pageId: popup2Id,
+      cdpSessionId: "cdp-sib-2",
+      openerPageId: rootPageId,
+    });
+    const returnedNav = await viewer1.waitFor(
+      (m) => m.type === "navigation" && m.origin === "https://root.example",
+    );
+    expect(returnedNav.origin).toBe("https://root.example");
+
+    // 3. Queued input from a replaced socket is discarded when a reconnect replaces it.
+    viewer1.ws.send(JSON.stringify({ type: "text", text: "STALE_SOCKET_INPUT" }));
+    await new Promise((r) => setTimeout(r, 20));
+    const viewer2 = new WebSocket(viewer1.streamUrl.toString(), {
+      headers: { cookie: viewer1.cookieHeader, origin: viewer1.origin },
+    });
+    cleanups.push(() => viewer2.close());
+    await new Promise<void>((resolve, reject) => {
+      viewer2.once("open", () => resolve());
+      viewer2.once("error", reject);
+    });
+    releaseAtomic();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(
+      fake.sentCdp.some(
+        (c) =>
+          (c.method === "Input.dispatchKeyEvent" || c.method === "Input.insertText") &&
+          String(c.params?.text ?? "").length > 0,
+      ),
+    ).toBe(false);
+  });
+
+  it("blocks page.answerDialog and vault.verifyEmail during human control and fences in-flight observe/screenshot against a human claim", async () => {
+    const authority = new BrokerAuthority();
+    const principal = { agentId: "agent-fence", clientId: "client-fence" };
+    const ctxId = asOpaqueContextId("ctx-f");
+    const pageId = asOpaquePageId("page-f");
+    const docGen = asDocumentGeneration(1);
+    const pageInfo = {
+      handle: { contextId: ctxId, pageId, docGen },
+      url: "https://app.example/login",
+      origin: "https://app.example",
+      title: "Login",
+    };
+
+    let resolveObserve!: (v: unknown) => void;
+    let resolveScreenshot!: (v: string) => void;
+    const answerPendingDialog = vi.fn(async () => ({ answered: true }));
+    const navigate = vi.fn(async () => undefined);
+
+    const fakeDriver: Partial<ReplDriverBackend> = {
+      listPages: async () => [pageInfo],
+      currentPage: async () => pageInfo,
+      observe: vi.fn(
+        async () =>
+          (await new Promise<unknown>((resolve) => {
+            resolveObserve = resolve;
+          })) as never,
+      ),
+      screenshot: vi.fn(
+        async () =>
+          await new Promise<string>((resolve) => {
+            resolveScreenshot = resolve;
+          }),
+      ),
+      answerPendingDialog: answerPendingDialog as never,
+      navigate: navigate as never,
+      listFrames: async () => [],
+    };
+    const fakeVault: ReplVaultProvider = {
+      list: async () => [],
+      cards: async () => [],
+      resolveLoginSecret: async () => null,
+      resolveOtpSecret: async () => null,
+      resolveCardSecret: async () => null,
+    };
+
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "target-f",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+
+    let shareLive = false;
+    let controlState: "agent" | "human" | null = null;
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver: fakeDriver as ReplDriverBackend,
+      vault: fakeVault,
+      gmail: {
+        contextId: ctxId,
+        read: async () => ({ status: "available", value: "https://app.example/verify?t=abc" }) as never,
+      },
+      liveShare: {
+        startShare: async ({ mode }) => {
+          shareLive = true;
+          controlState = mode === "watch" ? "agent" : "human";
+          return {
+            url: "https://relay.example/s/ticket1234567890abcd/",
+            expiresAt: new Date(Date.now() + 600_000).toISOString(),
+            control: controlState,
+          };
+        },
+        stopShare: async () => {
+          shareLive = false;
+          controlState = null;
+          return { stopped: true };
+        },
+        isShareLive: () => shareLive,
+        getControlState: () => controlState,
+      },
+    });
+    cleanups.push(() => {
+      bridge.close("test_done");
+    });
+
+    // Start in watch mode (`control: "agent"`), launch in-flight observe & screenshot,
+    // then human claims control before they finish -> both must discard results and return human_control!
+    await bridge.dispatch("sh-w", "page.share", { contextId: ctxId, pageId, mode: "watch" });
+    const inFlightObs = bridge.dispatch("obs-1", "page.observe", { contextId: ctxId, pageId });
+    const inFlightShot = bridge.dispatch("shot-1", "page.screenshot", { contextId: ctxId, pageId });
+    await vi.waitFor(() => {
+      expect(typeof resolveObserve).toBe("function");
+      expect(typeof resolveScreenshot).toBe("function");
+    });
+    controlState = "human";
+    bridge.noteHumanControlChanged("human");
+    resolveObserve({ text: "SECRET_OTP_123456" });
+    resolveScreenshot("RAW_PIXELS_BASE64");
+
+    const obsRes = await inFlightObs;
+    const shotRes = await inFlightShot;
+    expect(obsRes.ok).toBe(true);
+    expect(obsRes.result).toEqual({ status: "human_control", control: "human" });
+    expect(shotRes.ok).toBe(true);
+    expect(shotRes.result).toEqual({ status: "human_control", control: "human" });
+
+    // page.answerDialog and vault.verifyEmail are both refused during human control!
+    const dialogRes = await bridge.dispatch("dlg-1", "page.answerDialog", {
+      contextId: ctxId,
+      pageId,
+      action: "accept",
+    });
+    expect(dialogRes.ok).toBe(false);
+    expect(dialogRes.error?.code).toBe("human_control_active");
+    expect(answerPendingDialog).not.toHaveBeenCalled();
+
+    const verifyRes = await bridge.dispatch("ver-1", "vault.verifyEmail", {
+      contextId: ctxId,
+      pageId,
+      docGen: 1,
+      topOrigin: "https://app.example",
+    });
+    expect(verifyRes.ok).toBe(false);
+    expect(verifyRes.error?.code).toBe("human_control_active");
+    expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("upgrades notify:none shares when a later coalesced caller requests notification, supports cancellable waitForHandback, gates popup frames until navigation is sent, ends stream when opener chain has no ancestor, and enforces flush hold on Linux scope crash recovery", async () => {
+    // 1. Coalescing upgrade from notify:"none" -> notified, plus cancellable waitForCompletion.
+    const api: TakeoverApiAdapter = {
+      notifyHumanTakeover: vi.fn(async () => ({
+        sent: true,
+        deduped: false,
+        attempt_id: "att_upgrade_123456",
+        relay_url: "https://trustysquire.ai/t/att_upgrade_123456",
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+        delivery: { channel: "telegram" as const, status: "sent" as const },
+      })),
+      updateTakeoverUpstream: vi.fn(async () => undefined),
+      revokeTakeover: vi.fn(async () => undefined),
+    };
+    const coordinator = new BrokerTakeoverCoordinator();
+    const startShareSpy = vi.fn(async () => ({
+      url: "https://t1.trycloudflare.com/s/11111111111111111111/",
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      control: "human" as const,
+    }));
+    const silent = await coordinator.acquireOrCoalesce({
+      accountId: "acct-up",
+      profileId: "/profiles/durable",
+      sessionId: "sess-silent",
+      realOrigin: "https://accounts.google.com",
+      service: "Google",
+      notifyChannel: "none",
+      api,
+      startShare: startShareSpy,
+    });
+    expect(silent.sent).toBe(false);
+    expect(silent.attemptId).toBeUndefined();
+    expect(api.notifyHumanTakeover).toHaveBeenCalledTimes(0);
+
+    // Later caller on the same key requests notify:"auto" -> MUST upgrade once and deliver notification!
+    const [upgradedA, upgradedB] = await Promise.all([
+      coordinator.acquireOrCoalesce({
+        accountId: "acct-up",
+        profileId: "/profiles/durable",
+        sessionId: "sess-notify-a",
+        realOrigin: "https://mail.google.com",
+        service: "Google",
+        notifyChannel: "auto",
+        api,
+        startShare: startShareSpy,
+      }),
+      coordinator.acquireOrCoalesce({
+        accountId: "acct-up",
+        profileId: "/profiles/durable",
+        sessionId: "sess-notify-b",
+        realOrigin: "https://drive.google.com",
+        service: "Google",
+        notifyChannel: "auto",
+        api,
+        startShare: startShareSpy,
+      }),
+    ]);
+    expect(startShareSpy).toHaveBeenCalledTimes(1);
+    expect(api.notifyHumanTakeover).toHaveBeenCalledTimes(1);
+    expect(upgradedA.attemptId).toBe("att_upgrade_123456");
+    expect(upgradedB.attemptId).toBe("att_upgrade_123456");
+    expect(upgradedA.sent || upgradedB.sent).toBe(true);
+
+    // Cancellable waitForCompletion rejects cleanly on AbortSignal without blocking handback.
+    const cancelCtl = new AbortController();
+    const waitPromise = upgradedA.waitForCompletion(cancelCtl.signal);
+    cancelCtl.abort(new Error("caller_cancelled"));
+    await expect(waitPromise).rejects.toThrow("caller_cancelled");
+
+    // Another waiter still wakes on owner handback.
+    let woke = false;
+    const liveWait = upgradedB.waitForCompletion().then(() => {
+      woke = true;
+    });
+    await coordinator.completeForSession("sess-silent", { revoke: true });
+    await liveWait;
+    expect(woke).toBe(true);
+    expect(api.revokeTakeover).toHaveBeenCalledWith("att_upgrade_123456", "sess-silent");
+
+    // 1b. ReplBrokerBridge passes isolatedContextId for browser.newContext pages and supports
+    //     cancellable `page.share({ waitForHandback: true })` via AbortSignal.
+    const isoAuthority = new BrokerAuthority();
+    const isoPrincipal = { agentId: "agent-iso", clientId: "client-iso" };
+    const defaultCtxId = asOpaqueContextId("ctx-default");
+    const defaultPageId = asOpaquePageId("page-default");
+    const isoCtxId = asOpaqueContextId("ctx-iso");
+    const isoPageId = asOpaquePageId("page-iso");
+    const defaultPageInfo = {
+      handle: { contextId: defaultCtxId, pageId: defaultPageId, docGen: asDocumentGeneration(1) },
+      url: "https://accounts.google.com/",
+      origin: "https://accounts.google.com",
+      title: "Sign in",
+    };
+    const isoPageInfo = {
+      handle: { contextId: isoCtxId, pageId: isoPageId, docGen: asDocumentGeneration(1) },
+      url: "https://accounts.google.com/",
+      origin: "https://accounts.google.com",
+      title: "Sign in",
+    };
+    const recordedIsolatedIds: Array<string | undefined> = [];
+    const isoCoordinator = new BrokerTakeoverCoordinator();
+    const isoDriver: Partial<ReplDriverBackend> = {
+      listPages: async () => [defaultPageInfo, isoPageInfo],
+      currentPage: async () => defaultPageInfo,
+      newContext: async () => isoPageInfo,
+      listFrames: async () => [],
+    };
+    const isoVault: ReplVaultProvider = {
+      list: async () => [],
+      cards: async () => [],
+      resolveLoginSecret: async () => null,
+      resolveOtpSecret: async () => null,
+      resolveCardSecret: async () => null,
+    };
+    const isoSessionId = await isoAuthority.open(isoPrincipal, async () => ({
+      targetId: "target-iso",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const isoBridge = new ReplBrokerBridge({
+      authority: isoAuthority,
+      sessionId: isoSessionId,
+      principal: isoPrincipal,
+      driver: isoDriver as ReplDriverBackend,
+      vault: isoVault,
+      liveShare: {
+        startShare: async () => ({
+          url: "https://t-iso.trycloudflare.com/s/99999999999999999999/",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          control: "human",
+        }),
+        stopShare: async () => ({ stopped: true }),
+      },
+      acquireCoordinatedTakeover: async (input, signal) => {
+        recordedIsolatedIds.push(input.isolatedContextId);
+        const profileKey =
+          input.isolatedContextId !== undefined
+            ? `/profiles/durable::ctx:${input.isolatedContextId}`
+            : "/profiles/durable";
+        return await isoCoordinator.acquireOrCoalesce({
+          accountId: "acct-iso",
+          profileId: profileKey,
+          sessionId: input.sessionId,
+          realOrigin: input.realOrigin,
+          service: input.service,
+          notifyChannel: input.notifyChannel,
+          api: null,
+          startShare: input.startShare,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+      },
+    });
+    cleanups.push(() => {
+      isoBridge.close("test_done");
+    });
+    await isoBridge.dispatch("iso-ctx", "browser.newContext", { ephemeral: false });
+    const defaultShare = await isoBridge.dispatch("iso-s1", "page.share", {
+      contextId: defaultCtxId,
+      pageId: defaultPageId,
+      mode: "takeover",
+    });
+    expect(defaultShare.ok).toBe(true);
+    const isoShare = await isoBridge.dispatch("iso-s2", "page.share", {
+      contextId: isoCtxId,
+      pageId: isoPageId,
+      mode: "takeover",
+    });
+    expect(isoShare.ok).toBe(true);
+    expect(recordedIsolatedIds).toEqual([undefined, isoCtxId]);
+    // Both shares started independently (not coalesced because isoCtxId has its own profile key).
+    expect((isoShare.result as { coalesced?: boolean }).coalesced).toBeFalsy();
+
+    // Cancellable waitForHandback on ReplBrokerBridge rejects cleanly with `cancelled` on AbortSignal.
+    const bridgeAbort = new AbortController();
+    const cancelledWait = isoBridge.dispatch(
+      "iso-s3",
+      "page.share",
+      { contextId: defaultCtxId, pageId: defaultPageId, mode: "takeover", waitForHandback: true },
+      bridgeAbort.signal,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    bridgeAbort.abort();
+    const cancelledReply = await cancelledWait;
+    expect(cancelledReply.ok).toBe(false);
+    expect(cancelledReply.error?.code).toBe("cancelled");
+
+    // Non-cancelled waitForHandback resolves with `handbackCompleted: true` when owner hands back.
+    const resumingWait = isoBridge.dispatch("iso-s4", "page.share", {
+      contextId: defaultCtxId,
+      pageId: defaultPageId,
+      mode: "takeover",
+      waitForHandback: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await isoCoordinator.completeForSession(isoSessionId, { revoke: false });
+    const resumedReply = await resumingWait;
+    expect(resumedReply.ok).toBe(true);
+    expect((resumedReply.result as { handbackCompleted?: boolean }).handbackCompleted).toBe(true);
+
+    // 2. Popup origin ordering: frames on popup emitted BEFORE navigation are dropped,
+    //    and closing a popup whose opener chain has no surviving ancestor ends the stream
+    //    instead of jumping to an unrelated sibling!
+    const fake = createFakeDriver();
+    const rootId = asOpaquePageId("p-order-root");
+    const sib1Id = asOpaquePageId("p-order-sib1");
+    const sib2Id = asOpaquePageId("p-order-sib2");
+    fake.setPageMeta(rootId, "cdp-oroot", "https://root.example/", "https://root.example");
+    fake.setPageMeta(sib1Id, "cdp-osib1", "https://sib1.example/", "https://sib1.example");
+    fake.setPageMeta(sib2Id, "cdp-osib2", "https://sib2.example/", "https://sib2.example");
+
+    let releaseStopScreencast!: () => void;
+    let stopHoldArmed = false;
+    const origSend = fake.driver.client.send.bind(fake.driver.client);
+    (fake.driver.client as unknown as { send: typeof origSend }).send = (async (
+      method: string,
+      params?: Record<string, unknown>,
+      opts?: { sessionId?: string },
+    ) => {
+      if (method === "Page.stopScreencast" && opts?.sessionId === "cdp-oroot" && !stopHoldArmed) {
+        stopHoldArmed = true;
+        await new Promise<void>((resolve) => {
+          releaseStopScreencast = resolve;
+        });
+      }
+      return await origSend(method, params, opts);
+    }) as typeof origSend;
+
+    const gw = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => gw.close());
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway: gw });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+    const started = await provider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c-ord"),
+        pageId: rootId,
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "takeover",
+    });
+    const viewer = await openViewer(started.url);
+    cleanups.push(() => viewer.ws.close());
+    await viewer.waitFor((m) => m.type === "navigation" && m.origin === "https://root.example");
+
+    // Adopt sib1; while switchStreamTarget is still awaiting stopScreencast (navigation NOT sent yet),
+    // emit a premature screencast frame on sib1 -> MUST NOT be broadcast!
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: sib1Id,
+      cdpSessionId: "cdp-osib1",
+      openerPageId: rootId,
+      url: "https://sib1.example/auth",
+      origin: "https://sib1.example",
+    });
+    await vi.waitFor(() => expect(stopHoldArmed).toBe(true), { timeout: 1_000 });
+    const earlyMarker = Buffer.from("EARLY_BEFORE_NAV").toString("base64");
+    fake.emitScreencastFrame("cdp-osib1", earlyMarker, 10);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(viewer.messages.some((m) => m.type === "frame" && m.data === earlyMarker)).toBe(false);
+
+    // Release switch -> navigation for sib1 is broadcast BEFORE any subsequent frame is permitted.
+    releaseStopScreencast();
+    await viewer.waitFor((m) => m.type === "navigation" && m.origin === "https://sib1.example");
+    const afterNavMarker = Buffer.from("AFTER_NAV_OK").toString("base64");
+    fake.emitScreencastFrame("cdp-osib1", afterNavMarker, 11);
+    await viewer.waitFor((m) => m.type === "frame" && m.data === afterNavMarker);
+    const navIdx = viewer.messages.findIndex(
+      (m) => m.type === "navigation" && m.origin === "https://sib1.example",
+    );
+    const frameIdx = viewer.messages.findIndex(
+      (m) => m.type === "frame" && m.data === afterNavMarker,
+    );
+    expect(navIdx).toBeGreaterThanOrEqual(0);
+    expect(frameIdx).toBeGreaterThan(navIdx);
+
+    // Open sibling sib2 from root, close root (so sib2 has no surviving opener), then close sib2:
+    // stream MUST end cleanly instead of jumping to unrelated sibling sib1!
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: sib2Id,
+      cdpSessionId: "cdp-osib2",
+      openerPageId: rootId,
+      url: "https://sib2.example/auth",
+      origin: "https://sib2.example",
+    });
+    await viewer.waitFor((m) => m.type === "navigation" && m.origin === "https://sib2.example");
+    fake.emitLifecycle({
+      kind: "closed",
+      pageId: rootId,
+      cdpSessionId: "cdp-oroot",
+      openerPageId: null,
+    });
+    fake.emitLifecycle({
+      kind: "closed",
+      pageId: sib2Id,
+      cdpSessionId: "cdp-osib2",
+      openerPageId: rootId,
+    });
+    await vi.waitFor(() => expect(provider.isShareLive?.()).toBe(false), { timeout: 2_000 });
+
+    // 3. Scoped Linux crash recovery passes persisted cookie flush hold deadline to stopScope BEFORE escalation.
+    const crashDir = mkdtempSync(join(tmpdir(), "squire-scoped-crash-"));
+    cleanups.push(() => rmSync(crashDir, { recursive: true, force: true }));
+    writeFileSync(
+      join(crashDir, PROFILE_BROKER_OWNER_FILE),
+      JSON.stringify({
+        version: 1,
+        host: "test-host",
+        pid: 424242,
+        start_time: "old-start",
+        launch_marker: "marker-1",
+        updated_at: new Date().toISOString(),
+      }),
+    );
+    writeCookieFlushHold(crashDir, 25_000);
+    const stopScopeCalls: Array<{ dir: string; graceMs: number }> = [];
+    await fenceStaleProfileOwner(crashDir, {
+      nowHost: "test-host",
+      currentPid: 999999,
+      readStartTime: () => ({ state: "missing" }),
+      readLockHolder: () => null,
+      findMarkedProcesses: () => [],
+      gracefulExitTimeoutMs: 5_000,
+      usesScope: () => true,
+      stopScope: async (dir, graceMs) => {
+        stopScopeCalls.push({ dir, graceMs });
+      },
+    });
+    expect(stopScopeCalls).toHaveLength(1);
+    expect(stopScopeCalls[0]!.dir).toBe(crashDir);
+    expect(stopScopeCalls[0]!.graceMs).toBeGreaterThanOrEqual(20_000);
+  });
+
+  it("resumes opener when a popup closes mid-adoption, binds queued input to target generation across async waits, and revokes/ends notification upgrades that finish after owner handback", async () => {
+    // 1. Popup closes WHILE opener's Page.stopScreencast is still pending -> MUST NOT start
+    //    screencast or publish navigation for the dead popup, and MUST resume streaming opener.
+    const fake1 = createFakeDriver();
+    const openerId = asOpaquePageId("p-adopt-opener");
+    const popupId = asOpaquePageId("p-adopt-popup");
+    fake1.setPageMeta(openerId, "cdp-adopt-opener", "https://opener.example/", "https://opener.example");
+    fake1.setPageMeta(popupId, "cdp-adopt-popup", "https://popup.example/auth", "https://popup.example");
+
+    let releaseStop!: () => void;
+    let stopBlocked = false;
+    const origSend1 = fake1.driver.client.send.bind(fake1.driver.client);
+    (fake1.driver.client as unknown as { send: typeof origSend1 }).send = (async (
+      method: string,
+      params?: Record<string, unknown>,
+      opts?: { sessionId?: string },
+    ) => {
+      if (method === "Page.stopScreencast" && opts?.sessionId === "cdp-adopt-opener" && !stopBlocked) {
+        stopBlocked = true;
+        await new Promise<void>((resolve) => {
+          releaseStop = resolve;
+        });
+      }
+      return await origSend1(method, params, opts);
+    }) as typeof origSend1;
+
+    const gw1 = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => gw1.close());
+    const provider1 = createSquirewrightLiveShareProvider(fake1.driver, { gateway: gw1 });
+    cleanups.push(async () => {
+      await provider1.stopShare();
+    });
+
+    const started1 = await provider1.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c-adopt"),
+        pageId: openerId,
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "takeover",
+    });
+    const viewer1 = await openViewer(started1.url);
+    cleanups.push(() => viewer1.ws.close());
+    await viewer1.waitFor((m) => m.type === "navigation" && m.origin === "https://opener.example");
+    const openerStartCountBefore = fake1.sentCdp.filter(
+      (c) => c.method === "Page.startScreencast" && c.sessionId === "cdp-adopt-opener",
+    ).length;
+
+    // Open popup -> switchStreamTarget blocks on Page.stopScreencast(opener).
+    fake1.emitLifecycle({
+      kind: "created",
+      pageId: popupId,
+      cdpSessionId: "cdp-adopt-popup",
+      openerPageId: openerId,
+      url: "https://popup.example/auth",
+      origin: "https://popup.example",
+    });
+    await vi.waitFor(() => expect(stopBlocked).toBe(true), { timeout: 2_000 });
+
+    // Close popup BEFORE Page.stopScreencast finishes!
+    fake1.emitLifecycle({
+      kind: "closed",
+      pageId: popupId,
+      cdpSessionId: "cdp-adopt-popup",
+      openerPageId: openerId,
+    });
+    viewer1.messages.length = 0;
+    releaseStop();
+
+    // Opener MUST resume streaming (new navigation + new Page.startScreencast on opener),
+    // and the dead popup MUST NEVER receive Page.startScreencast or a navigation event.
+    await viewer1.waitFor((m) => m.type === "navigation" && m.origin === "https://opener.example");
+    await vi.waitFor(
+      () => {
+        const openerStarts = fake1.sentCdp.filter(
+          (c) => c.method === "Page.startScreencast" && c.sessionId === "cdp-adopt-opener",
+        ).length;
+        expect(openerStarts).toBeGreaterThan(openerStartCountBefore);
+      },
+      { timeout: 2_000 },
+    );
+    expect(
+      fake1.sentCdp.some(
+        (c) => c.method === "Page.startScreencast" && c.sessionId === "cdp-adopt-popup",
+      ),
+    ).toBe(false);
+    expect(
+      viewer1.messages.some((m) => m.type === "navigation" && m.origin === "https://popup.example"),
+    ).toBe(false);
+
+    // Resumed opener delivers live frames normally.
+    fake1.emitScreencastFrame("cdp-adopt-opener", "OPENER_RESUMED_FRAME", 44);
+    await viewer1.waitFor((m) => m.type === "frame" && m.data === "OPENER_RESUMED_FRAME");
+
+    // 2. Queued viewer input is bound to the target generation at arrival and rechecked
+    //    after async claimHumanControl() waits so opener input NEVER reaches a newly adopted popup.
+    const fake2 = createFakeDriver();
+    const inOpenerId = asOpaquePageId("p-in-opener");
+    const inPopupId = asOpaquePageId("p-in-popup");
+    fake2.setPageMeta(inOpenerId, "cdp-in-opener", "https://opener.example/", "https://opener.example");
+    fake2.setPageMeta(inPopupId, "cdp-in-popup", "https://popup.example/oauth", "https://popup.example");
+
+    let releaseAtomic!: () => void;
+    let atomicBlocked = false;
+    const gw2 = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => gw2.close());
+    const provider2 = createSquirewrightLiveShareProvider(fake2.driver, {
+      gateway: gw2,
+      waitForAtomicOperation: async () => {
+        atomicBlocked = true;
+        await new Promise<void>((resolve) => {
+          releaseAtomic = resolve;
+        });
+      },
+    });
+    cleanups.push(async () => {
+      await provider2.stopShare();
+    });
+
+    const started2 = await provider2.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c-in"),
+        pageId: inOpenerId,
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "watch",
+    });
+    const viewer2 = await openViewer(started2.url);
+    cleanups.push(() => viewer2.ws.close());
+    await viewer2.waitFor((m) => m.type === "navigation" && m.origin === "https://opener.example");
+
+    // Viewer sends pointer click + queued text intended for opener (generation 0).
+    // First message blocks in claimHumanControl() awaiting waitForAtomicOperation;
+    // second message waits behind it in inputTail.
+    viewer2.ws.send(JSON.stringify({ type: "pointer", phase: "down", x: 0.5, y: 0.5, button: "left" }));
+    viewer2.ws.send(JSON.stringify({ type: "text", text: "secret-for-opener" }));
+    await vi.waitFor(() => expect(atomicBlocked).toBe(true), { timeout: 2_000 });
+
+    // While opener input is waiting, popup opens and completes adoption (generation 1).
+    fake2.emitLifecycle({
+      kind: "created",
+      pageId: inPopupId,
+      cdpSessionId: "cdp-in-popup",
+      openerPageId: inOpenerId,
+      url: "https://popup.example/oauth",
+      origin: "https://popup.example",
+    });
+    await viewer2.waitFor((m) => m.type === "navigation" && m.origin === "https://popup.example");
+
+    // Release claimHumanControl() -> BOTH generation-0 inputs MUST be dropped, never reaching popup!
+    releaseAtomic();
+    await new Promise((r) => setTimeout(r, 40));
+    expect(
+      fake2.sentCdp.some(
+        (c) =>
+          c.sessionId === "cdp-in-popup" &&
+          (c.method === "Input.dispatchMouseEvent" || c.method === "Input.dispatchKeyEvent"),
+      ),
+    ).toBe(false);
+
+    // Fresh input sent AFTER popup is visible (generation 1) DOES reach popup.
+    viewer2.ws.send(JSON.stringify({ type: "pointer", phase: "down", x: 0.25, y: 0.25, button: "left" }));
+    await vi.waitFor(
+      () =>
+        expect(
+          fake2.sentCdp.some(
+            (c) => c.sessionId === "cdp-in-popup" && c.method === "Input.dispatchMouseEvent",
+          ),
+        ).toBe(true),
+      { timeout: 2_000 },
+    );
+
+    // 3. Notification upgrade racing with owner handback -> attempt created after handback
+    //    MUST be revoked immediately and waiting callers receive an ended-share result.
+    type NotifyResp = {
+      sent: boolean;
+      deduped: boolean;
+      attempt_id: string;
+      relay_url: string;
+      expires_at: string;
+      delivery: { channel: "telegram"; status: "sent" };
+    };
+    let resolveNotify!: (v: NotifyResp) => void;
+    let notifyStarted = false;
+    const raceApi: TakeoverApiAdapter = {
+      notifyHumanTakeover: vi.fn(async () => {
+        notifyStarted = true;
+        return await new Promise<NotifyResp>((resolve) => {
+          resolveNotify = resolve;
+        });
+      }),
+      updateTakeoverUpstream: vi.fn(async () => undefined),
+      revokeTakeover: vi.fn(async () => undefined),
+    };
+    const raceCoord = new BrokerTakeoverCoordinator();
+    const ownerSilent = await raceCoord.acquireOrCoalesce({
+      accountId: "acct-race",
+      profileId: "/profiles/durable",
+      sessionId: "sess-owner-race",
+      realOrigin: "https://accounts.google.com",
+      service: "Google",
+      notifyChannel: "none",
+      api: raceApi,
+      startShare: async () => ({
+        url: "https://t-race.trycloudflare.com/s/11111111111111111111/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+    expect(ownerSilent.ended).toBe(false);
+
+    // Later caller starts a notification upgrade (in-flight API call).
+    const waiterPromise = raceCoord.acquireOrCoalesce({
+      accountId: "acct-race",
+      profileId: "/profiles/durable",
+      sessionId: "sess-waiter-race",
+      realOrigin: "https://mail.google.com",
+      service: "Google",
+      notifyChannel: "auto",
+      api: raceApi,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+    await vi.waitFor(() => expect(notifyStarted).toBe(true), { timeout: 2_000 });
+
+    // Owner hands back WHILE notifyHumanTakeover is still pending!
+    await raceCoord.completeForSession("sess-owner-race", { revoke: true });
+
+    // API responds after handback with a newly created relay attempt.
+    resolveNotify({
+      sent: true,
+      deduped: false,
+      attempt_id: "att_dead_after_handback",
+      relay_url: "https://trustysquire.ai/t/att_dead_after_handback",
+      expires_at: new Date(Date.now() + 600_000).toISOString(),
+      delivery: { channel: "telegram", status: "sent" },
+    });
+
+    const waiterResult = await waiterPromise;
+    expect(waiterResult.ended).toBe(true);
+    expect(waiterResult.sent).toBe(false);
+    expect(waiterResult.attemptId).toBeUndefined();
+    expect(waiterResult.relayUrl).toBeUndefined();
+    expect(waiterResult.share.control).toBe("agent");
+    // Both the broker-generated clientAttemptId (immediately on handback) AND the
+    // server-returned attempt_id (once the un-aborted response resolves) are revoked.
+    await vi.waitFor(
+      () =>
+        expect(raceApi.revokeTakeover).toHaveBeenCalledWith(
+          "att_dead_after_handback",
+          "sess-owner-race",
+        ),
+      { timeout: 2_000 },
+    );
+    await expect(waiterResult.waitForCompletion()).resolves.toBeUndefined();
+
+    // ReplBrokerBridge surfaces an ended-share result (never needs_owner_action / dead URL).
+    const endAuth = new BrokerAuthority();
+    const endPrincipal = { agentId: "agent-end", clientId: "client-end" };
+    const endCtx = asOpaqueContextId("ctx-end");
+    const endPage = asOpaquePageId("page-end");
+    const endPageInfo = {
+      handle: { contextId: endCtx, pageId: endPage, docGen: asDocumentGeneration(1) },
+      url: "https://mail.google.com/",
+      origin: "https://mail.google.com",
+      title: "Mail",
+    };
+    const endSessionId = await endAuth.open(endPrincipal, async () => ({
+      targetId: "target-end",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const endBridge = new ReplBrokerBridge({
+      authority: endAuth,
+      sessionId: endSessionId,
+      principal: endPrincipal,
+      driver: {
+        listPages: async () => [endPageInfo],
+        currentPage: async () => endPageInfo,
+        listFrames: async () => [],
+      } as unknown as ReplDriverBackend,
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => null,
+        resolveCardSecret: async () => null,
+      },
+      liveShare: {
+        startShare: async () => {
+          throw new Error("should_not_start");
+        },
+        stopShare: async () => ({ stopped: true }),
+      },
+      acquireCoordinatedTakeover: async () => waiterResult,
+    });
+    cleanups.push(() => {
+      endBridge.close("test_done");
+    });
+    const endedShareReply = await endBridge.dispatch("end-share-1", "page.share", {
+      contextId: endCtx,
+      pageId: endPage,
+      mode: "takeover",
+      notify: "auto",
+    });
+    expect(endedShareReply.ok).toBe(true);
+    expect(endedShareReply.receipt.status).toBe("ok");
+    expect(endedShareReply.result).toMatchObject({
+      status: "share_ended",
+      ended: true,
+      control: "agent",
+      coalesced: true,
+      notified: false,
+      handbackCompleted: true,
+    });
+    expect((endedShareReply.result as Record<string, unknown>).shareUrl).toBeUndefined();
+    expect((endedShareReply.result as Record<string, unknown>).relayUrl).toBeUndefined();
+    expect((endedShareReply.result as Record<string, unknown>).attemptId).toBeUndefined();
+
+    // 4. Real HTTP ApiClient + BrokerTakeoverCoordinator race: API reserves attempt and pauses
+    //    email delivery; owner hands back mid-delivery -> waiting caller immediately receives
+    //    ended-share result, API finishes sending email, and the emailed relay link is ALREADY
+    //    revoked (410 Gone on redemption). Also verifies fallback cleanup when server returns
+    //    a distinct coalesced attempt_id after handback.
+    const attempts = new Map<string, { revoked: boolean; sessionId: string }>();
+    const emailedLinks: string[] = [];
+    let deliveryPaused = false;
+    let releaseDelivery!: () => void;
+    let notifyMode: "broker_id" | "server_coalesced_id" | "pause_before_reserve" = "broker_id";
+    let coalescedPaused = false;
+    let releaseCoalesced!: () => void;
+    let preReservePaused = false;
+    let releasePreReserve!: () => void;
+    let preReserveRejected410 = false;
+    let preReserveAttemptId = "";
+    const preReserveEmails: string[] = [];
+
+    const mockApiServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const url = req.url ?? "/";
+
+      if (req.method === "POST" && url === "/v1/notify/heightened-auth") {
+        const body = JSON.parse(rawBody) as { attempt_id?: string; session_id: string };
+        if (notifyMode === "pause_before_reserve") {
+          const id = body.attempt_id ?? "missing_broker_id";
+          preReserveAttemptId = id;
+          preReservePaused = true;
+          await new Promise<void>((resolve) => {
+            releasePreReserve = resolve;
+          });
+          // Atomic check against persisted revocation tombstone before reserving or emailing!
+          const existing = attempts.get(id);
+          if (existing?.revoked === true) {
+            preReserveRejected410 = true;
+            res.writeHead(410, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "takeover_revoked", attempt_id: id }));
+            return;
+          }
+          attempts.set(id, { revoked: false, sessionId: body.session_id });
+          preReserveEmails.push(`/t/${id}`);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              sent: true,
+              deduped: false,
+              attempt_id: id,
+              relay_url: `https://trustysquire.ai/t/${id}`,
+              expires_at: new Date(Date.now() + 600_000).toISOString(),
+              delivery: { channel: "email", status: "sent" },
+            }),
+          );
+          return;
+        }
+        if (notifyMode === "broker_id") {
+          const id = body.attempt_id ?? "server_fallback_id_1234";
+          attempts.set(id, { revoked: false, sessionId: body.session_id });
+          deliveryPaused = true;
+          await new Promise<void>((resolve) => {
+            releaseDelivery = resolve;
+          });
+          emailedLinks.push(`/t/${id}`);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              sent: true,
+              deduped: false,
+              attempt_id: id,
+              relay_url: `https://trustysquire.ai/t/${id}`,
+              expires_at: new Date(Date.now() + 600_000).toISOString(),
+              delivery: { channel: "email", status: "sent" },
+            }),
+          );
+          return;
+        }
+        // Simulate server coalescing onto a different existing attempt_id that arrives after handback.
+        const serverId = "server_coalesced_id_987654";
+        attempts.set(serverId, { revoked: false, sessionId: body.session_id });
+        coalescedPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseCoalesced = resolve;
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            sent: false,
+            deduped: true,
+            attempt_id: serverId,
+            relay_url: `https://trustysquire.ai/t/${serverId}`,
+            expires_at: new Date(Date.now() + 600_000).toISOString(),
+            delivery: { channel: null, status: "sent" },
+          }),
+        );
+        return;
+      }
+
+      const revokeMatch = /^\/v1\/takeovers\/([^/]+)\/revoke$/.exec(url);
+      if (req.method === "POST" && revokeMatch !== null) {
+        const id = decodeURIComponent(revokeMatch[1]!);
+        const body = rawBody.length > 0 ? (JSON.parse(rawBody) as { session_id?: string }) : {};
+        const rec = attempts.get(id);
+        if (rec !== undefined) {
+          rec.revoked = true;
+        } else {
+          // Persist pre-revocation tombstone matching the API store contract.
+          attempts.set(id, { revoked: true, sessionId: body.session_id ?? "" });
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, revoked: true, attempt_id: id }));
+        return;
+      }
+
+      const openMatch = /^\/t\/([^/]+)\/open$/.exec(url);
+      if (req.method === "POST" && openMatch !== null) {
+        const id = decodeURIComponent(openMatch[1]!);
+        const rec = attempts.get(id);
+        if (rec === undefined || rec.revoked) {
+          res.writeHead(410, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "revoked" }));
+          return;
+        }
+        res.writeHead(303, { location: "https://viewer.example/s/live/" });
+        res.end();
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolveListen) => mockApiServer.listen(0, "127.0.0.1", resolveListen));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          mockApiServer.closeAllConnections?.();
+          mockApiServer.close(() => resolveClose());
+        }),
+    );
+    const mockApiBase = `http://127.0.0.1:${(mockApiServer.address() as AddressInfo).port}`;
+    const realHttpApi = new ApiClient({
+      apiBaseUrl: mockApiBase,
+      registryBaseUrl: mockApiBase,
+      agentSessionToken: "sess-tok",
+      machineToken: "mach-tok",
+    });
+
+    const httpCoord = new BrokerTakeoverCoordinator();
+    await httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http",
+      sessionId: "sess-http-owner",
+      realOrigin: "https://accounts.google.com",
+      service: "Google",
+      notifyChannel: "none",
+      api: realHttpApi,
+      startShare: async () => ({
+        url: "https://t-http.trycloudflare.com/s/11111111111111111111/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+
+    const httpWaiter = httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http",
+      sessionId: "sess-http-waiter",
+      realOrigin: "https://mail.google.com",
+      service: "Google",
+      notifyChannel: "email",
+      api: realHttpApi,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+    await vi.waitFor(() => expect(deliveryPaused).toBe(true), { timeout: 2_000 });
+
+    // Handback while email delivery is still paused on the API!
+    await httpCoord.completeForSession("sess-http-owner", { revoke: true });
+
+    // Waiting caller immediately gets ended-share result WITHOUT waiting for paused SMTP!
+    const httpWaiterRes = await httpWaiter;
+    expect(httpWaiterRes.ended).toBe(true);
+    expect(httpWaiterRes.sent).toBe(false);
+    expect(httpWaiterRes.attemptId).toBeUndefined();
+    expect(httpWaiterRes.relayUrl).toBeUndefined();
+
+    // Unpause email delivery -> API finishes emailing the relay link.
+    releaseDelivery();
+    await vi.waitFor(() => expect(emailedLinks).toHaveLength(1), { timeout: 2_000 });
+
+    // Attempting to redeem the emailed link MUST fail with 410 Gone!
+    const redeemRes = await fetch(`${mockApiBase}${emailedLinks[0]}/open`, { method: "POST" });
+    expect(redeemRes.status).toBe(410);
+
+    // Fallback check: even when the API returns a different coalesced attempt_id AFTER handback,
+    // the un-aborted background registration response still revokes that server-returned ID!
+    notifyMode = "server_coalesced_id";
+    await httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http-2",
+      sessionId: "sess-http-owner-2",
+      realOrigin: "https://github.com",
+      service: "GitHub",
+      notifyChannel: "none",
+      api: realHttpApi,
+      startShare: async () => ({
+        url: "https://t-http2.trycloudflare.com/s/22222222222222222222/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+    const waiter2 = httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http-2",
+      sessionId: "sess-http-waiter-2",
+      realOrigin: "https://gist.github.com",
+      service: "GitHub",
+      notifyChannel: "email",
+      api: realHttpApi,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+    await vi.waitFor(() => expect(coalescedPaused).toBe(true), { timeout: 2_000 });
+    await httpCoord.completeForSession("sess-http-owner-2", { revoke: true });
+    expect((await waiter2).ended).toBe(true);
+    releaseCoalesced();
+    await vi.waitFor(
+      async () => {
+        const res = await fetch(`${mockApiBase}/t/server_coalesced_id_987654/open`, {
+          method: "POST",
+        });
+        expect(res.status).toBe(410);
+      },
+      { timeout: 2_000 },
+    );
+
+    // 5. Handback BEFORE reservation arrives: registration pauses before reserving, owner hands back
+    //    (persisting tombstone), registration resumes -> rejected 410 with zero email and unredeemable link!
+    notifyMode = "pause_before_reserve";
+    await httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http-3",
+      sessionId: "sess-http-owner-3",
+      realOrigin: "https://linear.app",
+      service: "Linear",
+      notifyChannel: "none",
+      api: realHttpApi,
+      startShare: async () => ({
+        url: "https://t-http3.trycloudflare.com/s/33333333333333333333/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+    const waiter3 = httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http-3",
+      sessionId: "sess-http-waiter-3",
+      realOrigin: "https://linear.app",
+      service: "Linear",
+      notifyChannel: "email",
+      api: realHttpApi,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+    await vi.waitFor(() => expect(preReservePaused).toBe(true), { timeout: 2_000 });
+    await httpCoord.completeForSession("sess-http-owner-3", { revoke: true });
+    expect((await waiter3).ended).toBe(true);
+    releasePreReserve();
+    await vi.waitFor(() => expect(preReserveRejected410).toBe(true), { timeout: 2_000 });
+    expect(preReserveEmails).toHaveLength(0);
+    const preReserveRedeem = await fetch(`${mockApiBase}/t/${preReserveAttemptId}/open`, {
+      method: "POST",
+    });
+    expect(preReserveRedeem.status).toBe(410);
+  });
+});

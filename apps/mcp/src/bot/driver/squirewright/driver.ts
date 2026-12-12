@@ -276,6 +276,47 @@ function assertSameOriginEvaluate(topOrigin: string, frameOrigin: string): void 
  * Raw-CDP browser driver implementing `ReplDriverBackend` with zero
  * Patchright/Playwright dependencies.
  */
+export type SquirewrightPageLifecycleEvent =
+  | {
+      readonly kind: "created";
+      readonly pageId: OpaquePageId;
+      readonly openerPageId: OpaquePageId | null;
+      readonly cdpSessionId: string;
+      readonly url: string;
+      readonly origin: string;
+    }
+  | {
+      readonly kind: "navigated";
+      readonly pageId: OpaquePageId;
+      readonly cdpSessionId: string;
+      readonly url: string;
+      readonly origin: string;
+    }
+  | {
+      readonly kind: "closed";
+      readonly pageId: OpaquePageId;
+      readonly openerPageId: OpaquePageId | null;
+      readonly cdpSessionId: string;
+    };
+
+export interface CdpCookie {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  expires?: number;
+  size?: number;
+  httpOnly?: boolean;
+  secure?: boolean;
+  session?: boolean;
+  sameSite?: "Strict" | "Lax" | "None";
+  priority?: "Low" | "Medium" | "High";
+  sameParty?: boolean;
+  sourceScheme?: "Unset" | "NonSecure" | "Secure";
+  sourcePort?: number;
+  partitionKey?: unknown;
+}
+
 export class SquirewrightDriver implements ReplDriverBackend {
   readonly client: RawCdpClient;
   private readonly launcher: LaunchedSquirewrightChrome;
@@ -354,6 +395,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     { record: SquirewrightDialogRecord; page: InternalPageState; answering?: boolean }
   >();
   private readonly dialogChangeListeners = new Set<(pageId: OpaquePageId) => void>();
+  private readonly pageLifecycleListeners = new Set<(event: SquirewrightPageLifecycleEvent) => void>();
   private readonly ceremonyGateTokens = new Set<symbol>();
   private readonly fileChooserHistory: SquirewrightFileChooserRecord[] = [];
   private nextFileChooserFiles: string[] | null = null;
@@ -480,6 +522,93 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return () => {
       this.dialogChangeListeners.delete(listener);
     };
+  }
+
+  /** Subscribe to page creation, main-frame navigation, and close events (used by live share). */
+  onPageLifecycle(listener: (event: SquirewrightPageLifecycleEvent) => void): () => void {
+    this.pageLifecycleListeners.add(listener);
+    return () => {
+      this.pageLifecycleListeners.delete(listener);
+    };
+  }
+
+  private notifyPageLifecycle(event: SquirewrightPageLifecycleEvent): void {
+    for (const listener of [...this.pageLifecycleListeners]) {
+      try {
+        listener(event);
+      } catch {
+        // Never allow listener errors to disrupt driver event flow.
+      }
+    }
+  }
+
+  /** True whenever released payment card values are active in the output mask. */
+  isCardMaskActive(): boolean {
+    return this.cardMask.active;
+  }
+
+  /** True whenever a broker ceremony (vault fill / payment) is actively silenced. */
+  isCeremonySilenced(): boolean {
+    return this.ceremonyGate?.isCeremonyActive() === true;
+  }
+
+  /** Return broker-authoritative main-frame URL and origin from CDP state. */
+  getPageUrlAndOrigin(pageId: OpaquePageId): { url: string; origin: string } | null {
+    const page = this.pages.get(pageId);
+    if (page === undefined || page.closed) return null;
+    return { url: page.url, origin: page.origin };
+  }
+
+  /** Return the CDP targetId for a live page (used for window/visibility checks). */
+  getPageTargetId(pageId: OpaquePageId): string | null {
+    const page = this.pages.get(pageId);
+    if (page === undefined || page.closed) return null;
+    return page.targetId;
+  }
+
+  /** Export all cookies from the browser profile via raw CDP (`Storage.getCookies`). */
+  async exportCookies(timeoutMs = 5_000): Promise<CdpCookie[]> {
+    const res = await this.client.send<{ cookies?: CdpCookie[] }>(
+      "Storage.getCookies",
+      {},
+      { timeoutMs },
+    );
+    return Array.isArray(res.cookies) ? res.cookies : [];
+  }
+
+  /** Restore cookies into the browser profile via raw CDP (`Storage.setCookies`). */
+  async restoreCookies(cookies: readonly CdpCookie[], timeoutMs = 5_000): Promise<void> {
+    if (cookies.length === 0) return;
+    const sanitized = cookies.map((c) => {
+      const entry: Record<string, unknown> = {
+        name: c.name,
+        value: c.value,
+        domain: c.domain,
+        path: c.path || "/",
+        httpOnly: c.httpOnly === true,
+        secure: c.secure === true,
+      };
+      if (typeof c.expires === "number" && Number.isFinite(c.expires) && c.expires > 0 && c.session !== true) {
+        entry.expires = c.expires;
+      }
+      if (c.sameSite === "Strict" || c.sameSite === "Lax" || c.sameSite === "None") {
+        entry.sameSite = c.sameSite;
+      }
+      if (c.priority === "Low" || c.priority === "Medium" || c.priority === "High") {
+        entry.priority = c.priority;
+      }
+      if (c.sourceScheme === "Unset" || c.sourceScheme === "NonSecure" || c.sourceScheme === "Secure") {
+        entry.sourceScheme = c.sourceScheme;
+      }
+      if (typeof c.sourcePort === "number" && Number.isInteger(c.sourcePort) && c.sourcePort > 0) {
+        entry.sourcePort = c.sourcePort;
+      }
+      if (c.partitionKey !== undefined) {
+        entry.partitionKey = c.partitionKey;
+      }
+      return entry;
+    });
+    await this.client.send("Storage.setCookies", { cookies: sanitized }, { timeoutMs });
   }
 
   private notifyDialogsChanged(pageId: OpaquePageId): void {
@@ -1187,6 +1316,13 @@ export class SquirewrightDriver implements ReplDriverBackend {
           }
           this.bumpPageDocGen(page);
           this.recordPageNavigatedForLineage(page);
+          this.notifyPageLifecycle({
+            kind: "navigated",
+            pageId: page.pageId,
+            cdpSessionId: page.cdpSessionId,
+            url: page.url,
+            origin: page.origin,
+          });
         }
       }),
     );
@@ -1207,6 +1343,13 @@ export class SquirewrightDriver implements ReplDriverBackend {
         if (frameId === page.mainCdpFrameId) {
           page.url = url;
           page.origin = safeOriginFromUrl(url);
+          this.notifyPageLifecycle({
+            kind: "navigated",
+            pageId: page.pageId,
+            cdpSessionId: page.cdpSessionId,
+            url: page.url,
+            origin: page.origin,
+          });
         }
       }),
     );
@@ -1523,6 +1666,12 @@ export class SquirewrightDriver implements ReplDriverBackend {
       const next = [...this.pages.values()].find((p) => !p.closed);
       this.activePageId = next?.pageId ?? null;
     }
+    this.notifyPageLifecycle({
+      kind: "closed",
+      pageId: page.pageId,
+      openerPageId: page.openerPageId,
+      cdpSessionId: page.cdpSessionId,
+    });
   }
 
   private upsertFrame(
@@ -1702,6 +1851,14 @@ export class SquirewrightDriver implements ReplDriverBackend {
     if (this.activePageId === null) {
       this.activePageId = pageId;
     }
+    this.notifyPageLifecycle({
+      kind: "created",
+      pageId,
+      openerPageId,
+      cdpSessionId: sessionId,
+      url: page.url,
+      origin: page.origin,
+    });
 
     const ready = (async (): Promise<void> => {
       // Enable safe domains ONLY (NEVER Runtime.enable / Console.enable).
@@ -2553,11 +2710,31 @@ export class SquirewrightDriver implements ReplDriverBackend {
     await destroyed;
   }
 
-  async newPage(opts?: { url?: string; background?: boolean }): Promise<OpaquePageInfo> {
-    const created = await this.client.send<{ targetId: string }>("Target.createTarget", {
-      url: "about:blank",
-      ...(opts?.background === true ? { background: true } : {}),
-    });
+  async newPage(opts?: {
+    url?: string;
+    background?: boolean;
+    newWindow?: boolean;
+  }): Promise<OpaquePageInfo> {
+    let created: { targetId: string };
+    if (opts?.newWindow === true) {
+      try {
+        created = await this.client.send<{ targetId: string }>("Target.createTarget", {
+          url: "about:blank",
+          newWindow: true,
+          ...(opts?.background === true ? { background: true } : {}),
+        });
+      } catch {
+        created = await this.client.send<{ targetId: string }>("Target.createTarget", {
+          url: "about:blank",
+          ...(opts?.background === true ? { background: true } : {}),
+        });
+      }
+    } else {
+      created = await this.client.send<{ targetId: string }>("Target.createTarget", {
+        url: "about:blank",
+        ...(opts?.background === true ? { background: true } : {}),
+      });
+    }
     // Record ownership IMMEDIATELY before attachment or navigation so any
     // startup failure closes the tab cleanly without leaking an orphan tab.
     this.ownedTargetIds.add(created.targetId);

@@ -2,6 +2,7 @@ import { createHash, randomUUID } from "node:crypto";
 import { execFile, spawnSync } from "node:child_process";
 import { promisify } from "node:util";
 import { profilePathIdentity } from "./profile.js";
+import { readCookieFlushHoldRemainingMs } from "./cookie-journal.js";
 
 const run = promisify(execFile);
 type LinuxContainment = { scope: boolean; setpriv: boolean };
@@ -86,8 +87,9 @@ export async function stopBrowserScope(profileDir: string, graceMs = 10_000): Pr
   if (!linuxBrowserUsesScope()) return;
   const unit = browserScopeUnit(profileDir);
   if (!(await scopePopulated(unit))) return;
+  const effectiveGraceMs = Math.max(graceMs, readCookieFlushHoldRemainingMs(profileDir));
   await signal(unit, "SIGINT");
-  const deadline = Date.now() + graceMs;
+  const deadline = Date.now() + effectiveGraceMs;
   while (Date.now() < deadline) {
     if (!(await scopePopulated(unit))) return;
     await new Promise((resolve) => setTimeout(resolve, 50));

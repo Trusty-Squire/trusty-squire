@@ -60,6 +60,23 @@ interface TelegramLinkTokenRow {
   expires_at: Date;
 }
 
+interface HumanTakeoverAttemptRow {
+  id: string;
+  account_id: string;
+  broker_token_hash: string;
+  profile_id: string;
+  session_id: string;
+  registrable_origin: string;
+  real_origin: string;
+  service: string;
+  quoted_reason: string | null;
+  upstream_ticket_url: string;
+  expires_at: Date;
+  redeemed_at: Date | null;
+  revoked_at: Date | null;
+  created_at: Date;
+}
+
 interface OAuthIdentityRow {
   id: string;
   account_id: string;
@@ -669,6 +686,21 @@ export interface ApiPrismaClient {
       orderBy?: Record<string, unknown>;
     }): Promise<EgressGrantRow[]>;
     update(args: { where: { id: string }; data: Record<string, unknown> }): Promise<EgressGrantRow>;
+    updateMany(args: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }): Promise<{ count: number }>;
+    deleteMany(args: { where: Record<string, unknown> }): Promise<{ count: number }>;
+  };
+  humanTakeoverAttempt: {
+    create(args: { data: Record<string, unknown> }): Promise<HumanTakeoverAttemptRow>;
+    findUnique(args: { where: { id: string } }): Promise<HumanTakeoverAttemptRow | null>;
+    findMany(args: {
+      where: Record<string, unknown>;
+      orderBy?: Record<string, unknown> | Array<Record<string, unknown>>;
+      take?: number;
+    }): Promise<HumanTakeoverAttemptRow[]>;
+    count(args?: { where?: Record<string, unknown> }): Promise<number>;
     updateMany(args: {
       where: Record<string, unknown>;
       data: Record<string, unknown>;

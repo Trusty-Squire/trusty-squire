@@ -63,13 +63,24 @@ export {
   type SquirewrightDialogRecord,
   type SquirewrightFileChooserRecord,
   type SquirewrightDownloadRecord,
+  type SquirewrightPageLifecycleEvent,
+  type CdpCookie,
 } from "./squirewright/driver.js";
 export { SquirewrightSessionView } from "./squirewright/session-view.js";
 export {
   createSquirewrightLiveShareProvider,
+  type SquirewrightLiveShareOptions,
+  type ExtendedReplLiveShareProvider,
   type SquirewrightShareTunnel,
   type SquirewrightShareTunnelFactory,
 } from "./squirewright/live-share.js";
+export {
+  ShareGateway,
+  SHARE_SESSION_COOKIE_NAME,
+  type ShareGatewayOptions,
+  type ShareGatewayRoute,
+  type RegisteredShareHandle,
+} from "./squirewright/share-gateway.js";
 export {
   detectTier1CaptchaWidgets,
   attemptTier1LocalCaptcha,

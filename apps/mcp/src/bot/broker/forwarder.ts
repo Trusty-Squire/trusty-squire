@@ -448,7 +448,14 @@ export class OperatorForwarder implements OperatorRpcTransport {
       apiBaseUrl.length === 0
     )
       return undefined;
-    return { accountId, agentSessionToken, apiBaseUrl };
+    return {
+      accountId,
+      agentSessionToken,
+      apiBaseUrl,
+      ...(session?.machine_token !== undefined && session.machine_token.length > 0
+        ? { machineToken: session.machine_token }
+        : {}),
+    };
   }
 
   sessionCount(): number {

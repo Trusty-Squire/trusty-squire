@@ -214,6 +214,7 @@ export interface ReplLiveShareProvider {
     handle: PageHandle & { readonly docGen: DocumentGeneration };
     reason?: string;
     foreground?: boolean;
+    mode?: "watch" | "takeover";
     signal?: AbortSignal;
     onEnded?: () => void;
   }): Promise<{
@@ -231,6 +232,50 @@ export interface ReplLiveShareProvider {
   }): Promise<{ stopped: boolean }>;
   /** Synchronously report whether the underlying live share & tunnel are still active. */
   isShareLive?: () => boolean;
+  /** Synchronously report current share control owner (`"agent"`, `"human"`, or `null` when inactive). */
+  getControlState?: () => "agent" | "human" | null;
+}
+
+export interface ReplHumanTakeoverNotifyParams {
+  readonly sessionId: string;
+  readonly realOrigin: string;
+  readonly service: string;
+  readonly upstreamTicketUrl: string;
+  readonly expiresAt: string;
+  readonly quotedReason?: string;
+  readonly notifyChannel: "none" | "auto" | "telegram" | "email";
+}
+
+export interface ReplHumanTakeoverNotifyResult {
+  readonly attemptId: string;
+  readonly relayUrl: string;
+  readonly coalesced: boolean;
+  readonly sent: boolean;
+  readonly expiresAt: string;
+  readonly waitForCompletion?: (signal?: AbortSignal) => Promise<void>;
+}
+
+export interface ReplCoordinatedTakeoverParams {
+  readonly sessionId: string;
+  readonly realOrigin: string;
+  readonly service: string;
+  readonly quotedReason?: string;
+  readonly notifyChannel: "none" | "auto" | "telegram" | "email";
+  /** Present when the target page belongs to an isolated non-default browser context (`browser.newContext`). */
+  readonly isolatedContextId?: string;
+  readonly startShare: () => Promise<LiveShareStarted>;
+}
+
+export interface ReplCoordinatedTakeoverResult {
+  readonly ownerSessionId: string;
+  readonly share: LiveShareStarted;
+  readonly attemptId?: string;
+  readonly relayUrl?: string;
+  readonly coalesced: boolean;
+  readonly sent: boolean;
+  readonly ended?: boolean;
+  readonly expiresAt: string;
+  readonly waitForCompletion: (signal?: AbortSignal) => Promise<void>;
 }
 
 export interface ReplBrokerBridgeOptions {
@@ -252,6 +297,21 @@ export interface ReplBrokerBridgeOptions {
     input: HeightenedAuthNotificationInput,
     signal?: AbortSignal,
   ) => Promise<unknown>;
+  /** Optional broker-authoritative human takeover relay notifier + coalescer. */
+  notifyHumanTakeover?: (
+    input: ReplHumanTakeoverNotifyParams,
+    signal?: AbortSignal,
+  ) => Promise<ReplHumanTakeoverNotifyResult | undefined>;
+  /**
+   * Pre-share broker takeover coordinator hook: reserves `(account, profile, registrableOrigin)`
+   * BEFORE starting a live share so concurrent callers coalesce without opening a duplicate share.
+   */
+  acquireCoordinatedTakeover?: (
+    input: ReplCoordinatedTakeoverParams,
+    signal?: AbortSignal,
+  ) => Promise<ReplCoordinatedTakeoverResult>;
+  /** Optional hook to revoke/complete a coordinated takeover when share stops. */
+  onShareStopped?: () => Promise<void> | void;
   onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
   onTouchSession?: () => void;
   defaultEphemeralIdleTtlMs?: number;
@@ -395,6 +455,9 @@ const pageShareSchema = z
     ...pageScopedBase,
     reason: z.string().optional(),
     foreground: z.boolean().optional(),
+    mode: z.enum(["watch", "takeover"]).optional(),
+    notify: z.enum(["none", "auto", "telegram", "email"]).optional(),
+    waitForHandback: z.boolean().optional(),
   })
   .strict();
 
@@ -1335,6 +1398,17 @@ export class ReplBrokerBridge {
     input: HeightenedAuthNotificationInput,
     signal?: AbortSignal,
   ) => Promise<unknown>;
+  private readonly notifyHumanTakeover?: (
+    input: ReplHumanTakeoverNotifyParams,
+    signal?: AbortSignal,
+  ) => Promise<ReplHumanTakeoverNotifyResult | undefined>;
+  private readonly acquireCoordinatedTakeover?: (
+    input: ReplCoordinatedTakeoverParams,
+    signal?: AbortSignal,
+  ) => Promise<ReplCoordinatedTakeoverResult>;
+  private readonly onShareStopped?: () => Promise<void> | void;
+  private humanControlEpoch = 0;
+  private atomicVaultOps = new Set<Promise<unknown>>();
   private readonly notifiedGoogleChallenges = new Set<string>();
   /** Per page document: the share links (or "" for a linkless alert) already sent. */
   private readonly notifiedCaptchaOwnerActions = new Map<string, Set<string>>();
@@ -1422,6 +1496,7 @@ export class ReplBrokerBridge {
       readonly pinId: string;
       readonly reason?: string;
       readonly foreground?: boolean;
+      readonly mode?: "watch" | "takeover";
       readonly epochBefore: number;
       readonly signal: AbortSignal;
     },
@@ -1446,6 +1521,7 @@ export class ReplBrokerBridge {
       rolledBack = true;
       this.releaseSharePin(sharePinId);
       await liveShare.stopShare({ handle }).catch(() => undefined);
+      await Promise.resolve(this.onShareStopped?.()).catch(() => undefined);
     };
 
     try {
@@ -1453,10 +1529,12 @@ export class ReplBrokerBridge {
         handle,
         ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
         ...(opts.foreground === true ? { foreground: true } : {}),
+        ...(opts.mode !== undefined ? { mode: opts.mode } : {}),
         signal,
         onEnded: () => {
           endedExternally = true;
           this.releaseSharePin(sharePinId);
+          void Promise.resolve(this.onShareStopped?.()).catch(() => undefined);
         },
       });
       const shared = await new Promise<LiveShareStarted>((resolveShare, rejectShare) => {
@@ -1548,13 +1626,81 @@ export class ReplBrokerBridge {
     handle: PageHandle & { readonly docGen: DocumentGeneration },
     captcha: { readonly kind: string; readonly reason: string; readonly pageUrl: string },
     signal: AbortSignal,
-  ): Promise<{ shareUrl?: string; expiresAt?: string }> {
+  ): Promise<{ shareUrl?: string; expiresAt?: string; relayUrl?: string; attemptId?: string }> {
     let shared: LiveShareStarted | undefined;
-    if (
+    let relayUrl: string | undefined;
+    let attemptId: string | undefined;
+    const canShare =
       this.liveShare !== undefined &&
       !this.restrictedFenceActive &&
-      !this.authority.ceremonyGate.isCeremonyActive()
-    ) {
+      !this.authority.ceremonyGate.isCeremonyActive();
+
+    if (canShare && this.acquireCoordinatedTakeover !== undefined) {
+      let realOrigin = "";
+      try {
+        realOrigin = new URL(captcha.pageUrl).origin;
+      } catch {
+        realOrigin = "";
+      }
+      if (realOrigin.length > 0) {
+        const service = captchaServiceName(captcha.pageUrl);
+        const isolatedContextId =
+          this.ephemeralContextReaper.has(handle.contextId) ||
+          this.isolatedContextIds.has(handle.contextId)
+            ? handle.contextId
+            : undefined;
+        const coordinated = await this.acquireCoordinatedTakeover(
+          {
+            sessionId: this.sessionId,
+            realOrigin,
+            service,
+            quotedReason: `Human check (captcha) required on ${service}`,
+            notifyChannel: "auto",
+            ...(isolatedContextId !== undefined ? { isolatedContextId } : {}),
+            startShare: () =>
+              this.startLiveShareForPage(handle, {
+                pinId: `share:${handle.pageId}:captcha:${String(++this.captchaSharePinSeq)}`,
+                reason: "captcha_needs_human",
+                epochBefore: this.authority.ceremonyGate.ceremonyEpoch,
+                signal,
+              }),
+          },
+          signal,
+        ).catch((error: unknown) => {
+          if (signal.aborted || this.closed) throw error;
+          return undefined;
+        });
+        if (coordinated !== undefined) {
+          if (coordinated.ended === true) {
+            // Owner's coordinated takeover ended/handed back while this call
+            // was pending; never publish or reuse a dead share link.
+            return {};
+          }
+          shared = coordinated.share;
+          relayUrl = coordinated.relayUrl;
+          attemptId = coordinated.attemptId;
+          if (
+            relayUrl !== undefined &&
+            this.currentShare !== undefined &&
+            this.currentShare.url === shared.url
+          ) {
+            this.currentShare.publicUrl = relayUrl;
+          }
+          // When coordinated relay succeeded, the owner has already been notified
+          // with ONLY the authenticated relay URL (never the raw viewer ticket).
+          if (relayUrl !== undefined) {
+            return {
+              shareUrl: relayUrl,
+              relayUrl,
+              ...(attemptId !== undefined ? { attemptId } : {}),
+              expiresAt: coordinated.expiresAt,
+            };
+          }
+        }
+      }
+    }
+
+    if (shared === undefined && canShare) {
       shared = await this.startLiveShareForPage(handle, {
         pinId: `share:${handle.pageId}:captcha:${String(++this.captchaSharePinSeq)}`,
         reason: "captcha_needs_human",
@@ -1804,9 +1950,10 @@ export class ReplBrokerBridge {
   private readonly disconnectedApprovals = new Set<string>();
   private readonly recordedApprovalIds = new Set<string>();
   private readonly ephemeralContextReaper = new EphemeralIdleReaper();
+  private readonly isolatedContextIds = new Set<OpaqueContextId>();
   private readonly activeSharePins = new Map<string, () => void>();
   /** The pin and link of the live share currently held; one pin per share. */
-  private currentShare: { pinId: string; url: string } | undefined;
+  private currentShare: { pinId: string; url: string; publicUrl?: string } | undefined;
   private captchaSharePinSeq = 0;
   private readonly pendingApprovalPins = new Map<
     string,
@@ -1831,6 +1978,15 @@ export class ReplBrokerBridge {
     if (options.withAgentAction !== undefined) this.withAgentAction = options.withAgentAction;
     if (options.notifyHeightenedAuth !== undefined) {
       this.notifyHeightenedAuth = options.notifyHeightenedAuth;
+    }
+    if (options.notifyHumanTakeover !== undefined) {
+      this.notifyHumanTakeover = options.notifyHumanTakeover;
+    }
+    if (options.acquireCoordinatedTakeover !== undefined) {
+      this.acquireCoordinatedTakeover = options.acquireCoordinatedTakeover;
+    }
+    if (options.onShareStopped !== undefined) {
+      this.onShareStopped = options.onShareStopped;
     }
     if (options.onPinSession !== undefined) this.onPinSession = options.onPinSession;
     if (options.onTouchSession !== undefined) this.onTouchSession = options.onTouchSession;
@@ -1926,7 +2082,72 @@ export class ReplBrokerBridge {
     }
   }
 
+  /** Record a live-share control transition so in-flight observe/screenshot calls fence cleanly. */
+  noteHumanControlChanged(state: "agent" | "human"): void {
+    if (state === "human") {
+      this.humanControlEpoch += 1;
+    }
+  }
+
+  private isHumanControlActive(): boolean {
+    if (!this.shareActive) return false;
+    return this.liveShare?.getControlState?.() === "human";
+  }
+
+  private assertAgentCanMutate(method: string): void {
+    if (this.isHumanControlActive()) {
+      throw new BrokerRefusal(
+        "human_control_active",
+        `${method} refused while a human controls the browser; wait for handback before running mutating actions`,
+      );
+    }
+  }
+
+  private isManagedLiveShareActive(): boolean {
+    if (!this.shareActive) return false;
+    return this.liveShare?.getControlState !== undefined && this.liveShare.isShareLive?.() === true;
+  }
+
+  /** Await any in-flight atomic vault fill before transferring control to a human viewer. */
+  async waitForAtomicVaultOperation(): Promise<void> {
+    while (this.atomicVaultOps.size > 0) {
+      await Promise.allSettled([...this.atomicVaultOps]);
+    }
+  }
+
+  private trackAtomicVaultOperation<T>(work: () => Promise<T>): Promise<T> {
+    const p = work();
+    this.atomicVaultOps.add(p);
+    void p.finally(() => {
+      this.atomicVaultOps.delete(p);
+    });
+    return p;
+  }
+
+  private assertVaultFillAllowedDuringShare(method: string): void {
+    if (this.isHumanControlActive()) {
+      throw new BrokerRefusal(
+        "human_control_active",
+        `${method} refused while a human controls the live browser; wait for handback`,
+      );
+    }
+    if (this.isManagedLiveShareActive()) {
+      throw new BrokerRefusal(
+        "share_active_refused",
+        `${method} refused while a live browser share is active; stop the share first`,
+      );
+    }
+  }
+
   private runAgentBrowserAction<T>(action: () => Promise<T>, signal?: AbortSignal): Promise<T> {
+    if (this.isHumanControlActive()) {
+      return Promise.reject(
+        new BrokerRefusal(
+          "human_control_active",
+          "A human currently controls the browser; wait for handback before running mutating actions",
+        ),
+      );
+    }
     return this.withAgentAction !== undefined ? this.withAgentAction(action, signal) : action();
   }
 
@@ -2349,6 +2570,25 @@ export class ReplBrokerBridge {
     rawParams: Record<string, unknown>,
     requestSignal?: AbortSignal,
   ): Promise<RpcDispatchResult> {
+    if (
+      method === "vault.login" ||
+      method === "vault.otp" ||
+      method === "vault.pay" ||
+      method === "vault.captureFromPage"
+    ) {
+      return await this.trackAtomicVaultOperation(() =>
+        this.dispatchInner(callId, method, rawParams, requestSignal),
+      );
+    }
+    return await this.dispatchInner(callId, method, rawParams, requestSignal);
+  }
+
+  private async dispatchInner(
+    callId: string,
+    method: BrokerRpcMethod,
+    rawParams: Record<string, unknown>,
+    requestSignal?: AbortSignal,
+  ): Promise<RpcDispatchResult> {
     const startedAt = Date.now();
     const composedSignal = composeOperatorSignals([
       this.bridgeAbort.signal,
@@ -2472,6 +2712,34 @@ export class ReplBrokerBridge {
         this.onTouchSession?.();
       }
 
+      // Pre-queue human-control guard: fail fast BEFORE entering any serialized
+      // queue so mutating RPCs never sit queued behind slow work while a human
+      // holds control (rechecked again at dispatch).
+      if (
+        method === "vault.login" ||
+        method === "vault.otp" ||
+        method === "vault.pay" ||
+        method === "vault.verifyEmail"
+      ) {
+        this.assertVaultFillAllowedDuringShare(method);
+      } else if (
+        method === "browser.newPage" ||
+        method === "browser.closePage" ||
+        method === "browser.newContext" ||
+        method === "page.navigate" ||
+        method === "page.click" ||
+        method === "page.type" ||
+        method === "page.select" ||
+        method === "page.press" ||
+        method === "page.scroll" ||
+        method === "page.evaluate" ||
+        method === "page.frame.evaluate" ||
+        method === "page.answerDialog" ||
+        method === "vault.captureFromPage"
+      ) {
+        this.assertAgentCanMutate(method);
+      }
+
       let result: unknown;
 
       switch (method) {
@@ -2546,6 +2814,7 @@ export class ReplBrokerBridge {
             this.sessionId,
             async (signal) => {
               this.assertNotFenced(signal);
+              this.assertAgentCanMutate("browser.newPage");
               const created = await this.driver.newPage(
                 parsed.url !== undefined ? { url: parsed.url } : undefined,
               );
@@ -2619,6 +2888,7 @@ export class ReplBrokerBridge {
             this.sessionId,
             async (signal) => {
               this.assertNotFenced(signal);
+              this.assertAgentCanMutate("browser.newContext");
               const created = await this.driver.newContext!({
                 ephemeral,
                 ...(parsed.url !== undefined ? { url: parsed.url } : {}),
@@ -2633,6 +2903,7 @@ export class ReplBrokerBridge {
               receiptContextId = created.handle.contextId;
               receiptPageId = created.handle.pageId;
               receiptDocGen = created.handle.docGen;
+              this.isolatedContextIds.add(created.handle.contextId);
               if (ephemeral) {
                 const idleTtlMs = parsed.idleTtlMs ?? this.defaultEphemeralIdleTtlMs;
                 this.ephemeralContextReaper.register(created.handle.contextId, {
@@ -3218,6 +3489,10 @@ export class ReplBrokerBridge {
 
         case "page.screenshot": {
           const parsed = screenshotSchema.parse(rawParams);
+          if (this.isHumanControlActive()) {
+            result = { status: "human_control" as const, control: "human" as const };
+            break;
+          }
           if (parsed.restricted === true || this.restrictedFenceActive) {
             throw new BrokerRefusal(
               "restricted_mode_active",
@@ -3229,7 +3504,11 @@ export class ReplBrokerBridge {
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
+              const humanEpochBefore = this.humanControlEpoch;
               this.assertNotFenced(signal);
+              if (this.isHumanControlActive()) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               if (this.restrictedFenceActive) {
                 throw new BrokerRefusal(
                   "restricted_mode_active",
@@ -3238,11 +3517,17 @@ export class ReplBrokerBridge {
               }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
+              if (this.isHumanControlActive() || this.humanControlEpoch !== humanEpochBefore) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
               const image = await this.driver.screenshot(handle);
               this.assertNotFenced(signal);
+              if (this.isHumanControlActive() || this.humanControlEpoch !== humanEpochBefore) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               if (this.restrictedFenceActive) {
                 throw new BrokerRefusal(
                   "restricted_mode_active",
@@ -3252,6 +3537,9 @@ export class ReplBrokerBridge {
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
+              if (this.isHumanControlActive() || this.humanControlEpoch !== humanEpochBefore) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               return { image: this.authority.ceremonyGate.scrubValue(image) };
             },
             { serialize: false, signal: callSignal },
@@ -3261,6 +3549,10 @@ export class ReplBrokerBridge {
 
         case "page.observe": {
           const parsed = observeSchema.parse(rawParams);
+          if (this.isHumanControlActive()) {
+            result = { status: "human_control" as const, control: "human" as const };
+            break;
+          }
           const willArmFence =
             parsed.preRevealFence !== undefined && parsed.preRevealFence !== false;
           const isRestricted = parsed.restricted === true || willArmFence || this.restrictedFenceActive;
@@ -3276,9 +3568,16 @@ export class ReplBrokerBridge {
             this.sessionId,
             async (signal) => {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
+              const humanEpochBefore = this.humanControlEpoch;
               this.assertNotFenced(signal);
+              if (this.isHumanControlActive()) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
+              if (this.isHumanControlActive() || this.humanControlEpoch !== humanEpochBefore) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               if (willArmFence && parsed.preRevealFence !== undefined && parsed.preRevealFence !== false) {
                 await this.armPreRevealFence(
                   parsed.preRevealFence,
@@ -3315,6 +3614,9 @@ export class ReplBrokerBridge {
                   }
                 }
               }
+              if (this.isHumanControlActive() || this.humanControlEpoch !== humanEpochBefore) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               const effectiveRestricted = isRestricted || this.restrictedFenceActive;
               if (effectiveRestricted && effectiveMode === "full") {
                 throw new BrokerRefusal(
@@ -3343,6 +3645,9 @@ export class ReplBrokerBridge {
                 ? await this.driver.observe(handle, observeOpts)
                 : await this.driver.observe(handle, parsed.settlePage, effectiveMode);
               this.assertNotFenced(signal);
+              if (this.isHumanControlActive() || this.humanControlEpoch !== humanEpochBefore) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               // URL and title are re-read live so callers see the current document
               // title and full URL. The refresh runs BEFORE the final delivery
               // validation: a fence armed or a navigation committed while it is
@@ -3362,6 +3667,9 @@ export class ReplBrokerBridge {
               await this.revalidateLiveDelivery(handle, pageInfo.origin, {
                 ceremonyEpochBefore: epochBefore,
               });
+              if (this.isHumanControlActive() || this.humanControlEpoch !== humanEpochBefore) {
+                return { status: "human_control" as const, control: "human" as const };
+              }
               const finalRestricted = effectiveRestricted || this.restrictedFenceActive;
               const capture = finalRestricted ? stripRestrictedCapture(rawCapture) : rawCapture;
               if (capture.truncated === true) {
@@ -3529,20 +3837,134 @@ export class ReplBrokerBridge {
               const epochBefore = this.authority.ceremonyGate.ceremonyEpoch;
               this.authority.ceremonyGate.assertNoActiveCeremony("page.share");
               this.assertNotFenced(signal);
-              const { handle } = await this.resolveAndBindPage(parsed);
+              const { pageInfo, handle } = await this.resolveAndBindPage(parsed);
               this.assertNotFenced(signal);
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
               const trimmed = parsed.reason?.trim();
-              const shared = await this.startLiveShareForPage(handle, {
-                pinId: `share:${handle.pageId}:${callId}`,
-                ...(trimmed !== undefined && trimmed.length > 0 ? { reason: trimmed } : {}),
-                ...(parsed.foreground === true ? { foreground: true } : {}),
-                epochBefore,
-                signal,
-              });
-              return { handle, shared };
+              const realOrigin =
+                pageInfo.origin && pageInfo.origin.length > 0
+                  ? pageInfo.origin
+                  : (() => {
+                      try {
+                        return new URL(pageInfo.url).origin;
+                      } catch {
+                        return "";
+                      }
+                    })();
+              const serviceName = (() => {
+                try {
+                  return new URL(realOrigin).hostname;
+                } catch {
+                  return realOrigin;
+                }
+              })();
+              const startOwnerShare = (): Promise<LiveShareStarted> =>
+                this.startLiveShareForPage(handle, {
+                  pinId: `share:${handle.pageId}:${callId}`,
+                  ...(trimmed !== undefined && trimmed.length > 0 ? { reason: trimmed } : {}),
+                  ...(parsed.foreground === true ? { foreground: true } : {}),
+                  ...(parsed.mode !== undefined ? { mode: parsed.mode } : {}),
+                  epochBefore,
+                  signal,
+                });
+
+              let shared: LiveShareStarted;
+              let takeoverRelay: ReplHumanTakeoverNotifyResult | undefined;
+              let waitForCompletion: ((waitSignal?: AbortSignal) => Promise<void>) | undefined;
+              let shareEnded = false;
+              let coalescedEnded = false;
+              const isolatedContextId =
+                this.ephemeralContextReaper.has(handle.contextId) ||
+                this.isolatedContextIds.has(handle.contextId)
+                  ? handle.contextId
+                  : undefined;
+              if (
+                this.acquireCoordinatedTakeover !== undefined &&
+                realOrigin.length > 0 &&
+                parsed.mode !== "watch"
+              ) {
+                const coordinated = await this.acquireCoordinatedTakeover(
+                  {
+                    sessionId: this.sessionId,
+                    realOrigin,
+                    service: serviceName,
+                    ...(trimmed !== undefined && trimmed.length > 0
+                      ? { quotedReason: trimmed }
+                      : {}),
+                    notifyChannel: parsed.notify ?? "none",
+                    ...(isolatedContextId !== undefined ? { isolatedContextId } : {}),
+                    startShare: startOwnerShare,
+                  },
+                  signal,
+                );
+                shared = coordinated.share;
+                waitForCompletion = coordinated.waitForCompletion;
+                if (coordinated.ended === true) {
+                  shareEnded = true;
+                  coalescedEnded = coordinated.coalesced;
+                } else if (
+                  coordinated.attemptId !== undefined &&
+                  coordinated.relayUrl !== undefined
+                ) {
+                  takeoverRelay = {
+                    attemptId: coordinated.attemptId,
+                    relayUrl: coordinated.relayUrl,
+                    coalesced: coordinated.coalesced,
+                    sent: coordinated.sent,
+                    expiresAt: coordinated.expiresAt,
+                    waitForCompletion: coordinated.waitForCompletion,
+                  };
+                  if (
+                    this.currentShare !== undefined &&
+                    this.currentShare.url === shared.url
+                  ) {
+                    this.currentShare.publicUrl = coordinated.relayUrl;
+                  }
+                } else if (coordinated.coalesced) {
+                  takeoverRelay = {
+                    attemptId: "",
+                    relayUrl: shared.url,
+                    coalesced: true,
+                    sent: false,
+                    expiresAt: coordinated.expiresAt,
+                    waitForCompletion: coordinated.waitForCompletion,
+                  };
+                }
+              } else {
+                shared = await startOwnerShare();
+                if (
+                  parsed.notify !== undefined &&
+                  parsed.notify !== "none" &&
+                  this.notifyHumanTakeover !== undefined &&
+                  realOrigin.length > 0
+                ) {
+                  takeoverRelay = await this.notifyHumanTakeover(
+                    {
+                      sessionId: this.sessionId,
+                      realOrigin,
+                      service: serviceName,
+                      upstreamTicketUrl: shared.url,
+                      expiresAt: shared.expiresAt,
+                      ...(trimmed !== undefined && trimmed.length > 0
+                        ? { quotedReason: trimmed }
+                        : {}),
+                      notifyChannel: parsed.notify,
+                    },
+                    signal,
+                  );
+                  waitForCompletion = takeoverRelay?.waitForCompletion;
+                  if (
+                    takeoverRelay !== undefined &&
+                    this.currentShare !== undefined &&
+                    this.currentShare.url === shared.url
+                  ) {
+                    this.currentShare.publicUrl = takeoverRelay.relayUrl;
+                  }
+                }
+              }
+              return { handle, shared, takeoverRelay, waitForCompletion, shareEnded, coalescedEnded };
             },
             { serialize: true, signal: callSignal },
           );
@@ -3551,11 +3973,43 @@ export class ReplBrokerBridge {
             trimmedReason !== undefined && trimmedReason.length > 0
               ? trimmedReason
               : "owner_action_required";
+          if (shareOut.shareEnded) {
+            const receipt = recordReceipt("ok", {
+              reason: "share_ended",
+            });
+            const payload = this.authority.ceremonyGate.scrubValue({
+              status: "share_ended" as const,
+              ended: true,
+              reason,
+              control: "agent" as const,
+              coalesced: shareOut.coalescedEnded,
+              notified: false,
+              handbackCompleted: true,
+              contextId: shareOut.handle.contextId,
+              pageId: shareOut.handle.pageId,
+              docGen: shareOut.handle.docGen,
+              receiptId: receipt.callId,
+            });
+            return { ok: true, result: payload, receipt };
+          }
+          let handbackCompleted = false;
+          if (parsed.waitForHandback === true && shareOut.waitForCompletion !== undefined) {
+            try {
+              await shareOut.waitForCompletion(callSignal);
+              handbackCompleted = true;
+            } catch (error) {
+              if (error instanceof BrokerRefusal) throw error;
+              throw new BrokerRefusal(
+                "cancelled",
+                "Waiting for takeover handback was cancelled",
+              );
+            }
+          }
           const receipt = recordReceipt("needs_owner_action", {
             code: "needs_owner_action",
             message: reason,
             reason,
-            shareUrl: shareOut.shared.url,
+            shareUrl: shareOut.takeoverRelay?.relayUrl ?? shareOut.shared.url,
           });
           const payload = this.authority.ceremonyGate.scrubValue({
             status: "needs_owner_action" as const,
@@ -3564,6 +4018,19 @@ export class ReplBrokerBridge {
             url: shareOut.shared.url,
             expiresAt: shareOut.shared.expiresAt,
             control: shareOut.shared.control,
+            ...(shareOut.takeoverRelay !== undefined
+              ? {
+                  ...(shareOut.takeoverRelay.attemptId.length > 0
+                    ? {
+                        relayUrl: shareOut.takeoverRelay.relayUrl,
+                        attemptId: shareOut.takeoverRelay.attemptId,
+                      }
+                    : {}),
+                  coalesced: shareOut.takeoverRelay.coalesced,
+                  notified: shareOut.takeoverRelay.sent,
+                }
+              : {}),
+            ...(handbackCompleted ? { handbackCompleted: true } : {}),
             ...(shareOut.shared.foreground !== undefined
               ? { foreground: shareOut.shared.foreground }
               : {}),
@@ -3599,6 +4066,7 @@ export class ReplBrokerBridge {
               await this.liveShare?.stopShare(
                 resolvedHandle !== undefined ? { handle: resolvedHandle } : undefined,
               );
+              await Promise.resolve(this.onShareStopped?.()).catch(() => undefined);
               this.releaseAllSharePins();
               return {
                 stopped: true,
@@ -3619,7 +4087,9 @@ export class ReplBrokerBridge {
               : this.shareActive;
           // Report which link is live so callers can tell a replaced share's
           // dead link from the current one.
-          const liveUrl = live ? this.currentShare?.url : undefined;
+          const liveUrl = live
+            ? (this.currentShare?.publicUrl ?? this.currentShare?.url)
+            : undefined;
           result = { active: live, ...(liveUrl !== undefined ? { shareUrl: liveUrl } : {}) };
           break;
         }
@@ -3653,6 +4123,7 @@ export class ReplBrokerBridge {
             this.sessionId,
             async (signal) => {
               this.assertNotFenced(signal);
+              this.assertAgentCanMutate("page.answerDialog");
               const { handle } = await this.resolveAndBindPage(parsed);
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
@@ -3663,10 +4134,14 @@ export class ReplBrokerBridge {
                   "Driver does not support answering native dialogs",
                 );
               }
-              return await this.driver.answerPendingDialog(handle, parsed.action, {
-                ...(parsed.dialogId !== undefined ? { dialogId: parsed.dialogId } : {}),
-                ...(parsed.promptText !== undefined ? { promptText: parsed.promptText } : {}),
-              });
+              return await this.runAgentBrowserAction(
+                () =>
+                  this.driver.answerPendingDialog!(handle, parsed.action, {
+                    ...(parsed.dialogId !== undefined ? { dialogId: parsed.dialogId } : {}),
+                    ...(parsed.promptText !== undefined ? { promptText: parsed.promptText } : {}),
+                  }),
+                signal,
+              );
             },
             { serialize: true, signal: callSignal },
           );
@@ -3696,6 +4171,7 @@ export class ReplBrokerBridge {
         }
 
         case "vault.login": {
+          this.assertVaultFillAllowedDuringShare("vault.login");
           const parsed = vaultLoginSchema.parse(rawParams);
           const targetProvider = resolveTargetProvider({
             provider: parsed.provider,
@@ -3950,6 +4426,7 @@ export class ReplBrokerBridge {
                 kind: "otp",
               },
               async () => {
+                this.assertVaultFillAllowedDuringShare("vault.verifyEmail");
                 await this.stopActiveShareForCeremony();
                 await this.revalidateLiveDelivery(handle, parsed.topOrigin, {
                   allowActiveCeremony: true,
@@ -3989,6 +4466,7 @@ export class ReplBrokerBridge {
         }
 
         case "vault.otp": {
+          this.assertVaultFillAllowedDuringShare("vault.otp");
           const parsed = vaultOtpSchema.parse(rawParams);
           if (parsed.provider !== undefined) {
             assertVaultProviderId(parsed.provider);
@@ -4250,6 +4728,7 @@ export class ReplBrokerBridge {
         }
 
         case "vault.pay": {
+          this.assertVaultFillAllowedDuringShare("vault.pay");
           if (containsForbiddenCardToken(rawParams)) {
             throw new BrokerRefusal(
               "forbidden_card_token",
