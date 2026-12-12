@@ -153,12 +153,35 @@ export function generateKeystrokeDelays(
     options.rng ?? (options.seed !== undefined ? createSeededRng(options.seed) : Math.random);
   const delays: number[] = [];
   for (let i = 0; i < length; i++) {
-    // Occasional brief natural rhythm pause (~12% chance) + normal jitter.
-    const base = 18 + rng() * 44;
-    const extra = rng() < 0.12 ? 25 + rng() * 45 : 0;
+    // Right-skewed flight timing plus occasional natural rhythm hesitation (~18% chance).
+    const u = rng();
+    const base = 10 + u * u * 85;
+    const extra = rng() < 0.18 ? 35 + rng() * 65 : 0;
     delays.push(Math.round(base + extra));
   }
   return delays;
+}
+
+/** Generate a brief post-arrival hover settle duration before mouse press (`~25–45ms`). */
+export function sampleHoverSettleMs(
+  options: { humanize?: boolean; rng?: RandomSource; seed?: number } = {},
+): number {
+  const humanize = options.humanize ?? true;
+  if (!humanize) return 0;
+  const rng =
+    options.rng ?? (options.seed !== undefined ? createSeededRng(options.seed) : Math.random);
+  return Math.round(25 + rng() * 20);
+}
+
+/** Generate non-uniform physical key hold duration (`keyDown` -> `keyUp`, `~40–85ms`). */
+export function sampleKeyHoldMs(
+  options: { humanize?: boolean; rng?: RandomSource; seed?: number } = {},
+): number {
+  const humanize = options.humanize ?? true;
+  if (!humanize) return 0;
+  const rng =
+    options.rng ?? (options.seed !== undefined ? createSeededRng(options.seed) : Math.random);
+  return Math.round(40 + rng() * 45);
 }
 
 /** Generate non-uniform mouse button dwell duration (mousePressed -> mouseReleased). */
@@ -218,6 +241,11 @@ export async function dispatchHumanClick(
   const finalStep = steps[steps.length - 1] ?? { x: to.x, y: to.y };
   const buttonsMask = button === "left" ? 1 : button === "right" ? 2 : 4;
 
+  const hoverSettleMs = sampleHoverSettleMs({ humanize, rng });
+  if (hoverSettleMs > 0) {
+    await sleepAbortable(hoverSettleMs, options.signal);
+  }
+
   await options.onBeforePress?.();
 
   await client.send(
@@ -254,16 +282,160 @@ export async function dispatchHumanClick(
   return { x: finalStep.x, y: finalStep.y };
 }
 
+interface PrintableAsciiKeySpec {
+  key: string;
+  code: string;
+  keyCode: number;
+  modifiers: number;
+  text: string;
+  unmodifiedText: string;
+}
+
+const SHIFTED_DIGIT_KEYS: Readonly<Record<string, { digit: string; keyCode: number }>> = {
+  "!": { digit: "1", keyCode: 49 },
+  "@": { digit: "2", keyCode: 50 },
+  "#": { digit: "3", keyCode: 51 },
+  $: { digit: "4", keyCode: 52 },
+  "%": { digit: "5", keyCode: 53 },
+  "^": { digit: "6", keyCode: 54 },
+  "&": { digit: "7", keyCode: 55 },
+  "*": { digit: "8", keyCode: 56 },
+  "(": { digit: "9", keyCode: 57 },
+  ")": { digit: "0", keyCode: 48 },
+};
+
+const US_OEM_KEY_PAIRS: ReadonlyArray<{
+  unshifted: string;
+  shifted: string;
+  code: string;
+  keyCode: number;
+}> = [
+  { unshifted: "`", shifted: "~", code: "Backquote", keyCode: 192 },
+  { unshifted: "-", shifted: "_", code: "Minus", keyCode: 189 },
+  { unshifted: "=", shifted: "+", code: "Equal", keyCode: 187 },
+  { unshifted: "[", shifted: "{", code: "BracketLeft", keyCode: 219 },
+  { unshifted: "]", shifted: "}", code: "BracketRight", keyCode: 221 },
+  { unshifted: "\\", shifted: "|", code: "Backslash", keyCode: 220 },
+  { unshifted: ";", shifted: ":", code: "Semicolon", keyCode: 186 },
+  { unshifted: "'", shifted: '"', code: "Quote", keyCode: 222 },
+  { unshifted: ",", shifted: "<", code: "Comma", keyCode: 188 },
+  { unshifted: ".", shifted: ">", code: "Period", keyCode: 190 },
+  { unshifted: "/", shifted: "?", code: "Slash", keyCode: 191 },
+];
+
+const US_OEM_KEY_MAP: ReadonlyMap<string, PrintableAsciiKeySpec> = (() => {
+  const map = new Map<string, PrintableAsciiKeySpec>();
+  for (const pair of US_OEM_KEY_PAIRS) {
+    map.set(pair.unshifted, {
+      key: pair.unshifted,
+      code: pair.code,
+      keyCode: pair.keyCode,
+      modifiers: 0,
+      text: pair.unshifted,
+      unmodifiedText: pair.unshifted,
+    });
+    map.set(pair.shifted, {
+      key: pair.shifted,
+      code: pair.code,
+      keyCode: pair.keyCode,
+      modifiers: 8,
+      text: pair.shifted,
+      unmodifiedText: pair.unshifted,
+    });
+  }
+  return map;
+})();
+
 /**
- * Type text into the currently focused control via raw CDP `Input.insertText`
- * (chunked per grapheme/char with human cadence when `humanize: true`, or a
- * single atomic `Input.insertText` when `humanize: false`).
+ * Resolve a single printable US-ASCII character (`0x20`..`0x7E`) to its CDP
+ * `Input.dispatchKeyEvent` specification. Returns `null` for non-ASCII or
+ * multi-codepoint graphemes so callers can fall back to `Input.insertText`.
+ */
+export function resolvePrintableAsciiKey(ch: string): PrintableAsciiKeySpec | null {
+  if (ch.length !== 1) return null;
+  const codePoint = ch.charCodeAt(0);
+  if (codePoint === 32) {
+    return {
+      key: " ",
+      code: "Space",
+      keyCode: 32,
+      modifiers: 0,
+      text: " ",
+      unmodifiedText: " ",
+    };
+  }
+  if (codePoint >= 97 && codePoint <= 122) {
+    const upper = ch.toUpperCase();
+    return {
+      key: ch,
+      code: `Key${upper}`,
+      keyCode: upper.charCodeAt(0),
+      modifiers: 0,
+      text: ch,
+      unmodifiedText: ch,
+    };
+  }
+  if (codePoint >= 65 && codePoint <= 90) {
+    return {
+      key: ch,
+      code: `Key${ch}`,
+      keyCode: codePoint,
+      modifiers: 8,
+      text: ch,
+      unmodifiedText: ch.toLowerCase(),
+    };
+  }
+  if (codePoint >= 48 && codePoint <= 57) {
+    return {
+      key: ch,
+      code: `Digit${ch}`,
+      keyCode: codePoint,
+      modifiers: 0,
+      text: ch,
+      unmodifiedText: ch,
+    };
+  }
+  const shiftedDigit = SHIFTED_DIGIT_KEYS[ch];
+  if (shiftedDigit !== undefined) {
+    return {
+      key: ch,
+      code: `Digit${shiftedDigit.digit}`,
+      keyCode: shiftedDigit.keyCode,
+      modifiers: 8,
+      text: ch,
+      unmodifiedText: shiftedDigit.digit,
+    };
+  }
+  return US_OEM_KEY_MAP.get(ch) ?? null;
+}
+
+const GRAPHEME_SEGMENTER = new Intl.Segmenter(undefined, { granularity: "grapheme" });
+
+function splitGraphemes(text: string): string[] {
+  const out: string[] = [];
+  for (const seg of GRAPHEME_SEGMENTER.segment(text)) {
+    out.push(seg.segment);
+  }
+  return out;
+}
+
+/**
+ * Type text into the currently focused control.
+ *
+ * - When `humanize: true` (default): emits authentic CDP `Input.dispatchKeyEvent`
+ *   (`keyDown` -> physical key hold -> `keyUp`) with jittered inter-key flight
+ *   delays for standard US-ASCII keyboard characters, falling back to
+ *   `Input.insertText` only for non-ASCII / IME / multi-codepoint graphemes.
+ * - When `humanize: false`: emits a single fast atomic `Input.insertText`.
  */
 export async function dispatchHumanType(
   client: RawCdpClient,
   sessionId: string,
   text: string,
-  options: HumanInputOptions = {},
+  options: HumanInputOptions & {
+    onBeforeChar?: (index: number) => void | Promise<void>;
+    onAfterChar?: (index: number) => void | Promise<void>;
+  } = {},
 ): Promise<void> {
   if (text.length === 0) return;
   const humanize = options.humanize ?? true;
@@ -274,20 +446,60 @@ export async function dispatchHumanType(
   };
 
   if (!humanize) {
+    await options.onBeforeChar?.(0);
     await client.send("Input.insertText", { text }, sendOpts);
+    await options.onAfterChar?.(0);
     return;
   }
 
   const rng = getRng(options);
-  const chars = Array.from(text);
+  const chars = splitGraphemes(text);
   const delays = generateKeystrokeDelays(chars.length, { humanize: true, rng });
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i]!;
-    if (ch === "\n" || ch === "\r") {
-      await dispatchKeyPress(client, sessionId, "Enter", options);
+    await options.onBeforeChar?.(i);
+    if (ch === "\n" || ch === "\r" || ch === "\r\n") {
+      await dispatchKeyPress(client, sessionId, "Enter", { ...options, humanize: true, rng });
+    } else if (ch === "\t") {
+      await dispatchKeyPress(client, sessionId, "Tab", { ...options, humanize: true, rng });
     } else {
-      await client.send("Input.insertText", { text: ch }, sendOpts);
+      const asciiSpec = resolvePrintableAsciiKey(ch);
+      if (asciiSpec !== null) {
+        await client.send(
+          "Input.dispatchKeyEvent",
+          {
+            type: "keyDown",
+            key: asciiSpec.key,
+            code: asciiSpec.code,
+            windowsVirtualKeyCode: asciiSpec.keyCode,
+            nativeVirtualKeyCode: asciiSpec.keyCode,
+            modifiers: asciiSpec.modifiers,
+            text: asciiSpec.text,
+            unmodifiedText: asciiSpec.unmodifiedText,
+          },
+          sendOpts,
+        );
+        const holdMs = sampleKeyHoldMs({ humanize: true, rng });
+        if (holdMs > 0) {
+          await sleepAbortable(holdMs, options.signal);
+        }
+        await client.send(
+          "Input.dispatchKeyEvent",
+          {
+            type: "keyUp",
+            key: asciiSpec.key,
+            code: asciiSpec.code,
+            windowsVirtualKeyCode: asciiSpec.keyCode,
+            nativeVirtualKeyCode: asciiSpec.keyCode,
+            modifiers: asciiSpec.modifiers,
+          },
+          sendOpts,
+        );
+      } else {
+        await client.send("Input.insertText", { text: ch }, sendOpts);
+      }
     }
+    await options.onAfterChar?.(i);
     if (i < chars.length - 1 && delays[i]! > 0) {
       await sleepAbortable(delays[i]!, options.signal);
     }
@@ -393,6 +605,13 @@ export async function dispatchKeyPress(
     sendOpts,
   );
 
+  if (options.humanize === true) {
+    const holdMs = sampleKeyHoldMs({ humanize: true, rng: getRng(options) });
+    if (holdMs > 0) {
+      await sleepAbortable(holdMs, options.signal);
+    }
+  }
+
   await client.send(
     "Input.dispatchKeyEvent",
     {
@@ -405,6 +624,113 @@ export async function dispatchKeyPress(
     },
     sendOpts,
   );
+}
+
+export interface WheelTickStep {
+  deltaY: number;
+  delayMs: number;
+}
+
+/**
+ * Split a vertical wheel scroll delta into realistic multi-tick wheel steps
+ * whose `deltaY` values sum exactly to `Math.round(totalDeltaY)`.
+ */
+export function generateWheelTicks(
+  totalDeltaY: number,
+  options: { humanize?: boolean; rng?: RandomSource; seed?: number } = {},
+): WheelTickStep[] {
+  const roundedTotal = Math.round(totalDeltaY);
+  if (roundedTotal === 0) return [];
+  const humanize = options.humanize ?? true;
+  const absTotal = Math.abs(roundedTotal);
+  if (!humanize || absTotal < 4) {
+    return [{ deltaY: roundedTotal, delayMs: 0 }];
+  }
+
+  const rng =
+    options.rng ?? (options.seed !== undefined ? createSeededRng(options.seed) : Math.random);
+  const sign = roundedTotal < 0 ? -1 : 1;
+  const count = Math.min(absTotal, Math.max(4, Math.min(8, Math.round(absTotal / 115))));
+  const weights = Array.from({ length: count }, () => 0.7 + rng() * 0.6);
+  const weightSum = weights.reduce((a, b) => a + b, 0);
+  const ticks: WheelTickStep[] = [];
+  let assigned = 0;
+
+  for (let i = 0; i < count; i++) {
+    const remaining = absTotal - assigned;
+    const minLeftAfter = count - 1 - i;
+    const mag =
+      i === count - 1
+        ? remaining
+        : Math.max(1, Math.min(remaining - minLeftAfter, Math.round((absTotal * weights[i]!) / weightSum)));
+    assigned += mag;
+    const delayMs = i === count - 1 ? 0 : Math.round(18 + rng() * 32);
+    ticks.push({ deltaY: sign * mag, delayMs });
+  }
+  return ticks;
+}
+
+/**
+ * Dispatch an authentic multi-tick CDP `mouseWheel` scroll at `at`, gliding
+ * smoothly from `from` first when the pointer is not already there.
+ */
+export async function dispatchHumanWheel(
+  client: RawCdpClient,
+  sessionId: string,
+  from: PointerPoint,
+  at: PointerPoint,
+  deltaY: number,
+  options: HumanInputOptions = {},
+): Promise<PointerPoint> {
+  const humanize = options.humanize ?? true;
+  const rng = getRng(options);
+  const sendOpts = {
+    sessionId,
+    ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  };
+
+  let currentPoint: PointerPoint = { x: Math.round(at.x), y: Math.round(at.y) };
+  if (Math.hypot(at.x - from.x, at.y - from.y) >= 2) {
+    const moveSteps = generateHumanMousePath(from, at, { humanize, rng });
+    for (const step of moveSteps) {
+      await client.send(
+        "Input.dispatchMouseEvent",
+        {
+          type: "mouseMoved",
+          x: step.x,
+          y: step.y,
+          button: "none",
+          buttons: 0,
+        },
+        sendOpts,
+      );
+      if (step.delayMs > 0) {
+        await sleepAbortable(step.delayMs, options.signal);
+      }
+      currentPoint = { x: step.x, y: step.y };
+    }
+  }
+
+  const ticks = generateWheelTicks(deltaY, { humanize, rng });
+  for (const tick of ticks) {
+    await client.send(
+      "Input.dispatchMouseEvent",
+      {
+        type: "mouseWheel",
+        x: currentPoint.x,
+        y: currentPoint.y,
+        deltaX: 0,
+        deltaY: tick.deltaY,
+      },
+      sendOpts,
+    );
+    if (tick.delayMs > 0) {
+      await sleepAbortable(tick.delayMs, options.signal);
+    }
+  }
+
+  return currentPoint;
 }
 
 /**

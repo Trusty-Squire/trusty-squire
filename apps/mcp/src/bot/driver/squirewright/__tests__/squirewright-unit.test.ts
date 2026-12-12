@@ -34,15 +34,23 @@ import {
 } from "../cdp-client.js";
 import {
   createSeededRng,
+  dispatchHumanClick,
+  dispatchHumanType,
   generateHumanMousePath,
   generateKeystrokeDelays,
+  generateWheelTicks,
+  resolvePrintableAsciiKey,
   sampleClickDwellMs,
+  sampleHoverSettleMs,
+  sampleKeyHoldMs,
 } from "../human-input.js";
 import {
   buildSquirewrightLaunchArgs,
+  resolveSquirewrightDisplayLaunch,
   resolveStickyProxyForProfile,
   writeProfilePreferredLanguages,
 } from "../launcher.js";
+import { performScroll, type ActionContext, type LiveFrameRecord } from "../actions.js";
 import { detectTier1CaptchaWidgets } from "../captcha-tier1.js";
 import { SquirewrightDriver } from "../driver.js";
 import { observeSquirewrightPage } from "../observe.js";
@@ -303,6 +311,388 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       const dwells = Array.from({ length: 12 }, () => sampleClickDwellMs({ rng }));
       expect(new Set(dwells).size).toBeGreaterThan(4);
       expect(sampleClickDwellMs({ humanize: false })).toBe(0);
+
+      const hoverSettles = Array.from({ length: 12 }, () => sampleHoverSettleMs({ rng }));
+      expect(Math.min(...hoverSettles)).toBeGreaterThanOrEqual(25);
+      expect(Math.max(...hoverSettles)).toBeLessThanOrEqual(45);
+      expect(sampleHoverSettleMs({ humanize: false })).toBe(0);
+
+      const keyHolds = Array.from({ length: 12 }, () => sampleKeyHoldMs({ rng }));
+      expect(Math.min(...keyHolds)).toBeGreaterThanOrEqual(40);
+      expect(Math.max(...keyHolds)).toBeLessThanOrEqual(85);
+      expect(sampleKeyHoldMs({ humanize: false })).toBe(0);
+    });
+
+    it("adds post-arrival hover settle before mousePressed in dispatchHumanClick when humanized", async () => {
+      const timestamps: Array<{ type: string; t: number }> = [];
+      const transport = new MockCdpTransport();
+      const origSend = transport.send.bind(transport);
+      transport.send = (message: string): void => {
+        origSend(message);
+        const req = JSON.parse(message) as {
+          id: number;
+          method: string;
+          params?: { type?: string };
+        };
+        if (req.method === "Input.dispatchMouseEvent" && typeof req.params?.type === "string") {
+          timestamps.push({ type: req.params.type, t: performance.now() });
+        }
+        queueMicrotask(() => transport.emitIncoming({ id: req.id, result: {} }));
+      };
+      const client = new RawCdpClient(transport, { defaultTimeoutMs: 2_000 });
+      try {
+        await dispatchHumanClick(
+          client,
+          "sess-1",
+          { x: 10, y: 10 },
+          { x: 120, y: 80 },
+          { humanize: true, seed: 42 },
+        );
+        const lastMoveIdx = timestamps.map((e) => e.type).lastIndexOf("mouseMoved");
+        const pressIdx = timestamps.findIndex((e) => e.type === "mousePressed");
+        expect(lastMoveIdx).toBeGreaterThanOrEqual(0);
+        expect(pressIdx).toBe(lastMoveIdx + 1);
+        const hoverGapMs = timestamps[pressIdx]!.t - timestamps[lastMoveIdx]!.t;
+        expect(hoverGapMs).toBeGreaterThanOrEqual(24);
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("maps printable US-ASCII to CDP keyDown/keyUp with hold & Shift and falls back to insertText only for non-ASCII", async () => {
+      expect(resolvePrintableAsciiKey("A")).toEqual({
+        key: "A",
+        code: "KeyA",
+        keyCode: 65,
+        modifiers: 8,
+        text: "A",
+        unmodifiedText: "a",
+      });
+      expect(resolvePrintableAsciiKey("@")).toEqual({
+        key: "@",
+        code: "Digit2",
+        keyCode: 50,
+        modifiers: 8,
+        text: "@",
+        unmodifiedText: "2",
+      });
+      expect(resolvePrintableAsciiKey("-")).toEqual({
+        key: "-",
+        code: "Minus",
+        keyCode: 189,
+        modifiers: 0,
+        text: "-",
+        unmodifiedText: "-",
+      });
+      expect(resolvePrintableAsciiKey("_")).toEqual({
+        key: "_",
+        code: "Minus",
+        keyCode: 189,
+        modifiers: 8,
+        text: "_",
+        unmodifiedText: "-",
+      });
+      expect(resolvePrintableAsciiKey("é")).toBeNull();
+      expect(resolvePrintableAsciiKey("🚀")).toBeNull();
+
+      const recorded: Array<{ method: string; params: Record<string, unknown>; t: number }> = [];
+      const transport = new MockCdpTransport();
+      const origSend = transport.send.bind(transport);
+      transport.send = (message: string): void => {
+        origSend(message);
+        const req = JSON.parse(message) as {
+          id: number;
+          method: string;
+          params?: Record<string, unknown>;
+        };
+        recorded.push({ method: req.method, params: req.params ?? {}, t: performance.now() });
+        queueMicrotask(() => transport.emitIncoming({ id: req.id, result: {} }));
+      };
+      const client = new RawCdpClient(transport, { defaultTimeoutMs: 2_000 });
+      try {
+        await dispatchHumanType(client, "sess-1", "A@-é🚀", { humanize: true, seed: 101 });
+
+        const keyEvents = recorded.filter((r) => r.method === "Input.dispatchKeyEvent");
+        const insertEvents = recorded.filter((r) => r.method === "Input.insertText");
+
+        // 3 ASCII chars ('A', '@', '-') -> 3 keyDown + 3 keyUp = 6 key events, zero insertText.
+        expect(keyEvents).toHaveLength(6);
+        expect(keyEvents[0]!.params).toMatchObject({
+          type: "keyDown",
+          key: "A",
+          code: "KeyA",
+          windowsVirtualKeyCode: 65,
+          modifiers: 8,
+          text: "A",
+          unmodifiedText: "a",
+        });
+        expect(keyEvents[1]!.params).toMatchObject({
+          type: "keyUp",
+          key: "A",
+          code: "KeyA",
+          modifiers: 8,
+        });
+        // Physical key hold >= 35ms between keyDown and keyUp.
+        expect(keyEvents[1]!.t - keyEvents[0]!.t).toBeGreaterThanOrEqual(35);
+        expect(keyEvents[2]!.params).toMatchObject({
+          type: "keyDown",
+          key: "@",
+          code: "Digit2",
+          windowsVirtualKeyCode: 50,
+          modifiers: 8,
+          text: "@",
+          unmodifiedText: "2",
+        });
+        expect(keyEvents[4]!.params).toMatchObject({
+          type: "keyDown",
+          key: "-",
+          code: "Minus",
+          windowsVirtualKeyCode: 189,
+          modifiers: 0,
+          text: "-",
+        });
+
+        // Non-ASCII graphemes ('é', '🚀') fall back cleanly to Input.insertText.
+        expect(insertEvents.map((e) => e.params.text)).toEqual(["é", "🚀"]);
+
+        // Fast deterministic mode (`humanize: false`) uses a single atomic Input.insertText.
+        recorded.length = 0;
+        await dispatchHumanType(client, "sess-1", "SHIELD-2026", { humanize: false });
+        expect(recorded).toHaveLength(1);
+        expect(recorded[0]!.method).toBe("Input.insertText");
+        expect(recorded[0]!.params).toEqual({ text: "SHIELD-2026" });
+      } finally {
+        await client.close();
+      }
+    });
+
+    it("splits wheel scrolls into multi-tick mouseWheel events and falls back only when wheel has zero effect", async () => {
+      const ticks = generateWheelTicks(640, { humanize: true, seed: 7 });
+      expect(ticks.length).toBeGreaterThanOrEqual(4);
+      expect(ticks.length).toBeLessThanOrEqual(8);
+      expect(ticks.reduce((sum, t) => sum + t.deltaY, 0)).toBe(640);
+      expect(ticks.slice(0, -1).every((t) => t.delayMs > 0)).toBe(true);
+      expect(generateWheelTicks(-320, { humanize: false })).toEqual([{ deltaY: -320, delayMs: 0 }]);
+
+      // Simulate page scroll where mouseWheel updates scrollY vs where wheel has zero effect.
+      const runPageScrollScenario = async (wheelMovesPage: boolean) => {
+        const wheelEvents: Array<Record<string, unknown>> = [];
+        const evalExpressions: string[] = [];
+        let scrollY = 0;
+
+        const transport = new MockCdpTransport();
+        const origSend = transport.send.bind(transport);
+        transport.send = (message: string): void => {
+          origSend(message);
+          const req = JSON.parse(message) as {
+            id: number;
+            method: string;
+            params?: Record<string, unknown>;
+          };
+          if (req.method === "Page.createIsolatedWorld") {
+            queueMicrotask(() =>
+              transport.emitIncoming({ id: req.id, result: { executionContextId: 1 } }),
+            );
+            return;
+          }
+          if (req.method === "Input.dispatchMouseEvent") {
+            if (req.params?.type === "mouseWheel") {
+              wheelEvents.push(req.params);
+              if (wheelMovesPage && typeof req.params.deltaY === "number") {
+                scrollY += req.params.deltaY;
+              }
+            }
+            queueMicrotask(() => transport.emitIncoming({ id: req.id, result: {} }));
+            return;
+          }
+          if (req.method === "Runtime.evaluate") {
+            const expr = String(req.params?.expression ?? "");
+            evalExpressions.push(expr);
+            let value: unknown = undefined;
+            if (expr.includes("innerWidth") && expr.includes("scrollHeight")) {
+              value = { innerWidth: 1280, innerHeight: 800, scrollY, scrollHeight: 2400 };
+            } else if (expr.includes("requestAnimationFrame")) {
+              value = scrollY;
+            }
+            queueMicrotask(() =>
+              transport.emitIncoming({ id: req.id, result: { result: { value } } }),
+            );
+            return;
+          }
+          queueMicrotask(() => transport.emitIncoming({ id: req.id, result: {} }));
+        };
+
+        const client = new RawCdpClient(transport, { defaultTimeoutMs: 2_000 });
+        let pointer = { x: 40, y: 40 };
+        const mainFrame: LiveFrameRecord = {
+          cdpFrameId: "F1",
+          frameId: "frame_main",
+          parentCdpFrameId: null,
+          cdpSessionId: "sess-1",
+          url: "https://example.test/",
+          origin: "https://example.test",
+          framePath: "main",
+          frameDocGen: 1,
+          isMainFrame: true,
+        };
+        const ctx: ActionContext = {
+          client,
+          mainSessionId: "sess-1",
+          mainCdpFrameId: "F1",
+          humanize: false,
+          timeoutMs: 2_000,
+          getPointer: () => pointer,
+          setPointer: (next) => {
+            pointer = next;
+          },
+          revalidate: () => undefined,
+          resolveFrame: () => mainFrame,
+          getMainFrame: () => mainFrame,
+          getFrameByCdpId: () => mainFrame,
+          resolveRef: () => {
+            throw new Error("unused");
+          },
+          withDialogInterrupt: async (fn) => await fn(),
+        };
+
+        try {
+          await performScroll(ctx, "down");
+          return { wheelEvents, evalExpressions };
+        } finally {
+          await client.close();
+        }
+      };
+
+      const worked = await runPageScrollScenario(true);
+      expect(worked.wheelEvents.length).toBeGreaterThan(0);
+      expect(worked.wheelEvents[0]).toMatchObject({ type: "mouseWheel", deltaX: 0 });
+      expect(worked.evalExpressions.some((e) => e.includes("window.scrollBy"))).toBe(false);
+
+      const fallback = await runPageScrollScenario(false);
+      expect(fallback.wheelEvents.length).toBeGreaterThan(0);
+      expect(fallback.evalExpressions.some((e) => e.includes("window.scrollBy"))).toBe(true);
+    });
+  });
+
+  describe("default headed-offscreen launch & graceful Xvfb fallback", () => {
+    it("defaults background launch args to headed-offscreen without --headless=new unless requested", () => {
+      for (const platform of ["darwin", "linux", "win32"] as const) {
+        const defaultArgs = buildSquirewrightLaunchArgs({
+          profileDir: "/tmp/sw-default-offscreen",
+          platform,
+        });
+        expect(defaultArgs).not.toContain("--headless=new");
+        expect(defaultArgs).toContain("--window-position=-32000,-32000");
+
+        const explicitHeadless = buildSquirewrightLaunchArgs({
+          profileDir: "/tmp/sw-explicit-headless",
+          platform,
+          headless: true,
+        });
+        expect(explicitHeadless).toContain("--headless=new");
+        expect(explicitHeadless).not.toContain("--window-position=-32000,-32000");
+      }
+    });
+
+    it("auto-starts Xvfb on headless Linux, falls back to --headless=new when Xvfb is unavailable, and fails closed on explicit headless:false", async () => {
+      const diagnostics: string[] = [];
+      let tornDown = 0;
+
+      // 1. Missing Xvfb binary with default headless=undefined -> falls back cleanly to --headless=new.
+      const missingBinary = await resolveSquirewrightDisplayLaunch(
+        { profileDir: "/tmp/sw-xvfb-missing", baseEnv: {} },
+        {
+          platform: "linux",
+          hostDisplayAcceptsConnections: async () => false,
+          createXvfbDisplayRig: () => {
+            throw new Error("headed Chrome needs Xvfb installed.");
+          },
+          onFallbackDiagnostic: (msg) => diagnostics.push(msg),
+        },
+      );
+      expect(missingBinary.effectiveHeadless).toBe(true);
+      expect(missingBinary.fellBackToHeadless).toBe(true);
+      expect(missingBinary.ownedDisplayRig).toBeNull();
+      expect(diagnostics.some((d) => d.includes("--headless=new"))).toBe(true);
+
+      // 2. Xvfb spawn failure with default headless=undefined -> tears down rig and falls back.
+      const fakeRig = {
+        width: 1280,
+        height: 1024,
+        procs: [],
+        binaries: { xvfb: "/usr/bin/Xvfb", x11vnc: "", websockify: "" },
+      };
+      const spawnFailure = await resolveSquirewrightDisplayLaunch(
+        { profileDir: "/tmp/sw-xvfb-fail", baseEnv: {} },
+        {
+          platform: "linux",
+          hostDisplayAcceptsConnections: async () => false,
+          createXvfbDisplayRig: () => fakeRig,
+          startRemoteLoginDisplay: async () => {
+            throw new Error("xvfb_spawn_failed");
+          },
+          teardownRemoteLoginRig: async () => {
+            tornDown += 1;
+          },
+          onFallbackDiagnostic: (msg) => diagnostics.push(msg),
+        },
+      );
+      expect(spawnFailure.effectiveHeadless).toBe(true);
+      expect(spawnFailure.fellBackToHeadless).toBe(true);
+      expect(spawnFailure.ownedDisplayRig).toBeNull();
+      expect(tornDown).toBe(1);
+
+      // 3. Explicit headless: false or explicit foreground (background: false) MUST fail closed when Xvfb is unavailable.
+      await expect(
+        resolveSquirewrightDisplayLaunch(
+          { headless: false, profileDir: "/tmp/sw-xvfb-strict", baseEnv: {} },
+          {
+            platform: "linux",
+            hostDisplayAcceptsConnections: async () => false,
+            createXvfbDisplayRig: () => {
+              throw new Error("headed Chrome needs Xvfb installed.");
+            },
+          },
+        ),
+      ).rejects.toThrow("headed Chrome needs Xvfb installed.");
+
+      await expect(
+        resolveSquirewrightDisplayLaunch(
+          { background: false, profileDir: "/tmp/sw-xvfb-fg", baseEnv: {} },
+          {
+            platform: "linux",
+            hostDisplayAcceptsConnections: async () => false,
+            createXvfbDisplayRig: () => {
+              throw new Error("headed Chrome needs Xvfb installed.");
+            },
+          },
+        ),
+      ).rejects.toThrow("headed Chrome needs Xvfb installed.");
+
+      // 4. Successful Xvfb startup keeps headless=false and populates DISPLAY/XAUTHORITY.
+      const readyRig = {
+        width: 1280,
+        height: 1024,
+        procs: [],
+        binaries: { xvfb: "/usr/bin/Xvfb", x11vnc: "", websockify: "" },
+        display: ":99",
+        authFile: "/tmp/sw-xvfb-ok/xauthority",
+      };
+      const started = await resolveSquirewrightDisplayLaunch(
+        { profileDir: "/tmp/sw-xvfb-ok", baseEnv: {} },
+        {
+          platform: "linux",
+          hostDisplayAcceptsConnections: async () => false,
+          createXvfbDisplayRig: () => readyRig,
+          startRemoteLoginDisplay: async () => ":99",
+        },
+      );
+      expect(started.effectiveHeadless).toBe(false);
+      expect(started.fellBackToHeadless).toBe(false);
+      expect(started.ownedDisplayRig).toBe(readyRig);
+      expect(started.effectiveBaseEnv.DISPLAY).toBe(":99");
+      expect(started.effectiveBaseEnv.XAUTHORITY).toBe("/tmp/sw-xvfb-ok/xauthority");
+      expect(started.effectiveBaseEnv.DBUS_SESSION_BUS_ADDRESS).toBe("/dev/null");
     });
   });
 

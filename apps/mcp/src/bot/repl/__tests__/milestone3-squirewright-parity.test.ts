@@ -2852,5 +2852,94 @@ describe.runIf(CHROME_BINARY !== null)(
       failMode = "doc";
       await expect(sw.screenshot(p1.handle)).rejects.toThrow(/card_mask_verification_failed/);
     });
+
+    it("dispatches trusted keyDown/keyUp for ASCII/symbols, preserves Unicode, and scrolls page + nested containers via trusted wheel events", async () => {
+      const srv = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html>
+          <html><body style="margin:0;padding:20px;height:2400px;">
+            <input id="name" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <input id="email" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <input id="code" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <input id="unicode" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <div id="scroller" style="width:320px;height:180px;overflow:auto;border:1px solid #888;">
+              <div id="scroller-inner" style="height:1000px;">Nested scrollable container</div>
+            </div>
+            <script>
+              window.__keys = [];
+              window.__wheels = [];
+              for (const id of ["name", "email", "code", "unicode"]) {
+                const el = document.getElementById(id);
+                el.addEventListener("keydown", (e) => window.__keys.push({ id, type: "keydown", key: e.key, trusted: e.isTrusted }));
+                el.addEventListener("keyup", (e) => window.__keys.push({ id, type: "keyup", key: e.key, trusted: e.isTrusted }));
+              }
+              document.getElementById("scroller").addEventListener("wheel", (e) => {
+                window.__wheels.push({ target: "scroller", deltaY: e.deltaY, trusted: e.isTrusted });
+              });
+              window.addEventListener("wheel", (e) => {
+                window.__wheels.push({ target: "window", deltaY: e.deltaY, trusted: e.isTrusted });
+              });
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => srv.close());
+
+      const h = await createHarness("squirewright", { humanize: true, actionTimeoutMs: 12_000 });
+      const sw = h.squirewright!;
+      const p0 = await sw.currentPage();
+      await sw.navigate(srv.origin, p0.handle);
+      const p1 = await sw.currentPage();
+
+      await sw.type({ kind: "selector", selector: "#name" }, "Alex Rivera", false, p1.handle);
+      await sw.type({ kind: "selector", selector: "#email" }, "alex@example.com", false, p1.handle);
+      await sw.type({ kind: "selector", selector: "#code" }, "SHIELD-2026_!", false, p1.handle);
+      await sw.type({ kind: "selector", selector: "#unicode" }, "café 🚀", false, p1.handle);
+
+      await sw.scroll("down", p1.handle, { kind: "selector", selector: "#scroller-inner" });
+      await sw.scroll("down", p1.handle);
+
+      const res = (await sw.evaluate(
+        p1.handle,
+        `(() => ({
+          name: document.getElementById("name").value,
+          email: document.getElementById("email").value,
+          code: document.getElementById("code").value,
+          unicode: document.getElementById("unicode").value,
+          scrollerTop: document.getElementById("scroller").scrollTop,
+          scrollY: window.scrollY,
+          nameDowns: window.__keys.filter((k) => k.id === "name" && k.type === "keydown").length,
+          emailDowns: window.__keys.filter((k) => k.id === "email" && k.type === "keydown").length,
+          codeDowns: window.__keys.filter((k) => k.id === "code" && k.type === "keydown").length,
+          allKeysTrusted: window.__keys.every((k) => k.trusted === true),
+          scrollerWheels: window.__wheels.filter((w) => w.target === "scroller" && w.trusted === true).length,
+          windowWheels: window.__wheels.filter((w) => w.target === "window" && w.trusted === true).length,
+        }))()`,
+      )) as {
+        name: string;
+        email: string;
+        code: string;
+        unicode: string;
+        scrollerTop: number;
+        scrollY: number;
+        nameDowns: number;
+        emailDowns: number;
+        codeDowns: number;
+        allKeysTrusted: boolean;
+        scrollerWheels: number;
+        windowWheels: number;
+      };
+
+      expect(res.name).toBe("Alex Rivera");
+      expect(res.email).toBe("alex@example.com");
+      expect(res.code).toBe("SHIELD-2026_!");
+      expect(res.unicode).toBe("café 🚀");
+      expect(res.nameDowns).toBe("Alex Rivera".length);
+      expect(res.emailDowns).toBe("alex@example.com".length);
+      expect(res.codeDowns).toBe("SHIELD-2026_!".length);
+      expect(res.allKeysTrusted).toBe(true);
+      expect(res.scrollerTop).toBeGreaterThan(0);
+      expect(res.scrollY).toBeGreaterThan(0);
+      expect(res.scrollerWheels).toBeGreaterThan(0);
+      expect(res.windowWheels).toBeGreaterThan(0);
+    });
   },
 );
