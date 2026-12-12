@@ -53,6 +53,7 @@ export const REQUIRED_BEHAVIOR_FILES = [
   "src/bot/__tests__/login-state.test.ts",
   "src/bot/broker/__tests__/managed-marker.test.ts",
   "src/bot/broker/__tests__/on-demand-broker.test.ts",
+  "src/bot/broker/__tests__/singleton.test.ts",
   "src/bot/driver/squirewright/__tests__/squirewright-unit.test.ts",
   "src/bot/repl/__tests__/milestone0-trust-contract.test.ts",
   "src/bot/repl/__tests__/milestone1-repl-cli.test.ts",
