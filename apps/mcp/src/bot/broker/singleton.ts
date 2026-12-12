@@ -4,12 +4,12 @@
 // newest installed version. Separate OS users on the same host each keep their
 // own singleton lock and broker.
 //
-// The singleton directory is derived solely from OS user identity (ignoring
-// HOME, XDG_CONFIG_HOME, TMPDIR, and any custom env overrides) so the service
-// manager and every launcher of the same user meet at one lock — including
-// across PrivateTmp mounts. A kernel-released SQLite exclusive lock enforces
-// mutual exclusion, while an atomically written owner.json carries the live
-// broker's version, PID, and process birth identity.
+// The singleton directory is one canonical per-OS-user path derived solely from
+// `os.userInfo().homedir` (`<pw_home>/.trusty-squire/broker-singleton`), ignoring
+// HOME, XDG_CONFIG_HOME, XDG_RUNTIME_DIR, TMPDIR, and any custom env overrides.
+// There is no fallback to `/tmp`: if the shared per-user lock is inaccessible
+// (e.g. a read-only sandbox), startup fails closed so two brokers can never run
+// in parallel under the same OS user.
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
@@ -26,7 +26,7 @@ import {
   writeFileSync,
 } from "node:fs";
 import { userInfo } from "node:os";
-import { dirname, join } from "node:path";
+import { basename, dirname, join } from "node:path";
 import { compareVersions, parseVersion } from "../../install/version-check.js";
 import {
   isPidAlive,
@@ -47,6 +47,31 @@ const DEFAULT_TAKEOVER_WAIT_MS = 10_000;
 const DEFAULT_INSTALL_LOCK_WAIT_MS = 30_000;
 const KILL_WAIT_MS = 5_000;
 const MAX_ELECTION_ROUNDS = 6;
+
+const NODE_VALUE_FLAGS = new Set([
+  "-r",
+  "--require",
+  "--import",
+  "--loader",
+  "--experimental-loader",
+  "-C",
+  "--conditions",
+  "--env-file",
+  "--env-file-if-exists",
+  "--inspect-port",
+  "--max-old-space-size",
+  "--title",
+  "--redirect-warnings",
+  "--diagnostic-dir",
+  "--heapsnapshot-signal",
+  "--input-type",
+  "--cpu-prof-dir",
+  "--cpu-prof-name",
+  "--heap-prof-dir",
+  "--heap-prof-name",
+]);
+
+const NODE_INLINE_CODE_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c", "--check"]);
 
 export interface BrokerSingletonOwner {
   version: string;
@@ -87,64 +112,62 @@ export interface AcquireBrokerSingletonOptions {
   checkLegacyBrokers?: boolean;
 }
 
-function isWritableOwnedDir(dir: string, uid: number | undefined): boolean {
-  try {
-    const st = lstatSync(dir);
-    if (!st.isDirectory()) return false;
-    if (uid !== undefined && st.uid !== uid) return false;
-    accessSync(dir, constants.W_OK | constants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
+export interface ParsedSquireBrokerArgv {
+  kind: "mcp" | "beeline";
+  executable: string;
+  entry: string | null;
 }
 
 /**
- * Per-OS-user singleton directory shared by the OS service manager and every
- * launcher of that user, regardless of HOME/XDG/TMPDIR overrides or PrivateTmp:
- *   1. Linux `/run/user/<uid>/trusty-squire-broker` when `/run/user/<uid>` is
- *      owned by the user and writable.
- *   2. Passwd home `<pw_home>/.trusty-squire/broker-singleton` (macOS launchd
- *      and Linux containers without `/run/user/<uid>`, immune to `$HOME`).
- *   3. `/tmp/trusty-squire-broker-singleton-<uid>` only when both runtime dir
- *      and passwd home are read-only/unavailable (e.g. read-only bwrap sandbox).
+ * The one canonical per-OS-user singleton directory shared by the service
+ * manager and every launcher of that user, regardless of PrivateTmp or
+ * HOME/XDG/TMPDIR overrides. Never falls back to `/tmp`.
  */
 export function brokerSingletonDir(): string {
-  const uid = process.getuid?.();
-  if (process.platform === "linux" && uid !== undefined) {
-    const runtimeDir = `/run/user/${uid}`;
-    if (isWritableOwnedDir(runtimeDir, uid)) {
-      return join(runtimeDir, "trusty-squire-broker");
-    }
-  }
+  let pwHome: string;
   try {
-    const pwHome = userInfo().homedir;
-    if (pwHome && isWritableOwnedDir(pwHome, uid)) {
-      const squireDir = join(pwHome, ".trusty-squire");
-      if (!existsSync(squireDir) || isWritableOwnedDir(squireDir, uid)) {
-        return join(squireDir, "broker-singleton");
-      }
-    }
-  } catch {
-    /* userInfo unavailable */
+    pwHome = userInfo().homedir;
+  } catch (error) {
+    throw new BrokerRefusal(
+      "broker_unavailable",
+      `Cannot determine the OS user home directory for the shared broker singleton lock: ${error instanceof Error ? error.message : String(error)}`,
+    );
   }
-  return join("/tmp", `trusty-squire-broker-singleton-${uid ?? "local"}`);
+  if (!pwHome || pwHome.trim().length === 0) {
+    throw new BrokerRefusal(
+      "broker_unavailable",
+      "Cannot determine the OS user home directory for the shared broker singleton lock",
+    );
+  }
+  return join(pwHome, ".trusty-squire", "broker-singleton");
 }
 
 function ensureSingletonDir(dir: string): void {
-  mkdirSync(dir, { recursive: true, mode: 0o700 });
-  const stat = lstatSync(dir);
-  const uid = process.getuid?.();
-  if (
-    !stat.isDirectory() ||
-    (stat.mode & 0o077) !== 0 ||
-    (uid !== undefined && stat.uid !== uid)
-  ) {
-    throw new Error("Broker singleton directory must be owned by this user with mode 0700");
+  try {
+    mkdirSync(dir, { recursive: true, mode: 0o700 });
+    const stat = lstatSync(dir);
+    const uid = process.getuid?.();
+    if (
+      !stat.isDirectory() ||
+      (stat.mode & 0o077) !== 0 ||
+      (uid !== undefined && stat.uid !== uid)
+    ) {
+      throw new BrokerRefusal(
+        "broker_unavailable",
+        `Shared per-user broker singleton directory (${dir}) must be owned by this user with mode 0700`,
+      );
+    }
+    accessSync(dir, constants.W_OK | constants.X_OK);
+  } catch (error) {
+    if (error instanceof BrokerRefusal) throw error;
+    throw new BrokerRefusal(
+      "broker_unavailable",
+      `Cannot access the shared per-user broker singleton lock directory (${dir}): ${error instanceof Error ? error.message : String(error)}; refusing to start without shared singleton custody`,
+    );
   }
 }
 
-function tokenizeCommand(command: string): string[] {
+export function tokenizeCommand(command: string): string[] {
   return (command.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((token) =>
     token.replace(/^["']|["']$/g, ""),
   );
@@ -161,7 +184,8 @@ function packageMetadataForEntry(entry: string): { name: string | null; version:
       version?: unknown;
     };
     return {
-      name: typeof parsed.name === "string" && parsed.name.trim().length > 0 ? parsed.name.trim() : null,
+      name:
+        typeof parsed.name === "string" && parsed.name.trim().length > 0 ? parsed.name.trim() : null,
       version:
         typeof parsed.version === "string" && parsed.version.trim().length > 0
           ? parsed.version.trim()
@@ -172,52 +196,88 @@ function packageMetadataForEntry(entry: string): { name: string | null; version:
   }
 }
 
-/** Extract the broker entry script path (`.../bin.js`, `.../bin.ts`, `.../daemon.js`) from a command line. */
-export function extractBrokerEntryFromCommand(command: string): string | null {
-  const tokens = tokenizeCommand(command);
-  for (const token of tokens) {
-    if (/(?:^|[/\\])(?:bin\.(?:js|ts)|daemon\.(?:js|ts))$/.test(token)) {
+function isSquireMcpEntryPath(script: string): boolean {
+  if (!/(?:^|[/\\])bin\.(?:js|ts)$/.test(script)) return false;
+  if (
+    /(?:^|[/\\])@trusty-squire[/\\]mcp[/\\]dist[/\\]bin\.js$/.test(script) ||
+    /\.trusty-squire[/\\]broker[/\\][^/\\]+[/\\]node_modules[/\\]@trusty-squire[/\\]mcp[/\\]dist[/\\]bin\.js$/.test(
+      script,
+    ) ||
+    /(?:^|[/\\])trusty-squire[/\\].*apps[/\\]mcp[/\\](?:dist|src)[/\\]bin\.(?:js|ts)$/.test(script)
+  ) {
+    return true;
+  }
+  return packageMetadataForEntry(script).name === "@trusty-squire/mcp";
+}
+
+/**
+ * Strictly parse a process argv to verify its actual executable, script
+ * entrypoint, and `broker` subcommand belong to Trusty Squire.
+ * Rejects:
+ * - non-beeline executables carrying `--squire-broker` (e.g. `python3 ... --squire-broker`)
+ * - unrelated Node entries carrying a Squire path as a data argument
+ * - unrelated Node entries regardless of inherited environment variables
+ * - inline Node code (`node -e ... broker`)
+ */
+export function parseSquireBrokerArgv(
+  commandOrArgv: string | readonly string[],
+): ParsedSquireBrokerArgv | null {
+  const argv = typeof commandOrArgv === "string" ? tokenizeCommand(commandOrArgv) : commandOrArgv;
+  if (argv.length < 2) return null;
+  const executable = argv[0] ?? "";
+  const exeName = basename(executable);
+
+  // 1. Beeline wrapper: executable itself must be `beeline` with `--squire-broker`.
+  if (exeName === "beeline" && argv[1] === "--squire-broker") {
+    return { kind: "beeline", executable, entry: null };
+  }
+
+  // 2. Node process running @trusty-squire/mcp bin.js / bin.ts with `broker` subcommand.
+  if (!/^node(?:\d+)?(?:\.exe)?$/i.test(exeName)) return null;
+
+  let i = 1;
+  while (i < argv.length) {
+    const arg = argv[i]!;
+    if (arg === "--") {
+      i += 1;
+      break;
+    }
+    if (NODE_INLINE_CODE_FLAGS.has(arg)) return null;
+    if (NODE_VALUE_FLAGS.has(arg)) {
+      i += 2;
+      continue;
+    }
+    if (arg.startsWith("-")) {
+      i += 1;
+      continue;
+    }
+    break;
+  }
+
+  const script = argv[i];
+  const subcommand = argv[i + 1];
+  if (!script || subcommand !== "broker") return null;
+  if (!isSquireMcpEntryPath(script)) return null;
+  return { kind: "mcp", executable, entry: script };
+}
+
+/** Positively identify whether a process command line or argv is a Trusty Squire broker daemon. */
+export function isSquireBrokerProcess(commandOrArgv: string | readonly string[]): boolean {
+  return parseSquireBrokerArgv(commandOrArgv) !== null;
+}
+
+/** Extract the broker entry script path (`.../bin.js`, `.../bin.ts`) from a command line or argv. */
+export function extractBrokerEntryFromCommand(commandOrArgv: string | readonly string[]): string | null {
+  const parsed = parseSquireBrokerArgv(commandOrArgv);
+  if (parsed?.entry) return parsed.entry;
+  const tokens = typeof commandOrArgv === "string" ? tokenizeCommand(commandOrArgv) : commandOrArgv;
+  for (let i = 0; i < tokens.length; i++) {
+    const token = tokens[i]!;
+    if (/(?:^|[/\\])bin\.(?:js|ts)$/.test(token) && tokens[i + 1] === "broker") {
       return token;
     }
   }
   return null;
-}
-
-/**
- * Positively identify whether a process command line (and optional environment)
- * is a Trusty Squire broker daemon. Unrelated commands that happen to carry a
- * `broker` argument (e.g. MQTT, Kafka, or custom tools) MUST return false.
- */
-export function isSquireBrokerProcess(
-  command: string,
-  env?: Record<string, string> | null,
-): boolean {
-  const tokens = tokenizeCommand(command);
-  if (tokens.length === 0) return false;
-  if (tokens.includes("--squire-broker")) return true;
-  if (!tokens.includes("broker")) return false;
-  for (const token of tokens) {
-    if (!/(?:^|[/\\])(?:bin\.(?:js|ts)|daemon\.(?:js|ts))$/.test(token)) continue;
-    if (
-      /(?:^|[/\\])@trusty-squire[/\\]mcp[/\\]/.test(token) ||
-      /\.trusty-squire[/\\]broker[/\\]/.test(token) ||
-      /(?:^|[/\\])trusty-squire[/\\].*apps[/\\]mcp[/\\](?:dist|src)[/\\]bin\.(?:js|ts)$/.test(token)
-    ) {
-      return true;
-    }
-    if (packageMetadataForEntry(token).name === "@trusty-squire/mcp") {
-      return true;
-    }
-    if (
-      env &&
-      (env.TRUSTY_SQUIRE_BROKER_UNIT === "1" ||
-        Boolean(env.TRUSTY_SQUIRE_BROKER_VERSION) ||
-        Boolean(env.TRUSTY_SQUIRE_BROKER_SOCKET))
-    ) {
-      return true;
-    }
-  }
-  return false;
 }
 
 /** Determine a broker's package version from its entry path or durable broker directory. */
@@ -230,14 +290,15 @@ export function versionFromBrokerEntry(entry: string): string | null {
   return match?.[1] ?? null;
 }
 
-/** Extract a broker's version from a command line string (e.g. `node .../bin.js broker`). */
-export function versionFromBrokerCommand(command: string): string | null {
-  const direct = /\.trusty-squire[/\\]broker[/\\]([^/"'<\s]+)[/\\]node_modules/.exec(command);
-  if (direct?.[1]) return direct[1];
-  const entry = extractBrokerEntryFromCommand(command);
+/** Extract a broker's version from its executable command line or argv. */
+export function versionFromBrokerCommand(commandOrArgv: string | readonly string[]): string | null {
+  const parsed = parseSquireBrokerArgv(commandOrArgv);
+  if (parsed?.entry) {
+    return versionFromBrokerEntry(parsed.entry);
+  }
+  const entry = extractBrokerEntryFromCommand(commandOrArgv);
   if (entry !== null) {
-    const found = versionFromBrokerEntry(entry);
-    if (found !== null) return found;
+    return versionFromBrokerEntry(entry);
   }
   return null;
 }
@@ -326,9 +387,10 @@ function isOwnerRecord(value: unknown): value is BrokerSingletonOwner {
   );
 }
 
-export function readBrokerSingletonOwner(dir = brokerSingletonDir()): BrokerSingletonOwner | null {
+export function readBrokerSingletonOwner(dir?: string): BrokerSingletonOwner | null {
   try {
-    const parsed: unknown = JSON.parse(readFileSync(ownerPath(dir), "utf8"));
+    const resolved = dir ?? brokerSingletonDir();
+    const parsed: unknown = JSON.parse(readFileSync(ownerPath(resolved), "utf8"));
     return isOwnerRecord(parsed) ? parsed : null;
   } catch {
     return null;
@@ -353,19 +415,29 @@ function removeOwnSingletonRecord(dir: string, owner: BrokerSingletonOwner): voi
   }
 }
 
-export function readProcessCommand(pid: number): string | null {
+export function readProcessArgv(pid: number): string[] | null {
   try {
     if (process.platform === "linux") {
-      return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim();
+      const raw = readFileSync(`/proc/${pid}/cmdline`, "utf8");
+      if (raw.length === 0) return null;
+      const parts = raw.split("\0");
+      if (parts.length > 0 && parts[parts.length - 1] === "") parts.pop();
+      return parts.length > 0 ? parts : null;
     }
-    return execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
+    const line = execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
       encoding: "utf8",
       timeout: 3_000,
       stdio: ["ignore", "pipe", "ignore"],
     }).trim();
+    return line.length > 0 ? tokenizeCommand(line) : null;
   } catch {
     return null;
   }
+}
+
+export function readProcessCommand(pid: number): string | null {
+  const argv = readProcessArgv(pid);
+  return argv !== null ? argv.join(" ") : null;
 }
 
 export function readLinuxProcessEnv(pid: number): Record<string, string> | null {
@@ -462,9 +534,8 @@ async function stopIncumbentProcess(
   waitMs: number,
 ): Promise<boolean> {
   if (pid === process.pid || pid <= 0) return false;
-  const cmd = readProcessCommand(pid);
-  const env = readLinuxProcessEnv(pid);
-  if (cmd === null || !isSquireBrokerProcess(cmd, env)) return isDone();
+  const argv = readProcessArgv(pid);
+  if (argv === null || !isSquireBrokerProcess(argv)) return isDone();
   const identity =
     startTime !== null ? { pid, start_time: startTime } : processBirthIdentity(pid);
   if (identity === null) return isDone();
@@ -524,11 +595,16 @@ export function findLegacyBrokerProcesses(): LegacyBrokerProcess[] {
     const space = trimmed.search(/\s/);
     if (space <= 0) continue;
     const pid = Number(trimmed.slice(0, space));
-    const command = trimmed.slice(space + 1).trim();
+    const fallbackCommand = trimmed.slice(space + 1).trim();
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
+    const argv = readProcessArgv(pid) ?? tokenizeCommand(fallbackCommand);
+    const parsed = parseSquireBrokerArgv(argv);
+    if (parsed === null) continue;
     const env = readLinuxProcessEnv(pid);
-    if (!isSquireBrokerProcess(command, env)) continue;
-    const version = env?.TRUSTY_SQUIRE_BROKER_VERSION?.trim() || versionFromBrokerCommand(command);
+    const version =
+      (parsed.entry ? versionFromBrokerEntry(parsed.entry) : null) ??
+      env?.TRUSTY_SQUIRE_BROKER_VERSION?.trim() ??
+      null;
     const profileDir =
       env?.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
       (env?.HOME ? join(env.HOME, ".trusty-squire", "chrome-profile") : null);
@@ -541,6 +617,7 @@ export function findLegacyBrokerProcesses(): LegacyBrokerProcess[] {
 
 /**
  * Acquire the per-OS-user broker singleton lock.
+ * - Fails closed if the shared per-user singleton lock directory is inaccessible.
  * - If no broker is running, takes ownership immediately (and supersedes any
  *   positively-identified legacy pre-singleton Squire broker).
  * - If an older broker is running, gracefully hands over via SIGTERM (with

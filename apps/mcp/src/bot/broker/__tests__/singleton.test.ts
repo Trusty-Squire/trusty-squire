@@ -1,16 +1,20 @@
-import { spawn, type ChildProcess } from "node:child_process";
+import { spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { accessSync, constants } from "node:fs";
 import { mkdir, mkdtemp, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { liveUnixSocket } from "../discovery.js";
 import {
   acquireBrokerInstallLock,
   acquireBrokerSingleton,
+  brokerSingletonDir,
   compareBrokerVersions,
   decideBrokerElection,
   findLegacyBrokerProcesses,
   isSquireBrokerProcess,
+  parseSquireBrokerArgv,
   readBrokerSingletonOwner,
   versionFromBrokerCommand,
   versionFromBrokerEntry,
@@ -31,6 +35,31 @@ afterEach(async () => {
 
 const SINGLETON_URL = new URL("../singleton.ts", import.meta.url).href;
 const BIN_PATH = fileURLToPath(new URL("../../../bin.ts", import.meta.url));
+const PW_HOME = userInfo().homedir;
+
+function bwrapAvailable(): boolean {
+  if (process.platform !== "linux") return false;
+  const probe = spawnSync("bwrap", ["--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true"], {
+    stdio: "ignore",
+    timeout: 5_000,
+  });
+  return probe.status === 0;
+}
+
+function defaultSingletonWritable(): boolean {
+  try {
+    const dir = brokerSingletonDir();
+    accessSync(dirname(dir), constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    try {
+      accessSync(PW_HOME, constants.W_OK | constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
 
 const VERSIONED_BROKER_SCRIPT = `
 import { acquireBrokerSingleton } from ${JSON.stringify(SINGLETON_URL)};
@@ -71,11 +100,12 @@ describe("broker singleton version comparison, identification, and election", ()
     expect(compareBrokerVersions("dev", "1.4.1-rc.1")).toBe(-1);
   });
 
-  it("positively identifies Squire brokers and rejects unrelated commands with a broker argument", async () => {
+  it("positively verifies executable, entrypoint, and subcommand and rejects unrelated processes", async () => {
     const root = await mkdtemp(join("/tmp", "ts-ident-"));
     roots.push(root);
     const squireEntry = join(root, "squire", "dist", "bin.js");
     const otherEntry = join(root, "other", "dist", "bin.js");
+    const dataConsumer = join(root, "consumer.js");
     await mkdir(join(root, "squire", "dist"), { recursive: true });
     await mkdir(join(root, "other", "dist"), { recursive: true });
     await writeFile(
@@ -88,19 +118,42 @@ describe("broker singleton version comparison, identification, and election", ()
     );
     await writeFile(squireEntry, "");
     await writeFile(otherEntry, "");
+    await writeFile(dataConsumer, "");
 
-    expect(isSquireBrokerProcess(`node ${squireEntry} broker`)).toBe(true);
+    // Positive Squire broker identifications
+    expect(isSquireBrokerProcess(["node", squireEntry, "broker"])).toBe(true);
+    expect(isSquireBrokerProcess(["/usr/bin/node", "--import", "tsx", BIN_PATH, "broker"])).toBe(
+      true,
+    );
     expect(
       isSquireBrokerProcess(
         "node /home/u/.trusty-squire/broker/1.2.8/node_modules/@trusty-squire/mcp/dist/bin.js broker",
       ),
     ).toBe(true);
-    expect(isSquireBrokerProcess("/usr/bin/beeline --squire-broker")).toBe(true);
+    expect(isSquireBrokerProcess(["/usr/bin/beeline", "--squire-broker"])).toBe(true);
+    expect(parseSquireBrokerArgv(["/usr/bin/beeline", "--squire-broker"])?.kind).toBe("beeline");
 
-    // Unrelated processes carrying `broker` MUST NOT match.
-    expect(isSquireBrokerProcess(`node ${otherEntry} broker`)).toBe(false);
+    // Negative counterexamples: MUST NEVER match
+    // 1. Python carrying --squire-broker
+    expect(isSquireBrokerProcess(["python3", "/tmp/foo.py", "--squire-broker"])).toBe(false);
+    expect(isSquireBrokerProcess("python3 -m http.server --squire-broker")).toBe(false);
+    // 2. Unrelated Node entry given a Squire broker path as a data argument
+    expect(
+      isSquireBrokerProcess([
+        "node",
+        dataConsumer,
+        "/home/u/.trusty-squire/broker/1.2.8/node_modules/@trusty-squire/mcp/dist/bin.js",
+        "broker",
+      ]),
+    ).toBe(false);
+    // 3. Unrelated Node entry with `broker` subcommand
+    expect(isSquireBrokerProcess(["node", otherEntry, "broker"])).toBe(false);
+    // 4. Squire entry running a different subcommand (not `broker`)
+    expect(isSquireBrokerProcess(["node", squireEntry, "server"])).toBe(false);
+    expect(isSquireBrokerProcess(["node", squireEntry, "connect", "broker"])).toBe(false);
+    // 5. Inline Node eval / shell / Python carrying `broker`
+    expect(isSquireBrokerProcess(["node", "-e", "setInterval(()=>{},1000)", "broker"])).toBe(false);
     expect(isSquireBrokerProcess("python3 /opt/mqtt/server.py broker")).toBe(false);
-    expect(isSquireBrokerProcess("node -e 'setInterval(()=>{},1000)' broker")).toBe(false);
     expect(isSquireBrokerProcess("/bin/sh -c 'sleep 60' _ broker")).toBe(false);
   });
 
@@ -178,45 +231,61 @@ describe("broker singleton version comparison, identification, and election", ()
 });
 
 describe("broker singleton cross-process enforcement", () => {
-  it("never signals an unrelated process whose arguments include broker during legacy handover", async () => {
+  it("never signals unrelated processes with inherited Squire env, Squire data args, or --squire-broker", async () => {
     const root = await mkdtemp(join("/tmp", "ts-unrelated-broker-"));
     roots.push(root);
     const unrelatedDir = join(root, "unrelated-app");
     const unrelatedScript = join(unrelatedDir, "dist", "bin.js");
+    const consumerScript = join(root, "consumer.js");
     await mkdir(join(unrelatedDir, "dist"), { recursive: true });
     await writeFile(
       join(unrelatedDir, "package.json"),
       JSON.stringify({ name: "unrelated-queue-app", version: "0.1.0" }),
     );
-    await writeFile(
-      unrelatedScript,
-      'process.stdout.write("ALIVE\\n"); setInterval(() => {}, 1000);\n',
-    );
-    const unrelated1 = spawn(process.execPath, [unrelatedScript, "broker"], {
+    const keepAlive = 'process.stdout.write("ALIVE\\n"); setInterval(() => {}, 1000);\n';
+    await writeFile(unrelatedScript, keepAlive);
+    await writeFile(consumerScript, keepAlive);
+
+    // 1. Unrelated Node entry with inherited TRUSTY_SQUIRE_BROKER_SOCKET + TRUSTY_SQUIRE_BROKER_UNIT=1
+    const withInheritedEnv = spawn(process.execPath, [unrelatedScript, "broker"], {
+      env: {
+        ...process.env,
+        TRUSTY_SQUIRE_BROKER_SOCKET: join(root, "inherited.sock"),
+        TRUSTY_SQUIRE_BROKER_UNIT: "1",
+      },
       stdio: ["ignore", "pipe", "pipe"],
     });
-    const unrelated2 = spawn(
+    // 2. Unrelated Node entry given a Squire broker path as a data argument
+    const withDataArg = spawn(
       process.execPath,
-      ["-e", 'process.stdout.write("ALIVE\\n"); setInterval(() => {}, 1000);', "broker"],
+      [
+        consumerScript,
+        "/home/u/.trusty-squire/broker/1.2.8/node_modules/@trusty-squire/mcp/dist/bin.js",
+        "broker",
+      ],
       { stdio: ["ignore", "pipe", "pipe"] },
     );
-    children.push(unrelated1, unrelated2);
-    let out1 = "";
-    let out2 = "";
-    unrelated1.stdout.on("data", (d: Buffer) => {
-      out1 += d.toString("utf8");
+    // 3. Unrelated script process carrying `--squire-broker`
+    const withFlag = spawn(process.execPath, [consumerScript, "--squire-broker"], {
+      stdio: ["ignore", "pipe", "pipe"],
     });
-    unrelated2.stdout.on("data", (d: Buffer) => {
-      out2 += d.toString("utf8");
+    children.push(withInheritedEnv, withDataArg, withFlag);
+    const outs = ["", "", ""];
+    [withInheritedEnv, withDataArg, withFlag].forEach((proc, idx) => {
+      proc.stdout.on("data", (d: Buffer) => {
+        outs[idx] += d.toString("utf8");
+      });
     });
     await vi.waitFor(() => {
-      expect(out1).toContain("ALIVE");
-      expect(out2).toContain("ALIVE");
+      expect(outs[0]).toContain("ALIVE");
+      expect(outs[1]).toContain("ALIVE");
+      expect(outs[2]).toContain("ALIVE");
     });
 
     const detected = findLegacyBrokerProcesses().map((p) => p.pid);
-    expect(detected).not.toContain(unrelated1.pid);
-    expect(detected).not.toContain(unrelated2.pid);
+    expect(detected).not.toContain(withInheritedEnv.pid);
+    expect(detected).not.toContain(withDataArg.pid);
+    expect(detected).not.toContain(withFlag.pid);
 
     const singletonDir = join(root, "singleton");
     const profileDir = join(root, "profile");
@@ -233,10 +302,12 @@ describe("broker singleton cross-process enforcement", () => {
       { singletonDir, checkLegacyBrokers: true },
     );
     try {
-      expect(lease.supersededPids).not.toContain(unrelated1.pid);
-      expect(lease.supersededPids).not.toContain(unrelated2.pid);
-      expect(unrelated1.exitCode).toBeNull();
-      expect(unrelated2.exitCode).toBeNull();
+      expect(lease.supersededPids).not.toContain(withInheritedEnv.pid);
+      expect(lease.supersededPids).not.toContain(withDataArg.pid);
+      expect(lease.supersededPids).not.toContain(withFlag.pid);
+      expect(withInheritedEnv.exitCode).toBeNull();
+      expect(withDataArg.exitCode).toBeNull();
+      expect(withFlag.exitCode).toBeNull();
     } finally {
       lease.release();
     }
@@ -296,7 +367,6 @@ describe("broker singleton cross-process enforcement", () => {
     expect(readBrokerSingletonOwner(singletonDir)?.version).toBe("1.2.8");
     expect(readBrokerSingletonOwner(singletonDir)?.pid).toBe(oldBroker.child.pid);
 
-    // Start a newer broker (1.4.1-rc.1) from a different config dir: it must supersede 1.2.8.
     const newBroker = startStub(newScript, "1.4.1-rc.1", pNew);
     await vi.waitFor(() => expect(newBroker.stdout()).toContain("READY:"), { timeout: 10_000 });
     const oldExit = await oldBroker.exited;
@@ -304,7 +374,6 @@ describe("broker singleton cross-process enforcement", () => {
     expect(readBrokerSingletonOwner(singletonDir)?.version).toBe("1.4.1-rc.1");
     expect(readBrokerSingletonOwner(singletonDir)?.pid).toBe(newBroker.child.pid);
 
-    // Starting an older broker (1.2.8) while 1.4.1-rc.1 is running must be refused.
     const olderCompetitor = startStub(oldScript, "1.2.8", pOld);
     const olderExit = await olderCompetitor.exited;
     expect(olderExit.code).toBe(1);
@@ -316,60 +385,200 @@ describe("broker singleton cross-process enforcement", () => {
     await newBroker.exited;
   }, 25_000);
 
-  it("refuses a second real broker daemon even with different HOME, config dir, and singleton env vars", async () => {
-    const root = await mkdtemp(join("/tmp", "ts-singleton-daemon-"));
-    roots.push(root);
-    const home1 = join(root, "h1");
-    const home2 = join(root, "h2");
-    const p1 = join(home1, ".trusty-squire", "chrome-profile");
-    const p2 = join(home2, ".trusty-squire", "chrome-profile");
-    await mkdir(p1, { recursive: true, mode: 0o700 });
-    await mkdir(p2, { recursive: true, mode: 0o700 });
-    const sock1 = join(home1, ".trusty-squire", "broker.sock");
-    const sock2 = join(home2, ".trusty-squire", "broker.sock");
+  it.skipIf(!bwrapAvailable())(
+    "cross-namespace bwrap: refuses startup when shared lock is inaccessible and enforces one broker across private /tmp sandboxes",
+    async () => {
+      const root = await mkdtemp(join("/tmp", "ts-bwrap-singleton-"));
+      roots.push(root);
+      const sharedSquire = join(root, "shared-squire");
+      const h1 = join(root, "h1");
+      const h2 = join(root, "h2");
+      const p1 = join(h1, ".trusty-squire", "chrome-profile");
+      const p2 = join(h2, ".trusty-squire", "chrome-profile");
+      await mkdir(sharedSquire, { recursive: true, mode: 0o700 });
+      await mkdir(p1, { recursive: true, mode: 0o700 });
+      await mkdir(p2, { recursive: true, mode: 0o700 });
+      const sock1 = join(h1, ".trusty-squire", "broker.sock");
+      const sock2 = join(h2, ".trusty-squire", "broker.sock");
 
-    const b1 = spawn(process.execPath, ["--import", "tsx", BIN_PATH, "broker"], {
-      env: {
-        ...process.env,
-        HOME: home1,
-        XDG_CONFIG_HOME: join(home1, ".config"),
-        TRUSTY_SQUIRE_PROFILE_DIR: p1,
-        TRUSTY_SQUIRE_BROKER_SOCKET: sock1,
-        // Production entry point MUST ignore this env var completely.
-        TRUSTY_SQUIRE_BROKER_SINGLETON_DIR: join(root, "ignored-1"),
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    children.push(b1);
-    await vi.waitFor(async () => expect(await liveUnixSocket(sock1)).toBe(true), {
-      timeout: 15_000,
-    });
+      // Part A: Private /tmp + hidden /run/user + read-only passwd home -> MUST fail closed.
+      const roSquire = join(root, "ro-squire");
+      await mkdir(roSquire, { recursive: true, mode: 0o700 });
+      const failClosed = spawn(
+        "bwrap",
+        [
+          "--ro-bind",
+          "/",
+          "/",
+          "--dev",
+          "/dev",
+          "--proc",
+          "/proc",
+          "--tmpfs",
+          "/tmp",
+          "--tmpfs",
+          "/run/user",
+          "--bind",
+          h1,
+          h1,
+          "--ro-bind",
+          roSquire,
+          join(PW_HOME, ".trusty-squire"),
+          process.execPath,
+          "--import",
+          "tsx",
+          BIN_PATH,
+          "broker",
+        ],
+        {
+          env: {
+            ...process.env,
+            HOME: h1,
+            XDG_CONFIG_HOME: join(h1, ".config"),
+            TRUSTY_SQUIRE_PROFILE_DIR: p1,
+            TRUSTY_SQUIRE_BROKER_SOCKET: sock1,
+          },
+          stdio: ["ignore", "pipe", "pipe"],
+        },
+      );
+      children.push(failClosed);
+      let failClosedStderr = "";
+      failClosed.stderr.on("data", (d: Buffer) => {
+        failClosedStderr += d.toString("utf8");
+      });
+      const failClosedCode = await new Promise<number | null>((resolve) =>
+        failClosed.once("exit", resolve),
+      );
+      expect(failClosedCode).toBe(1);
+      expect(failClosedStderr).toMatch(/Cannot access the shared per-user broker singleton/i);
+      expect(await liveUnixSocket(sock1)).toBe(false);
 
-    const b2 = spawn(process.execPath, ["--import", "tsx", BIN_PATH, "broker"], {
-      env: {
-        ...process.env,
-        HOME: home2,
-        XDG_CONFIG_HOME: join(home2, ".config"),
-        TRUSTY_SQUIRE_PROFILE_DIR: p2,
-        TRUSTY_SQUIRE_BROKER_SOCKET: sock2,
-        TRUSTY_SQUIRE_BROKER_SINGLETON_DIR: join(root, "ignored-2"),
-      },
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-    children.push(b2);
-    let b2Stderr = "";
-    b2.stderr.on("data", (chunk: Buffer) => {
-      b2Stderr += chunk.toString("utf8");
-    });
-    const b2Code = await new Promise<number | null>((resolve) => b2.once("exit", resolve));
-    expect(b2Code).toBe(1);
-    expect(b2Stderr).toMatch(/already running; refusing to start a second broker/i);
-    expect(b1.exitCode).toBeNull();
-    expect(await liveUnixSocket(sock1)).toBe(true);
-    expect(await liveUnixSocket(sock2)).toBe(false);
+      // Part B: Two bwrap sandboxes with separate private /tmp mounts and hidden /run/user
+      // sharing the per-user lock dir -> only the first broker starts; the second refuses.
+      const spawnInSandbox = (homeDir: string, profileDir: string, socketPath: string) => {
+        const proc = spawn(
+          "bwrap",
+          [
+            "--ro-bind",
+            "/",
+            "/",
+            "--dev",
+            "/dev",
+            "--proc",
+            "/proc",
+            "--tmpfs",
+            "/tmp",
+            "--tmpfs",
+            "/run/user",
+            "--bind",
+            homeDir,
+            homeDir,
+            "--bind",
+            sharedSquire,
+            join(PW_HOME, ".trusty-squire"),
+            process.execPath,
+            "--import",
+            "tsx",
+            BIN_PATH,
+            "broker",
+          ],
+          {
+            env: {
+              ...process.env,
+              HOME: homeDir,
+              XDG_CONFIG_HOME: join(homeDir, ".config"),
+              TRUSTY_SQUIRE_PROFILE_DIR: profileDir,
+              TRUSTY_SQUIRE_BROKER_SOCKET: socketPath,
+              TRUSTY_SQUIRE_BROKER_SINGLETON_DIR: join(homeDir, "ignored-override"),
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        children.push(proc);
+        return proc;
+      };
 
-    const b1Exited = new Promise<number | null>((resolve) => b1.once("exit", resolve));
-    b1.kill("SIGTERM");
-    expect(await b1Exited).toBe(0);
-  }, 30_000);
+      const sb1 = spawnInSandbox(h1, p1, sock1);
+      await vi.waitFor(async () => expect(await liveUnixSocket(sock1)).toBe(true), {
+        timeout: 15_000,
+      });
+
+      const sb2 = spawnInSandbox(h2, p2, sock2);
+      let sb2Stderr = "";
+      sb2.stderr.on("data", (d: Buffer) => {
+        sb2Stderr += d.toString("utf8");
+      });
+      const sb2Code = await new Promise<number | null>((resolve) => sb2.once("exit", resolve));
+      expect(sb2Code).toBe(1);
+      expect(sb2Stderr).toMatch(/already running; refusing to start a second broker/i);
+      expect(sb1.exitCode).toBeNull();
+      expect(await liveUnixSocket(sock1)).toBe(true);
+      expect(await liveUnixSocket(sock2)).toBe(false);
+
+      const sb1Exited = new Promise<number | null>((resolve) => sb1.once("exit", resolve));
+      sb1.kill("SIGTERM");
+      await sb1Exited;
+    },
+    35_000,
+  );
+
+  it.skipIf(!defaultSingletonWritable())(
+    "refuses a second real broker daemon even with different HOME, config dir, and singleton env vars",
+    async () => {
+      const root = await mkdtemp(join("/tmp", "ts-singleton-daemon-"));
+      roots.push(root);
+      const home1 = join(root, "h1");
+      const home2 = join(root, "h2");
+      const p1 = join(home1, ".trusty-squire", "chrome-profile");
+      const p2 = join(home2, ".trusty-squire", "chrome-profile");
+      await mkdir(p1, { recursive: true, mode: 0o700 });
+      await mkdir(p2, { recursive: true, mode: 0o700 });
+      const sock1 = join(home1, ".trusty-squire", "broker.sock");
+      const sock2 = join(home2, ".trusty-squire", "broker.sock");
+
+      const b1 = spawn(process.execPath, ["--import", "tsx", BIN_PATH, "broker"], {
+        env: {
+          ...process.env,
+          HOME: home1,
+          XDG_CONFIG_HOME: join(home1, ".config"),
+          TRUSTY_SQUIRE_PROFILE_DIR: p1,
+          TRUSTY_SQUIRE_BROKER_SOCKET: sock1,
+          TRUSTY_SQUIRE_BROKER_SINGLETON_DIR: join(root, "ignored-1"),
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      children.push(b1);
+      await vi.waitFor(async () => expect(await liveUnixSocket(sock1)).toBe(true), {
+        timeout: 15_000,
+      });
+
+      const b2 = spawn(process.execPath, ["--import", "tsx", BIN_PATH, "broker"], {
+        env: {
+          ...process.env,
+          HOME: home2,
+          XDG_CONFIG_HOME: join(home2, ".config"),
+          TRUSTY_SQUIRE_PROFILE_DIR: p2,
+          TRUSTY_SQUIRE_BROKER_SOCKET: sock2,
+          TRUSTY_SQUIRE_BROKER_SINGLETON_DIR: join(root, "ignored-2"),
+        },
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+      children.push(b2);
+      let b2Stderr = "";
+      b2.stderr.on("data", (chunk: Buffer) => {
+        b2Stderr += chunk.toString("utf8");
+      });
+      const b2Code = await new Promise<number | null>((resolve) => b2.once("exit", resolve));
+      expect(b2Code).toBe(1);
+      expect(b2Stderr).toMatch(/already running; refusing to start a second broker/i);
+      expect(b1.exitCode).toBeNull();
+      expect(await liveUnixSocket(sock1)).toBe(true);
+      expect(await liveUnixSocket(sock2)).toBe(false);
+
+      const b1Exited = new Promise<number | null>((resolve) => b1.once("exit", resolve));
+      b1.kill("SIGTERM");
+      expect(await b1Exited).toBe(0);
+    },
+    30_000,
+  );
 });

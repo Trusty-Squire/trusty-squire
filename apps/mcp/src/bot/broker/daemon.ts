@@ -35,8 +35,7 @@ import { BrokerRefusal } from "./refusal.js";
 import {
   acquireBrokerSingleton,
   isSquireBrokerProcess,
-  readLinuxProcessEnv,
-  readProcessCommand,
+  readProcessArgv,
 } from "./singleton.js";
 import { listenBroker } from "./transport.js";
 import { listenSharedMcp } from "./mcp-socket.js";
@@ -175,9 +174,9 @@ function lockedBrokerPid(profileDir: string): number | null {
 }
 
 function brokerCommandMatches(pid: number): boolean {
-  const command = readProcessCommand(pid);
-  if (command === null) return false;
-  return isSquireBrokerProcess(command, readLinuxProcessEnv(pid));
+  const argv = readProcessArgv(pid);
+  if (argv === null) return false;
+  return isSquireBrokerProcess(argv);
 }
 
 function brokerServesProfile(pid: number, profileDir: string): boolean {

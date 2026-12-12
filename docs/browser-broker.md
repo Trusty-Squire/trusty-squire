@@ -145,19 +145,21 @@ Both platforms carry the profile, HOME, PATH, intended display environment,
 installer independently probes both listeners AND verifies the serving broker's
 MCP `initialize` version before reporting success. Manager stdout alone never
 establishes readiness.
-At startup, every broker acquires a per-OS-user singleton lock derived solely
-from OS user identity (`/run/user/<uid>/trusty-squire-broker` on Linux,
-`<pw_home>/.trusty-squire/broker-singleton` on macOS and non-systemd hosts,
-ignoring `$HOME`/`$TMPDIR`/custom env overrides and shared across `PrivateTmp`
-mounts). Separate OS users on one host each keep their own broker. If another
-broker for the same OS user is already running, a strictly newer broker
+At startup, every broker acquires one canonical per-OS-user singleton lock
+derived solely from `os.userInfo().homedir`
+(`<pw_home>/.trusty-squire/broker-singleton`), ignoring `$HOME`, `$TMPDIR`,
+`$XDG_CONFIG_HOME`, `$XDG_RUNTIME_DIR`, and any custom env overrides, and
+failing closed (never falling back to `/tmp`) if that shared directory is
+inaccessible. Separate OS users on one host each keep their own broker. If
+another broker for the same OS user is already running, a strictly newer broker
 supersedes it via graceful `SIGTERM` handover (with bounded `SIGKILL` fallback),
 while an older or duplicate broker refuses before touching sockets or Chrome.
-Legacy pre-singleton process scans positively identify Squire broker processes
-(`@trusty-squire/mcp` or `--squire-broker`) before signaling. Only a
-service-started or superseding broker may stop a predecessor identified by the
-profile's SQLite write lock or broker sockets; an orphaned Chrome is identified
-by that profile's `SingletonLock` and receives a graceful `SIGINT` first.
+Legacy pre-singleton process scans strictly verify the executable, script
+entrypoint (`@trusty-squire/mcp`), and `broker` subcommand (or `beeline
+--squire-broker`) before signaling. Only a service-started or superseding broker
+may stop a predecessor identified by the profile's SQLite write lock or broker
+sockets; an orphaned Chrome is identified by that profile's `SingletonLock` and
+receives a graceful `SIGINT` first.
 
 Services execute a durable Node `dist/bin.js broker` entry. If connect runs from an
 npx cache, it first preserves the whole package/dependency tree under
