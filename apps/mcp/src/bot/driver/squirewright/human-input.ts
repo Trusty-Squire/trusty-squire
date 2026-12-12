@@ -153,13 +153,20 @@ export function generateKeystrokeDelays(
     options.rng ?? (options.seed !== undefined ? createSeededRng(options.seed) : Math.random);
   const delays: number[] = [];
   for (let i = 0; i < length; i++) {
-    // Right-skewed flight timing plus occasional natural rhythm hesitation (~18% chance).
-    const u = rng();
-    const base = 10 + u * u * 85;
-    const extra = rng() < 0.18 ? 35 + rng() * 65 : 0;
+    // Occasional brief natural rhythm pause (~12% chance) + normal jitter.
+    const base = 18 + rng() * 44;
+    const extra = rng() < 0.12 ? 25 + rng() * 45 : 0;
     delays.push(Math.round(base + extra));
   }
   return delays;
+}
+
+/** Generate a single right-skewed inter-key flight delay for humanized text entry. */
+function sampleHumanTypeFlightMs(rng: RandomSource): number {
+  const u = rng();
+  const base = 10 + u * u * 85;
+  const extra = rng() < 0.18 ? 35 + rng() * 65 : 0;
+  return Math.round(base + extra);
 }
 
 /** Generate a brief post-arrival hover settle duration before mouse press (`~25–45ms`). */
@@ -425,17 +432,14 @@ function splitGraphemes(text: string): string[] {
  * - When `humanize: true` (default): emits authentic CDP `Input.dispatchKeyEvent`
  *   (`keyDown` -> physical key hold -> `keyUp`) with jittered inter-key flight
  *   delays for standard US-ASCII keyboard characters, falling back to
- *   `Input.insertText` only for non-ASCII / IME / multi-codepoint graphemes.
+ *   `Input.insertText` for literal tabs, non-ASCII, and multi-codepoint graphemes.
  * - When `humanize: false`: emits a single fast atomic `Input.insertText`.
  */
 export async function dispatchHumanType(
   client: RawCdpClient,
   sessionId: string,
   text: string,
-  options: HumanInputOptions & {
-    onBeforeChar?: (index: number) => void | Promise<void>;
-    onAfterChar?: (index: number) => void | Promise<void>;
-  } = {},
+  options: HumanInputOptions = {},
 ): Promise<void> {
   if (text.length === 0) return;
   const humanize = options.humanize ?? true;
@@ -446,22 +450,45 @@ export async function dispatchHumanType(
   };
 
   if (!humanize) {
-    await options.onBeforeChar?.(0);
     await client.send("Input.insertText", { text }, sendOpts);
-    await options.onAfterChar?.(0);
     return;
   }
 
   const rng = getRng(options);
   const chars = splitGraphemes(text);
-  const delays = generateKeystrokeDelays(chars.length, { humanize: true, rng });
   for (let i = 0; i < chars.length; i++) {
     const ch = chars[i]!;
-    await options.onBeforeChar?.(i);
     if (ch === "\n" || ch === "\r" || ch === "\r\n") {
-      await dispatchKeyPress(client, sessionId, "Enter", { ...options, humanize: true, rng });
-    } else if (ch === "\t") {
-      await dispatchKeyPress(client, sessionId, "Tab", { ...options, humanize: true, rng });
+      await client.send(
+        "Input.dispatchKeyEvent",
+        {
+          type: "keyDown",
+          key: "Enter",
+          code: "Enter",
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+          modifiers: 0,
+          text: "\r",
+          unmodifiedText: "\r",
+        },
+        sendOpts,
+      );
+      const holdMs = sampleKeyHoldMs({ humanize: true, rng });
+      if (holdMs > 0) {
+        await sleepAbortable(holdMs, options.signal);
+      }
+      await client.send(
+        "Input.dispatchKeyEvent",
+        {
+          type: "keyUp",
+          key: "Enter",
+          code: "Enter",
+          windowsVirtualKeyCode: 13,
+          nativeVirtualKeyCode: 13,
+          modifiers: 0,
+        },
+        sendOpts,
+      );
     } else {
       const asciiSpec = resolvePrintableAsciiKey(ch);
       if (asciiSpec !== null) {
@@ -499,9 +526,13 @@ export async function dispatchHumanType(
         await client.send("Input.insertText", { text: ch }, sendOpts);
       }
     }
-    await options.onAfterChar?.(i);
-    if (i < chars.length - 1 && delays[i]! > 0) {
-      await sleepAbortable(delays[i]!, options.signal);
+    // Apply inter-key flight jitter between characters in multi-character calls
+    // and after single-character calls (e.g. per-character focus-checked typing loops).
+    if (i < chars.length - 1 || chars.length === 1) {
+      const flightMs = sampleHumanTypeFlightMs(rng);
+      if (flightMs > 0) {
+        await sleepAbortable(flightMs, options.signal);
+      }
     }
   }
 }
@@ -604,13 +635,6 @@ export async function dispatchKeyPress(
     },
     sendOpts,
   );
-
-  if (options.humanize === true) {
-    const holdMs = sampleKeyHoldMs({ humanize: true, rng: getRng(options) });
-    if (holdMs > 0) {
-      await sleepAbortable(holdMs, options.signal);
-    }
-  }
 
   await client.send(
     "Input.dispatchKeyEvent",

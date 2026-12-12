@@ -1719,6 +1719,7 @@ export async function performType(
 
     // Verify exact recipient focus & live document generation immediately prior
     // to delivering unsealed text.
+    const chars = Array.from(text);
     if (!ctx.humanize) {
       await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
       await dispatchHumanType(ctx.client, ctx.mainSessionId, text, {
@@ -1727,18 +1728,16 @@ export async function performType(
         signal: midFillAbort.signal,
       });
     } else {
-      await dispatchHumanType(ctx.client, ctx.mainSessionId, text, {
-        humanize: true,
-        ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
-        timeoutMs: ctx.timeoutMs,
-        signal: midFillAbort.signal,
-        onBeforeChar: async () => {
-          await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
-        },
-        onAfterChar: () => {
-          throwIfMidFillAborted();
-        },
-      });
+      for (const ch of chars) {
+        await assertFocusedNodeMatches(ctx, resolved, pinnedFrame, midFillAbort.signal);
+        await dispatchHumanType(ctx.client, ctx.mainSessionId, ch, {
+          humanize: true,
+          ...(ctx.rng !== undefined ? { rng: ctx.rng } : {}),
+          timeoutMs: ctx.timeoutMs,
+          signal: midFillAbort.signal,
+        });
+        throwIfMidFillAborted();
+      }
     }
   } finally {
     offFrameNav();
@@ -1831,16 +1830,15 @@ export async function performPress(ctx: ActionContext, key: string): Promise<voi
 }
 
 interface ElementScrollProbe {
-  status: "stale_ref" | "no_scrollable_ancestor" | "ready";
+  status: "stale_ref" | "no_scrollable_ancestor" | "at_boundary" | "ready";
   scrollTop?: number;
   scrollHeight?: number;
   clientHeight?: number;
-  rectLeft?: number;
-  rectTop?: number;
-  rectWidth?: number;
-  rectHeight?: number;
-  viewportWidth?: number;
-  viewportHeight?: number;
+  remaining?: number;
+  isRootScroller?: boolean;
+  canWheel?: boolean;
+  wheelX?: number;
+  wheelY?: number;
 }
 
 interface PageScrollMetrics {
@@ -1917,17 +1915,48 @@ export async function performScroll(
       return;
     }
 
+    const jitterRatioX = ctx.humanize ? (rng() - 0.5) * 0.35 : 0;
+    const jitterRatioY = ctx.humanize ? (rng() - 0.5) * 0.35 : 0;
+
     const probe = await callFunctionOnBackendNodeIsolated<ElementScrollProbe>(
       ctx.client,
       resolved.cdpSessionId,
       resolved.cdpFrameId,
       resolved.backendNodeId,
-      `function() {
+      `function(dir, jxRatio, jyRatio) {
         if (!this.isConnected) return { status: "stale_ref" };
         const doc = this.ownerDocument;
         const win = doc.defaultView;
         const viewportWidth = win ? win.innerWidth : 0;
         const viewportHeight = win ? win.innerHeight : 0;
+        const deepElementFromPoint = (root, x, y) => {
+          let hit = typeof root.elementFromPoint === "function" ? root.elementFromPoint(x, y) : null;
+          const seen = new Set();
+          while (
+            hit &&
+            !seen.has(hit) &&
+            hit.shadowRoot &&
+            typeof hit.shadowRoot.elementFromPoint === "function"
+          ) {
+            seen.add(hit);
+            const inner = hit.shadowRoot.elementFromPoint(x, y);
+            if (!inner || inner === hit) break;
+            hit = inner;
+          }
+          return hit;
+        };
+        const isTargetOrDescendant = (target, node) => {
+          let cursor = node;
+          while (cursor !== null) {
+            if (cursor === target) return true;
+            const root = cursor.getRootNode();
+            cursor =
+              cursor.assignedSlot ||
+              cursor.parentElement ||
+              (root instanceof ShadowRoot ? root.host : null);
+          }
+          return false;
+        };
         let current = this;
         while (current !== null) {
           const rootScroller = current === doc.scrollingElement;
@@ -1939,20 +1968,49 @@ export async function performScroll(
                 !["hidden", "clip"].includes(getComputedStyle(doc.body || current).overflowY)
               : ["auto", "scroll", "overlay"].includes(style.overflowY))
           ) {
+            const scrollTop = current.scrollTop;
+            const scrollHeight = current.scrollHeight;
+            const clientHeight = current.clientHeight;
+            const maxScrollTop = Math.max(0, scrollHeight - clientHeight);
+            const remaining =
+              dir === "down" ? Math.max(0, maxScrollTop - scrollTop) : Math.max(0, scrollTop);
+            if (remaining < 1) {
+              return { status: "at_boundary" };
+            }
             const rect = rootScroller
               ? { left: 0, top: 0, width: viewportWidth, height: viewportHeight }
               : current.getBoundingClientRect();
+            const visLeft = Math.max(0, rect.left);
+            const visTop = Math.max(0, rect.top);
+            const visRight = Math.min(viewportWidth, rect.left + rect.width);
+            const visBottom = Math.min(viewportHeight, rect.top + rect.height);
+            const visW = visRight - visLeft;
+            const visH = visBottom - visTop;
+            let canWheel = false;
+            let wheelX = 0;
+            let wheelY = 0;
+            if (visW >= 4 && visH >= 4) {
+              const jx = Math.max(-24, Math.min(24, visW * jxRatio));
+              const jy = Math.max(-24, Math.min(24, visH * jyRatio));
+              wheelX = Math.round(visLeft + visW / 2 + jx);
+              wheelY = Math.round(visTop + visH / 2 + jy);
+              if (rootScroller) {
+                canWheel = true;
+              } else {
+                const hit = deepElementFromPoint(doc, wheelX, wheelY);
+                canWheel = hit !== null && isTargetOrDescendant(current, hit);
+              }
+            }
             return {
               status: "ready",
-              scrollTop: current.scrollTop,
-              scrollHeight: current.scrollHeight,
-              clientHeight: current.clientHeight,
-              rectLeft: rect.left,
-              rectTop: rect.top,
-              rectWidth: rect.width,
-              rectHeight: rect.height,
-              viewportWidth,
-              viewportHeight,
+              scrollTop,
+              scrollHeight,
+              clientHeight,
+              remaining,
+              isRootScroller: rootScroller,
+              canWheel,
+              wheelX,
+              wheelY,
             };
           }
           const root = current.getRootNode();
@@ -1963,55 +2021,81 @@ export async function performScroll(
         }
         return { status: "no_scrollable_ancestor" };
       }`,
-      [],
+      [direction, jitterRatioX, jitterRatioY],
       {
         timeoutMs: ctx.timeoutMs,
         ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
       },
     );
 
+    if (probe.status === "at_boundary") {
+      return;
+    }
     if (probe.status !== "ready") {
       throw new Error(probe.status);
     }
 
     const beforeScrollTop = probe.scrollTop ?? 0;
-    const scrollHeight = probe.scrollHeight ?? 0;
     const clientHeight = probe.clientHeight ?? 0;
-    const step = Math.max(120, Math.round(clientHeight * 0.8));
+    const remaining = Math.floor(probe.remaining ?? 0);
+    if (remaining < 1) {
+      return;
+    }
+
+    const desiredStep = Math.max(1, Math.round(clientHeight * 0.8));
+    const step = Math.min(desiredStep, remaining);
     const deltaY = direction === "down" ? step : -step;
-    const canScroll =
-      direction === "down"
-        ? beforeScrollTop + clientHeight < scrollHeight - 1
-        : beforeScrollTop > 0;
 
-    const visLeft = Math.max(0, probe.rectLeft ?? 0);
-    const visTop = Math.max(0, probe.rectTop ?? 0);
-    const visRight = Math.min(
-      probe.viewportWidth ?? 0,
-      (probe.rectLeft ?? 0) + (probe.rectWidth ?? 0),
-    );
-    const visBottom = Math.min(
-      probe.viewportHeight ?? 0,
-      (probe.rectTop ?? 0) + (probe.rectHeight ?? 0),
-    );
-    const visW = visRight - visLeft;
-    const visH = visBottom - visTop;
+    let canWheel = probe.canWheel === true;
+    let targetPoint: PointerPoint = {
+      x: Math.round(probe.wheelX ?? 0),
+      y: Math.round(probe.wheelY ?? 0),
+    };
 
-    if (visW >= 4 && visH >= 4) {
-      const jitterX = ctx.humanize ? (rng() - 0.5) * Math.min(24, visW * 0.35) : 0;
-      const jitterY = ctx.humanize ? (rng() - 0.5) * Math.min(24, visH * 0.35) : 0;
-      let targetPoint: PointerPoint = {
-        x: Math.round(visLeft + visW / 2 + jitterX),
-        y: Math.round(visTop + visH / 2 + jitterY),
+    if (canWheel && !resolved.frame.isMainFrame) {
+      const frameOffset = await computeFrameViewportOffset(ctx, resolved.frame);
+      targetPoint = {
+        x: Math.round(targetPoint.x + frameOffset.offsetX),
+        y: Math.round(targetPoint.y + frameOffset.offsetY),
       };
-      if (!resolved.frame.isMainFrame) {
-        const frameOffset = await computeFrameViewportOffset(ctx, resolved.frame);
-        targetPoint = {
-          x: Math.round(targetPoint.x + frameOffset.offsetX),
-          y: Math.round(targetPoint.y + frameOffset.offsetY),
-        };
+      if (frameOffset.topOwnerBackendNodeId !== null) {
+        try {
+          const topHit = await ctx.client.send<{ backendNodeId?: number }>(
+            "DOM.getNodeForLocation",
+            {
+              x: Math.round(targetPoint.x),
+              y: Math.round(targetPoint.y),
+              includeUserAgentShadowDOM: true,
+              ignorePointerEventsNone: false,
+            },
+            {
+              sessionId: ctx.mainSessionId,
+              timeoutMs: ctx.timeoutMs,
+              ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+            },
+          );
+          if (typeof topHit.backendNodeId !== "number") {
+            canWheel = false;
+          } else {
+            const okTop = await isHitNodeSameOrDescendant(
+              ctx.client,
+              ctx.mainSessionId,
+              frameOffset.topOwnerBackendNodeId,
+              topHit.backendNodeId,
+              {
+                timeoutMs: ctx.timeoutMs,
+                ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+              },
+            );
+            if (!okTop) canWheel = false;
+          }
+        } catch {
+          canWheel = false;
+        }
       }
+    }
 
+    if (canWheel) {
       await ctx.withDialogInterrupt(async () => {
         ctx.revalidate(pinnedFrame);
         const nextPtr = await dispatchHumanWheel(
@@ -2029,10 +2113,6 @@ export async function performScroll(
         );
         ctx.setPointer(nextPtr);
       });
-
-      if (!canScroll) {
-        return;
-      }
 
       const afterScrollTop = await callFunctionOnBackendNodeIsolated<number | null>(
         ctx.client,

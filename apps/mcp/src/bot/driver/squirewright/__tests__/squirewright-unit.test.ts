@@ -54,7 +54,7 @@ import { performScroll, type ActionContext, type LiveFrameRecord } from "../acti
 import { detectTier1CaptchaWidgets } from "../captcha-tier1.js";
 import { SquirewrightDriver } from "../driver.js";
 import { observeSquirewrightPage } from "../observe.js";
-import { asDocumentGeneration } from "../../types.js";
+import { asDocumentGeneration, type OpaqueTargetRef } from "../../types.js";
 
 class MockCdpTransport implements CdpTransport {
   readonly sent: string[] = [];
@@ -455,6 +455,19 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         // Non-ASCII graphemes ('é', '🚀') fall back cleanly to Input.insertText.
         expect(insertEvents.map((e) => e.params.text)).toEqual(["é", "🚀"]);
 
+        // Literal tabs route through Input.insertText so focus stays in textareas/inputs.
+        recorded.length = 0;
+        await dispatchHumanType(client, "sess-1", "a\tb", { humanize: true, seed: 202 });
+        const tabKeyEvents = recorded.filter((r) => r.method === "Input.dispatchKeyEvent");
+        const tabInsertEvents = recorded.filter((r) => r.method === "Input.insertText");
+        expect(tabKeyEvents.map((e) => `${String(e.params.type)}:${String(e.params.key)}`)).toEqual([
+          "keyDown:a",
+          "keyUp:a",
+          "keyDown:b",
+          "keyUp:b",
+        ]);
+        expect(tabInsertEvents.map((e) => e.params.text)).toEqual(["\t"]);
+
         // Fast deterministic mode (`humanize: false`) uses a single atomic Input.insertText.
         recorded.length = 0;
         await dispatchHumanType(client, "sess-1", "SHIELD-2026", { humanize: false });
@@ -571,6 +584,131 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       const fallback = await runPageScrollScenario(false);
       expect(fallback.wheelEvents.length).toBeGreaterThan(0);
       expect(fallback.evalExpressions.some((e) => e.includes("window.scrollBy"))).toBe(true);
+
+      // Targeted element scroll: at-boundary skips wheel & fallback; covered skips wheel and uses fallback.
+      const runElementScrollScenario = async (mode: "at_boundary" | "covered") => {
+        const wheelEvents: Array<Record<string, unknown>> = [];
+        let fallbackScrollToCalls = 0;
+
+        const transport = new MockCdpTransport();
+        const origSend = transport.send.bind(transport);
+        transport.send = (message: string): void => {
+          origSend(message);
+          const req = JSON.parse(message) as {
+            id: number;
+            method: string;
+            params?: Record<string, unknown>;
+          };
+          if (req.method === "Page.createIsolatedWorld") {
+            queueMicrotask(() =>
+              transport.emitIncoming({ id: req.id, result: { executionContextId: 1 } }),
+            );
+            return;
+          }
+          if (req.method === "DOM.resolveNode") {
+            queueMicrotask(() =>
+              transport.emitIncoming({ id: req.id, result: { object: { objectId: "obj-1" } } }),
+            );
+            return;
+          }
+          if (req.method === "Input.dispatchMouseEvent") {
+            if (req.params?.type === "mouseWheel") wheelEvents.push(req.params);
+            queueMicrotask(() => transport.emitIncoming({ id: req.id, result: {} }));
+            return;
+          }
+          if (req.method === "Runtime.callFunctionOn") {
+            const fnSrc = String(req.params?.functionDeclaration ?? "");
+            if (fnSrc.includes("deepElementFromPoint")) {
+              const value =
+                mode === "at_boundary"
+                  ? { status: "at_boundary" }
+                  : {
+                      status: "ready",
+                      scrollTop: 0,
+                      scrollHeight: 1000,
+                      clientHeight: 200,
+                      remaining: 800,
+                      isRootScroller: false,
+                      canWheel: false,
+                      wheelX: 160,
+                      wheelY: 160,
+                    };
+              queueMicrotask(() =>
+                transport.emitIncoming({ id: req.id, result: { result: { value } } }),
+              );
+              return;
+            }
+            if (fnSrc.includes("current.scrollTo")) {
+              fallbackScrollToCalls += 1;
+              queueMicrotask(() =>
+                transport.emitIncoming({ id: req.id, result: { result: { value: "scrolled" } } }),
+              );
+              return;
+            }
+            if (fnSrc.includes("isConnected")) {
+              queueMicrotask(() =>
+                transport.emitIncoming({ id: req.id, result: { result: { value: true } } }),
+              );
+              return;
+            }
+          }
+          queueMicrotask(() => transport.emitIncoming({ id: req.id, result: {} }));
+        };
+
+        const client = new RawCdpClient(transport, { defaultTimeoutMs: 2_000 });
+        let pointer = { x: 40, y: 40 };
+        const mainFrame: LiveFrameRecord = {
+          cdpFrameId: "F1",
+          frameId: "frame_main",
+          parentCdpFrameId: null,
+          cdpSessionId: "sess-1",
+          url: "https://example.test/",
+          origin: "https://example.test",
+          framePath: "main",
+          frameDocGen: 1,
+          isMainFrame: true,
+        };
+        const ctx: ActionContext = {
+          client,
+          mainSessionId: "sess-1",
+          mainCdpFrameId: "F1",
+          humanize: false,
+          timeoutMs: 2_000,
+          getPointer: () => pointer,
+          setPointer: (next) => {
+            pointer = next;
+          },
+          revalidate: () => undefined,
+          resolveFrame: () => mainFrame,
+          getMainFrame: () => mainFrame,
+          getFrameByCdpId: () => mainFrame,
+          resolveRef: () => ({
+            selector: "#scroller-inner",
+            backendNodeId: 42,
+            cdpSessionId: "sess-1",
+            cdpFrameId: "F1",
+          }),
+          withDialogInterrupt: async (fn) => await fn(),
+        };
+
+        try {
+          await performScroll(ctx, "down", {
+            kind: "ref",
+            ref: "e1" as unknown as OpaqueTargetRef,
+          });
+          return { wheelEvents, fallbackScrollToCalls };
+        } finally {
+          await client.close();
+        }
+      };
+
+      const atBoundary = await runElementScrollScenario("at_boundary");
+      expect(atBoundary.wheelEvents).toHaveLength(0);
+      expect(atBoundary.fallbackScrollToCalls).toBe(0);
+
+      const covered = await runElementScrollScenario("covered");
+      expect(covered.wheelEvents).toHaveLength(0);
+      expect(covered.fallbackScrollToCalls).toBe(1);
     });
   });
 
