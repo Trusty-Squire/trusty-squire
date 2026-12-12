@@ -479,6 +479,12 @@ function writeTurnOutput(
   if (!turn.ok && turn.error !== undefined) {
     stderr.write(`[${turn.error.code}] ${turn.error.message}\n`);
   }
+  if (meta.needsOwnerAction !== undefined) {
+    stderr.write(`[needs_owner_action] ${meta.needsOwnerAction.reason}\n`);
+    if (meta.needsOwnerAction.shareUrl !== undefined) {
+      stderr.write(`Share URL: ${meta.needsOwnerAction.shareUrl}\n`);
+    }
+  }
   if (meta.resumeToken !== undefined && sessionId.length > 0) {
     writePlainTextHandoff(stderr, sessionId, meta.resumeToken);
   }
@@ -545,13 +551,16 @@ function turnNeedsOwnerAction(
   turn: ReplTurnResult,
   priorOwnerAction?: NeedsOwnerActionStatus,
 ): NeedsOwnerActionStatus | undefined {
-  let activeShareOwnerAction: NeedsOwnerActionStatus | undefined = priorOwnerAction;
-  let otherOwnerAction: NeedsOwnerActionStatus | undefined;
+  // The newest owner action wins: one reported in this turn supersedes one
+  // carried in (an earlier share or a landing hand-off), and a successful
+  // page.stopShare clears any share-backed one before it.
+  let latest: NeedsOwnerActionStatus | undefined;
+  let carried = priorOwnerAction;
   let sawShareLifecycleReceipt = false;
   for (const r of turn.receipts) {
-    if (r.method === "page.share" && r.status === "needs_owner_action") {
-      sawShareLifecycleReceipt = true;
-      activeShareOwnerAction = {
+    if (r.status === "needs_owner_action") {
+      if (r.method === "page.share") sawShareLifecycleReceipt = true;
+      latest = {
         status: "needs_owner_action",
         reason: r.reason ?? r.message ?? "owner_action_required",
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
@@ -559,18 +568,11 @@ function turnNeedsOwnerAction(
       };
     } else if (r.method === "page.stopShare" && r.status === "ok") {
       sawShareLifecycleReceipt = true;
-      activeShareOwnerAction = undefined;
-    } else if (r.status === "needs_owner_action") {
-      otherOwnerAction = {
-        status: "needs_owner_action",
-        reason: r.reason ?? r.message ?? "owner_action_required",
-        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
-        receiptId: r.callId,
-      };
+      if (latest?.shareUrl !== undefined) latest = undefined;
+      if (carried?.shareUrl !== undefined) carried = undefined;
     }
   }
-  if (activeShareOwnerAction !== undefined) return activeShareOwnerAction;
-  if (otherOwnerAction !== undefined) return otherOwnerAction;
+  if (latest !== undefined) return latest;
   if (
     !sawShareLifecycleReceipt &&
     turn.ok &&
@@ -587,7 +589,7 @@ function turnNeedsOwnerAction(
           : turn.receipts[turn.receipts.length - 1]?.callId ?? "cli_turn",
     };
   }
-  return undefined;
+  return carried;
 }
 
 function turnHasPendingApproval(turn: ReplTurnResult): boolean {
@@ -805,13 +807,18 @@ async function resumeBrokerSessionForCli(
 }
 
 type BrokerShareProbeState = "live" | "ended" | "expired" | "unknown";
+interface BrokerShareProbe {
+  readonly state: BrokerShareProbeState;
+  /** The link of the live share, when the broker reports it. */
+  readonly shareUrl?: string;
+}
 
 async function probeBrokerShareStatus(
   client: BrokerClient,
   sessionId: string,
   account: BrokerAccount | undefined,
-): Promise<BrokerShareProbeState> {
-  if (sessionId.length === 0 || !client.isConnected()) return "unknown";
+): Promise<BrokerShareProbe> {
+  if (sessionId.length === 0 || !client.isConnected()) return { state: "unknown" };
   try {
     const raw = (await client.call(
       "rpc",
@@ -825,18 +832,21 @@ async function probeBrokerShareStatus(
       `cli:share-status:${randomUUID()}`,
     )) as BrokerRpcResponse;
     if (raw.ok && isRecord(raw.result) && typeof raw.result.active === "boolean") {
-      return raw.result.active ? "live" : "ended";
+      if (!raw.result.active) return { state: "ended" };
+      return typeof raw.result.shareUrl === "string"
+        ? { state: "live", shareUrl: raw.result.shareUrl }
+        : { state: "live" };
     }
     if (!raw.ok && raw.error?.code === "stale_lease") {
-      return "expired";
+      return { state: "expired" };
     }
   } catch (err) {
     if (err instanceof BrokerRefusal && err.code === "stale_lease") {
-      return "expired";
+      return { state: "expired" };
     }
     // Older broker without page.shareStatus — fall back to receipt state.
   }
-  return "unknown";
+  return { state: "unknown" };
 }
 
 async function resolveLiveOwnerActionForCli(
@@ -855,11 +865,16 @@ async function resolveLiveOwnerActionForCli(
   if (candidate.shareUrl === undefined) {
     return { needsOwnerAction: candidate, sessionExpired: false };
   }
-  const state = await probeBrokerShareStatus(client, sessionId, account);
-  if (state === "expired") {
+  const probe = await probeBrokerShareStatus(client, sessionId, account);
+  if (probe.state === "expired") {
     return { needsOwnerAction: undefined, sessionExpired: true };
   }
-  if (state === "ended") {
+  // A share that ended, or was replaced by one with a different link, leaves
+  // the reported link dead.
+  if (
+    probe.state === "ended" ||
+    (probe.shareUrl !== undefined && probe.shareUrl !== candidate.shareUrl)
+  ) {
     return { needsOwnerAction: undefined, sessionExpired: false };
   }
   return { needsOwnerAction: candidate, sessionExpired: false };

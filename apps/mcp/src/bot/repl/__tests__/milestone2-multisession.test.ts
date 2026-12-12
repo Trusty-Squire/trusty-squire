@@ -2870,6 +2870,7 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
     const navShare = "https://share.test/s/nav/";
     let opened = 0;
     let shareLive = true;
+    let liveShareUrl: string | undefined;
     const handoffs: string[] = [];
     const closes: string[] = [];
     const receipt = (callId: string, method: string, extra: Record<string, unknown> = {}) => ({
@@ -2905,7 +2906,12 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
         }
         if (method === "rpc") {
           if (params.method === "page.shareStatus") {
-            return { rpcVersion: 1, ok: true, result: { active: shareLive }, receipt: receipt("r_status", "page.shareStatus") };
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: { active: shareLive, ...(liveShareUrl !== undefined ? { shareUrl: liveShareUrl } : {}) },
+              receipt: receipt("r_status", "page.shareStatus"),
+            };
           }
           if (params.method === "page.navigate") {
             return {
@@ -2955,8 +2961,52 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
         sessionId: "sess_cap_1",
         resumeToken: "tok_cap",
       });
-      expect(handoffs).toEqual(["sess_cap_1"]);
+      expect(handoffs).toContain("sess_cap_1");
       expect(closes).toEqual([]);
+
+      // 1b. Plain-text exec prints the hand-off and its link with the resume line.
+      const textErr = captureStream();
+      expect(
+        await runReplCli(["exec", "--socket", sock, "--url", "https://example.com", "-e", `return "landed";`], {
+          stdout: captureStream().stream,
+          stderr: textErr.stream,
+          isTTY: false,
+          guard: testGuard,
+        }),
+      ).toBe(0);
+      const text = textErr.read();
+      expect(text).toContain("[needs_owner_action] captcha_unsolved");
+      expect(text).toContain(`Share URL: ${landingShare}`);
+      expect(text).toContain("resume with: --session sess_cap_2 --resume-token tok_cap");
+
+      // 1c. A captcha hit later in the script replaces the landing share: the
+      //     newer link is reported, checked against the live share.
+      liveShareUrl = navShare;
+      const out3 = captureStream();
+      expect(
+        await runReplCli(
+          ["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", `await page.navigate("https://example.com/next"); return "navigated";`],
+          { stdout: out3.stream, stderr: captureStream().stream, isTTY: false, guard: testGuard },
+        ),
+      ).toBe(0);
+      expect(JSON.parse(out3.read())).toMatchObject({
+        status: "needs_owner_action",
+        needsOwnerAction: { shareUrl: navShare, receiptId: "r_nav" },
+      });
+
+      // 1d. A reported link whose share was replaced is dead and not reported.
+      liveShareUrl = "https://share.test/s/someone-else/";
+      const out4 = captureStream();
+      expect(
+        await runReplCli(["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", `return "landed";`], {
+          stdout: out4.stream,
+          stderr: captureStream().stream,
+          isTTY: false,
+          guard: testGuard,
+        }),
+      ).toBe(0);
+      expect(JSON.parse(out4.read()).needsOwnerAction).toBeUndefined();
+      liveShareUrl = undefined;
 
       // 2. After the person clears the check, the agent resumes the same session.
       shareLive = false;
@@ -2977,13 +3027,13 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
         ok: true,
         status: "needs_owner_action",
         needsOwnerAction: { reason: "captcha_unsolved", shareUrl: landingShare },
-        sessionId: "sess_cap_2",
+        sessionId: "sess_cap_5",
         closed: false,
       });
 
       // 4. MCP repl with an existing session and a url: the navigate receipt is kept.
       const nav = await mcpRuntime.execute({
-        sessionId: "sess_cap_2",
+        sessionId: "sess_cap_5",
         url: "https://example.com/next",
         code: `return "navigated";`,
       });
@@ -2996,8 +3046,8 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
 
       // 5. After the human check the agent carries on in the same session.
       shareLive = false;
-      const after = await mcpRuntime.execute({ sessionId: "sess_cap_2", code: `return "continued";` });
-      expect(after).toMatchObject({ ok: true, value: "continued", sessionId: "sess_cap_2", closed: false });
+      const after = await mcpRuntime.execute({ sessionId: "sess_cap_5", code: `return "continued";` });
+      expect(after).toMatchObject({ ok: true, value: "continued", sessionId: "sess_cap_5", closed: false });
       expect(after.status).toBeUndefined();
     } finally {
       await mcpRuntime.closeAll().catch(() => undefined);

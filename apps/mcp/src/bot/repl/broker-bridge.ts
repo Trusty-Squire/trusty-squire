@@ -1335,7 +1335,8 @@ export class ReplBrokerBridge {
     signal?: AbortSignal,
   ) => Promise<unknown>;
   private readonly notifiedGoogleChallenges = new Set<string>();
-  private readonly notifiedCaptchaOwnerActions = new Map<string, "link" | "linkless">();
+  /** Per page document: the share links (or "" for a linkless alert) already sent. */
+  private readonly notifiedCaptchaOwnerActions = new Map<string, Set<string>>();
   private readonly onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
   private readonly onTouchSession?: () => void;
   private readonly defaultEphemeralIdleTtlMs?: number;
@@ -1578,16 +1579,24 @@ export class ReplBrokerBridge {
     const revision = `${handle.pageId}:${String(handle.docGen)}:captcha`;
     const attemptId = this.sessionId || "session";
     const dedupeKey = `${attemptId}:${revision}`;
-    // One alert per page document, except that an alert sent without a link
-    // (share startup failed) may be followed once by the alert carrying it.
-    const sent = shared !== undefined ? "link" : "linkless";
-    const prior = this.notifiedCaptchaOwnerActions.get(dedupeKey);
-    if (prior === "link" || prior === sent) return;
-    this.notifiedCaptchaOwnerActions.set(dedupeKey, sent);
-    if (this.notifiedCaptchaOwnerActions.size > 200) {
-      const oldest = this.notifiedCaptchaOwnerActions.keys().next().value as string | undefined;
-      if (oldest !== undefined) this.notifiedCaptchaOwnerActions.delete(oldest);
+    // One alert per share link per page document: a linkless alert (share
+    // startup failed) is followed by the link once it exists, and a
+    // replacement link (the earlier share was closed, e.g. after a tab
+    // switch) is sent too. Repeats of a link, or a linkless repeat after any
+    // alert, are deduped.
+    const sent = shared !== undefined ? shared.url : "";
+    let delivered = this.notifiedCaptchaOwnerActions.get(dedupeKey);
+    if (delivered !== undefined && (delivered.has(sent) || sent === "")) return;
+    if (delivered === undefined) {
+      delivered = new Set();
+      this.notifiedCaptchaOwnerActions.set(dedupeKey, delivered);
+      if (this.notifiedCaptchaOwnerActions.size > 200) {
+        const oldest = this.notifiedCaptchaOwnerActions.keys().next().value as string | undefined;
+        if (oldest !== undefined) this.notifiedCaptchaOwnerActions.delete(oldest);
+      }
     }
+    delivered.add(sent);
+    const deliveredSet = delivered;
     const now = new Date();
     const expiresMs = shared !== undefined ? Date.parse(shared.expiresAt) : Number.NaN;
     const windowSeconds = Number.isFinite(expiresMs)
@@ -1608,9 +1617,10 @@ export class ReplBrokerBridge {
       signal,
     ).catch(() => {
       // Allow retry on the next escalation if the notification transport failed.
-      if (this.notifiedCaptchaOwnerActions.get(dedupeKey) !== sent) return;
-      if (prior === undefined) this.notifiedCaptchaOwnerActions.delete(dedupeKey);
-      else this.notifiedCaptchaOwnerActions.set(dedupeKey, prior);
+      deliveredSet.delete(sent);
+      if (deliveredSet.size === 0 && this.notifiedCaptchaOwnerActions.get(dedupeKey) === deliveredSet) {
+        this.notifiedCaptchaOwnerActions.delete(dedupeKey);
+      }
     });
   }
 
@@ -3579,7 +3589,10 @@ export class ReplBrokerBridge {
             this.liveShare?.isShareLive !== undefined
               ? this.liveShare.isShareLive()
               : this.shareActive;
-          result = { active: live };
+          // Report which link is live so callers can tell a replaced share's
+          // dead link from the current one.
+          const liveUrl = live ? this.currentShare?.url : undefined;
+          result = { active: live, ...(liveUrl !== undefined ? { shareUrl: liveUrl } : {}) };
           break;
         }
 

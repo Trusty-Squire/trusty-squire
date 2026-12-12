@@ -242,10 +242,11 @@ export async function registerNotifyRoute(
 
       const nowMs = now().getTime();
       pruneDedupe(nowMs);
-      // A captcha alert sent without a share link may be followed once by the
-      // alert that carries the link; a delivered link alert dedupes both.
+      // Captcha alerts dedupe per share link: a replacement link (the earlier
+      // share was closed) is delivered once, repeats of a link are deduped,
+      // and an alert without a link is deduped once any alert was delivered.
       const captchaLink =
-        promptKind === "captcha" ? (shareUrl !== null ? "link" : "linkless") : null;
+        promptKind === "captcha" ? (shareUrl !== null ? `link:${shareUrl}` : "linkless") : null;
       const keyFor = (link: string | null): string =>
         JSON.stringify(
           link === null
@@ -253,12 +254,13 @@ export async function registerNotifyRoute(
             : [account.id, attemptId, challengeRevision, link],
         );
       const dedupeKey = keyFor(captchaLink);
+      const anyCaptchaKey = keyFor("any");
       const freshSend = (key: string) => {
         const entry = recentSends.get(key);
         return entry !== undefined && nowMs - entry.sentAt < DEDUPE_WINDOW_MS ? entry : undefined;
       };
       const prior =
-        freshSend(dedupeKey) ?? (captchaLink === "linkless" ? freshSend(keyFor("link")) : undefined);
+        freshSend(dedupeKey) ?? (captchaLink === "linkless" ? freshSend(anyCaptchaKey) : undefined);
       if (prior !== undefined) {
         reply.code(200).send({
           ...prior.result,
@@ -342,6 +344,7 @@ export async function registerNotifyRoute(
       }
 
       recentSends.set(dedupeKey, { sentAt: nowMs, result });
+      if (captchaLink !== null) recentSends.set(anyCaptchaKey, { sentAt: nowMs, result });
       pruneDedupe(nowMs);
       reply.code(200).send({
         ...result,

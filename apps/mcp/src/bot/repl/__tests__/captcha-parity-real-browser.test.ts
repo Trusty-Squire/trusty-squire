@@ -596,6 +596,7 @@ describe.runIf(CHROME_BINARY !== null)("Squirewright CAPTCHA parity (real Chrome
       orphan: async () => undefined,
     }));
     const pins = new Set<string>();
+    const notified: HeightenedAuthNotificationInput[] = [];
     const bridge = new ReplBrokerBridge({
       authority,
       sessionId,
@@ -609,6 +610,10 @@ describe.runIf(CHROME_BINARY !== null)("Squirewright CAPTCHA parity (real Chrome
         resolveCardSecret: async () => null,
       },
       liveShare,
+      notifyHeightenedAuth: async (payload) => {
+        notified.push(payload);
+        return { sent: true };
+      },
       onPinSession: (kind, pinId) => {
         const key = `${kind}:${pinId ?? "anon"}`;
         pins.add(key);
@@ -644,6 +649,34 @@ describe.runIf(CHROME_BINARY !== null)("Squirewright CAPTCHA parity (real Chrome
     );
     expect(again.shareUrl).toBe(result.shareUrl);
     expect(pins.size).toBe(1);
+
+    // Escalating on the other tab, then back on the gated tab: each switch
+    // closes the previous share, and the owner gets each fresh link once.
+    const otherHandle = (await sw.listPages()).find((p) => p.handle.pageId === other.handle.pageId)!.handle;
+    const onOther = await bridge.escalateCaptchaOwnerAction(
+      otherHandle,
+      { kind: "turnstile", reason: "captcha_unsolved", pageUrl: `${srv.origin}/other` },
+      new AbortController().signal,
+    );
+    expect(onOther.shareUrl).not.toBe(result.shareUrl);
+    const back = await bridge.escalateCaptchaOwnerAction(
+      handle,
+      { kind: "turnstile", reason: "captcha_unsolved", pageUrl: `${srv.origin}/` },
+      new AbortController().signal,
+    );
+    expect(back.shareUrl).not.toBe(result.shareUrl);
+    expect(back.shareUrl).not.toBe(onOther.shareUrl);
+    expect((await fetch(back.shareUrl!)).status).toBe(200);
+    expect(pins.size).toBe(1);
+    await bridge.escalateCaptchaOwnerAction(
+      handle,
+      { kind: "turnstile", reason: "captcha_unsolved", pageUrl: `${srv.origin}/` },
+      new AbortController().signal,
+    );
+    await vi.waitFor(() => expect(notified).toHaveLength(3));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(notified.map((n) => n.share_url)).toEqual([result.shareUrl, onOther.shareUrl, back.shareUrl]);
+    expect(notified[0]!.challenge_revision).toBe(notified[2]!.challenge_revision);
 
     // When the share ends, its pin is released.
     await liveShare.stopShare();

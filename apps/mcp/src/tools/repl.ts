@@ -143,16 +143,16 @@ function extractNeedsOwnerAction(
   receipts: readonly BrokerCallReceipt[],
   prior?: NeedsOwnerActionStatus,
 ): NeedsOwnerActionStatus | undefined {
-  let activeShareOwnerAction: NeedsOwnerActionStatus | undefined;
-  // An owner action carried in from before this turn (e.g. reported on open)
-  // stays pending unless this turn stops the share or reports a newer one.
-  let carriedOwnerAction = prior;
-  let otherOwnerAction: NeedsOwnerActionStatus | undefined;
+  // The newest owner action wins: one reported in this turn supersedes one
+  // carried in from before it (e.g. reported on open), and a successful
+  // page.stopShare clears any share-backed one before it.
+  let latest: NeedsOwnerActionStatus | undefined;
+  let carried = prior;
   let sawShareLifecycleReceipt = false;
   for (const r of receipts) {
-    if (r.method === "page.share" && r.status === "needs_owner_action") {
-      sawShareLifecycleReceipt = true;
-      activeShareOwnerAction = {
+    if (r.status === "needs_owner_action") {
+      if (r.method === "page.share") sawShareLifecycleReceipt = true;
+      latest = {
         status: "needs_owner_action",
         reason: r.reason ?? r.message ?? "owner_action_required",
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
@@ -160,19 +160,11 @@ function extractNeedsOwnerAction(
       };
     } else if (r.method === "page.stopShare" && r.status === "ok") {
       sawShareLifecycleReceipt = true;
-      activeShareOwnerAction = undefined;
-      carriedOwnerAction = undefined;
-    } else if (r.status === "needs_owner_action") {
-      otherOwnerAction = {
-        status: "needs_owner_action",
-        reason: r.reason ?? r.message ?? "owner_action_required",
-        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
-        receiptId: r.callId,
-      };
+      if (latest?.shareUrl !== undefined) latest = undefined;
+      if (carried?.shareUrl !== undefined) carried = undefined;
     }
   }
-  if (activeShareOwnerAction !== undefined) return activeShareOwnerAction;
-  if (otherOwnerAction !== undefined) return otherOwnerAction;
+  if (latest !== undefined) return latest;
   if (!sawShareLifecycleReceipt && isRecord(value) && value.status === "needs_owner_action") {
     return {
       status: "needs_owner_action",
@@ -184,7 +176,7 @@ function extractNeedsOwnerAction(
           : receipts[receipts.length - 1]?.callId ?? "repl_turn",
     };
   }
-  return carriedOwnerAction;
+  return carried;
 }
 
 /**
@@ -466,10 +458,14 @@ export class ReplToolRuntime {
           `${requestId}:share-status`,
           ctx.signal,
         );
+        // A share that ended, or was replaced by one with a different link,
+        // leaves the reported link dead.
         if (
           statusReply.ok &&
           isRecord(statusReply.result) &&
-          statusReply.result.active === false
+          (statusReply.result.active === false ||
+            (typeof statusReply.result.shareUrl === "string" &&
+              statusReply.result.shareUrl !== needsOwnerAction.shareUrl))
         ) {
           needsOwnerAction = undefined;
         } else if (!statusReply.ok && statusReply.error?.code === "stale_lease") {
