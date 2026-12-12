@@ -223,6 +223,51 @@ describe("POST /v1/notify/heightened-auth", () => {
     expect(forwarder.calls).toHaveLength(1);
   });
 
+  it("delivers a captcha hand-off with its live share link over Telegram, else email", async () => {
+    const shareUrl = "https://share.trustysquire.ai/s/captcha-token/";
+    const token = await issueAccountToken("user@example.com");
+    const emailed = await post(token, {
+      service: "beatapi.io",
+      digit: null,
+      prompt_kind: "captcha",
+      share_url: shareUrl,
+    });
+    expect(emailed.statusCode).toBe(200);
+    expect(forwarder.calls[0]?.subject).toBe(
+      "Trusty Squire: complete a human check for beatapi.io",
+    );
+    expect(forwarder.calls[0]?.text ?? "").toContain(shareUrl);
+
+    process.env.TELEGRAM_BOT_TOKEN = "test-token";
+    const telegramFetch = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", telegramFetch);
+    const tokenRow = await deps.agentSessionStore.findActiveByHash(hashToken(token), new Date());
+    await deps.accountStore.setTelegramChatId(tokenRow!.account_id, "chat-42");
+    const sent = await post(token, {
+      service: "beatapi.io",
+      digit: null,
+      prompt_kind: "captcha",
+      share_url: shareUrl,
+      challenge_revision: "revision-2",
+    });
+    expect(sent.json()).toMatchObject({ sent: true, delivery: { channel: "telegram" } });
+    const [, init] = telegramFetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect((JSON.parse(String(init.body)) as { text: string }).text).toContain(shareUrl);
+    expect(forwarder.calls).toHaveLength(1);
+  });
+
+  it("rejects a non-http(s) share link", async () => {
+    const token = await issueAccountToken("user@example.com");
+    const res = await post(token, {
+      service: "beatapi.io",
+      prompt_kind: "captcha",
+      share_url: "javascript:alert(1)",
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: "invalid_share_url" });
+    expect(forwarder.calls).toHaveLength(0);
+  });
+
   it("rejects missing service", async () => {
     const token = await issueAccountToken("user@example.com");
     const res = await post(token, { digit: "8" });

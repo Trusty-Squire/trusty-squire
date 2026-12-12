@@ -1434,6 +1434,7 @@ export class OperatorBroker implements BrokerTransportPort {
           frameUrl: string;
         }
       | undefined;
+    let captchaEscalation: { shareUrl?: string; expiresAt?: string } = {};
 
     let captchaVisionChallenge: LocalCaptchaVisionChallenge | undefined;
 
@@ -1851,6 +1852,22 @@ export class OperatorBroker implements BrokerTransportPort {
 
         armIdleTimer();
 
+        if (captchaOwnerAction !== undefined) {
+          // Never fail the open over the hand-off; the owner action is still
+          // reported below, just without a share link.
+          captchaEscalation = await replBridge
+            .escalateCaptchaOwnerAction(
+              landed.handle,
+              {
+                kind: captchaOwnerAction.kind,
+                reason: captchaOwnerAction.reason,
+                pageUrl: landed.url,
+              },
+              signal,
+            )
+            .catch(() => ({}));
+        }
+
         return {
           targetId,
           deliverCredentials: input.deliverCredentials === true,
@@ -1905,12 +1922,18 @@ export class OperatorBroker implements BrokerTransportPort {
                 kind: captchaOwnerAction.kind,
                 attempts: captchaOwnerAction.attempts,
                 frameUrl: captchaOwnerAction.frameUrl,
+                ...(captchaEscalation.shareUrl !== undefined
+                  ? { shareUrl: captchaEscalation.shareUrl, expiresAt: captchaEscalation.expiresAt }
+                  : {}),
               },
               needs_user: {
                 wall: captchaOwnerAction.reason,
                 reason: captchaOwnerAction.reason,
                 kind: captchaOwnerAction.kind,
                 frame_url: captchaOwnerAction.frameUrl,
+                ...(captchaEscalation.shareUrl !== undefined
+                  ? { share_url: captchaEscalation.shareUrl }
+                  : {}),
               },
             }
           : captchaVisionChallenge !== undefined

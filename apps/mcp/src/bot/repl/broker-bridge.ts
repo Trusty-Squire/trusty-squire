@@ -1301,6 +1301,19 @@ function journalRecordToCallReceipt(
   };
 }
 
+type LiveShareStarted = Awaited<ReturnType<ReplLiveShareProvider["startShare"]>>;
+
+/** Owner-facing service name for a captcha notification: the page's hostname. */
+function captchaServiceName(pageUrl: string): string {
+  try {
+    const host = new URL(pageUrl).hostname.replace(/^www\./, "");
+    if (host.length > 0 && host.length <= 120) return host;
+  } catch {
+    // Fall through to the generic label.
+  }
+  return "a sign-up";
+}
+
 /**
  * Privileged broker-side RPC dispatcher for an unprivileged REPL worker.
  */
@@ -1322,6 +1335,7 @@ export class ReplBrokerBridge {
     signal?: AbortSignal,
   ) => Promise<unknown>;
   private readonly notifiedGoogleChallenges = new Set<string>();
+  private readonly notifiedCaptchaOwnerActions = new Set<string>();
   private readonly onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
   private readonly onTouchSession?: () => void;
   private readonly defaultEphemeralIdleTtlMs?: number;
@@ -1391,6 +1405,189 @@ export class ReplBrokerBridge {
     ).catch(() => {
       // Allow retry on next observation if notification transport failed.
       this.notifiedGoogleChallenges.delete(dedupeKey);
+    });
+  }
+
+  /**
+   * Start (or reuse) the live browser share for `handle`. Pins the session for
+   * the share's lifetime and rolls back if a ceremony starts or the call is
+   * cancelled during startup. Shared by `page.share` and captcha escalation.
+   */
+  private async startLiveShareForPage(
+    handle: PageHandle & { readonly docGen: DocumentGeneration },
+    opts: {
+      readonly pinId: string;
+      readonly reason?: string;
+      readonly foreground?: boolean;
+      readonly epochBefore: number;
+      readonly signal: AbortSignal;
+    },
+  ): Promise<LiveShareStarted> {
+    const liveShare = this.liveShare;
+    if (liveShare === undefined) {
+      throw new BrokerRefusal(
+        "live_share_unavailable",
+        "Live browser share is not configured on this broker session",
+      );
+    }
+    const { pinId: sharePinId, signal, epochBefore } = opts;
+    // Pin BEFORE tunnel/share startup so idle reaping cannot close an
+    // ephemeral session or context while startup is in progress.
+    const unpinShare = this.pinAll("share", handle.contextId, sharePinId);
+    this.activeSharePins.set(sharePinId, unpinShare);
+
+    let endedExternally = false;
+    let rolledBack = false;
+    const rollbackShare = async (): Promise<void> => {
+      if (rolledBack) return;
+      rolledBack = true;
+      this.releaseSharePin(sharePinId);
+      await liveShare.stopShare({ handle }).catch(() => undefined);
+    };
+
+    try {
+      const startPromise = liveShare.startShare({
+        handle,
+        ...(opts.reason !== undefined ? { reason: opts.reason } : {}),
+        ...(opts.foreground === true ? { foreground: true } : {}),
+        signal,
+        onEnded: () => {
+          endedExternally = true;
+          this.releaseSharePin(sharePinId);
+        },
+      });
+      const shared = await new Promise<LiveShareStarted>((resolveShare, rejectShare) => {
+        const onAbort = (): void => {
+          // Release the pin immediately and roll back the share both
+          // now and if `startPromise` resolves after cancellation.
+          void rollbackShare();
+          void startPromise.then(
+            () => liveShare.stopShare({ handle }).catch(() => undefined),
+            () => undefined,
+          );
+          const reason = signal.reason;
+          rejectShare(
+            reason instanceof BrokerRefusal
+              ? reason
+              : new BrokerRefusal("cancelled", "page.share cancelled during startup"),
+          );
+        };
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+        startPromise.then(
+          (res) => {
+            signal.removeEventListener("abort", onAbort);
+            resolveShare(res);
+          },
+          (err: unknown) => {
+            signal.removeEventListener("abort", onAbort);
+            rejectShare(err);
+          },
+        );
+      });
+
+      if (
+        signal.aborted ||
+        this.closed ||
+        this.authority.ceremonyGate.isCeremonyActive() ||
+        this.authority.ceremonyGate.ceremonyEpoch !== epochBefore
+      ) {
+        await rollbackShare();
+        this.authority.ceremonyGate.assertCeremonyEpochUnchanged(epochBefore, "page.share");
+        this.assertNotFenced(signal);
+      }
+      if (endedExternally) {
+        this.releaseSharePin(sharePinId);
+        throw new BrokerRefusal("live_share_ended", "Live share ended before startup completed");
+      }
+      this.shareActive = true;
+      return shared;
+    } catch (error) {
+      this.releaseSharePin(sharePinId);
+      throw error;
+    }
+  }
+
+  /**
+   * Hand a captcha that local tier-1 handling gave up on to the owner through
+   * the same escalation path as other human asks: start (or reuse) the live
+   * browser share for the page, then notify the owner over Telegram/email via
+   * `notifyHeightenedAuth` with the share link. The caller surfaces the
+   * returned `shareUrl` to the operator agent in its `needs_owner_action`
+   * result and receipt. The session stays open on the page, so the agent
+   * continues once the person clears the check.
+   *
+   * No share is started while a restricted/pre-reveal fence is active (the
+   * page may show revealed secrets) or during a ceremony; the owner is still
+   * notified, without a link. Notifications are deduped per page document.
+   */
+  async escalateCaptchaOwnerAction(
+    handle: PageHandle & { readonly docGen: DocumentGeneration },
+    captcha: { readonly kind: string; readonly reason: string; readonly pageUrl: string },
+    signal: AbortSignal,
+  ): Promise<{ shareUrl?: string; expiresAt?: string }> {
+    let shared: LiveShareStarted | undefined;
+    if (
+      this.liveShare !== undefined &&
+      !this.restrictedFenceActive &&
+      !this.authority.ceremonyGate.isCeremonyActive()
+    ) {
+      shared = await this.startLiveShareForPage(handle, {
+        pinId: `share:${handle.pageId}:captcha:${String(handle.docGen)}`,
+        reason: "captcha_needs_human",
+        epochBefore: this.authority.ceremonyGate.ceremonyEpoch,
+        signal,
+      }).catch((error: unknown) => {
+        // Cancellation or a closed bridge still propagates; any other startup
+        // failure falls back to a link-less notification.
+        if (signal.aborted || this.closed) throw error;
+        return undefined;
+      });
+    }
+    this.notifyCaptchaOwnerAction(handle, captcha, shared, signal);
+    return shared !== undefined ? { shareUrl: shared.url, expiresAt: shared.expiresAt } : {};
+  }
+
+  private notifyCaptchaOwnerAction(
+    handle: PageHandle & { readonly docGen: DocumentGeneration },
+    captcha: { readonly kind: string; readonly reason: string; readonly pageUrl: string },
+    shared: LiveShareStarted | undefined,
+    signal: AbortSignal,
+  ): void {
+    if (this.notifyHeightenedAuth === undefined) return;
+    const revision = `${handle.pageId}:${String(handle.docGen)}:captcha`;
+    const attemptId = this.sessionId || "session";
+    const dedupeKey = `${attemptId}:${revision}`;
+    if (this.notifiedCaptchaOwnerActions.has(dedupeKey)) return;
+    this.notifiedCaptchaOwnerActions.add(dedupeKey);
+    if (this.notifiedCaptchaOwnerActions.size > 200) {
+      const oldest = this.notifiedCaptchaOwnerActions.values().next().value as string | undefined;
+      if (oldest !== undefined) this.notifiedCaptchaOwnerActions.delete(oldest);
+    }
+    const now = new Date();
+    const expiresMs = shared !== undefined ? Date.parse(shared.expiresAt) : Number.NaN;
+    const windowSeconds = Number.isFinite(expiresMs)
+      ? Math.min(3_599, Math.max(1, Math.floor((expiresMs - now.getTime()) / 1000)))
+      : 600;
+    void this.notifyHeightenedAuth(
+      {
+        service: captchaServiceName(captcha.pageUrl),
+        attempt_id: attemptId,
+        challenge_revision: revision,
+        digit: null,
+        prompt_kind: "captcha",
+        ...(shared !== undefined ? { share_url: shared.url } : {}),
+        observed_at: now.toISOString(),
+        expires_at: Number.isFinite(expiresMs) ? new Date(expiresMs).toISOString() : null,
+        window_seconds: windowSeconds,
+      },
+      signal,
+    ).catch(() => {
+      // Allow retry on the next escalation if the notification transport failed.
+      this.notifiedCaptchaOwnerActions.delete(dedupeKey);
     });
   }
 
@@ -2539,6 +2736,11 @@ export class ReplBrokerBridge {
                     navCaptchaChallenge = scrubCaptchaVisionChallenge(captcha.challenge);
                   }
                   if (captcha.status === "needs_owner_action") {
+                    const escalation = await this.escalateCaptchaOwnerAction(
+                      updated.handle,
+                      { kind: captcha.kind, reason: captcha.reason, pageUrl: updated.url },
+                      signal,
+                    );
                     return {
                       __needsOwnerAction: true as const,
                       status: "needs_owner_action" as const,
@@ -2551,6 +2753,7 @@ export class ReplBrokerBridge {
                       docGen: updated.handle.docGen,
                       url: scrubbedUrl,
                       origin: updated.origin,
+                      ...escalation,
                     };
                   }
                 }
@@ -2596,11 +2799,14 @@ export class ReplBrokerBridge {
               docGen: number;
               url: string;
               origin: string;
+              shareUrl?: string;
+              expiresAt?: string;
             };
             const receipt = recordReceipt("needs_owner_action", {
               code: "needs_owner_action",
               reason: ownerAction.reason,
               message: ownerAction.reason,
+              ...(ownerAction.shareUrl !== undefined ? { shareUrl: ownerAction.shareUrl } : {}),
             });
             const payload = this.authority.ceremonyGate.scrubValue({
               status: "needs_owner_action" as const,
@@ -2613,6 +2819,9 @@ export class ReplBrokerBridge {
               docGen: ownerAction.docGen,
               url: ownerAction.url,
               origin: ownerAction.origin,
+              ...(ownerAction.shareUrl !== undefined
+                ? { shareUrl: ownerAction.shareUrl, expiresAt: ownerAction.expiresAt }
+                : {}),
               receiptId: receipt.callId,
             });
             return { ok: true, result: payload, receipt };
@@ -2743,6 +2952,11 @@ export class ReplBrokerBridge {
                     clickCaptchaChallenge = scrubCaptchaVisionChallenge(captcha.challenge);
                   }
                   if (captcha.status === "needs_owner_action") {
+                    const escalation = await this.escalateCaptchaOwnerAction(
+                      live.handle,
+                      { kind: captcha.kind, reason: captcha.reason, pageUrl: live.url },
+                      signal,
+                    );
                     return {
                       __needsOwnerAction: true as const,
                       status: "needs_owner_action" as const,
@@ -2755,6 +2969,7 @@ export class ReplBrokerBridge {
                       docGen: live.handle.docGen,
                       url: scrubPlannerVisibleUrl(live.url),
                       origin: live.origin,
+                      ...escalation,
                     };
                   }
                 }
@@ -2805,11 +3020,14 @@ export class ReplBrokerBridge {
               docGen: number;
               url: string;
               origin: string;
+              shareUrl?: string;
+              expiresAt?: string;
             };
             const receipt = recordReceipt("needs_owner_action", {
               code: "needs_owner_action",
               reason: ownerAction.reason,
               message: ownerAction.reason,
+              ...(ownerAction.shareUrl !== undefined ? { shareUrl: ownerAction.shareUrl } : {}),
             });
             const payload = this.authority.ceremonyGate.scrubValue({
               status: "needs_owner_action" as const,
@@ -2822,6 +3040,9 @@ export class ReplBrokerBridge {
               docGen: ownerAction.docGen,
               url: ownerAction.url,
               origin: ownerAction.origin,
+              ...(ownerAction.shareUrl !== undefined
+                ? { shareUrl: ownerAction.shareUrl, expiresAt: ownerAction.expiresAt }
+                : {}),
               openerPageId: receiptOpenerPageId,
               triggeringActionId: callId,
               openedPages: receiptOpenedPages ?? [],
@@ -3247,103 +3468,15 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
-
-              // Pin BEFORE tunnel/share startup so idle reaping cannot close an
-              // ephemeral session or context while startup is in progress.
-              const sharePinId = `share:${handle.pageId}:${callId}`;
-              const unpinShare = this.pinAll("share", handle.contextId, sharePinId);
-              this.activeSharePins.set(sharePinId, unpinShare);
-
-              let endedExternally = false;
-              let rolledBack = false;
-              const rollbackShare = async (): Promise<void> => {
-                if (rolledBack) return;
-                rolledBack = true;
-                this.releaseSharePin(sharePinId);
-                await this.liveShare!.stopShare({ handle }).catch(() => undefined);
-              };
-
-              try {
-                const startPromise = this.liveShare!.startShare({
-                  handle,
-                  ...(parsed.reason !== undefined && parsed.reason.trim().length > 0
-                    ? { reason: parsed.reason.trim() }
-                    : {}),
-                  ...(parsed.foreground === true ? { foreground: true } : {}),
-                  signal,
-                  onEnded: () => {
-                    endedExternally = true;
-                    this.releaseSharePin(sharePinId);
-                  },
-                });
-                const shared = await new Promise<{
-                  url: string;
-                  expiresAt: string;
-                  control: "agent" | "human";
-                  foreground?: {
-                    tabActivated: boolean;
-                    focused: boolean;
-                    mode: "headed" | "headless" | "remote" | "unknown";
-                  };
-                }>((resolveShare, rejectShare) => {
-                  const onAbort = (): void => {
-                    // Release the pin immediately and roll back the share both
-                    // now and if `startPromise` resolves after cancellation.
-                    void rollbackShare();
-                    void startPromise.then(
-                      () => this.liveShare!.stopShare({ handle }).catch(() => undefined),
-                      () => undefined,
-                    );
-                    const reason = signal.reason;
-                    rejectShare(
-                      reason instanceof BrokerRefusal
-                        ? reason
-                        : new BrokerRefusal("cancelled", "page.share cancelled during startup"),
-                    );
-                  };
-                  if (signal.aborted) {
-                    onAbort();
-                    return;
-                  }
-                  signal.addEventListener("abort", onAbort, { once: true });
-                  startPromise.then(
-                    (res) => {
-                      signal.removeEventListener("abort", onAbort);
-                      resolveShare(res);
-                    },
-                    (err: unknown) => {
-                      signal.removeEventListener("abort", onAbort);
-                      rejectShare(err);
-                    },
-                  );
-                });
-
-                if (
-                  signal.aborted ||
-                  this.closed ||
-                  this.authority.ceremonyGate.isCeremonyActive() ||
-                  this.authority.ceremonyGate.ceremonyEpoch !== epochBefore
-                ) {
-                  await rollbackShare();
-                  this.authority.ceremonyGate.assertCeremonyEpochUnchanged(
-                    epochBefore,
-                    "page.share",
-                  );
-                  this.assertNotFenced(signal);
-                }
-                if (endedExternally) {
-                  this.releaseSharePin(sharePinId);
-                  throw new BrokerRefusal(
-                    "live_share_ended",
-                    "Live share ended before startup completed",
-                  );
-                }
-                this.shareActive = true;
-                return { handle, shared };
-              } catch (error) {
-                this.releaseSharePin(sharePinId);
-                throw error;
-              }
+              const trimmed = parsed.reason?.trim();
+              const shared = await this.startLiveShareForPage(handle, {
+                pinId: `share:${handle.pageId}:${callId}`,
+                ...(trimmed !== undefined && trimmed.length > 0 ? { reason: trimmed } : {}),
+                ...(parsed.foreground === true ? { foreground: true } : {}),
+                epochBefore,
+                signal,
+              });
+              return { handle, shared };
             },
             { serialize: true, signal: callSignal },
           );
