@@ -39,10 +39,14 @@ const PW_HOME = userInfo().homedir;
 
 function bwrapAvailable(): boolean {
   if (process.platform !== "linux") return false;
-  const probe = spawnSync("bwrap", ["--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true"], {
-    stdio: "ignore",
-    timeout: 5_000,
-  });
+  const probe = spawnSync(
+    "bwrap",
+    ["--die-with-parent", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true"],
+    {
+      stdio: "ignore",
+      timeout: 5_000,
+    },
+  );
   return probe.status === 0;
 }
 
@@ -407,6 +411,7 @@ describe("broker singleton cross-process enforcement", () => {
       const failClosed = spawn(
         "bwrap",
         [
+          "--die-with-parent",
           "--ro-bind",
           "/",
           "/",
@@ -459,6 +464,7 @@ describe("broker singleton cross-process enforcement", () => {
         const proc = spawn(
           "bwrap",
           [
+            "--die-with-parent",
             "--ro-bind",
             "/",
             "/",
@@ -515,9 +521,36 @@ describe("broker singleton cross-process enforcement", () => {
       expect(await liveUnixSocket(sock1)).toBe(true);
       expect(await liveUnixSocket(sock2)).toBe(false);
 
+      const sb1Owner = readBrokerSingletonOwner(join(sharedSquire, "broker-singleton"));
+      expect(sb1Owner).not.toBeNull();
       const sb1Exited = new Promise<number | null>((resolve) => sb1.once("exit", resolve));
-      sb1.kill("SIGTERM");
+      if (sb1Owner) {
+        try {
+          process.kill(sb1Owner.pid, "SIGTERM");
+        } catch {
+          sb1.kill("SIGTERM");
+        }
+      } else {
+        sb1.kill("SIGTERM");
+      }
       await sb1Exited;
+      await vi.waitFor(async () => expect(await liveUnixSocket(sock1)).toBe(false), {
+        timeout: 5_000,
+      });
+      if (sb1Owner) {
+        await vi.waitFor(
+          () => {
+            let alive = true;
+            try {
+              process.kill(sb1Owner.pid, 0);
+            } catch {
+              alive = false;
+            }
+            expect(alive).toBe(false);
+          },
+          { timeout: 5_000 },
+        );
+      }
     },
     35_000,
   );
