@@ -32,9 +32,6 @@ process.env.XDG_CONFIG_HOME = join(sandbox, ".config");
 // CHROME_PROFILE_DIR reads this at module load; setupFiles run before the test
 // module graph, so setting it here is what actually takes effect.
 process.env.TRUSTY_SQUIRE_PROFILE_DIR = join(sandbox, ".trusty-squire", "chrome-profile");
-// Keep parallel test files from contending on the host's machine-wide broker
-// singleton lock (and from touching any live production broker on the box).
-process.env.TRUSTY_SQUIRE_BROKER_SINGLETON_DIR = join(sandbox, ".trusty-squire-singleton");
 
 afterAll(() => {
   rmSync(sandbox, { recursive: true, force: true });

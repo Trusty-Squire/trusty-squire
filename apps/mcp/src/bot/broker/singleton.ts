@@ -1,18 +1,22 @@
-// Machine-wide broker singleton lock and version handover.
+// Per-OS-user broker singleton lock, installer serialization lock, and version handover.
 //
-// Only one Trusty Squire broker may run for a user on a machine at a time,
-// whichever is the newest installed version. A kernel-released SQLite
-// exclusive lock at a user-scoped path independent of HOME/XDG_CONFIG_HOME
-// enforces mutual exclusion across config dirs and profiles. A companion
-// owner.json record (written atomically while holding the lock) carries the
-// running broker's version, PID, and process birth identity so a newer broker
-// can gracefully supersede an older one and an older/duplicate broker refuses
-// immediately.
+// Only one Trusty Squire broker may run per OS user at a time, whichever is the
+// newest installed version. Separate OS users on the same host each keep their
+// own singleton lock and broker.
+//
+// The singleton directory is derived solely from OS user identity (ignoring
+// HOME, XDG_CONFIG_HOME, TMPDIR, and any custom env overrides) so the service
+// manager and every launcher of the same user meet at one lock — including
+// across PrivateTmp mounts. A kernel-released SQLite exclusive lock enforces
+// mutual exclusion, while an atomically written owner.json carries the live
+// broker's version, PID, and process birth identity.
 
 import { execFileSync } from "node:child_process";
 import { randomUUID } from "node:crypto";
 import {
+  accessSync,
   chmodSync,
+  constants,
   existsSync,
   lstatSync,
   mkdirSync,
@@ -21,6 +25,7 @@ import {
   rmSync,
   writeFileSync,
 } from "node:fs";
+import { userInfo } from "node:os";
 import { dirname, join } from "node:path";
 import { compareVersions, parseVersion } from "../../install/version-check.js";
 import {
@@ -36,8 +41,10 @@ const Database = loadBetterSqlite3();
 
 const SINGLETON_LOCK_FILE = "singleton.lock.sqlite";
 const SINGLETON_OWNER_FILE = "owner.json";
+const INSTALL_LOCK_FILE = "install.lock.sqlite";
 const OWNER_WAIT_MS = 2_000;
 const DEFAULT_TAKEOVER_WAIT_MS = 10_000;
+const DEFAULT_INSTALL_LOCK_WAIT_MS = 30_000;
 const KILL_WAIT_MS = 5_000;
 const MAX_ELECTION_ROUNDS = 6;
 
@@ -74,18 +81,54 @@ export type BrokerElectionDecision =
   | { action: "refuse"; reason: string };
 
 export interface AcquireBrokerSingletonOptions {
+  /** Programmatic override for isolated unit tests only (never read from env). */
   singletonDir?: string;
-  env?: NodeJS.ProcessEnv;
   takeoverWaitMs?: number;
   checkLegacyBrokers?: boolean;
 }
 
-/** User-scoped singleton directory, shared across config dirs and profiles.
- * Tests may isolate parallel test files via TRUSTY_SQUIRE_BROKER_SINGLETON_DIR. */
-export function brokerSingletonDir(env: NodeJS.ProcessEnv = process.env): string {
-  const override = env.TRUSTY_SQUIRE_BROKER_SINGLETON_DIR?.trim();
-  if (override && override.length > 0) return override;
-  return join("/tmp", `trusty-squire-broker-singleton-${process.getuid?.() ?? "local"}`);
+function isWritableOwnedDir(dir: string, uid: number | undefined): boolean {
+  try {
+    const st = lstatSync(dir);
+    if (!st.isDirectory()) return false;
+    if (uid !== undefined && st.uid !== uid) return false;
+    accessSync(dir, constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+/**
+ * Per-OS-user singleton directory shared by the OS service manager and every
+ * launcher of that user, regardless of HOME/XDG/TMPDIR overrides or PrivateTmp:
+ *   1. Linux `/run/user/<uid>/trusty-squire-broker` when `/run/user/<uid>` is
+ *      owned by the user and writable.
+ *   2. Passwd home `<pw_home>/.trusty-squire/broker-singleton` (macOS launchd
+ *      and Linux containers without `/run/user/<uid>`, immune to `$HOME`).
+ *   3. `/tmp/trusty-squire-broker-singleton-<uid>` only when both runtime dir
+ *      and passwd home are read-only/unavailable (e.g. read-only bwrap sandbox).
+ */
+export function brokerSingletonDir(): string {
+  const uid = process.getuid?.();
+  if (process.platform === "linux" && uid !== undefined) {
+    const runtimeDir = `/run/user/${uid}`;
+    if (isWritableOwnedDir(runtimeDir, uid)) {
+      return join(runtimeDir, "trusty-squire-broker");
+    }
+  }
+  try {
+    const pwHome = userInfo().homedir;
+    if (pwHome && isWritableOwnedDir(pwHome, uid)) {
+      const squireDir = join(pwHome, ".trusty-squire");
+      if (!existsSync(squireDir) || isWritableOwnedDir(squireDir, uid)) {
+        return join(squireDir, "broker-singleton");
+      }
+    }
+  } catch {
+    /* userInfo unavailable */
+  }
+  return join("/tmp", `trusty-squire-broker-singleton-${uid ?? "local"}`);
 }
 
 function ensureSingletonDir(dir: string): void {
@@ -101,28 +144,88 @@ function ensureSingletonDir(dir: string): void {
   }
 }
 
-export function isBrokerCommand(command: string): boolean {
-  return (
-    /(?:^|\s)(?:broker|--squire-broker)(?:\s|$)/.test(command) ||
-    /broker[^\s]*daemon\.(?:ts|js)(?:\s|$)/.test(command)
+function tokenizeCommand(command: string): string[] {
+  return (command.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((token) =>
+    token.replace(/^["']|["']$/g, ""),
   );
+}
+
+function packageMetadataForEntry(entry: string): { name: string | null; version: string | null } {
+  const cleaned = entry.trim().replace(/^["']|["']$/g, "");
+  if (cleaned.length === 0) return { name: null, version: null };
+  const pkgPath = join(dirname(dirname(cleaned)), "package.json");
+  if (!existsSync(pkgPath)) return { name: null, version: null };
+  try {
+    const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as {
+      name?: unknown;
+      version?: unknown;
+    };
+    return {
+      name: typeof parsed.name === "string" && parsed.name.trim().length > 0 ? parsed.name.trim() : null,
+      version:
+        typeof parsed.version === "string" && parsed.version.trim().length > 0
+          ? parsed.version.trim()
+          : null,
+    };
+  } catch {
+    return { name: null, version: null };
+  }
+}
+
+/** Extract the broker entry script path (`.../bin.js`, `.../bin.ts`, `.../daemon.js`) from a command line. */
+export function extractBrokerEntryFromCommand(command: string): string | null {
+  const tokens = tokenizeCommand(command);
+  for (const token of tokens) {
+    if (/(?:^|[/\\])(?:bin\.(?:js|ts)|daemon\.(?:js|ts))$/.test(token)) {
+      return token;
+    }
+  }
+  return null;
+}
+
+/**
+ * Positively identify whether a process command line (and optional environment)
+ * is a Trusty Squire broker daemon. Unrelated commands that happen to carry a
+ * `broker` argument (e.g. MQTT, Kafka, or custom tools) MUST return false.
+ */
+export function isSquireBrokerProcess(
+  command: string,
+  env?: Record<string, string> | null,
+): boolean {
+  const tokens = tokenizeCommand(command);
+  if (tokens.length === 0) return false;
+  if (tokens.includes("--squire-broker")) return true;
+  if (!tokens.includes("broker")) return false;
+  for (const token of tokens) {
+    if (!/(?:^|[/\\])(?:bin\.(?:js|ts)|daemon\.(?:js|ts))$/.test(token)) continue;
+    if (
+      /(?:^|[/\\])@trusty-squire[/\\]mcp[/\\]/.test(token) ||
+      /\.trusty-squire[/\\]broker[/\\]/.test(token) ||
+      /(?:^|[/\\])trusty-squire[/\\].*apps[/\\]mcp[/\\](?:dist|src)[/\\]bin\.(?:js|ts)$/.test(token)
+    ) {
+      return true;
+    }
+    if (packageMetadataForEntry(token).name === "@trusty-squire/mcp") {
+      return true;
+    }
+    if (
+      env &&
+      (env.TRUSTY_SQUIRE_BROKER_UNIT === "1" ||
+        Boolean(env.TRUSTY_SQUIRE_BROKER_VERSION) ||
+        Boolean(env.TRUSTY_SQUIRE_BROKER_SOCKET))
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 /** Determine a broker's package version from its entry path or durable broker directory. */
 export function versionFromBrokerEntry(entry: string): string | null {
   const cleaned = entry.trim().replace(/^["']|["']$/g, "");
   if (cleaned.length === 0) return null;
-  const pkgPath = join(dirname(dirname(cleaned)), "package.json");
-  if (existsSync(pkgPath)) {
-    try {
-      const parsed = JSON.parse(readFileSync(pkgPath, "utf8")) as { version?: unknown };
-      if (typeof parsed.version === "string" && parsed.version.trim().length > 0) {
-        return parsed.version.trim();
-      }
-    } catch {
-      /* fall through to path match */
-    }
-  }
+  const meta = packageMetadataForEntry(cleaned);
+  if (meta.version !== null) return meta.version;
   const match = /\.trusty-squire[/\\]broker[/\\]([^/"'<\s]+)[/\\]node_modules/.exec(cleaned);
   return match?.[1] ?? null;
 }
@@ -131,13 +234,10 @@ export function versionFromBrokerEntry(entry: string): string | null {
 export function versionFromBrokerCommand(command: string): string | null {
   const direct = /\.trusty-squire[/\\]broker[/\\]([^/"'<\s]+)[/\\]node_modules/.exec(command);
   if (direct?.[1]) return direct[1];
-  const tokens = command.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? [];
-  for (const token of tokens) {
-    const cleaned = token.replace(/^["']|["']$/g, "");
-    if (/(?:^|[/\\])bin\.(?:js|ts)$/.test(cleaned) || /daemon\.(?:js|ts)$/.test(cleaned)) {
-      const found = versionFromBrokerEntry(cleaned);
-      if (found !== null) return found;
-    }
+  const entry = extractBrokerEntryFromCommand(command);
+  if (entry !== null) {
+    const found = versionFromBrokerEntry(entry);
+    if (found !== null) return found;
   }
   return null;
 }
@@ -253,7 +353,7 @@ function removeOwnSingletonRecord(dir: string, owner: BrokerSingletonOwner): voi
   }
 }
 
-function readProcessCommand(pid: number): string | null {
+export function readProcessCommand(pid: number): string | null {
   try {
     if (process.platform === "linux") {
       return readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ").trim();
@@ -268,7 +368,7 @@ function readProcessCommand(pid: number): string | null {
   }
 }
 
-function readLinuxProcessEnv(pid: number): Record<string, string> | null {
+export function readLinuxProcessEnv(pid: number): Record<string, string> | null {
   if (process.platform !== "linux") return null;
   try {
     const raw = readFileSync(`/proc/${pid}/environ`, "utf8");
@@ -331,6 +431,30 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+/**
+ * Serialize concurrent broker service installs/upgrades for the same OS user so
+ * overlapping installs cannot overwrite a newer registration with an older one.
+ */
+export async function acquireBrokerInstallLock(options: {
+  singletonDir?: string;
+  waitMs?: number;
+} = {}): Promise<{ release(): void }> {
+  const dir = options.singletonDir ?? brokerSingletonDir();
+  ensureSingletonDir(dir);
+  const lockPath = join(dir, INSTALL_LOCK_FILE);
+  const deadline = Date.now() + (options.waitMs ?? DEFAULT_INSTALL_LOCK_WAIT_MS);
+  for (;;) {
+    const lock = tryAcquireExclusiveSqliteLock(lockPath);
+    if (lock !== null) return lock;
+    if (Date.now() >= deadline) {
+      throw new Error(
+        "Timed out waiting for another Trusty Squire broker service installation to finish",
+      );
+    }
+    await sleep(50);
+  }
+}
+
 async function stopIncumbentProcess(
   pid: number,
   startTime: string | null,
@@ -339,7 +463,8 @@ async function stopIncumbentProcess(
 ): Promise<boolean> {
   if (pid === process.pid || pid <= 0) return false;
   const cmd = readProcessCommand(pid);
-  if (cmd === null || !isBrokerCommand(cmd)) return isDone();
+  const env = readLinuxProcessEnv(pid);
+  if (cmd === null || !isSquireBrokerProcess(cmd, env)) return isDone();
   const identity =
     startTime !== null ? { pid, start_time: startTime } : processBirthIdentity(pid);
   if (identity === null) return isDone();
@@ -371,7 +496,7 @@ async function stopIncumbentProcess(
   return isDone() || !stillMatching();
 }
 
-interface LegacyBrokerProcess {
+export interface LegacyBrokerProcess {
   pid: number;
   startTime: string | null;
   version: string | null;
@@ -379,7 +504,7 @@ interface LegacyBrokerProcess {
   managedByService: boolean;
 }
 
-function findLegacyBrokerProcesses(): LegacyBrokerProcess[] {
+export function findLegacyBrokerProcesses(): LegacyBrokerProcess[] {
   const uid = process.getuid?.();
   if (uid === undefined) return [];
   let output: string;
@@ -401,10 +526,8 @@ function findLegacyBrokerProcesses(): LegacyBrokerProcess[] {
     const pid = Number(trimmed.slice(0, space));
     const command = trimmed.slice(space + 1).trim();
     if (!Number.isSafeInteger(pid) || pid <= 0 || pid === process.pid) continue;
-    if (!isBrokerCommand(command)) continue;
     const env = readLinuxProcessEnv(pid);
-    // Never disturb isolated test-harness brokers running with their own singleton dir.
-    if (env?.TRUSTY_SQUIRE_BROKER_SINGLETON_DIR) continue;
+    if (!isSquireBrokerProcess(command, env)) continue;
     const version = env?.TRUSTY_SQUIRE_BROKER_VERSION?.trim() || versionFromBrokerCommand(command);
     const profileDir =
       env?.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
@@ -417,20 +540,21 @@ function findLegacyBrokerProcesses(): LegacyBrokerProcess[] {
 }
 
 /**
- * Acquire the machine-wide broker singleton lock for this user.
- * - If no broker is running, takes ownership immediately.
- * - If an older broker is running, gracefully hands over via SIGTERM (with SIGKILL fallback).
- * - If a newer or equal-version broker is running, refuses with `BrokerRefusal("broker_unavailable")`.
+ * Acquire the per-OS-user broker singleton lock.
+ * - If no broker is running, takes ownership immediately (and supersedes any
+ *   positively-identified legacy pre-singleton Squire broker).
+ * - If an older broker is running, gracefully hands over via SIGTERM (with
+ *   SIGKILL fallback).
+ * - If a newer or equal-version broker is running, refuses with
+ *   `BrokerRefusal("broker_unavailable")`.
  */
 export async function acquireBrokerSingleton(
   candidate: BrokerSingletonCandidate,
   options: AcquireBrokerSingletonOptions = {},
 ): Promise<BrokerSingletonLease> {
-  const env = options.env ?? process.env;
-  const dir = options.singletonDir ?? brokerSingletonDir(env);
+  const dir = options.singletonDir ?? brokerSingletonDir();
   const takeoverWaitMs = options.takeoverWaitMs ?? DEFAULT_TAKEOVER_WAIT_MS;
-  const checkLegacy =
-    options.checkLegacyBrokers ?? !(env.TRUSTY_SQUIRE_BROKER_SINGLETON_DIR?.trim());
+  const checkLegacy = options.checkLegacyBrokers ?? options.singletonDir === undefined;
   ensureSingletonDir(dir);
   const lockPath = join(dir, SINGLETON_LOCK_FILE);
   const supersededPids: number[] = [];
@@ -507,7 +631,6 @@ export async function acquireBrokerSingleton(
       }
     }
     if (holder === null) {
-      // Lock might have freed during the wait; retry the outer loop once before refusing.
       const quickCheck = tryAcquireExclusiveSqliteLock(lockPath);
       if (quickCheck !== null) {
         quickCheck.release();
@@ -515,7 +638,7 @@ export async function acquireBrokerSingleton(
       }
       throw new BrokerRefusal(
         "broker_unavailable",
-        "Another Trusty Squire broker holds the machine singleton lock; refusing to start a second broker",
+        "Another Trusty Squire broker holds the user singleton lock; refusing to start a second broker",
       );
     }
 
@@ -546,7 +669,7 @@ export async function acquireBrokerSingleton(
     if (!stopped) {
       throw new BrokerRefusal(
         "broker_unavailable",
-        `Incumbent broker (v${holder.version}, pid ${holder.pid}) did not release the machine singleton lock`,
+        `Incumbent broker (v${holder.version}, pid ${holder.pid}) did not release the user singleton lock`,
       );
     }
     supersededPids.push(holder.pid);
@@ -554,6 +677,6 @@ export async function acquireBrokerSingleton(
 
   throw new BrokerRefusal(
     "broker_unavailable",
-    "Could not acquire the machine broker singleton lock after repeated handovers",
+    "Could not acquire the user broker singleton lock after repeated handovers",
   );
 }

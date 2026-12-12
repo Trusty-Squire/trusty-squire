@@ -35,6 +35,7 @@ import {
   defaultBrokerSocket,
   liveUnixSocket,
   parseManagedBrokerShow,
+  probeBrokerServingVersion,
   unitProfileDir,
   unitServesProfile,
   type ManagedBrokerUnit,
@@ -43,14 +44,20 @@ import { readBrokerUnitMarkerSync, writeBrokerUnitMarker } from "../bot/broker/m
 import { sharedMcpSocketPath } from "../bot/broker/mcp-socket-path.js";
 import { ensureOnDemandBroker, userServiceManagerAvailable } from "../bot/broker/on-demand.js";
 import {
+  acquireBrokerInstallLock,
   compareBrokerVersions,
+  extractBrokerEntryFromCommand,
   readBrokerSingletonOwner,
+  readLinuxProcessEnv,
+  readProcessCommand,
   versionFromBrokerCommand,
+  versionFromBrokerEntry,
 } from "../bot/broker/singleton.js";
 import { ensureBetterSqlite3NativeBinding } from "../bot/sqlite-native.js";
 
-/** The single canonical OS service name for the machine's broker. */
+/** The single canonical OS service name for this user's broker. */
 export const CANONICAL_BROKER_SERVICE_NAME = "trusty-squire-broker";
+const CANONICAL_LAUNCHD_LABEL = `ai.trustysquire.${CANONICAL_BROKER_SERVICE_NAME}`;
 
 /** A completed in-profile connect makes its claimed account the profile owner.
  * Publish the marker first so old agent clients stop joining before the
@@ -106,16 +113,14 @@ function run(command: string, args: string[], emptyInventory = false): string {
   }
 }
 
-function tryRun(command: string, args: string[]): void {
-  try {
-    execFileSync(command, args, {
-      encoding: "utf8",
-      timeout: 15_000,
-      stdio: ["ignore", "pipe", "pipe"],
-    });
-  } catch {
-    /* best-effort cleanup */
-  }
+function isBenignUnitAbsenceError(error: unknown): boolean {
+  const result = error as { status?: number; stderr?: string; message?: string };
+  const text = `${result.stderr ?? ""}\n${result.message ?? String(error)}`;
+  return (
+    /not loaded|not found|does not exist|no such file|could not find service|no such process|unit .* could not be found/i.test(
+      text,
+    ) || result.status === 5
+  );
 }
 
 /** npx caches can disappear. Preserve the package and its dependency tree. */
@@ -195,7 +200,7 @@ function pruneUnusedBrokerVersions(home: string): void {
   }
 }
 
-/** One canonical broker service name per machine. */
+/** One canonical broker service name per OS user. */
 export function brokerServiceName(_profileDir?: string, _home = homedir()): string {
   return CANONICAL_BROKER_SERVICE_NAME;
 }
@@ -281,6 +286,14 @@ function parseSystemdEnvFromFile(text: string): Record<string, string> {
   return env;
 }
 
+function parseSystemdExecTokens(text: string): string[] {
+  const execLine = /^ExecStart=(.+)$/m.exec(text)?.[1]?.replace(/\$\$/g, "$") ?? "";
+  const parts = execLine.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g) ?? [];
+  return parts.map((raw) =>
+    raw.startsWith('"') && raw.endsWith('"') ? unescapeSystemdQuoted(raw.slice(1, -1)) : raw,
+  );
+}
+
 function parseLaunchdEnvFromFile(text: string): Record<string, string> {
   const env: Record<string, string> = {};
   const block = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text)?.[1];
@@ -297,70 +310,46 @@ function parseLaunchdProgramArguments(text: string): string[] {
   return [...block.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => unescapeXml(m[1]!));
 }
 
-function detectConfiguredUnitVersion(
-  text: string | null,
-  platform: NodeJS.Platform,
-  unit?: ManagedBrokerUnit,
-): string | null {
-  const unitEnvVersion = unit?.environment.TRUSTY_SQUIRE_BROKER_VERSION?.trim();
-  if (unitEnvVersion) return unitEnvVersion;
-  if (text !== null) {
-    const fileEnv =
-      platform === "linux" ? parseSystemdEnvFromFile(text) : parseLaunchdEnvFromFile(text);
-    const fileVersion = fileEnv.TRUSTY_SQUIRE_BROKER_VERSION?.trim();
-    if (fileVersion) return fileVersion;
-  }
-  if (unit?.execStart) {
-    const fromExec = versionFromBrokerCommand(unit.execStart);
-    if (fromExec !== null) return fromExec;
-  }
-  if (text !== null) {
-    if (platform === "linux") {
-      const execLine = /^ExecStart=(.+)$/m.exec(text)?.[1];
-      if (execLine) {
-        const fromFileExec = versionFromBrokerCommand(execLine.replace(/\$\$/g, "$"));
-        if (fromFileExec !== null) return fromFileExec;
-      }
-    } else {
-      const args = parseLaunchdProgramArguments(text);
-      const fromArgs = versionFromBrokerCommand(args.join(" "));
-      if (fromArgs !== null) return fromArgs;
-    }
-  }
-  return null;
+function execStartTokensFromShow(execStart: string): string[] {
+  const listed = /argv\[\]=([^;]*)/.exec(execStart)?.[1] ?? "";
+  return listed.trim().split(/\s+/).filter(Boolean);
 }
 
-function detectRunningLinuxBrokerInfo(unit: ManagedBrokerUnit): {
+interface DiscoveredBrokerCandidate {
+  id: string;
+  canonical: boolean;
+  active: boolean;
+  pid: number | null;
   version: string | null;
+  liveVersion: string | null;
+  node: string | null;
   entry: string | null;
-} {
+  liveEntry: string | null;
+  environment: Record<string, string>;
+  filePath: string | null;
+  fileText: string | null;
+  owned: boolean;
+  needDaemonReload: boolean;
+}
+
+function inspectLivePid(pid: number | null): { version: string | null; entry: string | null } {
   let version: string | null = null;
   let entry: string | null = null;
-  if (unit.mainPid !== undefined && unit.mainPid > 0) {
-    try {
-      const envEntries = readFileSync(`/proc/${unit.mainPid}/environ`, "utf8").split("\0");
-      const envVer = envEntries
-        .find((e) => e.startsWith("TRUSTY_SQUIRE_BROKER_VERSION="))
-        ?.slice("TRUSTY_SQUIRE_BROKER_VERSION=".length)
-        .trim();
-      if (envVer) version = envVer;
-    } catch {
-      /* proc environ unreadable */
-    }
-    try {
-      const cmdline = readFileSync(`/proc/${unit.mainPid}/cmdline`, "utf8").split("\0");
-      const script = cmdline.find((arg) => /(?:^|[/\\])bin\.(?:js|ts)$/.test(arg));
-      if (script) entry = script;
-      if (version === null) version = versionFromBrokerCommand(cmdline.join(" "));
-    } catch {
-      /* proc cmdline unreadable */
+  if (pid !== null && pid > 0) {
+    const linuxEnv = readLinuxProcessEnv(pid);
+    const envVer = linuxEnv?.TRUSTY_SQUIRE_BROKER_VERSION?.trim();
+    if (envVer) version = envVer;
+    const cmd = readProcessCommand(pid);
+    if (cmd) {
+      entry = extractBrokerEntryFromCommand(cmd);
+      if (version === null) version = versionFromBrokerCommand(cmd);
     }
   }
   const owner = readBrokerSingletonOwner();
   if (
     owner !== null &&
-    ((unit.mainPid !== undefined && owner.pid === unit.mainPid) ||
-      (unit.mainPid === undefined && owner.managedByService && isPidAlive(owner.pid)))
+    ((pid !== null && owner.pid === pid) ||
+      (pid === null && owner.managedByService && isPidAlive(owner.pid)))
   ) {
     if (version === null) version = owner.version;
     if (entry === null && owner.entry) entry = owner.entry;
@@ -368,24 +357,12 @@ function detectRunningLinuxBrokerInfo(unit: ManagedBrokerUnit): {
   return { version, entry };
 }
 
-function execStartBrokerEntry(execStart: string): string | null {
-  const listed = /argv\[\]=([^;]*)/.exec(execStart)?.[1] ?? "";
-  const tokens = listed.trim().split(/\s+/).filter(Boolean);
-  return tokens.find((token) => /(?:^|[/\\])bin\.(?:js|ts)$/.test(token)) ?? null;
-}
-
-function isRunningLinuxBrokerStale(
-  unit: ManagedBrokerUnit | undefined,
-  desiredEntry: string,
-): boolean {
-  if (unit === undefined) return false;
-  if (unit.needDaemonReload === true) return true;
-  const live = detectRunningLinuxBrokerInfo(unit);
-  if (live.version !== null && compareBrokerVersions(VERSION, live.version) > 0) return true;
-  if (live.entry !== null && desiredEntry.length > 0 && live.entry !== desiredEntry) return true;
-  const shownEntry = execStartBrokerEntry(unit.execStart);
-  if (shownEntry !== null && desiredEntry.length > 0 && shownEntry !== desiredEntry) return true;
-  return false;
+function readFileSafe(path: string): string | null {
+  try {
+    return readFileSync(path, "utf8");
+  } catch {
+    return null;
+  }
 }
 
 function isStaleLinuxBrokerUnitId(id: string): boolean {
@@ -396,72 +373,219 @@ function isStaleLinuxBrokerUnitId(id: string): boolean {
   );
 }
 
+function isStaleLaunchdBrokerLabel(label: string): boolean {
+  return /^ai\.trustysquire\.trusty-squire-broker.+/.test(label) && label !== CANONICAL_LAUNCHD_LABEL;
+}
+
 function isPathWithin(candidate: string, root: string): boolean {
   const resolvedCandidate = resolve(candidate);
   const resolvedRoot = resolve(root);
   return resolvedCandidate === resolvedRoot || resolvedCandidate.startsWith(`${resolvedRoot}/`);
 }
 
-async function cleanupStaleLinuxBrokerUnits(
-  units: readonly ManagedBrokerUnit[],
-  registered: readonly string[],
-  systemdUserDir: string,
-  home: string,
-): Promise<boolean> {
-  const staleIds = new Set<string>();
-  const fragmentPaths = new Map<string, string>();
-  for (const unit of units) {
-    if (isStaleLinuxBrokerUnitId(unit.id)) {
-      staleIds.add(unit.id);
-      if (unit.fragmentPath) fragmentPaths.set(unit.id, unit.fragmentPath);
-    }
-  }
-  for (const id of registered) {
-    if (isStaleLinuxBrokerUnitId(id)) staleIds.add(id);
-  }
-  if (existsSync(systemdUserDir)) {
-    for (const file of readdirSync(systemdUserDir)) {
-      if (isStaleLinuxBrokerUnitId(file)) staleIds.add(file);
-    }
-  }
-  if (staleIds.size === 0) return false;
-  const xdgConfigHome = process.env.XDG_CONFIG_HOME ?? join(home, ".config");
-  for (const staleId of staleIds) {
-    tryRun("systemctl", ["--user", "disable", "--now", staleId]);
-    tryRun("systemctl", ["--user", "stop", staleId]);
-    tryRun("systemctl", ["--user", "reset-failed", staleId]);
-    await rm(join(systemdUserDir, staleId), { force: true });
-    await rm(join(systemdUserDir, "default.target.wants", staleId), { force: true });
-    const frag = fragmentPaths.get(staleId);
-    if (
-      frag &&
-      frag.endsWith(".service") &&
-      (isPathWithin(frag, systemdUserDir) ||
-        isPathWithin(frag, xdgConfigHome) ||
-        isPathWithin(frag, home))
-    ) {
-      await rm(frag, { force: true });
-    }
-  }
-  return true;
+function parseLaunchctlPrint(output: string): {
+  pid: number | null;
+  plistPath: string | null;
+  program: string | null;
+  arguments: string[];
+} {
+  const pidMatch = /\bpid = (\d+)/.exec(output);
+  const pid = pidMatch?.[1] ? Number(pidMatch[1]) : null;
+  const pathMatch = /^\s*path = (.+)$/m.exec(output);
+  const plistPath = pathMatch?.[1]?.trim() || null;
+  const programMatch = /^\s*program = (.+)$/m.exec(output);
+  const program = programMatch?.[1]?.trim() || null;
+  const argsBlock = /arguments = \{([\s\S]*?)\}/.exec(output)?.[1] ?? "";
+  const args = argsBlock
+    .split("\n")
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0);
+  return { pid, plistPath, program, arguments: args };
 }
 
-async function cleanupStaleLaunchdBrokerUnits(
-  launchAgentsDir: string,
-  domain: string,
-): Promise<boolean> {
-  if (!existsSync(launchAgentsDir)) return false;
-  const canonicalFile = `ai.trustysquire.${CANONICAL_BROKER_SERVICE_NAME}.plist`;
-  let removed = false;
-  for (const file of readdirSync(launchAgentsDir)) {
-    if (!/^ai\.trustysquire\.trusty-squire-broker.+\.plist$/.test(file) || file === canonicalFile)
-      continue;
-    const label = file.replace(/\.plist$/, "");
-    tryRun("launchctl", ["bootout", `${domain}/${label}`]);
-    await rm(join(launchAgentsDir, file), { force: true });
-    removed = true;
+function probeLaunchdJob(target: string): ReturnType<typeof parseLaunchctlPrint> | null {
+  try {
+    const out = execFileSync("launchctl", ["print", target], {
+      encoding: "utf8",
+      timeout: 5_000,
+      stdio: ["ignore", "pipe", "ignore"],
+    });
+    return parseLaunchctlPrint(out ?? "");
+  } catch {
+    return null;
   }
-  return removed;
+}
+
+function listLoadedLaunchdBrokerLabels(): string[] {
+  const out = run("launchctl", ["list"]);
+  const labels = new Set<string>();
+  for (const line of out.split("\n")) {
+    const trimmed = line.trim();
+    if (!trimmed) continue;
+    const cols = trimmed.split(/\s+/);
+    const label = cols[cols.length - 1] ?? "";
+    if (
+      label === CANONICAL_LAUNCHD_LABEL ||
+      /^ai\.trustysquire\.trusty-squire-broker.+/.test(label)
+    ) {
+      labels.add(label);
+    }
+  }
+  return [...labels];
+}
+
+function inspectLinuxCandidate(
+  id: string,
+  unit: ManagedBrokerUnit | undefined,
+  systemdUserDir: string,
+): DiscoveredBrokerCandidate {
+  const defaultPath = join(systemdUserDir, id);
+  const filePath = existsSync(defaultPath)
+    ? defaultPath
+    : unit?.fragmentPath && existsSync(unit.fragmentPath)
+      ? unit.fragmentPath
+      : existsSync(defaultPath)
+        ? defaultPath
+        : null;
+  const fileText = filePath ? readFileSafe(filePath) : null;
+  const fileEnv = fileText ? parseSystemdEnvFromFile(fileText) : {};
+  const environment = { ...fileEnv, ...(unit?.environment ?? {}) };
+  const fileTokens = fileText ? parseSystemdExecTokens(fileText) : [];
+  const showTokens = unit?.execStart ? execStartTokensFromShow(unit.execStart) : [];
+  const tokens = fileTokens.length > 0 ? fileTokens : showTokens;
+  const node = tokens[0] ?? null;
+  const entry =
+    tokens.find((t) => /(?:^|[/\\])(?:bin\.(?:js|ts)|daemon\.(?:js|ts))$/.test(t)) ??
+    extractBrokerEntryFromCommand(unit?.execStart ?? "");
+  const active =
+    unit !== undefined && ["active", "activating", "reloading"].includes(unit.activeState);
+  const pid = active && unit.mainPid !== undefined && unit.mainPid > 0 ? unit.mainPid : null;
+  const live = active ? inspectLivePid(pid) : { version: null, entry: null };
+  const configuredVersion =
+    environment.TRUSTY_SQUIRE_BROKER_VERSION?.trim() ||
+    (entry ? versionFromBrokerEntry(entry) : null) ||
+    (unit?.execStart ? versionFromBrokerCommand(unit.execStart) : null);
+  let version = configuredVersion;
+  if (
+    live.version !== null &&
+    (version === null || compareBrokerVersions(live.version, version) > 0)
+  ) {
+    version = live.version;
+  }
+  return {
+    id,
+    canonical: id === `${CANONICAL_BROKER_SERVICE_NAME}.service`,
+    active,
+    pid,
+    version,
+    liveVersion: live.version,
+    node,
+    entry,
+    liveEntry: live.entry,
+    environment,
+    filePath,
+    fileText,
+    owned: fileText?.includes(INSTALLER_OWNER) ?? false,
+    needDaemonReload: unit?.needDaemonReload === true,
+  };
+}
+
+function inspectLaunchdCandidate(
+  label: string,
+  domain: string,
+  launchAgentsDir: string,
+): DiscoveredBrokerCandidate {
+  const defaultPath = join(launchAgentsDir, `${label}.plist`);
+  const printed = probeLaunchdJob(`${domain}/${label}`);
+  const filePath = existsSync(defaultPath)
+    ? defaultPath
+    : printed?.plistPath && existsSync(printed.plistPath)
+      ? printed.plistPath
+      : null;
+  const fileText = filePath ? readFileSafe(filePath) : null;
+  const environment = fileText ? parseLaunchdEnvFromFile(fileText) : {};
+  const fileArgs = fileText ? parseLaunchdProgramArguments(fileText) : [];
+  const args = fileArgs.length > 0 ? fileArgs : (printed?.arguments ?? []);
+  const node = args[0] ?? printed?.program ?? null;
+  const entry =
+    args.find((t) => /(?:^|[/\\])(?:bin\.(?:js|ts)|daemon\.(?:js|ts))$/.test(t)) ??
+    extractBrokerEntryFromCommand(args.join(" "));
+  const active = printed !== null;
+  const pid = printed?.pid ?? null;
+  const live = active ? inspectLivePid(pid) : { version: null, entry: null };
+  const configuredVersion =
+    environment.TRUSTY_SQUIRE_BROKER_VERSION?.trim() ||
+    (entry ? versionFromBrokerEntry(entry) : null) ||
+    versionFromBrokerCommand(args.join(" "));
+  let version = configuredVersion;
+  if (
+    live.version !== null &&
+    (version === null || compareBrokerVersions(live.version, version) > 0)
+  ) {
+    version = live.version;
+  }
+  return {
+    id: label,
+    canonical: label === CANONICAL_LAUNCHD_LABEL,
+    active,
+    pid,
+    version,
+    liveVersion: live.version,
+    node,
+    entry,
+    liveEntry: live.entry,
+    environment,
+    filePath: filePath ?? printed?.plistPath ?? null,
+    fileText,
+    owned: fileText?.includes(INSTALLER_OWNER) ?? false,
+    needDaemonReload: false,
+  };
+}
+
+interface WinningBrokerTarget {
+  version: string;
+  node: string;
+  entry: string;
+  source: "installer" | "canonical" | "promoted_stale";
+}
+
+function selectNewestBrokerTarget(
+  canonical: DiscoveredBrokerCandidate | undefined,
+  staleCandidates: readonly DiscoveredBrokerCandidate[],
+): WinningBrokerTarget {
+  let winner: WinningBrokerTarget = {
+    version: VERSION,
+    node: realpathSync(process.execPath),
+    entry: "",
+    source: "installer",
+  };
+
+  const consider = (
+    candidate: DiscoveredBrokerCandidate,
+    source: "canonical" | "promoted_stale",
+  ) => {
+    if (candidate.version === null) return;
+    if (compareBrokerVersions(candidate.version, winner.version) <= 0) return;
+    const candidateEntry = candidate.entry ?? candidate.liveEntry;
+    if (source === "promoted_stale") {
+      // Only promote a stale unit's binary if its entrypoint is actually present on disk.
+      if (!candidateEntry || !existsSync(candidateEntry)) return;
+    }
+    winner = {
+      version: candidate.version,
+      node: candidate.node && existsSync(candidate.node) ? candidate.node : realpathSync(process.execPath),
+      entry: candidateEntry ?? "",
+      source,
+    };
+  };
+
+  if (canonical) consider(canonical, "canonical");
+  for (const stale of staleCandidates) consider(stale, "promoted_stale");
+
+  if (winner.source === "installer") {
+    winner.entry = durableBrokerEntry();
+  }
+  return winner;
 }
 
 async function waitForPidExit(pid: number, timeoutMs = 5_000): Promise<void> {
@@ -471,6 +595,149 @@ async function waitForPidExit(pid: number, timeoutMs = 5_000): Promise<void> {
     if (!isPidAlive(pid)) return;
     await new Promise((resolve) => setTimeout(resolve, 100));
   }
+}
+
+async function cleanupAndVerifyStaleLinuxUnits(
+  staleCandidates: readonly DiscoveredBrokerCandidate[],
+  systemdUserDir: string,
+  home: string,
+): Promise<boolean> {
+  if (staleCandidates.length === 0) return false;
+  const xdgConfigHome = process.env.XDG_CONFIG_HOME ?? join(home, ".config");
+  for (const stale of staleCandidates) {
+    for (const args of [
+      ["--user", "disable", "--now", stale.id],
+      ["--user", "stop", stale.id],
+    ]) {
+      try {
+        execFileSync("systemctl", args, {
+          encoding: "utf8",
+          timeout: 15_000,
+          stdio: ["ignore", "pipe", "pipe"],
+        });
+      } catch (error) {
+        if (!isBenignUnitAbsenceError(error)) {
+          throw new Error(
+            `Failed to stop/disable stale broker unit ${stale.id}: ${error instanceof Error ? error.message : String(error)}`,
+          );
+        }
+      }
+    }
+    try {
+      execFileSync("systemctl", ["--user", "reset-failed", stale.id], {
+        encoding: "utf8",
+        timeout: 15_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      if (!isBenignUnitAbsenceError(error)) {
+        /* reset-failed is best-effort for units that were not failed */
+      }
+    }
+    await rm(join(systemdUserDir, stale.id), { force: true });
+    await rm(join(systemdUserDir, "default.target.wants", stale.id), { force: true });
+    if (
+      stale.filePath &&
+      stale.filePath.endsWith(".service") &&
+      (isPathWithin(stale.filePath, systemdUserDir) ||
+        isPathWithin(stale.filePath, xdgConfigHome) ||
+        isPathWithin(stale.filePath, home))
+    ) {
+      await rm(stale.filePath, { force: true });
+    }
+  }
+  run("systemctl", ["--user", "daemon-reload"]);
+  // Verify every stale unit has actually stopped and its unit file is removed.
+  for (const stale of staleCandidates) {
+    const unitFile = join(systemdUserDir, stale.id);
+    if (existsSync(unitFile)) {
+      throw new Error(`Stale broker unit file still exists after cleanup: ${unitFile}`);
+    }
+    const deadline = Date.now() + 3_000;
+    let postShow: ManagedBrokerUnit | undefined;
+    for (;;) {
+      postShow = parseManagedBrokerShow(
+        run("systemctl", [
+          "--user",
+          "show",
+          stale.id,
+          "--no-pager",
+          "-p",
+          "Id",
+          "-p",
+          "ActiveState",
+          "-p",
+          "MainPID",
+        ]),
+      ).find((u) => u.id === stale.id);
+      const stillRunning =
+        postShow !== undefined &&
+        (["active", "activating", "reloading", "deactivating"].includes(postShow.activeState) ||
+          (postShow.mainPid !== undefined && postShow.mainPid > 0));
+      if (!stillRunning) break;
+      if (Date.now() >= deadline) {
+        throw new Error(
+          `Stale broker unit ${stale.id} is still ${postShow?.activeState ?? "active"} (pid ${postShow?.mainPid ?? 0}) after cleanup`,
+        );
+      }
+      await new Promise((resolve) => setTimeout(resolve, 100));
+    }
+  }
+  return true;
+}
+
+async function cleanupAndVerifyStaleLaunchdUnits(
+  staleCandidates: readonly DiscoveredBrokerCandidate[],
+  launchAgentsDir: string,
+  domain: string,
+  home: string,
+): Promise<boolean> {
+  if (staleCandidates.length === 0) return false;
+  for (const stale of staleCandidates) {
+    const target = `${domain}/${stale.id}`;
+    try {
+      execFileSync("launchctl", ["bootout", target], {
+        encoding: "utf8",
+        timeout: 15_000,
+        stdio: ["ignore", "pipe", "pipe"],
+      });
+    } catch (error) {
+      if (!isBenignUnitAbsenceError(error)) {
+        throw new Error(
+          `Failed to boot out stale broker agent ${stale.id}: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (stale.pid !== null && stale.pid > 0) {
+      await waitForPidExit(stale.pid);
+    }
+    const defaultPlist = join(launchAgentsDir, `${stale.id}.plist`);
+    await rm(defaultPlist, { force: true });
+    if (
+      stale.filePath &&
+      stale.filePath.endsWith(".plist") &&
+      (isPathWithin(stale.filePath, launchAgentsDir) ||
+        isPathWithin(stale.filePath, home) ||
+        stale.filePath.startsWith("/tmp/"))
+    ) {
+      await rm(stale.filePath, { force: true });
+    }
+    if (existsSync(defaultPlist)) {
+      throw new Error(`Stale broker plist still exists after cleanup: ${defaultPlist}`);
+    }
+    const unloadDeadline = Date.now() + 5_000;
+    let stillLoaded = probeLaunchdJob(target);
+    while (stillLoaded !== null && Date.now() < unloadDeadline) {
+      await new Promise((resolve) => setTimeout(resolve, 100));
+      stillLoaded = probeLaunchdJob(target);
+    }
+    if (stillLoaded !== null) {
+      throw new Error(
+        `Stale broker agent ${stale.id} is still loaded in launchd after cleanup (pid ${stillLoaded.pid ?? "unknown"})`,
+      );
+    }
+  }
+  return true;
 }
 
 async function waitForBrokerListeners(socket: string, profile: string, name: string): Promise<void> {
@@ -490,8 +757,64 @@ async function waitForBrokerListeners(socket: string, profile: string, name: str
   );
 }
 
-/** Register/start through the OS manager, restart on upgrade, clean up stale
- * units, then independently read both listeners. */
+async function verifyServingVersion(
+  mcpSocket: string,
+  expectedMinVersion: string,
+  serviceName: string,
+): Promise<void> {
+  const deadline = Date.now() + 5_000;
+  let lastObserved: string | null = null;
+  do {
+    lastObserved = await probeBrokerServingVersion(mcpSocket, 2_000);
+    if (lastObserved !== null && compareBrokerVersions(lastObserved, expectedMinVersion) >= 0) {
+      return;
+    }
+    if (Date.now() >= deadline) break;
+    await new Promise((resolve) => setTimeout(resolve, 150));
+  } while (Date.now() < deadline);
+  throw new Error(
+    `Broker user service (${serviceName}) is serving v${lastObserved ?? "unknown"} instead of expected v${expectedMinVersion}; inspect service drop-ins or manager logs`,
+  );
+}
+
+function buildBrokerEnvironment(
+  home: string,
+  profile: string,
+  socket: string,
+  targetVersion: string,
+  preservedEnv: Record<string, string>,
+): Record<string, string> {
+  const environment: Record<string, string> = {};
+  // Preserve extra settings from an existing canonical unit (e.g. custom trace
+  // or API config) before applying the canonical identity/version fields.
+  for (const [key, value] of Object.entries(preservedEnv)) {
+    if (value !== undefined && value.length > 0) environment[key] = value;
+  }
+  for (const key of [
+    "DISPLAY",
+    "XAUTHORITY",
+    "WAYLAND_DISPLAY",
+    "XDG_RUNTIME_DIR",
+    "XDG_CONFIG_HOME",
+    "PLAYWRIGHT_BROWSERS_PATH",
+    "TRUSTY_SQUIRE_API_BASE",
+    "ADAPTER_REGISTRY_URL",
+  ]) {
+    const value = process.env[key];
+    if (value !== undefined) environment[key] = value;
+  }
+  environment.HOME = home;
+  environment.PATH = process.env.PATH ?? preservedEnv.PATH ?? "/usr/local/bin:/usr/bin:/bin";
+  environment.TRUSTY_SQUIRE_PROFILE_DIR = profile;
+  environment.TRUSTY_SQUIRE_BROKER_SOCKET = socket;
+  environment.TRUSTY_SQUIRE_BROKER_UNIT = "1";
+  environment.TRUSTY_SQUIRE_BROKER_VERSION = targetVersion;
+  return environment;
+}
+
+/** Register/start through the OS manager, restart/replace on upgrade, clean up
+ * and verify removal of stale units, then independently verify both listeners
+ * and the serving broker version. Serialized per OS user. */
 export async function installBrokerService(profileDir: string): Promise<void> {
   const home = homedir();
   const profile = profilePathIdentity(profileDir);
@@ -507,80 +830,60 @@ export async function installBrokerService(profileDir: string): Promise<void> {
       marker.marker.profile.name !== anchor.name)
   )
     throw new Error("Broker service marker belongs to another profile");
+
   if (!userServiceManagerAvailable()) {
     if (marker.kind === "valid") {
       await waitForBrokerListeners(marker.marker.socket, profile, "on-demand");
       return;
     }
-    const sockets = {
-      wire: brokerSocketPath(profile),
-      mcp: sharedMcpSocketPath(home, profile),
-    };
-    const runningOwner = readBrokerSingletonOwner();
-    if (runningOwner !== null && compareBrokerVersions(VERSION, runningOwner.version) > 0) {
-      await ensureOnDemandBroker(profile, sockets, { replaceIfOlder: true });
-    } else {
-      await ensureOnDemandBroker(profile, sockets);
+    const installLock = await acquireBrokerInstallLock();
+    try {
+      const sockets = {
+        wire: brokerSocketPath(profile),
+        mcp: sharedMcpSocketPath(home, profile),
+      };
+      const runningOwner = readBrokerSingletonOwner();
+      const serving =
+        runningOwner?.version ??
+        ((await liveUnixSocket(sockets.mcp)) ? await probeBrokerServingVersion(sockets.mcp) : null);
+      if (serving !== null && compareBrokerVersions(VERSION, serving) > 0) {
+        await ensureOnDemandBroker(profile, sockets, { replaceIfOlder: true });
+      } else {
+        await ensureOnDemandBroker(profile, sockets);
+      }
+      const expectedVersion =
+        serving !== null && compareBrokerVersions(serving, VERSION) > 0 ? serving : VERSION;
+      await verifyServingVersion(sockets.mcp, expectedVersion, "on-demand");
+    } finally {
+      installLock.release();
     }
     return;
   }
+
   if (process.platform !== "linux" && process.platform !== "darwin")
     throw new Error(
       "Broker user services require Linux systemd or macOS launchd; no broker was started",
     );
-  const name = CANONICAL_BROKER_SERVICE_NAME;
-  const canonicalUnitId = `${name}.service`;
-  let socket = marker.kind === "valid" ? marker.marker.socket : defaultBrokerSocket(profile);
-  let existing = false;
-  let active = false;
-  let canonicalUnit: ManagedBrokerUnit | undefined;
-  let removedStaleUnits = false;
-  const systemdUserDir = join(
-    process.env.XDG_CONFIG_HOME ?? join(home, ".config"),
-    "systemd",
-    "user",
-  );
-  const launchAgentsDir = join(home, "Library", "LaunchAgents");
 
-  if (process.platform === "linux") {
-    const units = parseManagedBrokerShow(
-      run("systemctl", [
-        "--user",
-        "show",
-        "--type=service",
-        "--all",
-        "--no-pager",
-        "-p",
-        "Id",
-        "-p",
-        "ActiveState",
-        "-p",
-        "Environment",
-        "-p",
-        "ExecStart",
-        "-p",
-        "MainPID",
-        "-p",
-        "NeedDaemonReload",
-        "-p",
-        "FragmentPath",
-      ]),
+  const installLock = await acquireBrokerInstallLock();
+  try {
+    const name = CANONICAL_BROKER_SERVICE_NAME;
+    const canonicalUnitId = `${name}.service`;
+    const systemdUserDir = join(
+      process.env.XDG_CONFIG_HOME ?? join(home, ".config"),
+      "systemd",
+      "user",
     );
-    // Inactive units can be unloaded from the manager's live inventory.
-    const registered = run(
-      "systemctl",
-      ["--user", "list-unit-files", "trusty-squire-broker*.service", "--no-legend", "--no-pager"],
-      true,
-    )
-      .split("\n")
-      .map((line) => line.trim().split(/\s+/)[0] ?? "")
-      .filter((id) => /^trusty-squire-broker\S*\.service$/.test(id) && !id.includes("@."));
-    if (registered.length) {
-      const loaded = parseManagedBrokerShow(
+    const launchAgentsDir = join(home, "Library", "LaunchAgents");
+    let socket = marker.kind === "valid" ? marker.marker.socket : defaultBrokerSocket(profile);
+
+    if (process.platform === "linux") {
+      const units = parseManagedBrokerShow(
         run("systemctl", [
           "--user",
           "show",
-          ...registered,
+          "--type=service",
+          "--all",
           "--no-pager",
           "-p",
           "Id",
@@ -598,225 +901,357 @@ export async function installBrokerService(profileDir: string): Promise<void> {
           "FragmentPath",
         ]),
       );
-      for (const unit of loaded) if (!units.some((prior) => prior.id === unit.id)) units.push(unit);
-    }
+      const registered = run(
+        "systemctl",
+        ["--user", "list-unit-files", "trusty-squire-broker*.service", "--no-legend", "--no-pager"],
+        true,
+      )
+        .split("\n")
+        .map((line) => line.trim().split(/\s+/)[0] ?? "")
+        .filter((id) => /^trusty-squire-broker\S*\.service$/.test(id) && !id.includes("@."));
+      if (registered.length) {
+        const loaded = parseManagedBrokerShow(
+          run("systemctl", [
+            "--user",
+            "show",
+            ...registered,
+            "--no-pager",
+            "-p",
+            "Id",
+            "-p",
+            "ActiveState",
+            "-p",
+            "Environment",
+            "-p",
+            "ExecStart",
+            "-p",
+            "MainPID",
+            "-p",
+            "NeedDaemonReload",
+            "-p",
+            "FragmentPath",
+          ]),
+        );
+        for (const unit of loaded) if (!units.some((prior) => prior.id === unit.id)) units.push(unit);
+      }
 
-    canonicalUnit = units.find((unit) => unit.id === canonicalUnitId);
-    if (canonicalUnit) {
-      const canonicalActive = ["active", "activating", "reloading"].includes(
-        canonicalUnit.activeState,
-      );
-      const canonicalServesThisProfile = unitServesProfile(canonicalUnit, profile);
-      if (!canonicalServesThisProfile) {
+      const canonicalUnit = units.find((u) => u.id === canonicalUnitId);
+      const diskFiles = existsSync(systemdUserDir)
+        ? readdirSync(systemdUserDir).filter((f) => /^trusty-squire-broker.*\.service$/.test(f))
+        : [];
+      const allIds = new Set<string>([
+        ...units.map((u) => u.id).filter((id) => id === canonicalUnitId || isStaleLinuxBrokerUnitId(id)),
+        ...registered,
+        ...diskFiles,
+      ]);
+
+      const canonicalCandidate = allIds.has(canonicalUnitId)
+        ? inspectLinuxCandidate(canonicalUnitId, canonicalUnit, systemdUserDir)
+        : undefined;
+      const staleCandidates = [...allIds]
+        .filter((id) => isStaleLinuxBrokerUnitId(id))
+        .map((id) =>
+          inspectLinuxCandidate(
+            id,
+            units.find((u) => u.id === id),
+            systemdUserDir,
+          ),
+        );
+
+      // Protect an existing canonical broker's Google/session profile location.
+      if (canonicalUnit && !unitServesProfile(canonicalUnit, profile)) {
         const existingProfile = unitProfileDir(canonicalUnit);
-        if (canonicalActive || existsSync(existingProfile)) {
+        if (canonicalCandidate?.active || existsSync(existingProfile)) {
           throw new Error(
-            `Broker user service (${canonicalUnitId}) already serves ${existingProfile}; only one broker may run on this machine`,
+            `Broker user service (${canonicalUnitId}) already serves ${existingProfile}; only one broker may run for this user`,
           );
         }
-      } else {
-        socket = canonicalUnit.environment.TRUSTY_SQUIRE_BROKER_SOCKET?.trim() || socket;
-        existing = true;
-        active = canonicalActive;
-      }
-    } else {
-      // If a legacy per-config-dir unit previously served this profile, inherit its socket
-      // before removing stale non-canonical units.
-      const legacyMatch = units.find(
-        (unit) => isStaleLinuxBrokerUnitId(unit.id) && unitServesProfile(unit, profile),
-      );
-      if (legacyMatch?.environment.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
-        socket = legacyMatch.environment.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
-      }
-    }
-
-    removedStaleUnits = await cleanupStaleLinuxBrokerUnits(units, registered, systemdUserDir, home);
-  }
-
-  const registration =
-    process.platform === "linux"
-      ? join(systemdUserDir, canonicalUnitId)
-      : join(launchAgentsDir, `ai.trustysquire.${name}.plist`);
-  const prior = await readFile(registration, "utf8").catch((error: NodeJS.ErrnoException) => {
-    if (error.code === "ENOENT") return null;
-    throw error;
-  });
-
-  if (process.platform === "darwin" && prior !== null) {
-    const priorEnv = parseLaunchdEnvFromFile(prior);
-    const priorProfile =
-      priorEnv.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
-      (priorEnv.HOME ? join(priorEnv.HOME, ".trusty-squire", "chrome-profile") : null);
-    if (
-      priorProfile &&
-      profileDeviceIdentity(priorProfile) !== profileDeviceIdentity(profile) &&
-      existsSync(priorProfile)
-    ) {
-      throw new Error(
-        `Broker user service (ai.trustysquire.${name}) already serves ${priorProfile}; only one broker may run on this machine`,
-      );
-    }
-    if (priorEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
-      socket = priorEnv.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
-    }
-  }
-
-  await mkdir(dirname(socket), { recursive: true, mode: 0o700 });
-  await mkdir(join(home, ".trusty-squire"), { recursive: true, mode: 0o700 });
-  const environment: Record<string, string> = {
-    HOME: home,
-    PATH: process.env.PATH ?? "/usr/local/bin:/usr/bin:/bin",
-    TRUSTY_SQUIRE_PROFILE_DIR: profile,
-    TRUSTY_SQUIRE_BROKER_SOCKET: socket,
-    TRUSTY_SQUIRE_BROKER_UNIT: "1",
-    TRUSTY_SQUIRE_BROKER_VERSION: VERSION,
-  };
-  for (const key of [
-    "DISPLAY",
-    "XAUTHORITY",
-    "WAYLAND_DISPLAY",
-    "XDG_RUNTIME_DIR",
-    "XDG_CONFIG_HOME",
-    "PLAYWRIGHT_BROWSERS_PATH",
-    "TRUSTY_SQUIRE_API_BASE",
-    "ADAPTER_REGISTRY_URL",
-  ]) {
-    const value = process.env[key];
-    if (value !== undefined) environment[key] = value;
-  }
-  const owned = prior?.includes(INSTALLER_OWNER) ?? false;
-  const external = (existing || prior !== null) && !owned;
-
-  // Never downgrade an already-installed newer broker to an older version.
-  const configuredVersion = detectConfiguredUnitVersion(prior, process.platform, canonicalUnit);
-  const runningLinuxInfo =
-    process.platform === "linux" && active && canonicalUnit
-      ? detectRunningLinuxBrokerInfo(canonicalUnit)
-      : null;
-  let newestExistingVersion = configuredVersion;
-  if (
-    runningLinuxInfo?.version &&
-    (newestExistingVersion === null ||
-      compareBrokerVersions(runningLinuxInfo.version, newestExistingVersion) > 0)
-  ) {
-    newestExistingVersion = runningLinuxInfo.version;
-  }
-  const downgradeBlocked =
-    !external &&
-    newestExistingVersion !== null &&
-    compareBrokerVersions(VERSION, newestExistingVersion) < 0;
-
-  const config: BrokerServiceConfig = {
-    name,
-    node: realpathSync(process.execPath),
-    entry: external || downgradeBlocked ? "" : durableBrokerEntry(),
-    environment,
-  };
-  await writeBrokerUnitMarker(profile, {
-    version: 1,
-    socket,
-    profile: anchor,
-    accountBinding: await readBrokerAccountBinding(profile),
-  });
-
-  if (process.platform === "linux") {
-    const rendered = external || downgradeBlocked ? prior : renderSystemdBroker(config);
-    const changed = !external && !downgradeBlocked && rendered !== prior;
-    if (changed) {
-      await mkdir(dirname(registration), { recursive: true, mode: 0o700 });
-      await writeFile(registration, rendered!, {
-        mode: 0o600,
-      });
-    }
-    if (changed || removedStaleUnits || canonicalUnit?.needDaemonReload === true) {
-      run("systemctl", ["--user", "daemon-reload"]);
-    }
-    const needsRestart =
-      active &&
-      !external &&
-      !downgradeBlocked &&
-      (changed || isRunningLinuxBrokerStale(canonicalUnit, config.entry));
-    if (!active) {
-      run("systemctl", ["--user", "enable", "--now", canonicalUnitId]);
-    } else if (needsRestart) {
-      run("systemctl", ["--user", "restart", canonicalUnitId]);
-    }
-  } else {
-    const domain = `gui/${process.getuid?.()}`;
-    const target = `${domain}/ai.trustysquire.${name}`;
-    await cleanupStaleLaunchdBrokerUnits(launchAgentsDir, domain);
-    let loaded = false;
-    let loadedPid: number | null = null;
-    try {
-      const printOut = execFileSync("launchctl", ["print", target], {
-        encoding: "utf8",
-        timeout: 5_000,
-        stdio: ["ignore", "pipe", "ignore"],
-      });
-      loaded = true;
-      const pidMatch = /\bpid = (\d+)/.exec(printOut ?? "");
-      if (pidMatch?.[1]) loadedPid = Number(pidMatch[1]);
-    } catch {
-      /* bootstrap reports manager errors */
-    }
-    const runningOwner = readBrokerSingletonOwner();
-    const runningDarwinVersion =
-      loaded &&
-      runningOwner !== null &&
-      ((loadedPid !== null && runningOwner.pid === loadedPid) ||
-        (loadedPid === null && runningOwner.managedByService && isPidAlive(runningOwner.pid)))
-        ? runningOwner.version
-        : null;
-    const darwinDowngradeBlocked =
-      downgradeBlocked ||
-      (!external &&
-        runningDarwinVersion !== null &&
-        compareBrokerVersions(VERSION, runningDarwinVersion) < 0);
-    const rendered = external || darwinDowngradeBlocked ? prior : renderLaunchdBroker(config);
-    const changed = !external && !darwinDowngradeBlocked && rendered !== prior;
-    if (changed) {
-      await mkdir(dirname(registration), { recursive: true, mode: 0o700 });
-      await writeFile(registration, rendered!, { mode: 0o600 });
-    }
-    const runningDarwinStale =
-      loaded &&
-      !external &&
-      !darwinDowngradeBlocked &&
-      runningDarwinVersion !== null &&
-      compareBrokerVersions(VERSION, runningDarwinVersion) > 0;
-    const needsRestart = loaded && !external && !darwinDowngradeBlocked && (changed || runningDarwinStale);
-    if (needsRestart) {
-      try {
-        run("launchctl", ["bootout", target]);
-      } catch (error) {
-        if (!/Could not find service|No such process/i.test(String(error))) throw error;
-      }
-      if (loadedPid !== null) await waitForPidExit(loadedPid);
-      loaded = false;
-    }
-    if (!loaded) {
-      const deadline = Date.now() + 10_000;
-      for (;;) {
-        try {
-          run("launchctl", ["bootstrap", domain, registration]);
-          break;
-        } catch (error) {
-          if (Date.now() >= deadline || !String(error).includes("Bootstrap failed: 5:"))
-            throw error;
-          await new Promise((resolve) => setTimeout(resolve, 100));
+      } else if (!canonicalUnit && canonicalCandidate?.fileText) {
+        const fileProfile =
+          canonicalCandidate.environment.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
+          (canonicalCandidate.environment.HOME
+            ? join(canonicalCandidate.environment.HOME, ".trusty-squire", "chrome-profile")
+            : null);
+        if (
+          fileProfile &&
+          profileDeviceIdentity(fileProfile) !== profileDeviceIdentity(profile) &&
+          existsSync(fileProfile)
+        ) {
+          throw new Error(
+            `Broker user service (${canonicalUnitId}) already serves ${fileProfile}; only one broker may run for this user`,
+          );
         }
       }
+
+      if (canonicalCandidate?.environment.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
+        socket = canonicalCandidate.environment.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
+      } else if (!canonicalCandidate) {
+        const legacyForProfile = units.find(
+          (unit) => isStaleLinuxBrokerUnitId(unit.id) && unitServesProfile(unit, profile),
+        );
+        if (legacyForProfile?.environment.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
+          socket = legacyForProfile.environment.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
+        }
+      }
+
+      // If canonical is active and live version wasn't readable from PID/cmdline,
+      // probe the live MCP socket before deciding whether replacement is needed.
+      if (canonicalCandidate?.active && canonicalCandidate.liveVersion === null) {
+        const probed = await probeBrokerServingVersion(sharedMcpSocketPath(home, profile));
+        if (probed !== null) {
+          canonicalCandidate.liveVersion = probed;
+          if (
+            canonicalCandidate.version === null ||
+            compareBrokerVersions(probed, canonicalCandidate.version) > 0
+          ) {
+            canonicalCandidate.version = probed;
+          }
+        }
+      }
+
+      // Choose the newest broker version across canonical, stale units, and this installer
+      // BEFORE removing any stale units so a newer broker in a stale unit is never discarded.
+      const winner = selectNewestBrokerTarget(canonicalCandidate, staleCandidates);
+
+      await cleanupAndVerifyStaleLinuxUnits(staleCandidates, systemdUserDir, home);
+
+      await mkdir(dirname(socket), { recursive: true, mode: 0o700 });
+      await mkdir(join(home, ".trusty-squire"), { recursive: true, mode: 0o700 });
+
+      const registration = join(systemdUserDir, canonicalUnitId);
+      const prior = await readFile(registration, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      const existing = canonicalCandidate !== undefined;
+      const active = canonicalCandidate?.active ?? false;
+      const owned = prior?.includes(INSTALLER_OWNER) ?? false;
+      const external = (existing || prior !== null) && !owned;
+      const preserveExternal =
+        external &&
+        canonicalCandidate?.version !== null &&
+        canonicalCandidate !== undefined &&
+        compareBrokerVersions(canonicalCandidate.version, winner.version) >= 0;
+      const downgradeBlocked = winner.source === "canonical";
+
+      const environment = buildBrokerEnvironment(
+        home,
+        profile,
+        socket,
+        winner.version,
+        canonicalCandidate?.environment ?? {},
+      );
+      const config: BrokerServiceConfig = {
+        name,
+        node: winner.node,
+        entry: winner.entry,
+        environment,
+      };
+      await writeBrokerUnitMarker(profile, {
+        version: 1,
+        socket,
+        profile: anchor,
+        accountBinding: await readBrokerAccountBinding(profile),
+      });
+
+      const rendered =
+        preserveExternal || downgradeBlocked ? prior : renderSystemdBroker(config);
+      const changed = !preserveExternal && !downgradeBlocked && rendered !== prior;
+      if (changed) {
+        await mkdir(dirname(registration), { recursive: true, mode: 0o700 });
+        await writeFile(registration, rendered!, { mode: 0o600 });
+        run("systemctl", ["--user", "daemon-reload"]);
+      } else if (canonicalCandidate?.needDaemonReload) {
+        run("systemctl", ["--user", "daemon-reload"]);
+      }
+
+      const liveBehind =
+        active &&
+        !preserveExternal &&
+        !downgradeBlocked &&
+        (canonicalCandidate?.needDaemonReload === true ||
+          canonicalCandidate?.liveVersion === null ||
+          (canonicalCandidate?.liveVersion !== undefined &&
+            canonicalCandidate.liveVersion !== null &&
+            compareBrokerVersions(winner.version, canonicalCandidate.liveVersion) > 0) ||
+          (canonicalCandidate?.liveEntry !== null &&
+            canonicalCandidate?.liveEntry !== undefined &&
+            winner.entry.length > 0 &&
+            canonicalCandidate.liveEntry !== winner.entry) ||
+          (canonicalCandidate?.entry !== null &&
+            canonicalCandidate?.entry !== undefined &&
+            winner.entry.length > 0 &&
+            canonicalCandidate.entry !== winner.entry));
+      const needsRestart = active && !preserveExternal && !downgradeBlocked && (changed || liveBehind);
+
+      if (!active) {
+        run("systemctl", ["--user", "enable", "--now", canonicalUnitId]);
+      } else if (needsRestart) {
+        run("systemctl", ["--user", "restart", canonicalUnitId]);
+      }
+
+      await waitForBrokerListeners(socket, profile, name);
+      await verifyServingVersion(sharedMcpSocketPath(home, profile), winner.version, name);
+    } else {
+      const domain = `gui/${process.getuid?.()}`;
+      const target = `${domain}/${CANONICAL_LAUNCHD_LABEL}`;
+      const loadedLabels = listLoadedLaunchdBrokerLabels();
+      const diskLabels = existsSync(launchAgentsDir)
+        ? readdirSync(launchAgentsDir)
+            .filter((f) => /^ai\.trustysquire\.trusty-squire-broker.*\.plist$/.test(f))
+            .map((f) => f.replace(/\.plist$/, ""))
+        : [];
+      const allLabels = new Set<string>([...loadedLabels, ...diskLabels]);
+
+      const canonicalProbe =
+        allLabels.has(CANONICAL_LAUNCHD_LABEL) || probeLaunchdJob(target) !== null;
+      const canonicalCandidate = canonicalProbe
+        ? inspectLaunchdCandidate(CANONICAL_LAUNCHD_LABEL, domain, launchAgentsDir)
+        : undefined;
+      const staleCandidates = [...allLabels]
+        .filter((label) => isStaleLaunchdBrokerLabel(label))
+        .map((label) => inspectLaunchdCandidate(label, domain, launchAgentsDir));
+
+      // Protect an existing canonical broker's profile location.
+      if (canonicalCandidate) {
+        const priorProfile =
+          canonicalCandidate.environment.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
+          (canonicalCandidate.environment.HOME
+            ? join(canonicalCandidate.environment.HOME, ".trusty-squire", "chrome-profile")
+            : null);
+        if (
+          priorProfile &&
+          profileDeviceIdentity(priorProfile) !== profileDeviceIdentity(profile) &&
+          (canonicalCandidate.active || existsSync(priorProfile))
+        ) {
+          throw new Error(
+            `Broker user service (${CANONICAL_LAUNCHD_LABEL}) already serves ${priorProfile}; only one broker may run for this user`,
+          );
+        }
+        if (canonicalCandidate.environment.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
+          socket = canonicalCandidate.environment.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
+        }
+      }
+
+      if (canonicalCandidate?.active && canonicalCandidate.liveVersion === null) {
+        const probed = await probeBrokerServingVersion(sharedMcpSocketPath(home, profile));
+        if (probed !== null) {
+          canonicalCandidate.liveVersion = probed;
+          if (
+            canonicalCandidate.version === null ||
+            compareBrokerVersions(probed, canonicalCandidate.version) > 0
+          ) {
+            canonicalCandidate.version = probed;
+          }
+        }
+      }
+
+      // Choose the newest version across all loaded/registered jobs before cleanup.
+      const winner = selectNewestBrokerTarget(canonicalCandidate, staleCandidates);
+
+      await cleanupAndVerifyStaleLaunchdUnits(staleCandidates, launchAgentsDir, domain, home);
+
+      await mkdir(dirname(socket), { recursive: true, mode: 0o700 });
+      await mkdir(join(home, ".trusty-squire"), { recursive: true, mode: 0o700 });
+
+      const registration = join(launchAgentsDir, `${CANONICAL_LAUNCHD_LABEL}.plist`);
+      const prior = await readFile(registration, "utf8").catch((error: NodeJS.ErrnoException) => {
+        if (error.code === "ENOENT") return null;
+        throw error;
+      });
+      const existing = canonicalCandidate !== undefined;
+      let loaded = canonicalCandidate?.active ?? false;
+      const loadedPid = canonicalCandidate?.pid ?? null;
+      const owned = prior?.includes(INSTALLER_OWNER) ?? false;
+      const external = (existing || prior !== null) && !owned;
+      const preserveExternal =
+        external &&
+        canonicalCandidate?.version !== null &&
+        canonicalCandidate !== undefined &&
+        compareBrokerVersions(canonicalCandidate.version, winner.version) >= 0;
+      const downgradeBlocked = winner.source === "canonical";
+
+      const environment = buildBrokerEnvironment(
+        home,
+        profile,
+        socket,
+        winner.version,
+        canonicalCandidate?.environment ?? {},
+      );
+      const config: BrokerServiceConfig = {
+        name,
+        node: winner.node,
+        entry: winner.entry,
+        environment,
+      };
+      await writeBrokerUnitMarker(profile, {
+        version: 1,
+        socket,
+        profile: anchor,
+        accountBinding: await readBrokerAccountBinding(profile),
+      });
+
+      const rendered =
+        preserveExternal || downgradeBlocked ? prior : renderLaunchdBroker(config);
+      const changed = !preserveExternal && !downgradeBlocked && rendered !== prior;
+      if (changed) {
+        await mkdir(dirname(registration), { recursive: true, mode: 0o700 });
+        await writeFile(registration, rendered!, { mode: 0o600 });
+      }
+
+      const liveBehind =
+        loaded &&
+        !preserveExternal &&
+        !downgradeBlocked &&
+        (canonicalCandidate?.liveVersion === null ||
+          (canonicalCandidate?.liveVersion !== undefined &&
+            canonicalCandidate.liveVersion !== null &&
+            compareBrokerVersions(winner.version, canonicalCandidate.liveVersion) > 0) ||
+          (canonicalCandidate?.liveEntry !== null &&
+            canonicalCandidate?.liveEntry !== undefined &&
+            winner.entry.length > 0 &&
+            canonicalCandidate.liveEntry !== winner.entry));
+      const needsRestart =
+        loaded && !preserveExternal && !downgradeBlocked && (changed || liveBehind);
+
+      if (needsRestart) {
+        try {
+          run("launchctl", ["bootout", target]);
+        } catch (error) {
+          if (!isBenignUnitAbsenceError(error)) throw error;
+        }
+        if (loadedPid !== null && loadedPid > 0) await waitForPidExit(loadedPid);
+        loaded = false;
+      }
+      if (!loaded) {
+        const deadline = Date.now() + 10_000;
+        for (;;) {
+          try {
+            run("launchctl", ["bootstrap", domain, registration]);
+            break;
+          } catch (error) {
+            if (Date.now() >= deadline || !String(error).includes("Bootstrap failed: 5:"))
+              throw error;
+            await new Promise((resolve) => setTimeout(resolve, 100));
+          }
+        }
+      }
+      if (
+        !loaded ||
+        needsRestart ||
+        !(await liveUnixSocket(socket)) ||
+        !(await liveUnixSocket(sharedMcpSocketPath(home, profile)))
+      ) {
+        run("launchctl", ["enable", target]);
+        run("launchctl", ["kickstart", target]);
+      }
+
+      await waitForBrokerListeners(socket, profile, name);
+      await verifyServingVersion(sharedMcpSocketPath(home, profile), winner.version, name);
     }
-    if (
-      !loaded ||
-      needsRestart ||
-      !(await liveUnixSocket(socket)) ||
-      !(await liveUnixSocket(sharedMcpSocketPath(home, profile)))
-    ) {
-      run("launchctl", ["enable", target]);
-      run("launchctl", ["kickstart", target]);
-    }
+
+    pruneUnusedBrokerVersions(home);
+  } finally {
+    installLock.release();
   }
-  await waitForBrokerListeners(socket, profile, name);
-  pruneUnusedBrokerVersions(home);
 }

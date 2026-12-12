@@ -117,39 +117,47 @@ manager exists, `connect` and `mcp server` start one on-demand broker (see
 [Running without a service manager](#running-without-a-service-manager)). They
 never register, restart, or alter a systemd/launchd unit on that path.
 
-On Linux the single canonical unit is `trusty-squire-broker.service` under
-`$XDG_CONFIG_HOME/systemd/user` (or `~/.config/systemd/user`). Stale
-per-version or per-config-dir `trusty-squire-broker-*.service` units are
-stopped, disabled, and removed on install. Units marked as installer-owned are
-rewritten when their entry or environment changes (never downgraded below a
-newer installed version), followed by `daemon-reload` and `restart` so the
-newest installed version takes effect immediately. Externally maintained units,
-including Beeline's, retain their configuration. New units use
-`Restart=on-failure`, `RestartSec=5`, a six-start limit within 60 seconds,
-`KillSignal=SIGINT`, and bounded graceful shutdown; fresh registration runs
-`daemon-reload` then `enable --now`.
+On Linux the single canonical unit per OS user is `trusty-squire-broker.service`
+under `$XDG_CONFIG_HOME/systemd/user` (or `~/.config/systemd/user`). Installs
+are serialized by a per-user installer lock. Before removing stale units, the
+installer inventories all live and registered `trusty-squire-broker*.service`
+units, selects the newest installed version (promoting a newer binary from a
+stale unit rather than discarding it, and never downgrading below a newer
+installed version), stops/disables/removes stale per-version or per-config-dir
+units and verifies they are gone, then updates and restarts
+`trusty-squire-broker.service` while preserving its existing profile, custom
+socket, and extra environment settings. Up-to-date externally maintained units
+retain their configuration; outdated ones are replaced with preserved settings.
+New units use `Restart=on-failure`, `RestartSec=5`, a six-start limit within
+60 seconds, `KillSignal=SIGINT`, and bounded graceful shutdown; fresh
+registration runs `daemon-reload` then `enable --now`.
 
 On macOS the corresponding canonical label is
-`ai.trustysquire.trusty-squire-broker` under `~/Library/LaunchAgents`, and
-stale `ai.trustysquire.trusty-squire-broker-*.plist` files are booted out and
-removed. The plist sets `RunAtLoad`, `KeepAlive` for unsuccessful exits, a
-five-second throttle, and a bounded exit timeout. A new or unloaded agent is
-bootstrapped, enabled, and started with `kickstart`. When an installer-owned
-plist changes on upgrade, the installer boots out the loaded agent and
-re-bootstraps + kickstarts it so the new broker starts immediately.
+`ai.trustysquire.trusty-squire-broker` under `~/Library/LaunchAgents`. The
+installer inventories both loaded jobs (`launchctl list` + `launchctl print`)
+and plist files, chooses the newest version before cleanup, boots out and
+removes any stale `ai.trustysquire.trusty-squire-broker-*` jobs and verifies
+they unloaded, and replaces an outdated canonical job via `bootout`,
+`bootstrap`, `enable`, and `kickstart`. The plist sets `RunAtLoad`, `KeepAlive`
+for unsuccessful exits, a five-second throttle, and a bounded exit timeout.
 Both platforms carry the profile, HOME, PATH, intended display environment,
 `TRUSTY_SQUIRE_BROKER_VERSION`, and `TRUSTY_SQUIRE_BROKER_UNIT=1`. The
-installer independently probes both listeners before proceeding. Manager stdout
-alone never establishes readiness.
-At startup, every broker acquires a per-user machine-wide singleton lock
-(`/tmp/trusty-squire-broker-singleton-<uid>/singleton.lock.sqlite`). If another
-broker is already running, a strictly newer broker supersedes it via graceful
-`SIGTERM` handover (with bounded `SIGKILL` fallback), while an older or
-duplicate broker refuses before touching sockets or Chrome, so two brokers can
-never coexist on one machine. Only a service-started or superseding broker may
-stop a predecessor identified by the profile's SQLite write lock or broker
-sockets; an orphaned Chrome is identified by that profile's `SingletonLock` and
-receives a graceful `SIGINT` first.
+installer independently probes both listeners AND verifies the serving broker's
+MCP `initialize` version before reporting success. Manager stdout alone never
+establishes readiness.
+At startup, every broker acquires a per-OS-user singleton lock derived solely
+from OS user identity (`/run/user/<uid>/trusty-squire-broker` on Linux,
+`<pw_home>/.trusty-squire/broker-singleton` on macOS and non-systemd hosts,
+ignoring `$HOME`/`$TMPDIR`/custom env overrides and shared across `PrivateTmp`
+mounts). Separate OS users on one host each keep their own broker. If another
+broker for the same OS user is already running, a strictly newer broker
+supersedes it via graceful `SIGTERM` handover (with bounded `SIGKILL` fallback),
+while an older or duplicate broker refuses before touching sockets or Chrome.
+Legacy pre-singleton process scans positively identify Squire broker processes
+(`@trusty-squire/mcp` or `--squire-broker`) before signaling. Only a
+service-started or superseding broker may stop a predecessor identified by the
+profile's SQLite write lock or broker sockets; an orphaned Chrome is identified
+by that profile's `SingletonLock` and receives a graceful `SIGINT` first.
 
 Services execute a durable Node `dist/bin.js broker` entry. If connect runs from an
 npx cache, it first preserves the whole package/dependency tree under

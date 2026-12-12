@@ -98,6 +98,61 @@ export async function liveUnixSocket(path: string, signal?: AbortSignal): Promis
   });
 }
 
+/**
+ * Query the live broker over its shared MCP socket via MCP `initialize` and
+ * return `serverInfo.version`, or `null` if unavailable/unparseable.
+ */
+export async function probeBrokerServingVersion(
+  mcpSocket: string,
+  timeoutMs = 3_000,
+): Promise<string | null> {
+  return await new Promise((resolve) => {
+    const socket = createConnection(mcpSocket);
+    let buffer = "";
+    let settled = false;
+    const finish = (version: string | null) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      socket.destroy();
+      resolve(version);
+    };
+    const timer = setTimeout(() => finish(null), timeoutMs);
+    socket.once("error", () => finish(null));
+    socket.once("close", () => finish(null));
+    socket.once("connect", () => {
+      socket.write(
+        "squire-install-probe\n" +
+          JSON.stringify({
+            jsonrpc: "2.0",
+            id: 1,
+            method: "initialize",
+            params: {
+              protocolVersion: "2025-03-26",
+              capabilities: {},
+              clientInfo: { name: "squire-install-probe", version: "1" },
+            },
+          }) +
+          "\n",
+      );
+    });
+    socket.on("data", (chunk: Buffer) => {
+      buffer += chunk.toString("utf8");
+      const end = buffer.indexOf("\n");
+      if (end < 0) return;
+      try {
+        const frame = JSON.parse(buffer.slice(0, end)) as {
+          result?: { serverInfo?: { version?: unknown } };
+        };
+        const version = frame.result?.serverInfo?.version;
+        finish(typeof version === "string" && version.trim().length > 0 ? version.trim() : null);
+      } catch {
+        finish(null);
+      }
+    });
+  });
+}
+
 /** Service startup may race a client. Only connection attempts are retried. */
 async function waitForBroker<T>(
   attempt: (remainingMs: number) => Promise<T | undefined>,

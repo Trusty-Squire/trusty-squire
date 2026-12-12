@@ -32,7 +32,12 @@ import { stopBrowserScope } from "../browser-scope.js";
 import { OperatorBroker, brokerVaultFetchPolicyPath } from "./operator.js";
 import { VERSION } from "../../version.js";
 import { BrokerRefusal } from "./refusal.js";
-import { acquireBrokerSingleton } from "./singleton.js";
+import {
+  acquireBrokerSingleton,
+  isSquireBrokerProcess,
+  readLinuxProcessEnv,
+  readProcessCommand,
+} from "./singleton.js";
 import { listenBroker } from "./transport.js";
 import { listenSharedMcp } from "./mcp-socket.js";
 import { readBrokerUnitMarkerSync } from "./managed-marker.js";
@@ -170,21 +175,9 @@ function lockedBrokerPid(profileDir: string): number | null {
 }
 
 function brokerCommandMatches(pid: number): boolean {
-  try {
-    const command =
-      process.platform === "linux"
-        ? readFileSync(`/proc/${pid}/cmdline`, "utf8").split("\0").join(" ")
-        : execFileSync("ps", ["-ww", "-p", String(pid), "-o", "command="], {
-            encoding: "utf8",
-            timeout: 3_000,
-          });
-    return (
-      /(?:^|\s)(?:broker|--squire-broker)(?:\s|$)/.test(command) ||
-      /broker[^\s]*daemon\.(?:ts|js)(?:\s|$)/.test(command)
-    );
-  } catch {
-    return false;
-  }
+  const command = readProcessCommand(pid);
+  if (command === null) return false;
+  return isSquireBrokerProcess(command, readLinuxProcessEnv(pid));
 }
 
 function brokerServesProfile(pid: number, profileDir: string): boolean {

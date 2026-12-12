@@ -13,7 +13,8 @@ import {
   renderSystemdBroker,
   type BrokerServiceConfig,
 } from "../broker-service.js";
-import { liveUnixSocket } from "../../bot/broker/discovery.js";
+import { VERSION } from "../../version.js";
+import { liveUnixSocket, probeBrokerServingVersion } from "../../bot/broker/discovery.js";
 import { ensureOnDemandBroker, userServiceManagerAvailable } from "../../bot/broker/on-demand.js";
 import {
   readBrokerUnitMarkerSync,
@@ -28,6 +29,7 @@ vi.mock("node:child_process", async (original) => ({
 vi.mock("../../bot/broker/discovery.js", async (original) => ({
   ...(await original<typeof Discovery>()),
   liveUnixSocket: vi.fn(async () => true),
+  probeBrokerServingVersion: vi.fn(async () => VERSION),
 }));
 vi.mock("../../bot/broker/on-demand.js", () => ({
   userServiceManagerAvailable: vi.fn(() => true),
@@ -41,6 +43,7 @@ beforeEach(async () => {
   roots.push(profile);
   vi.mocked(execFileSync).mockReset().mockReturnValue("");
   vi.mocked(liveUnixSocket).mockReset().mockResolvedValue(true);
+  vi.mocked(probeBrokerServingVersion).mockReset().mockResolvedValue(VERSION);
   vi.mocked(userServiceManagerAvailable).mockReset().mockReturnValue(true);
   vi.mocked(ensureOnDemandBroker).mockReset().mockResolvedValue(undefined);
   Object.defineProperty(process, "platform", { value: "linux" });
@@ -170,7 +173,7 @@ it("refuses an empty-looking unit inventory when the manager reports an error", 
   await expect(installBrokerService(profile)).rejects.toThrow(/working systemctl user manager/);
   expect(liveUnixSocket).not.toHaveBeenCalled();
 });
-it("reuses an existing stopped Beeline unit and its custom socket without overwriting it", async () => {
+it("reuses an up-to-date externally maintained unit and its custom socket without overwriting it", async () => {
   const socket = join(profile, "custom.sock");
   const unitPath = join(
     process.env.XDG_CONFIG_HOME!,
@@ -181,7 +184,7 @@ it("reuses an existing stopped Beeline unit and its custom socket without overwr
   await mkdir(dirname(unitPath), { recursive: true });
   await writeFile(unitPath, "# maintained by Beeline\n");
   vi.mocked(execFileSync).mockReturnValue(
-    `Id=trusty-squire-broker.service\nActiveState=failed\nEnvironment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" "TRUSTY_SQUIRE_BROKER_SOCKET=${socket}"\n`,
+    `Id=trusty-squire-broker.service\nActiveState=failed\nEnvironment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" "TRUSTY_SQUIRE_BROKER_SOCKET=${socket}" "TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}"\n`,
   );
   await installBrokerService(profile);
   expect(execFileSync).toHaveBeenCalledWith(
@@ -197,6 +200,38 @@ it("reuses an existing stopped Beeline unit and its custom socket without overwr
   );
   expect(liveUnixSocket).toHaveBeenCalledWith(socket);
   expect(await readFile(unitPath, "utf8")).toBe("# maintained by Beeline\n");
+});
+it("replaces an outdated externally maintained Linux unit while preserving its profile, socket, and settings", async () => {
+  const socket = join(profile, "custom.sock");
+  const unitPath = join(
+    process.env.XDG_CONFIG_HOME!,
+    "systemd",
+    "user",
+    "trusty-squire-broker.service",
+  );
+  await mkdir(dirname(unitPath), { recursive: true });
+  await writeFile(
+    unitPath,
+    `# maintained by Beeline\n[Service]\nExecStart=/usr/bin/node /home/u/.trusty-squire/broker/1.2.8/node_modules/@trusty-squire/mcp/dist/bin.js broker\nEnvironment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}"\nEnvironment="TRUSTY_SQUIRE_BROKER_SOCKET=${socket}"\nEnvironment="DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl"\n`,
+  );
+  vi.mocked(execFileSync).mockReturnValue(
+    `Id=trusty-squire-broker.service\nActiveState=active\nEnvironment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" "TRUSTY_SQUIRE_BROKER_SOCKET=${socket}" "DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl"\n`,
+  );
+  vi.mocked(probeBrokerServingVersion)
+    .mockResolvedValueOnce("1.2.8")
+    .mockResolvedValueOnce(VERSION);
+  await installBrokerService(profile);
+  const updated = await readFile(unitPath, "utf8");
+  expect(updated).toContain(`TRUSTY_SQUIRE_PROFILE_DIR=${profile}`);
+  expect(updated).toContain(`TRUSTY_SQUIRE_BROKER_SOCKET=${socket}`);
+  expect(updated).toContain("DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl");
+  expect(updated).toContain(`TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}`);
+  expect(execFileSync).toHaveBeenCalledWith("systemctl", ["--user", "daemon-reload"], expect.anything());
+  expect(execFileSync).toHaveBeenCalledWith(
+    "systemctl",
+    ["--user", "restart", "trusty-squire-broker.service"],
+    expect.anything(),
+  );
 });
 it("restarts an active Linux broker when a newer entry is installed", async () => {
   const name = brokerServiceName(profile);
@@ -295,6 +330,7 @@ it("does not downgrade an already-installed newer Linux broker", async () => {
   vi.mocked(execFileSync).mockReturnValue(
     `Id=${name}.service\nActiveState=active\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_VERSION=99.0.0\n`,
   );
+  vi.mocked(probeBrokerServingVersion).mockResolvedValue("99.0.0");
   await installBrokerService(profile);
   expect(await readFile(unitPath, "utf8")).toBe(newerUnit);
   expect(
@@ -302,6 +338,63 @@ it("does not downgrade an already-installed newer Linux broker", async () => {
       .mocked(execFileSync)
       .mock.calls.some((call) => call[1]?.includes("restart") || call[1]?.includes("daemon-reload")),
   ).toBe(false);
+});
+it("promotes a newer broker from a stale-named Linux unit instead of discarding it", async () => {
+  const systemdDir = join(process.env.XDG_CONFIG_HOME!, "systemd", "user");
+  const newerBin = join(profile, "newer-broker", "dist", "bin.js");
+  await mkdir(dirname(newerBin), { recursive: true });
+  await writeFile(newerBin, "");
+  const stalePath = join(systemdDir, "trusty-squire-broker-55dc78778076a2d0.service");
+  await mkdir(systemdDir, { recursive: true });
+  await writeFile(
+    stalePath,
+    renderSystemdBroker({
+      name: "trusty-squire-broker-55dc78778076a2d0",
+      node: process.execPath,
+      entry: newerBin,
+      environment: {
+        HOME: homedir(),
+        TRUSTY_SQUIRE_PROFILE_DIR: profile,
+        TRUSTY_SQUIRE_BROKER_VERSION: "99.0.0",
+      },
+    }),
+  );
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.includes("list-unit-files")) {
+      return "trusty-squire-broker-55dc78778076a2d0.service enabled enabled\n";
+    }
+    if (args?.includes("show") && args.includes("--all")) {
+      return `Id=trusty-squire-broker-55dc78778076a2d0.service\nActiveState=active\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_VERSION=99.0.0\n`;
+    }
+    return "";
+  });
+  vi.mocked(probeBrokerServingVersion).mockResolvedValue("99.0.0");
+  await installBrokerService(profile);
+  await expect(stat(stalePath)).rejects.toThrow();
+  const canonical = await readFile(join(systemdDir, "trusty-squire-broker.service"), "utf8");
+  expect(canonical).toContain(newerBin);
+  expect(canonical).toContain("TRUSTY_SQUIRE_BROKER_VERSION=99.0.0");
+});
+it("fails clearly when stopping a stale Linux unit fails", async () => {
+  const systemdDir = join(process.env.XDG_CONFIG_HOME!, "systemd", "user");
+  const stalePath = join(systemdDir, "trusty-squire-broker-55dc78778076a2d0.service");
+  await mkdir(systemdDir, { recursive: true });
+  await writeFile(stalePath, "# stale\n");
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.includes("disable") && args.includes("trusty-squire-broker-55dc78778076a2d0.service")) {
+      throw new Error("Access denied");
+    }
+    return "";
+  });
+  await expect(installBrokerService(profile)).rejects.toThrow(/Failed to stop\/disable stale broker unit/);
+});
+it("fails clearly when the broker still serves an older version after restart", async () => {
+  vi.useFakeTimers();
+  vi.mocked(probeBrokerServingVersion).mockResolvedValue("1.2.8");
+  const result = expect(installBrokerService(profile)).rejects.toThrow(/serving v1\.2\.8 instead of expected/);
+  await vi.waitFor(() => expect(probeBrokerServingVersion).toHaveBeenCalled());
+  await vi.runAllTimersAsync();
+  await result;
 });
 it("removes stale per-config-dir and per-version Linux broker units without touching unrelated units", async () => {
   const systemdDir = join(process.env.XDG_CONFIG_HOME!, "systemd", "user");
@@ -366,17 +459,31 @@ it("replaces a loaded macOS broker via bootout and bootstrap when a newer entry 
     }),
   );
   await writeFile(stalePlist, "<plist/>\n");
+  const domain = `gui/${process.getuid?.()}`;
+  const target = `${domain}/ai.trustysquire.${name}`;
+  const staleTarget = `${domain}/ai.trustysquire.trusty-squire-broker-55dc78778076a2d0`;
+  const ghostTarget = `${domain}/ai.trustysquire.trusty-squire-broker-ghost`;
+  const bootedOut = new Set<string>();
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.[0] === "list") {
+      return `100\t0\tai.trustysquire.${name}\n101\t0\tai.trustysquire.trusty-squire-broker-ghost\n`;
+    }
+    if (args?.[0] === "bootout" && args[1]) {
+      bootedOut.add(args[1]);
+      return "";
+    }
+    if (args?.[0] === "print" && args[1]) {
+      if (bootedOut.has(args[1])) throw new Error("Could not find service");
+      return `state = running\n`;
+    }
+    return "";
+  });
   await installBrokerService(profile);
   expect(await readFile(plistPath, "utf8")).not.toContain("/old-version/dist/bin.js");
   await expect(stat(stalePlist)).rejects.toThrow();
-  const domain = `gui/${process.getuid?.()}`;
-  const target = `${domain}/ai.trustysquire.${name}`;
   expect(execFileSync).toHaveBeenCalledWith("launchctl", ["print", target], expect.anything());
-  expect(execFileSync).toHaveBeenCalledWith(
-    "launchctl",
-    ["bootout", `${domain}/ai.trustysquire.trusty-squire-broker-55dc78778076a2d0`],
-    expect.anything(),
-  );
+  expect(execFileSync).toHaveBeenCalledWith("launchctl", ["bootout", staleTarget], expect.anything());
+  expect(execFileSync).toHaveBeenCalledWith("launchctl", ["bootout", ghostTarget], expect.anything());
   expect(execFileSync).toHaveBeenCalledWith("launchctl", ["bootout", target], expect.anything());
   expect(execFileSync).toHaveBeenCalledWith(
     "launchctl",
@@ -384,6 +491,37 @@ it("replaces a loaded macOS broker via bootout and bootstrap when a newer entry 
     expect.anything(),
   );
   expect(execFileSync).toHaveBeenCalledWith("launchctl", ["enable", target], expect.anything());
+  expect(execFileSync).toHaveBeenCalledWith("launchctl", ["kickstart", target], expect.anything());
+});
+it("replaces a loaded pre-singleton macOS broker even when the plist already matches the desired version", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const name = brokerServiceName(profile);
+  const domain = `gui/${process.getuid?.()}`;
+  const target = `${domain}/ai.trustysquire.${name}`;
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.[0] === "print") throw new Error("not loaded");
+    return "";
+  });
+  await installBrokerService(profile);
+  // Now simulate launchd still serving pre-singleton 1.2.8 even though the plist on disk is unchanged.
+  vi.mocked(execFileSync)
+    .mockReset()
+    .mockImplementation((_command, args) => {
+      if (args?.[0] === "list") return `-\t0\tai.trustysquire.${name}\n`;
+      if (args?.[0] === "print") return "state = running\n";
+      return "";
+    });
+  vi.mocked(probeBrokerServingVersion)
+    .mockReset()
+    .mockResolvedValueOnce("1.2.8")
+    .mockResolvedValue(VERSION);
+  await installBrokerService(profile);
+  expect(execFileSync).toHaveBeenCalledWith("launchctl", ["bootout", target], expect.anything());
+  expect(execFileSync).toHaveBeenCalledWith(
+    "launchctl",
+    ["bootstrap", domain, join(homedir(), "Library", "LaunchAgents", `ai.trustysquire.${name}.plist`)],
+    expect.anything(),
+  );
   expect(execFileSync).toHaveBeenCalledWith("launchctl", ["kickstart", target], expect.anything());
 });
 it("does not downgrade an already-installed newer macOS broker", async () => {
@@ -402,6 +540,7 @@ it("does not downgrade an already-installed newer macOS broker", async () => {
   });
   await mkdir(dirname(plistPath), { recursive: true });
   await writeFile(plistPath, newerPlist);
+  vi.mocked(probeBrokerServingVersion).mockResolvedValue("99.0.0");
   await installBrokerService(profile);
   expect(await readFile(plistPath, "utf8")).toBe(newerPlist);
   expect(
@@ -415,12 +554,12 @@ it("does not downgrade an already-installed newer macOS broker", async () => {
       ),
   ).toBe(false);
 });
-it("reuses an installed but unloaded service instead of overwriting its entry", async () => {
+it("reuses an installed up-to-date unloaded service instead of overwriting its entry", async () => {
   const socket = join(profile, "unloaded.sock");
   vi.mocked(execFileSync).mockImplementation((_command, args) => {
     if (args?.includes("list-unit-files")) return "trusty-squire-broker.service disabled enabled\n";
     if (args?.includes("trusty-squire-broker.service") && args.includes("show"))
-      return `Id=trusty-squire-broker.service\nActiveState=inactive\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_SOCKET=${socket}\n`;
+      return `Id=trusty-squire-broker.service\nActiveState=inactive\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_SOCKET=${socket} TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}\n`;
     return "";
   });
   await installBrokerService(profile);
@@ -558,14 +697,15 @@ it("registers and starts a macOS user agent, and avoids a duplicate bootstrap", 
     false,
   );
 });
-it("preserves an externally maintained macOS agent", async () => {
+it("preserves an up-to-date externally maintained macOS agent", async () => {
   Object.defineProperty(process, "platform", { value: "darwin" });
   const name = brokerServiceName(profile);
   const plistPath = join(homedir(), "Library", "LaunchAgents", `ai.trustysquire.${name}.plist`);
   await mkdir(dirname(plistPath), { recursive: true });
-  await writeFile(plistPath, "<!-- maintained by the host owner -->\n");
+  const externalPlist = `<!-- maintained by the host owner -->\n<plist version="1.0"><dict><key>EnvironmentVariables</key><dict><key>TRUSTY_SQUIRE_BROKER_VERSION</key><string>${VERSION}</string></dict></dict></plist>\n`;
+  await writeFile(plistPath, externalPlist);
   await installBrokerService(profile);
-  expect(await readFile(plistPath, "utf8")).toBe("<!-- maintained by the host owner -->\n");
+  expect(await readFile(plistPath, "utf8")).toBe(externalPlist);
   expect(
     vi
       .mocked(execFileSync)
@@ -597,8 +737,8 @@ it("uses one canonical service name and refuses to hijack an active broker's pro
   );
   // Alias of the same profile succeeds without changing the profile location.
   await installBrokerService(alias);
-  // A different profile cannot overwrite the machine's active broker or mint a second unit.
-  await expect(installBrokerService(b)).rejects.toThrow(/only one broker may run on this machine/);
+  // A different profile cannot overwrite the user's active broker or mint a second unit.
+  await expect(installBrokerService(b)).rejects.toThrow(/only one broker may run for this user/);
   expect(readBrokerUnitMarkerSync(b).kind).toBe("absent");
 });
 it("refuses a foreign marker before invoking a manager", async () => {
