@@ -947,6 +947,12 @@ export class MultiProfileBrokerCustody implements BrokerBrowserCustody {
           `Profile already has an active ${existing.background ? "background" : "headed"} Squirewright session; close it before opening a ${options.background ? "background" : "headed"} session`,
         );
       }
+      if (options.requireDirectProxy === true && existing.proxyKey !== null) {
+        throw new BrokerRefusal(
+          "incompatible_runtime",
+          "Profile already has an active Squirewright session with a different proxy configuration",
+        );
+      }
       if (
         options.proxyKey !== undefined &&
         options.proxyKey !== null &&

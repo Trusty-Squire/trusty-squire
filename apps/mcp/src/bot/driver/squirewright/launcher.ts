@@ -179,6 +179,54 @@ export function resolveStickyProxyForProfile(
 }
 
 /**
+ * Format a proxy server URL for Chrome's `--proxy-server` flag.
+ *
+ * Chrome rejects `socks5h://` with `ERR_NO_SUPPORTED_PROXIES`, whereas its
+ * `socks5://` handler already performs remote DNS resolution over SOCKS5.
+ */
+export function formatChromeProxyServerArg(server: string): string {
+  return server.replace(/^socks5h:\/\//i, "socks5://");
+}
+
+/**
+ * Resolve the effective proxy for a Squirewright Chrome launch without
+ * persisting non-explicit defaults or overrides into `squirewright-sticky-proxy.json`.
+ *
+ * Precedence:
+ *  1. Explicit `proxy` (still persisted to `squirewright-sticky-proxy.json` on durable profiles)
+ *  2. Host-local `overrideProxy` (`"direct"` opts out of sticky + default; URL overrides without persisting)
+ *  3. Durable profile's existing `squirewright-sticky-proxy.json`
+ *  4. Account/fallback `defaultProxy` (never persisted as sticky)
+ */
+export function resolveLaunchProxy(options: {
+  profileDir: string;
+  ephemeralProfile: boolean;
+  proxy?: ProxySettings | string | null;
+  overrideProxy?: ProxySettings | "direct" | null;
+  defaultProxy?: ProxySettings | null;
+}): ProxySettings | null {
+  if (options.ephemeralProfile) {
+    const explicit =
+      typeof options.proxy === "string"
+        ? parseProxyUrl(options.proxy)
+        : (options.proxy ?? null);
+    if (explicit !== null) return explicit;
+    if (options.overrideProxy === "direct") return null;
+    return options.overrideProxy ?? options.defaultProxy ?? null;
+  }
+  if (options.proxy !== undefined && options.proxy !== null) {
+    return resolveStickyProxyForProfile(options.profileDir, options.proxy);
+  }
+  if (options.overrideProxy === "direct") {
+    return null;
+  }
+  if (options.overrideProxy !== undefined && options.overrideProxy !== null) {
+    return options.overrideProxy;
+  }
+  return peekStickyProxyForProfile(options.profileDir) ?? options.defaultProxy ?? null;
+}
+
+/**
  * Probe exit-IP timezone + locale through the effective HTTP proxy (forwarding
  * `Proxy-Authorization` when proxy credentials exist). Returns `null` on probe
  * failure or non-HTTP proxy schemes without throwing.
@@ -454,7 +502,7 @@ export function buildSquirewrightLaunchArgs(options: SquirewrightLaunchArgOption
     ...dedupedBase,
     ...extraSafe,
     ...(options.proxy !== null && options.proxy !== undefined
-      ? [`--proxy-server=${options.proxy.server}`]
+      ? [`--proxy-server=${formatChromeProxyServerArg(options.proxy.server)}`]
       : []),
     "about:blank",
   ];
@@ -485,6 +533,10 @@ export interface SquirewrightLaunchOptions {
   /** Optional hook invoked right after spawn with Chrome's OS process identity. */
   onChromeSpawned?: (identity: ProfileProcessIdentity) => void | Promise<void>;
   proxy?: ProxySettings | string | null;
+  /** Host-local override proxy (e.g. TRUSTY_SQUIRE_PROXY_URL or "direct"); wins over sticky/default and is never persisted as sticky. */
+  overrideProxy?: ProxySettings | "direct" | null;
+  /** Fallback proxy (e.g. account default); used only when no explicit, override, or sticky proxy applies and never persisted as sticky. */
+  defaultProxy?: ProxySettings | null;
   extraArgs?: readonly string[];
   env?: NodeJS.ProcessEnv;
   launchTimeoutMs?: number;
@@ -625,11 +677,13 @@ export async function launchSquirewrightChrome(
     options.profileDir ?? join(ephemeralRoot!, "profile");
   mkdirSync(profileDir, { recursive: true });
 
-  const proxy = ephemeralProfile
-    ? typeof options.proxy === "string"
-      ? parseProxyUrl(options.proxy)
-      : (options.proxy ?? null)
-    : resolveStickyProxyForProfile(profileDir, options.proxy);
+  const proxy = resolveLaunchProxy({
+    profileDir,
+    ephemeralProfile,
+    ...(options.proxy !== undefined ? { proxy: options.proxy } : {}),
+    ...(options.overrideProxy !== undefined ? { overrideProxy: options.overrideProxy } : {}),
+    ...(options.defaultProxy !== undefined ? { defaultProxy: options.defaultProxy } : {}),
+  });
 
   // When a proxy is active and no explicit egressGeo was supplied, probe exit
   // IP geo through the effective proxy so TZ + --lang align automatically.

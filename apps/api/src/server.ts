@@ -23,6 +23,7 @@ import { registerVaultRoute } from "./routes/vault.js";
 import { registerVaultE2ERoute } from "./routes/vault-e2e.js";
 import { registerPayApprovalsRoute } from "./routes/pay-approvals.js";
 import { registerTelegramRoute } from "./routes/telegram.js";
+import { registerAccountProxyRoute } from "./routes/account-proxy.js";
 import { registerVaultAccessRoute } from "./routes/vault-access.js";
 import { registerDecideRoute } from "./routes/decide.js";
 import { registerCredentialMutationRoutes } from "./routes/credential-mutations.js";
@@ -119,6 +120,7 @@ export const SECRET_REDACT_PATHS: readonly string[] = [
   "agent_session_token",
   "api_key",
   "apiKey",
+  "proxy_url",
   "*.token",
   "*.secret",
   "*.password",
@@ -128,6 +130,7 @@ export const SECRET_REDACT_PATHS: readonly string[] = [
   "*.agent_session_token",
   "*.api_key",
   "*.apiKey",
+  "*.proxy_url",
   // Request/response bodies can carry secrets (use_credential payloads,
   // browser-fill responses) — never log them.
   "body",
@@ -335,6 +338,11 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     requireAgent: auth.requireAgent,
   });
   await fastify.register(registerTelegramRoute, {
+    deps,
+    requireWeb: auth.requireWeb,
+    requireAny: auth.requireAny,
+  });
+  await fastify.register(registerAccountProxyRoute, {
     deps,
     requireWeb: auth.requireWeb,
     requireAny: auth.requireAny,

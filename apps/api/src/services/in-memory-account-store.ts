@@ -30,6 +30,9 @@ export interface AccountRecord {
   consent_captcha_solver?: boolean | null;
   consent_registry_enabled?: boolean | null;
   preferences_revision?: number;
+  // Encrypted default browser proxy URL (LocalKMS AES-256-GCM base64 blob).
+  // null = direct egress.
+  browser_proxy_url_enc?: string | null;
 }
 
 export interface OnboardingConsentPatch {
@@ -75,6 +78,9 @@ export interface AccountStore {
   // is consumed; DELETE /v1/telegram/link clears it back to null.
   // Idempotent: setting the same value (including null) is a no-op re-set.
   setTelegramChatId(accountId: string, chatId: string | null): Promise<void>;
+  // Default browser proxy URL encrypted via LocalKMS (base64 blob).
+  // Passing null clears the configured proxy back to direct egress.
+  setBrowserProxyUrlEnc(accountId: string, encryptedUrl: string | null): Promise<void>;
   // Atomically record onboarding Terms & permissions acceptance only when the
   // account's current preferences_revision equals expectedRevision. Omitted
   // preference fields are left untouched.
@@ -125,6 +131,7 @@ export class InMemoryAccountStore implements AccountStore {
       consent_captcha_solver: null,
       consent_registry_enabled: null,
       preferences_revision: 0,
+      browser_proxy_url_enc: null,
     };
     this.accounts.set(acc.id, acc);
     this.accountsByEmail.set(email.toLowerCase(), acc.id);
@@ -164,6 +171,12 @@ export class InMemoryAccountStore implements AccountStore {
     const acc = this.accounts.get(accountId);
     if (acc === undefined) return;
     acc.telegram_chat_id = chatId;
+  }
+
+  async setBrowserProxyUrlEnc(accountId: string, encryptedUrl: string | null): Promise<void> {
+    const acc = this.accounts.get(accountId);
+    if (acc === undefined) return;
+    acc.browser_proxy_url_enc = encryptedUrl;
   }
 
   async recordOnboardingConsent(

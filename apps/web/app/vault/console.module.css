@@ -839,6 +839,41 @@
   text-decoration: underline;
   white-space: nowrap;
 }
+.inlineAlertFlush {
+  margin-left: 0;
+}
+
+/* Browser proxy form inside Settings */
+.proxyForm {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+}
+.proxyInput {
+  flex: 1 1 260px;
+  min-width: 0;
+  font-family: var(--c-font-code);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--c-ink);
+  background: var(--c-surface);
+  border: 1px solid var(--c-border);
+  border-radius: 8px;
+  padding: 7px 11px;
+}
+.proxyInput::placeholder {
+  color: var(--c-ink-secondary);
+  opacity: 0.72;
+}
+.proxyInput:focus-visible {
+  outline: 2px solid var(--c-ink);
+  outline-offset: 1px;
+  border-color: var(--c-ink);
+}
+.proxyInput:disabled {
+  opacity: 0.6;
+}
 
 /* Enrolled devices in Settings */
 .devicePanel {
@@ -1362,6 +1397,14 @@
   .inlineBox,
   .devicePanel {
     margin-left: 0;
+  }
+  .proxyForm {
+    flex-direction: column;
+    align-items: stretch;
+  }
+  .proxyInput {
+    flex: 0 0 auto;
+    width: 100%;
   }
   .cliBlock {
     font-size: 11.5px;

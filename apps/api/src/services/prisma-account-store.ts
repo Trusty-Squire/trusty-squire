@@ -84,6 +84,13 @@ export class PrismaAccountStore implements AccountStore {
     });
   }
 
+  async setBrowserProxyUrlEnc(accountId: string, encryptedUrl: string | null): Promise<void> {
+    await this.prisma.account.update({
+      where: { id: accountId },
+      data: { browser_proxy_url_enc: encryptedUrl },
+    });
+  }
+
   private snapshotPreferences(row: {
     consent_registry_enabled?: boolean | null;
     consent_inbox_otp?: boolean | null;
@@ -270,6 +277,7 @@ export class PrismaAccountStore implements AccountStore {
     consent_captcha_solver?: boolean | null;
     consent_registry_enabled?: boolean | null;
     preferences_revision?: number;
+    browser_proxy_url_enc?: string | null;
   }): AccountRecord {
     return {
       id: row.id,
@@ -289,6 +297,7 @@ export class PrismaAccountStore implements AccountStore {
       consent_captcha_solver: row.consent_captcha_solver ?? null,
       consent_registry_enabled: row.consent_registry_enabled ?? null,
       preferences_revision: row.preferences_revision ?? 0,
+      browser_proxy_url_enc: row.browser_proxy_url_enc ?? null,
     };
   }
 }

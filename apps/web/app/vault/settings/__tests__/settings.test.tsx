@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   },
   apiGet: vi.fn(),
   apiPost: vi.fn(),
+  apiPut: vi.fn(),
   apiDelete: vi.fn(),
   timeAgo: () => "2d ago",
 }));
@@ -33,6 +34,7 @@ vi.mock("../../../lib/api", () => ({
   ApiError: api.ApiError,
   apiGet: api.apiGet,
   apiPost: api.apiPost,
+  apiPut: api.apiPut,
   apiDelete: api.apiDelete,
   timeAgo: api.timeAgo,
 }));
@@ -53,17 +55,29 @@ const OTHER_DEVICE = { ...LOCAL_DEVICE, id: OTHER_DEVICE_HASH, token_suffix: "xy
 const LAST_DEVICE_HINT = "Enroll another device before removing your last enrolled device.";
 let devicesResponse: Array<typeof LOCAL_DEVICE>;
 let devicesLoadError: Error | null;
+let proxyResponse: {
+  configured: boolean;
+  display_server: string | null;
+  has_credentials: boolean;
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
   devicesResponse = [LOCAL_DEVICE];
   devicesLoadError = null;
+  proxyResponse = { configured: false, display_server: null, has_credentials: false };
   pairing.getPairingState.mockResolvedValue({ enrolled: true, deviceId: LOCAL_DEVICE_TOKEN });
   pairing.pairDevice.mockResolvedValue(undefined);
   pairing.registerEnrolledDevice.mockResolvedValue(true);
   api.apiDelete.mockResolvedValue(undefined);
+  api.apiPut.mockResolvedValue({
+    configured: true,
+    display_server: "socks5://donymac:1080",
+    has_credentials: false,
+  });
   api.apiGet.mockImplementation((path: string) => {
     if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+    if (path === "/v1/account/proxy") return Promise.resolve(proxyResponse);
     if (path === "/v1/vouchflow/devices") {
       return devicesLoadError === null
         ? Promise.resolve(devicesResponse)
@@ -239,5 +253,187 @@ describe("Console Settings", () => {
     for (const guide of passwordManagers.getAllByRole("button", { name: "Setup guide" })) {
       expect(guide.getAttribute("aria-expanded")).toBe("false");
     }
+  });
+
+  it("saves, displays redacted credentials, reports validation errors, and clears Browser Proxy", async () => {
+    render(<SettingsPage />);
+    const proxySection = within(screen.getByRole("region", { name: "Browser Proxy" }));
+    await proxySection.findByText("Direct");
+    expect(proxySection.queryByRole("button", { name: "Clear" })).toBeNull();
+
+    const user = userEvent.setup();
+    const input = proxySection.getByLabelText("Browser proxy URL") as HTMLInputElement;
+
+    // 1. Validation error from PUT /v1/account/proxy renders inline alert.
+    api.apiPut.mockRejectedValueOnce(
+      new api.ApiError(400, "Invalid proxy URL. Include a scheme and host."),
+    );
+    await user.type(input, "donymac:1080");
+    await user.click(proxySection.getByRole("button", { name: "Save" }));
+    expect((await proxySection.findByRole("alert")).textContent).toContain("Invalid proxy URL");
+
+    // 2. Successful PUT saves credentialed proxy, displays redacted server, and clears input.
+    api.apiPut.mockResolvedValueOnce({
+      configured: true,
+      display_server: "http://donymac:8080",
+      has_credentials: true,
+    });
+    await user.clear(input);
+    await user.type(input, "http://alice:super-secret@donymac:8080");
+    await user.click(proxySection.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(api.apiPut).toHaveBeenCalledWith("/v1/account/proxy", {
+        proxy_url: "http://alice:super-secret@donymac:8080",
+      }),
+    );
+    await proxySection.findByText("Configured");
+    expect(proxySection.getByText("http://donymac:8080")).toBeTruthy();
+    expect(proxySection.getByText(/\(authenticated\)/)).toBeTruthy();
+    expect(input.value).toBe("");
+    expect(document.body.textContent ?? "").not.toContain("super-secret");
+
+    // 3. Clicking Clear calls DELETE /v1/account/proxy and returns to Direct.
+    await user.click(proxySection.getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(api.apiDelete).toHaveBeenCalledWith("/v1/account/proxy"));
+    await proxySection.findByText("Direct");
+    expect(proxySection.queryByRole("button", { name: "Clear" })).toBeNull();
+  });
+
+  it("shows an unknown state while loading or after a load failure and ignores stale GETs after a save", async () => {
+    let resolveInitialGet!: (value: typeof proxyResponse) => void;
+    const pendingInitialGet = new Promise<typeof proxyResponse>((resolve) => {
+      resolveInitialGet = resolve;
+    });
+
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/account/proxy") return pendingInitialGet;
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "lunchbox@gmail.com",
+          display_name: "lunchboxfortwo",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path === "/v1/vault/audit?limit=50") return Promise.resolve({ events: [] });
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<SettingsPage />);
+    const proxySection = within(screen.getByRole("region", { name: "Browser Proxy" }));
+
+    // While initial GET is in flight, must NOT claim Direct.
+    expect(proxySection.getByText("Loading…")).toBeTruthy();
+    expect(proxySection.queryByText("Direct")).toBeNull();
+    expect(proxySection.queryByText(/connect directly/i)).toBeNull();
+
+    // Save a proxy BEFORE the slow initial GET resolves.
+    api.apiPut.mockResolvedValueOnce({
+      configured: true,
+      display_server: "socks5h://donymac:1080",
+      has_credentials: false,
+    });
+    const user = userEvent.setup();
+    await user.type(proxySection.getByLabelText("Browser proxy URL"), "socks5h://donymac:1080");
+    await user.click(proxySection.getByRole("button", { name: "Save" }));
+
+    await proxySection.findByText("Configured");
+    expect(proxySection.getByText("socks5h://donymac:1080")).toBeTruthy();
+    expect(proxySection.getByRole("button", { name: "Clear" })).toBeTruthy();
+
+    // Now release the stale earlier GET returning Direct — must NOT clobber Configured or hide Clear!
+    resolveInitialGet({ configured: false, display_server: null, has_credentials: false });
+    await Promise.resolve();
+    await Promise.resolve();
+
+    expect(proxySection.getByText("Configured")).toBeTruthy();
+    expect(proxySection.queryByText("Direct")).toBeNull();
+    expect(proxySection.getByRole("button", { name: "Clear" })).toBeTruthy();
+
+    // Verify load failure renders Unknown state + alert (not Direct).
+    cleanup();
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/account/proxy") return Promise.reject(new Error("Proxy service offline"));
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "lunchbox@gmail.com",
+          display_name: "lunchboxfortwo",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path === "/v1/vault/audit?limit=50") return Promise.resolve({ events: [] });
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<SettingsPage />);
+    const failedProxySection = within(screen.getByRole("region", { name: "Browser Proxy" }));
+    expect((await failedProxySection.findByRole("alert")).textContent).toBe("Proxy service offline");
+    expect(failedProxySection.getByText("Unknown")).toBeTruthy();
+    expect(failedProxySection.queryByText("Direct")).toBeNull();
+    expect(failedProxySection.queryByText(/connect directly/i)).toBeNull();
+  });
+
+  it("preserves the existing proxy and Clear button when an invalid save fails while initial GET is still pending", async () => {
+    let resolveInitialGet!: (value: typeof proxyResponse) => void;
+    const pendingInitialGet = new Promise<typeof proxyResponse>((resolve) => {
+      resolveInitialGet = resolve;
+    });
+
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/account/proxy") return pendingInitialGet;
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "lunchbox@gmail.com",
+          display_name: "lunchboxfortwo",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path === "/v1/vault/audit?limit=50") return Promise.resolve({ events: [] });
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<SettingsPage />);
+    const proxySection = within(screen.getByRole("region", { name: "Browser Proxy" }));
+    expect(proxySection.getByText("Loading…")).toBeTruthy();
+
+    // Submit an invalid URL while initial GET is still in flight.
+    api.apiPut.mockRejectedValueOnce(
+      new api.ApiError(400, "Invalid proxy URL. Include a scheme and host."),
+    );
+    const user = userEvent.setup();
+    await user.type(proxySection.getByLabelText("Browser proxy URL"), "donymac:1080");
+    await user.click(proxySection.getByRole("button", { name: "Save" }));
+    expect((await proxySection.findByRole("alert")).textContent).toContain("Invalid proxy URL");
+
+    // Now the initial GET finishes with an existing configured proxy.
+    resolveInitialGet({
+      configured: true,
+      display_server: "socks5://donymac:1080",
+      has_credentials: false,
+    });
+
+    await proxySection.findByText("Configured");
+    expect(proxySection.getByText("socks5://donymac:1080")).toBeTruthy();
+    expect(proxySection.getByRole("button", { name: "Clear" })).toBeTruthy();
+    // Validation error from the rejected save stays visible!
+    expect(proxySection.getByRole("alert").textContent).toContain("Invalid proxy URL");
   });
 });

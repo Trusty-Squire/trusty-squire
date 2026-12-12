@@ -40,6 +40,8 @@ export interface ExternalBrowserCellAcquireOptions<TDriver> {
   background?: boolean;
   /** Explicit proxy requested by this open (null/undefined adopts active cell proxy). */
   proxyKey?: string | null;
+  /** When true, require direct (unproxied) egress and refuse reusing a proxied cell. */
+  requireDirectProxy?: boolean;
   /** Effective proxy key when creating a new cell (e.g. sticky proxy from disk). */
   initialProxyKey?: string | null;
   signal?: AbortSignal;
