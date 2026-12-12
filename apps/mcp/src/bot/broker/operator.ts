@@ -20,7 +20,7 @@ import {
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
-import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
+import { currentProfileDir, profilePathIdentity, resolveNamedProfileDir } from "../profile.js";
 import type { ProxySettings } from "../browser-process-runtime.js";
 import {
   parseEnvProxyOverride,
@@ -1913,9 +1913,18 @@ export class OperatorBroker implements BrokerTransportPort {
             return await sessionApi.notifyHeightenedAuth(payload, signal);
           },
           acquireCoordinatedTakeover: async (takeoverInput, signal) => {
+            const baseProfileKey = isEphemeral
+              ? `ephemeral:${id}`
+              : resolvedProfileDir !== undefined
+                ? profilePathIdentity(resolvedProfileDir)
+                : `isolated:${id}`;
+            const scopedProfileKey =
+              takeoverInput.isolatedContextId !== undefined
+                ? `${baseProfileKey}::ctx:${takeoverInput.isolatedContextId}`
+                : baseProfileKey;
             return await this.takeoverCoordinator.acquireOrCoalesce({
               accountId: sessionAccountId ?? "local",
-              profileId: resolvedProfileDir ?? "default",
+              profileId: scopedProfileKey,
               sessionId: takeoverInput.sessionId,
               realOrigin: takeoverInput.realOrigin,
               service: takeoverInput.service,
@@ -1930,9 +1939,14 @@ export class OperatorBroker implements BrokerTransportPort {
           },
           notifyHumanTakeover: async (takeoverInput, signal) => {
             if (sessionApi === null) return undefined;
+            const baseProfileKey = isEphemeral
+              ? `ephemeral:${id}`
+              : resolvedProfileDir !== undefined
+                ? profilePathIdentity(resolvedProfileDir)
+                : `isolated:${id}`;
             return await this.takeoverCoordinator.registerOrCoalesce({
               accountId: sessionAccountId ?? "local",
-              profileId: resolvedProfileDir ?? "default",
+              profileId: baseProfileKey,
               sessionId: takeoverInput.sessionId,
               realOrigin: takeoverInput.realOrigin,
               service: takeoverInput.service,

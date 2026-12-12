@@ -1,4 +1,6 @@
 import { readFileSync } from "node:fs";
+import { createServer, request as httpRequest, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
 import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
@@ -105,14 +107,183 @@ describe("Authenticated human takeover relay & notifications", () => {
     });
   }
 
-  it("proxies /t/* through apps/web next.config.ts and excludes /t/ from apps/web proxy.ts CSP overwrite", () => {
+  it("proxies /t/* through apps/web next.config.ts and completes the public web sign-in -> confirm -> single-use viewer round trip", async () => {
     const webDir = resolve(import.meta.dirname, "../../../web");
-    const nextConfig = readFileSync(resolve(webDir, "next.config.ts"), "utf8");
-    expect(nextConfig).toContain('source: "/t/:path*"');
-    expect(nextConfig).toContain("destination: `${apiTarget}/t/:path*`");
+    const nextConfigText = readFileSync(resolve(webDir, "next.config.ts"), "utf8");
+    expect(nextConfigText).toContain('source: "/t/:path*"');
+    expect(nextConfigText).toContain("destination: `${apiTarget}/t/:path*`");
 
     const proxyTs = readFileSync(resolve(webDir, "proxy.ts"), "utf8");
     expect(proxyTs).toContain("v1/|t/|health");
+
+    // Stand up a public web-origin HTTP proxy applying the exact Next.js `/v1/*` + `/t/*`
+    // rewrite rules from apps/web/next.config.ts, and a dedicated API server configured
+    // with Google OAuth + webBaseUrl pointing at that public origin.
+    const owner = await createAccountWithTokens("roundtrip@example.com");
+    let apiPort = 0;
+    const webProxy: Server = createServer((req, res) => {
+      const url = req.url ?? "/";
+      if (url.startsWith("/v1/") || url.startsWith("/t/") || url === "/health") {
+        const upstream = httpRequest(
+          {
+            host: "127.0.0.1",
+            port: apiPort,
+            method: req.method,
+            path: url,
+            headers: { ...req.headers, host: `127.0.0.1:${apiPort}` },
+          },
+          (upRes) => {
+            res.writeHead(upRes.statusCode ?? 502, upRes.headers);
+            upRes.pipe(res);
+          },
+        );
+        req.pipe(upstream);
+        return;
+      }
+      if (url.startsWith("/login")) {
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<html><body>Login page (${url})</body></html>`);
+        return;
+      }
+      res.writeHead(404).end("not found");
+    });
+    await new Promise<void>((resolveListen) => webProxy.listen(0, "127.0.0.1", resolveListen));
+    const webOrigin = `http://127.0.0.1:${(webProxy.address() as AddressInfo).port}`;
+
+    let rtApp: FastifyInstance | null = null;
+    try {
+      // Configure mocked Google OAuth BEFORE buildServer so registerOAuthRoute reads it.
+      process.env.GOOGLE_OAUTH_CLIENT_ID = "test-google-client";
+      process.env.GOOGLE_OAUTH_CLIENT_SECRET = "test-google-secret";
+      process.env.OAUTH_CALLBACK_BASE_URL = webOrigin;
+      process.env.APP_BASE_URL = webOrigin;
+      process.env.PWA_BASE_URL = webOrigin;
+      rtApp = await buildServer({ deps, emailForwarder: forwarder, approvalBaseUrl: webOrigin });
+      await rtApp.listen({ host: "127.0.0.1", port: 0 });
+      apiPort = (rtApp.server.address() as AddressInfo).port;
+
+      const realFetch = globalThis.fetch;
+      vi.stubGlobal("fetch", async (input: string | URL | Request, init?: RequestInit) => {
+        const urlStr = typeof input === "string" ? input : input instanceof URL ? input.toString() : input.url;
+        if (urlStr.startsWith("https://oauth2.googleapis.com/token")) {
+          return new Response(JSON.stringify({ access_token: "mock-google-token" }), { status: 200 });
+        }
+        if (urlStr.startsWith("https://openidconnect.googleapis.com/v1/userinfo")) {
+          return new Response(
+            JSON.stringify({ sub: "goog-sub-rt", email: "roundtrip@example.com", name: "Owner" }),
+            { status: 200 },
+          );
+        }
+        return realFetch(input, init);
+      });
+
+      const createdRes = await rtApp.inject({
+        method: "POST",
+        url: "/v1/notify/heightened-auth",
+        headers: {
+          "content-type": "application/json",
+          authorization: `Bearer ${owner.agentToken}`,
+          "x-machine-token": owner.machineToken,
+        },
+        payload: JSON.stringify({
+          prompt_kind: "human_takeover",
+          service: "Linear",
+          profile_id: "default-profile",
+          session_id: "sess-1",
+          registrable_origin: "linear.app",
+          real_origin: "https://linear.app",
+          quoted_reason: "Complete 2FA login",
+          upstream_ticket_url: "https://viewer.example/s/roundtrip_ticket_123456/",
+          expires_at: new Date(clockMs + 10 * 60_000).toISOString(),
+        }),
+      });
+      expect(createdRes.statusCode).toBe(200);
+      const { attempt_id: attemptId, relay_url: relayUrl } = createdRes.json() as {
+        attempt_id: string;
+        relay_url: string;
+      };
+      expect(relayUrl).toBe(`${webOrigin}/t/${attemptId}`);
+
+      // 1. Unauthenticated browser opens public web link `/t/:id` -> 302 `/login?next=%2Ft%2F<id>`.
+      const step1 = await realFetch(relayUrl, {
+        headers: { accept: "text/html" },
+        redirect: "manual",
+      });
+      expect(step1.status).toBe(302);
+      const loginRedirect = new URL(step1.headers.get("location")!);
+      expect(loginRedirect.pathname).toBe("/login");
+      expect(loginRedirect.searchParams.get("next")).toBe(`/t/${attemptId}`);
+
+      // 2. Owner starts OAuth from `/login?next=/t/:id` through public web proxy `/v1/auth/oauth/google/start`.
+      const oauthStart = await realFetch(
+        `${webOrigin}/v1/auth/oauth/google/start?next=${encodeURIComponent(`/t/${attemptId}`)}`,
+        { redirect: "manual" },
+      );
+      expect(oauthStart.status).toBe(302);
+      const authzUrl = new URL(oauthStart.headers.get("location")!);
+      const oauthState = authzUrl.searchParams.get("state")!;
+      const stateCookie = (oauthStart.headers.get("set-cookie") ?? "").split(";")[0]!;
+
+      // 3. OAuth callback sets `ts_session` cookie and redirects directly back to `/t/:id`!
+      const oauthCb = await realFetch(
+        `${webOrigin}/v1/auth/oauth/google/callback?code=mock-code&state=${encodeURIComponent(oauthState)}`,
+        { headers: { cookie: stateCookie }, redirect: "manual" },
+      );
+      expect(oauthCb.status).toBe(302);
+      expect(oauthCb.headers.get("location")).toBe(`${webOrigin}/t/${attemptId}`);
+      const sessionCookie = oauthCb.headers
+        .getSetCookie()
+        .find((c) => c.startsWith("ts_session="))!
+        .split(";")[0]!;
+
+      // 4. Signed-in owner returns to `/t/:id` via public web proxy -> renders confirmation page + CSRF cookie.
+      const confirmRes = await realFetch(`${webOrigin}/t/${attemptId}`, {
+        headers: { cookie: sessionCookie, accept: "text/html" },
+        redirect: "manual",
+      });
+      expect(confirmRes.status).toBe(200);
+      const confirmHtml = await confirmRes.text();
+      expect(confirmHtml).toContain("https://linear.app");
+      expect(confirmHtml).not.toContain("roundtrip_ticket_123456");
+      const csrfToken = /name="csrf_token"\s+value="([^"]+)"/.exec(confirmHtml)![1]!;
+      const csrfCookie = confirmRes.headers
+        .getSetCookie()
+        .find((c) => c.startsWith("ts_takeover_csrf="))!
+        .split(";")[0]!;
+
+      // 5. Submitting confirmation POST `/t/:id/open` through public web proxy opens the viewer ONCE (303).
+      const open1 = await realFetch(`${webOrigin}/t/${attemptId}/open`, {
+        method: "POST",
+        headers: {
+          cookie: `${sessionCookie}; ${csrfCookie}`,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: `csrf_token=${encodeURIComponent(csrfToken)}`,
+        redirect: "manual",
+      });
+      expect(open1.status).toBe(303);
+      expect(open1.headers.get("location")).toBe(
+        "https://viewer.example/s/roundtrip_ticket_123456/",
+      );
+
+      // 6. Second open attempt returns 410 Gone.
+      const open2 = await realFetch(`${webOrigin}/t/${attemptId}`, {
+        headers: { cookie: sessionCookie, accept: "text/html" },
+        redirect: "manual",
+      });
+      expect(open2.status).toBe(410);
+    } finally {
+      delete process.env.GOOGLE_OAUTH_CLIENT_ID;
+      delete process.env.GOOGLE_OAUTH_CLIENT_SECRET;
+      delete process.env.OAUTH_CALLBACK_BASE_URL;
+      delete process.env.APP_BASE_URL;
+      delete process.env.PWA_BASE_URL;
+      if (rtApp !== null) await rtApp.close();
+      await new Promise<void>((resolveClose) => {
+        webProxy.closeAllConnections?.();
+        webProxy.close(() => resolveClose());
+      });
+    }
   });
 
   it("sends Telegram messages with disable_web_page_preview: true so Telegram never scrapes URLs", async () => {

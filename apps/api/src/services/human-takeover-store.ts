@@ -370,9 +370,14 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
   async reserveOrCoalesce(input: ReserveTakeoverInput): Promise<ReserveTakeoverOutcome> {
     return await this.prisma.$transaction(async (tx) => {
       // Serialize concurrent takeover reservations for the same account across
-      // all API instances so lookup + burst count + insert is atomic.
+      // all API instances so lookup + burst count + insert is atomic. Wrap
+      // `pg_advisory_xact_lock` in a `FROM` clause returning an `int4` column
+      // because Prisma `$queryRaw*` cannot deserialize Postgres's `void` type.
       const lockKey = `human_takeover:${input.accountId}`;
-      await tx.$queryRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey);
+      await tx.$queryRawUnsafe(
+        `SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))`,
+        lockKey,
+      );
 
       const dedupeSince = new Date(input.now.getTime() - input.dedupeWindowMs);
       const existingRows = await tx.humanTakeoverAttempt.findMany({

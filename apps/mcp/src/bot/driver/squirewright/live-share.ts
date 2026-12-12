@@ -233,7 +233,9 @@ export function createSquirewrightLiveShareProvider(
       let fallbackBusy = false;
       let lastBlankedSent = false;
       let streamGeneration = 0;
+      let readyGeneration = 0;
       const life = { stopped: false };
+      const isTargetReady = (): boolean => !life.stopped && readyGeneration === streamGeneration;
       const resolvedHandoffBaseUrl =
         options.handoffBaseUrl ??
         process.env.TRUSTY_SQUIRE_WEB_URL ??
@@ -354,9 +356,10 @@ export function createSquirewrightLiveShareProvider(
         if (current === null || life.stopped) return;
         if (current.activeCdpSessionId === nextCdpSessionId) return;
         const prevCdpSessionId = current.activeCdpSessionId;
+        // Increment streamGeneration immediately so readyGeneration !== streamGeneration:
+        // zero frames or input for either the old or new target can slip through
+        // until the new target's verified origin/navigation event is broadcast.
         const nextGen = ++streamGeneration;
-        current.activePageId = nextPageId;
-        current.activeCdpSessionId = nextCdpSessionId;
         latestFrameData = null;
         broadcast({ type: "blank" });
         await driver.client
@@ -366,8 +369,15 @@ export function createSquirewrightLiveShareProvider(
           })
           .catch(() => undefined);
         if (life.stopped || active !== current || streamGeneration !== nextGen) return;
+        current.activePageId = nextPageId;
+        current.activeCdpSessionId = nextCdpSessionId;
         await syncViewportGeometry(nextCdpSessionId);
         if (life.stopped || active !== current || streamGeneration !== nextGen) return;
+        // Broadcast the new target's verified origin and dialogs BEFORE permitting
+        // frames or viewer input for the new target.
+        broadcast(buildNavigationPayload());
+        broadcast(buildDialogsPayload());
+        readyGeneration = nextGen;
         await driver.client
           .send(
             "Page.startScreencast",
@@ -375,9 +385,6 @@ export function createSquirewrightLiveShareProvider(
             { sessionId: nextCdpSessionId, timeoutMs: 3_000 },
           )
           .catch(() => undefined);
-        if (life.stopped || active !== current || streamGeneration !== nextGen) return;
-        broadcast(buildNavigationPayload());
-        broadcast(buildDialogsPayload());
       };
 
       const handleViewerInput = async (raw: string, sourceSocket: WebSocket): Promise<void> => {
@@ -396,6 +403,7 @@ export function createSquirewrightLiveShareProvider(
           releaseHumanControl();
           return;
         }
+        if (!isTargetReady()) return;
 
         if (
           msg.type === "pointer" &&
@@ -553,7 +561,7 @@ export function createSquirewrightLiveShareProvider(
       };
 
       const captureFallbackFrame = async (): Promise<void> => {
-        if (life.stopped || fallbackBusy) return;
+        if (life.stopped || fallbackBusy || !isTargetReady()) return;
         const ws = active?.controllingSocket ?? null;
         if (ws === null || ws.readyState !== WebSocket.OPEN) return;
         if (emitBlankIfSensitive()) return;
@@ -566,7 +574,7 @@ export function createSquirewrightLiveShareProvider(
               cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
             }>("Page.getLayoutMetrics", undefined, { sessionId: cdpSid, timeoutMs: 2_000 })
             .catch(() => null);
-          if (life.stopped || captureGen !== streamGeneration || getActiveCdpSessionId() !== cdpSid) {
+          if (!isTargetReady() || captureGen !== streamGeneration || getActiveCdpSessionId() !== cdpSid) {
             return;
           }
           const vw = metrics?.cssVisualViewport?.clientWidth ?? 0;
@@ -586,7 +594,7 @@ export function createSquirewrightLiveShareProvider(
             },
             { sessionId: cdpSid, timeoutMs: 3_000 },
           );
-          if (life.stopped || captureGen !== streamGeneration || getActiveCdpSessionId() !== cdpSid) {
+          if (!isTargetReady() || captureGen !== streamGeneration || getActiveCdpSessionId() !== cdpSid) {
             return;
           }
           if (emitBlankIfSensitive()) return;
@@ -730,6 +738,7 @@ export function createSquirewrightLiveShareProvider(
             )
             .catch(() => undefined);
         }
+        if (!isTargetReady()) return;
         if (emitBlankIfSensitive()) return;
         if (data !== undefined) {
           lastFrameAt = Date.now();
@@ -795,8 +804,9 @@ export function createSquirewrightLiveShareProvider(
             }
           }
           if (current.activePageId === event.pageId) {
-            // Walk the closed page's actual opener chain to find its nearest
-            // surviving ancestor (never jumping to an unrelated sibling popup).
+            // Walk ONLY the closed page's actual opener chain to find its
+            // nearest surviving ancestor. If no live owned opener remains, end
+            // the stream cleanly rather than jumping to an unrelated sibling.
             let target: OwnedPageEntry | undefined;
             let cursor: OpaquePageId | null = closedOpenerId;
             const visited = new Set<OpaquePageId>();
@@ -809,9 +819,8 @@ export function createSquirewrightLiveShareProvider(
               }
               break;
             }
-            const fallback = target ?? current.ownedPages[current.ownedPages.length - 1];
-            if (fallback !== undefined) {
-              void switchStreamTarget(fallback.pageId, fallback.cdpSessionId);
+            if (target !== undefined) {
+              void switchStreamTarget(target.pageId, target.cdpSessionId);
             } else {
               void stopActive();
             }

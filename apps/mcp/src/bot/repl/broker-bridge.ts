@@ -252,7 +252,7 @@ export interface ReplHumanTakeoverNotifyResult {
   readonly coalesced: boolean;
   readonly sent: boolean;
   readonly expiresAt: string;
-  readonly waitForCompletion?: () => Promise<void>;
+  readonly waitForCompletion?: (signal?: AbortSignal) => Promise<void>;
 }
 
 export interface ReplCoordinatedTakeoverParams {
@@ -261,6 +261,8 @@ export interface ReplCoordinatedTakeoverParams {
   readonly service: string;
   readonly quotedReason?: string;
   readonly notifyChannel: "none" | "auto" | "telegram" | "email";
+  /** Present when the target page belongs to an isolated non-default browser context (`browser.newContext`). */
+  readonly isolatedContextId?: string;
   readonly startShare: () => Promise<LiveShareStarted>;
 }
 
@@ -272,7 +274,7 @@ export interface ReplCoordinatedTakeoverResult {
   readonly coalesced: boolean;
   readonly sent: boolean;
   readonly expiresAt: string;
-  readonly waitForCompletion: () => Promise<void>;
+  readonly waitForCompletion: (signal?: AbortSignal) => Promise<void>;
 }
 
 export interface ReplBrokerBridgeOptions {
@@ -1640,6 +1642,11 @@ export class ReplBrokerBridge {
       }
       if (realOrigin.length > 0) {
         const service = captchaServiceName(captcha.pageUrl);
+        const isolatedContextId =
+          this.ephemeralContextReaper.has(handle.contextId) ||
+          this.isolatedContextIds.has(handle.contextId)
+            ? handle.contextId
+            : undefined;
         const coordinated = await this.acquireCoordinatedTakeover(
           {
             sessionId: this.sessionId,
@@ -1647,6 +1654,7 @@ export class ReplBrokerBridge {
             service,
             quotedReason: `Human check (captcha) required on ${service}`,
             notifyChannel: "auto",
+            ...(isolatedContextId !== undefined ? { isolatedContextId } : {}),
             startShare: () =>
               this.startLiveShareForPage(handle, {
                 pinId: `share:${handle.pageId}:captcha:${String(++this.captchaSharePinSeq)}`,
@@ -1935,6 +1943,7 @@ export class ReplBrokerBridge {
   private readonly disconnectedApprovals = new Set<string>();
   private readonly recordedApprovalIds = new Set<string>();
   private readonly ephemeralContextReaper = new EphemeralIdleReaper();
+  private readonly isolatedContextIds = new Set<OpaqueContextId>();
   private readonly activeSharePins = new Map<string, () => void>();
   /** The pin and link of the live share currently held; one pin per share. */
   private currentShare: { pinId: string; url: string; publicUrl?: string } | undefined;
@@ -2887,6 +2896,7 @@ export class ReplBrokerBridge {
               receiptContextId = created.handle.contextId;
               receiptPageId = created.handle.pageId;
               receiptDocGen = created.handle.docGen;
+              this.isolatedContextIds.add(created.handle.contextId);
               if (ephemeral) {
                 const idleTtlMs = parsed.idleTtlMs ?? this.defaultEphemeralIdleTtlMs;
                 this.ephemeralContextReaper.register(created.handle.contextId, {
@@ -3838,7 +3848,12 @@ export class ReplBrokerBridge {
 
               let shared: LiveShareStarted;
               let takeoverRelay: ReplHumanTakeoverNotifyResult | undefined;
-              let coalescedWaiter: (() => Promise<void>) | undefined;
+              let waitForCompletion: ((waitSignal?: AbortSignal) => Promise<void>) | undefined;
+              const isolatedContextId =
+                this.ephemeralContextReaper.has(handle.contextId) ||
+                this.isolatedContextIds.has(handle.contextId)
+                  ? handle.contextId
+                  : undefined;
               if (
                 this.acquireCoordinatedTakeover !== undefined &&
                 realOrigin.length > 0 &&
@@ -3853,12 +3868,13 @@ export class ReplBrokerBridge {
                       ? { quotedReason: trimmed }
                       : {}),
                     notifyChannel: parsed.notify ?? "none",
+                    ...(isolatedContextId !== undefined ? { isolatedContextId } : {}),
                     startShare: startOwnerShare,
                   },
                   signal,
                 );
                 shared = coordinated.share;
-                coalescedWaiter = coordinated.coalesced ? coordinated.waitForCompletion : undefined;
+                waitForCompletion = coordinated.waitForCompletion;
                 if (coordinated.attemptId !== undefined && coordinated.relayUrl !== undefined) {
                   takeoverRelay = {
                     attemptId: coordinated.attemptId,
@@ -3906,6 +3922,7 @@ export class ReplBrokerBridge {
                     },
                     signal,
                   );
+                  waitForCompletion = takeoverRelay?.waitForCompletion;
                   if (
                     takeoverRelay !== undefined &&
                     this.currentShare !== undefined &&
@@ -3915,12 +3932,22 @@ export class ReplBrokerBridge {
                   }
                 }
               }
-              return { handle, shared, takeoverRelay, coalescedWaiter };
+              return { handle, shared, takeoverRelay, waitForCompletion };
             },
             { serialize: true, signal: callSignal },
           );
-          if (parsed.waitForHandback === true && shareOut.coalescedWaiter !== undefined) {
-            await shareOut.coalescedWaiter();
+          let handbackCompleted = false;
+          if (parsed.waitForHandback === true && shareOut.waitForCompletion !== undefined) {
+            try {
+              await shareOut.waitForCompletion(callSignal);
+              handbackCompleted = true;
+            } catch (error) {
+              if (error instanceof BrokerRefusal) throw error;
+              throw new BrokerRefusal(
+                "cancelled",
+                "Waiting for takeover handback was cancelled",
+              );
+            }
           }
           const trimmedReason = parsed.reason?.trim();
           const reason =
@@ -3942,12 +3969,17 @@ export class ReplBrokerBridge {
             control: shareOut.shared.control,
             ...(shareOut.takeoverRelay !== undefined
               ? {
-                  relayUrl: shareOut.takeoverRelay.relayUrl,
-                  attemptId: shareOut.takeoverRelay.attemptId,
+                  ...(shareOut.takeoverRelay.attemptId.length > 0
+                    ? {
+                        relayUrl: shareOut.takeoverRelay.relayUrl,
+                        attemptId: shareOut.takeoverRelay.attemptId,
+                      }
+                    : {}),
                   coalesced: shareOut.takeoverRelay.coalesced,
                   notified: shareOut.takeoverRelay.sent,
                 }
               : {}),
+            ...(handbackCompleted ? { handbackCompleted: true } : {}),
             ...(shareOut.shared.foreground !== undefined
               ? { foreground: shareOut.shared.foreground }
               : {}),

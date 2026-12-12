@@ -144,6 +144,7 @@ export class ShareGateway {
   private server: Server | null = null;
   private wss: WebSocketServer | null = null;
   private port: number | null = null;
+  private serverStartPromise: Promise<number> | null = null;
   private tunnel: SquirewrightShareTunnel | null = null;
   private tunnelIsQuickFallback = false;
   private tunnelPreparePromise: Promise<string> | null = null;
@@ -217,31 +218,48 @@ export class ShareGateway {
 
   private async ensureServer(): Promise<number> {
     if (this.server !== null && this.port !== null) return this.port;
+    if (this.serverStartPromise !== null) return await this.serverStartPromise;
 
-    const named = this.resolveNamedTunnel();
-    const bindPort = named !== null ? named.port : 0;
+    const start = (async (): Promise<number> => {
+      const named = this.resolveNamedTunnel();
+      const bindPort = named !== null ? named.port : 0;
 
-    const wss = new WebSocketServer({ noServer: true });
-    const server = createServer((req: IncomingMessage, res: ServerResponse) => {
-      this.handleHttpRequest(req, res);
-    });
-    server.on("upgrade", (req, socket, head) => {
-      this.handleUpgrade(req, socket, head, wss);
-    });
-
-    await new Promise<void>((resolve, reject) => {
-      server.once("error", reject);
-      server.listen(bindPort, "127.0.0.1", () => {
-        server.removeListener("error", reject);
-        resolve();
+      const wss = new WebSocketServer({ noServer: true });
+      const server = createServer((req: IncomingMessage, res: ServerResponse) => {
+        this.handleHttpRequest(req, res);
       });
+      server.on("upgrade", (req, socket, head) => {
+        this.handleUpgrade(req, socket, head, wss);
+      });
+
+      await new Promise<void>((resolve, reject) => {
+        server.once("error", reject);
+        server.listen(bindPort, "127.0.0.1", () => {
+          server.removeListener("error", reject);
+          resolve();
+        });
+      });
+
+      if (this.closed) {
+        wss.close();
+        await new Promise<void>((resolve) => {
+          server.closeAllConnections?.();
+          server.close(() => resolve());
+        });
+        throw new Error("share_gateway_closed");
+      }
+
+      const address = server.address() as AddressInfo;
+      this.server = server;
+      this.wss = wss;
+      this.port = address.port;
+      return address.port;
+    })().finally(() => {
+      this.serverStartPromise = null;
     });
 
-    const address = server.address() as AddressInfo;
-    this.server = server;
-    this.wss = wss;
-    this.port = address.port;
-    return address.port;
+    this.serverStartPromise = start;
+    return await start;
   }
 
   private async ensureTunnelBaseUrl(signal?: AbortSignal): Promise<string> {

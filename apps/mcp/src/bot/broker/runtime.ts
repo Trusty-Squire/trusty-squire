@@ -74,6 +74,8 @@ export interface StaleProfileFenceDeps {
   gracefulExitTimeoutMs?: number;
   forceExitTimeoutMs?: number;
   pollIntervalMs?: number;
+  usesScope?: () => boolean;
+  stopScope?: (profileDir: string, graceMs: number) => Promise<void>;
 }
 
 export interface StaleProfileFenceResult {
@@ -115,6 +117,21 @@ export async function fenceStaleProfileOwner(
   const gracefulTimeoutMs = deps.gracefulExitTimeoutMs ?? 5_000;
   const forceTimeoutMs = deps.forceExitTimeoutMs ?? 3_000;
   const pollIntervalMs = deps.pollIntervalMs ?? 50;
+  const usesScope =
+    deps.usesScope ??
+    (() =>
+      deps.identityState === undefined &&
+      deps.processInspection === undefined &&
+      linuxBrowserUsesScope());
+  const stopScope = deps.stopScope ?? stopBrowserScope;
+  const effectiveGracefulTimeoutMs = (): number =>
+    Math.max(gracefulTimeoutMs, readCookieFlushHoldRemainingMs(profileDir));
+  let scopeStopped = false;
+  const stopScopeWithFlushHold = async (): Promise<void> => {
+    if (scopeStopped || !usesScope()) return;
+    scopeStopped = true;
+    await stopScope(profileDir, effectiveGracefulTimeoutMs()).catch(() => undefined);
+  };
   const ownerFile = join(profileDir, PROFILE_BROKER_OWNER_FILE);
   let fencedStaleMetadata = false;
   let signalledOrphanChrome = false;
@@ -173,13 +190,7 @@ export async function fenceStaleProfileOwner(
       }
       if (parsed.launch_marker !== undefined) {
         const marker = parsed.launch_marker;
-        if (
-          deps.identityState === undefined &&
-          deps.processInspection === undefined &&
-          linuxBrowserUsesScope()
-        ) {
-          await stopBrowserScope(profileDir).catch(() => undefined);
-        }
+        await stopScopeWithFlushHold();
         const liveHolder = readHolder(profileDir);
         if (
           liveHolder !== null &&
@@ -278,18 +289,9 @@ export async function fenceStaleProfileOwner(
           );
         }
         if (initialChromeState === "matching") {
-          if (
-            deps.identityState === undefined &&
-            deps.processInspection === undefined &&
-            linuxBrowserUsesScope()
-          ) {
-            await stopBrowserScope(profileDir).catch(() => undefined);
-          }
+          await stopScopeWithFlushHold();
           signalledOrphanChrome = sendChromeSignal("SIGINT") || signalledOrphanChrome;
-          const effectiveGracefulMs = Math.max(
-            gracefulTimeoutMs,
-            readCookieFlushHoldRemainingMs(profileDir),
-          );
+          const effectiveGracefulMs = effectiveGracefulTimeoutMs();
           let exited = await waitForOrphanChromeExit(
             isOrphanExited,
             effectiveGracefulMs,

@@ -21,8 +21,13 @@ import {
   loadCookieJournal,
   readCookieFlushHoldRemainingMs,
   saveCookieJournal,
+  writeCookieFlushHold,
 } from "../../../cookie-journal.js";
 import { findFreeLoginPort } from "../../../remote-login-display.js";
+import {
+  fenceStaleProfileOwner,
+  PROFILE_BROKER_OWNER_FILE,
+} from "../../../broker/runtime.js";
 import {
   BrokerTakeoverCoordinator,
   deriveRegistrableOrigin,
@@ -760,7 +765,8 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
   });
 
   it("binds named tunnels to TS_LOGIN_LOCAL_PORT and recovers dead quick tunnels in place without revoking unredeemed attempts", async () => {
-    // 1. Named tunnel binds the exact configured local port and serves https://<hostname>/s/<token>/.
+    // 1. Simultaneous first shares on a fresh named-tunnel ShareGateway share one
+    //    listener startup (no EADDRINUSE) and both viewer URLs work through the ingress.
     const configuredPort = await findFreeLoginPort();
     const namedGateway = new ShareGateway({
       env: {
@@ -769,18 +775,45 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       },
     });
     cleanups.push(() => namedGateway.close());
-    const namedReg = await namedGateway.registerShare({
-      token: "namedtoken1234567890",
-      html: "<html><body>named-ok</body></html>",
-      onViewerConnected: () => undefined,
-    });
+    const [namedRegA, namedRegB] = await Promise.all([
+      namedGateway.registerShare({
+        token: "namedtokenA_1234567890",
+        html: "<html><body>named-A-ok</body></html>",
+        onViewerConnected: (ws) => ws.send(JSON.stringify({ type: "hello", id: "A" })),
+      }),
+      namedGateway.registerShare({
+        token: "namedtokenB_1234567890",
+        html: "<html><body>named-B-ok</body></html>",
+        onViewerConnected: (ws) => ws.send(JSON.stringify({ type: "hello", id: "B" })),
+      }),
+    ]);
     expect(namedGateway.listeningPort()).toBe(configuredPort);
-    expect(namedReg.url).toBe("https://squire-share.example.test/s/namedtoken1234567890/");
-    // Verify the gateway is actually accepting HTTP traffic on configuredPort!
-    const directRes = await fetch(`http://127.0.0.1:${configuredPort}/s/namedtoken1234567890/`);
-    expect(directRes.status).toBe(200);
-    expect(await directRes.text()).toContain("named-ok");
-    namedReg.unregister();
+    expect(namedRegA.url).toBe("https://squire-share.example.test/s/namedtokenA_1234567890/");
+    expect(namedRegB.url).toBe("https://squire-share.example.test/s/namedtokenB_1234567890/");
+    for (const [token, expectedBody] of [
+      ["namedtokenA_1234567890", "named-A-ok"],
+      ["namedtokenB_1234567890", "named-B-ok"],
+    ] as const) {
+      const directRes = await fetch(`http://127.0.0.1:${configuredPort}/s/${token}/`);
+      expect(directRes.status).toBe(200);
+      expect(await directRes.text()).toContain(expectedBody);
+      const cookie = (directRes.headers.get("set-cookie") ?? "").split(";")[0]!;
+      const ws = new WebSocket(`ws://127.0.0.1:${configuredPort}/s/${token}/stream`, {
+        headers: {
+          cookie,
+          origin: "https://squire-share.example.test",
+          "x-forwarded-host": "squire-share.example.test",
+          "x-forwarded-proto": "https",
+        },
+      });
+      await new Promise<void>((resolve, reject) => {
+        ws.once("open", () => resolve());
+        ws.once("error", reject);
+      });
+      ws.close();
+    }
+    namedRegA.unregister();
+    namedRegB.unregister();
 
     // 2. Quick tunnel death recovers in place, rotates the unredeemed ticket URL, and fires onTunnelRecovered (NOT onTunnelDied).
     let tunnelAlive = true;
@@ -1087,5 +1120,345 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(verifyRes.ok).toBe(false);
     expect(verifyRes.error?.code).toBe("human_control_active");
     expect(navigate).not.toHaveBeenCalled();
+  });
+
+  it("upgrades notify:none shares when a later coalesced caller requests notification, supports cancellable waitForHandback, gates popup frames until navigation is sent, ends stream when opener chain has no ancestor, and enforces flush hold on Linux scope crash recovery", async () => {
+    // 1. Coalescing upgrade from notify:"none" -> notified, plus cancellable waitForCompletion.
+    const api: TakeoverApiAdapter = {
+      notifyHumanTakeover: vi.fn(async () => ({
+        sent: true,
+        deduped: false,
+        attempt_id: "att_upgrade_123456",
+        relay_url: "https://trustysquire.ai/t/att_upgrade_123456",
+        expires_at: new Date(Date.now() + 600_000).toISOString(),
+        delivery: { channel: "telegram" as const, status: "sent" as const },
+      })),
+      updateTakeoverUpstream: vi.fn(async () => undefined),
+      revokeTakeover: vi.fn(async () => undefined),
+    };
+    const coordinator = new BrokerTakeoverCoordinator();
+    const startShareSpy = vi.fn(async () => ({
+      url: "https://t1.trycloudflare.com/s/11111111111111111111/",
+      expiresAt: new Date(Date.now() + 600_000).toISOString(),
+      control: "human" as const,
+    }));
+    const silent = await coordinator.acquireOrCoalesce({
+      accountId: "acct-up",
+      profileId: "/profiles/durable",
+      sessionId: "sess-silent",
+      realOrigin: "https://accounts.google.com",
+      service: "Google",
+      notifyChannel: "none",
+      api,
+      startShare: startShareSpy,
+    });
+    expect(silent.sent).toBe(false);
+    expect(silent.attemptId).toBeUndefined();
+    expect(api.notifyHumanTakeover).toHaveBeenCalledTimes(0);
+
+    // Later caller on the same key requests notify:"auto" -> MUST upgrade once and deliver notification!
+    const [upgradedA, upgradedB] = await Promise.all([
+      coordinator.acquireOrCoalesce({
+        accountId: "acct-up",
+        profileId: "/profiles/durable",
+        sessionId: "sess-notify-a",
+        realOrigin: "https://mail.google.com",
+        service: "Google",
+        notifyChannel: "auto",
+        api,
+        startShare: startShareSpy,
+      }),
+      coordinator.acquireOrCoalesce({
+        accountId: "acct-up",
+        profileId: "/profiles/durable",
+        sessionId: "sess-notify-b",
+        realOrigin: "https://drive.google.com",
+        service: "Google",
+        notifyChannel: "auto",
+        api,
+        startShare: startShareSpy,
+      }),
+    ]);
+    expect(startShareSpy).toHaveBeenCalledTimes(1);
+    expect(api.notifyHumanTakeover).toHaveBeenCalledTimes(1);
+    expect(upgradedA.attemptId).toBe("att_upgrade_123456");
+    expect(upgradedB.attemptId).toBe("att_upgrade_123456");
+    expect(upgradedA.sent || upgradedB.sent).toBe(true);
+
+    // Cancellable waitForCompletion rejects cleanly on AbortSignal without blocking handback.
+    const cancelCtl = new AbortController();
+    const waitPromise = upgradedA.waitForCompletion(cancelCtl.signal);
+    cancelCtl.abort(new Error("caller_cancelled"));
+    await expect(waitPromise).rejects.toThrow("caller_cancelled");
+
+    // Another waiter still wakes on owner handback.
+    let woke = false;
+    const liveWait = upgradedB.waitForCompletion().then(() => {
+      woke = true;
+    });
+    await coordinator.completeForSession("sess-silent", { revoke: true });
+    await liveWait;
+    expect(woke).toBe(true);
+    expect(api.revokeTakeover).toHaveBeenCalledWith("att_upgrade_123456", "sess-silent");
+
+    // 1b. ReplBrokerBridge passes isolatedContextId for browser.newContext pages and supports
+    //     cancellable `page.share({ waitForHandback: true })` via AbortSignal.
+    const isoAuthority = new BrokerAuthority();
+    const isoPrincipal = { agentId: "agent-iso", clientId: "client-iso" };
+    const defaultCtxId = asOpaqueContextId("ctx-default");
+    const defaultPageId = asOpaquePageId("page-default");
+    const isoCtxId = asOpaqueContextId("ctx-iso");
+    const isoPageId = asOpaquePageId("page-iso");
+    const defaultPageInfo = {
+      handle: { contextId: defaultCtxId, pageId: defaultPageId, docGen: asDocumentGeneration(1) },
+      url: "https://accounts.google.com/",
+      origin: "https://accounts.google.com",
+      title: "Sign in",
+    };
+    const isoPageInfo = {
+      handle: { contextId: isoCtxId, pageId: isoPageId, docGen: asDocumentGeneration(1) },
+      url: "https://accounts.google.com/",
+      origin: "https://accounts.google.com",
+      title: "Sign in",
+    };
+    const recordedIsolatedIds: Array<string | undefined> = [];
+    const isoCoordinator = new BrokerTakeoverCoordinator();
+    const isoDriver: Partial<ReplDriverBackend> = {
+      listPages: async () => [defaultPageInfo, isoPageInfo],
+      currentPage: async () => defaultPageInfo,
+      newContext: async () => isoPageInfo,
+      listFrames: async () => [],
+    };
+    const isoVault: ReplVaultProvider = {
+      list: async () => [],
+      cards: async () => [],
+      resolveLoginSecret: async () => null,
+      resolveOtpSecret: async () => null,
+      resolveCardSecret: async () => null,
+    };
+    const isoSessionId = await isoAuthority.open(isoPrincipal, async () => ({
+      targetId: "target-iso",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const isoBridge = new ReplBrokerBridge({
+      authority: isoAuthority,
+      sessionId: isoSessionId,
+      principal: isoPrincipal,
+      driver: isoDriver as ReplDriverBackend,
+      vault: isoVault,
+      liveShare: {
+        startShare: async () => ({
+          url: "https://t-iso.trycloudflare.com/s/99999999999999999999/",
+          expiresAt: new Date(Date.now() + 600_000).toISOString(),
+          control: "human",
+        }),
+        stopShare: async () => ({ stopped: true }),
+      },
+      acquireCoordinatedTakeover: async (input, signal) => {
+        recordedIsolatedIds.push(input.isolatedContextId);
+        const profileKey =
+          input.isolatedContextId !== undefined
+            ? `/profiles/durable::ctx:${input.isolatedContextId}`
+            : "/profiles/durable";
+        return await isoCoordinator.acquireOrCoalesce({
+          accountId: "acct-iso",
+          profileId: profileKey,
+          sessionId: input.sessionId,
+          realOrigin: input.realOrigin,
+          service: input.service,
+          notifyChannel: input.notifyChannel,
+          api: null,
+          startShare: input.startShare,
+          ...(signal !== undefined ? { signal } : {}),
+        });
+      },
+    });
+    cleanups.push(() => {
+      isoBridge.close("test_done");
+    });
+    await isoBridge.dispatch("iso-ctx", "browser.newContext", { ephemeral: false });
+    const defaultShare = await isoBridge.dispatch("iso-s1", "page.share", {
+      contextId: defaultCtxId,
+      pageId: defaultPageId,
+      mode: "takeover",
+    });
+    expect(defaultShare.ok).toBe(true);
+    const isoShare = await isoBridge.dispatch("iso-s2", "page.share", {
+      contextId: isoCtxId,
+      pageId: isoPageId,
+      mode: "takeover",
+    });
+    expect(isoShare.ok).toBe(true);
+    expect(recordedIsolatedIds).toEqual([undefined, isoCtxId]);
+    // Both shares started independently (not coalesced because isoCtxId has its own profile key).
+    expect((isoShare.result as { coalesced?: boolean }).coalesced).toBeFalsy();
+
+    // Cancellable waitForHandback on ReplBrokerBridge rejects cleanly with `cancelled` on AbortSignal.
+    const bridgeAbort = new AbortController();
+    const cancelledWait = isoBridge.dispatch(
+      "iso-s3",
+      "page.share",
+      { contextId: defaultCtxId, pageId: defaultPageId, mode: "takeover", waitForHandback: true },
+      bridgeAbort.signal,
+    );
+    await new Promise((r) => setTimeout(r, 20));
+    bridgeAbort.abort();
+    const cancelledReply = await cancelledWait;
+    expect(cancelledReply.ok).toBe(false);
+    expect(cancelledReply.error?.code).toBe("cancelled");
+
+    // Non-cancelled waitForHandback resolves with `handbackCompleted: true` when owner hands back.
+    const resumingWait = isoBridge.dispatch("iso-s4", "page.share", {
+      contextId: defaultCtxId,
+      pageId: defaultPageId,
+      mode: "takeover",
+      waitForHandback: true,
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    await isoCoordinator.completeForSession(isoSessionId, { revoke: false });
+    const resumedReply = await resumingWait;
+    expect(resumedReply.ok).toBe(true);
+    expect((resumedReply.result as { handbackCompleted?: boolean }).handbackCompleted).toBe(true);
+
+    // 2. Popup origin ordering: frames on popup emitted BEFORE navigation are dropped,
+    //    and closing a popup whose opener chain has no surviving ancestor ends the stream
+    //    instead of jumping to an unrelated sibling!
+    const fake = createFakeDriver();
+    const rootId = asOpaquePageId("p-order-root");
+    const sib1Id = asOpaquePageId("p-order-sib1");
+    const sib2Id = asOpaquePageId("p-order-sib2");
+    fake.setPageMeta(rootId, "cdp-oroot", "https://root.example/", "https://root.example");
+    fake.setPageMeta(sib1Id, "cdp-osib1", "https://sib1.example/", "https://sib1.example");
+    fake.setPageMeta(sib2Id, "cdp-osib2", "https://sib2.example/", "https://sib2.example");
+
+    let releaseStopScreencast!: () => void;
+    let stopHoldArmed = false;
+    const origSend = fake.driver.client.send.bind(fake.driver.client);
+    (fake.driver.client as unknown as { send: typeof origSend }).send = (async (
+      method: string,
+      params?: Record<string, unknown>,
+      opts?: { sessionId?: string },
+    ) => {
+      if (method === "Page.stopScreencast" && opts?.sessionId === "cdp-oroot" && !stopHoldArmed) {
+        stopHoldArmed = true;
+        await new Promise<void>((resolve) => {
+          releaseStopScreencast = resolve;
+        });
+      }
+      return await origSend(method, params, opts);
+    }) as typeof origSend;
+
+    const gw = new ShareGateway({
+      tunnelFactory: async (port) => ({
+        url: `http://127.0.0.1:${port}`,
+        close: async () => undefined,
+      }),
+    });
+    cleanups.push(() => gw.close());
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway: gw });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+    const started = await provider.startShare({
+      handle: {
+        contextId: asOpaqueContextId("c-ord"),
+        pageId: rootId,
+        docGen: asDocumentGeneration(1),
+      },
+      mode: "takeover",
+    });
+    const viewer = await openViewer(started.url);
+    cleanups.push(() => viewer.ws.close());
+    await viewer.waitFor((m) => m.type === "navigation" && m.origin === "https://root.example");
+
+    // Adopt sib1; while switchStreamTarget is still awaiting stopScreencast (navigation NOT sent yet),
+    // emit a premature screencast frame on sib1 -> MUST NOT be broadcast!
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: sib1Id,
+      cdpSessionId: "cdp-osib1",
+      openerPageId: rootId,
+      url: "https://sib1.example/auth",
+      origin: "https://sib1.example",
+    });
+    await vi.waitFor(() => expect(stopHoldArmed).toBe(true), { timeout: 1_000 });
+    const earlyMarker = Buffer.from("EARLY_BEFORE_NAV").toString("base64");
+    fake.emitScreencastFrame("cdp-osib1", earlyMarker, 10);
+    await new Promise((r) => setTimeout(r, 20));
+    expect(viewer.messages.some((m) => m.type === "frame" && m.data === earlyMarker)).toBe(false);
+
+    // Release switch -> navigation for sib1 is broadcast BEFORE any subsequent frame is permitted.
+    releaseStopScreencast();
+    await viewer.waitFor((m) => m.type === "navigation" && m.origin === "https://sib1.example");
+    const afterNavMarker = Buffer.from("AFTER_NAV_OK").toString("base64");
+    fake.emitScreencastFrame("cdp-osib1", afterNavMarker, 11);
+    await viewer.waitFor((m) => m.type === "frame" && m.data === afterNavMarker);
+    const navIdx = viewer.messages.findIndex(
+      (m) => m.type === "navigation" && m.origin === "https://sib1.example",
+    );
+    const frameIdx = viewer.messages.findIndex(
+      (m) => m.type === "frame" && m.data === afterNavMarker,
+    );
+    expect(navIdx).toBeGreaterThanOrEqual(0);
+    expect(frameIdx).toBeGreaterThan(navIdx);
+
+    // Open sibling sib2 from root, close root (so sib2 has no surviving opener), then close sib2:
+    // stream MUST end cleanly instead of jumping to unrelated sibling sib1!
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: sib2Id,
+      cdpSessionId: "cdp-osib2",
+      openerPageId: rootId,
+      url: "https://sib2.example/auth",
+      origin: "https://sib2.example",
+    });
+    await viewer.waitFor((m) => m.type === "navigation" && m.origin === "https://sib2.example");
+    fake.emitLifecycle({
+      kind: "closed",
+      pageId: rootId,
+      cdpSessionId: "cdp-oroot",
+      openerPageId: null,
+    });
+    fake.emitLifecycle({
+      kind: "closed",
+      pageId: sib2Id,
+      cdpSessionId: "cdp-osib2",
+      openerPageId: rootId,
+    });
+    await vi.waitFor(() => expect(provider.isShareLive?.()).toBe(false), { timeout: 2_000 });
+
+    // 3. Scoped Linux crash recovery passes persisted cookie flush hold deadline to stopScope BEFORE escalation.
+    const crashDir = mkdtempSync(join(tmpdir(), "squire-scoped-crash-"));
+    cleanups.push(() => rmSync(crashDir, { recursive: true, force: true }));
+    writeFileSync(
+      join(crashDir, PROFILE_BROKER_OWNER_FILE),
+      JSON.stringify({
+        version: 1,
+        host: "test-host",
+        pid: 424242,
+        start_time: "old-start",
+        launch_marker: "marker-1",
+        updated_at: new Date().toISOString(),
+      }),
+    );
+    writeCookieFlushHold(crashDir, 25_000);
+    const stopScopeCalls: Array<{ dir: string; graceMs: number }> = [];
+    await fenceStaleProfileOwner(crashDir, {
+      nowHost: "test-host",
+      currentPid: 999999,
+      readStartTime: () => ({ state: "missing" }),
+      readLockHolder: () => null,
+      findMarkedProcesses: () => [],
+      gracefulExitTimeoutMs: 5_000,
+      usesScope: () => true,
+      stopScope: async (dir, graceMs) => {
+        stopScopeCalls.push({ dir, graceMs });
+      },
+    });
+    expect(stopScopeCalls).toHaveLength(1);
+    expect(stopScopeCalls[0]!.dir).toBe(crashDir);
+    expect(stopScopeCalls[0]!.graceMs).toBeGreaterThanOrEqual(20_000);
   });
 });

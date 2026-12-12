@@ -85,7 +85,7 @@ export interface CoordinatedTakeoverResult {
   readonly coalesced: boolean;
   readonly sent: boolean;
   readonly expiresAt: string;
-  readonly waitForCompletion: () => Promise<void>;
+  readonly waitForCompletion: (signal?: AbortSignal) => Promise<void>;
 }
 
 export interface CoordinatedTakeoverRequest {
@@ -105,10 +105,12 @@ export interface CoordinatedTakeoverRequest {
 interface ActiveCoalescedTakeover {
   readonly key: string;
   readonly ownerSessionId: string;
+  readonly profileId: string;
   readonly realOrigin: string;
   readonly registrableOrigin: string;
-  readonly api: TakeoverApiAdapter | null;
+  api: TakeoverApiAdapter | null;
   ready: Promise<void>;
+  notifyPromise: Promise<boolean> | null;
   share: CoordinatedShareStarted | null;
   attemptId?: string;
   relayUrl?: string;
@@ -186,6 +188,53 @@ export class BrokerTakeoverCoordinator {
       if (existing.share === null) {
         throw new Error("takeover_owner_failed");
       }
+      // If the existing share was started with `notify: "none"` (no relay
+      // notification yet) and this caller requests a notification, upgrade the
+      // existing share once so the requested notification is never silently dropped.
+      let upgradedSent = false;
+      if (
+        existing.attemptId === undefined &&
+        req.notifyChannel !== "none" &&
+        req.api !== null
+      ) {
+        if (existing.notifyPromise === null) {
+          const upgradeApi = req.api;
+          const shareForNotify = existing.share;
+          existing.notifyPromise = (async (): Promise<boolean> => {
+            const res = await upgradeApi.notifyHumanTakeover(
+              {
+                prompt_kind: "human_takeover",
+                service: req.service,
+                profile_id: existing.profileId,
+                session_id: existing.ownerSessionId,
+                registrable_origin: existing.registrableOrigin,
+                real_origin: existing.realOrigin,
+                upstream_ticket_url: shareForNotify.url,
+                expires_at: existing.expiresAt,
+                notify_channel: req.notifyChannel,
+                ...(req.quotedReason !== undefined && req.quotedReason.length > 0
+                  ? { quoted_reason: req.quotedReason }
+                  : {}),
+              },
+              req.signal,
+            );
+            existing.api = upgradeApi;
+            existing.attemptId = res.attempt_id;
+            existing.relayUrl = res.relay_url;
+            existing.expiresAt = res.expires_at;
+            const parsedExp = Date.parse(res.expires_at);
+            if (Number.isFinite(parsedExp)) {
+              existing.expiresAtMs = parsedExp;
+            }
+            return res.sent;
+          })().finally(() => {
+            existing.notifyPromise = null;
+          });
+          upgradedSent = await awaitWithAbort(existing.notifyPromise, req.signal);
+        } else {
+          await awaitWithAbort(existing.notifyPromise, req.signal);
+        }
+      }
       return {
         ownerSessionId: existing.ownerSessionId,
         share: existing.share,
@@ -194,9 +243,9 @@ export class BrokerTakeoverCoordinator {
         realOrigin: existing.realOrigin,
         registrableOrigin: existing.registrableOrigin,
         coalesced: true,
-        sent: false,
+        sent: upgradedSent,
         expiresAt: existing.expiresAt,
-        waitForCompletion: () => this.waitForEntry(existing),
+        waitForCompletion: (waitSignal?: AbortSignal) => this.waitForEntry(existing, waitSignal),
       };
     }
 
@@ -217,10 +266,12 @@ export class BrokerTakeoverCoordinator {
     const entry: ActiveCoalescedTakeover = {
       key,
       ownerSessionId: req.sessionId,
+      profileId: req.profileId,
       realOrigin: req.realOrigin,
       registrableOrigin,
       api: req.api,
       ready,
+      notifyPromise: null,
       share: null,
       expiresAt: new Date(this.now() + 10 * 60_000).toISOString(),
       expiresAtMs: this.now() + 10 * 60_000,
@@ -284,7 +335,7 @@ export class BrokerTakeoverCoordinator {
         coalesced: serverDeduped,
         sent,
         expiresAt: entry.expiresAt,
-        waitForCompletion: () => this.waitForEntry(entry),
+        waitForCompletion: (waitSignal?: AbortSignal) => this.waitForEntry(entry, waitSignal),
       };
     } catch (error) {
       if (this.activeByKey.get(key) === entry) {
@@ -314,7 +365,7 @@ export class BrokerTakeoverCoordinator {
     readonly coalesced: boolean;
     readonly sent: boolean;
     readonly expiresAt: string;
-    readonly waitForCompletion: () => Promise<void>;
+    readonly waitForCompletion: (signal?: AbortSignal) => Promise<void>;
   }> {
     const acquired = await this.acquireOrCoalesce({
       accountId: req.accountId ?? "default-account",
@@ -344,10 +395,22 @@ export class BrokerTakeoverCoordinator {
     };
   }
 
-  private waitForEntry(entry: ActiveCoalescedTakeover): Promise<void> {
+  private waitForEntry(entry: ActiveCoalescedTakeover, signal?: AbortSignal): Promise<void> {
     if (entry.completed) return Promise.resolve();
-    return new Promise<void>((resolve) => {
-      entry.waiters.add(resolve);
+    if (signal?.aborted) {
+      return Promise.reject(signal.reason ?? new Error("cancelled"));
+    }
+    return new Promise<void>((resolve, reject) => {
+      const onComplete = (): void => {
+        signal?.removeEventListener("abort", onAbort);
+        resolve();
+      };
+      const onAbort = (): void => {
+        entry.waiters.delete(onComplete);
+        reject(signal?.reason ?? new Error("cancelled"));
+      };
+      entry.waiters.add(onComplete);
+      signal?.addEventListener("abort", onAbort, { once: true });
     });
   }
 

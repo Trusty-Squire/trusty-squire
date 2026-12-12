@@ -415,6 +415,7 @@ export interface SquireClientSession {
       readonly foreground?: boolean;
       readonly mode?: "watch" | "takeover";
       readonly notify?: "none" | "auto" | "telegram" | "email";
+      readonly waitForHandback?: boolean;
     },
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<Record<string, unknown>>>;
