@@ -16,6 +16,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseToml } from "smol-toml";
 import { openSessionStorage } from "../../session.js";
+import { finalizeCeremonyClaim } from "../../install/ceremony-finalize.js";
 import type { CeremonyView } from "../broker/ceremony.js";
 import { BrokerClient } from "../broker/transport.js";
 import { resolveSquirewrightChromeBinary } from "../driver/index.js";
@@ -1188,6 +1189,340 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         expect(dom).toContain("Set up approvals");
         expect(dom).toContain("handoff-chrome@example.test");
         expect(dom).not.toContain("Sign in to continue");
+      },
+    );
+
+    it(
+      "recovers from a concurrent opt-out during /install claim in real Chrome so the CLI receives its session and the opt-out survives",
+      { timeout: 120_000 },
+      async () => {
+        const { buildServer } = await import(`${apiDir}server.ts`);
+        const { buildInMemoryDeps } = await import(`${apiDir}services/deps.ts`);
+        const { issueSession, signSessionJwt, SESSION_COOKIE_NAME } = await import(
+          `${apiDir}auth/session.ts`
+        );
+
+        const nextPort = await unusedPort();
+        const nextOrigin = `http://127.0.0.1:${nextPort}`;
+        const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+        const account = await deps.accountStore.createAccount(
+          "claim-optout-chrome@example.test",
+          "Claim OptOut User",
+        );
+        await deps.oauthIdentityStore.create({
+          account_id: account.id,
+          provider: "google",
+          provider_user_id: "google-sub-claim-optout",
+          email: "claim-optout-chrome@example.test",
+        });
+        const { record, jwt } = issueSession({
+          account_id: account.id,
+          ip: null,
+          user_agent: null,
+          now: new Date(),
+        });
+        await deps.sessionStore.insert(record);
+        const ownerCookie = `${SESSION_COOKIE_NAME}=${signSessionJwt(jwt, SESSION_SECRET)}`;
+
+        const app = await buildServer({
+          deps,
+          installBaseUrl: `${nextOrigin}/install`,
+        });
+        await app.listen({ host: "127.0.0.1", port: 0 });
+        closeApi = async () => {
+          app.server.closeAllConnections?.();
+          await app.close();
+        };
+        const apiAddr = app.server.address();
+        if (apiAddr === null || typeof apiAddr === "string") throw new Error("missing api addr");
+        const apiOrigin = `http://127.0.0.1:${apiAddr.port}`;
+
+        // Initiate two installs:
+        //  1) code1 exercises a live concurrent opt-out landing inside recordOnboardingConsent.
+        //  2) code2 exercises the browser page itself receiving a 409 revision_conflict
+        //     and retrying with the latest revision while omitting preferences.
+        const init1 = await app.inject({
+          method: "POST",
+          url: "/v1/mcp/install/initiate",
+          payload: { agent_identity: "claude-code" },
+        });
+        const code1 = (init1.json() as { setup_code: string }).setup_code;
+        const init2 = await app.inject({
+          method: "POST",
+          url: "/v1/mcp/install/initiate",
+          payload: { agent_identity: "claude-code" },
+        });
+        const code2 = (init2.json() as { setup_code: string }).setup_code;
+
+        const origRecordOnboarding = deps.accountStore.recordOnboardingConsent!.bind(
+          deps.accountStore,
+        );
+        let liveRaceTriggered = false;
+        deps.accountStore.recordOnboardingConsent = async (
+          accountId: string,
+          patch: unknown,
+          expectedRevision: number,
+        ) => {
+          if (!liveRaceTriggered && accountId === account.id) {
+            liveRaceTriggered = true;
+            const optOutRes = await app.inject({
+              method: "PUT",
+              url: "/v1/mcp/install/preferences",
+              headers: { cookie: ownerCookie },
+              payload: { expected_revision: expectedRevision, consent_operator_inbox_otp: false },
+            });
+            expect(optOutRes.statusCode).toBe(200);
+          }
+          return origRecordOnboarding(accountId, patch, expectedRevision);
+        };
+
+        let code2ConflictInjected = false;
+        const code2ClaimBodies: Array<Record<string, unknown>> = [];
+        apiProxy = createHttpServer((req, res) => {
+          const path = req.url ?? "/";
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const run = async () => {
+              if (req.method === "POST" && path === `/v1/mcp/install/${code2}/claim`) {
+                const parsedBody = JSON.parse(body.toString("utf8") || "{}") as Record<
+                  string,
+                  unknown
+                >;
+                code2ClaimBodies.push(parsedBody);
+                if (!code2ConflictInjected) {
+                  code2ConflictInjected = true;
+                  // Owner opts out of registry on the live API (advancing revision)
+                  // and returns 409 revision_conflict to the browser so Chrome must
+                  // retry with the newer revision without resubmitting preferences.
+                  const currentAcc = await deps.accountStore.findAccountById(account.id);
+                  const rev = currentAcc?.preferences_revision ?? 0;
+                  const optInThenOut = await app.inject({
+                    method: "PUT",
+                    url: "/v1/mcp/install/preferences",
+                    headers: { cookie: ownerCookie },
+                    payload: { expected_revision: rev, registry_enabled: true },
+                  });
+                  expect(optInThenOut.statusCode).toBe(200);
+                  const regOptOut = await app.inject({
+                    method: "PUT",
+                    url: "/v1/mcp/install/preferences",
+                    headers: { cookie: ownerCookie },
+                    payload: { expected_revision: rev + 1, registry_enabled: false },
+                  });
+                  expect(regOptOut.statusCode).toBe(200);
+                  const latestPrefs = (regOptOut.json() as { preferences: unknown }).preferences;
+                  const conflictBuf = Buffer.from(
+                    JSON.stringify({ error: "revision_conflict", preferences: latestPrefs }),
+                  );
+                  res.writeHead(409, {
+                    "content-type": "application/json",
+                    "content-length": String(conflictBuf.length),
+                  });
+                  res.end(conflictBuf);
+                  return;
+                }
+              }
+              const headers = new Headers();
+              for (const [k, v] of Object.entries(req.headers)) {
+                if (v === undefined || k === "host" || k === "content-length") continue;
+                headers.set(k, Array.isArray(v) ? v.join(", ") : v);
+              }
+              if (!headers.has("cookie")) {
+                headers.set("cookie", ownerCookie);
+              }
+              const upstream = await fetch(`${apiOrigin}${path}`, {
+                method: req.method ?? "GET",
+                headers,
+                ...(req.method !== "GET" && req.method !== "HEAD" && body.length > 0
+                  ? { body }
+                  : {}),
+              });
+              const respBuf = Buffer.from(await upstream.arrayBuffer());
+              const outHeaders: Record<string, string | string[]> = {};
+              upstream.headers.forEach((value, key) => {
+                if (key === "content-length" || key === "transfer-encoding") return;
+                outHeaders[key] = value;
+              });
+              outHeaders["content-length"] = String(respBuf.length);
+              res.writeHead(upstream.status, outHeaders);
+              res.end(respBuf);
+            };
+            void run().catch((err) => {
+              res.writeHead(502, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: String(err) }));
+            });
+          });
+        });
+        await new Promise<void>((resolve) => apiProxy!.listen(0, "127.0.0.1", resolve));
+        const proxyAddr = apiProxy.address();
+        if (proxyAddr === null || typeof proxyAddr === "string") throw new Error("missing proxy");
+        const proxyOrigin = `http://127.0.0.1:${proxyAddr.port}`;
+
+        const requireWeb = createRequire(join(webDir, "package.json"));
+        let webLogs = "";
+        web = spawn(
+          process.execPath,
+          [
+            requireWeb.resolve("next/dist/bin/next"),
+            "dev",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            String(nextPort),
+          ],
+          {
+            cwd: webDir,
+            env: {
+              ...process.env,
+              NODE_ENV: "development",
+              API_PROXY_TARGET: proxyOrigin,
+              NEXT_TELEMETRY_DISABLED: "1",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        web.stdout!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        web.stderr!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        await waitFor(async () => {
+          if (web!.exitCode !== null) throw new Error(webLogs);
+          return fetch(`${nextOrigin}/install`)
+            .then((r) => r.ok)
+            .catch(() => false);
+        }, 120_000);
+
+        const chromeBin = resolveSquirewrightChromeBinary()!;
+        const chromeProfile1 = join(home, "claim-race-chrome-1");
+        await mkdir(chromeProfile1, { recursive: true, mode: 0o700 });
+        const { stdout: dom1 } = await execFileAsync(
+          chromeBin,
+          [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${chromeProfile1}`,
+            "--virtual-time-budget=6000",
+            "--dump-dom",
+            `${nextOrigin}/install?token=${encodeURIComponent(code1)}&claim=1`,
+          ],
+          { encoding: "utf8", timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+        );
+        expect(liveRaceTriggered).toBe(true);
+        expect(dom1).toContain('data-install-finish="true"');
+        expect(dom1).not.toContain("revision_conflict");
+
+        // CLI receives its session token and the surviving inbox OTP opt-out.
+        const status1 = await app.inject({
+          method: "GET",
+          url: `/v1/mcp/install/${code1}/status`,
+        });
+        expect(status1.statusCode).toBe(200);
+        const body1 = status1.json() as {
+          status: string;
+          agent_session_token: string;
+          account_id: string;
+          install_preferences: {
+            registry_enabled: boolean;
+            consent_operator_inbox_otp: boolean;
+            revision: number;
+          };
+        };
+        expect(body1.status).toBe("claimed");
+        expect(body1.agent_session_token).toMatch(/^mcp_session_/);
+        expect(body1.install_preferences).toEqual({
+          registry_enabled: false,
+          consent_operator_inbox_otp: false,
+          revision: 1,
+        });
+
+        // Finalize through the real CLI session writer and verify the saved session.
+        const origHome = process.env.HOME;
+        const origXdg = process.env.XDG_CONFIG_HOME;
+        process.env.HOME = home;
+        process.env.XDG_CONFIG_HOME = join(home, ".config");
+        try {
+          const saved1 = await finalizeCeremonyClaim(
+            {
+              baseSession: {
+                api_base_url: apiOrigin,
+                saved_at: new Date().toISOString(),
+              },
+              applyServerPrefs: true,
+              agentConfigs: [],
+            },
+            {
+              token: body1.agent_session_token,
+              account_id: body1.account_id,
+              preferences: body1.install_preferences,
+            },
+            chromeProfile1,
+          );
+          expect(saved1.agent_session_token).toBe(body1.agent_session_token);
+          expect(saved1.consent_operator_inbox_otp).toBe(false);
+          expect(saved1.preferences_revision).toBe(1);
+          const stored1 = await (await openSessionStorage()).read(account.id);
+          expect(stored1?.agent_session_token).toBe(body1.agent_session_token);
+          expect(stored1?.consent_operator_inbox_otp).toBe(false);
+          expect(stored1?.preferences_revision).toBe(1);
+        } finally {
+          if (origHome === undefined) delete process.env.HOME;
+          else process.env.HOME = origHome;
+          if (origXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+          else process.env.XDG_CONFIG_HOME = origXdg;
+        }
+
+        // Now verify Chrome recovering from a wire 409 revision_conflict by
+        // retrying /claim with the latest revision and omitting preferences.
+        const chromeProfile2 = join(home, "claim-race-chrome-2");
+        await mkdir(chromeProfile2, { recursive: true, mode: 0o700 });
+        const { stdout: dom2 } = await execFileAsync(
+          chromeBin,
+          [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${chromeProfile2}`,
+            "--virtual-time-budget=6000",
+            "--dump-dom",
+            `${nextOrigin}/install?token=${encodeURIComponent(code2)}&claim=1`,
+          ],
+          { encoding: "utf8", timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+        );
+        expect(code2ClaimBodies).toHaveLength(2);
+        expect(code2ClaimBodies[1]).toMatchObject({
+          tos_version: "2026-12",
+          consent_captcha_solver: true,
+          expected_revision: 3,
+        });
+        expect(code2ClaimBodies[1]).not.toHaveProperty("consent_operator_inbox_otp");
+        expect(code2ClaimBodies[1]).not.toHaveProperty("registry_enabled");
+        expect(dom2).toContain('data-install-finish="true"');
+        expect(dom2).not.toContain("revision_conflict");
+
+        const status2 = await app.inject({
+          method: "GET",
+          url: `/v1/mcp/install/${code2}/status`,
+        });
+        expect(status2.statusCode).toBe(200);
+        expect(status2.json()).toMatchObject({
+          status: "claimed",
+          account_id: account.id,
+          install_preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: false,
+            revision: 3,
+          },
+        });
+        expect(typeof status2.json().agent_session_token).toBe("string");
+        const finalAccount = await deps.accountStore.findAccountById(account.id);
+        expect(finalAccount?.consent_inbox_otp).toBe(false);
+        expect(finalAccount?.consent_registry_enabled).toBe(false);
+        expect(finalAccount?.preferences_revision).toBe(3);
       },
     );
   },

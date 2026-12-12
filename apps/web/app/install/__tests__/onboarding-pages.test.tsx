@@ -8,6 +8,7 @@ const api = vi.hoisted(() => ({
     constructor(
       public readonly status: number,
       message: string,
+      public readonly data?: unknown,
     ) {
       super(message);
     }
@@ -165,6 +166,56 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
       ([path]) => path === "/v1/mcp/install/tok_reg/claim",
     );
     expect(claimCall?.[1]).not.toHaveProperty("registry_enabled");
+  });
+
+  it("retries /install claim on 409 revision_conflict with the latest revision and leaves newer preferences untouched", async () => {
+    window.history.replaceState({}, "", "/install?token=tok_conflict&claim=1");
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/mcp/install/tok_conflict/state") {
+        return Promise.resolve({ status: "pending", agent_identity: "claude-code" });
+      }
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "alex@gmail.com",
+          identities: ["google"],
+        });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost
+      .mockRejectedValueOnce(
+        new api.ApiError(409, "revision_conflict", {
+          error: "revision_conflict",
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: false,
+            revision: 4,
+          },
+        }),
+      )
+      .mockResolvedValueOnce({ ok: true });
+
+    render(<InstallPage />);
+    await waitFor(() => expect(api.apiPost).toHaveBeenCalledTimes(2));
+
+    const firstPayload = api.apiPost.mock.calls[0]?.[1] as Record<string, unknown>;
+    const retryPayload = api.apiPost.mock.calls[1]?.[1] as Record<string, unknown>;
+    expect(firstPayload).toMatchObject({
+      tos_version: "2026-12",
+      consent_operator_inbox_otp: true,
+      consent_captcha_solver: true,
+    });
+    expect(retryPayload).toEqual({
+      agent_identity: "claude-code",
+      tos_version: "2026-12",
+      consent_captcha_solver: true,
+      expected_revision: 4,
+    });
+    expect(retryPayload).not.toHaveProperty("consent_operator_inbox_otp");
+    expect(retryPayload).not.toHaveProperty("registry_enabled");
+    expect(await screen.findByRole("button", { name: /Skip & continue/ })).toBeTruthy();
+    expect(screen.queryByText(/revision_conflict/i)).toBeNull();
   });
 
   it("exchanges handoff token on /install/channels and renders Vouchflow + Telegram QR with Email fallback", async () => {

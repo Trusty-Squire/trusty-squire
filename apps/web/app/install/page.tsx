@@ -111,38 +111,70 @@ export default function InstallPage() {
     }
     let cancelled = false;
     void (async () => {
-      try {
-        await apiPost(`/v1/mcp/install/${encodeURIComponent(token)}/claim`, {
-          ...(agent !== null ? { agent_identity: agent } : {}),
-          tos_version: TOS_VERSION,
-          consent_operator_inbox_otp: true,
-          consent_captcha_solver: true,
-        });
-        if (cancelled) return;
-        setInstallClaimed(true);
-        router.replace(`/install?token=${encodeURIComponent(token)}`);
-      } catch (err) {
-        if (cancelled) return;
-        if (err instanceof ApiError && err.status === 401) {
+      const claimUrl = `/v1/mcp/install/${encodeURIComponent(token)}/claim`;
+      const basePayload: Record<string, unknown> = {
+        ...(agent !== null ? { agent_identity: agent } : {}),
+        tos_version: TOS_VERSION,
+        consent_captcha_solver: true,
+      };
+      const extractConflictRevision = (data: unknown): number | undefined => {
+        if (data === null || typeof data !== "object") return undefined;
+        const prefs = (data as { preferences?: unknown }).preferences;
+        if (prefs === null || typeof prefs !== "object") return undefined;
+        const rev = (prefs as { revision?: unknown }).revision;
+        return typeof rev === "number" && Number.isInteger(rev) && rev >= 0 ? rev : undefined;
+      };
+      let nextPayload: Record<string, unknown> = {
+        ...basePayload,
+        consent_operator_inbox_otp: true,
+      };
+      const MAX_CONFLICT_RETRIES = 3;
+      for (let attempt = 0; attempt <= MAX_CONFLICT_RETRIES; attempt += 1) {
+        try {
+          await apiPost(claimUrl, nextPayload);
+          if (cancelled) return;
+          setInstallClaimed(true);
+          router.replace(`/install?token=${encodeURIComponent(token)}`);
+          return;
+        } catch (err) {
+          if (cancelled) return;
+          if (err instanceof ApiError && err.status === 401) {
+            return;
+          }
+          if (
+            err instanceof ApiError &&
+            err.status === 409 &&
+            err.message === "revision_conflict" &&
+            attempt < MAX_CONFLICT_RETRIES
+          ) {
+            // A concurrent preference update (e.g. an opt-out) won: retry with
+            // the latest revision and omit preferences so the newer choices stay untouched.
+            const latestRevision = extractConflictRevision(err.data);
+            nextPayload = {
+              ...basePayload,
+              ...(latestRevision !== undefined ? { expected_revision: latestRevision } : {}),
+            };
+            continue;
+          }
+          if (err instanceof ApiError && err.status === 409) {
+            const state = await apiGet<InstallStatus>(
+              `/v1/mcp/install/${encodeURIComponent(token)}/state`,
+            );
+            if (cancelled) return;
+            if (state.status === "expired") {
+              setPage("expired");
+              return;
+            }
+            if (isInstallConfirmed(state.status)) {
+              setInstallClaimed(true);
+              router.replace(`/install?token=${encodeURIComponent(token)}`);
+              return;
+            }
+          }
+          setPage("error");
+          setErrorText(err instanceof Error ? err.message : "Install failed. Try again.");
           return;
         }
-        if (err instanceof ApiError && err.status === 409) {
-          const state = await apiGet<InstallStatus>(
-            `/v1/mcp/install/${encodeURIComponent(token)}/state`,
-          );
-          if (cancelled) return;
-          if (state.status === "expired") {
-            setPage("expired");
-            return;
-          }
-          if (isInstallConfirmed(state.status)) {
-            setInstallClaimed(true);
-            router.replace(`/install?token=${encodeURIComponent(token)}`);
-            return;
-          }
-        }
-        setPage("error");
-        setErrorText(err instanceof Error ? err.message : "Install failed. Try again.");
       }
     })();
     return () => {

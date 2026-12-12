@@ -5,6 +5,7 @@ export class ApiError extends Error {
   constructor(
     public readonly status: number,
     message: string,
+    public readonly data?: unknown,
   ) {
     super(message);
     this.name = "ApiError";
@@ -44,13 +45,15 @@ async function request<T>(
   });
   if (!res.ok) {
     let detail = res.statusText || `HTTP ${res.status}`;
+    let data: unknown;
     try {
       const parsed = (await res.json()) as { error?: string };
+      data = parsed;
       if (typeof parsed.error === "string") detail = parsed.error;
     } catch {
       /* non-JSON error body — keep statusText */
     }
-    throw new ApiError(res.status, detail);
+    throw new ApiError(res.status, detail, data);
   }
   if (res.status === 204) return undefined as T;
   return (await res.json()) as T;

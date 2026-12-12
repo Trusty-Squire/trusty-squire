@@ -798,8 +798,10 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     });
 
     // 7. recordOnboardingConsent uses the same atomic revision CAS guard and
-    //    leaves omitted preferences untouched — an opt-out landing while a claim
-    //    is in progress can never be overwritten under the opt-out's revision.
+    //    leaves omitted preferences untouched. When an opt-out lands while a
+    //    claim is in progress, /claim retries against the latest revision
+    //    without overwriting the newer preferences so onboarding completes and
+    //    the CLI receives its session with the surviving opt-out.
     //    (a) Live HTTP /claim race: opt-out lands after /claim reads the account
     //        and before recordOnboardingConsent commits.
     const claimRaceRev = (await deps.accountStore.findAccountById(optedIn.id))!
@@ -811,8 +813,20 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     });
     const claimRaceCode = (initClaimRace.json() as { setup_code: string }).setup_code;
     const origRecordOnboarding = deps.accountStore.recordOnboardingConsent!.bind(deps.accountStore);
+    const consentCalls: Array<{
+      expectedRevision: number;
+      hasInbox: boolean;
+      hasRegistry: boolean;
+    }> = [];
     let racedOnce = false;
     deps.accountStore.recordOnboardingConsent = async (accountId, patch, expectedRevision) => {
+      if (accountId === optedIn.id) {
+        consentCalls.push({
+          expectedRevision,
+          hasInbox: patch.consent_inbox_otp !== undefined,
+          hasRegistry: patch.consent_registry_enabled !== undefined,
+        });
+      }
       if (!racedOnce && accountId === optedIn.id) {
         racedOnce = true;
         // Concurrent opt-out lands while /claim is in progress.
@@ -837,24 +851,36 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
           consent_captcha_solver: true,
         },
       });
-      expect(racedClaim.statusCode).toBe(409);
-      expect(racedClaim.json()).toEqual({
-        error: "revision_conflict",
-        preferences: {
-          registry_enabled: false,
-          consent_operator_inbox_otp: false,
-          revision: claimRaceRev + 1,
-        },
-      });
+      expect(racedClaim.statusCode).toBe(200);
+      expect(racedClaim.json()).toMatchObject({ ok: true, account_id: optedIn.id });
     } finally {
       deps.accountStore.recordOnboardingConsent = origRecordOnboarding;
     }
+    // Attempt 1 lost the CAS race; attempt 2 retried at the opt-out's revision
+    // with both preference fields omitted so the concurrent opt-out survived.
+    expect(consentCalls).toEqual([
+      { expectedRevision: claimRaceRev, hasInbox: true, hasRegistry: false },
+      { expectedRevision: claimRaceRev + 1, hasInbox: false, hasRegistry: false },
+    ]);
     const accountAfterClaimRace = await deps.accountStore.findAccountById(optedIn.id);
     expect(accountAfterClaimRace?.consent_inbox_otp).toBe(false);
     expect(accountAfterClaimRace?.consent_registry_enabled).toBe(false);
     expect(accountAfterClaimRace?.preferences_revision).toBe(claimRaceRev + 1);
-    const pendingAfterClaimRace = await deps.pairingTokenStore.find(claimRaceCode);
-    expect(pendingAfterClaimRace?.status).toBe("pending");
+    const statusAfterClaimRace = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${claimRaceCode}/status`,
+    });
+    expect(statusAfterClaimRace.statusCode).toBe(200);
+    expect(statusAfterClaimRace.json()).toMatchObject({
+      status: "claimed",
+      account_id: optedIn.id,
+      install_preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: false,
+        revision: claimRaceRev + 1,
+      },
+    });
+    expect(typeof statusAfterClaimRace.json().agent_session_token).toBe("string");
 
     //    (b) PrismaAccountStore.recordOnboardingConsent: opt-out lands between
     //        findUnique and updateMany, AND omitted preferences are absent from data.

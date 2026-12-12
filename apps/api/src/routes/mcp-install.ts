@@ -65,6 +65,7 @@ const claimBody = z
   .object({
     agent_identity: z.string().min(1).max(60).optional(),
     agent_version: z.string().min(1).max(60).optional(),
+    expected_revision: z.number().int().min(0).optional(),
     registry_enabled: z.boolean().optional(),
     consent_operator_inbox_otp: z.boolean().optional(),
     consent_captcha_solver: z.boolean().optional(),
@@ -570,16 +571,20 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       // before consent is durably recorded, and legacy claims never fabricate
       // acceptance that did not happen. Omitted preference fields are left
       // untouched, and consent writes use the same atomic preferences_revision
-      // guard as PUT /v1/mcp/install/preferences so a concurrent opt-out can
-      // never be overwritten without advancing the revision.
+      // guard as PUT /v1/mcp/install/preferences. If a concurrent opt-out or
+      // preference change wins while the claim is in progress, retry with the
+      // latest revision and leave the newer preferences untouched so onboarding
+      // completes cleanly instead of stalling.
       const existingAccount = await opts.deps.accountStore.findAccountById(auth.account_id);
-      const expectedRevision = existingAccount?.preferences_revision ?? 0;
+      const initialExpectedRevision =
+        parsed.data?.expected_revision ?? (existingAccount?.preferences_revision ?? 0);
       const explicitRegistry = parsed.data?.registry_enabled;
       const explicitInboxOtp = parsed.data?.consent_operator_inbox_otp;
       const hasExplicitTos = parsed.data?.tos_version !== undefined;
       let persistedPrefs:
         | { registry_enabled: boolean; consent_operator_inbox_otp: boolean; revision: number }
         | undefined;
+      const MAX_CONSENT_CAS_ATTEMPTS = 5;
       if (hasExplicitTos) {
         if (parsed.data?.tos_version !== CURRENT_TOS_VERSION) {
           reply.code(400).send({ error: "invalid_tos_version" });
@@ -593,27 +598,45 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
           existingAccount !== null &&
           opts.deps.accountStore.recordOnboardingConsent !== undefined
         ) {
-          const consentResult = await opts.deps.accountStore.recordOnboardingConsent(
-            auth.account_id,
-            {
-              tos_accepted_at: now,
-              tos_version: CURRENT_TOS_VERSION,
-              consent_captcha_solver: true,
-              ...(explicitInboxOtp !== undefined ? { consent_inbox_otp: explicitInboxOtp } : {}),
-              ...(explicitRegistry !== undefined
-                ? { consent_registry_enabled: explicitRegistry }
-                : {}),
-            },
-            expectedRevision,
-          );
-          if (!consentResult.ok) {
+          let attemptRevision = initialExpectedRevision;
+          let includeExplicitPrefs = true;
+          let lastConflict:
+            | { registry_enabled: boolean; consent_operator_inbox_otp: boolean; revision: number }
+            | undefined;
+          for (let attempt = 0; attempt < MAX_CONSENT_CAS_ATTEMPTS; attempt += 1) {
+            const consentResult = await opts.deps.accountStore.recordOnboardingConsent(
+              auth.account_id,
+              {
+                tos_accepted_at: now,
+                tos_version: CURRENT_TOS_VERSION,
+                consent_captcha_solver: true,
+                ...(includeExplicitPrefs && explicitInboxOtp !== undefined
+                  ? { consent_inbox_otp: explicitInboxOtp }
+                  : {}),
+                ...(includeExplicitPrefs && explicitRegistry !== undefined
+                  ? { consent_registry_enabled: explicitRegistry }
+                  : {}),
+              },
+              attemptRevision,
+            );
+            if (consentResult.ok) {
+              persistedPrefs = consentResult.preferences;
+              break;
+            }
+            // A concurrent preference update won at consentResult.current.revision:
+            // retry ToS persistence against that revision without overwriting the
+            // newer preferences.
+            lastConflict = consentResult.current;
+            attemptRevision = consentResult.current.revision;
+            includeExplicitPrefs = false;
+          }
+          if (persistedPrefs === undefined) {
             reply.code(409).send({
               error: "revision_conflict",
-              preferences: consentResult.current,
+              ...(lastConflict !== undefined ? { preferences: lastConflict } : {}),
             });
             return;
           }
-          persistedPrefs = consentResult.preferences;
         }
       } else if (existingAccount !== null) {
         // Legacy claim (no tos_version in payload): require previously
@@ -642,32 +665,28 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
                 ? { consent_registry_enabled: explicitRegistry }
                 : {}),
             },
-            expectedRevision,
+            initialExpectedRevision,
           );
-          if (!consentResult.ok) {
-            reply.code(409).send({
-              error: "revision_conflict",
-              preferences: consentResult.current,
-            });
-            return;
-          }
-          persistedPrefs = consentResult.preferences;
+          // On a revision conflict here, ToS is already recorded and a newer
+          // preference change already won — keep the newer preferences instead
+          // of overwriting them or blocking the claim.
+          persistedPrefs = consentResult.ok ? consentResult.preferences : consentResult.current;
         }
       }
 
       const effectiveInboxOtp =
-        explicitInboxOtp !== undefined
-          ? explicitInboxOtp
-          : (persistedPrefs?.consent_operator_inbox_otp ??
-            existingAccount?.consent_inbox_otp ??
-            true);
+        persistedPrefs !== undefined
+          ? persistedPrefs.consent_operator_inbox_otp
+          : explicitInboxOtp !== undefined
+            ? explicitInboxOtp
+            : (existingAccount?.consent_inbox_otp ?? true);
       // Preserve any previously recorded registry preference when omitted;
       // keep contribution OFF (null -> false) when no choice exists.
       const effectiveRegistryEnabled: boolean | null =
-        explicitRegistry !== undefined
-          ? explicitRegistry
-          : persistedPrefs !== undefined
-            ? persistedPrefs.registry_enabled
+        persistedPrefs !== undefined
+          ? persistedPrefs.registry_enabled
+          : explicitRegistry !== undefined
+            ? explicitRegistry
             : (existingAccount?.consent_registry_enabled ?? null);
 
       // Mint an AgentSession bound to the authenticated account. Prefer
