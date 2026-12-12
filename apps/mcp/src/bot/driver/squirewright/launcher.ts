@@ -179,6 +179,33 @@ export function resolveStickyProxyForProfile(
 }
 
 /**
+ * Resolve the effective proxy for a Squirewright Chrome launch without
+ * persisting a machine-local `defaultProxy` into `squirewright-sticky-proxy.json`.
+ *
+ * Precedence:
+ *  1. Explicit `proxy` (still persisted to `squirewright-sticky-proxy.json` on durable profiles)
+ *  2. Durable profile's existing `squirewright-sticky-proxy.json`
+ *  3. Machine-local `defaultProxy` (never persisted to `squirewright-sticky-proxy.json`)
+ */
+export function resolveLaunchProxy(options: {
+  profileDir: string;
+  ephemeralProfile: boolean;
+  proxy?: ProxySettings | string | null;
+  defaultProxy?: ProxySettings | null;
+}): ProxySettings | null {
+  if (options.ephemeralProfile) {
+    const explicit =
+      typeof options.proxy === "string"
+        ? parseProxyUrl(options.proxy)
+        : (options.proxy ?? null);
+    return explicit ?? options.defaultProxy ?? null;
+  }
+  return (
+    resolveStickyProxyForProfile(options.profileDir, options.proxy) ?? options.defaultProxy ?? null
+  );
+}
+
+/**
  * Probe exit-IP timezone + locale through the effective HTTP proxy (forwarding
  * `Proxy-Authorization` when proxy credentials exist). Returns `null` on probe
  * failure or non-HTTP proxy schemes without throwing.
@@ -485,6 +512,8 @@ export interface SquirewrightLaunchOptions {
   /** Optional hook invoked right after spawn with Chrome's OS process identity. */
   onChromeSpawned?: (identity: ProfileProcessIdentity) => void | Promise<void>;
   proxy?: ProxySettings | string | null;
+  /** Machine-local fallback proxy; used only when no explicit or sticky profile proxy applies and never persisted as sticky. */
+  defaultProxy?: ProxySettings | null;
   extraArgs?: readonly string[];
   env?: NodeJS.ProcessEnv;
   launchTimeoutMs?: number;
@@ -625,11 +654,12 @@ export async function launchSquirewrightChrome(
     options.profileDir ?? join(ephemeralRoot!, "profile");
   mkdirSync(profileDir, { recursive: true });
 
-  const proxy = ephemeralProfile
-    ? typeof options.proxy === "string"
-      ? parseProxyUrl(options.proxy)
-      : (options.proxy ?? null)
-    : resolveStickyProxyForProfile(profileDir, options.proxy);
+  const proxy = resolveLaunchProxy({
+    profileDir,
+    ephemeralProfile,
+    ...(options.proxy !== undefined ? { proxy: options.proxy } : {}),
+    ...(options.defaultProxy !== undefined ? { defaultProxy: options.defaultProxy } : {}),
+  });
 
   // When a proxy is active and no explicit egressGeo was supplied, probe exit
   // IP geo through the effective proxy so TZ + --lang align automatically.

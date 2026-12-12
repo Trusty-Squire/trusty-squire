@@ -39,7 +39,7 @@ import type * as BrokerServiceModule from "../install/broker-service.js";
 
 vi.mock("@clack/prompts", async (importOriginal) => {
   const actual = await importOriginal<typeof import("@clack/prompts")>();
-  return { ...actual, confirm: vi.fn(actual.confirm) };
+  return { ...actual, confirm: vi.fn(actual.confirm), text: vi.fn(async () => "") };
 });
 
 vi.mock("../api-client.js", () => ({

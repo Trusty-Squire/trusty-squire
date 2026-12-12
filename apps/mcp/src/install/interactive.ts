@@ -1,15 +1,24 @@
 // Settings TUI — onboarding moved to web; `connect` runs with zero prompts.
 // `settings` keeps a minimal picker for updating local OTP / registry prefs.
 
-import { intro, outro, select, confirm, note, isCancel, cancel } from "@clack/prompts";
+import { intro, outro, select, confirm, text, note, isCancel, cancel } from "@clack/prompts";
 import chalk from "chalk";
 
 import { detectInstalledAgents, AGENTS, type AgentTarget } from "./agents.js";
+import type { ProxySettings } from "../bot/browser-process-runtime.js";
+import { formatProxyForDisplay, validateProxyUrl } from "../bot/proxy-config.js";
+
+export type ProxyUpdateAction =
+  | { kind: "keep" }
+  | { kind: "set"; url: string }
+  | { kind: "clear" };
 
 export interface InteractiveConfig {
   target: AgentTarget;
   registryEnabled: boolean;
   consentOperatorInboxOtp?: boolean;
+  proxy?: ProxySettings | null;
+  proxyUpdate?: ProxyUpdateAction;
   advancedConfigured: boolean;
 }
 
@@ -68,6 +77,11 @@ export function summarize(config: InteractiveConfig): void {
   } else {
     lines.push(`${chalk.dim("Email OTP:    ")}${chalk.dim("allowed (default)")}`);
   }
+  if (config.proxy !== undefined && config.proxy !== null) {
+    lines.push(`${chalk.dim("Browser proxy:")} ${formatProxyForDisplay(config.proxy)}`);
+  } else {
+    lines.push(`${chalk.dim("Browser proxy:")} ${chalk.dim("direct (none)")}`);
+  }
   note(lines.join("\n"), "Settings summary");
 }
 
@@ -89,6 +103,7 @@ export async function runSettingsSetup(
     initialTarget?: AgentTarget;
     initialRegistryEnabled?: boolean;
     initialConsentOperatorInboxOtp?: boolean;
+    initialProxy?: ProxySettings | null;
   } = {},
 ): Promise<InteractiveConfig> {
   intro("Trusty Squire settings");
@@ -106,10 +121,51 @@ export async function runSettingsSetup(
       initialValue: opts.initialConsentOperatorInboxOtp ?? true,
     }),
   );
+  const existingProxy = opts.initialProxy ?? null;
+  const rawProxyInput = bailIfCancelled(
+    await text({
+      message:
+        existingProxy !== null
+          ? `Browser proxy URL (current: ${formatProxyForDisplay(existingProxy)}; Enter to keep, "none" to clear)`
+          : "Browser proxy URL (optional, leave blank for direct)",
+      placeholder:
+        existingProxy !== null
+          ? "Enter to keep, new URL to replace, or none to clear"
+          : "socks5://host:1080 or http://user:pass@host:8080",
+      validate: (value) => {
+        const trimmed = (value ?? "").trim();
+        if (trimmed.length === 0) return undefined;
+        const lowered = trimmed.toLowerCase();
+        if (lowered === "none" || lowered === "direct") return undefined;
+        try {
+          validateProxyUrl(trimmed);
+          return undefined;
+        } catch (err) {
+          return err instanceof Error ? err.message : String(err);
+        }
+      },
+    }),
+  );
+  const trimmedProxy = rawProxyInput.trim();
+  const loweredProxy = trimmedProxy.toLowerCase();
+  let proxy: ProxySettings | null;
+  let proxyUpdate: ProxyUpdateAction;
+  if (trimmedProxy.length === 0) {
+    proxy = existingProxy;
+    proxyUpdate = { kind: "keep" };
+  } else if (loweredProxy === "none" || loweredProxy === "direct") {
+    proxy = null;
+    proxyUpdate = { kind: "clear" };
+  } else {
+    proxy = validateProxyUrl(trimmedProxy);
+    proxyUpdate = { kind: "set", url: trimmedProxy };
+  }
   const config: InteractiveConfig = {
     target,
     registryEnabled,
     consentOperatorInboxOtp,
+    proxy,
+    proxyUpdate,
     advancedConfigured: true,
   };
   summarize(config);

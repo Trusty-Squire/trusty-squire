@@ -47,6 +47,8 @@ import {
 } from "../human-input.js";
 import {
   buildSquirewrightLaunchArgs,
+  peekStickyProxyForProfile,
+  resolveLaunchProxy,
   resolveSquirewrightDisplayLaunch,
   resolveStickyProxyForProfile,
   writeProfilePreferredLanguages,
@@ -907,6 +909,69 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(args.some((a) => /imagesEnabled=false|disable-images|disable-remote-fonts/i.test(a))).toBe(
         false,
       );
+    });
+
+    it("applies defaultProxy without persisting it to squirewright-sticky-proxy.json", () => {
+      const dir = mkdtempSync(join(tmpdir(), "sw-default-proxy-"));
+      tempDirs.push(dir);
+      const machineDefault = { server: "socks5://donymac:1080" };
+
+      // Machine default is used on a fresh durable profile without pinning sticky-proxy.
+      const resolved1 = resolveLaunchProxy({
+        profileDir: dir,
+        ephemeralProfile: false,
+        defaultProxy: machineDefault,
+      });
+      expect(resolved1).toEqual(machineDefault);
+      expect(peekStickyProxyForProfile(dir)).toBeNull();
+
+      // Once defaultProxy is cleared, the next durable launch returns to direct egress.
+      const resolvedAfterClear = resolveLaunchProxy({
+        profileDir: dir,
+        ephemeralProfile: false,
+        defaultProxy: null,
+      });
+      expect(resolvedAfterClear).toBeNull();
+
+      // Explicit proxy still pins sticky-proxy and wins over defaultProxy.
+      const explicit = resolveLaunchProxy({
+        profileDir: dir,
+        ephemeralProfile: false,
+        proxy: "http://alice:pw@127.0.0.1:8888",
+        defaultProxy: machineDefault,
+      });
+      expect(explicit).toEqual({
+        server: "http://127.0.0.1:8888",
+        username: "alice",
+        password: "pw",
+      });
+      expect(peekStickyProxyForProfile(dir)).toEqual(explicit);
+
+      // Existing sticky-proxy continues to win over machine defaultProxy.
+      const stickyWins = resolveLaunchProxy({
+        profileDir: dir,
+        ephemeralProfile: false,
+        defaultProxy: machineDefault,
+      });
+      expect(stickyWins).toEqual(explicit);
+
+      // Ephemeral sessions use defaultProxy when no explicit proxy is passed,
+      // and prefer explicit proxy when passed.
+      expect(
+        resolveLaunchProxy({
+          profileDir: dir,
+          ephemeralProfile: true,
+          defaultProxy: machineDefault,
+        }),
+      ).toEqual(machineDefault);
+      expect(
+        resolveLaunchProxy({
+          profileDir: dir,
+          ephemeralProfile: true,
+          proxy: "http://ephemeral:9090",
+          defaultProxy: machineDefault,
+        }),
+      ).toEqual({ server: "http://ephemeral:9090" });
     });
 
     it("preserves unreadable Preferences, refuses writes under competing custody guard or SingletonLock, and atomically merges valid Preferences", () => {

@@ -48,6 +48,15 @@ import {
 import { openSessionStorage, type SessionData } from "../session.js";
 import { AGENTS, detectInstalledAgents, type AgentDefinition, type AgentTarget } from "./agents.js";
 import { detectAsn } from "../bot/index.js";
+import type { ProxySettings } from "../bot/browser-process-runtime.js";
+import {
+  clearConfiguredProxy,
+  formatProxyForDisplay,
+  readConfiguredProxy,
+  resolveProxyConfigPath,
+  validateProxyUrl,
+  writeConfiguredProxy,
+} from "../bot/proxy-config.js";
 import {
   detectProviderSessionsFromProfile,
   confirmLiveGoogleProviderSnapshot,
@@ -78,6 +87,7 @@ import * as ui from "./ui.js";
 import {
   runSettingsSetup,
   showOutro,
+  type ProxyUpdateAction,
 } from "./interactive.js";
 import chalk from "chalk";
 import {
@@ -135,6 +145,9 @@ type Argv = {
   json?: boolean;
   advancedConfigured?: boolean;
   consentOperatorInboxOtp?: boolean;
+  // --proxy=<url> / --clear-proxy: machine-local browser proxy config for `settings`.
+  proxy?: string;
+  clearProxy?: boolean;
 };
 
 interface InstallConsent {
@@ -152,7 +165,7 @@ function commandFromArgv(argv: readonly string[]): string {
 
 const VALID_FLAGS = {
   connect: ["--target", "--force-relogin", "--skip-browser", "--json", "--help", "-h"],
-  settings: ["--target", "--help", "-h"],
+  settings: ["--target", "--proxy", "--clear-proxy", "--help", "-h"],
   logout: ["--account", "--help", "-h"],
   help: ["--help", "-h"],
 } as const;
@@ -186,6 +199,8 @@ function parseArgs(argv: string[]): Argv {
   let forceReloginProvider: ProviderArg | undefined;
   let json = false;
   let account: string | undefined;
+  let proxy: string | undefined;
+  let clearProxy = false;
   let showHelp = false;
   const seen = new Set<string>();
   for (let i = 0; i < tokens.length; i++) {
@@ -236,9 +251,13 @@ function parseArgs(argv: string[]): Argv {
     const requiredValue = (): string => {
       const value = attached ?? tokens[++i];
       if (value === undefined || value.length === 0 || value.startsWith("-")) {
-        rejectUsage(
-          `${flag} requires a value. Valid values: ${flag === "--target" ? Object.keys(AGENTS).join(", ") : "a non-empty account id"}`,
-        );
+        const hint =
+          flag === "--target"
+            ? Object.keys(AGENTS).join(", ")
+            : flag === "--proxy"
+              ? "a proxy URL (e.g. http://host:8080 or socks5://host:1080)"
+              : "a non-empty account id";
+        rejectUsage(`${flag} requires a value. Valid values: ${hint}`);
       }
       return value;
     };
@@ -257,6 +276,21 @@ function parseArgs(argv: string[]): Argv {
         account = requiredValue().trim();
         if (account.length === 0)
           rejectUsage("--account requires a value. Valid values: a non-empty account id");
+        break;
+      case "--proxy": {
+        const value = requiredValue();
+        try {
+          validateProxyUrl(value);
+        } catch (err) {
+          rejectUsage(`invalid --proxy: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        proxy = value.trim();
+        break;
+      }
+      case "--clear-proxy":
+        if (attached !== undefined)
+          rejectUsage(`${flag} does not take a value. Valid form: ${flag}`);
+        clearProxy = true;
         break;
       case "--force-relogin": {
         forceRelogin = true;
@@ -283,6 +317,9 @@ function parseArgs(argv: string[]): Argv {
         break;
     }
   }
+  if (!showHelp && proxy !== undefined && clearProxy) {
+    rejectUsage("cannot use --proxy and --clear-proxy together.");
+  }
   const args: Argv = {
     command: showHelp ? "help" : parsedCommand,
     apiBase: DEFAULT_API_BASE,
@@ -296,6 +333,8 @@ function parseArgs(argv: string[]): Argv {
   };
   if (target !== undefined) args.target = target;
   if (account !== undefined) args.account = account;
+  if (proxy !== undefined) args.proxy = proxy;
+  if (clearProxy) args.clearProxy = true;
   return args;
 }
 
@@ -446,6 +485,27 @@ function reportUnparsedConnect(argv: readonly string[], message: string): void {
 }
 
 async function settings(args: Argv): Promise<void> {
+  const hasProxyFlag = args.proxy !== undefined || args.clearProxy === true;
+
+  // Machine-local proxy updates work directly without requiring `--target`
+  // or an existing account `session.json` (e.g. headless/SSH hosts).
+  if (hasProxyFlag && args.target === undefined) {
+    if (args.proxy !== undefined) {
+      const saved = writeConfiguredProxy(args.proxy);
+      ui.success(
+        `Browser proxy saved: ${formatProxyForDisplay(saved)} (${resolveProxyConfigPath()}).`,
+      );
+      return;
+    }
+    const removed = clearConfiguredProxy();
+    ui.success(
+      removed
+        ? `Browser proxy cleared (${resolveProxyConfigPath()}).`
+        : "Browser proxy is already unset (direct).",
+    );
+    return;
+  }
+
   const storage = await openSessionStorage();
   const session = await storage.read();
   if (session === null) {
@@ -455,20 +515,41 @@ async function settings(args: Argv): Promise<void> {
     process.exit(1);
   }
 
-  if (!args.noInteractive && process.stdin.isTTY === true) {
+  let proxyAction: ProxyUpdateAction = { kind: "keep" };
+  let hadCorruptProxyConfig = false;
+  if (args.proxy !== undefined) {
+    proxyAction = { kind: "set", url: args.proxy };
+  } else if (args.clearProxy === true) {
+    proxyAction = { kind: "clear" };
+  }
+
+  if (!hasProxyFlag && !args.noInteractive && process.stdin.isTTY === true) {
+    let initialProxy: ProxySettings | null = null;
+    try {
+      initialProxy = readConfiguredProxy();
+    } catch (err) {
+      hadCorruptProxyConfig = true;
+      ui.warn(
+        `Existing proxy config is invalid and will be replaced on save (${
+          err instanceof Error ? err.message : String(err)
+        }).`,
+      );
+    }
     const picker = await runSettingsSetup({
       ...(args.target !== undefined ? { initialTarget: args.target } : {}),
       initialRegistryEnabled: session.consent_skillify_telemetry === true,
       initialConsentOperatorInboxOtp: session.consent_operator_inbox_otp !== false,
+      initialProxy,
     });
     args.target = picker.target;
     args.noRegistry = !picker.registryEnabled;
     args.advancedConfigured = true;
     args.consentOperatorInboxOtp = picker.consentOperatorInboxOtp === true;
+    proxyAction = picker.proxyUpdate ?? { kind: "keep" };
   } else {
     if (args.target === undefined) {
       ui.fail(
-        `Pass ${ui.code("--target=<agent>")} when running settings outside an interactive terminal.`,
+        `Pass ${ui.code("--target=<agent>")}, ${ui.code("--proxy=<url>")}, or ${ui.code("--clear-proxy")} when running settings outside an interactive terminal.`,
       );
       process.exit(64);
     }
@@ -593,7 +674,15 @@ async function settings(args: Argv): Promise<void> {
   }
   await storage.write(updated);
   await writeAgentConfig({ target }, updated, !desiredRegistry);
-  ui.success(`${agent.display_name} settings saved.`);
+  let proxyNotice = "";
+  if (proxyAction.kind === "set") {
+    const saved = writeConfiguredProxy(proxyAction.url);
+    proxyNotice = ` Browser proxy: ${formatProxyForDisplay(saved)}.`;
+  } else if (proxyAction.kind === "clear" || hadCorruptProxyConfig) {
+    clearConfiguredProxy();
+    proxyNotice = " Browser proxy cleared (direct).";
+  }
+  ui.success(`${agent.display_name} settings saved.${proxyNotice}`);
 }
 
 function formatTargetsLabel(agents: readonly AgentDefinition[]): string {
@@ -1603,7 +1692,7 @@ function printHelp(): void {
   console.warn("");
   console.warn(`${chalk.bold("Commands")}`);
   console.warn(`  ${ui.code("connect")}                       set up this machine (default)`);
-  console.warn(`  ${ui.code("settings")}                      edit registry and OTP choices`);
+  console.warn(`  ${ui.code("settings")}                      edit registry, OTP, and browser proxy choices`);
   console.warn(`  ${ui.code("logout [--account=<id>]")}       clear ONE account's local session`);
   console.warn(`  ${ui.code("help")}                          show this help`);
   console.warn("");
@@ -1621,6 +1710,13 @@ function printHelp(): void {
   console.warn(
     `  Use settings to change registry participation; TRUSTY_SQUIRE_API_BASE selects a development API.`,
   );
+  console.warn("");
+  console.warn(`${chalk.bold("Flags for settings")}`);
+  console.warn(`  --target=<${Object.keys(AGENTS).join("|")}>`);
+  console.warn(
+    `  --proxy=<url>                set default browser proxy (http, https, socks4, socks5, socks5h)`,
+  );
+  console.warn(`  --clear-proxy                clear the configured browser proxy`);
   console.warn("");
   console.warn(`${chalk.bold("Flags for logout")}`);
   console.warn(`  --account=<id>               select the local session for logout`);

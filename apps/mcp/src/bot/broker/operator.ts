@@ -21,6 +21,7 @@ import {
 import type { BrokerTransportPort } from "./transport.js";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
+import { proxySettingsToUrl, readConfiguredProxy } from "../proxy-config.js";
 import {
   buildProfileProviderIdentities,
   readProfileSignInRecord,
@@ -1364,6 +1365,7 @@ export class OperatorBroker implements BrokerTransportPort {
         const requestedBackground = input.background;
         const requestedProxyKey =
           input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
+        const configuredProxy = effectiveCdpEndpoint === undefined ? readConfiguredProxy() : null;
         const useSharedCell =
           !isEphemeral &&
           profileDir !== undefined &&
@@ -1376,8 +1378,11 @@ export class OperatorBroker implements BrokerTransportPort {
         let releaseDriverPromise: Promise<void> | null = null;
 
         if (useSharedCell) {
+          const stickyProxy = peekStickyProxyForProfile(profileDir);
           const effectiveProxyKey =
-            requestedProxyKey ?? canonicalProxyKey(peekStickyProxyForProfile(profileDir));
+            requestedProxyKey ??
+            canonicalProxyKey(stickyProxy) ??
+            canonicalProxyKey(configuredProxy);
           const externalCustody = this.resolveExternalCustody();
           externalCellHandle = await externalCustody.acquireExternalCell<SquirewrightDriver>({
             profileDir,
@@ -1405,6 +1410,7 @@ export class OperatorBroker implements BrokerTransportPort {
                 onProcessSpawned,
                 onChromeSpawned: onSpawned,
                 ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                ...(configuredProxy !== null ? { defaultProxy: configuredProxy } : {}),
                 ...(this.config.squirewrightProbeEgressGeo !== undefined
                   ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
                   : {}),
@@ -1424,6 +1430,17 @@ export class OperatorBroker implements BrokerTransportPort {
           });
           driver = externalCellHandle.driver;
         } else {
+          const stickyProxy =
+            !isEphemeral && profileDir !== undefined
+              ? peekStickyProxyForProfile(profileDir)
+              : null;
+          const resolvedFactoryProxy =
+            input.proxy ??
+            (stickyProxy !== null
+              ? proxySettingsToUrl(stickyProxy)
+              : configuredProxy !== null
+                ? proxySettingsToUrl(configuredProxy)
+                : undefined);
           driver =
             this.config.squirewrightDriverFactory !== undefined
               ? await this.config.squirewrightDriverFactory({
@@ -1431,7 +1448,7 @@ export class OperatorBroker implements BrokerTransportPort {
                   sessionId: id,
                   serviceUrl: input.serviceUrl,
                   ...(profileDir !== undefined ? { profileDir } : {}),
-                  ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                  ...(resolvedFactoryProxy !== undefined ? { proxy: resolvedFactoryProxy } : {}),
                   ...(input.background !== undefined ? { background: input.background } : {}),
                   ...(isEphemeral ? { ephemeral: true } : {}),
                   ...(effectiveCdpEndpoint !== undefined
@@ -1450,6 +1467,7 @@ export class OperatorBroker implements BrokerTransportPort {
                       ? { headless: this.config.squirewrightHeadless }
                       : {}),
                     ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
+                    ...(configuredProxy !== null ? { defaultProxy: configuredProxy } : {}),
                     ...(this.config.squirewrightProbeEgressGeo !== undefined
                       ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
                       : {}),
