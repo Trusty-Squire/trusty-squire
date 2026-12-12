@@ -408,7 +408,7 @@ export function writeProfilePreferredLanguages(
 export function buildSquirewrightLaunchArgs(options: SquirewrightLaunchArgOptions): string[] {
   const platform = options.platform ?? process.platform;
   const background = options.background ?? options.headless ?? true;
-  const headless = options.headless ?? background;
+  const headless = options.headless ?? false;
   const windowSize = options.windowSize ?? DEFAULT_WINDOW_SIZE;
   const geoEnv = buildEgressGeoEnvironment(options.egressGeo);
   const locale = options.locale ?? geoEnv.locale;
@@ -511,6 +511,99 @@ export interface LaunchedSquirewrightChrome {
   close(): Promise<void>;
 }
 
+export interface ResolvedSquirewrightDisplayLaunch {
+  effectiveHeadless: boolean;
+  effectiveBaseEnv: NodeJS.ProcessEnv;
+  ownedDisplayRig: RemoteLoginRig | null;
+  fellBackToHeadless: boolean;
+}
+
+export interface SquirewrightDisplayLaunchDeps {
+  platform?: NodeJS.Platform;
+  hostDisplayAcceptsConnections?: typeof hostDisplayAcceptsConnections;
+  createXvfbDisplayRig?: typeof createXvfbDisplayRig;
+  startRemoteLoginDisplay?: typeof startRemoteLoginDisplay;
+  teardownRemoteLoginRig?: typeof teardownRemoteLoginRig;
+  onFallbackDiagnostic?: (message: string) => void;
+}
+
+/**
+ * Resolve the effective headless flag and display environment for a local
+ * Squirewright Chrome launch.
+ *
+ * - Honors explicit `headless: true` / `headless: false` strictly.
+ * - Defaults `headless === undefined` to headed-offscreen (`false`) to avoid
+ *   the `HeadlessChrome` UA hard tell, auto-starting a private Xvfb on headless
+ *   Linux and gracefully falling back to `--headless=new` only when Xvfb is
+ *   unavailable or fails to start.
+ */
+export async function resolveSquirewrightDisplayLaunch(
+  options: {
+    headless?: boolean;
+    background?: boolean;
+    windowSize?: { width: number; height: number };
+    profileDir: string;
+    baseEnv: NodeJS.ProcessEnv;
+  },
+  deps: SquirewrightDisplayLaunchDeps = {},
+): Promise<ResolvedSquirewrightDisplayLaunch> {
+  const platform = deps.platform ?? process.platform;
+  const checkHostDisplay = deps.hostDisplayAcceptsConnections ?? hostDisplayAcceptsConnections;
+  const makeRig = deps.createXvfbDisplayRig ?? createXvfbDisplayRig;
+  const startDisplay = deps.startRemoteLoginDisplay ?? startRemoteLoginDisplay;
+  const teardownRig = deps.teardownRemoteLoginRig ?? teardownRemoteLoginRig;
+  const logFallback =
+    deps.onFallbackDiagnostic ??
+    ((message: string) => {
+      process.stderr.write(`${message}\n`);
+    });
+
+  const background = options.background ?? options.headless ?? true;
+  let effectiveHeadless = options.headless ?? false;
+  let ownedDisplayRig: RemoteLoginRig | null = null;
+  let effectiveBaseEnv = options.baseEnv;
+  let fellBackToHeadless = false;
+
+  if (
+    !effectiveHeadless &&
+    platform === "linux" &&
+    !(await checkHostDisplay(platform, options.baseEnv))
+  ) {
+    try {
+      ownedDisplayRig = makeRig(options.windowSize ?? DEFAULT_WINDOW_SIZE);
+      await startDisplay(ownedDisplayRig, options.profileDir);
+      const displayEnv = remoteLoginEnvironment(ownedDisplayRig, options.baseEnv);
+      effectiveBaseEnv =
+        !displayEnv.DBUS_SESSION_BUS_ADDRESS
+          ? { ...displayEnv, DBUS_SESSION_BUS_ADDRESS: "/dev/null" }
+          : displayEnv;
+    } catch (err) {
+      if (ownedDisplayRig !== null) {
+        await teardownRig(ownedDisplayRig).catch(() => undefined);
+        ownedDisplayRig = null;
+      }
+      if (options.headless === undefined && background) {
+        effectiveHeadless = true;
+        effectiveBaseEnv = options.baseEnv;
+        fellBackToHeadless = true;
+        const reason = err instanceof Error ? (err.message.split("\n")[0] ?? err.message) : String(err);
+        logFallback(
+          `[squirewright] Xvfb unavailable on headless Linux; falling back to --headless=new (${reason})`,
+        );
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  return {
+    effectiveHeadless,
+    effectiveBaseEnv,
+    ownedDisplayRig,
+    fellBackToHeadless,
+  };
+}
+
 /**
  * Spawn stock Chrome locally attached via `--remote-debugging-pipe` (FDs 3/4)
  * with zero localhost TCP debugging port.
@@ -550,28 +643,24 @@ export async function launchSquirewrightChrome(
   }
 
   const background = options.background ?? options.headless ?? true;
-  const headless = options.headless ?? background;
   const baseEnv = options.env ?? process.env;
-  let ownedDisplayRig: RemoteLoginRig | null = null;
-  let effectiveBaseEnv = baseEnv;
-  if (
-    !headless &&
-    process.platform === "linux" &&
-    !(await hostDisplayAcceptsConnections(process.platform, baseEnv))
-  ) {
-    ownedDisplayRig = createXvfbDisplayRig(options.windowSize ?? DEFAULT_WINDOW_SIZE);
-    try {
-      await startRemoteLoginDisplay(ownedDisplayRig, profileDir);
-      const displayEnv = remoteLoginEnvironment(ownedDisplayRig, baseEnv);
-      effectiveBaseEnv =
-        !displayEnv.DBUS_SESSION_BUS_ADDRESS
-          ? { ...displayEnv, DBUS_SESSION_BUS_ADDRESS: "/dev/null" }
-          : displayEnv;
-    } catch (err) {
-      await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
-      if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
-      throw err;
-    }
+  let effectiveHeadless: boolean;
+  let effectiveBaseEnv: NodeJS.ProcessEnv;
+  let ownedDisplayRig: RemoteLoginRig | null;
+  try {
+    const resolvedDisplay = await resolveSquirewrightDisplayLaunch({
+      ...(options.headless !== undefined ? { headless: options.headless } : {}),
+      background,
+      ...(options.windowSize !== undefined ? { windowSize: options.windowSize } : {}),
+      profileDir,
+      baseEnv,
+    });
+    effectiveHeadless = resolvedDisplay.effectiveHeadless;
+    effectiveBaseEnv = resolvedDisplay.effectiveBaseEnv;
+    ownedDisplayRig = resolvedDisplay.ownedDisplayRig;
+  } catch (err) {
+    if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
+    throw err;
   }
 
   const geoEnv = buildEgressGeoEnvironment(effectiveGeo, effectiveBaseEnv);
@@ -589,8 +678,8 @@ export async function launchSquirewrightChrome(
       : undefined;
   const args = buildSquirewrightLaunchArgs({
     profileDir,
-    ...(options.headless !== undefined ? { headless: options.headless } : {}),
-    ...(options.background !== undefined ? { background: options.background } : {}),
+    headless: effectiveHeadless,
+    background,
     ...(options.windowSize !== undefined ? { windowSize: options.windowSize } : {}),
     locale,
     egressGeo: effectiveGeo,
