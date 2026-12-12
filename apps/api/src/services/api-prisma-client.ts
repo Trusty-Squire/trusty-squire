@@ -354,6 +354,7 @@ export interface ApiPrismaClient {
       machine_token: string | null;
       registry_enabled?: boolean | null;
       consent_operator_inbox_otp?: boolean | null;
+      google_email?: string | null;
       finished_at?: Date | null;
       handoff_token?: string | null;
       handoff_expires_at?: Date | null;

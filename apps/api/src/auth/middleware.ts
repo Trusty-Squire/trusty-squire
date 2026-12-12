@@ -40,11 +40,17 @@ export function makeAuthMiddleware(deps: AuthDeps) {
     // in a tight loop).
     await deps.sessionStore.touch(decoded.jti, now());
 
+    const googleEmail =
+      typeof decoded.google_email === "string" && decoded.google_email.trim().length > 0
+        ? decoded.google_email.trim()
+        : undefined;
+
     req.auth = {
       kind: "web",
       account_id: record.account_id,
       session_id: record.id,
       jwt_id: record.jwt_id,
+      ...(googleEmail !== undefined ? { google_email: googleEmail } : {}),
     };
   }
 

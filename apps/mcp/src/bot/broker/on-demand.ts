@@ -24,7 +24,9 @@ import {
   profileProcessIdentity,
   readLockHolder,
 } from "../profile.js";
+import { VERSION } from "../../version.js";
 import { readBrokerUnitMarkerSync } from "./managed-marker.js";
+import { compareBrokerVersions, readBrokerSingletonOwner } from "./singleton.js";
 
 const START_WAIT_MS = 10_000;
 const LOCK_WAIT_MS = 15_000;
@@ -479,6 +481,7 @@ async function startOnce(
   sockets: OnDemandSockets,
   deps: OnDemandBrokerDeps,
   signal?: AbortSignal,
+  replacingPid: number | null = null,
 ): Promise<void> {
   const liveSocket = deps.liveSocket ?? probeSocket;
   const spawnBroker = deps.spawnBroker ?? defaultSpawnBroker;
@@ -487,6 +490,13 @@ async function startOnce(
     ((dir: string) =>
       reapOrphanedProfileChrome(dir, { wireSocket: sockets.wire, liveSocket }));
   const wait = deps.sleep ?? sleep;
+  const ready = async (): Promise<boolean> => {
+    if (replacingPid !== null) {
+      const currentOwner = readBrokerSingletonOwner();
+      if (currentOwner?.pid === replacingPid && isPidAlive(replacingPid)) return false;
+    }
+    return await socketsLive(sockets, liveSocket);
+  };
   signal?.throwIfAborted();
   await reap(profileDir);
   signal?.throwIfAborted();
@@ -518,15 +528,15 @@ async function startOnce(
   try {
     while ((deps.now ?? Date.now)() < deadline) {
       signal?.throwIfAborted();
-      if (await socketsLive(sockets, liveSocket)) return;
+      if (await ready()) return;
       if (!childRunning(child) && exitDetail.length > 0) throw startFailure(logPath, exitDetail);
       await Promise.race([wait(100), exited.then(() => undefined)]);
       if (!childRunning(child)) {
-        if (await socketsLive(sockets, liveSocket)) return;
+        if (await ready()) return;
         throw startFailure(logPath, exitDetail || "process exited before listening");
       }
     }
-    if (await socketsLive(sockets, liveSocket)) return;
+    if (await ready()) return;
     throw startFailure(logPath, "socket unavailable after 10 seconds");
   } catch (error) {
     await stopSpawnedChild(child);
@@ -543,19 +553,30 @@ async function startOnce(
 export async function ensureOnDemandBroker(
   profileDir: string,
   sockets: OnDemandSockets,
-  options: { signal?: AbortSignal | undefined; deps?: OnDemandBrokerDeps | undefined } = {},
+  options: {
+    signal?: AbortSignal | undefined;
+    deps?: OnDemandBrokerDeps | undefined;
+    replaceIfOlder?: boolean | undefined;
+  } = {},
 ): Promise<void> {
   const deps = options.deps ?? {};
   const managerAvailable = deps.managerAvailable ?? userServiceManagerAvailable;
   const liveSocket = deps.liveSocket ?? probeSocket;
   const wait = deps.sleep ?? sleep;
   const now = deps.now ?? Date.now;
-  if (await socketsLive(sockets, liveSocket)) return;
+  const shouldReplace = (): number | null => {
+    if (options.replaceIfOlder !== true) return null;
+    const owner = readBrokerSingletonOwner();
+    if (owner === null) return null;
+    return compareBrokerVersions(VERSION, owner.version) > 0 ? owner.pid : null;
+  };
+  if (shouldReplace() === null && (await socketsLive(sockets, liveSocket))) return;
   if (!onDemandStartEligible(profileDir, managerAvailable)) return;
   const lockPath = onDemandStartLockPath(profileDir);
   const lock = await acquireStartLock(lockPath, { sleep: wait, now });
   try {
-    if (await socketsLive(sockets, liveSocket)) {
+    const replacingPid = shouldReplace();
+    if (replacingPid === null && (await socketsLive(sockets, liveSocket))) {
       writeStartResult(lockPath, { ok: true });
       return;
     }
@@ -569,7 +590,7 @@ export async function ensureOnDemandBroker(
       );
     }
     try {
-      await startOnce(profileDir, sockets, deps, options.signal);
+      await startOnce(profileDir, sockets, deps, options.signal, replacingPid);
       writeStartResult(lockPath, { ok: true });
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);

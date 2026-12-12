@@ -2852,5 +2852,231 @@ describe.runIf(CHROME_BINARY !== null)(
       failMode = "doc";
       await expect(sw.screenshot(p1.handle)).rejects.toThrow(/card_mask_verification_failed/);
     });
+
+    it("dispatches trusted keyDown/keyUp for ASCII/symbols, preserves tabs/Unicode, and scrolls page + nested containers via trusted wheel events without moving the outer page", async () => {
+      const srv = await startServer((_req, res) => {
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html>
+          <html><body style="margin:0;padding:20px;height:2400px;">
+            <input id="name" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <input id="email" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <input id="code" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <input id="unicode" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <textarea id="notes" style="width:320px;height:48px;display:block;margin-bottom:8px;"></textarea>
+            <input id="after-notes" type="text" style="width:320px;height:32px;display:block;margin-bottom:8px;" />
+            <div style="display:flex;gap:12px;">
+              <div id="scroller" style="width:240px;height:180px;overflow:auto;border:1px solid #888;">
+                <div id="scroller-inner" style="height:1000px;">Nested scrollable container</div>
+              </div>
+              <div id="scroller-bottom" style="width:240px;height:180px;overflow:auto;border:1px solid #888;">
+                <div id="scroller-bottom-inner" style="height:600px;">Already at bottom container</div>
+              </div>
+              <div style="position:relative;width:240px;height:180px;">
+                <div id="covered-scroller" style="width:240px;height:180px;overflow:auto;border:1px solid #888;">
+                  <div id="covered-scroller-inner" style="height:1000px;">Covered scrollable container</div>
+                </div>
+                <div id="scroller-cover" style="position:absolute;inset:0;background:rgba(0,0,0,0.2);z-index:10;"></div>
+              </div>
+            </div>
+            <script>
+              window.__keys = [];
+              window.__scrollerWheels = 0;
+              window.__pageWheels = 0;
+              window.__measuringPageScroll = false;
+              for (const id of ["name", "email", "code", "unicode", "notes"]) {
+                const el = document.getElementById(id);
+                el.addEventListener("keydown", (e) => window.__keys.push({ id, type: "keydown", key: e.key, trusted: e.isTrusted }));
+                el.addEventListener("keyup", (e) => window.__keys.push({ id, type: "keyup", key: e.key, trusted: e.isTrusted }));
+              }
+              const bottomEl = document.getElementById("scroller-bottom");
+              bottomEl.scrollTop = bottomEl.scrollHeight;
+              document.getElementById("scroller").addEventListener("wheel", (e) => {
+                if (e.isTrusted) window.__scrollerWheels += 1;
+              });
+              window.addEventListener("wheel", (e) => {
+                if (window.__measuringPageScroll && e.isTrusted) {
+                  window.__pageWheels += 1;
+                }
+              });
+            </script>
+          </body></html>`);
+      });
+      cleanups.push(() => srv.close());
+
+      const h = await createHarness("squirewright", { humanize: true, actionTimeoutMs: 12_000 });
+      const sw = h.squirewright!;
+      const p0 = await sw.currentPage();
+      await sw.navigate(srv.origin, p0.handle);
+      const p1 = await sw.currentPage();
+
+      await sw.type({ kind: "selector", selector: "#name" }, "Alex Rivera", false, p1.handle);
+      await sw.type({ kind: "selector", selector: "#email" }, "alex@example.com", false, p1.handle);
+      await sw.type({ kind: "selector", selector: "#code" }, "SHIELD-2026_!", false, p1.handle);
+      await sw.type({ kind: "selector", selector: "#unicode" }, "café 🚀", false, p1.handle);
+      await sw.type({ kind: "selector", selector: "#notes" }, "a\tb", false, p1.handle);
+
+      const notesCheck = (await sw.evaluate(
+        p1.handle,
+        `(() => ({
+          notesValue: document.getElementById("notes").value,
+          afterNotesValue: document.getElementById("after-notes").value,
+          activeId: document.activeElement ? document.activeElement.id : null,
+        }))()`,
+      )) as { notesValue: string; afterNotesValue: string; activeId: string | null };
+      expect(notesCheck.notesValue).toBe("a\tb");
+      expect(notesCheck.afterNotesValue).toBe("");
+      expect(notesCheck.activeId).toBe("notes");
+
+      // 1. Uncovered nested container scrolls via wheel without moving the outer page.
+      await sw.scroll("down", p1.handle, { kind: "selector", selector: "#scroller-inner" });
+      const afterUncovered = (await sw.evaluate(
+        p1.handle,
+        `(() => ({
+          scrollerTop: document.getElementById("scroller").scrollTop,
+          scrollerWheels: window.__scrollerWheels,
+          scrollY: window.scrollY,
+        }))()`,
+      )) as { scrollerTop: number; scrollerWheels: number; scrollY: number };
+      expect(afterUncovered.scrollerTop).toBeGreaterThan(0);
+      expect(afterUncovered.scrollerWheels).toBeGreaterThan(0);
+      expect(afterUncovered.scrollY).toBe(0);
+
+      // 2. Container already at bottom must NOT chain wheel scroll to the outer page.
+      await sw.scroll("down", p1.handle, { kind: "selector", selector: "#scroller-bottom-inner" });
+      const afterAtBottomY = (await sw.evaluate(p1.handle, "window.scrollY")) as number;
+      expect(afterAtBottomY).toBe(0);
+
+      // 3. Covered container uses isolated fallback without moving the outer page.
+      await sw.scroll("down", p1.handle, { kind: "selector", selector: "#covered-scroller-inner" });
+      const afterCovered = (await sw.evaluate(
+        p1.handle,
+        `(() => ({
+          coveredTop: document.getElementById("covered-scroller").scrollTop,
+          scrollY: window.scrollY,
+        }))()`,
+      )) as { coveredTop: number; scrollY: number };
+      expect(afterCovered.coveredTop).toBeGreaterThan(0);
+      expect(afterCovered.scrollY).toBe(0);
+
+      // 4. Page scroll measured strictly during the page-scroll step.
+      await sw.evaluate(p1.handle, "window.__pageWheels = 0; window.__measuringPageScroll = true;");
+      await sw.scroll("down", p1.handle);
+      await sw.evaluate(p1.handle, "window.__measuringPageScroll = false;");
+
+      const res = (await sw.evaluate(
+        p1.handle,
+        `(() => ({
+          name: document.getElementById("name").value,
+          email: document.getElementById("email").value,
+          code: document.getElementById("code").value,
+          unicode: document.getElementById("unicode").value,
+          scrollY: window.scrollY,
+          nameDowns: window.__keys.filter((k) => k.id === "name" && k.type === "keydown").length,
+          nameUps: window.__keys.filter((k) => k.id === "name" && k.type === "keyup").length,
+          emailDowns: window.__keys.filter((k) => k.id === "email" && k.type === "keydown").length,
+          emailUps: window.__keys.filter((k) => k.id === "email" && k.type === "keyup").length,
+          codeDowns: window.__keys.filter((k) => k.id === "code" && k.type === "keydown").length,
+          codeUps: window.__keys.filter((k) => k.id === "code" && k.type === "keyup").length,
+          allKeysTrusted: window.__keys.every((k) => k.trusted === true),
+          pageWheels: window.__pageWheels,
+        }))()`,
+      )) as {
+        name: string;
+        email: string;
+        code: string;
+        unicode: string;
+        scrollY: number;
+        nameDowns: number;
+        nameUps: number;
+        emailDowns: number;
+        emailUps: number;
+        codeDowns: number;
+        codeUps: number;
+        allKeysTrusted: boolean;
+        pageWheels: number;
+      };
+
+      expect(res.name).toBe("Alex Rivera");
+      expect(res.email).toBe("alex@example.com");
+      expect(res.code).toBe("SHIELD-2026_!");
+      expect(res.unicode).toBe("café 🚀");
+      expect(res.nameDowns).toBe("Alex Rivera".length);
+      expect(res.nameUps).toBe("Alex Rivera".length);
+      expect(res.emailDowns).toBe("alex@example.com".length);
+      expect(res.emailUps).toBe("alex@example.com".length);
+      expect(res.codeDowns).toBe("SHIELD-2026_!".length);
+      expect(res.codeUps).toBe("SHIELD-2026_!".length);
+      expect(res.allKeysTrusted).toBe(true);
+      expect(res.scrollY).toBeGreaterThan(0);
+      expect(res.pageWheels).toBeGreaterThan(0);
+    });
+
+    it("scrolls a visible iframe container via trusted wheel events after the parent page scrolls while keeping the parent put", async () => {
+      const srv = await startServer((req, res) => {
+        if (req.url === "/iframe-scroller") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html>
+            <html><body style="margin:0;padding:8px;">
+              <div id="frame-box" style="width:280px;height:180px;overflow:auto;border:1px solid #666;">
+                <div id="frame-box-inner" style="height:1000px;">Iframe scrollable content</div>
+              </div>
+              <script>
+                window.__frameWheels = 0;
+                document.getElementById("frame-box").addEventListener("wheel", (e) => {
+                  if (e.isTrusted) window.__frameWheels += 1;
+                });
+              </script>
+            </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html>
+          <html><body style="margin:0;padding:20px;height:2600px;">
+            <div style="height:700px;">Top spacer before iframe</div>
+            <iframe id="child-frame" src="/iframe-scroller" style="width:340px;height:240px;border:1px solid #333;display:block;"></iframe>
+            <div style="height:1200px;">Bottom spacer after iframe</div>
+          </body></html>`);
+      });
+      cleanups.push(() => srv.close());
+
+      const h = await createHarness("squirewright", { humanize: true, actionTimeoutMs: 12_000 });
+      const sw = h.squirewright!;
+      const p0 = await sw.currentPage();
+      await sw.navigate(srv.origin, p0.handle);
+      const p1 = await sw.currentPage();
+
+      // 1. Scroll the parent page first so window.scrollY > 0 and the iframe is visible.
+      await sw.scroll("down", p1.handle);
+      const parentScrollBefore = (await sw.evaluate(p1.handle, "window.scrollY")) as number;
+      expect(parentScrollBefore).toBeGreaterThan(0);
+
+      // 2. Scroll the scrollable container inside the iframe via wheel.
+      const frame = (await sw.listFrames(p1.handle)).find(
+        (f) => !f.isMainFrame && f.frameUrl.includes("/iframe-scroller"),
+      );
+      expect(frame).toBeDefined();
+      await sw.scroll("down", p1.handle, {
+        kind: "frame",
+        frame: {
+          framePath: frame!.framePath,
+          frameOrigin: frame!.frameOrigin,
+          frameUrl: frame!.frameUrl,
+        },
+        selector: "#frame-box-inner",
+      });
+
+      const after = (await sw.evaluate(
+        p1.handle,
+        `(() => {
+          const cw = document.getElementById("child-frame").contentWindow;
+          return {
+            parentScrollY: window.scrollY,
+            frameBoxTop: cw.document.getElementById("frame-box").scrollTop,
+            frameWheels: cw.__frameWheels,
+          };
+        })()`,
+      )) as { parentScrollY: number; frameBoxTop: number; frameWheels: number };
+
+      expect(after.frameBoxTop).toBeGreaterThan(0);
+      expect(after.frameWheels).toBeGreaterThan(0);
+      expect(after.parentScrollY).toBe(parentScrollBefore);
+    });
   },
 );

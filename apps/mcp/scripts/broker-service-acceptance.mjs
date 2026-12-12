@@ -1,4 +1,7 @@
 // Native manager acceptance. No browser or enrollment is needed for MCP initialize/tools/list.
+// Exercises real legacy migration (published pre-singleton @trusty-squire/mcp@1.4.0
+// with a running per-config-dir unit -> patched build), patched upgrades, second-broker
+// refusal across overridden env vars, downgrade protection, and stopped-service refusal.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
 import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
@@ -28,11 +31,11 @@ delete env.TRUSTY_SQUIRE_BROKER_SOCKET;
 delete env.TRUSTY_SQUIRE_BROKER_UNIT;
 delete env.INVOCATION_ID;
 await mkdir(profile, { recursive: true, mode: 0o700 });
-const run = (command, args) =>
+const run = (command, args, customEnv = env, timeout = 30_000) =>
   execFileSync(command, args, {
-    env,
+    env: customEnv,
     encoding: "utf8",
-    timeout: 30_000,
+    timeout,
     stdio: ["ignore", "pipe", "pipe"],
   });
 if (process.platform === "linux") run("systemctl", ["--user", "show-environment"]);
@@ -62,22 +65,40 @@ async function stage(version) {
   await symlink(join(packageRoot, "node_modules"), join(pkg, "node_modules"));
   return { cache, pkg };
 }
-function install(pkg) {
+async function stagePublishedLegacy(version) {
+  const cache = join(home, "_npx", `legacy-${version}`);
+  await mkdir(cache, { recursive: true });
+  run(
+    "npm",
+    ["install", "--no-audit", "--no-fund", "--prefix", cache, `@trusty-squire/mcp@${version}`],
+    env,
+    120_000,
+  );
+  const pkg = join(cache, "node_modules", "@trusty-squire", "mcp");
+  return { cache, pkg };
+}
+function install(pkg, targetProfile = profile) {
   const url = pathToFileURL(join(pkg, "dist", "install", "broker-service.js")).href;
-  run(process.execPath, [
-    "--input-type=module",
-    "-e",
-    `const { installBrokerService } = await import(${JSON.stringify(url)}); await installBrokerService(process.env.TRUSTY_SQUIRE_PROFILE_DIR);`,
-  ]);
+  run(
+    process.execPath,
+    [
+      "--input-type=module",
+      "-e",
+      `const { installBrokerService } = await import(${JSON.stringify(url)}); await installBrokerService(${JSON.stringify(targetProfile)});`,
+    ],
+    { ...env, TRUSTY_SQUIRE_PROFILE_DIR: targetProfile },
+    60_000,
+  );
 }
 const name = "trusty-squire-broker";
 const unit = `${name}.service`;
 const domain = `gui/${process.getuid()}`;
-const target = `${domain}/ai.trustysquire.${name}`;
+const canonicalLabel = `ai.trustysquire.${name}`;
+const target = `${domain}/${canonicalLabel}`;
 const registration =
   process.platform === "linux"
     ? join(env.XDG_CONFIG_HOME, "systemd", "user", unit)
-    : join(home, "Library", "LaunchAgents", `ai.trustysquire.${name}.plist`);
+    : join(home, "Library", "LaunchAgents", `${canonicalLabel}.plist`);
 let wireSocket = "";
 function managerPid() {
   const output =
@@ -95,6 +116,27 @@ function brokers() {
       (line) => line.includes(join(home, ".trusty-squire", "broker")) && /\bbroker\s*$/.test(line),
     )
     .map((line) => Number(line.trim().split(/\s+/)[0]));
+}
+function listSystemdBrokerUnits() {
+  const raw = run("systemctl", [
+    "--user",
+    "list-units",
+    "--all",
+    "trusty-squire-broker*.service",
+    "--no-legend",
+    "--no-pager",
+  ]);
+  const units = raw
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/)[0])
+    .filter(Boolean);
+  return { raw: raw.trim(), units };
+}
+function listLaunchdBrokerLabels() {
+  return run("launchctl", ["list"])
+    .split("\n")
+    .map((line) => line.trim().split(/\s+/).at(-1) ?? "")
+    .filter((label) => label === canonicalLabel || /^ai\.trustysquire\.trusty-squire-broker.+/.test(label));
 }
 function listeners() {
   const output =
@@ -166,85 +208,160 @@ async function noBroker() {
 }
 let registered = false;
 try {
-  const first = await stage("0.0.0-acceptance.1");
-  // The same built installer entry called by connect performs actual registration.
+  // 1. Reproduce the exact pre-singleton failure mode from chad using the real
+  //    published @trusty-squire/mcp@1.4.0 release: canonical broker + running
+  //    legacy per-config-dir broker coexisting simultaneously.
+  const legacyVersion = "1.4.0";
+  const legacy = await stagePublishedLegacy(legacyVersion);
   registered = true;
-  install(first.pkg);
+  install(legacy.pkg, profile);
+  const legacyTempProfile = join(home, "tmp-worker", ".trusty-squire", "chrome-profile");
+  await mkdir(legacyTempProfile, { recursive: true, mode: 0o700 });
+  install(legacy.pkg, legacyTempProfile);
+  await rm(legacy.cache, { recursive: true });
   wireSocket = JSON.parse(
     await readFile(join(home, ".trusty-squire", ".trusty-squire-broker-unit.json"), "utf8"),
   ).socket;
-  await rm(first.cache, { recursive: true });
-  const firstEntry = join(
+  const legacyEntry = join(
     home,
     ".trusty-squire",
     "broker",
-    "0.0.0-acceptance.1",
+    legacyVersion,
     "node_modules",
     "@trusty-squire",
     "mcp",
     "dist",
     "bin.js",
   );
-  assert.ok((await readFile(registration, "utf8")).includes(firstEntry));
-  const firstPid = managerPid();
-  assert.deepEqual(brokers(), [firstPid]);
-  if (process.platform === "linux")
+  const legacyPid = managerPid();
+  assert.equal(
+    brokers().length,
+    2,
+    `Pre-singleton ${legacyVersion} expected 2 coexisting brokers (canonical + per-config-dir), got ${JSON.stringify(brokers())}`,
+  );
+  if (process.platform === "linux") {
+    const before = listSystemdBrokerUnits();
+    assert.equal(before.units.length, 2, `Expected 2 systemd units before migration:\n${before.raw}`);
+    console.log(`legacy ${legacyVersion} before migration:\n${before.raw}`);
+  } else {
+    const beforeLabels = listLaunchdBrokerLabels();
+    assert.equal(
+      beforeLabels.length,
+      2,
+      `Expected 2 launchd broker jobs before migration: ${JSON.stringify(beforeLabels)}`,
+    );
+  }
+  const peers = [client(legacyEntry), client(legacyEntry)];
+  assert.deepEqual(await Promise.all(peers.map(initialize)), [legacyVersion, legacyVersion]);
+  await Promise.all(peers.map(tools));
+  console.log(
+    `native ${process.platform} legacy baseline: 2 coexisting ${legacyVersion} brokers running (canonical PID=${legacyPid}); two MCP clients connected`,
+  );
+
+  // 2. Migrate from pre-singleton 1.4.0 (+ running legacy per-config-dir unit)
+  //    to the patched build (9.9.9-acceptance.1).
+  const firstPatched = await stage("9.9.9-acceptance.1");
+  install(firstPatched.pkg, profile);
+  await rm(firstPatched.cache, { recursive: true });
+  const firstPatchedEntry = legacyEntry.replace(legacyVersion, "9.9.9-acceptance.1");
+  assert.ok((await readFile(registration, "utf8")).includes(firstPatchedEntry));
+  const migratedPid = await waitFor(() => {
+    const pid = managerPid();
+    assert.notEqual(pid, legacyPid, "Migration must replace the running pre-singleton broker PID");
+    return pid;
+  }, "Legacy migration replaced running broker PID");
+  await Promise.all(peers.map(tools));
+  assert.deepEqual(brokers(), [migratedPid]);
+  if (process.platform === "linux") {
     assert.equal(run("systemctl", ["--user", "is-enabled", unit]).trim(), "enabled");
-  else {
+    const afterMigration = listSystemdBrokerUnits();
+    assert.deepEqual(
+      afterMigration.units,
+      [unit],
+      `Expected exactly one systemd broker unit after migration:\n${afterMigration.raw}`,
+    );
+    console.log(`systemctl --user list-units (after legacy migration):\n${afterMigration.raw}`);
+  } else {
     const plist = await readFile(registration, "utf8");
     assert.ok(plist.includes("<key>KeepAlive</key><dict><key>SuccessfulExit</key><false/></dict>"));
     assert.ok(plist.includes("<key>ThrottleInterval</key><integer>5</integer>"));
+    assert.deepEqual(listLaunchdBrokerLabels(), [canonicalLabel]);
   }
-  const peers = [client(firstEntry), client(firstEntry)];
-  assert.deepEqual(await Promise.all(peers.map(initialize)), [
-    "0.0.0-acceptance.1",
-    "0.0.0-acceptance.1",
-  ]);
-  await Promise.all(peers.map(tools));
+  const migratedClient = client(firstPatchedEntry);
+  assert.equal(await initialize(migratedClient), "9.9.9-acceptance.1");
+  await tools(migratedClient);
+  migratedClient.child.stdin.end();
+  await migratedClient.exited;
   console.log(
-    `native ${process.platform} fresh: registered; PID=${firstPid}; two MCP clients initialized after cache deletion`,
+    `BBC-1 native ${process.platform} legacy migration: PID=${migratedPid} (from ${legacyPid}) on 9.9.9-acceptance.1; running legacy per-config-dir unit stopped & removed; two clients reconnected`,
   );
 
-  const second = await stage("0.0.0-acceptance.2");
-  install(second.pkg);
-  await rm(second.cache, { recursive: true });
-  const secondEntry = firstEntry.replace("acceptance.1", "acceptance.2");
-  assert.ok((await readFile(registration, "utf8")).includes(secondEntry));
-  assert.equal(managerPid(), firstPid, "connect must preserve the running broker PID");
+  // 3. Upgrade patched 9.9.9-acceptance.1 -> 9.9.9-acceptance.2.
+  const secondPatched = await stage("9.9.9-acceptance.2");
+  install(secondPatched.pkg, profile);
+  await rm(secondPatched.cache, { recursive: true });
+  const secondPatchedEntry = firstPatchedEntry.replace("acceptance.1", "acceptance.2");
+  assert.ok((await readFile(registration, "utf8")).includes(secondPatchedEntry));
+  const upgradedPid = await waitFor(() => {
+    const pid = managerPid();
+    assert.notEqual(pid, migratedPid, "Upgrade must restart/replace the running broker PID");
+    return pid;
+  }, "Upgrade replaced running broker PID");
   await Promise.all(peers.map(tools));
-  assert.deepEqual(brokers(), [firstPid]);
-  const upgraded = client(secondEntry);
-  assert.equal(await initialize(upgraded), "0.0.0-acceptance.1");
+  assert.deepEqual(brokers(), [upgradedPid]);
+  if (process.platform === "linux") {
+    const afterUpgrade = listSystemdBrokerUnits();
+    assert.deepEqual(afterUpgrade.units, [unit], "Exactly one systemd broker unit must be listed");
+    console.log(`systemctl --user list-units (after upgrade):\n${afterUpgrade.raw}`);
+  } else {
+    assert.deepEqual(listLaunchdBrokerLabels(), [canonicalLabel]);
+  }
+  const upgraded = client(secondPatchedEntry);
+  assert.equal(await initialize(upgraded), "9.9.9-acceptance.2");
   await tools(upgraded);
   upgraded.child.stdin.end();
   await upgraded.exited;
   console.log(
-    `native ${process.platform} upgrade: new entry staged; PID=${firstPid} and two connected clients preserved`,
+    `BBC-1 native ${process.platform} upgrade: restarted PID=${upgradedPid} (from ${migratedPid}) on 9.9.9-acceptance.2; two clients reconnected`,
   );
 
-  if (process.platform === "linux") run("systemctl", ["--user", "restart", unit]);
-  else {
-    run("launchctl", ["bootout", target]);
-    await waitFor(
-      () => run("launchctl", ["bootstrap", domain, registration]),
-      "Launchd rebootstrap after bootout",
-    );
-  }
-  const restartedPid = await waitFor(() => {
-    const pid = managerPid();
-    assert.notEqual(pid, firstPid);
-    return pid;
-  }, "Manager restart replaced broker PID");
-  await Promise.all(peers.map(tools));
-  assert.deepEqual(brokers(), [restartedPid]);
-  const restarted = client(secondEntry);
-  assert.equal(await initialize(restarted), "0.0.0-acceptance.2");
-  await tools(restarted);
-  restarted.child.stdin.end();
-  await restarted.exited;
+  // 4. Starting a second broker with separate HOME, XDG, TMPDIR, profile, AND
+  //    an ignored TRUSTY_SQUIRE_BROKER_SINGLETON_DIR must be refused.
+  const secondHome = join(home, "competitor-home");
+  const secondProfile = join(secondHome, ".trusty-squire", "chrome-profile");
+  await mkdir(secondProfile, { recursive: true, mode: 0o700 });
+  const competitor = spawn(process.execPath, [secondPatchedEntry, "broker"], {
+    env: {
+      ...env,
+      HOME: secondHome,
+      XDG_CONFIG_HOME: join(secondHome, ".config"),
+      TMPDIR: join(secondHome, "tmp"),
+      TRUSTY_SQUIRE_PROFILE_DIR: secondProfile,
+      TRUSTY_SQUIRE_BROKER_SOCKET: join(secondHome, ".trusty-squire", "broker.sock"),
+      TRUSTY_SQUIRE_BROKER_SINGLETON_DIR: join(secondHome, "ignored-singleton"),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let competitorStderr = "";
+  competitor.stderr.on("data", (chunk) => {
+    competitorStderr += chunk.toString("utf8");
+  });
+  const competitorCode = await new Promise((resolve) => competitor.once("exit", resolve));
+  assert.equal(competitorCode, 1, `Second broker must be refused; stderr=${competitorStderr}`);
+  assert.match(competitorStderr, /already running; refusing to start a second broker/i);
+  assert.deepEqual(brokers(), [upgradedPid]);
+
+  // 5. Installing an older version must not downgrade the running newer broker.
+  const olderAgain = await stage("9.9.9-acceptance.1");
+  install(olderAgain.pkg, profile);
+  await rm(olderAgain.cache, { recursive: true });
+  assert.ok((await readFile(registration, "utf8")).includes(secondPatchedEntry));
+  assert.equal(managerPid(), upgradedPid);
+  assert.deepEqual(brokers(), [upgradedPid]);
   console.log(
-    `BBC-1 native ${process.platform} restart: two clients reconnected; exactly one broker PID=${restartedPid}`,
+    `BBC-1 native ${process.platform} singleton: second broker refused; downgrade blocked; exactly one broker PID=${upgradedPid}`,
   );
+
   for (const peer of peers) {
     peer.child.stdin.end();
     await peer.exited;
@@ -252,7 +369,7 @@ try {
   if (process.platform === "linux") run("systemctl", ["--user", "stop", unit]);
   else run("launchctl", ["bootout", target]);
   await noBroker();
-  const stopped = client(secondEntry);
+  const stopped = client(secondPatchedEntry);
   stopped.send("initialize", {
     protocolVersion: "2025-03-26",
     capabilities: {},
@@ -271,6 +388,107 @@ try {
   console.log(
     `BBC-1 native ${process.platform} stopped: exit=1; broker not running; broker PIDs=[]; listeners=[]`,
   );
+
+  // 6. Prove native manager parsing of patched external registrations:
+  //    - Linux: systemd delivers exact values for %h, 100%%, and a\x20b after mixed Environment= rewrite.
+  //    - macOS: plutil validates the patched plist with spaced self-closing tags (<true />) & Program key.
+  const brokerServiceMod = await import(
+    pathToFileURL(join(packageRoot, "dist", "install", "broker-service.js")).href
+  );
+  if (process.platform === "linux") {
+    const envCheckUnit = "trusty-squire-env-check.service";
+    const envCheckPath = join(env.XDG_CONFIG_HOME, "systemd", "user", envCheckUnit);
+    const envCheckOut = join(home, "systemd-env-check.json");
+    const patched = brokerServiceMod.patchExternalSystemdUnit(
+      [
+        "# external mixed Environment= test",
+        "[Unit]",
+        "Description=Mixed Environment verification",
+        "[Service]",
+        "Type=oneshot",
+        `ExecStart=/old/node /old/1.2.8/dist/bin.js broker`,
+        `Environment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" HOME_SPEC=%h PCT=100%% "SPACE=a\\x20b"`,
+        "",
+      ].join("\n"),
+      {
+        name: "trusty-squire-env-check",
+        node: process.execPath,
+        entry: secondPatchedEntry,
+        environment: {
+          HOME: home,
+          TRUSTY_SQUIRE_PROFILE_DIR: profile,
+          TRUSTY_SQUIRE_BROKER_SOCKET: wireSocket,
+          TRUSTY_SQUIRE_BROKER_UNIT: "1",
+          TRUSTY_SQUIRE_BROKER_VERSION: "9.9.9-acceptance.2",
+        },
+      },
+    );
+    const envCheckScript = join(home, "systemd-env-check.mjs");
+    await writeFile(
+      envCheckScript,
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(envCheckOut)}, JSON.stringify({ HOME_SPEC: process.env.HOME_SPEC, PCT: process.env.PCT, SPACE: process.env.SPACE, PROFILE: process.env.TRUSTY_SQUIRE_PROFILE_DIR }));\n`,
+      { mode: 0o600 },
+    );
+    const runnableCheck = patched.replace(
+      /^ExecStart=.*$/m,
+      `ExecStart=${process.execPath} ${envCheckScript}`,
+    );
+    await writeFile(envCheckPath, runnableCheck, { mode: 0o600 });
+    try {
+      run("systemctl", ["--user", "daemon-reload"]);
+      run("systemctl", ["--user", "start", envCheckUnit]);
+      const received = JSON.parse(await readFile(envCheckOut, "utf8"));
+      assert.equal(received.HOME_SPEC, home, `systemd HOME_SPEC=%h must expand to ${home}`);
+      assert.equal(received.PCT, "100%", "systemd PCT=100%% must evaluate to 100%");
+      assert.equal(received.SPACE, "a b", 'systemd "SPACE=a\\x20b" must evaluate to "a b"');
+      assert.equal(received.PROFILE, profile);
+      console.log(`BBC-1 native linux mixed-env verified: ${JSON.stringify(received)}`);
+    } finally {
+      await rm(envCheckPath, { force: true });
+      await rm(envCheckScript, { force: true });
+      await rm(envCheckOut, { force: true });
+      run("systemctl", ["--user", "daemon-reload"]);
+    }
+  } else {
+    const plistCheckPath = join(home, "external-check.plist");
+    const patchedPlist = brokerServiceMod.patchExternalLaunchdPlist(
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+        '<plist version="1.0"><dict>',
+        `<key>Label</key><string>${canonicalLabel}</string>`,
+        `<key>WorkingDirectory</key><string>${home}</string>`,
+        "<key>RunAtLoad</key><true />",
+        "<key>Program</key><string>/old/node</string>",
+        "<key>ProgramArguments</key><array><string>/old/node</string><string>/old/1.2.8/dist/bin.js</string><string>broker</string></array>",
+        `<key>EnvironmentVariables</key><dict><key>TRUSTY_SQUIRE_PROFILE_DIR</key><string>${profile}</string><key>CUSTOM_KEEP</key><string>yes</string></dict>`,
+        "</dict></plist>\n",
+      ].join("\n"),
+      {
+        name,
+        node: process.execPath,
+        entry: secondPatchedEntry,
+        environment: {
+          HOME: home,
+          TRUSTY_SQUIRE_PROFILE_DIR: profile,
+          TRUSTY_SQUIRE_BROKER_SOCKET: wireSocket,
+          TRUSTY_SQUIRE_BROKER_UNIT: "1",
+          TRUSTY_SQUIRE_BROKER_VERSION: "9.9.9-acceptance.2",
+        },
+      },
+    );
+    await writeFile(plistCheckPath, patchedPlist, { mode: 0o600 });
+    run("plutil", ["-lint", plistCheckPath]);
+    const parsedJson = JSON.parse(run("plutil", ["-convert", "json", "-o", "-", plistCheckPath]));
+    assert.equal(parsedJson.Program, process.execPath);
+    assert.deepEqual(parsedJson.ProgramArguments, [process.execPath, secondPatchedEntry, "broker"]);
+    assert.equal(parsedJson.WorkingDirectory, home);
+    assert.equal(parsedJson.RunAtLoad, true);
+    assert.equal(parsedJson.EnvironmentVariables.CUSTOM_KEEP, "yes");
+    assert.equal(parsedJson.EnvironmentVariables.TRUSTY_SQUIRE_PROFILE_DIR, profile);
+    await rm(plistCheckPath, { force: true });
+    console.log("BBC-1 native darwin external plist verified via plutil");
+  }
 } catch (error) {
   // Preserve this isolated broker's startup evidence before cleanup removes it.
   console.error(error);
@@ -287,16 +505,26 @@ try {
     }
   }
   if (registered) {
-    if (process.platform === "linux") run("systemctl", ["--user", "disable", "--now", unit]);
-    else {
-      try {
-        run("launchctl", ["bootout", target]);
-      } catch {
-        /* already unloaded */
+    if (process.platform === "linux") {
+      for (const stale of listSystemdBrokerUnits().units) {
+        try {
+          run("systemctl", ["--user", "disable", "--now", stale]);
+        } catch {
+          /* best effort */
+        }
+        await rm(join(env.XDG_CONFIG_HOME, "systemd", "user", stale), { force: true });
+      }
+      run("systemctl", ["--user", "daemon-reload"]);
+    } else {
+      for (const label of listLaunchdBrokerLabels()) {
+        try {
+          run("launchctl", ["bootout", `${domain}/${label}`]);
+        } catch {
+          /* already unloaded */
+        }
+        await rm(join(home, "Library", "LaunchAgents", `${label}.plist`), { force: true });
       }
     }
-    await rm(registration, { force: true });
-    if (process.platform === "linux") run("systemctl", ["--user", "daemon-reload"]);
     await noBroker();
   }
   if (process.platform === "darwin") await rm(home, { recursive: true });

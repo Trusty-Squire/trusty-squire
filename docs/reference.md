@@ -290,7 +290,9 @@ environment to opt into the diagnostics profile.
     Pass `close: true` to close the worker and browser session when finished.
   - **`browser` primitives:** `browser.pages()`, `browser.currentPage()`,
     `browser.newPage({ url? })`, `browser.closePage(pageId)`,
-    `browser.newContext({ ephemeral?, url? })`.
+    `browser.newContext({ ephemeral?, url? })`, `browser.identities()` (returns
+    signed-in Google/GitHub identities and default selection — latest signed-in
+    profile/account when ambiguous unless explicitly specified).
   - **`page` primitives:** `page.handle()`, `page.navigate(url)`,
     `page.observe(opts?)`, `page.frames()`, `page.click(target)`,
     `page.type(target, text)`, `page.select(target, option?)`,

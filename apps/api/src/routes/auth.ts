@@ -42,9 +42,24 @@ export const registerAuthRoute: FastifyPluginAsync<{
     }
     const identities = await opts.deps.oauthIdentityStore.listByAccount(auth.account_id);
     const account = await opts.deps.accountStore.findAccountById(auth.account_id);
+    const uniqueGoogleEmails = [
+      ...new Set(
+        identities
+          .filter((i) => i.provider === "google")
+          .map((i) => i.email.trim())
+          .filter((email) => email.length > 0),
+      ),
+    ];
+    const googleEmail =
+      typeof auth.google_email === "string" && auth.google_email.trim().length > 0
+        ? auth.google_email.trim()
+        : uniqueGoogleEmails.length === 1
+          ? uniqueGoogleEmails[0]!
+          : null;
     return reply.code(200).send({
       signed_in: true,
       email: account?.email ?? null,
+      ...(googleEmail !== null ? { google_email: googleEmail } : {}),
       display_name: account?.display_name ?? null,
       account_id: auth.account_id,
       identities: identities.map((i) => i.provider).sort(),

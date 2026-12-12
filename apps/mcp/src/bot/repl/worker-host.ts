@@ -33,6 +33,7 @@ import {
 const READ_ONLY_BROKER_RPC_METHODS: ReadonlySet<string> = new Set([
   "browser.pages",
   "browser.currentPage",
+  "browser.identities",
   "page.handle",
   "page.observe",
   "page.frames",

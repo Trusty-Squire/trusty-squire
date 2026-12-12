@@ -3409,4 +3409,29 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(sinkRecords[0]).toMatchObject({ name: "ipinfo", label: "prod", authShape: "query:token" });
     await sdkSess.close();
   });
+
+  it("maps target_occluded click failures to refusal code target_occluded instead of broker_execution_failed", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const mock = makeMinimalMockDriver("https://www.orcarouter.ai");
+    mock.driver.click = async () => {
+      throw new Error("target_occluded: hit-test at (1186, 150) intercepted by backendNodeId 1198");
+    };
+    const principal = { clientId: "client_occluded_click", agentId: "grunt-occluded" };
+    const sessionId = await broker.openReplSession(principal, { driver: mock.driver });
+    const res = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "page.click",
+        params: { target: { kind: "selector", selector: "#create-key" } },
+      },
+      "req_occluded_click",
+    );
+    expect(res.ok).toBe(false);
+    expect(res.error?.code).toBe("target_occluded");
+    expect(res.receipt.status).toBe("refused");
+    expect(res.receipt.code).toBe("target_occluded");
+  });
 });

@@ -148,6 +148,55 @@ export function googleSessionFromFeed(status: number | null, body: string | null
   return gmailFeedAccountEmail(status, body) !== null;
 }
 
+export type GoogleAccountPageProbe =
+  | { readonly state: "signed_in"; readonly email: string; readonly authUserIndex: number }
+  | { readonly state: "signed_out" }
+  | { readonly state: "unknown" };
+
+/**
+ * Inspect a fetched Google Account personal-info page (`/personal-info` or
+ * `/u/<n>/personal-info`) and extract the authenticated account chip email and
+ * multi-login slot index.
+ */
+export function googleAccountFromAccountPage(
+  status: number,
+  finalUrl: string,
+  body: string,
+  expectedOrigin = "https://myaccount.google.com",
+): GoogleAccountPageProbe {
+  let url: URL;
+  try {
+    url = new URL(finalUrl);
+  } catch {
+    return { state: "unknown" };
+  }
+  if (
+    url.origin === "https://accounts.google.com" &&
+    /^\/(?:v\d+\/)?(?:signin|servicelogin|accountchooser)(?:\/|$)/i.test(url.pathname)
+  ) {
+    return { state: "signed_out" };
+  }
+  const pathMatch = /^(?:\/u\/(\d+))?\/personal-info\/?$/.exec(url.pathname);
+  if (url.origin !== expectedOrigin || pathMatch === null) {
+    return { state: "unknown" };
+  }
+  if (status === 401 || status === 403) return { state: "signed_out" };
+  if (status !== 200) return { state: "unknown" };
+  const authUserIndex = pathMatch[1] !== undefined ? Number(pathMatch[1]) : 0;
+  for (const [, dq, sq] of body.matchAll(
+    /<(?:a|button)\b[^>]*\saria-label=(?:"(Google Account:[^"]+)"|'(Google Account:[^']+)')/gi,
+  )) {
+    const label = dq ?? sq;
+    if (label !== undefined) {
+      const email = extractGoogleAccountEmail(label);
+      if (email !== null) {
+        return { state: "signed_in", email, authUserIndex };
+      }
+    }
+  }
+  return { state: "unknown" };
+}
+
 /** The server-rendered account chip proves the protected page served an
  * authenticated identity. A title or the My Account URL alone is insufficient. */
 export function googleSessionFromAccountPage(
@@ -155,19 +204,9 @@ export function googleSessionFromAccountPage(
   finalUrl: string,
   body: string,
 ): boolean | null {
-  const url = new URL(finalUrl);
-  if (
-    url.origin === "https://accounts.google.com" &&
-    /^\/(?:v\d+\/)?signin(?:\/|$)/.test(url.pathname)
-  ) return false;
-  if (url.origin !== "https://myaccount.google.com" || url.pathname !== "/personal-info") {
-    return null;
-  }
-  if (status === 401 || status === 403) return false;
-  if (status !== 200) return null;
-  for (const [, label] of body.matchAll(/<(?:a|button)\b[^>]*\saria-label="(Google Account:[^"]+)"/gi)) {
-    if (label !== undefined && extractGoogleAccountEmail(label) !== null) return true;
-  }
+  const probed = googleAccountFromAccountPage(status, finalUrl, body);
+  if (probed.state === "signed_in") return true;
+  if (probed.state === "signed_out") return false;
   return null;
 }
 

@@ -46,6 +46,10 @@ export interface PairingTokenRecord {
   // chose in the web wizard.
   registry_enabled: boolean | null;
   consent_operator_inbox_otp: boolean | null;
+  // Google OAuth identity email verified in the browser session that claimed
+  // this setup code, carried so profile recency advances the Google account
+  // that actually authenticated rather than the Trusty Squire account email.
+  google_email: string | null;
   // Set when the person presses Finish in the wizard: they are done with the
   // sign-in window, so the broker may close it.
   finished_at: Date | null;
@@ -98,6 +102,7 @@ export interface PairingTokenStore {
 export interface InstallPreferences {
   registry_enabled?: boolean;
   consent_operator_inbox_otp?: boolean;
+  google_email?: string | null;
 }
 
 export function issuePairingToken(
@@ -116,6 +121,7 @@ export function issuePairingToken(
     machine_token: machineToken,
     registry_enabled: null,
     consent_operator_inbox_otp: null,
+    google_email: null,
     finished_at: null,
     handoff_token: null,
     handoff_expires_at: null,
@@ -154,6 +160,10 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
     r.agent_session_raw_token = rawAgentToken;
     r.registry_enabled = preferences.registry_enabled ?? null;
     r.consent_operator_inbox_otp = preferences.consent_operator_inbox_otp ?? null;
+    r.google_email =
+      typeof preferences.google_email === "string" && preferences.google_email.trim().length > 0
+        ? preferences.google_email.trim()
+        : null;
     return true;
   }
 

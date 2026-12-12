@@ -44,6 +44,8 @@ export interface SessionJwtPayload {
   sub: string; // account_id
   iat: number;
   exp: number; // absolute expiry; idle check is server-side
+  // Google OAuth email verified during this web session, when applicable.
+  google_email?: string;
 }
 
 // Sign a session JWT. Used at login time + after refresh.
@@ -76,6 +78,7 @@ export function issueSession(input: {
   ip: string | null;
   user_agent: string | null;
   now: Date;
+  google_email?: string | null;
 }): { record: SessionRecord; jwt: SessionJwtPayload } {
   const jti = ulid();
   const id = ulid();
@@ -92,11 +95,16 @@ export function issueSession(input: {
     ip: input.ip,
     user_agent: input.user_agent,
   };
+  const googleEmail =
+    typeof input.google_email === "string" && input.google_email.trim().length > 0
+      ? input.google_email.trim()
+      : undefined;
   const jwt: SessionJwtPayload = {
     jti,
     sub: input.account_id,
     iat: Math.floor(input.now.getTime() / 1000),
     exp: Math.floor(absoluteExpiresAt.getTime() / 1000),
+    ...(googleEmail !== undefined ? { google_email: googleEmail } : {}),
   };
   return { record, jwt };
 }

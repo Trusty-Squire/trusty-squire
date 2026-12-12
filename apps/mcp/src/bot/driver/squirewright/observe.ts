@@ -1038,7 +1038,10 @@ export async function observeSquirewrightPage(
     preIndexLabels(domRes.root);
 
     // 3. Build BrowserUseNode tree and InteractiveElement inventory.
-    let axRootNodeBudget = mode === "ax" ? Math.max(64, maxElements * 4) : Number.POSITIVE_INFINITY;
+    // AX mode bounds its output by maxElements, heading/notice caps,
+    // maxTotalBytes, and the empty finalRoot stub, so never abort the raw DOM
+    // walk early on non-interactive wrapper nodes (otherwise modals/portals
+    // appended late in <body> are silently dropped).
     const buildNode = (
       raw: RawDomNode,
       currentFrame: ObserveFrameDescriptor,
@@ -1421,31 +1424,20 @@ export async function observeSquirewrightPage(
       }
 
       for (const child of raw.children ?? []) {
-        if (mode === "ax") {
-          if (axRootNodeBudget <= 0) {
-            truncated = true;
-            break;
+        if (mode === "ax" && child.nodeType === 1) {
+          const childTag = child.nodeName.toLowerCase();
+          if (
+            childTag === "script" ||
+            childTag === "style" ||
+            childTag === "meta" ||
+            childTag === "link"
+          ) {
+            continue;
           }
-          if (child.nodeType === 1) {
-            const childTag = child.nodeName.toLowerCase();
-            if (
-              childTag === "script" ||
-              childTag === "style" ||
-              childTag === "meta" ||
-              childTag === "link"
-            ) {
-              continue;
-            }
-          }
-          axRootNodeBudget -= 1;
         }
         node.children.push(buildNode(child, currentFrame, childClosedShadow));
       }
       for (const shadow of raw.shadowRoots ?? []) {
-        if (mode === "ax" && axRootNodeBudget <= 0) {
-          truncated = true;
-          break;
-        }
         node.children.push(buildNode(shadow, currentFrame, childClosedShadow));
       }
       if (raw.contentDocument !== undefined) {
