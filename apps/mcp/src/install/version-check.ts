@@ -26,17 +26,18 @@ interface ParsedVersion {
   readonly pre: string | null;
 }
 
-// Parse `1.2.3` or `1.2.3-rc.4`. Returns null on anything non-semver (a dev
-// build, a git description) — callers treat null as "don't nag".
+// Parse `1.2.3` or `1.2.3-rc.4` (ignoring optional `+build` metadata).
+// Returns null on anything non-semver (a dev build, a git description).
 export function parseVersion(v: string): ParsedVersion | null {
-  const m = /^(\d+)\.(\d+)\.(\d+)(?:-(.+))?$/.exec(v.trim());
+  const m = /^(\d+)\.(\d+)\.(\d+)(?:-([^+]+))?(?:\+.+)?$/.exec(v.trim());
   if (m === null) return null;
   return { nums: [Number(m[1]), Number(m[2]), Number(m[3])], pre: m[4] ?? null };
 }
 
 // Compare dot-separated prerelease identifiers per semver §11: numeric
-// identifiers compared numerically, alphanumerics lexically, a shorter set is
-// lower when all preceding identifiers are equal. Returns <0, 0, or >0.
+// identifiers compared numerically and always lower than non-numeric ones,
+// alphanumerics lexically, a shorter set is lower when all preceding
+// identifiers are equal. Returns <0, 0, or >0.
 function comparePre(a: string, b: string): number {
   const as = a.split(".");
   const bs = b.split(".");
@@ -50,9 +51,32 @@ function comparePre(a: string, b: string): number {
     if (xNum && yNum) {
       const d = Number(x) - Number(y);
       if (d !== 0) return d < 0 ? -1 : 1;
+    } else if (xNum !== yNum) {
+      return xNum ? -1 : 1;
     } else if (x !== y) {
       return x < y ? -1 : 1;
     }
+  }
+  return 0;
+}
+
+/** Compare two semver strings: returns -1 if a < b, 0 if equal, 1 if a > b, or null if either is unparseable. */
+export function compareVersions(a: string, b: string): -1 | 0 | 1 | null {
+  const pa = parseVersion(a);
+  const pb = parseVersion(b);
+  if (pa === null || pb === null) return null;
+  for (let i = 0; i < 3; i++) {
+    const an = pa.nums[i] ?? 0;
+    const bn = pb.nums[i] ?? 0;
+    if (an < bn) return -1;
+    if (an > bn) return 1;
+  }
+  // Equal X.Y.Z: a prerelease precedes the matching release.
+  if (pa.pre !== null && pb.pre === null) return -1;
+  if (pa.pre === null && pb.pre !== null) return 1;
+  if (pa.pre !== null && pb.pre !== null) {
+    const pre = comparePre(pa.pre, pb.pre);
+    return pre < 0 ? -1 : pre > 0 ? 1 : 0;
   }
   return 0;
 }
@@ -62,20 +86,8 @@ function comparePre(a: string, b: string): number {
 // `next` prerelease AHEAD of `latest` (1.0.40-rc.1 vs 1.0.39) is NOT flagged.
 // Unparseable inputs → false: never self-heal off a version we can't read.
 export function isBehind(current: string, latest: string): boolean {
-  const c = parseVersion(current);
-  const l = parseVersion(latest);
-  if (c === null || l === null) return false;
-  for (let i = 0; i < 3; i++) {
-    const cn = c.nums[i] ?? 0;
-    const ln = l.nums[i] ?? 0;
-    if (cn < ln) return true;
-    if (cn > ln) return false;
-  }
-  // Equal X.Y.Z: a prerelease is behind the matching release.
-  if (c.pre !== null && l.pre === null) return true;
-  if (c.pre === null && l.pre !== null) return false;
-  if (c.pre !== null && l.pre !== null) return comparePre(c.pre, l.pre) < 0;
-  return false;
+  const cmp = compareVersions(current, latest);
+  return cmp !== null && cmp < 0;
 }
 
 // Only self-heal from a PUBLISHED install (a global node_modules copy or an npx

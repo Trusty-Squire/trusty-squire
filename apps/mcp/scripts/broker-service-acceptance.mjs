@@ -1,7 +1,7 @@
 // Native manager acceptance. No browser or enrollment is needed for MCP initialize/tools/list.
 import assert from "node:assert/strict";
 import { execFileSync, spawn } from "node:child_process";
-import { cp, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
+import { cp, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
 
@@ -205,45 +205,83 @@ try {
     `native ${process.platform} fresh: registered; PID=${firstPid}; two MCP clients initialized after cache deletion`,
   );
 
+  // Plant a stale per-config-dir unit to prove upgrade cleans it up.
+  const staleUnit =
+    process.platform === "linux"
+      ? join(env.XDG_CONFIG_HOME, "systemd", "user", "trusty-squire-broker-55dc78778076a2d0.service")
+      : join(home, "Library", "LaunchAgents", "ai.trustysquire.trusty-squire-broker-55dc78778076a2d0.plist");
+  await writeFile(staleUnit, "# stale per-config-dir unit\n");
+
   const second = await stage("0.0.0-acceptance.2");
   install(second.pkg);
   await rm(second.cache, { recursive: true });
   const secondEntry = firstEntry.replace("acceptance.1", "acceptance.2");
   assert.ok((await readFile(registration, "utf8")).includes(secondEntry));
-  assert.equal(managerPid(), firstPid, "connect must preserve the running broker PID");
+  await assert.rejects(stat(staleUnit), "Stale per-config-dir unit must be removed on upgrade");
+  const upgradedPid = await waitFor(() => {
+    const pid = managerPid();
+    assert.notEqual(pid, firstPid, "install must restart/replace the running broker on upgrade");
+    return pid;
+  }, "Upgrade replaced running broker PID");
   await Promise.all(peers.map(tools));
-  assert.deepEqual(brokers(), [firstPid]);
+  assert.deepEqual(brokers(), [upgradedPid]);
+  if (process.platform === "linux") {
+    const rawUnits = run("systemctl", [
+      "--user",
+      "list-units",
+      "--all",
+      "trusty-squire-broker*.service",
+      "--no-legend",
+      "--no-pager",
+    ]);
+    const listed = rawUnits
+      .split("\n")
+      .map((line) => line.trim().split(/\s+/)[0])
+      .filter(Boolean);
+    assert.deepEqual(listed, [unit], "Exactly one systemd broker unit must be listed");
+    console.log(`systemctl --user list-units:\n${rawUnits.trim()}`);
+  }
   const upgraded = client(secondEntry);
-  assert.equal(await initialize(upgraded), "0.0.0-acceptance.1");
+  assert.equal(await initialize(upgraded), "0.0.0-acceptance.2");
   await tools(upgraded);
   upgraded.child.stdin.end();
   await upgraded.exited;
   console.log(
-    `native ${process.platform} upgrade: new entry staged; PID=${firstPid} and two connected clients preserved`,
+    `BBC-1 native ${process.platform} upgrade: restarted PID=${upgradedPid} (from ${firstPid}) on 0.0.0-acceptance.2; stale unit removed; two clients reconnected`,
   );
 
-  if (process.platform === "linux") run("systemctl", ["--user", "restart", unit]);
-  else {
-    run("launchctl", ["bootout", target]);
-    await waitFor(
-      () => run("launchctl", ["bootstrap", domain, registration]),
-      "Launchd rebootstrap after bootout",
-    );
-  }
-  const restartedPid = await waitFor(() => {
-    const pid = managerPid();
-    assert.notEqual(pid, firstPid);
-    return pid;
-  }, "Manager restart replaced broker PID");
-  await Promise.all(peers.map(tools));
-  assert.deepEqual(brokers(), [restartedPid]);
-  const restarted = client(secondEntry);
-  assert.equal(await initialize(restarted), "0.0.0-acceptance.2");
-  await tools(restarted);
-  restarted.child.stdin.end();
-  await restarted.exited;
+  // Starting a second broker with a separate temp config dir must be refused.
+  const secondHome = join(home, "competitor-home");
+  const secondProfile = join(secondHome, ".trusty-squire", "chrome-profile");
+  await mkdir(secondProfile, { recursive: true, mode: 0o700 });
+  const competitor = spawn(process.execPath, [secondEntry, "broker"], {
+    env: {
+      ...env,
+      HOME: secondHome,
+      XDG_CONFIG_HOME: join(secondHome, ".config"),
+      TRUSTY_SQUIRE_PROFILE_DIR: secondProfile,
+      TRUSTY_SQUIRE_BROKER_SOCKET: join(secondHome, ".trusty-squire", "broker.sock"),
+    },
+    stdio: ["ignore", "pipe", "pipe"],
+  });
+  let competitorStderr = "";
+  competitor.stderr.on("data", (chunk) => {
+    competitorStderr += chunk.toString("utf8");
+  });
+  const competitorCode = await new Promise((resolve) => competitor.once("exit", resolve));
+  assert.equal(competitorCode, 1, `Second broker must be refused; stderr=${competitorStderr}`);
+  assert.match(competitorStderr, /already running; refusing to start a second broker/i);
+  assert.deepEqual(brokers(), [upgradedPid]);
+
+  // Installing an older version must not downgrade the running newer broker.
+  const olderAgain = await stage("0.0.0-acceptance.1");
+  install(olderAgain.pkg);
+  await rm(olderAgain.cache, { recursive: true });
+  assert.ok((await readFile(registration, "utf8")).includes(secondEntry));
+  assert.equal(managerPid(), upgradedPid);
+  assert.deepEqual(brokers(), [upgradedPid]);
   console.log(
-    `BBC-1 native ${process.platform} restart: two clients reconnected; exactly one broker PID=${restartedPid}`,
+    `BBC-1 native ${process.platform} singleton: second broker refused; downgrade blocked; exactly one broker PID=${upgradedPid}`,
   );
   for (const peer of peers) {
     peer.child.stdin.end();

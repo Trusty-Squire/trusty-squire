@@ -137,6 +137,9 @@ export interface ManagedBrokerUnit {
   activeState: string;
   execStart: string;
   environment: Record<string, string>;
+  mainPid?: number;
+  needDaemonReload?: boolean;
+  fragmentPath?: string;
 }
 
 function execStartArgv(execStart: string): string[] {
@@ -174,7 +177,7 @@ function isBrokerUnit(unit: ManagedBrokerUnit): boolean {
   return execStartArgv(unit.execStart).some((arg) => arg === "broker" || arg === "--squire-broker");
 }
 
-function unitProfileDir(unit: ManagedBrokerUnit): string {
+export function unitProfileDir(unit: ManagedBrokerUnit): string {
   const configured = unit.environment.TRUSTY_SQUIRE_PROFILE_DIR?.trim();
   return configured && configured.length > 0
     ? configured
@@ -223,6 +226,11 @@ export function parseManagedBrokerShow(stdout: string): ManagedBrokerUnit[] {
       activeState: current.activeState ?? "inactive",
       execStart: current.execStart ?? "",
       environment: current.environment ?? {},
+      ...(current.mainPid !== undefined ? { mainPid: current.mainPid } : {}),
+      ...(current.needDaemonReload !== undefined
+        ? { needDaemonReload: current.needDaemonReload }
+        : {}),
+      ...(current.fragmentPath !== undefined ? { fragmentPath: current.fragmentPath } : {}),
     });
     current = {};
   };
@@ -235,6 +243,15 @@ export function parseManagedBrokerShow(stdout: string): ManagedBrokerUnit[] {
     else if (line.startsWith("ActiveState=")) current.activeState = line.slice(12);
     else if (line.startsWith("ExecStart=")) current.execStart = line.slice(10);
     else if (line.startsWith("Environment=")) current.environment = parseEnvironment(line);
+    else if (line.startsWith("MainPID=")) {
+      const pid = Number(line.slice(8).trim());
+      if (Number.isSafeInteger(pid) && pid > 0) current.mainPid = pid;
+    } else if (line.startsWith("NeedDaemonReload=")) {
+      current.needDaemonReload = line.slice(17).trim() === "yes";
+    } else if (line.startsWith("FragmentPath=")) {
+      const frag = line.slice(13).trim();
+      if (frag.length > 0) current.fragmentPath = frag;
+    }
   }
   take();
   return units;

@@ -30,7 +30,9 @@ import {
 } from "./runtime.js";
 import { stopBrowserScope } from "../browser-scope.js";
 import { OperatorBroker, brokerVaultFetchPolicyPath } from "./operator.js";
+import { VERSION } from "../../version.js";
 import { BrokerRefusal } from "./refusal.js";
+import { acquireBrokerSingleton } from "./singleton.js";
 import { listenBroker } from "./transport.js";
 import { listenSharedMcp } from "./mcp-socket.js";
 import { readBrokerUnitMarkerSync } from "./managed-marker.js";
@@ -389,159 +391,203 @@ export async function runBrokerDaemon(): Promise<void> {
   if (!parent.isDirectory() || (parent.mode & 0o077) !== 0 || parent.uid !== process.getuid?.()) {
     throw new Error("Broker socket directory must be owned by this user with mode 0700");
   }
-  const guard = createSessionGuard();
-  // Best effort: an enrolled machine publishes its account so the daemon's own
-  // tool handlers and the account-session-missing surface keep working. An
-  // unenrolled machine publishes nothing and serves anyway.
-  const session = await guard.bind().catch(() => null);
-  setServingAccountId(session?.account_id ?? null);
-  const cellId = createHash("sha256")
-    .update(JSON.stringify([session?.account_id ?? null, profilePathIdentity(CHROME_PROFILE_DIR)]))
-    .digest("hex");
-  // The fd is the broker's sole profile authority. A crash releases it in the
-  // kernel; the remaining inode carries no owner record.
-  let profileElection;
-  try {
-    profileElection = acquireProfileOperationGuard(CHROME_PROFILE_DIR);
-  } catch (error) {
-    if (!(error instanceof ProfileBusyError) || !startedByBrokerService(process.env)) throw error;
-    await takeOverOldBroker(CHROME_PROFILE_DIR);
-    profileElection = acquireProfileOperationGuard(CHROME_PROFILE_DIR);
-  }
-  if (startedByBrokerService(process.env)) {
-    await takeOverSocketBroker(CHROME_PROFILE_DIR, path);
-    await takeOverSocketBroker(CHROME_PROFILE_DIR, sharedMcpSocketPath());
-  }
-  await stopBrowserScope(CHROME_PROFILE_DIR);
-  if (startedByBrokerService(process.env)) await takeOverOldChrome(CHROME_PROFILE_DIR);
-  await drainStaleNamedProfilesAtStartup().catch(() => undefined);
-  // One-time upgrade cleanup. Old file leases are not consulted by this broker.
-  await rm(join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), ".trusty-squire-broker-leases"), {
-    recursive: true,
-    force: true,
+  const managedByService = startedByBrokerService(process.env);
+  const mcpSocket = sharedMcpSocketPath();
+  // Machine-wide singleton election: only one broker may run on the machine at
+  // a time. A newer version supersedes an older one; an older or duplicate
+  // broker refuses before touching sockets, profile locks, or Chrome.
+  const singletonElection = await acquireBrokerSingleton({
+    version: VERSION,
+    profileDir: profilePathIdentity(CHROME_PROFILE_DIR),
+    socket: path,
+    mcpSocket,
+    entry: process.argv[1] ?? "",
+    managedByService,
   });
-  const runtime = new MultiProfileBrokerCustody({
-    defaultProfileDir: CHROME_PROFILE_DIR,
-    preAcquiredProfiles: [CHROME_PROFILE_DIR],
-  });
-  installBrokerBrowserCustody(runtime);
-  setSelfManagedChromeTerminationSignalExitEnabled(false);
-  runtime.claimProfile(CHROME_PROFILE_DIR);
-  const ceremonyJournalPath =
-    process.env.TRUSTY_SQUIRE_CEREMONY_JOURNAL_PATH ||
-    join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");
-  const vaultFetchPolicyPath =
-    process.env.TRUSTY_SQUIRE_VAULT_FETCH_POLICY_PATH?.trim() ||
-    brokerVaultFetchPolicyPath(profilePathIdentity(CHROME_PROFILE_DIR));
-  const operator = new OperatorBroker({
-    registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
-    ceremonyJournalPath,
-    vaultFetchPolicyPath,
-  });
-  const clients = new BrokerClientRegistry();
-  // connect's sign-in runs here, in the process that outlives it.
-  const ceremony = new BrokerCeremonyHost({
-    profileDir: CHROME_PROFILE_DIR,
-    openTab: operatorCeremonyTab(operator),
-    logoutProviders: logoutProvidersThroughSession,
-    expose: async ({ profileDir, callerHasDisplay, namedTunnel, onExpired, windowControl }) =>
-      await exposeSharedBrokerCeremonyDisplay(
-        profileDir,
-        onExpired,
-        windowControl,
-        callerHasDisplay,
-        namedTunnel ?? namedTunnelConfig(),
-      ),
-    pollStatus: async (apiBase, setupCode) => await pollInstallStatus(apiBase, setupCode),
-    finalize: finalizeCeremonyClaim,
-    writeAgentConfigs: writeCeremonyAgentConfigs,
-    detectProviders: detectProviderSessionsFromProfile,
-    log: (line) => process.stderr.write(`${line}\n`),
-  });
-  // The wire listener can accept a connection before the MCP listener finishes
-  // starting and the shutdown runner is installed below.
-  let shutdown: ReturnType<typeof retryableBrokerShutdown> | undefined;
-  let listenerClosed = false;
-  // Only the elected SQLite lock holder may remove a dead predecessor's socket.
-  // The transport itself simply binds and therefore respects live listeners.
-  await unlink(path).catch((error: NodeJS.ErrnoException) => {
-    if (error.code !== "ENOENT") throw error;
-  });
-  const listener = await listenBroker(path, {
-    connected: async (principal, params) => {
-      if (shutdown?.closing()) throw new BrokerRefusal("broker_lost", "Broker is shutting down");
-      const probe = params.probe === true;
-      clients.admit(principal.clientId, probe);
-      return operator.connected();
-    },
-    call: async (principal, method, params, id) => {
-      const execute = async (registeredSignal?: AbortSignal): Promise<unknown> => {
-        if (clients.counts(principal.clientId)) {
-          clients.touch(principal.clientId);
-        }
-        if (shutdown?.closing())
-          throw new BrokerRefusal(
-            "broker_lost",
-            "Broker is shutting down; no operator command was dispatched",
-          );
-        // A session-less close is the lease boundary (formerly client_close):
-        // it ends this connection's claim on the broker.
-        if (method === "close" && typeof params.sessionId !== "string") {
-          return { closed: true };
-        }
-        // The one place every layer is visible at the same instant.
-        if (method === "status")
-          return brokerBusyStatus({
-            maintenanceOwned: false,
-            ...runtime.custodyStatus(),
-            profileHolder: readLockHolder(profilePathIdentity(CHROME_PROFILE_DIR)),
-          });
-        // Enrollment has no account yet, so the account-session check below
-        // has nothing to say about the ceremony.
-        if (method === "ceremony") return await ceremony.call(params);
-        const report = await guard.inspect();
-        if (report.problem !== null) throw new Error(report.problem.message);
-        return await operator.call(principal, method, params, id, registeredSignal);
-      };
-      // Register before guard inspection or runtime awaits. A dropped connection
-      // or an `abort` control frame therefore always sees — and aborts — the
-      // actual in-flight request.
-      return method === "open" || method === "rpc"
-        ? await operator.withRegisteredRequest(principal, id, execute)
-        : await execute();
-    },
-    abort: (principal, requestId) => operator.cancel(principal, requestId),
-    disconnect: async (principal, explicit) => {
-      await operator.disconnect(principal, explicit);
-      clients.retire(principal.clientId);
-    },
-  });
-  // The MCP listener is a separate surface on the elected broker. It does not
-  // participate in profile election, Chrome custody, or the broker wire.
-  const mcpListener = await listenSharedMcp(operator);
-  shutdown = retryableBrokerShutdown(async (): Promise<boolean> => {
-    // A signal is an explicit stop even with live relay clients. Let an
-    // in-flight call finish briefly, then abort the rest and close their tabs.
-    await new Promise((resolve) => setTimeout(resolve, 750));
-    await ceremony.shutdown();
-    await operator.shutdown();
-    if (!(await runtime.close())) {
-      process.stderr.write("[browser-broker] cleanup unproven; retaining physical custody\n");
-      return false;
+  let profileElection: ReturnType<typeof acquireProfileOperationGuard> | undefined;
+  const earlySignal = () => {
+    try {
+      profileElection?.release();
+    } finally {
+      singletonElection.release();
     }
-    if (!listenerClosed) {
-      listenerClosed = true;
-      await mcpListener.close();
-      await listener.close();
-    }
-    profileElection.release();
     process.exit(0);
-  });
-  process.on("SIGINT", () => {
-    void shutdown.run();
-  });
-  process.on("SIGTERM", () => {
-    void shutdown.run();
-  });
-  process.stderr.write(`[browser-broker] listening cell=${cellId} pid=${process.pid}\n`);
+  };
+  process.once("SIGINT", earlySignal);
+  process.once("SIGTERM", earlySignal);
+  let listener: { close(): Promise<void> } | undefined;
+  let mcpListener: { close(): Promise<void> } | undefined;
+  try {
+    const guard = createSessionGuard();
+    // Best effort: an enrolled machine publishes its account so the daemon's own
+    // tool handlers and the account-session-missing surface keep working. An
+    // unenrolled machine publishes nothing and serves anyway.
+    const session = await guard.bind().catch(() => null);
+    setServingAccountId(session?.account_id ?? null);
+    const cellId = createHash("sha256")
+      .update(JSON.stringify([session?.account_id ?? null, profilePathIdentity(CHROME_PROFILE_DIR)]))
+      .digest("hex");
+    // The fd is the broker's sole profile authority. A crash releases it in the
+    // kernel; the remaining inode carries no owner record.
+    const canTakeOver = managedByService || singletonElection.supersededPids.length > 0;
+    try {
+      profileElection = acquireProfileOperationGuard(CHROME_PROFILE_DIR);
+    } catch (error) {
+      if (!(error instanceof ProfileBusyError) || !canTakeOver) throw error;
+      await takeOverOldBroker(CHROME_PROFILE_DIR);
+      profileElection = acquireProfileOperationGuard(CHROME_PROFILE_DIR);
+    }
+    if (canTakeOver) {
+      await takeOverSocketBroker(CHROME_PROFILE_DIR, path);
+      await takeOverSocketBroker(CHROME_PROFILE_DIR, mcpSocket);
+    }
+    await stopBrowserScope(CHROME_PROFILE_DIR);
+    if (canTakeOver) await takeOverOldChrome(CHROME_PROFILE_DIR);
+    await drainStaleNamedProfilesAtStartup().catch(() => undefined);
+    // One-time upgrade cleanup. Old file leases are not consulted by this broker.
+    await rm(join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), ".trusty-squire-broker-leases"), {
+      recursive: true,
+      force: true,
+    });
+    const runtime = new MultiProfileBrokerCustody({
+      defaultProfileDir: CHROME_PROFILE_DIR,
+      preAcquiredProfiles: [CHROME_PROFILE_DIR],
+    });
+    installBrokerBrowserCustody(runtime);
+    setSelfManagedChromeTerminationSignalExitEnabled(false);
+    runtime.claimProfile(CHROME_PROFILE_DIR);
+    const ceremonyJournalPath =
+      process.env.TRUSTY_SQUIRE_CEREMONY_JOURNAL_PATH ||
+      join(dirname(profilePathIdentity(CHROME_PROFILE_DIR)), "ceremony-journal.wal.sqlite");
+    const vaultFetchPolicyPath =
+      process.env.TRUSTY_SQUIRE_VAULT_FETCH_POLICY_PATH?.trim() ||
+      brokerVaultFetchPolicyPath(profilePathIdentity(CHROME_PROFILE_DIR));
+    const operator = new OperatorBroker({
+      registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
+      ceremonyJournalPath,
+      vaultFetchPolicyPath,
+    });
+    const clients = new BrokerClientRegistry();
+    // connect's sign-in runs here, in the process that outlives it.
+    const ceremony = new BrokerCeremonyHost({
+      profileDir: CHROME_PROFILE_DIR,
+      openTab: operatorCeremonyTab(operator),
+      logoutProviders: logoutProvidersThroughSession,
+      expose: async ({ profileDir, callerHasDisplay, namedTunnel, onExpired, windowControl }) =>
+        await exposeSharedBrokerCeremonyDisplay(
+          profileDir,
+          onExpired,
+          windowControl,
+          callerHasDisplay,
+          namedTunnel ?? namedTunnelConfig(),
+        ),
+      pollStatus: async (apiBase, setupCode) => await pollInstallStatus(apiBase, setupCode),
+      finalize: finalizeCeremonyClaim,
+      writeAgentConfigs: writeCeremonyAgentConfigs,
+      detectProviders: detectProviderSessionsFromProfile,
+      log: (line) => process.stderr.write(`${line}\n`),
+    });
+    // The wire listener can accept a connection before the MCP listener finishes
+    // starting and the shutdown runner is installed below.
+    let shutdown: ReturnType<typeof retryableBrokerShutdown> | undefined;
+    let listenerClosed = false;
+    // Only the elected SQLite lock holder may remove a dead predecessor's socket.
+    // The transport itself simply binds and therefore respects live listeners.
+    await unlink(path).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== "ENOENT") throw error;
+    });
+    listener = await listenBroker(path, {
+      connected: async (principal, params) => {
+        if (shutdown?.closing()) throw new BrokerRefusal("broker_lost", "Broker is shutting down");
+        const probe = params.probe === true;
+        clients.admit(principal.clientId, probe);
+        return operator.connected();
+      },
+      call: async (principal, method, params, id) => {
+        const execute = async (registeredSignal?: AbortSignal): Promise<unknown> => {
+          if (clients.counts(principal.clientId)) {
+            clients.touch(principal.clientId);
+          }
+          if (shutdown?.closing())
+            throw new BrokerRefusal(
+              "broker_lost",
+              "Broker is shutting down; no operator command was dispatched",
+            );
+          // A session-less close is the lease boundary (formerly client_close):
+          // it ends this connection's claim on the broker.
+          if (method === "close" && typeof params.sessionId !== "string") {
+            return { closed: true };
+          }
+          // The one place every layer is visible at the same instant.
+          if (method === "status")
+            return brokerBusyStatus({
+              maintenanceOwned: false,
+              ...runtime.custodyStatus(),
+              profileHolder: readLockHolder(profilePathIdentity(CHROME_PROFILE_DIR)),
+            });
+          // Enrollment has no account yet, so the account-session check below
+          // has nothing to say about the ceremony.
+          if (method === "ceremony") return await ceremony.call(params);
+          const report = await guard.inspect();
+          if (report.problem !== null) throw new Error(report.problem.message);
+          return await operator.call(principal, method, params, id, registeredSignal);
+        };
+        // Register before guard inspection or runtime awaits. A dropped connection
+        // or an `abort` control frame therefore always sees — and aborts — the
+        // actual in-flight request.
+        return method === "open" || method === "rpc"
+          ? await operator.withRegisteredRequest(principal, id, execute)
+          : await execute();
+      },
+      abort: (principal, requestId) => operator.cancel(principal, requestId),
+      disconnect: async (principal, explicit) => {
+        await operator.disconnect(principal, explicit);
+        clients.retire(principal.clientId);
+      },
+    });
+    // The MCP listener is a separate surface on the elected broker. It does not
+    // participate in profile election, Chrome custody, or the broker wire.
+    mcpListener = await listenSharedMcp(operator);
+    const activeListener = listener;
+    const activeMcpListener = mcpListener;
+    const activeProfileElection = profileElection;
+    shutdown = retryableBrokerShutdown(async (): Promise<boolean> => {
+      // A signal is an explicit stop even with live relay clients. Let an
+      // in-flight call finish briefly, then abort the rest and close their tabs.
+      await new Promise((resolve) => setTimeout(resolve, 750));
+      await ceremony.shutdown();
+      await operator.shutdown();
+      if (!(await runtime.close())) {
+        process.stderr.write("[browser-broker] cleanup unproven; retaining physical custody\n");
+        return false;
+      }
+      if (!listenerClosed) {
+        listenerClosed = true;
+        await activeMcpListener.close();
+        await activeListener.close();
+      }
+      activeProfileElection.release();
+      singletonElection.release();
+      process.exit(0);
+    });
+    process.off("SIGINT", earlySignal);
+    process.off("SIGTERM", earlySignal);
+    process.on("SIGINT", () => {
+      void shutdown!.run();
+    });
+    process.on("SIGTERM", () => {
+      void shutdown!.run();
+    });
+    process.stderr.write(
+      `[browser-broker] listening version=${VERSION} cell=${cellId} pid=${process.pid}\n`,
+    );
+  } catch (error) {
+    process.off("SIGINT", earlySignal);
+    process.off("SIGTERM", earlySignal);
+    await mcpListener?.close().catch(() => undefined);
+    await listener?.close().catch(() => undefined);
+    profileElection?.release();
+    singletonElection.release();
+    throw error;
+  }
 }

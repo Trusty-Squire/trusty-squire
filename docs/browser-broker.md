@@ -117,50 +117,57 @@ manager exists, `connect` and `mcp server` start one on-demand broker (see
 [Running without a service manager](#running-without-a-service-manager)). They
 never register, restart, or alter a systemd/launchd unit on that path.
 
-On Linux the default is `trusty-squire-broker.service` under
-`$XDG_CONFIG_HOME/systemd/user` (or `~/.config/systemd/user`). Additional physical
-profiles get deterministic `trusty-squire-broker-<digest>.service` units. The
-installer reuses an existing unit serving that profile, including its configured
-socket. Units marked as installer-owned are rewritten when their entry or
-environment changes, but an active broker is never restarted by connect. The
-new definition takes effect on the next service start. Externally maintained
-units, including Beeline's, retain their configuration. New units use
+On Linux the single canonical unit is `trusty-squire-broker.service` under
+`$XDG_CONFIG_HOME/systemd/user` (or `~/.config/systemd/user`). Stale
+per-version or per-config-dir `trusty-squire-broker-*.service` units are
+stopped, disabled, and removed on install. Units marked as installer-owned are
+rewritten when their entry or environment changes (never downgraded below a
+newer installed version), followed by `daemon-reload` and `restart` so the
+newest installed version takes effect immediately. Externally maintained units,
+including Beeline's, retain their configuration. New units use
 `Restart=on-failure`, `RestartSec=5`, a six-start limit within 60 seconds,
-`KillSignal=SIGINT`, and bounded graceful shutdown;
-registration runs `daemon-reload` then `enable --now`.
+`KillSignal=SIGINT`, and bounded graceful shutdown; fresh registration runs
+`daemon-reload` then `enable --now`.
 
-On macOS the corresponding label is `ai.trustysquire.trusty-squire-broker` (with the
-profile digest for additional profiles), under `~/Library/LaunchAgents`. The plist
-sets `RunAtLoad`, `KeepAlive` for unsuccessful exits, a five-second throttle,
-and a bounded exit timeout. A new or unloaded agent is bootstrapped, enabled,
-and started with `kickstart`. A loaded agent keeps running when its plist
-changes; the new definition takes effect at its next bootstrap.
+On macOS the corresponding canonical label is
+`ai.trustysquire.trusty-squire-broker` under `~/Library/LaunchAgents`, and
+stale `ai.trustysquire.trusty-squire-broker-*.plist` files are booted out and
+removed. The plist sets `RunAtLoad`, `KeepAlive` for unsuccessful exits, a
+five-second throttle, and a bounded exit timeout. A new or unloaded agent is
+bootstrapped, enabled, and started with `kickstart`. When an installer-owned
+plist changes on upgrade, the installer boots out the loaded agent and
+re-bootstraps + kickstarts it so the new broker starts immediately.
 Both platforms carry the profile, HOME, PATH, intended display environment,
-and `TRUSTY_SQUIRE_BROKER_UNIT=1`. The installer independently probes both listeners
-before proceeding. Manager stdout alone never establishes readiness.
-At startup, only a service-started broker may stop a predecessor identified by
-the profile's SQLite write lock or broker sockets. It waits for graceful broker
-shutdown before forcing a stuck predecessor; an orphaned Chrome is identified by
-that profile's `SingletonLock` and receives a graceful `SIGINT` first.
+`TRUSTY_SQUIRE_BROKER_VERSION`, and `TRUSTY_SQUIRE_BROKER_UNIT=1`. The
+installer independently probes both listeners before proceeding. Manager stdout
+alone never establishes readiness.
+At startup, every broker acquires a per-user machine-wide singleton lock
+(`/tmp/trusty-squire-broker-singleton-<uid>/singleton.lock.sqlite`). If another
+broker is already running, a strictly newer broker supersedes it via graceful
+`SIGTERM` handover (with bounded `SIGKILL` fallback), while an older or
+duplicate broker refuses before touching sockets or Chrome, so two brokers can
+never coexist on one machine. Only a service-started or superseding broker may
+stop a predecessor identified by the profile's SQLite write lock or broker
+sockets; an orphaned Chrome is identified by that profile's `SingletonLock` and
+receives a graceful `SIGINT` first.
 
 Services execute a durable Node `dist/bin.js broker` entry. If connect runs from an
 npx cache, it first preserves the whole package/dependency tree under
 `~/.trusty-squire/broker/<version>/node_modules`; no service points into `_npx`.
 Client versions use the latest tag; rerunning connect stages the durable entry
-for installer-owned services. A running broker keeps its current code and live
-sessions until its next service start. Existing manually managed units retain
-their entry and configuration and require their owner's service maintenance.
-A deliberate Linux `systemctl --user restart <unit>` or macOS `launchctl bootout`
-followed by `launchctl bootstrap` loads the staged definition. Either action
-creates fresh connections; sessions and dispatched mutations are never restored
-or replayed.
+for installer-owned services and restarts/replaces the running broker on
+upgrade (without downgrading if a newer broker is already installed). Existing
+manually managed units retain their entry and configuration and require their
+owner's service maintenance. Restarting creates fresh relay connections;
+sessions and dispatched mutations are never restored or replayed.
 
 `.github/workflows/broker-service-acceptance.yml` runs native systemd and launchd
 acceptance on Linux and macOS using isolated homes/profiles. The harness installs
 from two versioned package caches, removes each cache, checks the manager's PID
-and registered entry, checks that an upgrade preserves the PID and two connected
-stdio clients, then verifies the new entry after a manager restart and proves a
-stopped service produces no client-spawned broker.
+and registered entry, verifies that upgrading automatically restarts/replaces the
+running broker onto the new version, cleans up stale per-config-dir units,
+reconnects two connected stdio clients, refuses a competing second broker and
+downgrades, and proves a stopped service produces no client-spawned broker.
 It fails when the native manager is unavailable; it does not substitute mocks or
 skip that acceptance.
 
