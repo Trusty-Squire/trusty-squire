@@ -114,7 +114,6 @@ export default function InstallPage() {
       try {
         await apiPost(`/v1/mcp/install/${encodeURIComponent(token)}/claim`, {
           ...(agent !== null ? { agent_identity: agent } : {}),
-          registry_enabled: true,
           tos_version: TOS_VERSION,
           consent_operator_inbox_otp: true,
           consent_captcha_solver: true,

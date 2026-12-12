@@ -90,6 +90,9 @@ export class PrismaAccountStore implements AccountStore {
         tos_version: patch.tos_version,
         consent_inbox_otp: patch.consent_inbox_otp,
         consent_captcha_solver: patch.consent_captcha_solver,
+        ...(patch.consent_registry_enabled !== undefined
+          ? { consent_registry_enabled: patch.consent_registry_enabled }
+          : {}),
       },
     });
   }
@@ -126,6 +129,7 @@ export class PrismaAccountStore implements AccountStore {
     tos_version?: string | null;
     consent_inbox_otp?: boolean | null;
     consent_captcha_solver?: boolean | null;
+    consent_registry_enabled?: boolean | null;
   }): AccountRecord {
     return {
       id: row.id,
@@ -143,6 +147,7 @@ export class PrismaAccountStore implements AccountStore {
       tos_version: row.tos_version ?? null,
       consent_inbox_otp: row.consent_inbox_otp ?? null,
       consent_captcha_solver: row.consent_captcha_solver ?? null,
+      consent_registry_enabled: row.consent_registry_enabled ?? null,
     };
   }
 }

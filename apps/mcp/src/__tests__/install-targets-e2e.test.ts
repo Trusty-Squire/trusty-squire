@@ -1423,4 +1423,57 @@ describe("connect --target=<agent> writes a valid config", () => {
       }
     },
   );
+
+  it("keeps registry contribution off on fresh install and preserves local opt-out on re-pair", async () => {
+    // 1. Fresh install: server returns registry_enabled: false when no choice exists.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_fresh_off",
+      account_id: "acct_registry_optout",
+      install_preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: true,
+      },
+    });
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_registry_optout",
+    );
+    const storage = await openSessionStorage();
+    expect((await storage.read("acct_registry_optout"))?.consent_skillify_telemetry).toBe(false);
+
+    // 2. Re-pair after opting out: even when install_preferences is omitted, local opt-out stays false.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_repair_off",
+      account_id: "acct_registry_optout",
+    });
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: true,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_registry_optout",
+    );
+    expect((await storage.read("acct_registry_optout"))?.consent_skillify_telemetry).toBe(false);
+  });
 });

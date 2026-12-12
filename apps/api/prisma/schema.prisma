@@ -137,6 +137,10 @@ model PairingToken {
   handoff_token              String?
   handoff_expires_at         DateTime?
   handoff_consumed_at        DateTime?
+  // SHA-256 hash of the short-lived, install-scoped broker capability minted
+  // at /initiate so only the broker that initiated this install (never an
+  // ordinary agent session) can retrieve handoff_url after Finish.
+  handoff_capability_hash    String?
 
   @@index([machine_token])
   @@index([handoff_token])
@@ -183,10 +187,11 @@ model Account {
   // /start deep link. null = not linked; notifications fall back to email.
   telegram_chat_id       String?   @map("telegram_chat_id")
   // Explicit onboarding Terms & permissions acceptance recorded server-side.
-  tos_accepted_at        DateTime?
-  tos_version            String?
-  consent_inbox_otp      Boolean?
-  consent_captcha_solver Boolean?
+  tos_accepted_at          DateTime?
+  tos_version              String?
+  consent_inbox_otp        Boolean?
+  consent_captcha_solver   Boolean?
+  consent_registry_enabled Boolean?
 
   oauth_identities              OAuthIdentity[]
   web_sessions                  WebSession[]

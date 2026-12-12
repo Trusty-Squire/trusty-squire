@@ -28,6 +28,7 @@ export interface AccountRecord {
   tos_version?: string | null;
   consent_inbox_otp?: boolean | null;
   consent_captcha_solver?: boolean | null;
+  consent_registry_enabled?: boolean | null;
 }
 
 export interface OnboardingConsentPatch {
@@ -35,6 +36,7 @@ export interface OnboardingConsentPatch {
   tos_version: string;
   consent_inbox_otp: boolean;
   consent_captcha_solver: boolean;
+  consent_registry_enabled?: boolean | null;
 }
 
 // The subset of billing fields the Stripe webhook updates. `subscription_status`
@@ -96,6 +98,7 @@ export class InMemoryAccountStore implements AccountStore {
       tos_version: null,
       consent_inbox_otp: null,
       consent_captcha_solver: null,
+      consent_registry_enabled: null,
     };
     this.accounts.set(acc.id, acc);
     this.accountsByEmail.set(email.toLowerCase(), acc.id);
@@ -144,6 +147,9 @@ export class InMemoryAccountStore implements AccountStore {
     acc.tos_version = patch.tos_version;
     acc.consent_inbox_otp = patch.consent_inbox_otp;
     acc.consent_captcha_solver = patch.consent_captcha_solver;
+    if (patch.consent_registry_enabled !== undefined) {
+      acc.consent_registry_enabled = patch.consent_registry_enabled;
+    }
   }
 
   async deleteAccount(accountId: string): Promise<void> {

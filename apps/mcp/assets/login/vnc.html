@@ -380,10 +380,11 @@
           vncAuthorized = true;
           dot.className = "ok";
           msg.style.display = "none";
+          void checkHandoff();
           if (handoffPollTimer === null) {
             handoffPollTimer = setInterval(() => {
               void checkHandoff();
-            }, 1500);
+            }, 500);
           }
         });
         rfb.addEventListener("disconnect", async () => {

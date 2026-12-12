@@ -231,8 +231,16 @@ export async function finalizeCeremonyClaim(
     ...(consent_skillify_telemetry !== undefined ? { consent_skillify_telemetry } : {}),
     ...(consent_operator_inbox_otp !== undefined ? { consent_operator_inbox_otp } : {}),
   };
+  const storage = await openSessionStorage();
+  const prior = claim.account_id.length > 0 ? await storage.read(claim.account_id) : null;
+  const effectiveBase: SessionData =
+    claim.preferences === undefined &&
+    plan.applyServerPrefs &&
+    prior?.consent_skillify_telemetry !== undefined
+      ? { ...base, consent_skillify_telemetry: prior.consent_skillify_telemetry }
+      : base;
   const session: SessionData = {
-    ...applyInstallPreferences(base, claim.preferences, plan.applyServerPrefs),
+    ...applyInstallPreferences(effectiveBase, claim.preferences, plan.applyServerPrefs),
     api_base_url: plan.baseSession.api_base_url,
     saved_at: new Date().toISOString(),
     agent_session_token: claim.token,
@@ -256,7 +264,6 @@ export async function finalizeCeremonyClaim(
       ? { signedInGitHubUsernames: signedInIdentities.githubUsernames }
       : {}),
   }).catch(() => undefined);
-  const storage = await openSessionStorage();
   await storage.write(session);
   await writeCeremonyAgentConfigs(plan.agentConfigs, session);
   if (plan.twoCaptchaKey !== undefined) await storeTwoCaptchaKey(plan.twoCaptchaKey, session);

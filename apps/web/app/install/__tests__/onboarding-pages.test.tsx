@@ -133,7 +133,7 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     expect(router.push).toHaveBeenCalledWith("/install/channels");
   });
 
-  it("sends registry_enabled: true on /install claim after Google OAuth return", async () => {
+  it("omits registry_enabled on /install claim after Google OAuth return so existing choices are preserved and fresh installs stay off", async () => {
     window.history.replaceState({}, "", "/install?token=tok_reg&claim=1");
     api.apiGet.mockImplementation((path: string) => {
       if (path === "/v1/mcp/install/tok_reg/state") {
@@ -155,13 +155,16 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
       expect(api.apiPost).toHaveBeenCalledWith(
         "/v1/mcp/install/tok_reg/claim",
         expect.objectContaining({
-          registry_enabled: true,
           tos_version: "2026-12",
           consent_operator_inbox_otp: true,
           consent_captcha_solver: true,
         }),
       ),
     );
+    const claimCall = api.apiPost.mock.calls.find(
+      ([path]) => path === "/v1/mcp/install/tok_reg/claim",
+    );
+    expect(claimCall?.[1]).not.toHaveProperty("registry_enabled");
   });
 
   it("exchanges handoff token on /install/channels and renders Vouchflow + Telegram QR with Email fallback", async () => {

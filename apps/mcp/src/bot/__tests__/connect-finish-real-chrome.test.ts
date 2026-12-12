@@ -5,12 +5,13 @@ import {
 } from "node:http";
 import { connect as netConnect, createServer } from "node:net";
 import { createRequire } from "node:module";
-import { execFile, execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { accessSync, constants } from "node:fs";
 import { promisify } from "node:util";
 const execFileAsync = promisify(execFile);
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseToml } from "smol-toml";
@@ -19,8 +20,61 @@ import type { CeremonyView } from "../broker/ceremony.js";
 import { BrokerClient } from "../broker/transport.js";
 import { resolveSquirewrightChromeBinary } from "../driver/index.js";
 
-const TEST_ACCOUNT = "01TESTACCOUNTFINISHPROOF00";
 const SESSION_SECRET = "finish-proof-session-secret";
+const PW_HOME = userInfo().homedir;
+
+function defaultSingletonWritable(): boolean {
+  const dir = join(PW_HOME, ".trusty-squire", "broker-singleton");
+  try {
+    accessSync(dirname(dir), constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    try {
+      accessSync(PW_HOME, constants.W_OK | constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function bwrapAvailable(): boolean {
+  if (process.platform !== "linux") return false;
+  const probe = spawnSync(
+    "bwrap",
+    ["--die-with-parent", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true"],
+    { stdio: "ignore", timeout: 5_000 },
+  );
+  return probe.status === 0;
+}
+
+function spawnForTest(
+  command: string,
+  args: string[],
+  options: { env: NodeJS.ProcessEnv; stdio: ["ignore", "pipe", "pipe"] },
+  squireDir: string,
+): ChildProcess {
+  if (defaultSingletonWritable() || !bwrapAvailable()) {
+    return spawn(command, args, options);
+  }
+  return spawn(
+    "bwrap",
+    [
+      "--die-with-parent",
+      "--bind",
+      "/",
+      "/",
+      "--dev",
+      "/dev",
+      "--bind",
+      squireDir,
+      join(PW_HOME, ".trusty-squire"),
+      command,
+      ...args,
+    ],
+    options,
+  );
+}
 const webDir = fileURLToPath(new URL("../../../../web/", import.meta.url));
 const apiDir = fileURLToPath(new URL("../../../../api/src/", import.meta.url));
 
@@ -28,6 +82,8 @@ let web: ChildProcess | undefined;
 let closeApi: (() => Promise<void>) | undefined;
 let apiProxy: HttpServer | undefined;
 let webProxy: HttpServer | undefined;
+let outerVncProxy: HttpServer | undefined;
+let outerChrome: ChildProcess | undefined;
 let daemon: ChildProcess | undefined;
 let connect: ChildProcess | undefined;
 let client: BrokerClient | undefined;
@@ -46,6 +102,15 @@ beforeEach(async () => {
 afterEach(async () => {
   await client?.release().catch(() => undefined);
   client = undefined;
+  await stopChild(outerChrome);
+  outerChrome = undefined;
+  if (outerVncProxy !== undefined) {
+    await new Promise<void>((resolve) => {
+      outerVncProxy!.closeAllConnections?.();
+      outerVncProxy!.close(() => resolve());
+    });
+    outerVncProxy = undefined;
+  }
   await stopChild(connect);
   connect = undefined;
   await stopChild(daemon, "SIGINT");
@@ -206,11 +271,39 @@ function buildTestDriverJs(): string {
 `;
 }
 
+function buildOuterChannelsObserverJs(): string {
+  return `
+;(() => {
+  if (typeof window === "undefined" || window.__tsOuterChannelsObserver) return;
+  window.__tsOuterChannelsObserver = true;
+  let busy = false;
+  setInterval(async () => {
+    if (busy || location.pathname !== "/install/channels") return;
+    busy = true;
+    try {
+      await fetch("/__test/outer-state", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url: location.href,
+          bodyText: (document.body?.innerText || "").slice(0, 2000),
+        }),
+      });
+    } catch {
+      // Ignore navigation/teardown blips.
+    } finally {
+      busy = false;
+    }
+  }, 150);
+})();
+`;
+}
+
 describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary() !== null)(
   "production install Finish in real Chrome (Squirewright, zero Playwright)",
   () => {
     it(
-      "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish, and cleans up Chrome/Xvfb/noVNC",
+      "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish and a failed first /handoff, redirects the outer noVNC tab to /install/channels, and cleans up Chrome/Xvfb/noVNC",
       {
         timeout: 180_000,
       },
@@ -230,17 +323,24 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         // 2. The test can click the real Finish button and read the real retry alert on
         //    the live Chrome page without Playwright or a CDP TCP debug port.
         let latestDomState: TestDomState | null = null;
+        let outerDomState: { url: string; bodyText: string } | null = null;
+        let outerChannelsGetSeen = false;
         const pendingActions: string[] = [];
 
         const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+        const testAccount = await deps.accountStore.createAccount(
+          "finish@example.test",
+          "Finish Proof",
+        );
+        const testAccountId = testAccount.id;
         await deps.oauthIdentityStore.create({
-          account_id: TEST_ACCOUNT,
+          account_id: testAccountId,
           provider: "google",
           provider_user_id: "finish-proof-google",
           email: "finish@example.test",
         });
         const { record, jwt } = issueSession({
-          account_id: TEST_ACCOUNT,
+          account_id: testAccountId,
           ip: null,
           user_agent: null,
           now: new Date(),
@@ -264,6 +364,23 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             });
             return;
           }
+          if (req.method === "POST" && urlPath === "/__test/outer-state") {
+            const chunks: Buffer[] = [];
+            req.on("data", (chunk: Buffer) => chunks.push(chunk));
+            req.on("end", () => {
+              try {
+                outerDomState = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+                  url: string;
+                  bodyText: string;
+                };
+              } catch {
+                // Ignore malformed partial writes.
+              }
+              res.writeHead(204);
+              res.end();
+            });
+            return;
+          }
           if (req.method === "GET" && urlPath === "/__test/action") {
             const action = pendingActions.shift() ?? null;
             res.writeHead(200, { "content-type": "application/json" });
@@ -273,6 +390,14 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           // Simulate OAuth sign-in completion on the initial unauthenticated visit to `/install?token=...`.
           const parsedUrl = new URL(urlPath, "http://127.0.0.1");
           const cookieHeader = req.headers.cookie ?? "";
+          if (
+            req.method === "GET" &&
+            parsedUrl.pathname === "/install/channels" &&
+            parsedUrl.searchParams.has("handoff") &&
+            !cookieHeader.includes(`${SESSION_COOKIE_NAME}=`)
+          ) {
+            outerChannelsGetSeen = true;
+          }
           if (
             req.method === "GET" &&
             parsedUrl.pathname === "/install" &&
@@ -290,8 +415,10 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
 
           const isInstallChunk =
             req.method === "GET" && urlPath.includes("apps_web_app_install_page_tsx_");
+          const isChannelsChunk =
+            req.method === "GET" && urlPath.includes("apps_web_app_install_channels_page_tsx_");
           const headers = { ...req.headers };
-          if (isInstallChunk) {
+          if (isInstallChunk || isChannelsChunk) {
             delete headers["accept-encoding"];
           }
           const upstreamReq = httpRequest(
@@ -304,13 +431,16 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             },
             (upstreamRes) => {
               const contentType = String(upstreamRes.headers["content-type"] ?? "");
-              if (isInstallChunk && contentType.includes("javascript")) {
+              if ((isInstallChunk || isChannelsChunk) && contentType.includes("javascript")) {
                 const chunks: Buffer[] = [];
                 upstreamRes.on("data", (chunk: Buffer) => chunks.push(chunk));
                 upstreamRes.on("end", () => {
+                  const injected = isInstallChunk
+                    ? buildTestDriverJs()
+                    : buildOuterChannelsObserverJs();
                   const buf = Buffer.concat([
                     Buffer.concat(chunks),
-                    Buffer.from(buildTestDriverJs(), "utf8"),
+                    Buffer.from(injected, "utf8"),
                   ]);
                   const respHeaders = { ...upstreamRes.headers };
                   delete respHeaders["transfer-encoding"];
@@ -365,11 +495,16 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         closeApi = () => app.close();
         const apiOrigin = await app.listen({ port: 0, host: "127.0.0.1" });
 
-        // Local HTTP reverse proxy in front of Fastify so we can inject the
-        // 3x 503 outage on `POST /v1/mcp/install/<code>/finish` without Playwright.
+        // Local HTTP reverse proxy in front of Fastify so we can inject:
+        // 1. A 3x 503 outage on `POST /v1/mcp/install/<code>/finish`
+        // 2. A failed first `POST /v1/mcp/install/<code>/handoff` request (503) to prove
+        //    the broker retries transiently before publishing the outer noVNC redirect.
         let failFinishPosts = false;
         let failedPosts = 0;
         let finishSuffix = "";
+        let handoffSuffix = "";
+        let handoffAttempts = 0;
+        let outerExchangeSuccess = 0;
         apiProxy = createHttpServer((req, res) => {
           const urlPath = req.url ?? "/";
           if (
@@ -383,6 +518,19 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             res.writeHead(503, { "content-type": "application/json" });
             res.end('{"error":"temporary outage"}');
             return;
+          }
+          if (
+            handoffSuffix.length > 0 &&
+            req.method === "POST" &&
+            urlPath.startsWith(handoffSuffix)
+          ) {
+            handoffAttempts += 1;
+            if (handoffAttempts === 1) {
+              req.resume();
+              res.writeHead(503, { "content-type": "application/json" });
+              res.end('{"error":"temporary handoff outage"}');
+              return;
+            }
           }
           const chunks: Buffer[] = [];
           req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -416,6 +564,9 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
                     respHeaders[key] = value;
                   }
                 });
+                if (urlPath === "/v1/mcp/install/handoff/exchange" && upstream.status === 200) {
+                  outerExchangeSuccess += 1;
+                }
                 const buf = Buffer.from(await upstream.arrayBuffer());
                 res.writeHead(upstream.status, respHeaders);
                 res.end(buf);
@@ -502,10 +653,15 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         delete daemonEnv.TRUSTY_SQUIRE_ACCOUNT_ID;
 
         let daemonLogs = "";
-        daemon = spawn(process.execPath, ["--import", requireMcp.resolve("tsx"), binTs, "broker"], {
-          env: daemonEnv,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        daemon = spawnForTest(
+          process.execPath,
+          ["--import", requireMcp.resolve("tsx"), binTs, "broker"],
+          {
+            env: daemonEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+          join(home, ".trusty-squire"),
+        );
         daemon.stdout!.on("data", (chunk) => {
           daemonLogs += String(chunk);
         });
@@ -547,13 +703,14 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         delete connectEnv.WAYLAND_DISPLAY;
         delete connectEnv.TRUSTY_SQUIRE_ACCOUNT_ID;
 
-        connect = spawn(
+        connect = spawnForTest(
           process.execPath,
           ["--import", requireMcp.resolve("tsx"), binTs, "connect", "--target=codex", "--json"],
           {
             env: connectEnv,
             stdio: ["ignore", "pipe", "pipe"],
           },
+          join(home, ".trusty-squire"),
         );
         connect.stdout!.on("data", (chunk) => {
           connectStdout += String(chunk);
@@ -582,6 +739,7 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         expect(code).toBeTruthy();
         if (!code) throw new Error(`missing setup code in ${confirmUrl}`);
         finishSuffix = `/v1/mcp/install/${encodeURIComponent(code)}/finish`;
+        handoffSuffix = `/v1/mcp/install/${encodeURIComponent(code)}/handoff`;
 
         const browserLocation = terminalReport?.browser_location as { kind: string; url?: string };
         expect(browserLocation.url).toContain("finish-proof.invalid");
@@ -609,11 +767,90 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         expect(liveProcs.x11vnc.length, daemonLogs).toBeGreaterThanOrEqual(1);
         expect(liveProcs.websockify.length, daemonLogs).toBeGreaterThanOrEqual(1);
 
+        // Open the REAL outer noVNC viewer page in a separate real Chrome (empty
+        // profile, zero cookies) through a lightweight local proxy so we can observe
+        // the WebSocket RFB connect + sealed handoff artifact fetch + automatic redirect
+        // to /install/channels after the broker retries the failed first /handoff call.
+        let outerWsConnected = false;
+        let outerHandoffArtifactServed = false;
+        outerVncProxy = createHttpServer((req, res) => {
+          const reqPath = req.url ?? "/";
+          const upstreamReq = httpRequest(
+            {
+              hostname: "127.0.0.1",
+              port: vncPort,
+              path: reqPath,
+              method: req.method ?? "GET",
+              headers: { ...req.headers, host: `127.0.0.1:${vncPort}` },
+            },
+            (upstreamRes) => {
+              if (
+                reqPath.startsWith("/handoff-") &&
+                (upstreamRes.statusCode ?? 0) === 200
+              ) {
+                outerHandoffArtifactServed = true;
+              }
+              res.writeHead(upstreamRes.statusCode ?? 200, upstreamRes.headers);
+              upstreamRes.pipe(res);
+            },
+          );
+          upstreamReq.on("error", () => {
+            if (!res.headersSent) {
+              res.writeHead(502);
+              res.end();
+            } else {
+              res.destroy();
+            }
+          });
+          req.pipe(upstreamReq);
+        });
+        outerVncProxy.on("upgrade", (req, socket, head) => {
+          if ((req.url ?? "").startsWith("/websockify")) {
+            outerWsConnected = true;
+          }
+          const upstream = netConnect(vncPort, "127.0.0.1", () => {
+            const rawHeaders: string[] = [];
+            for (let i = 0; i < req.rawHeaders.length; i += 2) {
+              rawHeaders.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+            }
+            upstream.write(
+              `${req.method ?? "GET"} ${req.url ?? "/"} HTTP/${req.httpVersion}\r\n${rawHeaders.join("\r\n")}\r\n\r\n`,
+            );
+            if (head.length > 0) upstream.write(head);
+            upstream.pipe(socket);
+            socket.pipe(upstream);
+          });
+          upstream.on("error", () => socket.destroy());
+          socket.on("error", () => upstream.destroy());
+        });
+        await new Promise<void>((resolve) => outerVncProxy!.listen(0, "127.0.0.1", resolve));
+        const outerVncAddr = outerVncProxy.address();
+        if (outerVncAddr === null || typeof outerVncAddr === "string") {
+          throw new Error("missing outerVncProxy address");
+        }
+        const outerVncUrl = `http://127.0.0.1:${outerVncAddr.port}/${new URL(browserLocation.url!).hash}`;
+        const outerProfileDir = join(home, "outer-novnc-viewer-profile");
+        await mkdir(outerProfileDir, { recursive: true, mode: 0o700 });
+        outerChrome = spawn(
+          resolveSquirewrightChromeBinary()!,
+          [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${outerProfileDir}`,
+            outerVncUrl,
+          ],
+          { stdio: ["ignore", "ignore", "ignore"] },
+        );
+        await waitFor(() => outerWsConnected, 20_000);
+        // Allow RFB authentication to finish and start polling for handoff.
+        await new Promise((r) => setTimeout(r, 700));
+
         // Wait for the real wizard in Chrome to claim the install and the production
         // daemon to persist the claimed session, while keeping the ceremony open until Finish.
         try {
           await waitFor(
-            async () => (await (await openSessionStorage()).read(TEST_ACCOUNT)) !== null,
+            async () => (await (await openSessionStorage()).read(testAccountId)) !== null,
             30_000,
           );
         } catch (err) {
@@ -672,6 +909,23 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           30_000,
         );
 
+        // Verify the broker retried the failed first /handoff request, published the
+        // sealed artifact to noVNC, and the outer noVNC viewer tab automatically
+        // redirected to /install/channels and exchanged the handoff without prompting
+        // for Google sign-in.
+        await waitFor(() => handoffAttempts >= 2 && outerHandoffArtifactServed, 30_000);
+        expect(handoffAttempts).toBe(2);
+        await waitFor(
+          () =>
+            outerChannelsGetSeen &&
+            outerExchangeSuccess === 1 &&
+            outerDomState !== null &&
+            outerDomState.bodyText.includes("Set up approvals"),
+          30_000,
+        );
+        expect(outerDomState!.bodyText).toContain("finish@example.test");
+        expect(outerDomState!.bodyText).not.toContain("Sign in to continue");
+
         await waitFor(async () => {
           const state = (await client!.call("ceremony", { action: "get" })) as CeremonyView;
           return state.state === "none";
@@ -689,18 +943,21 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         }, 15_000);
         expect(daemon.exitCode).toBeNull();
         expect((await deps.pairingTokenStore.find(code)).finished_at).toBeInstanceOf(Date);
-        expect(await (await openSessionStorage()).read(TEST_ACCOUNT)).toMatchObject({
-          account_id: TEST_ACCOUNT,
+        // Fresh install keeps registry contribution OFF (consent_skillify_telemetry: false).
+        expect(await (await openSessionStorage()).read(testAccountId)).toMatchObject({
+          account_id: testAccountId,
           agent_session_token: expect.any(String),
+          consent_skillify_telemetry: false,
           consent_operator_inbox_otp: true,
         });
         const codex = parseToml(await readFile(join(home, ".codex", "config.toml"), "utf8")) as {
           mcp_servers?: { squire?: { env?: Record<string, string> } };
         };
         expect(codex.mcp_servers?.squire?.env).toMatchObject({
-          TRUSTY_SQUIRE_ACCOUNT_ID: TEST_ACCOUNT,
+          TRUSTY_SQUIRE_ACCOUNT_ID: testAccountId,
           TRUSTY_SQUIRE_PROFILE_DIR: profileDir,
         });
+        expect(codex.mcp_servers?.squire?.env).not.toHaveProperty("TRUSTY_SQUIRE_REGISTRY_URL");
 
         // Stop the production daemon cleanly and verify Chrome, Xvfb, x11vnc, and websockify
         // are ALL torn down with zero surviving processes.

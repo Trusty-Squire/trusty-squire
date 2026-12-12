@@ -48,6 +48,7 @@ interface AccountRow {
   tos_version?: string | null;
   consent_inbox_otp?: boolean | null;
   consent_captcha_solver?: boolean | null;
+  consent_registry_enabled?: boolean | null;
 }
 
 interface TelegramLinkTokenRow {
@@ -359,6 +360,7 @@ export interface ApiPrismaClient {
       handoff_token?: string | null;
       handoff_expires_at?: Date | null;
       handoff_consumed_at?: Date | null;
+      handoff_capability_hash?: string | null;
     } | null>;
     findFirst?(args: { where: Record<string, unknown> }): Promise<{
       token: string;
@@ -371,10 +373,12 @@ export interface ApiPrismaClient {
       machine_token: string | null;
       registry_enabled?: boolean | null;
       consent_operator_inbox_otp?: boolean | null;
+      google_email?: string | null;
       finished_at?: Date | null;
       handoff_token?: string | null;
       handoff_expires_at?: Date | null;
       handoff_consumed_at?: Date | null;
+      handoff_capability_hash?: string | null;
     } | null>;
     update(args: { where: { token: string }; data: Record<string, unknown> }): Promise<{
       token: string;

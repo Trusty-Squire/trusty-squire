@@ -1395,6 +1395,7 @@ async function runInstallClaim(
   options.reportSignInOpen(initiate.confirm_url, options.placed.value ?? { kind: "none" });
 
   const namedTunnel = skipBrowser ? null : namedTunnelConfig();
+  const handoffCapability = (initiate as { handoff_capability?: unknown }).handoff_capability;
   // Both default and `--skip-browser` hand the ceremony off to the broker
   // daemon so `connect` never opens a browser under `--skip-browser` and never
   // blocks in the foreground waiting for a pending claim.
@@ -1402,6 +1403,9 @@ async function runInstallClaim(
     action: "start",
     confirmUrl: initiate.confirm_url,
     setupCode: initiate.setup_code,
+    ...(typeof handoffCapability === "string" && handoffCapability.length > 0 && !skipBrowser
+      ? { handoffCapability }
+      : {}),
     apiBase,
     ttlMs: Math.max(1, ceremonyDeadline - Date.now()),
     callerHasDisplay: skipBrowser ? false : hasDisplay(),

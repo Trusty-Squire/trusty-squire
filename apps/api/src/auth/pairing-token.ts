@@ -58,6 +58,10 @@ export interface PairingTokenRecord {
   handoff_token?: string | null;
   handoff_expires_at?: Date | null;
   handoff_consumed_at?: Date | null;
+  // SHA-256 hash of the short-lived, install-scoped broker capability minted at
+  // /initiate so only the broker that initiated this install (never an ordinary
+  // agent session) can retrieve handoff_url after Finish.
+  handoff_capability_hash?: string | null;
 }
 
 export interface PairingTokenStore {
@@ -78,10 +82,12 @@ export interface PairingTokenStore {
   // record is missing or has not been claimed.
   markFinished(token: string, now: Date): Promise<boolean>;
   // Atomically records Finish AND stores the single-use handoff token in one
-  // write, enforcing install expiry (`now <= expires_at`). Returns the stored
-  // handoff token (existing if already finished, null if already consumed).
+  // write, enforcing install expiry (`now <= expires_at`) and account ownership.
+  // Returns the stored handoff token (existing if already finished, null if
+  // already consumed).
   finishAndIssueHandoff?(
     token: string,
+    accountId: string,
     now: Date,
     handoffToken: string,
     handoffExpiresAt: Date,
@@ -89,6 +95,7 @@ export interface PairingTokenStore {
     | { status: "ok"; account_id: string; handoff_token: string | null }
     | { status: "expired" }
     | { status: "not_claimed" }
+    | { status: "forbidden" }
     | { status: "not_found" }
   >;
   // Issue (or return existing) single-use handoff token for a claimed/delivered
@@ -109,6 +116,7 @@ export function issuePairingToken(
   now: Date,
   agentIdentity: string | null = null,
   machineToken: string | null = null,
+  handoffCapabilityHash: string | null = null,
 ): PairingTokenRecord {
   return {
     token: Buffer.from(randomBytes(TOKEN_BYTES)).toString("base64url"),
@@ -126,6 +134,7 @@ export function issuePairingToken(
     handoff_token: null,
     handoff_expires_at: null,
     handoff_consumed_at: null,
+    handoff_capability_hash: handoffCapabilityHash,
   };
 }
 
@@ -191,6 +200,7 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
 
   async finishAndIssueHandoff(
     token: string,
+    accountId: string,
     now: Date,
     handoffToken: string,
     handoffExpiresAt: Date,
@@ -198,6 +208,7 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
     | { status: "ok"; account_id: string; handoff_token: string | null }
     | { status: "expired" }
     | { status: "not_claimed" }
+    | { status: "forbidden" }
     | { status: "not_found" }
   > {
     const r = this.rows.get(token);
@@ -208,6 +219,9 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
     }
     if ((r.status !== "claimed" && r.status !== "delivered") || r.account_id === null) {
       return { status: "not_claimed" };
+    }
+    if (r.account_id !== accountId) {
+      return { status: "forbidden" };
     }
     if (r.finished_at === null) {
       r.finished_at = now;

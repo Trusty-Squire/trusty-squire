@@ -28,6 +28,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
         handoff_token: record.handoff_token ?? null,
         handoff_expires_at: record.handoff_expires_at ?? null,
         handoff_consumed_at: record.handoff_consumed_at ?? null,
+        handoff_capability_hash: record.handoff_capability_hash ?? null,
       },
     });
   }
@@ -109,6 +110,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
 
   async finishAndIssueHandoff(
     token: string,
+    accountId: string,
     now: Date,
     handoffToken: string,
     handoffExpiresAt: Date,
@@ -116,13 +118,16 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     | { status: "ok"; account_id: string; handoff_token: string | null }
     | { status: "expired" }
     | { status: "not_claimed" }
+    | { status: "forbidden" }
     | { status: "not_found" }
   > {
-    // Single atomic update: publish finished_at and handoff_token together so
-    // no poller can ever observe finished=true before handoff_token is stored.
+    // Single atomic update: publish finished_at and handoff_token together only
+    // for the owning account while the install window is live so no poller can
+    // ever observe finished=true before handoff_token is stored.
     await this.prisma.pairingToken.updateMany({
       where: {
         token,
+        account_id: accountId,
         status: { in: ["claimed", "delivered"] },
         expires_at: { gt: now },
         finished_at: null,
@@ -139,6 +144,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     if ((row.status !== "claimed" && row.status !== "delivered") || row.account_id === null) {
       return { status: "not_claimed" };
     }
+    if (row.account_id !== accountId) return { status: "forbidden" };
     if (row.finished_at === null) return { status: "not_claimed" };
     const activeToken =
       row.handoff_token != null &&
@@ -223,6 +229,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     handoff_token?: string | null;
     handoff_expires_at?: Date | null;
     handoff_consumed_at?: Date | null;
+    handoff_capability_hash?: string | null;
   }): PairingTokenRecord {
     return {
       token: row.token,
@@ -240,6 +247,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
       handoff_token: row.handoff_token ?? null,
       handoff_expires_at: row.handoff_expires_at ?? null,
       handoff_consumed_at: row.handoff_consumed_at ?? null,
+      handoff_capability_hash: row.handoff_capability_hash ?? null,
     };
   }
 }

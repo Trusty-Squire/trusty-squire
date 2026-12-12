@@ -1,8 +1,9 @@
 // MCP install handshake — the browser-confirm step that binds a local
 // machine to an account.
 //
-//   POST /v1/mcp/install/initiate         CLI mints a setup_code +
-//                                         browser confirm_url.
+//   POST /v1/mcp/install/initiate         CLI mints a setup_code,
+//                                         browser confirm_url, and an
+//                                         install-scoped handoff_capability.
 //   GET  /v1/mcp/install/:code/status     Broker daemon polls; once
 //                                         `claimed`, delivers the raw
 //                                         bearer token exactly once, then
@@ -13,15 +14,19 @@
 //   POST /v1/mcp/install/:code/claim      PWA (web auth) marks the
 //                                         setup_code claimed, creates
 //                                         an AgentSession, returns ok.
-//   POST /v1/mcp/install/:code/finish     PWA records the person's Finish
-//                                         press, so the broker daemon can
-//                                         close the sign-in window.
+//   POST /v1/mcp/install/:code/finish     PWA (owning web auth) records
+//                                         Finish and atomically mints a
+//                                         single-use handoff token.
+//   POST /v1/mcp/install/:code/handoff    Broker daemon presents the
+//                                         install's handoff_capability to
+//                                         retrieve handoff_url after Finish.
 //
-// Initiate + status + state + finish are unauthenticated by design (the CLI
-// has no credentials yet, and Finish only says the window may close). The
-// TTL + single-use semantics bound the attack surface.
+// Initiate + status + state are unauthenticated by design (the CLI has no
+// credentials yet). Claim and Finish require the owning web session, and
+// Handoff requires the short-lived install-scoped broker capability (never
+// an ordinary AgentSession).
 
-import { randomBytes } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { issueAgentSession } from "../auth/agent.js";
@@ -32,7 +37,18 @@ import type { ApiDeps } from "../services/deps.js";
 
 const HANDOFF_TTL_MS = 5 * 60 * 1000;
 const HANDOFF_TOKEN_BYTES = 32;
+export const HANDOFF_CAPABILITY_HEADER = "x-handoff-capability";
 export const CURRENT_TOS_VERSION = "2026-12";
+
+function hashHandoffCapability(capability: string): string {
+  return createHash("sha256").update(capability, "utf8").digest("hex");
+}
+
+function verifyHandoffCapability(presented: string, expectedHash: string): boolean {
+  const actual = Buffer.from(hashHandoffCapability(presented), "utf8");
+  const expected = Buffer.from(expectedHash, "utf8");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
 
 const initiateBody = z
   .object({
@@ -67,7 +83,7 @@ function installPreferences(record: {
   consent_operator_inbox_otp: boolean | null;
 }) {
   return {
-    registry_enabled: record.registry_enabled !== false,
+    registry_enabled: record.registry_enabled === true,
     consent_operator_inbox_otp: record.consent_operator_inbox_otp !== false,
   };
 }
@@ -112,12 +128,19 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     // the early CLI sent. Either works.
     const agentIdentity = parsed.data?.agent_identity ?? parsed.data?.target ?? null;
     const machineToken = parsed.data?.machine_token ?? null;
-    const record = issuePairingToken(now, agentIdentity, machineToken);
+    const handoffCapability = randomBytes(HANDOFF_TOKEN_BYTES).toString("base64url");
+    const record = issuePairingToken(
+      now,
+      agentIdentity,
+      machineToken,
+      hashHandoffCapability(handoffCapability),
+    );
     await opts.deps.pairingTokenStore.insert(record);
     return reply.code(201).send({
       setup_code: record.token,
       confirm_url: `${installBaseUrl}?token=${encodeURIComponent(record.token)}`,
       expires_at: record.expires_at.toISOString(),
+      handoff_capability: handoffCapability,
     });
   });
 
@@ -211,109 +234,127 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     return reply.code(200).send({ status: record.status });
   });
 
-  // Finish arrives from the install page itself, same-origin, so no browser
-  // permission prompt stands between the press and the record. Finish and the
-  // handoff token are published atomically while the install window is live;
-  // only an authenticated web session owning the install receives handoff_url.
-  fastify.post<{ Params: { code: string } }>("/v1/mcp/install/:code/finish", async (req, reply) => {
-    if (opts.resolveAuth !== undefined) {
-      await opts.resolveAuth(req);
-    }
-    const now = opts.deps.now?.() ?? new Date();
-    const candidate = randomBytes(HANDOFF_TOKEN_BYTES).toString("base64url");
-    const handoffExpiresAt = new Date(now.getTime() + HANDOFF_TTL_MS);
+  // Finish arrives from the install page itself, same-origin, authenticated by
+  // the owning web session. Finish and the handoff token are published
+  // atomically while the install window is live; unauthenticated callers,
+  // ordinary agent sessions, and non-owning accounts are rejected.
+  fastify.post<{ Params: { code: string } }>(
+    "/v1/mcp/install/:code/finish",
+    { preHandler: opts.requireWeb },
+    async (req, reply) => {
+      const auth = req.auth!;
+      if (auth.kind !== "web") return;
+      const now = opts.deps.now?.() ?? new Date();
+      const candidate = randomBytes(HANDOFF_TOKEN_BYTES).toString("base64url");
+      const handoffExpiresAt = new Date(now.getTime() + HANDOFF_TTL_MS);
 
-    let ownerAccountId: string | null = null;
-    let issuedHandoffToken: string | null = null;
-    if (opts.deps.pairingTokenStore.finishAndIssueHandoff !== undefined) {
-      const result = await opts.deps.pairingTokenStore.finishAndIssueHandoff(
-        req.params.code,
-        now,
-        candidate,
-        handoffExpiresAt,
-      );
-      if (result.status === "not_found") {
-        reply.code(404).send({ error: "not_found" });
-        return;
-      }
-      if (result.status === "expired") {
-        reply.code(410).send({ error: "install_expired" });
-        return;
-      }
-      if (result.status === "not_claimed") {
-        reply.code(409).send({ error: "not_claimed" });
-        return;
-      }
-      ownerAccountId = result.account_id;
-      issuedHandoffToken = result.handoff_token;
-    } else {
-      const record = await opts.deps.pairingTokenStore.find(req.params.code);
-      if (record === null) {
-        reply.code(404).send({ error: "not_found" });
-        return;
-      }
-      if (now > record.expires_at) {
-        reply.code(410).send({ error: "install_expired" });
-        return;
-      }
-      if (!(await opts.deps.pairingTokenStore.markFinished(req.params.code, now))) {
-        reply.code(409).send({ error: "not_claimed" });
-        return;
-      }
-      ownerAccountId = record.account_id;
-    }
-
-    const isAuthenticatedOwner =
-      req.auth?.kind === "web" &&
-      ownerAccountId !== null &&
-      req.auth.account_id === ownerAccountId;
-    const handoffUrl =
-      isAuthenticatedOwner && issuedHandoffToken !== null
-        ? channelsHandoffUrl(issuedHandoffToken)
-        : undefined;
-    return reply.code(200).send({
-      ok: true,
-      ...(handoffUrl !== undefined ? { handoff_url: handoffUrl } : {}),
-    });
-  });
-
-  // Authenticated handoff retrieval for the claimed broker daemon. Setup-code
-  // holders without the owning account's agent session token cannot read the
-  // handoff URL, and expired install windows are rejected.
-  if (opts.requireAgent !== undefined) {
-    fastify.post<{ Params: { code: string } }>(
-      "/v1/mcp/install/:code/handoff",
-      { preHandler: opts.requireAgent },
-      async (req, reply) => {
-        const auth = req.auth!;
-        if (auth.kind !== "agent") return;
-        const now = opts.deps.now?.() ?? new Date();
-        const record = await opts.deps.pairingTokenStore.find(req.params.code);
-        if (record === null) {
+      let issuedHandoffToken: string | null = null;
+      if (opts.deps.pairingTokenStore.finishAndIssueHandoff !== undefined) {
+        const result = await opts.deps.pairingTokenStore.finishAndIssueHandoff(
+          req.params.code,
+          auth.account_id,
+          now,
+          candidate,
+          handoffExpiresAt,
+        );
+        if (result.status === "not_found") {
           reply.code(404).send({ error: "not_found" });
           return;
         }
-        if (record.account_id !== auth.account_id) {
+        if (result.status === "expired") {
+          reply.code(410).send({ error: "install_expired" });
+          return;
+        }
+        if (result.status === "not_claimed") {
+          reply.code(409).send({ error: "not_claimed" });
+          return;
+        }
+        if (result.status === "forbidden") {
           reply.code(403).send({ error: "forbidden" });
+          return;
+        }
+        issuedHandoffToken = result.handoff_token;
+      } else {
+        const record = await opts.deps.pairingTokenStore.find(req.params.code);
+        if (record === null) {
+          reply.code(404).send({ error: "not_found" });
           return;
         }
         if (now > record.expires_at) {
           reply.code(410).send({ error: "install_expired" });
           return;
         }
-        if (record.finished_at === null) {
-          reply.code(409).send({ error: "not_finished" });
+        if (
+          (record.status !== "claimed" && record.status !== "delivered") ||
+          record.account_id === null
+        ) {
+          reply.code(409).send({ error: "not_claimed" });
           return;
         }
-        const handoffUrl = activeHandoffUrl(record, now);
-        if (handoffUrl === undefined) {
-          reply.code(410).send({ error: "handoff_expired" });
+        if (record.account_id !== auth.account_id) {
+          reply.code(403).send({ error: "forbidden" });
           return;
         }
-        return reply.code(200).send({ handoff_url: handoffUrl });
-      },
-    );
-  }
+        if (!(await opts.deps.pairingTokenStore.markFinished(req.params.code, now))) {
+          reply.code(409).send({ error: "not_claimed" });
+          return;
+        }
+      }
+
+      const handoffUrl =
+        issuedHandoffToken !== null ? channelsHandoffUrl(issuedHandoffToken) : undefined;
+      return reply.code(200).send({
+        ok: true,
+        ...(handoffUrl !== undefined ? { handoff_url: handoffUrl } : {}),
+      });
+    },
+  );
+
+  // Handoff retrieval for the broker daemon that initiated this install.
+  // Requires the separate, short-lived, install-scoped handoff_capability
+  // minted at /initiate — ordinary AgentSession bearer tokens (even for the
+  // same account) are never accepted so an agent cannot mint a human web
+  // session on an unenrolled account.
+  fastify.post<{ Params: { code: string } }>(
+    "/v1/mcp/install/:code/handoff",
+    async (req, reply) => {
+      const rawCap = req.headers[HANDOFF_CAPABILITY_HEADER];
+      const presented = typeof rawCap === "string" ? rawCap.trim() : "";
+      if (presented.length === 0) {
+        reply
+          .code(req.headers.authorization !== undefined ? 403 : 401)
+          .send({ error: "handoff_capability_required" });
+        return;
+      }
+      const now = opts.deps.now?.() ?? new Date();
+      const record = await opts.deps.pairingTokenStore.find(req.params.code);
+      if (record === null) {
+        reply.code(404).send({ error: "not_found" });
+        return;
+      }
+      if (
+        record.handoff_capability_hash == null ||
+        !verifyHandoffCapability(presented, record.handoff_capability_hash)
+      ) {
+        reply.code(403).send({ error: "invalid_handoff_capability" });
+        return;
+      }
+      if (now > record.expires_at) {
+        reply.code(410).send({ error: "install_expired" });
+        return;
+      }
+      if (record.finished_at === null) {
+        reply.code(409).send({ error: "not_finished" });
+        return;
+      }
+      const handoffUrl = activeHandoffUrl(record, now);
+      if (handoffUrl === undefined) {
+        reply.code(410).send({ error: "handoff_expired" });
+        return;
+      }
+      return reply.code(200).send({ handoff_url: handoffUrl });
+    },
+  );
 
   // Single-use 5-minute onboarding handoff exchange. Allows the user's real
   // browser (via noVNC outer-page transition or local OS browser auto-open) to
@@ -429,6 +470,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       // before consent is durably recorded, and legacy claims never fabricate
       // acceptance that did not happen.
       const existingAccount = await opts.deps.accountStore.findAccountById(auth.account_id);
+      const explicitRegistry = parsed.data?.registry_enabled;
       const hasExplicitTos = parsed.data?.tos_version !== undefined;
       if (hasExplicitTos) {
         if (parsed.data?.tos_version !== CURRENT_TOS_VERSION) {
@@ -448,6 +490,9 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
                 ? parsed.data.consent_operator_inbox_otp
                 : (existingAccount?.consent_inbox_otp ?? true),
             consent_captcha_solver: true,
+            ...(explicitRegistry !== undefined
+              ? { consent_registry_enabled: explicitRegistry }
+              : {}),
           });
         }
       } else if (existingAccount !== null) {
@@ -463,14 +508,21 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
           return;
         }
         if (
-          parsed.data?.consent_operator_inbox_otp !== undefined &&
+          (parsed.data?.consent_operator_inbox_otp !== undefined ||
+            explicitRegistry !== undefined) &&
           opts.deps.accountStore.recordOnboardingConsent !== undefined
         ) {
           await opts.deps.accountStore.recordOnboardingConsent(auth.account_id, {
             tos_accepted_at: existingAccount.tos_accepted_at,
             tos_version: existingAccount.tos_version,
-            consent_inbox_otp: parsed.data.consent_operator_inbox_otp,
+            consent_inbox_otp:
+              parsed.data?.consent_operator_inbox_otp !== undefined
+                ? parsed.data.consent_operator_inbox_otp
+                : (existingAccount.consent_inbox_otp ?? true),
             consent_captcha_solver: existingAccount.consent_captcha_solver ?? false,
+            ...(explicitRegistry !== undefined
+              ? { consent_registry_enabled: explicitRegistry }
+              : {}),
           });
         }
       }
@@ -479,7 +531,12 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         parsed.data?.consent_operator_inbox_otp !== undefined
           ? parsed.data.consent_operator_inbox_otp
           : (existingAccount?.consent_inbox_otp ?? true);
-      const effectiveRegistryEnabled = parsed.data?.registry_enabled !== false;
+      // Preserve any previously recorded registry preference when omitted;
+      // keep contribution OFF (null -> false) when no choice exists.
+      const effectiveRegistryEnabled: boolean | null =
+        explicitRegistry !== undefined
+          ? explicitRegistry
+          : (existingAccount?.consent_registry_enabled ?? null);
 
       // Mint an AgentSession bound to the authenticated account. Prefer
       // the agent_identity from the claim body (PWA echo), fall back to
@@ -498,7 +555,9 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         raw_token,
         now,
         {
-          registry_enabled: effectiveRegistryEnabled,
+          ...(effectiveRegistryEnabled !== null
+            ? { registry_enabled: effectiveRegistryEnabled }
+            : {}),
           consent_operator_inbox_otp: effectiveInboxOtp,
           ...(auth.google_email !== undefined ? { google_email: auth.google_email } : {}),
         },

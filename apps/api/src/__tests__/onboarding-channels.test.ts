@@ -104,7 +104,7 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     const handoffToken = new URL(handoff_url).searchParams.get("handoff")!;
     expect(handoffToken.length).toBeGreaterThan(16);
 
-    // Claim preserves default-on registry preference.
+    // Fresh install omits registry_enabled: contribution stays OFF by default.
     const statusRes = await app.inject({
       method: "GET",
       url: `/v1/mcp/install/${setup_code}/status`,
@@ -112,9 +112,10 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     expect(statusRes.statusCode).toBe(200);
     expect(statusRes.json()).toMatchObject({
       status: "claimed",
-      install_preferences: { registry_enabled: true, consent_operator_inbox_otp: true },
+      install_preferences: { registry_enabled: false, consent_operator_inbox_otp: true },
     });
     expect(statusRes.json()).not.toHaveProperty("handoff_url");
+    expect((await deps.accountStore.findAccountById(account.id))?.consent_registry_enabled).toBeNull();
 
     // First exchange on the user's real browser sets the session cookie.
     const exchange = await app.inject({
@@ -267,11 +268,11 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     expect(preserved?.consent_inbox_otp).toBe(false);
 
     // Advance past the 10-minute install window: Finish & /handoff must refuse 410 and mint nothing.
-    const statusBeforeExpiry = await app.inject({
+    const init2Body = init2.json() as { setup_code: string; handoff_capability: string };
+    await app.inject({
       method: "GET",
       url: `/v1/mcp/install/${code2}/status`,
     });
-    const agentTok = (statusBeforeExpiry.json() as { agent_session_token: string }).agent_session_token;
     nowMs += 11 * 60 * 1000;
     const expiredFinish = await app.inject({
       method: "POST",
@@ -282,9 +283,251 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     const expiredHandoff = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${code2}/handoff`,
-      headers: { authorization: `Bearer ${agentTok}` },
+      headers: { "x-handoff-capability": init2Body.handoff_capability },
     });
     expect(expiredHandoff.statusCode).toBe(410);
+  });
+
+  it("denies ordinary agent sessions on /handoff and /finish while allowing the install-scoped broker capability", async () => {
+    const account = await deps.accountStore.createAccount("cap@example.test", "Cap User");
+    const otherAccount = await deps.accountStore.createAccount("other@example.test", "Other User");
+    const ownerCookie = await webCookieFor(account.id);
+    const otherCookie = await webCookieFor(otherAccount.id);
+    const existingAgentToken = await agentTokenFor(account.id);
+
+    const initA = await app.inject({ method: "POST", url: "/v1/mcp/install/initiate", payload: {} });
+    const { setup_code: codeA, handoff_capability: capA } = initA.json() as {
+      setup_code: string;
+      handoff_capability: string;
+    };
+    const initB = await app.inject({ method: "POST", url: "/v1/mcp/install/initiate", payload: {} });
+    const { handoff_capability: capB } = initB.json() as {
+      setup_code: string;
+      handoff_capability: string;
+    };
+
+    const claimRes = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${codeA}/claim`,
+      headers: { cookie: ownerCookie },
+      payload: { tos_version: "2026-12", consent_captcha_solver: true },
+    });
+    expect(claimRes.statusCode).toBe(200);
+
+    const statusRes = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${codeA}/status`,
+    });
+    const newlyMintedAgentToken = (statusRes.json() as { agent_session_token: string })
+      .agent_session_token;
+
+    // Unauthenticated, agent-session, and non-owning web calls to /finish are all denied.
+    expect(
+      (await app.inject({ method: "POST", url: `/v1/mcp/install/${codeA}/finish` })).statusCode,
+    ).toBe(401);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/finish`,
+          headers: { authorization: `Bearer ${existingAgentToken}` },
+        })
+      ).statusCode,
+    ).toBe(401);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/finish`,
+          headers: { cookie: otherCookie },
+        })
+      ).statusCode,
+    ).toBe(403);
+
+    // Owning web session records Finish.
+    const finishRes = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${codeA}/finish`,
+      headers: { cookie: ownerCookie },
+    });
+    expect(finishRes.statusCode).toBe(200);
+    const { handoff_url } = finishRes.json() as { ok: boolean; handoff_url: string };
+
+    // Ordinary agent sessions (pre-existing or newly minted) are DENIED on /handoff.
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: { authorization: `Bearer ${existingAgentToken}` },
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: { authorization: `Bearer ${newlyMintedAgentToken}` },
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: { "x-handoff-capability": existingAgentToken },
+        })
+      ).statusCode,
+    ).toBe(403);
+    // Capability from a different install is denied.
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: { "x-handoff-capability": capB },
+        })
+      ).statusCode,
+    ).toBe(403);
+    // Missing capability is denied.
+    expect(
+      (await app.inject({ method: "POST", url: `/v1/mcp/install/${codeA}/handoff` })).statusCode,
+    ).toBe(401);
+
+    // Only the install-scoped broker capability succeeds.
+    const brokerRes = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${codeA}/handoff`,
+      headers: { "x-handoff-capability": capA },
+    });
+    expect(brokerRes.statusCode).toBe(200);
+    expect(brokerRes.json()).toEqual({ handoff_url });
+  });
+
+  it("keeps registry contribution off on fresh install and preserves opt-out and opt-in on re-pair", async () => {
+    const fresh = await deps.accountStore.createAccount("fresh-reg@example.test", "Fresh Reg");
+    const freshCookie = await webCookieFor(fresh.id);
+
+    // 1. Fresh install omitting registry_enabled stays OFF (false).
+    const initFresh = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      payload: {},
+    });
+    const freshCode = (initFresh.json() as { setup_code: string }).setup_code;
+    const freshClaim = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${freshCode}/claim`,
+      headers: { cookie: freshCookie },
+      payload: {
+        tos_version: "2026-12",
+        consent_operator_inbox_otp: true,
+        consent_captcha_solver: true,
+      },
+    });
+    expect(freshClaim.statusCode).toBe(200);
+    const freshStatus = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${freshCode}/status`,
+    });
+    expect(freshStatus.json().install_preferences).toEqual({
+      registry_enabled: false,
+      consent_operator_inbox_otp: true,
+    });
+
+    // 2. Explicit opt-out followed by a re-pair omitting registry_enabled preserves OFF.
+    const optedOut = await deps.accountStore.createAccount("optout@example.test", "Opt Out");
+    const optOutCookie = await webCookieFor(optedOut.id);
+
+    const initOut1 = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      payload: {},
+    });
+    const codeOut1 = (initOut1.json() as { setup_code: string }).setup_code;
+    await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${codeOut1}/claim`,
+      headers: { cookie: optOutCookie },
+      payload: {
+        tos_version: "2026-12",
+        registry_enabled: false,
+        consent_captcha_solver: true,
+      },
+    });
+    expect((await deps.accountStore.findAccountById(optedOut.id))?.consent_registry_enabled).toBe(
+      false,
+    );
+
+    const initOut2 = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      payload: {},
+    });
+    const codeOut2 = (initOut2.json() as { setup_code: string }).setup_code;
+    const repairOut = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${codeOut2}/claim`,
+      headers: { cookie: optOutCookie },
+      payload: {
+        tos_version: "2026-12",
+        consent_operator_inbox_otp: true,
+        consent_captcha_solver: true,
+      },
+    });
+    expect(repairOut.statusCode).toBe(200);
+    const repairOutStatus = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${codeOut2}/status`,
+    });
+    expect(repairOutStatus.json().install_preferences.registry_enabled).toBe(false);
+    expect((await deps.accountStore.findAccountById(optedOut.id))?.consent_registry_enabled).toBe(
+      false,
+    );
+
+    // 3. Explicit opt-in followed by a re-pair omitting registry_enabled preserves ON.
+    const optedIn = await deps.accountStore.createAccount("optin@example.test", "Opt In");
+    const optInCookie = await webCookieFor(optedIn.id);
+
+    const initIn1 = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      payload: {},
+    });
+    const codeIn1 = (initIn1.json() as { setup_code: string }).setup_code;
+    await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${codeIn1}/claim`,
+      headers: { cookie: optInCookie },
+      payload: {
+        tos_version: "2026-12",
+        registry_enabled: true,
+        consent_captcha_solver: true,
+      },
+    });
+    const initIn2 = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      payload: {},
+    });
+    const codeIn2 = (initIn2.json() as { setup_code: string }).setup_code;
+    await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${codeIn2}/claim`,
+      headers: { cookie: optInCookie },
+      payload: {
+        tos_version: "2026-12",
+        consent_operator_inbox_otp: true,
+        consent_captcha_solver: true,
+      },
+    });
+    const repairInStatus = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${codeIn2}/status`,
+    });
+    expect(repairInStatus.json().install_preferences.registry_enabled).toBe(true);
   });
 
   it("forces biometric approval when a Vouchflow device enrolls before an auto-commit finishes", async () => {
