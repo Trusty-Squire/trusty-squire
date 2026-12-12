@@ -1,8 +1,9 @@
 // MCP install handshake — the browser-confirm step that binds a local
 // machine to an account.
 //
-//   POST /v1/mcp/install/initiate         CLI mints a setup_code +
-//                                         browser confirm_url.
+//   POST /v1/mcp/install/initiate         CLI mints a setup_code,
+//                                         browser confirm_url, and an
+//                                         install-scoped handoff_capability.
 //   GET  /v1/mcp/install/:code/status     Broker daemon polls; once
 //                                         `claimed`, delivers the raw
 //                                         bearer token exactly once, then
@@ -13,19 +14,41 @@
 //   POST /v1/mcp/install/:code/claim      PWA (web auth) marks the
 //                                         setup_code claimed, creates
 //                                         an AgentSession, returns ok.
-//   POST /v1/mcp/install/:code/finish     PWA records the person's Finish
-//                                         press, so the broker daemon can
-//                                         close the sign-in window.
+//   POST /v1/mcp/install/:code/finish     PWA (owning web auth) records
+//                                         Finish and atomically mints a
+//                                         single-use handoff token.
+//   POST /v1/mcp/install/:code/handoff    Broker daemon presents the
+//                                         install's handoff_capability to
+//                                         retrieve handoff_url after Finish.
 //
-// Initiate + status + state + finish are unauthenticated by design (the CLI
-// has no credentials yet, and Finish only says the window may close). The
-// TTL + single-use semantics bound the attack surface.
+// Initiate + status + state are unauthenticated by design (the CLI has no
+// credentials yet). Claim and Finish require the owning web session, and
+// Handoff requires the short-lived install-scoped broker capability (never
+// an ordinary AgentSession).
 
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import { z } from "zod";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import { issueAgentSession } from "../auth/agent.js";
+import { setSessionCookie } from "../auth/middleware.js";
 import { issuePairingToken } from "../auth/pairing-token.js";
+import { issueSession } from "../auth/session.js";
 import type { ApiDeps } from "../services/deps.js";
+
+const HANDOFF_TTL_MS = 5 * 60 * 1000;
+const HANDOFF_TOKEN_BYTES = 32;
+export const HANDOFF_CAPABILITY_HEADER = "x-handoff-capability";
+export const CURRENT_TOS_VERSION = "2026-12";
+
+function hashHandoffCapability(capability: string): string {
+  return createHash("sha256").update(capability, "utf8").digest("hex");
+}
+
+function verifyHandoffCapability(presented: string, expectedHash: string): boolean {
+  const actual = Buffer.from(hashHandoffCapability(presented), "utf8");
+  const expected = Buffer.from(expectedHash, "utf8");
+  return actual.length === expected.length && timingSafeEqual(actual, expected);
+}
 
 const initiateBody = z
   .object({
@@ -42,27 +65,69 @@ const claimBody = z
   .object({
     agent_identity: z.string().min(1).max(60).optional(),
     agent_version: z.string().min(1).max(60).optional(),
+    expected_revision: z.number().int().min(0).optional(),
     registry_enabled: z.boolean().optional(),
     consent_operator_inbox_otp: z.boolean().optional(),
+    consent_captcha_solver: z.boolean().optional(),
+    tos_version: z.string().min(1).max(40).optional(),
   })
   .optional();
 
-function installPreferences(record: {
-  registry_enabled: boolean | null;
-  consent_operator_inbox_otp: boolean | null;
-}) {
+const handoffExchangeBody = z
+  .object({
+    token: z.string().min(16).max(256),
+  })
+  .strict();
+
+const preferencesBody = z
+  .object({
+    expected_revision: z.number().int().min(0),
+    registry_enabled: z.boolean().optional(),
+    consent_operator_inbox_otp: z.boolean().optional(),
+  })
+  .strict();
+
+function installPreferences(
+  record: {
+    registry_enabled: boolean | null;
+    consent_operator_inbox_otp: boolean | null;
+  },
+  revision = 0,
+) {
   return {
     registry_enabled: record.registry_enabled === true,
     consent_operator_inbox_otp: record.consent_operator_inbox_otp !== false,
+    revision,
   };
 }
 
 export const registerMcpInstallRoute: FastifyPluginAsync<{
   deps: ApiDeps;
   requireWeb: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  requireAgent?: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  requireAny?: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
+  resolveAuth?: (req: FastifyRequest) => Promise<void>;
   installBaseUrl?: string;
 }> = async (fastify, opts) => {
   const installBaseUrl = opts.installBaseUrl ?? "https://trustysquire.ai/install";
+  const channelsHandoffUrl = (handoffToken: string): string =>
+    `${installBaseUrl}/channels?handoff=${encodeURIComponent(handoffToken)}`;
+  const activeHandoffUrl = (
+    record: {
+      expires_at: Date;
+      finished_at: Date | null;
+      handoff_token?: string | null;
+      handoff_expires_at?: Date | null;
+      handoff_consumed_at?: Date | null;
+    },
+    now: Date,
+  ): string | undefined => {
+    if (now > record.expires_at) return undefined;
+    if (record.finished_at === null) return undefined;
+    if (record.handoff_token == null || record.handoff_consumed_at != null) return undefined;
+    if (record.handoff_expires_at != null && now > record.handoff_expires_at) return undefined;
+    return channelsHandoffUrl(record.handoff_token);
+  };
 
   fastify.post("/v1/mcp/install/initiate", async (req, reply) => {
     // Body is optional; if invalid we surface 400 rather than silently
@@ -77,12 +142,19 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     // the early CLI sent. Either works.
     const agentIdentity = parsed.data?.agent_identity ?? parsed.data?.target ?? null;
     const machineToken = parsed.data?.machine_token ?? null;
-    const record = issuePairingToken(now, agentIdentity, machineToken);
+    const handoffCapability = randomBytes(HANDOFF_TOKEN_BYTES).toString("base64url");
+    const record = issuePairingToken(
+      now,
+      agentIdentity,
+      machineToken,
+      hashHandoffCapability(handoffCapability),
+    );
     await opts.deps.pairingTokenStore.insert(record);
     return reply.code(201).send({
       setup_code: record.token,
       confirm_url: `${installBaseUrl}?token=${encodeURIComponent(record.token)}`,
       expires_at: record.expires_at.toISOString(),
+      handoff_capability: handoffCapability,
     });
   });
 
@@ -124,6 +196,24 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
           googleEmail = googleEmails[0];
         }
       }
+      const account =
+        record.account_id !== null
+          ? await opts.deps.accountStore.findAccountById(record.account_id)
+          : null;
+      // Read both preference values and revision from the SAME account snapshot
+      // so an opt-out occurring between /claim and /status can never be paired
+      // with a stale opt-in value labeled with the newer revision.
+      const snapshotPrefs =
+        account !== null
+          ? installPreferences(
+              {
+                registry_enabled: account.consent_registry_enabled ?? record.registry_enabled,
+                consent_operator_inbox_otp:
+                  account.consent_inbox_otp ?? record.consent_operator_inbox_otp,
+              },
+              account.preferences_revision ?? 0,
+            )
+          : installPreferences(record, 0);
       // First poll after claim — deliver the raw token (exactly once).
       const raw = await opts.deps.pairingTokenStore.deliverAndMarkUsed(req.params.code, now);
       if (raw === null) {
@@ -135,12 +225,13 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         agent_session_token: raw,
         account_id: record.account_id,
         ...(googleEmail !== undefined ? { google_email: googleEmail } : {}),
-        install_preferences: installPreferences(record),
+        install_preferences: snapshotPrefs,
         finished: record.finished_at !== null,
       });
     }
     // The token already went out; the poller still needs to learn when the
-    // person presses Finish.
+    // person presses Finish. Handoff URLs are never exposed on this
+    // unauthenticated setup-code endpoint.
     if (record.status === "delivered") {
       return reply.code(200).send({
         status: "delivered",
@@ -175,21 +266,282 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     return reply.code(200).send({ status: record.status });
   });
 
-  // Finish arrives from the install page itself, same-origin, so no browser
-  // permission prompt stands between the press and the record.
-  fastify.post<{ Params: { code: string } }>("/v1/mcp/install/:code/finish", async (req, reply) => {
+  // Finish arrives from the install page itself, same-origin, authenticated by
+  // the owning web session. Finish and the handoff token are published
+  // atomically while the install window is live; unauthenticated callers,
+  // ordinary agent sessions, and non-owning accounts are rejected.
+  fastify.post<{ Params: { code: string } }>(
+    "/v1/mcp/install/:code/finish",
+    { preHandler: opts.requireWeb },
+    async (req, reply) => {
+      const auth = req.auth!;
+      if (auth.kind !== "web") return;
+      const now = opts.deps.now?.() ?? new Date();
+      const candidate = randomBytes(HANDOFF_TOKEN_BYTES).toString("base64url");
+      const handoffExpiresAt = new Date(now.getTime() + HANDOFF_TTL_MS);
+
+      let issuedHandoffToken: string | null = null;
+      if (opts.deps.pairingTokenStore.finishAndIssueHandoff !== undefined) {
+        const result = await opts.deps.pairingTokenStore.finishAndIssueHandoff(
+          req.params.code,
+          auth.account_id,
+          now,
+          candidate,
+          handoffExpiresAt,
+        );
+        if (result.status === "not_found") {
+          reply.code(404).send({ error: "not_found" });
+          return;
+        }
+        if (result.status === "expired") {
+          reply.code(410).send({ error: "install_expired" });
+          return;
+        }
+        if (result.status === "not_claimed") {
+          reply.code(409).send({ error: "not_claimed" });
+          return;
+        }
+        if (result.status === "forbidden") {
+          reply.code(403).send({ error: "forbidden" });
+          return;
+        }
+        issuedHandoffToken = result.handoff_token;
+      } else {
+        const record = await opts.deps.pairingTokenStore.find(req.params.code);
+        if (record === null) {
+          reply.code(404).send({ error: "not_found" });
+          return;
+        }
+        if (now > record.expires_at) {
+          reply.code(410).send({ error: "install_expired" });
+          return;
+        }
+        if (
+          (record.status !== "claimed" && record.status !== "delivered") ||
+          record.account_id === null
+        ) {
+          reply.code(409).send({ error: "not_claimed" });
+          return;
+        }
+        if (record.account_id !== auth.account_id) {
+          reply.code(403).send({ error: "forbidden" });
+          return;
+        }
+        if (!(await opts.deps.pairingTokenStore.markFinished(req.params.code, now))) {
+          reply.code(409).send({ error: "not_claimed" });
+          return;
+        }
+      }
+
+      const handoffUrl =
+        issuedHandoffToken !== null ? channelsHandoffUrl(issuedHandoffToken) : undefined;
+      return reply.code(200).send({
+        ok: true,
+        ...(handoffUrl !== undefined ? { handoff_url: handoffUrl } : {}),
+      });
+    },
+  );
+
+  // Handoff retrieval for the trusted broker hosting this install inside its
+  // own bot Chrome tab. Requires BOTH:
+  //   1. The owning human web session cookie (requireWeb + account match) —
+  //      which only exists in the browser where the owner actually signed in,
+  //      so an arbitrary unauthenticated /initiate caller (or an ordinary
+  //      AgentSession) can never mint a human web session after Finish.
+  //   2. The install-scoped handoff_capability minted at /initiate and held
+  //      only in broker memory — preventing cross-site or unrelated tab calls.
+  fastify.post<{ Params: { code: string } }>(
+    "/v1/mcp/install/:code/handoff",
+    { preHandler: opts.requireWeb },
+    async (req, reply) => {
+      const auth = req.auth!;
+      if (auth.kind !== "web") return;
+      const rawCap = req.headers[HANDOFF_CAPABILITY_HEADER];
+      const presented = typeof rawCap === "string" ? rawCap.trim() : "";
+      if (presented.length === 0) {
+        reply.code(403).send({ error: "handoff_capability_required" });
+        return;
+      }
+      const now = opts.deps.now?.() ?? new Date();
+      const record = await opts.deps.pairingTokenStore.find(req.params.code);
+      if (record === null) {
+        reply.code(404).send({ error: "not_found" });
+        return;
+      }
+      if (record.account_id !== auth.account_id) {
+        reply.code(403).send({ error: "forbidden" });
+        return;
+      }
+      if (
+        record.handoff_capability_hash == null ||
+        !verifyHandoffCapability(presented, record.handoff_capability_hash)
+      ) {
+        reply.code(403).send({ error: "invalid_handoff_capability" });
+        return;
+      }
+      if (now > record.expires_at) {
+        reply.code(410).send({ error: "install_expired" });
+        return;
+      }
+      if (record.finished_at === null) {
+        reply.code(409).send({ error: "not_finished" });
+        return;
+      }
+      const handoffUrl = activeHandoffUrl(record, now);
+      if (handoffUrl === undefined) {
+        reply.code(410).send({ error: "handoff_expired" });
+        return;
+      }
+      return reply.code(200).send({ handoff_url: handoffUrl });
+    },
+  );
+
+  // Atomically update mutable install preferences (registry contribution and
+  // inbox OTP) with optimistic concurrency (`expected_revision`).
+  // Enabling either permission requires owner web-session authorization; an
+  // ordinary agent bearer may only attenuate (opt out / set false).
+  const prefGuard = opts.requireAny ?? opts.requireWeb;
+  fastify.put(
+    "/v1/mcp/install/preferences",
+    { preHandler: prefGuard },
+    async (req, reply) => {
+      const auth = req.auth!;
+      const parsed = preferencesBody.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+        return;
+      }
+      if (
+        auth.kind === "agent" &&
+        (parsed.data.registry_enabled === true ||
+          parsed.data.consent_operator_inbox_otp === true)
+      ) {
+        reply.code(403).send({ error: "owner_authorization_required" });
+        return;
+      }
+      if (opts.deps.accountStore.updatePreferences === undefined) {
+        return reply.code(200).send({
+          ok: true,
+          revision: parsed.data.expected_revision,
+          preferences: {
+            registry_enabled: parsed.data.registry_enabled === true,
+            consent_operator_inbox_otp: parsed.data.consent_operator_inbox_otp !== false,
+            revision: parsed.data.expected_revision,
+          },
+        });
+      }
+      const result = await opts.deps.accountStore.updatePreferences(
+        auth.account_id,
+        {
+          ...(parsed.data.registry_enabled !== undefined
+            ? { consent_registry_enabled: parsed.data.registry_enabled }
+            : {}),
+          ...(parsed.data.consent_operator_inbox_otp !== undefined
+            ? { consent_inbox_otp: parsed.data.consent_operator_inbox_otp }
+            : {}),
+        },
+        parsed.data.expected_revision,
+      );
+      if (!result.ok) {
+        reply.code(409).send({
+          error: "revision_conflict",
+          preferences: result.current,
+        });
+        return;
+      }
+      return reply.code(200).send({
+        ok: true,
+        revision: result.preferences.revision,
+        preferences: result.preferences,
+      });
+    },
+  );
+
+  // Single-use 5-minute onboarding handoff exchange. Allows the user's real
+  // browser (via noVNC outer-page transition or local OS browser auto-open) to
+  // land directly on /install/channels without a second Google sign-in.
+  // Security invariant: ONLY mints a web session when the account currently has
+  // zero enrolled Vouchflow devices; accounts with an existing device must sign
+  // in normally before managing devices or channels.
+  fastify.post("/v1/mcp/install/handoff/exchange", async (req, reply) => {
+    const parsed = handoffExchangeBody.safeParse(req.body ?? {});
+    if (!parsed.success) {
+      reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+      return;
+    }
+    if (opts.deps.pairingTokenStore.consumeHandoffToken === undefined) {
+      reply.code(410).send({ error: "handoff_expired" });
+      return;
+    }
     const now = opts.deps.now?.() ?? new Date();
-    const record = await opts.deps.pairingTokenStore.find(req.params.code);
-    if (record === null) {
-      reply.code(404).send({ error: "not_found" });
+    const consumed = await opts.deps.pairingTokenStore.consumeHandoffToken(parsed.data.token, now);
+    if (consumed === null) {
+      reply.code(410).send({ error: "handoff_expired" });
       return;
     }
-    if (!(await opts.deps.pairingTokenStore.markFinished(req.params.code, now))) {
-      reply.code(409).send({ error: "not_claimed" });
+    const account = await opts.deps.accountStore.findAccountById(consumed.account_id);
+    if (account === null) {
+      reply.code(410).send({ error: "handoff_expired" });
       return;
     }
-    return reply.code(200).send({ ok: true });
+    const devices = await opts.deps.vouchflowDeviceStore.listTokensByAccount(account.id);
+    if (devices.length > 0) {
+      return reply.code(200).send({
+        ok: false,
+        requires_login: true,
+        email: account.email,
+      });
+    }
+    const session = issueSession({
+      account_id: account.id,
+      ip: req.ip ?? null,
+      user_agent: typeof req.headers["user-agent"] === "string" ? req.headers["user-agent"] : null,
+      now,
+    });
+    await opts.deps.sessionStore.insert(session.record);
+    setSessionCookie(reply, session.jwt, opts.deps.sessionSecret);
+    return reply.code(200).send({
+      ok: true,
+      requires_login: false,
+      account_id: account.id,
+      email: account.email,
+      telegram_connected: account.telegram_chat_id !== null,
+      vouchflow_enrolled: false,
+    });
   });
+
+  // Mint a single-use 5-minute QR handoff link from an already-signed-in
+  // desktop browser so the user can enroll Face ID on their phone without
+  // re-entering Google credentials (strictly limited to 0-device accounts).
+  fastify.post(
+    "/v1/mcp/install/handoff/phone",
+    { preHandler: opts.requireWeb },
+    async (req, reply) => {
+      const auth = req.auth!;
+      if (auth.kind !== "web") return;
+      const devices = await opts.deps.vouchflowDeviceStore.listTokensByAccount(auth.account_id);
+      if (devices.length > 0) {
+        return reply.code(200).send({
+          url: `${installBaseUrl}/channels`,
+          requires_login: true,
+        });
+      }
+      const now = opts.deps.now?.() ?? new Date();
+      const record = issuePairingToken(now, null, null);
+      const handoffToken = randomBytes(HANDOFF_TOKEN_BYTES).toString("base64url");
+      record.status = "delivered";
+      record.account_id = auth.account_id;
+      record.finished_at = now;
+      record.handoff_token = handoffToken;
+      record.handoff_expires_at = new Date(now.getTime() + HANDOFF_TTL_MS);
+      await opts.deps.pairingTokenStore.insert(record);
+      return reply.code(201).send({
+        url: `${channelsHandoffUrl(handoffToken)}&mobile=1`,
+        expires_at: record.handoff_expires_at.toISOString(),
+        requires_login: false,
+      });
+    },
+  );
 
   fastify.post<{ Params: { code: string } }>(
     "/v1/mcp/install/:code/claim",
@@ -214,6 +566,129 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         return;
       }
 
+      // Validate and persist terms/consent acceptance BEFORE marking the
+      // pairing token claimed so the broker never observes a successful claim
+      // before consent is durably recorded, and legacy claims never fabricate
+      // acceptance that did not happen. Omitted preference fields are left
+      // untouched, and consent writes use the same atomic preferences_revision
+      // guard as PUT /v1/mcp/install/preferences. If a concurrent opt-out or
+      // preference change wins while the claim is in progress, retry with the
+      // latest revision and leave the newer preferences untouched so onboarding
+      // completes cleanly instead of stalling.
+      const existingAccount = await opts.deps.accountStore.findAccountById(auth.account_id);
+      const initialExpectedRevision =
+        parsed.data?.expected_revision ?? (existingAccount?.preferences_revision ?? 0);
+      const explicitRegistry = parsed.data?.registry_enabled;
+      const explicitInboxOtp = parsed.data?.consent_operator_inbox_otp;
+      const hasExplicitTos = parsed.data?.tos_version !== undefined;
+      let persistedPrefs:
+        | { registry_enabled: boolean; consent_operator_inbox_otp: boolean; revision: number }
+        | undefined;
+      const MAX_CONSENT_CAS_ATTEMPTS = 5;
+      if (hasExplicitTos) {
+        if (parsed.data?.tos_version !== CURRENT_TOS_VERSION) {
+          reply.code(400).send({ error: "invalid_tos_version" });
+          return;
+        }
+        if (parsed.data?.consent_captcha_solver !== true) {
+          reply.code(400).send({ error: "terms_acceptance_required" });
+          return;
+        }
+        if (
+          existingAccount !== null &&
+          opts.deps.accountStore.recordOnboardingConsent !== undefined
+        ) {
+          let attemptRevision = initialExpectedRevision;
+          let includeExplicitPrefs = true;
+          let lastConflict:
+            | { registry_enabled: boolean; consent_operator_inbox_otp: boolean; revision: number }
+            | undefined;
+          for (let attempt = 0; attempt < MAX_CONSENT_CAS_ATTEMPTS; attempt += 1) {
+            const consentResult = await opts.deps.accountStore.recordOnboardingConsent(
+              auth.account_id,
+              {
+                tos_accepted_at: now,
+                tos_version: CURRENT_TOS_VERSION,
+                consent_captcha_solver: true,
+                ...(includeExplicitPrefs && explicitInboxOtp !== undefined
+                  ? { consent_inbox_otp: explicitInboxOtp }
+                  : {}),
+                ...(includeExplicitPrefs && explicitRegistry !== undefined
+                  ? { consent_registry_enabled: explicitRegistry }
+                  : {}),
+              },
+              attemptRevision,
+            );
+            if (consentResult.ok) {
+              persistedPrefs = consentResult.preferences;
+              break;
+            }
+            // A concurrent preference update won at consentResult.current.revision:
+            // retry ToS persistence against that revision without overwriting the
+            // newer preferences.
+            lastConflict = consentResult.current;
+            attemptRevision = consentResult.current.revision;
+            includeExplicitPrefs = false;
+          }
+          if (persistedPrefs === undefined) {
+            reply.code(409).send({
+              error: "revision_conflict",
+              ...(lastConflict !== undefined ? { preferences: lastConflict } : {}),
+            });
+            return;
+          }
+        }
+      } else if (existingAccount !== null) {
+        // Legacy claim (no tos_version in payload): require previously
+        // recorded acceptance for the current terms and preserve prior choices
+        // without fabricating new terms or captcha consent.
+        if (
+          existingAccount.tos_accepted_at === undefined ||
+          existingAccount.tos_accepted_at === null ||
+          existingAccount.tos_version !== CURRENT_TOS_VERSION
+        ) {
+          reply.code(400).send({ error: "terms_acceptance_required" });
+          return;
+        }
+        if (
+          (explicitInboxOtp !== undefined || explicitRegistry !== undefined) &&
+          opts.deps.accountStore.recordOnboardingConsent !== undefined
+        ) {
+          const consentResult = await opts.deps.accountStore.recordOnboardingConsent(
+            auth.account_id,
+            {
+              tos_accepted_at: existingAccount.tos_accepted_at,
+              tos_version: existingAccount.tos_version,
+              consent_captcha_solver: existingAccount.consent_captcha_solver ?? false,
+              ...(explicitInboxOtp !== undefined ? { consent_inbox_otp: explicitInboxOtp } : {}),
+              ...(explicitRegistry !== undefined
+                ? { consent_registry_enabled: explicitRegistry }
+                : {}),
+            },
+            initialExpectedRevision,
+          );
+          // On a revision conflict here, ToS is already recorded and a newer
+          // preference change already won — keep the newer preferences instead
+          // of overwriting them or blocking the claim.
+          persistedPrefs = consentResult.ok ? consentResult.preferences : consentResult.current;
+        }
+      }
+
+      const effectiveInboxOtp =
+        persistedPrefs !== undefined
+          ? persistedPrefs.consent_operator_inbox_otp
+          : explicitInboxOtp !== undefined
+            ? explicitInboxOtp
+            : (existingAccount?.consent_inbox_otp ?? true);
+      // Preserve any previously recorded registry preference when omitted;
+      // keep contribution OFF (null -> false) when no choice exists.
+      const effectiveRegistryEnabled: boolean | null =
+        persistedPrefs !== undefined
+          ? persistedPrefs.registry_enabled
+          : explicitRegistry !== undefined
+            ? explicitRegistry
+            : (existingAccount?.consent_registry_enabled ?? null);
+
       // Mint an AgentSession bound to the authenticated account. Prefer
       // the agent_identity from the claim body (PWA echo), fall back to
       // whatever the CLI declared at initiate.
@@ -231,8 +706,10 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         raw_token,
         now,
         {
-          registry_enabled: parsed.data?.registry_enabled === true,
-          consent_operator_inbox_otp: parsed.data?.consent_operator_inbox_otp !== false,
+          ...(effectiveRegistryEnabled !== null
+            ? { registry_enabled: effectiveRegistryEnabled }
+            : {}),
+          consent_operator_inbox_otp: effectiveInboxOtp,
           ...(auth.google_email !== undefined ? { google_email: auth.google_email } : {}),
         },
       );

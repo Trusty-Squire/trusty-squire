@@ -14,7 +14,8 @@ import {
   verifyApprovalMandate,
 } from "../services/approval-ceremony.js";
 import { cardName, requesterName } from "../services/approval-display.js";
-import { sendTelegramMessage, telegramApprovalPrompt } from "../services/telegram.js";
+import { telegramApprovalPrompt } from "../services/telegram.js";
+import { notifyAccountUser } from "../services/user-notify.js";
 import { cardMutationApprovalCard } from "../services/approval-card.js";
 import { notifyVaultAuditAfterCommit } from "../services/vault-notify.js";
 import { authenticatedRequester } from "../services/requesting-agent.js";
@@ -158,8 +159,18 @@ function telegramPrompt(record: CardMutationApprovalRecord): string {
 
 async function sendCardMutationTelegram(deps: ApiDeps, record: CardMutationApprovalRecord) {
   const account = await deps.accountStore.findAccountById(record.accountId);
-  if (account?.telegram_chat_id === null || account?.telegram_chat_id === undefined) return;
-  void sendTelegramMessage(account.telegram_chat_id, telegramPrompt(record)).catch(() => {});
+  if (account === null) return;
+  const action = record.operation === "delete_card" ? "delete" : "edit";
+  const text = telegramPrompt(record);
+  void notifyAccountUser(
+    {
+      account,
+      telegramText: text,
+      emailSubject: `Trusty Squire: Approve card ${action} (${cardName(record.before)})`,
+      emailText: `${text}\n\n— Trusty Squire`,
+    },
+    { ...(deps.emailForwarder !== undefined ? { emailForwarder: deps.emailForwarder } : {}) },
+  ).catch(() => {});
 }
 
 async function resolveCardForAccount(

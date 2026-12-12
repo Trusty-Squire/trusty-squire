@@ -53,6 +53,15 @@ export interface PairingTokenRecord {
   // Set when the person presses Finish in the wizard: they are done with the
   // sign-in window, so the broker may close it.
   finished_at: Date | null;
+  // Single-use 5-minute handoff token minted on finish so the user's real
+  // browser can open /install/channels without a second Google sign-in.
+  handoff_token?: string | null;
+  handoff_expires_at?: Date | null;
+  handoff_consumed_at?: Date | null;
+  // SHA-256 hash of the short-lived, install-scoped broker capability minted at
+  // /initiate so only the broker that initiated this install (never an ordinary
+  // agent session) can retrieve handoff_url after Finish.
+  handoff_capability_hash?: string | null;
 }
 
 export interface PairingTokenStore {
@@ -72,6 +81,29 @@ export interface PairingTokenStore {
   // Records Finish on a claimed or delivered record. Returns false when the
   // record is missing or has not been claimed.
   markFinished(token: string, now: Date): Promise<boolean>;
+  // Atomically records Finish AND stores the single-use handoff token in one
+  // write, enforcing install expiry (`now <= expires_at`) and account ownership.
+  // Returns the stored handoff token (existing if already finished, null if
+  // already consumed).
+  finishAndIssueHandoff?(
+    token: string,
+    accountId: string,
+    now: Date,
+    handoffToken: string,
+    handoffExpiresAt: Date,
+  ): Promise<
+    | { status: "ok"; account_id: string; handoff_token: string | null }
+    | { status: "expired" }
+    | { status: "not_claimed" }
+    | { status: "forbidden" }
+    | { status: "not_found" }
+  >;
+  // Issue (or return existing) single-use handoff token for a claimed/delivered
+  // install so the user's real browser can open /install/channels.
+  issueHandoffToken?(token: string, handoffToken: string, expiresAt: Date): Promise<string | null>;
+  // Atomically consume a valid, unexpired, unused handoff token and return the
+  // owning account id, or null if invalid/expired/used.
+  consumeHandoffToken?(handoffToken: string, now: Date): Promise<{ account_id: string } | null>;
 }
 
 export interface InstallPreferences {
@@ -84,6 +116,7 @@ export function issuePairingToken(
   now: Date,
   agentIdentity: string | null = null,
   machineToken: string | null = null,
+  handoffCapabilityHash: string | null = null,
 ): PairingTokenRecord {
   return {
     token: Buffer.from(randomBytes(TOKEN_BYTES)).toString("base64url"),
@@ -98,6 +131,10 @@ export function issuePairingToken(
     consent_operator_inbox_otp: null,
     google_email: null,
     finished_at: null,
+    handoff_token: null,
+    handoff_expires_at: null,
+    handoff_consumed_at: null,
+    handoff_capability_hash: handoffCapabilityHash,
   };
 }
 
@@ -156,7 +193,82 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
   async markFinished(token: string, now: Date): Promise<boolean> {
     const r = this.rows.get(token);
     if (r === undefined || (r.status !== "claimed" && r.status !== "delivered")) return false;
+    if (now > r.expires_at) return false;
     r.finished_at ??= now;
     return true;
+  }
+
+  async finishAndIssueHandoff(
+    token: string,
+    accountId: string,
+    now: Date,
+    handoffToken: string,
+    handoffExpiresAt: Date,
+  ): Promise<
+    | { status: "ok"; account_id: string; handoff_token: string | null }
+    | { status: "expired" }
+    | { status: "not_claimed" }
+    | { status: "forbidden" }
+    | { status: "not_found" }
+  > {
+    const r = this.rows.get(token);
+    if (r === undefined) return { status: "not_found" };
+    if (now > r.expires_at) {
+      if (r.status !== "delivered") r.status = "expired";
+      return { status: "expired" };
+    }
+    if ((r.status !== "claimed" && r.status !== "delivered") || r.account_id === null) {
+      return { status: "not_claimed" };
+    }
+    if (r.account_id !== accountId) {
+      return { status: "forbidden" };
+    }
+    if (r.finished_at === null) {
+      r.finished_at = now;
+      r.handoff_token = handoffToken;
+      r.handoff_expires_at = handoffExpiresAt;
+      r.handoff_consumed_at = null;
+    }
+    const activeToken =
+      r.handoff_token != null &&
+      r.handoff_consumed_at == null &&
+      r.handoff_expires_at != null &&
+      now <= r.handoff_expires_at
+        ? r.handoff_token
+        : null;
+    return { status: "ok", account_id: r.account_id, handoff_token: activeToken };
+  }
+
+  async issueHandoffToken(
+    token: string,
+    handoffToken: string,
+    expiresAt: Date,
+  ): Promise<string | null> {
+    const r = this.rows.get(token);
+    if (r === undefined || (r.status !== "claimed" && r.status !== "delivered")) return null;
+    if (r.handoff_token !== undefined && r.handoff_token !== null) {
+      return r.handoff_token;
+    }
+    r.handoff_token = handoffToken;
+    r.handoff_expires_at = expiresAt;
+    r.handoff_consumed_at = null;
+    return handoffToken;
+  }
+
+  async consumeHandoffToken(
+    handoffToken: string,
+    now: Date,
+  ): Promise<{ account_id: string } | null> {
+    for (const r of this.rows.values()) {
+      if (r.handoff_token !== handoffToken) continue;
+      if (r.account_id === null) return null;
+      if (r.handoff_consumed_at !== null && r.handoff_consumed_at !== undefined) return null;
+      if (r.handoff_expires_at === null || r.handoff_expires_at === undefined || now > r.handoff_expires_at) {
+        return null;
+      }
+      r.handoff_consumed_at = now;
+      return { account_id: r.account_id };
+    }
+    return null;
   }
 }

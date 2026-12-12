@@ -126,6 +126,7 @@ vi.mock("../bot/profile.js", async (importOriginal) => {
 // install/cli.ts module pulls in api-client + bot at top level, so
 // this ordering is load-bearing.
 import {
+  confirmLiveGoogleProviderSnapshot,
   detectProviderSessionsFromProfile,
   probeProviderSessionsAfterCeremony,
   requestBrokerCeremony,
@@ -145,7 +146,7 @@ import { BrokerRefusal } from "../bot/broker/refusal.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import { captureMachineChannel } from "./machine-channel.js";
 import { installBrokerService } from "../install/broker-service.js";
-import { connect } from "../install/cli.js";
+import { connect, settings } from "../install/cli.js";
 import { AGENTS } from "../install/agents.js";
 import { openSessionStorage } from "../session.js";
 import { VERSION } from "../version.js";
@@ -286,7 +287,8 @@ async function emulateBrokerCeremony(
   return {
     state: "live",
     confirm_url: request.confirmUrl,
-    browser_location: { kind: "virtual", url: TUNNEL_URL },
+    browser_location:
+      request.skipBrowser === true ? { kind: "none" } : { kind: "virtual", url: TUNNEL_URL },
     reused: false,
   };
 }
@@ -437,10 +439,10 @@ describe("connect --target=<agent> writes a valid config", () => {
     expect(session?.agent_session_token).toBe("ts_agent_test_token");
   });
 
-  it("keeps inbox reading on when interactive connect accepts the defaults", async () => {
+  it("defers onboarding preferences to the web wizard without terminal prompts", async () => {
     const tty = Object.getOwnPropertyDescriptor(process.stdin, "isTTY");
     Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
-    vi.mocked(confirm).mockImplementation(async ({ initialValue }) => initialValue ?? false);
+    vi.mocked(confirm).mockClear();
     vi.mocked(installPoll).mockResolvedValueOnce({
       status: "claimed",
       agent_session_token: "ts_agent_test_token",
@@ -458,12 +460,59 @@ describe("connect --target=<agent> writes a valid config", () => {
         noRegistry: false,
         noInteractive: false,
       });
-      expect(lastCeremonyStart().finalize.applyServerPrefs).toBe(false);
-      expect((await (await openSessionStorage()).read())?.consent_operator_inbox_otp).toBe(true);
+      expect(confirm).not.toHaveBeenCalled();
+      expect(lastCeremonyStart().finalize.applyServerPrefs).toBe(true);
+      expect((await (await openSessionStorage()).read())?.consent_operator_inbox_otp).toBe(false);
     } finally {
-      vi.mocked(confirm).mockRestore();
       if (tty === undefined) Reflect.deleteProperty(process.stdin, "isTTY");
       else Object.defineProperty(process.stdin, "isTTY", tty);
+    }
+  });
+
+  it("auto-configures all detected harnesses when --target is omitted", async () => {
+    const spies = Object.values(AGENTS).map((agent) =>
+      vi
+        .spyOn(agent, "detect")
+        .mockResolvedValue(agent.target === "claude-code" || agent.target === "cursor"),
+    );
+    try {
+      await connect({
+        command: "connect",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+
+      const configuredTargets = lastCeremonyStart().finalize.agentConfigs.map((c) => c.target).sort();
+      expect(configuredTargets).toEqual(["claude-code", "cursor"]);
+      expectSquireConfig(await readSquireConfig("claude-code"), "claude-code", true);
+      expectSquireConfig(await readSquireConfig("cursor"), "cursor", true);
+    } finally {
+      for (const spy of spies) spy.mockRestore();
+    }
+  });
+
+  it("succeeds with zero detected harnesses for autonomous agent installs", async () => {
+    const spies = Object.values(AGENTS).map((agent) =>
+      vi.spyOn(agent, "detect").mockResolvedValue(false),
+    );
+    try {
+      await connect({
+        command: "connect",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+
+      expect(lastCeremonyStart().finalize.agentConfigs).toEqual([]);
+      const session = await (await openSessionStorage()).read();
+      expect(session?.account_id).toBe("acct_test");
+    } finally {
+      for (const spy of spies) spy.mockRestore();
     }
   });
 
@@ -615,28 +664,29 @@ describe("connect --target=<agent> writes a valid config", () => {
     expect(lastCeremonyStart().setupCode).toBe("test_setup_code");
   });
 
-  it("still checks the bot profile after a --skip-browser claim", async () => {
-    vi.mocked(probeProviderSessionsAfterCeremony).mockClear();
-    vi.mocked(probeProviderSessionsAfterCeremony).mockResolvedValueOnce([]);
+  it("hands --skip-browser off to the broker without opening a browser or blocking while claim is pending", async () => {
+    const openMod = await import("open");
+    vi.mocked(openMod.default).mockClear();
+    vi.mocked(installPoll).mockResolvedValueOnce({ status: "pending" });
     const channel = captureMachineChannel();
     try {
-      await expect(
-        connect({
-          command: "connect",
-          target: "hermes",
-          apiBase: "https://test.invalid",
-          skipBrowser: true,
-          forceRelogin: false,
-          noRegistry: false,
-          noInteractive: true,
-          json: true,
-        }),
-      ).rejects.toThrow('process.exit unexpectedly called with "1"');
-      expect(probeProviderSessionsAfterCeremony).toHaveBeenCalledOnce();
+      await connect({
+        command: "connect",
+        target: "hermes",
+        apiBase: "https://test.invalid",
+        skipBrowser: true,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: true,
+        json: true,
+      });
+      expect(openMod.default).not.toHaveBeenCalled();
+      expect(lastCeremonyStart().skipBrowser).toBe(true);
       expect(channel.terminal()).toMatchObject({
-        state: "no-browser",
-        reason: "provider_session_missing",
-        account: { providers: [] },
+        terminal: true,
+        state: "needs-sign-in",
+        sign_in_url: "https://test.invalid/install?token=test_setup_code",
+        browser_location: { kind: "none" },
       });
     } finally {
       channel.restore();
@@ -704,7 +754,8 @@ describe("connect --target=<agent> writes a valid config", () => {
   });
 
   it("uses the claimed account after another connect moves the pointer", async () => {
-    vi.mocked(probeProviderSessionsAfterCeremony).mockImplementationOnce(async () => {
+    vi.mocked(requestBrokerCeremony).mockImplementationOnce(async (profileDir, request) => {
+      const view = await emulateBrokerCeremony(profileDir, request);
       const storage = await openSessionStorage();
       await storage.write({
         api_base_url: "https://other-account.invalid",
@@ -713,37 +764,21 @@ describe("connect --target=<agent> writes a valid config", () => {
         agent_session_token: "other-agent-token",
         account_id: "acct_other",
       });
-      return ["google"];
+      return view;
     });
-    const vaultFetch = vi
-      .spyOn(globalThis, "fetch")
-      .mockResolvedValue(new Response(null, { status: 201 }));
 
-    try {
-      await connect({
-        command: "connect",
-        target: "claude-code",
-        apiBase: "https://test.invalid",
-        skipBrowser: true,
-        forceRelogin: false,
-        noRegistry: false,
-        noInteractive: false,
-        twoCaptchaKey: "captcha-key",
-      });
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: true,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: false,
+    });
 
-      expectSquireConfig(await readSquireConfig("claude-code"), "claude-code", true);
-      const vaultCall = vaultFetch.mock.calls.find(([url]) =>
-        String(url).endsWith("/v1/vault/credentials"),
-      );
-      expect(vaultCall).toBeDefined();
-      expect(vaultCall![0]).toBe("https://test.invalid/v1/vault/credentials");
-      expect(vaultCall![1]).toMatchObject({
-        headers: { authorization: "Bearer ts_agent_test_token" },
-      });
-      expect((await (await openSessionStorage()).read())?.account_id).toBe("acct_other");
-    } finally {
-      vaultFetch.mockRestore();
-    }
+    expectSquireConfig(await readSquireConfig("claude-code"), "claude-code", true);
+    expect((await (await openSessionStorage()).read())?.account_id).toBe("acct_other");
   });
 
   it("reconnects Hermes in its recorded profile from lock through browser", async () => {
@@ -1198,10 +1233,9 @@ describe("connect --target=<agent> writes a valid config", () => {
     }
   });
 
-  // `open()` puts a real browser on the user's screen. Reporting "no browser
-  // was opened" there is an assumption standing in for an observation; Squire
-  // did not place that window and cannot say where it went.
-  it("does not claim no browser opened when --skip-browser handed off the link", async () => {
+  it("reports browser_location none and never calls open() on --skip-browser handoff", async () => {
+    const openMod = await import("open");
+    vi.mocked(openMod.default).mockClear();
     const machine = captureMachineChannel();
     try {
       await connect({
@@ -1215,12 +1249,110 @@ describe("connect --target=<agent> writes a valid config", () => {
         json: true,
       });
       const report = machine.terminal<{
-        browser_location: { kind: string; reason?: string };
+        state: string;
+        terminal: boolean;
+        browser_location: { kind: string };
       }>();
-      expect(report.browser_location.kind).toBe("unknown");
-      expect(report.browser_location.reason).toContain("default browser");
+      expect(openMod.default).not.toHaveBeenCalled();
+      expect(report.terminal).toBe(true);
+      expect(report.state).toBe("needs-sign-in");
+      expect(report.browser_location.kind).toBe("none");
     } finally {
       machine.restore();
+    }
+  });
+
+  it("replaces stale GitHub TTY reconnect prompt with a non-blocking hint", async () => {
+    const storage = await openSessionStorage();
+    await storage.write({
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "tsm_existing",
+      agent_session_token: "ts_existing_valid",
+      account_id: "acct_tty_hint",
+      consent_skillify_telemetry: true,
+      consent_operator_inbox_otp: true,
+    });
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockResolvedValueOnce(
+      new Response("[]", { status: 200 }),
+    );
+    vi.mocked(detectProviderSessionsFromProfile).mockResolvedValueOnce(["google"]);
+    vi.mocked(confirmLiveGoogleProviderSnapshot).mockResolvedValueOnce(["google"]);
+    vi.mocked(confirm).mockClear();
+    const origIsTTY = process.stdout.isTTY;
+    Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
+    const warn = vi.spyOn(console, "warn").mockImplementation(() => {});
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+      expect(confirm).not.toHaveBeenCalled();
+      expect(warn.mock.calls.flat().join("\n")).toContain("--force-relogin=github");
+    } finally {
+      Object.defineProperty(process.stdout, "isTTY", { value: origIsTTY, configurable: true });
+      fetchSpy.mockRestore();
+      warn.mockRestore();
+    }
+  });
+
+  it("preserves existing explicit account bindings when two detected harnesses belong to different accounts", async () => {
+    const alphaProfile = path.join(tmpHome, "profiles", "alpha");
+    const betaProfile = path.join(tmpHome, "profiles", "beta");
+    await AGENTS["claude-code"].writeConfig({
+      command: "npx",
+      args: ["-y", "@trusty-squire/mcp@latest", "server"],
+      env: {
+        TRUSTY_SQUIRE_AGENT_IDENTITY: "claude-code",
+        TRUSTY_SQUIRE_ACCOUNT_ID: "acct_alpha",
+        TRUSTY_SQUIRE_PROFILE_DIR: alphaProfile,
+      },
+    });
+    await AGENTS.cursor.writeConfig({
+      command: "npx",
+      args: ["-y", "@trusty-squire/mcp@latest", "server"],
+      env: {
+        TRUSTY_SQUIRE_AGENT_IDENTITY: "cursor",
+        TRUSTY_SQUIRE_ACCOUNT_ID: "acct_beta",
+        TRUSTY_SQUIRE_PROFILE_DIR: betaProfile,
+      },
+    });
+    const detectSpies = Object.values(AGENTS).map((a) =>
+      vi
+        .spyOn(a, "detect")
+        .mockResolvedValue(a.target === "claude-code" || a.target === "cursor"),
+    );
+    const prevProfile = process.env.TRUSTY_SQUIRE_PROFILE_DIR;
+    const prevAccount = process.env.TRUSTY_SQUIRE_ACCOUNT_ID;
+    const prevIdentity = process.env.TRUSTY_SQUIRE_AGENT_IDENTITY;
+    delete process.env.TRUSTY_SQUIRE_PROFILE_DIR;
+    delete process.env.TRUSTY_SQUIRE_ACCOUNT_ID;
+    delete process.env.TRUSTY_SQUIRE_AGENT_IDENTITY;
+    try {
+      await connect({
+        command: "connect",
+        apiBase: "https://test.invalid",
+        skipBrowser: true,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+      const claudeEnv = (await readSquireConfig("claude-code")).env as Record<string, string>;
+      const cursorEnv = (await readSquireConfig("cursor")).env as Record<string, string>;
+      expect(claudeEnv.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("acct_alpha");
+      expect(claudeEnv.TRUSTY_SQUIRE_PROFILE_DIR).toBe(alphaProfile);
+      expect(cursorEnv.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("acct_beta");
+      expect(cursorEnv.TRUSTY_SQUIRE_PROFILE_DIR).toBe(betaProfile);
+    } finally {
+      detectSpies.forEach((s) => s.mockRestore());
+      if (prevProfile !== undefined) process.env.TRUSTY_SQUIRE_PROFILE_DIR = prevProfile;
+      if (prevAccount !== undefined) process.env.TRUSTY_SQUIRE_ACCOUNT_ID = prevAccount;
+      if (prevIdentity !== undefined) process.env.TRUSTY_SQUIRE_AGENT_IDENTITY = prevIdentity;
     }
   });
 
@@ -1291,4 +1423,516 @@ describe("connect --target=<agent> writes a valid config", () => {
       }
     },
   );
+
+  it("keeps registry contribution off on fresh install and preserves local opt-out on re-pair", async () => {
+    // 1. Fresh install: server returns registry_enabled: false when no choice exists.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_fresh_off",
+      account_id: "acct_registry_optout",
+      install_preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: true,
+      },
+    });
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_registry_optout",
+    );
+    const storage = await openSessionStorage();
+    expect((await storage.read("acct_registry_optout"))?.consent_skillify_telemetry).toBe(false);
+
+    // 2. Re-pair after opting out: even when install_preferences is omitted, local opt-out stays false.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_repair_off",
+      account_id: "acct_registry_optout",
+    });
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: true,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_registry_optout",
+    );
+    expect((await storage.read("acct_registry_optout"))?.consent_skillify_telemetry).toBe(false);
+  });
+
+  it("preserves a local opt-out saved while offline across re-pair and reconciles revision once synced", async () => {
+    const storage = await openSessionStorage();
+
+    // 1. Initial install with a server-side opt-in at revision 1 (real /status claim shape).
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_initial_optin",
+      account_id: "acct_settings_optout",
+      install_preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+        revision: 1,
+      },
+    } as never);
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      true,
+      "acct_settings_optout",
+    );
+    const initialSaved = await storage.read("acct_settings_optout");
+    expect(initialSaved?.consent_skillify_telemetry).toBe(true);
+    expect(initialSaved?.preferences_revision).toBe(1);
+    expect(initialSaved?.pending_preferences).toBeUndefined();
+
+    // 2. User disables recipe contribution through `settings` while offline (sync fails 503).
+    //    Only opt-out fields (`false`) are ever sent over an agent bearer token.
+    const syncCalls: Array<{ url: string; body: string }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      syncCalls.push({ url: String(input), body: String(init?.body ?? "") });
+      return new Response('{"error":"offline"}', { status: 503 });
+    });
+    const origStdinTTY = process.stdin.isTTY;
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    vi.mocked(confirm)
+      .mockResolvedValueOnce(false) // registryEnabled = false (opt out)
+      .mockResolvedValueOnce(true) // consentOperatorInboxOtp = true
+      .mockResolvedValueOnce(true); // Save these settings? = true
+    try {
+      await settings({
+        command: "settings",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY, configurable: true });
+      fetchSpy.mockRestore();
+    }
+    expect(syncCalls).toEqual([
+      {
+        url: "https://test.invalid/v1/mcp/install/preferences",
+        body: JSON.stringify({ expected_revision: 1, registry_enabled: false }),
+      },
+    ]);
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_settings_optout",
+    );
+    const offlineSaved = await storage.read("acct_settings_optout");
+    expect(offlineSaved?.consent_skillify_telemetry).toBe(false);
+    expect(offlineSaved?.pending_preferences).toEqual({
+      registry_enabled: { value: false, base_revision: 1 },
+    });
+
+    // 3. Re-pair with the REAL claim response shape where the server is still at revision 1.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_repair_after_settings",
+      account_id: "acct_settings_optout",
+      install_preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+        revision: 1,
+      },
+    } as never);
+    const repairSyncCalls: Array<{ url: string; body: string }> = [];
+    const repairFetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      repairSyncCalls.push({ url: String(input), body: String(init?.body ?? "") });
+      return new Response(
+        JSON.stringify({
+          ok: true,
+          revision: 2,
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: true,
+            revision: 2,
+          },
+        }),
+        { status: 200 },
+      );
+    });
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: true,
+        noRegistry: false,
+        noInteractive: true,
+      });
+    } finally {
+      repairFetchSpy.mockRestore();
+    }
+
+    // Pending offline opt-out survives re-pair, syncs to server rev 2, and clears pending_preferences.
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_settings_optout",
+    );
+    const reconciled = await storage.read("acct_settings_optout");
+    expect(reconciled?.consent_skillify_telemetry).toBe(false);
+    expect(reconciled?.preferences_revision).toBe(2);
+    expect(reconciled?.pending_preferences).toBeUndefined();
+    expect(repairSyncCalls).toEqual([
+      {
+        url: "https://test.invalid/v1/mcp/install/preferences",
+        body: JSON.stringify({ expected_revision: 1, registry_enabled: false }),
+      },
+    ]);
+  });
+
+  it("lets a newer opt-out made on another machine override both a stale cached opt-in and a stale pending local edit", async () => {
+    const storage = await openSessionStorage();
+
+    // 1. Machine A installs and caches server-side opt-in at revision 1 (no pending local edit).
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_machine_a_v1",
+      account_id: "acct_multi_machine",
+      install_preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+        revision: 1,
+      },
+    } as never);
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      true,
+      "acct_multi_machine",
+    );
+
+    // 2. Meanwhile Machine B opts out on the server (revision advances to 2, registry_enabled: false).
+    //    Machine A re-pairs and receives revision 2 from the server.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_machine_a_v2",
+      account_id: "acct_multi_machine",
+      install_preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: true,
+        revision: 2,
+      },
+    } as never);
+    const syncSpy = vi.spyOn(globalThis, "fetch");
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: true,
+        noRegistry: false,
+        noInteractive: true,
+      });
+    } finally {
+      expect(syncSpy).not.toHaveBeenCalled();
+      syncSpy.mockRestore();
+    }
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_multi_machine",
+    );
+    const afterRemoteOptOut = await storage.read("acct_multi_machine");
+    expect(afterRemoteOptOut?.consent_skillify_telemetry).toBe(false);
+    expect(afterRemoteOptOut?.preferences_revision).toBe(2);
+    expect(afterRemoteOptOut?.pending_preferences).toBeUndefined();
+
+    // 3. Even if Machine A had an older unsynced pending edit based on rev 2 (e.g. local opt-in),
+    //    a newer server opt-out at rev 3 from another machine still wins and clears pending_preferences.
+    await storage.write({
+      ...afterRemoteOptOut!,
+      consent_skillify_telemetry: true,
+      preferences_revision: 2,
+      pending_preferences: { registry_enabled: { value: true, base_revision: 2 } },
+    });
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_machine_a_v3",
+      account_id: "acct_multi_machine",
+      install_preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: true,
+        revision: 3,
+      },
+    } as never);
+    const syncSpy2 = vi.spyOn(globalThis, "fetch");
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: true,
+        noRegistry: false,
+        noInteractive: true,
+      });
+    } finally {
+      expect(syncSpy2).not.toHaveBeenCalled();
+      syncSpy2.mockRestore();
+    }
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_multi_machine",
+    );
+    const afterNewerRemoteOptOut = await storage.read("acct_multi_machine");
+    expect(afterNewerRemoteOptOut?.consent_skillify_telemetry).toBe(false);
+    expect(afterNewerRemoteOptOut?.preferences_revision).toBe(3);
+    expect(afterNewerRemoteOptOut?.pending_preferences).toBeUndefined();
+  });
+
+  it("reconciles 409 revision conflicts on concurrent changes to both preferences and never promotes an unchecked pending edit", async () => {
+    const storage = await openSessionStorage();
+
+    // Part A: Machine A has pending offline opt-out of registry at base_revision 1,
+    // and an unrelated pending enable of inbox OTP at base_revision 1.
+    // On re-pair, /status sees revision 1, so Machine A sends expected_revision: 1
+    // for registry_enabled: false. Meanwhile the owner updated BOTH preferences on
+    // the server (rev 2: registry_enabled: true, consent_operator_inbox_otp: false),
+    // so PUT returns 409 with the authoritative rev 2 snapshot.
+    await storage.write({
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "tsm_conflict",
+      agent_session_token: "ts_agent_conflict_old",
+      account_id: "acct_concurrent_prefs",
+      consent_skillify_telemetry: false,
+      consent_operator_inbox_otp: true,
+      preferences_revision: 1,
+      pending_preferences: {
+        registry_enabled: { value: false, base_revision: 1 },
+        consent_operator_inbox_otp: { value: true, base_revision: 1 },
+      },
+    });
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_conflict_new",
+      account_id: "acct_concurrent_prefs",
+      install_preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: false,
+        revision: 1,
+      },
+    } as never);
+    const conflictCalls: Array<Record<string, unknown>> = [];
+    const conflictFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async (_input, init) => {
+      conflictCalls.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+      return new Response(
+        JSON.stringify({
+          error: "revision_conflict",
+          preferences: {
+            registry_enabled: true,
+            consent_operator_inbox_otp: false,
+            revision: 2,
+          },
+        }),
+        { status: 409 },
+      );
+    });
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: true,
+        noRegistry: false,
+        noInteractive: true,
+      });
+    } finally {
+      conflictFetch.mockRestore();
+    }
+    expect(conflictCalls).toEqual([{ expected_revision: 1, registry_enabled: false }]);
+    const reconciledConflict = await storage.read("acct_concurrent_prefs");
+    expect(reconciledConflict?.consent_skillify_telemetry).toBe(true);
+    expect(reconciledConflict?.consent_operator_inbox_otp).toBe(false);
+    expect(reconciledConflict?.preferences_revision).toBe(2);
+    expect(reconciledConflict?.pending_preferences).toBeUndefined();
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      true,
+      "acct_concurrent_prefs",
+    );
+
+    // Part B: Successful write of registry_enabled: false (rev 2 -> rev 3) MUST NOT
+    // promote an unrelated unchecked pending edit (consent_operator_inbox_otp: true
+    // based on rev 2) onto rev 3.
+    const origStdinTTY = process.stdin.isTTY;
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    vi.mocked(confirm)
+      .mockResolvedValueOnce(false) // disable registry (synced over agent bearer)
+      .mockResolvedValueOnce(true) // attempt to enable inbox OTP locally (NOT sent over agent bearer)
+      .mockResolvedValueOnce(true); // Save these settings?
+    const settingsFetch = vi.spyOn(globalThis, "fetch").mockImplementation(async () =>
+      new Response(
+        JSON.stringify({
+          ok: true,
+          revision: 3,
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: false,
+            revision: 3,
+          },
+        }),
+        { status: 200 },
+      ),
+    );
+    try {
+      await settings({
+        command: "settings",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY, configurable: true });
+      settingsFetch.mockRestore();
+    }
+    const afterPartialSync = await storage.read("acct_concurrent_prefs");
+    expect(afterPartialSync?.preferences_revision).toBe(3);
+    expect(afterPartialSync?.pending_preferences).toEqual({
+      // Unchecked edit stays pinned to base_revision 2, NEVER promoted to 3!
+      consent_operator_inbox_otp: { value: true, base_revision: 2 },
+    });
+
+    // On subsequent re-pair at server rev 3, the unchecked rev-2 edit is superseded by rev 3.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_after_partial",
+      account_id: "acct_concurrent_prefs",
+      install_preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: false,
+        revision: 3,
+      },
+    } as never);
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: true,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    const afterSupersede = await storage.read("acct_concurrent_prefs");
+    expect(afterSupersede?.consent_skillify_telemetry).toBe(false);
+    expect(afterSupersede?.consent_operator_inbox_otp).toBe(false);
+    expect(afterSupersede?.preferences_revision).toBe(3);
+    expect(afterSupersede?.pending_preferences).toBeUndefined();
+
+    // Part C: `settings` hitting a direct 409 revision conflict reconciles BOTH
+    // preferences and MCP config against the authoritative server snapshot.
+    await storage.write({
+      api_base_url: "https://test.invalid",
+      saved_at: new Date().toISOString(),
+      machine_token: "tsm_conflict",
+      agent_session_token: "ts_agent_after_partial",
+      account_id: "acct_concurrent_prefs",
+      consent_skillify_telemetry: true,
+      consent_operator_inbox_otp: true,
+      preferences_revision: 3,
+    });
+    const origStdinTTY2 = process.stdin.isTTY;
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    vi.mocked(confirm)
+      .mockResolvedValueOnce(false) // opt out of registry based on rev 3
+      .mockResolvedValueOnce(true) // keep inbox OTP on
+      .mockResolvedValueOnce(true); // Save these settings?
+    const settingsConflictPayloads: Array<Record<string, unknown>> = [];
+    const settingsConflictFetch = vi
+      .spyOn(globalThis, "fetch")
+      .mockImplementation(async (_input, init) => {
+        settingsConflictPayloads.push(JSON.parse(String(init?.body ?? "{}")) as Record<string, unknown>);
+        return new Response(
+          JSON.stringify({
+            error: "revision_conflict",
+            preferences: {
+              registry_enabled: true,
+              consent_operator_inbox_otp: false,
+              revision: 4,
+            },
+          }),
+          { status: 409 },
+        );
+      });
+    try {
+      await settings({
+        command: "settings",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY2, configurable: true });
+      settingsConflictFetch.mockRestore();
+    }
+    expect(settingsConflictPayloads).toEqual([{ expected_revision: 3, registry_enabled: false }]);
+    const afterSettingsConflict = await storage.read("acct_concurrent_prefs");
+    expect(afterSettingsConflict?.consent_skillify_telemetry).toBe(true);
+    expect(afterSettingsConflict?.consent_operator_inbox_otp).toBe(false);
+    expect(afterSettingsConflict?.preferences_revision).toBe(4);
+    expect(afterSettingsConflict?.pending_preferences).toBeUndefined();
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      true,
+      "acct_concurrent_prefs",
+    );
+  });
 });

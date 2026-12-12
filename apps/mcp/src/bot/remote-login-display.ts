@@ -4,7 +4,7 @@
 // Only login exposes the display over VNC/noVNC; operator Chrome uses the
 // private display directly and tears it down with its browser session.
 
-import { randomBytes } from "node:crypto";
+import { createCipheriv, createHash, randomBytes } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import type { ChildProcess } from "node:child_process";
 import {
@@ -54,6 +54,7 @@ export interface RemoteLoginRig {
   webDir?: string;
   passFile?: string;
   vncPassword?: string;
+  handoffSecret?: string;
 }
 
 export interface RemoteLoginBinaries {
@@ -98,6 +99,7 @@ function createRemoteLoginSecrets(rig: RemoteLoginRig, profileDir: string): void
   try {
     rig.authFile = createRemoteLoginXauthority(privateDir);
     rig.vncPassword = generateVncPassword();
+    rig.handoffSecret = generateHandoffSecret();
     rig.passFile = join(privateDir, "vnc.pass");
     writeFileSync(rig.passFile, rig.vncPassword, { flag: "wx", mode: 0o600 });
     chmodSync(rig.passFile, 0o600);
@@ -107,6 +109,7 @@ function createRemoteLoginSecrets(rig: RemoteLoginRig, profileDir: string): void
     delete rig.authFile;
     delete rig.passFile;
     delete rig.vncPassword;
+    delete rig.handoffSecret;
     throw error;
   }
 }
@@ -123,6 +126,7 @@ export function createRemoteLoginVncSecrets(rig: RemoteLoginRig): void {
   rig.privateDir = privateDir;
   try {
     rig.vncPassword = generateVncPassword();
+    rig.handoffSecret = generateHandoffSecret();
     rig.passFile = join(privateDir, "vnc.pass");
     writeFileSync(rig.passFile, rig.vncPassword, { flag: "wx", mode: 0o600 });
     chmodSync(rig.passFile, 0o600);
@@ -131,6 +135,7 @@ export function createRemoteLoginVncSecrets(rig: RemoteLoginRig): void {
     delete rig.privateDir;
     delete rig.passFile;
     delete rig.vncPassword;
+    delete rig.handoffSecret;
     throw error;
   }
 }
@@ -691,6 +696,57 @@ export function generateVncPassword(): string {
   return randomBytes(6).toString("base64url");
 }
 
+export function generateHandoffSecret(): string {
+  return randomBytes(32).toString("base64url");
+}
+
+export interface SealedCeremonyHandoff {
+  v: 1;
+  alg: "A256GCM";
+  iv: string;
+  ct: string;
+}
+
+/**
+ * Unguessable filename derived from the viewer's client-side fragment secrets
+ * (never sent in HTTP requests/logs before handoff). Domain-separated from the
+ * AEAD encryption key so observing the path gives zero key material.
+ */
+export function handoffArtifactName(handoffSecret: string, vncPassword: string): string {
+  const id = createHash("sha256")
+    .update(`ts-handoff-path-v1:${handoffSecret}:${vncPassword}`, "utf8")
+    .digest("hex");
+  return `handoff-${id}.json`;
+}
+
+/**
+ * Seal the onboarding handoff URL with AES-256-GCM under a 256-bit key derived
+ * from BOTH the 256-bit viewer secret and the VNC password so an unauthenticated
+ * public tunnel client or proxy log observer cannot recover the handoff token.
+ */
+export function sealCeremonyHandoff(
+  handoffUrl: string,
+  handoffSecret: string,
+  vncPassword: string,
+): SealedCeremonyHandoff {
+  const key = createHash("sha256")
+    .update(`ts-handoff-key-v1:${handoffSecret}:${vncPassword}`, "utf8")
+    .digest();
+  const iv = randomBytes(12);
+  const cipher = createCipheriv("aes-256-gcm", key, iv);
+  const plaintext = Buffer.from(
+    JSON.stringify({ finished: true, handoff_url: handoffUrl }),
+    "utf8",
+  );
+  const ct = Buffer.concat([cipher.update(plaintext), cipher.final(), cipher.getAuthTag()]);
+  return {
+    v: 1,
+    alg: "A256GCM",
+    iv: iv.toString("base64"),
+    ct: ct.toString("base64"),
+  };
+}
+
 export async function exposeRemoteLoginDisplay(
   rig: RemoteLoginRig,
   clip?: CeremonyDisplayClip,
@@ -754,15 +810,19 @@ export async function exposeRemoteLoginDisplay(
     started.push(websockify);
     await waitForListeningPort(websockify, webPort, "websockify", 5_000);
 
+    const fragment =
+      rig.handoffSecret !== undefined && rig.handoffSecret.length > 0
+        ? `#p=${password}&h=${rig.handoffSecret}`
+        : `#p=${password}`;
     let publicUrl: string;
     if (plan.mode === "named") {
-      publicUrl = `https://${plan.hostname}/#p=${password}`;
+      publicUrl = `https://${plan.hostname}/${fragment}`;
     } else {
       const cloudflared = spawnBackground(plan.cloudflared, fallbackCloudflaredArgs(webPort));
       rig.procs.push(cloudflared);
       started.push(cloudflared);
       const tunnelUrl = await waitForTunnelUrl(cloudflared, 30_000);
-      publicUrl = `${tunnelUrl}/#p=${password}`;
+      publicUrl = `${tunnelUrl}/${fragment}`;
     }
 
     return publicUrl;

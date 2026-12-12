@@ -25,6 +25,10 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
         consent_operator_inbox_otp: record.consent_operator_inbox_otp,
         google_email: record.google_email,
         finished_at: record.finished_at,
+        handoff_token: record.handoff_token ?? null,
+        handoff_expires_at: record.handoff_expires_at ?? null,
+        handoff_consumed_at: record.handoff_consumed_at ?? null,
+        handoff_capability_hash: record.handoff_capability_hash ?? null,
       },
     });
   }
@@ -89,16 +93,113 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
   }
 
   async markFinished(token: string, now: Date): Promise<boolean> {
-    // Only the first Finish sets the time; a repeated press still succeeds.
+    // Only the first Finish sets the time; a repeated press still succeeds
+    // while within the install window.
     await this.prisma.pairingToken.updateMany({
-      where: { token, status: { in: ["claimed", "delivered"] }, finished_at: null } as Record<
-        string,
-        unknown
-      >,
+      where: {
+        token,
+        status: { in: ["claimed", "delivered"] },
+        expires_at: { gt: now },
+        finished_at: null,
+      } as Record<string, unknown>,
       data: { finished_at: now },
     });
     const row = await this.prisma.pairingToken.findUnique({ where: { token } });
-    return row !== null && row.finished_at !== null;
+    return row !== null && row.finished_at !== null && now <= row.expires_at;
+  }
+
+  async finishAndIssueHandoff(
+    token: string,
+    accountId: string,
+    now: Date,
+    handoffToken: string,
+    handoffExpiresAt: Date,
+  ): Promise<
+    | { status: "ok"; account_id: string; handoff_token: string | null }
+    | { status: "expired" }
+    | { status: "not_claimed" }
+    | { status: "forbidden" }
+    | { status: "not_found" }
+  > {
+    // Single atomic update: publish finished_at and handoff_token together only
+    // for the owning account while the install window is live so no poller can
+    // ever observe finished=true before handoff_token is stored.
+    await this.prisma.pairingToken.updateMany({
+      where: {
+        token,
+        account_id: accountId,
+        status: { in: ["claimed", "delivered"] },
+        expires_at: { gt: now },
+        finished_at: null,
+      } as Record<string, unknown>,
+      data: {
+        finished_at: now,
+        handoff_token: handoffToken,
+        handoff_expires_at: handoffExpiresAt,
+      },
+    });
+    const row = await this.prisma.pairingToken.findUnique({ where: { token } });
+    if (row === null) return { status: "not_found" };
+    if (now > row.expires_at) return { status: "expired" };
+    if ((row.status !== "claimed" && row.status !== "delivered") || row.account_id === null) {
+      return { status: "not_claimed" };
+    }
+    if (row.account_id !== accountId) return { status: "forbidden" };
+    if (row.finished_at === null) return { status: "not_claimed" };
+    const activeToken =
+      row.handoff_token != null &&
+      row.handoff_consumed_at == null &&
+      row.handoff_expires_at != null &&
+      now <= row.handoff_expires_at
+        ? row.handoff_token
+        : null;
+    return { status: "ok", account_id: row.account_id, handoff_token: activeToken };
+  }
+
+  async issueHandoffToken(
+    token: string,
+    handoffToken: string,
+    expiresAt: Date,
+  ): Promise<string | null> {
+    await this.prisma.pairingToken.updateMany({
+      where: {
+        token,
+        status: { in: ["claimed", "delivered"] },
+        handoff_token: null,
+      } as Record<string, unknown>,
+      data: {
+        handoff_token: handoffToken,
+        handoff_expires_at: expiresAt,
+      },
+    });
+    const row = await this.prisma.pairingToken.findUnique({ where: { token } });
+    return row?.handoff_token ?? null;
+  }
+
+  async consumeHandoffToken(
+    handoffToken: string,
+    now: Date,
+  ): Promise<{ account_id: string } | null> {
+    if (this.prisma.pairingToken.findFirst === undefined) return null;
+    const row = await this.prisma.pairingToken.findFirst({
+      where: {
+        handoff_token: handoffToken,
+        handoff_consumed_at: null,
+        handoff_expires_at: { gt: now },
+      },
+    });
+    if (row === null || row.account_id === null) return null;
+    const updated = await this.prisma.pairingToken.updateMany({
+      where: {
+        token: row.token,
+        handoff_token: handoffToken,
+        handoff_consumed_at: null,
+        handoff_expires_at: { gt: now },
+      } as Record<string, unknown>,
+      data: { handoff_consumed_at: now },
+    });
+    if (updated.count === 0) return null;
+    return { account_id: row.account_id };
   }
 
   // Background cleanup. Run from the retention cron; deletes rows
@@ -125,6 +226,10 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     consent_operator_inbox_otp?: boolean | null;
     google_email?: string | null;
     finished_at?: Date | null;
+    handoff_token?: string | null;
+    handoff_expires_at?: Date | null;
+    handoff_consumed_at?: Date | null;
+    handoff_capability_hash?: string | null;
   }): PairingTokenRecord {
     return {
       token: row.token,
@@ -139,6 +244,10 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
       consent_operator_inbox_otp: row.consent_operator_inbox_otp ?? null,
       google_email: row.google_email ?? null,
       finished_at: row.finished_at ?? null,
+      handoff_token: row.handoff_token ?? null,
+      handoff_expires_at: row.handoff_expires_at ?? null,
+      handoff_consumed_at: row.handoff_consumed_at ?? null,
+      handoff_capability_hash: row.handoff_capability_hash ?? null,
     };
   }
 }

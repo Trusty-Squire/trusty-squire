@@ -278,7 +278,7 @@ describe("single-tier install handshake", () => {
         method: "POST",
         url: `/v1/mcp/install/${setup_code}/claim`,
         headers: { ...JSON_HEADERS, cookie: finalSessionCookie },
-        payload: {},
+        payload: { tos_version: "2026-12", consent_captcha_solver: true },
       });
       expect(claim.statusCode).toBe(200);
 
@@ -341,17 +341,31 @@ describe("single-tier install handshake", () => {
       headers: JSON_HEADERS,
       payload: { agent_identity: "codex" },
     });
-    const { setup_code } = initiate.json() as { setup_code: string };
+    const { setup_code, handoff_capability } = initiate.json() as {
+      setup_code: string;
+      handoff_capability: string;
+    };
+    expect(handoff_capability.length).toBeGreaterThanOrEqual(32);
+
+    const cookie = await makeWebSession(deps, "acct-finish");
+    const otherCookie = await makeWebSession(deps, "acct-other");
+
+    // Unauthenticated Finish is rejected.
+    const unauthEarly = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/finish`,
+    });
+    expect(unauthEarly.statusCode).toBe(401);
 
     // Finish means nothing before the account claim.
     const early = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
     });
     expect(early.statusCode).toBe(409);
     expect(early.json()).toEqual({ error: "not_claimed" });
 
-    const cookie = await makeWebSession(deps, "acct-finish");
     const claim = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/claim`,
@@ -378,19 +392,48 @@ describe("single-tier install handshake", () => {
       finished: false,
     });
 
-    const finish = await app.inject({
+    // Unauthenticated, agent-session, and non-owning web callers cannot record Finish.
+    const finishUnauth = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/finish`,
     });
-    expect(finish.statusCode).toBe(200);
-    expect(finish.json()).toEqual({ ok: true });
-    // A second press is harmless.
+    expect(finishUnauth.statusCode).toBe(401);
+
+    const agentToken = delivered.json().agent_session_token as string;
+    const finishAsAgent = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { authorization: `Bearer ${agentToken}` },
+    });
+    expect(finishAsAgent.statusCode).toBe(401);
+
+    const finishWrongOwner = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie: otherCookie },
+    });
+    expect(finishWrongOwner.statusCode).toBe(403);
+
+    // Authenticated owning web session records Finish and receives the handoff URL.
+    const finishAuthed = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
+    });
+    expect(finishAuthed.statusCode).toBe(200);
+    const finishBody = finishAuthed.json() as { ok: boolean; handoff_url?: string };
+    expect(finishBody.ok).toBe(true);
+    expect(finishBody.handoff_url).toMatch(/\/install\/channels\?handoff=/);
+    // A second press is harmless and returns the same handoff_url.
     const again = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
     });
     expect(again.statusCode).toBe(200);
+    expect(again.json()).toEqual(finishBody);
 
+    // /status never leaks handoff_url to unauthenticated setup-code holders.
     const finished = await app.inject({
       method: "GET",
       url: `/v1/mcp/install/${setup_code}/status`,
@@ -401,6 +444,35 @@ describe("single-tier install handshake", () => {
       finished: true,
     });
     expect(finished.json()).not.toHaveProperty("agent_session_token");
+    expect(finished.json()).not.toHaveProperty("handoff_url");
+
+    // Ordinary agent session tokens and unauthenticated install initiators are
+    // denied on /handoff; only the broker inside the owning web session tab
+    // (owning web cookie + install-scoped handoff_capability) can retrieve it.
+    const agentHandoff = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/handoff`,
+      headers: {
+        authorization: `Bearer ${agentToken}`,
+        "x-handoff-capability": handoff_capability,
+      },
+    });
+    expect(agentHandoff.statusCode).toBe(401);
+
+    const initiatorOnlyHandoff = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/handoff`,
+      headers: { "x-handoff-capability": handoff_capability },
+    });
+    expect(initiatorOnlyHandoff.statusCode).toBe(401);
+
+    const brokerHandoff = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/handoff`,
+      headers: { cookie, "x-handoff-capability": handoff_capability },
+    });
+    expect(brokerHandoff.statusCode).toBe(200);
+    expect(brokerHandoff.json()).toEqual({ handoff_url: finishBody.handoff_url });
   });
 
   it("reports a Finish pressed before the first poll alongside the token", async () => {
@@ -411,10 +483,12 @@ describe("single-tier install handshake", () => {
       payload: {},
     });
     const { setup_code } = initiate.json() as { setup_code: string };
+    const cookie = await makeWebSession(deps, "acct-fast");
     await deps.pairingTokenStore.claim(setup_code, "acct-fast", "agent_raw", new Date());
     const finish = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/finish`,
+      headers: { cookie },
     });
     expect(finish.statusCode).toBe(200);
 
@@ -430,7 +504,12 @@ describe("single-tier install handshake", () => {
   });
 
   it("answers Finish for an unknown setup code with not_found", async () => {
-    const finish = await app.inject({ method: "POST", url: "/v1/mcp/install/nope/finish" });
+    const cookie = await makeWebSession(deps, "acct-unknown");
+    const finish = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/nope/finish",
+      headers: { cookie },
+    });
     expect(finish.statusCode).toBe(404);
   });
 

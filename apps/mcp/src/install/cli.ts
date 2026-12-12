@@ -36,10 +36,14 @@ import { loadHarvesterEnvFile } from "../operator-env.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import {
   applyInstallPreferences,
-  storeTwoCaptchaKey,
+  cleanPendingPreferences,
+  reconcilePendingAgainstSnapshot,
+  syncAccountPreferences,
   writeAgentConfig,
+  writeCeremonyAgentConfigs,
   type AgentConfigPlan,
   type InstallClaim,
+  type SyncAccountPreferencesResult,
 } from "./ceremony-finalize.js";
 import { openSessionStorage, type SessionData } from "../session.js";
 import { AGENTS, detectInstalledAgents, type AgentDefinition, type AgentTarget } from "./agents.js";
@@ -72,13 +76,10 @@ import { BrokerRefusal } from "../bot/broker/refusal.js";
 import { ensureLatestVersion, VersionUpdateRequiredError } from "./version-check.js";
 import * as ui from "./ui.js";
 import {
-  runInteractiveSetup,
   runSettingsSetup,
-  shouldRunInteractive,
   showOutro,
 } from "./interactive.js";
 import chalk from "chalk";
-import { confirm, isCancel } from "@clack/prompts";
 import {
   alreadyConnectedMessage,
   beginConnectRun,
@@ -108,10 +109,6 @@ type Argv = {
   // --account=<id>: sessions are stored one per account, so `logout` needs to
   // say WHICH account it is clearing. Defaults to the most recently connected.
   account?: string;
-  // Optional 2Captcha API key from advanced setup. Stored ENCRYPTED in the
-  // vault (never written to the MCP config) by maybeStoreTwoCaptchaKey once the
-  // session is paired; the bot spends it through the injecting proxy.
-  twoCaptchaKey?: string;
   // Skill registry is product-owned infrastructure. Advanced setup controls
   // whether this install participates; registry ON is also the user's consent
   // to contribute successful non-personal signup recipes back to the registry.
@@ -448,14 +445,6 @@ function reportUnparsedConnect(argv: readonly string[], message: string): void {
   emitConnectUsageError(message, true);
 }
 
-// Store the advanced-setup 2Captcha key once a session is paired, and drop it
-// from memory once stored. Best-effort: a failure never fails the install.
-async function maybeStoreTwoCaptchaKey(args: Argv, session: SessionData): Promise<void> {
-  const key = args.twoCaptchaKey?.trim();
-  if (key === undefined || key.length === 0) return;
-  if (await storeTwoCaptchaKey(key, session)) delete args.twoCaptchaKey;
-}
-
 async function settings(args: Argv): Promise<void> {
   const storage = await openSessionStorage();
   const session = await storage.read();
@@ -476,7 +465,6 @@ async function settings(args: Argv): Promise<void> {
     args.noRegistry = !picker.registryEnabled;
     args.advancedConfigured = true;
     args.consentOperatorInboxOtp = picker.consentOperatorInboxOtp === true;
-    if (picker.twoCaptchaKey !== undefined) args.twoCaptchaKey = picker.twoCaptchaKey;
   } else {
     if (args.target === undefined) {
       ui.fail(
@@ -492,36 +480,253 @@ async function settings(args: Argv): Promise<void> {
 
   const target = await resolveTarget(args.target);
   const agent = AGENTS[target];
+  let desiredRegistry = !args.noRegistry;
+  let desiredInboxOtp = args.consentOperatorInboxOtp !== false;
+  const cachedRevision = session.preferences_revision ?? 0;
+  const registryChanged = session.consent_skillify_telemetry !== desiredRegistry;
+  const inboxChanged = session.consent_operator_inbox_otp !== desiredInboxOtp;
+  const optOutPatch: { registry_enabled?: false; consent_operator_inbox_otp?: false } = {};
+  if (
+    desiredRegistry === false &&
+    (registryChanged || session.pending_preferences?.registry_enabled?.value === false)
+  ) {
+    optOutPatch.registry_enabled = false;
+  }
+  if (
+    desiredInboxOtp === false &&
+    (inboxChanged || session.pending_preferences?.consent_operator_inbox_otp?.value === false)
+  ) {
+    optOutPatch.consent_operator_inbox_otp = false;
+  }
+
+  // Carry forward any pre-existing pending edits at their ORIGINAL base_revision
+  // so a successful write of one field never falsely promotes an unchecked edit.
+  const nextPending: NonNullable<SessionData["pending_preferences"]> = {
+    ...(session.pending_preferences?.registry_enabled !== undefined
+      ? { registry_enabled: { ...session.pending_preferences.registry_enabled } }
+      : {}),
+    ...(session.pending_preferences?.consent_operator_inbox_otp !== undefined
+      ? { consent_operator_inbox_otp: { ...session.pending_preferences.consent_operator_inbox_otp } }
+      : {}),
+  };
+  if (registryChanged) {
+    nextPending.registry_enabled = { value: desiredRegistry, base_revision: cachedRevision };
+  }
+  if (inboxChanged) {
+    nextPending.consent_operator_inbox_otp = {
+      value: desiredInboxOtp,
+      base_revision: cachedRevision,
+    };
+  }
+
+  const optOutBaseRevisions: number[] = [];
+  if (optOutPatch.registry_enabled === false && nextPending.registry_enabled !== undefined) {
+    optOutBaseRevisions.push(nextPending.registry_enabled.base_revision);
+  }
+  if (
+    optOutPatch.consent_operator_inbox_otp === false &&
+    nextPending.consent_operator_inbox_otp !== undefined
+  ) {
+    optOutBaseRevisions.push(nextPending.consent_operator_inbox_otp.base_revision);
+  }
+  const syncExpectedRevision =
+    optOutBaseRevisions.length > 0 ? Math.min(...optOutBaseRevisions) : cachedRevision;
+
+  const syncResult: SyncAccountPreferencesResult =
+    Object.keys(optOutPatch).length > 0
+      ? await syncAccountPreferences(session, syncExpectedRevision, optOutPatch)
+      : { status: "failed" };
+
+  let nextRevision = cachedRevision;
+  let finalPending: SessionData["pending_preferences"] = cleanPendingPreferences(nextPending);
+
+  if (syncResult.status === "synced") {
+    if (syncResult.revision !== undefined) nextRevision = syncResult.revision;
+    if (optOutPatch.registry_enabled === false) delete nextPending.registry_enabled;
+    if (optOutPatch.consent_operator_inbox_otp === false) {
+      delete nextPending.consent_operator_inbox_otp;
+    }
+    if (syncResult.preferences !== undefined) {
+      if (
+        nextPending.registry_enabled !== undefined &&
+        nextPending.registry_enabled.value === syncResult.preferences.registry_enabled
+      ) {
+        delete nextPending.registry_enabled;
+      }
+      if (
+        nextPending.consent_operator_inbox_otp !== undefined &&
+        nextPending.consent_operator_inbox_otp.value ===
+          syncResult.preferences.consent_operator_inbox_otp
+      ) {
+        delete nextPending.consent_operator_inbox_otp;
+      }
+    }
+    // Any unrelated pending edit keeps its original base_revision untouched.
+    finalPending = cleanPendingPreferences(nextPending);
+  } else if (syncResult.status === "conflict") {
+    // Reconcile against the current authoritative server state rather than
+    // overwriting a concurrent owner/other-machine preference change.
+    const current = syncResult.current;
+    nextRevision = current.revision;
+    finalPending = reconcilePendingAgainstSnapshot(nextPending, current);
+    desiredRegistry =
+      finalPending?.registry_enabled !== undefined
+        ? finalPending.registry_enabled.value
+        : current.registry_enabled;
+    desiredInboxOtp =
+      finalPending?.consent_operator_inbox_otp !== undefined
+        ? finalPending.consent_operator_inbox_otp.value
+        : current.consent_operator_inbox_otp;
+    ui.warn("Preferences were updated elsewhere; reconciled with the latest account settings.");
+  }
+
   const updated: SessionData = {
     ...session,
     saved_at: new Date().toISOString(),
-    consent_skillify_telemetry: !args.noRegistry,
-    consent_operator_inbox_otp: args.consentOperatorInboxOtp !== false,
+    consent_skillify_telemetry: desiredRegistry,
+    consent_operator_inbox_otp: desiredInboxOtp,
+    preferences_revision: nextRevision,
+    ...(finalPending !== undefined ? { pending_preferences: finalPending } : {}),
   };
+  if (finalPending === undefined) {
+    delete updated.pending_preferences;
+  }
   await storage.write(updated);
-  await writeAgentConfig({ target }, updated, args.noRegistry);
-  await maybeStoreTwoCaptchaKey(args, updated);
+  await writeAgentConfig({ target }, updated, !desiredRegistry);
   ui.success(`${agent.display_name} settings saved.`);
+}
+
+function formatTargetsLabel(agents: readonly AgentDefinition[]): string {
+  if (agents.length === 0) return "this machine";
+  return agents.map((a) => a.display_name).join(", ");
+}
+
+async function resolveConnectTargets(explicit: AgentTarget | undefined): Promise<AgentDefinition[]> {
+  if (explicit !== undefined) return [AGENTS[explicit]];
+  const detected = await detectInstalledAgents();
+  if (detected.length > 0) {
+    ui.info(`Detected ${formatTargetsLabel(detected)}. Configuring squire for all detected agents.`);
+    return detected;
+  }
+  ui.info("No coding agents auto-detected; installing Trusty Squire for this machine.");
+  return [];
 }
 
 async function connect(args: Argv, argv: readonly string[] = []): Promise<void> {
   beginConnectRun();
-  // Every exit path reports, including one that fails before a target or a
-  // profile is resolved. `emitConnectReport` drops anything after a terminal
-  // line, so this is a floor under the stream rather than an extra report.
   let reportProfileDir = CHROME_PROFILE_DIR;
-  // Null until the ceremony is attempted: only then is "no browser opened"
-  // something this handler could stop asserting for free.
   const placed: BrowserPlacementSlot = { value: null, ownBrowserPid: null };
   try {
-    // `npx …/mcp connect` reuses a stale local copy instead of fetching the
-    // latest, and connect then installs a broker from that stale version.
-    // Re-exec on the current release first so the one-liner alone lands it.
     await ensureLatestVersion(argv);
-    const { target, agent, wantInteractive } = await prepareConnect(args);
-    const context = await resolveConnectTargetContext(target, agent);
+    const { agents, wantInteractive } = await prepareConnect(args);
+    const explicitTarget = args.target !== undefined;
+    let context: ConnectTargetContext;
+    let targetAgents: AgentDefinition[] = agents;
+    if (explicitTarget && agents[0] !== undefined) {
+      context = await resolveConnectTargetContext(agents[0].target, agents[0]);
+    } else {
+      const callerProfile = contextValue(
+        process.env,
+        "TRUSTY_SQUIRE_PROFILE_DIR",
+        "caller environment",
+      );
+      const callerAccount = contextValue(
+        process.env,
+        "TRUSTY_SQUIRE_ACCOUNT_ID",
+        "caller environment",
+      );
+      const callerIdentity = contextValue(
+        process.env,
+        "TRUSTY_SQUIRE_AGENT_IDENTITY",
+        "caller environment",
+      );
+
+      const inspected = await Promise.all(
+        agents.map(async (agent) => {
+          const env = (await agent.readConfigEnv().catch(() => null)) ?? {};
+          const rawProfile = contextValue(
+            env,
+            "TRUSTY_SQUIRE_PROFILE_DIR",
+            `${agent.display_name} config`,
+          );
+          const rawAccount = contextValue(
+            env,
+            "TRUSTY_SQUIRE_ACCOUNT_ID",
+            `${agent.display_name} config`,
+          );
+          const rawIdentity = contextValue(
+            env,
+            "TRUSTY_SQUIRE_AGENT_IDENTITY",
+            `${agent.display_name} config`,
+          );
+          return {
+            agent,
+            profileDir: rawProfile !== undefined ? profilePathIdentity(rawProfile) : undefined,
+            accountId: rawAccount,
+            agentIdentity: rawIdentity,
+          };
+        }),
+      );
+
+      const distinctAccounts = new Set(
+        inspected.map((i) => i.accountId).filter((v): v is string => v !== undefined),
+      );
+      const distinctProfiles = new Set(
+        inspected.map((i) => i.profileDir).filter((v): v is string => v !== undefined),
+      );
+      const hasConflictingBindings = distinctAccounts.size > 1 || distinctProfiles.size > 1;
+
+      const chosenProfile =
+        callerProfile !== undefined
+          ? profilePathIdentity(callerProfile)
+          : !hasConflictingBindings && distinctProfiles.size === 1
+            ? [...distinctProfiles][0]!
+            : profilePathIdentity(CHROME_PROFILE_DIR);
+      const chosenAccount =
+        callerAccount !== undefined
+          ? callerAccount
+          : !hasConflictingBindings && distinctAccounts.size === 1
+            ? [...distinctAccounts][0]
+            : undefined;
+      const chosenIdentity =
+        callerIdentity ??
+        (agents.length === 1 ? (inspected[0]?.agentIdentity ?? agents[0]!.target) : "squire");
+
+      context = {
+        profileDir: chosenProfile,
+        ...(chosenAccount !== undefined ? { accountId: chosenAccount } : {}),
+        agentIdentity: chosenIdentity,
+      };
+
+      // Preserve any harness explicitly bound to a different account/profile
+      // (or any bound harness when detected harnesses disagree) so auto-detect
+      // never rewrites another harness's account binding.
+      targetAgents = [];
+      for (const entry of inspected) {
+        const accountDiffers =
+          entry.accountId !== undefined &&
+          (chosenAccount === undefined || entry.accountId !== chosenAccount);
+        const profileDiffers =
+          entry.profileDir !== undefined && entry.profileDir !== chosenProfile;
+        if (accountDiffers || profileDiffers) {
+          ui.info(
+            `Preserving existing ${entry.agent.display_name} binding; pass --target=${entry.agent.target} to reconfigure it.`,
+          );
+          continue;
+        }
+        targetAgents.push(entry.agent);
+      }
+    }
     const canonicalProfileDir = profilePathIdentity(context.profileDir);
     reportProfileDir = canonicalProfileDir;
+    const agentConfigs: AgentConfigPlan[] = targetAgents.map((agent) => ({
+      target: agent.target,
+      configPath: agent.config_path(),
+      profileDir: canonicalProfileDir,
+      agentIdentity: targetAgents.length === 1 ? context.agentIdentity : agent.target,
+      ...(!explicitTarget ? { preserveExistingBinding: true } : {}),
+    }));
+    const targetsLabel = formatTargetsLabel(targetAgents);
     await withConnectTargetEnvironment(
       {
         profileDir: canonicalProfileDir,
@@ -539,45 +744,32 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           done: "Browser service ready",
           task: () => installBrokerService(canonicalProfileDir),
         });
-        if (!args.skipBrowser) {
-          const live = await liveBrokerCeremony(canonicalProfileDir, {
-            target,
-            configPath: agent.config_path(),
-            profileDir: canonicalProfileDir,
-            agentIdentity: context.agentIdentity,
-          });
-          if (live !== null) {
-            reportCeremonyHandedOff(
-              args,
-              agent,
-              canonicalProfileDir,
-              wantInteractive,
-              live,
-              placed,
-            );
-            return;
-          }
+        const live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
+        if (live !== null) {
+          reportCeremonyHandedOff(
+            args,
+            targetsLabel,
+            canonicalProfileDir,
+            wantInteractive,
+            live,
+            placed,
+          );
+          return;
         }
-        // An install that is already connected needs no browser at all. Decide
-        // that BEFORE any browser work, or a machine whose browser is busy with
-        // other work fails an install it never had to perform.
         if (
           await settleAlreadyConnected(
             args,
-            target,
-            agent,
+            agentConfigs,
+            targetsLabel,
             canonicalProfileDir,
             context.accountId,
-            context.agentIdentity,
           )
         )
           return;
-        // The ceremony opens a tab in the service-owned browser. Its service
-        // is ready before either enrollment path reaches broker discovery.
         await runConnectInstall(
           args,
-          target,
-          agent,
+          agentConfigs,
+          targetsLabel,
           canonicalProfileDir,
           context.agentIdentity,
           wantInteractive,
@@ -586,11 +778,6 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       },
     );
   } catch (err) {
-    // The broker's own message names the resident and the recovery, so it
-    // stays the human copy it has always been. Only the refusals that mean
-    // another session HAS the browser report `busy`: a broker that died
-    // mid-ceremony is this run failing, and telling a caller to wait for a
-    // holder that does not exist is worse than naming the failure.
     if (err instanceof ProfileBusyError || err instanceof BrokerRefusal) {
       const contended = err instanceof ProfileBusyError || isBrowserContentionRefusal(err);
       emitConnectStatus(args, {
@@ -618,32 +805,11 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
 
 async function prepareConnect(
   args: Argv,
-): Promise<{ target: AgentTarget; agent: AgentDefinition; wantInteractive: boolean }> {
-  const wantInteractive =
-    !args.noInteractive &&
-    shouldRunInteractive({
-      hasTty: process.stdin.isTTY === true,
-      skipBrowser: args.skipBrowser,
-      forceRelogin: args.forceRelogin,
-    });
-  if (wantInteractive) {
-    const picker = await runInteractiveSetup({
-      ...(args.target !== undefined ? { initialTarget: args.target } : {}),
-      initialRegistryEnabled: !args.noRegistry,
-    });
-    args.target = picker.target;
-    args.noRegistry = !picker.registryEnabled;
-    args.advancedConfigured = picker.advancedConfigured;
-    if (picker.consentOperatorInboxOtp !== undefined) {
-      args.consentOperatorInboxOtp = picker.consentOperatorInboxOtp;
-    }
-    if (picker.twoCaptchaKey !== undefined) args.twoCaptchaKey = picker.twoCaptchaKey;
-  } else {
-    ui.heading("Trusty Squire");
-    ui.hint("Setting up this machine.");
-  }
-  const target = await resolveTarget(args.target);
-  return { target, agent: AGENTS[target], wantInteractive };
+): Promise<{ agents: AgentDefinition[]; wantInteractive: boolean }> {
+  ui.heading("Trusty Squire");
+  ui.hint("Setting up this machine (onboarding runs in your browser).");
+  const agents = await resolveConnectTargets(args.target);
+  return { agents, wantInteractive: false };
 }
 
 export interface ConnectTargetContext {
@@ -754,28 +920,19 @@ async function withConnectTargetEnvironment<T>(
  */
 async function settleAlreadyConnected(
   args: Argv,
-  target: AgentTarget,
-  agent: AgentDefinition,
+  agentConfigs: readonly AgentConfigPlan[],
+  targetsLabel: string,
   profileDir: string,
   accountId: string | undefined,
-  agentIdentity: string,
 ): Promise<boolean> {
   if (args.forceRelogin) return false;
   const preflight = await checkAlreadyProvisioned(profileDir, accountId);
-  // A Google session that looks stale goes through the ordinary ceremony
-  // without signing Google out first: the liveness check can be wrong, and
-  // signing out destroys a working session.
   if (preflight.kind === "stale_google" || preflight.kind === "ceremony") return false;
   ui.divider();
   await hydrateArgsFromStoredPreferences(args, accountId);
   await ensureConsentRecorded(consentFromArgs(args), args.advancedConfigured === true, accountId);
   if (preflight.kind === "unverified") {
-    await writeAgentConfig(
-      { target, profileDir, agentIdentity },
-      preflight.session,
-      args.noRegistry,
-    );
-    await maybeStoreTwoCaptchaKey(args, preflight.session);
+    await writeCeremonyAgentConfigs(agentConfigs, preflight.session);
     emitConnectStatus(args, {
       outcome: { kind: "unverified", account_id: preflight.session.account_id ?? null },
       profileDir,
@@ -788,21 +945,10 @@ async function settleAlreadyConnected(
     );
     return true;
   }
-  // Connect session validation: we short-circuited because Google is
-  // live + bound, but if GitHub cookies are absent, proactively
-  // offer to reconnect it — a missing GitHub session is why people re-run
-  // connect (GitHub-OAuth signups fail). Skippable; non-interactive notices.
-  // Saying yes falls THROUGH into the same ceremony rather than branching into
-  // a second sign-in command.
   const reconnectGithub =
     !preflight.providers.includes("github") && (await offerGithubReloginIfDead(args));
   if (!reconnectGithub) {
-    await writeAgentConfig(
-      { target, profileDir, agentIdentity },
-      preflight.session,
-      args.noRegistry,
-    );
-    await maybeStoreTwoCaptchaKey(args, preflight.session);
+    await writeCeremonyAgentConfigs(agentConfigs, preflight.session);
     emitConnectStatus(args, {
       outcome: {
         kind: "provisioned",
@@ -812,7 +958,7 @@ async function settleAlreadyConnected(
       profileDir,
       browser_location: { kind: "none" },
     });
-    ui.success(alreadyConnectedMessage(preflight.providers, agent.display_name));
+    ui.success(alreadyConnectedMessage(preflight.providers, targetsLabel));
     printProviderState(preflight.providers);
     ui.hint(`Pass ${ui.code("--force-relogin")} to switch accounts.`);
     return true;
@@ -824,8 +970,8 @@ async function settleAlreadyConnected(
 
 async function runConnectInstall(
   args: Argv,
-  target: AgentTarget,
-  agent: AgentDefinition,
+  agentConfigs: readonly AgentConfigPlan[],
+  targetsLabel: string,
   profileDir: string,
   agentIdentity: string,
   wantInteractive: boolean,
@@ -923,12 +1069,10 @@ async function runConnectInstall(
     consent_skillify_telemetry: consent.skillifyTelemetry,
     consent_operator_inbox_otp: consent.operatorInboxOtp,
   };
-  const twoCaptchaKey = args.twoCaptchaKey?.trim();
-  const claim = await runInstallClaim(args.apiBase, target, baseSession, args.skipBrowser, {
-    applyServerPrefs: !wantInteractive,
+  const claim = await runInstallClaim(args.apiBase, agentIdentity, baseSession, args.skipBrowser, {
+    applyServerPrefs: true,
     profileDir,
-    agentConfig: { target, configPath: agent.config_path(), profileDir, agentIdentity },
-    ...(twoCaptchaKey !== undefined && twoCaptchaKey.length > 0 ? { twoCaptchaKey } : {}),
+    agentConfigs: [...agentConfigs],
     placed,
     ...(args.forceReloginProvider === undefined
       ? {}
@@ -943,9 +1087,7 @@ async function runConnectInstall(
     ...(deferredReloginProviders.length ? { forceReloginProviders: deferredReloginProviders } : {}),
   });
   if (claim.kind === "handed_off") {
-    // The daemon holds the key now and vaults it with the claim.
-    delete args.twoCaptchaKey;
-    reportCeremonyHandedOff(args, agent, profileDir, wantInteractive, claim.ceremony, placed);
+    reportCeremonyHandedOff(args, targetsLabel, profileDir, wantInteractive, claim.ceremony, placed);
     return;
   }
   if (claim.kind === "confirm_failed") {
@@ -1012,10 +1154,9 @@ async function runConnectInstall(
 
   printProviderState(providers);
 
-  // Config + key land either way: the session is real and re-running connect
+  // Config lands either way: the session is real and re-running connect
   // must be able to pick up from here. Only the SUCCESS claim is gated.
-  await writeAgentConfig({ target, profileDir, agentIdentity }, session, args.noRegistry);
-  await maybeStoreTwoCaptchaKey(args, session);
+  await writeCeremonyAgentConfigs(agentConfigs, session);
 
   const complete = decideConnectComplete(providers, args.forceReloginProvider, false);
   emitConnectStatus(args, {
@@ -1039,7 +1180,7 @@ async function runConnectInstall(
     process.exit(1);
   }
   ui.success(`Session saved (${storage.path})`);
-  closeConnect(agent, wantInteractive);
+  closeConnect(targetsLabel, wantInteractive);
 }
 
 // The broker's live ceremony, if any. A broker from before the daemon owned
@@ -1047,14 +1188,14 @@ async function runConnectInstall(
 // an already-connected machine must still settle without it.
 async function liveBrokerCeremony(
   profileDir: string,
-  agentConfig: AgentConfigPlan,
+  agentConfigs: readonly AgentConfigPlan[],
 ): Promise<Extract<CeremonyView, { state: "live" }> | null> {
   // No listening broker, no live ceremony: do not wait for one to start.
   if (!(await liveUnixSocket(resolveBrokerSocket(profileDir)))) return null;
   try {
     const view = await requestBrokerCeremony(profileDir, {
       action: "join",
-      agentConfigs: [agentConfig],
+      agentConfigs: [...agentConfigs],
     });
     // From this connect's side, a ceremony that was already running is reused.
     return view.state === "live" ? { ...view, reused: true } : null;
@@ -1069,7 +1210,7 @@ async function liveBrokerCeremony(
 // session on the claim and closes the window on Finish.
 function reportCeremonyHandedOff(
   args: Argv,
-  agent: AgentDefinition,
+  targetsLabel: string,
   profileDir: string,
   wantInteractive: boolean,
   ceremony: Extract<CeremonyView, { state: "live" }>,
@@ -1085,6 +1226,11 @@ function reportCeremonyHandedOff(
   if (ceremony.reused) ui.info("A sign-in is already open on this machine — use that window.");
   if (ceremony.browser_location.kind === "virtual") {
     printRemoteLoginBanner(ceremony.browser_location.url);
+  } else if (ceremony.browser_location.kind === "none") {
+    ui.panel(`Open this URL to sign in and confirm:\n\n  ${ui.link(ceremony.confirm_url)}`, {
+      color: "wine",
+      title: "sign in",
+    });
   } else {
     console.error(
       `\n[login] The install page is open as a tab in the shared browser on this ` +
@@ -1093,12 +1239,10 @@ function reportCeremonyHandedOff(
     const warning = sharedBrowserDisclosureWarning(ceremony.browser_location);
     if (warning !== null) console.error(`${warning}\n`);
   }
-  // Nothing is configured yet: the daemon writes the session and the config
-  // when the account is claimed.
   const closingLine =
-    `Sign in, then press Finish. The browser service saves the session, writes the ` +
-    `${agent.display_name} config and closes the window on its own; this command does not ` +
-    `need to keep running. Afterwards, restart ${agent.display_name} to pick up the new tools.`;
+    `Sign in with Google — every step after Google is optional. The browser service saves the ` +
+    `session, writes the config for ${targetsLabel}, and closes the window on its own; this ` +
+    `command does not need to keep running.`;
   if (wantInteractive) {
     showOutro(closingLine);
   } else {
@@ -1107,10 +1251,9 @@ function reportCeremonyHandedOff(
   }
 }
 
-function closeConnect(agent: AgentDefinition, wantInteractive: boolean): void {
-  // Close the interactive picker with its matching clack outro.
+function closeConnect(targetsLabel: string, wantInteractive: boolean): void {
   const closingLine =
-    `Squire on duty. Restart ${agent.display_name} to pick up the new tools. ` +
+    `Squire on duty for ${targetsLabel}. Restart your coding agent to pick up the new tools. ` +
     `Try it — ask your agent: ${ui.code(`"sign me up for Resend"`)}`;
   if (wantInteractive) {
     showOutro(closingLine);
@@ -1261,28 +1404,12 @@ async function checkAlreadyProvisioned(
 }
 
 // Connect short-circuited (Google valid + bound) but the bot's GitHub session
-// validated DEAD. GitHub is optional, but a dead session is exactly why a user
-// re-runs connect (GitHub-OAuth signups were failing), so PROACTIVELY offer to
-// fix it rather than just noticing. Returns true when the caller should fall
-// through into the normal ceremony with a GitHub-scoped relogin — there is one
-// sign-in pathway, so "yes" continues this run rather than starting a second
-// command. Skippable; non-interactive notices so scripted installs never block.
-async function offerGithubReloginIfDead(args: Argv): Promise<boolean> {
+// is inactive. GitHub is optional; print a non-blocking hint instead of
+// prompting through Clack so `connect` never blocks on terminal Q&A.
+async function offerGithubReloginIfDead(_args: Argv): Promise<boolean> {
   const reconnectHint = `run ${ui.code("npx @trusty-squire/mcp connect --force-relogin=github")} when a service needs GitHub`;
-  if (process.stdout.isTTY !== true || args.noInteractive) {
-    ui.hint(`GitHub session is not active — ${reconnectHint}.`);
-    return false;
-  }
-  const answer = await confirm({
-    message:
-      "Your GitHub session looks dead (GitHub-only signups will fail). Reconnect GitHub now? This opens a browser sign-in window.",
-    initialValue: true,
-  });
-  if (isCancel(answer) || answer !== true) {
-    ui.hint(`Skipped GitHub — ${reconnectHint}.`);
-    return false;
-  }
-  return true;
+  ui.hint(`GitHub session is not active — ${reconnectHint}.`);
+  return false;
 }
 
 function consentFromArgs(args: Argv): InstallConsent {
@@ -1353,34 +1480,21 @@ type InstallClaimResult =
 
 async function runInstallClaim(
   apiBase: string,
-  target: AgentTarget,
+  agentIdentity: string,
   baseSession: SessionData,
   skipBrowser: boolean,
   options: {
-    // Whether to let the SERVER's stored install_preferences override the local
-    // session's consent choices. Only for the non-interactive path (CI / re-install
-    // inheritance). In the interactive flow the user JUST answered these questions,
-    // so baseSession is authoritative — applying stale server prefs there silently
-    // discarded a fresh inbox-read preference.
     applyServerPrefs: boolean;
     profileDir: string;
-    // The host agent config the claim writes, wherever it lands.
-    agentConfig: AgentConfigPlan;
-    twoCaptchaKey?: string;
+    agentConfigs: AgentConfigPlan[];
     requestedProvider?: OAuthProviderId;
-    // Where the ceremony browser went, recorded for whoever reports the run —
-    // including a handler above this frame that never sees the claim.
     placed: BrowserPlacementSlot;
-    // Writes a non-terminal line naming the live pairing link and where the
-    // browser is, before this run hands off or blocks on a human.
     reportSignInOpen: (confirm_url: string, browser_location: ConnectBrowserLocation) => void;
-    // Providers whose cookie clear busy-failed and now rides the ceremony
-    // (see the --force-relogin block in the caller).
     forceReloginProviders?: readonly OAuthProviderId[];
   },
 ): Promise<InstallClaimResult> {
   ui.step("Connecting this machine to your account…");
-  const initiate = await installInitiate(apiBase, target, baseSession.machine_token ?? null);
+  const initiate = await installInitiate(apiBase, agentIdentity, baseSession.machine_token ?? null);
   // Waiting past the pairing token's life would hand back a URL that is
   // already dead. Counted as a DURATION from the moment the response arrived:
   // subtracting a local clock reading from the server's `expires_at` makes the
@@ -1389,71 +1503,22 @@ async function runInstallClaim(
   // The link is valid from here on. Say so now rather than at settle.
   options.reportSignInOpen(initiate.confirm_url, options.placed.value ?? { kind: "none" });
 
-  if (skipBrowser) {
-    // CI / scripted: best-effort open() into the user's default browser,
-    // poll the API directly. Bot Chrome stays unbothered. This is the
-    // ONLY branch that prints the trustysquire URL — in the default
-    // branch the bot's Chrome opens it for the user, and printing it
-    // here too would suggest "sign in here OR there" and the user
-    // would sign in twice (or sign in via their laptop, leaving the
-    // bot's Chrome profile empty — no Google session for future OAuth
-    // signups).
-    ui.panel(`Open this URL to sign in and confirm:\n\n  ${ui.link(initiate.confirm_url)}`, {
-      color: "wine",
-      title: "sign in",
-    });
-    let handedOff = false;
-    try {
-      const openMod = await import("open");
-      await openMod.default(initiate.confirm_url);
-      handedOff = true;
-    } catch {
-      // ignore — user copies the URL
-    }
-    // A spawned default browser is a browser that opened; Squire just did not
-    // place it and cannot say where it went.
-    options.placed.value = handedOff
-      ? {
-          kind: "unknown",
-          reason: "handed to this machine's default browser; Squire did not place it",
-        }
-      : { kind: "none" };
-    const handoff: ConnectBrowserLocation = options.placed.value;
-    options.reportSignInOpen(initiate.confirm_url, handoff);
-    const ok = await pollForClaim(apiBase, initiate.setup_code);
-    if (ok === "expired") return { kind: "expired", browser_location: handoff };
-    if (ok === null) {
-      return {
-        kind: "unclaimed",
-        confirm_url: initiate.confirm_url,
-        browser_location: handoff,
-      };
-    }
-    return {
-      kind: "claimed",
-      browser_location: handoff,
-      session: {
-        ...applyInstallPreferences(baseSession, ok.preferences, options.applyServerPrefs),
-        api_base_url: apiBase,
-        saved_at: new Date().toISOString(),
-        agent_session_token: ok.token,
-        account_id: ok.account_id,
-      },
-    };
-  }
-
-  const namedTunnel = namedTunnelConfig();
-  // Default: the broker daemon runs the confirm INSIDE the bot's Chrome. The
-  // person's one sign-in there claims the install and gives the bot profile
-  // its provider session. The wizard page reads provider state from
-  // /v1/auth/whoami, so no CLI-side hint is needed.
+  const namedTunnel = skipBrowser ? null : namedTunnelConfig();
+  const handoffCapability = (initiate as { handoff_capability?: unknown }).handoff_capability;
+  // Both default and `--skip-browser` hand the ceremony off to the broker
+  // daemon so `connect` never opens a browser under `--skip-browser` and never
+  // blocks in the foreground waiting for a pending claim.
   const view = await requestBrokerCeremony(options.profileDir, {
     action: "start",
     confirmUrl: initiate.confirm_url,
     setupCode: initiate.setup_code,
+    ...(typeof handoffCapability === "string" && handoffCapability.length > 0 && !skipBrowser
+      ? { handoffCapability }
+      : {}),
     apiBase,
     ttlMs: Math.max(1, ceremonyDeadline - Date.now()),
-    callerHasDisplay: hasDisplay(),
+    callerHasDisplay: skipBrowser ? false : hasDisplay(),
+    ...(skipBrowser ? { skipBrowser: true } : {}),
     ...(namedTunnel !== null ? { namedTunnel } : {}),
     ...(options.requestedProvider === "github" ? { requestedProvider: "github" as const } : {}),
     ...(options.forceReloginProviders?.length
@@ -1462,8 +1527,7 @@ async function runInstallClaim(
     finalize: {
       baseSession,
       applyServerPrefs: options.applyServerPrefs,
-      agentConfigs: [options.agentConfig],
-      ...(options.twoCaptchaKey !== undefined ? { twoCaptchaKey: options.twoCaptchaKey } : {}),
+      agentConfigs: options.agentConfigs,
     },
   });
   if (view.state === "live") {
@@ -1598,4 +1662,4 @@ async function pollForClaim(
   return null;
 }
 
-export { connect, logout, parseArgs, pollForClaim, resolveCopiedNpxServerLaunch };
+export { connect, logout, parseArgs, pollForClaim, resolveCopiedNpxServerLaunch, settings };

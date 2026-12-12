@@ -857,6 +857,10 @@ export class OperatorBroker implements BrokerTransportPort {
         ? { defaultEphemeralIdleTtlMs: options.defaultEphemeralIdleTtlMs }
         : {}),
       getAccountId: () => sessionAccountId,
+      notifyHeightenedAuth: async (payload, signal) => {
+        if (sessionApi === null) return undefined;
+        return await sessionApi.notifyHeightenedAuth(payload, signal);
+      },
       ...(this.authority.ceremonyJournal !== undefined
         ? { journal: this.authority.ceremonyJournal }
         : {}),
@@ -946,6 +950,27 @@ export class OperatorBroker implements BrokerTransportPort {
     }
     const page = await entry.ceremonySessionView.currentPage();
     return await entry.ceremonyDriver.fetchText(page.handle, url);
+  }
+
+  /** Internal daemon-only helper: execute a bounded credentialed POST inside an owned ceremony tab. */
+  async ceremonyPostJson(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    url: string,
+    headers: Record<string, string>,
+    timeoutMs: number,
+  ): Promise<{ status: number; bodyText: string } | null> {
+    this.authority.assertOwnedSession(principal, sessionId);
+    const entry = this.replBridges.get(sessionId);
+    if (
+      entry?.ceremonyDriver === undefined ||
+      entry.ceremonySessionView === undefined ||
+      typeof entry.ceremonyDriver.ceremonyPostJson !== "function"
+    ) {
+      return null;
+    }
+    const page = await entry.ceremonySessionView.currentPage();
+    return await entry.ceremonyDriver.ceremonyPostJson(page.handle, url, headers, timeoutMs);
   }
 
   /** Internal daemon-only helper: probe signed-in provider identities through an owned ceremony session. */
@@ -1663,6 +1688,10 @@ export class OperatorBroker implements BrokerTransportPort {
             ? { defaultEphemeralIdleTtlMs: input.ephemeralIdleTtlMs }
             : {}),
           getAccountId: () => sessionAccountId,
+          notifyHeightenedAuth: async (payload, signal) => {
+            if (sessionApi === null) return undefined;
+            return await sessionApi.notifyHeightenedAuth(payload, signal);
+          },
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
             : {}),

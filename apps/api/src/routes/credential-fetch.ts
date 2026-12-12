@@ -68,7 +68,8 @@ import {
   verifyApprovalMandate,
 } from "../services/approval-ceremony.js";
 import { credentialFields, credentialName, requesterName } from "../services/approval-display.js";
-import { sendTelegramMessage, telegramApprovalPrompt } from "../services/telegram.js";
+import { telegramApprovalPrompt } from "../services/telegram.js";
+import { notifyAccountUser } from "../services/user-notify.js";
 import { sealToRecipient } from "@trusty-squire/vault/hpke";
 import {
   isRecipientPublicKey,
@@ -223,8 +224,18 @@ function telegramPrompt(record: CredentialFetchApprovalRecord): string {
 
 async function sendFetchTelegram(deps: ApiDeps, record: CredentialFetchApprovalRecord) {
   const account = await deps.accountStore.findAccountById(record.accountId);
-  if (account?.telegram_chat_id === null || account?.telegram_chat_id === undefined) return;
-  void sendTelegramMessage(account.telegram_chat_id, telegramPrompt(record)).catch(() => {});
+  if (account === null) return;
+  const credential = credentialName(record.credentialService, record.credentialLabel);
+  const text = telegramPrompt(record);
+  void notifyAccountUser(
+    {
+      account,
+      telegramText: text,
+      emailSubject: `Trusty Squire: Approve secret reveal (${credential})`,
+      emailText: `${text}\n\n— Trusty Squire`,
+    },
+    { ...(deps.emailForwarder !== undefined ? { emailForwarder: deps.emailForwarder } : {}) },
+  ).catch(() => {});
 }
 
 // A refused disclosure is as much a security event as a granted one: it says

@@ -5,20 +5,77 @@ import {
 } from "node:http";
 import { connect as netConnect, createServer } from "node:net";
 import { createRequire } from "node:module";
-import { execFileSync, spawn, type ChildProcess } from "node:child_process";
+import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
+import { accessSync, constants } from "node:fs";
+import { promisify } from "node:util";
+const execFileAsync = promisify(execFile);
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { tmpdir, userInfo } from "node:os";
+import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { parse as parseToml } from "smol-toml";
 import { openSessionStorage } from "../../session.js";
+import { finalizeCeremonyClaim } from "../../install/ceremony-finalize.js";
 import type { CeremonyView } from "../broker/ceremony.js";
 import { BrokerClient } from "../broker/transport.js";
 import { resolveSquirewrightChromeBinary } from "../driver/index.js";
 
-const TEST_ACCOUNT = "01TESTACCOUNTFINISHPROOF00";
 const SESSION_SECRET = "finish-proof-session-secret";
+const PW_HOME = userInfo().homedir;
+
+function defaultSingletonWritable(): boolean {
+  const dir = join(PW_HOME, ".trusty-squire", "broker-singleton");
+  try {
+    accessSync(dirname(dir), constants.W_OK | constants.X_OK);
+    return true;
+  } catch {
+    try {
+      accessSync(PW_HOME, constants.W_OK | constants.X_OK);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+}
+
+function bwrapAvailable(): boolean {
+  if (process.platform !== "linux") return false;
+  const probe = spawnSync(
+    "bwrap",
+    ["--die-with-parent", "--ro-bind", "/", "/", "--tmpfs", "/tmp", "/bin/true"],
+    { stdio: "ignore", timeout: 5_000 },
+  );
+  return probe.status === 0;
+}
+
+function spawnForTest(
+  command: string,
+  args: string[],
+  options: { env: NodeJS.ProcessEnv; stdio: ["ignore", "pipe", "pipe"] },
+  squireDir: string,
+): ChildProcess {
+  if (defaultSingletonWritable() || !bwrapAvailable()) {
+    return spawn(command, args, options);
+  }
+  return spawn(
+    "bwrap",
+    [
+      "--die-with-parent",
+      "--bind",
+      "/",
+      "/",
+      "--dev",
+      "/dev",
+      "--bind",
+      squireDir,
+      join(PW_HOME, ".trusty-squire"),
+      command,
+      ...args,
+    ],
+    options,
+  );
+}
 const webDir = fileURLToPath(new URL("../../../../web/", import.meta.url));
 const apiDir = fileURLToPath(new URL("../../../../api/src/", import.meta.url));
 
@@ -26,6 +83,8 @@ let web: ChildProcess | undefined;
 let closeApi: (() => Promise<void>) | undefined;
 let apiProxy: HttpServer | undefined;
 let webProxy: HttpServer | undefined;
+let outerVncProxy: HttpServer | undefined;
+let outerChrome: ChildProcess | undefined;
 let daemon: ChildProcess | undefined;
 let connect: ChildProcess | undefined;
 let client: BrokerClient | undefined;
@@ -44,46 +103,63 @@ beforeEach(async () => {
 afterEach(async () => {
   await client?.release().catch(() => undefined);
   client = undefined;
-  await stopChild(connect);
+  await Promise.all([
+    stopChild(outerChrome, "SIGTERM", 2_000),
+    stopChild(connect, "SIGTERM", 2_000),
+    stopChild(daemon, "SIGINT", 5_000),
+    stopChild(web, "SIGTERM", 3_000),
+  ]);
+  outerChrome = undefined;
   connect = undefined;
-  await stopChild(daemon, "SIGINT");
   daemon = undefined;
-  await stopChild(web);
   web = undefined;
-  if (webProxy !== undefined) {
+  const closeServer = async (srv: HttpServer | undefined) => {
+    if (srv === undefined) return;
     await new Promise<void>((resolve) => {
-      webProxy!.closeAllConnections?.();
-      webProxy!.close(() => resolve());
+      srv.closeAllConnections?.();
+      srv.close(() => resolve());
     });
-    webProxy = undefined;
-  }
-  if (apiProxy !== undefined) {
-    await new Promise<void>((resolve) => {
-      apiProxy!.closeAllConnections?.();
-      apiProxy!.close(() => resolve());
-    });
-    apiProxy = undefined;
-  }
-  await closeApi?.();
+  };
+  await Promise.all([
+    closeServer(outerVncProxy),
+    closeServer(webProxy),
+    closeServer(apiProxy),
+    closeApi?.().catch(() => undefined),
+  ]);
+  outerVncProxy = undefined;
+  webProxy = undefined;
+  apiProxy = undefined;
   closeApi = undefined;
   vi.unstubAllEnvs();
   if (savedWaylandDisplay !== undefined) process.env.WAYLAND_DISPLAY = savedWaylandDisplay;
   else delete process.env.WAYLAND_DISPLAY;
   await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-});
+}, 60_000);
 
 async function stopChild(
   child: ChildProcess | undefined,
   signal: NodeJS.Signals = "SIGTERM",
+  killAfterMs = 15_000,
 ): Promise<void> {
   if (child === undefined || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }, killAfterMs);
     child.once("exit", () => {
       clearTimeout(timer);
       resolve();
     });
-    child.kill(signal);
+    try {
+      child.kill(signal);
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
   });
 }
 
@@ -153,10 +229,20 @@ function buildTestDriverJs(): string {
   if (typeof window === "undefined" || window.__tsFinishHarnessInstalled) return;
   window.__tsFinishHarnessInstalled = true;
   const findFinish = () =>
-    [...document.querySelectorAll("button")].find((b) => (b.textContent || "").trim() === "Finish") || null;
+    [...document.querySelectorAll("button")].find((b) => {
+      const label = (b.textContent || "").trim();
+      return (
+        b.dataset.installFinish === "true" ||
+        label === "Finish" ||
+        label.startsWith("Skip & continue") ||
+        label.startsWith("Continue to Approvals & Alerts")
+      );
+    }) || null;
   const findRetryAlert = () => {
     const alerts = [...document.querySelectorAll('[role="alert"]')];
-    const match = alerts.find((el) => (el.textContent || "").includes("Please press Finish to retry"));
+    const match = alerts.find((el) =>
+      /Please try again|Please press Finish to retry/i.test(el.textContent || ""),
+    );
     return match ? (match.textContent || "") : "";
   };
   let busy = false;
@@ -194,11 +280,39 @@ function buildTestDriverJs(): string {
 `;
 }
 
+function buildOuterChannelsObserverJs(): string {
+  return `
+;(() => {
+  if (typeof window === "undefined" || window.__tsOuterChannelsObserver) return;
+  window.__tsOuterChannelsObserver = true;
+  let busy = false;
+  setInterval(async () => {
+    if (busy || location.pathname !== "/install/channels") return;
+    busy = true;
+    try {
+      await fetch("/__test/outer-state", {
+        method: "POST",
+        headers: { "content-type": "application/json" },
+        body: JSON.stringify({
+          url: location.href,
+          bodyText: (document.body?.innerText || "").slice(0, 2000),
+        }),
+      });
+    } catch {
+      // Ignore navigation/teardown blips.
+    } finally {
+      busy = false;
+    }
+  }, 150);
+})();
+`;
+}
+
 describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary() !== null)(
   "production install Finish in real Chrome (Squirewright, zero Playwright)",
   () => {
     it(
-      "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish, and cleans up Chrome/Xvfb/noVNC",
+      "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish and a stalled first /handoff, redirects the outer noVNC tab to /install/channels, and cleans up Chrome/Xvfb/noVNC",
       {
         timeout: 180_000,
       },
@@ -218,17 +332,24 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         // 2. The test can click the real Finish button and read the real retry alert on
         //    the live Chrome page without Playwright or a CDP TCP debug port.
         let latestDomState: TestDomState | null = null;
+        let outerDomState: { url: string; bodyText: string } | null = null;
+        let outerChannelsGetSeen = false;
         const pendingActions: string[] = [];
 
         const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+        const testAccount = await deps.accountStore.createAccount(
+          "finish@example.test",
+          "Finish Proof",
+        );
+        const testAccountId = testAccount.id;
         await deps.oauthIdentityStore.create({
-          account_id: TEST_ACCOUNT,
+          account_id: testAccountId,
           provider: "google",
           provider_user_id: "finish-proof-google",
           email: "finish@example.test",
         });
         const { record, jwt } = issueSession({
-          account_id: TEST_ACCOUNT,
+          account_id: testAccountId,
           ip: null,
           user_agent: null,
           now: new Date(),
@@ -252,6 +373,23 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             });
             return;
           }
+          if (req.method === "POST" && urlPath === "/__test/outer-state") {
+            const chunks: Buffer[] = [];
+            req.on("data", (chunk: Buffer) => chunks.push(chunk));
+            req.on("end", () => {
+              try {
+                outerDomState = JSON.parse(Buffer.concat(chunks).toString("utf8")) as {
+                  url: string;
+                  bodyText: string;
+                };
+              } catch {
+                // Ignore malformed partial writes.
+              }
+              res.writeHead(204);
+              res.end();
+            });
+            return;
+          }
           if (req.method === "GET" && urlPath === "/__test/action") {
             const action = pendingActions.shift() ?? null;
             res.writeHead(200, { "content-type": "application/json" });
@@ -261,6 +399,14 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           // Simulate OAuth sign-in completion on the initial unauthenticated visit to `/install?token=...`.
           const parsedUrl = new URL(urlPath, "http://127.0.0.1");
           const cookieHeader = req.headers.cookie ?? "";
+          if (
+            req.method === "GET" &&
+            parsedUrl.pathname === "/install/channels" &&
+            parsedUrl.searchParams.has("handoff") &&
+            !cookieHeader.includes(`${SESSION_COOKIE_NAME}=`)
+          ) {
+            outerChannelsGetSeen = true;
+          }
           if (
             req.method === "GET" &&
             parsedUrl.pathname === "/install" &&
@@ -278,8 +424,10 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
 
           const isInstallChunk =
             req.method === "GET" && urlPath.includes("apps_web_app_install_page_tsx_");
+          const isChannelsChunk =
+            req.method === "GET" && urlPath.includes("apps_web_app_install_channels_page_tsx_");
           const headers = { ...req.headers };
-          if (isInstallChunk) {
+          if (isInstallChunk || isChannelsChunk) {
             delete headers["accept-encoding"];
           }
           const upstreamReq = httpRequest(
@@ -292,13 +440,16 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             },
             (upstreamRes) => {
               const contentType = String(upstreamRes.headers["content-type"] ?? "");
-              if (isInstallChunk && contentType.includes("javascript")) {
+              if ((isInstallChunk || isChannelsChunk) && contentType.includes("javascript")) {
                 const chunks: Buffer[] = [];
                 upstreamRes.on("data", (chunk: Buffer) => chunks.push(chunk));
                 upstreamRes.on("end", () => {
+                  const injected = isInstallChunk
+                    ? buildTestDriverJs()
+                    : buildOuterChannelsObserverJs();
                   const buf = Buffer.concat([
                     Buffer.concat(chunks),
-                    Buffer.from(buildTestDriverJs(), "utf8"),
+                    Buffer.from(injected, "utf8"),
                   ]);
                   const respHeaders = { ...upstreamRes.headers };
                   delete respHeaders["transfer-encoding"];
@@ -350,14 +501,24 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           deps,
           installBaseUrl: `${webProxyOrigin}/install`,
         });
-        closeApi = () => app.close();
+        closeApi = async () => {
+          app.server.closeAllConnections?.();
+          await app.close();
+        };
         const apiOrigin = await app.listen({ port: 0, host: "127.0.0.1" });
 
-        // Local HTTP reverse proxy in front of Fastify so we can inject the
-        // 3x 503 outage on `POST /v1/mcp/install/<code>/finish` without Playwright.
+        // Local HTTP reverse proxy in front of Fastify so we can inject:
+        // 1. A 3x 503 outage on `POST /v1/mcp/install/<code>/finish`
+        // 2. A STALLED first `POST /v1/mcp/install/<code>/handoff` request (never responds)
+        //    to prove the broker bounds each attempt by the remaining install window, aborts
+        //    the stall, and succeeds on retry through the outer noVNC viewer.
         let failFinishPosts = false;
         let failedPosts = 0;
         let finishSuffix = "";
+        let handoffSuffix = "";
+        let handoffAttempts = 0;
+        let stalledFirstHandoffAborted = false;
+        let outerExchangeSuccess = 0;
         apiProxy = createHttpServer((req, res) => {
           const urlPath = req.url ?? "/";
           if (
@@ -371,6 +532,22 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             res.writeHead(503, { "content-type": "application/json" });
             res.end('{"error":"temporary outage"}');
             return;
+          }
+          if (
+            handoffSuffix.length > 0 &&
+            req.method === "POST" &&
+            urlPath.startsWith(handoffSuffix)
+          ) {
+            handoffAttempts += 1;
+            if (handoffAttempts === 1) {
+              // Deliberately stall the first /handoff request indefinitely so only a
+              // bounded per-attempt timeout can abort it and trigger retry #2.
+              req.resume();
+              req.on("close", () => {
+                stalledFirstHandoffAborted = true;
+              });
+              return;
+            }
           }
           const chunks: Buffer[] = [];
           req.on("data", (chunk: Buffer) => chunks.push(chunk));
@@ -404,6 +581,9 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
                     respHeaders[key] = value;
                   }
                 });
+                if (urlPath === "/v1/mcp/install/handoff/exchange" && upstream.status === 200) {
+                  outerExchangeSuccess += 1;
+                }
                 const buf = Buffer.from(await upstream.arrayBuffer());
                 res.writeHead(upstream.status, respHeaders);
                 res.end(buf);
@@ -490,10 +670,15 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         delete daemonEnv.TRUSTY_SQUIRE_ACCOUNT_ID;
 
         let daemonLogs = "";
-        daemon = spawn(process.execPath, ["--import", requireMcp.resolve("tsx"), binTs, "broker"], {
-          env: daemonEnv,
-          stdio: ["ignore", "pipe", "pipe"],
-        });
+        daemon = spawnForTest(
+          process.execPath,
+          ["--import", requireMcp.resolve("tsx"), binTs, "broker"],
+          {
+            env: daemonEnv,
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+          join(home, ".trusty-squire"),
+        );
         daemon.stdout!.on("data", (chunk) => {
           daemonLogs += String(chunk);
         });
@@ -535,13 +720,14 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         delete connectEnv.WAYLAND_DISPLAY;
         delete connectEnv.TRUSTY_SQUIRE_ACCOUNT_ID;
 
-        connect = spawn(
+        connect = spawnForTest(
           process.execPath,
           ["--import", requireMcp.resolve("tsx"), binTs, "connect", "--target=codex", "--json"],
           {
             env: connectEnv,
             stdio: ["ignore", "pipe", "pipe"],
           },
+          join(home, ".trusty-squire"),
         );
         connect.stdout!.on("data", (chunk) => {
           connectStdout += String(chunk);
@@ -570,9 +756,14 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         expect(code).toBeTruthy();
         if (!code) throw new Error(`missing setup code in ${confirmUrl}`);
         finishSuffix = `/v1/mcp/install/${encodeURIComponent(code)}/finish`;
+        handoffSuffix = `/v1/mcp/install/${encodeURIComponent(code)}/handoff`;
 
         const browserLocation = terminalReport?.browser_location as { kind: string; url?: string };
         expect(browserLocation.url).toContain("finish-proof.invalid");
+        // Verify fragment carries both VNC password and 256-bit viewer handoff secret.
+        const noVncFrag = new URLSearchParams(new URL(browserLocation.url!).hash.replace(/^#/, ""));
+        expect(noVncFrag.get("p")).toBeTruthy();
+        expect((noVncFrag.get("h") ?? "").length).toBeGreaterThanOrEqual(32);
         if (evidenceDir) await writeFile(join(evidenceDir, "finish-connect.txt"), connectOutput);
 
         // Verify the production daemon spawned real Chrome, owned Xvfb, x11vnc, and websockify/noVNC.
@@ -584,17 +775,99 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
               .catch(() => false),
           15_000,
         );
+        // Unauthenticated static handoff file must never be served on the public noVNC tunnel.
+        const unauthHandoff = await fetch(`${noVncOrigin}/ceremony-handoff.json`);
+        expect(unauthHandoff.status).toBe(404);
         const liveProcs = findOwnedCeremonyProcesses(profileDir, home, vncPort);
         expect(liveProcs.chrome.length, daemonLogs).toBe(1);
         expect(liveProcs.xvfb.length, daemonLogs).toBeGreaterThanOrEqual(1);
         expect(liveProcs.x11vnc.length, daemonLogs).toBeGreaterThanOrEqual(1);
         expect(liveProcs.websockify.length, daemonLogs).toBeGreaterThanOrEqual(1);
 
+        // Open the REAL outer noVNC viewer page in a separate real Chrome (empty
+        // profile, zero cookies) through a lightweight local proxy so we can observe
+        // the WebSocket RFB connect + sealed handoff artifact fetch + automatic redirect
+        // to /install/channels after the broker retries the failed first /handoff call.
+        let outerWsConnected = false;
+        let outerHandoffArtifactServed = false;
+        outerVncProxy = createHttpServer((req, res) => {
+          const reqPath = req.url ?? "/";
+          const upstreamReq = httpRequest(
+            {
+              hostname: "127.0.0.1",
+              port: vncPort,
+              path: reqPath,
+              method: req.method ?? "GET",
+              headers: { ...req.headers, host: `127.0.0.1:${vncPort}` },
+            },
+            (upstreamRes) => {
+              if (
+                reqPath.startsWith("/handoff-") &&
+                (upstreamRes.statusCode ?? 0) === 200
+              ) {
+                outerHandoffArtifactServed = true;
+              }
+              res.writeHead(upstreamRes.statusCode ?? 200, upstreamRes.headers);
+              upstreamRes.pipe(res);
+            },
+          );
+          upstreamReq.on("error", () => {
+            if (!res.headersSent) {
+              res.writeHead(502);
+              res.end();
+            } else {
+              res.destroy();
+            }
+          });
+          req.pipe(upstreamReq);
+        });
+        outerVncProxy.on("upgrade", (req, socket, head) => {
+          if ((req.url ?? "").startsWith("/websockify")) {
+            outerWsConnected = true;
+          }
+          const upstream = netConnect(vncPort, "127.0.0.1", () => {
+            const rawHeaders: string[] = [];
+            for (let i = 0; i < req.rawHeaders.length; i += 2) {
+              rawHeaders.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+            }
+            upstream.write(
+              `${req.method ?? "GET"} ${req.url ?? "/"} HTTP/${req.httpVersion}\r\n${rawHeaders.join("\r\n")}\r\n\r\n`,
+            );
+            if (head.length > 0) upstream.write(head);
+            upstream.pipe(socket);
+            socket.pipe(upstream);
+          });
+          upstream.on("error", () => socket.destroy());
+          socket.on("error", () => upstream.destroy());
+        });
+        await new Promise<void>((resolve) => outerVncProxy!.listen(0, "127.0.0.1", resolve));
+        const outerVncAddr = outerVncProxy.address();
+        if (outerVncAddr === null || typeof outerVncAddr === "string") {
+          throw new Error("missing outerVncProxy address");
+        }
+        const outerVncUrl = `http://127.0.0.1:${outerVncAddr.port}/${new URL(browserLocation.url!).hash}`;
+        const outerProfileDir = join(home, "outer-novnc-viewer-profile");
+        await mkdir(outerProfileDir, { recursive: true, mode: 0o700 });
+        outerChrome = spawn(
+          resolveSquirewrightChromeBinary()!,
+          [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${outerProfileDir}`,
+            outerVncUrl,
+          ],
+          { stdio: ["ignore", "ignore", "ignore"] },
+        );
+        await waitFor(() => outerWsConnected, 20_000);
+        // Allow RFB authentication to finish and start polling for handoff.
+        await new Promise((r) => setTimeout(r, 700));
+
         // Wait for the real wizard in Chrome to claim the install and the production
         // daemon to persist the claimed session, while keeping the ceremony open until Finish.
         try {
           await waitFor(
-            async () => (await (await openSessionStorage()).read(TEST_ACCOUNT)) !== null,
+            async () => (await (await openSessionStorage()).read(testAccountId)) !== null,
             30_000,
           );
         } catch (err) {
@@ -625,8 +898,9 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         pendingActions.push("click_finish");
         await waitFor(
           () =>
-            Boolean(latestDomState?.retryAlertText.includes("Please press Finish to retry")) &&
-            latestDomState?.finishEnabled === true,
+            /Please try again|Please press Finish to retry/i.test(
+              latestDomState?.retryAlertText ?? "",
+            ) && latestDomState?.finishEnabled === true,
           30_000,
         );
         expect(failedPosts).toBe(3);
@@ -635,9 +909,43 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         expect((await deps.pairingTokenStore.find(code)).finished_at).toBeNull();
         expect(latestDomState!.finishEnabled).toBe(true);
 
-        // Clear the outage and retry Finish via the real Finish button.
+        // Clear the outage and retry Finish via the real Continue button.
         failFinishPosts = false;
         pendingActions.push("click_finish");
+
+        // Verify Continue routes to /install/channels in real Chrome before teardown.
+        await waitFor(
+          () => {
+            if (!latestDomState?.url) return false;
+            try {
+              return new URL(latestDomState.url).pathname === "/install/channels";
+            } catch {
+              return false;
+            }
+          },
+          30_000,
+        );
+
+        // Verify the broker aborted the stalled first /handoff request, retried
+        // inside the owning bot Chrome session, published the sealed artifact to
+        // noVNC, and the outer noVNC viewer tab automatically redirected to
+        // /install/channels and exchanged the handoff without prompting for Google.
+        await waitFor(
+          () => handoffAttempts >= 2 && stalledFirstHandoffAborted && outerHandoffArtifactServed,
+          30_000,
+        );
+        expect(handoffAttempts).toBe(2);
+        expect(stalledFirstHandoffAborted).toBe(true);
+        await waitFor(
+          () =>
+            outerChannelsGetSeen &&
+            outerExchangeSuccess === 1 &&
+            outerDomState !== null &&
+            outerDomState.bodyText.includes("Set up approvals"),
+          30_000,
+        );
+        expect(outerDomState!.bodyText).toContain("finish@example.test");
+        expect(outerDomState!.bodyText).not.toContain("Sign in to continue");
 
         await waitFor(async () => {
           const state = (await client!.call("ceremony", { action: "get" })) as CeremonyView;
@@ -656,18 +964,21 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         }, 15_000);
         expect(daemon.exitCode).toBeNull();
         expect((await deps.pairingTokenStore.find(code)).finished_at).toBeInstanceOf(Date);
-        expect(await (await openSessionStorage()).read(TEST_ACCOUNT)).toMatchObject({
-          account_id: TEST_ACCOUNT,
+        // Fresh install keeps registry contribution OFF (consent_skillify_telemetry: false).
+        expect(await (await openSessionStorage()).read(testAccountId)).toMatchObject({
+          account_id: testAccountId,
           agent_session_token: expect.any(String),
+          consent_skillify_telemetry: false,
           consent_operator_inbox_otp: true,
         });
         const codex = parseToml(await readFile(join(home, ".codex", "config.toml"), "utf8")) as {
           mcp_servers?: { squire?: { env?: Record<string, string> } };
         };
         expect(codex.mcp_servers?.squire?.env).toMatchObject({
-          TRUSTY_SQUIRE_ACCOUNT_ID: TEST_ACCOUNT,
+          TRUSTY_SQUIRE_ACCOUNT_ID: testAccountId,
           TRUSTY_SQUIRE_PROFILE_DIR: profileDir,
         });
+        expect(codex.mcp_servers?.squire?.env).not.toHaveProperty("TRUSTY_SQUIRE_REGISTRY_URL");
 
         // Stop the production daemon cleanly and verify Chrome, Xvfb, x11vnc, and websockify
         // are ALL torn down with zero surviving processes.
@@ -684,6 +995,534 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             after.websockify.length === 0
           );
         }, 15_000);
+      },
+    );
+
+    it(
+      "exchanges handoff in real Chrome on /install/channels without reverting to Sign in to continue when a signed-out whoami arrives late",
+      { timeout: 120_000 },
+      async () => {
+        const { buildServer } = await import(`${apiDir}server.ts`);
+        const { buildInMemoryDeps } = await import(`${apiDir}services/deps.ts`);
+        const { issueSession, signSessionJwt, SESSION_COOKIE_NAME } = await import(
+          `${apiDir}auth/session.ts`
+        );
+
+        const nextPort = await unusedPort();
+        const nextOrigin = `http://127.0.0.1:${nextPort}`;
+        const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+        const account = await deps.accountStore.createAccount(
+          "handoff-chrome@example.test",
+          "Handoff User",
+        );
+        const { record, jwt } = issueSession({
+          account_id: account.id,
+          ip: null,
+          user_agent: null,
+          now: new Date(),
+        });
+        await deps.sessionStore.insert(record);
+        const ownerCookie = `${SESSION_COOKIE_NAME}=${signSessionJwt(jwt, SESSION_SECRET)}`;
+
+        const app = await buildServer({
+          deps,
+          installBaseUrl: `${nextOrigin}/install`,
+        });
+        await app.listen({ host: "127.0.0.1", port: 0 });
+        closeApi = async () => {
+          app.server.closeAllConnections?.();
+          await app.close();
+        };
+        const apiAddr = app.server.address();
+        if (apiAddr === null || typeof apiAddr === "string") throw new Error("missing api addr");
+        const apiOrigin = `http://127.0.0.1:${apiAddr.port}`;
+
+        // Issue, claim, and finish an install to obtain a real single-use handoff URL.
+        const initRes = await app.inject({
+          method: "POST",
+          url: "/v1/mcp/install/initiate",
+          payload: {},
+        });
+        const { setup_code } = initRes.json() as { setup_code: string };
+        const claimRes = await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${setup_code}/claim`,
+          headers: { cookie: ownerCookie },
+          payload: {
+            tos_version: "2026-12",
+            registry_enabled: true,
+            consent_operator_inbox_otp: true,
+            consent_captcha_solver: true,
+          },
+        });
+        expect(claimRes.statusCode).toBe(200);
+        const finishRes = await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${setup_code}/finish`,
+          headers: { cookie: ownerCookie },
+        });
+        expect(finishRes.statusCode).toBe(200);
+        const { handoff_url } = finishRes.json() as { ok: boolean; handoff_url: string };
+        expect(handoff_url).toContain("/install/channels?handoff=");
+
+        let exchangeCount = 0;
+        let whoamiCount = 0;
+        let tgLinkSuccess = 0;
+        apiProxy = createHttpServer((req, res) => {
+          const path = req.url ?? "/";
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const isUnauthedWhoami =
+              req.method === "GET" &&
+              path.startsWith("/v1/auth/whoami") &&
+              !(req.headers.cookie ?? "").includes(`${SESSION_COOKIE_NAME}=`);
+            const run = async () => {
+              if (isUnauthedWhoami) {
+                whoamiCount += 1;
+                // Deliberately delay any signed-out whoami so it would arrive
+                // after the handoff exchange finishes if it ever fired.
+                await new Promise((r) => setTimeout(r, 500));
+              }
+              const headers = new Headers();
+              for (const [k, v] of Object.entries(req.headers)) {
+                if (v === undefined || k === "host" || k === "content-length") continue;
+                headers.set(k, Array.isArray(v) ? v.join(", ") : v);
+              }
+              const upstream = await fetch(`${apiOrigin}${path}`, {
+                method: req.method ?? "GET",
+                headers,
+                ...(req.method !== "GET" && req.method !== "HEAD" && body.length > 0
+                  ? { body }
+                  : {}),
+              });
+              if (path === "/v1/mcp/install/handoff/exchange" && upstream.status === 200) {
+                exchangeCount += 1;
+              }
+              if (path === "/v1/telegram/link" && upstream.status === 201) {
+                tgLinkSuccess += 1;
+              }
+              const respBuf = Buffer.from(await upstream.arrayBuffer());
+              const outHeaders: Record<string, string | string[]> = {};
+              const setCookies =
+                typeof upstream.headers.getSetCookie === "function"
+                  ? upstream.headers.getSetCookie()
+                  : [];
+              upstream.headers.forEach((value, key) => {
+                if (key === "content-length" || key === "transfer-encoding" || key === "set-cookie") {
+                  return;
+                }
+                outHeaders[key] = value;
+              });
+              if (setCookies.length > 0) outHeaders["set-cookie"] = setCookies;
+              outHeaders["content-length"] = String(respBuf.length);
+              res.writeHead(upstream.status, outHeaders);
+              res.end(respBuf);
+            };
+            void run().catch((err) => {
+              res.writeHead(502, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: String(err) }));
+            });
+          });
+        });
+        await new Promise<void>((resolve) => apiProxy!.listen(0, "127.0.0.1", resolve));
+        const proxyAddr = apiProxy.address();
+        if (proxyAddr === null || typeof proxyAddr === "string") throw new Error("missing proxy");
+        const proxyOrigin = `http://127.0.0.1:${proxyAddr.port}`;
+
+        const requireWeb = createRequire(join(webDir, "package.json"));
+        let webLogs = "";
+        web = spawn(
+          process.execPath,
+          [
+            requireWeb.resolve("next/dist/bin/next"),
+            "dev",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            String(nextPort),
+          ],
+          {
+            cwd: webDir,
+            env: {
+              ...process.env,
+              NODE_ENV: "development",
+              API_PROXY_TARGET: proxyOrigin,
+              NEXT_TELEMETRY_DISABLED: "1",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        web.stdout!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        web.stderr!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        await waitFor(async () => {
+          if (web!.exitCode !== null) throw new Error(webLogs);
+          return fetch(`${nextOrigin}/install/channels`)
+            .then((r) => r.ok)
+            .catch(() => false);
+        }, 120_000);
+
+        const chromeBin = resolveSquirewrightChromeBinary()!;
+        const freshProfile = join(home, "clean-real-browser-profile");
+        await mkdir(freshProfile, { recursive: true, mode: 0o700 });
+        const { stdout: dom } = await execFileAsync(
+          chromeBin,
+          [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${freshProfile}`,
+            "--virtual-time-budget=6000",
+            "--dump-dom",
+            handoff_url,
+          ],
+          { encoding: "utf8", timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+        );
+        expect(exchangeCount).toBe(1);
+        expect(whoamiCount).toBe(0);
+        expect(tgLinkSuccess).toBeGreaterThanOrEqual(1);
+        expect(dom).toContain("Set up approvals");
+        expect(dom).toContain("handoff-chrome@example.test");
+        expect(dom).not.toContain("Sign in to continue");
+      },
+    );
+
+    it(
+      "recovers from a concurrent opt-out during /install claim in real Chrome so the CLI receives its session and the opt-out survives",
+      { timeout: 120_000 },
+      async () => {
+        const { buildServer } = await import(`${apiDir}server.ts`);
+        const { buildInMemoryDeps } = await import(`${apiDir}services/deps.ts`);
+        const { issueSession, signSessionJwt, SESSION_COOKIE_NAME } = await import(
+          `${apiDir}auth/session.ts`
+        );
+
+        const nextPort = await unusedPort();
+        const nextOrigin = `http://127.0.0.1:${nextPort}`;
+        const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+        const account = await deps.accountStore.createAccount(
+          "claim-optout-chrome@example.test",
+          "Claim OptOut User",
+        );
+        await deps.oauthIdentityStore.create({
+          account_id: account.id,
+          provider: "google",
+          provider_user_id: "google-sub-claim-optout",
+          email: "claim-optout-chrome@example.test",
+        });
+        const { record, jwt } = issueSession({
+          account_id: account.id,
+          ip: null,
+          user_agent: null,
+          now: new Date(),
+        });
+        await deps.sessionStore.insert(record);
+        const ownerCookie = `${SESSION_COOKIE_NAME}=${signSessionJwt(jwt, SESSION_SECRET)}`;
+
+        const app = await buildServer({
+          deps,
+          installBaseUrl: `${nextOrigin}/install`,
+        });
+        await app.listen({ host: "127.0.0.1", port: 0 });
+        closeApi = async () => {
+          app.server.closeAllConnections?.();
+          await app.close();
+        };
+        const apiAddr = app.server.address();
+        if (apiAddr === null || typeof apiAddr === "string") throw new Error("missing api addr");
+        const apiOrigin = `http://127.0.0.1:${apiAddr.port}`;
+
+        // Initiate two installs:
+        //  1) code1 exercises a live concurrent opt-out landing inside recordOnboardingConsent.
+        //  2) code2 exercises the browser page itself receiving a 409 revision_conflict
+        //     and retrying with the latest revision while omitting preferences.
+        const init1 = await app.inject({
+          method: "POST",
+          url: "/v1/mcp/install/initiate",
+          payload: { agent_identity: "claude-code" },
+        });
+        const code1 = (init1.json() as { setup_code: string }).setup_code;
+        const init2 = await app.inject({
+          method: "POST",
+          url: "/v1/mcp/install/initiate",
+          payload: { agent_identity: "claude-code" },
+        });
+        const code2 = (init2.json() as { setup_code: string }).setup_code;
+
+        const origRecordOnboarding = deps.accountStore.recordOnboardingConsent!.bind(
+          deps.accountStore,
+        );
+        let liveRaceTriggered = false;
+        deps.accountStore.recordOnboardingConsent = async (
+          accountId: string,
+          patch: unknown,
+          expectedRevision: number,
+        ) => {
+          if (!liveRaceTriggered && accountId === account.id) {
+            liveRaceTriggered = true;
+            const optOutRes = await app.inject({
+              method: "PUT",
+              url: "/v1/mcp/install/preferences",
+              headers: { cookie: ownerCookie },
+              payload: { expected_revision: expectedRevision, consent_operator_inbox_otp: false },
+            });
+            expect(optOutRes.statusCode).toBe(200);
+          }
+          return origRecordOnboarding(accountId, patch, expectedRevision);
+        };
+
+        let code2ConflictInjected = false;
+        const code2ClaimBodies: Array<Record<string, unknown>> = [];
+        apiProxy = createHttpServer((req, res) => {
+          const path = req.url ?? "/";
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const run = async () => {
+              if (req.method === "POST" && path === `/v1/mcp/install/${code2}/claim`) {
+                const parsedBody = JSON.parse(body.toString("utf8") || "{}") as Record<
+                  string,
+                  unknown
+                >;
+                code2ClaimBodies.push(parsedBody);
+                if (!code2ConflictInjected) {
+                  code2ConflictInjected = true;
+                  // Owner opts out of registry on the live API (advancing revision)
+                  // and returns 409 revision_conflict to the browser so Chrome must
+                  // retry with the newer revision without resubmitting preferences.
+                  const currentAcc = await deps.accountStore.findAccountById(account.id);
+                  const rev = currentAcc?.preferences_revision ?? 0;
+                  const optInThenOut = await app.inject({
+                    method: "PUT",
+                    url: "/v1/mcp/install/preferences",
+                    headers: { cookie: ownerCookie },
+                    payload: { expected_revision: rev, registry_enabled: true },
+                  });
+                  expect(optInThenOut.statusCode).toBe(200);
+                  const regOptOut = await app.inject({
+                    method: "PUT",
+                    url: "/v1/mcp/install/preferences",
+                    headers: { cookie: ownerCookie },
+                    payload: { expected_revision: rev + 1, registry_enabled: false },
+                  });
+                  expect(regOptOut.statusCode).toBe(200);
+                  const latestPrefs = (regOptOut.json() as { preferences: unknown }).preferences;
+                  const conflictBuf = Buffer.from(
+                    JSON.stringify({ error: "revision_conflict", preferences: latestPrefs }),
+                  );
+                  res.writeHead(409, {
+                    "content-type": "application/json",
+                    "content-length": String(conflictBuf.length),
+                  });
+                  res.end(conflictBuf);
+                  return;
+                }
+              }
+              const headers = new Headers();
+              for (const [k, v] of Object.entries(req.headers)) {
+                if (v === undefined || k === "host" || k === "content-length") continue;
+                headers.set(k, Array.isArray(v) ? v.join(", ") : v);
+              }
+              if (!headers.has("cookie")) {
+                headers.set("cookie", ownerCookie);
+              }
+              const upstream = await fetch(`${apiOrigin}${path}`, {
+                method: req.method ?? "GET",
+                headers,
+                ...(req.method !== "GET" && req.method !== "HEAD" && body.length > 0
+                  ? { body }
+                  : {}),
+              });
+              const respBuf = Buffer.from(await upstream.arrayBuffer());
+              const outHeaders: Record<string, string | string[]> = {};
+              upstream.headers.forEach((value, key) => {
+                if (key === "content-length" || key === "transfer-encoding") return;
+                outHeaders[key] = value;
+              });
+              outHeaders["content-length"] = String(respBuf.length);
+              res.writeHead(upstream.status, outHeaders);
+              res.end(respBuf);
+            };
+            void run().catch((err) => {
+              res.writeHead(502, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: String(err) }));
+            });
+          });
+        });
+        await new Promise<void>((resolve) => apiProxy!.listen(0, "127.0.0.1", resolve));
+        const proxyAddr = apiProxy.address();
+        if (proxyAddr === null || typeof proxyAddr === "string") throw new Error("missing proxy");
+        const proxyOrigin = `http://127.0.0.1:${proxyAddr.port}`;
+
+        const requireWeb = createRequire(join(webDir, "package.json"));
+        let webLogs = "";
+        web = spawn(
+          process.execPath,
+          [
+            requireWeb.resolve("next/dist/bin/next"),
+            "dev",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            String(nextPort),
+          ],
+          {
+            cwd: webDir,
+            env: {
+              ...process.env,
+              NODE_ENV: "development",
+              API_PROXY_TARGET: proxyOrigin,
+              NEXT_TELEMETRY_DISABLED: "1",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        web.stdout!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        web.stderr!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        await waitFor(async () => {
+          if (web!.exitCode !== null) throw new Error(webLogs);
+          return fetch(`${nextOrigin}/install`)
+            .then((r) => r.ok)
+            .catch(() => false);
+        }, 120_000);
+
+        const chromeBin = resolveSquirewrightChromeBinary()!;
+        const chromeProfile1 = join(home, "claim-race-chrome-1");
+        await mkdir(chromeProfile1, { recursive: true, mode: 0o700 });
+        const { stdout: dom1 } = await execFileAsync(
+          chromeBin,
+          [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${chromeProfile1}`,
+            "--virtual-time-budget=6000",
+            "--dump-dom",
+            `${nextOrigin}/install?token=${encodeURIComponent(code1)}&claim=1`,
+          ],
+          { encoding: "utf8", timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+        );
+        expect(liveRaceTriggered).toBe(true);
+        expect(dom1).toContain('data-install-finish="true"');
+        expect(dom1).not.toContain("revision_conflict");
+
+        // CLI receives its session token and the surviving inbox OTP opt-out.
+        const status1 = await app.inject({
+          method: "GET",
+          url: `/v1/mcp/install/${code1}/status`,
+        });
+        expect(status1.statusCode).toBe(200);
+        const body1 = status1.json() as {
+          status: string;
+          agent_session_token: string;
+          account_id: string;
+          install_preferences: {
+            registry_enabled: boolean;
+            consent_operator_inbox_otp: boolean;
+            revision: number;
+          };
+        };
+        expect(body1.status).toBe("claimed");
+        expect(body1.agent_session_token).toMatch(/^mcp_session_/);
+        expect(body1.install_preferences).toEqual({
+          registry_enabled: false,
+          consent_operator_inbox_otp: false,
+          revision: 1,
+        });
+
+        // Finalize through the real CLI session writer and verify the saved session.
+        const origHome = process.env.HOME;
+        const origXdg = process.env.XDG_CONFIG_HOME;
+        process.env.HOME = home;
+        process.env.XDG_CONFIG_HOME = join(home, ".config");
+        try {
+          const saved1 = await finalizeCeremonyClaim(
+            {
+              baseSession: {
+                api_base_url: apiOrigin,
+                saved_at: new Date().toISOString(),
+              },
+              applyServerPrefs: true,
+              agentConfigs: [],
+            },
+            {
+              token: body1.agent_session_token,
+              account_id: body1.account_id,
+              preferences: body1.install_preferences,
+            },
+            chromeProfile1,
+          );
+          expect(saved1.agent_session_token).toBe(body1.agent_session_token);
+          expect(saved1.consent_operator_inbox_otp).toBe(false);
+          expect(saved1.preferences_revision).toBe(1);
+          const stored1 = await (await openSessionStorage()).read(account.id);
+          expect(stored1?.agent_session_token).toBe(body1.agent_session_token);
+          expect(stored1?.consent_operator_inbox_otp).toBe(false);
+          expect(stored1?.preferences_revision).toBe(1);
+        } finally {
+          if (origHome === undefined) delete process.env.HOME;
+          else process.env.HOME = origHome;
+          if (origXdg === undefined) delete process.env.XDG_CONFIG_HOME;
+          else process.env.XDG_CONFIG_HOME = origXdg;
+        }
+
+        // Now verify Chrome recovering from a wire 409 revision_conflict by
+        // retrying /claim with the latest revision and omitting preferences.
+        const chromeProfile2 = join(home, "claim-race-chrome-2");
+        await mkdir(chromeProfile2, { recursive: true, mode: 0o700 });
+        const { stdout: dom2 } = await execFileAsync(
+          chromeBin,
+          [
+            "--headless=new",
+            "--no-sandbox",
+            "--disable-gpu",
+            `--user-data-dir=${chromeProfile2}`,
+            "--virtual-time-budget=6000",
+            "--dump-dom",
+            `${nextOrigin}/install?token=${encodeURIComponent(code2)}&claim=1`,
+          ],
+          { encoding: "utf8", timeout: 30_000, maxBuffer: 10 * 1024 * 1024 },
+        );
+        expect(code2ClaimBodies).toHaveLength(2);
+        expect(code2ClaimBodies[1]).toMatchObject({
+          tos_version: "2026-12",
+          consent_captcha_solver: true,
+          expected_revision: 3,
+        });
+        expect(code2ClaimBodies[1]).not.toHaveProperty("consent_operator_inbox_otp");
+        expect(code2ClaimBodies[1]).not.toHaveProperty("registry_enabled");
+        expect(dom2).toContain('data-install-finish="true"');
+        expect(dom2).not.toContain("revision_conflict");
+
+        const status2 = await app.inject({
+          method: "GET",
+          url: `/v1/mcp/install/${code2}/status`,
+        });
+        expect(status2.statusCode).toBe(200);
+        expect(status2.json()).toMatchObject({
+          status: "claimed",
+          account_id: account.id,
+          install_preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: false,
+            revision: 3,
+          },
+        });
+        expect(typeof status2.json().agent_session_token).toBe("string");
+        const finalAccount = await deps.accountStore.findAccountById(account.id);
+        expect(finalAccount?.consent_inbox_otp).toBe(false);
+        expect(finalAccount?.consent_registry_enabled).toBe(false);
+        expect(finalAccount?.preferences_revision).toBe(3);
       },
     );
   },

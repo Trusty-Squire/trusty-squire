@@ -6,6 +6,7 @@ import {
   type VaultAuditStore,
 } from "@trusty-squire/vault";
 import type { CredentialMutationMetadata } from "./credential-metadata.js";
+import type { VouchflowDeviceStore } from "./vouchflow-device-store.js";
 
 export type CredentialMutationOperation = "edit" | "delete";
 export type CredentialMutationApprovalStatus = "pending" | "approved" | "failed" | "denied";
@@ -42,7 +43,13 @@ export type CredentialMutationCommitResult =
   | "not_pending"
   | "credential_not_found"
   | "metadata_changed"
-  | "name_conflict";
+  | "name_conflict"
+  | "vouchflow_device_enrolled";
+
+export interface CredentialMutationCommitOptions {
+  /** Only commit if the account still has zero enrolled Vouchflow devices under the enrollment lock. */
+  requireZeroEnrolledDevices?: boolean;
+}
 
 /** `expired` means the approval lapsed before the human answered; nothing is recorded as a refusal. */
 export type MutationDenyResult = "denied" | "already_denied" | "expired" | "not_pending";
@@ -66,6 +73,7 @@ export interface CredentialMutationApprovalStore {
     id: string,
     mandateId: string | null,
     signingDeviceId: string | null,
+    options?: CredentialMutationCommitOptions,
   ): Promise<CredentialMutationCommitResult>;
   /** Refuse a still-live pending approval for its owning account. Changes no credential. */
   deny(id: string, accountId: string, now: Date): Promise<MutationDenyResult>;
@@ -79,6 +87,7 @@ export class InMemoryCredentialMutationApprovalStore implements CredentialMutati
     private readonly credentials: CredentialStore,
     private readonly audit: VaultAuditStore,
     private readonly now: () => Date = () => new Date(),
+    private readonly vouchflowDevices?: VouchflowDeviceStore,
   ) {}
 
   async create(accountId: string, input: CredentialMutationApprovalInput): Promise<string> {
@@ -128,89 +137,110 @@ export class InMemoryCredentialMutationApprovalStore implements CredentialMutati
     id: string,
     mandateId: string | null,
     signingDeviceId: string | null,
+    options?: CredentialMutationCommitOptions,
   ): Promise<CredentialMutationCommitResult> {
-    const record = this.records.get(id);
-    if (record === undefined || this.committing.has(id)) return "not_pending";
-    if (record.status === "approved") return "already_approved";
-    if (record.status !== "pending") return "not_pending";
-    this.committing.add(id);
-    try {
-      const now = this.now();
-      if (record.expiresAt <= now) return "expired";
-      const credential = await this.credentials.findByReferenceIncludingDeleted(
-        record.credentialReference,
-      );
-      if (
-        credential === null ||
-        credential.account_id !== record.accountId ||
-        credential.deleted_at !== null
-      ) {
-        markFailed(record, "credential_not_found", now);
-        return "credential_not_found";
-      }
-      if (!sameMetadata(editableMetadata(credential), record.before)) {
-        markFailed(record, "credential_metadata_changed", now);
-        return "metadata_changed";
-      }
-      const event = mutationAuditEvent(record, signingDeviceId);
-      if (record.operation === "edit") {
-        if (record.after === null) throw new Error("credential edit approval missing after state");
-        const nextMetadata = metadataAfterEdit(credential.metadata, record.after);
-        const updated = await this.credentials.updateMetadata(
-          credential.reference,
-          {
-            label: credential.label,
-            allowed_hosts: credential.allowed_hosts,
-            metadata: credential.metadata,
-          },
-          {
-            label: record.after.label,
-            allowed_hosts: record.after.allowed_hosts,
-            metadata: nextMetadata,
-          },
-        );
-        if (updated === "conflict") {
-          markFailed(record, "credential_name_conflict", now);
-          return "name_conflict";
+    const initial = this.records.get(id);
+    if (initial === undefined || this.committing.has(id)) return "not_pending";
+    if (initial.status === "approved") return "already_approved";
+    if (initial.status !== "pending") return "not_pending";
+
+    const runCommit = async (): Promise<CredentialMutationCommitResult> => {
+      const record = this.records.get(id);
+      if (record === undefined || this.committing.has(id)) return "not_pending";
+      if (record.status === "approved") return "already_approved";
+      if (record.status !== "pending") return "not_pending";
+      this.committing.add(id);
+      try {
+        const now = this.now();
+        if (record.expiresAt <= now) return "expired";
+        if (options?.requireZeroEnrolledDevices === true && this.vouchflowDevices !== undefined) {
+          const enrolled = await this.vouchflowDevices.listTokensByAccount(record.accountId);
+          if (enrolled.length > 0) return "vouchflow_device_enrolled";
         }
-        if (updated === "changed") {
+        const credential = await this.credentials.findByReferenceIncludingDeleted(
+          record.credentialReference,
+        );
+        if (
+          credential === null ||
+          credential.account_id !== record.accountId ||
+          credential.deleted_at !== null
+        ) {
+          markFailed(record, "credential_not_found", now);
+          return "credential_not_found";
+        }
+        if (!sameMetadata(editableMetadata(credential), record.before)) {
           markFailed(record, "credential_metadata_changed", now);
           return "metadata_changed";
         }
-        try {
-          await this.audit.record(event);
-        } catch (error) {
-          await this.credentials.updateMetadata(
+        const event = mutationAuditEvent(record, signingDeviceId);
+        if (record.operation === "edit") {
+          if (record.after === null)
+            throw new Error("credential edit approval missing after state");
+          const nextMetadata = metadataAfterEdit(credential.metadata, record.after);
+          const updated = await this.credentials.updateMetadata(
             credential.reference,
-            {
-              label: record.after.label,
-              allowed_hosts: record.after.allowed_hosts,
-              metadata: nextMetadata,
-            },
             {
               label: credential.label,
               allowed_hosts: credential.allowed_hosts,
               metadata: credential.metadata,
             },
+            {
+              label: record.after.label,
+              allowed_hosts: record.after.allowed_hosts,
+              metadata: nextMetadata,
+            },
           );
-          throw error;
+          if (updated === "conflict") {
+            markFailed(record, "credential_name_conflict", now);
+            return "name_conflict";
+          }
+          if (updated === "changed") {
+            markFailed(record, "credential_metadata_changed", now);
+            return "metadata_changed";
+          }
+          try {
+            await this.audit.record(event);
+          } catch (error) {
+            await this.credentials.updateMetadata(
+              credential.reference,
+              {
+                label: record.after.label,
+                allowed_hosts: record.after.allowed_hosts,
+                metadata: nextMetadata,
+              },
+              {
+                label: credential.label,
+                allowed_hosts: credential.allowed_hosts,
+                metadata: credential.metadata,
+              },
+            );
+            throw error;
+          }
+        } else {
+          await this.credentials.softDelete(credential.reference, now);
+          try {
+            await this.audit.record(event);
+          } catch (error) {
+            await this.credentials.restore(credential.reference);
+            throw error;
+          }
         }
-      } else {
-        await this.credentials.softDelete(credential.reference, now);
-        try {
-          await this.audit.record(event);
-        } catch (error) {
-          await this.credentials.restore(credential.reference);
-          throw error;
-        }
+        record.status = "approved";
+        record.mandateId = mandateId;
+        record.executedAt = now;
+        return "approved";
+      } finally {
+        this.committing.delete(id);
       }
-      record.status = "approved";
-      record.mandateId = mandateId;
-      record.executedAt = now;
-      return "approved";
-    } finally {
-      this.committing.delete(id);
+    };
+
+    if (
+      options?.requireZeroEnrolledDevices === true &&
+      this.vouchflowDevices?.withAccountLock !== undefined
+    ) {
+      return await this.vouchflowDevices.withAccountLock(initial.accountId, runCommit);
     }
+    return await runCommit();
   }
 
   async deny(id: string, accountId: string, now: Date): Promise<MutationDenyResult> {

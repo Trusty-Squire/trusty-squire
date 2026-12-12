@@ -6,7 +6,7 @@
 // (broker/ceremony.ts) and completes it on server-side facts: the claim and
 // the person's Finish, both read from the install `/status`.
 
-import { readFileSync, readdirSync } from "node:fs";
+import { readFileSync, readdirSync, writeFileSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -27,9 +27,11 @@ import {
   createRemoteLoginRig,
   createRemoteLoginVncSecrets,
   exposeRemoteLoginDisplay,
+  handoffArtifactName,
   namedTunnelConfig,
   type NamedLoginTunnel,
   registerRemoteLoginRigCleanup,
+  sealCeremonyHandoff,
   teardownRemoteLoginRig,
   type RemoteLoginRig,
 } from "./remote-login-display.js";
@@ -337,7 +339,12 @@ export type CeremonyBrowserPlacement =
   | { kind: "unreachable"; reason: string };
 
 export type SharedCeremonyExposure =
-  | { kind: "exposed"; url: string; stop: () => Promise<void> }
+  | {
+      kind: "exposed";
+      url: string;
+      stop: () => Promise<void>;
+      publishHandoff?: (handoffUrl: string) => void;
+    }
   | { kind: "already_visible"; reason: string }
   | { kind: "unshowable"; reason: string };
 
@@ -397,6 +404,26 @@ export async function exposeSharedBrokerCeremonyDisplay(
   return {
     kind: "exposed",
     url,
+    publishHandoff: (handoffUrl: string) => {
+      if (
+        exposureRig.webDir === undefined ||
+        exposureRig.handoffSecret === undefined ||
+        exposureRig.vncPassword === undefined
+      ) {
+        return;
+      }
+      try {
+        const artifact = handoffArtifactName(exposureRig.handoffSecret, exposureRig.vncPassword);
+        const sealed = sealCeremonyHandoff(
+          handoffUrl,
+          exposureRig.handoffSecret,
+          exposureRig.vncPassword,
+        );
+        writeFileSync(join(exposureRig.webDir, artifact), JSON.stringify(sealed), { mode: 0o600 });
+      } catch {
+        // Best-effort sealed handoff signal for the authenticated noVNC viewer.
+      }
+    },
     stop: async () => {
       // Helpers only: the display and the browser belong to the broker daemon.
       removeCleanup();

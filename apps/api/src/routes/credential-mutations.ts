@@ -20,7 +20,8 @@ import {
   type CredentialMutationApprovalRecord,
 } from "../services/credential-mutation-approval-store.js";
 import { credentialMetadataDiff, credentialName, requesterName } from "../services/approval-display.js";
-import { sendTelegramMessage, telegramApprovalPrompt } from "../services/telegram.js";
+import { telegramApprovalPrompt } from "../services/telegram.js";
+import { notifyAccountUser } from "../services/user-notify.js";
 import { credentialMutationApprovalCard } from "../services/approval-card.js";
 import { notifyVaultAuditAfterCommit } from "../services/vault-notify.js";
 import { authenticatedRequester } from "../services/requesting-agent.js";
@@ -169,10 +170,47 @@ function telegramPrompt(record: CredentialMutationApprovalRecord): string {
   );
 }
 
-async function sendMutationTelegram(deps: ApiDeps, record: CredentialMutationApprovalRecord) {
+async function sendMutationNotification(deps: ApiDeps, record: CredentialMutationApprovalRecord) {
   const account = await deps.accountStore.findAccountById(record.accountId);
-  if (account?.telegram_chat_id === null || account?.telegram_chat_id === undefined) return;
-  void sendTelegramMessage(account.telegram_chat_id, telegramPrompt(record)).catch(() => {});
+  if (account === null) return;
+  const credential = credentialName(record.credentialService, record.credentialLabel);
+  const text = telegramPrompt(record);
+  void notifyAccountUser(
+    {
+      account,
+      telegramText: text,
+      emailSubject: `Trusty Squire: Approve credential ${record.operation} (${credential})`,
+      emailText: `${text}\n\n— Trusty Squire`,
+    },
+    { ...(deps.emailForwarder !== undefined ? { emailForwarder: deps.emailForwarder } : {}) },
+  ).catch(() => {});
+}
+
+async function sendAutoApprovedMutationNotice(
+  deps: ApiDeps,
+  record: CredentialMutationApprovalRecord,
+) {
+  const account = await deps.accountStore.findAccountById(record.accountId);
+  if (account === null) return;
+  const credential = credentialName(record.credentialService, record.credentialLabel);
+  const actor = requesterName(record.agent, record.requesterKind);
+  const action = record.operation === "delete" ? "deleted" : "updated";
+  const settingsUrl = `${(process.env.PWA_BASE_URL ?? "https://trustysquire.ai").replace(/\/+$/, "")}/vault/settings`;
+  const text = [
+    `⚠️ Credential ${action} · ${credential}`,
+    `By: ${actor}`,
+    `Allowed automatically because no Vouchflow approval device is paired yet.`,
+    `Pair a device to require biometric approval: ${settingsUrl}`,
+  ].join("\n");
+  void notifyAccountUser(
+    {
+      account,
+      telegramText: text,
+      emailSubject: `Trusty Squire: Credential ${action} (${credential}) — no approval device paired`,
+      emailText: `${text}\n\n— Trusty Squire`,
+    },
+    { ...(deps.emailForwarder !== undefined ? { emailForwarder: deps.emailForwarder } : {}) },
+  ).catch(() => {});
 }
 
 export const registerCredentialMutationRoutes: FastifyPluginAsync<{
@@ -235,13 +273,83 @@ export const registerCredentialMutationRoutes: FastifyPluginAsync<{
         operation: parsed.data.operation,
       }).toString("base64url");
       const now = opts.deps.now?.() ?? new Date();
+      const enrolledDevices = await opts.deps.vouchflowDeviceStore.listTokensByAccount(
+        auth.account_id,
+      );
+      if (enrolledDevices.length === 0) {
+        // Default-allow credential edits/deletes when zero Vouchflow devices
+        // are enrolled: coordinate enrollment with the commit so a device
+        // enrolled before the commit still forces biometric approval.
+        const id = await opts.deps.credentialMutationApprovalStore.create(auth.account_id, {
+          operation: parsed.data.operation,
+          credentialReference: credential.reference,
+          credentialService:
+            typeof credential.metadata.service === "string" ? credential.metadata.service : null,
+          credentialLabel: credential.label,
+          before,
+          after,
+          nonce: randomBytes(16).toString("base64url"),
+          agent,
+          requesterKind,
+          intentHash,
+          expiresAt: new Date(now.getTime() + 10 * 60 * 1000),
+        });
+        const commitResult = await opts.deps.credentialMutationApprovalStore.commit(id, null, null, {
+          requireZeroEnrolledDevices: true,
+        });
+        if (commitResult === "vouchflow_device_enrolled") {
+          const pendingRecord = await opts.deps.credentialMutationApprovalStore.getById(id);
+          if (pendingRecord === null) {
+            throw new Error("credential mutation approval disappeared after enrollment race");
+          }
+          await sendMutationNotification(opts.deps, pendingRecord);
+          await opts.deps.approvalWebhooks.track({
+            kind: "credential_mutation",
+            approvalId: pendingRecord.id,
+            accountId: auth.account_id,
+            agentSessionId: auth.kind === "agent" ? auth.agent_session_id : null,
+            expiresAt: pendingRecord.expiresAt,
+          });
+          return reply.code(201).send({
+            ...approvalResponse(pendingRecord, now),
+            approval: credentialMutationApprovalCard(pendingRecord, now),
+          });
+        }
+        if (commitResult === "credential_not_found") {
+          reply.code(404).send({ error: "credential_not_found" });
+          return;
+        }
+        if (commitResult === "name_conflict") {
+          reply.code(409).send({ error: "credential_name_conflict" });
+          return;
+        }
+        if (commitResult === "metadata_changed") {
+          reply.code(409).send({ error: "credential_metadata_changed" });
+          return;
+        }
+        if (commitResult !== "approved" && commitResult !== "already_approved") {
+          reply.code(409).send({ error: "credential_mutation_approval_not_pending" });
+          return;
+        }
+        const committed = await opts.deps.credentialMutationApprovalStore.getById(id);
+        if (committed === null) {
+          throw new Error("credential mutation approval disappeared after auto-commit");
+        }
+        await sendAutoApprovedMutationNotice(opts.deps, committed);
+        return reply.code(201).send({
+          ...approvalResponse(committed, now),
+          auto_approved: true,
+          approval: credentialMutationApprovalCard(committed, now),
+        });
+      }
+
       const reusable = await opts.deps.credentialMutationApprovalStore.findReusablePending(
         auth.account_id,
         intentHash,
         now,
       );
       if (reusable !== null) {
-        await sendMutationTelegram(opts.deps, reusable);
+        await sendMutationNotification(opts.deps, reusable);
         return reply.code(200).send({
           ...approvalResponse(reusable, now),
           approval: credentialMutationApprovalCard(reusable, now),
@@ -264,7 +372,7 @@ export const registerCredentialMutationRoutes: FastifyPluginAsync<{
       });
       const record = await opts.deps.credentialMutationApprovalStore.getById(id);
       if (record === null) throw new Error("credential mutation approval disappeared after create");
-      await sendMutationTelegram(opts.deps, record);
+      await sendMutationNotification(opts.deps, record);
       await opts.deps.approvalWebhooks.track({
         kind: "credential_mutation",
         approvalId: record.id,

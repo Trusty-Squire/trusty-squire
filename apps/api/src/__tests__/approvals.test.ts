@@ -77,6 +77,7 @@ describe("approval cards, host-app deny, and decision webhooks", () => {
     const account = await deps.accountStore.createAccount("owner@example.test", "Owner");
     const other = await deps.accountStore.createAccount("other@example.test", "Other");
     accountId = account.id;
+    await deps.vouchflowDeviceStore.register(account.id, "dev_owner_approvals_test", new Date(nowMs));
     agentToken = await agentSession(account.id, "Beeline");
     secondSessionToken = await agentSession(account.id, "Another app");
     otherAccountToken = await agentSession(other.id, "Stranger");

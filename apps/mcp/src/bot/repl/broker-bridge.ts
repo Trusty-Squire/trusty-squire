@@ -74,6 +74,8 @@ import {
   type VaultProviderId,
 } from "../vault/types.js";
 import { containsForbiddenCardToken, opaqueDriverTargetSchema } from "./protocol.js";
+import type { HeightenedAuthNotificationInput } from "../../api-client.js";
+import { extractGoogleHumanChallenge } from "../google-auth-state.js";
 
 export type { ReplDriverBackend };
 
@@ -244,6 +246,11 @@ export interface ReplBrokerBridgeOptions {
   liveShare?: ReplLiveShareProvider;
   /** Optional human/agent share input arbitration hook (reuses `withAgentShareControl`). */
   withAgentAction?: <T>(action: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
+  /** Optional API notifier for live Google number-match / tap-to-confirm challenges. */
+  notifyHeightenedAuth?: (
+    input: HeightenedAuthNotificationInput,
+    signal?: AbortSignal,
+  ) => Promise<unknown>;
   onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
   onTouchSession?: () => void;
   defaultEphemeralIdleTtlMs?: number;
@@ -1310,6 +1317,11 @@ export class ReplBrokerBridge {
     action: () => Promise<T>,
     signal?: AbortSignal,
   ) => Promise<T>;
+  private readonly notifyHeightenedAuth?: (
+    input: HeightenedAuthNotificationInput,
+    signal?: AbortSignal,
+  ) => Promise<unknown>;
+  private readonly notifiedGoogleChallenges = new Set<string>();
   private readonly onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
   private readonly onTouchSession?: () => void;
   private readonly defaultEphemeralIdleTtlMs?: number;
@@ -1334,6 +1346,54 @@ export class ReplBrokerBridge {
       } | null;
     }
   >();
+  private maybeNotifyGoogleChallenge(
+    url: string,
+    title: string | undefined,
+    capture: unknown,
+    handle: PageHandle & { readonly docGen: DocumentGeneration },
+    signal?: AbortSignal,
+  ): void {
+    if (this.notifyHeightenedAuth === undefined) return;
+    const bodyText = extractObservedChallengeText(capture, title);
+    const now = new Date();
+    const documentId = `${handle.pageId}:${handle.docGen}`;
+    const challenge = extractGoogleHumanChallenge({
+      attemptId: this.sessionId || "session",
+      challengeRevision: documentId,
+      documentId,
+      url,
+      bodyText,
+      observedAt: now,
+      expiresAt: new Date(now.getTime() + 120_000),
+    });
+    if (challenge === null) return;
+    const revision = `${documentId}:${challenge.kind}:${challenge.number ?? "confirm"}`;
+    const dedupeKey = `${challenge.attempt_id}:${revision}`;
+    if (this.notifiedGoogleChallenges.has(dedupeKey)) return;
+    this.notifiedGoogleChallenges.add(dedupeKey);
+    if (this.notifiedGoogleChallenges.size > 200) {
+      const oldest = this.notifiedGoogleChallenges.values().next().value as string | undefined;
+      if (oldest !== undefined) this.notifiedGoogleChallenges.delete(oldest);
+    }
+    const service = resolveGoogleChallengeService(url, title);
+    void this.notifyHeightenedAuth(
+      {
+        service,
+        attempt_id: challenge.attempt_id,
+        challenge_revision: revision,
+        digit: challenge.number,
+        prompt_kind: challenge.kind === "number_match" ? "number_match" : "tap_confirm",
+        observed_at: challenge.observed_at,
+        expires_at: challenge.expires_at,
+        window_seconds: 120,
+      },
+      signal,
+    ).catch(() => {
+      // Allow retry on next observation if notification transport failed.
+      this.notifiedGoogleChallenges.delete(dedupeKey);
+    });
+  }
+
   private get restrictedFenceActive(): boolean {
     return this.sessionRestrictedObserve || this.activeRevealFences.size > 0;
   }
@@ -1534,6 +1594,9 @@ export class ReplBrokerBridge {
     this.identities = options.identities;
     if (options.liveShare !== undefined) this.liveShare = options.liveShare;
     if (options.withAgentAction !== undefined) this.withAgentAction = options.withAgentAction;
+    if (options.notifyHeightenedAuth !== undefined) {
+      this.notifyHeightenedAuth = options.notifyHeightenedAuth;
+    }
     if (options.onPinSession !== undefined) this.onPinSession = options.onPinSession;
     if (options.onTouchSession !== undefined) this.onTouchSession = options.onTouchSession;
     if (options.defaultEphemeralIdleTtlMs !== undefined) {
@@ -3038,6 +3101,15 @@ export class ReplBrokerBridge {
                     }),
               };
               const scrubbed = this.authority.ceremonyGate.scrubValue({ ...capture, ...pageMeta });
+              if (!finalRestricted) {
+                this.maybeNotifyGoogleChallenge(
+                  liveInfo.url,
+                  liveInfo.title,
+                  rawCapture,
+                  handle,
+                  callSignal,
+                );
+              }
               if (effectiveMode === "ax") {
                 const budget = parsed.maxTotalBytes ?? DEFAULT_AX_MAX_TOTAL_BYTES_RPC;
                 const serializedBytes = Buffer.byteLength(JSON.stringify(scrubbed), "utf8");
@@ -5685,4 +5757,66 @@ export class ReplBrokerBridge {
       composedSignal.dispose();
     }
   }
+}
+
+function extractObservedChallengeText(capture: unknown, title?: string): string {
+  const parts: string[] = [];
+  let total = 0;
+  const MAX_CHARS = 8_000;
+  const push = (value: unknown): void => {
+    if (typeof value !== "string" || total >= MAX_CHARS) return;
+    const trimmed = value.trim();
+    if (trimmed.length === 0) return;
+    const slice = trimmed.slice(0, MAX_CHARS - total);
+    parts.push(slice);
+    total += slice.length + 1;
+  };
+  push(title);
+  const visited = new Set<unknown>();
+  const walk = (node: unknown, depth: number): void => {
+    if (depth > 20 || total >= MAX_CHARS || node === null || typeof node !== "object") return;
+    if (visited.has(node)) return;
+    visited.add(node);
+    if (Array.isArray(node)) {
+      for (const item of node) walk(item, depth + 1);
+      return;
+    }
+    const obj = node as Record<string, unknown>;
+    push(obj.text);
+    push(obj.bodyText);
+    push(obj.value);
+    push(obj.label);
+    push(obj.name);
+    push(obj.accessibleName);
+    if (obj.root !== undefined) walk(obj.root, depth + 1);
+    if (obj.elements !== undefined) walk(obj.elements, depth + 1);
+    if (obj.children !== undefined) walk(obj.children, depth + 1);
+  };
+  walk(capture, 0);
+  return parts.join(" ");
+}
+
+function resolveGoogleChallengeService(url: string, title?: string): string {
+  const clean = (raw: string | null | undefined): string | null => {
+    if (raw === null || raw === undefined) return null;
+    const trimmed = raw.trim().slice(0, 120);
+    if (trimmed.length === 0) return null;
+    return /^[\p{L}\p{N} ._()+&'/-]+$/u.test(trimmed) ? trimmed : null;
+  };
+  try {
+    const parsed = new URL(url);
+    const continueParam = parsed.searchParams.get("continue") ?? parsed.searchParams.get("redirect_uri");
+    if (continueParam !== null) {
+      try {
+        const host = new URL(continueParam).hostname.replace(/^www\./, "");
+        const candidate = clean(host);
+        if (candidate !== null && !/accounts\.google\.com$/i.test(candidate)) return candidate;
+      } catch {
+        // Ignore malformed continue param.
+      }
+    }
+  } catch {
+    // Ignore malformed url.
+  }
+  return clean(title) ?? "Google";
 }

@@ -243,11 +243,12 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     },
   });
+  const notifyEmailForwarder = opts.emailForwarder ?? deps.emailForwarder;
   await fastify.register(registerNotifyRoute, {
     requireAgent: auth.requireAgent,
     deps: {
       accountStore: deps.accountStore,
-      ...(opts.emailForwarder !== undefined ? { emailForwarder: opts.emailForwarder } : {}),
+      ...(notifyEmailForwarder !== undefined ? { emailForwarder: notifyEmailForwarder } : {}),
       ...(deps.now !== undefined ? { now: deps.now } : {}),
     },
   });
@@ -365,6 +366,9 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   await fastify.register(registerMcpInstallRoute, {
     deps,
     requireWeb: auth.requireWeb,
+    requireAgent: auth.requireAgent,
+    requireAny: auth.requireAny,
+    resolveAuth: auth.resolveAuth,
     installBaseUrl,
   });
   await fastify.register(registerMcpSessionsRoute, {
