@@ -125,6 +125,9 @@ model PairingToken {
   registry_enabled           Boolean?
   consent_operator_inbox_otp Boolean?
   proxy_url                  String?
+  // Google OAuth identity email authenticated in the browser session that
+  // claimed this setup token, persisted at claim time for profile recency.
+  google_email               String?
   // When the person pressed Finish in the install wizard. The broker daemon
   // reads it through /status and only then closes the sign-in window.
   finished_at                DateTime?

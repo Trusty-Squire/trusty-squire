@@ -23,6 +23,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
         machine_token: record.machine_token,
         registry_enabled: record.registry_enabled,
         consent_operator_inbox_otp: record.consent_operator_inbox_otp,
+        google_email: record.google_email,
         finished_at: record.finished_at,
       },
     });
@@ -41,11 +42,16 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     preferences: {
       registry_enabled?: boolean;
       consent_operator_inbox_otp?: boolean;
+      google_email?: string | null;
     } = {},
   ): Promise<boolean> {
     // Race-safe claim: update only if status is still "pending" AND
     // not yet expired. updateMany returns count: 0 if either guard fires,
     // which we report as "claim failed" without throwing.
+    const googleEmail =
+      typeof preferences.google_email === "string" && preferences.google_email.trim().length > 0
+        ? preferences.google_email.trim()
+        : null;
     const result = await this.prisma.pairingToken.updateMany({
       where: { token, status: "pending", expires_at: { gt: now } } as Record<string, unknown>,
       data: {
@@ -54,6 +60,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
         agent_session_raw_token: rawAgentToken,
         registry_enabled: preferences.registry_enabled ?? null,
         consent_operator_inbox_otp: preferences.consent_operator_inbox_otp ?? null,
+        google_email: googleEmail,
       },
     });
     return result.count > 0;
@@ -116,6 +123,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     machine_token: string | null;
     registry_enabled?: boolean | null;
     consent_operator_inbox_otp?: boolean | null;
+    google_email?: string | null;
     finished_at?: Date | null;
   }): PairingTokenRecord {
     return {
@@ -129,6 +137,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
       machine_token: row.machine_token,
       registry_enabled: row.registry_enabled ?? null,
       consent_operator_inbox_otp: row.consent_operator_inbox_otp ?? null,
+      google_email: row.google_email ?? null,
       finished_at: row.finished_at ?? null,
     };
   }

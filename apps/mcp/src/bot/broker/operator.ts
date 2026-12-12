@@ -21,6 +21,12 @@ import {
 import type { BrokerTransportPort } from "./transport.js";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
+import {
+  buildProfileProviderIdentities,
+  readProfileSignInRecord,
+  resolveDefaultDurableProfile,
+  type ProfileSummary,
+} from "../provider-identity.js";
 import { attachOperatorRequestAbort, withOperatorRequestContext } from "../request-cancellation.js";
 import type { GmailVerificationReader } from "../gmail-verification.js";
 import {
@@ -527,6 +533,8 @@ export class OperatorBroker implements BrokerTransportPort {
       vaultRevealApprover?: VaultRevealApprover;
       /** Optional default durable Chrome profile dir for non-ephemeral Squirewright sessions (defaults to `currentProfileDir()`). */
       defaultProfileDir?: string;
+      /** When true, pin `defaultProfileDir` even if a managed named profile has a newer recorded sign-in. */
+      pinDefaultProfileDir?: boolean;
       /** Driver backend (Squirewright-only). */
       driverBackend?: DriverBackendKind;
       /** Optional remote CDP endpoint for Squirewright (overrides `BOT_CDP_ENDPOINT`). */
@@ -543,6 +551,12 @@ export class OperatorBroker implements BrokerTransportPort {
       captchaVisionSolver?: CaptchaVisionSolver;
       /** Optional headless override for Squirewright launches (e.g. headless CI testing headed-cell reuse). */
       squirewrightHeadless?: boolean;
+      /** Optional origin overrides for broker-only Google/GitHub identity probing in tests. */
+      providerIdentityOrigins?: {
+        readonly gmailOrigin?: string;
+        readonly myAccountOrigin?: string;
+        readonly githubOrigin?: string;
+      };
       /** Optional factory override for Squirewright sessions in tests. */
       squirewrightDriverFactory?: (ctx: {
         principal: BrokerPrincipal;
@@ -934,6 +948,30 @@ export class OperatorBroker implements BrokerTransportPort {
     return await entry.ceremonyDriver.fetchText(page.handle, url);
   }
 
+  /** Internal daemon-only helper: probe signed-in provider identities through an owned ceremony session. */
+  async ceremonyReadProviderIdentities(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    signal?: AbortSignal,
+  ): Promise<{
+    readonly google: readonly { readonly email: string; readonly authUserIndex: number }[];
+    readonly github: readonly string[];
+    readonly activeGitHubUsername: string | null;
+  } | null> {
+    this.authority.assertOwnedSession(principal, sessionId);
+    const entry = this.replBridges.get(sessionId);
+    if (
+      entry?.ceremonyDriver === undefined ||
+      typeof entry.ceremonyDriver.readProviderIdentities !== "function"
+    ) {
+      return null;
+    }
+    return await entry.ceremonyDriver.readProviderIdentities(
+      signal,
+      this.config.providerIdentityOrigins,
+    );
+  }
+
   /** Internal daemon-only helper: phone-clip window control for an owned ceremony tab. */
   ceremonyWindowControl(
     principal: BrokerPrincipal,
@@ -1146,20 +1184,58 @@ export class OperatorBroker implements BrokerTransportPort {
     return this.cancel(principal, requestId);
   }
 
-  private resolveDurableProfileDir(input: {
-    profile?: string | undefined;
-    ephemeral?: boolean | undefined;
-  }): string | undefined {
-    if (input.ephemeral === true) return undefined;
+  private async resolveDurableProfile(
+    input: {
+      profile?: string | undefined;
+      ephemeral?: boolean | undefined;
+      ceremony?: boolean | undefined;
+    },
+    accountId?: string | null,
+  ): Promise<{
+    readonly profileDir: string | undefined;
+    readonly profile: string | null;
+    readonly profiles: readonly ProfileSummary[];
+  }> {
+    if (input.ephemeral === true) {
+      return {
+        profileDir: undefined,
+        profile: null,
+        profiles: [],
+      };
+    }
+    const defaultProfileDir = this.config.defaultProfileDir ?? currentProfileDir();
+    // Both installed and on-demand brokers set `TRUSTY_SQUIRE_PROFILE_DIR` to
+    // identify the startup profile they serve, so it is startup config, never a
+    // user pin. Only connect ceremonies (which bind and finalize the broker's
+    // own profile), explicit config (`pinDefaultProfileDir`), or
+    // `TRUSTY_SQUIRE_PIN_PROFILE=1` pin `defaultProfileDir` against newer
+    // named-profile sign-ins.
+    const pinDefaultProfileDir =
+      input.ceremony === true ||
+      this.config.pinDefaultProfileDir === true ||
+      /^(?:1|true)$/i.test((process.env.TRUSTY_SQUIRE_PIN_PROFILE ?? "").trim());
+    const resolvedDefault = await resolveDefaultDurableProfile({
+      defaultProfileDir,
+      ...(this.config.profilesRootDir !== undefined
+        ? { profilesRootDir: this.config.profilesRootDir }
+        : {}),
+      ...(accountId !== undefined ? { accountId } : {}),
+      pinDefaultProfileDir,
+    });
     if (input.profile !== undefined) {
-      return resolveNamedProfileDir(
+      const profileDir = resolveNamedProfileDir(
         input.profile,
         this.config.profilesRootDir !== undefined
           ? { profilesRootDir: this.config.profilesRootDir }
           : undefined,
       );
+      return {
+        profileDir,
+        profile: input.profile,
+        profiles: resolvedDefault.profiles,
+      };
     }
-    return this.config.defaultProfileDir ?? currentProfileDir();
+    return resolvedDefault;
   }
 
   /** Squirewright driver CAPTCHA options (tier config plus the optional vision solver). */
@@ -1227,7 +1303,9 @@ export class OperatorBroker implements BrokerTransportPort {
     setServingAccountId(account?.accountId ?? null);
 
     const isEphemeral = input.ephemeral === true;
-    const profileDir = this.resolveDurableProfileDir(input);
+    const resolvedProfile = await this.resolveDurableProfile(input, account?.accountId);
+    const profileDir = resolvedProfile.profileDir;
+    const activeProfileName = resolvedProfile.profile;
 
     if (!isEphemeral && profileDir !== undefined && account?.accountId !== undefined) {
       await assertProfileAccountBinding(profileDir, account.accountId);
@@ -1278,7 +1356,7 @@ export class OperatorBroker implements BrokerTransportPort {
           const externalCustody = this.resolveExternalCustody();
           externalCellHandle = await externalCustody.acquireExternalCell<SquirewrightDriver>({
             profileDir,
-            ...(input.profile !== undefined ? { profile: input.profile } : {}),
+            ...(activeProfileName !== null ? { profile: activeProfileName } : {}),
             ...(requestedBackground !== undefined ? { background: requestedBackground } : {}),
             proxyKey: requestedProxyKey,
             initialProxyKey: effectiveProxyKey,
@@ -1476,6 +1554,80 @@ export class OperatorBroker implements BrokerTransportPort {
           idleTimer.unref();
         };
 
+        const readSessionIdentities = async (signal: AbortSignal) => {
+          if (isEphemeral) {
+            return buildProfileProviderIdentities({
+              profile: null,
+              ephemeral: true,
+              googleAccounts: [],
+              githubUsernames: [],
+            });
+          }
+          const refreshedProfiles = (
+            await this.resolveDurableProfile({ ephemeral: false }, sessionAccountId)
+          ).profiles;
+          const signInRecord =
+            profileDir !== undefined ? await readProfileSignInRecord(profileDir) : null;
+          const raw =
+            typeof driver.readProviderIdentities === "function"
+              ? await driver.readProviderIdentities(signal, this.config.providerIdentityOrigins)
+              : { google: [], github: [], activeGitHubUsername: null };
+          return buildProfileProviderIdentities({
+            profile: activeProfileName,
+            ephemeral: false,
+            googleAccounts: raw.google,
+            githubUsernames: raw.github,
+            activeGitHubUsername: raw.activeGitHubUsername ?? null,
+            preferredGoogleEmail: signInRecord?.defaultGoogleEmail ?? null,
+            preferredGitHubUsername: signInRecord?.defaultGitHubUsername ?? null,
+            ...(signInRecord?.googleSignIns !== undefined
+              ? { googleSignIns: signInRecord.googleSignIns }
+              : {}),
+            ...(signInRecord?.githubSignIns !== undefined
+              ? { githubSignIns: signInRecord.githubSignIns }
+              : {}),
+            profiles: refreshedProfiles,
+          });
+        };
+
+        const readSessionGmail: GmailVerificationReader = async (
+          kind,
+          origin,
+          options,
+          signal,
+        ) => {
+          let effectiveOptions = options;
+          if (
+            options.accounts === undefined &&
+            profileDir !== undefined &&
+            typeof driver.readProviderIdentities === "function"
+          ) {
+            const signInRecord = await readProfileSignInRecord(profileDir);
+            if (
+              signInRecord?.defaultGoogleEmail !== undefined ||
+              signInRecord?.googleSignIns !== undefined
+            ) {
+              const raw = await driver
+                .readProviderIdentities(signal, this.config.providerIdentityOrigins)
+                .catch(() => null);
+              if (raw !== null && raw.google.length > 0) {
+                const accounts = buildProfileProviderIdentities({
+                  profile: activeProfileName,
+                  ephemeral: false,
+                  googleAccounts: raw.google,
+                  githubUsernames: [],
+                  preferredGoogleEmail: signInRecord.defaultGoogleEmail ?? null,
+                  ...(signInRecord.googleSignIns !== undefined
+                    ? { googleSignIns: signInRecord.googleSignIns }
+                    : {}),
+                }).google;
+                effectiveOptions = { ...options, accounts };
+              }
+            }
+          }
+          return await driver.readGmailVerification(kind, origin, effectiveOptions, signal);
+        };
+
         const resolvedDest = this.resolveBoundCaptureDestination(input.captureDestination);
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
@@ -1484,8 +1636,12 @@ export class OperatorBroker implements BrokerTransportPort {
           driver: sessionView,
           vault: vaultProvider,
           ...(!isEphemeral
-            ? { gmail: { contextId: landed.handle.contextId, read: driver.readGmailVerification } }
+            ? { gmail: { contextId: landed.handle.contextId, read: readSessionGmail } }
             : {}),
+          identities: {
+            contextId: landed.handle.contextId,
+            read: readSessionIdentities,
+          },
           captureDestination: resolvedDest.destination,
           captureDestinationExplicit: resolvedDest.explicit,
           ...(resolvedDest.sink !== undefined ? { callerCaptureSink: resolvedDest.sink } : {}),

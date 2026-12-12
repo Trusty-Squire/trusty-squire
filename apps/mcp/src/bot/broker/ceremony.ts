@@ -35,6 +35,7 @@ import {
   type CeremonyFinalizePlan,
   type InstallClaim,
 } from "../../install/ceremony-finalize.js";
+import { recordProfileSignIn, type DiscoveredGoogleAccount } from "../provider-identity.js";
 import type { OperatorBroker } from "./operator.js";
 
 const oauthProvider = z.enum(["google", "github"]);
@@ -107,6 +108,7 @@ export type InstallStatus =
       status: "claimed";
       agent_session_token: string;
       account_id: string;
+      google_email?: string;
       install_preferences?: InstallClaim["preferences"];
       finished: boolean;
     }
@@ -124,12 +126,19 @@ export interface CeremonyFetchTextResult {
   bodyText: string;
 }
 
+export interface CeremonyProviderIdentitySnapshot {
+  readonly google: readonly DiscoveredGoogleAccount[];
+  readonly github: readonly string[];
+  readonly activeGitHubUsername: string | null;
+}
+
 /** The broker session tab the ceremony runs in (Squirewright / rpcV1). */
 export interface CeremonyTab {
   navigate(url: string): Promise<void>;
   observe(): Promise<CeremonyObservedControl[]>;
   click(ref: string): Promise<void>;
   fetchText(url: string): Promise<CeremonyFetchTextResult | null>;
+  readIdentities?(): Promise<CeremonyProviderIdentitySnapshot | null>;
   windowControl: {
     showPhone(): Promise<CeremonyDisplayClip>;
     restore(): Promise<void>;
@@ -171,6 +180,7 @@ interface LiveCeremony {
   finalize: CeremonyFinalizePlan;
   view: Extract<CeremonyView, { state: "live" }>;
   tab: CeremonyTab;
+  beforeIdentities: CeremonyProviderIdentitySnapshot | null;
   stopExposure: (() => Promise<void>) | null;
   deadline: number;
   claim: InstallClaim | null;
@@ -320,6 +330,7 @@ export class BrokerCeremonyHost {
       if (request.forceReloginProviders?.length) {
         await this.deps.logoutProviders(tab, request.confirmUrl, request.forceReloginProviders);
       }
+      const beforeIdentities = (await tab.readIdentities?.().catch(() => null)) ?? null;
       let live: LiveCeremony | null = null;
       exposure = await this.deps.expose({
         profileDir: this.deps.profileDir,
@@ -359,6 +370,7 @@ export class BrokerCeremonyHost {
           reused: false,
         },
         tab,
+        beforeIdentities,
         stopExposure: exposure.kind === "exposed" ? exposure.stop : null,
         deadline,
         claim: null,
@@ -408,6 +420,7 @@ export class BrokerCeremonyHost {
           live.claim = {
             token: status.agent_session_token,
             account_id: status.account_id,
+            ...(status.google_email !== undefined ? { google_email: status.google_email } : {}),
             ...(status.install_preferences !== undefined
               ? { preferences: status.install_preferences }
               : {}),
@@ -465,8 +478,87 @@ export class BrokerCeremonyHost {
     return providers.includes("github");
   }
 
+  private async readAuthenticatedGoogleEmail(live: LiveCeremony): Promise<string | null> {
+    const claimedGoogleEmail = live.claim?.google_email?.trim();
+    if (claimedGoogleEmail !== undefined && claimedGoogleEmail.length > 0) {
+      return claimedGoogleEmail;
+    }
+    const apiBase = live.request.apiBase.replace(/\/+$/, "");
+    const whoami = await live.tab.fetchText(`${apiBase}/v1/auth/whoami`).catch(() => null);
+    if (whoami === null || whoami.status !== 200) return null;
+    try {
+      const parsed = JSON.parse(whoami.bodyText) as Record<string, unknown>;
+      if (parsed.signed_in === true && typeof parsed.google_email === "string") {
+        const googleEmail = parsed.google_email.trim();
+        if (googleEmail.length > 0) return googleEmail;
+      }
+    } catch {
+      return null;
+    }
+    return null;
+  }
+
+  private async recordCeremonyIdentityRecency(live: LiveCeremony): Promise<void> {
+    if (live.session === null) return;
+    const after =
+      typeof live.tab.readIdentities === "function"
+        ? await live.tab.readIdentities().catch(() => null)
+        : null;
+    const beforeGoogle = new Set(
+      (live.beforeIdentities?.google ?? []).map((a) => a.email.toLowerCase()),
+    );
+    const addedGoogle = (after?.google ?? [])
+      .filter((a) => !beforeGoogle.has(a.email.toLowerCase()))
+      .map((a) => a.email);
+    const authenticatedGoogleEmail = await this.readAuthenticatedGoogleEmail(live);
+    const signedInGoogleEmails: string[] = [...addedGoogle];
+    const addGoogleEmail = (email: string | null | undefined) => {
+      const trimmed = email?.trim();
+      if (!trimmed) return;
+      if (!signedInGoogleEmails.some((e) => e.toLowerCase() === trimmed.toLowerCase())) {
+        signedInGoogleEmails.push(trimmed);
+      }
+    };
+    if (authenticatedGoogleEmail !== null) {
+      // Carry the authenticated Google OAuth identity through completion so
+      // re-signing into an existing lower Google slot updates its recency
+      // timestamp even when the Trusty Squire account email differs.
+      const matchingLive = (after?.google ?? []).find(
+        (a) => a.email.toLowerCase() === authenticatedGoogleEmail.toLowerCase(),
+      );
+      addGoogleEmail(matchingLive?.email ?? authenticatedGoogleEmail);
+    } else if (signedInGoogleEmails.length === 0 && (after?.google.length ?? 0) === 1) {
+      addGoogleEmail(after!.google[0]!.email);
+    }
+
+    const beforeGitHub = new Set((live.beforeIdentities?.github ?? []).map((u) => u.toLowerCase()));
+    const addedGitHub = (after?.github ?? []).filter((u) => !beforeGitHub.has(u.toLowerCase()));
+    const signedInGitHubUsernames: string[] = [...addedGitHub];
+    if (
+      after !== null &&
+      after.activeGitHubUsername !== null &&
+      !signedInGitHubUsernames.some(
+        (u) => u.toLowerCase() === after.activeGitHubUsername!.toLowerCase(),
+      ) &&
+      (addedGitHub.length === 0 ||
+        after.activeGitHubUsername.toLowerCase() !==
+          (live.beforeIdentities?.activeGitHubUsername ?? "").toLowerCase())
+    ) {
+      signedInGitHubUsernames.push(after.activeGitHubUsername);
+    }
+
+    if (signedInGoogleEmails.length === 0 && signedInGitHubUsernames.length === 0) return;
+    await recordProfileSignIn(this.deps.profileDir, {
+      signedInAt: new Date(this.now()).toISOString(),
+      ...(live.session.account_id !== undefined ? { accountId: live.session.account_id } : {}),
+      ...(signedInGoogleEmails.length > 0 ? { signedInGoogleEmails } : {}),
+      ...(signedInGitHubUsernames.length > 0 ? { signedInGitHubUsernames } : {}),
+    }).catch(() => undefined);
+  }
+
   private end(live: LiveCeremony, reason: string): Promise<void> {
     live.ended ??= (async () => {
+      await this.recordCeremonyIdentityRecency(live).catch(() => undefined);
       // Helpers first (they are the daemon's own children); then the tab.
       // The display and the browser stay with the broker.
       await live.stopExposure?.().catch(() => undefined);
@@ -494,10 +586,15 @@ export async function pollInstallStatus(
   const finished = body.finished === true;
   if (body.status === "claimed" && typeof body.agent_session_token === "string") {
     const preferences = body.install_preferences;
+    const googleEmail =
+      typeof body.google_email === "string" && body.google_email.trim().length > 0
+        ? body.google_email.trim()
+        : undefined;
     return {
       status: "claimed",
       agent_session_token: body.agent_session_token,
       account_id: typeof body.account_id === "string" ? body.account_id : "",
+      ...(googleEmail !== undefined ? { google_email: googleEmail } : {}),
       ...(preferences !== null && typeof preferences === "object"
         ? { install_preferences: preferences as InstallClaim["preferences"] }
         : {}),
@@ -528,6 +625,7 @@ export function operatorCeremonyTab(
     | "open"
     | "rpc"
     | "ceremonyFetchText"
+    | "ceremonyReadProviderIdentities"
     | "ceremonyWindowControl"
     | "closeSession"
     | "disconnect"
@@ -623,6 +721,8 @@ export function operatorCeremonyTab(
       },
       fetchText: async (targetUrl: string) =>
         await operator.ceremonyFetchText(principal, owned, targetUrl),
+      readIdentities: async () =>
+        await operator.ceremonyReadProviderIdentities(principal, owned),
       windowControl,
       close: async () => {
         await windowControl.restore().catch(() => undefined);

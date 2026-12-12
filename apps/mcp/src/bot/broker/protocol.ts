@@ -33,6 +33,12 @@ import type {
   OpaqueContextId,
   OpaquePageId,
 } from "../driver/types.js";
+export type {
+  GitHubAccountIdentity,
+  GoogleAccountIdentity,
+  ProfileProviderIdentities,
+  ProfileSummary,
+} from "../provider-identity.js";
 
 /** The broker wire methods: `connect`, `open`, `rpc`, `close`, `status`, `ceremony`, `handoff`, `resume`. */
 export type BrokerWireMethod =
@@ -367,6 +373,7 @@ export type BrokerRpcMethod =
   | "browser.newPage"
   | "browser.closePage"
   | "browser.newContext"
+  | "browser.identities"
   | "page.navigate"
   | "page.click"
   | "page.type"

@@ -30,6 +30,12 @@ import {
   withOperatorRequestContext,
 } from "../../request-cancellation.js";
 import { readGmailVerification, type GmailVerificationReader } from "../../gmail-verification.js";
+import {
+  buildProfileProviderIdentities,
+  discoverGitHubAccounts,
+  discoverGoogleAccounts,
+  type DiscoveredGoogleAccount,
+} from "../../provider-identity.js";
 import type { ProfileProcessIdentity } from "../../profile.js";
 import {
   asDocumentGeneration,
@@ -2501,6 +2507,121 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
   }
 
+  /** Broker-only provider identity reader. Opens isolated private background
+   * tabs in the profile's default context with independent bounded probe
+   * budgets for Google and GitHub so slow failures on one provider never
+   * suppress discovery on the other. Never joins a caller's page family or
+   * exposes raw cookies/HTML. */
+  async readProviderIdentities(
+    signal?: AbortSignal,
+    options?: {
+      readonly gmailOrigin?: string;
+      readonly myAccountOrigin?: string;
+      readonly githubOrigin?: string;
+      readonly googleBudgetMs?: number;
+      readonly githubBudgetMs?: number;
+      readonly perRequestTimeoutMs?: number;
+    },
+  ): Promise<{
+    readonly google: readonly DiscoveredGoogleAccount[];
+    readonly github: readonly string[];
+    readonly activeGitHubUsername: string | null;
+  }> {
+    const perRequestTimeoutMs = Math.max(100, options?.perRequestTimeoutMs ?? 3_000);
+    const makeProviderBudget = (budgetMs: number) => {
+      const boundedMs = Math.max(100, budgetMs);
+      const expiresAt = Date.now() + boundedMs;
+      const providerSignal = signal
+        ? AbortSignal.any([signal, AbortSignal.timeout(boundedMs)])
+        : AbortSignal.timeout(boundedMs);
+      const fetchWithinBudget = async (
+        handle: PageHandle,
+        url: string,
+      ): Promise<{ status: number; finalUrl: string; bodyText: string } | null> => {
+        if (providerSignal.aborted) return null;
+        const remainingMs = expiresAt - Date.now();
+        if (remainingMs <= 0) return null;
+        return await this.fetchText(handle, url, Math.min(perRequestTimeoutMs, remainingMs));
+      };
+      return { providerSignal, fetchWithinBudget, expiresAt };
+    };
+
+    const probeGoogle = async (): Promise<readonly DiscoveredGoogleAccount[]> => {
+      const budget = makeProviderBudget(options?.googleBudgetMs ?? 10_000);
+      if (budget.providerSignal.aborted) return [];
+      const tab = await this.newPage({ background: true });
+      const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
+      try {
+        return await withOperatorRequestContext(budget.providerSignal, () =>
+          discoverGoogleAccounts((url) => budget.fetchWithinBudget(handle, url), {
+            ...(options?.gmailOrigin !== undefined ? { gmailOrigin: options.gmailOrigin } : {}),
+            ...(options?.myAccountOrigin !== undefined
+              ? { myAccountOrigin: options.myAccountOrigin }
+              : {}),
+            signal: budget.providerSignal,
+          }),
+        );
+      } catch {
+        return [];
+      } finally {
+        await this.closePage(handle).catch(() => undefined);
+      }
+    };
+
+    const probeGitHub = async (): Promise<{
+      readonly github: readonly string[];
+      readonly activeGitHubUsername: string | null;
+    }> => {
+      const budget = makeProviderBudget(options?.githubBudgetMs ?? 5_000);
+      if (budget.providerSignal.aborted) {
+        return { github: [], activeGitHubUsername: null };
+      }
+      const tab = await this.newPage({ background: true });
+      const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
+      try {
+        const cookieTimeoutMs = Math.min(
+          perRequestTimeoutMs,
+          Math.max(100, budget.expiresAt - Date.now()),
+        );
+        const cookieRes = await this.client
+          .send<{
+            cookies?: Array<{ name?: string; value?: string; domain?: string; expires?: number }>;
+          }>("Storage.getCookies", {}, { timeoutMs: cookieTimeoutMs })
+          .catch(() => null);
+        if (budget.providerSignal.aborted) {
+          return { github: [], activeGitHubUsername: null };
+        }
+        const cookies = (cookieRes?.cookies ?? []).filter(
+          (c): c is { name: string; value: string; domain: string; expires?: number } =>
+            typeof c.name === "string" &&
+            typeof c.value === "string" &&
+            typeof c.domain === "string",
+        );
+        const discovered = await withOperatorRequestContext(budget.providerSignal, () =>
+          discoverGitHubAccounts((url) => budget.fetchWithinBudget(handle, url), cookies, {
+            ...(options?.githubOrigin !== undefined ? { githubOrigin: options.githubOrigin } : {}),
+            signal: budget.providerSignal,
+          }),
+        );
+        return {
+          github: discovered.usernames,
+          activeGitHubUsername: discovered.activeUsername,
+        };
+      } catch {
+        return { github: [], activeGitHubUsername: null };
+      } finally {
+        await this.closePage(handle).catch(() => undefined);
+      }
+    };
+
+    const [google, gh] = await Promise.all([probeGoogle(), probeGitHub()]);
+    return {
+      google,
+      github: gh.github,
+      activeGitHubUsername: gh.activeGitHubUsername,
+    };
+  }
+
   /** Broker-only reader. A background tab in the profile's default context
    * uses the existing Gmail sign-in and never joins a caller's page family. */
   readonly readGmailVerification: GmailVerificationReader = async (kind, origin, options, signal) => {
@@ -2509,6 +2630,23 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
     try {
       const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+      let accounts = options.accounts;
+      if (accounts === undefined) {
+        const probeDeadline = AbortSignal.any([deadline, AbortSignal.timeout(4_000)]);
+        const discovered = await withOperatorRequestContext(probeDeadline, () =>
+          discoverGoogleAccounts((url) => this.fetchText(handle, url, 2_000), {
+            signal: probeDeadline,
+          }),
+        ).catch(() => []);
+        if (discovered.length > 0) {
+          accounts = buildProfileProviderIdentities({
+            profile: null,
+            ephemeral: false,
+            googleAccounts: discovered,
+            githubUsernames: [],
+          }).google;
+        }
+      }
       return await withOperatorRequestContext(deadline, () =>
         readGmailVerification(
           {
@@ -2518,7 +2656,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
           },
           kind,
           origin,
-          options,
+          { ...options, ...(accounts !== undefined ? { accounts } : {}) },
           async (selector) => {
             await this.evaluate(handle, `if (location.origin === "https://mail.google.com") {
               const row = document.querySelector(${JSON.stringify(selector)});

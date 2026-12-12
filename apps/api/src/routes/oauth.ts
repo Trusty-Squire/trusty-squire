@@ -198,6 +198,21 @@ export const registerOAuthRoute: FastifyPluginAsync<{
       });
     }
 
+    // Carry the authenticated Google OAuth email on the signed web session so
+    // the install claim records recency for the Google identity that actually
+    // signed in (even when it differs from the Trusty Squire account email).
+    // Preserve an existing session's google_email across step-2 GitHub linking
+    // on the same account, without leaking across different accounts.
+    const sessionGoogleEmail =
+      identity.provider === "google"
+        ? identity.email.trim()
+        : req.auth?.kind === "web" &&
+            req.auth.account_id === account.id &&
+            typeof req.auth.google_email === "string" &&
+            req.auth.google_email.trim().length > 0
+          ? req.auth.google_email.trim()
+          : undefined;
+
     // Brand-new accounts get the stub mandate so mandate-aware code
     // keeps working without a signing ceremony.
     const { record, jwt } = issueSession({
@@ -205,6 +220,7 @@ export const registerOAuthRoute: FastifyPluginAsync<{
       ip: req.ip ?? null,
       user_agent: req.headers["user-agent"] ?? null,
       now,
+      ...(sessionGoogleEmail !== undefined ? { google_email: sessionGoogleEmail } : {}),
     });
     await opts.deps.sessionStore.insert(record);
     setSessionCookie(reply, jwt, opts.deps.sessionSecret);

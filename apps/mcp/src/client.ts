@@ -26,7 +26,11 @@ import {
   type ConnectResult,
   type BrokerRpcMethod,
   type BrokerRpcResponse,
+  type GitHubAccountIdentity,
+  type GoogleAccountIdentity,
   type NeedsOwnerActionStatus,
+  type ProfileProviderIdentities,
+  type ProfileSummary,
   type SessionCaptureDestination,
   type TabLineageEntry,
 } from "./bot/broker/protocol.js";
@@ -75,6 +79,8 @@ export type {
   BrokerRpcResponse,
   CallerCaptureSink,
   FrameTarget,
+  GitHubAccountIdentity,
+  GoogleAccountIdentity,
   NeedsOwnerActionStatus,
   ObserveMode,
   ObserveOptions,
@@ -86,6 +92,8 @@ export type {
   OperatorRpcTransport,
   PageCapture,
   PageHandle,
+  ProfileProviderIdentities,
+  ProfileSummary,
   SessionCaptureDestination,
   TabLineageEntry,
   VaultProviderId,
@@ -354,6 +362,9 @@ export interface SquireClientSession {
     pageId: string,
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<{ readonly closed: true; readonly pageId: string }>>;
+  identities(
+    options?: ClientRpcCallOptions,
+  ): Promise<ClientRpcReply<ProfileProviderIdentities>>;
   navigate(
     url: string,
     params?: PageScopeParams,
@@ -1186,6 +1197,7 @@ export async function openSession(
     newPage: (params, opts) =>
       rpc("browser.newPage", params?.url !== undefined ? { url: params.url } : {}, opts),
     closePage: (pageId, opts) => rpc("browser.closePage", { pageId }, opts),
+    identities: (opts) => rpc("browser.identities", {}, opts),
     navigate: async (url, params, opts) =>
       await withCaptchaVision(
         await rpc<Record<string, unknown>>("page.navigate", { url, ...(params ?? {}) }, opts),

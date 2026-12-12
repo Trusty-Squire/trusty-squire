@@ -8,6 +8,7 @@
 // reuse the same config writer.
 
 import { z } from "zod";
+import { recordProfileSignIn } from "../bot/provider-identity.js";
 import { openSessionStorage, type SessionData } from "../session.js";
 import { AGENTS, writeClaudeCodePermissions, type AgentTarget } from "./agents.js";
 import { rebindBrokerProfileAccount } from "./broker-service.js";
@@ -54,6 +55,7 @@ export type CeremonyFinalizePlan = z.infer<typeof ceremonyFinalizePlanSchema>;
 export interface InstallClaim {
   token: string;
   account_id: string;
+  google_email?: string;
   preferences?: {
     registry_enabled?: boolean;
     consent_operator_inbox_otp?: boolean;
@@ -188,6 +190,10 @@ export async function finalizeCeremonyClaim(
   plan: CeremonyFinalizePlan,
   claim: InstallClaim,
   profileDir: string,
+  signedInIdentities?: {
+    readonly googleEmails?: readonly string[];
+    readonly githubUsernames?: readonly string[];
+  },
 ): Promise<SessionData> {
   const { machine_token, consent_skillify_telemetry, consent_operator_inbox_otp } =
     plan.baseSession;
@@ -209,6 +215,20 @@ export async function finalizeCeremonyClaim(
   // broker kept its old profile binding through a deferred provider logout;
   // replace it before new agent calls arrive.
   if (claim.account_id.length > 0) await rebindBrokerProfileAccount(profileDir, claim.account_id);
+  const googleEmails = [
+    ...(typeof claim.google_email === "string" && claim.google_email.trim().length > 0
+      ? [claim.google_email.trim()]
+      : []),
+    ...(signedInIdentities?.googleEmails ?? []),
+  ];
+  await recordProfileSignIn(profileDir, {
+    signedInAt: session.saved_at,
+    ...(claim.account_id.length > 0 ? { accountId: claim.account_id } : {}),
+    ...(googleEmails.length > 0 ? { signedInGoogleEmails: googleEmails } : {}),
+    ...(signedInIdentities?.githubUsernames?.length
+      ? { signedInGitHubUsernames: signedInIdentities.githubUsernames }
+      : {}),
+  }).catch(() => undefined);
   const storage = await openSessionStorage();
   await storage.write(session);
   await writeCeremonyAgentConfigs(plan.agentConfigs, session);

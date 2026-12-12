@@ -85,6 +85,7 @@ describe("v2.0 repl and payment guidance survives cleanup", () => {
     const description = replTool.description;
     expect(description).toContain("`dialogs()`");
     expect(description).toContain("`answerDialog(action");
+    expect(description).toContain("`identities()`");
     expect(description).toMatch(
       /`captureFromPage\(\{ contextId, pageId, docGen, expectedOrigin, target, strategy\?, name, label\?, kind\?, fieldName\?, authShape\?, operationId \}\)`/,
     );

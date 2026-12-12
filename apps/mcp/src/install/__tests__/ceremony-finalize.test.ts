@@ -4,7 +4,12 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AGENTS } from "../agents.js";
-import { storeTwoCaptchaKey, writeAgentConfig } from "../ceremony-finalize.js";
+import {
+  finalizeCeremonyClaim,
+  storeTwoCaptchaKey,
+  writeAgentConfig,
+} from "../ceremony-finalize.js";
+import { readProfileSignInRecord } from "../../bot/provider-identity.js";
 
 let home: string;
 beforeEach(async () => {
@@ -53,4 +58,26 @@ it("bounds a vault POST whose server never responds", { timeout: 10_000 }, async
     server.closeAllConnections();
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
+});
+
+it("records profile sign-in recency when finalizing a ceremony claim", async () => {
+  const profileDir = join(home, "profiles", "work");
+  const session = await finalizeCeremonyClaim(
+    {
+      baseSession: {
+        api_base_url: "https://api.invalid",
+        saved_at: "2026-12-11T00:00:00.000Z",
+      },
+      applyServerPrefs: false,
+      agentConfigs: [],
+    },
+    { token: "tok_test", account_id: "acct_work" },
+    profileDir,
+  );
+  const record = await readProfileSignInRecord(profileDir);
+  expect(record).toEqual({
+    version: 1,
+    signedInAt: session.saved_at,
+    accountId: "acct_work",
+  });
 });

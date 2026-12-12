@@ -1,10 +1,13 @@
 import { setTimeout as delay } from "node:timers/promises";
 import { getDomain } from "tldts";
+import type { GoogleAccountIdentity } from "./provider-identity.js";
 
 export interface GmailVerificationOptions {
   /** When the provider was asked to send the message, in Unix milliseconds. */
   readonly since?: number | undefined;
   readonly recipient?: string | undefined;
+  /** Optional signed-in Google accounts discovered in this browser profile. */
+  readonly accounts?: readonly GoogleAccountIdentity[] | undefined;
 }
 
 export type GmailVerificationResult =
@@ -36,11 +39,51 @@ interface MailMessage {
 interface GmailTab {
   navigate(url: string): Promise<void>;
   evaluate<T>(script: () => T): Promise<T>;
+  readonly gmailOrigin?: string;
 }
 
-const GMAIL_BASE = "https://mail.google.com/mail/u/0/";
+const DEFAULT_GMAIL_ORIGIN = "https://mail.google.com";
 const MAX_AGE_MS = 15 * 60_000;
 const MAX_THREADS = 10;
+
+export function gmailSlotBaseUrl(
+  authUserIndex: number,
+  gmailOrigin = DEFAULT_GMAIL_ORIGIN,
+): string {
+  const index = Number.isInteger(authUserIndex) && authUserIndex >= 0 ? authUserIndex : 0;
+  return `${gmailOrigin.replace(/\/+$/, "")}/mail/u/${index}/`;
+}
+
+/**
+ * Choose which Google multi-login slot index(es) to search for a verification
+ * email. An explicit `recipient` pins to its matching signed-in account slot;
+ * when `recipient` is omitted, the default (latest signed-in) slot is searched
+ * first, followed by remaining signed-in slots from newest to oldest.
+ */
+export function selectGmailVerificationSlots(
+  accounts: readonly GoogleAccountIdentity[] | undefined,
+  recipient?: string,
+): number[] | "recipient_not_signed_in" {
+  if (accounts === undefined || accounts.length === 0) return [0];
+  const normalizedRecipient = recipient?.trim().toLowerCase();
+  if (normalizedRecipient !== undefined && normalizedRecipient.length > 0) {
+    const matched = accounts.find(
+      (account) => account.email.trim().toLowerCase() === normalizedRecipient,
+    );
+    return matched !== undefined ? [matched.authUserIndex] : "recipient_not_signed_in";
+  }
+  const ordered = [...accounts].sort((a, b) => {
+    if (a.isDefault !== b.isDefault) return a.isDefault ? -1 : 1;
+    return b.authUserIndex - a.authUserIndex;
+  });
+  const slots: number[] = [];
+  for (const account of ordered) {
+    if (!slots.includes(account.authUserIndex)) {
+      slots.push(account.authUserIndex);
+    }
+  }
+  return slots.length > 0 ? slots : [0];
+}
 
 // These DOM readers and the search/All Mail fallback come from the
 // pre-cutover capture/verification.ts and BrowserController Gmail reader.
@@ -163,12 +206,14 @@ export async function readGmailVerification(
   tab: GmailTab,
   kind: "code" | "link",
   origin: string,
-  { since, recipient }: GmailVerificationOptions,
+  { since, recipient, accounts }: GmailVerificationOptions,
   openRow: (selector: string) => Promise<void>,
   signal: AbortSignal,
 ): Promise<GmailVerificationResult> {
   const site = verificationSite(origin);
   if (site === null) return { status: "unavailable" };
+  const slots = selectGmailVerificationSlots(accounts, recipient);
+  if (slots === "recipient_not_signed_in") return { status: "unavailable" };
   const now = Date.now();
   const cutoff = Math.floor(Math.max(since ?? 0, now - MAX_AGE_MS) / 60_000) * 60_000;
   const recent = (date: string): boolean => {
@@ -176,53 +221,64 @@ export async function readGmailVerification(
     return time >= cutoff && time <= now + 60_000;
   };
   const query = `in:anywhere from:(${site}) newer_than:1d${recipient ? ` to:(${recipient})` : ""}`;
-  const seen = new Set<string>();
-  for (const listing of [`#search/${encodeURIComponent(query)}`, "#all"]) {
-    signal.throwIfAborted();
-    await tab.navigate(GMAIL_BASE + listing);
-    let threads = 0;
-    let backoff = 0;
-    while (threads < MAX_THREADS) {
+  let signedOutSlots = 0;
+
+  for (const slotIndex of slots) {
+    const gmailBase = gmailSlotBaseUrl(slotIndex, tab.gmailOrigin);
+    const seen = new Set<string>();
+    let slotSignedOut = false;
+    for (const listing of [`#search/${encodeURIComponent(query)}`, "#all"]) {
       signal.throwIfAborted();
-      const page = await tab.evaluate(readListing);
-      if (page === null) return { status: "signed_out" };
-      const row = page.rows.find(
-        (row) => isFromSite(row.sender, site) && recent(row.date) && !seen.has(rowKey(row)),
-      );
-      if (row === undefined) {
-        if (threads > 0 || backoff === 3) break;
-        await delay(page.retry ? 800 * 2 ** backoff : 400, undefined, { signal });
-        if (page.retry) await tab.navigate(GMAIL_BASE + listing);
-        backoff++;
-        continue;
-      }
-      seen.add(rowKey(row));
-      threads++;
-      await openRow(row.selector);
-      for (let attempt = 0; attempt < 8; attempt++) {
-        if ((await tab.evaluate(expandMessages)) > 0) await delay(400, undefined, { signal });
-        const messages = await tab.evaluate(readMessages);
-        if (messages.length > 0) {
-          for (const message of messages.reverse()) {
-            if (!isFromSite(message.sender, site) || !recent(message.date || row.date)) continue;
-            if (
-              recipient !== undefined &&
-              !message.recipients.some((email) => email.toLowerCase() === recipient.toLowerCase())
-            )
-              continue;
-            const values =
-              kind === "code"
-                ? verificationCodes(row.subject, message.body)
-                : verificationLinks(message.links, site);
-            if (values.length > 1) return { status: "ambiguous" };
-            if (values[0] !== undefined) return { status: "available", value: values[0] };
-          }
+      await tab.navigate(gmailBase + listing);
+      let threads = 0;
+      let backoff = 0;
+      while (threads < MAX_THREADS) {
+        signal.throwIfAborted();
+        const page = await tab.evaluate(readListing);
+        if (page === null) {
+          slotSignedOut = true;
           break;
         }
-        await delay(250, undefined, { signal });
+        const row = page.rows.find(
+          (row) => isFromSite(row.sender, site) && recent(row.date) && !seen.has(rowKey(row)),
+        );
+        if (row === undefined) {
+          if (threads > 0 || backoff === 3) break;
+          await delay(page.retry ? 800 * 2 ** backoff : 400, undefined, { signal });
+          if (page.retry) await tab.navigate(gmailBase + listing);
+          backoff++;
+          continue;
+        }
+        seen.add(rowKey(row));
+        threads++;
+        await openRow(row.selector);
+        for (let attempt = 0; attempt < 8; attempt++) {
+          if ((await tab.evaluate(expandMessages)) > 0) await delay(400, undefined, { signal });
+          const messages = await tab.evaluate(readMessages);
+          if (messages.length > 0) {
+            for (const message of messages.reverse()) {
+              if (!isFromSite(message.sender, site) || !recent(message.date || row.date)) continue;
+              if (
+                recipient !== undefined &&
+                !message.recipients.some((email) => email.toLowerCase() === recipient.toLowerCase())
+              )
+                continue;
+              const values =
+                kind === "code"
+                  ? verificationCodes(row.subject, message.body)
+                  : verificationLinks(message.links, site);
+              if (values.length > 1) return { status: "ambiguous" };
+              if (values[0] !== undefined) return { status: "available", value: values[0] };
+            }
+            break;
+          }
+          await delay(250, undefined, { signal });
+        }
+        await tab.navigate(gmailBase + listing);
       }
-      await tab.navigate(GMAIL_BASE + listing);
+      if (slotSignedOut) break;
     }
+    if (slotSignedOut) signedOutSlots++;
   }
-  return { status: "unavailable" };
+  return signedOutSlots === slots.length ? { status: "signed_out" } : { status: "unavailable" };
 }
