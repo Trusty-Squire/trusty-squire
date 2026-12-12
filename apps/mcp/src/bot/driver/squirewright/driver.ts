@@ -2547,7 +2547,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     };
 
     const probeGoogle = async (): Promise<readonly DiscoveredGoogleAccount[]> => {
-      const budget = makeProviderBudget(options?.googleBudgetMs ?? 6_000);
+      const budget = makeProviderBudget(options?.googleBudgetMs ?? 10_000);
       if (budget.providerSignal.aborted) return [];
       const tab = await this.newPage({ background: true });
       const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };

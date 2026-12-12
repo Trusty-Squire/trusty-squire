@@ -283,6 +283,12 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
                     <button type="submit">aria-disabled-user</button>
                   </form>
                 </div>
+                <template id="account-row-template">
+                  <form action="/sessions/account_switcher">
+                    <input type="hidden" name="login" value="template-placeholder-user" />
+                    <button type="submit" aria-label="Switch to template-placeholder-user">Switch</button>
+                  </form>
+                </template>
                 <li data-account-login="reauth-needed">Reauthenticate to use this account</li>
                 <form action="/sessions/account_switcher">
                   <input type="hidden" name="login" value="jellybean-beeline-test" />
@@ -325,7 +331,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(empty).toEqual({ usernames: [], activeUsername: null });
     expect(calledWhenSignedOut).toBe(false);
 
-    // Even if excluded disabled/wrapped accounts have newer stored timestamps, they are never selected;
+    // Even if excluded disabled/wrapped/template accounts have newer stored timestamps, they are never selected;
     // the newest valid switchable account (`jellybean-beeline-test`) becomes default.
     const byRecency = buildProfileProviderIdentities({
       profile: "work",
@@ -337,6 +343,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         "expired-account": "2026-12-11T16:00:00.000Z",
         "fieldset-disabled-user": "2026-12-11T17:00:00.000Z",
         "aria-disabled-user": "2026-12-11T18:00:00.000Z",
+        "template-placeholder-user": "2026-12-11T19:00:00.000Z",
         lunchboxfortwo: "2026-12-10T10:00:00.000Z",
         "jellybean-beeline-test": "2026-12-11T14:00:00.000Z",
         "methoxine-debug": "2026-12-11T09:00:00.000Z",
@@ -838,6 +845,94 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(requestedUrls.some((u) => u.startsWith("https://github.healthy.test"))).toBe(true);
     expect(closedTabs).toHaveLength(2);
   });
+
+  it("preserves Google's 10s default discovery window after two slow slot failures while returning both providers", async () => {
+    let tabCounter = 0;
+    const closedTabs: string[] = [];
+    const fakeDriver = {
+      newPage: async () => {
+        tabCounter += 1;
+        return {
+          handle: { contextId: "ctx_default", pageId: `tab_${tabCounter}` },
+        };
+      },
+      closePage: async (handle: { pageId: string }) => {
+        closedTabs.push(handle.pageId);
+      },
+      client: {
+        send: async (method: string) => {
+          if (method === "Storage.getCookies") {
+            return {
+              cookies: [{ name: "dotcom_user", value: "octocat", domain: ".github.com" }],
+            };
+          }
+          return {};
+        },
+      },
+      fetchText: async (_handle: unknown, url: string) => {
+        // Two slow failing Google slots (4 requests * 1650ms = 6600ms > 6000ms)
+        // followed by a healthy slot 2, plus a healthy GitHub fixture.
+        if (
+          url.includes("/mail/u/0/") ||
+          url.includes("/u/0/personal-info") ||
+          url.includes("/mail/u/1/") ||
+          url.includes("/u/1/personal-info")
+        ) {
+          await new Promise((resolve) => setTimeout(resolve, 1_650));
+          return { status: 503, finalUrl: url, bodyText: "Service Unavailable" };
+        }
+        if (url === "https://google.mixed.test/mail/u/2/feed/atom") {
+          return {
+            status: 200,
+            finalUrl: url,
+            bodyText: "<feed><title>Gmail - Inbox for reachable-slot2@gmail.com</title></feed>",
+          };
+        }
+        if (url === "https://google.mixed.test/mail/u/3/feed/atom") {
+          return {
+            status: 200,
+            finalUrl: "https://google.mixed.test/mail/u/0/feed/atom",
+            bodyText: "<feed><title>Gmail - Inbox for bounced@gmail.com</title></feed>",
+          };
+        }
+        if (url === "https://github.healthy.test/account_switcher") {
+          return {
+            status: 200,
+            finalUrl: url,
+            bodyText: `
+              <div class="account_switcher">
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="octocat" />
+                  <button type="submit">octocat</button>
+                </form>
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="hubot" />
+                  <button type="submit">hubot</button>
+                </form>
+              </div>
+            `,
+          };
+        }
+        return null;
+      },
+    };
+
+    // Omit googleBudgetMs/githubBudgetMs so this exercises the real default budgets.
+    const result = await SquirewrightDriver.prototype.readProviderIdentities.call(
+      fakeDriver as unknown as SquirewrightDriver,
+      undefined,
+      {
+        gmailOrigin: "https://google.mixed.test",
+        myAccountOrigin: "https://google.mixed.test",
+        githubOrigin: "https://github.healthy.test",
+      },
+    );
+
+    expect(result.google).toEqual([{ email: "reachable-slot2@gmail.com", authUserIndex: 2 }]);
+    expect(result.github).toEqual(["octocat", "hubot"]);
+    expect(result.activeGitHubUsername).toBe("octocat");
+    expect(closedTabs).toHaveLength(2);
+  }, 15_000);
 
   it("exposes browser.identities over rpcV1, @trusty-squire/mcp/client, and REPL with startup env support, lower-slot recency in Gmail, and strict ephemeral isolation", async () => {
     const root = makeTempDir("ts-broker-identities-");

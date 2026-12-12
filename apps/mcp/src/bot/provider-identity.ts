@@ -563,6 +563,9 @@ const HTML_NON_ENTRY_WRAPPER_TAGS = new Set([
   "footer",
 ]);
 
+// Inert / unrendered subtrees whose contents are not active DOM controls.
+const HTML_INERT_SUBTREE_TAGS = new Set(["template", "noscript", "head"]);
+
 interface HtmlElementNode {
   readonly tag: string;
   readonly attrs: ReadonlyMap<string, string>;
@@ -708,6 +711,7 @@ function isElementDisabledOrReauth(node: HtmlElementNode): boolean {
 }
 
 function hasDisabledOrReauthInSubtree(node: HtmlElementNode): boolean {
+  if (HTML_INERT_SUBTREE_TAGS.has(node.tag)) return false;
   if (isElementDisabledOrReauth(node)) return true;
   if (GITHUB_REAUTH_COPY_RE.test(node.ownText)) return true;
   for (const child of node.children) {
@@ -761,6 +765,10 @@ export function parseGitHubSwitcherHtml(
 
   const collect = (node: HtmlElementNode): Set<string> => {
     const handles = new Set<string>();
+    if (HTML_INERT_SUBTREE_TAGS.has(node.tag)) {
+      subtreeHandles.set(node, handles);
+      return handles;
+    }
     const own = candidateHandleFromElement(node);
     if (own !== null) {
       handles.add(own.toLowerCase());
