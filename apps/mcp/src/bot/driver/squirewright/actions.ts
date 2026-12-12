@@ -691,8 +691,10 @@ export async function resolveActionablePoint(
     },
   );
   if (!ok) {
-    throw new Error(
+    throw new BrokerRefusal(
+      "target_occluded",
       `target_occluded: hit-test at (${sessionHitX}, ${sessionHitY}) intercepted by backendNodeId ${hit.backendNodeId}`,
+      { dispatched: false },
     );
   }
 
@@ -746,8 +748,10 @@ export async function resolveActionablePoint(
       },
     );
     if (!ownerOk) {
-      throw new Error(
+      throw new BrokerRefusal(
+        "target_occluded",
         `target_occluded: iframe occluded on top page at (${topHitX}, ${topHitY}) by backendNodeId ${topHit.backendNodeId}`,
+        { dispatched: false },
       );
     }
   }

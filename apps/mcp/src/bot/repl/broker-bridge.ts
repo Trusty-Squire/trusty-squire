@@ -5631,7 +5631,9 @@ export class ReplBrokerBridge {
       const code =
         rawMessage.startsWith("target_stale") || rawMessage.startsWith("stale_ref")
           ? "target_stale"
-          : "broker_execution_failed";
+          : rawMessage.startsWith("target_occluded")
+            ? "target_occluded"
+            : "broker_execution_failed";
       const receipt = recordReceipt("refused", { code, message });
       return { ok: false, error: { code, message }, receipt };
     } finally {
