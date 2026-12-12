@@ -108,7 +108,7 @@ export type InstallStatus =
       status: "claimed";
       agent_session_token: string;
       account_id: string;
-      account_email?: string;
+      google_email?: string;
       install_preferences?: InstallClaim["preferences"];
       finished: boolean;
     }
@@ -420,7 +420,7 @@ export class BrokerCeremonyHost {
           live.claim = {
             token: status.agent_session_token,
             account_id: status.account_id,
-            ...(status.account_email !== undefined ? { account_email: status.account_email } : {}),
+            ...(status.google_email !== undefined ? { google_email: status.google_email } : {}),
             ...(status.install_preferences !== undefined
               ? { preferences: status.install_preferences }
               : {}),
@@ -478,19 +478,19 @@ export class BrokerCeremonyHost {
     return providers.includes("github");
   }
 
-  private async readAuthenticatedClaimEmail(live: LiveCeremony): Promise<string | null> {
-    const claimedEmail = live.claim?.account_email?.trim();
-    if (claimedEmail !== undefined && claimedEmail.length > 0) {
-      return claimedEmail;
+  private async readAuthenticatedGoogleEmail(live: LiveCeremony): Promise<string | null> {
+    const claimedGoogleEmail = live.claim?.google_email?.trim();
+    if (claimedGoogleEmail !== undefined && claimedGoogleEmail.length > 0) {
+      return claimedGoogleEmail;
     }
     const apiBase = live.request.apiBase.replace(/\/+$/, "");
     const whoami = await live.tab.fetchText(`${apiBase}/v1/auth/whoami`).catch(() => null);
     if (whoami === null || whoami.status !== 200) return null;
     try {
       const parsed = JSON.parse(whoami.bodyText) as Record<string, unknown>;
-      if (parsed.signed_in === true && typeof parsed.email === "string") {
-        const email = parsed.email.trim();
-        if (email.length > 0) return email;
+      if (parsed.signed_in === true && typeof parsed.google_email === "string") {
+        const googleEmail = parsed.google_email.trim();
+        if (googleEmail.length > 0) return googleEmail;
       }
     } catch {
       return null;
@@ -510,7 +510,7 @@ export class BrokerCeremonyHost {
     const addedGoogle = (after?.google ?? [])
       .filter((a) => !beforeGoogle.has(a.email.toLowerCase()))
       .map((a) => a.email);
-    const authenticatedEmail = await this.readAuthenticatedClaimEmail(live);
+    const authenticatedGoogleEmail = await this.readAuthenticatedGoogleEmail(live);
     const signedInGoogleEmails: string[] = [...addedGoogle];
     const addGoogleEmail = (email: string | null | undefined) => {
       const trimmed = email?.trim();
@@ -519,13 +519,14 @@ export class BrokerCeremonyHost {
         signedInGoogleEmails.push(trimmed);
       }
     };
-    if (authenticatedEmail !== null) {
-      // Carry the authenticated account email through completion so re-signing
-      // into an existing lower Google slot updates its recency timestamp.
+    if (authenticatedGoogleEmail !== null) {
+      // Carry the authenticated Google OAuth identity through completion so
+      // re-signing into an existing lower Google slot updates its recency
+      // timestamp even when the Trusty Squire account email differs.
       const matchingLive = (after?.google ?? []).find(
-        (a) => a.email.toLowerCase() === authenticatedEmail.toLowerCase(),
+        (a) => a.email.toLowerCase() === authenticatedGoogleEmail.toLowerCase(),
       );
-      addGoogleEmail(matchingLive?.email ?? authenticatedEmail);
+      addGoogleEmail(matchingLive?.email ?? authenticatedGoogleEmail);
     } else if (signedInGoogleEmails.length === 0 && (after?.google.length ?? 0) === 1) {
       addGoogleEmail(after!.google[0]!.email);
     }
@@ -585,15 +586,15 @@ export async function pollInstallStatus(
   const finished = body.finished === true;
   if (body.status === "claimed" && typeof body.agent_session_token === "string") {
     const preferences = body.install_preferences;
-    const accountEmail =
-      typeof body.account_email === "string" && body.account_email.trim().length > 0
-        ? body.account_email.trim()
+    const googleEmail =
+      typeof body.google_email === "string" && body.google_email.trim().length > 0
+        ? body.google_email.trim()
         : undefined;
     return {
       status: "claimed",
       agent_session_token: body.agent_session_token,
       account_id: typeof body.account_id === "string" ? body.account_id : "",
-      ...(accountEmail !== undefined ? { account_email: accountEmail } : {}),
+      ...(googleEmail !== undefined ? { google_email: googleEmail } : {}),
       ...(preferences !== null && typeof preferences === "object"
         ? { install_preferences: preferences as InstallClaim["preferences"] }
         : {}),

@@ -522,57 +522,207 @@ export interface ParsedGitHubSwitcherHtml {
   readonly excludedUsernames: readonly string[];
 }
 
-const GITHUB_ENTRY_PATTERNS: readonly RegExp[] = [
-  /<(?:input|button)\b[^>]*\bname=["']login["'][^>]*\bvalue=["']([^"']+)["']/gi,
-  /<(?:input|button)\b[^>]*\bvalue=["']([^"']+)["'][^>]*\bname=["']login["']/gi,
-  /\bdata-(?:account-)?login=["']([^"']+)["']/gi,
-  /\baria-label=["'](?:Switch to|Continue as)\s+@?([^"'\s]+)["']/gi,
-];
-
-const GITHUB_DISABLED_OR_REAUTH_RE =
-  /<(?:button|input|fieldset|a|li)\b[^>]*\b(?:disabled(?:\s*=\s*(?:["'][^"']*["']|[^\s>]+))?(?=[\s/>])|aria-disabled=["']true["'])/i;
 const GITHUB_REAUTH_COPY_RE =
   /\b(?:re-?authenticat(?:e|ion)|sign\s+in\s+again|log\s+in\s+again|session\s+expired|expired|needs?\s+reauth)\b/i;
-const GITHUB_LOGIN_REAUTH_TARGET_RE =
-  /\b(?:action|href)=["'](?:https?:\/\/[^"']+)?\/login(?:\?[^"']*)?["']/i;
+const GITHUB_LOGIN_REAUTH_URL_RE = /^(?:https?:\/\/[^/?#]+)?\/login(?:[/?#]|$)/i;
 const GITHUB_SWITCHER_MARKUP_RE =
   /account_switcher|select_account|\baria-label=["'](?:Switch to|Continue as)\s+|\bdata-account-login=/i;
 
-function extractCandidateHandlesInOrder(html: string): Array<{ index: number; username: string }> {
-  const matches: Array<{ index: number; username: string }> = [];
-  for (const pattern of GITHUB_ENTRY_PATTERNS) {
-    for (const match of html.matchAll(pattern)) {
-      const clean = sanitizeOptionalGitHubUsername(match[1]);
-      if (clean !== undefined) {
-        matches.push({ index: match.index ?? 0, username: clean });
-      }
-    }
-  }
-  matches.sort((a, b) => a.index - b.index);
-  const dedup: Array<{ index: number; username: string }> = [];
-  const seen = new Set<string>();
-  for (const item of matches) {
-    const key = item.username.toLowerCase();
-    if (seen.has(key)) continue;
-    seen.add(key);
-    dedup.push(item);
-  }
-  return dedup;
+const HTML_VOID_TAGS = new Set([
+  "area",
+  "base",
+  "br",
+  "col",
+  "embed",
+  "hr",
+  "img",
+  "input",
+  "link",
+  "meta",
+  "param",
+  "source",
+  "track",
+  "wbr",
+]);
+
+const HTML_AUTO_CLOSE_SIBLING_TAGS = new Set(["li", "p", "option", "tr", "td", "th"]);
+
+const HTML_NON_ENTRY_WRAPPER_TAGS = new Set([
+  "#root",
+  "html",
+  "body",
+  "main",
+  "ul",
+  "ol",
+  "table",
+  "tbody",
+  "thead",
+  "tfoot",
+  "nav",
+  "header",
+  "footer",
+]);
+
+interface HtmlElementNode {
+  readonly tag: string;
+  readonly attrs: ReadonlyMap<string, string>;
+  readonly parent: HtmlElementNode | null;
+  readonly children: HtmlElementNode[];
+  readonly order: number;
+  ownText: string;
 }
 
-function isDisabledOrReauthEntry(html: string): boolean {
-  return (
-    GITHUB_DISABLED_OR_REAUTH_RE.test(html) ||
-    GITHUB_REAUTH_COPY_RE.test(html) ||
-    GITHUB_LOGIN_REAUTH_TARGET_RE.test(html)
-  );
+function decodeHtmlEntities(input: string): string {
+  return input
+    .replace(/&quot;/gi, '"')
+    .replace(/&#39;|&#x27;|&apos;/gi, "'")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&nbsp;/gi, " ")
+    .replace(/&amp;/gi, "&");
+}
+
+function parseHtmlAttributes(raw: string): Map<string, string> {
+  const attrs = new Map<string, string>();
+  const attrRe = /([a-zA-Z_:][a-zA-Z0-9_.:-]*)(?:\s*=\s*(?:"([^"]*)"|'([^']*)'|([^\s"'=<>`]+)))?/g;
+  for (const match of raw.matchAll(attrRe)) {
+    const name = match[1]?.toLowerCase();
+    if (!name) continue;
+    const rawValue = match[2] ?? match[3] ?? match[4] ?? "";
+    attrs.set(name, decodeHtmlEntities(rawValue));
+  }
+  return attrs;
+}
+
+function parseHtmlDom(html: string): HtmlElementNode {
+  const root: HtmlElementNode = {
+    tag: "#root",
+    attrs: new Map(),
+    parent: null,
+    children: [],
+    order: 0,
+    ownText: "",
+  };
+  const stack: HtmlElementNode[] = [root];
+  // Match comments, raw-text script/style blocks, doctypes, or open/close tags.
+  const tokenRe =
+    /<!--[\s\S]*?-->|<script\b[^>]*>[\s\S]*?<\/script>|<style\b[^>]*>[\s\S]*?<\/style>|<!doctype\b[^>]*>|<(\/)?([a-zA-Z][a-zA-Z0-9:-]*)((?:[^>"']|"[^"]*"|'[^']*')*?)(\/?)>/gi;
+
+  let cursor = 0;
+  for (const match of html.matchAll(tokenRe)) {
+    const index = match.index ?? 0;
+    if (index > cursor) {
+      const text = decodeHtmlEntities(html.slice(cursor, index));
+      if (text.length > 0) {
+        stack[stack.length - 1]!.ownText += ` ${text}`;
+      }
+    }
+    cursor = index + match[0].length;
+
+    const rawTag = match[2];
+    if (rawTag === undefined) {
+      // Comment, script, style, or doctype — ignored.
+      continue;
+    }
+    const isClose = match[1] === "/";
+    const tag = rawTag.toLowerCase();
+    const rawAttrs = match[3] ?? "";
+    const selfClosing = match[4] === "/" || HTML_VOID_TAGS.has(tag);
+
+    if (isClose) {
+      for (let i = stack.length - 1; i >= 1; i -= 1) {
+        if (stack[i]!.tag === tag) {
+          stack.length = i;
+          break;
+        }
+      }
+      continue;
+    }
+
+    if (HTML_AUTO_CLOSE_SIBLING_TAGS.has(tag) && stack[stack.length - 1]!.tag === tag) {
+      stack.pop();
+    }
+
+    const parent = stack[stack.length - 1]!;
+    const node: HtmlElementNode = {
+      tag,
+      attrs: parseHtmlAttributes(rawAttrs),
+      parent,
+      children: [],
+      order: index,
+      ownText: "",
+    };
+    parent.children.push(node);
+    if (!selfClosing) {
+      stack.push(node);
+    }
+  }
+
+  if (cursor < html.length) {
+    const tail = decodeHtmlEntities(html.slice(cursor));
+    if (tail.length > 0) {
+      stack[stack.length - 1]!.ownText += ` ${tail}`;
+    }
+  }
+
+  return root;
+}
+
+function candidateHandleFromElement(node: HtmlElementNode): string | null {
+  if (node.tag === "input" || node.tag === "button") {
+    if (node.attrs.get("name")?.toLowerCase() === "login") {
+      const clean = sanitizeOptionalGitHubUsername(node.attrs.get("value"));
+      if (clean !== undefined) return clean;
+    }
+  }
+  for (const attr of ["data-account-login", "data-login"] as const) {
+    const clean = sanitizeOptionalGitHubUsername(node.attrs.get(attr));
+    if (clean !== undefined) return clean;
+  }
+  const ariaLabel = node.attrs.get("aria-label");
+  if (ariaLabel !== undefined) {
+    const match = /^(?:Switch to|Continue as)\s+@?([^\s]+)/i.exec(ariaLabel.trim());
+    const clean = sanitizeOptionalGitHubUsername(match?.[1]);
+    if (clean !== undefined) return clean;
+  }
+  return null;
+}
+
+function isElementDisabledOrReauth(node: HtmlElementNode): boolean {
+  if (node.attrs.has("disabled")) return true;
+  if (node.attrs.get("aria-disabled")?.trim().toLowerCase() === "true") return true;
+  if (node.attrs.has("inert")) return true;
+  for (const flag of ["data-requires-reauth", "data-reauth", "data-expired"] as const) {
+    const value = node.attrs.get(flag)?.trim().toLowerCase();
+    if (value !== undefined && value !== "false" && value !== "0") return true;
+  }
+  const action = node.attrs.get("action")?.trim();
+  if (action !== undefined && GITHUB_LOGIN_REAUTH_URL_RE.test(action)) return true;
+  const href = node.attrs.get("href")?.trim();
+  if (href !== undefined && GITHUB_LOGIN_REAUTH_URL_RE.test(href)) return true;
+  const ariaLabel = node.attrs.get("aria-label");
+  if (ariaLabel !== undefined && GITHUB_REAUTH_COPY_RE.test(ariaLabel)) return true;
+  const title = node.attrs.get("title");
+  if (title !== undefined && GITHUB_REAUTH_COPY_RE.test(title)) return true;
+  return false;
+}
+
+function hasDisabledOrReauthInSubtree(node: HtmlElementNode): boolean {
+  if (isElementDisabledOrReauth(node)) return true;
+  if (GITHUB_REAUTH_COPY_RE.test(node.ownText)) return true;
+  for (const child of node.children) {
+    if (hasDisabledOrReauthInSubtree(child)) return true;
+  }
+  return false;
 }
 
 /**
  * Parse a server-rendered GitHub account switcher or device `select_account`
  * HTML document. Only confirmed switcher responses are parsed; entries that are
- * disabled or require reauthentication are excluded rather than returned as
- * active switchable identities.
+ * disabled or require reauthentication — whether directly on the element, on an
+ * ancestor (such as `<fieldset disabled>` or an `aria-disabled="true"` wrapper),
+ * or on sibling controls/text inside the entry container — are excluded rather
+ * than returned as active switchable identities.
  */
 export function parseGitHubSwitcherHtml(
   status: number,
@@ -605,7 +755,28 @@ export function parseGitHubSwitcherHtml(
     return { confirmedSwitcher: false, usernames: [], excludedUsernames: [] };
   }
 
-  const validOrdered: Array<{ index: number; username: string }> = [];
+  const root = parseHtmlDom(bodyText);
+  const hits: Array<{ node: HtmlElementNode; username: string; order: number }> = [];
+  const subtreeHandles = new Map<HtmlElementNode, Set<string>>();
+
+  const collect = (node: HtmlElementNode): Set<string> => {
+    const handles = new Set<string>();
+    const own = candidateHandleFromElement(node);
+    if (own !== null) {
+      handles.add(own.toLowerCase());
+      hits.push({ node, username: own, order: node.order });
+    }
+    for (const child of node.children) {
+      for (const h of collect(child)) {
+        handles.add(h);
+      }
+    }
+    subtreeHandles.set(node, handles);
+    return handles;
+  };
+  collect(root);
+
+  const validOrdered: Array<{ order: number; username: string }> = [];
   const excludedSet = new Set<string>();
   const excludedOrdered: string[] = [];
 
@@ -616,48 +787,41 @@ export function parseGitHubSwitcherHtml(
     excludedOrdered.push(username);
   };
 
-  // Evaluate structured per-account containers first (`<form>`, `<li>`),
-  // falling back to individual interactive elements (`<button>`, `<a>`,
-  // `<input>`, `<div data-login=...>`) when one form wraps multiple entries.
-  const evaluateBlock = (blockHtml: string, baseOffset: number): boolean => {
-    const handles = extractCandidateHandlesInOrder(blockHtml);
-    if (handles.length === 0) return false;
-    if (handles.length === 1) {
-      const handle = handles[0]!;
-      if (isDisabledOrReauthEntry(blockHtml)) {
-        markExcluded(handle.username);
-      } else {
-        validOrdered.push({ index: baseOffset + handle.index, username: handle.username });
+  for (const hit of hits) {
+    // 1. Honor inherited disabled/reauth state from any ancestor in the DOM.
+    let disabledOrReauth = false;
+    for (let curr: HtmlElementNode | null = hit.node; curr !== null; curr = curr.parent) {
+      if (isElementDisabledOrReauth(curr)) {
+        disabledOrReauth = true;
+        break;
       }
-      return true;
     }
-    return false;
-  };
 
-  const consumedRanges: Array<{ start: number; end: number }> = [];
-  const insideConsumed = (offset: number): boolean =>
-    consumedRanges.some((range) => offset >= range.start && offset < range.end);
-
-  for (const containerRe of [/<form\b[\s\S]*?<\/form>/gi, /<li\b[\s\S]*?<\/li>/gi]) {
-    for (const match of bodyText.matchAll(containerRe)) {
-      const start = match.index ?? 0;
-      const html = match[0];
-      if (insideConsumed(start)) continue;
-      if (evaluateBlock(html, start)) {
-        consumedRanges.push({ start, end: start + html.length });
+    // 2. Honor disabled controls, /login actions, or reauth copy inside the
+    //    entry's single-account container (stopping before list/page wrappers
+    //    so sibling entries or page-level help copy cannot taint a healthy row).
+    if (!disabledOrReauth) {
+      let entryRoot: HtmlElementNode = hit.node;
+      let curr: HtmlElementNode | null = hit.node.parent;
+      while (curr !== null && !HTML_NON_ENTRY_WRAPPER_TAGS.has(curr.tag)) {
+        const handles = subtreeHandles.get(curr);
+        if (handles === undefined || handles.size !== 1) break;
+        entryRoot = curr;
+        curr = curr.parent;
       }
+      if (hasDisabledOrReauthInSubtree(entryRoot)) {
+        disabledOrReauth = true;
+      }
+    }
+
+    if (disabledOrReauth) {
+      markExcluded(hit.username);
+    } else {
+      validOrdered.push({ order: hit.order, username: hit.username });
     }
   }
 
-  const leafRe =
-    /<button\b[\s\S]*?<\/button>|<a\b[\s\S]*?<\/a>|<div\b[^>]*\bdata-(?:account-)?login=[^>]*>[\s\S]*?<\/div>|<input\b[^>]*>/gi;
-  for (const match of bodyText.matchAll(leafRe)) {
-    const start = match.index ?? 0;
-    if (insideConsumed(start)) continue;
-    evaluateBlock(match[0], start);
-  }
-
-  validOrdered.sort((a, b) => a.index - b.index);
+  validOrdered.sort((a, b) => a.order - b.order);
   const usernames: string[] = [];
   const seenValid = new Set<string>();
   for (const item of validOrdered) {

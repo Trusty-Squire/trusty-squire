@@ -11,12 +11,30 @@
 // token store + machine-token store wiring directly so a regression
 // is caught even if the route's auth boilerplate changes.
 
-import { describe, expect, it, beforeEach } from "vitest";
+import { describe, expect, it, beforeEach, afterEach, vi } from "vitest";
 import { buildServer } from "../server.js";
 import { buildInMemoryDeps } from "../services/deps.js";
 import type { FastifyInstance } from "fastify";
 import type { ApiDeps } from "../services/deps.js";
 import { issueSession, signSessionJwt, SESSION_COOKIE_NAME } from "../auth/session.js";
+
+const mockOAuth = vi.hoisted(() => ({
+  identity: {
+    provider: "google" as "google" | "github",
+    provider_user_id: "g-default",
+    email: "lower-slot@gmail.com",
+    display_name: "Lower Slot",
+  },
+}));
+
+vi.mock("../auth/oauth-providers.js", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../auth/oauth-providers.js")>();
+  return {
+    ...actual,
+    exchangeCode: async (): Promise<string> => "fake-access-token",
+    fetchIdentity: async (): Promise<typeof mockOAuth.identity> => mockOAuth.identity,
+  };
+});
 
 const JSON_HEADERS = { "content-type": "application/json" };
 const SESSION_SECRET = "test-secret-not-used";
@@ -43,6 +61,10 @@ describe("single-tier install handshake", () => {
     app = await buildServer({ deps });
   });
 
+  afterEach(async () => {
+    await app.close();
+  });
+
   it("stores the machine_token on the setup-token record", async () => {
     const issue = await app.inject({ method: "POST", url: "/v1/install" });
     const { machine_token } = issue.json() as { machine_token: string };
@@ -61,8 +83,14 @@ describe("single-tier install handshake", () => {
     expect(record?.machine_token).toBe(machine_token);
   });
 
-  it("returns browser install preferences and account_email with the one-time agent token", async () => {
-    const account = await deps.accountStore.createAccount("lower-slot@gmail.com", "Lower Slot");
+  it("returns browser install preferences and google_email (distinct from account email) with the one-time agent token", async () => {
+    const account = await deps.accountStore.createAccount("squire-acct@company.com", "Squire Acct");
+    await deps.oauthIdentityStore.create({
+      account_id: account.id,
+      provider: "google",
+      provider_user_id: "g-lower",
+      email: "lower-slot@gmail.com",
+    });
     const initiate = await app.inject({
       method: "POST",
       url: "/v1/mcp/install/initiate",
@@ -85,13 +113,196 @@ describe("single-tier install handshake", () => {
       status: "claimed",
       agent_session_token: "agent_raw",
       account_id: account.id,
-      account_email: "lower-slot@gmail.com",
+      google_email: "lower-slot@gmail.com",
       install_preferences: {
         registry_enabled: true,
         consent_operator_inbox_otp: true,
       },
     });
+    expect(status.json()).not.toHaveProperty("account_email");
     expect(status.json().install_preferences).not.toHaveProperty("proxy_url");
+  });
+
+  it("does not consume the install token when identity lookup fails once, delivering it exactly once on retry", async () => {
+    const account = await deps.accountStore.createAccount("squire-acct@company.com", "Squire Acct");
+    await deps.oauthIdentityStore.create({
+      account_id: account.id,
+      provider: "google",
+      provider_user_id: "g-retry",
+      email: "retry-google@gmail.com",
+    });
+    const initiate = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      headers: JSON_HEADERS,
+      payload: { agent_identity: "codex" },
+    });
+    const { setup_code } = initiate.json() as { setup_code: string };
+    await deps.pairingTokenStore.claim(setup_code, account.id, "agent_once_token", new Date(), {
+      registry_enabled: true,
+      consent_operator_inbox_otp: true,
+    });
+
+    const origListByAccount = deps.oauthIdentityStore.listByAccount.bind(deps.oauthIdentityStore);
+    let failOnce = true;
+    deps.oauthIdentityStore.listByAccount = async (accountId) => {
+      if (failOnce) {
+        failOnce = false;
+        throw new Error("transient identity lookup outage");
+      }
+      return await origListByAccount(accountId);
+    };
+
+    const first = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${setup_code}/status`,
+    });
+    expect(first.statusCode).toBe(500);
+
+    // Retry must deliver the raw token exactly once.
+    const retry = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${setup_code}/status`,
+    });
+    expect(retry.statusCode).toBe(200);
+    expect(retry.json()).toMatchObject({
+      status: "claimed",
+      agent_session_token: "agent_once_token",
+      account_id: account.id,
+      google_email: "retry-google@gmail.com",
+    });
+
+    // Subsequent poll must report delivered without the raw token.
+    const after = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${setup_code}/status`,
+    });
+    expect(after.statusCode).toBe(200);
+    expect(after.json()).toEqual({
+      status: "delivered",
+      account_id: account.id,
+      finished: false,
+    });
+    expect(after.json()).not.toHaveProperty("agent_session_token");
+  });
+
+  it("carries the Google OAuth email (not Trusty Squire account email) from OAuth callback through claim to /status", async () => {
+    const savedGoogleId = process.env.GOOGLE_OAUTH_CLIENT_ID;
+    const savedGoogleSecret = process.env.GOOGLE_OAUTH_CLIENT_SECRET;
+    const savedGithubId = process.env.GITHUB_OAUTH_CLIENT_ID;
+    const savedGithubSecret = process.env.GITHUB_OAUTH_CLIENT_SECRET;
+    process.env.GOOGLE_OAUTH_CLIENT_ID = "test-google-id";
+    process.env.GOOGLE_OAUTH_CLIENT_SECRET = "test-google-secret";
+    process.env.GITHUB_OAUTH_CLIENT_ID = "test-github-id";
+    process.env.GITHUB_OAUTH_CLIENT_SECRET = "test-github-secret";
+
+    const oauthApp = await buildServer({ deps });
+    try {
+      // Account has a distinct Trusty Squire email and TWO linked Google identities.
+      const account = await deps.accountStore.createAccount("squire-acct@company.com", "Squire Acct");
+      await deps.oauthIdentityStore.create({
+        account_id: account.id,
+        provider: "google",
+        provider_user_id: "g-higher",
+        email: "higher-slot@gmail.com",
+      });
+      await deps.oauthIdentityStore.create({
+        account_id: account.id,
+        provider: "google",
+        provider_user_id: "g-lower",
+        email: "lower-slot@gmail.com",
+      });
+
+      // Step 1: User re-authenticates via Google OAuth as `lower-slot@gmail.com`.
+      mockOAuth.identity = {
+        provider: "google",
+        provider_user_id: "g-lower",
+        email: "lower-slot@gmail.com",
+        display_name: "Lower Slot",
+      };
+      const googleCb = await oauthApp.inject({
+        method: "GET",
+        url: "/v1/auth/oauth/google/callback?code=code1&state=st1",
+        headers: { cookie: `ts_oauth_state=google:st1:${encodeURIComponent("/install")}` },
+      });
+      expect(googleCb.statusCode).toBe(302);
+      const googleSetCookie = [googleCb.headers["set-cookie"]].flat().find((c) =>
+        String(c).startsWith(`${SESSION_COOKIE_NAME}=`),
+      );
+      expect(googleSetCookie).toBeDefined();
+      const googleSessionCookie = String(googleSetCookie).split(";")[0]!;
+
+      // Step 2: User also links GitHub on the same account; session must preserve the Google OAuth email.
+      mockOAuth.identity = {
+        provider: "github",
+        provider_user_id: "gh-1",
+        email: "gh-user@users.noreply.github.com",
+        display_name: "GH User",
+      };
+      const githubCb = await oauthApp.inject({
+        method: "GET",
+        url: "/v1/auth/oauth/github/callback?code=code2&state=st2",
+        headers: {
+          cookie: `${googleSessionCookie}; ts_oauth_state=github:st2:${encodeURIComponent("/install")}`,
+        },
+      });
+      expect(githubCb.statusCode).toBe(302);
+      const githubSetCookie = [githubCb.headers["set-cookie"]].flat().find((c) =>
+        String(c).startsWith(`${SESSION_COOKIE_NAME}=`),
+      );
+      expect(githubSetCookie).toBeDefined();
+      const finalSessionCookie = String(githubSetCookie).split(";")[0]!;
+
+      // /v1/auth/whoami exposes google_email separately from account email.
+      const whoami = await oauthApp.inject({
+        method: "GET",
+        url: "/v1/auth/whoami",
+        headers: { cookie: finalSessionCookie },
+      });
+      expect(whoami.json()).toMatchObject({
+        signed_in: true,
+        email: "squire-acct@company.com",
+        google_email: "lower-slot@gmail.com",
+      });
+
+      // Step 3: Claim the setup token and verify /status carries the OAuth Google email.
+      const initiate = await oauthApp.inject({
+        method: "POST",
+        url: "/v1/mcp/install/initiate",
+        headers: JSON_HEADERS,
+        payload: { agent_identity: "claude-code" },
+      });
+      const { setup_code } = initiate.json() as { setup_code: string };
+
+      const claim = await oauthApp.inject({
+        method: "POST",
+        url: `/v1/mcp/install/${setup_code}/claim`,
+        headers: { ...JSON_HEADERS, cookie: finalSessionCookie },
+        payload: {},
+      });
+      expect(claim.statusCode).toBe(200);
+
+      const status = await oauthApp.inject({
+        method: "GET",
+        url: `/v1/mcp/install/${setup_code}/status`,
+      });
+      expect(status.statusCode).toBe(200);
+      expect(status.json()).toMatchObject({
+        status: "claimed",
+        account_id: account.id,
+        google_email: "lower-slot@gmail.com",
+      });
+    } finally {
+      await oauthApp.close();
+      if (savedGoogleId === undefined) delete process.env.GOOGLE_OAUTH_CLIENT_ID;
+      else process.env.GOOGLE_OAUTH_CLIENT_ID = savedGoogleId;
+      if (savedGoogleSecret === undefined) delete process.env.GOOGLE_OAUTH_CLIENT_SECRET;
+      else process.env.GOOGLE_OAUTH_CLIENT_SECRET = savedGoogleSecret;
+      if (savedGithubId === undefined) delete process.env.GITHUB_OAUTH_CLIENT_ID;
+      else process.env.GITHUB_OAUTH_CLIENT_ID = savedGithubId;
+      if (savedGithubSecret === undefined) delete process.env.GITHUB_OAUTH_CLIENT_SECRET;
+      else process.env.GITHUB_OAUTH_CLIENT_SECRET = savedGithubSecret;
+    }
   });
 
   it("ignores legacy proxy preferences at the browser claim boundary", async () => {

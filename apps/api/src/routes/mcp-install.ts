@@ -104,23 +104,37 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       });
     }
     if (record.status === "claimed") {
+      // Resolve Google OAuth identity metadata before consuming the single-use
+      // install token so a transient lookup failure never burns the token.
+      let googleEmail =
+        typeof record.google_email === "string" && record.google_email.trim().length > 0
+          ? record.google_email.trim()
+          : undefined;
+      if (googleEmail === undefined && record.account_id !== null) {
+        const identities = await opts.deps.oauthIdentityStore.listByAccount(record.account_id);
+        const googleEmails = [
+          ...new Set(
+            identities
+              .filter((identity) => identity.provider === "google")
+              .map((identity) => identity.email.trim())
+              .filter((email) => email.length > 0),
+          ),
+        ];
+        if (googleEmails.length === 1) {
+          googleEmail = googleEmails[0];
+        }
+      }
       // First poll after claim — deliver the raw token (exactly once).
       const raw = await opts.deps.pairingTokenStore.deliverAndMarkUsed(req.params.code, now);
       if (raw === null) {
         reply.code(410).send({ status: "expired" });
         return;
       }
-      const account =
-        record.account_id !== null
-          ? await opts.deps.accountStore.findAccountById(record.account_id)
-          : null;
       return reply.code(200).send({
         status: "claimed",
         agent_session_token: raw,
         account_id: record.account_id,
-        ...(typeof account?.email === "string" && account.email.trim().length > 0
-          ? { account_email: account.email.trim() }
-          : {}),
+        ...(googleEmail !== undefined ? { google_email: googleEmail } : {}),
         install_preferences: installPreferences(record),
         finished: record.finished_at !== null,
       });
@@ -219,6 +233,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         {
           registry_enabled: parsed.data?.registry_enabled === true,
           consent_operator_inbox_otp: parsed.data?.consent_operator_inbox_otp !== false,
+          ...(auth.google_email !== undefined ? { google_email: auth.google_email } : {}),
         },
       );
       if (!claimed) {

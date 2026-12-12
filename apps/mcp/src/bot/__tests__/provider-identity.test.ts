@@ -18,7 +18,7 @@ import {
   asOpaqueContextId,
   asOpaquePageId,
   type OpaquePageInfo,
-  type SquirewrightDriver,
+  SquirewrightDriver,
 } from "../driver/index.js";
 import type { GmailVerificationOptions } from "../gmail-verification.js";
 import {
@@ -271,6 +271,18 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
                   <input type="hidden" name="login" value="expired-account" />
                   <button type="submit" disabled aria-label="Switch to expired-account">Sign in again</button>
                 </form>
+                <fieldset disabled>
+                  <form action="/sessions/account_switcher">
+                    <input type="hidden" name="login" value="fieldset-disabled-user" />
+                    <button type="submit">fieldset-disabled-user</button>
+                  </form>
+                </fieldset>
+                <div aria-disabled="true">
+                  <form action="/sessions/account_switcher">
+                    <input type="hidden" name="login" value="aria-disabled-user" />
+                    <button type="submit">aria-disabled-user</button>
+                  </form>
+                </div>
                 <li data-account-login="reauth-needed">Reauthenticate to use this account</li>
                 <form action="/sessions/account_switcher">
                   <input type="hidden" name="login" value="jellybean-beeline-test" />
@@ -313,7 +325,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(empty).toEqual({ usernames: [], activeUsername: null });
     expect(calledWhenSignedOut).toBe(false);
 
-    // Even if an excluded expired account has the newest stored timestamp, it is never selected;
+    // Even if excluded disabled/wrapped accounts have newer stored timestamps, they are never selected;
     // the newest valid switchable account (`jellybean-beeline-test`) becomes default.
     const byRecency = buildProfileProviderIdentities({
       profile: "work",
@@ -323,6 +335,8 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       activeGitHubUsername: discovered.activeUsername,
       githubSignIns: {
         "expired-account": "2026-12-11T16:00:00.000Z",
+        "fieldset-disabled-user": "2026-12-11T17:00:00.000Z",
+        "aria-disabled-user": "2026-12-11T18:00:00.000Z",
         lunchboxfortwo: "2026-12-10T10:00:00.000Z",
         "jellybean-beeline-test": "2026-12-11T14:00:00.000Z",
         "methoxine-debug": "2026-12-11T09:00:00.000Z",
@@ -523,7 +537,10 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
                 finalUrl: url,
                 bodyText: JSON.stringify({
                   signed_in: true,
-                  email: "lower-slot@gmail.com",
+                  // Distinct Trusty Squire account email vs Google OAuth email:
+                  // ceremony recency must advance `google_email`, never `email`.
+                  email: "squire-acct@company.com",
+                  google_email: "lower-slot@gmail.com",
                   account_id: "acct_startup",
                 }),
               };
@@ -561,7 +578,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       openTab: operatorCeremonyTab(broker),
       logoutProviders: async () => undefined,
       expose: async () => ({ kind: "already_visible", reason: "test" }),
-      // Simulate older API server without `account_email` so whoami fallback runs too.
+      // Simulate older/fallback path without `google_email` on InstallStatus so whoami fallback runs too.
       pollStatus: async () => ({
         status: "claimed",
         agent_session_token: "tok_ceremony",
@@ -603,6 +620,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       const record = await readProfileSignInRecord(startupProfile);
       expect(record?.googleSignIns?.["lower-slot@gmail.com"]).toBe("2026-12-11T15:30:00.000Z");
       expect(record?.googleSignIns?.["higher-slot@gmail.com"]).toBe("2026-12-10T10:00:00.000Z");
+      expect(record?.googleSignIns?.["squire-acct@company.com"]).toBeUndefined();
 
       // 2. Subsequent SDK session & Gmail verification now pick `startupProfile` (newest sign-in)
       //    and choose the re-authenticated lower slot (`lower-slot@gmail.com`, slot 0) as default!
@@ -666,7 +684,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     }
   });
 
-  it("also records authenticated Google email directly when InstallStatus carries account_email", async () => {
+  it("records authenticated Google OAuth email directly when InstallStatus carries google_email (ignoring Trusty Squire account email)", async () => {
     const profileDir = makeTempDir("ts-ceremony-claim-email-");
     await recordProfileSignIn(profileDir, {
       signedInAt: "2026-12-10T10:00:00.000Z",
@@ -676,7 +694,15 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       navigate: async () => undefined,
       observe: async () => [{ ref: "r1", role: "button", label: "Finish" }],
       click: async () => undefined,
-      fetchText: async () => null,
+      fetchText: async () => ({
+        status: 200,
+        finalUrl: "https://api.invalid/v1/auth/whoami",
+        bodyText: JSON.stringify({
+          signed_in: true,
+          email: "squire-acct@company.com",
+          account_id: "acct_1",
+        }),
+      }),
       readIdentities: async () => ({
         google: [
           { email: "lower-slot@gmail.com", authUserIndex: 0 },
@@ -701,7 +727,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         status: "claimed",
         agent_session_token: "tok_claim_email",
         account_id: "acct_1",
-        account_email: "lower-slot@gmail.com",
+        google_email: "lower-slot@gmail.com",
         finished: true,
       }),
       finalize: async (_plan, claim) => ({
@@ -737,6 +763,80 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     const record = await readProfileSignInRecord(profileDir);
     expect(record?.googleSignIns?.["lower-slot@gmail.com"]).toBe("2026-12-11T16:00:00.000Z");
     expect(record?.googleSignIns?.["higher-slot@gmail.com"]).toBe("2026-12-10T10:00:00.000Z");
+    expect(record?.googleSignIns?.["squire-acct@company.com"]).toBeUndefined();
+  });
+
+  it("gives Google and GitHub independent probe budgets so a slow Google outage does not suppress GitHub discovery", async () => {
+    let tabCounter = 0;
+    const closedTabs: string[] = [];
+    const requestedUrls: string[] = [];
+    const fakeDriver = {
+      newPage: async () => {
+        tabCounter += 1;
+        return {
+          handle: { contextId: "ctx_default", pageId: `tab_${tabCounter}` },
+        };
+      },
+      closePage: async (handle: { pageId: string }) => {
+        closedTabs.push(handle.pageId);
+      },
+      client: {
+        send: async (method: string) => {
+          if (method === "Storage.getCookies") {
+            return {
+              cookies: [{ name: "dotcom_user", value: "octocat", domain: ".github.com" }],
+            };
+          }
+          return {};
+        },
+      },
+      fetchText: async (_handle: unknown, url: string, timeoutMs: number) => {
+        requestedUrls.push(url);
+        if (url.startsWith("https://google.slow.test")) {
+          // Simulate consecutive slow/hanging Google errors that eat Google's full budget.
+          await new Promise((resolve) => setTimeout(resolve, Math.min(timeoutMs, 150)));
+          return { status: 503, finalUrl: url, bodyText: "Service Unavailable" };
+        }
+        if (url === "https://github.healthy.test/account_switcher") {
+          return {
+            status: 200,
+            finalUrl: url,
+            bodyText: `
+              <div class="account_switcher">
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="octocat" />
+                  <button type="submit">octocat</button>
+                </form>
+                <form action="/sessions/account_switcher">
+                  <input type="hidden" name="login" value="hubot" />
+                  <button type="submit">hubot</button>
+                </form>
+              </div>
+            `,
+          };
+        }
+        return null;
+      },
+    };
+
+    const result = await SquirewrightDriver.prototype.readProviderIdentities.call(
+      fakeDriver as unknown as SquirewrightDriver,
+      undefined,
+      {
+        gmailOrigin: "https://google.slow.test",
+        myAccountOrigin: "https://google.slow.test",
+        githubOrigin: "https://github.healthy.test",
+        googleBudgetMs: 250,
+        githubBudgetMs: 1_500,
+        perRequestTimeoutMs: 120,
+      },
+    );
+
+    expect(result.google).toEqual([]);
+    expect(result.github).toEqual(["octocat", "hubot"]);
+    expect(result.activeGitHubUsername).toBe("octocat");
+    expect(requestedUrls.some((u) => u.startsWith("https://github.healthy.test"))).toBe(true);
+    expect(closedTabs).toHaveLength(2);
   });
 
   it("exposes browser.identities over rpcV1, @trusty-squire/mcp/client, and REPL with startup env support, lower-slot recency in Gmail, and strict ephemeral isolation", async () => {

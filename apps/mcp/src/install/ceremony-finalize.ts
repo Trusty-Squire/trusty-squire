@@ -55,7 +55,7 @@ export type CeremonyFinalizePlan = z.infer<typeof ceremonyFinalizePlanSchema>;
 export interface InstallClaim {
   token: string;
   account_id: string;
-  account_email?: string;
+  google_email?: string;
   preferences?: {
     registry_enabled?: boolean;
     consent_operator_inbox_otp?: boolean;
@@ -216,8 +216,8 @@ export async function finalizeCeremonyClaim(
   // replace it before new agent calls arrive.
   if (claim.account_id.length > 0) await rebindBrokerProfileAccount(profileDir, claim.account_id);
   const googleEmails = [
-    ...(typeof claim.account_email === "string" && claim.account_email.trim().length > 0
-      ? [claim.account_email.trim()]
+    ...(typeof claim.google_email === "string" && claim.google_email.trim().length > 0
+      ? [claim.google_email.trim()]
       : []),
     ...(signedInIdentities?.googleEmails ?? []),
   ];

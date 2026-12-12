@@ -9,6 +9,7 @@ export interface WebAuthIdentity {
   account_id: string;
   session_id: string;
   jwt_id: string;
+  google_email?: string;
 }
 
 export interface AgentAuthIdentity {
