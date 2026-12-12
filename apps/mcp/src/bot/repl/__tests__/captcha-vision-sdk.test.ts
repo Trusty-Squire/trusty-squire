@@ -5,7 +5,10 @@
 // - the SDK `captchaVisionSolver` answers surfaced challenges through normal
 //   page.click / page.type primitives for at most 2 waves.
 
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HeightenedAuthNotificationInput } from "../../../api-client.js";
+import { BrokerAuthority } from "../../broker/authority.js";
+import { ReplBrokerBridge } from "../broker-bridge.js";
 import { openSession, type CaptchaVisionChallenge, type OperatorRpcTransport } from "../../../client.js";
 import { OperatorBroker } from "../../broker/operator.js";
 import { BROKER_CAPABILITIES } from "../../broker/protocol.js";
@@ -201,6 +204,86 @@ describe("vision CAPTCHA broker + SDK wiring", () => {
     });
     expect((await observe("req_observe_turnstile")).ok).toBe(true);
     expect(mock.hookCalls).toEqual([{ screenshotsBlocked: false }]);
+  });
+
+  it("page.observe hands a late Turnstile checkbox that never passes to the owner once per document", async () => {
+    const mock = makeCaptchaMockDriver();
+    const driver = mock.driver as unknown as Record<string, unknown>;
+    driver.listFrames = async () => [
+      {
+        frameId: "frame_ts",
+        framePath: "0",
+        frameOrigin: "https://challenges.cloudflare.com",
+        frameUrl: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/x/0x4AAA/auto/fbE/new/normal",
+        frameDocGen: asDocumentGeneration(1),
+        isMainFrame: false,
+      },
+    ];
+    driver.observe = async () => ({ elements: [] });
+    driver.attemptLocalCaptcha = async (_page: unknown, options?: LocalCaptchaHookOptions) => {
+      mock.hookCalls.push({ ...options });
+      return {
+        status: "needs_owner_action" as const,
+        kind: "turnstile",
+        reason: "captcha_unsolved" as const,
+        attempts: 2,
+        frameUrl: "https://challenges.cloudflare.com/turnstile",
+      };
+    };
+    const authority = new BrokerAuthority();
+    const principal = { clientId: "c_observe_handoff", agentId: "a1" };
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "t1",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const shareUrl = "https://share.test/s/observe-captcha/";
+    const startShare = vi.fn(async () => ({
+      url: shareUrl,
+      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+      control: "human" as const,
+    }));
+    const notified: HeightenedAuthNotificationInput[] = [];
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver: mock.driver,
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => ({ status: "unavailable" as const }),
+        resolveCardSecret: async () => null,
+      },
+      liveShare: { startShare, stopShare: async () => ({ stopped: true }) },
+      notifyHeightenedAuth: async (payload) => {
+        notified.push(payload);
+        return { sent: true };
+      },
+    });
+    cleanups.push(async () => {
+      bridge.close();
+    });
+
+    const first = await bridge.dispatch("obs-1", "page.observe", {});
+    expect(first.ok).toBe(true);
+    expect((first.result as { captchaOwnerAction?: unknown }).captchaOwnerAction).toMatchObject({
+      status: "needs_owner_action",
+      reason: "captcha_unsolved",
+      kind: "turnstile",
+      shareUrl,
+    });
+    await vi.waitFor(() => expect(notified).toHaveLength(1));
+    expect(notified[0]).toMatchObject({ prompt_kind: "captcha", share_url: shareUrl });
+
+    const second = await bridge.dispatch("obs-2", "page.observe", {});
+    expect(second.ok).toBe(true);
+    expect((second.result as { captchaOwnerAction?: unknown }).captchaOwnerAction).toBeUndefined();
+    expect(mock.hookCalls).toHaveLength(2);
+    expect(startShare).toHaveBeenCalledTimes(1);
+    expect(notified).toHaveLength(1);
   });
 
   it("SDK captchaVisionSolver answers through page.click and stops after 2 waves", async () => {

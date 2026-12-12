@@ -1338,6 +1338,7 @@ export class ReplBrokerBridge {
   private readonly notifiedGoogleChallenges = new Set<string>();
   /** Per page document: the share links (or "" for a linkless alert) already sent. */
   private readonly notifiedCaptchaOwnerActions = new Map<string, Set<string>>();
+  private readonly observeCaptchaEscalations = new Set<string>();
   private readonly onPinSession?: (kind: SessionReapPinKind, pinId?: string) => () => void;
   private readonly onTouchSession?: () => void;
   private readonly defaultEphemeralIdleTtlMs?: number;
@@ -3294,11 +3295,24 @@ export class ReplBrokerBridge {
               receiptDocGen = handle.docGen;
               // A checkbox widget can render after the landing navigation, so
               // observe retries it too.
+              let captchaOwnerAction: Record<string, unknown> | undefined;
               if (!isRestricted && typeof this.driver.attemptLocalCaptcha === "function") {
                 const frames = await this.driver.listFrames(handle).catch(() => []);
                 if (detectTier1CaptchaWidgets(frames).checkboxWidgets.length > 0) {
-                  await this.driver.attemptLocalCaptcha(handle, { screenshotsBlocked: false }).catch(() => undefined);
+                  const captcha = await this.driver
+                    .attemptLocalCaptcha(handle, { screenshotsBlocked: false })
+                    .catch(() => undefined);
                   this.assertNotFenced(signal);
+                  const escalationKey = `${handle.pageId}:${String(handle.docGen)}`;
+                  if (captcha?.status === "needs_owner_action" && !this.observeCaptchaEscalations.has(escalationKey)) {
+                    this.observeCaptchaEscalations.add(escalationKey);
+                    const escalation = await this.escalateCaptchaOwnerAction(
+                      handle,
+                      { kind: captcha.kind, reason: captcha.reason, pageUrl: pageInfo.url },
+                      signal,
+                    );
+                    captchaOwnerAction = { status: "needs_owner_action", reason: captcha.reason, kind: captcha.kind, ...escalation };
+                  }
                 }
               }
               const effectiveRestricted = isRestricted || this.restrictedFenceActive;
@@ -3369,7 +3383,11 @@ export class ReplBrokerBridge {
                       ...(liveInfo.title !== undefined ? { title: liveInfo.title } : {}),
                     }),
               };
-              const scrubbed = this.authority.ceremonyGate.scrubValue({ ...capture, ...pageMeta });
+              const scrubbed = this.authority.ceremonyGate.scrubValue({
+                ...capture,
+                ...pageMeta,
+                ...(captchaOwnerAction !== undefined ? { captchaOwnerAction } : {}),
+              });
               if (!finalRestricted) {
                 this.maybeNotifyGoogleChallenge(
                   liveInfo.url,
