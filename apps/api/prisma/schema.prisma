@@ -676,6 +676,7 @@ model SealedApprovalClaim {
 model HumanTakeoverAttempt {
   id                  String    @id
   account_id          String    @db.VarChar(26)
+  broker_token_hash   String
   profile_id          String
   session_id          String
   registrable_origin  String

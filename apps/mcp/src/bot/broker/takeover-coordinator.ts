@@ -1,20 +1,25 @@
-// Broker-level human takeover coalescing per `(profile, registrableOrigin)`.
+// Broker-level human takeover coalescing per `(accountId, profileId, registrableOrigin)`.
 //
-// When two concurrent agent sessions on the same shared profile both hit an
-// auth wall on the same site (e.g. `accounts.google.com` / `google.com`), the
-// broker creates ONE authenticated takeover relay attempt and sends ONE user
-// notification instead of spamming duplicate links and pings. Coalesced waiter
-// sessions receive the active relay metadata and can await handback completion.
+// When two concurrent agent sessions on the same account and shared browser
+// profile both hit an auth wall on the same site (e.g. `accounts.google.com`
+// and `mail.google.com`), the broker reserves the key synchronously BEFORE
+// starting a live share, starts ONE live share, creates ONE authenticated
+// takeover relay attempt, and sends ONE user notification. Coalesced callers
+// skip starting a duplicate share, receive the active relay metadata, and can
+// await the owner session's handback completion.
 
 import { isIP } from "node:net";
+import { getDomain } from "tldts";
 import type {
   HumanTakeoverNotificationInput,
   HumanTakeoverNotificationResult,
 } from "../../api-client.js";
 
 /**
- * Derive a normalized registrable origin key (`eTLD+1` heuristic or `host:port`
- * for IP/localhost) from a broker-authoritative CDP origin URL.
+ * Derive a normalized public-suffix-aware registrable origin key (`eTLD+1`,
+ * respecting private PSL domains such as `github.io` / `vercel.app`, or
+ * `host:port` for loopback / IP literals) from a broker-authoritative CDP
+ * origin URL.
  */
 export function deriveRegistrableOrigin(originOrUrl: string): string {
   let parsed: URL;
@@ -27,29 +32,8 @@ export function deriveRegistrableOrigin(originOrUrl: string): string {
   if (host === "localhost" || isIP(host) !== 0) {
     return parsed.port.length > 0 ? `${host}:${parsed.port}` : host;
   }
-  const parts = host.split(".").filter((p) => p.length > 0);
-  if (parts.length <= 2) return host;
-  const lastTwo = `${parts[parts.length - 2]}.${parts[parts.length - 1]}`;
-  // Common 2-label public suffixes (co.uk, com.au, co.jp, etc.).
-  const twoLabelSuffixes = new Set([
-    "co.uk",
-    "org.uk",
-    "ac.uk",
-    "com.au",
-    "net.au",
-    "co.jp",
-    "ne.jp",
-    "or.jp",
-    "com.br",
-    "com.cn",
-    "co.in",
-    "com.sg",
-    "co.nz",
-  ]);
-  if (twoLabelSuffixes.has(lastTwo) && parts.length >= 3) {
-    return `${parts[parts.length - 3]}.${lastTwo}`;
-  }
-  return lastTwo;
+  const registrable = getDomain(host, { allowPrivateDomains: true });
+  return registrable ?? (parsed.port.length > 0 ? `${host}:${parsed.port}` : host);
 }
 
 export interface TakeoverApiAdapter {
@@ -59,14 +43,53 @@ export interface TakeoverApiAdapter {
   ): Promise<HumanTakeoverNotificationResult>;
   updateTakeoverUpstream(
     attemptId: string,
+    sessionId: string,
     upstreamTicketUrl: string,
     expiresAt?: string,
     signal?: AbortSignal,
   ): Promise<void>;
-  revokeTakeover(attemptId: string, signal?: AbortSignal): Promise<void>;
+  revokeTakeover(attemptId: string, sessionId: string, signal?: AbortSignal): Promise<void>;
+}
+
+export interface CoordinatedShareStarted {
+  readonly url: string;
+  readonly expiresAt: string;
+  readonly control: "agent" | "human";
+  readonly foreground?: {
+    readonly tabActivated: boolean;
+    readonly focused: boolean;
+    readonly mode: "headed" | "headless" | "remote" | "unknown";
+  };
+}
+
+export interface AcquireTakeoverRequest {
+  readonly accountId: string;
+  readonly profileId: string;
+  readonly sessionId: string;
+  readonly realOrigin: string;
+  readonly service: string;
+  readonly quotedReason?: string;
+  readonly notifyChannel: "none" | "auto" | "telegram" | "email";
+  readonly api: TakeoverApiAdapter | null;
+  readonly startShare: () => Promise<CoordinatedShareStarted>;
+  readonly signal?: AbortSignal;
+}
+
+export interface CoordinatedTakeoverResult {
+  readonly ownerSessionId: string;
+  readonly share: CoordinatedShareStarted;
+  readonly attemptId?: string;
+  readonly relayUrl?: string;
+  readonly realOrigin: string;
+  readonly registrableOrigin: string;
+  readonly coalesced: boolean;
+  readonly sent: boolean;
+  readonly expiresAt: string;
+  readonly waitForCompletion: () => Promise<void>;
 }
 
 export interface CoordinatedTakeoverRequest {
+  readonly accountId?: string;
   readonly profileId: string;
   readonly sessionId: string;
   readonly realOrigin: string;
@@ -79,29 +102,42 @@ export interface CoordinatedTakeoverRequest {
   readonly signal?: AbortSignal;
 }
 
-export interface CoordinatedTakeoverResult {
-  readonly attemptId: string;
-  readonly relayUrl: string;
-  readonly realOrigin: string;
-  readonly registrableOrigin: string;
-  readonly coalesced: boolean;
-  readonly sent: boolean;
-  readonly expiresAt: string;
-  readonly waitForCompletion: () => Promise<void>;
-}
-
 interface ActiveCoalescedTakeover {
   readonly key: string;
   readonly ownerSessionId: string;
-  readonly attemptId: string;
-  readonly relayUrl: string;
   readonly realOrigin: string;
   readonly registrableOrigin: string;
-  readonly api: TakeoverApiAdapter;
+  readonly api: TakeoverApiAdapter | null;
+  ready: Promise<void>;
+  share: CoordinatedShareStarted | null;
+  attemptId?: string;
+  relayUrl?: string;
   expiresAtMs: number;
   expiresAt: string;
+  starting: boolean;
   completed: boolean;
   readonly waiters: Set<() => void>;
+}
+
+function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
+  if (signal === undefined) return promise;
+  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("takeover_aborted"));
+  return new Promise<T>((resolve, reject) => {
+    const onAbort = (): void => {
+      reject(signal.reason ?? new Error("takeover_aborted"));
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+    promise.then(
+      (value) => {
+        signal.removeEventListener("abort", onAbort);
+        resolve(value);
+      },
+      (error: unknown) => {
+        signal.removeEventListener("abort", onAbort);
+        reject(error);
+      },
+    );
+  });
 }
 
 export class BrokerTakeoverCoordinator {
@@ -113,14 +149,14 @@ export class BrokerTakeoverCoordinator {
     this.now = options.now ?? (() => Date.now());
   }
 
-  private makeKey(profileId: string, registrableOrigin: string): string {
-    return `${profileId}::${registrableOrigin}`;
+  private makeKey(accountId: string, profileId: string, registrableOrigin: string): string {
+    return `${accountId}::${profileId}::${registrableOrigin}`;
   }
 
   private pruneExpired(): void {
     const nowMs = this.now();
     for (const [key, entry] of this.activeByKey.entries()) {
-      if (entry.completed || entry.expiresAtMs <= nowMs) {
+      if (entry.completed || (entry.share !== null && entry.expiresAtMs <= nowMs)) {
         this.activeByKey.delete(key);
         if (this.activeBySession.get(entry.ownerSessionId) === entry) {
           this.activeBySession.delete(entry.ownerSessionId);
@@ -132,16 +168,29 @@ export class BrokerTakeoverCoordinator {
     }
   }
 
-  async registerOrCoalesce(req: CoordinatedTakeoverRequest): Promise<CoordinatedTakeoverResult> {
+  /**
+   * Synchronously reserve `(accountId, profileId, registrableOrigin)` BEFORE
+   * starting a live share or registering a relay attempt. Concurrent callers on
+   * the same key coalesce onto the in-flight owner entry without starting a
+   * second share or sending a second notification, and wait on the owner's
+   * startup and handback.
+   */
+  async acquireOrCoalesce(req: AcquireTakeoverRequest): Promise<CoordinatedTakeoverResult> {
     this.pruneExpired();
     const registrableOrigin = deriveRegistrableOrigin(req.realOrigin);
-    const key = this.makeKey(req.profileId, registrableOrigin);
+    const key = this.makeKey(req.accountId, req.profileId, registrableOrigin);
     const existing = this.activeByKey.get(key);
 
     if (existing !== undefined && !existing.completed) {
+      await awaitWithAbort(existing.ready, req.signal);
+      if (existing.share === null) {
+        throw new Error("takeover_owner_failed");
+      }
       return {
-        attemptId: existing.attemptId,
-        relayUrl: existing.relayUrl,
+        ownerSessionId: existing.ownerSessionId,
+        share: existing.share,
+        ...(existing.attemptId !== undefined ? { attemptId: existing.attemptId } : {}),
+        ...(existing.relayUrl !== undefined ? { relayUrl: existing.relayUrl } : {}),
         realOrigin: existing.realOrigin,
         registrableOrigin: existing.registrableOrigin,
         coalesced: true,
@@ -151,50 +200,147 @@ export class BrokerTakeoverCoordinator {
       };
     }
 
-    const res = await req.api.notifyHumanTakeover(
-      {
-        prompt_kind: "human_takeover",
-        service: req.service,
-        profile_id: req.profileId,
-        session_id: req.sessionId,
-        registrable_origin: registrableOrigin,
-        real_origin: req.realOrigin,
-        upstream_ticket_url: req.upstreamTicketUrl,
-        expires_at: req.expiresAt,
-        notify_channel: req.notifyChannel,
-        ...(req.quotedReason !== undefined && req.quotedReason.length > 0
-          ? { quoted_reason: req.quotedReason }
-          : {}),
-      },
-      req.signal,
-    );
+    let resolveReady!: () => void;
+    let rejectReady!: (err: unknown) => void;
+    const ready = new Promise<void>((resolve, reject) => {
+      resolveReady = resolve;
+      rejectReady = reject;
+    });
+    // Prevent unhandled rejections if no waiter attached before failure.
+    ready.catch(() => undefined);
 
-    const parsedExp = Date.parse(res.expires_at);
+    const prevForSession = this.activeBySession.get(req.sessionId);
+    if (prevForSession !== undefined && prevForSession.key !== key && !prevForSession.completed) {
+      await this.completeForSession(req.sessionId, { revoke: true }).catch(() => undefined);
+    }
+
     const entry: ActiveCoalescedTakeover = {
       key,
       ownerSessionId: req.sessionId,
-      attemptId: res.attempt_id,
-      relayUrl: res.relay_url,
       realOrigin: req.realOrigin,
       registrableOrigin,
       api: req.api,
-      expiresAt: res.expires_at,
-      expiresAtMs: Number.isFinite(parsedExp) ? parsedExp : this.now() + 10 * 60_000,
+      ready,
+      share: null,
+      expiresAt: new Date(this.now() + 10 * 60_000).toISOString(),
+      expiresAtMs: this.now() + 10 * 60_000,
+      starting: true,
       completed: false,
       waiters: new Set(),
     };
+    // Reserve synchronously BEFORE any `await` so concurrent callers coalesce.
     this.activeByKey.set(key, entry);
     this.activeBySession.set(req.sessionId, entry);
 
+    let sent = false;
+    let serverDeduped = false;
+    try {
+      const started = await req.startShare();
+      entry.starting = false;
+      entry.share = started;
+      entry.expiresAt = started.expiresAt;
+      const shareExpMs = Date.parse(started.expiresAt);
+      if (Number.isFinite(shareExpMs)) {
+        entry.expiresAtMs = shareExpMs;
+      }
+
+      if (req.api !== null && req.notifyChannel !== "none") {
+        const res = await req.api.notifyHumanTakeover(
+          {
+            prompt_kind: "human_takeover",
+            service: req.service,
+            profile_id: req.profileId,
+            session_id: req.sessionId,
+            registrable_origin: registrableOrigin,
+            real_origin: req.realOrigin,
+            upstream_ticket_url: started.url,
+            expires_at: started.expiresAt,
+            notify_channel: req.notifyChannel,
+            ...(req.quotedReason !== undefined && req.quotedReason.length > 0
+              ? { quoted_reason: req.quotedReason }
+              : {}),
+          },
+          req.signal,
+        );
+        entry.attemptId = res.attempt_id;
+        entry.relayUrl = res.relay_url;
+        entry.expiresAt = res.expires_at;
+        const parsedExp = Date.parse(res.expires_at);
+        if (Number.isFinite(parsedExp)) {
+          entry.expiresAtMs = parsedExp;
+        }
+        sent = res.sent;
+        serverDeduped = res.deduped === true;
+      }
+
+      resolveReady();
+      return {
+        ownerSessionId: entry.ownerSessionId,
+        share: started,
+        ...(entry.attemptId !== undefined ? { attemptId: entry.attemptId } : {}),
+        ...(entry.relayUrl !== undefined ? { relayUrl: entry.relayUrl } : {}),
+        realOrigin: entry.realOrigin,
+        registrableOrigin: entry.registrableOrigin,
+        coalesced: serverDeduped,
+        sent,
+        expiresAt: entry.expiresAt,
+        waitForCompletion: () => this.waitForEntry(entry),
+      };
+    } catch (error) {
+      if (this.activeByKey.get(key) === entry) {
+        this.activeByKey.delete(key);
+      }
+      if (this.activeBySession.get(req.sessionId) === entry) {
+        this.activeBySession.delete(req.sessionId);
+      }
+      entry.completed = true;
+      for (const wake of entry.waiters) wake();
+      entry.waiters.clear();
+      rejectReady(error);
+      throw error;
+    }
+  }
+
+  /**
+   * Direct registration/coalescing helper when a live share URL already exists
+   * (reserves synchronously before calling the API so concurrent callers never
+   * race past the in-memory entry).
+   */
+  async registerOrCoalesce(req: CoordinatedTakeoverRequest): Promise<{
+    readonly attemptId: string;
+    readonly relayUrl: string;
+    readonly realOrigin: string;
+    readonly registrableOrigin: string;
+    readonly coalesced: boolean;
+    readonly sent: boolean;
+    readonly expiresAt: string;
+    readonly waitForCompletion: () => Promise<void>;
+  }> {
+    const acquired = await this.acquireOrCoalesce({
+      accountId: req.accountId ?? "default-account",
+      profileId: req.profileId,
+      sessionId: req.sessionId,
+      realOrigin: req.realOrigin,
+      service: req.service,
+      ...(req.quotedReason !== undefined ? { quotedReason: req.quotedReason } : {}),
+      notifyChannel: req.notifyChannel,
+      api: req.api,
+      startShare: async () => ({
+        url: req.upstreamTicketUrl,
+        expiresAt: req.expiresAt,
+        control: "human",
+      }),
+      ...(req.signal !== undefined ? { signal: req.signal } : {}),
+    });
     return {
-      attemptId: entry.attemptId,
-      relayUrl: entry.relayUrl,
-      realOrigin: entry.realOrigin,
-      registrableOrigin: entry.registrableOrigin,
-      coalesced: res.deduped === true,
-      sent: res.sent,
-      expiresAt: entry.expiresAt,
-      waitForCompletion: () => this.waitForEntry(entry),
+      attemptId: acquired.attemptId ?? "",
+      relayUrl: acquired.relayUrl ?? "",
+      realOrigin: acquired.realOrigin,
+      registrableOrigin: acquired.registrableOrigin,
+      coalesced: acquired.coalesced,
+      sent: acquired.sent,
+      expiresAt: acquired.expiresAt,
+      waitForCompletion: acquired.waitForCompletion,
     };
   }
 
@@ -212,19 +358,31 @@ export class BrokerTakeoverCoordinator {
   ): Promise<void> {
     const entry = this.activeBySession.get(sessionId);
     if (entry === undefined || entry.completed) return;
+    if (entry.share !== null) {
+      entry.share = {
+        ...entry.share,
+        url: upstreamTicketUrl,
+        ...(expiresAt !== undefined ? { expiresAt } : {}),
+      };
+    }
     if (expiresAt !== undefined) {
       entry.expiresAt = expiresAt;
       const parsedExp = Date.parse(expiresAt);
       if (Number.isFinite(parsedExp)) entry.expiresAtMs = parsedExp;
     }
-    await entry.api
-      .updateTakeoverUpstream(entry.attemptId, upstreamTicketUrl, expiresAt)
-      .catch(() => undefined);
+    if (entry.api !== null && entry.attemptId !== undefined) {
+      await entry.api
+        .updateTakeoverUpstream(entry.attemptId, entry.ownerSessionId, upstreamTicketUrl, expiresAt)
+        .catch(() => undefined);
+    }
   }
 
-  async completeForSession(sessionId: string, options: { readonly revoke?: boolean } = {}): Promise<void> {
+  async completeForSession(
+    sessionId: string,
+    options: { readonly revoke?: boolean } = {},
+  ): Promise<void> {
     const entry = this.activeBySession.get(sessionId);
-    if (entry === undefined) return;
+    if (entry === undefined || entry.starting) return;
     this.activeBySession.delete(sessionId);
     if (this.activeByKey.get(entry.key) === entry) {
       this.activeByKey.delete(entry.key);
@@ -232,8 +390,8 @@ export class BrokerTakeoverCoordinator {
     entry.completed = true;
     for (const wake of entry.waiters) wake();
     entry.waiters.clear();
-    if (options.revoke !== false) {
-      await entry.api.revokeTakeover(entry.attemptId).catch(() => undefined);
+    if (options.revoke !== false && entry.api !== null && entry.attemptId !== undefined) {
+      await entry.api.revokeTakeover(entry.attemptId, entry.ownerSessionId).catch(() => undefined);
     }
   }
 }

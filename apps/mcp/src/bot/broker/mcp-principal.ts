@@ -39,6 +39,9 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
           accountId: session.account_id,
           agentSessionToken: session.agent_session_token,
           apiBaseUrl: session.api_base_url,
+          ...(session.machine_token !== undefined && session.machine_token.length > 0
+            ? { machineToken: session.machine_token }
+            : {}),
         }
       : undefined;
   }

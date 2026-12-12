@@ -26,6 +26,7 @@ export {
   coerceFieldMap,
   hostAllowedByCredential,
   isRegistrableDomain,
+  deriveRegistrableOrigin,
   normalizeCredentialHosts,
   normalizeCredentialLabel,
   CredentialNotFoundError,

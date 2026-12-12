@@ -1,20 +1,23 @@
 import { randomBytes } from "node:crypto";
 import type { FastifyInstance, FastifyRequest, FastifyReply } from "fastify";
+import { deriveRegistrableOrigin } from "@trusty-squire/vault";
 import type { AccountStore } from "../services/in-memory-account-store.js";
 import type { EmailForwarder } from "../services/email-forwarder.js";
 import type { HumanTakeoverStore } from "../services/human-takeover-store.js";
+import type { MachineTokenStore } from "../services/machine-tokens.js";
 import { buildEmailForwarder } from "../services/webhook-forwarder.js";
 import { notifyAccountUser, type TelegramSender } from "../services/user-notify.js";
 import {
+  authenticateBrokerForTakeover,
   TAKEOVER_DEFAULT_TTL_MS,
   TAKEOVER_MAX_TTL_MS,
   validateRealOrigin,
-  validateRegistrableOrigin,
   validateUpstreamTicketUrl,
 } from "./human-takeover.js";
 
 export interface NotifyRouteDeps {
   accountStore: AccountStore;
+  machineTokenStore?: MachineTokenStore;
   humanTakeoverStore?: HumanTakeoverStore;
   relayBaseUrl?: string;
   emailForwarder?: EmailForwarder;
@@ -170,20 +173,51 @@ export async function registerNotifyRoute(
 
   fastify.post(
     "/v1/notify/heightened-auth",
-    { preHandler: opts.requireAgent },
     async (req, reply) => {
-      const account = await opts.deps.accountStore.findAccountById(req.auth!.account_id);
-      if (account === null) {
-        reply.code(401).send({ error: "agent_session_required" });
-        return;
-      }
-
       const body = req.body;
       if (body === null || typeof body !== "object") {
+        // Still require authentication before disclosing validation errors to unauthenticated callers.
+        if (req.auth?.kind !== "agent") {
+          const brokerCheck = await authenticateBrokerForTakeover(req, opts.deps.machineTokenStore);
+          if (!brokerCheck.ok) {
+            reply.code(401).send({ error: "agent_session_required" });
+            return;
+          }
+        }
         reply.code(400).send({ error: "invalid_body" });
         return;
       }
       const b = body as Record<string, unknown>;
+
+      // Determine whether this request is a broker-authenticated takeover
+      // (human_takeover or link-bearing captcha) vs. an ordinary agent alert.
+      const isTakeoverRegistration =
+        b.prompt_kind === "human_takeover" ||
+        (b.prompt_kind === "captcha" && b.share_url !== undefined && b.share_url !== null);
+
+      let accountId: string;
+      let brokerTokenHash: string | null = null;
+      if (isTakeoverRegistration) {
+        const brokerAuth = await authenticateBrokerForTakeover(req, opts.deps.machineTokenStore);
+        if (!brokerAuth.ok) {
+          reply.code(brokerAuth.status).send({ error: brokerAuth.error });
+          return;
+        }
+        accountId = brokerAuth.accountId;
+        brokerTokenHash = brokerAuth.brokerTokenHash;
+      } else {
+        if (req.auth?.kind !== "agent") {
+          await opts.requireAgent(req, reply);
+          if (reply.sent) return;
+        }
+        accountId = req.auth!.account_id;
+      }
+
+      const account = await opts.deps.accountStore.findAccountById(accountId);
+      if (account === null) {
+        reply.code(401).send({ error: "agent_session_required" });
+        return;
+      }
 
       const service =
         typeof b.service === "string" &&
@@ -203,7 +237,6 @@ export async function registerNotifyRoute(
           return;
         }
         const realOrigin = validateRealOrigin(b.real_origin);
-        const registrableOrigin = validateRegistrableOrigin(b.registrable_origin);
         const upstreamTicketUrl = validateUpstreamTicketUrl(b.upstream_ticket_url);
         const profileId =
           typeof b.profile_id === "string" && b.profile_id.trim().length > 0 && b.profile_id.length <= 128
@@ -215,14 +248,18 @@ export async function registerNotifyRoute(
             : null;
         if (
           realOrigin === null ||
-          registrableOrigin === null ||
           upstreamTicketUrl === null ||
           profileId === null ||
-          sessionId === null
+          sessionId === null ||
+          brokerTokenHash === null
         ) {
           reply.code(400).send({ error: "invalid_takeover_payload" });
           return;
         }
+        // Always derive registrable_origin server-side from the broker-reported
+        // real_origin using the Public Suffix List (never trust an arbitrary
+        // caller-supplied registrable_origin string).
+        const registrableOrigin = deriveRegistrableOrigin(realOrigin);
         const rawReason = typeof b.quoted_reason === "string" ? b.quoted_reason.trim() : "";
         const quotedReason =
           rawReason.length > 0 ? rawReason.replace(/\s+/g, " ").slice(0, 240) : null;
@@ -252,62 +289,48 @@ export async function registerNotifyRoute(
             ? b.notify_channel
             : "auto";
 
-        const existing = await opts.deps.humanTakeoverStore.findActiveCoalesced({
+        const attemptId = randomBytes(16).toString("base64url");
+        const reservation = await opts.deps.humanTakeoverStore.reserveOrCoalesce({
+          id: attemptId,
           accountId: account.id,
+          brokerTokenHash,
           profileId,
+          sessionId,
           registrableOrigin,
+          realOrigin,
+          service,
+          quotedReason,
+          upstreamTicketUrl,
+          expiresAt,
           now: current,
           dedupeWindowMs: DEDUPE_WINDOW_MS,
+          burstWindowMs: TAKEOVER_BURST_WINDOW_MS,
+          burstCap: TAKEOVER_BURST_CAP,
         });
-        if (existing !== null) {
-          await opts.deps.humanTakeoverStore.updateUpstreamUrl({
-            id: existing.id,
-            accountId: account.id,
-            upstreamTicketUrl,
-            expiresAt,
-            now: current,
-          });
+
+        if (reservation.kind === "rate_limited") {
+          reply.code(429).send({ error: "takeover_rate_limited" });
+          return;
+        }
+        if (reservation.kind === "coalesced") {
           reply.code(200).send({
             sent: false,
             deduped: true,
-            attempt_id: existing.id,
-            relay_url: `${relayBase}/t/${existing.id}`,
-            expires_at: expiresAt.toISOString(),
+            attempt_id: reservation.attempt.id,
+            relay_url: `${relayBase}/t/${reservation.attempt.id}`,
+            expires_at: reservation.attempt.expires_at.toISOString(),
             delivery: { channel: null, status: "sent" },
           });
           return;
         }
 
-        const recentCount = await opts.deps.humanTakeoverStore.countRecentByAccount(
-          account.id,
-          new Date(current.getTime() - TAKEOVER_BURST_WINDOW_MS),
-        );
-        if (recentCount >= TAKEOVER_BURST_CAP) {
-          reply.code(429).send({ error: "takeover_rate_limited" });
-          return;
-        }
-
-        const attemptId = randomBytes(16).toString("base64url");
-        await opts.deps.humanTakeoverStore.create({
-          id: attemptId,
-          account_id: account.id,
-          profile_id: profileId,
-          session_id: sessionId,
-          registrable_origin: registrableOrigin,
-          real_origin: realOrigin,
-          service,
-          quoted_reason: quotedReason,
-          upstream_ticket_url: upstreamTicketUrl,
-          expires_at: expiresAt,
-          created_at: current,
-        });
-        const relayUrl = `${relayBase}/t/${attemptId}`;
+        const relayUrl = `${relayBase}/t/${reservation.attempt.id}`;
 
         if (notifyChannel === "none") {
           reply.code(200).send({
             sent: false,
             deduped: false,
-            attempt_id: attemptId,
+            attempt_id: reservation.attempt.id,
             relay_url: relayUrl,
             expires_at: expiresAt.toISOString(),
             delivery: { channel: null, status: "sent" },
@@ -352,7 +375,7 @@ export async function registerNotifyRoute(
           reply.code(503).send({
             sent: false,
             deduped: false,
-            attempt_id: attemptId,
+            attempt_id: reservation.attempt.id,
             relay_url: relayUrl,
             expires_at: expiresAt.toISOString(),
             delivery: {
@@ -367,7 +390,7 @@ export async function registerNotifyRoute(
         reply.code(200).send({
           sent: true,
           deduped: false,
-          attempt_id: attemptId,
+          attempt_id: reservation.attempt.id,
           relay_url: relayUrl,
           expires_at: expiresAt.toISOString(),
           delivery: { channel: outcome.channel, status: "sent" },
@@ -478,6 +501,66 @@ export async function registerNotifyRoute(
         });
         return;
       }
+      let relayedCaptchaUrl: string | null = null;
+      let relayedTakeoverAttemptId: string | null = null;
+      if (promptKind === "captcha" && shareUrl !== null) {
+        const validatedTicket = validateUpstreamTicketUrl(b.share_url);
+        if (validatedTicket === null) {
+          reply.code(400).send({ error: "invalid_share_url" });
+          return;
+        }
+        if (opts.deps.humanTakeoverStore === undefined) {
+          reply.code(503).send({ error: "takeover_store_unavailable" });
+          return;
+        }
+        if (brokerTokenHash === null) {
+          reply.code(403).send({ error: "broker_auth_required" });
+          return;
+        }
+        const current = now();
+        const parsedRealOrigin =
+          validateRealOrigin(b.real_origin) ??
+          validateRealOrigin(`https://${service}`) ??
+          "https://captcha.invalid";
+        const registrableOrigin = deriveRegistrableOrigin(parsedRealOrigin);
+        const parsedExpMs = expiresAt !== null ? Date.parse(expiresAt) : Number.NaN;
+        const attemptExpiresAt =
+          Number.isFinite(parsedExpMs) &&
+          parsedExpMs > current.getTime() &&
+          parsedExpMs - current.getTime() <= TAKEOVER_MAX_TTL_MS
+            ? new Date(parsedExpMs)
+            : new Date(current.getTime() + Math.min(windowSeconds * 1000, TAKEOVER_MAX_TTL_MS));
+        const profileId =
+          typeof b.profile_id === "string" && b.profile_id.trim().length > 0 && b.profile_id.length <= 128
+            ? b.profile_id.trim()
+            : `captcha:${challengeRevision}`;
+        const relayBase = (opts.deps.relayBaseUrl ?? "https://trustysquire.ai").replace(/\/$/, "");
+        const candidateId = randomBytes(16).toString("base64url");
+        const reservation = await opts.deps.humanTakeoverStore.reserveOrCoalesce({
+          id: candidateId,
+          accountId: account.id,
+          brokerTokenHash,
+          profileId,
+          sessionId: attemptId,
+          registrableOrigin,
+          realOrigin: parsedRealOrigin,
+          service,
+          quotedReason: "Human check (captcha) required",
+          upstreamTicketUrl: validatedTicket,
+          expiresAt: attemptExpiresAt,
+          now: current,
+          dedupeWindowMs: DEDUPE_WINDOW_MS,
+          burstWindowMs: TAKEOVER_BURST_WINDOW_MS,
+          burstCap: TAKEOVER_BURST_CAP,
+        });
+        if (reservation.kind === "rate_limited") {
+          reply.code(429).send({ error: "takeover_rate_limited" });
+          return;
+        }
+        relayedTakeoverAttemptId = reservation.attempt.id;
+        relayedCaptchaUrl = `${relayBase}/t/${reservation.attempt.id}`;
+      }
+
       const send =
         existingSend ??
         (async (): Promise<DeliveryResult> => {
@@ -490,7 +573,9 @@ export async function registerNotifyRoute(
             challengeRevision,
             observedAt,
             expiresAt,
-            shareUrl: promptKind === "captcha" ? shareUrl : null,
+            // Never emit raw viewer tickets in notifications: link-bearing
+            // CAPTCHA prompts always deliver ONLY the authenticated relay URL.
+            shareUrl: promptKind === "captcha" ? relayedCaptchaUrl : null,
           });
           const outcome = await notifyAccountUser(
             {
@@ -543,6 +628,8 @@ export async function registerNotifyRoute(
         deduped: isConcurrentRetry,
         attempt_id: attemptId,
         challenge_revision: challengeRevision,
+        ...(relayedCaptchaUrl !== null ? { relay_url: relayedCaptchaUrl } : {}),
+        ...(relayedTakeoverAttemptId !== null ? { takeover_attempt_id: relayedTakeoverAttemptId } : {}),
       });
     },
   );

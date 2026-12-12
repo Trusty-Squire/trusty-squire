@@ -1,3 +1,5 @@
+import { readFileSync } from "node:fs";
+import { resolve } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { FastifyInstance } from "fastify";
 import { issueAgentSession } from "../auth/agent.js";
@@ -57,6 +59,9 @@ describe("Authenticated human takeover relay & notifications", () => {
     });
     await deps.agentSessionStore.insert(agent.record);
 
+    const machine = await deps.machineTokenStore.issue(new Date(clockMs));
+    await deps.machineTokenStore.markPaired(machine.token, account.id);
+
     const web = issueSession({
       account_id: account.id,
       now: new Date(clockMs),
@@ -66,17 +71,25 @@ describe("Authenticated human takeover relay & notifications", () => {
     await deps.sessionStore.insert(web.record);
     const signedJwt = signSessionJwt(web.jwt, deps.sessionSecret);
 
-    return { account, agentToken: agent.raw_token, webCookie: `ts_session=${signedJwt}` };
+    return {
+      account,
+      agentToken: agent.raw_token,
+      machineToken: machine.token,
+      webCookie: `ts_session=${signedJwt}`,
+    };
   }
 
-  async function postTakeover(agentToken: string, overrides: Record<string, unknown> = {}) {
+  async function postTakeover(
+    tokens: { agentToken?: string; machineToken?: string },
+    overrides: Record<string, unknown> = {},
+  ) {
+    const headers: Record<string, string> = { "content-type": "application/json" };
+    if (tokens.agentToken !== undefined) headers.authorization = `Bearer ${tokens.agentToken}`;
+    if (tokens.machineToken !== undefined) headers["x-machine-token"] = tokens.machineToken;
     return await app.inject({
       method: "POST",
       url: "/v1/notify/heightened-auth",
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${agentToken}`,
-      },
+      headers,
       payload: JSON.stringify({
         prompt_kind: "human_takeover",
         service: "Linear",
@@ -91,6 +104,16 @@ describe("Authenticated human takeover relay & notifications", () => {
       }),
     });
   }
+
+  it("proxies /t/* through apps/web next.config.ts and excludes /t/ from apps/web proxy.ts CSP overwrite", () => {
+    const webDir = resolve(import.meta.dirname, "../../../web");
+    const nextConfig = readFileSync(resolve(webDir, "next.config.ts"), "utf8");
+    expect(nextConfig).toContain('source: "/t/:path*"');
+    expect(nextConfig).toContain("destination: `${apiTarget}/t/:path*`");
+
+    const proxyTs = readFileSync(resolve(webDir, "proxy.ts"), "utf8");
+    expect(proxyTs).toContain("v1/|t/|health");
+  });
 
   it("sends Telegram messages with disable_web_page_preview: true so Telegram never scrapes URLs", async () => {
     process.env.TELEGRAM_BOT_TOKEN = "bot-token-test";
@@ -110,11 +133,95 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(SECRET_REDACT_PATHS).toContain("share_url");
   });
 
-  it("sends ONLY the Trusty Squire relay URL (never upstream_ticket_url), requires owner web auth + CSRF POST, and is single-use", async () => {
+  it("rejects agent-only takeover registration/updates/revocations and binds mutations to originating broker + session", async () => {
+    const owner = await createAccountWithTokens("owner@example.com");
+    const secondBroker = await deps.machineTokenStore.issue(new Date(clockMs));
+    await deps.machineTokenStore.markPaired(secondBroker.token, owner.account.id);
+
+    // Agent-only caller (Bearer mcp_session_... without X-Machine-Token) is refused 403.
+    const agentOnlyCreate = await postTakeover({ agentToken: owner.agentToken });
+    expect(agentOnlyCreate.statusCode).toBe(403);
+    expect(agentOnlyCreate.json()).toEqual({ error: "broker_auth_required" });
+
+    // Unpaired machine token is refused 403.
+    const unpaired = await deps.machineTokenStore.issue(new Date(clockMs));
+    const unpairedCreate = await postTakeover({
+      agentToken: owner.agentToken,
+      machineToken: unpaired.token,
+    });
+    expect(unpairedCreate.statusCode).toBe(403);
+
+    // Valid broker creates attempt bound to (owner, machineToken, sess-1).
+    const createdRes = await postTakeover(owner, { session_id: "sess-1" });
+    expect(createdRes.statusCode).toBe(200);
+    const created = createdRes.json() as { attempt_id: string };
+
+    // Agent-only PATCH and revoke are rejected 403.
+    const agentOnlyPatch = await app.inject({
+      method: "PATCH",
+      url: `/v1/takeovers/${created.attempt_id}/upstream`,
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${owner.agentToken}`,
+      },
+      payload: JSON.stringify({
+        session_id: "sess-1",
+        upstream_ticket_url: "https://hijack.trycloudflare.com/s/11111111111111111111/",
+      }),
+    });
+    expect(agentOnlyPatch.statusCode).toBe(403);
+
+    // Different session_id on same broker cannot replace upstream or revoke.
+    const wrongSessionPatch = await app.inject({
+      method: "PATCH",
+      url: `/v1/takeovers/${created.attempt_id}/upstream`,
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": owner.machineToken,
+      },
+      payload: JSON.stringify({
+        session_id: "sess-other",
+        upstream_ticket_url: "https://hijack.trycloudflare.com/s/11111111111111111111/",
+      }),
+    });
+    expect(wrongSessionPatch.statusCode).toBe(404);
+
+    // Different broker paired to the same account cannot replace upstream either.
+    const wrongBrokerPatch = await app.inject({
+      method: "PATCH",
+      url: `/v1/takeovers/${created.attempt_id}/upstream`,
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": secondBroker.token,
+      },
+      payload: JSON.stringify({
+        session_id: "sess-1",
+        upstream_ticket_url: "https://hijack.trycloudflare.com/s/11111111111111111111/",
+      }),
+    });
+    expect(wrongBrokerPatch.statusCode).toBe(404);
+
+    // Originating broker + originating session succeeds.
+    const okPatch = await app.inject({
+      method: "PATCH",
+      url: `/v1/takeovers/${created.attempt_id}/upstream`,
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": owner.machineToken,
+      },
+      payload: JSON.stringify({
+        session_id: "sess-1",
+        upstream_ticket_url: "https://recovered.trycloudflare.com/s/99999999999999999999/",
+      }),
+    });
+    expect(okPatch.statusCode).toBe(200);
+  });
+
+  it("sends ONLY the Trusty Squire relay URL, completes login->return->confirm->single-use open, and rejects replay", async () => {
     const owner = await createAccountWithTokens("owner@example.com");
     const stranger = await createAccountWithTokens("stranger@example.com");
 
-    const createRes = await postTakeover(owner.agentToken);
+    const createRes = await postTakeover(owner);
     expect(createRes.statusCode).toBe(200);
     const created = createRes.json() as {
       sent: boolean;
@@ -136,8 +243,7 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(mail.text).not.toContain("trycloudflare.com");
     expect(mail.text).not.toContain("abcdef0123456789ABCDEF");
 
-    // Unauthenticated GET / HEAD (e.g. Proofpoint / Safe Links / Telegram preview) is rejected
-    // and does NOT consume or leak the attempt.
+    // Step 1: Unauthenticated browser visit redirects to /login?next=%2Ft%2F<id>.
     const unauthApi = await app.inject({ method: "GET", url: `/t/${created.attempt_id}` });
     expect(unauthApi.statusCode).toBe(401);
     const unauthBrowser = await app.inject({
@@ -148,7 +254,7 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(unauthBrowser.statusCode).toBe(302);
     expect(unauthBrowser.headers.location).toContain(`/login?next=%2Ft%2F${created.attempt_id}`);
 
-    // Another authenticated account is refused 403.
+    // Step 2: Owner signs in and returns to the confirmation page; stranger gets 403.
     const wrongOwner = await app.inject({
       method: "GET",
       url: `/t/${created.attempt_id}`,
@@ -156,7 +262,6 @@ describe("Authenticated human takeover relay & notifications", () => {
     });
     expect(wrongOwner.statusCode).toBe(403);
 
-    // Real owner gets the confirmation HTML + CSRF cookie; upstream URL still not in HTML.
     const ownerGet = await app.inject({
       method: "GET",
       url: `/t/${created.attempt_id}`,
@@ -188,7 +293,7 @@ describe("Authenticated human takeover relay & notifications", () => {
     });
     expect(badCsrf.statusCode).toBe(403);
 
-    // Valid CSRF POST redeems once and 303-redirects to upstream_ticket_url.
+    // Step 3: Valid CSRF POST redeems once and 303-redirects to upstream_ticket_url.
     const openRes = await app.inject({
       method: "POST",
       url: `/t/${created.attempt_id}/open`,
@@ -212,107 +317,81 @@ describe("Authenticated human takeover relay & notifications", () => {
     expect(replayGet.statusCode).toBe(410);
   });
 
-  it("coalesces per (account, profile, registrable_origin), updates upstream on tunnel restart, and enforces burst cap", async () => {
+  it("atomically coalesces concurrent duplicate requests, respects PSL private domains, and enforces burst cap under concurrency", async () => {
     const owner = await createAccountWithTokens("owner@example.com");
 
-    const first = await postTakeover(owner.agentToken, {
-      session_id: "sess-a",
-      registrable_origin: "google.com",
-      real_origin: "https://accounts.google.com",
-      upstream_ticket_url: "https://old-tunnel.trycloudflare.com/s/11111111111111111111/",
-    });
-    expect(first.statusCode).toBe(200);
-    const firstBody = first.json() as { attempt_id: string; relay_url: string; deduped: boolean };
-    expect(firstBody.deduped).toBe(false);
-    expect(forwarder.calls).toHaveLength(1);
-
-    // Second concurrent session on the same (profile, registrable_origin) coalesces AND updates upstream URL!
-    const second = await postTakeover(owner.agentToken, {
-      session_id: "sess-b",
-      registrable_origin: "google.com",
-      real_origin: "https://accounts.google.com",
-      upstream_ticket_url: "https://new-tunnel.trycloudflare.com/s/22222222222222222222/",
-    });
-    expect(second.statusCode).toBe(200);
-    const secondBody = second.json() as { attempt_id: string; relay_url: string; deduped: boolean };
-    expect(secondBody.deduped).toBe(true);
-    expect(secondBody.attempt_id).toBe(firstBody.attempt_id);
-    expect(secondBody.relay_url).toBe(firstBody.relay_url);
-    expect(forwarder.calls).toHaveLength(1);
-
-    // Explicit PATCH /v1/takeovers/:id/upstream also rotates upstream URL cleanly.
-    const patchRes = await app.inject({
-      method: "PATCH",
-      url: `/v1/takeovers/${firstBody.attempt_id}/upstream`,
-      headers: {
-        "content-type": "application/json",
-        authorization: `Bearer ${owner.agentToken}`,
-      },
-      payload: JSON.stringify({
-        upstream_ticket_url: "https://third-tunnel.trycloudflare.com/s/33333333333333333333/",
-      }),
-    });
-    expect(patchRes.statusCode).toBe(200);
-
-    // Redeeming the original relay link lands on the latest rotated upstream URL.
-    const getRes = await app.inject({
-      method: "GET",
-      url: `/t/${firstBody.attempt_id}`,
-      headers: { cookie: owner.webCookie, accept: "text/html" },
-    });
-    const csrfToken = /name="csrf_token"\s+value="([^"]+)"/.exec(getRes.body)![1]!;
-    const setCookies = getRes.headers["set-cookie"];
-    const csrfCookieHeader = (Array.isArray(setCookies) ? setCookies : [setCookies ?? ""])
-      .find((c) => c.startsWith("ts_takeover_csrf="))!
-      .split(";")[0]!;
-    const openRes = await app.inject({
-      method: "POST",
-      url: `/t/${firstBody.attempt_id}/open`,
-      headers: {
-        cookie: `${owner.webCookie}; ${csrfCookieHeader}`,
-        "content-type": "application/x-www-form-urlencoded",
-      },
-      payload: `csrf_token=${encodeURIComponent(csrfToken)}`,
-    });
-    expect(openRes.statusCode).toBe(303);
-    expect(openRes.headers.location).toBe(
-      "https://third-tunnel.trycloudflare.com/s/33333333333333333333/",
+    // 5 concurrent requests on the same registrable domain (`app.co.uk`) must create
+    // exactly ONE attempt and send ONE notification.
+    const concurrentSame = await Promise.all(
+      Array.from({ length: 5 }, (_, idx) =>
+        postTakeover(owner, {
+          session_id: `sess-uk-${idx}`,
+          real_origin: idx % 2 === 0 ? "https://auth.app.co.uk" : "https://billing.app.co.uk",
+          upstream_ticket_url: `https://t-${idx}.trycloudflare.com/s/1111111111111111111${idx}/`,
+        }),
+      ),
     );
+    expect(concurrentSame.every((r) => r.statusCode === 200)).toBe(true);
+    const attemptIds = new Set(
+      concurrentSame.map((r) => (r.json() as { attempt_id: string }).attempt_id),
+    );
+    expect(attemptIds.size).toBe(1);
+    expect(forwarder.calls).toHaveLength(1);
 
-    // Burst cap: 10 distinct attempts in 15 min succeed, 11th returns 429.
-    for (let i = 1; i < 10; i++) {
-      const r = await postTakeover(owner.agentToken, {
-        registrable_origin: `site-${i}.example`,
-        real_origin: `https://site-${i}.example`,
-        notify_channel: "none",
-      });
-      expect(r.statusCode).toBe(200);
-    }
-    const eleventh = await postTakeover(owner.agentToken, {
-      registrable_origin: "site-10.example",
-      real_origin: "https://site-10.example",
+    // Private PSL domains (`foo.github.io` vs `bar.github.io`) must NOT coalesce.
+    const ghFoo = await postTakeover(owner, {
+      session_id: "sess-gh-1",
+      real_origin: "https://foo.github.io",
       notify_channel: "none",
     });
-    expect(eleventh.statusCode).toBe(429);
-    expect(eleventh.json()).toEqual({ error: "takeover_rate_limited" });
+    const ghBar = await postTakeover(owner, {
+      session_id: "sess-gh-2",
+      real_origin: "https://bar.github.io",
+      notify_channel: "none",
+    });
+    expect(ghFoo.statusCode).toBe(200);
+    expect(ghBar.statusCode).toBe(200);
+    expect((ghFoo.json() as { attempt_id: string }).attempt_id).not.toBe(
+      (ghBar.json() as { attempt_id: string }).attempt_id,
+    );
+
+    // Burst cap under concurrency: 3 attempts already created; fire 12 concurrent distinct
+    // origins -> exactly 7 succeed (total 10) and 5 return 429!
+    const burst = await Promise.all(
+      Array.from({ length: 12 }, (_, idx) =>
+        postTakeover(owner, {
+          session_id: `sess-burst-${idx}`,
+          real_origin: `https://burst-site-${idx}.org`,
+          notify_channel: "none",
+        }),
+      ),
+    );
+    const okCount = burst.filter((r) => r.statusCode === 200).length;
+    const limitedCount = burst.filter((r) => r.statusCode === 429).length;
+    expect(okCount).toBe(7);
+    expect(limitedCount).toBe(5);
   });
 
   it("revokes attempt via POST /v1/takeovers/:id/revoke and rejects invalid upstream URLs", async () => {
     const owner = await createAccountWithTokens("owner@example.com");
 
-    const badUrl = await postTakeover(owner.agentToken, {
+    const badUrl = await postTakeover(owner, {
       upstream_ticket_url: "https://evil.example/login?phish=1",
     });
     expect(badUrl.statusCode).toBe(400);
 
     const created = (
-      await postTakeover(owner.agentToken, { notify_channel: "none" })
+      await postTakeover(owner, { session_id: "sess-rev", notify_channel: "none" })
     ).json() as { attempt_id: string };
 
     const revokeRes = await app.inject({
       method: "POST",
       url: `/v1/takeovers/${created.attempt_id}/revoke`,
-      headers: { authorization: `Bearer ${owner.agentToken}` },
+      headers: {
+        "content-type": "application/json",
+        "x-machine-token": owner.machineToken,
+      },
+      payload: JSON.stringify({ session_id: "sess-rev" }),
     });
     expect(revokeRes.statusCode).toBe(200);
     expect(revokeRes.json()).toMatchObject({ ok: true, revoked: true });

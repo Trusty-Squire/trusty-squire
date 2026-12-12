@@ -115,6 +115,7 @@ export async function listenSharedMcp(
                 agentSessionToken: session.agent_session_token,
                 agentIdentity: agentId,
                 ...(session.account_id ? { accountId: session.account_id } : {}),
+                ...(session.machine_token ? { machineToken: session.machine_token } : {}),
               })
             : null;
         };

@@ -257,6 +257,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     requireAgent: auth.requireAgent,
     deps: {
       accountStore: deps.accountStore,
+      machineTokenStore: deps.machineTokenStore,
       humanTakeoverStore: deps.humanTakeoverStore,
       relayBaseUrl: pwaBaseUrl,
       ...(notifyEmailForwarder !== undefined ? { emailForwarder: notifyEmailForwarder } : {}),
@@ -265,7 +266,7 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   });
   await fastify.register(registerHumanTakeoverRoutes, {
     humanTakeoverStore: deps.humanTakeoverStore,
-    requireAgent: auth.requireAgent,
+    machineTokenStore: deps.machineTokenStore,
     webBaseUrl: pwaBaseUrl,
     ...(deps.now !== undefined ? { now: deps.now } : {}),
   });

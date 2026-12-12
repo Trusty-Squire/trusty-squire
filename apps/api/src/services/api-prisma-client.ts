@@ -63,6 +63,7 @@ interface TelegramLinkTokenRow {
 interface HumanTakeoverAttemptRow {
   id: string;
   account_id: string;
+  broker_token_hash: string;
   profile_id: string;
   session_id: string;
   registrable_origin: string;

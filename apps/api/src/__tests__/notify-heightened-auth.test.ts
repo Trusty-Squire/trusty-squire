@@ -63,7 +63,11 @@ describe("POST /v1/notify/heightened-auth", () => {
     return (res.json() as { machine_token: string }).machine_token;
   }
 
-  async function issueAccountToken(email: string): Promise<string> {
+  async function issueAccountTokens(email: string): Promise<{
+    agentToken: string;
+    machineToken: string;
+    accountId: string;
+  }> {
     const account = await deps.accountStore.createAccount(email, "test user");
     const issued = issueAgentSession({
       account_id: account.id,
@@ -72,10 +76,24 @@ describe("POST /v1/notify/heightened-auth", () => {
       now: new Date(),
     });
     await deps.agentSessionStore.insert(issued.record);
-    return issued.raw_token;
+    const machine = await deps.machineTokenStore.issue(new Date());
+    await deps.machineTokenStore.markPaired(machine.token, account.id);
+    return {
+      agentToken: issued.raw_token,
+      machineToken: machine.token,
+      accountId: account.id,
+    };
   }
 
-  async function post(token: string | null, body: unknown) {
+  async function issueAccountToken(email: string): Promise<string> {
+    return (await issueAccountTokens(email)).agentToken;
+  }
+
+  async function post(
+    token: string | null,
+    body: unknown,
+    extraHeaders: Record<string, string> = {},
+  ) {
     const payload =
       body !== null && typeof body === "object" && !Array.isArray(body)
         ? {
@@ -92,6 +110,7 @@ describe("POST /v1/notify/heightened-auth", () => {
       headers: {
         "content-type": "application/json",
         ...(token !== null ? { authorization: `Bearer ${token}` } : {}),
+        ...extraHeaders,
       },
       payload: JSON.stringify(payload),
     });
@@ -223,72 +242,123 @@ describe("POST /v1/notify/heightened-auth", () => {
     expect(forwarder.calls).toHaveLength(1);
   });
 
-  it("delivers a captcha hand-off with its live share link over Telegram, else email", async () => {
-    const shareUrl = "https://share.trustysquire.ai/s/captcha-token/";
-    const token = await issueAccountToken("user@example.com");
-    const emailed = await post(token, {
+  it("delivers a captcha hand-off via the authenticated relay (never raw viewer ticket) over Telegram, else email, and rejects agent-only callers", async () => {
+    const shareUrl = "https://share.trustysquire.ai/s/captcha_token_12345678/";
+    const { agentToken, machineToken, accountId } = await issueAccountTokens("user@example.com");
+
+    // Agent-only request carrying a share_url is rejected 403.
+    const agentOnly = await post(agentToken, {
       service: "beatapi.io",
       digit: null,
       prompt_kind: "captcha",
       share_url: shareUrl,
     });
+    expect(agentOnly.statusCode).toBe(403);
+    expect(agentOnly.json()).toEqual({ error: "broker_auth_required" });
+
+    const emailed = await post(
+      agentToken,
+      {
+        service: "beatapi.io",
+        digit: null,
+        prompt_kind: "captcha",
+        share_url: shareUrl,
+      },
+      { "x-machine-token": machineToken },
+    );
     expect(emailed.statusCode).toBe(200);
+    const emailedJson = emailed.json() as { relay_url: string; takeover_attempt_id: string };
+    expect(emailedJson.relay_url).toMatch(/\/t\/[A-Za-z0-9_-]{12,}$/);
     expect(forwarder.calls[0]?.subject).toBe(
       "Trusty Squire: complete a human check for beatapi.io",
     );
-    expect(forwarder.calls[0]?.text ?? "").toContain(shareUrl);
+    expect(forwarder.calls[0]?.text ?? "").toContain(emailedJson.relay_url);
+    expect(forwarder.calls[0]?.text ?? "").not.toContain(shareUrl);
 
     process.env.TELEGRAM_BOT_TOKEN = "test-token";
     const telegramFetch = vi.fn(async () => new Response("{}", { status: 200 }));
     vi.stubGlobal("fetch", telegramFetch);
-    const tokenRow = await deps.agentSessionStore.findActiveByHash(hashToken(token), new Date());
-    await deps.accountStore.setTelegramChatId(tokenRow!.account_id, "chat-42");
-    const sent = await post(token, {
-      service: "beatapi.io",
-      digit: null,
-      prompt_kind: "captcha",
-      share_url: shareUrl,
-      challenge_revision: "revision-2",
-    });
-    expect(sent.json()).toMatchObject({ sent: true, delivery: { channel: "telegram" } });
+    await deps.accountStore.setTelegramChatId(accountId, "chat-42");
+    const sent = await post(
+      agentToken,
+      {
+        service: "beatapi.io",
+        digit: null,
+        prompt_kind: "captcha",
+        share_url: shareUrl,
+        challenge_revision: "revision-2",
+      },
+      { "x-machine-token": machineToken },
+    );
+    const sentJson = sent.json() as { sent: boolean; relay_url: string; delivery: { channel: string } };
+    expect(sentJson).toMatchObject({ sent: true, delivery: { channel: "telegram" } });
     const [, init] = telegramFetch.mock.calls[0] as unknown as [string, RequestInit];
-    expect((JSON.parse(String(init.body)) as { text: string }).text).toContain(shareUrl);
+    const tgText = (JSON.parse(String(init.body)) as { text: string }).text;
+    expect(tgText).toContain(sentJson.relay_url);
+    expect(tgText).not.toContain(shareUrl);
     expect(forwarder.calls).toHaveLength(1);
   });
 
-  it("follows a delivered linkless captcha alert once with the link-bearing alert", async () => {
-    const token = await issueAccountToken("user@example.com");
+  it("follows a delivered linkless captcha alert once with the relayed link-bearing alert", async () => {
+    const { agentToken, machineToken } = await issueAccountTokens("user@example.com");
     const base = { service: "beatapi.io", digit: null, prompt_kind: "captcha" };
-    const link = { ...base, share_url: "https://share.trustysquire.ai/s/late/" };
-    expect((await post(token, base)).json()).toMatchObject({ sent: true });
-    expect((await post(token, base)).json()).toMatchObject({ sent: false, deduped: true });
-    expect((await post(token, link)).json()).toMatchObject({ sent: true });
-    expect((await post(token, link)).json()).toMatchObject({ sent: false, deduped: true });
-    expect((await post(token, base)).json()).toMatchObject({ sent: false, deduped: true });
+    const link = {
+      ...base,
+      share_url: "https://share.trustysquire.ai/s/late_captcha_token_1234/",
+    };
+    expect((await post(agentToken, base)).json()).toMatchObject({ sent: true });
+    expect((await post(agentToken, base)).json()).toMatchObject({ sent: false, deduped: true });
+    const withLink = await post(agentToken, link, { "x-machine-token": machineToken });
+    const withLinkJson = withLink.json() as { sent: boolean; relay_url: string };
+    expect(withLinkJson).toMatchObject({ sent: true });
+    expect((await post(agentToken, link, { "x-machine-token": machineToken })).json()).toMatchObject({
+      sent: false,
+      deduped: true,
+    });
+    expect((await post(agentToken, base)).json()).toMatchObject({ sent: false, deduped: true });
     expect(forwarder.calls).toHaveLength(2);
-    expect(forwarder.calls[1]?.text ?? "").toContain("https://share.trustysquire.ai/s/late/");
+    expect(forwarder.calls[1]?.text ?? "").toContain(withLinkJson.relay_url);
+    expect(forwarder.calls[1]?.text ?? "").not.toContain("late_captcha_token_1234");
   });
 
-  it("delivers a replacement captcha share link once and dedupes its repeats", async () => {
-    const token = await issueAccountToken("user@example.com");
+  it("delivers a replacement captcha share link via relay once and dedupes its repeats", async () => {
+    const { agentToken, machineToken } = await issueAccountTokens("user@example.com");
     const base = { service: "beatapi.io", digit: null, prompt_kind: "captcha" };
-    const first = { ...base, share_url: "https://share.trustysquire.ai/s/first/" };
-    const replaced = { ...base, share_url: "https://share.trustysquire.ai/s/replaced/" };
-    expect((await post(token, first)).json()).toMatchObject({ sent: true });
-    expect((await post(token, replaced)).json()).toMatchObject({ sent: true });
-    expect((await post(token, replaced)).json()).toMatchObject({ sent: false, deduped: true });
-    expect((await post(token, first)).json()).toMatchObject({ sent: false, deduped: true });
-    expect((await post(token, base)).json()).toMatchObject({ sent: false, deduped: true });
-    expect(forwarder.calls.map((c) => (c.text ?? "").includes("/s/replaced/"))).toEqual([false, true]);
+    const first = {
+      ...base,
+      share_url: "https://share.trustysquire.ai/s/first_captcha_token_123/",
+    };
+    const replaced = {
+      ...base,
+      share_url: "https://share.trustysquire.ai/s/replaced_captcha_token1/",
+    };
+    const r1 = await post(agentToken, first, { "x-machine-token": machineToken });
+    const r2 = await post(agentToken, replaced, { "x-machine-token": machineToken });
+    expect(r1.json()).toMatchObject({ sent: true });
+    expect(r2.json()).toMatchObject({ sent: true });
+    expect(
+      (await post(agentToken, replaced, { "x-machine-token": machineToken })).json(),
+    ).toMatchObject({ sent: false, deduped: true });
+    expect(
+      (await post(agentToken, first, { "x-machine-token": machineToken })).json(),
+    ).toMatchObject({ sent: false, deduped: true });
+    expect((await post(agentToken, base)).json()).toMatchObject({ sent: false, deduped: true });
+    expect(forwarder.calls).toHaveLength(2);
+    expect(forwarder.calls[1]?.text ?? "").toContain((r2.json() as { relay_url: string }).relay_url);
+    expect(forwarder.calls[1]?.text ?? "").not.toContain("replaced_captcha_token1");
   });
 
   it("rejects a non-http(s) share link", async () => {
-    const token = await issueAccountToken("user@example.com");
-    const res = await post(token, {
-      service: "beatapi.io",
-      prompt_kind: "captcha",
-      share_url: "javascript:alert(1)",
-    });
+    const { agentToken, machineToken } = await issueAccountTokens("user@example.com");
+    const res = await post(
+      agentToken,
+      {
+        service: "beatapi.io",
+        prompt_kind: "captcha",
+        share_url: "javascript:alert(1)",
+      },
+      { "x-machine-token": machineToken },
+    );
     expect(res.statusCode).toBe(400);
     expect(res.json()).toMatchObject({ error: "invalid_share_url" });
     expect(forwarder.calls).toHaveLength(0);

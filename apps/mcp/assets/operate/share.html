@@ -162,7 +162,12 @@
       const context = canvas.getContext("2d");
       const endpoint = new URL("stream", location.href);
       endpoint.protocol = location.protocol === "https:" ? "wss:" : "ws:";
-      const socket = new WebSocket(endpoint);
+      let socket = null;
+      let permanentEnd = false;
+      let reconnectTimer = null;
+      let reconnectDelayMs = 250;
+      let disconnectStartedAt = 0;
+      const MAX_RECONNECT_WINDOW_MS = 95_000;
       const dialogPanel = document.getElementById("native-dialog");
       const dialogText = document.getElementById("dialog-text");
       let nativeDialog = null;
@@ -185,7 +190,7 @@
       let nextFrame = null;
       let frameEpoch = 0;
       function send(message) {
-        if (socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
+        if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
       }
       function sendText(value) {
         for (let offset = 0; offset < value.length; offset += 500)
@@ -218,63 +223,116 @@
         };
         image.src = "data:image/jpeg;base64," + data;
       }
-      socket.onmessage = (event) => {
-        const message = JSON.parse(event.data);
-        if (message.type === "native_dialogs") {
-          const previous = nativeDialog?.id;
-          nativeDialog = message.dialogs[0] ?? null;
-          dialogPanel.hidden = nativeDialog === null;
-          document.getElementById("screen").inert = nativeDialog !== null;
-          if (nativeDialog) {
-            document.getElementById("dialog-message").textContent = nativeDialog.text;
-            dialogText.hidden = nativeDialog.type !== "prompt";
-            if (previous !== nativeDialog.id) {
-              dialogText.value = nativeDialog.default_value;
-              document.getElementById("dialog-accept").focus();
-            }
-          } else if (message.notices?.length) state.textContent = message.notices.at(-1);
+      function scheduleReconnect() {
+        if (permanentEnd || reconnectTimer !== null) return;
+        const now = Date.now();
+        if (!disconnectStartedAt) disconnectStartedAt = now;
+        if (now - disconnectStartedAt >= MAX_RECONNECT_WINDOW_MS) {
+          permanentEnd = true;
+          state.textContent = "Live view ended";
+          return;
         }
-        if (message.type === "frame") paint(message.data);
-        if (message.type === "blank") {
-          frameEpoch++;
-          nextFrame = null;
-          context.clearRect(0, 0, canvas.width, canvas.height);
+        state.textContent = "Reconnecting… (control paused)";
+        const delay = reconnectDelayMs;
+        reconnectDelayMs = Math.min(reconnectDelayMs * 2, 3000);
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null;
+          connectSocket();
+        }, delay);
+      }
+      function connectSocket() {
+        if (permanentEnd) return;
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
         }
-        if (message.type === "navigation") {
-          const verifiedOrigin = typeof message.origin === "string" && message.origin ? message.origin : "";
-          const verifiedUrl = typeof message.url === "string" ? message.url : "";
-          originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
-          originBar.title = verifiedUrl || verifiedOrigin;
-        }
-        if (message.type === "control") {
-          state.textContent =
-            message.state === "human"
-              ? "You are controlling the browser"
-              : "Watching — touch to take control";
-          handbackBtn.hidden = message.state !== "human";
-        }
-        if (message.type === "handoff") {
-          // Zero-URL handoff: navigate strictly to the fixed `/install/channels`
-          // path on the server-baked install origin — never trust a URL over WS.
-          const rawBase = document.body.getAttribute("data-handoff-base") || "";
-          if (rawBase && !rawBase.startsWith("__SQUIRE_")) {
-            try {
-              const target = new URL("/install/channels", rawBase);
-              if (target.protocol === "https:" || target.hostname === "127.0.0.1" || target.hostname === "localhost") {
-                location.assign(target.toString());
+        const ws = new WebSocket(endpoint);
+        socket = ws;
+        ws.onopen = () => {
+          if (socket !== ws) return;
+          reconnectDelayMs = 250;
+          disconnectStartedAt = 0;
+        };
+        ws.onmessage = (event) => {
+          if (socket !== ws) return;
+          const message = JSON.parse(event.data);
+          if (message.type === "native_dialogs") {
+            const previous = nativeDialog?.id;
+            nativeDialog = message.dialogs[0] ?? null;
+            dialogPanel.hidden = nativeDialog === null;
+            document.getElementById("screen").inert = nativeDialog !== null;
+            if (nativeDialog) {
+              document.getElementById("dialog-message").textContent = nativeDialog.text;
+              dialogText.hidden = nativeDialog.type !== "prompt";
+              if (previous !== nativeDialog.id) {
+                dialogText.value = nativeDialog.default_value;
+                document.getElementById("dialog-accept").focus();
               }
-            } catch {
-              // Ignore malformed base.
+            } else if (message.notices?.length) state.textContent = message.notices.at(-1);
+          }
+          if (message.type === "frame") paint(message.data);
+          if (message.type === "blank") {
+            frameEpoch++;
+            nextFrame = null;
+            context.clearRect(0, 0, canvas.width, canvas.height);
+          }
+          if (message.type === "navigation") {
+            const verifiedOrigin = typeof message.origin === "string" && message.origin ? message.origin : "";
+            const verifiedUrl = typeof message.url === "string" ? message.url : "";
+            originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
+            originBar.title = verifiedUrl || verifiedOrigin;
+          }
+          if (message.type === "control") {
+            state.textContent =
+              message.state === "human"
+                ? "You are controlling the browser"
+                : "Watching — touch to take control";
+            handbackBtn.hidden = message.state !== "human";
+          }
+          if (message.type === "handoff") {
+            // Zero-URL handoff: navigate strictly to the fixed `/install/channels`
+            // path on the server-baked install origin — never trust a URL over WS.
+            const rawBase = document.body.getAttribute("data-handoff-base") || "";
+            if (rawBase && !rawBase.startsWith("__SQUIRE_")) {
+              try {
+                const target = new URL("/install/channels", rawBase);
+                if (target.protocol === "https:" || target.hostname === "127.0.0.1" || target.hostname === "localhost") {
+                  permanentEnd = true;
+                  location.assign(target.toString());
+                }
+              } catch {
+                // Ignore malformed base.
+              }
             }
           }
+        };
+        ws.onclose = (event) => {
+          if (socket !== ws) return;
+          if (event.code === 1000 || event.code === 4000) {
+            permanentEnd = true;
+            state.textContent = "Live view ended";
+            return;
+          }
+          scheduleReconnect();
+        };
+        ws.onerror = () => {
+          if (socket !== ws) return;
+          if (permanentEnd) state.textContent = "Live view connection failed";
+        };
+      }
+      connectSocket();
+      document.addEventListener("visibilitychange", () => {
+        if (!document.hidden && !permanentEnd && (!socket || socket.readyState === WebSocket.CLOSED)) {
+          reconnectDelayMs = 250;
+          connectSocket();
         }
-      };
-      socket.onclose = () => {
-        state.textContent = "Live view ended";
-      };
-      socket.onerror = () => {
-        state.textContent = "Live view connection failed";
-      };
+      });
+      window.addEventListener("online", () => {
+        if (!permanentEnd && (!socket || socket.readyState === WebSocket.CLOSED)) {
+          reconnectDelayMs = 250;
+          connectSocket();
+        }
+      });
       function point(event) {
         const bounds = canvas.getBoundingClientRect();
         const imageRatio = canvas.width / canvas.height;
@@ -326,9 +384,13 @@
       );
       canvas.addEventListener("keydown", (event) => {
         if ((event.ctrlKey || event.metaKey || event.altKey) && /^[a-z]$/i.test(event.key)) {
-          // Do NOT suppress Cmd/Ctrl+V (paste) so the browser fires the native
-          // `paste` event and delivers clipboard text cleanly via `{type:"text"}`.
-          if ((event.ctrlKey || event.metaKey) && !event.altKey && event.key.toLowerCase() === "v") {
+          // Do NOT suppress Cmd/Ctrl+C/X/V so native clipboard shortcuts work
+          // cleanly and `paste` delivers clipboard text via `{type:"text"}`.
+          if (
+            (event.ctrlKey || event.metaKey) &&
+            !event.altKey &&
+            ["c", "v", "x"].includes(event.key.toLowerCase())
+          ) {
             return;
           }
           event.preventDefault();
@@ -425,7 +487,14 @@
           sendText(text);
         }
       });
-      window.addEventListener("pagehide", () => socket.close());
+      window.addEventListener("pagehide", () => {
+        permanentEnd = true;
+        if (reconnectTimer !== null) {
+          clearTimeout(reconnectTimer);
+          reconnectTimer = null;
+        }
+        socket?.close();
+      });
     </script>
   </body>
 </html>

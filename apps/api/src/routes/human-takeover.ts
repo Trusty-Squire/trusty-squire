@@ -7,14 +7,18 @@
 //   POST /t/:attemptId/open            Single-use CSRF-protected redemption
 //                                      that redirects (303) to the broker's
 //                                      upstream single-use viewer ticket URL.
-//   PATCH /v1/takeovers/:attemptId/upstream  Broker updates upstream URL on
-//                                      tunnel restart (same relay link survives).
-//   POST  /v1/takeovers/:attemptId/revoke    Broker revokes attempt on handback
-//                                      or session close.
+//   PATCH /v1/takeovers/:attemptId/upstream  Broker-authenticated upstream URL
+//                                      update on tunnel restart (bound to the
+//                                      originating broker token + session_id).
+//   POST  /v1/takeovers/:attemptId/revoke    Broker-authenticated revoke on
+//                                      handback or session close (bound to the
+//                                      originating broker token + session_id).
 
-import { randomBytes, timingSafeEqual } from "node:crypto";
+import { createHash, randomBytes, timingSafeEqual } from "node:crypto";
 import type { FastifyInstance, FastifyReply, FastifyRequest } from "fastify";
 import type { HumanTakeoverStore } from "../services/human-takeover-store.js";
+import type { MachineTokenStore } from "../services/machine-tokens.js";
+import { extractMachineToken } from "./install.js";
 
 export const TAKEOVER_MAX_TTL_MS = 30 * 60 * 1000;
 export const TAKEOVER_DEFAULT_TTL_MS = 10 * 60 * 1000;
@@ -24,6 +28,67 @@ const SHARE_PATH_RE = /^\/s\/[A-Za-z0-9_-]{16,128}\/$/;
 
 export function isValidAttemptId(value: string): boolean {
   return ATTEMPT_ID_RE.test(value);
+}
+
+export function hashBrokerToken(token: string): string {
+  return createHash("sha256").update(token, "utf8").digest("hex");
+}
+
+export type BrokerAuthResult =
+  | {
+      readonly ok: true;
+      readonly accountId: string;
+      readonly brokerTokenHash: string;
+    }
+  | {
+      readonly ok: false;
+      readonly status: 401 | 403;
+      readonly error: string;
+    };
+
+/**
+ * Authenticate a broker-only takeover mutation/registration using the local
+ * broker's paired `machine_token` (`X-Machine-Token: tsm_...`). Rejects
+ * agent-session-only requests (403 `broker_auth_required`) so a prompt-injected
+ * or rogue agent holding only `mcp_session_...` cannot register phished origins
+ * or swap upstream viewer tickets.
+ */
+export async function authenticateBrokerForTakeover(
+  req: FastifyRequest,
+  machineTokenStore: MachineTokenStore | undefined,
+): Promise<BrokerAuthResult> {
+  if (machineTokenStore === undefined) {
+    return { ok: false, status: 403, error: "broker_auth_required" };
+  }
+  const token = extractMachineToken(req);
+  if (token === null) {
+    // Distinguish agent-only callers (403) from completely unauthenticated calls (401).
+    return req.auth?.kind === "agent"
+      ? { ok: false, status: 403, error: "broker_auth_required" }
+      : { ok: false, status: 401, error: "broker_auth_required" };
+  }
+  const row = await machineTokenStore.find(token);
+  if (row === null || row.paired_account_id === null) {
+    return { ok: false, status: 403, error: "invalid_broker_token" };
+  }
+  if (req.auth?.kind === "agent" && req.auth.account_id !== row.paired_account_id) {
+    return { ok: false, status: 403, error: "broker_account_mismatch" };
+  }
+  return {
+    ok: true,
+    accountId: row.paired_account_id,
+    brokerTokenHash: hashBrokerToken(row.token),
+  };
+}
+
+function extractBrokerSessionId(req: FastifyRequest, body: Record<string, unknown> | null): string | null {
+  const fromBody =
+    body !== null && typeof body.session_id === "string" ? body.session_id.trim() : "";
+  const rawHeader = req.headers["x-broker-session-id"];
+  const fromHeader = typeof rawHeader === "string" ? rawHeader.trim() : "";
+  const chosen = fromBody.length > 0 ? fromBody : fromHeader;
+  if (chosen.length === 0 || chosen.length > 128) return null;
+  return chosen;
 }
 
 /**
@@ -190,7 +255,7 @@ export async function registerHumanTakeoverRoutes(
   fastify: FastifyInstance,
   opts: {
     humanTakeoverStore: HumanTakeoverStore;
-    requireAgent: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
+    machineTokenStore: MachineTokenStore;
     webBaseUrl: string;
     now?: () => Date;
   },
@@ -362,8 +427,12 @@ export async function registerHumanTakeoverRoutes(
 
   fastify.patch<{ Params: { attemptId: string } }>(
     "/v1/takeovers/:attemptId/upstream",
-    { preHandler: opts.requireAgent },
     async (req, reply) => {
+      const brokerAuth = await authenticateBrokerForTakeover(req, opts.machineTokenStore);
+      if (!brokerAuth.ok) {
+        reply.code(brokerAuth.status).send({ error: brokerAuth.error });
+        return;
+      }
       const { attemptId } = req.params;
       if (!isValidAttemptId(attemptId)) {
         reply.code(404).send({ error: "not_found" });
@@ -375,6 +444,11 @@ export async function registerHumanTakeoverRoutes(
           : null;
       if (body === null) {
         reply.code(400).send({ error: "invalid_body" });
+        return;
+      }
+      const sessionId = extractBrokerSessionId(req, body);
+      if (sessionId === null) {
+        reply.code(400).send({ error: "missing_session_id" });
         return;
       }
       const upstreamTicketUrl = validateUpstreamTicketUrl(body.upstream_ticket_url);
@@ -402,7 +476,9 @@ export async function registerHumanTakeoverRoutes(
 
       const updated = await opts.humanTakeoverStore.updateUpstreamUrl({
         id: attemptId,
-        accountId: req.auth!.account_id,
+        accountId: brokerAuth.accountId,
+        brokerTokenHash: brokerAuth.brokerTokenHash,
+        sessionId,
         upstreamTicketUrl,
         ...(expiresAt !== undefined ? { expiresAt } : {}),
         now: current,
@@ -417,16 +493,31 @@ export async function registerHumanTakeoverRoutes(
 
   fastify.post<{ Params: { attemptId: string } }>(
     "/v1/takeovers/:attemptId/revoke",
-    { preHandler: opts.requireAgent },
     async (req, reply) => {
+      const brokerAuth = await authenticateBrokerForTakeover(req, opts.machineTokenStore);
+      if (!brokerAuth.ok) {
+        reply.code(brokerAuth.status).send({ error: brokerAuth.error });
+        return;
+      }
       const { attemptId } = req.params;
       if (!isValidAttemptId(attemptId)) {
         reply.code(404).send({ error: "not_found" });
         return;
       }
+      const body =
+        req.body !== null && typeof req.body === "object"
+          ? (req.body as Record<string, unknown>)
+          : null;
+      const sessionId = extractBrokerSessionId(req, body);
+      if (sessionId === null) {
+        reply.code(400).send({ error: "missing_session_id" });
+        return;
+      }
       const revoked = await opts.humanTakeoverStore.revoke({
         id: attemptId,
-        accountId: req.auth!.account_id,
+        accountId: brokerAuth.accountId,
+        brokerTokenHash: brokerAuth.brokerTokenHash,
+        sessionId,
         now: now(),
       });
       reply.code(200).send({ ok: true, revoked, attempt_id: attemptId });

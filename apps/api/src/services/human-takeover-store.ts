@@ -2,7 +2,7 @@
 //
 // Stores short-lived takeover attempts backing `https://trustysquire.ai/t/<id>`
 // so notifications never carry raw broker tunnel URLs, multi-instance Fly
-// deploys share dedupe and burst rate limits, tunnel restarts update the
+// deploys share atomic dedupe and burst rate limits, tunnel restarts update the
 // existing attempt in place, and redemption is strictly single-use and
 // owner-authenticated.
 
@@ -11,6 +11,7 @@ import type { ApiPrismaClient } from "./api-prisma-client.js";
 export interface HumanTakeoverAttemptRecord {
   id: string;
   account_id: string;
+  broker_token_hash: string;
   profile_id: string;
   session_id: string;
   registrable_origin: string;
@@ -27,6 +28,7 @@ export interface HumanTakeoverAttemptRecord {
 export interface CreateHumanTakeoverAttemptInput {
   id: string;
   account_id: string;
+  broker_token_hash: string;
   profile_id: string;
   session_id: string;
   registrable_origin: string;
@@ -36,6 +38,29 @@ export interface CreateHumanTakeoverAttemptInput {
   upstream_ticket_url: string;
   expires_at: Date;
   created_at: Date;
+}
+
+export type ReserveTakeoverOutcome =
+  | { readonly kind: "created"; readonly attempt: HumanTakeoverAttemptRecord }
+  | { readonly kind: "coalesced"; readonly attempt: HumanTakeoverAttemptRecord }
+  | { readonly kind: "rate_limited" };
+
+export interface ReserveTakeoverInput {
+  readonly id: string;
+  readonly accountId: string;
+  readonly brokerTokenHash: string;
+  readonly profileId: string;
+  readonly sessionId: string;
+  readonly registrableOrigin: string;
+  readonly realOrigin: string;
+  readonly service: string;
+  readonly quotedReason: string | null;
+  readonly upstreamTicketUrl: string;
+  readonly expiresAt: Date;
+  readonly now: Date;
+  readonly dedupeWindowMs: number;
+  readonly burstWindowMs: number;
+  readonly burstCap: number;
 }
 
 export interface HumanTakeoverStore {
@@ -49,9 +74,18 @@ export interface HumanTakeoverStore {
     dedupeWindowMs: number;
   }): Promise<HumanTakeoverAttemptRecord | null>;
   countRecentByAccount(accountId: string, since: Date): Promise<number>;
+  /**
+   * Atomically check for an active coalesced attempt, enforce the per-account
+   * burst cap, and insert a new attempt if neither tripped. Serializes
+   * concurrent requests across processes/Fly instances in Postgres via a
+   * transaction-scoped advisory lock keyed on the account.
+   */
+  reserveOrCoalesce(input: ReserveTakeoverInput): Promise<ReserveTakeoverOutcome>;
   updateUpstreamUrl(params: {
     id: string;
     accountId: string;
+    brokerTokenHash: string;
+    sessionId: string;
     upstreamTicketUrl: string;
     expiresAt?: Date;
     now: Date;
@@ -61,7 +95,13 @@ export interface HumanTakeoverStore {
     accountId: string;
     now: Date;
   }): Promise<HumanTakeoverAttemptRecord | null>;
-  revoke(params: { id: string; accountId: string; now: Date }): Promise<boolean>;
+  revoke(params: {
+    id: string;
+    accountId: string;
+    brokerTokenHash: string;
+    sessionId: string;
+    now: Date;
+  }): Promise<boolean>;
   deleteExpired(now: Date): Promise<number>;
 }
 
@@ -83,13 +123,13 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
     return rec === undefined ? null : { ...rec };
   }
 
-  async findActiveCoalesced(params: {
+  private findActiveCoalescedSync(params: {
     accountId: string;
     profileId: string;
     registrableOrigin: string;
     now: Date;
     dedupeWindowMs: number;
-  }): Promise<HumanTakeoverAttemptRecord | null> {
+  }): HumanTakeoverAttemptRecord | null {
     const windowStartMs = params.now.getTime() - params.dedupeWindowMs;
     let best: HumanTakeoverAttemptRecord | null = null;
     for (const rec of this.records.values()) {
@@ -107,10 +147,21 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
         }
       }
     }
+    return best;
+  }
+
+  async findActiveCoalesced(params: {
+    accountId: string;
+    profileId: string;
+    registrableOrigin: string;
+    now: Date;
+    dedupeWindowMs: number;
+  }): Promise<HumanTakeoverAttemptRecord | null> {
+    const best = this.findActiveCoalescedSync(params);
     return best === null ? null : { ...best };
   }
 
-  async countRecentByAccount(accountId: string, since: Date): Promise<number> {
+  private countRecentByAccountSync(accountId: string, since: Date): number {
     let count = 0;
     const sinceMs = since.getTime();
     for (const rec of this.records.values()) {
@@ -121,9 +172,64 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
     return count;
   }
 
+  async countRecentByAccount(accountId: string, since: Date): Promise<number> {
+    return this.countRecentByAccountSync(accountId, since);
+  }
+
+  async reserveOrCoalesce(input: ReserveTakeoverInput): Promise<ReserveTakeoverOutcome> {
+    // Synchronous single-turn check + count + insert: zero `await` points so
+    // concurrent callers cannot race duplicates or exceed the burst limit.
+    const existing = this.findActiveCoalescedSync({
+      accountId: input.accountId,
+      profileId: input.profileId,
+      registrableOrigin: input.registrableOrigin,
+      now: input.now,
+      dedupeWindowMs: input.dedupeWindowMs,
+    });
+    if (existing !== null) {
+      if (
+        existing.broker_token_hash === input.brokerTokenHash &&
+        existing.session_id === input.sessionId
+      ) {
+        existing.upstream_ticket_url = input.upstreamTicketUrl;
+        existing.expires_at = input.expiresAt;
+      }
+      return { kind: "coalesced", attempt: { ...existing } };
+    }
+
+    const recentCount = this.countRecentByAccountSync(
+      input.accountId,
+      new Date(input.now.getTime() - input.burstWindowMs),
+    );
+    if (recentCount >= input.burstCap) {
+      return { kind: "rate_limited" };
+    }
+
+    const rec: HumanTakeoverAttemptRecord = {
+      id: input.id,
+      account_id: input.accountId,
+      broker_token_hash: input.brokerTokenHash,
+      profile_id: input.profileId,
+      session_id: input.sessionId,
+      registrable_origin: input.registrableOrigin,
+      real_origin: input.realOrigin,
+      service: input.service,
+      quoted_reason: input.quotedReason,
+      upstream_ticket_url: input.upstreamTicketUrl,
+      expires_at: input.expiresAt,
+      redeemed_at: null,
+      revoked_at: null,
+      created_at: input.now,
+    };
+    this.records.set(rec.id, rec);
+    return { kind: "created", attempt: { ...rec } };
+  }
+
   async updateUpstreamUrl(params: {
     id: string;
     accountId: string;
+    brokerTokenHash: string;
+    sessionId: string;
     upstreamTicketUrl: string;
     expiresAt?: Date;
     now: Date;
@@ -132,6 +238,8 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
     if (
       rec === undefined ||
       rec.account_id !== params.accountId ||
+      rec.broker_token_hash !== params.brokerTokenHash ||
+      rec.session_id !== params.sessionId ||
       rec.revoked_at !== null ||
       rec.redeemed_at !== null ||
       rec.expires_at.getTime() <= params.now.getTime()
@@ -164,9 +272,21 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
     return { ...rec };
   }
 
-  async revoke(params: { id: string; accountId: string; now: Date }): Promise<boolean> {
+  async revoke(params: {
+    id: string;
+    accountId: string;
+    brokerTokenHash: string;
+    sessionId: string;
+    now: Date;
+  }): Promise<boolean> {
     const rec = this.records.get(params.id);
-    if (rec === undefined || rec.account_id !== params.accountId || rec.revoked_at !== null) {
+    if (
+      rec === undefined ||
+      rec.account_id !== params.accountId ||
+      rec.broker_token_hash !== params.brokerTokenHash ||
+      rec.session_id !== params.sessionId ||
+      rec.revoked_at !== null
+    ) {
       return false;
     }
     rec.revoked_at = params.now;
@@ -194,6 +314,7 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
       data: {
         id: input.id,
         account_id: input.account_id,
+        broker_token_hash: input.broker_token_hash,
         profile_id: input.profile_id,
         session_id: input.session_id,
         registrable_origin: input.registrable_origin,
@@ -246,9 +367,94 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
     });
   }
 
+  async reserveOrCoalesce(input: ReserveTakeoverInput): Promise<ReserveTakeoverOutcome> {
+    return await this.prisma.$transaction(async (tx) => {
+      // Serialize concurrent takeover reservations for the same account across
+      // all API instances so lookup + burst count + insert is atomic.
+      const lockKey = `human_takeover:${input.accountId}`;
+      await tx.$queryRawUnsafe(`SELECT pg_advisory_xact_lock(hashtext($1))`, lockKey);
+
+      const dedupeSince = new Date(input.now.getTime() - input.dedupeWindowMs);
+      const existingRows = await tx.humanTakeoverAttempt.findMany({
+        where: {
+          account_id: input.accountId,
+          profile_id: input.profileId,
+          registrable_origin: input.registrableOrigin,
+          revoked_at: null,
+          redeemed_at: null,
+          expires_at: { gt: input.now },
+          created_at: { gte: dedupeSince },
+        },
+        orderBy: { created_at: "desc" },
+        take: 1,
+      });
+      const existing = existingRows[0];
+      if (existing !== undefined) {
+        if (
+          existing.broker_token_hash === input.brokerTokenHash &&
+          existing.session_id === input.sessionId
+        ) {
+          await tx.humanTakeoverAttempt.updateMany({
+            where: {
+              id: existing.id,
+              account_id: input.accountId,
+              broker_token_hash: input.brokerTokenHash,
+              session_id: input.sessionId,
+              revoked_at: null,
+              redeemed_at: null,
+            },
+            data: {
+              upstream_ticket_url: input.upstreamTicketUrl,
+              expires_at: input.expiresAt,
+            },
+          });
+          return {
+            kind: "coalesced" as const,
+            attempt: {
+              ...existing,
+              upstream_ticket_url: input.upstreamTicketUrl,
+              expires_at: input.expiresAt,
+            },
+          };
+        }
+        return { kind: "coalesced" as const, attempt: { ...existing } };
+      }
+
+      const recentCount = await tx.humanTakeoverAttempt.count({
+        where: {
+          account_id: input.accountId,
+          created_at: { gte: new Date(input.now.getTime() - input.burstWindowMs) },
+        },
+      });
+      if (recentCount >= input.burstCap) {
+        return { kind: "rate_limited" as const };
+      }
+
+      const created = await tx.humanTakeoverAttempt.create({
+        data: {
+          id: input.id,
+          account_id: input.accountId,
+          broker_token_hash: input.brokerTokenHash,
+          profile_id: input.profileId,
+          session_id: input.sessionId,
+          registrable_origin: input.registrableOrigin,
+          real_origin: input.realOrigin,
+          service: input.service,
+          quoted_reason: input.quotedReason,
+          upstream_ticket_url: input.upstreamTicketUrl,
+          expires_at: input.expiresAt,
+          created_at: input.now,
+        },
+      });
+      return { kind: "created" as const, attempt: { ...created } };
+    });
+  }
+
   async updateUpstreamUrl(params: {
     id: string;
     accountId: string;
+    brokerTokenHash: string;
+    sessionId: string;
     upstreamTicketUrl: string;
     expiresAt?: Date;
     now: Date;
@@ -257,6 +463,8 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
       where: {
         id: params.id,
         account_id: params.accountId,
+        broker_token_hash: params.brokerTokenHash,
+        session_id: params.sessionId,
         revoked_at: null,
         redeemed_at: null,
         expires_at: { gt: params.now },
@@ -291,11 +499,19 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
     return row === null ? null : { ...row };
   }
 
-  async revoke(params: { id: string; accountId: string; now: Date }): Promise<boolean> {
+  async revoke(params: {
+    id: string;
+    accountId: string;
+    brokerTokenHash: string;
+    sessionId: string;
+    now: Date;
+  }): Promise<boolean> {
     const updated = await this.prisma.humanTakeoverAttempt.updateMany({
       where: {
         id: params.id,
         account_id: params.accountId,
+        broker_token_hash: params.brokerTokenHash,
+        session_id: params.sessionId,
         revoked_at: null,
       },
       data: {

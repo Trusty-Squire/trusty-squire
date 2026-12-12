@@ -6,21 +6,26 @@
 //    HTTP GET. Replaying the bare URL without the cookie returns 410 Gone, while
 //    the legitimate viewer holding the cookie can reload or reconnect (e.g.
 //    after switching to a 2FA app on mobile).
-// 2. Strict WebSocket `Origin` validation on upgrade (rejects cross-site WS
-//    hijacking with 403 Forbidden).
+// 2. Strict WebSocket `Origin` validation on upgrade: requires a non-empty
+//    `Origin` header matching an exact approved scheme+host+port origin
+//    (rejects missing or cross-origin/scheme-mismatched upgrades with 403).
 // 3. Single controlling viewer per share (non-cookie connections are rejected;
 //    a reconnect carrying the same valid cookie cleanly replaces the prior
 //    socket).
-// 4. On-demand quick tunnels tear down after an idle grace window once zero
-//    shares remain active, avoiding a permanent open public endpoint per idle
-//    broker. Named tunnels or local-only mode (`TRUSTY_SQUIRE_SHARE_LOCAL_ONLY=1`)
-//    skip quick-tunnel startup.
+// 4. Named tunnels (`TS_LOGIN_PUBLIC_HOSTNAME` + `TS_LOGIN_LOCAL_PORT`) bind
+//    directly to the configured ingress port. On-demand quick tunnels tear down
+//    after an idle grace window once zero shares remain active, and recover
+//    automatically in place when a quick tunnel dies while shares are active.
 
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
 import { WebSocket, WebSocketServer } from "ws";
-import { namedTunnelConfig, startQuickViewTunnel } from "../../remote-login-display.js";
+import {
+  namedTunnelConfig,
+  startQuickViewTunnel,
+  type NamedLoginTunnel,
+} from "../../remote-login-display.js";
 
 export type SquirewrightShareTunnel = {
   url: string;
@@ -32,12 +37,15 @@ export type SquirewrightShareTunnelFactory = (port: number) => Promise<Squirewri
 
 export const SHARE_SESSION_COOKIE_NAME = "ts_share_session";
 const DEFAULT_QUICK_TUNNEL_IDLE_TEARDOWN_MS = 60_000;
-const TUNNEL_WATCHDOG_INTERVAL_MS = 250;
+const TUNNEL_WATCHDOG_INTERVAL_MS = 100;
 
 export interface ShareGatewayRoute {
   readonly token: string;
   readonly html: string;
   onViewerConnected(ws: WebSocket): void;
+  /** Invoked when a dead quick tunnel was replaced with a fresh upstream ticket URL. */
+  onTunnelRecovered?(newUrl: string): void;
+  /** Invoked only when tunnel recovery fails and the share can no longer be reached. */
   onTunnelDied?(): void;
 }
 
@@ -76,12 +84,11 @@ function constantTimeEquals(a: string, b: string): boolean {
 function isAllowedWebSocketOrigin(
   req: IncomingMessage,
   allowedPublicOrigin: string | null,
+  expectedSecure: boolean,
 ): boolean {
   const originHeader = req.headers.origin;
   if (typeof originHeader !== "string" || originHeader.trim().length === 0) {
-    // Require Origin on browser WebSocket upgrades; allow non-browser test clients
-    // ONLY when connecting over loopback with a valid session cookie AND no cross-site Origin.
-    return true;
+    return false;
   }
   let parsedOrigin: URL;
   try {
@@ -89,29 +96,36 @@ function isAllowedWebSocketOrigin(
   } catch {
     return false;
   }
+  if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") {
+    return false;
+  }
+  const normalizedOrigin = parsedOrigin.origin.toLowerCase();
+
+  const allowedOrigins = new Set<string>();
+  if (allowedPublicOrigin !== null) {
+    try {
+      allowedOrigins.add(new URL(allowedPublicOrigin).origin.toLowerCase());
+    } catch {
+      // Ignore malformed public origin.
+    }
+  }
   const hostHeader =
     (typeof req.headers["x-forwarded-host"] === "string"
       ? req.headers["x-forwarded-host"].split(",")[0]?.trim()
       : undefined) ?? req.headers.host;
   if (typeof hostHeader === "string" && hostHeader.length > 0) {
-    if (parsedOrigin.host.toLowerCase() === hostHeader.toLowerCase()) {
-      return true;
-    }
-  }
-  if (allowedPublicOrigin !== null) {
+    const scheme = expectedSecure ? "https" : "http";
     try {
-      const pub = new URL(allowedPublicOrigin);
-      if (parsedOrigin.origin.toLowerCase() === pub.origin.toLowerCase()) {
-        return true;
-      }
+      allowedOrigins.add(new URL(`${scheme}://${hostHeader}`).origin.toLowerCase());
     } catch {
-      // Ignore malformed public origin.
+      // Ignore malformed host header.
     }
   }
-  return false;
+  return allowedOrigins.has(normalizedOrigin);
 }
 
 interface ActiveRouteState {
+  currentToken: string;
   readonly route: ShareGatewayRoute;
   readonly cookieSecret: string;
   tokenConsumed: boolean;
@@ -133,6 +147,7 @@ export class ShareGateway {
   private tunnel: SquirewrightShareTunnel | null = null;
   private tunnelIsQuickFallback = false;
   private tunnelPreparePromise: Promise<string> | null = null;
+  private tunnelRecoveryPromise: Promise<void> | null = null;
   private tunnelWatchdog: ReturnType<typeof setInterval> | null = null;
   private idleTunnelTimer: ReturnType<typeof setTimeout> | null = null;
   private closed = false;
@@ -151,15 +166,30 @@ export class ShareGateway {
   }
 
   private isLocalOnly(): boolean {
-    return this.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY === "1" || this.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY === "true";
+    return (
+      this.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY === "1" ||
+      this.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY === "true"
+    );
+  }
+
+  private resolveNamedTunnel(): NamedLoginTunnel | null {
+    if (this.tunnelFactory !== undefined || this.isLocalOnly()) return null;
+    return namedTunnelConfig(this.env);
   }
 
   private resolveTunnelBaseUrl(): string | null {
     if (this.tunnel !== null) return this.tunnel.url;
+    const named = this.resolveNamedTunnel();
+    if (named !== null) return `https://${named.hostname}`;
     if (this.port !== null && this.isLocalOnly()) {
       return `http://127.0.0.1:${this.port}`;
     }
     return null;
+  }
+
+  /** Loopback port the gateway HTTP/WS server is currently listening on, if started. */
+  listeningPort(): number | null {
+    return this.port;
   }
 
   private clearIdleTunnelTimer(): void {
@@ -188,6 +218,9 @@ export class ShareGateway {
   private async ensureServer(): Promise<number> {
     if (this.server !== null && this.port !== null) return this.port;
 
+    const named = this.resolveNamedTunnel();
+    const bindPort = named !== null ? named.port : 0;
+
     const wss = new WebSocketServer({ noServer: true });
     const server = createServer((req: IncomingMessage, res: ServerResponse) => {
       this.handleHttpRequest(req, res);
@@ -198,7 +231,7 @@ export class ShareGateway {
 
     await new Promise<void>((resolve, reject) => {
       server.once("error", reject);
-      server.listen(0, "127.0.0.1", () => {
+      server.listen(bindPort, "127.0.0.1", () => {
         server.removeListener("error", reject);
         resolve();
       });
@@ -218,8 +251,8 @@ export class ShareGateway {
     }
 
     // Named tunnel configured in environment (primary production path when no
-    // custom tunnelFactory is injected).
-    const named = this.tunnelFactory === undefined ? namedTunnelConfig(this.env) : null;
+    // custom tunnelFactory is injected). Server is already bound on `named.port`.
+    const named = this.resolveNamedTunnel();
     if (named !== null) {
       return `https://${named.hostname}`;
     }
@@ -273,10 +306,44 @@ export class ShareGateway {
   }
 
   private async handleTunnelDied(): Promise<void> {
-    await this.teardownTunnel();
-    for (const entry of [...this.routes.values()]) {
-      entry.route.onTunnelDied?.();
+    if (this.tunnelRecoveryPromise !== null) {
+      await this.tunnelRecoveryPromise;
+      return;
     }
+    const run = (async () => {
+      await this.teardownTunnel();
+      if (this.closed || this.routes.size === 0) return;
+
+      // Attempt in-place recovery: restart a fresh tunnel and update every
+      // active share's upstream ticket URL so unredeemed relay links remain valid.
+      try {
+        const nextBaseUrl = await this.ensureTunnelBaseUrl();
+        if (this.closed) return;
+        for (const entry of [...this.routes.values()]) {
+          if (!entry.tokenConsumed) {
+            // Rotate the single-use URL token for unredeemed shares so the dead
+            // tunnel's old URL cannot be replayed if the hostname is reused.
+            const nextToken = randomBytes(32).toString("base64url");
+            this.routes.delete(entry.currentToken);
+            entry.currentToken = nextToken;
+            this.routes.set(nextToken, entry);
+          }
+          const newUrl = new URL(`/s/${entry.currentToken}/`, nextBaseUrl).toString();
+          entry.route.onTunnelRecovered?.(newUrl);
+        }
+        return;
+      } catch {
+        // Recovery failed: fall back to ending active shares cleanly.
+      }
+
+      for (const entry of [...this.routes.values()]) {
+        entry.route.onTunnelDied?.();
+      }
+    })().finally(() => {
+      this.tunnelRecoveryPromise = null;
+    });
+    this.tunnelRecoveryPromise = run;
+    await run;
   }
 
   private async teardownTunnel(): Promise<void> {
@@ -389,7 +456,7 @@ export class ShareGateway {
       return;
     }
 
-    if (!isAllowedWebSocketOrigin(req, this.resolveTunnelBaseUrl())) {
+    if (!isAllowedWebSocketOrigin(req, this.resolveTunnelBaseUrl(), this.isSecureRequest(req))) {
       socket.end("HTTP/1.1 403 Forbidden\r\nConnection: close\r\n\r\n");
       return;
     }
@@ -440,6 +507,7 @@ export class ShareGateway {
     const baseUrl = await this.ensureTunnelBaseUrl(signal);
     const cookieSecret = randomBytes(32).toString("base64url");
     const state: ActiveRouteState = {
+      currentToken: route.token,
       route,
       cookieSecret,
       tokenConsumed: false,
@@ -454,9 +522,9 @@ export class ShareGateway {
       basePath,
       url,
       unregister: () => {
-        const current = this.routes.get(route.token);
+        const current = this.routes.get(state.currentToken);
         if (current !== state) return;
-        this.routes.delete(route.token);
+        this.routes.delete(state.currentToken);
         if (current.controllingSocket !== null) {
           try {
             current.controllingSocket.close(1000, "share_stopped");
@@ -474,7 +542,11 @@ export class ShareGateway {
 
   isLive(): boolean {
     if (this.closed) return false;
-    if (this.tunnel !== null && this.tunnel.alive?.() === false) return false;
+    if (this.tunnelRecoveryPromise !== null) return true;
+    if (this.tunnel !== null && this.tunnel.alive?.() === false) {
+      void this.handleTunnelDied();
+      return true;
+    }
     return true;
   }
 

@@ -1,4 +1,5 @@
 import { createHash } from "node:crypto";
+import { isIP } from "node:net";
 // CredentialVault — encrypted credential store, write-only sink, with
 // multi-field credentials.
 //
@@ -73,6 +74,26 @@ function validLoginHost(host: string): boolean {
 
 export function isRegistrableDomain(suffix: string): boolean {
   return getDomain(suffix, { allowPrivateDomains: true }) !== null;
+}
+
+/**
+ * Derive a normalized public-suffix-aware registrable origin key (`eTLD+1`,
+ * respecting private PSL domains such as `github.io` / `vercel.app`, or
+ * `host:port` for loopback / IP literals) from an origin or URL.
+ */
+export function deriveRegistrableOrigin(originOrUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(originOrUrl);
+  } catch {
+    return originOrUrl.trim().toLowerCase() || "unknown";
+  }
+  const host = parsed.hostname.toLowerCase().replace(/\.$/, "");
+  if (host === "localhost" || isIP(host) !== 0) {
+    return parsed.port.length > 0 ? `${host}:${parsed.port}` : host;
+  }
+  const registrable = getDomain(host, { allowPrivateDomains: true });
+  return registrable ?? (parsed.port.length > 0 ? `${host}:${parsed.port}` : host);
 }
 
 export function hostAllowedByCredential(

@@ -1,0 +1,480 @@
+/**
+ * Model B Phase 1 — Real-Chrome acceptance tests.
+ *
+ * Proves the live end-to-end browser invariants against real stock Chrome:
+ * 1. Viewer (`share.html`) in real Chrome: native Cmd/Ctrl+C/X/V shortcuts are
+ *    never suppressed, Paste delivers clipboard text into the remote browser,
+ *    transient WS disconnect auto-reconnects within the grace period without
+ *    manual reload, and zero-URL `{type:"handoff"}` navigates to `/install/channels`.
+ * 2. Cookie journal & flush hold across a REAL Chrome restart: session-only
+ *    cookies recover after restart, clearing/logging out overwrites the journal
+ *    so cleared cookies are never resurrected, and the flush hold defers idle
+ *    custody teardown.
+ * 3. Two simultaneous dedicated-window live shares on one shared Chrome profile
+ *    both stream live frames concurrently through the single `ShareGateway`.
+ */
+
+import { mkdtempSync, rmSync } from "node:fs";
+import { createServer, type Server } from "node:http";
+import type { AddressInfo } from "node:net";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import {
+  createSquirewrightLiveShareProvider,
+  resolveSquirewrightChromeBinary,
+  ShareGateway,
+  SquirewrightDriver,
+} from "../../index.js";
+import {
+  CookieFlushHoldTracker,
+  loadCookieJournal,
+  saveCookieJournal,
+} from "../../../cookie-journal.js";
+import { MultiProfileBrokerCustody } from "../../../broker/runtime.js";
+
+const CHROME_BINARY = resolveSquirewrightChromeBinary();
+
+async function startFixtureServer(
+  handler: (req: import("node:http").IncomingMessage, res: import("node:http").ServerResponse) => void,
+): Promise<{ origin: string; close: () => Promise<void> }> {
+  const srv: Server = createServer(handler);
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = srv.address() as AddressInfo;
+  return {
+    origin: `http://127.0.0.1:${port}`,
+    close: () =>
+      new Promise<void>((resolve) => {
+        srv.closeAllConnections?.();
+        srv.close(() => resolve());
+      }),
+  };
+}
+
+describe.runIf(CHROME_BINARY !== null)(
+  "Model B Phase 1 — Real-Chrome acceptance proof",
+  () => {
+    const cleanups: Array<() => Promise<void> | void> = [];
+
+    afterEach(async () => {
+      while (cleanups.length > 0) {
+        await cleanups.pop()?.();
+      }
+    });
+
+    it("real Chrome viewer: exempts Cmd/Ctrl+C/X/V, auto-reconnects after WS drop without reload, and navigates on zero-URL handoff", async () => {
+      const fixture = await startFixtureServer((req, res) => {
+        if (req.url === "/install/channels") {
+          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+          res.end("<html><body><h1>Channels Handoff OK</h1></body></html>");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          `<html><body style="margin:0;padding:24px;background:#fff;font:16px sans-serif">
+            <h1>Target App</h1>
+            <input id="otp" type="text" autofocus style="width:260px;height:36px;font-size:18px" />
+          </body></html>`,
+        );
+      });
+      cleanups.push(() => fixture.close());
+
+      // Launch target Chrome being shared AND viewer Chrome opening `share.html`.
+      const targetChrome = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        headless: true,
+      });
+      cleanups.push(() => targetChrome.close());
+      const initialTargetPage = await targetChrome.currentPage();
+      await targetChrome.navigate(`${fixture.origin}/`, initialTargetPage.handle);
+      const targetPage = await targetChrome.currentPage();
+
+      const gateway = new ShareGateway({
+        env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" },
+      });
+      cleanups.push(() => gateway.close());
+
+      const provider = createSquirewrightLiveShareProvider(targetChrome, {
+        gateway,
+        handoffBaseUrl: fixture.origin,
+        disconnectGraceMs: 10_000,
+      });
+      cleanups.push(async () => {
+        await provider.stopShare();
+      });
+
+      const started = await provider.startShare({
+        handle: targetPage.handle,
+        mode: "takeover",
+      });
+
+      const viewerChrome = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        headless: true,
+      });
+      cleanups.push(() => viewerChrome.close());
+      const initialViewerPage = await viewerChrome.currentPage();
+      await viewerChrome.navigate(started.url, initialViewerPage.handle);
+      const viewerPage = await viewerChrome.currentPage();
+
+      // Wait until the viewer renders verified origin and receives a live frame.
+      await vi.waitFor(
+        async () => {
+          const state = (await viewerChrome.evaluate(
+            viewerPage.handle,
+            `({
+              origin: document.getElementById("origin-bar")?.textContent || "",
+              status: document.getElementById("state")?.textContent || "",
+              width: document.getElementById("canvas")?.width || 0
+            })`,
+          )) as { origin: string; status: string; width: number };
+          expect(state.origin).toBe(fixture.origin);
+          expect(state.status).toContain("controlling");
+          expect(state.width).toBeGreaterThan(0);
+        },
+        { timeout: 10_000 },
+      );
+
+      // 1. Verify Cmd/Ctrl+C, Cmd/Ctrl+X, and Cmd/Ctrl+V are NOT defaultPrevented on #canvas,
+      //    while a non-clipboard shortcut (Ctrl+A) IS forwarded (defaultPrevented).
+      const shortcutResults = (await viewerChrome.evaluate(
+        viewerPage.handle,
+        `(() => {
+          const canvas = document.getElementById("canvas");
+          canvas.focus();
+          const check = (key) => {
+            const ev = new KeyboardEvent("keydown", { key, ctrlKey: true, cancelable: true, bubbles: true });
+            canvas.dispatchEvent(ev);
+            return ev.defaultPrevented;
+          };
+          return { c: check("c"), x: check("x"), v: check("v"), a: check("a") };
+        })()`,
+      )) as { c: boolean; x: boolean; v: boolean; a: boolean };
+      expect(shortcutResults).toEqual({ c: false, x: false, v: false, a: true });
+
+      // 2. Verify Paste helper delivers text into the remote target input.
+      await viewerChrome.evaluate(
+        viewerPage.handle,
+        `(() => {
+          document.getElementById("paste-toggle").click();
+          const input = document.getElementById("paste-input");
+          input.value = "OTP-948271";
+          document.getElementById("paste-send").click();
+        })()`,
+      );
+      await vi.waitFor(
+        async () => {
+          const val = await targetChrome.evaluate(
+            targetPage.handle,
+            `document.getElementById("otp").value`,
+          );
+          expect(val).toBe("OTP-948271");
+        },
+        { timeout: 5_000 },
+      );
+
+      // 3. Simulate a transient mobile WS drop (non-1000 close) and prove share.html
+      //    auto-reconnects WITHOUT reloading the page!
+      await viewerChrome.evaluate(
+        viewerPage.handle,
+        `(() => { window.__viewerMarker = "no-reload"; })()`,
+      );
+      const activeRoutes = (
+        gateway as unknown as {
+          routes: Map<
+            string,
+            { controllingSocket: { close: (code?: number) => void; readyState: number } | null }
+          >;
+        }
+      ).routes;
+      const routeEntry = [...activeRoutes.values()][0]!;
+      const firstSocket = routeEntry.controllingSocket;
+      expect(firstSocket).not.toBeNull();
+      // Force-drop the controlling socket with transient close code 1012 (network/mobile blip).
+      firstSocket!.close(1012);
+
+      // Wait until the viewer opens a BRAND-NEW WebSocket automatically without reloading.
+      await vi.waitFor(
+        () => {
+          expect(routeEntry.controllingSocket).not.toBeNull();
+          expect(routeEntry.controllingSocket).not.toBe(firstSocket);
+          expect(routeEntry.controllingSocket!.readyState).toBe(1);
+        },
+        { timeout: 8_000 },
+      );
+
+      // Viewer must stay on the same document (no reload) and return to controlling state.
+      await vi.waitFor(
+        async () => {
+          const info = (await viewerChrome.evaluate(
+            viewerPage.handle,
+            `({
+              marker: window.__viewerMarker,
+              status: document.getElementById("state")?.textContent || ""
+            })`,
+          )) as { marker: string; status: string };
+          expect(info.marker).toBe("no-reload");
+          expect(info.status).toContain("controlling");
+        },
+        { timeout: 5_000 },
+      );
+      expect(provider.getControlState()).toBe("human");
+
+      // Send input after auto-reconnect to prove live input works again!
+      await viewerChrome.evaluate(
+        viewerPage.handle,
+        `(() => {
+          document.getElementById("paste-toggle").click();
+          document.getElementById("paste-input").value = "-OK";
+          document.getElementById("paste-send").click();
+        })()`,
+      );
+      await vi.waitFor(
+        async () => {
+          const val = await targetChrome.evaluate(
+            targetPage.handle,
+            `document.getElementById("otp").value`,
+          );
+          expect(val).toBe("OTP-948271-OK");
+        },
+        { timeout: 5_000 },
+      );
+
+      // 4. Zero-URL `{type:"handoff"}` navigates the viewer to `/install/channels` on handoffBaseUrl.
+      expect(provider.sendHandoff()).toBe(true);
+      await vi.waitFor(
+        async () => {
+          const liveViewerPage = await viewerChrome.currentPage();
+          const text = await viewerChrome.evaluate(
+            liveViewerPage.handle,
+            `document.body.textContent || ""`,
+          );
+          expect(text).toContain("Channels Handoff OK");
+        },
+        { timeout: 8_000 },
+      );
+    }, 60_000);
+
+    it("real Chrome cookie journal: restores session cookies across restart, respects logout clearing, and defers idle teardown during flush hold", async () => {
+      const profileDir = mkdtempSync(join(tmpdir(), "squire-real-cookie-profile-"));
+      cleanups.push(() => rmSync(profileDir, { recursive: true, force: true }));
+
+      const fixture = await startFixtureServer((req, res) => {
+        if (req.url === "/login") {
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Set-Cookie": [
+              "ts_session_only=alive_sso_123; Path=/; HttpOnly",
+              "ts_persistent=persist_456; Path=/; Max-Age=86400",
+            ],
+          });
+          res.end("<html><body>Logged in</body></html>");
+          return;
+        }
+        if (req.url === "/logout") {
+          res.writeHead(200, {
+            "Content-Type": "text/html; charset=utf-8",
+            "Set-Cookie": [
+              "ts_session_only=; Path=/; Max-Age=0",
+              "ts_persistent=; Path=/; Max-Age=0",
+            ],
+          });
+          res.end("<html><body>Logged out</body></html>");
+          return;
+        }
+        res.writeHead(200, { "Content-Type": "application/json" });
+        res.end(JSON.stringify({ cookie: req.headers.cookie ?? "" }));
+      });
+      cleanups.push(() => fixture.close());
+
+      // Launch 1: set session-only + persistent cookies, then snapshot on handback and close.
+      const chrome1 = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        headless: true,
+        profileDir,
+      });
+      const p1 = await chrome1.currentPage();
+      await chrome1.navigate(`${fixture.origin}/login`, p1.handle);
+      const exported1 = await chrome1.exportCookies();
+      saveCookieJournal(profileDir, exported1);
+      await chrome1.close();
+
+      // Journal saved ONLY session-only cookie (never persistent).
+      const journal1 = loadCookieJournal(profileDir);
+      expect(journal1).not.toBeNull();
+      expect(journal1!.cookies.map((c) => c.name)).toContain("ts_session_only");
+      expect(journal1!.cookies.map((c) => c.name)).not.toContain("ts_persistent");
+
+      // Launch 2: restore session cookies from journal; verify session cookie survived restart!
+      const chrome2 = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        headless: true,
+        profileDir,
+      });
+      await chrome2.restoreCookies(journal1!.cookies);
+      const p2Init = await chrome2.currentPage();
+      await chrome2.navigate(`${fixture.origin}/whoami`, p2Init.handle);
+      const p2 = await chrome2.currentPage();
+      const whoami2 = JSON.parse(
+        String(await chrome2.evaluate(p2.handle, `document.body.textContent`)),
+      ) as { cookie: string };
+      expect(whoami2.cookie).toContain("ts_session_only=alive_sso_123");
+
+      // Now user logs out (clears both cookies) -> snapshot overwrites journal with empty session list!
+      await chrome2.navigate(`${fixture.origin}/logout`, p2.handle);
+      const exported2 = await chrome2.exportCookies();
+      saveCookieJournal(profileDir, exported2);
+      await chrome2.close();
+
+      const journal2 = loadCookieJournal(profileDir);
+      expect(journal2).not.toBeNull();
+      expect(journal2!.cookies).toEqual([]);
+
+      // Launch 3: restore empty journal -> cleared cookies MUST NOT be resurrected!
+      const chrome3 = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        headless: true,
+        profileDir,
+      });
+      cleanups.push(() => chrome3.close());
+      if (journal2!.cookies.length > 0) {
+        await chrome3.restoreCookies(journal2!.cookies);
+      }
+      const p3Init = await chrome3.currentPage();
+      await chrome3.navigate(`${fixture.origin}/whoami`, p3Init.handle);
+      const p3 = await chrome3.currentPage();
+      const whoami3 = JSON.parse(
+        String(await chrome3.evaluate(p3.handle, `document.body.textContent`)),
+      ) as { cookie: string };
+      expect(whoami3.cookie).not.toContain("ts_session_only");
+      expect(whoami3.cookie).not.toContain("ts_persistent");
+      await chrome3.close();
+
+      // Flush hold defers MultiProfileBrokerCustody idle teardown right after handback.
+      const holdProfile = mkdtempSync(join(tmpdir(), "squire-flush-hold-custody-"));
+      cleanups.push(() => rmSync(holdProfile, { recursive: true, force: true }));
+      const flushHold = new CookieFlushHoldTracker({ holdMs: 250 });
+      const custody = new MultiProfileBrokerCustody({ defaultProfileDir: holdProfile });
+      let closedAt = 0;
+      const cellHandle = await custody.acquireExternalCell({
+        profileDir: holdProfile,
+        deferIdleTeardownMs: (dir) => flushHold.remainingHoldMs(dir),
+        launch: async () => ({
+          driver: { ok: true },
+          proxyKey: null,
+          isClosed: () => closedAt > 0,
+          isProcessExited: () => closedAt > 0,
+          close: async () => {
+            closedAt = Date.now();
+          },
+        }),
+      });
+      const handbackAt = Date.now();
+      flushHold.markHandback(holdProfile);
+      await cellHandle.release();
+      // Immediately after release, Chrome must STILL be alive (deferred by flush hold)!
+      expect(closedAt).toBe(0);
+      expect(custody.hasActiveExternalProfile(holdProfile)).toBe(true);
+      // After the hold expires, idle teardown completes cleanly.
+      await vi.waitFor(() => expect(closedAt).toBeGreaterThanOrEqual(handbackAt + 200), {
+        timeout: 2_000,
+      });
+      await custody.close();
+    }, 60_000);
+
+    it("real Chrome dedicated windows: streams two simultaneous live shares on one shared Chrome without starving each other", async () => {
+      const fixture = await startFixtureServer((req, res) => {
+        const label = req.url === "/two" ? "WINDOW_TWO" : "WINDOW_ONE";
+        const bg = req.url === "/two" ? "#0f766e" : "#1d4ed8";
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(
+          `<html><body style="margin:0;padding:40px;background:${bg};color:#fff;font:32px sans-serif">
+            <h1 id="lbl">${label}</h1>
+            <div id="tick">0</div>
+            <script>
+              let n = 0;
+              setInterval(() => { document.getElementById("tick").textContent = String(++n); }, 80);
+            </script>
+          </body></html>`,
+        );
+      });
+      cleanups.push(() => fixture.close());
+
+      const chrome = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        headless: true,
+      });
+      cleanups.push(() => chrome.close());
+
+      const page1Init = await chrome.currentPage();
+      await chrome.navigate(`${fixture.origin}/one`, page1Init.handle);
+      const page1 = await chrome.currentPage();
+      // Concurrent session opens in its own dedicated top-level Chrome window (`newWindow: true`).
+      const page2 = await chrome.newPage({ url: `${fixture.origin}/two`, newWindow: true });
+
+      const gateway = new ShareGateway({
+        env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" },
+      });
+      cleanups.push(() => gateway.close());
+
+      const share1 = createSquirewrightLiveShareProvider(chrome, { gateway });
+      const share2 = createSquirewrightLiveShareProvider(chrome, { gateway });
+      cleanups.push(async () => {
+        await share1.stopShare();
+        await share2.stopShare();
+      });
+
+      const started1 = await share1.startShare({ handle: page1.handle, mode: "takeover" });
+      const started2 = await share2.startShare({ handle: page2.handle, mode: "takeover" });
+      expect(started1.url).not.toBe(started2.url);
+      expect(gateway.activeShareCount()).toBe(2);
+
+      // Connect two independent viewers simultaneously and verify BOTH receive live JPEG frames!
+      const openAndCollectFrames = async (url: string) => {
+        const res = await fetch(url);
+        expect(res.status).toBe(200);
+        const cookie = (res.headers.get("set-cookie") ?? "").split(";")[0]!;
+        const wsUrl = new URL("stream", url);
+        wsUrl.protocol = "ws:";
+        const { WebSocket: WsClient } = await import("ws");
+        const ws = new WsClient(wsUrl.toString(), {
+          headers: { cookie, origin: new URL(url).origin },
+        });
+        cleanups.push(() => ws.close());
+        const frames: string[] = [];
+        const navs: string[] = [];
+        ws.on("message", (raw) => {
+          const msg = JSON.parse(String(raw)) as { type?: string; data?: string; url?: string };
+          if (msg.type === "frame" && typeof msg.data === "string" && msg.data.length > 0) {
+            frames.push(msg.data);
+          }
+          if (msg.type === "navigation" && typeof msg.url === "string") {
+            navs.push(msg.url);
+          }
+        });
+        await new Promise<void>((resolve, reject) => {
+          ws.once("open", () => resolve());
+          ws.once("error", reject);
+        });
+        return { frames, navs };
+      };
+
+      const [v1, v2] = await Promise.all([
+        openAndCollectFrames(started1.url),
+        openAndCollectFrames(started2.url),
+      ]);
+
+      await vi.waitFor(
+        () => {
+          expect(v1.frames.length).toBeGreaterThanOrEqual(2);
+          expect(v2.frames.length).toBeGreaterThanOrEqual(2);
+        },
+        { timeout: 10_000 },
+      );
+      expect(v1.navs.some((u) => u.endsWith("/one"))).toBe(true);
+      expect(v2.navs.some((u) => u.endsWith("/two"))).toBe(true);
+      // Distinct frames prove each window streamed its own pixels.
+      expect(v1.frames[0]).not.toBe(v2.frames[0]);
+    }, 60_000);
+  },
+);
