@@ -388,6 +388,107 @@ try {
   console.log(
     `BBC-1 native ${process.platform} stopped: exit=1; broker not running; broker PIDs=[]; listeners=[]`,
   );
+
+  // 6. Prove native manager parsing of patched external registrations:
+  //    - Linux: systemd delivers exact values for %h, 100%%, and a\x20b after mixed Environment= rewrite.
+  //    - macOS: plutil validates the patched plist with spaced self-closing tags (<true />) & Program key.
+  const brokerServiceMod = await import(
+    pathToFileURL(join(packageRoot, "dist", "install", "broker-service.js")).href
+  );
+  if (process.platform === "linux") {
+    const envCheckUnit = "trusty-squire-env-check.service";
+    const envCheckPath = join(env.XDG_CONFIG_HOME, "systemd", "user", envCheckUnit);
+    const envCheckOut = join(home, "systemd-env-check.json");
+    const patched = brokerServiceMod.patchExternalSystemdUnit(
+      [
+        "# external mixed Environment= test",
+        "[Unit]",
+        "Description=Mixed Environment verification",
+        "[Service]",
+        "Type=oneshot",
+        `ExecStart=/old/node /old/1.2.8/dist/bin.js broker`,
+        `Environment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" HOME_SPEC=%h PCT=100%% "SPACE=a\\x20b"`,
+        "",
+      ].join("\n"),
+      {
+        name: "trusty-squire-env-check",
+        node: process.execPath,
+        entry: secondPatchedEntry,
+        environment: {
+          HOME: home,
+          TRUSTY_SQUIRE_PROFILE_DIR: profile,
+          TRUSTY_SQUIRE_BROKER_SOCKET: wireSocket,
+          TRUSTY_SQUIRE_BROKER_UNIT: "1",
+          TRUSTY_SQUIRE_BROKER_VERSION: "9.9.9-acceptance.2",
+        },
+      },
+    );
+    const envCheckScript = join(home, "systemd-env-check.mjs");
+    await writeFile(
+      envCheckScript,
+      `import { writeFileSync } from "node:fs";\nwriteFileSync(${JSON.stringify(envCheckOut)}, JSON.stringify({ HOME_SPEC: process.env.HOME_SPEC, PCT: process.env.PCT, SPACE: process.env.SPACE, PROFILE: process.env.TRUSTY_SQUIRE_PROFILE_DIR }));\n`,
+      { mode: 0o600 },
+    );
+    const runnableCheck = patched.replace(
+      /^ExecStart=.*$/m,
+      `ExecStart=${process.execPath} ${envCheckScript}`,
+    );
+    await writeFile(envCheckPath, runnableCheck, { mode: 0o600 });
+    try {
+      run("systemctl", ["--user", "daemon-reload"]);
+      run("systemctl", ["--user", "start", envCheckUnit]);
+      const received = JSON.parse(await readFile(envCheckOut, "utf8"));
+      assert.equal(received.HOME_SPEC, home, `systemd HOME_SPEC=%h must expand to ${home}`);
+      assert.equal(received.PCT, "100%", "systemd PCT=100%% must evaluate to 100%");
+      assert.equal(received.SPACE, "a b", 'systemd "SPACE=a\\x20b" must evaluate to "a b"');
+      assert.equal(received.PROFILE, profile);
+      console.log(`BBC-1 native linux mixed-env verified: ${JSON.stringify(received)}`);
+    } finally {
+      await rm(envCheckPath, { force: true });
+      await rm(envCheckScript, { force: true });
+      await rm(envCheckOut, { force: true });
+      run("systemctl", ["--user", "daemon-reload"]);
+    }
+  } else {
+    const plistCheckPath = join(home, "external-check.plist");
+    const patchedPlist = brokerServiceMod.patchExternalLaunchdPlist(
+      [
+        '<?xml version="1.0" encoding="UTF-8"?>',
+        '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
+        '<plist version="1.0"><dict>',
+        `<key>Label</key><string>${canonicalLabel}</string>`,
+        `<key>WorkingDirectory</key><string>${home}</string>`,
+        "<key>RunAtLoad</key><true />",
+        "<key>Program</key><string>/old/node</string>",
+        "<key>ProgramArguments</key><array><string>/old/node</string><string>/old/1.2.8/dist/bin.js</string><string>broker</string></array>",
+        `<key>EnvironmentVariables</key><dict><key>TRUSTY_SQUIRE_PROFILE_DIR</key><string>${profile}</string><key>CUSTOM_KEEP</key><string>yes</string></dict>`,
+        "</dict></plist>\n",
+      ].join("\n"),
+      {
+        name,
+        node: process.execPath,
+        entry: secondPatchedEntry,
+        environment: {
+          HOME: home,
+          TRUSTY_SQUIRE_PROFILE_DIR: profile,
+          TRUSTY_SQUIRE_BROKER_SOCKET: wireSocket,
+          TRUSTY_SQUIRE_BROKER_UNIT: "1",
+          TRUSTY_SQUIRE_BROKER_VERSION: "9.9.9-acceptance.2",
+        },
+      },
+    );
+    await writeFile(plistCheckPath, patchedPlist, { mode: 0o600 });
+    run("plutil", ["-lint", plistCheckPath]);
+    const parsedJson = JSON.parse(run("plutil", ["-convert", "json", "-o", "-", plistCheckPath]));
+    assert.equal(parsedJson.Program, process.execPath);
+    assert.deepEqual(parsedJson.ProgramArguments, [process.execPath, secondPatchedEntry, "broker"]);
+    assert.equal(parsedJson.WorkingDirectory, home);
+    assert.equal(parsedJson.RunAtLoad, true);
+    assert.equal(parsedJson.EnvironmentVariables.CUSTOM_KEEP, "yes");
+    assert.equal(parsedJson.EnvironmentVariables.TRUSTY_SQUIRE_PROFILE_DIR, profile);
+    await rm(plistCheckPath, { force: true });
+    console.log("BBC-1 native darwin external plist verified via plutil");
+  }
 } catch (error) {
   // Preserve this isolated broker's startup evidence before cleanup removes it.
   console.error(error);

@@ -229,7 +229,7 @@ it("replaces an outdated externally maintained Linux unit in place while preserv
       "WorkingDirectory=/srv/beeline",
       "LimitNOFILE=65536",
       "ExecStart=/usr/bin/node /home/u/.trusty-squire/broker/1.2.8/node_modules/@trusty-squire/mcp/dist/bin.js broker",
-      `Environment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" "SHARED_CUSTOM=keep me"`,
+      `Environment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" HOME_SPEC=%h PCT=100%% "SPACE=a\\x20b" "SHARED_CUSTOM=keep me"`,
       `Environment=TRUSTY_SQUIRE_BROKER_SOCKET=${socket} ANOTHER_CUSTOM=still-here`,
       'Environment="DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl"',
       "",
@@ -253,8 +253,14 @@ it("replaces an outdated externally maintained Linux unit in place while preserv
   expect(updated).toContain("LimitNOFILE=65536");
   expect(updated).toContain(`TRUSTY_SQUIRE_PROFILE_DIR=${profile}`);
   expect(updated).toContain(`TRUSTY_SQUIRE_BROKER_SOCKET=${socket}`);
-  expect(updated).toContain("SHARED_CUSTOM=keep me");
-  expect(updated).toContain("ANOTHER_CUSTOM=still-here");
+  // Unmanaged tokens sharing an Environment= line must survive verbatim (no specifier/escape mangling).
+  expect(updated).toContain(
+    'Environment=HOME_SPEC=%h PCT=100%% "SPACE=a\\x20b" "SHARED_CUSTOM=keep me"',
+  );
+  expect(updated).not.toContain("%%h");
+  expect(updated).not.toContain("100%%%%");
+  expect(updated).not.toContain("ax20b");
+  expect(updated).toContain("Environment=ANOTHER_CUSTOM=still-here");
   expect(updated).toContain("DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl");
   expect(updated).toContain(`TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}`);
   expect(updated).not.toContain("/1.2.8/");
@@ -296,12 +302,16 @@ it("restarts an external or newer canonical registration when the live process i
     expect.anything(),
   );
 });
-it("patches external macOS plist in place updating Program and ProgramArguments while preserving profile and custom keys", () => {
+it("patches external macOS plist in place with spaced self-closing elements, updating Program and ProgramArguments while preserving custom keys", () => {
   const prior = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<!-- custom host agent -->",
+    '<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">',
     '<plist version="1.0"><dict>',
     "<key>Label</key><string>ai.trustysquire.trusty-squire-broker</string>",
+    "<key>WorkingDirectory</key><string>/srv/custom-workdir</string>",
+    "<key>RunAtLoad</key><true />",
+    "<key>KeepAlive</key><dict><key>SuccessfulExit</key><false /></dict>",
     "<key>Nice</key><integer>-5</integer>",
     "<key>Program</key><string>/old/bin/node</string>",
     "<key>ProgramArguments</key><array><string>/old/bin/node</string><string>/old/1.2.8/dist/bin.js</string><string>broker</string></array>",
@@ -321,6 +331,9 @@ it("patches external macOS plist in place updating Program and ProgramArguments 
     },
   });
   expect(patched).toContain("<!-- custom host agent -->");
+  expect(patched).toContain("<key>WorkingDirectory</key><string>/srv/custom-workdir</string>");
+  expect(patched).toContain("<key>RunAtLoad</key><true />");
+  expect(patched).toContain("<key>SuccessfulExit</key><false />");
   expect(patched).toContain("<key>Nice</key><integer>-5</integer>");
   expect(patched).toContain("<key>Program</key><string>/usr/local/bin/node</string>");
   expect(patched).toContain(
@@ -333,9 +346,14 @@ it("patches external macOS plist in place updating Program and ProgramArguments 
   expect(patched).toContain("<key>TRUSTY_SQUIRE_BROKER_VERSION</key><string>1.4.2</string>");
   expect(patched).not.toContain("/old/bin/node");
   expect(patched).not.toContain("/old/1.2.8/dist/bin.js");
-  expect(patchExternalSystemdUnit("# no service section", fixture())).toContain("[Service]");
+  expect(() => patchExternalSystemdUnit("# no service section", fixture())).toThrow(
+    /Cannot safely update externally maintained systemd unit/,
+  );
+  expect(() => patchExternalLaunchdPlist("bplist00\x00unparseable", fixture())).toThrow(
+    /Cannot safely update externally maintained launchd plist/,
+  );
 });
-it("upgrades an external macOS plist with explicit Program key through installBrokerService", async () => {
+it("upgrades an external macOS plist with explicit Program key and spaced self-closing tags through installBrokerService", async () => {
   Object.defineProperty(process, "platform", { value: "darwin" });
   const name = brokerServiceName(profile);
   const socket = join(profile, "custom-mac.sock");
@@ -348,6 +366,8 @@ it("upgrades an external macOS plist with explicit Program key through installBr
       "<!-- externally maintained launchd plist -->",
       '<plist version="1.0"><dict>',
       `<key>Label</key><string>ai.trustysquire.${name}</string>`,
+      "<key>WorkingDirectory</key><string>/srv/custom-mac-workdir</string>",
+      "<key>RunAtLoad</key><true />",
       "<key>Nice</key><integer>-3</integer>",
       "<key>Program</key><string>/opt/old-node/bin/node</string>",
       "<key>ProgramArguments</key><array><string>/opt/old-node/bin/node</string><string>/opt/old/1.2.8/dist/bin.js</string><string>broker</string></array>",
@@ -366,6 +386,8 @@ it("upgrades an external macOS plist with explicit Program key through installBr
   await installBrokerService(profile);
   const updated = await readFile(plistPath, "utf8");
   expect(updated).toContain("<!-- externally maintained launchd plist -->");
+  expect(updated).toContain("<key>WorkingDirectory</key><string>/srv/custom-mac-workdir</string>");
+  expect(updated).toContain("<key>RunAtLoad</key><true />");
   expect(updated).toContain("<key>Nice</key><integer>-3</integer>");
   expect(updated).toContain(`<key>TRUSTY_SQUIRE_PROFILE_DIR</key><string>${profile}</string>`);
   expect(updated).toContain(`<key>TRUSTY_SQUIRE_BROKER_SOCKET</key><string>${socket}</string>`);
@@ -379,6 +401,36 @@ it("upgrades an external macOS plist with explicit Program key through installBr
     ["bootstrap", domain, plistPath],
     expect.anything(),
   );
+});
+it("aborts without overwriting when an externally maintained launchd plist cannot be parsed", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const name = brokerServiceName(profile);
+  const plistPath = join(homedir(), "Library", "LaunchAgents", `ai.trustysquire.${name}.plist`);
+  await mkdir(dirname(plistPath), { recursive: true });
+  const unparseable = "<!-- custom binary or malformed plist -->\n<plist version=\"1.0\"><dict><key>WorkingDirectory</key><string>/srv/keep</string><unclosed></dict></plist>\n";
+  await writeFile(plistPath, unparseable);
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.[0] === "list") return `200\t0\tai.trustysquire.${name}\n`;
+    if (args?.[0] === "print") return `state = running\n`;
+    return "";
+  });
+  vi.mocked(probeBrokerServingVersion).mockResolvedValue("1.2.8");
+  await expect(installBrokerService(profile)).rejects.toThrow(
+    /Cannot safely update externally maintained launchd plist/,
+  );
+  // Original file must remain intact and launchctl must never boot out or replace it.
+  expect(await readFile(plistPath, "utf8")).toBe(unparseable);
+  expect(readBrokerUnitMarkerSync(profile).kind).toBe("absent");
+  expect(
+    vi
+      .mocked(execFileSync)
+      .mock.calls.some(
+        (call) =>
+          call[1]?.includes("bootout") ||
+          call[1]?.includes("bootstrap") ||
+          call[1]?.includes("kickstart"),
+      ),
+  ).toBe(false);
 });
 it("restarts an active Linux broker when a newer entry is installed", async () => {
   const name = brokerServiceName(profile);

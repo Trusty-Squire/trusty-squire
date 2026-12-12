@@ -231,48 +231,86 @@ function systemdQuote(value: string): string {
   );
 }
 
-function splitSystemdWords(raw: string): string[] {
-  const words: string[] = [];
-  let current = "";
-  let inToken = false;
-  let quote: '"' | "'" | null = null;
-  for (let i = 0; i < raw.length; i++) {
-    const ch = raw[i]!;
-    if (quote !== null) {
+interface SystemdWordToken {
+  raw: string;
+  decoded: string;
+}
+
+function splitSystemdWordsWithRaw(raw: string): SystemdWordToken[] {
+  const tokens: SystemdWordToken[] = [];
+  let i = 0;
+  while (i < raw.length) {
+    while (i < raw.length && /\s/.test(raw[i]!)) i++;
+    if (i >= raw.length) break;
+    const start = i;
+    let decoded = "";
+    let quote: '"' | "'" | null = null;
+    while (i < raw.length) {
+      const ch = raw[i]!;
+      if (quote !== null) {
+        if (ch === "\\" && i + 1 < raw.length) {
+          const next = raw[++i]!;
+          if (
+            next === "x" &&
+            i + 2 < raw.length &&
+            /^[0-9a-fA-F]{2}$/.test(raw.slice(i + 1, i + 3))
+          ) {
+            decoded += String.fromCharCode(Number.parseInt(raw.slice(i + 1, i + 3), 16));
+            i += 2;
+          } else if (next === "n") {
+            decoded += "\n";
+          } else if (next === "r") {
+            decoded += "\r";
+          } else if (next === "t") {
+            decoded += "\t";
+          } else {
+            decoded += next;
+          }
+        } else if (ch === quote) {
+          quote = null;
+        } else {
+          decoded += ch;
+        }
+        i++;
+        continue;
+      }
+      if (ch === '"' || ch === "'") {
+        quote = ch;
+        i++;
+        continue;
+      }
       if (ch === "\\" && i + 1 < raw.length) {
         const next = raw[++i]!;
-        current += next === "n" ? "\n" : next === "r" ? "\r" : next;
-      } else if (ch === quote) {
-        quote = null;
-      } else {
-        current += ch;
+        if (
+          next === "x" &&
+          i + 2 < raw.length &&
+          /^[0-9a-fA-F]{2}$/.test(raw.slice(i + 1, i + 3))
+        ) {
+          decoded += String.fromCharCode(Number.parseInt(raw.slice(i + 1, i + 3), 16));
+          i += 2;
+        } else if (next === "n") {
+          decoded += "\n";
+        } else if (next === "r") {
+          decoded += "\r";
+        } else if (next === "t") {
+          decoded += "\t";
+        } else {
+          decoded += next;
+        }
+        i++;
+        continue;
       }
-      continue;
+      if (/\s/.test(ch)) break;
+      decoded += ch;
+      i++;
     }
-    if (ch === '"' || ch === "'") {
-      quote = ch;
-      inToken = true;
-      continue;
-    }
-    if (ch === "\\" && i + 1 < raw.length) {
-      const next = raw[++i]!;
-      current += next === "n" ? "\n" : next === "r" ? "\r" : next;
-      inToken = true;
-      continue;
-    }
-    if (/\s/.test(ch)) {
-      if (inToken) {
-        words.push(current);
-        current = "";
-        inToken = false;
-      }
-      continue;
-    }
-    current += ch;
-    inToken = true;
+    tokens.push({ raw: raw.slice(start, i), decoded });
   }
-  if (inToken) words.push(current);
-  return words;
+  return tokens;
+}
+
+function splitSystemdWords(raw: string): string[] {
+  return splitSystemdWordsWithRaw(raw).map((t) => t.decoded);
 }
 
 /** Unfold systemd backslash line continuations (ignoring comment lines). */
@@ -321,7 +359,9 @@ export function renderSystemdBroker(config: BrokerServiceConfig): string {
  */
 export function patchExternalSystemdUnit(prior: string, config: BrokerServiceConfig): string {
   if (!/^\[Service\]\s*$/m.test(prior)) {
-    return renderSystemdBroker(config);
+    throw new Error(
+      "Cannot safely update externally maintained systemd unit: missing [Service] section; refusing to overwrite custom directives",
+    );
   }
   const execLine = `ExecStart=${systemdQuote(config.node).replace(/\$/g, () => "$$")} ${systemdQuote(config.entry).replace(/\$/g, () => "$$")} broker`;
   const managedEnvKeys = [
@@ -381,21 +421,23 @@ export function patchExternalSystemdUnit(prior: string, config: BrokerServiceCon
           out.push(line);
           continue;
         }
-        const words = splitSystemdWords(raw);
-        const preservedWords: string[] = [];
+        const tokens = splitSystemdWordsWithRaw(raw);
+        const preservedRawTokens: string[] = [];
         const matchedManagedKeys: string[] = [];
-        for (const word of words) {
-          const eq = word.indexOf("=");
-          const key = eq > 0 ? word.slice(0, eq) : "";
+        for (const token of tokens) {
+          const eq = token.decoded.indexOf("=");
+          const key = eq > 0 ? token.decoded.slice(0, eq) : "";
           if (managedEnvSet.has(key)) {
             matchedManagedKeys.push(key);
           } else {
-            preservedWords.push(word);
+            // Preserve the exact original token verbatim so systemd specifiers
+            // (%h), escaped percents (100%%), and escape sequences (a\x20b) survive untouched.
+            preservedRawTokens.push(token.raw);
           }
         }
         if (matchedManagedKeys.length > 0) {
-          if (preservedWords.length > 0) {
-            out.push(`Environment=${preservedWords.map((w) => systemdQuote(w)).join(" ")}`);
+          if (preservedRawTokens.length > 0) {
+            out.push(`Environment=${preservedRawTokens.join(" ")}`);
           }
           for (const key of matchedManagedKeys) {
             const value = config.environment[key];
@@ -426,6 +468,10 @@ function xml(value: string): string {
 
 function unescapeXml(value: string): string {
   return value
+    .replace(/&#x([0-9a-fA-F]+);/g, (_m, hex: string) =>
+      String.fromCodePoint(Number.parseInt(hex, 16)),
+    )
+    .replace(/&#(\d+);/g, (_m, dec: string) => String.fromCodePoint(Number.parseInt(dec, 10)))
     .replace(/&apos;/g, "'")
     .replace(/&quot;/g, '"')
     .replace(/&gt;/g, ">")
@@ -442,19 +488,65 @@ interface PlistTopLevelEntry {
 }
 
 interface ParsedPlistRoot {
+  dictStart: number;
   dictOpenEnd: number;
   dictCloseStart: number;
+  dictEnd: number;
+  rootSelfClosing: boolean;
   entries: PlistTopLevelEntry[];
 }
+
+const PLIST_VALUE_TAGS = new Set([
+  "dict",
+  "array",
+  "string",
+  "data",
+  "date",
+  "integer",
+  "real",
+  "true",
+  "false",
+]);
 
 function skipXmlTrivia(text: string, pos: number): number {
   let i = pos;
   while (i < text.length) {
-    while (i < text.length && /\s/.test(text[i]!)) i++;
+    while (i < text.length && (/\s/.test(text[i]!) || text[i] === "\uFEFF")) i++;
     if (text.startsWith("<!--", i)) {
       const end = text.indexOf("-->", i + 4);
-      if (end < 0) return text.length;
+      if (end < 0) return -1;
       i = end + 3;
+      continue;
+    }
+    if (text.startsWith("<?", i)) {
+      const end = text.indexOf("?>", i + 2);
+      if (end < 0) return -1;
+      i = end + 2;
+      continue;
+    }
+    if (text.startsWith("<!DOCTYPE", i)) {
+      i += "<!DOCTYPE".length;
+      let bracketDepth = 0;
+      let quote: '"' | "'" | null = null;
+      while (i < text.length) {
+        const ch = text[i]!;
+        if (quote !== null) {
+          if (ch === quote) quote = null;
+          i++;
+          continue;
+        }
+        if (ch === '"' || ch === "'") {
+          quote = ch;
+        } else if (ch === "[") {
+          bracketDepth += 1;
+        } else if (ch === "]") {
+          bracketDepth = Math.max(0, bracketDepth - 1);
+        } else if (ch === ">" && bracketDepth === 0) {
+          i++;
+          break;
+        }
+        i++;
+      }
       continue;
     }
     break;
@@ -462,66 +554,206 @@ function skipXmlTrivia(text: string, pos: number): number {
   return i;
 }
 
-function readBalancedXmlElement(text: string, start: number): { end: number; tag: string } | null {
-  const openMatch = /^<([A-Za-z_][\w:-]*)(\s[^>]*)?(\/?)>/.exec(text.slice(start));
-  if (!openMatch) return null;
-  const tag = openMatch[1]!;
-  const selfClosing = openMatch[3] === "/";
-  let pos = start + openMatch[0].length;
-  if (selfClosing) return { end: pos, tag };
-  let depth = 1;
-  while (pos < text.length && depth > 0) {
-    const lt = text.indexOf("<", pos);
+interface ScannedOpenTag {
+  name: string;
+  end: number;
+  selfClosing: boolean;
+}
+
+/** Scan an XML start or empty-element tag cleanly, respecting quoted attributes and spaced `/>`. */
+function scanXmlOpenTag(text: string, start: number): ScannedOpenTag | null {
+  if (text[start] !== "<") return null;
+  let i = start + 1;
+  if (i >= text.length || !/[A-Za-z_]/.test(text[i]!)) return null;
+  const nameStart = i;
+  while (i < text.length && /[\w:-]/.test(text[i]!)) i++;
+  const name = text.slice(nameStart, i);
+  if (i < text.length && !/[\s/>]/.test(text[i]!)) return null;
+
+  let quote: '"' | "'" | null = null;
+  while (i < text.length) {
+    const ch = text[i]!;
+    if (quote !== null) {
+      if (ch === quote) quote = null;
+      i++;
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      i++;
+      continue;
+    }
+    if (ch === ">") {
+      const selfClosing = i > start + 1 && text[i - 1] === "/";
+      return { name, end: i + 1, selfClosing };
+    }
+    if (ch === "<") return null;
+    i++;
+  }
+  return null;
+}
+
+function scanXmlCloseTag(text: string, start: number, expectedName: string): number {
+  if (!text.startsWith(`</${expectedName}`, start)) return -1;
+  let i = start + 2 + expectedName.length;
+  while (i < text.length && /\s/.test(text[i]!)) i++;
+  if (text[i] !== ">") return -1;
+  return i + 1;
+}
+
+function readXmlTextContent(
+  text: string,
+  start: number,
+  tagName: string,
+): { content: string; end: number } | null {
+  let i = start;
+  let content = "";
+  while (i < text.length) {
+    const lt = text.indexOf("<", i);
     if (lt < 0) return null;
+    content += unescapeXml(text.slice(i, lt));
+    if (text.startsWith("<![CDATA[", lt)) {
+      const cdataEnd = text.indexOf("]]>", lt + 9);
+      if (cdataEnd < 0) return null;
+      content += text.slice(lt + 9, cdataEnd);
+      i = cdataEnd + 3;
+      continue;
+    }
     if (text.startsWith("<!--", lt)) {
       const commentEnd = text.indexOf("-->", lt + 4);
       if (commentEnd < 0) return null;
-      pos = commentEnd + 3;
+      i = commentEnd + 3;
       continue;
     }
-    const closePrefix = `</${tag}`;
-    if (text.startsWith(closePrefix, lt)) {
-      const closeMatch = new RegExp(`^</${tag}\\s*>`).exec(text.slice(lt));
-      if (closeMatch) {
-        depth -= 1;
-        pos = lt + closeMatch[0].length;
-        continue;
-      }
-    }
-    const nestedMatch = new RegExp(`^<${tag}(?:\\s[^>]*)?(\\/?)>`).exec(text.slice(lt));
-    if (nestedMatch) {
-      if (nestedMatch[1] !== "/") depth += 1;
-      pos = lt + nestedMatch[0].length;
-      continue;
-    }
-    pos = lt + 1;
+    const closeEnd = scanXmlCloseTag(text, lt, tagName);
+    if (closeEnd < 0) return null;
+    return { content, end: closeEnd };
   }
-  return depth === 0 ? { end: pos, tag } : null;
+  return null;
+}
+
+function readBalancedPlistValue(
+  text: string,
+  start: number,
+): { end: number; tag: string } | null {
+  const open = scanXmlOpenTag(text, start);
+  if (!open || !PLIST_VALUE_TAGS.has(open.name)) return null;
+  if (open.selfClosing) return { end: open.end, tag: open.name };
+
+  if (open.name === "dict") {
+    let pos = open.end;
+    while (pos < text.length) {
+      pos = skipXmlTrivia(text, pos);
+      if (pos < 0) return null;
+      const closeEnd = scanXmlCloseTag(text, pos, "dict");
+      if (closeEnd >= 0) return { end: closeEnd, tag: "dict" };
+      const keyTag = scanXmlOpenTag(text, pos);
+      if (!keyTag || keyTag.name !== "key") return null;
+      if (keyTag.selfClosing) {
+        pos = keyTag.end;
+      } else {
+        const keyContent = readXmlTextContent(text, keyTag.end, "key");
+        if (!keyContent) return null;
+        pos = keyContent.end;
+      }
+      pos = skipXmlTrivia(text, pos);
+      if (pos < 0) return null;
+      const val = readBalancedPlistValue(text, pos);
+      if (!val) return null;
+      pos = val.end;
+    }
+    return null;
+  }
+
+  if (open.name === "array") {
+    let pos = open.end;
+    while (pos < text.length) {
+      pos = skipXmlTrivia(text, pos);
+      if (pos < 0) return null;
+      const closeEnd = scanXmlCloseTag(text, pos, "array");
+      if (closeEnd >= 0) return { end: closeEnd, tag: "array" };
+      const item = readBalancedPlistValue(text, pos);
+      if (!item) return null;
+      pos = item.end;
+    }
+    return null;
+  }
+
+  // Leaf plist value (<string>, <integer>, <real>, <date>, <data>, or non-self-closing <true></true>/<false></false>).
+  const leaf = readXmlTextContent(text, open.end, open.name);
+  if (!leaf) return null;
+  return { end: leaf.end, tag: open.name };
 }
 
 function parsePlistRoot(text: string): ParsedPlistRoot | null {
-  const plistMatch = /<plist\b[^>]*>/.exec(text);
-  if (!plistMatch) return null;
-  let pos = skipXmlTrivia(text, plistMatch.index + plistMatch[0].length);
-  const dictMatch = /^<dict\b[^>]*>/.exec(text.slice(pos));
-  if (!dictMatch) return null;
-  const dictOpenEnd = pos + dictMatch[0].length;
+  let pos = skipXmlTrivia(text, 0);
+  if (pos < 0) return null;
+  const plistOpen = scanXmlOpenTag(text, pos);
+  if (!plistOpen || plistOpen.name !== "plist" || plistOpen.selfClosing) return null;
+
+  pos = skipXmlTrivia(text, plistOpen.end);
+  if (pos < 0) return null;
+  const dictStart = pos;
+  const dictOpen = scanXmlOpenTag(text, pos);
+  if (!dictOpen || dictOpen.name !== "dict") return null;
+
+  if (dictOpen.selfClosing) {
+    const afterDict = skipXmlTrivia(text, dictOpen.end);
+    if (afterDict < 0) return null;
+    const plistClose = scanXmlCloseTag(text, afterDict, "plist");
+    if (plistClose < 0) return null;
+    const trailing = skipXmlTrivia(text, plistClose);
+    if (trailing < 0 || trailing !== text.length) return null;
+    return {
+      dictStart,
+      dictOpenEnd: dictOpen.end,
+      dictCloseStart: dictOpen.end,
+      dictEnd: dictOpen.end,
+      rootSelfClosing: true,
+      entries: [],
+    };
+  }
+
+  const dictOpenEnd = dictOpen.end;
   pos = dictOpenEnd;
   const entries: PlistTopLevelEntry[] = [];
   while (pos < text.length) {
     pos = skipXmlTrivia(text, pos);
-    const closeDict = /^<\/dict\s*>/.exec(text.slice(pos));
-    if (closeDict) {
-      return { dictOpenEnd, dictCloseStart: pos, entries };
+    if (pos < 0) return null;
+    const dictCloseEnd = scanXmlCloseTag(text, pos, "dict");
+    if (dictCloseEnd >= 0) {
+      const afterDict = skipXmlTrivia(text, dictCloseEnd);
+      if (afterDict < 0) return null;
+      const plistClose = scanXmlCloseTag(text, afterDict, "plist");
+      if (plistClose < 0) return null;
+      const trailing = skipXmlTrivia(text, plistClose);
+      if (trailing < 0 || trailing !== text.length) return null;
+      return {
+        dictStart,
+        dictOpenEnd,
+        dictCloseStart: pos,
+        dictEnd: dictCloseEnd,
+        rootSelfClosing: false,
+        entries,
+      };
     }
     const keyStart = pos;
-    const keyMatch = /^<key>([\s\S]*?)<\/key>/.exec(text.slice(pos));
-    if (!keyMatch) return null;
-    const key = unescapeXml(keyMatch[1]!);
-    pos += keyMatch[0].length;
+    const keyTag = scanXmlOpenTag(text, pos);
+    if (!keyTag || keyTag.name !== "key") return null;
+    let key: string;
+    if (keyTag.selfClosing) {
+      key = "";
+      pos = keyTag.end;
+    } else {
+      const keyContent = readXmlTextContent(text, keyTag.end, "key");
+      if (!keyContent) return null;
+      key = keyContent.content;
+      pos = keyContent.end;
+    }
     pos = skipXmlTrivia(text, pos);
+    if (pos < 0) return null;
     const valueStart = pos;
-    const elem = readBalancedXmlElement(text, pos);
+    const elem = readBalancedPlistValue(text, pos);
     if (!elem) return null;
     entries.push({
       key,
@@ -536,24 +768,29 @@ function parsePlistRoot(text: string): ParsedPlistRoot | null {
 }
 
 function parsePlistStringValue(valueXml: string): string | null {
-  if (/^<string\s*\/>$/.test(valueXml.trim())) return "";
-  const match = /^<string>([\s\S]*?)<\/string>$/.exec(valueXml.trim());
-  return match ? unescapeXml(match[1]!) : null;
+  const trimmed = valueXml.trim();
+  const open = scanXmlOpenTag(trimmed, 0);
+  if (!open || open.name !== "string") return null;
+  if (open.selfClosing) return open.end === trimmed.length ? "" : null;
+  const content = readXmlTextContent(trimmed, open.end, "string");
+  if (!content || content.end !== trimmed.length) return null;
+  return content.content;
 }
 
 function parsePlistStringArrayValue(valueXml: string): string[] {
   const trimmed = valueXml.trim();
-  if (/^<array\s*\/>$/.test(trimmed)) return [];
-  const inner = /^<array>([\s\S]*)<\/array>$/.exec(trimmed)?.[1];
-  if (inner === undefined) return [];
+  const open = scanXmlOpenTag(trimmed, 0);
+  if (!open || open.name !== "array") return [];
+  if (open.selfClosing) return [];
   const result: string[] = [];
-  let pos = 0;
-  while (pos < inner.length) {
-    pos = skipXmlTrivia(inner, pos);
-    if (pos >= inner.length) break;
-    const elem = readBalancedXmlElement(inner, pos);
+  let pos = open.end;
+  while (pos < trimmed.length) {
+    pos = skipXmlTrivia(trimmed, pos);
+    if (pos < 0) break;
+    if (scanXmlCloseTag(trimmed, pos, "array") >= 0) break;
+    const elem = readBalancedPlistValue(trimmed, pos);
     if (!elem) break;
-    const s = parsePlistStringValue(inner.slice(pos, elem.end));
+    const s = parsePlistStringValue(trimmed.slice(pos, elem.end));
     if (s !== null) result.push(s);
     pos = elem.end;
   }
@@ -563,20 +800,31 @@ function parsePlistStringArrayValue(valueXml: string): string[] {
 function parsePlistEnvDictValue(valueXml: string): Record<string, string> {
   const env: Record<string, string> = {};
   const trimmed = valueXml.trim();
-  if (/^<dict\s*\/>$/.test(trimmed)) return env;
-  const inner = /^<dict>([\s\S]*)<\/dict>$/.exec(trimmed)?.[1];
-  if (inner === undefined) return env;
-  let pos = 0;
-  while (pos < inner.length) {
-    pos = skipXmlTrivia(inner, pos);
-    if (pos >= inner.length) break;
-    const keyMatch = /^<key>([\s\S]*?)<\/key>/.exec(inner.slice(pos));
-    if (!keyMatch) break;
-    const key = unescapeXml(keyMatch[1]!);
-    pos = skipXmlTrivia(inner, pos + keyMatch[0].length);
-    const elem = readBalancedXmlElement(inner, pos);
+  const open = scanXmlOpenTag(trimmed, 0);
+  if (!open || open.name !== "dict") return env;
+  if (open.selfClosing) return env;
+  let pos = open.end;
+  while (pos < trimmed.length) {
+    pos = skipXmlTrivia(trimmed, pos);
+    if (pos < 0) break;
+    if (scanXmlCloseTag(trimmed, pos, "dict") >= 0) break;
+    const keyTag = scanXmlOpenTag(trimmed, pos);
+    if (!keyTag || keyTag.name !== "key") break;
+    let key: string;
+    if (keyTag.selfClosing) {
+      key = "";
+      pos = keyTag.end;
+    } else {
+      const keyContent = readXmlTextContent(trimmed, keyTag.end, "key");
+      if (!keyContent) break;
+      key = keyContent.content;
+      pos = keyContent.end;
+    }
+    pos = skipXmlTrivia(trimmed, pos);
+    if (pos < 0) break;
+    const elem = readBalancedPlistValue(trimmed, pos);
     if (!elem) break;
-    const val = parsePlistStringValue(inner.slice(pos, elem.end));
+    const val = parsePlistStringValue(trimmed.slice(pos, elem.end));
     if (val !== null) env[key] = val;
     pos = elem.end;
   }
@@ -619,14 +867,17 @@ export function renderLaunchdBroker(config: BrokerServiceConfig): string {
 }
 
 /**
- * Update an externally maintained launchd plist in place with format-aware XML
+ * Update an externally maintained launchd plist in place with plist-aware XML
  * parsing, preserving custom plist keys and extra EnvironmentVariables while
  * updating Program (when present), ProgramArguments, and required broker env keys.
+ * Throws without modifying anything if the existing plist cannot be parsed.
  */
 export function patchExternalLaunchdPlist(prior: string, config: BrokerServiceConfig): string {
   const root = parsePlistRoot(prior);
   if (!root) {
-    return renderLaunchdBroker(config);
+    throw new Error(
+      "Cannot safely update externally maintained launchd plist: failed to parse XML plist; refusing to overwrite custom settings",
+    );
   }
   const progArrayXml = `<array>${[config.node, config.entry, "broker"].map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>`;
   const existingEnvEntry = root.entries.find((e) => e.key === "EnvironmentVariables");
@@ -640,6 +891,12 @@ export function patchExternalLaunchdPlist(prior: string, config: BrokerServiceCo
   const envDictXml = `<dict>${Object.entries(mergedEnv)
     .map(([key, value]) => `<key>${xml(key)}</key><string>${xml(value)}</string>`)
     .join("")}</dict>`;
+
+  if (root.rootSelfClosing) {
+    const body = `<dict>\n<key>ProgramArguments</key>${progArrayXml}\n<key>EnvironmentVariables</key>${envDictXml}\n</dict>`;
+    const updated = prior.slice(0, root.dictStart) + body + prior.slice(root.dictEnd);
+    return updated.endsWith("\n") ? updated : `${updated}\n`;
+  }
 
   const edits: Array<{ start: number; end: number; replacement: string }> = [];
   const insertions: string[] = [];
@@ -1655,14 +1912,9 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         entry: winner.entry,
         environment,
       };
-      await writeBrokerUnitMarker(profile, {
-        version: 1,
-        socket,
-        profile: anchor,
-        accountBinding: await readBrokerAccountBinding(profile),
-      });
-
-      // Decide registration rewrite and live process restart INDEPENDENTLY.
+      // Decide registration rewrite and live process restart INDEPENDENTLY, and
+      // compute the patched output BEFORE mutating the marker or unit file so an
+      // unparseable external registration aborts cleanly without writing.
       const regUpToDate = canonicalRegistrationUpToDate(canonicalCandidate, winner);
       const shouldRewrite =
         !regUpToDate ||
@@ -1672,6 +1924,12 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         : external && prior !== null
           ? patchExternalSystemdUnit(prior, config)
           : renderSystemdBroker(config);
+      await writeBrokerUnitMarker(profile, {
+        version: 1,
+        socket,
+        profile: anchor,
+        accountBinding: await readBrokerAccountBinding(profile),
+      });
       const changed = shouldRewrite && rendered !== prior;
       if (changed) {
         await mkdir(dirname(registration), { recursive: true, mode: 0o700 });
@@ -1772,14 +2030,9 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         entry: winner.entry,
         environment,
       };
-      await writeBrokerUnitMarker(profile, {
-        version: 1,
-        socket,
-        profile: anchor,
-        accountBinding: await readBrokerAccountBinding(profile),
-      });
-
-      // Decide plist rewrite and live job replacement INDEPENDENTLY.
+      // Decide plist rewrite and live job replacement INDEPENDENTLY, and
+      // compute the patched output BEFORE mutating the marker or plist file so an
+      // unparseable external registration aborts cleanly without writing.
       const regUpToDate = canonicalRegistrationUpToDate(canonicalCandidate, winner);
       const shouldRewrite =
         !regUpToDate ||
@@ -1789,6 +2042,12 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         : external && prior !== null
           ? patchExternalLaunchdPlist(prior, config)
           : renderLaunchdBroker(config);
+      await writeBrokerUnitMarker(profile, {
+        version: 1,
+        socket,
+        profile: anchor,
+        accountBinding: await readBrokerAccountBinding(profile),
+      });
       const changed = shouldRewrite && rendered !== prior;
       if (changed) {
         await mkdir(dirname(registration), { recursive: true, mode: 0o700 });
