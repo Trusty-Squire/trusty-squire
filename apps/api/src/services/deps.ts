@@ -128,6 +128,7 @@ export interface ApiDeps {
 
   // Credentials + inbound mail
   credentialStore: CredentialStore;
+  kms: LocalKMS;
   vault: CredentialVault;
   // The SAME (Telegram-notifying) audit store the vault writes through —
   // exposed so the card/payment/grant routes record their lifecycle events
@@ -515,6 +516,7 @@ export function buildInMemoryDeps(opts: BuildInMemoryDepsOpts): ApiDeps {
     pairingTokenStore,
     oauthIdentityStore,
     credentialStore,
+    kms,
     vault,
     vaultAuditStore,
     e2eCredentialStore,

@@ -14,6 +14,7 @@ const api = vi.hoisted(() => ({
   },
   apiGet: vi.fn(),
   apiPost: vi.fn(),
+  apiPut: vi.fn(),
   apiDelete: vi.fn(),
   timeAgo: () => "2d ago",
 }));
@@ -33,6 +34,7 @@ vi.mock("../../../lib/api", () => ({
   ApiError: api.ApiError,
   apiGet: api.apiGet,
   apiPost: api.apiPost,
+  apiPut: api.apiPut,
   apiDelete: api.apiDelete,
   timeAgo: api.timeAgo,
 }));
@@ -53,17 +55,29 @@ const OTHER_DEVICE = { ...LOCAL_DEVICE, id: OTHER_DEVICE_HASH, token_suffix: "xy
 const LAST_DEVICE_HINT = "Enroll another device before removing your last enrolled device.";
 let devicesResponse: Array<typeof LOCAL_DEVICE>;
 let devicesLoadError: Error | null;
+let proxyResponse: {
+  configured: boolean;
+  display_server: string | null;
+  has_credentials: boolean;
+};
 
 beforeEach(() => {
   vi.clearAllMocks();
   devicesResponse = [LOCAL_DEVICE];
   devicesLoadError = null;
+  proxyResponse = { configured: false, display_server: null, has_credentials: false };
   pairing.getPairingState.mockResolvedValue({ enrolled: true, deviceId: LOCAL_DEVICE_TOKEN });
   pairing.pairDevice.mockResolvedValue(undefined);
   pairing.registerEnrolledDevice.mockResolvedValue(true);
   api.apiDelete.mockResolvedValue(undefined);
+  api.apiPut.mockResolvedValue({
+    configured: true,
+    display_server: "socks5://donymac:1080",
+    has_credentials: false,
+  });
   api.apiGet.mockImplementation((path: string) => {
     if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+    if (path === "/v1/account/proxy") return Promise.resolve(proxyResponse);
     if (path === "/v1/vouchflow/devices") {
       return devicesLoadError === null
         ? Promise.resolve(devicesResponse)
@@ -239,5 +253,50 @@ describe("Console Settings", () => {
     for (const guide of passwordManagers.getAllByRole("button", { name: "Setup guide" })) {
       expect(guide.getAttribute("aria-expanded")).toBe("false");
     }
+  });
+
+  it("saves, displays redacted credentials, reports validation errors, and clears Browser Proxy", async () => {
+    render(<SettingsPage />);
+    const proxySection = within(screen.getByRole("region", { name: "Browser Proxy" }));
+    await proxySection.findByText("Direct");
+    expect(proxySection.queryByRole("button", { name: "Clear" })).toBeNull();
+
+    const user = userEvent.setup();
+    const input = proxySection.getByLabelText("Browser proxy URL") as HTMLInputElement;
+
+    // 1. Validation error from PUT /v1/account/proxy renders inline alert.
+    api.apiPut.mockRejectedValueOnce(
+      new api.ApiError(400, "Invalid proxy URL. Include a scheme and host."),
+    );
+    await user.type(input, "donymac:1080");
+    await user.click(proxySection.getByRole("button", { name: "Save" }));
+    expect((await proxySection.findByRole("alert")).textContent).toContain("Invalid proxy URL");
+
+    // 2. Successful PUT saves credentialed proxy, displays redacted server, and clears input.
+    api.apiPut.mockResolvedValueOnce({
+      configured: true,
+      display_server: "http://donymac:8080",
+      has_credentials: true,
+    });
+    await user.clear(input);
+    await user.type(input, "http://alice:super-secret@donymac:8080");
+    await user.click(proxySection.getByRole("button", { name: "Save" }));
+
+    await waitFor(() =>
+      expect(api.apiPut).toHaveBeenCalledWith("/v1/account/proxy", {
+        proxy_url: "http://alice:super-secret@donymac:8080",
+      }),
+    );
+    await proxySection.findByText("Configured");
+    expect(proxySection.getByText("http://donymac:8080")).toBeTruthy();
+    expect(proxySection.getByText(/\(authenticated\)/)).toBeTruthy();
+    expect(input.value).toBe("");
+    expect(document.body.textContent ?? "").not.toContain("super-secret");
+
+    // 3. Clicking Clear calls DELETE /v1/account/proxy and returns to Direct.
+    await user.click(proxySection.getByRole("button", { name: "Clear" }));
+    await waitFor(() => expect(api.apiDelete).toHaveBeenCalledWith("/v1/account/proxy"));
+    await proxySection.findByText("Direct");
+    expect(proxySection.queryByRole("button", { name: "Clear" })).toBeNull();
   });
 });

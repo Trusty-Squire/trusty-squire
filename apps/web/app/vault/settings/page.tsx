@@ -14,7 +14,7 @@ import {
 import { Modal } from "../../components/Modal";
 import { PasskeySetup } from "../../components/PasskeySetup";
 import { SquireMark } from "../../components/SquireMark";
-import { ApiError, apiDelete, apiGet, apiPost, timeAgo } from "../../lib/api";
+import { ApiError, apiDelete, apiGet, apiPost, apiPut, timeAgo } from "../../lib/api";
 import { detectBrowserLabel } from "../../lib/console";
 import { errorText } from "../../lib/error-text";
 import {
@@ -40,6 +40,12 @@ interface VouchflowDeviceItem {
   token_suffix: string;
   first_seen_at: string;
   last_seen_at: string;
+}
+
+interface BrowserProxyState {
+  configured: boolean;
+  display_server: string | null;
+  has_credentials: boolean;
 }
 
 async function sha256Hex(value: string): Promise<string | null> {
@@ -93,6 +99,13 @@ export default function SettingsPage() {
     onepassword: drawerOverrides.onepassword ?? initialPm === "onepassword",
     bitwarden: drawerOverrides.bitwarden ?? initialPm === "bitwarden",
   };
+
+  // Browser proxy
+  const [proxyState, setProxyState] = useState<BrowserProxyState | null>(null);
+  const [proxyInput, setProxyInput] = useState("");
+  const [proxySaving, setProxySaving] = useState(false);
+  const [proxyClearing, setProxyClearing] = useState(false);
+  const [proxyError, setProxyError] = useState<string | null>(null);
 
   // Account & OAuth identities
   const [whoami, setWhoami] = useState<WhoamiState | null>(null);
@@ -172,6 +185,22 @@ export default function SettingsPage() {
         setDevicesError(errorText(err, DEVICE_LOAD_ERROR));
       }
     })();
+
+    void apiGet<BrowserProxyState>("/v1/account/proxy")
+      .then((res) => {
+        if (!cancelled) {
+          setProxyState(res);
+          setProxyError(null);
+        }
+      })
+      .catch((err: unknown) => {
+        if (cancelled) return;
+        if (err instanceof ApiError && err.status === 401) {
+          router.replace("/login?next=/vault/settings");
+          return;
+        }
+        setProxyError(errorText(err, "Failed to load browser proxy setting."));
+      });
 
     void apiGet<WhoamiState>("/v1/auth/whoami")
       .then((res) => {
@@ -309,6 +338,48 @@ export default function SettingsPage() {
     },
     [loadDevices, router, showToast],
   );
+
+  const saveProxy = useCallback(async () => {
+    const trimmed = proxyInput.trim();
+    if (trimmed.length === 0) return;
+    setProxySaving(true);
+    setProxyError(null);
+    try {
+      const updated = await apiPut<BrowserProxyState>("/v1/account/proxy", {
+        proxy_url: trimmed,
+      });
+      setProxyState(updated);
+      setProxyInput("");
+      showToast("Browser proxy saved.");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login?next=/vault/settings");
+        return;
+      }
+      setProxyError(errorText(err, "Couldn't save browser proxy."));
+    } finally {
+      setProxySaving(false);
+    }
+  }, [proxyInput, router, showToast]);
+
+  const clearProxy = useCallback(async () => {
+    setProxyClearing(true);
+    setProxyError(null);
+    try {
+      await apiDelete("/v1/account/proxy");
+      setProxyState({ configured: false, display_server: null, has_credentials: false });
+      setProxyInput("");
+      showToast("Browser proxy cleared.");
+    } catch (err) {
+      if (err instanceof ApiError && err.status === 401) {
+        router.replace("/login?next=/vault/settings");
+        return;
+      }
+      setProxyError(errorText(err, "Couldn't clear browser proxy."));
+    } finally {
+      setProxyClearing(false);
+    }
+  }, [router, showToast]);
 
   const toggleDrawer = useCallback(
     (key: PmKey) => {
@@ -665,7 +736,99 @@ export default function SettingsPage() {
         </div>
       </section>
 
-      {/* 3. Account & Sign-in */}
+      {/* 3. Browser Proxy */}
+      <section className={styles.block} id="browser-proxy" aria-labelledby="proxy-heading">
+        <div className={styles.blockHead}>
+          <h2 className={styles.blockTitle} id="proxy-heading">
+            Browser Proxy
+          </h2>
+          <span className={styles.blockNote}>
+            Default egress proxy for new Squirewright browser sessions
+          </span>
+        </div>
+
+        <div className={styles.list}>
+          <div className={styles.rowStack}>
+            <div className={styles.rowTop}>
+              <div className={styles.rowMain}>
+                <div className={styles.rowCopy}>
+                  <div className={styles.rowTitle}>
+                    <span>Default proxy</span>
+                    {proxyState?.configured === true && (
+                      <span className={`${styles.tag} ${styles.tagPay}`}>Configured</span>
+                    )}
+                    {proxyState?.configured === false && (
+                      <span className={`${styles.tag} ${styles.tagMuted}`}>Direct</span>
+                    )}
+                  </div>
+                  <div className={styles.rowSub}>
+                    {proxyState?.configured === true && proxyState.display_server !== null ? (
+                      <>
+                        Routing via{" "}
+                        <span className={styles.codeInline}>{proxyState.display_server}</span>
+                        {proxyState.has_credentials ? " (authenticated)" : ""}. Override or bypass
+                        per host with <span className={styles.codeInline}>TRUSTY_SQUIRE_PROXY_URL</span>.
+                      </>
+                    ) : (
+                      <>
+                        New browser sessions connect directly. Set an HTTP, HTTPS, or SOCKS proxy
+                        URL to route egress through your own host.
+                      </>
+                    )}
+                  </div>
+                </div>
+              </div>
+              {proxyState?.configured === true && (
+                <div className={styles.rowEnd}>
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnDanger} ${styles.btnSm}`}
+                    onClick={() => void clearProxy()}
+                    disabled={proxySaving || proxyClearing}
+                  >
+                    {proxyClearing ? "Clearing…" : "Clear"}
+                  </button>
+                </div>
+              )}
+            </div>
+
+            <form
+              className={styles.proxyForm}
+              onSubmit={(event) => {
+                event.preventDefault();
+                void saveProxy();
+              }}
+            >
+              <input
+                type="text"
+                className={styles.proxyInput}
+                aria-label="Browser proxy URL"
+                value={proxyInput}
+                onChange={(event) => setProxyInput(event.target.value)}
+                placeholder="socks5://host:1080 or http://user:pass@host:8080"
+                autoComplete="off"
+                spellCheck={false}
+                disabled={proxySaving || proxyClearing}
+              />
+              <button
+                type="submit"
+                className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`}
+                disabled={proxySaving || proxyClearing || proxyInput.trim().length === 0}
+              >
+                {proxySaving ? "Saving…" : "Save"}
+              </button>
+            </form>
+
+            {proxyError !== null && (
+              <div className={`${styles.inlineAlert} ${styles.inlineAlertFlush}`} role="alert">
+                {proxyError}
+              </div>
+            )}
+          </div>
+        </div>
+      </section>
+
+      {/* 4. Account & Sign-in */}
       <section className={styles.block} aria-labelledby="account-heading">
         <div className={styles.blockHead}>
           <h2 className={styles.blockTitle} id="account-heading">

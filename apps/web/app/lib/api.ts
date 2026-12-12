@@ -20,6 +20,10 @@ export async function apiPost<T>(path: string, body?: unknown, signal?: AbortSig
   return request<T>("POST", path, body, signal);
 }
 
+export async function apiPut<T>(path: string, body?: unknown): Promise<T> {
+  return request<T>("PUT", path, body);
+}
+
 export async function apiPatch<T>(path: string, body?: unknown): Promise<T> {
   return request<T>("PATCH", path, body);
 }

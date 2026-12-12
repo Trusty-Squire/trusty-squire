@@ -193,6 +193,9 @@ model Account {
   consent_captcha_solver   Boolean?
   consent_registry_enabled Boolean?
   preferences_revision     Int       @default(0)
+  // Encrypted default browser proxy URL (LocalKMS AES-256-GCM base64 blob).
+  // null = direct egress.
+  browser_proxy_url_enc    String?
 
   oauth_identities              OAuthIdentity[]
   web_sessions                  WebSession[]

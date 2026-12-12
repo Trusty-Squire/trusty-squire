@@ -101,6 +101,13 @@ export interface HeightenedAuthNotificationInput {
   window_seconds: number;
 }
 
+export interface AccountBrowserProxyResponse {
+  configured: boolean;
+  display_server: string | null;
+  has_credentials: boolean;
+  proxy_url?: string | null;
+}
+
 export interface HeightenedAuthNotificationResult {
   sent: boolean;
   deduped: boolean;
@@ -191,6 +198,44 @@ export class ApiClient extends SdkApiClient {
 
   async getPaymentConfig(): Promise<{ vouchflow_audience?: string }> {
     return this.get("/v1/pay/config");
+  }
+
+  /** Fetch the account's default browser proxy URL from GET /v1/account/proxy. */
+  async getBrowserProxy(options?: {
+    signal?: AbortSignal;
+    timeoutMs?: number;
+  }): Promise<AccountBrowserProxyResponse> {
+    const timeoutMs = options?.timeoutMs ?? 3_000;
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort(new Error("Browser proxy lookup timed out"));
+    }, timeoutMs);
+    const onCallerAbort = (): void => {
+      controller.abort(options?.signal?.reason ?? new Error("Browser proxy lookup aborted"));
+    };
+    if (options?.signal !== undefined) {
+      if (options.signal.aborted) {
+        clearTimeout(timer);
+        onCallerAbort();
+      } else {
+        options.signal.addEventListener("abort", onCallerAbort, { once: true });
+      }
+    }
+    try {
+      const res = await this.fetchImpl(`${this.config.apiBaseUrl}/v1/account/proxy`, {
+        method: "GET",
+        headers: this.headers(),
+        signal: controller.signal,
+      });
+      return (await this.handleResponse(
+        res,
+        "GET",
+        "/v1/account/proxy",
+      )) as AccountBrowserProxyResponse;
+    } finally {
+      clearTimeout(timer);
+      options?.signal?.removeEventListener("abort", onCallerAbort);
+    }
   }
 
   async notifyThreeDs(

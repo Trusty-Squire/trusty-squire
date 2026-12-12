@@ -21,7 +21,12 @@ import {
 import type { BrokerTransportPort } from "./transport.js";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import { currentProfileDir, resolveNamedProfileDir } from "../profile.js";
-import { proxySettingsToUrl, readConfiguredProxy } from "../proxy-config.js";
+import type { ProxySettings } from "../browser-process-runtime.js";
+import {
+  parseEnvProxyOverride,
+  proxySettingsToUrl,
+  validateProxyUrl,
+} from "../proxy-url.js";
 import {
   buildProfileProviderIdentities,
   readProfileSignInRecord,
@@ -495,6 +500,7 @@ export class OperatorBroker implements BrokerTransportPort {
   >;
   private readonly vaultFetchPolicyLoadError?: BrokerRefusal;
   private readonly apis = new Map<string, Map<string, ApiClient>>();
+  private readonly observedAccountProxy = new Map<string, boolean>();
   private readonly replBridges = new Map<string, ReplBridgeEntry>();
   private readonly requestControllers = new Map<
     string,
@@ -1318,6 +1324,58 @@ export class OperatorBroker implements BrokerTransportPort {
     return await this.openSquirewrightSession(principal, input, requestSignal);
   }
 
+  private async resolveAccountDefaultProxy(
+    api: ApiClient | null,
+    accountId: string | undefined,
+    signal: AbortSignal,
+  ): Promise<ProxySettings | null> {
+    if (api === null || typeof api.getBrowserProxy !== "function") {
+      return null;
+    }
+    const cacheKey = accountId ?? "__default__";
+    try {
+      const response = await api.getBrowserProxy({ signal, timeoutMs: 3_000 });
+      if (!response.configured) {
+        this.observedAccountProxy.set(cacheKey, false);
+        return null;
+      }
+      if (typeof response.proxy_url !== "string") {
+        throw new BrokerRefusal(
+          "invalid_proxy_config",
+          "Account browser proxy response is missing proxy_url; refusing direct egress.",
+        );
+      }
+      let parsed: ProxySettings;
+      try {
+        parsed = validateProxyUrl(response.proxy_url);
+      } catch (err) {
+        throw new BrokerRefusal(
+          "invalid_proxy_config",
+          `Account browser proxy URL is invalid (${
+            err instanceof Error ? err.message : "malformed URL"
+          }); refusing direct egress.`,
+        );
+      }
+      this.observedAccountProxy.set(cacheKey, true);
+      return parsed;
+    } catch (err) {
+      if (err instanceof BrokerRefusal) throw err;
+      if (signal.aborted) {
+        throw new BrokerRefusal("cancelled", "Start cancelled");
+      }
+      if (err instanceof ApiCallError && err.status === 404) {
+        return null;
+      }
+      if (this.observedAccountProxy.get(cacheKey) === true) {
+        throw new BrokerRefusal(
+          "proxy_config_unavailable",
+          "Unable to refresh account browser proxy configuration; refusing direct egress.",
+        );
+      }
+      return null;
+    }
+  }
+
   private async openSquirewrightSession(
     principal: BrokerPrincipal,
     input: z.infer<typeof openSchema>,
@@ -1365,7 +1423,22 @@ export class OperatorBroker implements BrokerTransportPort {
         const requestedBackground = input.background;
         const requestedProxyKey =
           input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
-        const configuredProxy = effectiveCdpEndpoint === undefined ? readConfiguredProxy() : null;
+        const envProxyOverride =
+          effectiveCdpEndpoint === undefined && input.proxy === undefined
+            ? parseEnvProxyOverride()
+            : { kind: "unset" as const };
+        const overrideProxy = envProxyOverride.kind === "proxy" ? envProxyOverride.proxy : null;
+        const stickyProxy =
+          !isEphemeral && profileDir !== undefined
+            ? peekStickyProxyForProfile(profileDir)
+            : null;
+        const accountDefaultProxy =
+          effectiveCdpEndpoint === undefined &&
+          input.proxy === undefined &&
+          envProxyOverride.kind === "unset" &&
+          stickyProxy === null
+            ? await this.resolveAccountDefaultProxy(pinnedApi, account?.accountId, signal)
+            : null;
         const useSharedCell =
           !isEphemeral &&
           profileDir !== undefined &&
@@ -1378,11 +1451,11 @@ export class OperatorBroker implements BrokerTransportPort {
         let releaseDriverPromise: Promise<void> | null = null;
 
         if (useSharedCell) {
-          const stickyProxy = peekStickyProxyForProfile(profileDir);
           const effectiveProxyKey =
             requestedProxyKey ??
+            canonicalProxyKey(overrideProxy) ??
             canonicalProxyKey(stickyProxy) ??
-            canonicalProxyKey(configuredProxy);
+            canonicalProxyKey(accountDefaultProxy);
           const externalCustody = this.resolveExternalCustody();
           externalCellHandle = await externalCustody.acquireExternalCell<SquirewrightDriver>({
             profileDir,
@@ -1410,7 +1483,8 @@ export class OperatorBroker implements BrokerTransportPort {
                 onProcessSpawned,
                 onChromeSpawned: onSpawned,
                 ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-                ...(configuredProxy !== null ? { defaultProxy: configuredProxy } : {}),
+                ...(overrideProxy !== null ? { overrideProxy } : {}),
+                ...(accountDefaultProxy !== null ? { defaultProxy: accountDefaultProxy } : {}),
                 ...(this.config.squirewrightProbeEgressGeo !== undefined
                   ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
                   : {}),
@@ -1430,17 +1504,15 @@ export class OperatorBroker implements BrokerTransportPort {
           });
           driver = externalCellHandle.driver;
         } else {
-          const stickyProxy =
-            !isEphemeral && profileDir !== undefined
-              ? peekStickyProxyForProfile(profileDir)
-              : null;
           const resolvedFactoryProxy =
             input.proxy ??
-            (stickyProxy !== null
-              ? proxySettingsToUrl(stickyProxy)
-              : configuredProxy !== null
-                ? proxySettingsToUrl(configuredProxy)
-                : undefined);
+            (overrideProxy !== null
+              ? proxySettingsToUrl(overrideProxy)
+              : stickyProxy !== null
+                ? proxySettingsToUrl(stickyProxy)
+                : accountDefaultProxy !== null
+                  ? proxySettingsToUrl(accountDefaultProxy)
+                  : undefined);
           driver =
             this.config.squirewrightDriverFactory !== undefined
               ? await this.config.squirewrightDriverFactory({
@@ -1467,7 +1539,8 @@ export class OperatorBroker implements BrokerTransportPort {
                       ? { headless: this.config.squirewrightHeadless }
                       : {}),
                     ...(input.proxy !== undefined ? { proxy: input.proxy } : {}),
-                    ...(configuredProxy !== null ? { defaultProxy: configuredProxy } : {}),
+                    ...(overrideProxy !== null ? { overrideProxy } : {}),
+                    ...(accountDefaultProxy !== null ? { defaultProxy: accountDefaultProxy } : {}),
                     ...(this.config.squirewrightProbeEgressGeo !== undefined
                       ? { probeEgressGeo: this.config.squirewrightProbeEgressGeo }
                       : {}),

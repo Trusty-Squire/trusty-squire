@@ -50,6 +50,7 @@ interface AccountRow {
   consent_captcha_solver?: boolean | null;
   consent_registry_enabled?: boolean | null;
   preferences_revision?: number;
+  browser_proxy_url_enc?: string | null;
 }
 
 interface TelegramLinkTokenRow {

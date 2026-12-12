@@ -955,6 +955,18 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       });
       expect(stickyWins).toEqual(explicit);
 
+      // Host-local overrideProxy beats existing sticky-proxy without overwriting sticky-proxy.
+      const hostOverride = { server: "socks5://host-override:1080" };
+      expect(
+        resolveLaunchProxy({
+          profileDir: dir,
+          ephemeralProfile: false,
+          overrideProxy: hostOverride,
+          defaultProxy: machineDefault,
+        }),
+      ).toEqual(hostOverride);
+      expect(peekStickyProxyForProfile(dir)).toEqual(explicit);
+
       // Ephemeral sessions use defaultProxy when no explicit proxy is passed,
       // and prefer explicit proxy when passed.
       expect(
