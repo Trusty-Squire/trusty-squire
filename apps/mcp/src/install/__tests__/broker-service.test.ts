@@ -402,24 +402,31 @@ it("upgrades an external macOS plist with explicit Program key and spaced self-c
     expect.anything(),
   );
 });
-it("aborts without overwriting when an externally maintained launchd plist cannot be parsed", async () => {
+it("aborts without overwriting or stopping running stale services when an externally maintained launchd plist cannot be parsed", async () => {
   Object.defineProperty(process, "platform", { value: "darwin" });
   const name = brokerServiceName(profile);
-  const plistPath = join(homedir(), "Library", "LaunchAgents", `ai.trustysquire.${name}.plist`);
-  await mkdir(dirname(plistPath), { recursive: true });
-  const unparseable = "<!-- custom binary or malformed plist -->\n<plist version=\"1.0\"><dict><key>WorkingDirectory</key><string>/srv/keep</string><unclosed></dict></plist>\n";
+  const launchAgentsDir = join(homedir(), "Library", "LaunchAgents");
+  const plistPath = join(launchAgentsDir, `ai.trustysquire.${name}.plist`);
+  const staleLabel = "ai.trustysquire.trusty-squire-broker-55dc78778076a2d0";
+  const stalePlistPath = join(launchAgentsDir, `${staleLabel}.plist`);
+  await mkdir(launchAgentsDir, { recursive: true });
+  const unparseable =
+    '<!-- custom binary or malformed plist -->\n<plist version="1.0"><dict><key>WorkingDirectory</key><string>/srv/keep</string><unclosed></dict></plist>\n';
+  const stalePlistBody = "<plist version=\"1.0\"><dict><key>Label</key><string>ai.trustysquire.trusty-squire-broker-55dc78778076a2d0</string></dict></plist>\n";
   await writeFile(plistPath, unparseable);
+  await writeFile(stalePlistPath, stalePlistBody);
   vi.mocked(execFileSync).mockImplementation((_command, args) => {
-    if (args?.[0] === "list") return `200\t0\tai.trustysquire.${name}\n`;
-    if (args?.[0] === "print") return `state = running\n`;
+    if (args?.[0] === "list") return `200\t0\tai.trustysquire.${name}\n201\t0\t${staleLabel}\n`;
+    if (args?.[0] === "print") return `state = running\npid = 201\n`;
     return "";
   });
   vi.mocked(probeBrokerServingVersion).mockResolvedValue("1.2.8");
   await expect(installBrokerService(profile)).rejects.toThrow(
     /Cannot safely update externally maintained launchd plist/,
   );
-  // Original file must remain intact and launchctl must never boot out or replace it.
+  // Both canonical and running stale service must remain untouched, running, and registered.
   expect(await readFile(plistPath, "utf8")).toBe(unparseable);
+  expect(await readFile(stalePlistPath, "utf8")).toBe(stalePlistBody);
   expect(readBrokerUnitMarkerSync(profile).kind).toBe("absent");
   expect(
     vi
@@ -429,6 +436,55 @@ it("aborts without overwriting when an externally maintained launchd plist canno
           call[1]?.includes("bootout") ||
           call[1]?.includes("bootstrap") ||
           call[1]?.includes("kickstart"),
+      ),
+  ).toBe(false);
+});
+it("aborts without overwriting or stopping running stale services when an externally maintained Linux unit cannot be parsed", async () => {
+  const systemdDir = join(process.env.XDG_CONFIG_HOME!, "systemd", "user");
+  const canonicalPath = join(systemdDir, "trusty-squire-broker.service");
+  const staleUnitId = "trusty-squire-broker-55dc78778076a2d0.service";
+  const stalePath = join(systemdDir, staleUnitId);
+  await mkdir(systemdDir, { recursive: true });
+  const unparseable = "# custom external systemd stub missing Service section\n[Unit]\nDescription=Custom\n";
+  const staleBody = "[Unit]\nDescription=Stale running broker\n[Service]\nExecStart=/usr/bin/node /old/bin.js broker\n";
+  await writeFile(canonicalPath, unparseable);
+  await writeFile(stalePath, staleBody);
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.includes("list-unit-files")) {
+      return `trusty-squire-broker.service enabled enabled\n${staleUnitId} enabled enabled\n`;
+    }
+    if (args?.includes("show")) {
+      return [
+        "Id=trusty-squire-broker.service",
+        "ActiveState=active",
+        `Environment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_VERSION=1.2.8`,
+        "",
+        `Id=${staleUnitId}`,
+        "ActiveState=active",
+        "MainPID=5555",
+        `Environment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_VERSION=1.2.8`,
+        "",
+      ].join("\n");
+    }
+    return "";
+  });
+  vi.mocked(probeBrokerServingVersion).mockResolvedValue("1.2.8");
+  await expect(installBrokerService(profile)).rejects.toThrow(
+    /Cannot safely update externally maintained systemd unit/,
+  );
+  // Running stale service and canonical file must remain untouched, running, and registered.
+  expect(await readFile(canonicalPath, "utf8")).toBe(unparseable);
+  expect(await readFile(stalePath, "utf8")).toBe(staleBody);
+  expect(readBrokerUnitMarkerSync(profile).kind).toBe("absent");
+  expect(
+    vi
+      .mocked(execFileSync)
+      .mock.calls.some(
+        (call) =>
+          call[1]?.includes("disable") ||
+          call[1]?.includes("stop") ||
+          call[1]?.includes("restart") ||
+          call[1]?.includes("daemon-reload"),
       ),
   ).toBe(false);
 });

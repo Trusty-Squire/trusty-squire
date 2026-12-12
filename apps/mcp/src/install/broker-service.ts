@@ -1884,11 +1884,9 @@ export async function installBrokerService(profileDir: string): Promise<void> {
       // Select and stage the winning (version, node, entry) pair BEFORE cleanup.
       const winner = selectAndStageNewestBrokerTarget(canonicalCandidate, staleCandidates);
 
-      await cleanupAndVerifyStaleLinuxUnits(staleCandidates, systemdUserDir, home);
-
-      await mkdir(dirname(socket), { recursive: true, mode: 0o700 });
-      await mkdir(join(home, ".trusty-squire"), { recursive: true, mode: 0o700 });
-
+      // Read and validate any proposed canonical unit rewrite BEFORE cleaning up
+      // stale units or mutating markers/files, so a rejected upgrade leaves all
+      // existing services running and registered.
       const registration = join(systemdUserDir, canonicalUnitId);
       const prior = await readFile(registration, "utf8").catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
@@ -1912,9 +1910,6 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         entry: winner.entry,
         environment,
       };
-      // Decide registration rewrite and live process restart INDEPENDENTLY, and
-      // compute the patched output BEFORE mutating the marker or unit file so an
-      // unparseable external registration aborts cleanly without writing.
       const regUpToDate = canonicalRegistrationUpToDate(canonicalCandidate, winner);
       const shouldRewrite =
         !regUpToDate ||
@@ -1924,6 +1919,11 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         : external && prior !== null
           ? patchExternalSystemdUnit(prior, config)
           : renderSystemdBroker(config);
+
+      await cleanupAndVerifyStaleLinuxUnits(staleCandidates, systemdUserDir, home);
+
+      await mkdir(dirname(socket), { recursive: true, mode: 0o700 });
+      await mkdir(join(home, ".trusty-squire"), { recursive: true, mode: 0o700 });
       await writeBrokerUnitMarker(profile, {
         version: 1,
         socket,
@@ -2001,11 +2001,9 @@ export async function installBrokerService(profileDir: string): Promise<void> {
       // Select and stage the winning (version, node, entry) pair BEFORE cleanup.
       const winner = selectAndStageNewestBrokerTarget(canonicalCandidate, staleCandidates);
 
-      await cleanupAndVerifyStaleLaunchdUnits(staleCandidates, launchAgentsDir, domain);
-
-      await mkdir(dirname(socket), { recursive: true, mode: 0o700 });
-      await mkdir(join(home, ".trusty-squire"), { recursive: true, mode: 0o700 });
-
+      // Read and validate any proposed canonical plist rewrite BEFORE cleaning up
+      // stale jobs or mutating markers/files, so a rejected upgrade leaves all
+      // existing services running and registered.
       const registration = join(launchAgentsDir, `${CANONICAL_LAUNCHD_LABEL}.plist`);
       const prior = await readFile(registration, "utf8").catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return null;
@@ -2030,9 +2028,6 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         entry: winner.entry,
         environment,
       };
-      // Decide plist rewrite and live job replacement INDEPENDENTLY, and
-      // compute the patched output BEFORE mutating the marker or plist file so an
-      // unparseable external registration aborts cleanly without writing.
       const regUpToDate = canonicalRegistrationUpToDate(canonicalCandidate, winner);
       const shouldRewrite =
         !regUpToDate ||
@@ -2042,6 +2037,11 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         : external && prior !== null
           ? patchExternalLaunchdPlist(prior, config)
           : renderLaunchdBroker(config);
+
+      await cleanupAndVerifyStaleLaunchdUnits(staleCandidates, launchAgentsDir, domain);
+
+      await mkdir(dirname(socket), { recursive: true, mode: 0o700 });
+      await mkdir(join(home, ".trusty-squire"), { recursive: true, mode: 0o700 });
       await writeBrokerUnitMarker(profile, {
         version: 1,
         socket,
