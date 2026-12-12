@@ -1805,9 +1805,14 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const emailedLinks: string[] = [];
     let deliveryPaused = false;
     let releaseDelivery!: () => void;
-    let notifyMode: "broker_id" | "server_coalesced_id" = "broker_id";
+    let notifyMode: "broker_id" | "server_coalesced_id" | "pause_before_reserve" = "broker_id";
     let coalescedPaused = false;
     let releaseCoalesced!: () => void;
+    let preReservePaused = false;
+    let releasePreReserve!: () => void;
+    let preReserveRejected410 = false;
+    let preReserveAttemptId = "";
+    const preReserveEmails: string[] = [];
 
     const mockApiServer = createServer(async (req, res) => {
       const chunks: Buffer[] = [];
@@ -1817,6 +1822,36 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
 
       if (req.method === "POST" && url === "/v1/notify/heightened-auth") {
         const body = JSON.parse(rawBody) as { attempt_id?: string; session_id: string };
+        if (notifyMode === "pause_before_reserve") {
+          const id = body.attempt_id ?? "missing_broker_id";
+          preReserveAttemptId = id;
+          preReservePaused = true;
+          await new Promise<void>((resolve) => {
+            releasePreReserve = resolve;
+          });
+          // Atomic check against persisted revocation tombstone before reserving or emailing!
+          const existing = attempts.get(id);
+          if (existing?.revoked === true) {
+            preReserveRejected410 = true;
+            res.writeHead(410, { "content-type": "application/json" });
+            res.end(JSON.stringify({ error: "takeover_revoked", attempt_id: id }));
+            return;
+          }
+          attempts.set(id, { revoked: false, sessionId: body.session_id });
+          preReserveEmails.push(`/t/${id}`);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              sent: true,
+              deduped: false,
+              attempt_id: id,
+              relay_url: `https://trustysquire.ai/t/${id}`,
+              expires_at: new Date(Date.now() + 600_000).toISOString(),
+              delivery: { channel: "email", status: "sent" },
+            }),
+          );
+          return;
+        }
         if (notifyMode === "broker_id") {
           const id = body.attempt_id ?? "server_fallback_id_1234";
           attempts.set(id, { revoked: false, sessionId: body.session_id });
@@ -1862,12 +1897,16 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       const revokeMatch = /^\/v1\/takeovers\/([^/]+)\/revoke$/.exec(url);
       if (req.method === "POST" && revokeMatch !== null) {
         const id = decodeURIComponent(revokeMatch[1]!);
+        const body = rawBody.length > 0 ? (JSON.parse(rawBody) as { session_id?: string }) : {};
         const rec = attempts.get(id);
         if (rec !== undefined) {
           rec.revoked = true;
+        } else {
+          // Persist pre-revocation tombstone matching the API store contract.
+          attempts.set(id, { revoked: true, sessionId: body.session_id ?? "" });
         }
         res.writeHead(200, { "content-type": "application/json" });
-        res.end(JSON.stringify({ ok: true, revoked: rec !== undefined, attempt_id: id }));
+        res.end(JSON.stringify({ ok: true, revoked: true, attempt_id: id }));
         return;
       }
 
@@ -1993,5 +2032,45 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       },
       { timeout: 2_000 },
     );
+
+    // 5. Handback BEFORE reservation arrives: registration pauses before reserving, owner hands back
+    //    (persisting tombstone), registration resumes -> rejected 410 with zero email and unredeemable link!
+    notifyMode = "pause_before_reserve";
+    await httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http-3",
+      sessionId: "sess-http-owner-3",
+      realOrigin: "https://linear.app",
+      service: "Linear",
+      notifyChannel: "none",
+      api: realHttpApi,
+      startShare: async () => ({
+        url: "https://t-http3.trycloudflare.com/s/33333333333333333333/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+    const waiter3 = httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http-3",
+      sessionId: "sess-http-waiter-3",
+      realOrigin: "https://linear.app",
+      service: "Linear",
+      notifyChannel: "email",
+      api: realHttpApi,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+    await vi.waitFor(() => expect(preReservePaused).toBe(true), { timeout: 2_000 });
+    await httpCoord.completeForSession("sess-http-owner-3", { revoke: true });
+    expect((await waiter3).ended).toBe(true);
+    releasePreReserve();
+    await vi.waitFor(() => expect(preReserveRejected410).toBe(true), { timeout: 2_000 });
+    expect(preReserveEmails).toHaveLength(0);
+    const preReserveRedeem = await fetch(`${mockApiBase}/t/${preReserveAttemptId}/open`, {
+      method: "POST",
+    });
+    expect(preReserveRedeem.status).toBe(410);
   });
 });

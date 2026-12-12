@@ -167,5 +167,55 @@ describe.skipIf(!runPostgresTests)("PrismaHumanTakeoverStore (real Postgres)", (
       "https://recovered.trycloudflare.com/s/99999999999999999999/",
     );
     expect(redeemed2).toBeNull();
+
+    // 4. Pre-revocation tombstone in Postgres: revoking before registration persists a tombstone
+    //    that atomically blocks reservation and redemption without consuming a burst slot.
+    const preRevokedId = "att_pg_pre_revoked_001";
+    const preRevoked = await store.revoke({
+      id: preRevokedId,
+      accountId: "acct_pg_tombstone",
+      brokerTokenHash: "broker_hash_t",
+      sessionId: "sess_t",
+      now,
+    });
+    expect(preRevoked).toBe(true);
+    const lateReserve = await store.reserveOrCoalesce({
+      id: preRevokedId,
+      accountId: "acct_pg_tombstone",
+      brokerTokenHash: "broker_hash_t",
+      profileId: "/profiles/default",
+      sessionId: "sess_t",
+      registrableOrigin: "linear.app",
+      realOrigin: "https://linear.app",
+      service: "Linear",
+      quotedReason: null,
+      upstreamTicketUrl: "https://t.trycloudflare.com/s/11111111111111111111/",
+      expiresAt,
+      now,
+      dedupeWindowMs: 300_000,
+      burstWindowMs: 900_000,
+      burstCap: 1,
+    });
+    expect(lateReserve).toEqual({ kind: "revoked" });
+    expect(await store.redeemOnce({ id: preRevokedId, accountId: "acct_pg_tombstone", now })).toBeNull();
+    // Tombstone MUST NOT consume a burst slot for a fresh attempt on the same account!
+    const freshAfterTombstone = await store.reserveOrCoalesce({
+      id: "att_pg_fresh_after_tombstone",
+      accountId: "acct_pg_tombstone",
+      brokerTokenHash: "broker_hash_t",
+      profileId: "/profiles/default",
+      sessionId: "sess_t2",
+      registrableOrigin: "linear.app",
+      realOrigin: "https://linear.app",
+      service: "Linear",
+      quotedReason: null,
+      upstreamTicketUrl: "https://t.trycloudflare.com/s/22222222222222222222/",
+      expiresAt,
+      now,
+      dedupeWindowMs: 300_000,
+      burstWindowMs: 900_000,
+      burstCap: 1,
+    });
+    expect(freshAfterTombstone.kind).toBe("created");
   }, 30_000);
 });

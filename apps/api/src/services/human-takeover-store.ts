@@ -40,10 +40,14 @@ export interface CreateHumanTakeoverAttemptInput {
   created_at: Date;
 }
 
+const REVOKED_TOMBSTONE_SERVICE = "__revoked_tombstone__";
+const REVOKED_TOMBSTONE_TTL_MS = 30 * 60 * 1000;
+
 export type ReserveTakeoverOutcome =
   | { readonly kind: "created"; readonly attempt: HumanTakeoverAttemptRecord }
   | { readonly kind: "coalesced"; readonly attempt: HumanTakeoverAttemptRecord }
   | { readonly kind: "rate_limited" }
+  | { readonly kind: "revoked" }
   | { readonly kind: "conflict" };
 
 export interface ReserveTakeoverInput {
@@ -166,7 +170,11 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
     let count = 0;
     const sinceMs = since.getTime();
     for (const rec of this.records.values()) {
-      if (rec.account_id === accountId && rec.created_at.getTime() >= sinceMs) {
+      if (
+        rec.account_id === accountId &&
+        rec.service !== REVOKED_TOMBSTONE_SERVICE &&
+        rec.created_at.getTime() >= sinceMs
+      ) {
         count += 1;
       }
     }
@@ -179,7 +187,21 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
 
   async reserveOrCoalesce(input: ReserveTakeoverInput): Promise<ReserveTakeoverOutcome> {
     // Synchronous single-turn check + count + insert: zero `await` points so
-    // concurrent callers cannot race duplicates or exceed the burst limit.
+    // concurrent callers cannot race duplicates, exceed the burst limit, or
+    // resurrect a pre-revoked attempt ID.
+    const existingById = this.records.get(input.id);
+    if (existingById !== undefined) {
+      if (
+        existingById.revoked_at !== null &&
+        existingById.account_id === input.accountId &&
+        existingById.broker_token_hash === input.brokerTokenHash &&
+        existingById.session_id === input.sessionId
+      ) {
+        return { kind: "revoked" };
+      }
+      return { kind: "conflict" };
+    }
+
     const existing = this.findActiveCoalescedSync({
       accountId: input.accountId,
       profileId: input.profileId,
@@ -196,10 +218,6 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
         existing.expires_at = input.expiresAt;
       }
       return { kind: "coalesced", attempt: { ...existing } };
-    }
-
-    if (this.records.has(input.id)) {
-      return { kind: "conflict" };
     }
 
     const recentCount = this.countRecentByAccountSync(
@@ -285,8 +303,29 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
     now: Date;
   }): Promise<boolean> {
     const rec = this.records.get(params.id);
+    if (rec === undefined) {
+      // Persist a revocation tombstone so a delayed registration with this
+      // broker-generated attempt ID is atomically rejected instead of creating
+      // a live link after handback.
+      this.records.set(params.id, {
+        id: params.id,
+        account_id: params.accountId,
+        broker_token_hash: params.brokerTokenHash,
+        profile_id: "",
+        session_id: params.sessionId,
+        registrable_origin: "",
+        real_origin: "",
+        service: REVOKED_TOMBSTONE_SERVICE,
+        quoted_reason: null,
+        upstream_ticket_url: "",
+        expires_at: new Date(params.now.getTime() + REVOKED_TOMBSTONE_TTL_MS),
+        redeemed_at: null,
+        revoked_at: params.now,
+        created_at: params.now,
+      });
+      return true;
+    }
     if (
-      rec === undefined ||
       rec.account_id !== params.accountId ||
       rec.broker_token_hash !== params.brokerTokenHash ||
       rec.session_id !== params.sessionId ||
@@ -367,6 +406,7 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
     return await this.prisma.humanTakeoverAttempt.count({
       where: {
         account_id: accountId,
+        service: { not: REVOKED_TOMBSTONE_SERVICE },
         created_at: { gte: since },
       },
     });
@@ -374,15 +414,34 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
 
   async reserveOrCoalesce(input: ReserveTakeoverInput): Promise<ReserveTakeoverOutcome> {
     return await this.prisma.$transaction(async (tx) => {
-      // Serialize concurrent takeover reservations for the same account across
-      // all API instances so lookup + burst count + insert is atomic. Wrap
-      // `pg_advisory_xact_lock` in a `FROM` clause returning an `int4` column
-      // because Prisma `$queryRaw*` cannot deserialize Postgres's `void` type.
+      // Serialize concurrent takeover reservations and pre-revocations for the
+      // same account across all API instances so lookup + tombstone check +
+      // burst count + insert is atomic. Wrap `pg_advisory_xact_lock` in a
+      // `FROM` clause returning an `int4` column because Prisma `$queryRaw*`
+      // cannot deserialize Postgres's `void` type.
       const lockKey = `human_takeover:${input.accountId}`;
       await tx.$queryRawUnsafe(
         `SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))`,
         lockKey,
       );
+
+      // Check for an existing attempt or pre-revocation tombstone FIRST so a
+      // delayed registration for an already-revoked broker-generated ID never
+      // creates a live attempt, coalesces, or sends an email.
+      const existingById = await tx.humanTakeoverAttempt.findUnique({
+        where: { id: input.id },
+      });
+      if (existingById !== null) {
+        if (
+          existingById.revoked_at !== null &&
+          existingById.account_id === input.accountId &&
+          existingById.broker_token_hash === input.brokerTokenHash &&
+          existingById.session_id === input.sessionId
+        ) {
+          return { kind: "revoked" as const };
+        }
+        return { kind: "conflict" as const };
+      }
 
       const dedupeSince = new Date(input.now.getTime() - input.dedupeWindowMs);
       const existingRows = await tx.humanTakeoverAttempt.findMany({
@@ -430,16 +489,10 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
         return { kind: "coalesced" as const, attempt: { ...existing } };
       }
 
-      const existingById = await tx.humanTakeoverAttempt.findUnique({
-        where: { id: input.id },
-      });
-      if (existingById !== null) {
-        return { kind: "conflict" as const };
-      }
-
       const recentCount = await tx.humanTakeoverAttempt.count({
         where: {
           account_id: input.accountId,
+          service: { not: REVOKED_TOMBSTONE_SERVICE },
           created_at: { gte: new Date(input.now.getTime() - input.burstWindowMs) },
         },
       });
@@ -523,19 +576,66 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
     sessionId: string;
     now: Date;
   }): Promise<boolean> {
-    const updated = await this.prisma.humanTakeoverAttempt.updateMany({
-      where: {
-        id: params.id,
-        account_id: params.accountId,
-        broker_token_hash: params.brokerTokenHash,
-        session_id: params.sessionId,
-        revoked_at: null,
-      },
-      data: {
-        revoked_at: params.now,
-      },
+    return await this.prisma.$transaction(async (tx) => {
+      // Serialize with `reserveOrCoalesce` under the same per-account advisory
+      // lock so pre-revocation tombstones are strictly atomic with reservation.
+      const lockKey = `human_takeover:${params.accountId}`;
+      await tx.$queryRawUnsafe(
+        `SELECT 1 AS locked FROM pg_advisory_xact_lock(hashtext($1))`,
+        lockKey,
+      );
+      const updated = await tx.humanTakeoverAttempt.updateMany({
+        where: {
+          id: params.id,
+          account_id: params.accountId,
+          broker_token_hash: params.brokerTokenHash,
+          session_id: params.sessionId,
+          revoked_at: null,
+        },
+        data: {
+          revoked_at: params.now,
+        },
+      });
+      if (updated.count > 0) return true;
+
+      const existing = await tx.humanTakeoverAttempt.findUnique({
+        where: { id: params.id },
+      });
+      if (existing !== null) {
+        // Already revoked or owned by a different broker/session.
+        return false;
+      }
+
+      // Persist a pre-revocation tombstone so a delayed registration carrying
+      // this broker-generated ID cannot create a live attempt or send email.
+      try {
+        await tx.humanTakeoverAttempt.create({
+          data: {
+            id: params.id,
+            account_id: params.accountId,
+            broker_token_hash: params.brokerTokenHash,
+            profile_id: "",
+            session_id: params.sessionId,
+            registrable_origin: "",
+            real_origin: "",
+            service: REVOKED_TOMBSTONE_SERVICE,
+            quoted_reason: null,
+            upstream_ticket_url: "",
+            expires_at: new Date(params.now.getTime() + REVOKED_TOMBSTONE_TTL_MS),
+            redeemed_at: null,
+            revoked_at: params.now,
+            created_at: params.now,
+          },
+        });
+        return true;
+      } catch (err: unknown) {
+        // Unique constraint race across accounts — another record already owns this ID.
+        if (typeof err === "object" && err !== null && (err as { code?: string }).code === "P2002") {
+          return false;
+        }
+        throw err;
+      }
     });
-    return updated.count > 0;
   }
 
   async deleteExpired(now: Date): Promise<number> {

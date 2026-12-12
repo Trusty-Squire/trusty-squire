@@ -318,6 +318,10 @@ export async function registerNotifyRoute(
           burstCap: TAKEOVER_BURST_CAP,
         });
 
+        if (reservation.kind === "revoked") {
+          reply.code(410).send({ error: "takeover_revoked", attempt_id: attemptId });
+          return;
+        }
         if (reservation.kind === "conflict") {
           reply.code(409).send({ error: "attempt_id_conflict" });
           return;
@@ -567,6 +571,10 @@ export async function registerNotifyRoute(
           burstWindowMs: TAKEOVER_BURST_WINDOW_MS,
           burstCap: TAKEOVER_BURST_CAP,
         });
+        if (reservation.kind === "revoked") {
+          reply.code(410).send({ error: "takeover_revoked", attempt_id: attemptId });
+          return;
+        }
         if (reservation.kind === "conflict") {
           reply.code(409).send({ error: "attempt_id_conflict" });
           return;

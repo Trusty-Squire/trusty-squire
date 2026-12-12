@@ -688,8 +688,9 @@ describe("Authenticated human takeover relay & notifications", () => {
       });
       expect(postOpen.status).toBe(410);
 
-      // Reusing the same attempt_id returns 409 Conflict instead of overwriting.
-      const conflictRes = await fetch(`${baseUrl}/v1/notify/heightened-auth`, {
+      // Reusing the revoked attempt_id from the same broker+session returns 410 Gone,
+      // while reusing it from a different session returns 409 Conflict (never overwrites).
+      const revokedReuseRes = await fetch(`${baseUrl}/v1/notify/heightened-auth`, {
         method: "POST",
         headers: {
           "content-type": "application/json",
@@ -708,9 +709,134 @@ describe("Authenticated human takeover relay & notifications", () => {
           notify_channel: "none",
         }),
       });
+      expect(revokedReuseRes.status).toBe(410);
+
+      const conflictRes = await fetch(`${baseUrl}/v1/notify/heightened-auth`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-machine-token": owner.machineToken,
+        },
+        body: JSON.stringify({
+          prompt_kind: "human_takeover",
+          attempt_id: clientAttemptId,
+          service: "GitHub",
+          profile_id: "default-profile",
+          session_id: "sess-different",
+          registrable_origin: "github.com",
+          real_origin: "https://github.com",
+          upstream_ticket_url: "https://share-example.trycloudflare.com/s/abcdef0123456789ABCDEF/",
+          expires_at: new Date(clockMs + 10 * 60_000).toISOString(),
+          notify_channel: "none",
+        }),
+      });
       expect(conflictRes.status).toBe(409);
     } finally {
       await pausedApp.close();
+    }
+  });
+
+  it("persists revocation tombstone when handback arrives BEFORE registration reserves the attempt, blocking creation, email delivery, and redemption", async () => {
+    const owner = await createAccountWithTokens("handback-first@example.com");
+    const preRevokedId = "pre_revoked_before_reserve_123";
+
+    let releaseBeforeReserve!: () => void;
+    let pausedBeforeReserve = false;
+    const baseStore = deps.humanTakeoverStore!;
+    const gatedStore = {
+      create: baseStore.create.bind(baseStore),
+      findById: baseStore.findById.bind(baseStore),
+      findActiveCoalesced: baseStore.findActiveCoalesced.bind(baseStore),
+      countRecentByAccount: baseStore.countRecentByAccount.bind(baseStore),
+      updateUpstreamUrl: baseStore.updateUpstreamUrl.bind(baseStore),
+      redeemOnce: baseStore.redeemOnce.bind(baseStore),
+      revoke: baseStore.revoke.bind(baseStore),
+      deleteExpired: baseStore.deleteExpired.bind(baseStore),
+      reserveOrCoalesce: async (input: Parameters<typeof baseStore.reserveOrCoalesce>[0]) => {
+        if (input.id === preRevokedId) {
+          pausedBeforeReserve = true;
+          await new Promise<void>((resolve) => {
+            releaseBeforeReserve = resolve;
+          });
+        }
+        return await baseStore.reserveOrCoalesce(input);
+      },
+    };
+
+    const raceForwarder = new StubEmailForwarder([]);
+    const raceApp = await buildServer({
+      deps: { ...deps, humanTakeoverStore: gatedStore },
+      emailForwarder: raceForwarder,
+    });
+    await raceApp.listen({ host: "127.0.0.1", port: 0 });
+    const baseUrl = `http://127.0.0.1:${(raceApp.server.address() as AddressInfo).port}`;
+
+    try {
+      // 1. Broker fires registration with its pre-generated attempt_id, paused BEFORE reservation.
+      const registerPromise = fetch(`${baseUrl}/v1/notify/heightened-auth`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-machine-token": owner.machineToken,
+        },
+        body: JSON.stringify({
+          prompt_kind: "human_takeover",
+          attempt_id: preRevokedId,
+          service: "Linear",
+          profile_id: "default-profile",
+          session_id: "sess-handback-first",
+          registrable_origin: "linear.app",
+          real_origin: "https://linear.app",
+          upstream_ticket_url: "https://share-example.trycloudflare.com/s/abcdef0123456789ABCDEF/",
+          expires_at: new Date(clockMs + 10 * 60_000).toISOString(),
+          notify_channel: "email",
+        }),
+      });
+      await vi.waitFor(() => expect(pausedBeforeReserve).toBe(true), { timeout: 2_000 });
+
+      // 2. Owner hands back BEFORE reservation runs -> revoke persists a tombstone!
+      const revokeRes = await fetch(`${baseUrl}/v1/takeovers/${preRevokedId}/revoke`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-machine-token": owner.machineToken,
+        },
+        body: JSON.stringify({ session_id: "sess-handback-first" }),
+      });
+      expect(revokeRes.status).toBe(200);
+      expect(await revokeRes.json()).toMatchObject({
+        ok: true,
+        revoked: true,
+        attempt_id: preRevokedId,
+      });
+
+      // 3. Delayed registration resumes -> atomically sees the tombstone, returns 410, sends ZERO email!
+      releaseBeforeReserve();
+      const registerRes = await registerPromise;
+      expect(registerRes.status).toBe(410);
+      expect(await registerRes.json()).toMatchObject({
+        error: "takeover_revoked",
+        attempt_id: preRevokedId,
+      });
+      expect(raceForwarder.calls).toHaveLength(0);
+
+      // 4. Signed-in owner cannot view or redeem `/t/:id` (both return 410 Gone).
+      const getRes = await fetch(`${baseUrl}/t/${preRevokedId}`, {
+        headers: { cookie: owner.webCookie, accept: "text/html" },
+      });
+      expect(getRes.status).toBe(410);
+
+      const postOpenRes = await fetch(`${baseUrl}/t/${preRevokedId}/open`, {
+        method: "POST",
+        headers: {
+          cookie: `${owner.webCookie}; ts_takeover_csrf=anytoken`,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "csrf_token=anytoken",
+      });
+      expect(postOpenRes.status).toBe(410);
+    } finally {
+      await raceApp.close();
     }
   });
 });
