@@ -1,5 +1,9 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.2 (2026-12-11)
+
+- Restore clean bot-detection resistance on Squirewright: real `keyDown`/`keyUp` typing, CDP `mouseWheel` scrolling, hover-to-click dwell, headed-offscreen / auto-Xvfb default with `--headless=new` fallback when `Xvfb` is absent, and document-coordinate iframe wheel hit-testing after parent scroll (#1274).
+
 ## 1.4.1-rc.1 (2026-12-11)
 
 - Solve checkbox/Turnstile, slider and press-and-hold CAPTCHAs locally in Squirewright, with a bounded vision handoff for image challenges and no third-party solver (#1260).
