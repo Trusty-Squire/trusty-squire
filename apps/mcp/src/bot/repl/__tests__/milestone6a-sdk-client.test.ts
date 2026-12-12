@@ -656,6 +656,64 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(storedRecords).toHaveLength(1);
   });
 
+  it("fills Gmail OTPs and opens verification links without returning either secret", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const topOrigin = "https://signup.service.example.com";
+    const mock = makeMinimalMockDriver(topOrigin);
+    const page = mock.pageInfo.handle;
+    const code = "738162";
+    const link = "https://auth.service.example.com/confirm?token=test-mail-token";
+    const navigated: string[] = [];
+    mock.driver.navigate = async (url) => { navigated.push(url); };
+    const principal = { clientId: "client_gmail", agentId: "grunt-sdk" };
+    const readKinds: string[] = [];
+    const sessionId = await broker.openReplSession(principal, {
+      driver: mock.driver,
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => { throw new Error("Gmail must bypass vault OTP adapters"); },
+        resolveCardSecret: async () => null,
+      },
+      gmail: {
+        contextId: page.contextId,
+        read: async (kind, origin, options) => {
+          expect(origin).toBe(topOrigin);
+          expect(options.recipient).toBe("signup+test@example.com");
+          readKinds.push(kind);
+          return { status: "available", value: kind === "code" ? code : link };
+        },
+      },
+    });
+    const gmail = { recipient: "signup+test@example.com" };
+    const target = { kind: "selector", selector: "#code" };
+    const otp = await broker.rpc(principal, {
+      rpcVersion: 1, sessionId, method: "vault.otp",
+      params: { ...page, topOrigin, gmail, target },
+    }, "gmail_code");
+    expect(otp.result).toMatchObject({ injected: true, submitted: false });
+    expect(mock.typedCalls).toEqual([{ target, text: code, sealed: true }]);
+    expect(JSON.stringify(otp)).not.toContain(code);
+
+    const verification = await broker.rpc(principal, {
+      rpcVersion: 1, sessionId, method: "vault.verifyEmail",
+      params: { ...page, topOrigin, gmail },
+    }, "gmail_link");
+    expect(verification.result).toEqual({ opened: true, status: "opened" });
+    expect(navigated).toEqual([link]);
+    expect(JSON.stringify(verification)).not.toContain(link);
+
+    const mismatched = await broker.rpc(principal, {
+      rpcVersion: 1, sessionId, method: "vault.verifyEmail",
+      params: { ...page, topOrigin: "https://another.example.org", gmail },
+    }, "gmail_wrong_site");
+    expect(mismatched.error?.code).toBe("binding_mismatch");
+    expect(readKinds).toEqual(["code", "link"]);
+    expect(navigated).toEqual([link]);
+  });
+
   it("supports split-box vault.otp targets[] atomically (zero Vouchflow) and typed unavailable/expired/ambiguous outcomes", async () => {
     const broker = new OperatorBroker({
       registryBaseUrl: "https://registry.trustysquire.test",

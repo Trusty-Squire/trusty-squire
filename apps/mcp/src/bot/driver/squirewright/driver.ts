@@ -25,7 +25,11 @@ import {
   resizeCeremonyWindow,
   type CeremonyDisplayClip,
 } from "../../ceremony-window.js";
-import { currentOperatorRequestSignal } from "../../request-cancellation.js";
+import {
+  currentOperatorRequestSignal,
+  withOperatorRequestContext,
+} from "../../request-cancellation.js";
+import { readGmailVerification, type GmailVerificationReader } from "../../gmail-verification.js";
 import type { ProfileProcessIdentity } from "../../profile.js";
 import {
   asDocumentGeneration,
@@ -2475,9 +2479,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     await destroyed;
   }
 
-  async newPage(opts?: { url?: string }): Promise<OpaquePageInfo> {
+  async newPage(opts?: { url?: string; background?: boolean }): Promise<OpaquePageInfo> {
     const created = await this.client.send<{ targetId: string }>("Target.createTarget", {
       url: "about:blank",
+      ...(opts?.background === true ? { background: true } : {}),
     });
     // Record ownership IMMEDIATELY before attachment or navigation so any
     // startup failure closes the tab cleanly without leaking an orphan tab.
@@ -2485,7 +2490,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.createdTargetIds.add(created.targetId);
     try {
       const page = await this.attachPageTarget(created.targetId, null, null, "about:blank", "");
-      this.activePageId = page.pageId;
+      if (opts?.background !== true) this.activePageId = page.pageId;
       if (opts?.url !== undefined) {
         await this.navigate(opts.url, this.toOpaquePageInfo(page).handle);
       }
@@ -2495,6 +2500,38 @@ export class SquirewrightDriver implements ReplDriverBackend {
       throw err;
     }
   }
+
+  /** Broker-only reader. A background tab in the profile's default context
+   * uses the existing Gmail sign-in and never joins a caller's page family. */
+  readonly readGmailVerification: GmailVerificationReader = async (kind, origin, options, signal) => {
+    const tab = await this.newPage({ background: true });
+    // Gmail navigations advance docGen. The private tab identity remains fixed.
+    const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
+    try {
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+      return await withOperatorRequestContext(deadline, () =>
+        readGmailVerification(
+          {
+            navigate: (url) => this.navigate(url, handle),
+            evaluate: async <T>(script: () => T) =>
+              (await this.evaluate(handle, `(${script.toString()})()`)) as T,
+          },
+          kind,
+          origin,
+          options,
+          async (selector) => {
+            await this.evaluate(handle, `if (location.origin === "https://mail.google.com") {
+              const row = document.querySelector(${JSON.stringify(selector)});
+              (row?.querySelector(".xS, .y6") ?? row)?.click();
+            }`);
+          },
+          deadline,
+        ),
+      );
+    } finally {
+      await this.closePage(handle);
+    }
+  };
 
   async closePage(handle: PageHandle): Promise<void> {
     const page = this.resolvePageHandle(handle);
