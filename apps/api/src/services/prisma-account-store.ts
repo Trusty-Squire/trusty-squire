@@ -84,46 +84,23 @@ export class PrismaAccountStore implements AccountStore {
     });
   }
 
-  async recordOnboardingConsent(accountId: string, patch: OnboardingConsentPatch): Promise<void> {
-    const existing = await this.prisma.account.findUnique({ where: { id: accountId } });
-    const prevInbox = existing?.consent_inbox_otp !== false;
-    const prevRegistry = existing?.consent_registry_enabled === true;
-    const inboxChanged = existing !== null && prevInbox !== patch.consent_inbox_otp;
-    const registryChanged =
-      existing !== null &&
-      patch.consent_registry_enabled !== undefined &&
-      prevRegistry !== patch.consent_registry_enabled;
-    await this.prisma.account.update({
-      where: { id: accountId },
-      data: {
-        tos_accepted_at: patch.tos_accepted_at,
-        tos_version: patch.tos_version,
-        consent_inbox_otp: patch.consent_inbox_otp,
-        consent_captcha_solver: patch.consent_captcha_solver,
-        ...(patch.consent_registry_enabled !== undefined
-          ? { consent_registry_enabled: patch.consent_registry_enabled }
-          : {}),
-        ...(inboxChanged || registryChanged
-          ? { preferences_revision: { increment: 1 } }
-          : {}),
-      },
-    });
-  }
-
-  async updatePreferences(
-    accountId: string,
-    patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
-    expectedRevision: number,
-  ): Promise<UpdatePreferencesResult> {
-    const snapshot = (row: {
-      consent_registry_enabled?: boolean | null;
-      consent_inbox_otp?: boolean | null;
-      preferences_revision?: number;
-    }): AccountPreferencesSnapshot => ({
+  private snapshotPreferences(row: {
+    consent_registry_enabled?: boolean | null;
+    consent_inbox_otp?: boolean | null;
+    preferences_revision?: number;
+  }): AccountPreferencesSnapshot {
+    return {
       registry_enabled: row.consent_registry_enabled === true,
       consent_operator_inbox_otp: row.consent_inbox_otp !== false,
       revision: row.preferences_revision ?? 0,
-    });
+    };
+  }
+
+  async recordOnboardingConsent(
+    accountId: string,
+    patch: OnboardingConsentPatch,
+    expectedRevision: number,
+  ): Promise<UpdatePreferencesResult> {
     const existing = await this.prisma.account.findUnique({ where: { id: accountId } });
     if (existing === null) {
       return {
@@ -133,7 +110,78 @@ export class PrismaAccountStore implements AccountStore {
     }
     const currentRevision = existing.preferences_revision ?? 0;
     if (currentRevision !== expectedRevision) {
-      return { ok: false, current: snapshot(existing) };
+      return { ok: false, current: this.snapshotPreferences(existing) };
+    }
+    const prevInbox = existing.consent_inbox_otp !== false;
+    const prevRegistry = existing.consent_registry_enabled === true;
+    const inboxChanged =
+      patch.consent_inbox_otp !== undefined && prevInbox !== patch.consent_inbox_otp;
+    const registryChanged =
+      patch.consent_registry_enabled !== undefined &&
+      prevRegistry !== (patch.consent_registry_enabled === true);
+    const prefChanged = inboxChanged || registryChanged;
+    const data: Record<string, unknown> = {
+      tos_accepted_at: patch.tos_accepted_at,
+      tos_version: patch.tos_version,
+      consent_captcha_solver: patch.consent_captcha_solver,
+      ...(patch.consent_inbox_otp !== undefined
+        ? { consent_inbox_otp: patch.consent_inbox_otp }
+        : {}),
+      ...(patch.consent_registry_enabled !== undefined
+        ? { consent_registry_enabled: patch.consent_registry_enabled }
+        : {}),
+      ...(prefChanged ? { preferences_revision: { increment: 1 } } : {}),
+    };
+    const nextSnapshot: AccountPreferencesSnapshot = {
+      registry_enabled:
+        (patch.consent_registry_enabled !== undefined
+          ? patch.consent_registry_enabled
+          : existing.consent_registry_enabled) === true,
+      consent_operator_inbox_otp:
+        (patch.consent_inbox_otp !== undefined
+          ? patch.consent_inbox_otp
+          : existing.consent_inbox_otp) !== false,
+      revision: prefChanged ? expectedRevision + 1 : expectedRevision,
+    };
+    if (this.prisma.account.updateMany !== undefined) {
+      const result = await this.prisma.account.updateMany({
+        where: { id: accountId, preferences_revision: expectedRevision },
+        data,
+      });
+      if (result.count === 0) {
+        const latest = await this.prisma.account.findUnique({ where: { id: accountId } });
+        return {
+          ok: false,
+          current:
+            latest !== null
+              ? this.snapshotPreferences(latest)
+              : this.snapshotPreferences(existing),
+        };
+      }
+      return { ok: true, preferences: nextSnapshot };
+    }
+    const updated = await this.prisma.account.update({
+      where: { id: accountId },
+      data,
+    });
+    return { ok: true, preferences: this.snapshotPreferences(updated) };
+  }
+
+  async updatePreferences(
+    accountId: string,
+    patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
+    expectedRevision: number,
+  ): Promise<UpdatePreferencesResult> {
+    const existing = await this.prisma.account.findUnique({ where: { id: accountId } });
+    if (existing === null) {
+      return {
+        ok: false,
+        current: { registry_enabled: false, consent_operator_inbox_otp: true, revision: 0 },
+      };
+    }
+    const currentRevision = existing.preferences_revision ?? 0;
+    if (currentRevision !== expectedRevision) {
+      return { ok: false, current: this.snapshotPreferences(existing) };
     }
     const data: Record<string, unknown> = {};
     if (
@@ -149,7 +197,7 @@ export class PrismaAccountStore implements AccountStore {
       data.consent_inbox_otp = patch.consent_inbox_otp;
     }
     if (Object.keys(data).length === 0) {
-      return { ok: true, preferences: snapshot(existing) };
+      return { ok: true, preferences: this.snapshotPreferences(existing) };
     }
     const nextSnapshot: AccountPreferencesSnapshot = {
       registry_enabled:
@@ -170,7 +218,10 @@ export class PrismaAccountStore implements AccountStore {
         const latest = await this.prisma.account.findUnique({ where: { id: accountId } });
         return {
           ok: false,
-          current: latest !== null ? snapshot(latest) : snapshot(existing),
+          current:
+            latest !== null
+              ? this.snapshotPreferences(latest)
+              : this.snapshotPreferences(existing),
         };
       }
       return { ok: true, preferences: nextSnapshot };
@@ -182,7 +233,7 @@ export class PrismaAccountStore implements AccountStore {
         preferences_revision: { increment: 1 },
       },
     });
-    return { ok: true, preferences: snapshot(updated) };
+    return { ok: true, preferences: this.snapshotPreferences(updated) };
   }
 
   async deleteAccount(accountId: string): Promise<void> {

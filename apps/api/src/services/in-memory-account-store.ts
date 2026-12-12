@@ -35,7 +35,7 @@ export interface AccountRecord {
 export interface OnboardingConsentPatch {
   tos_accepted_at: Date;
   tos_version: string;
-  consent_inbox_otp: boolean;
+  consent_inbox_otp?: boolean;
   consent_captcha_solver: boolean;
   consent_registry_enabled?: boolean | null;
 }
@@ -75,8 +75,14 @@ export interface AccountStore {
   // is consumed; DELETE /v1/telegram/link clears it back to null.
   // Idempotent: setting the same value (including null) is a no-op re-set.
   setTelegramChatId(accountId: string, chatId: string | null): Promise<void>;
-  // Record explicit onboarding Terms & permissions acceptance.
-  recordOnboardingConsent?(accountId: string, patch: OnboardingConsentPatch): Promise<void>;
+  // Atomically record onboarding Terms & permissions acceptance only when the
+  // account's current preferences_revision equals expectedRevision. Omitted
+  // preference fields are left untouched.
+  recordOnboardingConsent?(
+    accountId: string,
+    patch: OnboardingConsentPatch,
+    expectedRevision: number,
+  ): Promise<UpdatePreferencesResult>;
   // Atomically update mutable install preferences only when the account's
   // current preferences_revision equals expectedRevision. Never touches ToS
   // acceptance timestamps or captcha consent.
@@ -160,25 +166,47 @@ export class InMemoryAccountStore implements AccountStore {
     acc.telegram_chat_id = chatId;
   }
 
-  async recordOnboardingConsent(accountId: string, patch: OnboardingConsentPatch): Promise<void> {
+  async recordOnboardingConsent(
+    accountId: string,
+    patch: OnboardingConsentPatch,
+    expectedRevision: number,
+  ): Promise<UpdatePreferencesResult> {
     const acc = this.accounts.get(accountId);
-    if (acc === undefined) return;
+    if (acc === undefined) {
+      return {
+        ok: false,
+        current: { registry_enabled: false, consent_operator_inbox_otp: true, revision: 0 },
+      };
+    }
+    const currentRevision = acc.preferences_revision ?? 0;
+    const snapshot = (): AccountPreferencesSnapshot => ({
+      registry_enabled: acc.consent_registry_enabled === true,
+      consent_operator_inbox_otp: acc.consent_inbox_otp !== false,
+      revision: acc.preferences_revision ?? 0,
+    });
+    if (currentRevision !== expectedRevision) {
+      return { ok: false, current: snapshot() };
+    }
     const prevInbox = acc.consent_inbox_otp !== false;
     const prevRegistry = acc.consent_registry_enabled === true;
-    const inboxChanged = prevInbox !== patch.consent_inbox_otp;
+    const inboxChanged =
+      patch.consent_inbox_otp !== undefined && prevInbox !== patch.consent_inbox_otp;
     const registryChanged =
       patch.consent_registry_enabled !== undefined &&
-      prevRegistry !== patch.consent_registry_enabled;
+      prevRegistry !== (patch.consent_registry_enabled === true);
     acc.tos_accepted_at = patch.tos_accepted_at;
     acc.tos_version = patch.tos_version;
-    acc.consent_inbox_otp = patch.consent_inbox_otp;
     acc.consent_captcha_solver = patch.consent_captcha_solver;
+    if (patch.consent_inbox_otp !== undefined) {
+      acc.consent_inbox_otp = patch.consent_inbox_otp;
+    }
     if (patch.consent_registry_enabled !== undefined) {
       acc.consent_registry_enabled = patch.consent_registry_enabled;
     }
     if (inboxChanged || registryChanged) {
-      acc.preferences_revision = (acc.preferences_revision ?? 0) + 1;
+      acc.preferences_revision = currentRevision + 1;
     }
+    return { ok: true, preferences: snapshot() };
   }
 
   async updatePreferences(

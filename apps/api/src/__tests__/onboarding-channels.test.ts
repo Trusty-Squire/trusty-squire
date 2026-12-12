@@ -758,7 +758,9 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
               ...(typeof args.data.consent_inbox_otp === "boolean"
                 ? { consent_inbox_otp: args.data.consent_inbox_otp }
                 : {}),
-              preferences_revision: dbRow.preferences_revision + 1,
+              ...(args.data.preferences_revision !== undefined
+                ? { preferences_revision: dbRow.preferences_revision + 1 }
+                : {}),
             };
             return { count: 1 };
           },
@@ -794,6 +796,167 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
         revision: 6,
       },
     });
+
+    // 7. recordOnboardingConsent uses the same atomic revision CAS guard and
+    //    leaves omitted preferences untouched — an opt-out landing while a claim
+    //    is in progress can never be overwritten under the opt-out's revision.
+    //    (a) Live HTTP /claim race: opt-out lands after /claim reads the account
+    //        and before recordOnboardingConsent commits.
+    const claimRaceRev = (await deps.accountStore.findAccountById(optedIn.id))!
+      .preferences_revision!;
+    const initClaimRace = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      payload: {},
+    });
+    const claimRaceCode = (initClaimRace.json() as { setup_code: string }).setup_code;
+    const origRecordOnboarding = deps.accountStore.recordOnboardingConsent!.bind(deps.accountStore);
+    let racedOnce = false;
+    deps.accountStore.recordOnboardingConsent = async (accountId, patch, expectedRevision) => {
+      if (!racedOnce && accountId === optedIn.id) {
+        racedOnce = true;
+        // Concurrent opt-out lands while /claim is in progress.
+        const concurrentOptOut = await app.inject({
+          method: "PUT",
+          url: "/v1/mcp/install/preferences",
+          headers: { authorization: `Bearer ${inAgentTok}` },
+          payload: { expected_revision: expectedRevision, consent_operator_inbox_otp: false },
+        });
+        expect(concurrentOptOut.statusCode).toBe(200);
+      }
+      return origRecordOnboarding(accountId, patch, expectedRevision);
+    };
+    try {
+      const racedClaim = await app.inject({
+        method: "POST",
+        url: `/v1/mcp/install/${claimRaceCode}/claim`,
+        headers: { cookie: optInCookie },
+        payload: {
+          tos_version: "2026-12",
+          consent_operator_inbox_otp: true,
+          consent_captcha_solver: true,
+        },
+      });
+      expect(racedClaim.statusCode).toBe(409);
+      expect(racedClaim.json()).toEqual({
+        error: "revision_conflict",
+        preferences: {
+          registry_enabled: false,
+          consent_operator_inbox_otp: false,
+          revision: claimRaceRev + 1,
+        },
+      });
+    } finally {
+      deps.accountStore.recordOnboardingConsent = origRecordOnboarding;
+    }
+    const accountAfterClaimRace = await deps.accountStore.findAccountById(optedIn.id);
+    expect(accountAfterClaimRace?.consent_inbox_otp).toBe(false);
+    expect(accountAfterClaimRace?.consent_registry_enabled).toBe(false);
+    expect(accountAfterClaimRace?.preferences_revision).toBe(claimRaceRev + 1);
+    const pendingAfterClaimRace = await deps.pairingTokenStore.find(claimRaceCode);
+    expect(pendingAfterClaimRace?.status).toBe("pending");
+
+    //    (b) PrismaAccountStore.recordOnboardingConsent: opt-out lands between
+    //        findUnique and updateMany, AND omitted preferences are absent from data.
+    dbRow = {
+      ...dbRow,
+      consent_registry_enabled: true,
+      consent_inbox_otp: true,
+      preferences_revision: 6,
+    };
+    const consentRaceCalls: Array<{
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }> = [];
+    const fakePrismaConsent = {
+      account: {
+        findUnique: vi.fn(async () => ({ ...dbRow })),
+        updateMany: vi.fn(
+          async (args: { where: Record<string, unknown>; data: Record<string, unknown> }) => {
+            consentRaceCalls.push(args);
+            // Concurrent opt-out lands between findUnique (rev 6) and updateMany.
+            if (args.where.preferences_revision === 6 && consentRaceCalls.length === 1) {
+              dbRow = {
+                ...dbRow,
+                consent_inbox_otp: false,
+                preferences_revision: 7,
+              };
+              return { count: 0 };
+            }
+            if (args.where.preferences_revision !== dbRow.preferences_revision) {
+              return { count: 0 };
+            }
+            dbRow = {
+              ...dbRow,
+              ...(typeof args.data.consent_registry_enabled === "boolean"
+                ? { consent_registry_enabled: args.data.consent_registry_enabled }
+                : {}),
+              ...(typeof args.data.consent_inbox_otp === "boolean"
+                ? { consent_inbox_otp: args.data.consent_inbox_otp }
+                : {}),
+              ...(args.data.preferences_revision !== undefined
+                ? { preferences_revision: dbRow.preferences_revision + 1 }
+                : {}),
+            };
+            return { count: 1 };
+          },
+        ),
+        update: vi.fn(),
+      },
+    } as unknown as ApiPrismaClient;
+    const prismaConsentStore = new PrismaAccountStore(fakePrismaConsent);
+
+    // First attempt races with the opt-out (rev 6 -> 7): must fail closed and
+    // never overwrite consent_inbox_otp back to true under rev 7.
+    const consentRaced = await prismaConsentStore.recordOnboardingConsent(
+      "acct_prisma_cas",
+      {
+        tos_accepted_at: new Date(nowMs),
+        tos_version: "2026-12",
+        consent_inbox_otp: true,
+        consent_captcha_solver: true,
+      },
+      6,
+    );
+    expect(consentRaced).toEqual({
+      ok: false,
+      current: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: false,
+        revision: 7,
+      },
+    });
+    expect(consentRaceCalls[0]?.where).toEqual({
+      id: "acct_prisma_cas",
+      preferences_revision: 6,
+    });
+    // Omitted consent_registry_enabled must not appear in update data.
+    expect(consentRaceCalls[0]?.data).not.toHaveProperty("consent_registry_enabled");
+    expect(dbRow.consent_inbox_otp).toBe(false);
+    expect(dbRow.preferences_revision).toBe(7);
+
+    // Subsequent ToS-only consent write omitting both preferences leaves both
+    // preference columns untouched and does not advance preferences_revision.
+    const tosOnly = await prismaConsentStore.recordOnboardingConsent(
+      "acct_prisma_cas",
+      {
+        tos_accepted_at: new Date(nowMs),
+        tos_version: "2026-12",
+        consent_captcha_solver: true,
+      },
+      7,
+    );
+    expect(tosOnly).toEqual({
+      ok: true,
+      preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: false,
+        revision: 7,
+      },
+    });
+    expect(consentRaceCalls[1]?.data).not.toHaveProperty("consent_inbox_otp");
+    expect(consentRaceCalls[1]?.data).not.toHaveProperty("consent_registry_enabled");
+    expect(consentRaceCalls[1]?.data).not.toHaveProperty("preferences_revision");
   });
 
   it("forces biometric approval when a Vouchflow device enrolls before an auto-commit finishes", async () => {

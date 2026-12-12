@@ -568,10 +568,18 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       // Validate and persist terms/consent acceptance BEFORE marking the
       // pairing token claimed so the broker never observes a successful claim
       // before consent is durably recorded, and legacy claims never fabricate
-      // acceptance that did not happen.
+      // acceptance that did not happen. Omitted preference fields are left
+      // untouched, and consent writes use the same atomic preferences_revision
+      // guard as PUT /v1/mcp/install/preferences so a concurrent opt-out can
+      // never be overwritten without advancing the revision.
       const existingAccount = await opts.deps.accountStore.findAccountById(auth.account_id);
+      const expectedRevision = existingAccount?.preferences_revision ?? 0;
       const explicitRegistry = parsed.data?.registry_enabled;
+      const explicitInboxOtp = parsed.data?.consent_operator_inbox_otp;
       const hasExplicitTos = parsed.data?.tos_version !== undefined;
+      let persistedPrefs:
+        | { registry_enabled: boolean; consent_operator_inbox_otp: boolean; revision: number }
+        | undefined;
       if (hasExplicitTos) {
         if (parsed.data?.tos_version !== CURRENT_TOS_VERSION) {
           reply.code(400).send({ error: "invalid_tos_version" });
@@ -581,19 +589,31 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
           reply.code(400).send({ error: "terms_acceptance_required" });
           return;
         }
-        if (opts.deps.accountStore.recordOnboardingConsent !== undefined) {
-          await opts.deps.accountStore.recordOnboardingConsent(auth.account_id, {
-            tos_accepted_at: now,
-            tos_version: CURRENT_TOS_VERSION,
-            consent_inbox_otp:
-              parsed.data?.consent_operator_inbox_otp !== undefined
-                ? parsed.data.consent_operator_inbox_otp
-                : (existingAccount?.consent_inbox_otp ?? true),
-            consent_captcha_solver: true,
-            ...(explicitRegistry !== undefined
-              ? { consent_registry_enabled: explicitRegistry }
-              : {}),
-          });
+        if (
+          existingAccount !== null &&
+          opts.deps.accountStore.recordOnboardingConsent !== undefined
+        ) {
+          const consentResult = await opts.deps.accountStore.recordOnboardingConsent(
+            auth.account_id,
+            {
+              tos_accepted_at: now,
+              tos_version: CURRENT_TOS_VERSION,
+              consent_captcha_solver: true,
+              ...(explicitInboxOtp !== undefined ? { consent_inbox_otp: explicitInboxOtp } : {}),
+              ...(explicitRegistry !== undefined
+                ? { consent_registry_enabled: explicitRegistry }
+                : {}),
+            },
+            expectedRevision,
+          );
+          if (!consentResult.ok) {
+            reply.code(409).send({
+              error: "revision_conflict",
+              preferences: consentResult.current,
+            });
+            return;
+          }
+          persistedPrefs = consentResult.preferences;
         }
       } else if (existingAccount !== null) {
         // Legacy claim (no tos_version in payload): require previously
@@ -608,35 +628,47 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
           return;
         }
         if (
-          (parsed.data?.consent_operator_inbox_otp !== undefined ||
-            explicitRegistry !== undefined) &&
+          (explicitInboxOtp !== undefined || explicitRegistry !== undefined) &&
           opts.deps.accountStore.recordOnboardingConsent !== undefined
         ) {
-          await opts.deps.accountStore.recordOnboardingConsent(auth.account_id, {
-            tos_accepted_at: existingAccount.tos_accepted_at,
-            tos_version: existingAccount.tos_version,
-            consent_inbox_otp:
-              parsed.data?.consent_operator_inbox_otp !== undefined
-                ? parsed.data.consent_operator_inbox_otp
-                : (existingAccount.consent_inbox_otp ?? true),
-            consent_captcha_solver: existingAccount.consent_captcha_solver ?? false,
-            ...(explicitRegistry !== undefined
-              ? { consent_registry_enabled: explicitRegistry }
-              : {}),
-          });
+          const consentResult = await opts.deps.accountStore.recordOnboardingConsent(
+            auth.account_id,
+            {
+              tos_accepted_at: existingAccount.tos_accepted_at,
+              tos_version: existingAccount.tos_version,
+              consent_captcha_solver: existingAccount.consent_captcha_solver ?? false,
+              ...(explicitInboxOtp !== undefined ? { consent_inbox_otp: explicitInboxOtp } : {}),
+              ...(explicitRegistry !== undefined
+                ? { consent_registry_enabled: explicitRegistry }
+                : {}),
+            },
+            expectedRevision,
+          );
+          if (!consentResult.ok) {
+            reply.code(409).send({
+              error: "revision_conflict",
+              preferences: consentResult.current,
+            });
+            return;
+          }
+          persistedPrefs = consentResult.preferences;
         }
       }
 
       const effectiveInboxOtp =
-        parsed.data?.consent_operator_inbox_otp !== undefined
-          ? parsed.data.consent_operator_inbox_otp
-          : (existingAccount?.consent_inbox_otp ?? true);
+        explicitInboxOtp !== undefined
+          ? explicitInboxOtp
+          : (persistedPrefs?.consent_operator_inbox_otp ??
+            existingAccount?.consent_inbox_otp ??
+            true);
       // Preserve any previously recorded registry preference when omitted;
       // keep contribution OFF (null -> false) when no choice exists.
       const effectiveRegistryEnabled: boolean | null =
         explicitRegistry !== undefined
           ? explicitRegistry
-          : (existingAccount?.consent_registry_enabled ?? null);
+          : persistedPrefs !== undefined
+            ? persistedPrefs.registry_enabled
+            : (existingAccount?.consent_registry_enabled ?? null);
 
       // Mint an AgentSession bound to the authenticated account. Prefer
       // the agent_identity from the claim body (PWA echo), fall back to
