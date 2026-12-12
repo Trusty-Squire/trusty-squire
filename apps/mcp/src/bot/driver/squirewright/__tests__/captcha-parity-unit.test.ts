@@ -522,6 +522,21 @@ describe("Squirewright CAPTCHA parity (unit)", () => {
       expect(hasNewResponseToken(before, null)).toBe(false);
     });
 
+    it("never clicks a widget whose parent token is already set", async () => {
+      const host = new FakeHost();
+      host.frames = [MAIN, TURNSTILE];
+      host.checkboxPoint = { x: 130, y: 90 };
+      host.probe = (frameId, kind) =>
+        kind === "token" && frameId === "main"
+          ? { tokens: { "cf-turnstile-response#0": "41:0.passed" }, checked: false }
+          : kind === "token"
+            ? { tokens: {}, checked: false }
+            : null;
+      const res = await attemptTier1LocalCaptcha(host, PAGE, FAST);
+      expect(res).toMatchObject({ status: "solved", kind: "turnstile", attempts: 0 });
+      expect(host.clicks).toHaveLength(0);
+    });
+
     it("makes at most 2 bounded attempts before escalating captcha_unsolved", async () => {
       const host = new FakeHost();
       host.frames = [MAIN, TURNSTILE];

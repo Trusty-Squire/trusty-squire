@@ -174,6 +174,35 @@ describe("vision CAPTCHA broker + SDK wiring", () => {
     expect((fenced.result as { captchaVisionChallenge?: unknown }).captchaVisionChallenge).toBeUndefined();
   });
 
+  it("page.observe retries a Turnstile checkbox that rendered after landing", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+    const mock = makeCaptchaMockDriver();
+    mock.state.active = false;
+    const frames: unknown[] = [];
+    const driver = mock.driver as unknown as Record<string, unknown>;
+    driver.listFrames = async () => frames;
+    driver.observe = async () => ({ elements: [] });
+    const principal = { clientId: "client_observe_captcha", agentId: "agent" };
+    const sessionId = await broker.openReplSession(principal, { driver: mock.driver });
+    const observe = async (id: string) =>
+      await broker.rpc(principal, { rpcVersion: 1, sessionId, method: "page.observe", params: {} }, id);
+
+    expect((await observe("req_observe_plain")).ok).toBe(true);
+    expect(mock.hookCalls).toHaveLength(0);
+
+    frames.push({
+      frameId: "frame_ts",
+      framePath: "0",
+      frameOrigin: "https://challenges.cloudflare.com",
+      frameUrl: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/x/0x4AAA/auto/fbE/new/normal",
+      frameDocGen: asDocumentGeneration(1),
+      isMainFrame: false,
+    });
+    expect((await observe("req_observe_turnstile")).ok).toBe(true);
+    expect(mock.hookCalls).toEqual([{ screenshotsBlocked: false }]);
+  });
+
   it("SDK captchaVisionSolver answers through page.click and stops after 2 waves", async () => {
     const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
     cleanups.push(() => broker.shutdown());

@@ -718,6 +718,10 @@ async function runCheckboxTier(
       main: main !== undefined ? await snapshotTokens(driver, page, main.frameId) : null,
       widget: await snapshotTokens(driver, page, targetWidget.frame.frameId),
     };
+    // A passed widget stays mounted; never click it again.
+    if (attempt === 1 && hasNewResponseToken(null, baselines.main)) {
+      return { status: "solved", kind: primary.kind, attempts: 0, frameUrl: primary.frame.frameUrl };
+    }
 
     await clickCheckboxWidget(driver, page, targetWidget.frame, options.checkboxSelector);
 

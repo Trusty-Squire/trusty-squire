@@ -76,6 +76,7 @@ import {
 import { containsForbiddenCardToken, opaqueDriverTargetSchema } from "./protocol.js";
 import type { HeightenedAuthNotificationInput } from "../../api-client.js";
 import { extractGoogleHumanChallenge } from "../google-auth-state.js";
+import { detectTier1CaptchaWidgets } from "../driver/squirewright/captcha-tier1.js";
 
 export type { ReplDriverBackend };
 
@@ -3032,6 +3033,15 @@ export class ReplBrokerBridge {
               receiptContextId = handle.contextId;
               receiptPageId = handle.pageId;
               receiptDocGen = handle.docGen;
+              // A checkbox widget can render after the landing navigation, so
+              // observe retries it too.
+              if (!isRestricted && typeof this.driver.attemptLocalCaptcha === "function") {
+                const frames = await this.driver.listFrames(handle).catch(() => []);
+                if (detectTier1CaptchaWidgets(frames).checkboxWidgets.length > 0) {
+                  await this.driver.attemptLocalCaptcha(handle, { screenshotsBlocked: false }).catch(() => undefined);
+                  this.assertNotFenced(signal);
+                }
+              }
               const effectiveRestricted = isRestricted || this.restrictedFenceActive;
               if (effectiveRestricted && effectiveMode === "full") {
                 throw new BrokerRefusal(
