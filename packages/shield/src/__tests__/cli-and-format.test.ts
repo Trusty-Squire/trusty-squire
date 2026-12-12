@@ -56,6 +56,12 @@ describe("shield CLI argument parser", () => {
     expect(() => parseCliArgs(["--mystery"])).toThrow(/Unknown option/);
   });
 
+  it("rejects inherited Object.prototype property names passed to --runners", () => {
+    for (const protoProp of ["constructor", "toString", "__proto__"]) {
+      expect(() => parseCliArgs(["--runners", protoProp])).toThrow(/Unknown runner/);
+    }
+  });
+
   it("renders usage text with Squirewright runners", () => {
     const text = renderUsage();
     expect(text).toContain("run");

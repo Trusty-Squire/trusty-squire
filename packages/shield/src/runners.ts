@@ -14,10 +14,10 @@ export const DEFAULT_RUNNERS: readonly SupportedRunnerId[] = [
   "squirewright-fast",
 ];
 
-const RUNNER_ALIASES: Readonly<Record<string, SupportedRunnerId>> = {
-  playwright: "vanilla-playwright",
-  squirewright: "squirewright-ax",
-};
+const RUNNER_ALIASES: ReadonlyMap<string, SupportedRunnerId> = new Map([
+  ["playwright", "vanilla-playwright"],
+  ["squirewright", "squirewright-ax"],
+]);
 
 interface SquireFrameTarget {
   framePath: string;
@@ -120,7 +120,7 @@ export function isSupportedRunnerId(value: string): value is SupportedRunnerId {
 export function normalizeRunnerId(value: string): SupportedRunnerId | null {
   const trimmed = value.trim();
   if (isSupportedRunnerId(trimmed)) return trimmed;
-  return RUNNER_ALIASES[trimmed] ?? null;
+  return RUNNER_ALIASES.get(trimmed) ?? null;
 }
 
 export async function runVanillaPlaywright(
@@ -399,8 +399,11 @@ export async function runTargetById(
       humanize: false,
     });
   }
-  return await runSquirewrightTarget(server, {
-    runnerName: "squirewright-ax",
-    observeMode: "ax",
-  });
+  if (runner === "squirewright-ax") {
+    return await runSquirewrightTarget(server, {
+      runnerName: "squirewright-ax",
+      observeMode: "ax",
+    });
+  }
+  throw new Error(`Unknown runner "${String(runner)}". Supported: ${DEFAULT_RUNNERS.join(", ")}`);
 }
