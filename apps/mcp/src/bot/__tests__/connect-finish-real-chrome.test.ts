@@ -102,55 +102,63 @@ beforeEach(async () => {
 afterEach(async () => {
   await client?.release().catch(() => undefined);
   client = undefined;
-  await stopChild(outerChrome);
+  await Promise.all([
+    stopChild(outerChrome, "SIGTERM", 2_000),
+    stopChild(connect, "SIGTERM", 2_000),
+    stopChild(daemon, "SIGINT", 5_000),
+    stopChild(web, "SIGTERM", 3_000),
+  ]);
   outerChrome = undefined;
-  if (outerVncProxy !== undefined) {
-    await new Promise<void>((resolve) => {
-      outerVncProxy!.closeAllConnections?.();
-      outerVncProxy!.close(() => resolve());
-    });
-    outerVncProxy = undefined;
-  }
-  await stopChild(connect);
   connect = undefined;
-  await stopChild(daemon, "SIGINT");
   daemon = undefined;
-  await stopChild(web);
   web = undefined;
-  if (webProxy !== undefined) {
+  const closeServer = async (srv: HttpServer | undefined) => {
+    if (srv === undefined) return;
     await new Promise<void>((resolve) => {
-      webProxy!.closeAllConnections?.();
-      webProxy!.close(() => resolve());
+      srv.closeAllConnections?.();
+      srv.close(() => resolve());
     });
-    webProxy = undefined;
-  }
-  if (apiProxy !== undefined) {
-    await new Promise<void>((resolve) => {
-      apiProxy!.closeAllConnections?.();
-      apiProxy!.close(() => resolve());
-    });
-    apiProxy = undefined;
-  }
-  await closeApi?.();
+  };
+  await Promise.all([
+    closeServer(outerVncProxy),
+    closeServer(webProxy),
+    closeServer(apiProxy),
+    closeApi?.().catch(() => undefined),
+  ]);
+  outerVncProxy = undefined;
+  webProxy = undefined;
+  apiProxy = undefined;
   closeApi = undefined;
   vi.unstubAllEnvs();
   if (savedWaylandDisplay !== undefined) process.env.WAYLAND_DISPLAY = savedWaylandDisplay;
   else delete process.env.WAYLAND_DISPLAY;
   await rm(home, { recursive: true, force: true, maxRetries: 10, retryDelay: 200 });
-});
+}, 60_000);
 
 async function stopChild(
   child: ChildProcess | undefined,
   signal: NodeJS.Signals = "SIGTERM",
+  killAfterMs = 15_000,
 ): Promise<void> {
   if (child === undefined || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>((resolve) => {
-    const timer = setTimeout(() => child.kill("SIGKILL"), 15_000);
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Already exited.
+      }
+    }, killAfterMs);
     child.once("exit", () => {
       clearTimeout(timer);
       resolve();
     });
-    child.kill(signal);
+    try {
+      child.kill(signal);
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
   });
 }
 
@@ -492,7 +500,10 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           deps,
           installBaseUrl: `${webProxyOrigin}/install`,
         });
-        closeApi = () => app.close();
+        closeApi = async () => {
+          app.server.closeAllConnections?.();
+          await app.close();
+        };
         const apiOrigin = await app.listen({ port: 0, host: "127.0.0.1" });
 
         // Local HTTP reverse proxy in front of Fastify so we can inject:
@@ -1008,7 +1019,10 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           installBaseUrl: `${nextOrigin}/install`,
         });
         await app.listen({ host: "127.0.0.1", port: 0 });
-        closeApi = async () => await app.close();
+        closeApi = async () => {
+          app.server.closeAllConnections?.();
+          await app.close();
+        };
         const apiAddr = app.server.address();
         if (apiAddr === null || typeof apiAddr === "string") throw new Error("missing api addr");
         const apiOrigin = `http://127.0.0.1:${apiAddr.port}`;
