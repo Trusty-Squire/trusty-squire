@@ -19,13 +19,17 @@ import { z } from "zod";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import type { InteractiveElement } from "../driver/types.js";
 import {
+  exposeSharedBrokerCeremonyDisplay,
   GMAIL_FEED_URL,
   GOOGLE_ACCOUNT_PROBE_URL,
   googleSessionFromAccountPage,
   googleSessionFromFeed,
+  isCeremonyTabAlreadyVisible,
+  isLegacyNoVncEnabled,
   type CeremonyBrowserPlacement,
   type SharedCeremonyExposure,
 } from "../google-login.js";
+import { namedTunnelConfig } from "../remote-login-display.js";
 import type { OAuthProviderId } from "../oauth-providers.js";
 import type { SessionData } from "../../session.js";
 import {
@@ -140,6 +144,12 @@ export interface CeremonyProviderIdentitySnapshot {
   readonly activeGitHubUsername: string | null;
 }
 
+export interface CeremonyLiveShareHandle {
+  readonly url: string;
+  stop(): Promise<void>;
+  sendHandoff(): boolean;
+}
+
 /** The broker session tab the ceremony runs in (Squirewright / rpcV1). */
 export interface CeremonyTab {
   navigate(url: string): Promise<void>;
@@ -152,6 +162,12 @@ export interface CeremonyTab {
     timeoutMs: number,
   ): Promise<{ status: number; bodyText: string } | null>;
   readIdentities?(): Promise<CeremonyProviderIdentitySnapshot | null>;
+  startLiveShare?(options?: {
+    handoffBaseUrl?: string;
+    namedTunnel?: { hostname: string; port: number };
+    ttlMs?: number;
+    onExpired?: () => void;
+  }): Promise<CeremonyLiveShareHandle>;
   windowControl: {
     showPhone(): Promise<CeremonyDisplayClip>;
     restore(): Promise<void>;
@@ -185,6 +201,9 @@ export interface CeremonyHostDeps {
     profileDir: string;
     callerHasDisplay: boolean;
     namedTunnel?: { hostname: string; port: number };
+    confirmUrl?: string;
+    ttlMs?: number;
+    tab?: CeremonyTab;
     onExpired: () => void;
     windowControl: { showPhone: () => Promise<CeremonyDisplayClip>; restore: () => Promise<void> };
   }): Promise<SharedCeremonyExposure>;
@@ -220,6 +239,7 @@ interface LiveCeremony {
   beforeIdentities: CeremonyProviderIdentitySnapshot | null;
   stopExposure: (() => Promise<void>) | null;
   publishHandoff: ((handoffUrl: string) => void) | null;
+  sendHandoff: (() => boolean) | null;
   deadline: number;
   claim: InstallClaim | null;
   session: SessionData | null;
@@ -413,6 +433,7 @@ export class BrokerCeremonyHost {
         beforeIdentities: null,
         stopExposure: null,
         publishHandoff: null,
+        sendHandoff: null,
         deadline,
         claim: null,
         session: null,
@@ -435,6 +456,9 @@ export class BrokerCeremonyHost {
         profileDir: this.deps.profileDir,
         callerHasDisplay: request.callerHasDisplay,
         ...(request.namedTunnel !== undefined ? { namedTunnel: request.namedTunnel } : {}),
+        confirmUrl: request.confirmUrl,
+        ttlMs: request.ttlMs,
+        tab,
         // The rig's own lifetime is a backstop past the pairing window; if it
         // ever fires, the ceremony it belongs to is over.
         onExpired: () => {
@@ -472,6 +496,7 @@ export class BrokerCeremonyHost {
         beforeIdentities,
         stopExposure: exposure.kind === "exposed" ? exposure.stop : null,
         publishHandoff: exposure.kind === "exposed" ? (exposure.publishHandoff ?? null) : null,
+        sendHandoff: exposure.kind === "exposed" ? (exposure.sendHandoff ?? null) : null,
         deadline,
         claim: null,
         session: null,
@@ -534,6 +559,13 @@ export class BrokerCeremonyHost {
           (status.status === "claimed" || status.status === "delivered") &&
           status.finished;
         if (finished && live.session !== null && (await this.requestedProviderPresent(live))) {
+          if (live.sendHandoff !== null) {
+            // Default ShareGateway (`live-share.ts`) path: zero-URL `{ type: "handoff" }`
+            // navigates `share.html` to its server-baked `/install/channels` path.
+            if (this.live !== live || live.ended !== null) return;
+            await this.end(live, "finished");
+            return;
+          }
           const handoff =
             live.request.skipBrowser !== true && live.request.handoffCapability !== undefined
               ? await this.resolveHandoffWithinWindow(live)
@@ -728,15 +760,21 @@ export class BrokerCeremonyHost {
   private end(live: LiveCeremony, reason: string, handoffUrl?: string): Promise<void> {
     live.ended ??= (async () => {
       await this.recordCeremonyIdentityRecency(live).catch(() => undefined);
-      if (handoffUrl !== undefined) {
+      if (live.sendHandoff !== null && reason === "finished") {
+        // Default ShareGateway path: send zero-URL `{ type: "handoff" }` so
+        // `share.html` navigates to its server-baked `/install/channels` path
+        // before the live-share WebSocket closes.
+        live.sendHandoff();
+        if (this.handoffGraceMs > 0) await this.sleep(this.handoffGraceMs);
+      } else if (handoffUrl !== undefined) {
         if (live.publishHandoff !== null) {
-          // Path A (noVNC): serve the encrypted handoff artifact so the outer
-          // real-browser tab transitions smoothly into /install/channels before
-          // websockify stops.
+          // Legacy noVNC path (`TRUSTY_SQUIRE_LEGACY_NOVNC=1`): serve the sealed
+          // handoff artifact so the outer viewer tab transitions into
+          // /install/channels before websockify stops.
           live.publishHandoff(handoffUrl);
           if (this.handoffGraceMs > 0) await this.sleep(this.handoffGraceMs);
         } else if (live.view.browser_location.kind === "host_screen") {
-          // Path B (local desktop): open /install/channels in the OS default browser.
+          // Local desktop path: open /install/channels in the OS default browser.
           void this.openExternalUrl(handoffUrl).catch(() => undefined);
         }
       }
@@ -896,6 +934,89 @@ function controlLabelFromElement(el: InteractiveElement): string {
   return (el.visibleText ?? el.ariaLabel ?? el.labelText ?? el.value ?? "").trim();
 }
 
+/**
+ * Expose a broker ceremony tab remotely.
+ *
+ * - Default (Model B Phase 2): uses `ShareGateway` (`live-share.ts`) over raw
+ *   CDP with zero-URL `{ type: "handoff" }` on Finish.
+ * - Legacy fallback: strictly behind `TRUSTY_SQUIRE_LEGACY_NOVNC=1`, delegates
+ *   to `x11vnc`/`websockify`/noVNC (`exposeSharedBrokerCeremonyDisplay`).
+ */
+export async function exposeCeremonyDisplay(
+  input: {
+    profileDir: string;
+    callerHasDisplay: boolean;
+    namedTunnel?: { hostname: string; port: number };
+    confirmUrl?: string;
+    ttlMs?: number;
+    tab?: CeremonyTab;
+    onExpired: () => void;
+    windowControl: { showPhone: () => Promise<CeremonyDisplayClip>; restore: () => Promise<void> };
+  },
+  deps: {
+    env?: NodeJS.ProcessEnv;
+    platform?: NodeJS.Platform;
+    exposeLegacyNoVnc?: typeof exposeSharedBrokerCeremonyDisplay;
+    checkAlreadyVisible?: typeof isCeremonyTabAlreadyVisible;
+  } = {},
+): Promise<SharedCeremonyExposure> {
+  const env = deps.env ?? process.env;
+  const platform = deps.platform ?? process.platform;
+  if (isLegacyNoVncEnabled(env)) {
+    const legacyExpose = deps.exposeLegacyNoVnc ?? exposeSharedBrokerCeremonyDisplay;
+    return await legacyExpose(
+      input.profileDir,
+      input.onExpired,
+      input.windowControl,
+      input.callerHasDisplay,
+      input.namedTunnel ?? namedTunnelConfig(env),
+    );
+  }
+
+  const checkVisible = deps.checkAlreadyVisible ?? isCeremonyTabAlreadyVisible;
+  const localScreen = checkVisible(input.profileDir, input.callerHasDisplay, platform);
+  if (localScreen.visible) {
+    return { kind: "already_visible", reason: localScreen.reason };
+  }
+
+  if (typeof input.tab?.startLiveShare !== "function") {
+    return {
+      kind: "unshowable",
+      reason: "the ceremony tab does not expose a ShareGateway live-share handle",
+    };
+  }
+
+  let handoffBaseUrl: string | undefined;
+  if (typeof input.confirmUrl === "string" && input.confirmUrl.length > 0) {
+    try {
+      handoffBaseUrl = new URL(input.confirmUrl).origin;
+    } catch {
+      handoffBaseUrl = undefined;
+    }
+  }
+
+  try {
+    const share = await input.tab.startLiveShare({
+      ...(handoffBaseUrl !== undefined ? { handoffBaseUrl } : {}),
+      ...(input.namedTunnel !== undefined ? { namedTunnel: input.namedTunnel } : {}),
+      ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
+      onExpired: input.onExpired,
+    });
+    return {
+      kind: "exposed",
+      url: share.url,
+      stop: share.stop,
+      sendHandoff: share.sendHandoff,
+      transport: "live_share",
+    };
+  } catch (err) {
+    return {
+      kind: "unshowable",
+      reason: `starting the live-share viewer failed (${err instanceof Error ? err.message : String(err)})`,
+    };
+  }
+}
+
 /** A ceremony tab is an ordinary Squirewright session the daemon opens for itself. */
 export function operatorCeremonyTab(
   operator: Pick<
@@ -908,7 +1029,7 @@ export function operatorCeremonyTab(
     | "closeSession"
     | "disconnect"
   > &
-    Partial<Pick<OperatorBroker, "ceremonyPostJson">>,
+    Partial<Pick<OperatorBroker, "ceremonyPostJson" | "ceremonyStartShare">>,
 ): (url: string, options?: { background?: boolean }) => Promise<CeremonyTab> {
   return async (url, options) => {
     const principal = { agentId: "connect-ceremony", clientId: `ceremony-${randomUUID()}` };
@@ -1006,6 +1127,16 @@ export function operatorCeremonyTab(
           : null,
       readIdentities: async () =>
         await operator.ceremonyReadProviderIdentities(principal, owned),
+      ...(typeof operator.ceremonyStartShare === "function"
+        ? {
+            startLiveShare: async (shareOptions?: {
+              handoffBaseUrl?: string;
+              namedTunnel?: { hostname: string; port: number };
+              ttlMs?: number;
+              onExpired?: () => void;
+            }) => await operator.ceremonyStartShare!(principal, owned, shareOptions),
+          }
+        : {}),
       windowControl,
       close: async () => {
         await windowControl.restore().catch(() => undefined);

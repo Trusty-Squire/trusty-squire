@@ -20,6 +20,7 @@ import {
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
+import { namedTunnelConfig } from "../remote-login-display.js";
 import { currentProfileDir, profilePathIdentity, resolveNamedProfileDir } from "../profile.js";
 import type { ProxySettings } from "../browser-process-runtime.js";
 import {
@@ -494,6 +495,7 @@ interface ReplBridgeEntry {
   cleanup?: () => void;
   ceremonyDriver?: SquirewrightDriver;
   ceremonySessionView?: SquirewrightSessionView;
+  ceremonyProfileDir?: string;
   restoreCeremonyWindow?: (() => Promise<void>) | null;
 }
 
@@ -1063,6 +1065,112 @@ export class OperatorBroker implements BrokerTransportPort {
         if (restoreFn !== undefined && restoreFn !== null) {
           await restoreFn();
         }
+      },
+    };
+  }
+
+  /**
+   * Internal daemon-only helper: expose an owned ceremony tab through
+   * `ShareGateway` (`live-share.ts`) with zero-URL `{ type: "handoff" }` support.
+   */
+  async ceremonyStartShare(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    options: {
+      handoffBaseUrl?: string;
+      namedTunnel?: { hostname: string; port: number };
+      ttlMs?: number;
+      onExpired?: () => void;
+    } = {},
+  ): Promise<{
+    url: string;
+    stop: () => Promise<void>;
+    sendHandoff: () => boolean;
+  }> {
+    this.authority.assertOwnedSession(principal, sessionId);
+    const entry = this.replBridges.get(sessionId);
+    if (entry?.ceremonyDriver === undefined || entry.ceremonySessionView === undefined) {
+      throw new BrokerRefusal("stale_lease", "Ceremony session has no live driver");
+    }
+    const driver = entry.ceremonyDriver;
+    const page = await entry.ceremonySessionView.currentPage();
+    const resolvedProfileDir = entry.ceremonyProfileDir;
+    const resolvedHandoffBaseUrl =
+      options.handoffBaseUrl ??
+      this.config.handoffBaseUrl ??
+      process.env.TRUSTY_SQUIRE_WEB_URL ??
+      process.env.TRUSTY_SQUIRE_INSTALL_BASE_URL ??
+      "https://trustysquire.ai";
+
+    const daemonNamed = namedTunnelConfig();
+    const needsDedicatedGateway =
+      options.namedTunnel !== undefined &&
+      this.config.shareTunnelFactory === undefined &&
+      (daemonNamed === null ||
+        daemonNamed.hostname !== options.namedTunnel.hostname ||
+        daemonNamed.port !== options.namedTunnel.port);
+
+    const dedicatedGateway = needsDedicatedGateway
+      ? new ShareGateway({
+          env: {
+            ...process.env,
+            TS_LOGIN_PUBLIC_HOSTNAME: options.namedTunnel!.hostname,
+            TS_LOGIN_LOCAL_PORT: String(options.namedTunnel!.port),
+          },
+        })
+      : null;
+    const gateway = dedicatedGateway ?? this.shareGateway;
+
+    const persistCookies = async (): Promise<void> => {
+      if (resolvedProfileDir === undefined) return;
+      this.cookieFlushHold.markHandback(resolvedProfileDir);
+      const cookies = await driver.exportCookies().catch(() => null);
+      if (cookies !== null) {
+        try {
+          saveCookieJournal(resolvedProfileDir, cookies);
+        } catch {
+          // Best-effort local cookie journal persistence.
+        }
+      }
+    };
+
+    const provider = createSquirewrightLiveShareProvider(driver, {
+      gateway,
+      handoffBaseUrl: resolvedHandoffBaseUrl,
+      ...(options.ttlMs !== undefined ? { lifetimeMs: options.ttlMs } : {}),
+      onHandback: persistCookies,
+    });
+
+    let stoppingExplicitly = false;
+    let started: { url: string; expiresAt: string };
+    try {
+      started = await provider.startShare({
+        handle: page.handle,
+        mode: "takeover",
+        onEnded: () => {
+          if (!stoppingExplicitly) {
+            options.onExpired?.();
+          }
+        },
+      });
+    } catch (err) {
+      stoppingExplicitly = true;
+      await provider.stopShare().catch(() => undefined);
+      await dedicatedGateway?.close().catch(() => undefined);
+      throw err;
+    }
+
+    let stopped = false;
+    return {
+      url: started.url,
+      sendHandoff: () => provider.sendHandoff(),
+      stop: async () => {
+        if (stopped) return;
+        stopped = true;
+        stoppingExplicitly = true;
+        await persistCookies().catch(() => undefined);
+        await provider.stopShare().catch(() => undefined);
+        await dedicatedGateway?.close().catch(() => undefined);
       },
     };
   }
@@ -1992,6 +2100,7 @@ export class OperatorBroker implements BrokerTransportPort {
           cleanup,
           ceremonyDriver: driver,
           ceremonySessionView: sessionView,
+          ...(resolvedProfileDir !== undefined ? { ceremonyProfileDir: resolvedProfileDir } : {}),
           restoreCeremonyWindow: null,
         });
 

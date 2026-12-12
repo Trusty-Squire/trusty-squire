@@ -11,11 +11,15 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import {
+  classifyHostDisplayMode,
   displayProbeSocket,
   hasDisplay,
   hostDisplayAcceptsConnections,
+  isRemoteSshSession,
+  isWindowsNonInteractiveSession,
   X11_SOCKET_DIR,
 } from "../display-env.js";
+import { resolveSquirewrightDisplayLaunch } from "../driver/squirewright/launcher.js";
 
 // The fixture serves its displays out of its own directory: /tmp/.X11-unix is
 // shared system state every X server on the box uses, and a crashed run must
@@ -81,5 +85,137 @@ describe("live display detection", () => {
     await expect(hostDisplayAcceptsConnections("darwin", {}, socketDir)).resolves.toBe(true);
     await expect(hostDisplayAcceptsConnections("win32", {}, socketDir)).resolves.toBe(true);
     await expect(hostDisplayAcceptsConnections("linux", {}, socketDir)).resolves.toBe(false);
+  });
+
+  it("checks SSH indicators BEFORE native windowing on macOS and Windows", async () => {
+    const sshConn = { SSH_CONNECTION: "10.0.0.1 51234 10.0.0.2 22" };
+    const sshTty = { SSH_TTY: "/dev/ttys001" };
+    const sshClient = { SSH_CLIENT: "10.0.0.1 51234 22" };
+
+    expect(isRemoteSshSession(sshConn)).toBe(true);
+    expect(isRemoteSshSession(sshTty)).toBe(true);
+    expect(isRemoteSshSession(sshClient)).toBe(true);
+    expect(isRemoteSshSession({})).toBe(false);
+
+    for (const platform of ["darwin", "win32", "linux"] as const) {
+      expect(hasDisplay(platform, sshConn)).toBe(false);
+      expect(hasDisplay(platform, sshTty)).toBe(false);
+      expect(hasDisplay(platform, sshClient)).toBe(false);
+      await expect(hostDisplayAcceptsConnections(platform, sshConn, socketDir)).resolves.toBe(
+        false,
+      );
+      await expect(hostDisplayAcceptsConnections(platform, sshTty, socketDir)).resolves.toBe(false);
+      expect(classifyHostDisplayMode(platform, sshConn)).toBe("ssh_remote");
+    }
+  });
+
+  it("detects Windows Session 0 non-interactive sessions cleanly while allowing Console", async () => {
+    expect(isWindowsNonInteractiveSession("win32", { SESSIONNAME: "Services" })).toBe(true);
+    expect(isWindowsNonInteractiveSession("win32", { SESSIONNAME: "Console" })).toBe(false);
+    expect(isWindowsNonInteractiveSession("darwin", { SESSIONNAME: "Services" })).toBe(false);
+
+    expect(hasDisplay("win32", { SESSIONNAME: "Services" })).toBe(false);
+    expect(hasDisplay("win32", { SESSIONNAME: "Console" })).toBe(true);
+    expect(classifyHostDisplayMode("win32", { SESSIONNAME: "Services" })).toBe("windows_session0");
+    expect(classifyHostDisplayMode("win32", { SESSIONNAME: "Console" })).toBe("native");
+    await expect(
+      hostDisplayAcceptsConnections("win32", { SESSIONNAME: "Services" }, socketDir),
+    ).resolves.toBe(false);
+  });
+
+  it("classifies Linux X11, headless Linux, and native macOS/Windows accurately", () => {
+    expect(classifyHostDisplayMode("darwin", {})).toBe("native");
+    expect(classifyHostDisplayMode("win32", {})).toBe("native");
+    expect(classifyHostDisplayMode("linux", { DISPLAY: ":0", XDG_SESSION_TYPE: "x11" })).toBe(
+      "x11",
+    );
+    expect(classifyHostDisplayMode("linux", { DISPLAY: ":0", XDG_SESSION_TYPE: "tty" })).toBe(
+      "headless_linux",
+    );
+    expect(classifyHostDisplayMode("linux", {})).toBe("headless_linux");
+  });
+});
+
+describe("host-mode Chrome launch contracts (Linux Xvfb, macOS SSH, Windows OpenSSH)", () => {
+  it("falls back cleanly to --headless=new on macOS over SSH instead of popping a local window or hanging", async () => {
+    const diagnostics: string[] = [];
+    const resolved = await resolveSquirewrightDisplayLaunch(
+      {
+        profileDir: "/tmp/test-profile",
+        baseEnv: { SSH_CONNECTION: "10.0.0.1 54321 10.0.0.2 22" },
+      },
+      {
+        platform: "darwin",
+        onFallbackDiagnostic: (msg) => diagnostics.push(msg),
+      },
+    );
+    expect(resolved.effectiveHeadless).toBe(true);
+    expect(resolved.fellBackToHeadless).toBe(true);
+    expect(resolved.ownedDisplayRig).toBeNull();
+    expect(diagnostics.some((d) => d.includes("darwin") && d.includes("ssh_remote"))).toBe(true);
+  });
+
+  it("falls back cleanly to --headless=new on Windows OpenSSH and Session 0", async () => {
+    for (const baseEnv of [
+      { SSH_CONNECTION: "10.0.0.1 54321 10.0.0.2 22" },
+      { SESSIONNAME: "Services" },
+    ]) {
+      const diagnostics: string[] = [];
+      const resolved = await resolveSquirewrightDisplayLaunch(
+        {
+          profileDir: "/tmp/test-profile",
+          baseEnv,
+        },
+        {
+          platform: "win32",
+          onFallbackDiagnostic: (msg) => diagnostics.push(msg),
+        },
+      );
+      expect(resolved.effectiveHeadless).toBe(true);
+      expect(resolved.fellBackToHeadless).toBe(true);
+      expect(resolved.ownedDisplayRig).toBeNull();
+      expect(diagnostics.some((d) => d.includes("win32"))).toBe(true);
+    }
+  });
+
+  it("starts private Xvfb on headless Linux and keeps headed Chrome on local macOS/Windows", async () => {
+    const fakeRig = {
+      width: 1280,
+      height: 1024,
+      procs: [],
+      display: ":91",
+      authFile: "/tmp/tsq-login-test/xauthority",
+      binaries: { xvfb: "/usr/bin/Xvfb", x11vnc: "", websockify: "" },
+    };
+    const linuxResolved = await resolveSquirewrightDisplayLaunch(
+      {
+        profileDir: "/tmp/test-profile",
+        baseEnv: {},
+      },
+      {
+        platform: "linux",
+        hostDisplayAcceptsConnections: async () => false,
+        createXvfbDisplayRig: () => fakeRig,
+        startRemoteLoginDisplay: async () => ":91",
+      },
+    );
+    expect(linuxResolved.effectiveHeadless).toBe(false);
+    expect(linuxResolved.fellBackToHeadless).toBe(false);
+    expect(linuxResolved.ownedDisplayRig).toBe(fakeRig);
+    expect(linuxResolved.effectiveBaseEnv.DISPLAY).toBe(":91");
+
+    const macLocal = await resolveSquirewrightDisplayLaunch(
+      { profileDir: "/tmp/test-profile", baseEnv: {} },
+      { platform: "darwin" },
+    );
+    expect(macLocal.effectiveHeadless).toBe(false);
+    expect(macLocal.fellBackToHeadless).toBe(false);
+
+    const winLocal = await resolveSquirewrightDisplayLaunch(
+      { profileDir: "/tmp/test-profile", baseEnv: { SESSIONNAME: "Console" } },
+      { platform: "win32" },
+    );
+    expect(winLocal.effectiveHeadless).toBe(false);
+    expect(winLocal.fellBackToHeadless).toBe(false);
   });
 });

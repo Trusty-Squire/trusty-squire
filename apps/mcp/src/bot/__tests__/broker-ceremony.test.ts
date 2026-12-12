@@ -9,6 +9,7 @@ import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import {
   BrokerCeremonyHost,
+  exposeCeremonyDisplay,
   fetchInstallHandoff,
   fetchInstallHandoffThroughTab,
   HANDOFF_CAPABILITY_HEADER,
@@ -21,7 +22,7 @@ import {
   type InstallStatus,
 } from "../broker/ceremony.js";
 import { BrokerClient, listenBroker } from "../broker/transport.js";
-import { logoutProvidersThroughSession } from "../google-login.js";
+import { isLegacyNoVncEnabled, logoutProvidersThroughSession } from "../google-login.js";
 import type { SessionData } from "../../session.js";
 
 const CONFIRM_URL = "https://trustysquire.ai/install?token=code-1";
@@ -1061,5 +1062,207 @@ describe("logoutProvidersThroughSession", () => {
       { op: "click", arg: "ref_sign_out" },
       { op: "navigate", arg: CONFIRM_URL },
     ]);
+  });
+});
+
+describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE_LEGACY_NOVNC=1 fallback", () => {
+  function fakeCeremonyTab(startLiveShare?: CeremonyTab["startLiveShare"]): CeremonyTab {
+    return {
+      navigate: vi.fn(async () => undefined),
+      observe: vi.fn(async () => []),
+      click: vi.fn(async () => undefined),
+      fetchText: vi.fn(async () => null),
+      ...(startLiveShare !== undefined ? { startLiveShare } : {}),
+      windowControl: {
+        showPhone: vi.fn(async () => ({ left: 0, top: 0, width: 500, height: 932 })),
+        restore: vi.fn(async () => undefined),
+      },
+      close: vi.fn(async () => undefined),
+    };
+  }
+
+  it("defaults to ShareGateway (live-share.ts) when TRUSTY_SQUIRE_LEGACY_NOVNC is unset or 0", async () => {
+    expect(isLegacyNoVncEnabled({})).toBe(false);
+    expect(isLegacyNoVncEnabled({ TRUSTY_SQUIRE_LEGACY_NOVNC: "0" })).toBe(false);
+    expect(isLegacyNoVncEnabled({ TRUSTY_SQUIRE_LEGACY_NOVNC: "1" })).toBe(true);
+
+    const stopShare = vi.fn(async () => undefined);
+    const sendHandoff = vi.fn(() => true);
+    const startLiveShare = vi.fn(async () => ({
+      url: "https://share.test/s/tok-abc/",
+      stop: stopShare,
+      sendHandoff,
+    }));
+    const legacyNoVnc = vi.fn(async () => ({
+      kind: "exposed" as const,
+      url: "https://legacy-vnc.invalid/#p=secret",
+      stop: vi.fn(async () => undefined),
+    }));
+
+    const tab = fakeCeremonyTab(startLiveShare);
+    const exposure = await exposeCeremonyDisplay(
+      {
+        profileDir: "/profiles/test",
+        callerHasDisplay: false,
+        confirmUrl: CONFIRM_URL,
+        ttlMs: 300_000,
+        tab,
+        onExpired: vi.fn(),
+        windowControl: tab.windowControl,
+      },
+      {
+        env: {},
+        platform: "linux",
+        exposeLegacyNoVnc: legacyNoVnc,
+        checkAlreadyVisible: () => ({ visible: false }),
+      },
+    );
+
+    expect(legacyNoVnc).not.toHaveBeenCalled();
+    expect(startLiveShare).toHaveBeenCalledWith(
+      expect.objectContaining({
+        handoffBaseUrl: "https://trustysquire.ai",
+        ttlMs: 300_000,
+      }),
+    );
+    expect(exposure).toMatchObject({
+      kind: "exposed",
+      url: "https://share.test/s/tok-abc/",
+      transport: "live_share",
+    });
+    if (exposure.kind === "exposed") {
+      expect(exposure.sendHandoff?.()).toBe(true);
+      expect(sendHandoff).toHaveBeenCalledTimes(1);
+      await exposure.stop();
+      expect(stopShare).toHaveBeenCalledTimes(1);
+    }
+  });
+
+  it("exposes remotely via ShareGateway on macOS/Windows SSH (callerHasDisplay=false) instead of already_visible", async () => {
+    for (const platform of ["darwin", "win32"] as const) {
+      const startLiveShare = vi.fn(async () => ({
+        url: `https://share.test/s/${platform}-ssh/`,
+        stop: vi.fn(async () => undefined),
+        sendHandoff: vi.fn(() => true),
+      }));
+      const tab = fakeCeremonyTab(startLiveShare);
+      const exposure = await exposeCeremonyDisplay(
+        {
+          profileDir: "/profiles/test",
+          callerHasDisplay: false,
+          confirmUrl: CONFIRM_URL,
+          tab,
+          onExpired: vi.fn(),
+          windowControl: tab.windowControl,
+        },
+        { env: {}, platform },
+      );
+      expect(exposure.kind).toBe("exposed");
+      expect(startLiveShare).toHaveBeenCalledTimes(1);
+    }
+
+    // Local desktop (callerHasDisplay=true) on darwin/win32 stays already_visible.
+    const tab = fakeCeremonyTab(vi.fn());
+    const localExposure = await exposeCeremonyDisplay(
+      {
+        profileDir: "/profiles/test",
+        callerHasDisplay: true,
+        confirmUrl: CONFIRM_URL,
+        tab,
+        onExpired: vi.fn(),
+        windowControl: tab.windowControl,
+      },
+      { env: {}, platform: "darwin" },
+    );
+    expect(localExposure.kind).toBe("already_visible");
+    expect(tab.startLiveShare).not.toHaveBeenCalled();
+  });
+
+  it("delegates strictly to legacy noVNC when TRUSTY_SQUIRE_LEGACY_NOVNC=1", async () => {
+    const startLiveShare = vi.fn();
+    const legacyNoVnc = vi.fn(async () => ({
+      kind: "exposed" as const,
+      url: "https://legacy-vnc.invalid/#p=secret",
+      stop: vi.fn(async () => undefined),
+      publishHandoff: vi.fn(),
+      transport: "legacy_novnc" as const,
+    }));
+    const tab = fakeCeremonyTab(startLiveShare);
+    const exposure = await exposeCeremonyDisplay(
+      {
+        profileDir: "/profiles/test",
+        callerHasDisplay: false,
+        confirmUrl: CONFIRM_URL,
+        tab,
+        onExpired: vi.fn(),
+        windowControl: tab.windowControl,
+      },
+      {
+        env: { TRUSTY_SQUIRE_LEGACY_NOVNC: "1" },
+        platform: "linux",
+        exposeLegacyNoVnc: legacyNoVnc,
+      },
+    );
+    expect(startLiveShare).not.toHaveBeenCalled();
+    expect(legacyNoVnc).toHaveBeenCalledTimes(1);
+    expect(exposure).toMatchObject({
+      kind: "exposed",
+      url: "https://legacy-vnc.invalid/#p=secret",
+      transport: "legacy_novnc",
+    });
+  });
+
+  it("BrokerCeremonyHost broadcasts zero-URL sendHandoff on Finish without calling fetchHandoff, and skips it on expiry", async () => {
+    const events: string[] = [];
+    const fetchHandoff = vi.fn(async () => ({ kind: "ok" as const, handoffUrl: "https://unused.invalid" }));
+    const sendHandoff = vi.fn(() => {
+      events.push("sendHandoff");
+      return true;
+    });
+    const stopExposure = vi.fn(async () => {
+      events.push("stopExposure");
+    });
+
+    const h = harness({
+      handoffGraceMs: 25,
+      fetchHandoff,
+      expose: async () => ({
+        kind: "exposed",
+        url: "https://share.test/s/zero-url-handoff/",
+        stop: stopExposure,
+        sendHandoff,
+        transport: "live_share",
+      }),
+    });
+    h.setStatus({ ...CLAIMED, finished: true });
+
+    const view = await h.host.start(startRequest({ handoffCapability: "cap-1" }));
+    expect(view).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: "https://share.test/s/zero-url-handoff/" },
+    });
+
+    await vi.waitFor(() => expect(stopExposure).toHaveBeenCalledTimes(1));
+    expect(sendHandoff).toHaveBeenCalledTimes(1);
+    expect(fetchHandoff).not.toHaveBeenCalled();
+    expect(events).toEqual(["sendHandoff", "stopExposure"]);
+
+    // Expiry must NOT fire zero-URL handoff.
+    const expirySendHandoff = vi.fn(() => true);
+    const expiryStop = vi.fn(async () => undefined);
+    const h2 = harness({
+      handoffGraceMs: 10,
+      expose: async () => ({
+        kind: "exposed",
+        url: "https://share.test/s/expired/",
+        stop: expiryStop,
+        sendHandoff: expirySendHandoff,
+        transport: "live_share",
+      }),
+    });
+    h2.setStatus({ status: "expired" });
+    await h2.host.start(startRequest());
+    await vi.waitFor(() => expect(expiryStop).toHaveBeenCalledTimes(1));
+    expect(expirySendHandoff).not.toHaveBeenCalled();
   });
 });

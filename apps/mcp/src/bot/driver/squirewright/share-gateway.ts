@@ -224,7 +224,7 @@ export class ShareGateway {
       const named = this.resolveNamedTunnel();
       const bindPort = named !== null ? named.port : 0;
 
-      const wss = new WebSocketServer({ noServer: true });
+      const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
       const server = createServer((req: IncomingMessage, res: ServerResponse) => {
         this.handleHttpRequest(req, res);
       });

@@ -41,17 +41,20 @@ import { listenBroker } from "./transport.js";
 import { listenSharedMcp } from "./mcp-socket.js";
 import { readBrokerUnitMarkerSync } from "./managed-marker.js";
 import { sharedMcpSocketPath } from "./mcp-socket-path.js";
-import { BrokerCeremonyHost, operatorCeremonyTab, pollInstallStatus } from "./ceremony.js";
+import {
+  BrokerCeremonyHost,
+  exposeCeremonyDisplay,
+  operatorCeremonyTab,
+  pollInstallStatus,
+} from "./ceremony.js";
 import {
   detectProviderSessionsFromProfile,
-  exposeSharedBrokerCeremonyDisplay,
   logoutProvidersThroughSession,
 } from "../google-login.js";
 import {
   finalizeCeremonyClaim,
   writeCeremonyAgentConfigs,
 } from "../../install/ceremony-finalize.js";
-import { namedTunnelConfig } from "../remote-login-display.js";
 
 /**
  * Wire connections that hold a claim on the browser. Status probes are reads
@@ -466,14 +469,7 @@ export async function runBrokerDaemon(): Promise<void> {
       profileDir: CHROME_PROFILE_DIR,
       openTab: operatorCeremonyTab(operator),
       logoutProviders: logoutProvidersThroughSession,
-      expose: async ({ profileDir, callerHasDisplay, namedTunnel, onExpired, windowControl }) =>
-        await exposeSharedBrokerCeremonyDisplay(
-          profileDir,
-          onExpired,
-          windowControl,
-          callerHasDisplay,
-          namedTunnel ?? namedTunnelConfig(),
-        ),
+      expose: async (input) => await exposeCeremonyDisplay(input),
       pollStatus: async (apiBase, setupCode) => await pollInstallStatus(apiBase, setupCode),
       finalize: finalizeCeremonyClaim,
       writeAgentConfigs: writeCeremonyAgentConfigs,

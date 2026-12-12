@@ -344,9 +344,48 @@ export type SharedCeremonyExposure =
       url: string;
       stop: () => Promise<void>;
       publishHandoff?: (handoffUrl: string) => void;
+      /** Zero-URL `{ type: "handoff" }` broadcast for ShareGateway (`live-share.ts`) viewers. */
+      sendHandoff?: () => boolean;
+      /** Transport selected for remote ceremony exposure. */
+      transport?: "live_share" | "legacy_novnc";
     }
   | { kind: "already_visible"; reason: string }
   | { kind: "unshowable"; reason: string };
+
+/**
+ * Legacy noVNC/x11vnc/websockify ceremony exposure is strictly opt-in via
+ * `TRUSTY_SQUIRE_LEGACY_NOVNC=1` while Model B `ShareGateway` (`live-share.ts`)
+ * is the default remote exposure path.
+ */
+export function isLegacyNoVncEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
+  return env.TRUSTY_SQUIRE_LEGACY_NOVNC === "1";
+}
+
+/**
+ * Determine whether the broker's ceremony tab is already visible on the caller's
+ * own local display (so no remote viewer exposure is needed).
+ *
+ * Never treats a remote SSH or non-interactive Session-0 caller (`callerHasDisplay=false`)
+ * as `already_visible` — even on macOS or Windows.
+ */
+export function isCeremonyTabAlreadyVisible(
+  profileDir: string,
+  callerHasDisplay: boolean,
+  platform: NodeJS.Platform = process.platform,
+): { visible: true; reason: string } | { visible: false } {
+  if (!callerHasDisplay) return { visible: false };
+  if (drawsWindowsNatively(platform)) {
+    return { visible: true, reason: "this machine draws its windows natively" };
+  }
+  const holder = holderCeremonyDisplay(profileDir);
+  if (holder.kind === "named" && !holder.owned) {
+    return {
+      visible: true,
+      reason: "it runs on this machine's own screen, which you are signed in at",
+    };
+  }
+  return { visible: false };
+}
 
 export async function exposeSharedBrokerCeremonyDisplay(
   profileDir: string,
@@ -404,6 +443,7 @@ export async function exposeSharedBrokerCeremonyDisplay(
   return {
     kind: "exposed",
     url,
+    transport: "legacy_novnc",
     publishHandoff: (handoffUrl: string) => {
       if (
         exposureRig.webDir === undefined ||

@@ -109,6 +109,139 @@
       #handback:hover {
         background: #059669;
       }
+      .banner {
+        display: flex;
+        align-items: center;
+        justify-content: space-between;
+        gap: 10px;
+        padding: 7px 12px;
+        font-size: 12px;
+        line-height: 1.4;
+      }
+      .banner[hidden] {
+        display: none;
+      }
+      #webauthn-banner {
+        background: #1e293b;
+        color: #cbd5e1;
+        border-bottom: 1px solid #334155;
+      }
+      #render-notice {
+        background: #7c2d12;
+        color: #ffedd5;
+        border-bottom: 1px solid #c2410c;
+      }
+      .modal-overlay {
+        position: fixed;
+        inset: 0;
+        background: rgba(0, 0, 0, 0.72);
+        display: flex;
+        align-items: center;
+        justify-content: center;
+        padding: 16px;
+        z-index: 40;
+      }
+      .modal-overlay[hidden] {
+        display: none;
+      }
+      .modal-card {
+        width: 100%;
+        max-width: 420px;
+        max-height: 80vh;
+        overflow-y: auto;
+        background: #1f2229;
+        border: 1px solid #374151;
+        border-radius: 10px;
+        padding: 18px;
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
+        display: flex;
+        flex-direction: column;
+        gap: 12px;
+      }
+      .modal-title {
+        margin: 0;
+        font-size: 16px;
+        font-weight: 600;
+        color: #f9fafb;
+      }
+      .modal-subtitle {
+        margin: 0;
+        font-size: 13px;
+        color: #9ca3af;
+      }
+      .modal-list {
+        display: flex;
+        flex-direction: column;
+        gap: 6px;
+        max-height: 50vh;
+        overflow-y: auto;
+      }
+      .modal-option {
+        text-align: left;
+        padding: 10px 12px;
+        background: #111827;
+        border: 1px solid #374151;
+        border-radius: 8px;
+        display: flex;
+        flex-direction: column;
+        gap: 2px;
+      }
+      .modal-option:hover:not(:disabled) {
+        background: #1e293b;
+        border-color: #60a5fa;
+      }
+      .modal-option[aria-selected="true"] {
+        border-color: #34d399;
+        background: #064e3b;
+      }
+      .modal-option:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .modal-option-meta {
+        font-size: 12px;
+        color: #9ca3af;
+      }
+      .modal-group-label {
+        font-size: 11px;
+        text-transform: uppercase;
+        letter-spacing: 0.04em;
+        color: #9ca3af;
+        padding: 6px 4px 2px;
+      }
+      .modal-field {
+        display: flex;
+        flex-direction: column;
+        gap: 4px;
+        font-size: 12px;
+        color: #d1d5db;
+      }
+      .modal-field input {
+        padding: 8px 10px;
+        border-radius: 6px;
+        border: 1px solid #4b5563;
+        background: #111827;
+        color: #fff;
+        font: inherit;
+      }
+      .modal-actions {
+        display: flex;
+        justify-content: flex-end;
+        gap: 8px;
+      }
+      .btn-primary {
+        background: #2563eb;
+        border-color: #3b82f6;
+        font-weight: 600;
+      }
+      .btn-primary:hover {
+        background: #1d4ed8;
+      }
+      .modal-error {
+        margin: 0;
+        font-size: 12px;
+        color: #fca5a5;
+      }
     </style>
   </head>
   <body data-handoff-base="__SQUIRE_HANDOFF_BASE__">
@@ -131,6 +264,15 @@
       <button id="paste-send" type="button">Send</button>
       <button id="paste-close" type="button">Close</button>
     </div>
+    <div id="webauthn-banner" class="banner" role="status" hidden>
+      <span id="webauthn-banner-text"></span>
+      <button id="webauthn-banner-dismiss" type="button" aria-label="Dismiss passkey notice">
+        Dismiss
+      </button>
+    </div>
+    <div id="render-notice" class="banner" role="alert" hidden>
+      <span id="render-notice-text"></span>
+    </div>
     <section
       id="native-dialog"
       role="alertdialog"
@@ -144,6 +286,80 @@
       <button id="dialog-accept" type="button">OK</button>
       <button id="dialog-dismiss" type="button">Cancel</button>
     </section>
+    <div id="fedcm-dialog" class="modal-overlay" hidden>
+      <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="fedcm-title">
+        <h2 id="fedcm-title" class="modal-title">Choose an account</h2>
+        <p id="fedcm-subtitle" class="modal-subtitle" hidden></p>
+        <div id="fedcm-accounts" class="modal-list" role="list"></div>
+        <div class="modal-actions">
+          <button id="fedcm-continue" type="button" class="btn-primary" hidden>Continue</button>
+          <button id="fedcm-dismiss" type="button">Cancel</button>
+        </div>
+      </section>
+    </div>
+    <div id="select-dialog" class="modal-overlay" hidden>
+      <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="select-title">
+        <h2 id="select-title" class="modal-title">Select option</h2>
+        <div id="select-options" class="modal-list" role="listbox"></div>
+        <div class="modal-actions">
+          <button id="select-dismiss" type="button">Cancel</button>
+        </div>
+      </section>
+    </div>
+    <div id="auth-dialog" class="modal-overlay" hidden>
+      <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="auth-title">
+        <h2 id="auth-title" class="modal-title">Sign in required</h2>
+        <p id="auth-subtitle" class="modal-subtitle"></p>
+        <form id="auth-form" autocomplete="off">
+          <div style="display: flex; flex-direction: column; gap: 10px">
+            <label class="modal-field">
+              <span>Username</span>
+              <input
+                id="auth-username"
+                type="text"
+                autocomplete="username"
+                autocapitalize="off"
+                spellcheck="false"
+                maxlength="1024"
+              />
+            </label>
+            <label class="modal-field">
+              <span>Password</span>
+              <input
+                id="auth-password"
+                type="password"
+                autocomplete="current-password"
+                maxlength="1024"
+              />
+            </label>
+            <div class="modal-actions">
+              <button id="auth-cancel" type="button">Cancel</button>
+              <button id="auth-submit" type="submit" class="btn-primary">Sign in</button>
+            </div>
+          </div>
+        </form>
+      </section>
+    </div>
+    <div id="file-chooser-dialog" class="modal-overlay" hidden>
+      <section
+        class="modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="file-chooser-title"
+      >
+        <h2 id="file-chooser-title" class="modal-title">File upload requested</h2>
+        <p id="file-chooser-subtitle" class="modal-subtitle"></p>
+        <label id="file-chooser-upload-field" class="modal-field">
+          <span>Choose file(s) from this device</span>
+          <input id="file-chooser-input" type="file" />
+        </label>
+        <p id="file-chooser-error" class="modal-error" hidden></p>
+        <div class="modal-actions">
+          <button id="file-chooser-dismiss" type="button">Dismiss</button>
+          <button id="file-chooser-upload" type="button" class="btn-primary">Upload</button>
+        </div>
+      </section>
+    </div>
     <div id="screen">
       <canvas id="canvas" tabindex="0" aria-label="Interactive browser view"></canvas>
     </div>
@@ -170,7 +386,188 @@
       const MAX_RECONNECT_WINDOW_MS = 95_000;
       const dialogPanel = document.getElementById("native-dialog");
       const dialogText = document.getElementById("dialog-text");
+      const webauthnBanner = document.getElementById("webauthn-banner");
+      const webauthnBannerText = document.getElementById("webauthn-banner-text");
+      const webauthnBannerDismiss = document.getElementById("webauthn-banner-dismiss");
+      const renderNotice = document.getElementById("render-notice");
+      const renderNoticeText = document.getElementById("render-notice-text");
+      const fedcmDialog = document.getElementById("fedcm-dialog");
+      const fedcmTitle = document.getElementById("fedcm-title");
+      const fedcmSubtitle = document.getElementById("fedcm-subtitle");
+      const fedcmAccounts = document.getElementById("fedcm-accounts");
+      const fedcmContinue = document.getElementById("fedcm-continue");
+      const fedcmDismiss = document.getElementById("fedcm-dismiss");
+      const selectDialog = document.getElementById("select-dialog");
+      const selectTitle = document.getElementById("select-title");
+      const selectOptions = document.getElementById("select-options");
+      const selectDismiss = document.getElementById("select-dismiss");
+      const authDialog = document.getElementById("auth-dialog");
+      const authSubtitle = document.getElementById("auth-subtitle");
+      const authForm = document.getElementById("auth-form");
+      const authUsername = document.getElementById("auth-username");
+      const authPassword = document.getElementById("auth-password");
+      const authCancel = document.getElementById("auth-cancel");
+      const fileChooserDialog = document.getElementById("file-chooser-dialog");
+      const fileChooserSubtitle = document.getElementById("file-chooser-subtitle");
+      const fileChooserUploadField = document.getElementById("file-chooser-upload-field");
+      const fileChooserInput = document.getElementById("file-chooser-input");
+      const fileChooserError = document.getElementById("file-chooser-error");
+      const fileChooserUpload = document.getElementById("file-chooser-upload");
+      const fileChooserDismiss = document.getElementById("file-chooser-dismiss");
       let nativeDialog = null;
+      let activeFedCm = null;
+      let activeSelect = null;
+      let activeAuth = null;
+      let activeFileChooser = null;
+      let webauthnDismissed = false;
+      function updateScreenInert() {
+        const hasModal =
+          nativeDialog !== null ||
+          activeFedCm !== null ||
+          activeSelect !== null ||
+          activeAuth !== null ||
+          activeFileChooser !== null;
+        document.getElementById("screen").inert = hasModal;
+      }
+      webauthnBannerDismiss.onclick = () => {
+        webauthnDismissed = true;
+        webauthnBanner.hidden = true;
+      };
+      fedcmDismiss.onclick = () => {
+        if (!activeFedCm) return;
+        send({ type: "fedcm_dismiss", dialogId: activeFedCm.dialogId });
+        activeFedCm = null;
+        fedcmDialog.hidden = true;
+        updateScreenInert();
+        canvas.focus();
+      };
+      fedcmContinue.onclick = () => {
+        if (!activeFedCm) return;
+        send({
+          type: "fedcm_click_button",
+          dialogId: activeFedCm.dialogId,
+          dialogButton: "ConfirmIdpLoginContinue",
+        });
+        activeFedCm = null;
+        fedcmDialog.hidden = true;
+        updateScreenInert();
+        canvas.focus();
+      };
+      selectDismiss.onclick = () => {
+        if (!activeSelect) return;
+        send({ type: "select_dismiss", selectId: activeSelect.selectId });
+        activeSelect = null;
+        selectDialog.hidden = true;
+        updateScreenInert();
+        canvas.focus();
+      };
+      authForm.onsubmit = (event) => {
+        event.preventDefault();
+        if (!activeAuth) return;
+        const id = activeAuth.id;
+        const username = authUsername.value;
+        const password = authPassword.value;
+        authUsername.value = "";
+        authPassword.value = "";
+        activeAuth = null;
+        authDialog.hidden = true;
+        updateScreenInert();
+        send({ type: "auth_response", id, action: "provide", username, password });
+        canvas.focus();
+      };
+      authCancel.onclick = () => {
+        if (!activeAuth) return;
+        const id = activeAuth.id;
+        authUsername.value = "";
+        authPassword.value = "";
+        activeAuth = null;
+        authDialog.hidden = true;
+        updateScreenInert();
+        send({ type: "auth_response", id, action: "cancel" });
+        canvas.focus();
+      };
+      fileChooserDismiss.onclick = () => {
+        if (!activeFileChooser) return;
+        const id = activeFileChooser.id;
+        fileChooserInput.value = "";
+        fileChooserError.hidden = true;
+        fileChooserError.textContent = "";
+        activeFileChooser = null;
+        fileChooserDialog.hidden = true;
+        updateScreenInert();
+        send({ type: "file_chooser_response", id, action: "dismiss" });
+        canvas.focus();
+      };
+      fileChooserUpload.onclick = async () => {
+        if (!activeFileChooser) return;
+        const files = Array.from(fileChooserInput.files || []);
+        if (files.length === 0) {
+          fileChooserError.textContent = "Choose at least one file, or click Dismiss.";
+          fileChooserError.hidden = false;
+          return;
+        }
+        const maxFiles = activeFileChooser.maxFiles || 1;
+        const maxFileBytes = activeFileChooser.maxFileBytes || 5 * 1024 * 1024;
+        if (files.length > maxFiles) {
+          fileChooserError.textContent = `You can upload at most ${maxFiles} file(s).`;
+          fileChooserError.hidden = false;
+          return;
+        }
+        for (const f of files) {
+          if (f.size > maxFileBytes) {
+            fileChooserError.textContent = `"${f.name}" exceeds the ${Math.round(maxFileBytes / (1024 * 1024))} MB limit.`;
+            fileChooserError.hidden = false;
+            return;
+          }
+        }
+        fileChooserError.hidden = true;
+        try {
+          const encoded = await Promise.all(
+            files.map(
+              (file) =>
+                new Promise((resolve, reject) => {
+                  const reader = new FileReader();
+                  reader.onload = () => {
+                    const result = typeof reader.result === "string" ? reader.result : "";
+                    const comma = result.indexOf(",");
+                    resolve({
+                      name: file.name || "upload.bin",
+                      dataBase64: comma >= 0 ? result.slice(comma + 1) : "",
+                    });
+                  };
+                  reader.onerror = () => reject(new Error("read_failed"));
+                  reader.readAsDataURL(file);
+                }),
+            ),
+          );
+          const id = activeFileChooser.id;
+          fileChooserInput.value = "";
+          activeFileChooser = null;
+          fileChooserDialog.hidden = true;
+          updateScreenInert();
+          send({ type: "file_chooser_response", id, action: "upload", files: encoded });
+          canvas.focus();
+        } catch {
+          fileChooserError.textContent = "Could not read the selected file.";
+          fileChooserError.hidden = false;
+        }
+      };
+      document.addEventListener("keydown", (event) => {
+        if (event.key !== "Escape") return;
+        if (activeSelect !== null) {
+          event.preventDefault();
+          selectDismiss.click();
+        } else if (activeFedCm !== null) {
+          event.preventDefault();
+          fedcmDismiss.click();
+        } else if (activeAuth !== null) {
+          event.preventDefault();
+          authCancel.click();
+        } else if (activeFileChooser !== null) {
+          event.preventDefault();
+          fileChooserDismiss.click();
+        }
+      });
       for (const action of ["accept", "dismiss"]) {
         document.getElementById(`dialog-${action}`).onclick = () => {
           if (!nativeDialog) return;
@@ -260,7 +657,7 @@
             const previous = nativeDialog?.id;
             nativeDialog = message.dialogs[0] ?? null;
             dialogPanel.hidden = nativeDialog === null;
-            document.getElementById("screen").inert = nativeDialog !== null;
+            updateScreenInert();
             if (nativeDialog) {
               document.getElementById("dialog-message").textContent = nativeDialog.text;
               dialogText.hidden = nativeDialog.type !== "prompt";
@@ -269,6 +666,167 @@
                 document.getElementById("dialog-accept").focus();
               }
             } else if (message.notices?.length) state.textContent = message.notices.at(-1);
+          }
+          if (message.type === "webauthn_notice") {
+            if (message.active && message.message && !webauthnDismissed) {
+              webauthnBannerText.textContent = message.message;
+              webauthnBanner.hidden = false;
+            } else if (!message.active) {
+              webauthnBanner.hidden = true;
+            }
+          }
+          if (message.type === "render_notice") {
+            if (message.kind && message.message) {
+              renderNoticeText.textContent = message.message;
+              renderNotice.hidden = false;
+            } else {
+              renderNotice.hidden = true;
+            }
+          }
+          if (message.type === "fedcm_dialog") {
+            if (!message.dialogId) {
+              activeFedCm = null;
+              fedcmDialog.hidden = true;
+              fedcmAccounts.replaceChildren();
+              updateScreenInert();
+            } else {
+              activeFedCm = message;
+              fedcmTitle.textContent = message.title || "Choose an account";
+              if (message.subtitle) {
+                fedcmSubtitle.textContent = message.subtitle;
+                fedcmSubtitle.hidden = false;
+              } else {
+                fedcmSubtitle.textContent = "";
+                fedcmSubtitle.hidden = true;
+              }
+              fedcmAccounts.replaceChildren();
+              const accounts = Array.isArray(message.accounts) ? message.accounts : [];
+              for (const acc of accounts) {
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "modal-option";
+                btn.setAttribute("role", "listitem");
+                btn.dataset.accountIndex = String(acc.index);
+                const primary = document.createElement("span");
+                primary.textContent = acc.name || acc.email || `Account ${acc.index + 1}`;
+                btn.appendChild(primary);
+                if (acc.email && acc.email !== primary.textContent) {
+                  const meta = document.createElement("span");
+                  meta.className = "modal-option-meta";
+                  meta.textContent = acc.email;
+                  btn.appendChild(meta);
+                }
+                btn.onclick = () => {
+                  const id = message.dialogId;
+                  activeFedCm = null;
+                  fedcmDialog.hidden = true;
+                  updateScreenInert();
+                  send({ type: "fedcm_select", dialogId: id, accountIndex: acc.index });
+                  canvas.focus();
+                };
+                fedcmAccounts.appendChild(btn);
+              }
+              fedcmContinue.hidden =
+                accounts.length > 0 && message.dialogType !== "ConfirmIdpLogin";
+              fedcmDialog.hidden = false;
+              updateScreenInert();
+              const firstBtn = fedcmAccounts.querySelector("button") || fedcmContinue;
+              if (firstBtn && !firstBtn.hidden) firstBtn.focus();
+              else fedcmDismiss.focus();
+            }
+          }
+          if (message.type === "select_menu") {
+            if (!message.selectId) {
+              activeSelect = null;
+              selectDialog.hidden = true;
+              selectOptions.replaceChildren();
+              updateScreenInert();
+            } else {
+              activeSelect = message;
+              selectTitle.textContent = message.label || "Select option";
+              selectOptions.replaceChildren();
+              let lastGroup = "";
+              let selectedBtn = null;
+              const options = Array.isArray(message.options) ? message.options : [];
+              for (const opt of options) {
+                if (opt.group && opt.group !== lastGroup) {
+                  lastGroup = opt.group;
+                  const hdr = document.createElement("div");
+                  hdr.className = "modal-group-label";
+                  hdr.textContent = opt.group;
+                  selectOptions.appendChild(hdr);
+                }
+                const btn = document.createElement("button");
+                btn.type = "button";
+                btn.className = "modal-option";
+                btn.setAttribute("role", "option");
+                btn.setAttribute("aria-selected", opt.selected ? "true" : "false");
+                btn.dataset.optionIndex = String(opt.index);
+                btn.disabled = Boolean(opt.disabled);
+                btn.textContent = opt.label || opt.value || `Option ${opt.index + 1}`;
+                btn.onclick = () => {
+                  const sid = message.selectId;
+                  activeSelect = null;
+                  selectDialog.hidden = true;
+                  updateScreenInert();
+                  send({ type: "select_option", selectId: sid, index: opt.index });
+                  canvas.focus();
+                };
+                if (opt.selected && !btn.disabled) selectedBtn = btn;
+                selectOptions.appendChild(btn);
+              }
+              selectDialog.hidden = false;
+              updateScreenInert();
+              const focusTarget =
+                selectedBtn || selectOptions.querySelector("button:not(:disabled)") || selectDismiss;
+              focusTarget.focus();
+            }
+          }
+          if (message.type === "auth_required") {
+            if (!message.id) {
+              activeAuth = null;
+              authUsername.value = "";
+              authPassword.value = "";
+              authDialog.hidden = true;
+              updateScreenInert();
+            } else {
+              activeAuth = message;
+              const realmPart = message.realm ? ` — "${message.realm}"` : "";
+              authSubtitle.textContent = `${message.origin || "This site"} (${message.scheme || "Basic"})${realmPart}`;
+              authUsername.value = "";
+              authPassword.value = "";
+              authDialog.hidden = false;
+              updateScreenInert();
+              authUsername.focus();
+            }
+          }
+          if (message.type === "file_chooser") {
+            if (!message.id) {
+              activeFileChooser = null;
+              fileChooserInput.value = "";
+              fileChooserError.hidden = true;
+              fileChooserError.textContent = "";
+              fileChooserDialog.hidden = true;
+              updateScreenInert();
+            } else {
+              activeFileChooser = message;
+              const maxMb = Math.round((message.maxFileBytes || 5 * 1024 * 1024) / (1024 * 1024));
+              fileChooserSubtitle.textContent = message.canUpload
+                ? `This page opened a file picker (${message.multiple ? `up to ${message.maxFiles || 5} files` : "single file"}, max ${maxMb} MB each).`
+                : "This page opened a file picker. Local OS file pickers are not visible in remote view.";
+              fileChooserInput.multiple = Boolean(message.multiple);
+              if (message.accept) fileChooserInput.setAttribute("accept", message.accept);
+              else fileChooserInput.removeAttribute("accept");
+              fileChooserInput.value = "";
+              fileChooserError.hidden = true;
+              fileChooserError.textContent = "";
+              fileChooserUploadField.hidden = !message.canUpload;
+              fileChooserUpload.hidden = !message.canUpload;
+              fileChooserDialog.hidden = false;
+              updateScreenInert();
+              if (message.canUpload) fileChooserInput.focus();
+              else fileChooserDismiss.focus();
+            }
           }
           if (message.type === "frame") paint(message.data);
           if (message.type === "blank") {
@@ -348,7 +906,11 @@
       }
       canvas.addEventListener("pointerdown", (event) => {
         event.preventDefault();
-        canvas.setPointerCapture(event.pointerId);
+        try {
+          canvas.setPointerCapture(event.pointerId);
+        } catch {
+          // Synthetic or already-released pointer IDs can throw NotFoundError.
+        }
         canvas.focus();
         send({
           type: event.pointerType === "touch" ? "touch" : "pointer",

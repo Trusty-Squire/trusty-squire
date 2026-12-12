@@ -38,7 +38,11 @@ import {
 } from "../../browser-process-runtime.js";
 import { OPERATOR_BROWSER_MARKER_ENV } from "../../browser-launch-marker.js";
 import { brokerBrowserCustody } from "../../broker/custody.js";
-import { hostDisplayAcceptsConnections } from "../../display-env.js";
+import {
+  classifyHostDisplayMode,
+  drawsWindowsNatively,
+  hostDisplayAcceptsConnections,
+} from "../../display-env.js";
 import {
   trackOwnerBrowserLaunch,
   untrackOwnerBrowserLaunch,
@@ -617,6 +621,20 @@ export async function resolveSquirewrightDisplayLaunch(
   let fellBackToHeadless = false;
 
   if (
+    !effectiveHeadless &&
+    drawsWindowsNatively(platform) &&
+    !(await checkHostDisplay(platform, options.baseEnv))
+  ) {
+    if (options.headless === undefined) {
+      const mode = classifyHostDisplayMode(platform, options.baseEnv);
+      effectiveHeadless = true;
+      effectiveBaseEnv = options.baseEnv;
+      fellBackToHeadless = true;
+      logFallback(
+        `[squirewright] No interactive desktop on ${platform} (${mode}); launching --headless=new instead of popping a window onto a remote or non-interactive session`,
+      );
+    }
+  } else if (
     !effectiveHeadless &&
     platform === "linux" &&
     !(await checkHostDisplay(platform, options.baseEnv))
