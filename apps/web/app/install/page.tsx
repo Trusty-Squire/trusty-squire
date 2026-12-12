@@ -383,14 +383,16 @@ export default function InstallPage() {
               {finishError}
             </p>
           )}
-          <button
-            className={`${styles.btn} ${styles.btnInk} ${styles.wizardFinish}`}
-            type="button"
-            onClick={finish}
-            disabled={finishing}
-          >
-            {step2Done ? "Continue to Approvals & Alerts →" : "Finish without GitHub"}
-          </button>
+          {step2Done && (
+            <button
+              className={`${styles.btn} ${styles.btnInk} ${styles.wizardFinish}`}
+              type="button"
+              onClick={finish}
+              disabled={finishing}
+            >
+              Continue to Approvals &amp; Alerts &rarr;
+            </button>
+          )}
         </>
       )}
     </Shell>
