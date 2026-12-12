@@ -78,6 +78,13 @@ const handoffExchangeBody = z
   })
   .strict();
 
+const preferencesBody = z
+  .object({
+    registry_enabled: z.boolean().optional(),
+    consent_operator_inbox_otp: z.boolean().optional(),
+  })
+  .strict();
+
 function installPreferences(record: {
   registry_enabled: boolean | null;
   consent_operator_inbox_otp: boolean | null;
@@ -310,26 +317,34 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
     },
   );
 
-  // Handoff retrieval for the broker daemon that initiated this install.
-  // Requires the separate, short-lived, install-scoped handoff_capability
-  // minted at /initiate — ordinary AgentSession bearer tokens (even for the
-  // same account) are never accepted so an agent cannot mint a human web
-  // session on an unenrolled account.
+  // Handoff retrieval for the trusted broker hosting this install inside its
+  // own bot Chrome tab. Requires BOTH:
+  //   1. The owning human web session cookie (requireWeb + account match) —
+  //      which only exists in the browser where the owner actually signed in,
+  //      so an arbitrary unauthenticated /initiate caller (or an ordinary
+  //      AgentSession) can never mint a human web session after Finish.
+  //   2. The install-scoped handoff_capability minted at /initiate and held
+  //      only in broker memory — preventing cross-site or unrelated tab calls.
   fastify.post<{ Params: { code: string } }>(
     "/v1/mcp/install/:code/handoff",
+    { preHandler: opts.requireWeb },
     async (req, reply) => {
+      const auth = req.auth!;
+      if (auth.kind !== "web") return;
       const rawCap = req.headers[HANDOFF_CAPABILITY_HEADER];
       const presented = typeof rawCap === "string" ? rawCap.trim() : "";
       if (presented.length === 0) {
-        reply
-          .code(req.headers.authorization !== undefined ? 403 : 401)
-          .send({ error: "handoff_capability_required" });
+        reply.code(403).send({ error: "handoff_capability_required" });
         return;
       }
       const now = opts.deps.now?.() ?? new Date();
       const record = await opts.deps.pairingTokenStore.find(req.params.code);
       if (record === null) {
         reply.code(404).send({ error: "not_found" });
+        return;
+      }
+      if (record.account_id !== auth.account_id) {
+        reply.code(403).send({ error: "forbidden" });
         return;
       }
       if (
@@ -355,6 +370,36 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       return reply.code(200).send({ handoff_url: handoffUrl });
     },
   );
+
+  // Sync mutable install preferences (such as opting out of skill registry
+  // contribution via `npx @trusty-squire/mcp settings`) back to the Account
+  // record so subsequent re-pairs across machines preserve the latest choice.
+  if (opts.requireAgent !== undefined) {
+    fastify.put(
+      "/v1/mcp/install/preferences",
+      { preHandler: opts.requireAgent },
+      async (req, reply) => {
+        const auth = req.auth!;
+        if (auth.kind !== "agent") return;
+        const parsed = preferencesBody.safeParse(req.body ?? {});
+        if (!parsed.success) {
+          reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+          return;
+        }
+        if (opts.deps.accountStore.updatePreferences !== undefined) {
+          await opts.deps.accountStore.updatePreferences(auth.account_id, {
+            ...(parsed.data.registry_enabled !== undefined
+              ? { consent_registry_enabled: parsed.data.registry_enabled }
+              : {}),
+            ...(parsed.data.consent_operator_inbox_otp !== undefined
+              ? { consent_inbox_otp: parsed.data.consent_operator_inbox_otp }
+              : {}),
+          });
+        }
+        return reply.code(200).send({ ok: true });
+      },
+    );
+  }
 
   // Single-use 5-minute onboarding handoff exchange. Allows the user's real
   // browser (via noVNC outer-page transition or local OS browser auto-open) to

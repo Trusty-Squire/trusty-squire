@@ -146,6 +146,11 @@ export interface CeremonyTab {
   observe(): Promise<CeremonyObservedControl[]>;
   click(ref: string): Promise<void>;
   fetchText(url: string): Promise<CeremonyFetchTextResult | null>;
+  postJson?(
+    url: string,
+    headers: Record<string, string>,
+    timeoutMs: number,
+  ): Promise<{ status: number; bodyText: string } | null>;
   readIdentities?(): Promise<CeremonyProviderIdentitySnapshot | null>;
   windowControl: {
     showPhone(): Promise<CeremonyDisplayClip>;
@@ -160,6 +165,13 @@ export type FetchInstallHandoffResult =
   | { kind: "ok"; handoffUrl: string }
   | { kind: "unavailable" }
   | { kind: "retryable"; detail: string };
+
+export interface FetchInstallHandoffContext {
+  timeoutMs: number;
+  signal: AbortSignal;
+  confirmUrl: string;
+  tab: CeremonyTab | null;
+}
 
 export interface CeremonyHostDeps {
   profileDir: string;
@@ -181,6 +193,7 @@ export interface CeremonyHostDeps {
     apiBase: string,
     setupCode: string,
     handoffCapability: string,
+    context?: FetchInstallHandoffContext,
   ) => Promise<FetchInstallHandoffResult>;
   finalize(
     plan: CeremonyFinalizePlan,
@@ -195,6 +208,7 @@ export interface CeremonyHostDeps {
   pollIntervalMs?: number;
   handoffGraceMs?: number;
   handoffRetryIntervalMs?: number;
+  handoffAttemptTimeoutMs?: number;
   openExternalUrl?: (url: string) => Promise<void>;
 }
 
@@ -215,6 +229,7 @@ interface LiveCeremony {
 const POLL_INTERVAL_MS = 3_000;
 const HANDOFF_GRACE_MS = 2_500;
 const HANDOFF_RETRY_INTERVAL_MS = 500;
+const HANDOFF_ATTEMPT_TIMEOUT_MS = 5_000;
 
 function sameConfig(a: AgentConfigPlan, b: AgentConfigPlan): boolean {
   return (
@@ -245,11 +260,13 @@ export class BrokerCeremonyHost {
   private readonly pollIntervalMs: number;
   private readonly handoffGraceMs: number;
   private readonly handoffRetryIntervalMs: number;
+  private readonly handoffAttemptTimeoutMs: number;
   private readonly openExternalUrl: (url: string) => Promise<void>;
   private readonly fetchHandoff: (
     apiBase: string,
     setupCode: string,
     handoffCapability: string,
+    context?: FetchInstallHandoffContext,
   ) => Promise<FetchInstallHandoffResult>;
 
   constructor(private readonly deps: CeremonyHostDeps) {
@@ -259,7 +276,17 @@ export class BrokerCeremonyHost {
     this.handoffGraceMs = deps.handoffGraceMs ?? HANDOFF_GRACE_MS;
     this.handoffRetryIntervalMs =
       deps.handoffRetryIntervalMs ?? Math.min(this.pollIntervalMs, HANDOFF_RETRY_INTERVAL_MS);
-    this.fetchHandoff = deps.fetchHandoff ?? fetchInstallHandoff;
+    this.handoffAttemptTimeoutMs = deps.handoffAttemptTimeoutMs ?? HANDOFF_ATTEMPT_TIMEOUT_MS;
+    this.fetchHandoff =
+      deps.fetchHandoff ??
+      (async (_apiBase, setupCode, capability, context) =>
+        await fetchInstallHandoffThroughTab(
+          context?.tab ?? null,
+          context?.confirmUrl ?? "",
+          setupCode,
+          capability,
+          context?.timeoutMs ?? this.handoffAttemptTimeoutMs,
+        ));
     this.openExternalUrl =
       deps.openExternalUrl ??
       (async (url: string) => {
@@ -559,14 +586,39 @@ export class BrokerCeremonyHost {
     if (capability === undefined) return { expired: false };
     let lastError = "";
     while (this.live === live && live.ended === null && this.now() < live.deadline) {
+      const remainingBeforeAttempt = live.deadline - this.now();
+      if (remainingBeforeAttempt <= 0) break;
+      const attemptTimeoutMs = Math.max(
+        1,
+        Math.min(this.handoffAttemptTimeoutMs, remainingBeforeAttempt),
+      );
+      const controller = new AbortController();
+      let timeoutHandle: ReturnType<typeof setTimeout> | undefined;
+      const attemptTimeoutPromise = new Promise<FetchInstallHandoffResult>((resolve) => {
+        timeoutHandle = setTimeout(() => {
+          controller.abort();
+          resolve({ kind: "retryable", detail: `handoff request timed out after ${attemptTimeoutMs}ms` });
+        }, attemptTimeoutMs);
+      });
       let result: FetchInstallHandoffResult;
       try {
-        result = await this.fetchHandoff(live.request.apiBase, live.request.setupCode, capability);
+        result = await Promise.race([
+          this.fetchHandoff(live.request.apiBase, live.request.setupCode, capability, {
+            timeoutMs: attemptTimeoutMs,
+            signal: controller.signal,
+            confirmUrl: live.request.confirmUrl,
+            tab: live.tab,
+          }),
+          attemptTimeoutPromise,
+        ]);
       } catch (error) {
         result = {
           kind: "retryable",
           detail: error instanceof Error ? error.message : String(error),
         };
+      } finally {
+        if (timeoutHandle !== undefined) clearTimeout(timeoutHandle);
+        controller.abort();
       }
       if (this.live !== live || live.ended !== null) return { expired: false };
       if (result.kind === "ok") {
@@ -740,13 +792,65 @@ export async function pollInstallStatus(
   return { status: "pending" };
 }
 
-/** Capability-authenticated handoff URL lookup for the broker that initiated this install. */
+/**
+ * Retrieve handoff_url from inside the broker's own ceremony tab so the browser
+ * attaches the owner's HttpOnly web session cookie alongside the broker's
+ * install-scoped capability header. Strictly bounded by timeoutMs.
+ */
+export async function fetchInstallHandoffThroughTab(
+  tab: CeremonyTab | null,
+  confirmUrl: string,
+  setupCode: string,
+  handoffCapability: string,
+  timeoutMs = HANDOFF_ATTEMPT_TIMEOUT_MS,
+): Promise<FetchInstallHandoffResult> {
+  if (tab === null || typeof tab.postJson !== "function") {
+    return { kind: "unavailable" };
+  }
+  let endpoint: string;
+  try {
+    endpoint = `${new URL(confirmUrl).origin}/v1/mcp/install/${encodeURIComponent(setupCode)}/handoff`;
+  } catch {
+    return { kind: "unavailable" };
+  }
+  const res = await tab.postJson(
+    endpoint,
+    {
+      [HANDOFF_CAPABILITY_HEADER]: handoffCapability,
+      Accept: "application/json",
+    },
+    Math.max(1, timeoutMs),
+  );
+  if (res === null || res.status === 0) {
+    return { kind: "retryable", detail: "handoff request timed out or failed" };
+  }
+  if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
+    return { kind: "unavailable" };
+  }
+  if (res.status < 200 || res.status >= 300) {
+    return { kind: "retryable", detail: `HTTP ${res.status}` };
+  }
+  try {
+    const body = JSON.parse(res.bodyText) as Record<string, unknown>;
+    if (typeof body.handoff_url === "string" && body.handoff_url.length > 0) {
+      return { kind: "ok", handoffUrl: body.handoff_url };
+    }
+    return { kind: "unavailable" };
+  } catch {
+    return { kind: "retryable", detail: "malformed handoff JSON" };
+  }
+}
+
+/** Capability-authenticated handoff URL lookup with bounded timeout. */
 export async function fetchInstallHandoff(
   apiBase: string,
   setupCode: string,
   handoffCapability: string,
   fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+  timeoutMs = HANDOFF_ATTEMPT_TIMEOUT_MS,
 ): Promise<FetchInstallHandoffResult> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
   try {
     const res = await fetchImpl(
       `${apiBase}/v1/mcp/install/${encodeURIComponent(setupCode)}/handoff`,
@@ -756,6 +860,7 @@ export async function fetchInstallHandoff(
           [HANDOFF_CAPABILITY_HEADER]: handoffCapability,
           Accept: "application/json",
         },
+        signal: controller.signal,
       },
     );
     if (res.status === 401 || res.status === 403 || res.status === 404 || res.status === 410) {
@@ -774,6 +879,8 @@ export async function fetchInstallHandoff(
       kind: "retryable",
       detail: error instanceof Error ? error.message : String(error),
     };
+  } finally {
+    clearTimeout(timer);
   }
 }
 
@@ -800,7 +907,8 @@ export function operatorCeremonyTab(
     | "ceremonyWindowControl"
     | "closeSession"
     | "disconnect"
-  >,
+  > &
+    Partial<Pick<OperatorBroker, "ceremonyPostJson">>,
 ): (url: string, options?: { background?: boolean }) => Promise<CeremonyTab> {
   return async (url, options) => {
     const principal = { agentId: "connect-ceremony", clientId: `ceremony-${randomUUID()}` };
@@ -892,6 +1000,10 @@ export function operatorCeremonyTab(
       },
       fetchText: async (targetUrl: string) =>
         await operator.ceremonyFetchText(principal, owned, targetUrl),
+      postJson: async (targetUrl: string, headers: Record<string, string>, timeoutMs: number) =>
+        typeof operator.ceremonyPostJson === "function"
+          ? await operator.ceremonyPostJson(principal, owned, targetUrl, headers, timeoutMs)
+          : null,
       readIdentities: async () =>
         await operator.ceremonyReadProviderIdentities(principal, owned),
       windowControl,

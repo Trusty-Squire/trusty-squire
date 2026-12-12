@@ -311,7 +311,7 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
   "production install Finish in real Chrome (Squirewright, zero Playwright)",
   () => {
     it(
-      "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish and a failed first /handoff, redirects the outer noVNC tab to /install/channels, and cleans up Chrome/Xvfb/noVNC",
+      "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish and a stalled first /handoff, redirects the outer noVNC tab to /install/channels, and cleans up Chrome/Xvfb/noVNC",
       {
         timeout: 180_000,
       },
@@ -508,13 +508,15 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
 
         // Local HTTP reverse proxy in front of Fastify so we can inject:
         // 1. A 3x 503 outage on `POST /v1/mcp/install/<code>/finish`
-        // 2. A failed first `POST /v1/mcp/install/<code>/handoff` request (503) to prove
-        //    the broker retries transiently before publishing the outer noVNC redirect.
+        // 2. A STALLED first `POST /v1/mcp/install/<code>/handoff` request (never responds)
+        //    to prove the broker bounds each attempt by the remaining install window, aborts
+        //    the stall, and succeeds on retry through the outer noVNC viewer.
         let failFinishPosts = false;
         let failedPosts = 0;
         let finishSuffix = "";
         let handoffSuffix = "";
         let handoffAttempts = 0;
+        let stalledFirstHandoffAborted = false;
         let outerExchangeSuccess = 0;
         apiProxy = createHttpServer((req, res) => {
           const urlPath = req.url ?? "/";
@@ -537,9 +539,12 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           ) {
             handoffAttempts += 1;
             if (handoffAttempts === 1) {
+              // Deliberately stall the first /handoff request indefinitely so only a
+              // bounded per-attempt timeout can abort it and trigger retry #2.
               req.resume();
-              res.writeHead(503, { "content-type": "application/json" });
-              res.end('{"error":"temporary handoff outage"}');
+              req.on("close", () => {
+                stalledFirstHandoffAborted = true;
+              });
               return;
             }
           }
@@ -920,12 +925,16 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           30_000,
         );
 
-        // Verify the broker retried the failed first /handoff request, published the
-        // sealed artifact to noVNC, and the outer noVNC viewer tab automatically
-        // redirected to /install/channels and exchanged the handoff without prompting
-        // for Google sign-in.
-        await waitFor(() => handoffAttempts >= 2 && outerHandoffArtifactServed, 30_000);
+        // Verify the broker aborted the stalled first /handoff request, retried
+        // inside the owning bot Chrome session, published the sealed artifact to
+        // noVNC, and the outer noVNC viewer tab automatically redirected to
+        // /install/channels and exchanged the handoff without prompting for Google.
+        await waitFor(
+          () => handoffAttempts >= 2 && stalledFirstHandoffAborted && outerHandoffArtifactServed,
+          30_000,
+        );
         expect(handoffAttempts).toBe(2);
+        expect(stalledFirstHandoffAborted).toBe(true);
         await waitFor(
           () =>
             outerChannelsGetSeen &&

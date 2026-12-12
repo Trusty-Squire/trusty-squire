@@ -146,7 +146,7 @@ import { BrokerRefusal } from "../bot/broker/refusal.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import { captureMachineChannel } from "./machine-channel.js";
 import { installBrokerService } from "../install/broker-service.js";
-import { connect } from "../install/cli.js";
+import { connect, settings } from "../install/cli.js";
 import { AGENTS } from "../install/agents.js";
 import { openSessionStorage } from "../session.js";
 import { VERSION } from "../version.js";
@@ -1475,5 +1475,116 @@ describe("connect --target=<agent> writes a valid config", () => {
       "acct_registry_optout",
     );
     expect((await storage.read("acct_registry_optout"))?.consent_skillify_telemetry).toBe(false);
+  });
+
+  it("preserves a registry opt-out made through settings across re-pair even when the claim response includes an older server-side opt-in", async () => {
+    const storage = await openSessionStorage();
+
+    // 1. Initial install with a server-side opt-in (real /status claim response shape).
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_initial_optin",
+      account_id: "acct_settings_optout",
+      install_preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+      },
+    });
+    await connect({
+      command: "connect",
+      target: "claude-code",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: true,
+    });
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      true,
+      "acct_settings_optout",
+    );
+    expect((await storage.read("acct_settings_optout"))?.consent_skillify_telemetry).toBe(true);
+
+    // 2. User disables recipe contribution through `settings` (even if preference sync fails offline).
+    const syncCalls: Array<{ url: string; body: string }> = [];
+    const fetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      syncCalls.push({ url: String(input), body: String(init?.body ?? "") });
+      return new Response('{"error":"offline"}', { status: 503 });
+    });
+    const origStdinTTY = process.stdin.isTTY;
+    Object.defineProperty(process.stdin, "isTTY", { value: true, configurable: true });
+    vi.mocked(confirm)
+      .mockResolvedValueOnce(false) // registryEnabled = false (opt out)
+      .mockResolvedValueOnce(true) // consentOperatorInboxOtp = true
+      .mockResolvedValueOnce(true); // Save these settings? = true
+    try {
+      await settings({
+        command: "settings",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+    } finally {
+      Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY, configurable: true });
+      fetchSpy.mockRestore();
+    }
+    expect(syncCalls).toContainEqual({
+      url: "https://test.invalid/v1/mcp/install/preferences",
+      body: JSON.stringify({ registry_enabled: false, consent_operator_inbox_otp: true }),
+    });
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_settings_optout",
+    );
+    expect((await storage.read("acct_settings_optout"))?.consent_skillify_telemetry).toBe(false);
+
+    // 3. Re-pair with the REAL claim response shape where the server still carries its older opt-in.
+    vi.mocked(installPoll).mockResolvedValueOnce({
+      status: "claimed",
+      agent_session_token: "ts_agent_repair_after_settings",
+      account_id: "acct_settings_optout",
+      install_preferences: {
+        registry_enabled: true,
+        consent_operator_inbox_otp: true,
+      },
+    });
+    const repairSyncCalls: Array<{ url: string; body: string }> = [];
+    const repairFetchSpy = vi.spyOn(globalThis, "fetch").mockImplementation(async (input, init) => {
+      repairSyncCalls.push({ url: String(input), body: String(init?.body ?? "") });
+      return new Response('{"ok":true}', { status: 200 });
+    });
+    try {
+      await connect({
+        command: "connect",
+        target: "claude-code",
+        apiBase: "https://test.invalid",
+        skipBrowser: false,
+        forceRelogin: true,
+        noRegistry: false,
+        noInteractive: true,
+      });
+    } finally {
+      repairFetchSpy.mockRestore();
+    }
+
+    // Opt-out made via `settings` MUST survive re-pair and stay off in both session & config.
+    expectSquireConfig(
+      await readSquireConfig("claude-code"),
+      "claude-code",
+      false,
+      "acct_settings_optout",
+    );
+    expect((await storage.read("acct_settings_optout"))?.consent_skillify_telemetry).toBe(false);
+    expect(repairSyncCalls).toContainEqual({
+      url: "https://test.invalid/v1/mcp/install/preferences",
+      body: JSON.stringify({ registry_enabled: false, consent_operator_inbox_otp: true }),
+    });
   });
 });

@@ -952,6 +952,27 @@ export class OperatorBroker implements BrokerTransportPort {
     return await entry.ceremonyDriver.fetchText(page.handle, url);
   }
 
+  /** Internal daemon-only helper: execute a bounded credentialed POST inside an owned ceremony tab. */
+  async ceremonyPostJson(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    url: string,
+    headers: Record<string, string>,
+    timeoutMs: number,
+  ): Promise<{ status: number; bodyText: string } | null> {
+    this.authority.assertOwnedSession(principal, sessionId);
+    const entry = this.replBridges.get(sessionId);
+    if (
+      entry?.ceremonyDriver === undefined ||
+      entry.ceremonySessionView === undefined ||
+      typeof entry.ceremonyDriver.ceremonyPostJson !== "function"
+    ) {
+      return null;
+    }
+    const page = await entry.ceremonySessionView.currentPage();
+    return await entry.ceremonyDriver.ceremonyPostJson(page.handle, url, headers, timeoutMs);
+  }
+
   /** Internal daemon-only helper: probe signed-in provider identities through an owned ceremony session. */
   async ceremonyReadProviderIdentities(
     principal: BrokerPrincipal,

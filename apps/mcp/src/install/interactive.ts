@@ -60,6 +60,7 @@ export function summarize(config: InteractiveConfig): void {
   const lines: string[] = [];
   const agentLabel = AGENTS[config.target].display_name;
   lines.push(`${chalk.dim("Agent:        ")}${chalk.bold(agentLabel)}`);
+  lines.push(`${chalk.dim("Registry:     ")}${config.registryEnabled ? "enabled" : "off"}`);
   if (config.consentOperatorInboxOtp === false) {
     lines.push(`${chalk.dim("Email OTP:    ")}off`);
   } else if (config.consentOperatorInboxOtp === true) {
@@ -93,6 +94,12 @@ export async function runSettingsSetup(
   intro("Trusty Squire settings");
   const detected = await detectInstalledAgents();
   const target = opts.initialTarget ?? (await pickAgent(detected));
+  const registryEnabled = bailIfCancelled(
+    await confirm({
+      message: "Use the managed skill registry and contribute non-personal signup recipes?",
+      initialValue: opts.initialRegistryEnabled ?? false,
+    }),
+  );
   const consentOperatorInboxOtp = bailIfCancelled(
     await confirm({
       message: "Let the squire read matching OTP/verification emails for requested services?",
@@ -101,7 +108,7 @@ export async function runSettingsSetup(
   );
   const config: InteractiveConfig = {
     target,
-    registryEnabled: opts.initialRegistryEnabled ?? true,
+    registryEnabled,
     consentOperatorInboxOtp,
     advancedConfigured: true,
   };

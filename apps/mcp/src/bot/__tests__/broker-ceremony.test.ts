@@ -10,6 +10,7 @@ import { describe, expect, it, vi } from "vitest";
 import {
   BrokerCeremonyHost,
   fetchInstallHandoff,
+  fetchInstallHandoffThroughTab,
   HANDOFF_CAPABILITY_HEADER,
   operatorCeremonyTab,
   pollInstallStatus,
@@ -528,7 +529,15 @@ describe("broker-owned connect ceremony", () => {
       finished: true,
     });
     await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalled());
-    expect(fetchHandoff).toHaveBeenCalledWith("https://api.invalid", "code-1", "cap_novnc_1");
+    expect(fetchHandoff).toHaveBeenCalledWith(
+      "https://api.invalid",
+      "code-1",
+      "cap_novnc_1",
+      expect.objectContaining({
+        confirmUrl: CONFIRM_URL,
+        timeoutMs: expect.any(Number),
+      }),
+    );
     expect(publishHandoff).toHaveBeenCalledWith(
       "https://trustysquire.ai/install/channels?handoff=hf_novnc_1",
     );
@@ -555,7 +564,15 @@ describe("broker-owned connect ceremony", () => {
       finished: true,
     });
     await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalled());
-    expect(fetchHandoff).toHaveBeenCalledWith("https://api.invalid", "code-1", "cap_local_1");
+    expect(fetchHandoff).toHaveBeenCalledWith(
+      "https://api.invalid",
+      "code-1",
+      "cap_local_1",
+      expect.objectContaining({
+        confirmUrl: CONFIRM_URL,
+        timeoutMs: expect.any(Number),
+      }),
+    );
     expect(openExternalUrl).toHaveBeenCalledWith(
       "https://trustysquire.ai/install/channels?handoff=hf_local_1",
     );
@@ -649,6 +666,111 @@ describe("broker-owned connect ceremony", () => {
     await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalledOnce());
     expect(fetchHandoff).toHaveBeenCalledOnce();
     expect(published).toEqual([]);
+  });
+
+  it("aborts a stalled first handoff attempt bounded by remaining install time and succeeds on retry", async () => {
+    const published: string[] = [];
+    const seenTimeouts: number[] = [];
+    let abortedFirst = false;
+    let attempts = 0;
+    const h = harness({
+      expose: async ({ onExpired, windowControl }) => {
+        h.expired.fire = onExpired;
+        await windowControl.showPhone();
+        return {
+          kind: "exposed",
+          url: VNC_URL,
+          stop: h.stopExposure,
+          publishHandoff: (url) => {
+            published.push(url);
+          },
+        };
+      },
+      fetchHandoff: async (_apiBase, _setupCode, _capability, ctx) => {
+        attempts += 1;
+        seenTimeouts.push(ctx!.timeoutMs);
+        if (attempts === 1) {
+          // Stall indefinitely until aborted by the per-attempt timeout bound.
+          return await new Promise((_resolve) => {
+            ctx!.signal.addEventListener("abort", () => {
+              abortedFirst = true;
+            });
+          });
+        }
+        return {
+          kind: "ok",
+          handoffUrl: "https://trustysquire.ai/install/channels?handoff=hf_after_stall",
+        };
+      },
+      handoffGraceMs: 0,
+      handoffRetryIntervalMs: 1,
+      handoffAttemptTimeoutMs: 25,
+    });
+    h.setStatus({ ...CLAIMED, finished: true });
+    await h.host.call(startRequest({ handoffCapability: "cap-stalled-1", ttlMs: 5_000 }));
+    await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalledOnce());
+    expect(attempts).toBe(2);
+    expect(abortedFirst).toBe(true);
+    expect(seenTimeouts[0]).toBeLessThanOrEqual(25);
+    expect(published).toEqual(["https://trustysquire.ai/install/channels?handoff=hf_after_stall"]);
+  });
+
+  it("caps each handoff attempt timeout to the remaining install window", async () => {
+    const seenTimeouts: number[] = [];
+    const h = harness({
+      fetchHandoff: async (_apiBase, _setupCode, _capability, ctx) => {
+        seenTimeouts.push(ctx!.timeoutMs);
+        return { kind: "unavailable" };
+      },
+      handoffGraceMs: 0,
+      handoffAttemptTimeoutMs: 60_000,
+    });
+    h.setStatus({ ...CLAIMED, finished: true });
+    await h.host.call(startRequest({ handoffCapability: "cap-bounded", ttlMs: 400 }));
+    await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalledOnce());
+    expect(seenTimeouts).toHaveLength(1);
+    expect(seenTimeouts[0]!).toBeLessThanOrEqual(400);
+  });
+});
+
+describe("fetchInstallHandoffThroughTab", () => {
+  it("posts inside the ceremony tab to confirmUrl origin with x-handoff-capability and bounded timeout", async () => {
+    const postJson = vi.fn(async () => ({
+      status: 200,
+      bodyText: JSON.stringify({
+        handoff_url: "https://trustysquire.ai/install/channels?handoff=hf_tab_1",
+      }),
+    }));
+    const tab = { postJson } as unknown as CeremonyTab;
+    const res = await fetchInstallHandoffThroughTab(
+      tab,
+      "https://trustysquire.ai/install?token=code-1",
+      "code-1",
+      "cap-tab-1",
+      2_500,
+    );
+    expect(res).toEqual({
+      kind: "ok",
+      handoffUrl: "https://trustysquire.ai/install/channels?handoff=hf_tab_1",
+    });
+    expect(postJson).toHaveBeenCalledWith(
+      "https://trustysquire.ai/v1/mcp/install/code-1/handoff",
+      {
+        [HANDOFF_CAPABILITY_HEADER]: "cap-tab-1",
+        Accept: "application/json",
+      },
+      2_500,
+    );
+
+    postJson.mockResolvedValueOnce({ status: 0, bodyText: "" });
+    await expect(
+      fetchInstallHandoffThroughTab(tab, CONFIRM_URL, "code-1", "cap-tab-1", 1_000),
+    ).resolves.toMatchObject({ kind: "retryable" });
+
+    postJson.mockResolvedValueOnce({ status: 401, bodyText: '{"error":"unauthorized"}' });
+    await expect(
+      fetchInstallHandoffThroughTab(tab, CONFIRM_URL, "code-1", "cap-tab-1", 1_000),
+    ).resolves.toEqual({ kind: "unavailable" });
   });
 });
 

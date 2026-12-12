@@ -36,6 +36,7 @@ import { loadHarvesterEnvFile } from "../operator-env.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import {
   applyInstallPreferences,
+  syncAccountPreferences,
   writeAgentConfig,
   writeCeremonyAgentConfigs,
   type AgentConfigPlan,
@@ -483,6 +484,7 @@ async function settings(args: Argv): Promise<void> {
     consent_operator_inbox_otp: args.consentOperatorInboxOtp !== false,
   };
   await storage.write(updated);
+  await syncAccountPreferences(updated);
   await writeAgentConfig({ target }, updated, args.noRegistry);
   ui.success(`${agent.display_name} settings saved.`);
 }
@@ -1553,4 +1555,4 @@ async function pollForClaim(
   return null;
 }
 
-export { connect, logout, parseArgs, pollForClaim, resolveCopiedNpxServerLaunch };
+export { connect, logout, parseArgs, pollForClaim, resolveCopiedNpxServerLaunch, settings };

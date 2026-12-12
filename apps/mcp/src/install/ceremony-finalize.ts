@@ -212,6 +212,38 @@ export async function writeCeremonyAgentConfigs(
   }
 }
 
+/** Best-effort sync of local install preferences (`mcp settings`) to the API. */
+export async function syncAccountPreferences(
+  session: SessionData,
+  fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+): Promise<boolean> {
+  if (session.agent_session_token === undefined || session.agent_session_token.length === 0) {
+    return false;
+  }
+  const payload: Record<string, boolean> = {};
+  if (session.consent_skillify_telemetry !== undefined) {
+    payload.registry_enabled = session.consent_skillify_telemetry;
+  }
+  if (session.consent_operator_inbox_otp !== undefined) {
+    payload.consent_operator_inbox_otp = session.consent_operator_inbox_otp;
+  }
+  if (Object.keys(payload).length === 0) return false;
+  try {
+    const res = await fetchImpl(`${session.api_base_url}/v1/mcp/install/preferences`, {
+      method: "PUT",
+      signal: AbortSignal.timeout(3_000),
+      headers: {
+        "content-type": "application/json",
+        authorization: `Bearer ${session.agent_session_token}`,
+      },
+      body: JSON.stringify(payload),
+    });
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 /** Land a delivered claim on this machine. */
 export async function finalizeCeremonyClaim(
   plan: CeremonyFinalizePlan,
@@ -233,14 +265,21 @@ export async function finalizeCeremonyClaim(
   };
   const storage = await openSessionStorage();
   const prior = claim.account_id.length > 0 ? await storage.read(claim.account_id) : null;
-  const effectiveBase: SessionData =
-    claim.preferences === undefined &&
-    plan.applyServerPrefs &&
+  const resolved = applyInstallPreferences(base, claim.preferences, plan.applyServerPrefs);
+  // Preserve this machine's recorded account preferences across re-pair so an
+  // older server-side opt-in cannot undo an opt-out saved via `settings`.
+  const preservedRegistry =
     prior?.consent_skillify_telemetry !== undefined
-      ? { ...base, consent_skillify_telemetry: prior.consent_skillify_telemetry }
-      : base;
+      ? prior.consent_skillify_telemetry
+      : resolved.consent_skillify_telemetry;
+  const preservedInboxOtp =
+    prior?.consent_operator_inbox_otp !== undefined
+      ? prior.consent_operator_inbox_otp
+      : resolved.consent_operator_inbox_otp;
   const session: SessionData = {
-    ...applyInstallPreferences(effectiveBase, claim.preferences, plan.applyServerPrefs),
+    ...resolved,
+    ...(preservedRegistry !== undefined ? { consent_skillify_telemetry: preservedRegistry } : {}),
+    ...(preservedInboxOtp !== undefined ? { consent_operator_inbox_otp: preservedInboxOtp } : {}),
     api_base_url: plan.baseSession.api_base_url,
     saved_at: new Date().toISOString(),
     agent_session_token: claim.token,
@@ -265,6 +304,15 @@ export async function finalizeCeremonyClaim(
       : {}),
   }).catch(() => undefined);
   await storage.write(session);
+  // If a preserved local choice (e.g. an offline `settings` opt-out) differed
+  // from the server's older preference, sync it back now that we have a live token.
+  if (
+    prior?.consent_skillify_telemetry !== undefined &&
+    claim.preferences?.registry_enabled !== undefined &&
+    claim.preferences.registry_enabled !== prior.consent_skillify_telemetry
+  ) {
+    await syncAccountPreferences(session).catch(() => false);
+  }
   await writeCeremonyAgentConfigs(plan.agentConfigs, session);
   if (plan.twoCaptchaKey !== undefined) await storeTwoCaptchaKey(plan.twoCaptchaKey, session);
   ui.success(`Session saved (${storage.path})`);

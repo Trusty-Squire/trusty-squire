@@ -731,6 +731,74 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
   }
 
+  /**
+   * Internal ceremony-only helper: execute a bounded, credentialed same-origin
+   * POST inside the ceremony tab so the browser attaches the owner's HttpOnly
+   * web session cookie alongside any broker-held capability header.
+   */
+  async ceremonyPostJson(
+    handle: PageHandle,
+    url: string,
+    headers: Record<string, string>,
+    timeoutMs = 5_000,
+  ): Promise<{ status: number; bodyText: string } | null> {
+    const page = this.resolvePageHandle(handle);
+    const boundedMs = Math.max(1, Math.floor(timeoutMs));
+    const expression = `
+      (async () => {
+        const controller = new AbortController();
+        const timer = setTimeout(() => controller.abort(), ${boundedMs});
+        try {
+          const res = await fetch(${JSON.stringify(url)}, {
+            method: "POST",
+            credentials: "include",
+            headers: ${JSON.stringify(headers)},
+            signal: controller.signal,
+          });
+          const bodyText = await res.text();
+          return { status: res.status, bodyText };
+        } catch {
+          return { status: 0, bodyText: "" };
+        } finally {
+          clearTimeout(timer);
+        }
+      })()
+    `;
+    try {
+      const res = await this.client.send<{
+        result?: { value?: unknown };
+        exceptionDetails?: { text?: string };
+      }>(
+        "Runtime.evaluate",
+        {
+          expression,
+          returnByValue: true,
+          awaitPromise: true,
+        },
+        {
+          sessionId: page.cdpSessionId,
+          timeoutMs: boundedMs + 2_000,
+        },
+      );
+      if (res.exceptionDetails !== undefined) return null;
+      const val = res.result?.value;
+      if (
+        val !== null &&
+        typeof val === "object" &&
+        typeof (val as { status?: unknown }).status === "number" &&
+        typeof (val as { bodyText?: unknown }).bodyText === "string"
+      ) {
+        return {
+          status: (val as { status: number }).status,
+          bodyText: (val as { bodyText: string }).bodyText,
+        };
+      }
+      return null;
+    } catch {
+      return null;
+    }
+  }
+
   getFileChooserEvents(pageId?: OpaquePageId): SquirewrightFileChooserRecord[] {
     if (pageId === undefined) return [...this.fileChooserHistory];
     return this.fileChooserHistory.filter((f) => f.pageId === pageId);

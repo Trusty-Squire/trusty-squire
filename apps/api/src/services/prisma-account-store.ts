@@ -97,6 +97,24 @@ export class PrismaAccountStore implements AccountStore {
     });
   }
 
+  async updatePreferences(
+    accountId: string,
+    patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
+  ): Promise<void> {
+    const data: Record<string, unknown> = {};
+    if (patch.consent_registry_enabled !== undefined) {
+      data.consent_registry_enabled = patch.consent_registry_enabled;
+    }
+    if (patch.consent_inbox_otp !== undefined) {
+      data.consent_inbox_otp = patch.consent_inbox_otp;
+    }
+    if (Object.keys(data).length === 0) return;
+    await this.prisma.account.update({
+      where: { id: accountId },
+      data,
+    });
+  }
+
   async deleteAccount(accountId: string): Promise<void> {
     // The schema declares onDelete: Cascade from Account on OAuthIdentity,
     // WebSession, and AgentSession — deleting the row tears those down with

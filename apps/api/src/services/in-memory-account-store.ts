@@ -66,6 +66,12 @@ export interface AccountStore {
   setTelegramChatId(accountId: string, chatId: string | null): Promise<void>;
   // Record explicit onboarding Terms & permissions acceptance.
   recordOnboardingConsent?(accountId: string, patch: OnboardingConsentPatch): Promise<void>;
+  // Update mutable install preferences (e.g. from `mcp settings`) without
+  // touching ToS acceptance timestamps or captcha consent.
+  updatePreferences?(
+    accountId: string,
+    patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
+  ): Promise<void>;
   // Irreversibly delete the account identity. In Postgres this cascades to
   // OAuth identities and web/agent sessions (FK onDelete: Cascade).
   // Idempotent — deleting a missing account is a no-op.
@@ -149,6 +155,20 @@ export class InMemoryAccountStore implements AccountStore {
     acc.consent_captcha_solver = patch.consent_captcha_solver;
     if (patch.consent_registry_enabled !== undefined) {
       acc.consent_registry_enabled = patch.consent_registry_enabled;
+    }
+  }
+
+  async updatePreferences(
+    accountId: string,
+    patch: { consent_registry_enabled?: boolean; consent_inbox_otp?: boolean },
+  ): Promise<void> {
+    const acc = this.accounts.get(accountId);
+    if (acc === undefined) return;
+    if (patch.consent_registry_enabled !== undefined) {
+      acc.consent_registry_enabled = patch.consent_registry_enabled;
+    }
+    if (patch.consent_inbox_otp !== undefined) {
+      acc.consent_inbox_otp = patch.consent_inbox_otp;
     }
   }
 

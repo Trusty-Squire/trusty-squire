@@ -446,19 +446,30 @@ describe("single-tier install handshake", () => {
     expect(finished.json()).not.toHaveProperty("agent_session_token");
     expect(finished.json()).not.toHaveProperty("handoff_url");
 
-    // Ordinary agent session tokens are denied on /handoff; only the broker's
-    // install-scoped handoff_capability can retrieve handoff_url.
+    // Ordinary agent session tokens and unauthenticated install initiators are
+    // denied on /handoff; only the broker inside the owning web session tab
+    // (owning web cookie + install-scoped handoff_capability) can retrieve it.
     const agentHandoff = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/handoff`,
-      headers: { authorization: `Bearer ${agentToken}` },
+      headers: {
+        authorization: `Bearer ${agentToken}`,
+        "x-handoff-capability": handoff_capability,
+      },
     });
-    expect(agentHandoff.statusCode).toBe(403);
+    expect(agentHandoff.statusCode).toBe(401);
+
+    const initiatorOnlyHandoff = await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${setup_code}/handoff`,
+      headers: { "x-handoff-capability": handoff_capability },
+    });
+    expect(initiatorOnlyHandoff.statusCode).toBe(401);
 
     const brokerHandoff = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${setup_code}/handoff`,
-      headers: { "x-handoff-capability": handoff_capability },
+      headers: { cookie, "x-handoff-capability": handoff_capability },
     });
     expect(brokerHandoff.statusCode).toBe(200);
     expect(brokerHandoff.json()).toEqual({ handoff_url: finishBody.handoff_url });

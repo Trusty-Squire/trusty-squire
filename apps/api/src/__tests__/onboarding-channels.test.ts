@@ -283,18 +283,19 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     const expiredHandoff = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${code2}/handoff`,
-      headers: { "x-handoff-capability": init2Body.handoff_capability },
+      headers: { cookie: freshCookie, "x-handoff-capability": init2Body.handoff_capability },
     });
     expect(expiredHandoff.statusCode).toBe(410);
   });
 
-  it("denies ordinary agent sessions on /handoff and /finish while allowing the install-scoped broker capability", async () => {
+  it("denies arbitrary install initiators, other web accounts, and ordinary agent sessions on /handoff while allowing the broker inside the owning web session", async () => {
     const account = await deps.accountStore.createAccount("cap@example.test", "Cap User");
     const otherAccount = await deps.accountStore.createAccount("other@example.test", "Other User");
     const ownerCookie = await webCookieFor(account.id);
     const otherCookie = await webCookieFor(otherAccount.id);
     const existingAgentToken = await agentTokenFor(account.id);
 
+    // An arbitrary unauthenticated caller initiates an install and receives capA.
     const initA = await app.inject({ method: "POST", url: "/v1/mcp/install/initiate", payload: {} });
     const { setup_code: codeA, handoff_capability: capA } = initA.json() as {
       setup_code: string;
@@ -306,6 +307,7 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       handoff_capability: string;
     };
 
+    // The owner completes pairing and presses Finish in their own browser.
     const claimRes = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${codeA}/claim`,
@@ -353,54 +355,73 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
     expect(finishRes.statusCode).toBe(200);
     const { handoff_url } = finishRes.json() as { ok: boolean; handoff_url: string };
 
-    // Ordinary agent sessions (pre-existing or newly minted) are DENIED on /handoff.
+    // 1. Arbitrary install initiator holding setup_code + handoff_capability (no owner cookie) is DENIED.
     expect(
       (
         await app.inject({
           method: "POST",
           url: `/v1/mcp/install/${codeA}/handoff`,
-          headers: { authorization: `Bearer ${existingAgentToken}` },
+          headers: { "x-handoff-capability": capA },
         })
       ).statusCode,
-    ).toBe(403);
-    expect(
-      (
-        await app.inject({
-          method: "POST",
-          url: `/v1/mcp/install/${codeA}/handoff`,
-          headers: { authorization: `Bearer ${newlyMintedAgentToken}` },
-        })
-      ).statusCode,
-    ).toBe(403);
-    expect(
-      (
-        await app.inject({
-          method: "POST",
-          url: `/v1/mcp/install/${codeA}/handoff`,
-          headers: { "x-handoff-capability": existingAgentToken },
-        })
-      ).statusCode,
-    ).toBe(403);
-    // Capability from a different install is denied.
-    expect(
-      (
-        await app.inject({
-          method: "POST",
-          url: `/v1/mcp/install/${codeA}/handoff`,
-          headers: { "x-handoff-capability": capB },
-        })
-      ).statusCode,
-    ).toBe(403);
-    // Missing capability is denied.
-    expect(
-      (await app.inject({ method: "POST", url: `/v1/mcp/install/${codeA}/handoff` })).statusCode,
     ).toBe(401);
+    // 2. Arbitrary install initiator who also has their OWN web session cookie is DENIED.
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: { cookie: otherCookie, "x-handoff-capability": capA },
+        })
+      ).statusCode,
+    ).toBe(403);
+    // 3. Ordinary agent sessions (pre-existing or newly minted, even with capA) are DENIED.
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: { authorization: `Bearer ${existingAgentToken}`, "x-handoff-capability": capA },
+        })
+      ).statusCode,
+    ).toBe(401);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: {
+            authorization: `Bearer ${newlyMintedAgentToken}`,
+            "x-handoff-capability": capA,
+          },
+        })
+      ).statusCode,
+    ).toBe(401);
+    // 4. Owning web session WITHOUT capA or with another install's capB is DENIED.
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: { cookie: ownerCookie },
+        })
+      ).statusCode,
+    ).toBe(403);
+    expect(
+      (
+        await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${codeA}/handoff`,
+          headers: { cookie: ownerCookie, "x-handoff-capability": capB },
+        })
+      ).statusCode,
+    ).toBe(403);
 
-    // Only the install-scoped broker capability succeeds.
+    // Only the broker executing inside the owning web session tab with capA succeeds.
     const brokerRes = await app.inject({
       method: "POST",
       url: `/v1/mcp/install/${codeA}/handoff`,
-      headers: { "x-handoff-capability": capA },
+      headers: { cookie: ownerCookie, "x-handoff-capability": capA },
     });
     expect(brokerRes.statusCode).toBe(200);
     expect(brokerRes.json()).toEqual({ handoff_url });
@@ -528,6 +549,40 @@ describe("web-first onboarding, handoff security, default-allow mutations, and e
       url: `/v1/mcp/install/${codeIn2}/status`,
     });
     expect(repairInStatus.json().install_preferences.registry_enabled).toBe(true);
+
+    // 4. Disabling via PUT /v1/mcp/install/preferences (`mcp settings`) updates
+    //    the server preference so subsequent re-pairs keep contribution OFF.
+    const inAgentTok = (repairInStatus.json() as { agent_session_token: string })
+      .agent_session_token;
+    const prefUpdate = await app.inject({
+      method: "PUT",
+      url: "/v1/mcp/install/preferences",
+      headers: { authorization: `Bearer ${inAgentTok}` },
+      payload: { registry_enabled: false, consent_operator_inbox_otp: true },
+    });
+    expect(prefUpdate.statusCode).toBe(200);
+
+    const initIn3 = await app.inject({
+      method: "POST",
+      url: "/v1/mcp/install/initiate",
+      payload: {},
+    });
+    const codeIn3 = (initIn3.json() as { setup_code: string }).setup_code;
+    await app.inject({
+      method: "POST",
+      url: `/v1/mcp/install/${codeIn3}/claim`,
+      headers: { cookie: optInCookie },
+      payload: {
+        tos_version: "2026-12",
+        consent_operator_inbox_otp: true,
+        consent_captcha_solver: true,
+      },
+    });
+    const repairAfterSettingsStatus = await app.inject({
+      method: "GET",
+      url: `/v1/mcp/install/${codeIn3}/status`,
+    });
+    expect(repairAfterSettingsStatus.json().install_preferences.registry_enabled).toBe(false);
   });
 
   it("forces biometric approval when a Vouchflow device enrolls before an auto-commit finishes", async () => {
