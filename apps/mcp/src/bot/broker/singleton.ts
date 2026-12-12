@@ -71,7 +71,35 @@ const NODE_VALUE_FLAGS = new Set([
   "--heap-prof-name",
 ]);
 
-const NODE_INLINE_CODE_FLAGS = new Set(["-e", "--eval", "-p", "--print", "-c", "--check"]);
+const NODE_INLINE_CODE_FLAGS = new Set([
+  "-e",
+  "--eval",
+  "-p",
+  "--print",
+  "-c",
+  "--check",
+  "-i",
+  "--interactive",
+]);
+
+function isNodeInlineCodeFlag(arg: string): boolean {
+  if (NODE_INLINE_CODE_FLAGS.has(arg)) return true;
+  if (
+    arg.startsWith("--eval=") ||
+    arg.startsWith("--print=") ||
+    arg.startsWith("--check=") ||
+    arg.startsWith("-e=") ||
+    arg.startsWith("-p=") ||
+    arg.startsWith("-c=")
+  ) {
+    return true;
+  }
+  // Combined short flags like `-pe` or `-ep` (single dash, ASCII letters only).
+  if (/^-[a-zA-Z]+$/.test(arg) && /[epci]/.test(arg.slice(1))) {
+    return true;
+  }
+  return false;
+}
 
 export interface BrokerSingletonOwner {
   version: string;
@@ -242,7 +270,7 @@ export function parseSquireBrokerArgv(
       i += 1;
       break;
     }
-    if (NODE_INLINE_CODE_FLAGS.has(arg)) return null;
+    if (isNodeInlineCodeFlag(arg)) return null;
     if (NODE_VALUE_FLAGS.has(arg)) {
       i += 2;
       continue;

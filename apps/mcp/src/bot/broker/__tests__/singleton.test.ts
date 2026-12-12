@@ -155,8 +155,23 @@ describe("broker singleton version comparison, identification, and election", ()
     // 4. Squire entry running a different subcommand (not `broker`)
     expect(isSquireBrokerProcess(["node", squireEntry, "server"])).toBe(false);
     expect(isSquireBrokerProcess(["node", squireEntry, "connect", "broker"])).toBe(false);
-    // 5. Inline Node eval / shell / Python carrying `broker`
+    // 5. Inline Node eval / print / check (split, =, and combined short forms) / shell / Python carrying `broker`
     expect(isSquireBrokerProcess(["node", "-e", "setInterval(()=>{},1000)", "broker"])).toBe(false);
+    expect(
+      isSquireBrokerProcess(["node", "--eval=setInterval(()=>{},1000)", squireEntry, "broker"]),
+    ).toBe(false);
+    expect(
+      isSquireBrokerProcess(["node", "--print=1", squireEntry, "broker"]),
+    ).toBe(false);
+    expect(
+      isSquireBrokerProcess(["node", "-e=setInterval(()=>{},1000)", squireEntry, "broker"]),
+    ).toBe(false);
+    expect(
+      isSquireBrokerProcess(["node", "-pe", "1", squireEntry, "broker"]),
+    ).toBe(false);
+    expect(
+      isSquireBrokerProcess(["node", "--check=true", squireEntry, "broker"]),
+    ).toBe(false);
     expect(isSquireBrokerProcess("python3 /opt/mqtt/server.py broker")).toBe(false);
     expect(isSquireBrokerProcess("/bin/sh -c 'sleep 60' _ broker")).toBe(false);
   });
@@ -273,9 +288,15 @@ describe("broker singleton cross-process enforcement", () => {
     const withFlag = spawn(process.execPath, [consumerScript, "--squire-broker"], {
       stdio: ["ignore", "pipe", "pipe"],
     });
-    children.push(withInheritedEnv, withDataArg, withFlag);
-    const outs = ["", "", ""];
-    [withInheritedEnv, withDataArg, withFlag].forEach((proc, idx) => {
+    // 4. Real Node process using `--eval=...` with the Squire entry path + `broker` as data args
+    const withInlineEval = spawn(
+      process.execPath,
+      [`--eval=${keepAlive.trim()}`, BIN_PATH, "broker"],
+      { stdio: ["ignore", "pipe", "pipe"] },
+    );
+    children.push(withInheritedEnv, withDataArg, withFlag, withInlineEval);
+    const outs = ["", "", "", ""];
+    [withInheritedEnv, withDataArg, withFlag, withInlineEval].forEach((proc, idx) => {
       proc.stdout.on("data", (d: Buffer) => {
         outs[idx] += d.toString("utf8");
       });
@@ -284,12 +305,14 @@ describe("broker singleton cross-process enforcement", () => {
       expect(outs[0]).toContain("ALIVE");
       expect(outs[1]).toContain("ALIVE");
       expect(outs[2]).toContain("ALIVE");
+      expect(outs[3]).toContain("ALIVE");
     });
 
     const detected = findLegacyBrokerProcesses().map((p) => p.pid);
     expect(detected).not.toContain(withInheritedEnv.pid);
     expect(detected).not.toContain(withDataArg.pid);
     expect(detected).not.toContain(withFlag.pid);
+    expect(detected).not.toContain(withInlineEval.pid);
 
     const singletonDir = join(root, "singleton");
     const profileDir = join(root, "profile");
@@ -309,9 +332,11 @@ describe("broker singleton cross-process enforcement", () => {
       expect(lease.supersededPids).not.toContain(withInheritedEnv.pid);
       expect(lease.supersededPids).not.toContain(withDataArg.pid);
       expect(lease.supersededPids).not.toContain(withFlag.pid);
+      expect(lease.supersededPids).not.toContain(withInlineEval.pid);
       expect(withInheritedEnv.exitCode).toBeNull();
       expect(withDataArg.exitCode).toBeNull();
       expect(withFlag.exitCode).toBeNull();
+      expect(withInlineEval.exitCode).toBeNull();
     } finally {
       lease.release();
     }

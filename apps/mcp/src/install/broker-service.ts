@@ -53,7 +53,6 @@ import {
   readBrokerSingletonOwner,
   readLinuxProcessEnv,
   readProcessArgv,
-  versionFromBrokerCommand,
   versionFromBrokerEntry,
 } from "../bot/broker/singleton.js";
 import { ensureBetterSqlite3NativeBinding } from "../bot/sqlite-native.js";
@@ -179,9 +178,10 @@ function linkTree(source: string, target: string): void {
 // Remove durable broker copies that no broker unit points at and no running
 // process uses. A broker keeps running the copy it started from until
 // restarted, so running processes count as in use.
-function pruneUnusedBrokerVersions(home: string): void {
+function pruneUnusedBrokerVersions(home: string, keepVersion?: string): void {
   const root = join(home, ".trusty-squire", "broker");
   const inUse = new Set<string>([VERSION]);
+  if (keepVersion) inUse.add(keepVersion);
   const versionRefs = /\.trusty-squire\/broker\/([^/"<\s]+)\/node_modules/g;
   const running = execFileSync("ps", ["-eo", "args"], { encoding: "utf8" });
   for (const match of running.matchAll(versionRefs)) inUse.add(match[1]!);
@@ -231,10 +231,76 @@ function systemdQuote(value: string): string {
   );
 }
 
-function unescapeSystemdQuoted(raw: string): string {
-  return raw.replace(/\\(.)/g, (_match, ch: string) =>
-    ch === "n" ? "\n" : ch === "r" ? "\r" : ch,
-  );
+function splitSystemdWords(raw: string): string[] {
+  const words: string[] = [];
+  let current = "";
+  let inToken = false;
+  let quote: '"' | "'" | null = null;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i]!;
+    if (quote !== null) {
+      if (ch === "\\" && i + 1 < raw.length) {
+        const next = raw[++i]!;
+        current += next === "n" ? "\n" : next === "r" ? "\r" : next;
+      } else if (ch === quote) {
+        quote = null;
+      } else {
+        current += ch;
+      }
+      continue;
+    }
+    if (ch === '"' || ch === "'") {
+      quote = ch;
+      inToken = true;
+      continue;
+    }
+    if (ch === "\\" && i + 1 < raw.length) {
+      const next = raw[++i]!;
+      current += next === "n" ? "\n" : next === "r" ? "\r" : next;
+      inToken = true;
+      continue;
+    }
+    if (/\s/.test(ch)) {
+      if (inToken) {
+        words.push(current);
+        current = "";
+        inToken = false;
+      }
+      continue;
+    }
+    current += ch;
+    inToken = true;
+  }
+  if (inToken) words.push(current);
+  return words;
+}
+
+/** Unfold systemd backslash line continuations (ignoring comment lines). */
+function unfoldSystemdLines(text: string): string[] {
+  const rawLines = text.split(/\r?\n/);
+  const logical: string[] = [];
+  let acc: string | null = null;
+  for (const line of rawLines) {
+    if (acc !== null) {
+      const trimmed = line.trimStart();
+      if (trimmed.startsWith("#") || trimmed.startsWith(";")) continue;
+      if (line.endsWith("\\") && !line.endsWith("\\\\")) {
+        acc += ` ${line.slice(0, -1)}`;
+      } else {
+        logical.push(`${acc} ${line}`);
+        acc = null;
+      }
+      continue;
+    }
+    const trimmed = line.trimStart();
+    if (!trimmed.startsWith("#") && !trimmed.startsWith(";") && line.endsWith("\\") && !line.endsWith("\\\\")) {
+      acc = line.slice(0, -1);
+    } else {
+      logical.push(line);
+    }
+  }
+  if (acc !== null) logical.push(acc);
+  return logical;
 }
 
 export function renderSystemdBroker(config: BrokerServiceConfig): string {
@@ -249,8 +315,9 @@ export function renderSystemdBroker(config: BrokerServiceConfig): string {
 
 /**
  * Update an externally maintained systemd unit in place so custom directives
- * (Description, After, WorkingDirectory, LimitNOFILE, extra Environment lines)
- * are preserved while ExecStart and the required broker env keys are updated.
+ * (Description, After, WorkingDirectory, LimitNOFILE, and custom variables
+ * even when they share an `Environment=` line with managed variables) are
+ * preserved while ExecStart and the required broker env keys are updated.
  */
 export function patchExternalSystemdUnit(prior: string, config: BrokerServiceConfig): string {
   if (!/^\[Service\]\s*$/m.test(prior)) {
@@ -263,7 +330,8 @@ export function patchExternalSystemdUnit(prior: string, config: BrokerServiceCon
     "TRUSTY_SQUIRE_BROKER_UNIT",
     "TRUSTY_SQUIRE_BROKER_VERSION",
   ] as const;
-  const lines = prior.split("\n");
+  const managedEnvSet = new Set<string>(managedEnvKeys);
+  const lines = unfoldSystemdLines(prior);
   const out: string[] = [];
   let inService = false;
   let replacedExec = false;
@@ -293,6 +361,12 @@ export function patchExternalSystemdUnit(prior: string, config: BrokerServiceCon
     }
     if (inService) {
       if (/^ExecStart=/.test(trimmed)) {
+        const execValue = trimmed.slice("ExecStart=".length).trim();
+        if (execValue.length === 0) {
+          // Preserve an explicit empty ExecStart= reset directive.
+          out.push(line);
+          continue;
+        }
         if (!replacedExec) {
           out.push(execLine);
           replacedExec = true;
@@ -301,15 +375,34 @@ export function patchExternalSystemdUnit(prior: string, config: BrokerServiceCon
       }
       if (/^Environment=/.test(trimmed)) {
         const raw = trimmed.slice("Environment=".length).trim();
-        const unquoted =
-          raw.startsWith('"') && raw.endsWith('"') ? unescapeSystemdQuoted(raw.slice(1, -1)) : raw;
-        const eq = unquoted.indexOf("=");
-        const key = eq > 0 ? unquoted.slice(0, eq) : "";
-        if ((managedEnvKeys as readonly string[]).includes(key)) {
-          const value = config.environment[key];
-          if (value !== undefined && !insertedEnv.has(key)) {
-            out.push(`Environment=${systemdQuote(`${key}=${value}`)}`);
-            insertedEnv.add(key);
+        if (raw.length === 0) {
+          // Empty Environment= clears prior assignments; preserve it and let managed keys emit after.
+          insertedEnv.clear();
+          out.push(line);
+          continue;
+        }
+        const words = splitSystemdWords(raw);
+        const preservedWords: string[] = [];
+        const matchedManagedKeys: string[] = [];
+        for (const word of words) {
+          const eq = word.indexOf("=");
+          const key = eq > 0 ? word.slice(0, eq) : "";
+          if (managedEnvSet.has(key)) {
+            matchedManagedKeys.push(key);
+          } else {
+            preservedWords.push(word);
+          }
+        }
+        if (matchedManagedKeys.length > 0) {
+          if (preservedWords.length > 0) {
+            out.push(`Environment=${preservedWords.map((w) => systemdQuote(w)).join(" ")}`);
+          }
+          for (const key of matchedManagedKeys) {
+            const value = config.environment[key];
+            if (value !== undefined && !insertedEnv.has(key)) {
+              out.push(`Environment=${systemdQuote(`${key}=${value}`)}`);
+              insertedEnv.add(key);
+            }
           }
           continue;
         }
@@ -340,6 +433,180 @@ function unescapeXml(value: string): string {
     .replace(/&amp;/g, "&");
 }
 
+interface PlistTopLevelEntry {
+  key: string;
+  keyStart: number;
+  valueStart: number;
+  end: number;
+  valueXml: string;
+}
+
+interface ParsedPlistRoot {
+  dictOpenEnd: number;
+  dictCloseStart: number;
+  entries: PlistTopLevelEntry[];
+}
+
+function skipXmlTrivia(text: string, pos: number): number {
+  let i = pos;
+  while (i < text.length) {
+    while (i < text.length && /\s/.test(text[i]!)) i++;
+    if (text.startsWith("<!--", i)) {
+      const end = text.indexOf("-->", i + 4);
+      if (end < 0) return text.length;
+      i = end + 3;
+      continue;
+    }
+    break;
+  }
+  return i;
+}
+
+function readBalancedXmlElement(text: string, start: number): { end: number; tag: string } | null {
+  const openMatch = /^<([A-Za-z_][\w:-]*)(\s[^>]*)?(\/?)>/.exec(text.slice(start));
+  if (!openMatch) return null;
+  const tag = openMatch[1]!;
+  const selfClosing = openMatch[3] === "/";
+  let pos = start + openMatch[0].length;
+  if (selfClosing) return { end: pos, tag };
+  let depth = 1;
+  while (pos < text.length && depth > 0) {
+    const lt = text.indexOf("<", pos);
+    if (lt < 0) return null;
+    if (text.startsWith("<!--", lt)) {
+      const commentEnd = text.indexOf("-->", lt + 4);
+      if (commentEnd < 0) return null;
+      pos = commentEnd + 3;
+      continue;
+    }
+    const closePrefix = `</${tag}`;
+    if (text.startsWith(closePrefix, lt)) {
+      const closeMatch = new RegExp(`^</${tag}\\s*>`).exec(text.slice(lt));
+      if (closeMatch) {
+        depth -= 1;
+        pos = lt + closeMatch[0].length;
+        continue;
+      }
+    }
+    const nestedMatch = new RegExp(`^<${tag}(?:\\s[^>]*)?(\\/?)>`).exec(text.slice(lt));
+    if (nestedMatch) {
+      if (nestedMatch[1] !== "/") depth += 1;
+      pos = lt + nestedMatch[0].length;
+      continue;
+    }
+    pos = lt + 1;
+  }
+  return depth === 0 ? { end: pos, tag } : null;
+}
+
+function parsePlistRoot(text: string): ParsedPlistRoot | null {
+  const plistMatch = /<plist\b[^>]*>/.exec(text);
+  if (!plistMatch) return null;
+  let pos = skipXmlTrivia(text, plistMatch.index + plistMatch[0].length);
+  const dictMatch = /^<dict\b[^>]*>/.exec(text.slice(pos));
+  if (!dictMatch) return null;
+  const dictOpenEnd = pos + dictMatch[0].length;
+  pos = dictOpenEnd;
+  const entries: PlistTopLevelEntry[] = [];
+  while (pos < text.length) {
+    pos = skipXmlTrivia(text, pos);
+    const closeDict = /^<\/dict\s*>/.exec(text.slice(pos));
+    if (closeDict) {
+      return { dictOpenEnd, dictCloseStart: pos, entries };
+    }
+    const keyStart = pos;
+    const keyMatch = /^<key>([\s\S]*?)<\/key>/.exec(text.slice(pos));
+    if (!keyMatch) return null;
+    const key = unescapeXml(keyMatch[1]!);
+    pos += keyMatch[0].length;
+    pos = skipXmlTrivia(text, pos);
+    const valueStart = pos;
+    const elem = readBalancedXmlElement(text, pos);
+    if (!elem) return null;
+    entries.push({
+      key,
+      keyStart,
+      valueStart,
+      end: elem.end,
+      valueXml: text.slice(valueStart, elem.end),
+    });
+    pos = elem.end;
+  }
+  return null;
+}
+
+function parsePlistStringValue(valueXml: string): string | null {
+  if (/^<string\s*\/>$/.test(valueXml.trim())) return "";
+  const match = /^<string>([\s\S]*?)<\/string>$/.exec(valueXml.trim());
+  return match ? unescapeXml(match[1]!) : null;
+}
+
+function parsePlistStringArrayValue(valueXml: string): string[] {
+  const trimmed = valueXml.trim();
+  if (/^<array\s*\/>$/.test(trimmed)) return [];
+  const inner = /^<array>([\s\S]*)<\/array>$/.exec(trimmed)?.[1];
+  if (inner === undefined) return [];
+  const result: string[] = [];
+  let pos = 0;
+  while (pos < inner.length) {
+    pos = skipXmlTrivia(inner, pos);
+    if (pos >= inner.length) break;
+    const elem = readBalancedXmlElement(inner, pos);
+    if (!elem) break;
+    const s = parsePlistStringValue(inner.slice(pos, elem.end));
+    if (s !== null) result.push(s);
+    pos = elem.end;
+  }
+  return result;
+}
+
+function parsePlistEnvDictValue(valueXml: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  const trimmed = valueXml.trim();
+  if (/^<dict\s*\/>$/.test(trimmed)) return env;
+  const inner = /^<dict>([\s\S]*)<\/dict>$/.exec(trimmed)?.[1];
+  if (inner === undefined) return env;
+  let pos = 0;
+  while (pos < inner.length) {
+    pos = skipXmlTrivia(inner, pos);
+    if (pos >= inner.length) break;
+    const keyMatch = /^<key>([\s\S]*?)<\/key>/.exec(inner.slice(pos));
+    if (!keyMatch) break;
+    const key = unescapeXml(keyMatch[1]!);
+    pos = skipXmlTrivia(inner, pos + keyMatch[0].length);
+    const elem = readBalancedXmlElement(inner, pos);
+    if (!elem) break;
+    const val = parsePlistStringValue(inner.slice(pos, elem.end));
+    if (val !== null) env[key] = val;
+    pos = elem.end;
+  }
+  return env;
+}
+
+function parseLaunchdPlistTopLevel(text: string): {
+  program: string | null;
+  programArguments: string[];
+  environment: Record<string, string>;
+} {
+  const root = parsePlistRoot(text);
+  if (!root) {
+    return { program: null, programArguments: [], environment: {} };
+  }
+  let program: string | null = null;
+  let programArguments: string[] = [];
+  let environment: Record<string, string> = {};
+  for (const entry of root.entries) {
+    if (entry.key === "Program") {
+      program = parsePlistStringValue(entry.valueXml);
+    } else if (entry.key === "ProgramArguments") {
+      programArguments = parsePlistStringArrayValue(entry.valueXml);
+    } else if (entry.key === "EnvironmentVariables") {
+      environment = parsePlistEnvDictValue(entry.valueXml);
+    }
+  }
+  return { program, programArguments, environment };
+}
+
 export function renderLaunchdBroker(config: BrokerServiceConfig): string {
   const home = config.environment.HOME!;
   return `<?xml version="1.0" encoding="UTF-8"?>\n<!-- ${INSTALLER_OWNER} -->\n<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">\n<plist version="1.0"><dict>\n<key>Label</key><string>ai.trustysquire.${xml(config.name)}</string>\n<key>ProgramArguments</key><array>${[config.node, config.entry, "broker"].map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>\n<key>EnvironmentVariables</key><dict>${Object.entries(
@@ -352,82 +619,124 @@ export function renderLaunchdBroker(config: BrokerServiceConfig): string {
 }
 
 /**
- * Update an externally maintained launchd plist in place, preserving custom
- * plist keys and extra EnvironmentVariables while updating ProgramArguments
- * and the required broker env keys.
+ * Update an externally maintained launchd plist in place with format-aware XML
+ * parsing, preserving custom plist keys and extra EnvironmentVariables while
+ * updating Program (when present), ProgramArguments, and required broker env keys.
  */
 export function patchExternalLaunchdPlist(prior: string, config: BrokerServiceConfig): string {
-  if (!/<plist\b[^>]*>[\s\S]*<dict>[\s\S]*<\/dict>[\s\S]*<\/plist>/.test(prior)) {
+  const root = parsePlistRoot(prior);
+  if (!root) {
     return renderLaunchdBroker(config);
   }
-  const progXml = `<key>ProgramArguments</key><array>${[config.node, config.entry, "broker"].map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>`;
-  let updated = prior;
-  if (/<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<\/array>/.test(updated)) {
-    updated = updated.replace(
-      /<key>ProgramArguments<\/key>\s*<array>[\s\S]*?<\/array>/,
-      () => progXml,
-    );
-  } else {
-    updated = updated.replace(/<\/dict>\s*<\/plist>/, () => `${progXml}\n</dict></plist>`);
-  }
-
+  const progArrayXml = `<array>${[config.node, config.entry, "broker"].map((arg) => `<string>${xml(arg)}</string>`).join("")}</array>`;
+  const existingEnvEntry = root.entries.find((e) => e.key === "EnvironmentVariables");
   const mergedEnv: Record<string, string> = {
-    ...parseLaunchdEnvFromFile(prior),
+    ...(existingEnvEntry ? parsePlistEnvDictValue(existingEnvEntry.valueXml) : {}),
     TRUSTY_SQUIRE_PROFILE_DIR: config.environment.TRUSTY_SQUIRE_PROFILE_DIR!,
     TRUSTY_SQUIRE_BROKER_SOCKET: config.environment.TRUSTY_SQUIRE_BROKER_SOCKET!,
     TRUSTY_SQUIRE_BROKER_UNIT: "1",
     TRUSTY_SQUIRE_BROKER_VERSION: config.environment.TRUSTY_SQUIRE_BROKER_VERSION!,
   };
-  const envXml = `<key>EnvironmentVariables</key><dict>${Object.entries(mergedEnv)
+  const envDictXml = `<dict>${Object.entries(mergedEnv)
     .map(([key, value]) => `<key>${xml(key)}</key><string>${xml(value)}</string>`)
     .join("")}</dict>`;
-  if (/<key>EnvironmentVariables<\/key>\s*<dict>[\s\S]*?<\/dict>/.test(updated)) {
-    updated = updated.replace(
-      /<key>EnvironmentVariables<\/key>\s*<dict>[\s\S]*?<\/dict>/,
-      () => envXml,
-    );
+
+  const edits: Array<{ start: number; end: number; replacement: string }> = [];
+  const insertions: string[] = [];
+
+  const programEntry = root.entries.find((e) => e.key === "Program");
+  if (programEntry) {
+    edits.push({
+      start: programEntry.valueStart,
+      end: programEntry.end,
+      replacement: `<string>${xml(config.node)}</string>`,
+    });
+  }
+
+  const progArgsEntry = root.entries.find((e) => e.key === "ProgramArguments");
+  if (progArgsEntry) {
+    edits.push({
+      start: progArgsEntry.valueStart,
+      end: progArgsEntry.end,
+      replacement: progArrayXml,
+    });
   } else {
-    updated = updated.replace(/<\/dict>\s*<\/plist>/, () => `${envXml}\n</dict></plist>`);
+    insertions.push(`<key>ProgramArguments</key>${progArrayXml}`);
+  }
+
+  if (existingEnvEntry) {
+    edits.push({
+      start: existingEnvEntry.valueStart,
+      end: existingEnvEntry.end,
+      replacement: envDictXml,
+    });
+  } else {
+    insertions.push(`<key>EnvironmentVariables</key>${envDictXml}`);
+  }
+
+  if (insertions.length > 0) {
+    edits.push({
+      start: root.dictCloseStart,
+      end: root.dictCloseStart,
+      replacement: `${insertions.join("\n")}\n`,
+    });
+  }
+
+  edits.sort((a, b) => b.start - a.start);
+  let updated = prior;
+  for (const edit of edits) {
+    updated = updated.slice(0, edit.start) + edit.replacement + updated.slice(edit.end);
   }
   return updated.endsWith("\n") ? updated : `${updated}\n`;
 }
 
 function parseSystemdEnvFromFile(text: string): Record<string, string> {
   const env: Record<string, string> = {};
-  for (const line of text.split("\n")) {
+  let inService = false;
+  for (const line of unfoldSystemdLines(text)) {
     const trimmed = line.trim();
-    if (!trimmed.startsWith("Environment=")) continue;
+    if (/^\[.+\]$/.test(trimmed)) {
+      inService = trimmed === "[Service]";
+      continue;
+    }
+    if (!inService || !trimmed.startsWith("Environment=")) continue;
     const raw = trimmed.slice("Environment=".length).trim();
-    const unquoted =
-      raw.startsWith('"') && raw.endsWith('"') ? unescapeSystemdQuoted(raw.slice(1, -1)) : raw;
-    const eq = unquoted.indexOf("=");
-    if (eq > 0) env[unquoted.slice(0, eq)] = unquoted.slice(eq + 1);
+    if (raw.length === 0) {
+      for (const key of Object.keys(env)) delete env[key];
+      continue;
+    }
+    for (const word of splitSystemdWords(raw)) {
+      const eq = word.indexOf("=");
+      if (eq > 0) env[word.slice(0, eq)] = word.slice(eq + 1);
+    }
   }
   return env;
 }
 
 function parseSystemdExecTokens(text: string): string[] {
-  const execLine = /^ExecStart=(.+)$/m.exec(text)?.[1]?.replace(/\$\$/g, "$") ?? "";
-  const parts = execLine.match(/(?:[^\s"\\]|\\.|"(?:[^"\\]|\\.)*")+/g) ?? [];
-  return parts.map((raw) =>
-    raw.startsWith('"') && raw.endsWith('"') ? unescapeSystemdQuoted(raw.slice(1, -1)) : raw,
-  );
-}
-
-function parseLaunchdEnvFromFile(text: string): Record<string, string> {
-  const env: Record<string, string> = {};
-  const block = /<key>EnvironmentVariables<\/key>\s*<dict>([\s\S]*?)<\/dict>/.exec(text)?.[1];
-  if (!block) return env;
-  for (const match of block.matchAll(/<key>([^<]+)<\/key>\s*<string>([^<]*)<\/string>/g)) {
-    env[unescapeXml(match[1]!)] = unescapeXml(match[2]!);
+  let inService = false;
+  let lastExec = "";
+  for (const line of unfoldSystemdLines(text)) {
+    const trimmed = line.trim();
+    if (/^\[.+\]$/.test(trimmed)) {
+      inService = trimmed === "[Service]";
+      continue;
+    }
+    if (!inService || !trimmed.startsWith("ExecStart=")) continue;
+    const raw = trimmed.slice("ExecStart=".length).trim();
+    if (raw.length === 0) {
+      lastExec = "";
+    } else {
+      lastExec = raw;
+    }
   }
-  return env;
-}
-
-function parseLaunchdProgramArguments(text: string): string[] {
-  const block = /<key>ProgramArguments<\/key>\s*<array>([\s\S]*?)<\/array>/.exec(text)?.[1];
-  if (!block) return [];
-  return [...block.matchAll(/<string>([^<]*)<\/string>/g)].map((m) => unescapeXml(m[1]!));
+  if (!lastExec) return [];
+  const tokens = splitSystemdWords(lastExec.replace(/\$\$/g, "$"));
+  // Strip systemd ExecStart command-prefix modifiers (-, @, +, !, :) from argv[0] if present.
+  if (tokens.length > 0) {
+    tokens[0] = tokens[0]!.replace(/^[-@+!:]+/, "");
+  }
+  return tokens;
 }
 
 function execStartTokensFromShow(execStart: string): string[] {
@@ -447,13 +756,45 @@ interface DiscoveredBrokerCandidate {
   canonical: boolean;
   active: boolean;
   pid: number | null;
-  configured: PairedBrokerEntry;
+  onDisk: PairedBrokerEntry;
+  loaded: PairedBrokerEntry;
   live: PairedBrokerEntry;
-  environment: Record<string, string>;
+  onDiskEnvironment: Record<string, string>;
+  loadedEnvironment: Record<string, string>;
+  programMismatch: boolean;
   filePath: string | null;
   fileText: string | null;
   owned: boolean;
   needDaemonReload: boolean;
+}
+
+/**
+ * Resolve the version for one independent `(entry, env)` record.
+ * Always verifies directly against the runnable entry (package.json or durable
+ * broker directory) BEFORE falling back to that same record's env version marker,
+ * so a stale env marker can never relabel a different binary.
+ */
+function resolvePairedEntryVersion(
+  entry: string | null,
+  recordEnvVersion: string | null,
+): string | null {
+  if (entry !== null) {
+    const entryVersion = versionFromBrokerEntry(entry);
+    if (entryVersion !== null) return entryVersion;
+  }
+  const trimmed = recordEnvVersion?.trim() ?? "";
+  return trimmed.length > 0 ? trimmed : null;
+}
+
+function preservedEnvironmentOf(
+  candidate: DiscoveredBrokerCandidate | undefined,
+): Record<string, string> {
+  if (!candidate) return {};
+  const merged: Record<string, string> = { ...candidate.onDiskEnvironment };
+  for (const [key, value] of Object.entries(candidate.loadedEnvironment)) {
+    if (!(key in merged)) merged[key] = value;
+  }
+  return merged;
 }
 
 function inspectLivePid(pid: number | null): PairedBrokerEntry {
@@ -467,18 +808,13 @@ function inspectLivePid(pid: number | null): PairedBrokerEntry {
       if (parsed !== null) {
         node = parsed.executable;
         entry = parsed.entry;
-        if (entry) version = versionFromBrokerEntry(entry);
       } else {
         entry = extractBrokerEntryFromCommand(argv);
         node = argv[0] ?? null;
-        if (entry) version = versionFromBrokerEntry(entry);
       }
     }
-    if (version === null) {
-      const linuxEnv = readLinuxProcessEnv(pid);
-      const envVer = linuxEnv?.TRUSTY_SQUIRE_BROKER_VERSION?.trim();
-      if (envVer) version = envVer;
-    }
+    const linuxEnv = readLinuxProcessEnv(pid);
+    version = resolvePairedEntryVersion(entry, linuxEnv?.TRUSTY_SQUIRE_BROKER_VERSION ?? null);
   }
   const owner = readBrokerSingletonOwner();
   if (
@@ -486,8 +822,10 @@ function inspectLivePid(pid: number | null): PairedBrokerEntry {
     ((pid !== null && owner.pid === pid) ||
       (pid === null && owner.managedByService && isPidAlive(owner.pid)))
   ) {
-    if (version === null) version = owner.version;
     if (entry === null && owner.entry) entry = owner.entry;
+    if (version === null) {
+      version = resolvePairedEntryVersion(entry, owner.version);
+    }
   }
   return { version, node, entry };
 }
@@ -517,6 +855,7 @@ function parseLaunchctlPrint(output: string): {
   plistPath: string | null;
   program: string | null;
   arguments: string[];
+  environment: Record<string, string>;
 } {
   const pidMatch = /\bpid = (\d+)/.exec(output);
   const pid = pidMatch?.[1] ? Number(pidMatch[1]) : null;
@@ -529,7 +868,13 @@ function parseLaunchctlPrint(output: string): {
     .split("\n")
     .map((line) => line.trim())
     .filter((line) => line.length > 0);
-  return { pid, plistPath, program, arguments: args };
+  const envBlock = /environment = \{([\s\S]*?)\}/.exec(output)?.[1] ?? "";
+  const environment: Record<string, string> = {};
+  for (const line of envBlock.split("\n")) {
+    const match = /^\s*([^\s=]+)\s*=>\s*(.*)$/.exec(line);
+    if (match?.[1]) environment[match[1]] = match[2]?.trim() ?? "";
+  }
+  return { pid, plistPath, program, arguments: args, environment };
 }
 
 function probeLaunchdJob(target: string): ReturnType<typeof parseLaunchctlPrint> | null {
@@ -586,19 +931,27 @@ function inspectLinuxCandidate(
       ? unit.fragmentPath
       : (unit?.fragmentPath ?? null);
   const fileText = filePath ? readFileSafe(filePath) : null;
-  const fileEnv = fileText ? parseSystemdEnvFromFile(fileText) : {};
-  const environment = { ...fileEnv, ...(unit?.environment ?? {}) };
+
+  // On-disk record: strictly derived from the unit file on disk.
+  const onDiskEnvironment = fileText ? parseSystemdEnvFromFile(fileText) : {};
   const fileTokens = fileText ? parseSystemdExecTokens(fileText) : [];
+  const onDiskNode = fileTokens[0] ?? null;
+  const onDiskEntry = extractBrokerEntryFromCommand(fileTokens);
+  const onDiskVersion = resolvePairedEntryVersion(
+    onDiskEntry,
+    onDiskEnvironment.TRUSTY_SQUIRE_BROKER_VERSION ?? null,
+  );
+
+  // Loaded record: strictly derived from systemd's currently loaded unit state.
+  const loadedEnvironment = { ...(unit?.environment ?? {}) };
   const showTokens = unit?.execStart ? execStartTokensFromShow(unit.execStart) : [];
-  const tokens = fileTokens.length > 0 ? fileTokens : showTokens;
-  const configuredNode = tokens[0] ?? null;
-  const configuredEntry =
-    extractBrokerEntryFromCommand(tokens) ??
-    (unit?.execStart ? extractBrokerEntryFromCommand(showTokens) : null);
-  const configuredVersion =
-    environment.TRUSTY_SQUIRE_BROKER_VERSION?.trim() ||
-    (configuredEntry ? versionFromBrokerEntry(configuredEntry) : null) ||
-    (unit?.execStart ? versionFromBrokerCommand(showTokens) : null);
+  const loadedNode = showTokens[0] ?? null;
+  const loadedEntry = extractBrokerEntryFromCommand(showTokens);
+  const loadedVersion = resolvePairedEntryVersion(
+    loadedEntry,
+    loadedEnvironment.TRUSTY_SQUIRE_BROKER_VERSION ?? null,
+  );
+
   const active =
     unit !== undefined && ["active", "activating", "reloading"].includes(unit.activeState);
   const pid = active && unit.mainPid !== undefined && unit.mainPid > 0 ? unit.mainPid : null;
@@ -608,13 +961,12 @@ function inspectLinuxCandidate(
     canonical: id === `${CANONICAL_BROKER_SERVICE_NAME}.service`,
     active,
     pid,
-    configured: {
-      version: configuredVersion,
-      node: configuredNode,
-      entry: configuredEntry,
-    },
+    onDisk: { version: onDiskVersion, node: onDiskNode, entry: onDiskEntry },
+    loaded: { version: loadedVersion, node: loadedNode, entry: loadedEntry },
     live,
-    environment,
+    onDiskEnvironment,
+    loadedEnvironment,
+    programMismatch: false,
     filePath,
     fileText,
     owned: fileText?.includes(INSTALLER_OWNER) ?? false,
@@ -635,15 +987,37 @@ function inspectLaunchdCandidate(
       ? printed.plistPath
       : (printed?.plistPath ?? null);
   const fileText = filePath ? readFileSafe(filePath) : null;
-  const environment = fileText ? parseLaunchdEnvFromFile(fileText) : {};
-  const fileArgs = fileText ? parseLaunchdProgramArguments(fileText) : [];
-  const args = fileArgs.length > 0 ? fileArgs : (printed?.arguments ?? []);
-  const configuredNode = args[0] ?? printed?.program ?? null;
-  const configuredEntry = extractBrokerEntryFromCommand(args);
-  const configuredVersion =
-    environment.TRUSTY_SQUIRE_BROKER_VERSION?.trim() ||
-    (configuredEntry ? versionFromBrokerEntry(configuredEntry) : null) ||
-    versionFromBrokerCommand(args);
+
+  // On-disk record: strictly derived from the plist file on disk.
+  const plist = fileText ? parseLaunchdPlistTopLevel(fileText) : null;
+  const onDiskEnvironment = plist?.environment ?? {};
+  const fileArgs = plist?.programArguments ?? [];
+  const onDiskNode = plist?.program ?? fileArgs[0] ?? null;
+  const onDiskArgv =
+    plist?.program && fileArgs.length > 0 ? [plist.program, ...fileArgs.slice(1)] : fileArgs;
+  const onDiskEntry =
+    extractBrokerEntryFromCommand(onDiskArgv) ?? extractBrokerEntryFromCommand(fileArgs);
+  const onDiskVersion = resolvePairedEntryVersion(
+    onDiskEntry,
+    onDiskEnvironment.TRUSTY_SQUIRE_BROKER_VERSION ?? null,
+  );
+  const programMismatch = Boolean(
+    plist?.program && fileArgs.length > 0 && plist.program !== fileArgs[0],
+  );
+
+  // Loaded record: strictly derived from launchctl print.
+  const loadedEnvironment = { ...(printed?.environment ?? {}) };
+  const loadedArgs = printed?.arguments ?? [];
+  const loadedNode = printed?.program ?? loadedArgs[0] ?? null;
+  const loadedArgv =
+    printed?.program && loadedArgs.length > 0 ? [printed.program, ...loadedArgs.slice(1)] : loadedArgs;
+  const loadedEntry =
+    extractBrokerEntryFromCommand(loadedArgv) ?? extractBrokerEntryFromCommand(loadedArgs);
+  const loadedVersion = resolvePairedEntryVersion(
+    loadedEntry,
+    loadedEnvironment.TRUSTY_SQUIRE_BROKER_VERSION ?? null,
+  );
+
   const active = printed !== null;
   const pid = printed?.pid ?? null;
   const live = active ? inspectLivePid(pid) : { version: null, node: null, entry: null };
@@ -652,13 +1026,12 @@ function inspectLaunchdCandidate(
     canonical: label === CANONICAL_LAUNCHD_LABEL,
     active,
     pid,
-    configured: {
-      version: configuredVersion,
-      node: configuredNode,
-      entry: configuredEntry,
-    },
+    onDisk: { version: onDiskVersion, node: onDiskNode, entry: onDiskEntry },
+    loaded: { version: loadedVersion, node: loadedNode, entry: loadedEntry },
     live,
-    environment,
+    onDiskEnvironment,
+    loadedEnvironment,
+    programMismatch,
     filePath,
     fileText,
     owned: fileText?.includes(INSTALLER_OWNER) ?? false,
@@ -670,14 +1043,21 @@ interface WinningBrokerTarget {
   version: string;
   node: string;
   entry: string;
-  source: "installer" | "canonical_configured" | "canonical_live" | "promoted_stale";
+  entryMoved: boolean;
+  source:
+    | "installer"
+    | "canonical_on_disk"
+    | "canonical_loaded"
+    | "canonical_live"
+    | "promoted_stale";
 }
 
 /**
- * Select the newest broker candidate across the installer, canonical configured,
- * canonical live process, and every stale unit's configured & live entries —
- * keeping every version paired with its own actual runnable entry, and staging
- * the winning entry durably BEFORE any stale cleanup runs.
+ * Select the newest broker candidate across the installer, canonical on-disk,
+ * canonical loaded, canonical live process, and every stale unit's independent
+ * on-disk, loaded, and live records — keeping every version strictly paired with
+ * its own runnable entry, and staging the winning entry durably BEFORE any stale
+ * cleanup runs.
  */
 function selectAndStageNewestBrokerTarget(
   canonical: DiscoveredBrokerCandidate | undefined,
@@ -688,35 +1068,42 @@ function selectAndStageNewestBrokerTarget(
     version: VERSION,
     node: defaultNode,
     entry: "",
+    entryMoved: false,
     source: "installer",
   };
 
   const consider = (
     pair: PairedBrokerEntry,
-    source: "canonical_configured" | "canonical_live" | "promoted_stale",
+    source: "canonical_on_disk" | "canonical_loaded" | "canonical_live" | "promoted_stale",
   ) => {
     if (pair.version === null) return;
-    if (compareBrokerVersions(pair.version, winner.version) <= 0) return;
-    // Never select a live or stale entry that cannot actually be launched again on disk.
-    if (source !== "canonical_configured") {
+    // Always re-verify the version against the actual runnable entry when present.
+    const verifiedVersion = resolvePairedEntryVersion(pair.entry, pair.version);
+    if (verifiedVersion === null) return;
+    if (compareBrokerVersions(verifiedVersion, winner.version) <= 0) return;
+    // Never promote a loaded, live, or stale entry that cannot actually be launched from disk.
+    if (source !== "canonical_on_disk") {
       if (!pair.entry || !existsSync(pair.entry)) return;
     } else if (pair.entry && !existsSync(pair.entry) && pair.entry.includes("/_npx/")) {
       return;
     }
     winner = {
-      version: pair.version,
+      version: verifiedVersion,
       node: pair.node && existsSync(pair.node) ? pair.node : defaultNode,
       entry: pair.entry ?? "",
+      entryMoved: false,
       source,
     };
   };
 
   if (canonical) {
-    consider(canonical.configured, "canonical_configured");
+    consider(canonical.onDisk, "canonical_on_disk");
+    consider(canonical.loaded, "canonical_loaded");
     consider(canonical.live, "canonical_live");
   }
   for (const stale of staleCandidates) {
-    consider(stale.configured, "promoted_stale");
+    consider(stale.onDisk, "promoted_stale");
+    consider(stale.loaded, "promoted_stale");
     consider(stale.live, "promoted_stale");
   }
 
@@ -724,7 +1111,10 @@ function selectAndStageNewestBrokerTarget(
   if (winner.source === "installer") {
     winner.entry = durableBrokerEntry();
   } else if (winner.entry.length > 0) {
-    winner.entry = durableBrokerEntry(winner.entry, winner.version);
+    const originalEntry = winner.entry;
+    const stagedEntry = durableBrokerEntry(originalEntry, winner.version);
+    winner.entry = stagedEntry;
+    winner.entryMoved = stagedEntry !== originalEntry;
   }
   return winner;
 }
@@ -983,13 +1373,33 @@ function canonicalRegistrationUpToDate(
   winner: WinningBrokerTarget,
 ): boolean {
   if (!canonical) return false;
-  if (canonical.configured.version === null) return false;
-  if (compareBrokerVersions(canonical.configured.version, winner.version) < 0) return false;
-  // If we selected a newer live or stale entry, the canonical unit file must point to it.
+  if (canonical.programMismatch) return false;
+  // When the unit/plist file on disk defines an entry or version, judge solely
+  // from onDisk so stale loaded manager state can never mask on-disk edits.
+  if (canonical.onDisk.entry !== null || canonical.onDisk.version !== null) {
+    if (canonical.onDisk.version === null) return false;
+    if (compareBrokerVersions(canonical.onDisk.version, winner.version) < 0) return false;
+    // Update the canonical registration whenever staging moved the winning entry
+    // to a durable path or the winner came from a loaded/live/stale source.
+    if (
+      (winner.entryMoved ||
+        winner.source === "canonical_loaded" ||
+        winner.source === "canonical_live" ||
+        winner.source === "promoted_stale") &&
+      winner.entry.length > 0 &&
+      canonical.onDisk.entry !== winner.entry
+    ) {
+      return false;
+    }
+    return true;
+  }
+  // No local entry/version on disk (e.g. external system unit or drop-in only):
+  if (canonical.loaded.version === null) return false;
+  if (compareBrokerVersions(canonical.loaded.version, winner.version) < 0) return false;
   if (
-    (winner.source === "canonical_live" || winner.source === "promoted_stale") &&
-    winner.entry.length > 0 &&
-    canonical.configured.entry !== winner.entry
+    winner.entryMoved ||
+    winner.source === "canonical_live" ||
+    winner.source === "promoted_stale"
   ) {
     return false;
   }
@@ -1002,6 +1412,19 @@ function liveProcessIsBehind(
 ): boolean {
   if (!canonical || !canonical.active) return false;
   if (canonical.needDaemonReload) return true;
+  if (
+    canonical.loaded.version !== null &&
+    compareBrokerVersions(winner.version, canonical.loaded.version) > 0
+  ) {
+    return true;
+  }
+  if (
+    canonical.loaded.entry !== null &&
+    winner.entry.length > 0 &&
+    canonical.loaded.entry !== winner.entry
+  ) {
+    return true;
+  }
   if (canonical.live.version === null) return true;
   if (compareBrokerVersions(winner.version, canonical.live.version) > 0) return true;
   if (
@@ -1155,6 +1578,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
           ),
         );
 
+      const canonicalEnv = preservedEnvironmentOf(canonicalCandidate);
       // Protect an existing canonical broker's Google/session profile location.
       if (canonicalUnit && !unitServesProfile(canonicalUnit, profile)) {
         const existingProfile = unitProfileDir(canonicalUnit);
@@ -1165,9 +1589,9 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         }
       } else if (!canonicalUnit && canonicalCandidate?.fileText) {
         const fileProfile =
-          canonicalCandidate.environment.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
-          (canonicalCandidate.environment.HOME
-            ? join(canonicalCandidate.environment.HOME, ".trusty-squire", "chrome-profile")
+          canonicalEnv.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
+          (canonicalEnv.HOME
+            ? join(canonicalEnv.HOME, ".trusty-squire", "chrome-profile")
             : null);
         if (
           fileProfile &&
@@ -1180,8 +1604,8 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         }
       }
 
-      if (canonicalCandidate?.environment.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
-        socket = canonicalCandidate.environment.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
+      if (canonicalEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
+        socket = canonicalEnv.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
       } else if (!canonicalCandidate) {
         const legacyForProfile = units.find(
           (unit) => isStaleLinuxBrokerUnitId(unit.id) && unitServesProfile(unit, profile),
@@ -1223,7 +1647,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         profile,
         socket,
         winner.version,
-        canonicalCandidate?.environment ?? {},
+        canonicalEnv,
       );
       const config: BrokerServiceConfig = {
         name,
@@ -1266,6 +1690,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
 
       await waitForBrokerListeners(socket, profile, name);
       await verifyServingVersion(sharedMcpSocketPath(home, profile), winner.version, name);
+      pruneUnusedBrokerVersions(home, winner.version);
     } else {
       const domain = `gui/${process.getuid?.()}`;
       const target = `${domain}/${CANONICAL_LAUNCHD_LABEL}`;
@@ -1286,12 +1711,13 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         .filter((label) => isStaleLaunchdBrokerLabel(label))
         .map((label) => inspectLaunchdCandidate(label, domain, launchAgentsDir));
 
+      const canonicalEnv = preservedEnvironmentOf(canonicalCandidate);
       // Protect an existing canonical broker's profile location.
       if (canonicalCandidate) {
         const priorProfile =
-          canonicalCandidate.environment.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
-          (canonicalCandidate.environment.HOME
-            ? join(canonicalCandidate.environment.HOME, ".trusty-squire", "chrome-profile")
+          canonicalEnv.TRUSTY_SQUIRE_PROFILE_DIR?.trim() ||
+          (canonicalEnv.HOME
+            ? join(canonicalEnv.HOME, ".trusty-squire", "chrome-profile")
             : null);
         if (
           priorProfile &&
@@ -1302,8 +1728,8 @@ export async function installBrokerService(profileDir: string): Promise<void> {
             `Broker user service (${CANONICAL_LAUNCHD_LABEL}) already serves ${priorProfile}; only one broker may run for this user`,
           );
         }
-        if (canonicalCandidate.environment.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
-          socket = canonicalCandidate.environment.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
+        if (canonicalEnv.TRUSTY_SQUIRE_BROKER_SOCKET?.trim()) {
+          socket = canonicalEnv.TRUSTY_SQUIRE_BROKER_SOCKET.trim();
         }
       }
 
@@ -1338,7 +1764,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         profile,
         socket,
         winner.version,
-        canonicalCandidate?.environment ?? {},
+        canonicalEnv,
       );
       const config: BrokerServiceConfig = {
         name,
@@ -1404,9 +1830,8 @@ export async function installBrokerService(profileDir: string): Promise<void> {
 
       await waitForBrokerListeners(socket, profile, name);
       await verifyServingVersion(sharedMcpSocketPath(home, profile), winner.version, name);
+      pruneUnusedBrokerVersions(home, winner.version);
     }
-
-    pruneUnusedBrokerVersions(home);
   } finally {
     installLock.release();
   }

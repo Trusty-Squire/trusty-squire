@@ -229,8 +229,8 @@ it("replaces an outdated externally maintained Linux unit in place while preserv
       "WorkingDirectory=/srv/beeline",
       "LimitNOFILE=65536",
       "ExecStart=/usr/bin/node /home/u/.trusty-squire/broker/1.2.8/node_modules/@trusty-squire/mcp/dist/bin.js broker",
-      `Environment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}"`,
-      `Environment="TRUSTY_SQUIRE_BROKER_SOCKET=${socket}"`,
+      `Environment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" "SHARED_CUSTOM=keep me"`,
+      `Environment=TRUSTY_SQUIRE_BROKER_SOCKET=${socket} ANOTHER_CUSTOM=still-here`,
       'Environment="DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl"',
       "",
       "[Install]",
@@ -239,7 +239,7 @@ it("replaces an outdated externally maintained Linux unit in place while preserv
     ].join("\n"),
   );
   vi.mocked(execFileSync).mockReturnValue(
-    `Id=trusty-squire-broker.service\nActiveState=active\nEnvironment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" "TRUSTY_SQUIRE_BROKER_SOCKET=${socket}" "DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl"\n`,
+    `Id=trusty-squire-broker.service\nActiveState=active\nEnvironment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}" "SHARED_CUSTOM=keep me" "TRUSTY_SQUIRE_BROKER_SOCKET=${socket}" "ANOTHER_CUSTOM=still-here" "DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl"\n`,
   );
   vi.mocked(probeBrokerServingVersion)
     .mockResolvedValueOnce("1.2.8")
@@ -253,6 +253,8 @@ it("replaces an outdated externally maintained Linux unit in place while preserv
   expect(updated).toContain("LimitNOFILE=65536");
   expect(updated).toContain(`TRUSTY_SQUIRE_PROFILE_DIR=${profile}`);
   expect(updated).toContain(`TRUSTY_SQUIRE_BROKER_SOCKET=${socket}`);
+  expect(updated).toContain("SHARED_CUSTOM=keep me");
+  expect(updated).toContain("ANOTHER_CUSTOM=still-here");
   expect(updated).toContain("DRIVE_TRACE_PATH=/tmp/custom-trace.jsonl");
   expect(updated).toContain(`TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}`);
   expect(updated).not.toContain("/1.2.8/");
@@ -294,15 +296,16 @@ it("restarts an external or newer canonical registration when the live process i
     expect.anything(),
   );
 });
-it("patches external macOS plist in place preserving custom keys and env vars", () => {
+it("patches external macOS plist in place updating Program and ProgramArguments while preserving profile and custom keys", () => {
   const prior = [
     '<?xml version="1.0" encoding="UTF-8"?>',
     "<!-- custom host agent -->",
     '<plist version="1.0"><dict>',
     "<key>Label</key><string>ai.trustysquire.trusty-squire-broker</string>",
     "<key>Nice</key><integer>-5</integer>",
-    "<key>ProgramArguments</key><array><string>/usr/bin/node</string><string>/old/1.2.8/dist/bin.js</string><string>broker</string></array>",
-    "<key>EnvironmentVariables</key><dict><key>CUSTOM_FLAG</key><string>keepme</string></dict>",
+    "<key>Program</key><string>/old/bin/node</string>",
+    "<key>ProgramArguments</key><array><string>/old/bin/node</string><string>/old/1.2.8/dist/bin.js</string><string>broker</string></array>",
+    "<key>EnvironmentVariables</key><dict><key>TRUSTY_SQUIRE_PROFILE_DIR</key><string>/home/u/.trusty-squire/chrome-profile</string><key>CUSTOM_FLAG</key><string>keepme</string></dict>",
     "</dict></plist>",
   ].join("\n");
   const patched = patchExternalLaunchdPlist(prior, {
@@ -319,11 +322,63 @@ it("patches external macOS plist in place preserving custom keys and env vars", 
   });
   expect(patched).toContain("<!-- custom host agent -->");
   expect(patched).toContain("<key>Nice</key><integer>-5</integer>");
+  expect(patched).toContain("<key>Program</key><string>/usr/local/bin/node</string>");
+  expect(patched).toContain(
+    "<key>ProgramArguments</key><array><string>/usr/local/bin/node</string><string>/new/1.4.2/dist/bin.js</string><string>broker</string></array>",
+  );
+  expect(patched).toContain(
+    "<key>TRUSTY_SQUIRE_PROFILE_DIR</key><string>/home/u/.trusty-squire/chrome-profile</string>",
+  );
   expect(patched).toContain("<key>CUSTOM_FLAG</key><string>keepme</string>");
-  expect(patched).toContain("<string>/new/1.4.2/dist/bin.js</string>");
   expect(patched).toContain("<key>TRUSTY_SQUIRE_BROKER_VERSION</key><string>1.4.2</string>");
+  expect(patched).not.toContain("/old/bin/node");
   expect(patched).not.toContain("/old/1.2.8/dist/bin.js");
   expect(patchExternalSystemdUnit("# no service section", fixture())).toContain("[Service]");
+});
+it("upgrades an external macOS plist with explicit Program key through installBrokerService", async () => {
+  Object.defineProperty(process, "platform", { value: "darwin" });
+  const name = brokerServiceName(profile);
+  const socket = join(profile, "custom-mac.sock");
+  const plistPath = join(homedir(), "Library", "LaunchAgents", `ai.trustysquire.${name}.plist`);
+  await mkdir(dirname(plistPath), { recursive: true });
+  await writeFile(
+    plistPath,
+    [
+      '<?xml version="1.0" encoding="UTF-8"?>',
+      "<!-- externally maintained launchd plist -->",
+      '<plist version="1.0"><dict>',
+      `<key>Label</key><string>ai.trustysquire.${name}</string>`,
+      "<key>Nice</key><integer>-3</integer>",
+      "<key>Program</key><string>/opt/old-node/bin/node</string>",
+      "<key>ProgramArguments</key><array><string>/opt/old-node/bin/node</string><string>/opt/old/1.2.8/dist/bin.js</string><string>broker</string></array>",
+      `<key>EnvironmentVariables</key><dict><key>TRUSTY_SQUIRE_PROFILE_DIR</key><string>${profile}</string><key>TRUSTY_SQUIRE_BROKER_SOCKET</key><string>${socket}</string><key>CUSTOM_MAC_SETTING</key><string>preserved</string><key>TRUSTY_SQUIRE_BROKER_VERSION</key><string>1.2.8</string></dict>`,
+      "</dict></plist>\n",
+    ].join("\n"),
+  );
+  const domain = `gui/${process.getuid?.()}`;
+  const target = `${domain}/ai.trustysquire.${name}`;
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.[0] === "list") return `200\t0\tai.trustysquire.${name}\n`;
+    if (args?.[0] === "print") return `state = running\nprogram = /opt/old-node/bin/node\n`;
+    return "";
+  });
+  vi.mocked(probeBrokerServingVersion).mockResolvedValueOnce("1.2.8").mockResolvedValue(VERSION);
+  await installBrokerService(profile);
+  const updated = await readFile(plistPath, "utf8");
+  expect(updated).toContain("<!-- externally maintained launchd plist -->");
+  expect(updated).toContain("<key>Nice</key><integer>-3</integer>");
+  expect(updated).toContain(`<key>TRUSTY_SQUIRE_PROFILE_DIR</key><string>${profile}</string>`);
+  expect(updated).toContain(`<key>TRUSTY_SQUIRE_BROKER_SOCKET</key><string>${socket}</string>`);
+  expect(updated).toContain("<key>CUSTOM_MAC_SETTING</key><string>preserved</string>");
+  expect(updated).not.toContain("/opt/old-node/bin/node");
+  expect(updated).not.toContain("/opt/old/1.2.8/dist/bin.js");
+  expect(updated).toMatch(/<key>Program<\/key><string>[^<]+<\/string>/);
+  expect(execFileSync).toHaveBeenCalledWith("launchctl", ["bootout", target], expect.anything());
+  expect(execFileSync).toHaveBeenCalledWith(
+    "launchctl",
+    ["bootstrap", domain, plistPath],
+    expect.anything(),
+  );
 });
 it("restarts an active Linux broker when a newer entry is installed", async () => {
   const name = brokerServiceName(profile);
@@ -471,6 +526,126 @@ it("promotes a newer broker from a stale-named Linux unit instead of discarding 
   const canonical = await readFile(join(systemdDir, "trusty-squire-broker.service"), "utf8");
   expect(canonical).toContain(newerBin);
   expect(canonical).toContain("TRUSTY_SQUIRE_BROKER_VERSION=99.0.0");
+});
+it("keeps loaded and on-disk unit records independent when a stale unit file was rewritten before daemon-reload", async () => {
+  const systemdDir = join(process.env.XDG_CONFIG_HOME!, "systemd", "user");
+  const npxModules = join(profile, "_npx", "stale99", "node_modules");
+  const newerBin = join(npxModules, "@trusty-squire", "mcp", "dist", "bin.js");
+  await mkdir(dirname(newerBin), { recursive: true });
+  await writeFile(newerBin, "// 99.1.0 entry\n");
+  await writeFile(
+    join(dirname(dirname(newerBin)), "package.json"),
+    JSON.stringify({ name: "@trusty-squire/mcp", version: "99.1.0" }),
+  );
+  const stalePath = join(systemdDir, "trusty-squire-broker-55dc78778076a2d0.service");
+  await mkdir(systemdDir, { recursive: true });
+  // On disk, the stale unit points to 99.1.0 (even with a stale 1.2.8 env marker),
+  // AND systemd's loaded state still reports the old 1.2.8 environment before daemon-reload.
+  await writeFile(
+    stalePath,
+    renderSystemdBroker({
+      name: "trusty-squire-broker-55dc78778076a2d0",
+      node: process.execPath,
+      entry: newerBin,
+      environment: {
+        HOME: homedir(),
+        TRUSTY_SQUIRE_PROFILE_DIR: profile,
+        TRUSTY_SQUIRE_BROKER_VERSION: "1.2.8",
+      },
+    }),
+  );
+  let staleDisabled = false;
+  vi.mocked(execFileSync).mockImplementation((_command, args) => {
+    if (args?.includes("disable") && args.includes("trusty-squire-broker-55dc78778076a2d0.service")) {
+      staleDisabled = true;
+      return "";
+    }
+    if (args?.includes("list-unit-files")) {
+      return staleDisabled ? "" : "trusty-squire-broker-55dc78778076a2d0.service enabled enabled\n";
+    }
+    if (args?.includes("show") && args.includes("--all")) {
+      return [
+        "Id=trusty-squire-broker-55dc78778076a2d0.service",
+        "ActiveState=active",
+        "NeedDaemonReload=yes",
+        `ExecStart={ path=${process.execPath} ; argv[]=${process.execPath} /old/1.2.8/dist/bin.js broker ; ignore_errors=no }`,
+        `Environment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_VERSION=1.2.8`,
+        "",
+      ].join("\n");
+    }
+    return "";
+  });
+  vi.mocked(probeBrokerServingVersion).mockResolvedValue("99.1.0");
+  await installBrokerService(profile);
+  await expect(stat(stalePath)).rejects.toThrow();
+  const durableExpected = join(
+    homedir(),
+    ".trusty-squire",
+    "broker",
+    "99.1.0",
+    "node_modules",
+    "@trusty-squire",
+    "mcp",
+    "dist",
+    "bin.js",
+  );
+  expect(await readFile(durableExpected, "utf8")).toContain("99.1.0 entry");
+  const canonical = await readFile(join(systemdDir, "trusty-squire-broker.service"), "utf8");
+  expect(canonical).toContain(durableExpected);
+  expect(canonical).not.toContain("/_npx/");
+  expect(canonical).toContain("TRUSTY_SQUIRE_BROKER_VERSION=99.1.0");
+});
+it("updates the canonical registration when staging moves a newer winning entry to a durable path", async () => {
+  const systemdDir = join(process.env.XDG_CONFIG_HOME!, "systemd", "user");
+  const npxModules = join(profile, "_npx", "canon99", "node_modules");
+  const newerBin = join(npxModules, "@trusty-squire", "mcp", "dist", "bin.js");
+  await mkdir(dirname(newerBin), { recursive: true });
+  await writeFile(newerBin, "// canonical 99.2.0 entry\n");
+  await writeFile(
+    join(dirname(dirname(newerBin)), "package.json"),
+    JSON.stringify({ name: "@trusty-squire/mcp", version: "99.2.0" }),
+  );
+  const unitPath = join(systemdDir, "trusty-squire-broker.service");
+  await mkdir(systemdDir, { recursive: true });
+  await writeFile(
+    unitPath,
+    renderSystemdBroker({
+      name: "trusty-squire-broker",
+      node: process.execPath,
+      entry: newerBin,
+      environment: {
+        HOME: homedir(),
+        TRUSTY_SQUIRE_PROFILE_DIR: profile,
+        TRUSTY_SQUIRE_BROKER_VERSION: "99.2.0",
+      },
+    }),
+  );
+  vi.mocked(execFileSync).mockReturnValue(
+    `Id=trusty-squire-broker.service\nActiveState=active\nNeedDaemonReload=yes\nExecStart={ path=${process.execPath} ; argv[]=${process.execPath} /old/1.2.8/dist/bin.js broker ; ignore_errors=no }\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_VERSION=1.2.8\n`,
+  );
+  vi.mocked(probeBrokerServingVersion).mockResolvedValueOnce("1.2.8").mockResolvedValue("99.2.0");
+  await installBrokerService(profile);
+  const durableExpected = join(
+    homedir(),
+    ".trusty-squire",
+    "broker",
+    "99.2.0",
+    "node_modules",
+    "@trusty-squire",
+    "mcp",
+    "dist",
+    "bin.js",
+  );
+  const updated = await readFile(unitPath, "utf8");
+  expect(updated).toContain(durableExpected);
+  expect(updated).not.toContain("/_npx/");
+  expect(updated).toContain("TRUSTY_SQUIRE_BROKER_VERSION=99.2.0");
+  expect(execFileSync).toHaveBeenCalledWith("systemctl", ["--user", "daemon-reload"], expect.anything());
+  expect(execFileSync).toHaveBeenCalledWith(
+    "systemctl",
+    ["--user", "restart", "trusty-squire-broker.service"],
+    expect.anything(),
+  );
 });
 it("fails clearly when an inactive stale Linux unit remains in registered manager inventory after cleanup", async () => {
   vi.mocked(execFileSync).mockImplementation((_command, args) => {
