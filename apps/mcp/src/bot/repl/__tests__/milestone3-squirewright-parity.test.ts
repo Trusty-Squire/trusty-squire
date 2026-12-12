@@ -3009,5 +3009,74 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(res.scrollY).toBeGreaterThan(0);
       expect(res.pageWheels).toBeGreaterThan(0);
     });
+
+    it("scrolls a visible iframe container via trusted wheel events after the parent page scrolls while keeping the parent put", async () => {
+      const srv = await startServer((req, res) => {
+        if (req.url === "/iframe-scroller") {
+          res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html>
+            <html><body style="margin:0;padding:8px;">
+              <div id="frame-box" style="width:280px;height:180px;overflow:auto;border:1px solid #666;">
+                <div id="frame-box-inner" style="height:1000px;">Iframe scrollable content</div>
+              </div>
+              <script>
+                window.__frameWheels = 0;
+                document.getElementById("frame-box").addEventListener("wheel", (e) => {
+                  if (e.isTrusted) window.__frameWheels += 1;
+                });
+              </script>
+            </body></html>`);
+          return;
+        }
+        res.writeHead(200, { "content-type": "text/html; charset=utf-8" }).end(`<!doctype html>
+          <html><body style="margin:0;padding:20px;height:2600px;">
+            <div style="height:700px;">Top spacer before iframe</div>
+            <iframe id="child-frame" src="/iframe-scroller" style="width:340px;height:240px;border:1px solid #333;display:block;"></iframe>
+            <div style="height:1200px;">Bottom spacer after iframe</div>
+          </body></html>`);
+      });
+      cleanups.push(() => srv.close());
+
+      const h = await createHarness("squirewright", { humanize: true, actionTimeoutMs: 12_000 });
+      const sw = h.squirewright!;
+      const p0 = await sw.currentPage();
+      await sw.navigate(srv.origin, p0.handle);
+      const p1 = await sw.currentPage();
+
+      // 1. Scroll the parent page first so window.scrollY > 0 and the iframe is visible.
+      await sw.scroll("down", p1.handle);
+      const parentScrollBefore = (await sw.evaluate(p1.handle, "window.scrollY")) as number;
+      expect(parentScrollBefore).toBeGreaterThan(0);
+
+      // 2. Scroll the scrollable container inside the iframe via wheel.
+      const frame = (await sw.listFrames(p1.handle)).find(
+        (f) => !f.isMainFrame && f.frameUrl.includes("/iframe-scroller"),
+      );
+      expect(frame).toBeDefined();
+      await sw.scroll("down", p1.handle, {
+        kind: "frame",
+        frame: {
+          framePath: frame!.framePath,
+          frameOrigin: frame!.frameOrigin,
+          frameUrl: frame!.frameUrl,
+        },
+        selector: "#frame-box-inner",
+      });
+
+      const after = (await sw.evaluate(
+        p1.handle,
+        `(() => {
+          const cw = document.getElementById("child-frame").contentWindow;
+          return {
+            parentScrollY: window.scrollY,
+            frameBoxTop: cw.document.getElementById("frame-box").scrollTop,
+            frameWheels: cw.__frameWheels,
+          };
+        })()`,
+      )) as { parentScrollY: number; frameBoxTop: number; frameWheels: number };
+
+      expect(after.frameBoxTop).toBeGreaterThan(0);
+      expect(after.frameWheels).toBeGreaterThan(0);
+      expect(after.parentScrollY).toBe(parentScrollBefore);
+    });
   },
 );

@@ -2114,11 +2114,19 @@ export async function performScroll(
       };
       if (frameOffset.topOwnerBackendNodeId !== null) {
         try {
+          const topScroll = await getSessionScrollOffset(
+            ctx.client,
+            ctx.mainSessionId,
+            {
+              timeoutMs: ctx.timeoutMs,
+              ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
+            },
+          );
           const topHit = await ctx.client.send<{ backendNodeId?: number }>(
             "DOM.getNodeForLocation",
             {
-              x: Math.round(targetPoint.x),
-              y: Math.round(targetPoint.y),
+              x: Math.round(targetPoint.x + topScroll.pageX),
+              y: Math.round(targetPoint.y + topScroll.pageY),
               includeUserAgentShadowDOM: true,
               ignorePointerEventsNone: false,
             },
@@ -2130,18 +2138,33 @@ export async function performScroll(
           );
           if (typeof topHit.backendNodeId !== "number") {
             canWheel = false;
-          } else {
-            const okTop = await isHitNodeSameOrDescendant(
-              ctx.client,
-              ctx.mainSessionId,
-              frameOffset.topOwnerBackendNodeId,
-              topHit.backendNodeId,
+          } else if (topHit.backendNodeId !== frameOffset.topOwnerBackendNodeId) {
+            const desc = await ctx.client.send<{ node: RawDomNodeMinimal }>(
+              "DOM.describeNode",
               {
+                backendNodeId: frameOffset.topOwnerBackendNodeId,
+                depth: -1,
+                pierce: true,
+              },
+              {
+                sessionId: ctx.mainSessionId,
                 timeoutMs: ctx.timeoutMs,
                 ...(ctx.signal !== undefined ? { signal: ctx.signal } : {}),
               },
             );
-            if (!okTop) canWheel = false;
+            const containsHit = (node: RawDomNodeMinimal | undefined): boolean => {
+              if (node === undefined) return false;
+              if (node.backendNodeId === topHit.backendNodeId) return true;
+              if (containsHit(node.contentDocument)) return true;
+              for (const c of node.children ?? []) {
+                if (containsHit(c)) return true;
+              }
+              for (const s of node.shadowRoots ?? []) {
+                if (containsHit(s)) return true;
+              }
+              return false;
+            };
+            if (!containsHit(desc.node)) canWheel = false;
           }
         } catch {
           canWheel = false;
