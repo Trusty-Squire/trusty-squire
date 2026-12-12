@@ -58,6 +58,7 @@ export const REQUIRED_BEHAVIOR_FILES = [
   "src/bot/repl/__tests__/milestone2-multisession.test.ts",
   "src/bot/repl/__tests__/milestone4-vault-router.test.ts",
   "src/bot/repl/__tests__/milestone6a-sdk-client.test.ts",
+  "src/bot/__tests__/gmail-verification.test.ts",
   "src/install/__tests__/broker-service.test.ts",
 ];
 

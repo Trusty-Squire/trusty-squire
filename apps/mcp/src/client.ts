@@ -253,6 +253,25 @@ export interface ObservedPageMeta {
 
 export type ObservedPageCapture = PageCapture & ObservedPageMeta;
 
+export interface GmailVerificationOptions {
+  /** Time the provider was asked to send the message, in Unix milliseconds. */
+  readonly since?: number;
+  /** Optional exact signup address, including any plus alias. */
+  readonly recipient?: string;
+}
+
+export interface VaultVerifyEmailParams {
+  readonly contextId: string;
+  readonly pageId: string;
+  readonly docGen: number;
+  readonly topOrigin: string;
+  readonly gmail?: GmailVerificationOptions;
+}
+
+export type VaultVerifyEmailResult =
+  | { readonly opened: true; readonly status: "opened" }
+  | { readonly opened: false; readonly status: "unavailable" | "ambiguous" | "signed_out" };
+
 export interface VaultOtpParams {
   readonly contextId: string;
   readonly pageId: string;
@@ -260,6 +279,8 @@ export interface VaultOtpParams {
   readonly sourceId?: string;
   readonly provider?: VaultProviderId;
   readonly account?: string;
+  /** Explicitly use the broker profile's signed-in Gmail in place of vault OTP selectors. */
+  readonly gmail?: GmailVerificationOptions;
   readonly topOrigin: string;
   readonly recipientFrameOrigin?: string;
   readonly frameId?: string;
@@ -413,6 +434,10 @@ export interface SquireClientSession {
     params: VaultOtpParams,
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<VaultOtpResult>>;
+  vaultVerifyEmail(
+    params: VaultVerifyEmailParams,
+    opts?: ClientRpcCallOptions,
+  ): Promise<ClientRpcReply<VaultVerifyEmailResult>>;
   vaultCaptureFromPage(
     params: CaptureFromPageParams,
     options?: ClientRpcCallOptions,
@@ -1208,6 +1233,8 @@ export async function openSession(
       rpc("vault.login", params as unknown as Record<string, unknown>, opts),
     vaultOtp: (params, opts) =>
       rpc("vault.otp", params as unknown as Record<string, unknown>, opts),
+    vaultVerifyEmail: (params, opts) =>
+      rpc("vault.verifyEmail", params as unknown as Record<string, unknown>, opts),
     vaultCaptureFromPage: (params, opts) =>
       rpc("vault.captureFromPage", params as unknown as Record<string, unknown>, opts),
     vaultFetch: (params, opts) =>

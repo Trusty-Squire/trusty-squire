@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { isIP } from "node:net";
 import { z } from "zod";
-import { composeOperatorSignals } from "../request-cancellation.js";
+import { composeOperatorSignals, withOperatorRequestContext } from "../request-cancellation.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
@@ -57,6 +57,12 @@ import {
 } from "@trusty-squire/skill-schema";
 import { captureHostHints } from "../vault/capture-hosts.js";
 import { BrokerRefusal } from "../broker/refusal.js";
+import {
+  verificationSite,
+  type GmailVerificationOptions,
+  type GmailVerificationReader,
+  type GmailVerificationResult,
+} from "../gmail-verification.js";
 import {
   assertValidVaultSelectors,
   assertVaultProviderId,
@@ -229,6 +235,7 @@ export interface ReplBrokerBridgeOptions {
   principal: BrokerPrincipal;
   driver: ReplDriverBackend;
   vault: ReplVaultProvider;
+  gmail?: { contextId: OpaqueContextId; read: GmailVerificationReader };
   liveShare?: ReplLiveShareProvider;
   /** Optional human/agent share input arbitration hook (reuses `withAgentShareControl`). */
   withAgentAction?: <T>(action: () => Promise<T>, signal?: AbortSignal) => Promise<T>;
@@ -414,6 +421,23 @@ const vaultLoginSchema = z
   })
   .strict();
 
+const gmailVerificationSchema = z
+  .object({
+    since: z.number().int().nonnegative().optional(),
+    recipient: z.string().max(254).email().regex(/^[\w.+%-]+@[\w.-]+$/).optional(),
+  })
+  .strict();
+
+const verifyEmailSchema = z
+  .object({
+    contextId: z.string().min(1),
+    pageId: z.string().min(1),
+    docGen: z.number().int().nonnegative(),
+    topOrigin: z.string().min(1),
+    gmail: gmailVerificationSchema.optional(),
+  })
+  .strict();
+
 const vaultOtpSchema = z
   .object({
     contextId: z.string().min(1),
@@ -422,6 +446,7 @@ const vaultOtpSchema = z
     sourceId: z.string().min(1).optional(),
     provider: z.string().min(1).optional(),
     account: z.string().min(1).optional(),
+    gmail: gmailVerificationSchema.optional(),
     topOrigin: z.string().min(1),
     recipientFrameOrigin: z.string().min(1).optional(),
     frameId: z.string().min(1).optional(),
@@ -434,7 +459,13 @@ const vaultOtpSchema = z
   .strict()
   .refine((v) => (v.target !== undefined) !== (v.targets !== undefined), {
     message: "Provide either target or targets[] (not both)",
-  });
+  })
+  .refine(
+    (v) =>
+      v.gmail === undefined ||
+      (v.provider === undefined && v.sourceId === undefined && v.account === undefined),
+    { message: "Gmail and vault OTP selectors are mutually exclusive" },
+  );
 
 const vaultPaySchema = z
   .object({
@@ -1267,6 +1298,7 @@ export class ReplBrokerBridge {
   private principal: BrokerPrincipal;
   private readonly driver: ReplDriverBackend;
   private readonly vault: ReplVaultProvider;
+  private readonly gmail: ReplBrokerBridgeOptions["gmail"];
   private readonly liveShare?: ReplLiveShareProvider;
   private readonly withAgentAction?: <T>(
     action: () => Promise<T>,
@@ -1492,6 +1524,7 @@ export class ReplBrokerBridge {
     this.principal = { ...options.principal };
     this.driver = options.driver;
     this.vault = options.vault;
+    this.gmail = options.gmail;
     if (options.liveShare !== undefined) this.liveShare = options.liveShare;
     if (options.withAgentAction !== undefined) this.withAgentAction = options.withAgentAction;
     if (options.onPinSession !== undefined) this.onPinSession = options.onPinSession;
@@ -1920,6 +1953,40 @@ export class ReplBrokerBridge {
     return { livePage, liveFrame: info };
   }
 
+  private async readSignupGmail(
+    kind: "code" | "link",
+    handle: PageHandle & { readonly docGen: DocumentGeneration },
+    origin: string,
+    options: GmailVerificationOptions,
+    signal: AbortSignal,
+  ): Promise<GmailVerificationResult> {
+    const gmail = this.gmail;
+    if (
+      gmail === undefined ||
+      handle.contextId !== gmail.contextId ||
+      verificationSite(origin) === null
+    ) {
+      return { status: "unavailable" };
+    }
+    await this.revalidateLiveDelivery(handle, origin);
+    return await this.authority.executeFencedRpc(
+      this.principal,
+      this.sessionId,
+      async (readSignal) => {
+        try {
+          const result = await gmail.read(kind, origin, options, readSignal);
+          this.assertNotFenced(readSignal);
+          return result;
+        } catch {
+          this.assertNotFenced(readSignal);
+          // Gmail transport errors can contain a search URL or private mail data.
+          return { status: "unavailable" };
+        }
+      },
+      { serialize: false, signal },
+    );
+  }
+
   private buildRecipientSpec(params: {
     topOrigin: string;
     recipientFrameOrigin?: string | undefined;
@@ -2077,8 +2144,12 @@ export class ReplBrokerBridge {
         ...(receiptTriggeringActionId !== undefined
           ? { triggeringActionId: receiptTriggeringActionId }
           : {}),
-        ...(receiptOpenedPages !== undefined ? { openedPages: receiptOpenedPages } : {}),
-        ...(receiptClosedPages !== undefined ? { closedPages: receiptClosedPages } : {}),
+        ...(receiptOpenedPages !== undefined
+          ? { openedPages: this.authority.ceremonyGate.scrubValue(receiptOpenedPages) }
+          : {}),
+        ...(receiptClosedPages !== undefined
+          ? { closedPages: this.authority.ceremonyGate.scrubValue(receiptClosedPages) }
+          : {}),
         ...(scrubbedCode !== undefined ? { code: scrubbedCode } : {}),
         ...(scrubbedMessage !== undefined ? { message: scrubbedMessage } : {}),
         ...(scrubbedReason !== undefined ? { reason: scrubbedReason } : {}),
@@ -3522,6 +3593,82 @@ export class ReplBrokerBridge {
           break;
         }
 
+        case "vault.verifyEmail": {
+          const parsed = verifyEmailSchema.parse(rawParams);
+          const { handle } = await this.resolveAndBindPage(parsed);
+          receiptContextId = handle.contextId;
+          receiptPageId = handle.pageId;
+          receiptDocGen = handle.docGen;
+          const gmail = await this.readSignupGmail(
+            "link",
+            handle,
+            parsed.topOrigin,
+            parsed.gmail ?? {},
+            callSignal,
+          );
+          this.assertNotFenced(callSignal);
+          if (gmail.status !== "available") {
+            result = { opened: false, status: gmail.status };
+            break;
+          }
+          const link = new URL(gmail.value);
+          if (
+            verificationSite(link.href) !== verificationSite(parsed.topOrigin) ||
+            link.username ||
+            link.password
+          ) {
+            throw new BrokerRefusal("binding_mismatch", "Verification link does not belong to the signup site");
+          }
+          const unpin = this.pinAll("ceremony", handle.contextId, `verify-email:${callId}`);
+          try {
+            result = await this.authority.runExclusiveCeremony(
+              {
+                principal: this.principal,
+                sessionId: this.sessionId,
+                contextId: handle.contextId,
+                pageId: handle.pageId,
+                docGen: handle.docGen,
+                kind: "otp",
+              },
+              async () => {
+                await this.stopActiveShareForCeremony();
+                await this.revalidateLiveDelivery(handle, parsed.topOrigin, {
+                  allowActiveCeremony: true,
+                });
+                this.assertNotFenced(callSignal);
+                const gate = this.authority.ceremonyGate;
+                gate.registerSecretMarker(link.href);
+                for (const value of link.searchParams.values()) {
+                  gate.registerSecretMarker(value);
+                }
+                if (link.hash.length > 1) gate.registerSecretMarker(link.hash.slice(1));
+                // URL observations can strip the query before scrubbing. Keep
+                // opaque path segments sealed without masking ordinary routes.
+                for (const segment of link.pathname.split("/")) {
+                  if (/^[\w%.-]{20,}$/.test(segment) && /\d/.test(segment)) {
+                    gate.registerSecretMarker(segment);
+                  }
+                }
+                try {
+                  await withOperatorRequestContext(callSignal, () =>
+                    this.driver.navigate(link.href, handle),
+                  );
+                } catch {
+                  throw new BrokerRefusal(
+                    "outcome_unknown",
+                    "Email verification navigation did not settle",
+                    { dispatched: true },
+                  );
+                }
+                return { opened: true, status: "opened" as const };
+              },
+            );
+          } finally {
+            unpin();
+          }
+          break;
+        }
+
         case "vault.otp": {
           const parsed = vaultOtpSchema.parse(rawParams);
           if (parsed.provider !== undefined) {
@@ -3581,6 +3728,39 @@ export class ReplBrokerBridge {
             // Automated (zero Vouchflow attestation) inside one exclusive broker ceremony.
             const unpinOtpCeremony = this.pinAll("ceremony", handle.contextId, `otp:${callId}`);
             try {
+              let gmailOtp: VaultOtpResolution = null;
+              if (parsed.gmail !== undefined) {
+                const site = verificationSite(parsed.topOrigin);
+                if (site === null || verificationSite(recipient.recipientFrameOrigin) !== site) {
+                  throw new BrokerRefusal(
+                    "binding_mismatch",
+                    "Gmail OTPs can only be filled on the signup site",
+                  );
+                }
+                const gmail = await this.readSignupGmail(
+                  "code",
+                  handle,
+                  parsed.topOrigin,
+                  parsed.gmail,
+                  callSignal,
+                );
+                if (gmail.status === "available") {
+                  gmailOtp = { code: gmail.value };
+                } else if (gmail.status === "ambiguous") {
+                  gmailOtp = {
+                    status: "ambiguous",
+                    reason: "Multiple verification codes matched the Gmail message",
+                  };
+                } else {
+                  gmailOtp = {
+                    status: "unavailable",
+                    reason:
+                      gmail.status === "signed_out"
+                        ? "Sign in to Gmail in the broker profile and retry"
+                        : "No recent Gmail verification code found for the signup site",
+                  };
+                }
+              }
               result = await this.authority.runExclusiveCeremony(
                 {
                   principal: this.principal,
@@ -3594,15 +3774,14 @@ export class ReplBrokerBridge {
                   this.assertNotFenced(callSignal);
                   await this.stopActiveShareForCeremony();
                   this.assertNotFenced(callSignal);
-                  const otpRaw = await this.vault.resolveOtpSecret(
-                    parsed.sourceId,
-                    parsed.topOrigin,
-                    {
-                      ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
-                      ...(parsed.account !== undefined ? { account: parsed.account } : {}),
-                      signal: callSignal,
-                    },
-                  );
+                  const otpRaw =
+                    parsed.gmail !== undefined
+                      ? gmailOtp
+                      : await this.vault.resolveOtpSecret(parsed.sourceId, parsed.topOrigin, {
+                          ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+                          ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+                          signal: callSignal,
+                        });
                   this.assertNotFenced(callSignal);
 
                   if (otpRaw === null) {

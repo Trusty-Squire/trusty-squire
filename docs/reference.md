@@ -300,11 +300,20 @@ environment to opt into the diagnostics profile.
     `page.stopShare({ pageId? })`.
   - **`vault` primitives:** `vault.list(filter?)`, `vault.cards()`,
     `vault.login(params)` (automated, zero Vouchflow), `vault.otp(params)`
-    (automated, zero Vouchflow), `vault.capture(params)` (broker
+    and `vault.verifyEmail(params)` (both automated, zero Vouchflow), `vault.capture(params)` (broker
     ceremony-fenced, zero Vouchflow, secret-scrubbed), `vault.pay(params)`
     (Vouchflow biometric approval required), `vault.fetch(params)`,
     `vault.grant(params)`, `vault.revoke(params)`, and `vault.reveal(params)`
     (Vouchflow biometric approval required).
+    To use the signed-in Gmail inbox for a signup, pass `gmail: { since, recipient }`
+    to `vault.otp` in place of vault selectors while keeping your input
+    `target` or `targets`. Call `vault.verifyEmail` with the signup page's
+    `contextId`, `pageId`, `docGen`, `topOrigin` and the same optional Gmail
+    fields to open a verification link in that tab. Set `since` to the Unix
+    time in milliseconds when you requested the email, and `recipient` to
+    the signup address if you need to distinguish aliases. Both actions look
+    for recent mail from the signup site's domain. They return action
+    status and keep the code and link in the broker.
   - **Observation and masking:** `page.observe()` returns bounded DOM/AX
     controls and refs; stale or cross-page refs fail closed so the caller
     re-observes before acting. `page.screenshot()` returns real pixels with
@@ -331,7 +340,7 @@ environment to opt into the diagnostics profile.
   | `operate_observe` / `operate_screenshot` | `await page.observe()` / `await page.screenshot()` | `await session.observe()` / `await session.screenshot()` |
   | `operate_navigate` / `operate_click` / `operate_type` / `operate_select` / `operate_press` / `operate_scroll` | `await page.navigate(url)` / `click` / `type` / `select` / `press` / `scroll` | `await session.navigate(url)` / `click` / `type` / `select` / `press` / `scroll` |
   | `operate_share` / `operate_dialog` | `await page.share()` / `stopShare()` | `await session.share()` / `stopShare()` / `dialogs()` / `answerDialog()` |
-  | `operate_login` / `operate_read_inbox` | `await vault.login(...)` / `await vault.otp(...)` | `await session.vaultLogin(...)` / `await session.vaultOtp(...)` |
+  | `operate_login` / `operate_read_inbox` | `await vault.login(...)` / `await vault.otp(...)` or `await vault.verifyEmail(...)` | `await session.vaultLogin(...)` / `await session.vaultOtp(...)` or `await session.vaultVerifyEmail(...)` |
   | `operate_extract` / `operate_drive` + `./signup` | `await vault.capture(...)` | `openSession({ captureDestination: { kind: "caller_sink", sink } })` + `await session.vaultCaptureFromPage(...)` |
   | `inject_card` | `await vault.grant({ kind: "payment", ... })` (resume with `approvalId`) → `await vault.pay({ approvalId, submitIntentId, fields: { ..., submitTarget } })` | `await session.vaultGrant(...)` → `await session.vaultPay(...)` |
 
