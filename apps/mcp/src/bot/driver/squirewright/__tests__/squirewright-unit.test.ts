@@ -14,6 +14,7 @@ import { PassThrough } from "node:stream";
 import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it } from "vitest";
 import { assertProfileAccountBinding } from "../../../broker/runtime.js";
+import { BrokerRefusal } from "../../../broker/refusal.js";
 import { brokerAccountBindingPath } from "../../../broker/account-binding.js";
 import { acquireProfileOperationGuard } from "../../../profile.js";
 import { withOperatorRequestContext } from "../../../request-cancellation.js";
@@ -1199,6 +1200,138 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         }),
       ).rejects.toMatchObject({ code: "invalid_arguments" });
     });
+
+    it("does not drop trailing modal controls in AX mode when preceded by many non-interactive DOM wrappers", async () => {
+      const fillerCount = 500;
+      const fillerNodes = Array.from({ length: fillerCount }, (_, i) => ({
+        nodeId: 100 + i,
+        backendNodeId: 100 + i,
+        nodeType: 1,
+        nodeName: "DIV",
+        children: [],
+      }));
+      const modalInputBackendId = 1000;
+      const modalButtonBackendId = 1001;
+      const modalNodes = {
+        nodeId: 999,
+        backendNodeId: 999,
+        nodeType: 1,
+        nodeName: "DIV",
+        attributes: ["role", "dialog", "aria-modal", "true"],
+        children: [
+          {
+            nodeId: modalInputBackendId,
+            backendNodeId: modalInputBackendId,
+            nodeType: 1,
+            nodeName: "INPUT",
+            attributes: ["id", "key-create-name", "type", "text"],
+          },
+          {
+            nodeId: modalButtonBackendId,
+            backendNodeId: modalButtonBackendId,
+            nodeType: 1,
+            nodeName: "BUTTON",
+            children: [
+              {
+                nodeId: 1002,
+                backendNodeId: 1002,
+                nodeType: 3,
+                nodeName: "#text",
+                nodeValue: "Create key",
+              },
+            ],
+          },
+        ],
+      };
+
+      const client = {
+        send: async (method: string) => {
+          if (method === "DOM.getDocument") {
+            return {
+              root: {
+                nodeId: 1,
+                backendNodeId: 1,
+                nodeType: 9,
+                nodeName: "#document",
+                children: [
+                  {
+                    nodeId: 2,
+                    backendNodeId: 2,
+                    nodeType: 1,
+                    nodeName: "HTML",
+                    children: [
+                      {
+                        nodeId: 3,
+                        backendNodeId: 3,
+                        nodeType: 1,
+                        nodeName: "BODY",
+                        children: [...fillerNodes, modalNodes],
+                      },
+                    ],
+                  },
+                ],
+              },
+            };
+          }
+          if (method === "Accessibility.getFullAXTree") {
+            return {
+              nodes: [
+                {
+                  nodeId: "ax_input",
+                  backendDOMNodeId: modalInputBackendId,
+                  role: { type: "role", value: "textbox" },
+                  name: { type: "computedString", value: "Name" },
+                },
+                {
+                  nodeId: "ax_btn",
+                  backendDOMNodeId: modalButtonBackendId,
+                  role: { type: "role", value: "button" },
+                  name: { type: "computedString", value: "Create key" },
+                },
+              ],
+            };
+          }
+          if (method === "Page.getLayoutMetrics") {
+            return { cssLayoutViewport: { clientWidth: 1280, clientHeight: 720 } };
+          }
+          if (method === "DOM.getBoxModel") {
+            return {
+              model: {
+                content: [100, 100, 300, 100, 300, 140, 100, 140],
+                border: [100, 100, 300, 100, 300, 140, 100, 140],
+                width: 200,
+                height: 40,
+              },
+            };
+          }
+          return {};
+        },
+      } as unknown as RawCdpClient;
+
+      const res = await observeSquirewrightPage({
+        client,
+        mainSessionId: "sess_1",
+        frames: [
+          {
+            cdpFrameId: "main",
+            frameId: "frame_main",
+            framePath: "main",
+            frameOrigin: "https://example.test",
+            frameUrl: "https://example.test/console/token",
+            cdpSessionId: "sess_1",
+            isMainFrame: true,
+          },
+        ],
+        mode: "ax",
+        maxElements: 100,
+      });
+
+      expect(res.truncated).toBe(false);
+      expect(res.elements.map((e) => e.id ?? e.visibleText)).toEqual([
+        "key-create-name",
+        "Create key",
+      ]);
+    });
   });
 
   describe("SquirewrightDriver out-of-order popup lineage correlation", () => {
@@ -1705,7 +1838,13 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       });
       await expect(
         performClick(occludedHarness.ctx, { kind: "ref", ref: "ref_main" as never, method: "click" }),
-      ).rejects.toThrow(/target_occluded/);
+      ).rejects.toSatisfy(
+        (err: unknown) =>
+          err instanceof BrokerRefusal &&
+          err.code === "target_occluded" &&
+          err.dispatched === false &&
+          /target_occluded/.test(err.message),
+      );
       expect(occludedHarness.mouseCalls).toEqual([]);
     });
   });
