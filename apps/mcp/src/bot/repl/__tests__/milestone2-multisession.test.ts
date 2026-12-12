@@ -2863,11 +2863,13 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
     }
   });
 
-  it("keeps a live page.share URL when a later vault_locked in the same turn has no link (CLI + MCP)", async () => {
+  it("keeps a live page.share URL over a later vault_locked, and falls back to vault_locked once the share is dead (CLI + MCP)", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m2-share-vault-locked-"));
     const sock = join(dir, "broker.sock");
     const shareUrl = "https://share.test/s/live/";
     let opened = 0;
+    let shareState: "live" | "ended" | "replaced" = "live";
+    const handoffs: string[] = [];
     const receipt = (callId: string, method: string, extra: Record<string, unknown> = {}) => ({
       version: 1,
       callId,
@@ -2914,12 +2916,18 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
             return {
               rpcVersion: 1,
               ok: true,
-              result: { active: true, shareUrl },
+              result:
+                shareState === "ended"
+                  ? { active: false }
+                  : { active: true, shareUrl: shareState === "live" ? shareUrl : "https://share.test/s/other/" },
               receipt: receipt("r_status", "page.shareStatus"),
             };
           }
         }
-        if (method === "handoff") return { sessionId: params.sessionId, resumeToken: "tok_vl", handedOff: true };
+        if (method === "handoff") {
+          handoffs.push(String(params.sessionId));
+          return { sessionId: params.sessionId, resumeToken: "tok_vl", handedOff: true };
+        }
         if (method === "close") return { closed: true };
         throw new BrokerRefusal("unknown_method", method);
       },
@@ -2953,6 +2961,38 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
         needsOwnerAction: { shareUrl, receiptId: "r_share" },
         closed: false,
       });
+
+      // The share expired or was replaced before the probe: the pending
+      // vault_locked action is reported instead and the session is kept.
+      for (const state of ["ended", "replaced"] as const) {
+        shareState = state;
+        const deadOut = captureStream();
+        const handoffsBefore = handoffs.length;
+        expect(
+          await runReplCli(["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", code], {
+            stdout: deadOut.stream,
+            stderr: captureStream().stream,
+            isTTY: false,
+            guard: testGuard,
+          }),
+        ).toBe(0);
+        const dead = JSON.parse(deadOut.read()) as Record<string, unknown>;
+        expect(dead).toMatchObject({
+          status: "needs_owner_action",
+          needsOwnerAction: { reason: "Vault locked", receiptId: "r_vault" },
+          resumeToken: "tok_vl",
+        });
+        expect((dead.needsOwnerAction as { shareUrl?: string }).shareUrl).toBeUndefined();
+        expect(handoffs.length).toBe(handoffsBefore + 1);
+
+        const deadMcp = await mcpRuntime.execute({ url: "https://example.com", code });
+        expect(deadMcp).toMatchObject({
+          status: "needs_owner_action",
+          needsOwnerAction: { reason: "Vault locked", receiptId: "r_vault" },
+          closed: false,
+        });
+        expect(deadMcp.needsOwnerAction?.shareUrl).toBeUndefined();
+      }
     } finally {
       await mcpRuntime.closeAll().catch(() => undefined);
       await forwarder.close().catch(() => undefined);

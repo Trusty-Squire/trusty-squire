@@ -142,14 +142,17 @@ function extractNeedsOwnerAction(
   value: unknown,
   receipts: readonly BrokerCallReceipt[],
   prior?: NeedsOwnerActionStatus,
+  linklessOnly = false,
 ): NeedsOwnerActionStatus | undefined {
   // Share-backed and linkless owner actions are tracked apart. A newer
   // share-backed action (e.g. a captcha hand-off link) replaces an older one,
   // including one carried in from before the turn; a later linkless action
   // (e.g. vault_locked) never hides a live share URL. A successful
   // page.stopShare clears the share-backed ones before it.
+  // With `linklessOnly`, only the linkless candidate is returned: the
+  // fallback used when the share-backed one's link turns out to be dead.
   let shareBacked: NeedsOwnerActionStatus | undefined =
-    prior?.shareUrl !== undefined ? prior : undefined;
+    !linklessOnly && prior?.shareUrl !== undefined ? prior : undefined;
   let linkless: NeedsOwnerActionStatus | undefined;
   const carriedLinkless = prior?.shareUrl === undefined ? prior : undefined;
   let sawShareLifecycleReceipt = false;
@@ -162,7 +165,9 @@ function extractNeedsOwnerAction(
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
         receiptId: r.callId,
       };
-      if (action.shareUrl !== undefined) shareBacked = action;
+      if (action.shareUrl !== undefined) {
+        if (!linklessOnly) shareBacked = action;
+      }
       else linkless = action;
     } else if (r.method === "page.stopShare" && r.status === "ok") {
       sawShareLifecycleReceipt = true;
@@ -171,7 +176,12 @@ function extractNeedsOwnerAction(
   }
   if (shareBacked !== undefined) return shareBacked;
   if (linkless !== undefined) return linkless;
-  if (!sawShareLifecycleReceipt && isRecord(value) && value.status === "needs_owner_action") {
+  if (
+    !sawShareLifecycleReceipt &&
+    isRecord(value) &&
+    value.status === "needs_owner_action" &&
+    !(linklessOnly && typeof value.shareUrl === "string")
+  ) {
     return {
       status: "needs_owner_action",
       reason: typeof value.reason === "string" ? value.reason : "owner_action_required",
@@ -451,6 +461,9 @@ export class ReplToolRuntime {
     let sessionExpired = false;
     const receipts = [...preTurnReceipts, ...turn.receipts];
     let needsOwnerAction = extractNeedsOwnerAction(turn.value, receipts, openOwnerAction);
+    // Linkless owner action (e.g. vault_locked) still pending if the reported
+    // share link turns out to be dead.
+    const linklessFallback = extractNeedsOwnerAction(turn.value, receipts, openOwnerAction, true);
     if (
       !closed &&
       needsOwnerAction !== undefined &&
@@ -473,7 +486,7 @@ export class ReplToolRuntime {
             (typeof statusReply.result.shareUrl === "string" &&
               statusReply.result.shareUrl !== needsOwnerAction.shareUrl))
         ) {
-          needsOwnerAction = undefined;
+          needsOwnerAction = linklessFallback;
         } else if (!statusReply.ok && statusReply.error?.code === "stale_lease") {
           needsOwnerAction = undefined;
           sessionExpired = true;

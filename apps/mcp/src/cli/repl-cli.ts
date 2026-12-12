@@ -550,14 +550,17 @@ function fetchUsage(): string {
 function turnNeedsOwnerAction(
   turn: ReplTurnResult,
   priorOwnerAction?: NeedsOwnerActionStatus,
+  linklessOnly = false,
 ): NeedsOwnerActionStatus | undefined {
   // Share-backed and linkless owner actions are tracked apart. A newer
   // share-backed action (e.g. a captcha hand-off link) replaces an older one,
   // including one carried in from before the turn; a later linkless action
   // (e.g. vault_locked) never hides a live share URL. A successful
   // page.stopShare clears the share-backed ones before it.
+  // With `linklessOnly`, only the linkless candidate is returned: the
+  // fallback used when the share-backed one's link turns out to be dead.
   let shareBacked: NeedsOwnerActionStatus | undefined =
-    priorOwnerAction?.shareUrl !== undefined ? priorOwnerAction : undefined;
+    !linklessOnly && priorOwnerAction?.shareUrl !== undefined ? priorOwnerAction : undefined;
   let linkless: NeedsOwnerActionStatus | undefined;
   const carriedLinkless = priorOwnerAction?.shareUrl === undefined ? priorOwnerAction : undefined;
   let sawShareLifecycleReceipt = false;
@@ -570,7 +573,9 @@ function turnNeedsOwnerAction(
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
         receiptId: r.callId,
       };
-      if (action.shareUrl !== undefined) shareBacked = action;
+      if (action.shareUrl !== undefined) {
+        if (!linklessOnly) shareBacked = action;
+      }
       else linkless = action;
     } else if (r.method === "page.stopShare" && r.status === "ok") {
       sawShareLifecycleReceipt = true;
@@ -583,7 +588,8 @@ function turnNeedsOwnerAction(
     !sawShareLifecycleReceipt &&
     turn.ok &&
     isRecord(turn.value) &&
-    turn.value.status === "needs_owner_action"
+    turn.value.status === "needs_owner_action" &&
+    !(linklessOnly && typeof turn.value.shareUrl === "string")
   ) {
     return {
       status: "needs_owner_action",
@@ -860,6 +866,8 @@ async function resolveLiveOwnerActionForCli(
   client: BrokerClient,
   sessionId: string,
   account: BrokerAccount | undefined,
+  /** Linkless owner action still pending when the candidate's share link is dead. */
+  fallback?: NeedsOwnerActionStatus,
 ): Promise<{
   needsOwnerAction: NeedsOwnerActionStatus | undefined;
   sessionExpired: boolean;
@@ -881,7 +889,7 @@ async function resolveLiveOwnerActionForCli(
     probe.state === "ended" ||
     (probe.shareUrl !== undefined && probe.shareUrl !== candidate.shareUrl)
   ) {
-    return { needsOwnerAction: undefined, sessionExpired: false };
+    return { needsOwnerAction: fallback, sessionExpired: false };
   }
   return { needsOwnerAction: candidate, sessionExpired: false };
 }
@@ -993,6 +1001,7 @@ async function executeScriptAgainstBroker(params: {
       client,
       sessionId,
       account,
+      turnNeedsOwnerAction(turn, landingOwnerAction, true),
     );
     const needsOwnerAction = ownerActionProbe.needsOwnerAction;
     const sessionExpired = ownerActionProbe.sessionExpired;
@@ -1143,6 +1152,8 @@ async function runInteractiveRepl(params: {
   let sessionExpired = false;
   let nextResumeToken: string | undefined;
   let activeOwnerAction: NeedsOwnerActionStatus | undefined;
+  // Linkless owner action still pending behind a share-backed activeOwnerAction.
+  let activeFallback: NeedsOwnerActionStatus | undefined;
   try {
     if (sessionId.length > 0) {
       await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
@@ -1206,11 +1217,17 @@ async function runInteractiveRepl(params: {
       if (lastExitCode === CLI_EXIT_OUTCOME_UNKNOWN) {
         hasOutcomeUnknown = true;
       }
+      activeFallback = turnNeedsOwnerAction(
+        turn,
+        activeOwnerAction?.shareUrl !== undefined ? activeFallback : activeOwnerAction,
+        true,
+      );
       const turnProbe = await resolveLiveOwnerActionForCli(
         turnNeedsOwnerAction(turn, activeOwnerAction),
         client,
         sessionId,
         account,
+        activeFallback,
       );
       activeOwnerAction = turnProbe.needsOwnerAction;
       if (turnProbe.sessionExpired) {
@@ -1233,6 +1250,7 @@ async function runInteractiveRepl(params: {
         client,
         sessionId,
         account,
+        activeFallback,
       );
       activeOwnerAction = exitProbe.needsOwnerAction;
       if (exitProbe.sessionExpired) {
