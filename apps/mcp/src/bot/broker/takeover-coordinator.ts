@@ -8,6 +8,7 @@
 // skip starting a duplicate share, receive the active relay metadata, and can
 // await the owner session's handback completion.
 
+import { randomBytes } from "node:crypto";
 import { isIP } from "node:net";
 import { getDomain } from "tldts";
 import type {
@@ -114,6 +115,8 @@ interface ActiveCoalescedTakeover {
   ready: Promise<void>;
   notifyPromise: Promise<boolean> | null;
   readonly notifyAbort: AbortController;
+  pendingAttemptId?: string;
+  pendingNotifyApi: TakeoverApiAdapter | null;
   share: CoordinatedShareStarted | null;
   attemptId?: string;
   relayUrl?: string;
@@ -124,21 +127,35 @@ interface ActiveCoalescedTakeover {
   readonly waiters: Set<() => void>;
 }
 
-function awaitWithAbort<T>(promise: Promise<T>, signal?: AbortSignal): Promise<T> {
-  if (signal === undefined) return promise;
-  if (signal.aborted) return Promise.reject(signal.reason ?? new Error("takeover_aborted"));
+function awaitWithAbort<T>(
+  promise: Promise<T>,
+  ...signals: ReadonlyArray<AbortSignal | undefined>
+): Promise<T> {
+  const activeSignals = signals.filter((s): s is AbortSignal => s !== undefined);
+  if (activeSignals.length === 0) return promise;
+  for (const s of activeSignals) {
+    if (s.aborted) return Promise.reject(s.reason ?? new Error("takeover_aborted"));
+  }
   return new Promise<T>((resolve, reject) => {
-    const onAbort = (): void => {
-      reject(signal.reason ?? new Error("takeover_aborted"));
+    const cleanups: Array<() => void> = [];
+    const cleanupAll = (): void => {
+      for (const fn of cleanups) fn();
     };
-    signal.addEventListener("abort", onAbort, { once: true });
+    for (const s of activeSignals) {
+      const onAbort = (): void => {
+        cleanupAll();
+        reject(s.reason ?? new Error("takeover_aborted"));
+      };
+      s.addEventListener("abort", onAbort, { once: true });
+      cleanups.push(() => s.removeEventListener("abort", onAbort));
+    }
     promise.then(
       (value) => {
-        signal.removeEventListener("abort", onAbort);
+        cleanupAll();
         resolve(value);
       },
       (error: unknown) => {
-        signal.removeEventListener("abort", onAbort);
+        cleanupAll();
         reject(error);
       },
     );
@@ -236,38 +253,55 @@ export class BrokerTakeoverCoordinator {
         if (existing.notifyPromise === null) {
           const upgradeApi = req.api;
           const shareForNotify = existing.share;
-          existing.notifyPromise = (async (): Promise<boolean> => {
+          const clientAttemptId = randomBytes(16).toString("base64url");
+          existing.pendingAttemptId = clientAttemptId;
+          existing.pendingNotifyApi = upgradeApi;
+          // Do NOT abort the HTTP registration request on handback: keep its
+          // response available so any attempt reserved on the API (even if
+          // coalesced onto another ID or arriving after an early revoke) is
+          // guaranteed to be revoked once the response returns. Waiting callers
+          // still wake immediately via `existing.notifyAbort.signal`.
+          const notifyTask = (async (): Promise<boolean> => {
             let res: HumanTakeoverNotificationResult;
             try {
-              res = await upgradeApi.notifyHumanTakeover(
-                {
-                  prompt_kind: "human_takeover",
-                  service: req.service,
-                  profile_id: existing.profileId,
-                  session_id: existing.ownerSessionId,
-                  registrable_origin: existing.registrableOrigin,
-                  real_origin: existing.realOrigin,
-                  upstream_ticket_url: shareForNotify.url,
-                  expires_at: existing.expiresAt,
-                  notify_channel: req.notifyChannel,
-                  ...(req.quotedReason !== undefined && req.quotedReason.length > 0
-                    ? { quoted_reason: req.quotedReason }
-                    : {}),
-                },
-                existing.notifyAbort.signal,
-              );
+              res = await upgradeApi.notifyHumanTakeover({
+                prompt_kind: "human_takeover",
+                attempt_id: clientAttemptId,
+                service: req.service,
+                profile_id: existing.profileId,
+                session_id: existing.ownerSessionId,
+                registrable_origin: existing.registrableOrigin,
+                real_origin: existing.realOrigin,
+                upstream_ticket_url: shareForNotify.url,
+                expires_at: existing.expiresAt,
+                notify_channel: req.notifyChannel,
+                ...(req.quotedReason !== undefined && req.quotedReason.length > 0
+                  ? { quoted_reason: req.quotedReason }
+                  : {}),
+              });
             } catch (error) {
               if (this.isEntryEnded(existing)) {
+                // Best-effort cleanup if the server reserved `clientAttemptId`
+                // before the HTTP transport errored.
+                await upgradeApi
+                  .revokeTakeover(clientAttemptId, existing.ownerSessionId)
+                  .catch(() => undefined);
                 return false;
               }
               throw error;
             }
             if (this.isEntryEnded(existing)) {
               // Owner handed back while notification was pending — revoke the
-              // newly created attempt so a dead handoff link is never published.
+              // reserved attempt (and our clientAttemptId if distinct) so a
+              // dead handoff link can never be redeemed.
               await upgradeApi
                 .revokeTakeover(res.attempt_id, existing.ownerSessionId)
                 .catch(() => undefined);
+              if (res.attempt_id !== clientAttemptId) {
+                await upgradeApi
+                  .revokeTakeover(clientAttemptId, existing.ownerSessionId)
+                  .catch(() => undefined);
+              }
               return false;
             }
             existing.api = upgradeApi;
@@ -280,11 +314,40 @@ export class BrokerTakeoverCoordinator {
             }
             return res.sent;
           })().finally(() => {
+            if (existing.pendingAttemptId === clientAttemptId) {
+              delete existing.pendingAttemptId;
+              existing.pendingNotifyApi = null;
+            }
             existing.notifyPromise = null;
           });
-          upgradedSent = await awaitWithAbort(existing.notifyPromise, req.signal);
+          // Prevent unhandled rejection if caller stops awaiting before notifyTask settles.
+          notifyTask.catch(() => undefined);
+          existing.notifyPromise = notifyTask;
+          try {
+            upgradedSent = await awaitWithAbort(
+              notifyTask,
+              req.signal,
+              existing.notifyAbort.signal,
+            );
+          } catch (error) {
+            if (this.isEntryEnded(existing)) {
+              return this.buildEndedResult(existing, existing.share, true);
+            }
+            throw error;
+          }
         } else {
-          await awaitWithAbort(existing.notifyPromise, req.signal);
+          try {
+            await awaitWithAbort(
+              existing.notifyPromise,
+              req.signal,
+              existing.notifyAbort.signal,
+            );
+          } catch (error) {
+            if (this.isEntryEnded(existing)) {
+              return this.buildEndedResult(existing, existing.share, true);
+            }
+            throw error;
+          }
         }
       }
       if (this.isEntryEnded(existing)) {
@@ -329,6 +392,7 @@ export class BrokerTakeoverCoordinator {
       ready,
       notifyPromise: null,
       notifyAbort: new AbortController(),
+      pendingNotifyApi: null,
       share: null,
       expiresAt: new Date(this.now() + 10 * 60_000).toISOString(),
       expiresAtMs: this.now() + 10 * 60_000,
@@ -353,37 +417,66 @@ export class BrokerTakeoverCoordinator {
       }
 
       if (req.api !== null && req.notifyChannel !== "none") {
+        const initialApi = req.api;
+        const clientAttemptId = randomBytes(16).toString("base64url");
+        entry.pendingAttemptId = clientAttemptId;
+        entry.pendingNotifyApi = initialApi;
+        const initialNotifyTask = initialApi
+          .notifyHumanTakeover({
+            prompt_kind: "human_takeover",
+            attempt_id: clientAttemptId,
+            service: req.service,
+            profile_id: req.profileId,
+            session_id: req.sessionId,
+            registrable_origin: registrableOrigin,
+            real_origin: req.realOrigin,
+            upstream_ticket_url: started.url,
+            expires_at: started.expiresAt,
+            notify_channel: req.notifyChannel,
+            ...(req.quotedReason !== undefined && req.quotedReason.length > 0
+              ? { quoted_reason: req.quotedReason }
+              : {}),
+          })
+          .then(
+            async (res) => {
+              if (this.isEntryEnded(entry)) {
+                await initialApi
+                  .revokeTakeover(res.attempt_id, entry.ownerSessionId)
+                  .catch(() => undefined);
+                if (res.attempt_id !== clientAttemptId) {
+                  await initialApi
+                    .revokeTakeover(clientAttemptId, entry.ownerSessionId)
+                    .catch(() => undefined);
+                }
+                return null;
+              }
+              return res;
+            },
+            async (error) => {
+              if (this.isEntryEnded(entry)) {
+                await initialApi
+                  .revokeTakeover(clientAttemptId, entry.ownerSessionId)
+                  .catch(() => undefined);
+                return null;
+              }
+              throw error;
+            },
+          )
+          .finally(() => {
+            if (entry.pendingAttemptId === clientAttemptId) {
+              delete entry.pendingAttemptId;
+              entry.pendingNotifyApi = null;
+            }
+          });
+        initialNotifyTask.catch(() => undefined);
+
         let res: HumanTakeoverNotificationResult | null = null;
         try {
-          res = await awaitWithAbort(
-            req.api.notifyHumanTakeover(
-              {
-                prompt_kind: "human_takeover",
-                service: req.service,
-                profile_id: req.profileId,
-                session_id: req.sessionId,
-                registrable_origin: registrableOrigin,
-                real_origin: req.realOrigin,
-                upstream_ticket_url: started.url,
-                expires_at: started.expiresAt,
-                notify_channel: req.notifyChannel,
-                ...(req.quotedReason !== undefined && req.quotedReason.length > 0
-                  ? { quoted_reason: req.quotedReason }
-                  : {}),
-              },
-              entry.notifyAbort.signal,
-            ),
-            req.signal,
-          );
+          res = await awaitWithAbort(initialNotifyTask, req.signal, entry.notifyAbort.signal);
         } catch (error) {
           if (!this.isEntryEnded(entry)) throw error;
         }
         if (this.isEntryEnded(entry)) {
-          if (res !== null) {
-            await req.api
-              .revokeTakeover(res.attempt_id, entry.ownerSessionId)
-              .catch(() => undefined);
-          }
           resolveReady();
           return this.buildEndedResult(entry, started, false);
         }
@@ -536,8 +629,27 @@ export class BrokerTakeoverCoordinator {
     entry.notifyAbort.abort(new Error("takeover_ended"));
     for (const wake of entry.waiters) wake();
     entry.waiters.clear();
-    if (options.revoke !== false && entry.api !== null && entry.attemptId !== undefined) {
-      await entry.api.revokeTakeover(entry.attemptId, entry.ownerSessionId).catch(() => undefined);
+    if (options.revoke !== false) {
+      const revokes: Array<Promise<void>> = [];
+      if (entry.api !== null && entry.attemptId !== undefined) {
+        revokes.push(
+          entry.api.revokeTakeover(entry.attemptId, entry.ownerSessionId).catch(() => undefined),
+        );
+      }
+      if (
+        entry.pendingNotifyApi !== null &&
+        entry.pendingAttemptId !== undefined &&
+        entry.pendingAttemptId !== entry.attemptId
+      ) {
+        revokes.push(
+          entry.pendingNotifyApi
+            .revokeTakeover(entry.pendingAttemptId, entry.ownerSessionId)
+            .catch(() => undefined),
+        );
+      }
+      if (revokes.length > 0) {
+        await Promise.all(revokes);
+      }
     }
   }
 }

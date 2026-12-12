@@ -1,8 +1,11 @@
 import { mkdtempSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { createServer } from "node:http";
+import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { WebSocket } from "ws";
+import { ApiClient } from "../../../../api-client.js";
 import {
   asDocumentGeneration,
   asOpaqueContextId,
@@ -1717,9 +1720,15 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(waiterResult.attemptId).toBeUndefined();
     expect(waiterResult.relayUrl).toBeUndefined();
     expect(waiterResult.share.control).toBe("agent");
-    expect(raceApi.revokeTakeover).toHaveBeenCalledWith(
-      "att_dead_after_handback",
-      "sess-owner-race",
+    // Both the broker-generated clientAttemptId (immediately on handback) AND the
+    // server-returned attempt_id (once the un-aborted response resolves) are revoked.
+    await vi.waitFor(
+      () =>
+        expect(raceApi.revokeTakeover).toHaveBeenCalledWith(
+          "att_dead_after_handback",
+          "sess-owner-race",
+        ),
+      { timeout: 2_000 },
     );
     await expect(waiterResult.waitForCompletion()).resolves.toBeUndefined();
 
@@ -1786,5 +1795,203 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect((endedShareReply.result as Record<string, unknown>).shareUrl).toBeUndefined();
     expect((endedShareReply.result as Record<string, unknown>).relayUrl).toBeUndefined();
     expect((endedShareReply.result as Record<string, unknown>).attemptId).toBeUndefined();
+
+    // 4. Real HTTP ApiClient + BrokerTakeoverCoordinator race: API reserves attempt and pauses
+    //    email delivery; owner hands back mid-delivery -> waiting caller immediately receives
+    //    ended-share result, API finishes sending email, and the emailed relay link is ALREADY
+    //    revoked (410 Gone on redemption). Also verifies fallback cleanup when server returns
+    //    a distinct coalesced attempt_id after handback.
+    const attempts = new Map<string, { revoked: boolean; sessionId: string }>();
+    const emailedLinks: string[] = [];
+    let deliveryPaused = false;
+    let releaseDelivery!: () => void;
+    let notifyMode: "broker_id" | "server_coalesced_id" = "broker_id";
+    let coalescedPaused = false;
+    let releaseCoalesced!: () => void;
+
+    const mockApiServer = createServer(async (req, res) => {
+      const chunks: Buffer[] = [];
+      for await (const chunk of req) chunks.push(chunk as Buffer);
+      const rawBody = Buffer.concat(chunks).toString("utf8");
+      const url = req.url ?? "/";
+
+      if (req.method === "POST" && url === "/v1/notify/heightened-auth") {
+        const body = JSON.parse(rawBody) as { attempt_id?: string; session_id: string };
+        if (notifyMode === "broker_id") {
+          const id = body.attempt_id ?? "server_fallback_id_1234";
+          attempts.set(id, { revoked: false, sessionId: body.session_id });
+          deliveryPaused = true;
+          await new Promise<void>((resolve) => {
+            releaseDelivery = resolve;
+          });
+          emailedLinks.push(`/t/${id}`);
+          res.writeHead(200, { "content-type": "application/json" });
+          res.end(
+            JSON.stringify({
+              sent: true,
+              deduped: false,
+              attempt_id: id,
+              relay_url: `https://trustysquire.ai/t/${id}`,
+              expires_at: new Date(Date.now() + 600_000).toISOString(),
+              delivery: { channel: "email", status: "sent" },
+            }),
+          );
+          return;
+        }
+        // Simulate server coalescing onto a different existing attempt_id that arrives after handback.
+        const serverId = "server_coalesced_id_987654";
+        attempts.set(serverId, { revoked: false, sessionId: body.session_id });
+        coalescedPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseCoalesced = resolve;
+        });
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(
+          JSON.stringify({
+            sent: false,
+            deduped: true,
+            attempt_id: serverId,
+            relay_url: `https://trustysquire.ai/t/${serverId}`,
+            expires_at: new Date(Date.now() + 600_000).toISOString(),
+            delivery: { channel: null, status: "sent" },
+          }),
+        );
+        return;
+      }
+
+      const revokeMatch = /^\/v1\/takeovers\/([^/]+)\/revoke$/.exec(url);
+      if (req.method === "POST" && revokeMatch !== null) {
+        const id = decodeURIComponent(revokeMatch[1]!);
+        const rec = attempts.get(id);
+        if (rec !== undefined) {
+          rec.revoked = true;
+        }
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ ok: true, revoked: rec !== undefined, attempt_id: id }));
+        return;
+      }
+
+      const openMatch = /^\/t\/([^/]+)\/open$/.exec(url);
+      if (req.method === "POST" && openMatch !== null) {
+        const id = decodeURIComponent(openMatch[1]!);
+        const rec = attempts.get(id);
+        if (rec === undefined || rec.revoked) {
+          res.writeHead(410, { "content-type": "application/json" });
+          res.end(JSON.stringify({ error: "revoked" }));
+          return;
+        }
+        res.writeHead(303, { location: "https://viewer.example/s/live/" });
+        res.end();
+        return;
+      }
+
+      res.writeHead(404).end();
+    });
+    await new Promise<void>((resolveListen) => mockApiServer.listen(0, "127.0.0.1", resolveListen));
+    cleanups.push(
+      () =>
+        new Promise<void>((resolveClose) => {
+          mockApiServer.closeAllConnections?.();
+          mockApiServer.close(() => resolveClose());
+        }),
+    );
+    const mockApiBase = `http://127.0.0.1:${(mockApiServer.address() as AddressInfo).port}`;
+    const realHttpApi = new ApiClient({
+      apiBaseUrl: mockApiBase,
+      registryBaseUrl: mockApiBase,
+      agentSessionToken: "sess-tok",
+      machineToken: "mach-tok",
+    });
+
+    const httpCoord = new BrokerTakeoverCoordinator();
+    await httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http",
+      sessionId: "sess-http-owner",
+      realOrigin: "https://accounts.google.com",
+      service: "Google",
+      notifyChannel: "none",
+      api: realHttpApi,
+      startShare: async () => ({
+        url: "https://t-http.trycloudflare.com/s/11111111111111111111/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+
+    const httpWaiter = httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http",
+      sessionId: "sess-http-waiter",
+      realOrigin: "https://mail.google.com",
+      service: "Google",
+      notifyChannel: "email",
+      api: realHttpApi,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+    await vi.waitFor(() => expect(deliveryPaused).toBe(true), { timeout: 2_000 });
+
+    // Handback while email delivery is still paused on the API!
+    await httpCoord.completeForSession("sess-http-owner", { revoke: true });
+
+    // Waiting caller immediately gets ended-share result WITHOUT waiting for paused SMTP!
+    const httpWaiterRes = await httpWaiter;
+    expect(httpWaiterRes.ended).toBe(true);
+    expect(httpWaiterRes.sent).toBe(false);
+    expect(httpWaiterRes.attemptId).toBeUndefined();
+    expect(httpWaiterRes.relayUrl).toBeUndefined();
+
+    // Unpause email delivery -> API finishes emailing the relay link.
+    releaseDelivery();
+    await vi.waitFor(() => expect(emailedLinks).toHaveLength(1), { timeout: 2_000 });
+
+    // Attempting to redeem the emailed link MUST fail with 410 Gone!
+    const redeemRes = await fetch(`${mockApiBase}${emailedLinks[0]}/open`, { method: "POST" });
+    expect(redeemRes.status).toBe(410);
+
+    // Fallback check: even when the API returns a different coalesced attempt_id AFTER handback,
+    // the un-aborted background registration response still revokes that server-returned ID!
+    notifyMode = "server_coalesced_id";
+    await httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http-2",
+      sessionId: "sess-http-owner-2",
+      realOrigin: "https://github.com",
+      service: "GitHub",
+      notifyChannel: "none",
+      api: realHttpApi,
+      startShare: async () => ({
+        url: "https://t-http2.trycloudflare.com/s/22222222222222222222/",
+        expiresAt: new Date(Date.now() + 600_000).toISOString(),
+        control: "human",
+      }),
+    });
+    const waiter2 = httpCoord.acquireOrCoalesce({
+      accountId: "acct-http",
+      profileId: "/profiles/http-2",
+      sessionId: "sess-http-waiter-2",
+      realOrigin: "https://gist.github.com",
+      service: "GitHub",
+      notifyChannel: "email",
+      api: realHttpApi,
+      startShare: async () => {
+        throw new Error("should_not_start_second_share");
+      },
+    });
+    await vi.waitFor(() => expect(coalescedPaused).toBe(true), { timeout: 2_000 });
+    await httpCoord.completeForSession("sess-http-owner-2", { revoke: true });
+    expect((await waiter2).ended).toBe(true);
+    releaseCoalesced();
+    await vi.waitFor(
+      async () => {
+        const res = await fetch(`${mockApiBase}/t/server_coalesced_id_987654/open`, {
+          method: "POST",
+        });
+        expect(res.status).toBe(410);
+      },
+      { timeout: 2_000 },
+    );
   });
 });

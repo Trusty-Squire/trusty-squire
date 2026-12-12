@@ -133,6 +133,8 @@ export interface HeightenedAuthNotificationResult {
 
 export interface HumanTakeoverNotificationInput {
   prompt_kind: "human_takeover";
+  /** Optional broker-generated URL-safe attempt ID known before dispatch so handback can revoke mid-flight. */
+  attempt_id?: string;
   service: string;
   profile_id: string;
   session_id: string;

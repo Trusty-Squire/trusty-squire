@@ -9,6 +9,7 @@ import { buildEmailForwarder } from "../services/webhook-forwarder.js";
 import { notifyAccountUser, type TelegramSender } from "../services/user-notify.js";
 import {
   authenticateBrokerForTakeover,
+  isValidAttemptId,
   TAKEOVER_DEFAULT_TTL_MS,
   TAKEOVER_MAX_TTL_MS,
   validateRealOrigin,
@@ -289,7 +290,16 @@ export async function registerNotifyRoute(
             ? b.notify_channel
             : "auto";
 
-        const attemptId = randomBytes(16).toString("base64url");
+        let attemptId: string;
+        if (b.attempt_id !== undefined && b.attempt_id !== null) {
+          if (typeof b.attempt_id !== "string" || !isValidAttemptId(b.attempt_id)) {
+            reply.code(400).send({ error: "invalid_attempt_id" });
+            return;
+          }
+          attemptId = b.attempt_id;
+        } else {
+          attemptId = randomBytes(16).toString("base64url");
+        }
         const reservation = await opts.deps.humanTakeoverStore.reserveOrCoalesce({
           id: attemptId,
           accountId: account.id,
@@ -308,6 +318,10 @@ export async function registerNotifyRoute(
           burstCap: TAKEOVER_BURST_CAP,
         });
 
+        if (reservation.kind === "conflict") {
+          reply.code(409).send({ error: "attempt_id_conflict" });
+          return;
+        }
         if (reservation.kind === "rate_limited") {
           reply.code(429).send({ error: "takeover_rate_limited" });
           return;
@@ -553,6 +567,10 @@ export async function registerNotifyRoute(
           burstWindowMs: TAKEOVER_BURST_WINDOW_MS,
           burstCap: TAKEOVER_BURST_CAP,
         });
+        if (reservation.kind === "conflict") {
+          reply.code(409).send({ error: "attempt_id_conflict" });
+          return;
+        }
         if (reservation.kind === "rate_limited") {
           reply.code(429).send({ error: "takeover_rate_limited" });
           return;

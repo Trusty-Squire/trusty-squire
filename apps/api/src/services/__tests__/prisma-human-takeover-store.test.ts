@@ -15,6 +15,7 @@ describe("PrismaHumanTakeoverStore — advisory lock query & Postgres concurrenc
       }),
       humanTakeoverAttempt: {
         findMany: vi.fn(async () => []),
+        findUnique: vi.fn(async () => null),
         count: vi.fn(async () => 0),
         create: vi.fn(async ({ data }: { data: Record<string, unknown> }) => ({
           ...data,

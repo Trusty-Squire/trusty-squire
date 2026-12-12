@@ -574,4 +574,143 @@ describe("Authenticated human takeover relay & notifications", () => {
     });
     expect(afterRevoke.statusCode).toBe(410);
   });
+
+  it("revokes broker-generated attempt_id during paused email delivery so the emailed link cannot be redeemed after handback", async () => {
+    let releaseEmail!: () => void;
+    let emailPaused = false;
+    const sentEmails: SendDirectCall[] = [];
+    class PausingEmailForwarder extends EmailForwarder {
+      public override async sendDirect(params: SendDirectCall) {
+        emailPaused = true;
+        await new Promise<void>((resolve) => {
+          releaseEmail = resolve;
+        });
+        sentEmails.push(params);
+        return { success: true };
+      }
+    }
+
+    const owner = await createAccountWithTokens("paused-email@example.com");
+    const pausedApp = await buildServer({
+      deps,
+      emailForwarder: new PausingEmailForwarder([]),
+    });
+    await pausedApp.listen({ host: "127.0.0.1", port: 0 });
+    const port = (pausedApp.server.address() as AddressInfo).port;
+    const baseUrl = `http://127.0.0.1:${port}`;
+    try {
+      // Invalid attempt_id rejected with 400.
+      const badId = await fetch(`${baseUrl}/v1/notify/heightened-auth`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-machine-token": owner.machineToken,
+        },
+        body: JSON.stringify({
+          prompt_kind: "human_takeover",
+          attempt_id: "../bad",
+          service: "GitHub",
+          profile_id: "default-profile",
+          session_id: "sess-paused-email",
+          registrable_origin: "github.com",
+          real_origin: "https://github.com",
+          upstream_ticket_url: "https://share-example.trycloudflare.com/s/abcdef0123456789ABCDEF/",
+          expires_at: new Date(clockMs + 10 * 60_000).toISOString(),
+          notify_channel: "email",
+        }),
+      });
+      expect(badId.status).toBe(400);
+
+      // Broker supplies a known attempt_id before dispatching POST /v1/notify/heightened-auth.
+      const clientAttemptId = "broker_known_id_1234567890";
+      const notifyAbort = new AbortController();
+      const notifyPromise = fetch(`${baseUrl}/v1/notify/heightened-auth`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-machine-token": owner.machineToken,
+        },
+        body: JSON.stringify({
+          prompt_kind: "human_takeover",
+          attempt_id: clientAttemptId,
+          service: "GitHub",
+          profile_id: "default-profile",
+          session_id: "sess-paused-email",
+          registrable_origin: "github.com",
+          real_origin: "https://github.com",
+          upstream_ticket_url: "https://share-example.trycloudflare.com/s/abcdef0123456789ABCDEF/",
+          expires_at: new Date(clockMs + 10 * 60_000).toISOString(),
+          notify_channel: "email",
+        }),
+        signal: notifyAbort.signal,
+      }).catch(() => null);
+
+      // Wait until the API has reserved the attempt and paused inside email delivery.
+      await vi.waitFor(() => expect(emailPaused).toBe(true), { timeout: 2_000 });
+
+      // Simulate the broker aborting its HTTP request on handback AND revoking via the
+      // broker-generated attempt_id while email delivery is still paused!
+      notifyAbort.abort();
+      const revokeRes = await fetch(`${baseUrl}/v1/takeovers/${clientAttemptId}/revoke`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-machine-token": owner.machineToken,
+        },
+        body: JSON.stringify({ session_id: "sess-paused-email" }),
+      });
+      expect(revokeRes.status).toBe(200);
+      expect(await revokeRes.json()).toMatchObject({
+        ok: true,
+        revoked: true,
+        attempt_id: clientAttemptId,
+      });
+
+      // Let the API finish sending the email.
+      releaseEmail();
+      await notifyPromise;
+      await vi.waitFor(() => expect(sentEmails).toHaveLength(1), { timeout: 2_000 });
+      expect(sentEmails[0]!.text).toContain(`/t/${clientAttemptId}`);
+
+      // Opening or redeeming the emailed link MUST fail with 410 Gone.
+      const getLink = await fetch(`${baseUrl}/t/${clientAttemptId}`, {
+        headers: { cookie: owner.webCookie, accept: "text/html" },
+      });
+      expect(getLink.status).toBe(410);
+
+      const postOpen = await fetch(`${baseUrl}/t/${clientAttemptId}/open`, {
+        method: "POST",
+        headers: {
+          cookie: `${owner.webCookie}; ts_takeover_csrf=anytoken`,
+          "content-type": "application/x-www-form-urlencoded",
+        },
+        body: "csrf_token=anytoken",
+      });
+      expect(postOpen.status).toBe(410);
+
+      // Reusing the same attempt_id returns 409 Conflict instead of overwriting.
+      const conflictRes = await fetch(`${baseUrl}/v1/notify/heightened-auth`, {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          "x-machine-token": owner.machineToken,
+        },
+        body: JSON.stringify({
+          prompt_kind: "human_takeover",
+          attempt_id: clientAttemptId,
+          service: "GitHub",
+          profile_id: "default-profile",
+          session_id: "sess-paused-email",
+          registrable_origin: "github.com",
+          real_origin: "https://github.com",
+          upstream_ticket_url: "https://share-example.trycloudflare.com/s/abcdef0123456789ABCDEF/",
+          expires_at: new Date(clockMs + 10 * 60_000).toISOString(),
+          notify_channel: "none",
+        }),
+      });
+      expect(conflictRes.status).toBe(409);
+    } finally {
+      await pausedApp.close();
+    }
+  });
 });

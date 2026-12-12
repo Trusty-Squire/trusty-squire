@@ -43,7 +43,8 @@ export interface CreateHumanTakeoverAttemptInput {
 export type ReserveTakeoverOutcome =
   | { readonly kind: "created"; readonly attempt: HumanTakeoverAttemptRecord }
   | { readonly kind: "coalesced"; readonly attempt: HumanTakeoverAttemptRecord }
-  | { readonly kind: "rate_limited" };
+  | { readonly kind: "rate_limited" }
+  | { readonly kind: "conflict" };
 
 export interface ReserveTakeoverInput {
   readonly id: string;
@@ -195,6 +196,10 @@ export class InMemoryHumanTakeoverStore implements HumanTakeoverStore {
         existing.expires_at = input.expiresAt;
       }
       return { kind: "coalesced", attempt: { ...existing } };
+    }
+
+    if (this.records.has(input.id)) {
+      return { kind: "conflict" };
     }
 
     const recentCount = this.countRecentByAccountSync(
@@ -423,6 +428,13 @@ export class PrismaHumanTakeoverStore implements HumanTakeoverStore {
           };
         }
         return { kind: "coalesced" as const, attempt: { ...existing } };
+      }
+
+      const existingById = await tx.humanTakeoverAttempt.findUnique({
+        where: { id: input.id },
+      });
+      if (existingById !== null) {
+        return { kind: "conflict" as const };
       }
 
       const recentCount = await tx.humanTakeoverAttempt.count({
