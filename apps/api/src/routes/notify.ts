@@ -41,17 +41,52 @@ function pruneDedupe(nowMs: number): void {
   }
 }
 
+type PromptKind = "number_match" | "tap_confirm" | "unreadable" | "captcha";
+
+/** A live-share link the broker started; only absolute http(s) URLs are relayed. */
+function parseShareUrl(value: unknown): string | null | undefined {
+  if (value === undefined || value === null) return null;
+  if (typeof value !== "string" || value.length === 0 || value.length > 2000) return undefined;
+  try {
+    const url = new URL(value);
+    return url.protocol === "https:" || url.protocol === "http:" ? url.toString() : undefined;
+  } catch {
+    return undefined;
+  }
+}
+
 function buildEmail(opts: {
   digit: string | null;
-  promptKind: "number_match" | "tap_confirm" | "unreadable";
+  promptKind: PromptKind;
   service: string;
   windowSeconds: number;
   attemptId: string;
   challengeRevision: string;
   observedAt: string;
   expiresAt: string | null;
+  shareUrl: string | null;
 }): { subject: string; text: string } {
   const minutes = Math.max(1, Math.round(opts.windowSeconds / 60));
+  if (opts.promptKind === "captcha") {
+    return {
+      subject: `Trusty Squire: complete a human check for ${opts.service}`,
+      text: [
+        `The ${opts.service} sign-up is waiting on a human check (captcha) that Trusty Squire couldn't clear.`,
+        ``,
+        opts.shareUrl !== null
+          ? `Open this link and complete the check in the shared browser: ${opts.shareUrl}`
+          : `Open the browser session running the sign-up and complete the check there.`,
+        `The sign-up continues in the same session once the check passes.`,
+        ``,
+        `You have about ${minutes} minute${minutes === 1 ? "" : "s"}.`,
+        `Observed: ${opts.observedAt}`,
+        `Expires: ${opts.expiresAt ?? "unknown; use only while the check remains visible"}`,
+        `Attempt: ${opts.attemptId} / ${opts.challengeRevision}`,
+        ``,
+        `— Trusty Squire`,
+      ].join("\n"),
+    };
+  }
   if (opts.digit !== null) {
     return {
       subject: `Trusty Squire: tap ${opts.digit} on your phone for ${opts.service}`,
@@ -152,12 +187,19 @@ export async function registerNotifyRoute(
       // or an unreadable number-match challenge.
       const rawDigit = b.digit;
       const digit = typeof rawDigit === "string" && /^\d{1,3}$/.test(rawDigit) ? rawDigit : null;
-      const promptKind: "number_match" | "tap_confirm" | "unreadable" =
+      const promptKind: PromptKind =
         digit !== null
           ? "number_match"
-          : b.prompt_kind === "tap_confirm" || b.challenge_kind === "verification"
-            ? "tap_confirm"
-            : "unreadable";
+          : b.prompt_kind === "captcha"
+            ? "captcha"
+            : b.prompt_kind === "tap_confirm" || b.challenge_kind === "verification"
+              ? "tap_confirm"
+              : "unreadable";
+      const shareUrl = parseShareUrl(b.share_url);
+      if (shareUrl === undefined) {
+        reply.code(400).send({ error: "invalid_share_url" });
+        return;
+      }
 
       const rawWindow = b.window_seconds;
       const windowSeconds =
@@ -200,9 +242,26 @@ export async function registerNotifyRoute(
 
       const nowMs = now().getTime();
       pruneDedupe(nowMs);
-      const dedupeKey = JSON.stringify([account.id, attemptId, challengeRevision]);
-      const prior = recentSends.get(dedupeKey);
-      if (prior !== undefined && nowMs - prior.sentAt < DEDUPE_WINDOW_MS) {
+      // Captcha alerts dedupe per share link: a replacement link (the earlier
+      // share was closed) is delivered once, repeats of a link are deduped,
+      // and an alert without a link is deduped once any alert was delivered.
+      const captchaLink =
+        promptKind === "captcha" ? (shareUrl !== null ? `link:${shareUrl}` : "linkless") : null;
+      const keyFor = (link: string | null): string =>
+        JSON.stringify(
+          link === null
+            ? [account.id, attemptId, challengeRevision]
+            : [account.id, attemptId, challengeRevision, link],
+        );
+      const dedupeKey = keyFor(captchaLink);
+      const anyCaptchaKey = keyFor("any");
+      const freshSend = (key: string) => {
+        const entry = recentSends.get(key);
+        return entry !== undefined && nowMs - entry.sentAt < DEDUPE_WINDOW_MS ? entry : undefined;
+      };
+      const prior =
+        freshSend(dedupeKey) ?? (captchaLink === "linkless" ? freshSend(anyCaptchaKey) : undefined);
+      if (prior !== undefined) {
         reply.code(200).send({
           ...prior.result,
           sent: false,
@@ -239,6 +298,7 @@ export async function registerNotifyRoute(
             challengeRevision,
             observedAt,
             expiresAt,
+            shareUrl: promptKind === "captcha" ? shareUrl : null,
           });
           const outcome = await notifyAccountUser(
             {
@@ -284,6 +344,7 @@ export async function registerNotifyRoute(
       }
 
       recentSends.set(dedupeKey, { sentAt: nowMs, result });
+      if (captchaLink !== null) recentSends.set(anyCaptchaKey, { sentAt: nowMs, result });
       pruneDedupe(nowMs);
       reply.code(200).send({
         ...result,

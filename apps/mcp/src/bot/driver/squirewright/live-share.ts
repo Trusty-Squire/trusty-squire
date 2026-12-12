@@ -121,8 +121,12 @@ export function createSquirewrightLiveShareProvider(
       if (signal?.aborted) {
         throw signal.reason ?? new Error("share_aborted");
       }
+      const cdpSessionId = driver.getPageCdpSessionId(handle);
       if (active !== null && !active.life.stopped) {
-        if (active.tunnel.alive?.() === false) {
+        // Reuse only a live share that streams the requested page; a share
+        // bound to another tab is ended (its owner's onEnded fires) and a new
+        // one is started for this page.
+        if (active.tunnel.alive?.() === false || active.cdpSessionId !== cdpSessionId) {
           await stopActive();
         } else {
           return {
@@ -133,7 +137,6 @@ export function createSquirewrightLiveShareProvider(
         }
       }
 
-      const cdpSessionId = driver.getPageCdpSessionId(handle);
       const token = randomBytes(32).toString("base64url");
       const basePath = `/s/${token}/`;
       const streamPath = `${basePath}stream`;
