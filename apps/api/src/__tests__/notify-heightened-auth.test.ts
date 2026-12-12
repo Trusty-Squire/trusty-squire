@@ -223,6 +223,77 @@ describe("POST /v1/notify/heightened-auth", () => {
     expect(forwarder.calls).toHaveLength(1);
   });
 
+  it("delivers a captcha hand-off with its live share link over Telegram, else email", async () => {
+    const shareUrl = "https://share.trustysquire.ai/s/captcha-token/";
+    const token = await issueAccountToken("user@example.com");
+    const emailed = await post(token, {
+      service: "beatapi.io",
+      digit: null,
+      prompt_kind: "captcha",
+      share_url: shareUrl,
+    });
+    expect(emailed.statusCode).toBe(200);
+    expect(forwarder.calls[0]?.subject).toBe(
+      "Trusty Squire: complete a human check for beatapi.io",
+    );
+    expect(forwarder.calls[0]?.text ?? "").toContain(shareUrl);
+
+    process.env.TELEGRAM_BOT_TOKEN = "test-token";
+    const telegramFetch = vi.fn(async () => new Response("{}", { status: 200 }));
+    vi.stubGlobal("fetch", telegramFetch);
+    const tokenRow = await deps.agentSessionStore.findActiveByHash(hashToken(token), new Date());
+    await deps.accountStore.setTelegramChatId(tokenRow!.account_id, "chat-42");
+    const sent = await post(token, {
+      service: "beatapi.io",
+      digit: null,
+      prompt_kind: "captcha",
+      share_url: shareUrl,
+      challenge_revision: "revision-2",
+    });
+    expect(sent.json()).toMatchObject({ sent: true, delivery: { channel: "telegram" } });
+    const [, init] = telegramFetch.mock.calls[0] as unknown as [string, RequestInit];
+    expect((JSON.parse(String(init.body)) as { text: string }).text).toContain(shareUrl);
+    expect(forwarder.calls).toHaveLength(1);
+  });
+
+  it("follows a delivered linkless captcha alert once with the link-bearing alert", async () => {
+    const token = await issueAccountToken("user@example.com");
+    const base = { service: "beatapi.io", digit: null, prompt_kind: "captcha" };
+    const link = { ...base, share_url: "https://share.trustysquire.ai/s/late/" };
+    expect((await post(token, base)).json()).toMatchObject({ sent: true });
+    expect((await post(token, base)).json()).toMatchObject({ sent: false, deduped: true });
+    expect((await post(token, link)).json()).toMatchObject({ sent: true });
+    expect((await post(token, link)).json()).toMatchObject({ sent: false, deduped: true });
+    expect((await post(token, base)).json()).toMatchObject({ sent: false, deduped: true });
+    expect(forwarder.calls).toHaveLength(2);
+    expect(forwarder.calls[1]?.text ?? "").toContain("https://share.trustysquire.ai/s/late/");
+  });
+
+  it("delivers a replacement captcha share link once and dedupes its repeats", async () => {
+    const token = await issueAccountToken("user@example.com");
+    const base = { service: "beatapi.io", digit: null, prompt_kind: "captcha" };
+    const first = { ...base, share_url: "https://share.trustysquire.ai/s/first/" };
+    const replaced = { ...base, share_url: "https://share.trustysquire.ai/s/replaced/" };
+    expect((await post(token, first)).json()).toMatchObject({ sent: true });
+    expect((await post(token, replaced)).json()).toMatchObject({ sent: true });
+    expect((await post(token, replaced)).json()).toMatchObject({ sent: false, deduped: true });
+    expect((await post(token, first)).json()).toMatchObject({ sent: false, deduped: true });
+    expect((await post(token, base)).json()).toMatchObject({ sent: false, deduped: true });
+    expect(forwarder.calls.map((c) => (c.text ?? "").includes("/s/replaced/"))).toEqual([false, true]);
+  });
+
+  it("rejects a non-http(s) share link", async () => {
+    const token = await issueAccountToken("user@example.com");
+    const res = await post(token, {
+      service: "beatapi.io",
+      prompt_kind: "captcha",
+      share_url: "javascript:alert(1)",
+    });
+    expect(res.statusCode).toBe(400);
+    expect(res.json()).toMatchObject({ error: "invalid_share_url" });
+    expect(forwarder.calls).toHaveLength(0);
+  });
+
   it("rejects missing service", async () => {
     const token = await issueAccountToken("user@example.com");
     const res = await post(token, { digit: "8" });

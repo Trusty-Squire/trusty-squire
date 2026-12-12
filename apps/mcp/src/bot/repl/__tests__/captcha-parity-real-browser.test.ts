@@ -11,16 +11,21 @@
 
 import { createServer, type RequestListener, type Server } from "node:http";
 import type { AddressInfo } from "node:net";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { HeightenedAuthNotificationInput } from "../../../api-client.js";
+import { BrokerAuthority } from "../../broker/authority.js";
 import {
   attemptTier1LocalCaptcha,
+  createSquirewrightLiveShareProvider,
   decodePng,
   resolveSquirewrightChromeBinary,
   SquirewrightDriver,
+  SquirewrightSessionView,
   type CaptchaVisionChallenge,
 } from "../../driver/index.js";
 import type { CaptchaFrameClassification } from "../../driver/squirewright/captcha-tier1.js";
 import type { PageHandle } from "../../driver/types.js";
+import { ReplBrokerBridge } from "../broker-bridge.js";
 
 const CHROME_BINARY = resolveSquirewrightChromeBinary();
 const WIDGET_HOST = "widget.captchafixture.test";
@@ -63,6 +68,21 @@ const TURNSTILE_WIDGET = `<html><body style="margin:0">
       '<input id="cb" type="checkbox" style="width:22px;height:22px;margin:0"><span>Verify you are human</span></label>';
     root.getElementById("cb").addEventListener("click", (ev) => {
       parent.postMessage({ turnstileToken: "0.synthetic-parent-token", trusted: ev.isTrusted }, "*");
+    });
+  </script>
+</body></html>`;
+
+/** Turnstile-style widget whose checkbox never passes (the provider refuses the click). */
+const REFUSING_TURNSTILE_WIDGET = `<html><body style="margin:0">
+  <div id="host"></div>
+  <script>
+    const root = document.getElementById("host").attachShadow({ mode: "closed" });
+    root.innerHTML = '<label style="display:flex;align-items:center;gap:8px;padding:12px;font:14px sans-serif">' +
+      '<input id="cb" type="checkbox" style="width:22px;height:22px;margin:0"><span id="msg">Verify you are human</span></label>';
+    root.getElementById("cb").addEventListener("click", (ev) => {
+      ev.preventDefault();
+      window.__clicks = (window.__clicks || 0) + 1;
+      root.getElementById("msg").textContent = "Verification failed";
     });
   </script>
 </body></html>`;
@@ -222,8 +242,11 @@ describe.runIf(CHROME_BINARY !== null)("Squirewright CAPTCHA parity (real Chrome
     while (cleanups.length > 0) await cleanups.pop()!().catch(() => undefined);
   });
 
-  async function launch(): Promise<{ sw: SquirewrightDriver; methods: string[] }> {
+  async function launch(
+    extra: Parameters<typeof SquirewrightDriver.launch>[0] = {},
+  ): Promise<{ sw: SquirewrightDriver; methods: string[] }> {
     const sw = await SquirewrightDriver.launch({
+      ...extra,
       executablePath: CHROME_BINARY!,
       headless: true,
       humanize: true,
@@ -444,5 +467,219 @@ describe.runIf(CHROME_BINARY !== null)("Squirewright CAPTCHA parity (real Chrome
     expect(["solved", "none"]).toContain(after.status);
     expect(await sw.evaluate(handle, "window.__gridSolved")).toBe(true);
     expectNoForbiddenCdp(methods);
+  }, 60_000);
+
+  it("(e) hands a Turnstile checkbox that never passes to the owner via live share + notifyHeightenedAuth", async () => {
+    const srv = await startServer((req, res) => {
+      if (req.url === "/ts-widget-refused") return html(res, REFUSING_TURNSTILE_WIDGET);
+      html(
+        res,
+        `<html><body style="margin:0;padding:24px">
+          <form><input type="hidden" name="cf-turnstile-response" value="">
+            <button type="button" disabled>Continue with Google</button></form>
+          <iframe src="http://${WIDGET_HOST}:${String(req.socket.localPort ?? 0)}/ts-widget-refused" style="width:300px;height:65px;border:0"></iframe>
+        </body></html>`,
+      );
+    });
+    cleanups.push(() => srv.close());
+    const { sw } = await launch({
+      captchaOptions: { classifyFrameUrl: syntheticClassify, verifyTimeoutMs: 600, maxAttempts: 2 },
+    });
+    const first = await sw.currentPage();
+    const sessionView = new SquirewrightSessionView(sw, first.handle.pageId);
+
+    const authority = new BrokerAuthority();
+    const principal = { clientId: "c1", agentId: "a1" };
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "t1",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const shareUrl = "https://share.test/s/captcha-token/";
+    const startShare = vi.fn(async () => ({
+      url: shareUrl,
+      expiresAt: new Date(Date.now() + 15 * 60_000).toISOString(),
+      control: "human" as const,
+    }));
+    const notified: HeightenedAuthNotificationInput[] = [];
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver: sessionView,
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => ({ status: "unavailable" as const }),
+        resolveCardSecret: async () => null,
+      },
+      liveShare: { startShare, stopShare: async () => ({ stopped: true }) },
+      notifyHeightenedAuth: async (payload) => {
+        notified.push(payload);
+        return { sent: true };
+      },
+    });
+    cleanups.push(async () => {
+      bridge.close();
+    });
+
+    const reply = await bridge.dispatch("nav-1", "page.navigate", { url: `${srv.origin}/` });
+    expect(reply.ok).toBe(true);
+    // Squire's own clicker tried the checkbox and the widget never passed.
+    expect(reply.result).toMatchObject({
+      status: "needs_owner_action",
+      reason: "captcha_unsolved",
+      kind: "turnstile",
+      attempts: 2,
+      shareUrl,
+    });
+    // Surfaced to the operator agent on the receipt the REPL tool reads.
+    expect(reply.receipt).toMatchObject({ status: "needs_owner_action", shareUrl });
+    expect(startShare).toHaveBeenCalledTimes(1);
+    // Telegram/email go through the existing heightened-auth notify path.
+    await vi.waitFor(() => expect(notified).toHaveLength(1));
+    expect(notified[0]).toMatchObject({
+      service: "127.0.0.1",
+      prompt_kind: "captcha",
+      share_url: shareUrl,
+      digit: null,
+    });
+    // The session stays on the gated page for the person to finish.
+    const page = await sessionView.currentPage();
+    expect(page.url.startsWith(srv.origin)).toBe(true);
+    expect(await sw.evaluate(page.handle, 'document.querySelector("[name=cf-turnstile-response]").value')).toBe("");
+  }, 60_000);
+
+  it("(f) binds the captcha share to the gated tab and keeps one pin per share across repeat escalations", async () => {
+    const srv = await startServer((req, res) => {
+      if (req.url === "/ts-widget-refused") return html(res, REFUSING_TURNSTILE_WIDGET);
+      if (req.url === "/other") return html(res, "<html><body>Another tab</body></html>");
+      html(
+        res,
+        `<html><body style="margin:0;padding:24px">
+          <iframe src="http://${WIDGET_HOST}:${String(req.socket.localPort ?? 0)}/ts-widget-refused" style="width:300px;height:65px;border:0"></iframe>
+        </body></html>`,
+      );
+    });
+    cleanups.push(() => srv.close());
+    const { sw } = await launch({
+      captchaOptions: { classifyFrameUrl: syntheticClassify, verifyTimeoutMs: 400, maxAttempts: 1 },
+    });
+    const liveShare = createSquirewrightLiveShareProvider(sw, async (port) => ({
+      url: `http://127.0.0.1:${port}`,
+      close: async () => undefined,
+    }));
+    cleanups.push(async () => {
+      await liveShare.stopShare();
+    });
+
+    const gated = await sw.currentPage();
+    // A share is already open on another tab.
+    const other = await sw.newPage({ url: `${srv.origin}/other` });
+    let otherEnded = false;
+    const otherShare = await liveShare.startShare({
+      handle: other.handle,
+      onEnded: () => {
+        otherEnded = true;
+      },
+    });
+
+    const sessionView = new SquirewrightSessionView(sw, gated.handle.pageId);
+    const authority = new BrokerAuthority();
+    const principal = { clientId: "c1", agentId: "a1" };
+    const sessionId = await authority.open(principal, async () => ({
+      targetId: "t1",
+      invoke: async () => ({ ok: true }),
+      close: async () => true,
+      orphan: async () => undefined,
+    }));
+    const pins = new Set<string>();
+    const notified: HeightenedAuthNotificationInput[] = [];
+    const bridge = new ReplBrokerBridge({
+      authority,
+      sessionId,
+      principal,
+      driver: sessionView,
+      vault: {
+        list: async () => [],
+        cards: async () => [],
+        resolveLoginSecret: async () => null,
+        resolveOtpSecret: async () => ({ status: "unavailable" as const }),
+        resolveCardSecret: async () => null,
+      },
+      liveShare,
+      notifyHeightenedAuth: async (payload) => {
+        notified.push(payload);
+        return { sent: true };
+      },
+      onPinSession: (kind, pinId) => {
+        const key = `${kind}:${pinId ?? "anon"}`;
+        pins.add(key);
+        return () => {
+          pins.delete(key);
+        };
+      },
+    });
+    cleanups.push(async () => {
+      bridge.close();
+    });
+
+    const reply = await bridge.dispatch("nav-1", "page.navigate", {
+      pageId: gated.handle.pageId,
+      url: `${srv.origin}/`,
+    });
+    expect(reply.ok).toBe(true);
+    const result = reply.result as { status: string; shareUrl?: string; pageId: string; docGen: number };
+    expect(result.status).toBe("needs_owner_action");
+    // The other tab's share was ended and a new one opened for the gated tab.
+    expect(otherEnded).toBe(true);
+    expect(result.shareUrl).toBeDefined();
+    expect(result.shareUrl).not.toBe(otherShare.url);
+    expect((await fetch(result.shareUrl!)).status).toBe(200);
+    expect(pins.size).toBe(1);
+
+    // Repeated escalation on the same page reuses the share and its single pin.
+    const handle = (await sessionView.currentPage()).handle;
+    const again = await bridge.escalateCaptchaOwnerAction(
+      handle,
+      { kind: "turnstile", reason: "captcha_unsolved", pageUrl: `${srv.origin}/` },
+      new AbortController().signal,
+    );
+    expect(again.shareUrl).toBe(result.shareUrl);
+    expect(pins.size).toBe(1);
+
+    // Escalating on the other tab, then back on the gated tab: each switch
+    // closes the previous share, and the owner gets each fresh link once.
+    const otherHandle = (await sw.listPages()).find((p) => p.handle.pageId === other.handle.pageId)!.handle;
+    const onOther = await bridge.escalateCaptchaOwnerAction(
+      otherHandle,
+      { kind: "turnstile", reason: "captcha_unsolved", pageUrl: `${srv.origin}/other` },
+      new AbortController().signal,
+    );
+    expect(onOther.shareUrl).not.toBe(result.shareUrl);
+    const back = await bridge.escalateCaptchaOwnerAction(
+      handle,
+      { kind: "turnstile", reason: "captcha_unsolved", pageUrl: `${srv.origin}/` },
+      new AbortController().signal,
+    );
+    expect(back.shareUrl).not.toBe(result.shareUrl);
+    expect(back.shareUrl).not.toBe(onOther.shareUrl);
+    expect((await fetch(back.shareUrl!)).status).toBe(200);
+    expect(pins.size).toBe(1);
+    await bridge.escalateCaptchaOwnerAction(
+      handle,
+      { kind: "turnstile", reason: "captcha_unsolved", pageUrl: `${srv.origin}/` },
+      new AbortController().signal,
+    );
+    await vi.waitFor(() => expect(notified).toHaveLength(3));
+    await new Promise((r) => setTimeout(r, 20));
+    expect(notified.map((n) => n.share_url)).toEqual([result.shareUrl, onOther.shareUrl, back.shareUrl]);
+    expect(notified[0]!.challenge_revision).toBe(notified[2]!.challenge_revision);
+
+    // When the share ends, its pin is released.
+    await liveShare.stopShare();
+    expect(pins.size).toBe(0);
   }, 60_000);
 });

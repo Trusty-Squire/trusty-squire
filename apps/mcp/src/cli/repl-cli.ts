@@ -479,6 +479,12 @@ function writeTurnOutput(
   if (!turn.ok && turn.error !== undefined) {
     stderr.write(`[${turn.error.code}] ${turn.error.message}\n`);
   }
+  if (meta.needsOwnerAction !== undefined) {
+    stderr.write(`[needs_owner_action] ${meta.needsOwnerAction.reason}\n`);
+    if (meta.needsOwnerAction.shareUrl !== undefined) {
+      stderr.write(`Share URL: ${meta.needsOwnerAction.shareUrl}\n`);
+    }
+  }
   if (meta.resumeToken !== undefined && sessionId.length > 0) {
     writePlainTextHandoff(stderr, sessionId, meta.resumeToken);
   }
@@ -544,38 +550,46 @@ function fetchUsage(): string {
 function turnNeedsOwnerAction(
   turn: ReplTurnResult,
   priorOwnerAction?: NeedsOwnerActionStatus,
+  linklessOnly = false,
 ): NeedsOwnerActionStatus | undefined {
-  let activeShareOwnerAction: NeedsOwnerActionStatus | undefined = priorOwnerAction;
-  let otherOwnerAction: NeedsOwnerActionStatus | undefined;
+  // Share-backed and linkless owner actions are tracked apart. A newer
+  // share-backed action (e.g. a captcha hand-off link) replaces an older one,
+  // including one carried in from before the turn; a later linkless action
+  // (e.g. vault_locked) never hides a live share URL. A successful
+  // page.stopShare clears the share-backed ones before it.
+  // With `linklessOnly`, only the linkless candidate is returned: the
+  // fallback used when the share-backed one's link turns out to be dead.
+  let shareBacked: NeedsOwnerActionStatus | undefined =
+    !linklessOnly && priorOwnerAction?.shareUrl !== undefined ? priorOwnerAction : undefined;
+  let linkless: NeedsOwnerActionStatus | undefined;
+  const carriedLinkless = priorOwnerAction?.shareUrl === undefined ? priorOwnerAction : undefined;
   let sawShareLifecycleReceipt = false;
   for (const r of turn.receipts) {
-    if (r.method === "page.share" && r.status === "needs_owner_action") {
-      sawShareLifecycleReceipt = true;
-      activeShareOwnerAction = {
+    if (r.status === "needs_owner_action") {
+      if (r.method === "page.share") sawShareLifecycleReceipt = true;
+      const action: NeedsOwnerActionStatus = {
         status: "needs_owner_action",
         reason: r.reason ?? r.message ?? "owner_action_required",
         ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
         receiptId: r.callId,
       };
+      if (action.shareUrl !== undefined) {
+        if (!linklessOnly) shareBacked = action;
+      }
+      else linkless = action;
     } else if (r.method === "page.stopShare" && r.status === "ok") {
       sawShareLifecycleReceipt = true;
-      activeShareOwnerAction = undefined;
-    } else if (r.status === "needs_owner_action") {
-      otherOwnerAction = {
-        status: "needs_owner_action",
-        reason: r.reason ?? r.message ?? "owner_action_required",
-        ...(r.shareUrl !== undefined ? { shareUrl: r.shareUrl } : {}),
-        receiptId: r.callId,
-      };
+      shareBacked = undefined;
     }
   }
-  if (activeShareOwnerAction !== undefined) return activeShareOwnerAction;
-  if (otherOwnerAction !== undefined) return otherOwnerAction;
+  if (shareBacked !== undefined) return shareBacked;
+  if (linkless !== undefined) return linkless;
   if (
     !sawShareLifecycleReceipt &&
     turn.ok &&
     isRecord(turn.value) &&
-    turn.value.status === "needs_owner_action"
+    turn.value.status === "needs_owner_action" &&
+    !(linklessOnly && typeof turn.value.shareUrl === "string")
   ) {
     return {
       status: "needs_owner_action",
@@ -587,7 +601,7 @@ function turnNeedsOwnerAction(
           : turn.receipts[turn.receipts.length - 1]?.callId ?? "cli_turn",
     };
   }
-  return undefined;
+  return carriedLinkless;
 }
 
 function turnHasPendingApproval(turn: ReplTurnResult): boolean {
@@ -604,7 +618,12 @@ function turnHasPendingApproval(turn: ReplTurnResult): boolean {
 }
 
 type CliOpenSessionResult =
-  | { readonly ok: true; readonly sessionId: string }
+  | {
+      readonly ok: true;
+      readonly sessionId: string;
+      /** Owner action the broker reported on a session it still opened (e.g. a captcha hand-off on landing). */
+      readonly landingOwnerAction?: NeedsOwnerActionStatus;
+    }
   | {
       readonly ok: false;
       readonly code: string;
@@ -713,6 +732,32 @@ function writeOpenOwnerActionOutput(
   }
 }
 
+/** Announce an owner action reported on open before the first interactive turn. */
+function writeLandingOwnerAction(
+  sessionId: string,
+  needsOwnerAction: NeedsOwnerActionStatus,
+  jsonMode: boolean,
+  stdout: Writable,
+  stderr: Writable,
+): void {
+  if (jsonMode) {
+    stdout.write(
+      `${JSON.stringify({
+        ok: true,
+        event: "needs_owner_action",
+        status: "needs_owner_action" as const,
+        sessionId,
+        needsOwnerAction,
+      })}\n`,
+    );
+    return;
+  }
+  stderr.write(`[needs_owner_action] ${needsOwnerAction.reason}\n`);
+  if (needsOwnerAction.shareUrl !== undefined) {
+    stderr.write(`Share URL: ${needsOwnerAction.shareUrl}\n`);
+  }
+}
+
 async function openBrokerSessionForCli(
   client: BrokerClient,
   url: string,
@@ -746,6 +791,14 @@ async function openBrokerSessionForCli(
       ...(ownerAction.observation !== undefined ? { observation: ownerAction.observation } : {}),
     };
   }
+  const obs = isRecord(raw.observation) ? raw.observation : undefined;
+  if (obs !== undefined && (obs.status === "needs_owner_action" || isRecord(obs.needsOwnerAction))) {
+    return {
+      ok: true,
+      sessionId: raw.sessionId,
+      landingOwnerAction: extractOpenOwnerAction(raw).needsOwnerAction,
+    };
+  }
   return { ok: true, sessionId: raw.sessionId };
 }
 
@@ -766,13 +819,18 @@ async function resumeBrokerSessionForCli(
 }
 
 type BrokerShareProbeState = "live" | "ended" | "expired" | "unknown";
+interface BrokerShareProbe {
+  readonly state: BrokerShareProbeState;
+  /** The link of the live share, when the broker reports it. */
+  readonly shareUrl?: string;
+}
 
 async function probeBrokerShareStatus(
   client: BrokerClient,
   sessionId: string,
   account: BrokerAccount | undefined,
-): Promise<BrokerShareProbeState> {
-  if (sessionId.length === 0 || !client.isConnected()) return "unknown";
+): Promise<BrokerShareProbe> {
+  if (sessionId.length === 0 || !client.isConnected()) return { state: "unknown" };
   try {
     const raw = (await client.call(
       "rpc",
@@ -786,18 +844,21 @@ async function probeBrokerShareStatus(
       `cli:share-status:${randomUUID()}`,
     )) as BrokerRpcResponse;
     if (raw.ok && isRecord(raw.result) && typeof raw.result.active === "boolean") {
-      return raw.result.active ? "live" : "ended";
+      if (!raw.result.active) return { state: "ended" };
+      return typeof raw.result.shareUrl === "string"
+        ? { state: "live", shareUrl: raw.result.shareUrl }
+        : { state: "live" };
     }
     if (!raw.ok && raw.error?.code === "stale_lease") {
-      return "expired";
+      return { state: "expired" };
     }
   } catch (err) {
     if (err instanceof BrokerRefusal && err.code === "stale_lease") {
-      return "expired";
+      return { state: "expired" };
     }
     // Older broker without page.shareStatus — fall back to receipt state.
   }
-  return "unknown";
+  return { state: "unknown" };
 }
 
 async function resolveLiveOwnerActionForCli(
@@ -805,6 +866,8 @@ async function resolveLiveOwnerActionForCli(
   client: BrokerClient,
   sessionId: string,
   account: BrokerAccount | undefined,
+  /** Linkless owner action still pending when the candidate's share link is dead. */
+  fallback?: NeedsOwnerActionStatus,
 ): Promise<{
   needsOwnerAction: NeedsOwnerActionStatus | undefined;
   sessionExpired: boolean;
@@ -816,12 +879,17 @@ async function resolveLiveOwnerActionForCli(
   if (candidate.shareUrl === undefined) {
     return { needsOwnerAction: candidate, sessionExpired: false };
   }
-  const state = await probeBrokerShareStatus(client, sessionId, account);
-  if (state === "expired") {
+  const probe = await probeBrokerShareStatus(client, sessionId, account);
+  if (probe.state === "expired") {
     return { needsOwnerAction: undefined, sessionExpired: true };
   }
-  if (state === "ended") {
-    return { needsOwnerAction: undefined, sessionExpired: false };
+  // A share that ended, or was replaced by one with a different link, leaves
+  // the reported link dead.
+  if (
+    probe.state === "ended" ||
+    (probe.shareUrl !== undefined && probe.shareUrl !== candidate.shareUrl)
+  ) {
+    return { needsOwnerAction: fallback, sessionExpired: false };
   }
   return { needsOwnerAction: candidate, sessionExpired: false };
 }
@@ -890,6 +958,7 @@ async function executeScriptAgainstBroker(params: {
   let sessionClosed = false;
   let nextResumeToken: string | undefined;
   let keepAliveForPendingApproval = false;
+  let landingOwnerAction: NeedsOwnerActionStatus | undefined;
   try {
     if (sessionId.length > 0) {
       await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
@@ -909,6 +978,7 @@ async function executeScriptAgainstBroker(params: {
       }
       sessionId = opened.sessionId;
       ownsSession = true;
+      landingOwnerAction = opened.landingOwnerAction;
     }
     host = createWireReplWorkerHost(
       wrapAccountRpcClient(client, account),
@@ -927,10 +997,11 @@ async function executeScriptAgainstBroker(params: {
     await host.close().catch(() => undefined);
     host = undefined;
     const ownerActionProbe = await resolveLiveOwnerActionForCli(
-      turnNeedsOwnerAction(turn),
+      turnNeedsOwnerAction(turn, landingOwnerAction),
       client,
       sessionId,
       account,
+      turnNeedsOwnerAction(turn, landingOwnerAction, true),
     );
     const needsOwnerAction = ownerActionProbe.needsOwnerAction;
     const sessionExpired = ownerActionProbe.sessionExpired;
@@ -1081,6 +1152,8 @@ async function runInteractiveRepl(params: {
   let sessionExpired = false;
   let nextResumeToken: string | undefined;
   let activeOwnerAction: NeedsOwnerActionStatus | undefined;
+  // Linkless owner action still pending behind a share-backed activeOwnerAction.
+  let activeFallback: NeedsOwnerActionStatus | undefined;
   try {
     if (sessionId.length > 0) {
       await resumeBrokerSessionForCli(client, sessionId, params.resumeToken, account);
@@ -1100,6 +1173,10 @@ async function runInteractiveRepl(params: {
       }
       sessionId = opened.sessionId;
       ownsSession = true;
+      if (opened.landingOwnerAction !== undefined) {
+        activeOwnerAction = opened.landingOwnerAction;
+        writeLandingOwnerAction(sessionId, activeOwnerAction, params.json, params.io.stdout, params.io.stderr);
+      }
     }
     host = createWireReplWorkerHost(
       wrapAccountRpcClient(client, account),
@@ -1140,11 +1217,17 @@ async function runInteractiveRepl(params: {
       if (lastExitCode === CLI_EXIT_OUTCOME_UNKNOWN) {
         hasOutcomeUnknown = true;
       }
+      activeFallback = turnNeedsOwnerAction(
+        turn,
+        activeOwnerAction?.shareUrl !== undefined ? activeFallback : activeOwnerAction,
+        true,
+      );
       const turnProbe = await resolveLiveOwnerActionForCli(
         turnNeedsOwnerAction(turn, activeOwnerAction),
         client,
         sessionId,
         account,
+        activeFallback,
       );
       activeOwnerAction = turnProbe.needsOwnerAction;
       if (turnProbe.sessionExpired) {
@@ -1167,6 +1250,7 @@ async function runInteractiveRepl(params: {
         client,
         sessionId,
         account,
+        activeFallback,
       );
       activeOwnerAction = exitProbe.needsOwnerAction;
       if (exitProbe.sessionExpired) {

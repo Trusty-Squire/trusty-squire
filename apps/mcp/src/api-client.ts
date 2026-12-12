@@ -95,7 +95,10 @@ export interface HeightenedAuthNotificationInput {
   attempt_id: string;
   challenge_revision: string;
   digit: string | null;
-  prompt_kind?: "number_match" | "tap_confirm" | "unreadable";
+  /** `captcha`: a captcha Squire could not clear needs the owner to complete it. */
+  prompt_kind?: "number_match" | "tap_confirm" | "unreadable" | "captcha";
+  /** Live browser share link the owner opens to complete a `captcha` prompt. */
+  share_url?: string;
   observed_at: string;
   expires_at: string | null;
   window_seconds: number;

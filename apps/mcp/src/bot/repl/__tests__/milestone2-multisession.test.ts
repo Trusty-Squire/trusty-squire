@@ -2862,4 +2862,336 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
       rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it("keeps a live page.share URL over a later vault_locked, and falls back to vault_locked once the share is dead (CLI + MCP)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m2-share-vault-locked-"));
+    const sock = join(dir, "broker.sock");
+    const shareUrl = "https://share.test/s/live/";
+    let opened = 0;
+    let shareState: "live" | "ended" | "replaced" = "live";
+    const handoffs: string[] = [];
+    const receipt = (callId: string, method: string, extra: Record<string, unknown> = {}) => ({
+      version: 1,
+      callId,
+      method,
+      status: "ok",
+      principal: { agentId: "a", clientId: "c" },
+      startedAt: Date.now(),
+      finishedAt: Date.now(),
+      ...extra,
+    });
+    const listener = await listenBroker(sock, {
+      connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+      call: async (_principal, method, params) => {
+        if (method === "open") {
+          opened += 1;
+          return { sessionId: `sess_vl_${opened}`, observation: { session_id: `sess_vl_${opened}` } };
+        }
+        if (method === "rpc") {
+          if (params.method === "page.share") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: { status: "needs_owner_action", reason: "Finish sign-in", shareUrl, receiptId: "r_share" },
+              receipt: receipt("r_share", "page.share", {
+                status: "needs_owner_action",
+                reason: "Finish sign-in",
+                shareUrl,
+              }),
+            };
+          }
+          if (params.method === "vault.list") {
+            return {
+              rpcVersion: 1,
+              ok: false,
+              error: { code: "vault_locked", message: "Vault locked" },
+              receipt: receipt("r_vault", "vault.list", {
+                status: "needs_owner_action",
+                code: "vault_locked",
+                message: "Vault locked",
+              }),
+            };
+          }
+          if (params.method === "page.shareStatus") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result:
+                shareState === "ended"
+                  ? { active: false }
+                  : { active: true, shareUrl: shareState === "live" ? shareUrl : "https://share.test/s/other/" },
+              receipt: receipt("r_status", "page.shareStatus"),
+            };
+          }
+        }
+        if (method === "handoff") {
+          handoffs.push(String(params.sessionId));
+          return { sessionId: params.sessionId, resumeToken: "tok_vl", handedOff: true };
+        }
+        if (method === "close") return { closed: true };
+        throw new BrokerRefusal("unknown_method", method);
+      },
+      abort: () => false,
+      disconnect: async () => undefined,
+    });
+    const forwarder = new OperatorForwarder(sock, testGuard);
+    const mcpRuntime = new ReplToolRuntime(forwarder);
+    const code = `await page.share({ reason: "Finish sign-in" }); try { await vault.list(); } catch {} return "done";`;
+    try {
+      const out = captureStream();
+      expect(
+        await runReplCli(["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", code], {
+          stdout: out.stream,
+          stderr: captureStream().stream,
+          isTTY: false,
+          guard: testGuard,
+        }),
+      ).toBe(0);
+      const cli = JSON.parse(out.read()) as Record<string, unknown>;
+      expect(cli).toMatchObject({
+        status: "needs_owner_action",
+        needsOwnerAction: { shareUrl, receiptId: "r_share" },
+        resumeToken: "tok_vl",
+      });
+      expect((cli.receipts as Array<{ code?: string }>).some((r) => r.code === "vault_locked")).toBe(true);
+
+      const mcp = await mcpRuntime.execute({ url: "https://example.com", code });
+      expect(mcp).toMatchObject({
+        status: "needs_owner_action",
+        needsOwnerAction: { shareUrl, receiptId: "r_share" },
+        closed: false,
+      });
+
+      // The share expired or was replaced before the probe: the pending
+      // vault_locked action is reported instead and the session is kept.
+      for (const state of ["ended", "replaced"] as const) {
+        shareState = state;
+        const deadOut = captureStream();
+        const handoffsBefore = handoffs.length;
+        expect(
+          await runReplCli(["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", code], {
+            stdout: deadOut.stream,
+            stderr: captureStream().stream,
+            isTTY: false,
+            guard: testGuard,
+          }),
+        ).toBe(0);
+        const dead = JSON.parse(deadOut.read()) as Record<string, unknown>;
+        expect(dead).toMatchObject({
+          status: "needs_owner_action",
+          needsOwnerAction: { reason: "Vault locked", receiptId: "r_vault" },
+          resumeToken: "tok_vl",
+        });
+        expect((dead.needsOwnerAction as { shareUrl?: string }).shareUrl).toBeUndefined();
+        expect(handoffs.length).toBe(handoffsBefore + 1);
+
+        const deadMcp = await mcpRuntime.execute({ url: "https://example.com", code });
+        expect(deadMcp).toMatchObject({
+          status: "needs_owner_action",
+          needsOwnerAction: { reason: "Vault locked", receiptId: "r_vault" },
+          closed: false,
+        });
+        expect(deadMcp.needsOwnerAction?.shareUrl).toBeUndefined();
+      }
+    } finally {
+      await mcpRuntime.closeAll().catch(() => undefined);
+      await forwarder.close().catch(() => undefined);
+      await listener.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("surfaces a captcha hand-off reported on open or on navigate to a URL, keeps the session, and continues after the human check (CLI + MCP)", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "ts-m2-captcha-handoff-"));
+    const sock = join(dir, "broker.sock");
+    const landingShare = "https://share.test/s/landing/";
+    const navShare = "https://share.test/s/nav/";
+    let opened = 0;
+    let shareLive = true;
+    let liveShareUrl: string | undefined;
+    const handoffs: string[] = [];
+    const closes: string[] = [];
+    const receipt = (callId: string, method: string, extra: Record<string, unknown> = {}) => ({
+      version: 1,
+      callId,
+      method,
+      status: "ok",
+      principal: { agentId: "a", clientId: "c" },
+      startedAt: Date.now(),
+      finishedAt: Date.now(),
+      ...extra,
+    });
+    const listener = await listenBroker(sock, {
+      connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+      call: async (_principal, method, params) => {
+        if (method === "open") {
+          opened += 1;
+          const sessionId = `sess_cap_${opened}`;
+          return {
+            sessionId,
+            observation: {
+              session_id: sessionId,
+              status: "needs_owner_action",
+              needsOwnerAction: {
+                status: "needs_owner_action",
+                reason: "captcha_unsolved",
+                kind: "turnstile",
+                shareUrl: landingShare,
+              },
+              needs_user: { wall: "captcha_unsolved", reason: "captcha_unsolved", share_url: landingShare },
+            },
+          };
+        }
+        if (method === "rpc") {
+          if (params.method === "page.shareStatus") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: { active: shareLive, ...(liveShareUrl !== undefined ? { shareUrl: liveShareUrl } : {}) },
+              receipt: receipt("r_status", "page.shareStatus"),
+            };
+          }
+          if (params.method === "page.navigate") {
+            return {
+              rpcVersion: 1,
+              ok: true,
+              result: { status: "needs_owner_action", reason: "captcha_unsolved", shareUrl: navShare },
+              receipt: receipt("r_nav", "page.navigate", {
+                status: "needs_owner_action",
+                code: "needs_owner_action",
+                reason: "captcha_unsolved",
+                shareUrl: navShare,
+              }),
+            };
+          }
+        }
+        if (method === "handoff") {
+          handoffs.push(String(params.sessionId));
+          return { sessionId: params.sessionId, resumeToken: "tok_cap", handedOff: true };
+        }
+        if (method === "resume") return { resumed: true };
+        if (method === "close") {
+          if (typeof params.sessionId === "string") closes.push(params.sessionId);
+          return { closed: true };
+        }
+        throw new BrokerRefusal("unknown_method", method);
+      },
+      abort: () => false,
+      disconnect: async () => undefined,
+    });
+    const forwarder = new OperatorForwarder(sock, testGuard);
+    const mcpRuntime = new ReplToolRuntime(forwarder);
+    try {
+      // 1. CLI exec: the landing hand-off is reported with its link and the
+      //    session is handed off (not closed) for resumption.
+      const out = captureStream();
+      const code = await runReplCli(
+        ["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", `return "landed";`],
+        { stdout: out.stream, stderr: captureStream().stream, isTTY: false, guard: testGuard },
+      );
+      expect(code).toBe(0);
+      const landed = JSON.parse(out.read()) as Record<string, unknown>;
+      expect(landed).toMatchObject({
+        ok: true,
+        value: "landed",
+        status: "needs_owner_action",
+        needsOwnerAction: { reason: "captcha_unsolved", shareUrl: landingShare },
+        sessionId: "sess_cap_1",
+        resumeToken: "tok_cap",
+      });
+      expect(handoffs).toContain("sess_cap_1");
+      expect(closes).toEqual([]);
+
+      // 1b. Plain-text exec prints the hand-off and its link with the resume line.
+      const textErr = captureStream();
+      expect(
+        await runReplCli(["exec", "--socket", sock, "--url", "https://example.com", "-e", `return "landed";`], {
+          stdout: captureStream().stream,
+          stderr: textErr.stream,
+          isTTY: false,
+          guard: testGuard,
+        }),
+      ).toBe(0);
+      const text = textErr.read();
+      expect(text).toContain("[needs_owner_action] captcha_unsolved");
+      expect(text).toContain(`Share URL: ${landingShare}`);
+      expect(text).toContain("resume with: --session sess_cap_2 --resume-token tok_cap");
+
+      // 1c. A captcha hit later in the script replaces the landing share: the
+      //     newer link is reported, checked against the live share.
+      liveShareUrl = navShare;
+      const out3 = captureStream();
+      expect(
+        await runReplCli(
+          ["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", `await page.navigate("https://example.com/next"); return "navigated";`],
+          { stdout: out3.stream, stderr: captureStream().stream, isTTY: false, guard: testGuard },
+        ),
+      ).toBe(0);
+      expect(JSON.parse(out3.read())).toMatchObject({
+        status: "needs_owner_action",
+        needsOwnerAction: { shareUrl: navShare, receiptId: "r_nav" },
+      });
+
+      // 1d. A reported link whose share was replaced is dead and not reported.
+      liveShareUrl = "https://share.test/s/someone-else/";
+      const out4 = captureStream();
+      expect(
+        await runReplCli(["exec", "--socket", sock, "--url", "https://example.com", "--json", "-e", `return "landed";`], {
+          stdout: out4.stream,
+          stderr: captureStream().stream,
+          isTTY: false,
+          guard: testGuard,
+        }),
+      ).toBe(0);
+      expect(JSON.parse(out4.read()).needsOwnerAction).toBeUndefined();
+      liveShareUrl = undefined;
+
+      // 2. After the person clears the check, the agent resumes the same session.
+      shareLive = false;
+      const out2 = captureStream();
+      const code2 = await runReplCli(
+        ["exec", "--socket", sock, "--session", "sess_cap_1", "--resume-token", "tok_cap", "--json", "-e", `return "continued";`],
+        { stdout: out2.stream, stderr: captureStream().stream, isTTY: false, guard: testGuard },
+      );
+      expect(code2).toBe(0);
+      const continued = JSON.parse(out2.read()) as Record<string, unknown>;
+      expect(continued).toMatchObject({ ok: true, value: "continued", sessionId: "sess_cap_1" });
+      expect(continued.needsOwnerAction).toBeUndefined();
+
+      // 3. MCP repl: the landing hand-off is surfaced and the session stays open.
+      shareLive = true;
+      const first = await mcpRuntime.execute({ url: "https://example.com", code: `return "landed";` });
+      expect(first).toMatchObject({
+        ok: true,
+        status: "needs_owner_action",
+        needsOwnerAction: { reason: "captcha_unsolved", shareUrl: landingShare },
+        sessionId: "sess_cap_5",
+        closed: false,
+      });
+
+      // 4. MCP repl with an existing session and a url: the navigate receipt is kept.
+      const nav = await mcpRuntime.execute({
+        sessionId: "sess_cap_5",
+        url: "https://example.com/next",
+        code: `return "navigated";`,
+      });
+      expect(nav).toMatchObject({
+        ok: true,
+        status: "needs_owner_action",
+        needsOwnerAction: { reason: "captcha_unsolved", shareUrl: navShare, receiptId: "r_nav" },
+      });
+      expect(nav.receipts.map((r) => r.method)).toContain("page.navigate");
+
+      // 5. After the human check the agent carries on in the same session.
+      shareLive = false;
+      const after = await mcpRuntime.execute({ sessionId: "sess_cap_5", code: `return "continued";` });
+      expect(after).toMatchObject({ ok: true, value: "continued", sessionId: "sess_cap_5", closed: false });
+      expect(after.status).toBeUndefined();
+    } finally {
+      await mcpRuntime.closeAll().catch(() => undefined);
+      await forwarder.close().catch(() => undefined);
+      await listener.close();
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
 });

@@ -194,8 +194,15 @@ export function createSquirewrightLiveShareProvider(
       if (signal?.aborted) {
         throw signal.reason ?? new Error("share_aborted");
       }
+      const initialCdpSessionId = driver.getPageCdpSessionId(handle);
       if (active !== null && !active.life.stopped) {
-        if (!gateway.isLive()) {
+        // Reuse only a live share that owns the requested page (either the root
+        // page or an adopted popup); a share bound to another tab is ended (its
+        // owner's onEnded fires) and a new one is started for this page.
+        const ownsRequestedPage = active.ownedPages.some(
+          (entry) => entry.cdpSessionId === initialCdpSessionId,
+        );
+        if (!gateway.isLive() || !ownsRequestedPage) {
           await stopActive();
         } else {
           return {
@@ -214,8 +221,6 @@ export function createSquirewrightLiveShareProvider(
           throw signal.reason ?? new Error("share_aborted");
         }
       }
-
-      const initialCdpSessionId = driver.getPageCdpSessionId(handle);
       const token = randomBytes(32).toString("base64url");
 
       let frameWidth = 1280;
