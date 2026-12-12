@@ -32,8 +32,8 @@ import {
 import { readGmailVerification, type GmailVerificationReader } from "../../gmail-verification.js";
 import {
   buildProfileProviderIdentities,
+  discoverGitHubAccounts,
   discoverGoogleAccounts,
-  extractGitHubUsernameFromCookies,
   type DiscoveredGoogleAccount,
 } from "../../provider-identity.js";
 import type { ProfileProcessIdentity } from "../../profile.js";
@@ -2509,14 +2509,19 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   /** Broker-only provider identity reader. Opens a private background tab in the
    * profile's default context, probes signed-in Google multi-login slots and
-   * GitHub's non-secret `dotcom_user` cookie, and never joins a caller's page
-   * family or exposes raw cookies/HTML. */
+   * GitHub multi-account switcher + non-secret `dotcom_user` cookie, and never
+   * joins a caller's page family or exposes raw cookies/HTML. */
   async readProviderIdentities(
     signal?: AbortSignal,
-    options?: { readonly gmailOrigin?: string; readonly myAccountOrigin?: string },
+    options?: {
+      readonly gmailOrigin?: string;
+      readonly myAccountOrigin?: string;
+      readonly githubOrigin?: string;
+    },
   ): Promise<{
     readonly google: readonly DiscoveredGoogleAccount[];
     readonly github: readonly string[];
+    readonly activeGitHubUsername: string | null;
   }> {
     const deadline = signal
       ? AbortSignal.any([signal, AbortSignal.timeout(10_000)])
@@ -2533,7 +2538,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
           signal: deadline,
         }),
       );
-      let github: string[] = [];
+      let github: readonly string[] = [];
+      let activeGitHubUsername: string | null = null;
       if (!deadline.aborted) {
         const cookieRes = await this.client
           .send<{
@@ -2546,10 +2552,16 @@ export class SquirewrightDriver implements ReplDriverBackend {
             typeof c.value === "string" &&
             typeof c.domain === "string",
         );
-        const username = extractGitHubUsernameFromCookies(cookies);
-        if (username !== null) github = [username];
+        const discoveredGitHub = await withOperatorRequestContext(deadline, () =>
+          discoverGitHubAccounts((url) => this.fetchText(handle, url, 3_000), cookies, {
+            ...(options?.githubOrigin !== undefined ? { githubOrigin: options.githubOrigin } : {}),
+            signal: deadline,
+          }),
+        );
+        github = discoveredGitHub.usernames;
+        activeGitHubUsername = discoveredGitHub.activeUsername;
       }
-      return { google, github };
+      return { google, github, activeGitHubUsername };
     } finally {
       await this.closePage(handle).catch(() => undefined);
     }

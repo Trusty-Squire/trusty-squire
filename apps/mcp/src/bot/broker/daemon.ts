@@ -435,6 +435,7 @@ export async function runBrokerDaemon(): Promise<void> {
     brokerVaultFetchPolicyPath(profilePathIdentity(CHROME_PROFILE_DIR));
   const operator = new OperatorBroker({
     registryBaseUrl: process.env.ADAPTER_REGISTRY_URL ?? "https://registry.trustysquire.ai",
+    defaultProfileDir: CHROME_PROFILE_DIR,
     ceremonyJournalPath,
     vaultFetchPolicyPath,
   });

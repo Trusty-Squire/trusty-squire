@@ -35,6 +35,7 @@ import {
   type CeremonyFinalizePlan,
   type InstallClaim,
 } from "../../install/ceremony-finalize.js";
+import { recordProfileSignIn, type DiscoveredGoogleAccount } from "../provider-identity.js";
 import type { OperatorBroker } from "./operator.js";
 
 const oauthProvider = z.enum(["google", "github"]);
@@ -124,12 +125,19 @@ export interface CeremonyFetchTextResult {
   bodyText: string;
 }
 
+export interface CeremonyProviderIdentitySnapshot {
+  readonly google: readonly DiscoveredGoogleAccount[];
+  readonly github: readonly string[];
+  readonly activeGitHubUsername: string | null;
+}
+
 /** The broker session tab the ceremony runs in (Squirewright / rpcV1). */
 export interface CeremonyTab {
   navigate(url: string): Promise<void>;
   observe(): Promise<CeremonyObservedControl[]>;
   click(ref: string): Promise<void>;
   fetchText(url: string): Promise<CeremonyFetchTextResult | null>;
+  readIdentities?(): Promise<CeremonyProviderIdentitySnapshot | null>;
   windowControl: {
     showPhone(): Promise<CeremonyDisplayClip>;
     restore(): Promise<void>;
@@ -171,6 +179,7 @@ interface LiveCeremony {
   finalize: CeremonyFinalizePlan;
   view: Extract<CeremonyView, { state: "live" }>;
   tab: CeremonyTab;
+  beforeIdentities: CeremonyProviderIdentitySnapshot | null;
   stopExposure: (() => Promise<void>) | null;
   deadline: number;
   claim: InstallClaim | null;
@@ -320,6 +329,7 @@ export class BrokerCeremonyHost {
       if (request.forceReloginProviders?.length) {
         await this.deps.logoutProviders(tab, request.confirmUrl, request.forceReloginProviders);
       }
+      const beforeIdentities = (await tab.readIdentities?.().catch(() => null)) ?? null;
       let live: LiveCeremony | null = null;
       exposure = await this.deps.expose({
         profileDir: this.deps.profileDir,
@@ -359,6 +369,7 @@ export class BrokerCeremonyHost {
           reused: false,
         },
         tab,
+        beforeIdentities,
         stopExposure: exposure.kind === "exposed" ? exposure.stop : null,
         deadline,
         claim: null,
@@ -465,8 +476,59 @@ export class BrokerCeremonyHost {
     return providers.includes("github");
   }
 
+  private async recordCeremonyIdentityRecency(live: LiveCeremony): Promise<void> {
+    if (live.session === null || typeof live.tab.readIdentities !== "function") return;
+    const after = await live.tab.readIdentities().catch(() => null);
+    if (after === null) return;
+    const beforeGoogle = new Set(
+      (live.beforeIdentities?.google ?? []).map((a) => a.email.toLowerCase()),
+    );
+    const addedGoogle = after.google
+      .filter((a) => !beforeGoogle.has(a.email.toLowerCase()))
+      .map((a) => a.email);
+    let signedInGoogleEmails: string[] = addedGoogle;
+    if (signedInGoogleEmails.length === 0 && after.google.length > 0) {
+      if (after.google.length === 1) {
+        signedInGoogleEmails = [after.google[0]!.email];
+      } else {
+        // Re-signing into an existing lower slot keeps its slot index unchanged;
+        // match a single live Google email shown on the finished confirm page.
+        const controls = await live.tab.observe().catch(() => []);
+        const observedText = controls.map((c) => c.label.toLowerCase()).join("\n");
+        const matched = after.google.filter((a) => observedText.includes(a.email.toLowerCase()));
+        if (matched.length === 1) {
+          signedInGoogleEmails = [matched[0]!.email];
+        }
+      }
+    }
+
+    const beforeGitHub = new Set((live.beforeIdentities?.github ?? []).map((u) => u.toLowerCase()));
+    const addedGitHub = after.github.filter((u) => !beforeGitHub.has(u.toLowerCase()));
+    const signedInGitHubUsernames: string[] = [...addedGitHub];
+    if (
+      after.activeGitHubUsername !== null &&
+      !signedInGitHubUsernames.some(
+        (u) => u.toLowerCase() === after.activeGitHubUsername!.toLowerCase(),
+      ) &&
+      (addedGitHub.length === 0 ||
+        after.activeGitHubUsername.toLowerCase() !==
+          (live.beforeIdentities?.activeGitHubUsername ?? "").toLowerCase())
+    ) {
+      signedInGitHubUsernames.push(after.activeGitHubUsername);
+    }
+
+    if (signedInGoogleEmails.length === 0 && signedInGitHubUsernames.length === 0) return;
+    await recordProfileSignIn(this.deps.profileDir, {
+      signedInAt: new Date(this.now()).toISOString(),
+      ...(live.session.account_id !== undefined ? { accountId: live.session.account_id } : {}),
+      ...(signedInGoogleEmails.length > 0 ? { signedInGoogleEmails } : {}),
+      ...(signedInGitHubUsernames.length > 0 ? { signedInGitHubUsernames } : {}),
+    }).catch(() => undefined);
+  }
+
   private end(live: LiveCeremony, reason: string): Promise<void> {
     live.ended ??= (async () => {
+      await this.recordCeremonyIdentityRecency(live).catch(() => undefined);
       // Helpers first (they are the daemon's own children); then the tab.
       // The display and the browser stay with the broker.
       await live.stopExposure?.().catch(() => undefined);
@@ -528,6 +590,7 @@ export function operatorCeremonyTab(
     | "open"
     | "rpc"
     | "ceremonyFetchText"
+    | "ceremonyReadProviderIdentities"
     | "ceremonyWindowControl"
     | "closeSession"
     | "disconnect"
@@ -623,6 +686,8 @@ export function operatorCeremonyTab(
       },
       fetchText: async (targetUrl: string) =>
         await operator.ceremonyFetchText(principal, owned, targetUrl),
+      readIdentities: async () =>
+        await operator.ceremonyReadProviderIdentities(principal, owned),
       windowControl,
       close: async () => {
         await windowControl.restore().catch(() => undefined);

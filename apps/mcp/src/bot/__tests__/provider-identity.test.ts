@@ -1,7 +1,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   openSession,
   type OperatorRpcTransport,
@@ -9,6 +9,7 @@ import {
 } from "../../client.js";
 import { ReplToolRuntime } from "../../tools/repl.js";
 import { brokerAccountBindingPath } from "../broker/account-binding.js";
+import { BrokerCeremonyHost, type CeremonyTab } from "../broker/ceremony.js";
 import { OperatorBroker } from "../broker/operator.js";
 import { BROKER_CAPABILITIES, type BrokerRpcResponse } from "../broker/protocol.js";
 import {
@@ -18,9 +19,12 @@ import {
   type OpaquePageInfo,
   type SquirewrightDriver,
 } from "../driver/index.js";
+import type { GmailVerificationOptions } from "../gmail-verification.js";
 import {
   buildProfileProviderIdentities,
+  discoverGitHubAccounts,
   discoverGoogleAccounts,
+  extractGitHubAccountsFromSwitcherHtml,
   extractGitHubUsernameFromCookies,
   readProfileSignInRecord,
   recordProfileSignIn,
@@ -36,6 +40,7 @@ function makeTempDir(prefix: string): string {
 }
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   while (tempDirs.length > 0) {
     rmSync(tempDirs.pop()!, { recursive: true, force: true });
   }
@@ -86,6 +91,7 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       "https://mail.google.com/mail/u/2/feed/atom",
     ]);
 
+    // Fallback for profiles predating googleSignIns metadata: highest slot wins.
     const identities = buildProfileProviderIdentities({
       profile: "work",
       ephemeral: false,
@@ -99,42 +105,192 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     ]);
     expect(identities.defaultGitHubUsername).toBe("lunchboxfortwo");
 
-    // Explicit pin overrides latest-signed-in tie-breaker.
+    // Per-identity Google recency overrides slot order (newer sign-in in lower slot /u/0/ wins).
+    const lowerSlotNewer = buildProfileProviderIdentities({
+      profile: "work",
+      ephemeral: false,
+      googleAccounts: accounts,
+      githubUsernames: ["lunchboxfortwo"],
+      googleSignIns: {
+        "second@company.com": "2026-12-11T09:00:00.000Z",
+        "first@gmail.com": "2026-12-11T12:00:00.000Z",
+      },
+    });
+    expect(lowerSlotNewer.defaultGoogleEmail).toBe("first@gmail.com");
+    expect(lowerSlotNewer.google).toEqual([
+      { email: "first@gmail.com", authUserIndex: 0, isDefault: true },
+      { email: "second@company.com", authUserIndex: 1, isDefault: false },
+    ]);
+
+    // Explicit pin overrides both recency and slot order.
     const pinned = buildProfileProviderIdentities({
       profile: "work",
       ephemeral: false,
       googleAccounts: accounts,
       githubUsernames: ["lunchboxfortwo"],
-      preferredGoogleEmail: "first@gmail.com",
+      googleSignIns: {
+        "first@gmail.com": "2026-12-11T12:00:00.000Z",
+      },
+      preferredGoogleEmail: "second@company.com",
     });
-    expect(pinned.defaultGoogleEmail).toBe("first@gmail.com");
-    expect(pinned.google[0]?.isDefault).toBe(true);
-    expect(pinned.google[1]?.isDefault).toBe(false);
+    expect(pinned.defaultGoogleEmail).toBe("second@company.com");
+    expect(pinned.google[0]?.isDefault).toBe(false);
+    expect(pinned.google[1]?.isDefault).toBe(true);
   });
 
-  it("extracts active GitHub username from non-secret dotcom_user cookie only", () => {
+  it("continues bounded probing past inconclusive Google slot probes and stops on confirmed end-of-list", async () => {
+    const fetched: string[] = [];
+    const accounts = await discoverGoogleAccounts(async (url) => {
+      fetched.push(url);
+      if (url === "https://mail.google.com/mail/u/0/feed/atom") {
+        // Failed Atom request on slot 0.
+        return null;
+      }
+      if (url === "https://myaccount.google.com/u/0/personal-info?hl=en") {
+        // Inconclusive MyAccount response (503 / missing chip) must not hide slot 1.
+        return { status: 503, finalUrl: url, bodyText: "Service Unavailable" };
+      }
+      if (url === "https://mail.google.com/mail/u/1/feed/atom") {
+        return {
+          status: 200,
+          finalUrl: url,
+          bodyText: "<feed><title>Gmail - Inbox for recovered@gmail.com</title></feed>",
+        };
+      }
+      if (url === "https://mail.google.com/mail/u/2/feed/atom") {
+        return { status: 401, finalUrl: url, bodyText: "Unauthorized" };
+      }
+      if (url === "https://myaccount.google.com/u/2/personal-info?hl=en") {
+        // Confirmed signed-out terminates discovery immediately.
+        return {
+          status: 200,
+          finalUrl: "https://accounts.google.com/v3/signin/identifier",
+          bodyText: "Sign in",
+        };
+      }
+      return null;
+    });
+
+    expect(accounts).toEqual([{ email: "recovered@gmail.com", authUserIndex: 1 }]);
+    expect(fetched).toEqual([
+      "https://mail.google.com/mail/u/0/feed/atom",
+      "https://myaccount.google.com/u/0/personal-info?hl=en",
+      "https://mail.google.com/mail/u/1/feed/atom",
+      "https://mail.google.com/mail/u/2/feed/atom",
+      "https://myaccount.google.com/u/2/personal-info?hl=en",
+    ]);
+
+    // Consecutive inconclusive slots stop at the bound (2) rather than scanning all 10 slots.
+    const offlineFetched: string[] = [];
+    const offline = await discoverGoogleAccounts(async (url) => {
+      offlineFetched.push(url);
+      return null;
+    });
+    expect(offline).toEqual([]);
+    expect(offlineFetched).toEqual([
+      "https://mail.google.com/mail/u/0/feed/atom",
+      "https://myaccount.google.com/u/0/personal-info?hl=en",
+      "https://mail.google.com/mail/u/1/feed/atom",
+      "https://myaccount.google.com/u/1/personal-info?hl=en",
+    ]);
+  });
+
+  it("discovers multiple signed-in GitHub identities and selects the most recent sign-in as default", async () => {
     const now = 2_000_000_000;
-    expect(
-      extractGitHubUsernameFromCookies(
-        [
-          { name: "user_session", value: "secret_token", domain: ".github.com", expires: now + 60 },
-          { name: "dotcom_user", value: "expired-user", domain: ".github.com", expires: now - 10 },
-          { name: "dotcom_user", value: "evil-user", domain: "notgithub.com", expires: now + 60 },
-          {
-            name: "dotcom_user",
-            value: "lunchboxfortwo",
-            domain: ".github.com",
-            expires: now + 60,
-          },
-        ],
-        now,
-      ),
-    ).toBe("lunchboxfortwo");
+    const cookies = [
+      { name: "user_session", value: "secret_token", domain: ".github.com", expires: now + 60 },
+      { name: "dotcom_user", value: "expired-user", domain: ".github.com", expires: now - 10 },
+      { name: "dotcom_user", value: "evil-user", domain: "notgithub.com", expires: now + 60 },
+      { name: "dotcom_user", value: "lunchboxfortwo", domain: ".github.com", expires: now + 60 },
+    ];
+    expect(extractGitHubUsernameFromCookies(cookies, now)).toBe("lunchboxfortwo");
     expect(
       extractGitHubUsernameFromCookies([
         { name: "dotcom_user", value: "bad user/value", domain: ".github.com" },
       ]),
     ).toBeNull();
+
+    // Multi-account switcher HTML extraction rejects /login redirects and invalid handles.
+    expect(
+      extractGitHubAccountsFromSwitcherHtml(
+        200,
+        "https://github.com/login",
+        '<input name="login" value="ignored">',
+      ),
+    ).toEqual([]);
+
+    const switcherUrls: string[] = [];
+    const discovered = await discoverGitHubAccounts(
+      async (url) => {
+        switcherUrls.push(url);
+        if (url === "https://github.com/account_switcher") {
+          return {
+            status: 200,
+            finalUrl: url,
+            bodyText: `
+              <form action="/sessions/account_switcher">
+                <input type="hidden" name="login" value="methoxine-debug" />
+                <button type="submit" aria-label="Switch to jellybean-beeline-test">Switch</button>
+                <div data-login="lunchboxfortwo">Active</div>
+                <input type="hidden" name="login" value="not valid/handle" />
+              </form>
+            `,
+          };
+        }
+        return null;
+      },
+      cookies,
+      { nowSec: now },
+    );
+
+    expect(discovered).toEqual({
+      usernames: ["methoxine-debug", "jellybean-beeline-test", "lunchboxfortwo"],
+      activeUsername: "lunchboxfortwo",
+    });
+    expect(switcherUrls).toEqual(["https://github.com/account_switcher"]);
+
+    // No network calls when no GitHub session cookies are present.
+    let calledWhenSignedOut = false;
+    const empty = await discoverGitHubAccounts(
+      async () => {
+        calledWhenSignedOut = true;
+        return null;
+      },
+      [],
+      { nowSec: now },
+    );
+    expect(empty).toEqual({ usernames: [], activeUsername: null });
+    expect(calledWhenSignedOut).toBe(false);
+
+    // Most recent per-identity GitHub sign-in wins over active dotcom_user.
+    const byRecency = buildProfileProviderIdentities({
+      profile: "work",
+      ephemeral: false,
+      googleAccounts: [],
+      githubUsernames: discovered.usernames,
+      activeGitHubUsername: discovered.activeUsername,
+      githubSignIns: {
+        lunchboxfortwo: "2026-12-10T10:00:00.000Z",
+        "jellybean-beeline-test": "2026-12-11T14:00:00.000Z",
+        "methoxine-debug": "2026-12-11T09:00:00.000Z",
+      },
+    });
+    expect(byRecency.defaultGitHubUsername).toBe("jellybean-beeline-test");
+    expect(byRecency.github).toEqual([
+      { username: "methoxine-debug", isDefault: false },
+      { username: "jellybean-beeline-test", isDefault: true },
+      { username: "lunchboxfortwo", isDefault: false },
+    ]);
+
+    // Fallback when no githubSignIns metadata exists: active dotcom_user wins.
+    const fallback = buildProfileProviderIdentities({
+      profile: "work",
+      ephemeral: false,
+      googleAccounts: [],
+      githubUsernames: discovered.usernames,
+      activeGitHubUsername: discovered.activeUsername,
+    });
+    expect(fallback.defaultGitHubUsername).toBe("lunchboxfortwo");
   });
 
   it("selects the latest signed-in compatible profile by default unless pinned or bound to another account", async () => {
@@ -171,6 +327,8 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       signedInAt: "2026-12-11T12:00:00.000Z",
       accountId: "acct_a",
       defaultGoogleEmail: "work@company.com",
+      signedInGoogleEmail: "work@company.com",
+      signedInGitHubUsername: "work-handle",
     });
     writeFileSync(
       brokerAccountBindingPath(otherAcctDir),
@@ -193,9 +351,20 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       { name: "personal", isDefault: false },
       { name: null, isDefault: false },
     ]);
-    // Verify record persistence preserves defaults across subsequent updates.
-    await recordProfileSignIn(workDir, { signedInAt: "2026-12-11T13:00:00.000Z" });
-    expect((await readProfileSignInRecord(workDir))?.defaultGoogleEmail).toBe("work@company.com");
+    // Verify record persistence preserves pinned defaults and per-identity timestamps across updates.
+    await recordProfileSignIn(workDir, {
+      signedInAt: "2026-12-11T13:00:00.000Z",
+      signedInGoogleEmail: "lower-slot@gmail.com",
+    });
+    const updated = await readProfileSignInRecord(workDir);
+    expect(updated?.defaultGoogleEmail).toBe("work@company.com");
+    expect(updated?.googleSignIns).toEqual({
+      "work@company.com": "2026-12-11T12:00:00.000Z",
+      "lower-slot@gmail.com": "2026-12-11T13:00:00.000Z",
+    });
+    expect(updated?.githubSignIns).toEqual({
+      "work-handle": "2026-12-11T12:00:00.000Z",
+    });
 
     // Explicit pin keeps defaultProfileDir even when a named profile is newer.
     const pinned = await resolveDefaultDurableProfile({
@@ -208,7 +377,102 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     expect(pinned.profile).toBeNull();
   });
 
-  it("exposes browser.identities over rpcV1, @trusty-squire/mcp/client, and sandboxed REPL with latest-signed-in profile selection and ephemeral isolation", async () => {
+  it("records per-identity Google and GitHub recency when a connect ceremony completes on an existing lower slot", async () => {
+    const profileDir = makeTempDir("ts-ceremony-recency-");
+    await recordProfileSignIn(profileDir, {
+      signedInAt: "2026-12-10T10:00:00.000Z",
+      signedInGoogleEmail: "higher-slot@gmail.com",
+      signedInGitHubUsername: "older-gh",
+    });
+
+    let snapshotCount = 0;
+    const tab: CeremonyTab = {
+      navigate: async () => undefined,
+      observe: async () => [
+        { ref: "r1", role: "text", label: "Signed in as lower-slot@gmail.com" },
+      ],
+      click: async () => undefined,
+      fetchText: async () => null,
+      readIdentities: async () => {
+        snapshotCount += 1;
+        if (snapshotCount === 1) {
+          return {
+            google: [
+              { email: "lower-slot@gmail.com", authUserIndex: 0 },
+              { email: "higher-slot@gmail.com", authUserIndex: 1 },
+            ],
+            github: ["older-gh"],
+            activeGitHubUsername: "older-gh",
+          };
+        }
+        return {
+          google: [
+            { email: "lower-slot@gmail.com", authUserIndex: 0 },
+            { email: "higher-slot@gmail.com", authUserIndex: 1 },
+          ],
+          github: ["older-gh", "newer-gh"],
+          activeGitHubUsername: "newer-gh",
+        };
+      },
+      windowControl: {
+        showPhone: async () => ({ left: 0, top: 0, width: 400, height: 800 }),
+        restore: async () => undefined,
+      },
+      close: async () => undefined,
+    };
+
+    const nowMs = Date.parse("2026-12-11T15:30:00.000Z");
+    const host = new BrokerCeremonyHost({
+      profileDir,
+      openTab: async () => tab,
+      logoutProviders: async () => undefined,
+      expose: async () => ({ kind: "already_visible", reason: "test" }),
+      pollStatus: async () => ({
+        status: "claimed",
+        agent_session_token: "tok_ceremony",
+        account_id: "acct_1",
+        finished: true,
+      }),
+      finalize: async (_plan, claim) => ({
+        api_base_url: "https://api.invalid",
+        saved_at: new Date(nowMs).toISOString(),
+        agent_session_token: claim.token,
+        account_id: claim.account_id,
+      }),
+      writeAgentConfigs: async () => undefined,
+      detectProviders: async () => ["google", "github"],
+      log: () => undefined,
+      now: () => nowMs,
+      sleep: async () => undefined,
+      pollIntervalMs: 1,
+    });
+
+    await host.start({
+      action: "start",
+      confirmUrl: "https://trustysquire.ai/install?token=abc",
+      setupCode: "abc",
+      apiBase: "https://api.invalid",
+      ttlMs: 60_000,
+      callerHasDisplay: true,
+      finalize: {
+        baseSession: {
+          api_base_url: "https://api.invalid",
+          saved_at: new Date(nowMs).toISOString(),
+        },
+        applyServerPrefs: false,
+        agentConfigs: [],
+      },
+    });
+    await vi.waitFor(() => expect(host.current()).toEqual({ state: "none" }));
+
+    const record = await readProfileSignInRecord(profileDir);
+    expect(record?.googleSignIns?.["lower-slot@gmail.com"]).toBe("2026-12-11T15:30:00.000Z");
+    expect(record?.googleSignIns?.["higher-slot@gmail.com"]).toBe("2026-12-10T10:00:00.000Z");
+    expect(record?.githubSignIns?.["newer-gh"]).toBe("2026-12-11T15:30:00.000Z");
+    expect(record?.githubSignIns?.["older-gh"]).toBe("2026-12-10T10:00:00.000Z");
+  });
+
+  it("exposes browser.identities over rpcV1, @trusty-squire/mcp/client, and REPL with startup env support, lower-slot recency in Gmail, and strict ephemeral isolation", async () => {
     const root = makeTempDir("ts-broker-identities-");
     const defaultDir = join(root, "chrome-profile");
     const profilesRoot = join(root, "profiles");
@@ -218,10 +482,28 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     mkdirSync(personalDir, { recursive: true });
     mkdirSync(workDir, { recursive: true });
 
-    await recordProfileSignIn(personalDir, { signedInAt: "2026-12-11T09:00:00.000Z" });
-    await recordProfileSignIn(workDir, { signedInAt: "2026-12-11T11:00:00.000Z" });
+    // Simulate normal broker startup env (`TRUSTY_SQUIRE_PROFILE_DIR` set by broker-service / on-demand).
+    vi.stubEnv("TRUSTY_SQUIRE_PROFILE_DIR", defaultDir);
+    vi.stubEnv("TRUSTY_SQUIRE_PROFILES_DIR", profilesRoot);
+
+    await recordProfileSignIn(personalDir, {
+      signedInAt: "2026-12-11T09:00:00.000Z",
+      defaultGoogleEmail: "pinned-personal@gmail.com",
+    });
+    await recordProfileSignIn(workDir, {
+      signedInAt: "2026-12-11T10:00:00.000Z",
+      signedInGoogleEmail: "higher-slot@company.com",
+      signedInGitHubUsername: "older-gh",
+    });
+    // Newer sign-in on lower slot `/u/0/` (`lower-slot@gmail.com`) and newer GitHub account (`newer-gh`).
+    await recordProfileSignIn(workDir, {
+      signedInAt: "2026-12-11T12:00:00.000Z",
+      signedInGoogleEmail: "lower-slot@gmail.com",
+      signedInGitHubUsername: "newer-gh",
+    });
 
     const openedProfileDirs: Array<string | undefined> = [];
+    const seenGmailOptions: GmailVerificationOptions[] = [];
     const createStubDriver = (profileDir?: string): SquirewrightDriver => {
       const ctxId = asOpaqueContextId(`ctx_${openedProfileDirs.length}`);
       const pageId = asOpaquePageId(`page_${openedProfileDirs.length}`);
@@ -265,23 +547,32 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
           profileDir === workDir
             ? {
                 google: [
-                  { email: "old@gmail.com", authUserIndex: 0 },
-                  { email: "work@company.com", authUserIndex: 1 },
+                  { email: "lower-slot@gmail.com", authUserIndex: 0 },
+                  { email: "higher-slot@company.com", authUserIndex: 1 },
                 ],
-                github: ["work-handle"],
+                github: ["older-gh", "newer-gh"],
+                activeGitHubUsername: "older-gh",
               }
             : {
-                google: [{ email: "personal@gmail.com", authUserIndex: 0 }],
+                google: [{ email: "pinned-personal@gmail.com", authUserIndex: 0 }],
                 github: ["personal-handle"],
+                activeGitHubUsername: "personal-handle",
               },
-        readGmailVerification: async () => ({ status: "unavailable" }),
+        readGmailVerification: async (
+          _kind: "code" | "link",
+          _origin: string,
+          options: GmailVerificationOptions,
+        ) => {
+          seenGmailOptions.push(options);
+          return { status: "available", value: "https://example.test/verify?token=ok" };
+        },
       } as unknown as SquirewrightDriver;
     };
 
+    // Note: omit `defaultProfileDir` and `profilesRootDir` so OperatorBroker reads
+    // `TRUSTY_SQUIRE_PROFILE_DIR` + `TRUSTY_SQUIRE_PROFILES_DIR` just like normal broker startup!
     const broker = new OperatorBroker({
       registryBaseUrl: "https://registry.test",
-      defaultProfileDir: defaultDir,
-      profilesRootDir: profilesRoot,
       squirewrightDriverFactory: async (ctx) => {
         openedProfileDirs.push(ctx.profileDir);
         return createStubDriver(ctx.profileDir);
@@ -340,7 +631,9 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
     };
 
     try {
-      // 1. Omitted `profile` routes to latest signed-in profile (`work`) and picks latest Google slot (`/u/1/`).
+      // 1. Even with TRUSTY_SQUIRE_PROFILE_DIR set (normal broker startup), omitted `profile`
+      //    routes to latest signed-in profile (`work`), and lower-slot recency wins for BOTH
+      //    browser.identities() AND Gmail verification!
       const session = await openSession({
         url: "https://example.test/login",
         transport,
@@ -352,20 +645,41 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         profile: "work",
         ephemeral: false,
         google: [
-          { email: "old@gmail.com", authUserIndex: 0, isDefault: false },
-          { email: "work@company.com", authUserIndex: 1, isDefault: true },
+          { email: "lower-slot@gmail.com", authUserIndex: 0, isDefault: true },
+          { email: "higher-slot@company.com", authUserIndex: 1, isDefault: false },
         ],
-        defaultGoogleEmail: "work@company.com",
-        github: [{ username: "work-handle", isDefault: true }],
-        defaultGitHubUsername: "work-handle",
+        defaultGoogleEmail: "lower-slot@gmail.com",
+        github: [
+          { username: "older-gh", isDefault: false },
+          { username: "newer-gh", isDefault: true },
+        ],
+        defaultGitHubUsername: "newer-gh",
         profiles: [
-          { name: "work", signedInAt: "2026-12-11T11:00:00.000Z", isDefault: true },
-          { name: "personal", signedInAt: "2026-12-11T09:00:00.000Z", isDefault: false },
+          { name: "work", signedInAt: "2026-12-11T12:00:00.000Z", isDefault: true },
+          {
+            name: "personal",
+            signedInAt: "2026-12-11T09:00:00.000Z",
+            isDefault: false,
+            defaultGoogleEmail: "pinned-personal@gmail.com",
+          },
           { name: null, signedInAt: null, isDefault: false },
         ],
       } satisfies ProfileProviderIdentities);
-      // Verify no filesystem paths leak in profile summaries.
       expect(JSON.stringify(idReply.result)).not.toContain(root);
+
+      // Gmail verification uses the exact same per-identity recency default (slot 0 wins over slot 1).
+      const page = await session.currentPage();
+      const verifyReply = await session.vaultVerifyEmail({
+        contextId: page.result!.contextId as never,
+        pageId: page.result!.pageId as never,
+        docGen: page.result!.docGen as never,
+        topOrigin: "https://example.test",
+      });
+      expect(verifyReply.ok).toBe(true);
+      expect(seenGmailOptions[0]?.accounts).toEqual([
+        { email: "lower-slot@gmail.com", authUserIndex: 0, isDefault: true },
+        { email: "higher-slot@company.com", authUserIndex: 1, isDefault: false },
+      ]);
       await session.close();
 
       // 2. Explicit `profile: "personal"` overrides the latest-signed-in default.
@@ -377,11 +691,11 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       expect(openedProfileDirs[1]).toBe(personalDir);
       const explicitIds = await explicit.identities();
       expect(explicitIds.result?.profile).toBe("personal");
-      expect(explicitIds.result?.defaultGoogleEmail).toBe("personal@gmail.com");
+      expect(explicitIds.result?.defaultGoogleEmail).toBe("pinned-personal@gmail.com");
       expect(explicitIds.result?.defaultGitHubUsername).toBe("personal-handle");
       await explicit.close();
 
-      // 3. Ephemeral session never leaks persistent profile identities.
+      // 3. Ephemeral session returns strictly isolated response with zero durable profile metadata.
       const ephemeral = await openSession({
         url: "https://example.test/login",
         ephemeral: true,
@@ -389,14 +703,29 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       });
       const ephIds = await ephemeral.identities();
       expect(ephIds.ok).toBe(true);
-      expect(ephIds.result?.ephemeral).toBe(true);
-      expect(ephIds.result?.google).toEqual([]);
-      expect(ephIds.result?.defaultGoogleEmail).toBeNull();
-      expect(ephIds.result?.github).toEqual([]);
-      expect(ephIds.result?.defaultGitHubUsername).toBeNull();
+      expect(ephIds.result).toEqual({
+        profile: null,
+        ephemeral: true,
+        google: [],
+        defaultGoogleEmail: null,
+        github: [],
+        defaultGitHubUsername: null,
+      });
+      expect("profiles" in (ephIds.result as unknown as Record<string, unknown>)).toBe(false);
+      expect(JSON.stringify(ephIds.result)).not.toContain("pinned-personal@gmail.com");
       await ephemeral.close();
 
-      // 4. Sandboxed REPL worker can call `await browser.identities()`.
+      // 4. Explicit TRUSTY_SQUIRE_PIN_PROFILE=1 pins the startup default profile.
+      vi.stubEnv("TRUSTY_SQUIRE_PIN_PROFILE", "1");
+      const pinned = await openSession({
+        url: "https://example.test/login",
+        transport,
+      });
+      expect(openedProfileDirs[3]).toBe(defaultDir);
+      await pinned.close();
+      vi.stubEnv("TRUSTY_SQUIRE_PIN_PROFILE", "");
+
+      // 5. Sandboxed REPL worker can call `await browser.identities()`.
       const runtime = new ReplToolRuntime(transport);
       try {
         const turn = await runtime.execute({
@@ -406,8 +735,9 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         });
         expect(turn.ok).toBe(true);
         expect((turn.value as ProfileProviderIdentities).defaultGoogleEmail).toBe(
-          "work@company.com",
+          "lower-slot@gmail.com",
         );
+        expect((turn.value as ProfileProviderIdentities).defaultGitHubUsername).toBe("newer-gh");
         expect((turn.value as ProfileProviderIdentities).profile).toBe("work");
         expect(
           turn.receipts.some((r) => r.method === "browser.identities" && r.status === "ok"),

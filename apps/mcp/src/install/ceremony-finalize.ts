@@ -189,6 +189,10 @@ export async function finalizeCeremonyClaim(
   plan: CeremonyFinalizePlan,
   claim: InstallClaim,
   profileDir: string,
+  signedInIdentities?: {
+    readonly googleEmails?: readonly string[];
+    readonly githubUsernames?: readonly string[];
+  },
 ): Promise<SessionData> {
   const { machine_token, consent_skillify_telemetry, consent_operator_inbox_otp } =
     plan.baseSession;
@@ -213,6 +217,12 @@ export async function finalizeCeremonyClaim(
   await recordProfileSignIn(profileDir, {
     signedInAt: session.saved_at,
     ...(claim.account_id.length > 0 ? { accountId: claim.account_id } : {}),
+    ...(signedInIdentities?.googleEmails?.length
+      ? { signedInGoogleEmails: signedInIdentities.googleEmails }
+      : {}),
+    ...(signedInIdentities?.githubUsernames?.length
+      ? { signedInGitHubUsernames: signedInIdentities.githubUsernames }
+      : {}),
   }).catch(() => undefined);
   const storage = await openSessionStorage();
   await storage.write(session);
