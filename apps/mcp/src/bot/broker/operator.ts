@@ -1351,7 +1351,7 @@ export class OperatorBroker implements BrokerTransportPort {
         proxy_url?: unknown;
       };
       if (response.configured === false) {
-        if (response.proxy_url !== undefined && response.proxy_url !== null) {
+        if (response.proxy_url !== null) {
           throw new BrokerRefusal(
             "invalid_proxy_config",
             "Account browser proxy response is malformed; refusing direct egress.",

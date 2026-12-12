@@ -384,4 +384,56 @@ describe("Console Settings", () => {
     expect(failedProxySection.queryByText("Direct")).toBeNull();
     expect(failedProxySection.queryByText(/connect directly/i)).toBeNull();
   });
+
+  it("preserves the existing proxy and Clear button when an invalid save fails while initial GET is still pending", async () => {
+    let resolveInitialGet!: (value: typeof proxyResponse) => void;
+    const pendingInitialGet = new Promise<typeof proxyResponse>((resolve) => {
+      resolveInitialGet = resolve;
+    });
+
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/account/proxy") return pendingInitialGet;
+      if (path === "/v1/telegram/status") return Promise.resolve({ connected: true });
+      if (path === "/v1/vouchflow/devices") return Promise.resolve(devicesResponse);
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "lunchbox@gmail.com",
+          display_name: "lunchboxfortwo",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path === "/v1/vault/audit?limit=50") return Promise.resolve({ events: [] });
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+
+    render(<SettingsPage />);
+    const proxySection = within(screen.getByRole("region", { name: "Browser Proxy" }));
+    expect(proxySection.getByText("Loading…")).toBeTruthy();
+
+    // Submit an invalid URL while initial GET is still in flight.
+    api.apiPut.mockRejectedValueOnce(
+      new api.ApiError(400, "Invalid proxy URL. Include a scheme and host."),
+    );
+    const user = userEvent.setup();
+    await user.type(proxySection.getByLabelText("Browser proxy URL"), "donymac:1080");
+    await user.click(proxySection.getByRole("button", { name: "Save" }));
+    expect((await proxySection.findByRole("alert")).textContent).toContain("Invalid proxy URL");
+
+    // Now the initial GET finishes with an existing configured proxy.
+    resolveInitialGet({
+      configured: true,
+      display_server: "socks5://donymac:1080",
+      has_credentials: false,
+    });
+
+    await proxySection.findByText("Configured");
+    expect(proxySection.getByText("socks5://donymac:1080")).toBeTruthy();
+    expect(proxySection.getByRole("button", { name: "Clear" })).toBeTruthy();
+    // Validation error from the rejected save stays visible!
+    expect(proxySection.getByRole("alert").textContent).toContain("Invalid proxy URL");
+  });
 });

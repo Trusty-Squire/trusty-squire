@@ -106,7 +106,8 @@ export default function SettingsPage() {
   const [proxySaving, setProxySaving] = useState(false);
   const [proxyClearing, setProxyClearing] = useState(false);
   const [proxyError, setProxyError] = useState<string | null>(null);
-  const proxyEpochRef = useRef(0);
+  const proxyCommittedVersionRef = useRef(0);
+  const proxyMutationAttemptRef = useRef(0);
 
   // Account & OAuth identities
   const [whoami, setWhoami] = useState<WhoamiState | null>(null);
@@ -187,15 +188,25 @@ export default function SettingsPage() {
       }
     })();
 
-    const loadEpoch = proxyEpochRef.current;
+    const loadCommittedVersion = proxyCommittedVersionRef.current;
+    const loadMutationAttempt = proxyMutationAttemptRef.current;
     void apiGet<BrowserProxyState>("/v1/account/proxy")
       .then((res) => {
-        if (cancelled || proxyEpochRef.current !== loadEpoch) return;
+        if (cancelled || proxyCommittedVersionRef.current !== loadCommittedVersion) return;
         setProxyState(res);
-        setProxyError(null);
+        // Preserve any validation/save error produced by a failed mutation while load was in flight.
+        if (proxyMutationAttemptRef.current === loadMutationAttempt) {
+          setProxyError(null);
+        }
       })
       .catch((err: unknown) => {
-        if (cancelled || proxyEpochRef.current !== loadEpoch) return;
+        if (
+          cancelled ||
+          proxyCommittedVersionRef.current !== loadCommittedVersion ||
+          proxyMutationAttemptRef.current !== loadMutationAttempt
+        ) {
+          return;
+        }
         if (err instanceof ApiError && err.status === 401) {
           router.replace("/login?next=/vault/settings");
           return;
@@ -344,50 +355,52 @@ export default function SettingsPage() {
   const saveProxy = useCallback(async () => {
     const trimmed = proxyInput.trim();
     if (trimmed.length === 0) return;
-    const opEpoch = ++proxyEpochRef.current;
+    const opAttempt = ++proxyMutationAttemptRef.current;
     setProxySaving(true);
     setProxyError(null);
     try {
       const updated = await apiPut<BrowserProxyState>("/v1/account/proxy", {
         proxy_url: trimmed,
       });
-      if (proxyEpochRef.current !== opEpoch) return;
+      if (proxyMutationAttemptRef.current !== opAttempt) return;
+      proxyCommittedVersionRef.current += 1;
       setProxyState(updated);
       setProxyInput("");
       showToast("Browser proxy saved.");
     } catch (err) {
-      if (proxyEpochRef.current !== opEpoch) return;
+      if (proxyMutationAttemptRef.current !== opAttempt) return;
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login?next=/vault/settings");
         return;
       }
       setProxyError(errorText(err, "Couldn't save browser proxy."));
     } finally {
-      if (proxyEpochRef.current === opEpoch) {
+      if (proxyMutationAttemptRef.current === opAttempt) {
         setProxySaving(false);
       }
     }
   }, [proxyInput, router, showToast]);
 
   const clearProxy = useCallback(async () => {
-    const opEpoch = ++proxyEpochRef.current;
+    const opAttempt = ++proxyMutationAttemptRef.current;
     setProxyClearing(true);
     setProxyError(null);
     try {
       await apiDelete("/v1/account/proxy");
-      if (proxyEpochRef.current !== opEpoch) return;
+      if (proxyMutationAttemptRef.current !== opAttempt) return;
+      proxyCommittedVersionRef.current += 1;
       setProxyState({ configured: false, display_server: null, has_credentials: false });
       setProxyInput("");
       showToast("Browser proxy cleared.");
     } catch (err) {
-      if (proxyEpochRef.current !== opEpoch) return;
+      if (proxyMutationAttemptRef.current !== opAttempt) return;
       if (err instanceof ApiError && err.status === 401) {
         router.replace("/login?next=/vault/settings");
         return;
       }
       setProxyError(errorText(err, "Couldn't clear browser proxy."));
     } finally {
-      if (proxyEpochRef.current === opEpoch) {
+      if (proxyMutationAttemptRef.current === opAttempt) {
         setProxyClearing(false);
       }
     }

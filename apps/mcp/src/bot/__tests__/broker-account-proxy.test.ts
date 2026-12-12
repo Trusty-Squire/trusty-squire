@@ -456,8 +456,9 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
     await broker.closeSession(principal, { sessionId: s3.sessionId }, "req-cell-3-close");
   });
 
-  it("refuses malformed 200 responses (such as {}) without clearing observed proxy state before a subsequent outage", async () => {
-    let responseMode: "configured" | "empty_obj" | "bad_false_payload" | "503" = "configured";
+  it("refuses malformed or incomplete 200 responses ({} or {configured:false} without proxy_url:null) without clearing observed state before an outage", async () => {
+    let responseMode: "configured" | "empty_obj" | "incomplete_clear" | "bad_false_payload" | "503" =
+      "configured";
     const getBrowserProxy = vi.fn<() => Promise<AccountBrowserProxyResponse>>(async () => {
       if (responseMode === "configured") {
         return {
@@ -469,6 +470,9 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
       }
       if (responseMode === "empty_obj") {
         return {} as AccountBrowserProxyResponse;
+      }
+      if (responseMode === "incomplete_clear") {
+        return { configured: false } as AccountBrowserProxyResponse;
       }
       if (responseMode === "bad_false_payload") {
         return {
@@ -510,7 +514,17 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
       code: "invalid_proxy_config",
     });
 
-    // 3. Contradictory { configured: false, proxy_url: "..." } also throws invalid_proxy_config.
+    // 3. Incomplete {"configured":false} missing explicit proxy_url: null must ALSO throw invalid_proxy_config
+    // and MUST NOT clear observed state.
+    responseMode = "incomplete_clear";
+    await expect(
+      broker.open(principal, { serviceUrl: "https://example.test/", account }, "req-malformed-2b"),
+    ).rejects.toMatchObject({
+      name: "BrokerRefusal",
+      code: "invalid_proxy_config",
+    });
+
+    // 4. Contradictory { configured: false, proxy_url: "..." } also throws invalid_proxy_config.
     responseMode = "bad_false_payload";
     await expect(
       broker.open(principal, { serviceUrl: "https://example.test/", account }, "req-malformed-3"),
@@ -519,7 +533,7 @@ describe("OperatorBroker account browser proxy & TRUSTY_SQUIRE_PROXY_URL", () =>
       code: "invalid_proxy_config",
     });
 
-    // 4. Subsequent outage must STILL fail closed instead of dropping to direct egress.
+    // 5. Subsequent outage must STILL fail closed instead of dropping to direct egress.
     responseMode = "503";
     await expect(
       broker.open(principal, { serviceUrl: "https://example.test/", account }, "req-malformed-4"),
