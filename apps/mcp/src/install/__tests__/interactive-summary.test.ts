@@ -66,14 +66,19 @@ describe("summarize (setup summary)", () => {
   it("offers and returns the default-on Email OTP setting through interactive settings", async () => {
     noteCalls.length = 0;
     confirmCalls.length = 0;
-    // Advanced setup, Email OTP, 2Captcha, then Save.
-    confirmAnswers.push(true, true, false, true);
+    confirmAnswers.length = 0;
+    // Registry, Email OTP, then Save.
+    confirmAnswers.push(false, true, true);
 
     const settings = await runSettingsSetup({ initialTarget: "claude-code" });
 
     expect(
+      confirmCalls.find((call) => call.message.includes("managed skill registry")),
+    ).toMatchObject({ initialValue: false });
+    expect(
       confirmCalls.find((call) => call.message.includes("matching OTP/verification emails")),
     ).toMatchObject({ initialValue: true });
+    expect(settings.registryEnabled).toBe(false);
     expect(settings.consentOperatorInboxOtp).toBe(true);
     expect(noteCalls.at(-1)?.message).toContain("Email OTP:    allowed");
   });
