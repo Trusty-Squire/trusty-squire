@@ -407,7 +407,7 @@ Implemented specifically for the **console credential row `Show` and `Copy` flow
 
 ### External Password Manager Quick-Jump Bar & Host-Local Setup Guides
 
-The jump bar, setup section, and external provider copy are hidden by default. To restore them, rebuild the web app with `NEXT_PUBLIC_ENABLE_THIRD_PARTY_VAULTS` enabled. Both flags accept `1`, `true`, or `yes` (case-insensitive).
+The jump bar, setup section, and external provider copy are hidden by default. To restore them, rebuild the web app with `NEXT_PUBLIC_ENABLE_THIRD_PARTY_VAULTS` enabled. For Fly, set the GitHub Actions repository variable with that name before deploying. The workflow omits the build argument when the variable is unset. Both flags accept `1`, `true`, or `yes` (case-insensitive).
 
 - **Vault Jump Bar (`.pmBar`):** Compact white container (`10px` radius, `13px 16px` padding, `1px solid #E4E4DE`) above the credentials list offering quick-jump chips (`8px` radius, `#F5F5F2` fill, inline `16px` brand SVGs) to `/vault/settings?pm=...` for the two external providers, `1Password` and `Bitwarden`.
 - **Settings PM Section ([`vault/settings/page.tsx`](../apps/web/app/vault/settings/page.tsx)):** Lists **`Squire Vault`** (`Default · Active`, green tag — routes `vault://` refs and holds all passkey-sealed payment cards) alongside expandable dark CLI drawers (`.cliBlock`, `#141518` fill, `#FAFAFA` `12px` mono at `1.6` line-height, `#9CA3AF` comments, `#86EFAC` checkmarks) with zero cloud mirroring:

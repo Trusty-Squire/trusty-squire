@@ -154,6 +154,7 @@ export interface VaultApprovalDecision {
  * ONLY inside the privileged broker process and never cross the REPL IPC bridge.
  */
 export interface ReplVaultProvider {
+  assertProviderAvailable?(provider: VaultProviderId): void;
   list(filter?: {
     service?: string;
     origin?: string;
@@ -5110,7 +5111,8 @@ export class ReplBrokerBridge {
           const parsed = vaultCaptureSchema.parse(rawParams);
           const hints = captureHostHints(parsed.origin, parsed.kind, parsed.apiHosts);
           if (parsed.provider !== undefined) {
-            assertVaultProviderId(parsed.provider);
+            const provider = assertVaultProviderId(parsed.provider);
+            this.vault.assertProviderAvailable?.(provider);
           }
           if (this.captureDestinationExplicit) {
             if (this.captureDestination.kind === "caller_sink") {

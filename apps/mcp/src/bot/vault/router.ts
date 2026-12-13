@@ -107,6 +107,10 @@ export class VaultProviderRouter implements ReplVaultProvider {
     return Object.keys(this.providers) as VaultProviderId[];
   }
 
+  assertProviderAvailable(provider: VaultProviderId): void {
+    this.getProviderById(provider);
+  }
+
   private getProviderById(targetId: VaultProviderId): VaultProvider {
     const adapter = this.providers[targetId];
     if (adapter === undefined) {

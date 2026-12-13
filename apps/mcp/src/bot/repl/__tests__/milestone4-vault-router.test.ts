@@ -795,6 +795,34 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       const response = await broker.rpc(principal, { rpcVersion: 1, ...request }, request.method);
       expect(response.error?.code).toBe("provider_unavailable");
     }
+    const enabledBroker = new OperatorBroker({ ...config, enableThirdPartyVaults: true });
+    cleanups.push(() => enabledBroker.shutdown());
+    for (const [target, expected] of [
+      [broker, "provider_unavailable"],
+      [enabledBroker, "destination_override_rejected"],
+    ] as const) {
+      const sessionId = await target.openReplSession(principal, {
+        driver: makeSyntheticDriver("https://github.com").driver,
+        captureDestination: { kind: "vault", provider: "squire" },
+      });
+      const capture = await target.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId,
+          method: "vault.capture",
+          params: {
+            provider,
+            name: "pinned-capture",
+            origin: "https://github.com",
+            kind: "api_key",
+            fields: { api_key: "test-only" },
+          },
+        },
+        "pinned_capture",
+      );
+      expect(capture.error?.code).toBe(expected);
+    }
     expect(runner).not.toHaveBeenCalled();
     await expect(broker.openReplSession(principal, {
       driver: makeSyntheticDriver("https://github.com").driver,
