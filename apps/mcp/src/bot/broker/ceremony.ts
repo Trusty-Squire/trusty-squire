@@ -28,6 +28,7 @@ import {
 } from "../google-login.js";
 import type { OAuthProviderId } from "../oauth-providers.js";
 import type { SessionData } from "../../session.js";
+import { registerInstallShareUrl } from "../../api-client.js";
 import {
   ceremonyFinalizePlanSchema,
   agentConfigPlanSchema,
@@ -161,6 +162,7 @@ export interface CeremonyTab {
     namedTunnel?: { hostname: string; port: number };
     ttlMs?: number;
     onExpired?: () => void;
+    onTunnelRecovered?: (newUrl: string) => void;
   }): Promise<CeremonyLiveShareHandle>;
   close(): Promise<void>;
 }
@@ -198,8 +200,15 @@ export interface CeremonyHostDeps {
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
+    onTunnelRecovered?: (newUrl: string) => void;
   }): Promise<SharedCeremonyExposure>;
   pollStatus(apiBase: string, setupCode: string): Promise<InstallStatus>;
+  registerShareUrl?: (
+    apiBase: string,
+    setupCode: string,
+    handoffCapability: string,
+    upstreamUrl: string,
+  ) => Promise<string | null>;
   fetchHandoff?: (
     apiBase: string,
     setupCode: string,
@@ -268,6 +277,12 @@ export class BrokerCeremonyHost {
     handoffCapability: string,
     context?: FetchInstallHandoffContext,
   ) => Promise<FetchInstallHandoffResult>;
+  private readonly registerShareUrl: (
+    apiBase: string,
+    setupCode: string,
+    handoffCapability: string,
+    upstreamUrl: string,
+  ) => Promise<string | null>;
 
   constructor(private readonly deps: CeremonyHostDeps) {
     this.now = deps.now ?? Date.now;
@@ -287,6 +302,7 @@ export class BrokerCeremonyHost {
           capability,
           context?.timeoutMs ?? this.handoffAttemptTimeoutMs,
         ));
+    this.registerShareUrl = deps.registerShareUrl ?? registerInstallShareUrl;
     this.openExternalUrl =
       deps.openExternalUrl ??
       (async (url: string) => {
@@ -435,6 +451,7 @@ export class BrokerCeremonyHost {
       }
       const beforeIdentities = (await tab.readIdentities?.().catch(() => null)) ?? null;
       let live: LiveCeremony | null = null;
+      let shortUrlActive = false;
       exposure = await this.deps.expose({
         profileDir: this.deps.profileDir,
         callerHasDisplay: request.callerHasDisplay,
@@ -447,11 +464,58 @@ export class BrokerCeremonyHost {
         onExpired: () => {
           if (live !== null) void this.end(live, "the sign-in window outlived its own bound");
         },
+        onTunnelRecovered: (newUrl: string) => {
+          if (live === null || live.ended !== null) return;
+          const activeLive = live;
+          const capability = request.handoffCapability;
+          if (capability === undefined) {
+            activeLive.view = {
+              ...activeLive.view,
+              browser_location: { kind: "virtual", url: newUrl },
+            };
+            return;
+          }
+          void this.registerShareUrl(request.apiBase, request.setupCode, capability, newUrl)
+            .catch(() => null)
+            .then((shortUrl) => {
+              if (this.live !== activeLive || activeLive.ended !== null) return;
+              if (shortUrl !== null) {
+                shortUrlActive = true;
+                activeLive.view = {
+                  ...activeLive.view,
+                  browser_location: { kind: "virtual", url: shortUrl },
+                };
+              } else if (!shortUrlActive) {
+                activeLive.view = {
+                  ...activeLive.view,
+                  browser_location: { kind: "virtual", url: newUrl },
+                };
+              } else {
+                this.deps.log("[ceremony] short share URL refresh failed after tunnel recovery");
+              }
+            });
+        },
       });
       if (exposure.kind === "unshowable") {
         await tab.close().catch(() => undefined);
         this.deps.log(`[ceremony] the sign-in tab cannot be shown here: ${exposure.reason}`);
         return { state: "unshowable", confirm_url: request.confirmUrl, reason: exposure.reason };
+      }
+      let publicShareUrl: string | undefined;
+      if (exposure.kind === "exposed") {
+        publicShareUrl = exposure.url;
+        if (request.handoffCapability !== undefined) {
+          const shortUrl = await this.registerShareUrl(
+            request.apiBase,
+            request.setupCode,
+            request.handoffCapability,
+            exposure.url,
+          ).catch(() => null);
+          if (shortUrl !== null) {
+            publicShareUrl = shortUrl;
+            shortUrlActive = true;
+          }
+        }
       }
       live = {
         request,
@@ -461,7 +525,7 @@ export class BrokerCeremonyHost {
           confirm_url: request.confirmUrl,
           browser_location:
             exposure.kind === "exposed"
-              ? { kind: "virtual", url: exposure.url }
+              ? { kind: "virtual", url: publicShareUrl! }
               : { kind: "host_screen" },
           reused: false,
         },
@@ -908,6 +972,7 @@ export async function exposeCeremonyDisplay(
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
+    onTunnelRecovered?: (newUrl: string) => void;
   },
   deps: {
     platform?: NodeJS.Platform;
@@ -943,6 +1008,9 @@ export async function exposeCeremonyDisplay(
       ...(input.namedTunnel !== undefined ? { namedTunnel: input.namedTunnel } : {}),
       ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
       onExpired: input.onExpired,
+      ...(input.onTunnelRecovered !== undefined
+        ? { onTunnelRecovered: input.onTunnelRecovered }
+        : {}),
     });
     return {
       kind: "exposed",
@@ -1079,6 +1147,7 @@ export function operatorCeremonyTab(
               namedTunnel?: { hostname: string; port: number };
               ttlMs?: number;
               onExpired?: () => void;
+              onTunnelRecovered?: (newUrl: string) => void;
             }) => await operator.ceremonyStartShare!(principal, owned, shareOptions),
           }
         : {}),

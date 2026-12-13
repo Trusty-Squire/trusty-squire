@@ -671,3 +671,51 @@ export async function issueMachineToken(
     clearTimeout(timer);
   }
 }
+
+/**
+ * Register (or refresh on tunnel recovery) a ceremony's ShareGateway ticket URL
+ * under a short redirect (`https://trustysquire.ai/c/<code>`). Best-effort:
+ * older APIs (404), transient errors, or timeouts return `null` so `connect`
+ * falls back cleanly to the direct ShareGateway URL.
+ */
+export async function registerInstallShareUrl(
+  apiBaseUrl: string,
+  setupCode: string,
+  handoffCapability: string,
+  upstreamUrl: string,
+  fetchImpl: typeof fetch = (input, init) => globalThis.fetch(input, init),
+  timeoutMs = 5_000,
+): Promise<string | null> {
+  const controller = new AbortController();
+  const timer = setTimeout(() => controller.abort(), Math.max(1, timeoutMs));
+  try {
+    const base = apiBaseUrl.replace(/\/+$/, "");
+    const res = await fetchImpl(
+      `${base}/v1/mcp/install/${encodeURIComponent(setupCode)}/share-url`,
+      {
+        method: "POST",
+        headers: {
+          "content-type": "application/json",
+          accept: "application/json",
+          "x-handoff-capability": handoffCapability,
+        },
+        body: JSON.stringify({ upstream_url: upstreamUrl }),
+        signal: controller.signal,
+      },
+    );
+    if (!res.ok) return null;
+    const body = (await res.json()) as Record<string, unknown>;
+    if (typeof body.short_url !== "string" || body.short_url.trim().length === 0) return null;
+    try {
+      const parsed = new URL(body.short_url.trim());
+      if (parsed.protocol !== "https:" && parsed.protocol !== "http:") return null;
+      return parsed.toString();
+    } catch {
+      return null;
+    }
+  } catch {
+    return null;
+  } finally {
+    clearTimeout(timer);
+  }
+}

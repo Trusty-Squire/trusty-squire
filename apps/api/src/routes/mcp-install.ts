@@ -34,11 +34,29 @@ import { setSessionCookie } from "../auth/middleware.js";
 import { issuePairingToken } from "../auth/pairing-token.js";
 import { issueSession } from "../auth/session.js";
 import type { ApiDeps } from "../services/deps.js";
+import { validateUpstreamTicketUrl } from "./human-takeover.js";
 
 const HANDOFF_TTL_MS = 5 * 60 * 1000;
 const HANDOFF_TOKEN_BYTES = 32;
+const SHARE_SHORT_CODE_LENGTH = 10;
+const SHARE_SHORT_CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+const SHARE_SHORT_CODE_RE = /^[A-Za-z0-9]{6,32}$/;
 export const HANDOFF_CAPABILITY_HEADER = "x-handoff-capability";
 export const CURRENT_TOS_VERSION = "2026-12";
+
+function generateShareShortCode(length = SHARE_SHORT_CODE_LENGTH): string {
+  // Rejection-sample bytes < 248 (62 * 4) so every base62 character is uniform.
+  let out = "";
+  while (out.length < length) {
+    const buf = randomBytes(length * 2);
+    for (const byte of buf) {
+      if (byte >= 248) continue;
+      out += SHARE_SHORT_CODE_ALPHABET[byte % 62]!;
+      if (out.length === length) break;
+    }
+  }
+  return out;
+}
 
 function hashHandoffCapability(capability: string): string {
   return createHash("sha256").update(capability, "utf8").digest("hex");
@@ -87,6 +105,12 @@ const preferencesBody = z
   })
   .strict();
 
+const shareUrlBody = z
+  .object({
+    upstream_url: z.string().min(1).max(512),
+  })
+  .strict();
+
 function installPreferences(
   record: {
     registry_enabled: boolean | null;
@@ -110,6 +134,12 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
   installBaseUrl?: string;
 }> = async (fastify, opts) => {
   const installBaseUrl = opts.installBaseUrl ?? "https://trustysquire.ai/install";
+  let shortUrlOrigin: string;
+  try {
+    shortUrlOrigin = new URL(installBaseUrl).origin;
+  } catch {
+    shortUrlOrigin = "https://trustysquire.ai";
+  }
   const channelsHandoffUrl = (handoffToken: string): string =>
     `${installBaseUrl}/channels?handoff=${encodeURIComponent(handoffToken)}`;
   const activeHandoffUrl = (
@@ -393,6 +423,133 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         return;
       }
       return reply.code(200).send({ handoff_url: handoffUrl });
+    },
+  );
+
+  // Register (or refresh on tunnel recovery) the broker's ShareGateway ticket
+  // URL under a short single-line redirect (`https://trustysquire.ai/c/<code>`).
+  // Authenticated strictly by the install-scoped handoff_capability minted at
+  // /initiate, and restricted to validated `/s/<token>/` ShareGateway URLs.
+  fastify.post<{ Params: { code: string } }>(
+    "/v1/mcp/install/:code/share-url",
+    async (req, reply) => {
+      const rawCap = req.headers[HANDOFF_CAPABILITY_HEADER];
+      const presented = typeof rawCap === "string" ? rawCap.trim() : "";
+      if (presented.length === 0) {
+        reply.code(401).send({ error: "handoff_capability_required" });
+        return;
+      }
+      const now = opts.deps.now?.() ?? new Date();
+      const record = await opts.deps.pairingTokenStore.find(req.params.code);
+      if (record === null) {
+        reply.code(404).send({ error: "not_found" });
+        return;
+      }
+      if (
+        record.handoff_capability_hash == null ||
+        !verifyHandoffCapability(presented, record.handoff_capability_hash)
+      ) {
+        reply.code(403).send({ error: "invalid_handoff_capability" });
+        return;
+      }
+      if (now > record.expires_at) {
+        reply.code(410).send({ error: "install_expired" });
+        return;
+      }
+      if (record.finished_at !== null) {
+        reply.code(410).send({ error: "install_finished" });
+        return;
+      }
+      const parsed = shareUrlBody.safeParse(req.body ?? {});
+      if (!parsed.success) {
+        reply.code(400).send({ error: "invalid_upstream_url" });
+        return;
+      }
+      const upstreamUrl = validateUpstreamTicketUrl(parsed.data.upstream_url);
+      if (upstreamUrl === null) {
+        reply.code(400).send({ error: "invalid_upstream_url" });
+        return;
+      }
+      if (opts.deps.pairingTokenStore.setShareUrl === undefined) {
+        reply.code(501).send({ error: "share_url_unsupported" });
+        return;
+      }
+      const MAX_SHORT_CODE_ATTEMPTS = 5;
+      for (let attempt = 0; attempt < MAX_SHORT_CODE_ATTEMPTS; attempt += 1) {
+        const candidate = generateShareShortCode();
+        const result = await opts.deps.pairingTokenStore.setShareUrl(
+          req.params.code,
+          upstreamUrl,
+          candidate,
+          now,
+        );
+        if (result.status === "ok") {
+          return reply.code(200).send({
+            short_code: result.short_code,
+            short_url: `${shortUrlOrigin}/c/${result.short_code}`,
+          });
+        }
+        if (result.status === "short_code_taken") continue;
+        if (result.status === "not_found") {
+          reply.code(404).send({ error: "not_found" });
+          return;
+        }
+        reply.code(410).send({
+          error: result.status === "finished" ? "install_finished" : "install_expired",
+        });
+        return;
+      }
+      reply.code(503).send({ error: "short_code_allocation_failed" });
+    },
+  );
+
+  // Reject HEAD on `/c/:shortCode` without redirecting so link previewers and
+  // prefetchers cannot follow or burn the upstream ShareGateway ticket.
+  fastify.head<{ Params: { shortCode: string } }>("/c/:shortCode", async (_req, reply) => {
+    reply
+      .code(405)
+      .header("Allow", "GET")
+      .header("Cache-Control", "no-store")
+      .header("Referrer-Policy", "no-referrer")
+      .send();
+  });
+
+  // Short ceremony redirect: resolves `/c/:shortCode` to the live broker
+  // ShareGateway ticket URL while the pairing ceremony is still active.
+  fastify.get<{ Params: { shortCode: string } }>(
+    "/c/:shortCode",
+    { exposeHeadRoute: false },
+    async (req, reply) => {
+      reply.header("Cache-Control", "no-store");
+      reply.header("Referrer-Policy", "no-referrer");
+      reply.header("X-Content-Type-Options", "nosniff");
+      reply.header("X-Frame-Options", "DENY");
+
+      const { shortCode } = req.params;
+      if (
+        !SHARE_SHORT_CODE_RE.test(shortCode) ||
+        opts.deps.pairingTokenStore.findByShareShortCode === undefined
+      ) {
+        reply.code(410).send({ error: "share_link_expired" });
+        return;
+      }
+      const now = opts.deps.now?.() ?? new Date();
+      const record = await opts.deps.pairingTokenStore.findByShareShortCode(shortCode);
+      if (
+        record === null ||
+        record.share_upstream_url == null ||
+        now > record.expires_at ||
+        record.finished_at !== null
+      ) {
+        reply.code(410).send({ error: "share_link_expired" });
+        return;
+      }
+      const target = validateUpstreamTicketUrl(record.share_upstream_url);
+      if (target === null) {
+        reply.code(410).send({ error: "share_link_expired" });
+        return;
+      }
+      return reply.code(303).redirect(target);
     },
   );
 

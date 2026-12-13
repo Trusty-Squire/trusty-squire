@@ -125,6 +125,9 @@ type Argv = {
   forceReloginProvider?: ProviderArg;
   // The machine report and external-browser paths skip the clack picker.
   noInteractive: boolean;
+  // --no-wait: print the sign-in link and exit immediately without waiting in an
+  // interactive TTY for the broker ceremony to settle.
+  noWait?: boolean;
   // --json: print the typed connect report on stdout. Human copy stays
   // on stderr. Additive — an interactive run without this flag is unchanged.
   json?: boolean;
@@ -146,7 +149,7 @@ function commandFromArgv(argv: readonly string[]): string {
 }
 
 const VALID_FLAGS = {
-  connect: ["--target", "--force-relogin", "--skip-browser", "--json", "--help", "-h"],
+  connect: ["--target", "--force-relogin", "--skip-browser", "--no-wait", "--json", "--help", "-h"],
   settings: ["--target", "--help", "-h"],
   logout: ["--account", "--help", "-h"],
   help: ["--help", "-h"],
@@ -177,6 +180,7 @@ function parseArgs(argv: string[]): Argv {
   const tokens = command === argv[0] ? argv.slice(1) : argv;
   let target: AgentTarget | undefined;
   let skipBrowser = false;
+  let noWait = false;
   let forceRelogin = false;
   let forceReloginProvider: ProviderArg | undefined;
   let json = false;
@@ -267,12 +271,14 @@ function parseArgs(argv: string[]): Argv {
         break;
       }
       case "--skip-browser":
+      case "--no-wait":
       case "--json":
       case "--help":
       case "-h":
         if (attached !== undefined)
           rejectUsage(`${flag} does not take a value. Valid form: ${flag}`);
         if (flag === "--skip-browser") skipBrowser = true;
+        if (flag === "--no-wait") noWait = true;
         if (flag === "--json") json = true;
         if (flag === "--help" || flag === "-h") showHelp = true;
         break;
@@ -287,6 +293,7 @@ function parseArgs(argv: string[]): Argv {
     noRegistry: false,
     // The picker draws on stdout, which is the machine channel under --json.
     noInteractive: json,
+    ...(noWait ? { noWait } : {}),
     ...(json ? { json } : {}),
   };
   if (target !== undefined) args.target = target;
@@ -602,15 +609,7 @@ async function resolveConnectTargets(
   explicit: AgentTarget | undefined,
 ): Promise<AgentDefinition[]> {
   if (explicit !== undefined) return [AGENTS[explicit]];
-  const detected = await detectInstalledAgents();
-  if (detected.length > 0) {
-    ui.info(
-      `Detected ${formatTargetsLabel(detected)}. Configuring squire for all detected agents.`,
-    );
-    return detected;
-  }
-  ui.info("No coding agents auto-detected; installing Trusty Squire for this machine.");
-  return [];
+  return await detectInstalledAgents();
 }
 
 async function connect(args: Argv, argv: readonly string[] = []): Promise<void> {
@@ -740,20 +739,18 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           profileDir: canonicalProfileDir,
           browser_location: { kind: "none" },
         });
-        await ui.withSpinner({
-          start: "Starting browser service",
-          done: "Browser service ready",
-          task: () => installBrokerService(canonicalProfileDir),
-        });
+        await installBrokerService(canonicalProfileDir);
+        const beforeSession = await openSessionStorage()
+          .then((s) => s.read())
+          .catch(() => null);
         const live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
         if (live !== null) {
-          reportCeremonyHandedOff(
+          await reportCeremonyHandedOff(
             args,
-            targetsLabel,
             canonicalProfileDir,
-            wantInteractive,
             live,
             placed,
+            beforeSession,
           );
           return;
         }
@@ -775,6 +772,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           context.agentIdentity,
           wantInteractive,
           placed,
+          beforeSession,
         );
       },
     );
@@ -807,9 +805,10 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
 async function prepareConnect(
   args: Argv,
 ): Promise<{ agents: AgentDefinition[]; wantInteractive: boolean }> {
-  ui.heading("Trusty Squire");
-  ui.hint("Setting up this machine (onboarding runs in your browser).");
   const agents = await resolveConnectTargets(args.target);
+  const title =
+    agents.length > 0 ? `Trusty Squire · ${formatTargetsLabel(agents)}` : "Trusty Squire";
+  ui.heading(title);
   return { agents, wantInteractive: false };
 }
 
@@ -965,13 +964,8 @@ async function runConnectInstall(
   agentIdentity: string,
   wantInteractive: boolean,
   placed: BrowserPlacementSlot,
+  beforeSession: SessionData | null,
 ): Promise<void> {
-  ui.step(
-    args.skipBrowser
-      ? "Starting link-only sign-in in your own browser (sites needing browser auth will prompt lazily via live-share)."
-      : "Opening the Trusty Squire install page in the bot's Chrome so one sign-in binds this machine " +
-          "and warms the browser profile (pass --skip-browser to use your own browser instead).",
-  );
   // --force-relogin means "redo the OAuth dance from scratch". The scoped
   // form clears only one provider; bare --force-relogin is the full-profile
   // account-switch escape hatch.
@@ -1030,6 +1024,7 @@ async function runConnectInstall(
 
   const consent = consentFromArgs(args);
 
+  ui.step("Starting sign-in…");
   // Detect egress class so the asn rides along in the install payload
   // (API uses it to correlate captcha failures with network class).
   // Best-effort: a failure returns null and the install continues.
@@ -1040,11 +1035,7 @@ async function runConnectInstall(
   // is NOT the user's auth — the agent_session_token (issued via the
   // browser confirm flow below) is. The MCP server reads both from the
   // session file.
-  const machine = await ui.withSpinner({
-    start: "Issuing machine token",
-    done: "Machine token issued",
-    task: () => issueMachineToken(args.apiBase, fetch, asn ?? undefined),
-  });
+  const machine = await issueMachineToken(args.apiBase, fetch, asn ?? undefined);
 
   // Browser confirm: bind this machine in the bot's real Chrome profile.
   // The user signs into trustysquire from inside the bot's persistent
@@ -1078,13 +1069,13 @@ async function runConnectInstall(
     ...(deferredReloginProviders.length ? { forceReloginProviders: deferredReloginProviders } : {}),
   });
   if (claim.kind === "handed_off") {
-    reportCeremonyHandedOff(
+    await reportCeremonyHandedOff(
       args,
-      targetsLabel,
       profileDir,
-      wantInteractive,
       claim.ceremony,
       placed,
+      beforeSession,
+      machine.machine_token,
     );
     return;
   }
@@ -1206,17 +1197,153 @@ async function liveBrokerCeremony(
   }
 }
 
-// connect's work ends when the browser service holds the sign-in. Say where
-// it is and that nothing here has to keep running; the daemon writes the
-// session on the claim and closes the window on Finish.
-function reportCeremonyHandedOff(
+export type CeremonyWaitOutcome = "connected" | "detached" | "expired" | "failed";
+
+const CEREMONY_WAIT_POLL_MS = 1_500;
+
+function setupCodeFromConfirmUrl(confirmUrl: string): string | null {
+  try {
+    const token = new URL(confirmUrl).searchParams.get("token");
+    return token !== null && token.length > 0 ? token : null;
+  } catch {
+    return null;
+  }
+}
+
+async function checkInstallStateClaimed(
+  apiBase: string,
+  confirmUrl: string,
+  fetchImpl: typeof fetch = fetch,
+): Promise<boolean> {
+  const code = setupCodeFromConfirmUrl(confirmUrl);
+  if (code === null) return false;
+  try {
+    const res = await fetchImpl(
+      `${apiBase.replace(/\/+$/, "")}/v1/mcp/install/${encodeURIComponent(code)}/state`,
+    );
+    if (!res.ok) return false;
+    const body = (await res.json()) as { status?: unknown };
+    return body.status === "claimed" || body.status === "delivered";
+  } catch {
+    return false;
+  }
+}
+
+export async function waitForBrokerCeremony(options: {
+  apiBase: string;
+  profileDir: string;
+  ceremony: Extract<CeremonyView, { state: "live" }>;
+  beforeSession: SessionData | null;
+  expectedMachineToken?: string;
+  pollIntervalMs?: number;
+  pollCeremony?: () => Promise<CeremonyView>;
+  readSession?: () => Promise<SessionData | null>;
+  fetchImpl?: typeof fetch;
+}): Promise<CeremonyWaitOutcome> {
+  const pollIntervalMs = options.pollIntervalMs ?? CEREMONY_WAIT_POLL_MS;
+  const pollCeremony =
+    options.pollCeremony ??
+    (() => requestBrokerCeremony(options.profileDir, { action: "get" }));
+  const readSession =
+    options.readSession ??
+    (async () => await openSessionStorage().then((s) => s.read()).catch(() => null));
+
+  ui.hint("Waiting for sign-in... (Ctrl-C to finish in background)");
+
+  let detached = false;
+  let cancelSleep: (() => void) | null = null;
+  const onSigint = () => {
+    detached = true;
+    cancelSleep?.();
+  };
+  process.once("SIGINT", onSigint);
+
+  const sleepInterruptible = (ms: number): Promise<void> =>
+    new Promise((resolve) => {
+      if (detached) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(() => {
+        cancelSleep = null;
+        resolve();
+      }, ms);
+      cancelSleep = () => {
+        clearTimeout(timer);
+        cancelSleep = null;
+        resolve();
+      };
+    });
+
+  let brokerError: string | null = null;
+  try {
+    while (!detached) {
+      let view: CeremonyView;
+      try {
+        view = await pollCeremony();
+      } catch (err) {
+        if (detached) break;
+        brokerError = err instanceof Error ? err.message : String(err);
+        break;
+      }
+      if (detached) break;
+      if (view.state !== "live" || view.confirm_url !== options.ceremony.confirm_url) {
+        break;
+      }
+      await sleepInterruptible(pollIntervalMs);
+    }
+  } finally {
+    process.off("SIGINT", onSigint);
+  }
+
+  if (detached) {
+    ui.info("Detached — sign-in stays active");
+    return "detached";
+  }
+  if (brokerError !== null) {
+    return "failed";
+  }
+
+  const afterSession = await readSession();
+  const hasNewSession =
+    afterSession !== null &&
+    afterSession.agent_session_token !== undefined &&
+    afterSession.account_id !== undefined &&
+    (options.beforeSession === null ||
+      afterSession.saved_at !== options.beforeSession.saved_at ||
+      afterSession.agent_session_token !== options.beforeSession.agent_session_token ||
+      (options.expectedMachineToken !== undefined &&
+        afterSession.machine_token === options.expectedMachineToken));
+
+  if (
+    hasNewSession ||
+    (options.ceremony.reused &&
+      afterSession?.agent_session_token !== undefined &&
+      afterSession.account_id !== undefined &&
+      (await checkInstallStateClaimed(
+        options.apiBase,
+        options.ceremony.confirm_url,
+        options.fetchImpl,
+      )))
+  ) {
+    ui.success("Connected");
+    return "connected";
+  }
+  return "expired";
+}
+
+// connect prints the sign-in link once the broker holds the ceremony. In an
+// interactive TTY (without --json or --no-wait), stay attached until the broker
+// finishes sign-in or the user detaches with Ctrl-C; scripts/non-TTY callers
+// return immediately.
+async function reportCeremonyHandedOff(
   args: Argv,
-  targetsLabel: string,
   profileDir: string,
-  wantInteractive: boolean,
   ceremony: Extract<CeremonyView, { state: "live" }>,
   placed: BrowserPlacementSlot,
-): void {
+  beforeSession: SessionData | null,
+  expectedMachineToken?: string,
+): Promise<void> {
   placed.value = ceremony.browser_location;
   emitConnectStatus(args, {
     outcome: { kind: "sign_in_handed_off", confirm_url: ceremony.confirm_url },
@@ -1224,34 +1351,36 @@ function reportCeremonyHandedOff(
     browser_location: ceremony.browser_location,
     ownBrowserPid: placed.ownBrowserPid,
   });
-  if (ceremony.reused) ui.info("A sign-in is already open on this machine — use that window.");
+  if (ceremony.reused) ui.info("Sign-in already open:");
   if (ceremony.browser_location.kind === "virtual") {
     printRemoteSignInBanner(ceremony.browser_location.url);
   } else if (ceremony.browser_location.kind === "none") {
-    ui.panel(`Open this URL to sign in and confirm:\n\n  ${ui.link(ceremony.confirm_url)}`, {
-      color: "wine",
-      title: "sign in",
-    });
+    printRemoteSignInBanner(ceremony.confirm_url);
   } else {
-    console.error(
-      `\n[login] The install page is open as a tab in the shared browser on this ` +
-        `machine's screen — complete the sign-in there.\n`,
-    );
+    console.error("\nSign-in opened in your browser.\n");
     const warning = sharedBrowserDisclosureWarning(ceremony.browser_location);
     if (warning !== null) console.error(`${warning}\n`);
   }
-  const closingLine =
-    ceremony.browser_location.kind === "none"
-      ? `Complete sign-in in your own browser. The browser service saves the session and writes ` +
-        `the config for ${targetsLabel}; sites needing browser auth will prompt lazily via live-share.`
-      : `Sign in once (Google or email) — every step after sign-in is optional. The browser service ` +
-        `saves the session, writes the config for ${targetsLabel}, and closes the window on its own ` +
-        `(pass --skip-browser to sign in with your own browser instead).`;
-  if (wantInteractive) {
-    showOutro(closingLine);
-  } else {
-    ui.divider();
-    ui.info(closingLine);
+
+  const isInteractiveTty = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  if (args.json || args.noWait || !isInteractiveTty) {
+    return;
+  }
+
+  const outcome = await waitForBrokerCeremony({
+    apiBase: args.apiBase,
+    profileDir,
+    ceremony,
+    beforeSession,
+    ...(expectedMachineToken !== undefined ? { expectedMachineToken } : {}),
+  });
+  if (outcome === "expired") {
+    ui.fail(`Sign-in expired. Run ${ui.code("npx @trusty-squire/mcp connect")} to try again.`);
+    process.exit(1);
+  }
+  if (outcome === "failed") {
+    ui.fail(`Sign-in interrupted. Run ${ui.code("npx @trusty-squire/mcp connect")} to try again.`);
+    process.exit(1);
   }
 }
 
@@ -1467,7 +1596,6 @@ async function runInstallClaim(
     forceReloginProviders?: readonly OAuthProviderId[];
   },
 ): Promise<InstallClaimResult> {
-  ui.step("Connecting this machine to your account…");
   const initiate = await installInitiate(apiBase, agentIdentity, baseSession.machine_token ?? null);
   // Waiting past the pairing token's life would hand back a URL that is
   // already dead. Counted as a DURATION from the moment the response arrived:
@@ -1585,6 +1713,9 @@ function printHelp(): void {
   console.warn(`  --target=<${Object.keys(AGENTS).join("|")}>`);
   console.warn(
     `  --skip-browser               sign in with your own browser instead of the bot's Chrome`,
+  );
+  console.warn(
+    `  --no-wait                    print the sign-in link and exit immediately`,
   );
   console.warn(
     `  --force-relogin[=google|github] re-sign-in: switch the bound account or refresh one provider`,

@@ -741,6 +741,7 @@ describe.runIf(CHROME_BINARY !== null)(
               const upstream = await fetch(`${apiOrigin}${path}`, {
                 method: req.method ?? "GET",
                 headers,
+                redirect: "manual",
                 ...(req.method !== "GET" && req.method !== "HEAD" && body.length > 0
                   ? { body }
                   : {}),

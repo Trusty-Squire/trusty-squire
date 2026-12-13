@@ -29,6 +29,8 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
         handoff_expires_at: record.handoff_expires_at ?? null,
         handoff_consumed_at: record.handoff_consumed_at ?? null,
         handoff_capability_hash: record.handoff_capability_hash ?? null,
+        share_short_code: record.share_short_code ?? null,
+        share_upstream_url: record.share_upstream_url ?? null,
       },
     });
   }
@@ -202,6 +204,78 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     return { account_id: row.account_id };
   }
 
+  async setShareUrl(
+    token: string,
+    upstreamUrl: string,
+    candidateShortCode: string,
+    now: Date,
+  ): Promise<
+    | { status: "ok"; short_code: string }
+    | { status: "not_found" }
+    | { status: "expired" }
+    | { status: "finished" }
+    | { status: "short_code_taken" }
+  > {
+    // First, try refreshing an existing short code (tunnel recovery path)
+    // without touching share_short_code.
+    const refreshed = await this.prisma.pairingToken.updateMany({
+      where: {
+        token,
+        expires_at: { gt: now },
+        finished_at: null,
+        share_short_code: { not: null },
+      } as Record<string, unknown>,
+      data: { share_upstream_url: upstreamUrl },
+    });
+    if (refreshed.count > 0) {
+      const updated = await this.prisma.pairingToken.findUnique({ where: { token } });
+      if (updated !== null && updated.share_short_code != null) {
+        return { status: "ok", short_code: updated.share_short_code };
+      }
+    }
+
+    // Check short-code collision before initial assignment (column uses @@index
+    // rather than @unique so flag-less `prisma db push` stays non-destructive).
+    if (this.prisma.pairingToken.findFirst !== undefined) {
+      const collision = await this.prisma.pairingToken.findFirst({
+        where: { share_short_code: candidateShortCode },
+      });
+      if (collision !== null && collision.token !== token) {
+        return { status: "short_code_taken" };
+      }
+    }
+
+    await this.prisma.pairingToken.updateMany({
+      where: {
+        token,
+        expires_at: { gt: now },
+        finished_at: null,
+        share_short_code: null,
+      } as Record<string, unknown>,
+      data: {
+        share_short_code: candidateShortCode,
+        share_upstream_url: upstreamUrl,
+      },
+    });
+
+    const row = await this.prisma.pairingToken.findUnique({ where: { token } });
+    if (row === null) return { status: "not_found" };
+    if (now > row.expires_at) return { status: "expired" };
+    if (row.finished_at !== null) return { status: "finished" };
+    if (row.share_short_code != null && row.share_short_code.length > 0) {
+      return { status: "ok", short_code: row.share_short_code };
+    }
+    return { status: "expired" };
+  }
+
+  async findByShareShortCode(shortCode: string): Promise<PairingTokenRecord | null> {
+    if (this.prisma.pairingToken.findFirst === undefined) return null;
+    const row = await this.prisma.pairingToken.findFirst({
+      where: { share_short_code: shortCode },
+    });
+    return row === null ? null : this.toRecord(row);
+  }
+
   // Background cleanup. Run from the retention cron; deletes rows
   // older than 1h regardless of status. (Delivered + expired records
   // have no further use; pending past expiry is already dead.)
@@ -230,6 +304,8 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
     handoff_expires_at?: Date | null;
     handoff_consumed_at?: Date | null;
     handoff_capability_hash?: string | null;
+    share_short_code?: string | null;
+    share_upstream_url?: string | null;
   }): PairingTokenRecord {
     return {
       token: row.token,
@@ -248,6 +324,8 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
       handoff_expires_at: row.handoff_expires_at ?? null,
       handoff_consumed_at: row.handoff_consumed_at ?? null,
       handoff_capability_hash: row.handoff_capability_hash ?? null,
+      share_short_code: row.share_short_code ?? null,
+      share_upstream_url: row.share_upstream_url ?? null,
     };
   }
 }

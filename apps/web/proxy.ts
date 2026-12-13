@@ -100,7 +100,7 @@ export function proxy(request: NextRequest) {
 export const config = {
   matcher: [
     {
-      source: "/((?!api/favicon|v1/|t/|health|_next/static|_next/image|favicon.ico|favicon.svg).*)",
+      source: "/((?!api/favicon|v1/|t/|health|c/|_next/static|_next/image|favicon.ico|favicon.svg).*)",
       missing: [
         { type: "header", key: "next-router-prefetch" },
         { type: "header", key: "purpose", value: "prefetch" },

@@ -1054,6 +1054,7 @@ export class OperatorBroker implements BrokerTransportPort {
       namedTunnel?: { hostname: string; port: number };
       ttlMs?: number;
       onExpired?: () => void;
+      onTunnelRecovered?: (newUrl: string) => void;
     } = {},
   ): Promise<{
     url: string;
@@ -1111,6 +1112,13 @@ export class OperatorBroker implements BrokerTransportPort {
       gateway,
       handoffBaseUrl: resolvedHandoffBaseUrl,
       ...(options.ttlMs !== undefined ? { lifetimeMs: options.ttlMs } : {}),
+      ...(options.onTunnelRecovered !== undefined
+        ? {
+            onTunnelRecovered: (newUrl) => {
+              options.onTunnelRecovered?.(newUrl);
+            },
+          }
+        : {}),
       onHandback: persistCookies,
     });
 

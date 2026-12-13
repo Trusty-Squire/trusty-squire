@@ -337,9 +337,7 @@ describe("launched through a bin symlink", () => {
       "connect",
       "--target=claude-code",
     ]);
-    // rc.6 voice pass — heading is "Trusty Squire" with a separate
-    // dim subline "Setting up this machine."
-    expect(out).toContain("Setting up this machine");
+    expect(out).toContain("Trusty Squire · Claude Code");
   }, 30_000);
 
   it("`mcp install` is removed", async () => {

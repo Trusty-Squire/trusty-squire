@@ -23,6 +23,7 @@ import {
 } from "../broker/ceremony.js";
 import { BrokerClient, listenBroker } from "../broker/transport.js";
 import { logoutProvidersThroughSession } from "../google-login.js";
+import { registerInstallShareUrl } from "../../api-client.js";
 import type { SessionData } from "../../session.js";
 
 const CONFIRM_URL = "https://trustysquire.ai/install?token=code-1";
@@ -124,6 +125,7 @@ function harness(overrides: Partial<CeremonyHostDeps> = {}): Harness {
       return answer;
     },
     fetchHandoff: async () => ({ kind: "unavailable" }),
+    registerShareUrl: async () => null,
     finalize,
     writeAgentConfigs,
     detectProviders: async () => ["google"],
@@ -1281,5 +1283,143 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
       expect.any(String),
     );
     await sshTab.close();
+  });
+
+  it("registers short ceremony URL on start, refreshes on tunnel recovery, and falls back to raw exposure.url on API error", async () => {
+    const rawUrl1 =
+      "https://bundle-utah-libraries-porcelain.trycloudflare.com/s/xzQwvznvazBc5kR7_7MTHeMDAvLus12kCQbEHxsJdY4/";
+    const rawUrl2 =
+      "https://cobalt-river-lantern-maple.trycloudflare.com/s/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg/";
+    const shortUrl = "https://trustysquire.ai/c/aB3dE5fG7h";
+
+    let triggerRecovered: ((url: string) => void) | undefined;
+    const registeredCalls: Array<{
+      apiBase: string;
+      setupCode: string;
+      capability: string;
+      upstreamUrl: string;
+    }> = [];
+    const h = harness({
+      expose: async ({ onTunnelRecovered }) => {
+        triggerRecovered = onTunnelRecovered;
+        return { kind: "exposed", url: rawUrl1, stop: vi.fn(async () => undefined) };
+      },
+      registerShareUrl: async (apiBase, setupCode, capability, upstreamUrl) => {
+        registeredCalls.push({ apiBase, setupCode, capability, upstreamUrl });
+        return shortUrl;
+      },
+    });
+
+    const view = await h.host.start(startRequest({ handoffCapability: "cap-secret-1" }));
+    expect(view).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: shortUrl },
+    });
+    expect(registeredCalls).toEqual([
+      {
+        apiBase: "https://api.invalid",
+        setupCode: "code-1",
+        capability: "cap-secret-1",
+        upstreamUrl: rawUrl1,
+      },
+    ]);
+
+    // Tunnel recovery re-registers the new upstream URL under the same short URL.
+    expect(triggerRecovered).toBeDefined();
+    triggerRecovered!(rawUrl2);
+    await vi.waitFor(() => expect(registeredCalls).toHaveLength(2));
+    expect(registeredCalls[1]).toEqual({
+      apiBase: "https://api.invalid",
+      setupCode: "code-1",
+      capability: "cap-secret-1",
+      upstreamUrl: rawUrl2,
+    });
+    expect(h.host.current()).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: shortUrl },
+    });
+    await h.host.shutdown();
+
+    // Older API / transient error falls back cleanly to raw exposure.url.
+    const hFallback = harness({
+      expose: async () => ({ kind: "exposed", url: rawUrl1, stop: vi.fn(async () => undefined) }),
+      registerShareUrl: async () => {
+        throw new Error("HTTP 404");
+      },
+    });
+    const fallbackView = await hFallback.host.start(
+      startRequest({ handoffCapability: "cap-secret-2" }),
+    );
+    expect(fallbackView).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: rawUrl1 },
+    });
+    await hFallback.host.shutdown();
+  });
+
+  it("exposeCeremonyDisplay forwards onTunnelRecovered to tab.startLiveShare", async () => {
+    const onTunnelRecovered = vi.fn();
+    const startLiveShare = vi.fn(async () => ({
+      url: "https://share.test/s/tok-abc/",
+      stop: vi.fn(async () => undefined),
+      sendHandoff: vi.fn(() => true),
+    }));
+    const tab = fakeCeremonyTab(startLiveShare);
+    await exposeCeremonyDisplay(
+      {
+        profileDir: "/profiles/test",
+        callerHasDisplay: false,
+        confirmUrl: CONFIRM_URL,
+        tab,
+        onExpired: vi.fn(),
+        onTunnelRecovered,
+      },
+      { platform: "linux", checkAlreadyVisible: () => ({ visible: false }) },
+    );
+    expect(startLiveShare).toHaveBeenCalledWith(
+      expect.objectContaining({ onTunnelRecovered }),
+    );
+  });
+
+  it("registerInstallShareUrl posts with X-Handoff-Capability and returns null on 404/5xx/network error", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), ...(init !== undefined ? { init } : {}) });
+      return new Response(JSON.stringify({ short_url: "https://trustysquire.ai/c/AbCdEf1234" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const ok = await registerInstallShareUrl(
+      "https://api.example.test/",
+      "setup-1",
+      "cap-1",
+      "https://tunnel.trycloudflare.com/s/token1234567890abcdef/",
+      okFetch,
+    );
+    expect(ok).toBe("https://trustysquire.ai/c/AbCdEf1234");
+    expect(calls[0]?.url).toBe("https://api.example.test/v1/mcp/install/setup-1/share-url");
+    expect(calls[0]?.init?.headers).toMatchObject({ "x-handoff-capability": "cap-1" });
+
+    const notFound = await registerInstallShareUrl(
+      "https://api.example.test",
+      "setup-1",
+      "cap-1",
+      "https://tunnel.trycloudflare.com/s/token1234567890abcdef/",
+      (async () => new Response("not found", { status: 404 })) as typeof fetch,
+    );
+    expect(notFound).toBeNull();
+
+    const networkErr = await registerInstallShareUrl(
+      "https://api.example.test",
+      "setup-1",
+      "cap-1",
+      "https://tunnel.trycloudflare.com/s/token1234567890abcdef/",
+      (async () => {
+        throw new Error("ECONNREFUSED");
+      }) as typeof fetch,
+    );
+    expect(networkErr).toBeNull();
   });
 });
