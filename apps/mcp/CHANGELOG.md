@@ -1,5 +1,15 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.4 (2026-12-13)
+
+- Reusable, quieter egress grants: optional `label`, optional `expires_in`, editable limits via `PATCH`, clearer standing-grant reuse guidance, and muted Telegram push notifications for `grant_minted`/`grant_revoked` while keeping Vault Activity logging (#1293).
+- Default to Squire Vault only (`squire` enabled by default; third-party vaults dark-flighted unless enabled) (#1292).
+- Updated v2 `SKILL.md`, always-load REPL guidance, tightened routing, and auto-install skill on `connect` (#1291).
+- Web console vault grouping by service, restored logos, and unified row menu (#1290).
+- Model B browser live-share & takeover relay (Phases 1–3 + viewer polish): hardened WebSocket live-share with framed obsidian stage and mobile dock, CDP browser-chrome overlays, SSH display fix, ceremony `ShareGateway` migration, cookie journal, per-session `allowedCookieOrigins`, custody guards, and retirement of legacy noVNC and Google cookie gate (#1285, #1287, #1288, #1289).
+- Unified owner escalation handoff for unsolved and unpassed observe-time CAPTCHAs (#1284, #1286).
+- Bump `@trusty-squire/sdk` dependency to `0.1.1` (#1294).
+
 ## 1.4.1-rc.3 (2026-12-12)
 
 - Retry a Turnstile checkbox that renders after landing on `page.observe`, and never re-click a widget that already passed (#1282).
