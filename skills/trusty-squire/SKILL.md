@@ -127,9 +127,12 @@ globals (zero direct filesystem, network, env, or plaintext secret access):
    - Arm the pre-reveal fence **on the reveal/create click**:
      `await page.click({ kind: "ref", ref: revealBtnRef }, { preRevealFence: true })`
      (or arm it via `await page.observe({ mode: "ax", restricted: true, preRevealFence: true })`).
-     While the fence is armed, full observes, `page.screenshot()`, and
-     `page.evaluate()` are blocked, and restricted observes omit `title` and
-     truncate `url` to the origin.
+     While the fence is armed, full observations (`mode: "full"`) and
+     `page.screenshot()` are blocked, and restricted observations omit `title`
+     and truncate `url` to the origin. `page.evaluate()` remains available while
+     the fence is armed, so **avoid `page.evaluate()` and any other DOM reads
+     while the new secret is visible** — locate the capture target exclusively
+     through restricted AX observations.
    - Locate the revealed key node with a **restricted** observation:
      `const obs = await page.observe({ mode: "ax", restricted: true })`.
    - Bind fence release to your capture operation and target ref:
@@ -160,12 +163,20 @@ Outside `repl`, use the direct MCP vault tools:
   `login_hosts`, name) or remove a credential. Both require passkey approval:
   call with `action: "start"`, give the user the approval link, then call with
   `action: "resume"` and `approval_id`.
-- `fetch_credential` (MCP tool) and `vault.reveal` (inside `repl`) — the two
-  approval-gated raw-value paths. Both require explicit human passkey approval
-  (`approval_pending` -> user signs -> resumed call with `approval_id` /
-  `approvalId`) and place plaintext into your conversation transcript permanently.
-  Use either **only** when the raw value must land somewhere you control (e.g., a
-  GitHub Actions secret, `.env`, or config file) and no proxy path exists.
+- `fetch_credential` (MCP tool) — approval-gated raw-value path. Call with
+  `action: "start"` first (returns `approval_pending` with `approval_url` and no
+  value). After the user signs with their passkey, call `fetch_credential` again
+  with `action: "resume"` and `approval_id` for single-use plaintext delivery.
+- `vault.reveal` (inside `repl`) — the in-REPL approval-gated raw-value path.
+  Call `vault.reveal({ ref, reason, field?, provider?, account? })` (with a
+  required non-empty `reason`; `credentialId` is accepted instead of `ref`). If
+  pending, it returns `approval_pending` with `approvalId` and `approvalUrl`;
+  after the user signs, call `vault.reveal` again with that `approvalId` and
+  `reason`.
+- Both `fetch_credential` and `vault.reveal` place plaintext into your
+  conversation transcript permanently. Use either **only** when the raw value
+  must land somewhere you control (e.g., a GitHub Actions secret, `.env`, or
+  config file) and no proxy path exists.
 - `grant_app_access`, `list_app_access`, `revoke_app_access` — mint, inspect, or
   instantly revoke scoped, rate-limited egress tokens for deployed apps.
 - `audit_log` — review credential access history without exposing secret values.
@@ -186,7 +197,10 @@ Outside `repl`, use the direct MCP vault tools:
    card inputs (ignoring decoy autofill/focus-helper inputs) and the place-order
    control.
 3. **Request and resume payment approval via `vault.grant`**:
-   - Call `await vault.grant({ kind: "payment", contextId, pageId, docGen, topOrigin, recipientFrameOrigin, frameId?, frameDocGen?, detail: { merchant, amountCents, currency, cardId, item?, reason? } })`.
+   - Call `await vault.grant({ kind: "payment", contextId, pageId, docGen, topOrigin, recipientFrameOrigin, frameId?, frameDocGen?, detail: { merchant, amountCents, currency, cardId, item, reason } })`.
+     All six `detail` fields — including non-empty `item` and `reason` strings —
+     are required on the initial request (omitting either returns
+     `invalid_arguments`).
    - `amountCents` is always in the currency's **smallest unit**: USD `$12.34` is
      `1234`, JPY `¥65,800` is `65800` (do not multiply by 100), and KRW works like
      JPY.

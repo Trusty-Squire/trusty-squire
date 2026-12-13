@@ -20,6 +20,8 @@ describe("canonical SKILL.md and bundled MCP asset", () => {
     const skill = await fs.readFile(ROOT_SKILL_PATH, "utf8");
     expect(skill).not.toMatch(/operate_[a-z_]+|inject_card/);
     expect(skill).not.toMatch(/sole approval-gated raw-value path/i);
+    expect(skill).not.toMatch(/`page\.evaluate\(\)` are blocked/i);
+    expect(skill).not.toMatch(/item\?.*reason\?/);
 
     for (const token of [
       "repl",
@@ -32,7 +34,12 @@ describe("canonical SKILL.md and bundled MCP asset", () => {
       "restricted: true",
       "vault.captureFromPage",
       "vault.reveal",
+      "approvalId",
+      'action: "start"',
+      'action: "resume"',
+      "approval_id",
       "vault.grant",
+      "detail: { merchant, amountCents, currency, cardId, item, reason }",
       "vault.pay",
       "submitIntentId",
       "cardId",
