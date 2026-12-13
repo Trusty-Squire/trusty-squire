@@ -1334,7 +1334,7 @@
   min-width: 0;
   flex: 1 1 auto;
   display: grid;
-  grid-template-columns: minmax(200px, 1.35fr) minmax(130px, 0.85fr) minmax(140px, 0.9fr);
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr) minmax(0, 0.9fr);
   align-items: center;
   gap: 14px;
   padding: 11px 6px 11px 14px;
@@ -1342,7 +1342,7 @@
 
 .credGroupTrigger {
   width: 100%;
-  grid-template-columns: minmax(200px, 1.35fr) minmax(130px, 0.85fr) minmax(140px, 0.9fr) auto;
+  grid-template-columns: minmax(0, 1.35fr) minmax(0, 0.85fr) minmax(0, 0.9fr) auto;
   padding: 11px 10px 11px 14px;
 }
 
@@ -1362,6 +1362,7 @@
   align-items: center;
   gap: 11px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .credSvcIco {
@@ -1402,6 +1403,7 @@
 .credSvcCopy {
   min-width: 0;
   flex: 1 1 auto;
+  overflow: hidden;
   display: flex;
   flex-direction: column;
   gap: 2px;
@@ -1412,6 +1414,7 @@
   align-items: baseline;
   gap: 8px;
   min-width: 0;
+  overflow: hidden;
 }
 
 .credSvcName {
@@ -1420,7 +1423,10 @@
   color: var(--c-ink);
   letter-spacing: -0.01em;
   white-space: nowrap;
-  flex-shrink: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  min-width: 0;
+  flex: 0 1 auto;
 }
 
 .credGroupCount {
@@ -1429,7 +1435,7 @@
   color: var(--c-ink-tertiary);
   font-variant-numeric: tabular-nums;
   white-space: nowrap;
-  flex-shrink: 0;
+  flex: 0 0 auto;
 }
 
 .credMutedRef {
@@ -1440,7 +1446,7 @@
   overflow: hidden;
   text-overflow: ellipsis;
   min-width: 0;
-  flex: 1 1 auto;
+  flex: 1 1 0%;
 }
 
 .credHostCol {
@@ -1584,6 +1590,15 @@
 .credShelf {
   background: var(--c-surface-shelf);
   border-top: 1px solid var(--c-border-subtle);
+}
+
+.credShelfService {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  gap: 4px 10px;
+  padding: 9px 14px 9px 28px;
+  font-size: 12px;
+  border-bottom: 1px solid var(--c-border-subtle);
 }
 
 .credSubItem {

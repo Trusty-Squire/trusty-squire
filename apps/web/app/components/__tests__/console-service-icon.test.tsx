@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 import { afterEach, describe, expect, it } from "vitest";
 import { cleanup, fireEvent, render } from "@testing-library/react";
-import { ConsoleServiceIcon } from "../ConsoleIcons";
+import { ConsoleServiceIcon, CredentialDotsIcon, DotsIcon } from "../ConsoleIcons";
 
 afterEach(() => {
   cleanup();
@@ -95,5 +95,18 @@ describe("ConsoleServiceIcon", () => {
     );
     expect(container.querySelector("img")).toBeNull();
     expect(container.querySelector(".svc-mono")?.textContent).toBe("A");
+  });
+
+  it("preserves the original DotsIcon glyph for Payment Cards while using the mock glyph for credentials", () => {
+    const cardDots = render(<DotsIcon />);
+    const cardCircles = Array.from(cardDots.container.querySelectorAll("circle"));
+    expect(cardCircles).toHaveLength(3);
+    expect(cardCircles.every((c) => c.getAttribute("r") === "2")).toBe(true);
+    cardDots.unmount();
+
+    const credDots = render(<CredentialDotsIcon />);
+    const credCircles = Array.from(credDots.container.querySelectorAll("circle"));
+    expect(credCircles).toHaveLength(3);
+    expect(credCircles.every((c) => c.getAttribute("r") === "1.9")).toBe(true);
   });
 });

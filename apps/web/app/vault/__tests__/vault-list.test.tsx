@@ -1112,4 +1112,155 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await waitFor(() => expect(screen.getByText("2 keys")).toBeTruthy());
     expect(screen.getByText("4 services · 5 keys")).toBeTruthy();
   });
+
+  it("moves focus into the credential menu on open, supports arrow/Home/End navigation, and restores focus on Escape", async () => {
+    mockLists([], [SAMPLE_CRED]);
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const user = userEvent.setup();
+    const trigger = screen.getByRole("button", { name: "Actions for OpenAI" });
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menu")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Show" }));
+
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Copy" }));
+
+    await user.keyboard("{ArrowUp}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Show" }));
+
+    // Wrap backward from first item to last item.
+    await user.keyboard("{ArrowUp}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Delete" }));
+
+    await user.keyboard("{Home}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Show" }));
+
+    await user.keyboard("{End}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Delete" }));
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("invalidates pending Show and Copy approvals when a grouped service collapses before resolution", async () => {
+    const exaOne = {
+      ...SAMPLE_CRED,
+      id: "cred_exa_1",
+      reference: "vault://acct/sub/cred_exa_1",
+      service: "exa",
+      label: "key-one",
+      allowed_hosts: ["api.exa.ai"],
+      favicon_domain: "exa.ai",
+    };
+    const exaTwo = {
+      ...SAMPLE_CRED,
+      id: "cred_exa_2",
+      reference: "vault://acct/sub/cred_exa_2",
+      service: "exa",
+      label: "key-two",
+      allowed_hosts: ["api.exa.ai"],
+      favicon_domain: "exa.ai",
+    };
+
+    const writeText = vi.fn(async () => undefined);
+
+    let approvalSeq = 0;
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "u@e.test",
+          display_name: "U",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [exaOne, exaTwo] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [], next_before: null });
+      if (path.endsWith("/ceremony")) {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path.startsWith("/v1/vault/fetch-approvals/fa_")) {
+        return Promise.resolve({ status: "consumed", fields: { value: "sk_late_secret" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") {
+        approvalSeq += 1;
+        return Promise.resolve({ approval_id: `fa_${approvalSeq}` });
+      }
+      if (path.endsWith("/approve")) return Promise.resolve({ status: "approved" });
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    let resolveShowSign!: (value: { assertion: string }) => void;
+    let resolveCopySign!: (value: { assertion: string }) => void;
+    mandate.signPayload
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveShowSign = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveCopySign = resolve;
+          }),
+      );
+
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("2 keys")).toBeTruthy());
+
+    const user = userEvent.setup({ writeToClipboard: false });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText, readText: vi.fn(async () => "") },
+    });
+    const groupToggle = screen.getByRole("button", { name: /exa.*2 keys/i });
+
+    // 1. Start Show, collapse group before passkey resolves, then resolve late.
+    await user.click(groupToggle);
+    await user.click(screen.getByRole("button", { name: "Actions for exa (key-one)" }));
+    await user.click(screen.getByRole("menuitem", { name: "Show" }));
+    await waitFor(() => expect(mandate.signPayload).toHaveBeenCalledTimes(1));
+
+    await user.click(groupToggle);
+    expect(screen.queryByRole("button", { name: "Actions for exa (key-one)" })).toBeNull();
+
+    setIntervalSpy.mockClear();
+    await act(async () => {
+      resolveShowSign({ assertion: "late-show-jws" });
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    });
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    // 2. Re-expand, start Copy, collapse before passkey resolves, then resolve late.
+    await user.click(groupToggle);
+    await user.click(screen.getByRole("button", { name: "Actions for exa (key-one)" }));
+    await user.click(screen.getByRole("menuitem", { name: "Copy" }));
+    await waitFor(() => expect(mandate.signPayload).toHaveBeenCalledTimes(2));
+
+    await user.click(groupToggle);
+    setIntervalSpy.mockClear();
+    await act(async () => {
+      resolveCopySign({ assertion: "late-copy-jws" });
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    });
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    setIntervalSpy.mockRestore();
+  });
 });

@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../components/AppShell";
@@ -9,7 +9,8 @@ import {
   BitwardenIcon,
   ChevronDownIcon,
   ConsoleServiceIcon,
-  CopyIcon,
+  CredentialCopyIcon,
+  CredentialDotsIcon,
   DeleteIcon,
   DotsIcon,
   EditIcon,
@@ -1010,6 +1011,9 @@ function CredentialOverflowMenu({
 }) {
   const [open, setOpen] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
+  const triggerRef = useRef<HTMLButtonElement>(null);
+  const itemRefs = useRef<Array<HTMLButtonElement | null>>([]);
+  const pendingFocusRef = useRef<"first" | "last" | null>(null);
 
   const updateOpen = useCallback(
     (next: boolean) => {
@@ -1019,15 +1023,50 @@ function CredentialOverflowMenu({
     [onOpenChange],
   );
 
+  const closeMenu = useCallback(
+    (restoreFocus: boolean) => {
+      updateOpen(false);
+      if (restoreFocus) {
+        triggerRef.current?.focus();
+      }
+    },
+    [updateOpen],
+  );
+
+  const focusItem = useCallback((index: number) => {
+    const enabled = itemRefs.current.filter(
+      (el): el is HTMLButtonElement => el !== null && !el.disabled,
+    );
+    if (enabled.length === 0) return;
+    const target = enabled[((index % enabled.length) + enabled.length) % enabled.length];
+    target?.focus();
+  }, []);
+
+  useEffect(() => {
+    if (!open) return;
+    const focusIntent = pendingFocusRef.current ?? "first";
+    pendingFocusRef.current = null;
+    const enabled = itemRefs.current.filter(
+      (el): el is HTMLButtonElement => el !== null && !el.disabled,
+    );
+    if (enabled.length > 0) {
+      const target = focusIntent === "last" ? enabled[enabled.length - 1] : enabled[0];
+      target?.focus();
+    }
+  }, [open]);
+
   useEffect(() => {
     if (!open) return;
     const onDoc = (e: MouseEvent): void => {
       if (wrapRef.current !== null && !wrapRef.current.contains(e.target as Node)) {
-        updateOpen(false);
+        closeMenu(false);
       }
     };
     const onKey = (e: KeyboardEvent): void => {
-      if (e.key === "Escape") updateOpen(false);
+      if (e.key === "Escape") {
+        e.preventDefault();
+        closeMenu(true);
+      }
     };
     document.addEventListener("mousedown", onDoc);
     document.addEventListener("keydown", onKey);
@@ -1035,29 +1074,82 @@ function CredentialOverflowMenu({
       document.removeEventListener("mousedown", onDoc);
       document.removeEventListener("keydown", onKey);
     };
-  }, [open, updateOpen]);
+  }, [open, closeMenu]);
+
+  const onTriggerKeyDown = (e: ReactKeyboardEvent<HTMLButtonElement>) => {
+    if (disabled) return;
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      pendingFocusRef.current = "first";
+      updateOpen(true);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      pendingFocusRef.current = "last";
+      updateOpen(true);
+    }
+  };
+
+  const onMenuKeyDown = (e: ReactKeyboardEvent<HTMLDivElement>) => {
+    const enabled = itemRefs.current.filter(
+      (el): el is HTMLButtonElement => el !== null && !el.disabled,
+    );
+    if (enabled.length === 0) return;
+    const currentIndex = enabled.indexOf(document.activeElement as HTMLButtonElement);
+
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      focusItem(currentIndex < 0 ? 0 : currentIndex + 1);
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      focusItem(currentIndex < 0 ? enabled.length - 1 : currentIndex - 1);
+    } else if (e.key === "Home") {
+      e.preventDefault();
+      focusItem(0);
+    } else if (e.key === "End") {
+      e.preventDefault();
+      focusItem(enabled.length - 1);
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      e.stopPropagation();
+      closeMenu(true);
+    } else if (e.key === "Tab") {
+      closeMenu(false);
+    }
+  };
 
   const run = (fn: () => void) => {
-    updateOpen(false);
+    closeMenu(false);
     fn();
   };
 
   return (
     <div className={styles.credMenuWrap} ref={wrapRef}>
       <button
+        ref={triggerRef}
         type="button"
         className={`${styles.credIconBtn}${open ? ` ${styles.credIconBtnActive}` : ""}`}
         aria-label={label}
         aria-haspopup="menu"
         aria-expanded={open}
         disabled={disabled}
-        onClick={() => updateOpen(!open)}
+        onKeyDown={onTriggerKeyDown}
+        onClick={() => {
+          if (!open) {
+            pendingFocusRef.current = "first";
+            updateOpen(true);
+          } else {
+            closeMenu(false);
+          }
+        }}
       >
-        <DotsIcon size={iconSize} />
+        <CredentialDotsIcon size={iconSize} />
       </button>
       {open && (
-        <div className={styles.credMenuPop} role="menu">
+        <div className={styles.credMenuPop} role="menu" onKeyDown={onMenuKeyDown}>
           <button
+            ref={(el) => {
+              itemRefs.current[0] = el;
+            }}
             type="button"
             role="menuitem"
             className={styles.credMenuItem}
@@ -1068,17 +1160,23 @@ function CredentialOverflowMenu({
             <span>{isRevealed ? "Hide" : "Show"}</span>
           </button>
           <button
+            ref={(el) => {
+              itemRefs.current[1] = el;
+            }}
             type="button"
             role="menuitem"
             className={styles.credMenuItem}
             disabled={disabled}
             onClick={() => run(onCopy)}
           >
-            <CopyIcon size={14} />
+            <CredentialCopyIcon size={14} />
             <span>Copy</span>
           </button>
           <div className={styles.credMenuDiv} role="separator" />
           <button
+            ref={(el) => {
+              itemRefs.current[2] = el;
+            }}
             type="button"
             role="menuitem"
             className={styles.credMenuItem}
@@ -1089,6 +1187,9 @@ function CredentialOverflowMenu({
             <span>Edit</span>
           </button>
           <button
+            ref={(el) => {
+              itemRefs.current[3] = el;
+            }}
             type="button"
             role="menuitem"
             className={styles.credMenuItem}
@@ -1099,6 +1200,9 @@ function CredentialOverflowMenu({
             <span>Rotate</span>
           </button>
           <button
+            ref={(el) => {
+              itemRefs.current[4] = el;
+            }}
             type="button"
             role="menuitem"
             className={styles.credMenuItem}
@@ -1110,6 +1214,9 @@ function CredentialOverflowMenu({
           </button>
           <div className={styles.credMenuDiv} role="separator" />
           <button
+            ref={(el) => {
+              itemRefs.current[5] = el;
+            }}
             type="button"
             role="menuitem"
             className={styles.credMenuItem}
@@ -1147,6 +1254,8 @@ function useCredentialActions({
   const [editingMeta, setEditingMeta] = useState(false);
   const [rotatingSecret, setRotatingSecret] = useState(false);
 
+  const mountedRef = useRef(true);
+  const requestSeqRef = useRef(0);
   const revealExpiresAtRef = useRef<number | null>(null);
   const hideIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
@@ -1158,6 +1267,7 @@ function useCredentialActions({
       hideIntervalRef.current = null;
     }
     revealExpiresAtRef.current = null;
+    if (!mountedRef.current) return;
     setRevealedFields(null);
     setSecondsLeft(0);
     setFallbackCopyNeeded(false);
@@ -1166,6 +1276,7 @@ function useCredentialActions({
   // Elapsed-time deadline check so background tab timer throttling can never
   // extend secret visibility past 30s.
   const syncRevealDeadline = useCallback(() => {
+    if (!mountedRef.current) return;
     const expiresAt = revealExpiresAtRef.current;
     if (expiresAt === null) return;
     const remainingMs = expiresAt - Date.now();
@@ -1178,6 +1289,7 @@ function useCredentialActions({
 
   const startRevealCountdown = useCallback(
     (fields: Record<string, string>, showFallbackCopy = false) => {
+      if (!mountedRef.current) return;
       if (hideIntervalRef.current !== null) {
         clearInterval(hideIntervalRef.current);
       }
@@ -1191,18 +1303,26 @@ function useCredentialActions({
   );
 
   useEffect(() => {
+    mountedRef.current = true;
     const onVisibilityChange = () => {
       syncRevealDeadline();
     };
     document.addEventListener("visibilitychange", onVisibilityChange);
     return () => {
+      mountedRef.current = false;
+      requestSeqRef.current += 1;
+      revealExpiresAtRef.current = null;
       document.removeEventListener("visibilitychange", onVisibilityChange);
-      if (hideIntervalRef.current !== null) clearInterval(hideIntervalRef.current);
+      if (hideIntervalRef.current !== null) {
+        clearInterval(hideIntervalRef.current);
+        hideIntervalRef.current = null;
+      }
     };
   }, [syncRevealDeadline]);
 
   const handleAuthError = useCallback(
     (err: unknown) => {
+      if (!mountedRef.current) return;
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
         return;
@@ -1224,6 +1344,7 @@ function useCredentialActions({
       hideSecret();
       return;
     }
+    const seq = ++requestSeqRef.current;
     setBusyAction("show");
     setRowError(null);
     try {
@@ -1231,14 +1352,18 @@ function useCredentialActions({
         cred.reference,
         `Show ${name} in Trusty Squire web console`,
       );
+      if (!mountedRef.current || requestSeqRef.current !== seq) return;
       startRevealCountdown(fields, false);
       onToast(
         `Face ID verified — ${name} visible for ${REVEAL_TIMEOUT_SECONDS}s (logged to Activity).`,
       );
     } catch (err) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) return;
       handleAuthError(err);
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && requestSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
   }, [
     cred.reference,
@@ -1254,17 +1379,23 @@ function useCredentialActions({
   // reuses previously revealed state) so every primary Copy is live-verified
   // and independently audited.
   const onCopy = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     setBusyAction("copy");
     setRowError(null);
     let freshFields: Record<string, string> | null = null;
     try {
       const result = await copySecretWithAutoClear(async () => {
-        freshFields = await revealCredentialWithVouchflow(
+        const resolved = await revealCredentialWithVouchflow(
           cred.reference,
           `Copy ${name} in Trusty Squire web console`,
         );
-        return formatRevealedFields(freshFields);
+        if (!mountedRef.current || requestSeqRef.current !== seq) {
+          throw new DOMException("Row unmounted before copy completed", "AbortError");
+        }
+        freshFields = resolved;
+        return formatRevealedFields(resolved);
       });
+      if (!mountedRef.current || requestSeqRef.current !== seq) return;
       if (result.copied) {
         onToast(
           `Face ID verified — copied ${name} (clipboard auto-clears in 30s, logged to Activity).`,
@@ -1278,9 +1409,12 @@ function useCredentialActions({
         );
       }
     } catch (err) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) return;
       handleAuthError(err);
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && requestSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
   }, [cred.reference, handleAuthError, name, onToast, startRevealCountdown]);
 
@@ -1291,6 +1425,7 @@ function useCredentialActions({
     const text = formatRevealedFields(revealedFields);
     try {
       const result = await copySecretWithAutoClear(async () => text);
+      if (!mountedRef.current) return;
       if (result.copied) {
         setFallbackCopyNeeded(false);
         onToast(`Copied ${name} (clipboard auto-clears in 30s).`);
@@ -1302,6 +1437,7 @@ function useCredentialActions({
         });
       }
     } catch {
+      if (!mountedRef.current) return;
       setRowError({
         message: "Clipboard access was blocked by the browser. Select the secret above to copy.",
         needsEnroll: false,
@@ -1310,10 +1446,12 @@ function useCredentialActions({
   }, [name, onToast, revealedFields]);
 
   const onCheckHealth = useCallback(async () => {
+    const seq = ++requestSeqRef.current;
     setBusyAction("health");
     setRowError(null);
     try {
       const res = await apiPost<{ healthy: boolean }>(`/v1/vault/credentials/${cred.id}/health`);
+      if (!mountedRef.current || requestSeqRef.current !== seq) return;
       if (res.healthy) {
         onToast(`Envelope integrity check passed for ${name}.`);
       } else {
@@ -1323,6 +1461,7 @@ function useCredentialActions({
         });
       }
     } catch (err) {
+      if (!mountedRef.current || requestSeqRef.current !== seq) return;
       if (err instanceof ApiError && err.status === 401) {
         onUnauthorized();
         return;
@@ -1332,7 +1471,9 @@ function useCredentialActions({
         needsEnroll: false,
       });
     } finally {
-      setBusyAction(null);
+      if (mountedRef.current && requestSeqRef.current === seq) {
+        setBusyAction(null);
+      }
     }
   }, [cred.id, name, onToast, onUnauthorized]);
 
@@ -1524,9 +1665,13 @@ function SingleCredentialRow({
             />
             <span className={styles.credSvcCopy}>
               <span className={styles.credTopLine}>
-                <span className={styles.credSvcName}>{actions.name}</span>
+                <span className={styles.credSvcName} title={actions.name}>
+                  {actions.name}
+                </span>
                 {cred.label !== "default" && (
-                  <span className={styles.credMutedRef}>{cred.label}</span>
+                  <span className={styles.credMutedRef} title={cred.label}>
+                    {cred.label}
+                  </span>
                 )}
               </span>
               <span className={styles.credMobileMeta}>
@@ -1564,6 +1709,8 @@ function SingleCredentialRow({
 
       {detailOpen && (
         <div className={styles.credDetailKv}>
+          <span className={styles.credDetailK}>Service</span>
+          <span className={styles.credDetailV}>{actions.name}</span>
           {cred.label !== "default" && (
             <>
               <span className={styles.credDetailK}>Label</span>
@@ -1638,7 +1785,9 @@ function GroupedServiceRow({
           />
           <span className={styles.credSvcCopy}>
             <span className={styles.credTopLine}>
-              <span className={styles.credSvcName}>{group.displayName}</span>
+              <span className={styles.credSvcName} title={group.displayName}>
+                {group.displayName}
+              </span>
               <span className={styles.credGroupCount}>{`${group.creds.length} keys`}</span>
             </span>
             <span className={styles.credMobileMeta}>
@@ -1668,6 +1817,12 @@ function GroupedServiceRow({
 
       {expanded && (
         <div className={styles.credShelf}>
+          {group.displayName.length > 18 && (
+            <div className={styles.credShelfService}>
+              <span className={styles.credDetailK}>Service</span>
+              <span className={styles.credDetailV}>{group.displayName}</span>
+            </div>
+          )}
           {group.creds.map((cred, index) => (
             <GroupedSubRow
               key={cred.id}
