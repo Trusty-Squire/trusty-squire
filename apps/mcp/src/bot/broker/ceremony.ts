@@ -254,9 +254,12 @@ interface LiveCeremony {
   claim: InstallClaim | null;
   session: SessionData | null;
   writtenAgentConfigs: AgentConfigPlan[];
+  inFlightAgentConfigs: AgentConfigPlan[];
   pendingJoinWrites: Set<Promise<void>>;
   lastWriteError: string | null;
   ended: Promise<void> | null;
+  settled: Promise<void>;
+  markSettled: () => void;
 }
 
 const POLL_INTERVAL_MS = 3_000;
@@ -457,21 +460,31 @@ export class BrokerCeremonyHost {
         : {}),
     };
     if (live.session !== null && added.length > 0) {
-      const writeTask = (async () => {
+      let writeFailed = false;
+      let writeError: unknown = null;
+      const addedSet = new Set(added);
+      live.inFlightAgentConfigs = [...live.inFlightAgentConfigs, ...added];
+      let writeTask!: Promise<void>;
+      writeTask = (async () => {
         try {
           await this.deps.writeAgentConfigs(added, live.session!);
           live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...added];
           if (this.allConfigsWritten(live)) live.lastWriteError = null;
         } catch (error) {
+          writeFailed = true;
+          writeError = error;
           live.lastWriteError = error instanceof Error ? error.message : String(error);
-          throw error;
+        } finally {
+          live.inFlightAgentConfigs = live.inFlightAgentConfigs.filter(
+            (config) => !addedSet.has(config),
+          );
+          live.pendingJoinWrites.delete(writeTask);
         }
       })();
       live.pendingJoinWrites.add(writeTask);
-      try {
-        await writeTask;
-      } finally {
-        live.pendingJoinWrites.delete(writeTask);
+      const settledInTime = await this.awaitWithinDeadline(writeTask, live.deadline, live.settled);
+      if (settledInTime && writeFailed) {
+        throw writeError;
       }
     }
     this.deps.log("[ceremony] a later connect joined the live sign-in");
@@ -482,6 +495,10 @@ export class BrokerCeremonyHost {
     const deadline = this.now() + request.ttlMs;
     this.recentOutcomes.delete(request.confirmUrl);
     if (request.skipBrowser === true) {
+      let markSettled!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        markSettled = resolve;
+      });
       const live: LiveCeremony = {
         request,
         finalize: request.finalize,
@@ -499,9 +516,12 @@ export class BrokerCeremonyHost {
         claim: null,
         session: null,
         writtenAgentConfigs: [],
+        inFlightAgentConfigs: [],
         pendingJoinWrites: new Set(),
         lastWriteError: null,
         ended: null,
+        settled,
+        markSettled,
       };
       this.live = live;
       this.deps.log("[ceremony] link-only sign-in open (no browser); waiting for the claim");
@@ -672,6 +692,10 @@ export class BrokerCeremonyHost {
           }
         }
       }
+      let markSettled!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        markSettled = resolve;
+      });
       live = {
         request,
         finalize: request.finalize,
@@ -692,9 +716,12 @@ export class BrokerCeremonyHost {
         claim: null,
         session: null,
         writtenAgentConfigs: [],
+        inFlightAgentConfigs: [],
         pendingJoinWrites: new Set(),
         lastWriteError: null,
         ended: null,
+        settled,
+        markSettled,
       };
       this.live = live;
       if (
@@ -811,13 +838,23 @@ export class BrokerCeremonyHost {
       }
       while (true) {
         const pending = live.finalize.agentConfigs.filter(
-          (config) => !live.writtenAgentConfigs.some((known) => sameConfig(known, config)),
+          (config) =>
+            !live.writtenAgentConfigs.some((known) => sameConfig(known, config)) &&
+            !live.inFlightAgentConfigs.some((inFlight) => sameConfig(inFlight, config)),
         );
         if (pending.length === 0) break;
-        await this.deps.writeAgentConfigs(pending, live.session);
-        live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...pending];
+        const pendingSet = new Set(pending);
+        live.inFlightAgentConfigs = [...live.inFlightAgentConfigs, ...pending];
+        try {
+          await this.deps.writeAgentConfigs(pending, live.session);
+          live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...pending];
+        } finally {
+          live.inFlightAgentConfigs = live.inFlightAgentConfigs.filter(
+            (config) => !pendingSet.has(config),
+          );
+        }
       }
-      live.lastWriteError = null;
+      if (this.allConfigsWritten(live)) live.lastWriteError = null;
     } catch (error) {
       const message = error instanceof Error ? error.message : String(error);
       live.lastWriteError = message;
@@ -974,6 +1011,35 @@ export class BrokerCeremonyHost {
     }).catch(() => undefined);
   }
 
+  private async awaitWithinDeadline(
+    work: Promise<unknown>,
+    deadline: number,
+    abortOn?: Promise<void>,
+  ): Promise<boolean> {
+    const remaining = deadline - this.now();
+    if (remaining <= 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), remaining);
+    });
+    const racers: Promise<"done" | "timeout">[] = [
+      work.then(
+        () => "done" as const,
+        () => "done" as const,
+      ),
+      timedOut,
+    ];
+    if (abortOn !== undefined) {
+      racers.push(abortOn.then(() => "timeout" as const));
+    }
+    try {
+      const winner = await Promise.race(racers);
+      return winner === "done";
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   private end(live: LiveCeremony, reason: string, handoffUrl?: string): Promise<void> {
     live.ended ??= (async () => {
       await this.recordCeremonyIdentityRecency(live).catch(() => undefined);
@@ -992,13 +1058,24 @@ export class BrokerCeremonyHost {
       // The display and the browser stay with the broker.
       await live.stopExposure?.().catch(() => undefined);
       await live.tab?.close().catch(() => undefined);
-      // Wait for any join config writes that started before or during handoff
-      // to settle before computing the ceremony's final terminal outcome.
-      while (live.pendingJoinWrites.size > 0) {
-        await Promise.allSettled([...live.pendingJoinWrites]);
+      // Wait for any join config writes that started before or during handoff,
+      // strictly bounded by the pairing deadline so a stalled write never holds
+      // the ceremony or CLI waiter past expiry. When the ceremony is already
+      // ending for expiry or shutdown, publish the terminal outcome immediately.
+      while (reason === "finished" && live.pendingJoinWrites.size > 0) {
+        const settledInTime = await this.awaitWithinDeadline(
+          Promise.allSettled([...live.pendingJoinWrites]),
+          live.deadline,
+        );
+        if (!settledInTime) break;
       }
-      if (reason === "finished" && live.session !== null && !this.allConfigsWritten(live)) {
-        await this.landClaim(live);
+      if (
+        reason === "finished" &&
+        live.session !== null &&
+        !this.allConfigsWritten(live) &&
+        this.now() < live.deadline
+      ) {
+        await this.awaitWithinDeadline(this.landClaim(live), live.deadline);
       }
       const configsDone = this.allConfigsWritten(live);
       let outcome: CeremonyTerminalOutcome;
@@ -1019,10 +1096,11 @@ export class BrokerCeremonyHost {
         settledReason = reason;
       } else {
         outcome = "expired";
-        settledReason = reason;
+        settledReason = reason === "finished" ? "the pairing window closed" : reason;
       }
       this.recordSettledOutcome(live.request.confirmUrl, outcome, settledReason);
       if (this.live === live) this.live = null;
+      live.markSettled();
       this.deps.log(
         `[ceremony] sign-in window closed: ${reason}` +
           (live.session === null ? " (no session was written)" : ""),

@@ -1687,4 +1687,125 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
       });
     });
   });
+
+  it("publishes expired at the pairing deadline even when a joiner's agent-config write is still pending", async () => {
+    const releasers: Array<() => void> = [];
+    let joinWriteEntered!: () => void;
+    const joinWriteStarted = new Promise<void>((resolve) => {
+      joinWriteEntered = resolve;
+    });
+    let joinWriteReleased = false;
+
+    const writeAgentConfigs = vi.fn(async () => {
+      joinWriteEntered();
+      await new Promise<void>((resolve) => {
+        releasers.push(() => {
+          joinWriteReleased = true;
+          resolve();
+        });
+      });
+    });
+
+    const h = harness({
+      handoffGraceMs: 0,
+      writeAgentConfigs,
+    });
+
+    await h.host.start(startRequest({ ttlMs: 120 }));
+    h.setStatus({ ...CLAIMED, finished: false });
+    await vi.waitFor(() => expect(h.finalize).toHaveBeenCalledTimes(1));
+
+    // A joining caller's config write hangs past the pairing deadline.
+    const joinPromise = h.host.call({
+      action: "join",
+      agentConfigs: [{ target: "claude-code", agentIdentity: "claude-code" }],
+    });
+    await joinWriteStarted;
+
+    // Without releasing the stalled write, the ceremony MUST publish `expired` once
+    // the pairing deadline passes so the CLI waiter never hangs past expiry.
+    await vi.waitFor(
+      async () => {
+        expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+          state: "settled",
+          confirm_url: CONFIRM_URL,
+          outcome: "expired",
+          reason: "the pairing window closed",
+        });
+      },
+      { timeout: 2_000 },
+    );
+    expect(joinWriteReleased).toBe(false);
+    expect(writeAgentConfigs).toHaveBeenCalledTimes(1);
+
+    // Even the joining call unblocks once the pairing deadline passes.
+    await joinPromise;
+    expect(joinWriteReleased).toBe(false);
+
+    for (const release of releasers) release();
+
+    // Also verify the Finish path: if Finish enters teardown while a joiner's
+    // config write is pending, teardown stops waiting at the pairing deadline
+    // and publishes `expired` before the write is released.
+    const finishReleasers: Array<() => void> = [];
+    let finishJoinEntered!: () => void;
+    const finishJoinStarted = new Promise<void>((resolve) => {
+      finishJoinEntered = resolve;
+    });
+    let finishJoinReleased = false;
+    let handoffEntered!: () => void;
+    const handoffStarted = new Promise<void>((resolve) => {
+      handoffEntered = resolve;
+    });
+    let releaseHandoff!: () => void;
+    const handoffGate = new Promise<void>((resolve) => {
+      releaseHandoff = resolve;
+    });
+
+    const hFinish = harness({
+      handoffGraceMs: 0,
+      fetchHandoff: vi.fn(async () => {
+        handoffEntered();
+        await handoffGate;
+        return { kind: "ok" as const, handoffUrl: "https://trustysquire.ai/install/channels?handoff=ok" };
+      }),
+      writeAgentConfigs: vi.fn(async () => {
+        finishJoinEntered();
+        await new Promise<void>((resolve) => {
+          finishReleasers.push(() => {
+            finishJoinReleased = true;
+            resolve();
+          });
+        });
+      }),
+    });
+
+    await hFinish.host.start(
+      startRequest({ ttlMs: 140, handoffCapability: "cap-expire-during-finish" }),
+    );
+    hFinish.setStatus({ ...CLAIMED, finished: true });
+    await handoffStarted;
+
+    const finishJoinPromise = hFinish.host.call({
+      action: "join",
+      agentConfigs: [{ target: "claude-code", agentIdentity: "claude-code" }],
+    });
+    await finishJoinStarted;
+    releaseHandoff();
+
+    await vi.waitFor(
+      async () => {
+        expect(await hFinish.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+          state: "settled",
+          confirm_url: CONFIRM_URL,
+          outcome: "expired",
+          reason: "the pairing window closed",
+        });
+      },
+      { timeout: 2_000 },
+    );
+    expect(finishJoinReleased).toBe(false);
+    await finishJoinPromise;
+    for (const release of finishReleasers) release();
+  });
 });
