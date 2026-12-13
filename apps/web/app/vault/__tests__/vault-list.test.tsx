@@ -608,7 +608,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
+    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
     await user.click(screen.getByRole("menuitem", { name: "Delete" }));
     await user.click(screen.getByRole("button", { name: "Delete credential" }));
 
@@ -653,7 +653,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
+    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
     await user.click(screen.getByRole("menuitem", { name: "Delete" }));
     await user.click(screen.getByRole("button", { name: "Delete credential" }));
 
@@ -712,13 +712,15 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
         readText: vi.fn(async () => storedClipboard),
       },
     });
-    await user.click(screen.getByRole("button", { name: "Show" }));
+    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Show" }));
     await waitFor(() => expect(screen.getByText("sk_live_secret_123")).toBeTruthy());
     expect(fetchCount).toBe(1);
     expect(mandate.signPayload).toHaveBeenCalledTimes(1);
 
     // Primary Copy while secret is already revealed MUST trigger a second fresh approval!
-    await user.click(screen.getByRole("button", { name: "Copy" }));
+    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Copy" }));
     await waitFor(() => expect(storedClipboard).toBe("sk_live_secret_123"));
     expect(fetchCount).toBe(2);
     expect(mandate.signPayload).toHaveBeenCalledTimes(2);
@@ -760,7 +762,8 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     vi.useFakeTimers();
-    fireEvent.click(screen.getByRole("button", { name: "Copy" }));
+    fireEvent.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Copy" }));
     await act(async () => {
       for (let i = 0; i < 10; i++) await Promise.resolve();
     });
@@ -801,7 +804,8 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
 
     const baseNow = Date.now();
     vi.useFakeTimers({ now: baseNow });
-    fireEvent.click(screen.getByRole("button", { name: "Show" }));
+    fireEvent.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
+    fireEvent.click(screen.getByRole("menuitem", { name: "Show" }));
     await act(async () => {
       for (let i = 0; i < 8; i++) await Promise.resolve();
     });
@@ -822,7 +826,8 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "Show" }));
+    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Show" }));
 
     await waitFor(() => expect(screen.getByRole("alert")).toBeTruthy());
     const enrollLink = screen.getByRole("link", { name: "Enroll this device" });
@@ -852,8 +857,8 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
-    await user.click(screen.getByRole("menuitem", { name: "Edit credential" }));
+    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
     const label = screen.getByLabelText("Label");
     await user.clear(label);
     await user.type(label, "prod");
@@ -876,8 +881,8 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
-    await user.click(screen.getByRole("menuitem", { name: "Rotate secret" }));
+    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Rotate" }));
 
     const secretInput = screen.getByLabelText("Secret");
     await user.type(secretInput, "sk_rotated_999");
@@ -929,8 +934,8 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
 
     const user = userEvent.setup();
-    await user.click(screen.getByRole("button", { name: "More actions for OpenAI" }));
-    await user.click(screen.getByRole("menuitem", { name: "Edit credential" }));
+    await user.click(screen.getByRole("button", { name: "Actions for OpenAI" }));
+    await user.click(screen.getByRole("menuitem", { name: "Edit" }));
 
     const labelInput = screen.getByLabelText("Label");
     await user.clear(labelInput);
@@ -944,5 +949,344 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(claimedTokens.has("removed_browser")).toBe(false);
     expect(api.apiPost).not.toHaveBeenCalled();
     expect(mandate.signPayload).not.toHaveBeenCalled();
+  });
+
+  it("groups multi-key services, drops Auth/Rotate row pills, uses one plain verb-only menu, and collapses reactively on delete/undo", async () => {
+    const exaOne = {
+      ...SAMPLE_CRED,
+      id: "cred_exa_1",
+      reference: "vault://acct/sub/cred_exa_1",
+      service: "exa",
+      label: "trusty-squire-rc14-native-2026-09-11",
+      allowed_hosts: ["api.exa.ai"],
+      favicon_domain: "exa.ai",
+      retrieval_count: 4,
+      last_retrieved_at: "2026-07-09T00:00:00.000Z",
+      stale: false,
+    };
+    const exaTwo = {
+      ...SAMPLE_CRED,
+      id: "cred_exa_2",
+      reference: "vault://acct/sub/cred_exa_2",
+      service: " Exa ",
+      label: "trusty-squire-rc14-selector-2026-09-11",
+      allowed_hosts: ["api.exa.ai"],
+      favicon_domain: "exa.ai",
+      retrieval_count: 2,
+      last_retrieved_at: "2026-07-08T00:00:00.000Z",
+      stale: true,
+    };
+    const groqStale = {
+      ...SAMPLE_CRED,
+      id: "cred_groq_1",
+      reference: "vault://acct/sub/cred_groq_1",
+      service: "groq",
+      label: "trusty-squire-rc14-native-2026-09-11",
+      allowed_hosts: ["api.groq.com"],
+      favicon_domain: "groq.com",
+      retrieval_count: 2,
+      last_retrieved_at: "2026-07-05T00:00:00.000Z",
+      stale: true,
+    };
+    const namelessOne = {
+      ...SAMPLE_CRED,
+      id: "cred_null_1",
+      reference: "vault://acct/sub/cred_null_1",
+      service: null,
+      label: "first-unnamed",
+      allowed_hosts: ["one.example.com"],
+      favicon_domain: "example.com",
+    };
+    const namelessTwo = {
+      ...SAMPLE_CRED,
+      id: "cred_null_2",
+      reference: "vault://acct/sub/cred_null_2",
+      service: null,
+      label: "second-unnamed",
+      allowed_hosts: ["two.example.com"],
+      favicon_domain: "example.com",
+    };
+
+    let credList = [groqStale, exaOne, exaTwo, namelessOne, namelessTwo];
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "u@e.test",
+          display_name: "U",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: credList });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [], next_before: null });
+      if (path === "/v1/vault/mutation-approvals/ma_exa/ceremony") {
+        return Promise.resolve({ payload: { operation: "delete" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/credentials/cred_exa_2/health") {
+        return Promise.resolve({ healthy: true });
+      }
+      if (path === "/v1/vault/mutation-approvals") {
+        return Promise.resolve({ approval_id: "ma_exa" });
+      }
+      if (path === "/v1/vault/mutation-approvals/ma_exa/approve") {
+        credList = credList.filter((c) => c.id !== "cred_exa_2");
+        return Promise.resolve({ status: "approved" });
+      }
+      if (path === "/v1/vault/credentials/cred_exa_2/restore") {
+        credList = [groqStale, exaOne, exaTwo, namelessOne, namelessTwo];
+        return Promise.resolve({ id: "cred_exa_2", restored: true });
+      }
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("4 services · 5 keys")).toBeTruthy());
+
+    // Zero redundant Auth pills or row-level Rotate badges outside the menu.
+    expect(screen.queryByText("Auth")).toBeNull();
+    expect(screen.queryByText("Rotate")).toBeNull();
+
+    // Service-less credentials remain separate rows (2 "Unknown service" rows).
+    expect(screen.getAllByText("Unknown service")).toHaveLength(2);
+
+    // Multi-key exa group collapses into a single row with muted count.
+    expect(screen.getByText("2 keys")).toBeTruthy();
+    expect(screen.queryByText(/rc14-selector-2026-09-11/)).toBeNull();
+
+    // Tapping a single-key row opens its detail drawer with full label & usage,
+    // omitting a duplicate Service row when the service name is not truncated.
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /^groq/i }));
+    expect(screen.getByText("Used 2 times · Last used 2d ago")).toBeTruthy();
+    expect(screen.queryByText("Service")).toBeNull();
+
+    // Expand exa group to inspect sub-rows and verb-only monochrome menu.
+    await user.click(screen.getByRole("button", { name: /exa.*2 keys/i }));
+    expect(screen.getByTitle("trusty-squire-rc14-selector-2026-09-11").textContent).toBe(
+      "trusty-squire-rc14-selector-2026-09-11",
+    );
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Actions for exa (trusty-squire-rc14-selector-2026-09-11)",
+      }),
+    );
+    const menu = screen.getByRole("menu");
+    const menuItems = within(menu).getAllByRole("menuitem");
+    expect(menuItems.map((el) => el.textContent?.trim())).toEqual([
+      "Show",
+      "Copy",
+      "Edit",
+      "Rotate",
+      "Verify",
+      "Delete",
+    ]);
+    // Every menu item uses the exact same monochrome class (no danger/color override).
+    const classNames = new Set(menuItems.map((el) => el.className));
+    expect(classNames.size).toBe(1);
+
+    // Verify runs health check on that sub-row credential.
+    await user.click(within(menu).getByRole("menuitem", { name: "Verify" }));
+    await waitFor(() =>
+      expect(api.apiPost).toHaveBeenCalledWith("/v1/vault/credentials/cred_exa_2/health"),
+    );
+
+    // Deleting down from 2 keys to 1 reactively collapses the group to a single row.
+    await user.click(
+      screen.getByRole("button", {
+        name: "Actions for exa (trusty-squire-rc14-selector-2026-09-11)",
+      }),
+    );
+    await user.click(screen.getByRole("menuitem", { name: "Delete" }));
+    await user.click(screen.getByRole("button", { name: "Delete credential" }));
+
+    await waitFor(() => expect(screen.queryByText("2 keys")).toBeNull());
+    expect(screen.getByText("4 services · 4 keys")).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Actions for exa" })).toBeTruthy();
+
+    // Undo restores the deleted key and re-forms the 2-key group cleanly.
+    await user.click(screen.getByRole("button", { name: "Undo" }));
+    await waitFor(() => expect(screen.getByText("2 keys")).toBeTruthy());
+    expect(screen.getByText("4 services · 5 keys")).toBeTruthy();
+  });
+
+  it("moves focus into the credential menu on open, supports arrow/Home/End navigation, and restores focus on Escape", async () => {
+    mockLists([], [SAMPLE_CRED]);
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("OpenAI")).toBeTruthy());
+
+    const user = userEvent.setup();
+    const trigger = screen.getByRole("button", { name: "Actions for OpenAI" });
+    trigger.focus();
+    expect(document.activeElement).toBe(trigger);
+
+    await user.keyboard("{ArrowDown}");
+    expect(screen.getByRole("menu")).toBeTruthy();
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Show" }));
+
+    await user.keyboard("{ArrowDown}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Copy" }));
+
+    await user.keyboard("{ArrowUp}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Show" }));
+
+    // Wrap backward from first item to last item.
+    await user.keyboard("{ArrowUp}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Delete" }));
+
+    await user.keyboard("{Home}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Show" }));
+
+    await user.keyboard("{End}");
+    expect(document.activeElement).toBe(screen.getByRole("menuitem", { name: "Delete" }));
+
+    await user.keyboard("{Escape}");
+    expect(screen.queryByRole("menu")).toBeNull();
+    expect(document.activeElement).toBe(trigger);
+  });
+
+  it("invalidates pending Show and Copy approvals when a grouped service collapses before resolution", async () => {
+    const exaOne = {
+      ...SAMPLE_CRED,
+      id: "cred_exa_1",
+      reference: "vault://acct/sub/cred_exa_1",
+      service: "exa",
+      label: "key-one",
+      allowed_hosts: ["api.exa.ai"],
+      favicon_domain: "exa.ai",
+    };
+    const exaTwo = {
+      ...SAMPLE_CRED,
+      id: "cred_exa_2",
+      reference: "vault://acct/sub/cred_exa_2",
+      service: "exa",
+      label: "key-two",
+      allowed_hosts: ["api.exa.ai"],
+      favicon_domain: "exa.ai",
+    };
+
+    const writeText = vi.fn(async () => undefined);
+
+    let approvalSeq = 0;
+    api.apiGet.mockImplementation((path: string) => {
+      if (path === "/v1/status") return Promise.resolve({ billing_enabled: false });
+      if (path === "/v1/auth/whoami") {
+        return Promise.resolve({
+          signed_in: true,
+          email: "u@e.test",
+          display_name: "U",
+          identities: ["google"],
+        });
+      }
+      if (path === "/v1/vault/credentials") return Promise.resolve({ credentials: [exaOne, exaTwo] });
+      if (path === "/v1/vault/e2e") return Promise.resolve([]);
+      if (path.startsWith("/v1/vault/audit")) return Promise.resolve({ events: [], next_before: null });
+      if (path.endsWith("/ceremony")) {
+        return Promise.resolve({ payload: { purpose: "credential.reveal" }, payload_sha256: "abc" });
+      }
+      if (path.startsWith("/v1/vault/fetch-approvals/fa_")) {
+        return Promise.resolve({ status: "consumed", fields: { value: "sk_late_secret" } });
+      }
+      return Promise.reject(new Error(`unexpected GET ${path}`));
+    });
+    api.apiPost.mockImplementation((path: string) => {
+      if (path === "/v1/vault/fetch-approvals") {
+        approvalSeq += 1;
+        return Promise.resolve({ approval_id: `fa_${approvalSeq}` });
+      }
+      if (path.endsWith("/approve")) return Promise.resolve({ status: "approved" });
+      return Promise.reject(new Error(`unexpected POST ${path}`));
+    });
+
+    let resolveShowSign!: (value: { assertion: string }) => void;
+    let resolveCopySign!: (value: { assertion: string }) => void;
+    mandate.signPayload
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveShowSign = resolve;
+          }),
+      )
+      .mockImplementationOnce(
+        () =>
+          new Promise((resolve) => {
+            resolveCopySign = resolve;
+          }),
+      );
+
+    const setIntervalSpy = vi.spyOn(globalThis, "setInterval");
+    render(<VaultPage />);
+    await waitFor(() => expect(screen.getByText("2 keys")).toBeTruthy());
+
+    const user = userEvent.setup({ writeToClipboard: false });
+    Object.defineProperty(navigator, "clipboard", {
+      configurable: true,
+      value: { writeText, readText: vi.fn(async () => "") },
+    });
+    const groupToggle = screen.getByRole("button", { name: /exa.*2 keys/i });
+
+    // 1. Start Show, collapse group before passkey resolves, then resolve late.
+    await user.click(groupToggle);
+    await user.click(screen.getByRole("button", { name: "Actions for exa (key-one)" }));
+    await user.click(screen.getByRole("menuitem", { name: "Show" }));
+    await waitFor(() => expect(mandate.signPayload).toHaveBeenCalledTimes(1));
+
+    await user.click(groupToggle);
+    expect(screen.queryByRole("button", { name: "Actions for exa (key-one)" })).toBeNull();
+
+    setIntervalSpy.mockClear();
+    await act(async () => {
+      resolveShowSign({ assertion: "late-show-jws" });
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    });
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    // 2. Re-expand, start Copy, collapse before passkey resolves, then resolve late.
+    await user.click(groupToggle);
+    await user.click(screen.getByRole("button", { name: "Actions for exa (key-one)" }));
+    await user.click(screen.getByRole("menuitem", { name: "Copy" }));
+    await waitFor(() => expect(mandate.signPayload).toHaveBeenCalledTimes(2));
+
+    await user.click(groupToggle);
+    setIntervalSpy.mockClear();
+    await act(async () => {
+      resolveCopySign({ assertion: "late-copy-jws" });
+      for (let i = 0; i < 10; i += 1) await Promise.resolve();
+    });
+    expect(setIntervalSpy).not.toHaveBeenCalled();
+    expect(writeText).not.toHaveBeenCalled();
+    expect(screen.queryByRole("status")).toBeNull();
+
+    setIntervalSpy.mockRestore();
+  });
+
+  it("shows the full Service line in the single-key drawer only when the row name is truncated", async () => {
+    const longName = "acme-enterprise-production-billing-gateway-us-east-1-credentials";
+    const longCred = {
+      ...SAMPLE_CRED,
+      id: "cred_long",
+      service: longName,
+      label: "default",
+      allowed_hosts: ["billing.acme.example.com"],
+      favicon_domain: null,
+    };
+    mockLists([], [longCred]);
+    render(<VaultPage />);
+    const nameEl = await screen.findByTitle(longName);
+
+    // Simulate CSS ellipsis clipping on the row title span.
+    Object.defineProperty(nameEl, "scrollWidth", { configurable: true, value: 420 });
+    Object.defineProperty(nameEl, "clientWidth", { configurable: true, value: 180 });
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: new RegExp(`^${longName}`) }));
+    expect(screen.getByText("Service")).toBeTruthy();
+    expect(screen.getAllByText(longName)).toHaveLength(2);
   });
 });
