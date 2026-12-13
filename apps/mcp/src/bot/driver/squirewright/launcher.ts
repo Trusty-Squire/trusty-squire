@@ -626,17 +626,15 @@ export async function resolveSquirewrightDisplayLaunch(
     callerAllowsHostDisplay && (await checkHostDisplay(platform, options.baseEnv));
 
   if (!effectiveHeadless && drawsWindowsNatively(platform) && !hostHasDisplayForCaller) {
-    if (options.headless === undefined) {
-      const mode = !callerAllowsHostDisplay
-        ? "remote_caller_no_display"
-        : classifyHostDisplayMode(platform, options.baseEnv);
-      effectiveHeadless = true;
-      effectiveBaseEnv = options.baseEnv;
-      fellBackToHeadless = true;
-      logFallback(
-        `[squirewright] No interactive desktop on ${platform} (${mode}); launching --headless=new instead of popping a window onto a remote or non-interactive session`,
-      );
-    }
+    const mode = !callerAllowsHostDisplay
+      ? "remote_caller_no_display"
+      : classifyHostDisplayMode(platform, options.baseEnv);
+    effectiveHeadless = true;
+    effectiveBaseEnv = options.baseEnv;
+    fellBackToHeadless = true;
+    logFallback(
+      `[squirewright] No interactive desktop on ${platform} (${mode}); launching --headless=new instead of popping a window onto a remote or non-interactive session`,
+    );
   } else if (!effectiveHeadless && platform === "linux" && !hostHasDisplayForCaller) {
     try {
       ownedDisplayRig = makeRig(options.windowSize ?? DEFAULT_WINDOW_SIZE);

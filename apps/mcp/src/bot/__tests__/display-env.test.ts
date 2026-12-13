@@ -219,30 +219,34 @@ describe("host-mode Chrome launch contracts (Linux Xvfb, macOS SSH, Windows Open
     expect(winLocal.fellBackToHeadless).toBe(false);
   });
 
-  it("honors callerHasDisplay=false when an SSH caller talks to a broker running on a local desktop", async () => {
+  it("honors callerHasDisplay=false when an SSH caller talks to a broker running on a local desktop (including explicit headless=false)", async () => {
     // Broker on macOS desktop (no SSH env on the broker daemon itself), SSH caller sends callerHasDisplay=false.
-    const macRemoteCaller = await resolveSquirewrightDisplayLaunch(
-      {
-        profileDir: "/tmp/test-profile",
-        baseEnv: {},
-        callerHasDisplay: false,
-      },
-      { platform: "darwin" },
-    );
-    expect(macRemoteCaller.effectiveHeadless).toBe(true);
-    expect(macRemoteCaller.fellBackToHeadless).toBe(true);
+    for (const headless of [undefined, false] as const) {
+      const macRemoteCaller = await resolveSquirewrightDisplayLaunch(
+        {
+          profileDir: "/tmp/test-profile",
+          baseEnv: {},
+          callerHasDisplay: false,
+          ...(headless !== undefined ? { headless } : {}),
+        },
+        { platform: "darwin" },
+      );
+      expect(macRemoteCaller.effectiveHeadless).toBe(true);
+      expect(macRemoteCaller.fellBackToHeadless).toBe(true);
 
-    // Broker on Windows Console desktop, SSH caller sends callerHasDisplay=false.
-    const winRemoteCaller = await resolveSquirewrightDisplayLaunch(
-      {
-        profileDir: "/tmp/test-profile",
-        baseEnv: { SESSIONNAME: "Console" },
-        callerHasDisplay: false,
-      },
-      { platform: "win32" },
-    );
-    expect(winRemoteCaller.effectiveHeadless).toBe(true);
-    expect(winRemoteCaller.fellBackToHeadless).toBe(true);
+      // Broker on Windows Console desktop, SSH caller sends callerHasDisplay=false.
+      const winRemoteCaller = await resolveSquirewrightDisplayLaunch(
+        {
+          profileDir: "/tmp/test-profile",
+          baseEnv: { SESSIONNAME: "Console" },
+          callerHasDisplay: false,
+          ...(headless !== undefined ? { headless } : {}),
+        },
+        { platform: "win32" },
+      );
+      expect(winRemoteCaller.effectiveHeadless).toBe(true);
+      expect(winRemoteCaller.fellBackToHeadless).toBe(true);
+    }
 
     // Broker on Linux X11 desktop (live display socket), SSH caller sends callerHasDisplay=false -> uses private Xvfb.
     await serveDisplay(7);

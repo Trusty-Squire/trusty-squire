@@ -1013,26 +1013,58 @@ describe.runIf(CHROME_BINARY !== null)(
       },
     );
 
-    it("SSH caller (callerHasDisplay=false) talking to an already-running broker opens the ceremony tab in the background without popping a new foreground window", async () => {
-      const fixture = await startFixtureServer((_req, res) => {
+    it("SSH caller (callerHasDisplay=false) talking to a warm headed Xvfb desktop broker keeps the desktop tab active and focused while the remote ceremony opens and streams", async () => {
+      const fixture = await startFixtureServer((req, res) => {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end("<html><body><h1>Already Running Desktop Broker</h1></body></html>");
+        if ((req.url ?? "/").startsWith("/install")) {
+          res.end(
+            `<!doctype html><html><body style="background:#0f172a;color:#f8fafc;font:20px sans-serif;padding:24px">` +
+              `<h1 id="ceremony-heading">Remote SSH Ceremony Tab</h1>` +
+              `<p>Streaming over ShareGateway without disturbing desktop focus</p>` +
+              `</body></html>`,
+          );
+          return;
+        }
+        res.end(
+          `<!doctype html><html><body style="background:#ffffff;color:#0f172a;font:20px sans-serif;padding:24px">` +
+            `<h1 id="desktop-heading">Already Running Headed Desktop Broker</h1>` +
+            `<script>` +
+            `window.__focusLossEvents = [];` +
+            `window.addEventListener('blur', () => window.__focusLossEvents.push('blur'));` +
+            `document.addEventListener('visibilitychange', () => window.__focusLossEvents.push('visibility:' + document.visibilityState));` +
+            `</script>` +
+            `</body></html>`,
+        );
       });
       cleanups.push(() => fixture.close());
 
       const profileDir = mkdtempSync(join(tmpdir(), "ts-phase2-ssh-desktop-broker-"));
       cleanups.push(() => rmSync(profileDir, { recursive: true, force: true }));
 
+      const prevLocalOnly = process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY;
+      const prevDisplay = process.env.DISPLAY;
+      process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY = "1";
+      // Clear host DISPLAY so Squirewright launches headed Chrome under a private Xvfb on Linux.
+      if (HAS_XVFB) {
+        process.env.DISPLAY = "";
+      }
+      cleanups.push(() => {
+        if (prevLocalOnly === undefined) delete process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY;
+        else process.env.TRUSTY_SQUIRE_SHARE_LOCAL_ONLY = prevLocalOnly;
+        if (prevDisplay === undefined) delete process.env.DISPLAY;
+        else process.env.DISPLAY = prevDisplay;
+      });
+
       const operator = new OperatorBroker({
         registryBaseUrl: fixture.origin,
         defaultProfileDir: profileDir,
         pinDefaultProfileDir: true,
-        squirewrightHeadless: true,
+        squirewrightHeadless: !HAS_XVFB,
         cookieFlushHoldMs: 50,
       });
       cleanups.push(() => operator.shutdown());
 
-      // 1. Broker already has an active desktop session running on its Chrome profile.
+      // 1. Broker already has an active HEADED desktop session running on its Chrome profile.
       const desktopPrincipal = { agentId: "desktop-agent", clientId: "desktop-client-1" };
       const existing = await operator.open(
         desktopPrincipal,
@@ -1062,7 +1094,42 @@ describe.runIf(CHROME_BINARY !== null)(
         { targetId: existingTargetId },
       );
 
-      // 2. An SSH caller (`callerHasDisplay: false`) starts a ceremony on that same running broker.
+      // Focus the desktop tab once (simulating an active desktop user on the headed Chrome
+      // window under Xvfb; bare Xvfb has no window manager to auto-focus new windows).
+      await driver!.client.send("Page.bringToFront", undefined, {
+        sessionId: driver!.getPageCdpSessionId(existingPage.handle as never)!,
+        timeoutMs: 2_000,
+      });
+      await driver!.evaluate(
+        existingPage.handle as never,
+        `(() => { window.focus(); window.__focusLossEvents = []; })()`,
+      );
+
+      // Verify the desktop tab is genuinely running headed (under Xvfb), visible, and focused
+      // before the SSH ceremony begins.
+      const beforeDesktopState = (await driver!.evaluate(
+        existingPage.handle as never,
+        `({
+          userAgent: navigator.userAgent,
+          visibilityState: document.visibilityState,
+          hasFocus: document.hasFocus(),
+          focusLossEvents: window.__focusLossEvents.slice(),
+        })`,
+      )) as {
+        userAgent: string;
+        visibilityState: string;
+        hasFocus: boolean;
+        focusLossEvents: string[];
+      };
+      if (HAS_XVFB) {
+        expect(beforeDesktopState.userAgent).not.toContain("HeadlessChrome");
+      }
+      expect(beforeDesktopState.visibilityState).toBe("visible");
+      expect(beforeDesktopState.hasFocus).toBe(true);
+      expect(beforeDesktopState.focusLossEvents).toEqual([]);
+
+      // 2. An SSH caller (`callerHasDisplay: false`) starts a ceremony on that same running
+      // headed desktop broker and exposes it via ShareGateway.
       const sshTab = await operatorCeremonyTab(operator)(`${fixture.origin}/install`, {
         background: true,
         callerHasDisplay: false,
@@ -1080,6 +1147,86 @@ describe.runIf(CHROME_BINARY !== null)(
 
       // Ceremony tab MUST open in the background of the existing window (NO new OS window popped!).
       expect(ceremonyWindow.windowId).toBe(existingWindow.windowId);
+
+      // Expose the SSH ceremony tab over ShareGateway and attach a real viewer Chrome to stream it.
+      const exposed = await exposeCeremonyDisplay(
+        {
+          tab: sshTab,
+          profileDir,
+          callerHasDisplay: false,
+          confirmUrl: `${fixture.origin}/install`,
+          ttlMs: 120_000,
+          onExpired: () => undefined,
+          windowControl: {
+            showPhone: async () => ({ left: 0, top: 0, width: 1280, height: 800 }),
+            restore: async () => undefined,
+          },
+        },
+        {
+          env: { TRUSTY_SQUIRE_LEGACY_NOVNC: "" },
+        },
+      );
+      if (exposed.kind !== "exposed") {
+        throw new Error(`Expected ShareGateway exposure, got ${JSON.stringify(exposed)}`);
+      }
+      expect(exposed.transport).toBe("live_share");
+      cleanups.push(() => exposed.stop());
+
+      const viewerProfile = mkdtempSync(join(tmpdir(), "ts-phase2-ssh-viewer-"));
+      cleanups.push(() => rmSync(viewerProfile, { recursive: true, force: true }));
+      const viewerChrome = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        profileDir: viewerProfile,
+        headless: true,
+      });
+      cleanups.push(() => viewerChrome.close());
+      const initialViewerPage = await viewerChrome.currentPage();
+      await viewerChrome.navigate(exposed.url, initialViewerPage.handle);
+      const viewerPage = await viewerChrome.currentPage();
+
+      await vi.waitFor(
+        async () => {
+          const ui = (await viewerChrome.evaluate(
+            viewerPage.handle,
+            `(() => {
+              const canvas = document.getElementById("canvas");
+              const ctx = canvas?.getContext?.("2d");
+              const px = ctx && canvas.width > 10 && canvas.height > 10
+                ? Array.from(ctx.getImageData(4, 4, 1, 1).data)
+                : null;
+              return {
+                origin: document.getElementById("origin-bar")?.textContent || "",
+                w: canvas?.width || 0,
+                h: canvas?.height || 0,
+                px,
+              };
+            })()`,
+          )) as { origin: string; w: number; h: number; px: number[] | null };
+          expect(ui.origin).toBe(fixture.origin);
+          expect(ui.w).toBeGreaterThan(0);
+          expect(ui.h).toBeGreaterThan(0);
+          // Pixel (4,4) must reflect the dark #0f172a ceremony page background (not blank white).
+          expect(ui.px).not.toBeNull();
+          expect(ui.px![0]!).toBeLessThan(40);
+          expect(ui.px![1]!).toBeLessThan(50);
+          expect(ui.px![2]!).toBeLessThan(70);
+        },
+        { timeout: 10_000 },
+      );
+
+      // 3. After the SSH ceremony tab opened AND streamed real frames to share.html, the
+      // headed desktop tab MUST STILL be the active, visible, focused tab with zero focus-loss events!
+      const afterDesktopState = (await driver!.evaluate(
+        existingPage.handle as never,
+        `({
+          visibilityState: document.visibilityState,
+          hasFocus: document.hasFocus(),
+          focusLossEvents: window.__focusLossEvents.slice(),
+        })`,
+      )) as { visibilityState: string; hasFocus: boolean; focusLossEvents: string[] };
+      expect(afterDesktopState.visibilityState).toBe("visible");
+      expect(afterDesktopState.hasFocus).toBe(true);
+      expect(afterDesktopState.focusLossEvents).toEqual([]);
     }, 30_000);
   },
 );
