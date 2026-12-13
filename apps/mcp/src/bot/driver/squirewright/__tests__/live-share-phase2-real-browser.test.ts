@@ -11,7 +11,7 @@
  *      real `FedCm.selectAccount` (returns IdP token) and real `FedCm.dismissDialog`.
  *    - WebAuthn virtual fast-fail rejects BOTH `credentials.get` and `credentials.create`
  *      across `required`/`preferred`/`discouraged` and `platform`/`cross-platform`
- *      in milliseconds with `NotAllowedError` (zero fake passkeys created) while
+ *      in milliseconds with `NotAllowedError` (zero fake passkeys created) without
  *      displaying `#webauthn-banner` in `share.html`.
  *    - File picker (`Page.fileChooserOpened`) proves dismiss, over-limit combined
  *      file batch (> 10 MiB total across <= 5 MiB files) keeping the picker open
@@ -117,7 +117,7 @@ describe.runIf(CHROME_BINARY !== null)(
       }
     });
 
-    it("drives headed-Xvfb <select>, live Chrome FedCM (select + dismiss), WebAuthn get/create fast-fail + notice, over-limit file batch retry, and HTTP Basic Auth end-to-end through share.html", async () => {
+    it("drives headed-Xvfb <select>, live Chrome FedCM (select + dismiss), WebAuthn get/create fast-fail without notice, over-limit file batch retry, and HTTP Basic Auth end-to-end through share.html", async () => {
       const expectedAuth = `Basic ${Buffer.from("alice:s3cr3t-pass").toString("base64")}`;
 
       const fixture = await startFixtureServer((req, res, origin) => {
@@ -288,22 +288,22 @@ describe.runIf(CHROME_BINARY !== null)(
       await viewerChrome.navigate(started.url, initialViewerPage.handle);
       const viewerPage = await viewerChrome.currentPage();
 
-      // Wait until live stream and WebAuthn notice banner render in share.html.
+      // Wait until the live stream renders in share.html.
       await vi.waitFor(
         async () => {
           const ui = (await viewerChrome.evaluate(
             viewerPage.handle,
             `({
               origin: document.getElementById("origin-bar")?.textContent || "",
-              canvasW: document.getElementById("canvas")?.width || 0,
-              bannerVisible: !document.getElementById("webauthn-banner")?.hidden,
-              bannerText: document.getElementById("webauthn-banner-text")?.textContent || ""
+              sized: document.getElementById("canvas").width === document.getElementById("canvas").clientWidth &&
+                document.getElementById("canvas").height === document.getElementById("canvas").clientHeight,
+              bannerPresent: !!document.getElementById("webauthn-banner")
             })`,
-          )) as { origin: string; canvasW: number; bannerVisible: boolean; bannerText: string };
+          )) as { origin: string; sized: boolean; bannerPresent: boolean };
           expect(ui.origin).toBe(fixture.origin);
-          expect(ui.canvasW).toBeGreaterThan(0);
-          expect(ui.bannerVisible).toBe(true);
-          expect(ui.bannerText).toContain("Try another way");
+          // Use coordinates from the resized stream for both upload attempts.
+          expect(ui.sized).toBe(true);
+          expect(ui.bannerPresent).toBe(false);
         },
         { timeout: 10_000 },
       );

@@ -323,7 +323,7 @@ describe("Model B Phase 2 — CDP Browser-Chrome Coverage & Blank-Frame Detectio
     expect(fake.sentCdp.some((c) => c.method === "FedCm.disable")).toBe(true);
   });
 
-  it("WebAuthn: enables non-verifying virtual authenticators (usb + internal) for fast fallback with notice banner, disables on stop, and supports local opt-out", async () => {
+  it("WebAuthn: enables non-verifying virtual authenticators (usb + internal) for fast fallback without a notice banner, disables on stop, and supports local opt-out", async () => {
     const fake = createPhase2FakeDriver();
     const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
     cleanups.push(() => gateway.close());
@@ -356,9 +356,8 @@ describe("Model B Phase 2 — CDP Browser-Chrome Coverage & Blank-Frame Detectio
 
     const viewer = await openViewerSocket(started.url);
     cleanups.push(() => viewer.ws.close());
-    const notice = await viewer.nextMatching((m) => m.type === "webauthn_notice");
-    expect(notice.active).toBe(true);
-    expect(String(notice.message)).toContain("Try another way");
+    await viewer.nextMatching((m) => m.type === "navigation");
+    expect(viewer.messages.some((m) => m.type === "webauthn_notice")).toBe(false);
 
     await provider.stopShare();
     expect(fake.sentCdp.some((c) => c.method === "WebAuthn.disable")).toBe(true);
@@ -379,8 +378,8 @@ describe("Model B Phase 2 — CDP Browser-Chrome Coverage & Blank-Frame Detectio
     expect(optOutFake.sentCdp.some((c) => c.method === "WebAuthn.enable")).toBe(false);
     const optOutViewer = await openViewerSocket(optOutStarted.url);
     cleanups.push(() => optOutViewer.ws.close());
-    const optOutNotice = await optOutViewer.nextMatching((m) => m.type === "webauthn_notice");
-    expect(optOutNotice.active).toBe(false);
+    await optOutViewer.nextMatching((m) => m.type === "navigation");
+    expect(optOutViewer.messages.some((m) => m.type === "webauthn_notice")).toBe(false);
   });
 
   it("Native <select>: intercepts pointer click without opening OS popup, opens overlay menu on Tab focus, and applies selection via CDP", async () => {

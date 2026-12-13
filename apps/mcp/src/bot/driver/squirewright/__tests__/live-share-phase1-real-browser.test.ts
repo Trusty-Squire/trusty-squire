@@ -62,7 +62,7 @@ describe.runIf(CHROME_BINARY !== null)(
       }
     });
 
-    it("real Chrome viewer: exempts Cmd/Ctrl+C/X/V, auto-reconnects after WS drop without reload, and navigates on zero-URL handoff", async () => {
+    it("real Chrome viewer: supports clipboard, reconnect, phone keyboard, history, handback and zero-URL handoff", async () => {
       const fixture = await startFixtureServer((req, res) => {
         if (req.url === "/install/channels") {
           res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
@@ -71,7 +71,7 @@ describe.runIf(CHROME_BINARY !== null)(
         }
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(
-          `<html><body style="margin:0;padding:110px 24px 24px;background:#fff;font:16px sans-serif">
+          `<html><meta name="viewport" content="width=device-width, initial-scale=1"><body style="margin:0;padding:110px 24px 24px;background:#fff;font:16px sans-serif">
             <button id="top-action" type="button" onclick="window.__topActionClicks = (window.__topActionClicks || 0) + 1" style="position:fixed;top:0;left:0;width:100vw;height:96px;background:#e5e7eb;border:none;font-size:18px">Top action</button>
             <h1>Target App</h1>
             <input id="otp" type="text" autofocus style="width:260px;height:36px;font-size:18px" />
@@ -127,13 +127,14 @@ describe.runIf(CHROME_BINARY !== null)(
               origin: document.getElementById("origin-bar")?.textContent || "",
               status: document.getElementById("state")?.textContent || "",
               wsState: document.body.dataset.wsState || "",
-              width: document.getElementById("canvas")?.width || 0
+              sized: document.getElementById("canvas").width === document.getElementById("canvas").clientWidth &&
+                document.getElementById("canvas").height === document.getElementById("canvas").clientHeight
             })`,
-          )) as { origin: string; status: string; wsState: string; width: number };
+          )) as { origin: string; status: string; wsState: string; sized: boolean };
           expect(state.origin).toBe(fixture.origin);
           expect(state.status).toContain("controlling");
           expect(state.wsState).toBe("live");
-          expect(state.width).toBeGreaterThan(0);
+          expect(state.sized).toBe(true);
         },
         { timeout: 10_000 },
       );
@@ -408,6 +409,80 @@ describe.runIf(CHROME_BINARY !== null)(
         },
         { timeout: 5_000 },
       );
+
+      const view = (expression: string) => viewerChrome.evaluate(viewerPage.handle, expression);
+      const target = async (expression: string) =>
+        targetChrome.evaluate((await targetChrome.currentPage()).handle, expression);
+      const resizePhone = (height: number) =>
+        viewerChrome.client.send(
+          "Emulation.setDeviceMetricsOverride",
+          { width: 390, height, deviceScaleFactor: 2, mobile: true },
+          { sessionId: viewerSid },
+        );
+      await resizePhone(844);
+      await vi.waitFor(
+        async () => {
+          expect(await target("[innerWidth,innerHeight,devicePixelRatio]")).toEqual([390, 750, 2]);
+          expect(await view("document.querySelector('#dock').offsetHeight")).toBe(46);
+        },
+        { timeout: 5000 },
+      );
+      await target(`(() => {
+          const input = document.querySelector("#otp");
+          input.style.cssText = "display:block;margin:320px 0 500px;height:40px";
+          input.focus({preventScroll:true});
+        })()`);
+      await view("document.querySelector('#focus').click()");
+      await resizePhone(420);
+      await vi.waitFor(
+        async () => {
+          expect(await view("document.querySelector('#dock').offsetHeight")).toBe(36);
+          expect(
+            await target(`(() => {
+            const field = document.activeElement.getBoundingClientRect();
+            return innerHeight === 336 && document.activeElement.id === 'otp' && field.top >= 96 &&
+              field.bottom <= innerHeight && Math.abs(field.top + field.height / 2 - innerHeight / 2) < 2;
+          })()`),
+          ).toBe(true);
+        },
+        { timeout: 5000 },
+      );
+      await view("document.querySelector('#hide-keyboard').click()");
+      await resizePhone(844);
+
+      // Exercise both history boundaries and an actual document reload.
+      const targetSid = targetChrome.getPageCdpSessionId(targetPage.handle);
+      await targetChrome.client.send("Page.resetNavigationHistory", {}, { sessionId: targetSid });
+      await targetChrome.navigate(fixture.origin + "/next", targetPage.handle);
+      const checkHistory = async (path: string, back: boolean, forward: boolean) => {
+        await vi.waitFor(
+          async () => {
+            expect(await target("location.pathname")).toBe(path);
+            expect(
+              await view("Array.from(document.querySelectorAll('[data-nav]'), b => !b.disabled)"),
+            ).toEqual([back, forward, true]);
+          },
+          { timeout: 5000 },
+        );
+      };
+      await checkHistory("/next", true, false);
+      await view("document.querySelector('[data-nav=back]').click()");
+      await checkHistory("/", false, true);
+      await view("document.querySelector('[data-nav=forward]').click()");
+      await checkHistory("/next", true, false);
+      await view("document.querySelector('[data-nav=reload]').click()");
+      await vi.waitFor(
+        async () => {
+          expect(await target("performance.getEntriesByType('navigation')[0].type")).toBe("reload");
+        },
+        { timeout: 5000 },
+      );
+      await view("document.querySelector('#handback').click()");
+      await vi.waitFor(async () => {
+        expect(provider.getControlState()).toBe("agent");
+        expect(await target("innerWidth")).not.toBe(390);
+        expect(await view("document.querySelectorAll('[data-nav]:enabled').length")).toBe(0);
+      });
 
       // 4. Zero-URL `{type:"handoff"}` navigates the viewer to `/install/channels` on handoffBaseUrl.
       expect(provider.sendHandoff()).toBe(true);
