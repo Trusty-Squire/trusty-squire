@@ -13,6 +13,11 @@ import { recordProfileSignIn } from "../bot/provider-identity.js";
 import { openSessionStorage, type PendingLocalPreferences, type SessionData } from "../session.js";
 import { AGENTS, writeAgentSkill, writeClaudeCodePermissions, type AgentTarget } from "./agents.js";
 import { rebindBrokerProfileAccount } from "./broker-service.js";
+import {
+  currentCeremonyWriteSignal,
+  getSessionWriteSignal,
+  throwIfWriteAborted,
+} from "./ceremony-write-signal.js";
 import * as ui from "./ui.js";
 
 // Managed skill-registry URL. Advanced setup decides whether this is written
@@ -97,6 +102,8 @@ export async function writeAgentConfig(
   session: SessionData,
   noRegistry: boolean,
 ): Promise<void> {
+  const signal = currentCeremonyWriteSignal() ?? getSessionWriteSignal(session);
+  throwIfWriteAborted(signal);
   const agent = AGENTS[plan.target];
   const env: Record<string, string> = {
     TRUSTY_SQUIRE_AGENT_IDENTITY: plan.agentIdentity ?? plan.target,
@@ -119,20 +126,24 @@ export async function writeAgentConfig(
     args: launch.args,
     env,
     ...(plan.configPath !== undefined ? { configPath: plan.configPath } : {}),
+    ...(signal !== undefined ? { signal } : {}),
   });
   ui.success(
     `Wrote ${agent.display_name} MCP config at ${ui.code(plan.configPath ?? agent.config_path())}`,
   );
+  throwIfWriteAborted(signal);
   // Claude Code: also pre-allow the safe credential tools so the agent
   // isn't prompted on every use_credential / list / poll / store call.
   if (plan.target === "claude-code") {
     try {
-      const settingsPath = await writeClaudeCodePermissions();
+      const settingsPath = await writeClaudeCodePermissions(signal);
       ui.hint(`  Pre-allowed credential tools in ${ui.code(settingsPath)}`);
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error;
       ui.hint("  Couldn't write .claude/settings.json permissions (non-fatal)");
     }
   }
+  throwIfWriteAborted(signal);
   // Install or refresh SKILL.md for this harness. Skip when a caller
   // redirected only configPath away from the harness's default location
   // (e.g. an isolated test override without HOME) unless skillPath was
@@ -143,9 +154,10 @@ export async function writeAgentConfig(
     path.resolve(plan.configPath) === path.resolve(agent.config_path());
   if (shouldWriteSkill) {
     try {
-      const installedSkillPath = await writeAgentSkill(plan.target, plan.skillPath);
+      const installedSkillPath = await writeAgentSkill(plan.target, plan.skillPath, signal);
       ui.hint(`  Installed Trusty Squire skill at ${ui.code(installedSkillPath)}`);
-    } catch {
+    } catch (error) {
+      if (signal?.aborted) throw error;
       ui.hint(`  Couldn't install Trusty Squire skill for ${agent.display_name} (non-fatal)`);
     }
   }
@@ -202,10 +214,13 @@ export async function writeCeremonyAgentConfigs(
   configs: readonly AgentConfigPlan[],
   session: SessionData,
 ): Promise<void> {
+  const signal = currentCeremonyWriteSignal() ?? getSessionWriteSignal(session);
   for (const config of configs) {
+    throwIfWriteAborted(signal);
     if (config.preserveExistingBinding === true) {
       const agent = AGENTS[config.target];
       const existing = (await agent.readConfigEnv().catch(() => null)) ?? {};
+      throwIfWriteAborted(signal);
       const existingAccount = existing.TRUSTY_SQUIRE_ACCOUNT_ID?.trim();
       const existingProfile = existing.TRUSTY_SQUIRE_PROFILE_DIR?.trim();
       const accountConflict =
@@ -439,10 +454,13 @@ export async function finalizeCeremonyClaim(
     agent_session_token: claim.token,
     account_id: claim.account_id,
   };
+  const signal = currentCeremonyWriteSignal();
+  throwIfWriteAborted(signal);
   // Only the completed claim identifies the account for a connect. A busy
   // broker kept its old profile binding through a deferred provider logout;
   // replace it before new agent calls arrive.
   if (claim.account_id.length > 0) await rebindBrokerProfileAccount(profileDir, claim.account_id);
+  throwIfWriteAborted(signal);
   const googleEmails = [
     ...(typeof claim.google_email === "string" && claim.google_email.trim().length > 0
       ? [claim.google_email.trim()]
@@ -542,8 +560,11 @@ export async function finalizeCeremonyClaim(
   if (remainingPending === undefined) {
     delete finalSession.pending_preferences;
   }
+  throwIfWriteAborted(signal);
   await storage.write(finalSession);
+  throwIfWriteAborted(signal);
   await writeCeremonyAgentConfigs(plan.agentConfigs, finalSession);
+  throwIfWriteAborted(signal);
   if (plan.twoCaptchaKey !== undefined) await storeTwoCaptchaKey(plan.twoCaptchaKey, finalSession);
   ui.success(`Session saved (${storage.path})`);
   return finalSession;

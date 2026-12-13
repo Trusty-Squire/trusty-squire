@@ -803,8 +803,23 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         handoffSuffix = `/v1/mcp/install/${encodeURIComponent(code)}/handoff`;
 
         const browserLocation = terminalReport?.browser_location as { kind: string; url?: string };
-        expect(browserLocation.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/s\/[A-Za-z0-9_-]+\/$/);
-        const shareParsedUrl = new URL(browserLocation.url!);
+        expect(browserLocation.url).toMatch(
+          new RegExp(`^${webProxyOrigin.replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}/c/[A-Za-z0-9]{10}$`),
+        );
+        // HEAD on the short ceremony URL must fail closed (405) without redirecting so
+        // link previewers cannot burn the single-use ShareGateway ticket.
+        const shortHead = await fetch(browserLocation.url!, {
+          method: "HEAD",
+          redirect: "manual",
+        });
+        expect(shortHead.status).toBe(405);
+        expect(shortHead.headers.get("location")).toBeNull();
+        // GET on the short ceremony URL resolves via 303 to the live ShareGateway ticket URL.
+        const shortGet = await fetch(browserLocation.url!, { redirect: "manual" });
+        expect(shortGet.status).toBe(303);
+        const resolvedShareUrl = shortGet.headers.get("location") ?? "";
+        expect(resolvedShareUrl).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/s\/[A-Za-z0-9_-]+\/$/);
+        const shareParsedUrl = new URL(resolvedShareUrl);
         const sharePort = Number(shareParsedUrl.port);
         const sharePath = shareParsedUrl.pathname;
         const shareOrigin = shareParsedUrl.origin;
@@ -992,10 +1007,13 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           const state = (await client!.call("ceremony", { action: "get" })) as CeremonyView;
           return state.state === "none";
         }, 30_000);
-        // After Finish, the ShareGateway route is unregistered (404) while the
-        // production broker daemon stays alive with zero noVNC helpers.
+        // After Finish, the short ceremony redirect returns 410 Gone and the
+        // ShareGateway route is unregistered (404) while the production broker
+        // daemon stays alive with zero noVNC helpers.
+        const postFinishShort = await fetch(browserLocation.url!, { redirect: "manual" });
+        expect(postFinishShort.status).toBe(410);
         await waitFor(async () =>
-          fetch(browserLocation.url!)
+          fetch(resolvedShareUrl)
             .then((r) => r.status === 404)
             .catch(() => true),
         );

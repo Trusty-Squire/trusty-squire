@@ -3,10 +3,14 @@
 // claim writes the session, `/status` reporting Finish closes the window, and
 // nothing about it depends on the connect that asked still running.
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { promises as fsPromises } from "node:fs";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { parse as yamlParse } from "yaml";
+import { AGENTS } from "../../install/agents.js";
+import { writeCeremonyAgentConfigs } from "../../install/ceremony-finalize.js";
 import {
   BrokerCeremonyHost,
   exposeCeremonyDisplay,
@@ -23,6 +27,7 @@ import {
 } from "../broker/ceremony.js";
 import { BrokerClient, listenBroker } from "../broker/transport.js";
 import { logoutProvidersThroughSession } from "../google-login.js";
+import { registerInstallShareUrl } from "../../api-client.js";
 import type { SessionData } from "../../session.js";
 
 const CONFIRM_URL = "https://trustysquire.ai/install?token=code-1";
@@ -124,6 +129,7 @@ function harness(overrides: Partial<CeremonyHostDeps> = {}): Harness {
       return answer;
     },
     fetchHandoff: async () => ({ kind: "unavailable" }),
+    registerShareUrl: async () => null,
     finalize,
     writeAgentConfigs,
     detectProviders: async () => ["google"],
@@ -1281,5 +1287,862 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
       expect.any(String),
     );
     await sshTab.close();
+  });
+
+  it("registers short ceremony URL on start, refreshes on tunnel recovery, and falls back to raw exposure.url on API error", async () => {
+    const rawUrl1 =
+      "https://bundle-utah-libraries-porcelain.trycloudflare.com/s/xzQwvznvazBc5kR7_7MTHeMDAvLus12kCQbEHxsJdY4/";
+    const rawUrl2 =
+      "https://cobalt-river-lantern-maple.trycloudflare.com/s/AbCdEfGhIjKlMnOpQrStUvWxYz0123456789abcdefg/";
+    const shortUrl = "https://trustysquire.ai/c/aB3dE5fG7h";
+
+    let triggerRecovered: ((url: string) => void) | undefined;
+    const registeredCalls: Array<{
+      apiBase: string;
+      setupCode: string;
+      capability: string;
+      upstreamUrl: string;
+    }> = [];
+    const h = harness({
+      expose: async ({ onTunnelRecovered }) => {
+        triggerRecovered = onTunnelRecovered;
+        return { kind: "exposed", url: rawUrl1, stop: vi.fn(async () => undefined) };
+      },
+      registerShareUrl: async (apiBase, setupCode, capability, upstreamUrl) => {
+        registeredCalls.push({ apiBase, setupCode, capability, upstreamUrl });
+        return shortUrl;
+      },
+    });
+
+    const view = await h.host.start(startRequest({ handoffCapability: "cap-secret-1" }));
+    expect(view).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: shortUrl },
+    });
+    expect(registeredCalls).toEqual([
+      {
+        apiBase: "https://api.invalid",
+        setupCode: "code-1",
+        capability: "cap-secret-1",
+        upstreamUrl: rawUrl1,
+      },
+    ]);
+
+    // Tunnel recovery re-registers the new upstream URL under the same short URL.
+    expect(triggerRecovered).toBeDefined();
+    triggerRecovered!(rawUrl2);
+    await vi.waitFor(() => expect(registeredCalls).toHaveLength(2));
+    expect(registeredCalls[1]).toEqual({
+      apiBase: "https://api.invalid",
+      setupCode: "code-1",
+      capability: "cap-secret-1",
+      upstreamUrl: rawUrl2,
+    });
+    expect(h.host.current()).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: shortUrl },
+    });
+    await h.host.shutdown();
+
+    // Older API / transient error falls back cleanly to raw exposure.url.
+    const hFallback = harness({
+      expose: async () => ({ kind: "exposed", url: rawUrl1, stop: vi.fn(async () => undefined) }),
+      registerShareUrl: async () => {
+        throw new Error("HTTP 404");
+      },
+    });
+    const fallbackView = await hFallback.host.start(
+      startRequest({ handoffCapability: "cap-secret-2" }),
+    );
+    expect(fallbackView).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: rawUrl1 },
+    });
+    await hFallback.host.shutdown();
+  });
+
+  it("exposeCeremonyDisplay forwards onTunnelRecovered to tab.startLiveShare", async () => {
+    const onTunnelRecovered = vi.fn();
+    const startLiveShare = vi.fn(async () => ({
+      url: "https://share.test/s/tok-abc/",
+      stop: vi.fn(async () => undefined),
+      sendHandoff: vi.fn(() => true),
+    }));
+    const tab = fakeCeremonyTab(startLiveShare);
+    await exposeCeremonyDisplay(
+      {
+        profileDir: "/profiles/test",
+        callerHasDisplay: false,
+        confirmUrl: CONFIRM_URL,
+        tab,
+        onExpired: vi.fn(),
+        onTunnelRecovered,
+      },
+      { platform: "linux", checkAlreadyVisible: () => ({ visible: false }) },
+    );
+    expect(startLiveShare).toHaveBeenCalledWith(
+      expect.objectContaining({ onTunnelRecovered }),
+    );
+  });
+
+  it("registerInstallShareUrl posts with X-Handoff-Capability and returns null on 404/5xx/network error", async () => {
+    const calls: Array<{ url: string; init?: RequestInit }> = [];
+    const okFetch = (async (input: string | URL | Request, init?: RequestInit) => {
+      calls.push({ url: String(input), ...(init !== undefined ? { init } : {}) });
+      return new Response(JSON.stringify({ short_url: "https://trustysquire.ai/c/AbCdEf1234" }), {
+        status: 200,
+        headers: { "content-type": "application/json" },
+      });
+    }) as typeof fetch;
+
+    const ok = await registerInstallShareUrl(
+      "https://api.example.test/",
+      "setup-1",
+      "cap-1",
+      "https://tunnel.trycloudflare.com/s/token1234567890abcdef/",
+      okFetch,
+    );
+    expect(ok).toBe("https://trustysquire.ai/c/AbCdEf1234");
+    expect(calls[0]?.url).toBe("https://api.example.test/v1/mcp/install/setup-1/share-url");
+    expect(calls[0]?.init?.headers).toMatchObject({ "x-handoff-capability": "cap-1" });
+
+    const notFound = await registerInstallShareUrl(
+      "https://api.example.test",
+      "setup-1",
+      "cap-1",
+      "https://tunnel.trycloudflare.com/s/token1234567890abcdef/",
+      (async () => new Response("not found", { status: 404 })) as typeof fetch,
+    );
+    expect(notFound).toBeNull();
+
+    const networkErr = await registerInstallShareUrl(
+      "https://api.example.test",
+      "setup-1",
+      "cap-1",
+      "https://tunnel.trycloudflare.com/s/token1234567890abcdef/",
+      (async () => {
+        throw new Error("ECONNREFUSED");
+      }) as typeof fetch,
+    );
+    expect(networkErr).toBeNull();
+  });
+
+  it("queues tunnel recovery during initial registration, serializes updates, and retries transient refresh failures", async () => {
+    const rawUrl1 =
+      "https://one-alpha-beta-gamma.trycloudflare.com/s/1111111111111111111111111111111111111111111/";
+    const rawUrl2 =
+      "https://two-alpha-beta-gamma.trycloudflare.com/s/2222222222222222222222222222222222222222222/";
+    const rawUrl3 =
+      "https://three-alpha-beta-gamma.trycloudflare.com/s/3333333333333333333333333333333333333333333/";
+    const rawUrl4 =
+      "https://four-alpha-beta-gamma.trycloudflare.com/s/4444444444444444444444444444444444444444444/";
+    const shortUrl = "https://trustysquire.ai/c/aB3dE5fG7h";
+
+    let triggerRecovered: ((url: string) => void) | undefined;
+    let releaseInitial!: () => void;
+    const initialStarted = new Promise<void>((resolve) => {
+      // resolved when first registerShareUrl call enters
+      void resolve;
+    });
+    void initialStarted;
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const attempts: string[] = [];
+    let rawUrl3FailuresRemaining = 2;
+    let resolveFirstEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      resolveFirstEntered = resolve;
+    });
+
+    const h = harness({
+      shareRetryIntervalMs: 1,
+      expose: async ({ onTunnelRecovered }) => {
+        triggerRecovered = onTunnelRecovered;
+        return { kind: "exposed", url: rawUrl1, stop: vi.fn(async () => undefined) };
+      },
+      registerShareUrl: async (_apiBase, _setupCode, _cap, upstreamUrl) => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        attempts.push(upstreamUrl);
+        try {
+          if (attempts.length === 1) {
+            resolveFirstEntered();
+            await new Promise<void>((resolve) => {
+              releaseInitial = resolve;
+            });
+            return shortUrl;
+          }
+          if (upstreamUrl === rawUrl3 && rawUrl3FailuresRemaining > 0) {
+            rawUrl3FailuresRemaining -= 1;
+            // While retry #1 is in flight, queue an even newer recovery (rawUrl4)
+            if (rawUrl3FailuresRemaining === 0) {
+              triggerRecovered!(rawUrl4);
+            }
+            return null;
+          }
+          return shortUrl;
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    const startPromise = h.host.start(startRequest({ handoffCapability: "cap-secret-recovery" }));
+    await firstEntered;
+    // Tunnel recovers WHILE initial registration for rawUrl1 is still in flight (`live === null`).
+    triggerRecovered!(rawUrl2);
+    releaseInitial();
+
+    const view = await startPromise;
+    expect(view).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: shortUrl },
+    });
+    // Both rawUrl1 and startup-recovered rawUrl2 were registered in order before start resolved.
+    expect(attempts).toEqual([rawUrl1, rawUrl2]);
+
+    // Later recovery hits transient failures and a newer recovery supersedes it;
+    // retries stay serialized and converge on rawUrl4.
+    triggerRecovered!(rawUrl3);
+    await vi.waitFor(() => expect(attempts.at(-1)).toBe(rawUrl4));
+    expect(maxConcurrent).toBe(1);
+    expect(attempts).toEqual([rawUrl1, rawUrl2, rawUrl3, rawUrl3, rawUrl4]);
+    await h.host.shutdown();
+  });
+
+  it("reports per-ceremony terminal outcomes for completed, expired-after-claim, failed session write, and failed agent-config write", async () => {
+    // 1. Completed: claim + session + agent config + Finish
+    const hOk = harness();
+    await hOk.host.start(startRequest());
+    hOk.setStatus({ ...CLAIMED, finished: true });
+    await vi.waitFor(() => expect(hOk.host.current()).toEqual({ state: "none" }));
+    expect(await hOk.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "completed",
+      reason: "finished",
+    });
+
+    // 2. Expired after claim without Finish (must NOT report completed)
+    const hExpiredAfterClaim = harness();
+    await hExpiredAfterClaim.host.start(startRequest());
+    hExpiredAfterClaim.setStatus({ ...CLAIMED, finished: false });
+    await vi.waitFor(() => expect(hExpiredAfterClaim.finalize).toHaveBeenCalledTimes(1));
+    hExpiredAfterClaim.setStatus({ status: "expired" });
+    await vi.waitFor(() => expect(hExpiredAfterClaim.host.current()).toEqual({ state: "none" }));
+    expect(
+      await hExpiredAfterClaim.host.call({ action: "get", confirmUrl: CONFIRM_URL }),
+    ).toMatchObject({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "expired",
+    });
+
+    // 3. Failed session write before ceremony expires
+    const hFailedSession = harness({
+      finalize: vi.fn(async () => {
+        throw new Error("EACCES session.json");
+      }),
+    });
+    await hFailedSession.host.start(startRequest());
+    hFailedSession.setStatus({ ...CLAIMED, finished: true });
+    await vi.waitFor(() => expect(hFailedSession.deps.finalize).toHaveBeenCalled());
+    hFailedSession.setStatus({ status: "expired" });
+    await vi.waitFor(() => expect(hFailedSession.host.current()).toEqual({ state: "none" }));
+    expect(await hFailedSession.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "failed",
+      reason: "EACCES session.json",
+    });
+
+    // 4. Failed agent-config write for a late-joining agent before ceremony expires
+    const writeAgentConfigs = vi.fn(async () => {
+      throw new Error("EACCES claude.json");
+    });
+    const hFailedConfig = harness({ writeAgentConfigs });
+    await hFailedConfig.host.start(startRequest());
+    hFailedConfig.setStatus({ ...CLAIMED, finished: false });
+    await vi.waitFor(() => expect(hFailedConfig.finalize).toHaveBeenCalledTimes(1));
+    await expect(
+      hFailedConfig.host.call({
+        action: "join",
+        agentConfigs: [{ target: "claude-code", agentIdentity: "claude-code" }],
+      }),
+    ).rejects.toThrow("EACCES claude.json");
+    hFailedConfig.setStatus({ status: "delivered", finished: true });
+    await vi.waitFor(() => expect(writeAgentConfigs.mock.calls.length).toBeGreaterThanOrEqual(2));
+    // Ceremony must NOT settle as completed while the joined config write is failing.
+    expect(hFailedConfig.host.current()).not.toEqual({ state: "none" });
+    hFailedConfig.setStatus({ status: "expired" });
+    await vi.waitFor(() => expect(hFailedConfig.host.current()).toEqual({ state: "none" }));
+    expect(await hFailedConfig.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "failed",
+      reason: "EACCES claude.json",
+    });
+  });
+
+  it("keeps the ceremony visible to its waiter while Finish tab cleanup is held open", async () => {
+    let cleanupEntered!: () => void;
+    const cleanupStarted = new Promise<void>((resolve) => {
+      cleanupEntered = resolve;
+    });
+    let releaseCleanup!: () => void;
+
+    const h = harness({
+      openTab: async () => ({
+        navigate: async () => undefined,
+        observe: async () => [],
+        click: async () => undefined,
+        fetchText: async () => null,
+        close: async () => {
+          cleanupEntered();
+          await new Promise<void>((resolve) => {
+            releaseCleanup = resolve;
+          });
+        },
+      }),
+    });
+
+    await h.host.start(startRequest());
+    h.setStatus({ ...CLAIMED, finished: true });
+    await cleanupStarted;
+
+    // While tab.close() is still pending, bare current() sees `none`, but a
+    // waiter polling with confirmUrl MUST still see `live` (never a `none` gap).
+    expect(h.host.current()).toEqual({ state: "none" });
+    expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toMatchObject({
+      state: "live",
+      confirm_url: CONFIRM_URL,
+    });
+
+    releaseCleanup();
+    await vi.waitFor(async () => {
+      expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+        state: "settled",
+        confirm_url: CONFIRM_URL,
+        outcome: "completed",
+        reason: "finished",
+      });
+    });
+  });
+
+  it("waits for a joiner's agent-config write started during handoff before recording final settlement", async () => {
+    let handoffEntered!: () => void;
+    const handoffStarted = new Promise<void>((resolve) => {
+      handoffEntered = resolve;
+    });
+    let releaseHandoff!: () => void;
+    let joinWriteEntered!: () => void;
+    const joinWriteStarted = new Promise<void>((resolve) => {
+      joinWriteEntered = resolve;
+    });
+    let releaseJoinWrite!: () => void;
+
+    const writeAgentConfigs = vi.fn(async () => {
+      joinWriteEntered();
+      await new Promise<void>((resolve) => {
+        releaseJoinWrite = resolve;
+      });
+    });
+
+    const h = harness({
+      handoffGraceMs: 0,
+      writeAgentConfigs,
+      fetchHandoff: async () => {
+        handoffEntered();
+        await new Promise<void>((resolve) => {
+          releaseHandoff = resolve;
+        });
+        return { kind: "ok", handoffUrl: "https://trustysquire.ai/install/channels?handoff=ok" };
+      },
+    });
+
+    await h.host.start(startRequest({ handoffCapability: "cap-join-during-handoff" }));
+    h.setStatus({ ...CLAIMED, finished: true });
+    await handoffStarted;
+
+    // A second caller joins while handoff is pending; its config write stays in flight past handoff.
+    const joinPromise = h.host.call({
+      action: "join",
+      agentConfigs: [{ target: "claude-code", agentIdentity: "claude-code" }],
+    });
+    await joinWriteStarted;
+
+    // Handoff completes and enters end() while the joiner's write is still pending.
+    releaseHandoff();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toMatchObject({
+      state: "live",
+      confirm_url: CONFIRM_URL,
+    });
+
+    // Now the joiner's config write succeeds after handoff — settlement MUST be completed.
+    releaseJoinWrite();
+    await joinPromise;
+    await vi.waitFor(async () => {
+      expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+        state: "settled",
+        confirm_url: CONFIRM_URL,
+        outcome: "completed",
+        reason: "finished",
+      });
+    });
+  });
+
+  it("publishes expired at the pairing deadline even when a joiner's agent-config write is still pending", async () => {
+    const releasers: Array<() => void> = [];
+    let joinWriteEntered!: () => void;
+    const joinWriteStarted = new Promise<void>((resolve) => {
+      joinWriteEntered = resolve;
+    });
+    let joinWriteReleased = false;
+
+    const writeAgentConfigs = vi.fn(async () => {
+      joinWriteEntered();
+      await new Promise<void>((resolve) => {
+        releasers.push(() => {
+          joinWriteReleased = true;
+          resolve();
+        });
+      });
+    });
+
+    const h = harness({
+      handoffGraceMs: 0,
+      writeAgentConfigs,
+    });
+
+    await h.host.start(startRequest({ ttlMs: 120 }));
+    h.setStatus({ ...CLAIMED, finished: false });
+    await vi.waitFor(() => expect(h.finalize).toHaveBeenCalledTimes(1));
+
+    // A joining caller's config write hangs past the pairing deadline.
+    const joinPromise = h.host.call({
+      action: "join",
+      agentConfigs: [{ target: "claude-code", agentIdentity: "claude-code" }],
+    });
+    await joinWriteStarted;
+
+    // Without releasing the stalled write, the ceremony MUST publish `expired` once
+    // the pairing deadline passes so the CLI waiter never hangs past expiry.
+    await vi.waitFor(
+      async () => {
+        expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+          state: "settled",
+          confirm_url: CONFIRM_URL,
+          outcome: "expired",
+          reason: "the pairing window closed",
+        });
+      },
+      { timeout: 2_000 },
+    );
+    expect(joinWriteReleased).toBe(false);
+    expect(writeAgentConfigs).toHaveBeenCalledTimes(1);
+
+    // Even the joining call unblocks once the pairing deadline passes.
+    await joinPromise;
+    expect(joinWriteReleased).toBe(false);
+
+    for (const release of releasers) release();
+
+    // Also verify the Finish path: if Finish enters teardown while a joiner's
+    // config write is pending, teardown stops waiting at the pairing deadline
+    // and publishes `expired` before the write is released.
+    const finishReleasers: Array<() => void> = [];
+    let finishJoinEntered!: () => void;
+    const finishJoinStarted = new Promise<void>((resolve) => {
+      finishJoinEntered = resolve;
+    });
+    let finishJoinReleased = false;
+    let handoffEntered!: () => void;
+    const handoffStarted = new Promise<void>((resolve) => {
+      handoffEntered = resolve;
+    });
+    let releaseHandoff!: () => void;
+    const handoffGate = new Promise<void>((resolve) => {
+      releaseHandoff = resolve;
+    });
+
+    const hFinish = harness({
+      handoffGraceMs: 0,
+      fetchHandoff: vi.fn(async () => {
+        handoffEntered();
+        await handoffGate;
+        return { kind: "ok" as const, handoffUrl: "https://trustysquire.ai/install/channels?handoff=ok" };
+      }),
+      writeAgentConfigs: vi.fn(async () => {
+        finishJoinEntered();
+        await new Promise<void>((resolve) => {
+          finishReleasers.push(() => {
+            finishJoinReleased = true;
+            resolve();
+          });
+        });
+      }),
+    });
+
+    await hFinish.host.start(
+      startRequest({ ttlMs: 140, handoffCapability: "cap-expire-during-finish" }),
+    );
+    hFinish.setStatus({ ...CLAIMED, finished: true });
+    await handoffStarted;
+
+    const finishJoinPromise = hFinish.host.call({
+      action: "join",
+      agentConfigs: [{ target: "claude-code", agentIdentity: "claude-code" }],
+    });
+    await finishJoinStarted;
+    releaseHandoff();
+
+    await vi.waitFor(
+      async () => {
+        expect(await hFinish.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+          state: "settled",
+          confirm_url: CONFIRM_URL,
+          outcome: "expired",
+          reason: "the pairing window closed",
+        });
+      },
+      { timeout: 2_000 },
+    );
+    expect(finishJoinReleased).toBe(false);
+    await finishJoinPromise;
+    for (const release of finishReleasers) release();
+  });
+
+  it("rejects a stale Goose config write released after ceremony expiry so a newer account binding survives", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "squire-goose-stale-write-"));
+    const gooseConfigPath = join(dir, "goose", "config.yaml");
+    const gooseSkillPath = join(dir, "goose", "skills", "trusty-squire", "SKILL.md");
+    const goosePlan = {
+      target: "goose" as const,
+      configPath: gooseConfigPath,
+      skillPath: gooseSkillPath,
+      agentIdentity: "goose",
+    };
+
+    try {
+      // Sub-case 1: Held write inside writeAgentConfigs before writeCeremonyAgentConfigs commits.
+      let firstWriteEntered!: () => void;
+      const firstWriteStarted = new Promise<void>((resolve) => {
+        firstWriteEntered = resolve;
+      });
+      let releaseFirstWrite!: () => void;
+      const firstWriteGate = new Promise<void>((resolve) => {
+        releaseFirstWrite = resolve;
+      });
+      let firstWriteFinished!: () => void;
+      const firstWriteDone = new Promise<void>((resolve) => {
+        firstWriteFinished = resolve;
+      });
+
+      let heldFirst = false;
+      const finalize = vi.fn<CeremonyHostDeps["finalize"]>(async (plan, claim) => {
+        const session: SessionData = {
+          api_base_url: plan.baseSession.api_base_url,
+          saved_at: plan.baseSession.saved_at,
+          agent_session_token: claim.token,
+          account_id: claim.account_id,
+        };
+        await writeCeremonyAgentConfigs(plan.agentConfigs, session);
+        return session;
+      });
+      const h = harness({
+        handoffGraceMs: 0,
+        finalize,
+        writeAgentConfigs: vi.fn(async (configs, session) => {
+          if (!heldFirst && session.account_id === "acct-old") {
+            heldFirst = true;
+            firstWriteEntered();
+            await firstWriteGate;
+            try {
+              await writeCeremonyAgentConfigs(configs, session);
+            } finally {
+              firstWriteFinished();
+            }
+            return;
+          }
+          await writeCeremonyAgentConfigs(configs, session);
+        }),
+      });
+
+      const confirmOld = "https://trustysquire.ai/install?token=goose-old-1";
+      const confirmNew = "https://trustysquire.ai/install?token=goose-new-2";
+
+      await h.host.start(
+        startRequest({
+          confirmUrl: confirmOld,
+          setupCode: "goose-old-1",
+          ttlMs: 120,
+          finalize: {
+            ...startRequest().finalize,
+            agentConfigs: [],
+          },
+        }),
+      );
+      h.setStatus({
+        status: "claimed",
+        agent_session_token: "tok-old",
+        account_id: "acct-old",
+        finished: false,
+      });
+      await vi.waitFor(() => expect(finalize).toHaveBeenCalledTimes(1));
+
+      const joinOldPromise = h.host.call({
+        action: "join",
+        agentConfigs: [goosePlan],
+      });
+      await firstWriteStarted;
+
+      // First ceremony reports expired promptly while the Goose write is still held open.
+      await vi.waitFor(
+        async () => {
+          expect(await h.host.call({ action: "get", confirmUrl: confirmOld })).toEqual({
+            state: "settled",
+            confirm_url: confirmOld,
+            outcome: "expired",
+            reason: "the pairing window closed",
+          });
+        },
+        { timeout: 2_000 },
+      );
+      await joinOldPromise;
+
+      // Second ceremony completes for a newer account and writes Goose config.
+      h.setStatus({ status: "pending" });
+      await h.host.start(
+        startRequest({
+          confirmUrl: confirmNew,
+          setupCode: "goose-new-2",
+          ttlMs: 5_000,
+          finalize: {
+            ...startRequest().finalize,
+            agentConfigs: [goosePlan],
+          },
+        }),
+      );
+      h.setStatus({
+        status: "claimed",
+        agent_session_token: "tok-new",
+        account_id: "acct-new",
+        finished: true,
+      });
+      await vi.waitFor(
+        async () => {
+          expect(await h.host.call({ action: "get", confirmUrl: confirmNew })).toEqual({
+            state: "settled",
+            confirm_url: confirmNew,
+            outcome: "completed",
+            reason: "finished",
+          });
+        },
+        { timeout: 2_000 },
+      );
+
+      const readGooseAccount = async (): Promise<string | undefined> => {
+        const parsed = yamlParse(await readFile(gooseConfigPath, "utf8")) as {
+          extensions?: { squire?: { envs?: Record<string, string> } };
+        };
+        return parsed.extensions?.squire?.envs?.TRUSTY_SQUIRE_ACCOUNT_ID;
+      };
+      expect(await readGooseAccount()).toBe("acct-new");
+
+      // Release the stale write from the expired ceremony and confirm Goose stays
+      // bound to the newer account.
+      releaseFirstWrite();
+      await firstWriteDone;
+      expect(await readGooseAccount()).toBe("acct-new");
+
+      // Sub-case 2: Direct AGENTS.goose.writeConfig with an already-aborted signal
+      // rejects at commit time and leaves no temporary files behind.
+      const aborted = new AbortController();
+      aborted.abort(new Error("ceremony expired"));
+      await expect(
+        AGENTS.goose.writeConfig({
+          configPath: gooseConfigPath,
+          command: "npx",
+          args: ["-y", "@trusty-squire/mcp@latest", "server"],
+          env: { TRUSTY_SQUIRE_ACCOUNT_ID: "acct-stale" },
+          signal: aborted.signal,
+        }),
+      ).rejects.toThrow("ceremony expired");
+      expect(await readGooseAccount()).toBe("acct-new");
+      const files = await readdir(join(dir, "goose"));
+      expect(files.filter((name) => name.includes(".tmp-"))).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes atomic config renames so an in-flight expired Goose rename cannot overwrite a newer account binding", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "squire-goose-rename-race-"));
+    const gooseConfigPath = join(dir, "goose", "config.yaml");
+    const gooseSkillPath = join(dir, "goose", "skills", "trusty-squire", "SKILL.md");
+    const goosePlan = {
+      target: "goose" as const,
+      configPath: gooseConfigPath,
+      skillPath: gooseSkillPath,
+      agentIdentity: "goose",
+    };
+
+    const origRename = fsPromises.rename.bind(fsPromises);
+    let firstRenameEntered!: () => void;
+    const firstRenameStarted = new Promise<void>((resolve) => {
+      firstRenameEntered = resolve;
+    });
+    let releaseFirstRename!: () => void;
+    const firstRenameGate = new Promise<void>((resolve) => {
+      releaseFirstRename = resolve;
+    });
+    let firstRenameReleased = false;
+    let gooseRenameCalls = 0;
+
+    const renameSpy = vi.spyOn(fsPromises, "rename").mockImplementation(async (oldPath, newPath) => {
+      if (String(newPath) === gooseConfigPath) {
+        gooseRenameCalls += 1;
+        if (gooseRenameCalls === 1) {
+          firstRenameEntered();
+          await firstRenameGate;
+        }
+      }
+      return await origRename(oldPath, newPath);
+    });
+
+    try {
+      const finalize = vi.fn<CeremonyHostDeps["finalize"]>(async (plan, claim) => {
+        const session: SessionData = {
+          api_base_url: plan.baseSession.api_base_url,
+          saved_at: plan.baseSession.saved_at,
+          agent_session_token: claim.token,
+          account_id: claim.account_id,
+        };
+        await writeCeremonyAgentConfigs(plan.agentConfigs, session);
+        return session;
+      });
+      const h = harness({
+        handoffGraceMs: 0,
+        finalize,
+        writeAgentConfigs: writeCeremonyAgentConfigs,
+      });
+
+      const confirmOld = "https://trustysquire.ai/install?token=rename-old-1";
+      const confirmNew = "https://trustysquire.ai/install?token=rename-new-2";
+
+      await h.host.start(
+        startRequest({
+          confirmUrl: confirmOld,
+          setupCode: "rename-old-1",
+          ttlMs: 120,
+          finalize: {
+            ...startRequest().finalize,
+            agentConfigs: [],
+          },
+        }),
+      );
+      h.setStatus({
+        status: "claimed",
+        agent_session_token: "tok-old",
+        account_id: "acct-old",
+        finished: false,
+      });
+      await vi.waitFor(() => expect(finalize).toHaveBeenCalledTimes(1));
+
+      const joinOldPromise = h.host.call({
+        action: "join",
+        agentConfigs: [goosePlan],
+      });
+      await firstRenameStarted;
+
+      // Expiry reporting must not wait on the stalled rename queue.
+      await vi.waitFor(
+        async () => {
+          expect(await h.host.call({ action: "get", confirmUrl: confirmOld })).toEqual({
+            state: "settled",
+            confirm_url: confirmOld,
+            outcome: "expired",
+            reason: "the pairing window closed",
+          });
+        },
+        { timeout: 2_000 },
+      );
+      expect(firstRenameReleased).toBe(false);
+      await joinOldPromise;
+
+      // A queued cancelled write must abort promptly without waiting for the
+      // stalled rename and must never invoke fs.rename after the slot clears.
+      const queuedCancel = new AbortController();
+      const cancelledWrite = AGENTS.goose.writeConfig({
+        configPath: gooseConfigPath,
+        command: "npx",
+        args: ["-y", "@trusty-squire/mcp@latest", "server"],
+        env: { TRUSTY_SQUIRE_ACCOUNT_ID: "acct-cancelled" },
+        signal: queuedCancel.signal,
+      });
+      await vi.waitFor(async () => {
+        const tmps = (await readdir(join(dir, "goose"))).filter((n) => n.includes(".tmp-"));
+        expect(tmps.length).toBeGreaterThanOrEqual(2);
+      });
+      queuedCancel.abort(new Error("cancelled while queued"));
+      await expect(cancelledWrite).rejects.toThrow("cancelled while queued");
+
+      // Start the second ceremony for a newer account while the first rename is
+      // still stalled; its rename queues behind the in-flight rename.
+      h.setStatus({ status: "pending" });
+      await h.host.start(
+        startRequest({
+          confirmUrl: confirmNew,
+          setupCode: "rename-new-2",
+          ttlMs: 5_000,
+          finalize: {
+            ...startRequest().finalize,
+            agentConfigs: [goosePlan],
+          },
+        }),
+      );
+      h.setStatus({
+        status: "claimed",
+        agent_session_token: "tok-new",
+        account_id: "acct-new",
+        finished: true,
+      });
+      await vi.waitFor(() => expect(finalize).toHaveBeenCalledTimes(2));
+      await vi.waitFor(async () => {
+        const tmps = (await readdir(join(dir, "goose"))).filter((n) => n.includes(".tmp-"));
+        expect(tmps.length).toBeGreaterThanOrEqual(2);
+      });
+      expect(gooseRenameCalls).toBe(1);
+
+      // Release the stalled first rename; the newer ceremony's rename runs next
+      // and wins.
+      firstRenameReleased = true;
+      releaseFirstRename();
+
+      await vi.waitFor(
+        async () => {
+          expect(await h.host.call({ action: "get", confirmUrl: confirmNew })).toEqual({
+            state: "settled",
+            confirm_url: confirmNew,
+            outcome: "completed",
+            reason: "finished",
+          });
+        },
+        { timeout: 2_000 },
+      );
+
+      expect(gooseRenameCalls).toBe(2);
+      const parsed = yamlParse(await readFile(gooseConfigPath, "utf8")) as {
+        extensions?: { squire?: { envs?: Record<string, string> } };
+      };
+      expect(parsed.extensions?.squire?.envs?.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("acct-new");
+      const leftover = (await readdir(join(dir, "goose"))).filter((n) => n.includes(".tmp-"));
+      expect(leftover).toEqual([]);
+    } finally {
+      if (!firstRenameReleased) releaseFirstRename();
+      renameSpy.mockRestore();
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -66,6 +66,12 @@ describe("parseArgs --skip-browser", () => {
     expect(parseArgs(["connect", "--json"]).json).toBe(true);
   });
 
+  it("parses --no-wait without a value", () => {
+    expect(parseArgs(["connect"]).noWait).toBeUndefined();
+    expect(parseArgs(["connect", "--no-wait"]).noWait).toBe(true);
+    expect(() => parseArgs(["connect", "--no-wait=true"])).toThrow("Valid form: --no-wait");
+  });
+
   // The clack picker draws on stdout, which --json owns.
   it("makes --json non-interactive so nothing else writes to the machine channel", () => {
     expect(parseArgs(["connect"]).noInteractive).toBe(false);

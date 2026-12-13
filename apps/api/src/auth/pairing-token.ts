@@ -62,6 +62,10 @@ export interface PairingTokenRecord {
   // /initiate so only the broker that initiated this install (never an ordinary
   // agent session) can retrieve handoff_url after Finish.
   handoff_capability_hash?: string | null;
+  // Short ceremony redirect (`https://trustysquire.ai/c/<code>` -> broker
+  // ShareGateway ticket URL). Same lifetime and finish state as this token.
+  share_short_code?: string | null;
+  share_upstream_url?: string | null;
 }
 
 export interface PairingTokenStore {
@@ -104,6 +108,24 @@ export interface PairingTokenStore {
   // Atomically consume a valid, unexpired, unused handoff token and return the
   // owning account id, or null if invalid/expired/used.
   consumeHandoffToken?(handoffToken: string, now: Date): Promise<{ account_id: string } | null>;
+  // Register or refresh the broker's ShareGateway upstream ticket URL for this
+  // ceremony. First registration stores `candidateShortCode`; subsequent updates
+  // (e.g. tunnel recovery) preserve the existing `share_short_code` and replace
+  // only `share_upstream_url`.
+  setShareUrl?(
+    token: string,
+    upstreamUrl: string,
+    candidateShortCode: string,
+    now: Date,
+  ): Promise<
+    | { status: "ok"; short_code: string }
+    | { status: "not_found" }
+    | { status: "expired" }
+    | { status: "finished" }
+    | { status: "short_code_taken" }
+  >;
+  // Look up a pairing ceremony by its short share redirect code (`/c/:shortCode`).
+  findByShareShortCode?(shortCode: string): Promise<PairingTokenRecord | null>;
 }
 
 export interface InstallPreferences {
@@ -135,6 +157,8 @@ export function issuePairingToken(
     handoff_expires_at: null,
     handoff_consumed_at: null,
     handoff_capability_hash: handoffCapabilityHash,
+    share_short_code: null,
+    share_upstream_url: null,
   };
 }
 
@@ -268,6 +292,45 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
       }
       r.handoff_consumed_at = now;
       return { account_id: r.account_id };
+    }
+    return null;
+  }
+
+  async setShareUrl(
+    token: string,
+    upstreamUrl: string,
+    candidateShortCode: string,
+    now: Date,
+  ): Promise<
+    | { status: "ok"; short_code: string }
+    | { status: "not_found" }
+    | { status: "expired" }
+    | { status: "finished" }
+    | { status: "short_code_taken" }
+  > {
+    const r = this.rows.get(token);
+    if (r === undefined) return { status: "not_found" };
+    if (now > r.expires_at) return { status: "expired" };
+    if (r.finished_at !== null) return { status: "finished" };
+    if (r.share_short_code != null && r.share_short_code.length > 0) {
+      r.share_upstream_url = upstreamUrl;
+      return { status: "ok", short_code: r.share_short_code };
+    }
+    for (const other of this.rows.values()) {
+      if (other.token !== token && other.share_short_code === candidateShortCode) {
+        return { status: "short_code_taken" };
+      }
+    }
+    r.share_short_code = candidateShortCode;
+    r.share_upstream_url = upstreamUrl;
+    return { status: "ok", short_code: candidateShortCode };
+  }
+
+  async findByShareShortCode(shortCode: string): Promise<PairingTokenRecord | null> {
+    for (const r of this.rows.values()) {
+      if (r.share_short_code === shortCode) {
+        return { ...r };
+      }
     }
     return null;
   }

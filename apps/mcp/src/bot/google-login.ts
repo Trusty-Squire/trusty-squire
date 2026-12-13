@@ -506,22 +506,52 @@ export async function logoutProvidersThroughSession(
 export async function requestBrokerCeremony(
   profileDir: string,
   request: CeremonyRequest,
+  options: { signal?: AbortSignal } = {},
 ): Promise<CeremonyView> {
-  const client = await connectBroker(resolveBrokerSocket(profileDir), { ceremony: true });
+  if (options.signal?.aborted) {
+    throw new BrokerRefusal("cancelled", "Ceremony request cancelled");
+  }
+  const client = await connectBroker(resolveBrokerSocket(profileDir), {
+    ceremony: true,
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  });
+  const onAbort = () => {
+    // Destroy only the CLI's own connection to unblock any in-flight RPC or
+    // close/release handshake immediately without stopping the broker's ceremony.
+    void client.close();
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
   try {
-    return (await client.call("ceremony", request)) as CeremonyView;
-  } catch (err) {
-    if (err instanceof BrokerRefusal && err.code === "unknown_method") {
-      throw new BrokerRefusal(
-        "broker_outdated",
-        "The browser service running on this machine is older than this connect and cannot " +
-          "host the sign-in. Restart it (Linux: `systemctl --user restart 'trusty-squire-broker*'`; " +
-          "macOS: `launchctl kickstart -k gui/$(id -u)/ai.trustysquire.trusty-squire-broker`) " +
-          "and run connect again",
-      );
+    try {
+      if (options.signal?.aborted) {
+        void client.close();
+        throw new BrokerRefusal("cancelled", "Ceremony request cancelled");
+      }
+      return (await client.call("ceremony", request)) as CeremonyView;
+    } catch (err) {
+      if (options.signal?.aborted) {
+        throw new BrokerRefusal("cancelled", "Ceremony request cancelled");
+      }
+      if (err instanceof BrokerRefusal && err.code === "unknown_method") {
+        throw new BrokerRefusal(
+          "broker_outdated",
+          "The browser service running on this machine is older than this connect and cannot " +
+            "host the sign-in. Restart it (Linux: `systemctl --user restart 'trusty-squire-broker*'`; " +
+            "macOS: `launchctl kickstart -k gui/$(id -u)/ai.trustysquire.trusty-squire-broker`) " +
+            "and run connect again",
+        );
+      }
+      throw err;
+    } finally {
+      // Keep `onAbort` active through `client.release()` so SIGINT while the
+      // broker's `close` reply is stalled still closes the client socket promptly.
+      if (options.signal?.aborted) {
+        await client.close().catch(() => undefined);
+      } else {
+        await client.release().catch(() => undefined);
+      }
     }
-    throw err;
   } finally {
-    await client.release().catch(() => undefined);
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }

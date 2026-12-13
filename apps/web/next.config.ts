@@ -36,6 +36,7 @@ const nextConfig: NextConfig = {
     return [
       { source: "/v1/:path*", destination: `${apiTarget}/v1/:path*` },
       { source: "/t/:path*", destination: `${apiTarget}/t/:path*` },
+      { source: "/c/:path*", destination: `${apiTarget}/c/:path*` },
       { source: "/health", destination: `${apiTarget}/health` },
     ];
   },

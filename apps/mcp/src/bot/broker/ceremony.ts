@@ -28,6 +28,7 @@ import {
 } from "../google-login.js";
 import type { OAuthProviderId } from "../oauth-providers.js";
 import type { SessionData } from "../../session.js";
+import { registerInstallShareUrl } from "../../api-client.js";
 import {
   ceremonyFinalizePlanSchema,
   agentConfigPlanSchema,
@@ -35,6 +36,10 @@ import {
   type CeremonyFinalizePlan,
   type InstallClaim,
 } from "../../install/ceremony-finalize.js";
+import {
+  bindSessionWriteSignal,
+  runWithCeremonyWriteSignal,
+} from "../../install/ceremony-write-signal.js";
 import { recordProfileSignIn, type DiscoveredGoogleAccount } from "../provider-identity.js";
 import type { OperatorBroker } from "./operator.js";
 
@@ -78,11 +83,13 @@ export type CeremonyStartRequest = z.infer<typeof ceremonyStartSchema>;
 
 const ceremonyRequestSchema = z.union([
   ceremonyStartSchema,
-  z.object({ action: z.literal("get") }).strict(),
+  z.object({ action: z.literal("get"), confirmUrl: z.string().url().optional() }).strict(),
   z.object({ action: z.literal("join"), agentConfigs: z.array(agentConfigPlanSchema) }).strict(),
   z.object({ action: z.literal("probe_google") }).strict(),
 ]);
 export type CeremonyRequest = z.infer<typeof ceremonyRequestSchema>;
+
+export type CeremonyTerminalOutcome = "completed" | "expired" | "failed";
 
 /** What a ceremony call answers for start/get/join. */
 export type CeremonyView =
@@ -95,6 +102,13 @@ export type CeremonyView =
         | { kind: "none" };
       // True when this call joined a ceremony that was already running.
       reused: boolean;
+    }
+  // Authoritative terminal outcome for a specific ceremony (`get` with `confirmUrl`).
+  | {
+      state: "settled";
+      confirm_url: string;
+      outcome: CeremonyTerminalOutcome;
+      reason: string;
     }
   // The tab opened but nothing here can show it to anyone.
   | { state: "unshowable"; confirm_url: string; reason: string };
@@ -161,6 +175,7 @@ export interface CeremonyTab {
     namedTunnel?: { hostname: string; port: number };
     ttlMs?: number;
     onExpired?: () => void;
+    onTunnelRecovered?: (newUrl: string) => void;
   }): Promise<CeremonyLiveShareHandle>;
   close(): Promise<void>;
 }
@@ -198,8 +213,15 @@ export interface CeremonyHostDeps {
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
+    onTunnelRecovered?: (newUrl: string) => void;
   }): Promise<SharedCeremonyExposure>;
   pollStatus(apiBase: string, setupCode: string): Promise<InstallStatus>;
+  registerShareUrl?: (
+    apiBase: string,
+    setupCode: string,
+    handoffCapability: string,
+    upstreamUrl: string,
+  ) => Promise<string | null>;
   fetchHandoff?: (
     apiBase: string,
     setupCode: string,
@@ -220,6 +242,7 @@ export interface CeremonyHostDeps {
   handoffGraceMs?: number;
   handoffRetryIntervalMs?: number;
   handoffAttemptTimeoutMs?: number;
+  shareRetryIntervalMs?: number;
   openExternalUrl?: (url: string) => Promise<void>;
 }
 
@@ -234,13 +257,23 @@ interface LiveCeremony {
   deadline: number;
   claim: InstallClaim | null;
   session: SessionData | null;
+  writtenAgentConfigs: AgentConfigPlan[];
+  inFlightAgentConfigs: AgentConfigPlan[];
+  pendingJoinWrites: Set<Promise<void>>;
+  lastWriteError: string | null;
   ended: Promise<void> | null;
+  settled: Promise<void>;
+  markSettled: () => void;
+  writeAbortController: AbortController;
 }
 
 const POLL_INTERVAL_MS = 3_000;
 const HANDOFF_GRACE_MS = 2_500;
 const HANDOFF_RETRY_INTERVAL_MS = 500;
 const HANDOFF_ATTEMPT_TIMEOUT_MS = 5_000;
+const SHARE_RETRY_INTERVAL_MS = 1_000;
+const SHARE_RETRY_MAX_INTERVAL_MS = 5_000;
+const MAX_RETAINED_OUTCOMES = 32;
 
 function sameConfig(a: AgentConfigPlan, b: AgentConfigPlan): boolean {
   return (
@@ -255,12 +288,17 @@ function sameConfig(a: AgentConfigPlan, b: AgentConfigPlan): boolean {
 export class BrokerCeremonyHost {
   private live: LiveCeremony | null = null;
   private starting: Promise<CeremonyView> | null = null;
+  private readonly recentOutcomes = new Map<
+    string,
+    Extract<CeremonyView, { state: "settled" }>
+  >();
   private readonly now: () => number;
   private readonly sleep: (ms: number) => Promise<void>;
   private readonly pollIntervalMs: number;
   private readonly handoffGraceMs: number;
   private readonly handoffRetryIntervalMs: number;
   private readonly handoffAttemptTimeoutMs: number;
+  private readonly shareRetryIntervalMs: number;
   private readonly openExternalUrl: (url: string) => Promise<void>;
   private readonly fetchHandoff: (
     apiBase: string,
@@ -268,6 +306,12 @@ export class BrokerCeremonyHost {
     handoffCapability: string,
     context?: FetchInstallHandoffContext,
   ) => Promise<FetchInstallHandoffResult>;
+  private readonly registerShareUrl: (
+    apiBase: string,
+    setupCode: string,
+    handoffCapability: string,
+    upstreamUrl: string,
+  ) => Promise<string | null>;
 
   constructor(private readonly deps: CeremonyHostDeps) {
     this.now = deps.now ?? Date.now;
@@ -277,6 +321,7 @@ export class BrokerCeremonyHost {
     this.handoffRetryIntervalMs =
       deps.handoffRetryIntervalMs ?? Math.min(this.pollIntervalMs, HANDOFF_RETRY_INTERVAL_MS);
     this.handoffAttemptTimeoutMs = deps.handoffAttemptTimeoutMs ?? HANDOFF_ATTEMPT_TIMEOUT_MS;
+    this.shareRetryIntervalMs = deps.shareRetryIntervalMs ?? SHARE_RETRY_INTERVAL_MS;
     this.fetchHandoff =
       deps.fetchHandoff ??
       (async (_apiBase, setupCode, capability, context) =>
@@ -287,6 +332,7 @@ export class BrokerCeremonyHost {
           capability,
           context?.timeoutMs ?? this.handoffAttemptTimeoutMs,
         ));
+    this.registerShareUrl = deps.registerShareUrl ?? registerInstallShareUrl;
     this.openExternalUrl =
       deps.openExternalUrl ??
       (async (url: string) => {
@@ -302,7 +348,7 @@ export class BrokerCeremonyHost {
   /** The broker wire's `ceremony` method. */
   async call(params: Record<string, unknown>): Promise<CeremonyView | CeremonyGoogleProbeResult> {
     const request = ceremonyRequestSchema.parse(params);
-    if (request.action === "get") return this.current();
+    if (request.action === "get") return this.current(request.confirmUrl);
     if (request.action === "probe_google") return await this.probeGoogle();
     if (request.action === "join") {
       await this.starting?.catch(() => undefined);
@@ -337,8 +383,38 @@ export class BrokerCeremonyHost {
     }
   }
 
-  current(): CeremonyView {
-    return this.live === null || this.live.ended !== null ? { state: "none" } : this.live.view;
+  current(confirmUrl?: string): CeremonyView {
+    if (confirmUrl === undefined) {
+      return this.live === null || this.live.ended !== null ? { state: "none" } : this.live.view;
+    }
+    const settled = this.recentOutcomes.get(confirmUrl);
+    if (settled !== undefined) return settled;
+    // Keep this ceremony visible as live while teardown/cleanup is still
+    // running so the CLI waiter never observes a transient `none` gap before
+    // the terminal outcome is recorded.
+    if (this.live !== null && this.live.view.confirm_url === confirmUrl) {
+      return this.live.view;
+    }
+    return { state: "none" };
+  }
+
+  private recordSettledOutcome(
+    confirmUrl: string,
+    outcome: CeremonyTerminalOutcome,
+    reason: string,
+  ): void {
+    this.recentOutcomes.delete(confirmUrl);
+    this.recentOutcomes.set(confirmUrl, {
+      state: "settled",
+      confirm_url: confirmUrl,
+      outcome,
+      reason,
+    });
+    while (this.recentOutcomes.size > MAX_RETAINED_OUTCOMES) {
+      const oldest = this.recentOutcomes.keys().next().value;
+      if (oldest === undefined) break;
+      this.recentOutcomes.delete(oldest);
+    }
   }
 
   /** Start the ceremony, or join the one already running. */
@@ -381,9 +457,6 @@ export class BrokerCeremonyHost {
     const added = configs.filter(
       (config) => !live.finalize.agentConfigs.some((known) => sameConfig(known, config)),
     );
-    if (live.session !== null && added.length > 0) {
-      await this.deps.writeAgentConfigs(added, live.session);
-    }
     live.finalize = {
       ...live.finalize,
       agentConfigs: [...live.finalize.agentConfigs, ...added],
@@ -391,13 +464,48 @@ export class BrokerCeremonyHost {
         ? { twoCaptchaKey }
         : {}),
     };
+    if (live.session !== null && added.length > 0) {
+      let writeFailed = false;
+      let writeError: unknown = null;
+      const addedSet = new Set(added);
+      live.inFlightAgentConfigs = [...live.inFlightAgentConfigs, ...added];
+      let writeTask!: Promise<void>;
+      writeTask = runWithCeremonyWriteSignal(live.writeAbortController.signal, async () => {
+        try {
+          await this.deps.writeAgentConfigs(added, live.session!);
+          if (live.writeAbortController.signal.aborted) return;
+          live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...added];
+          if (this.allConfigsWritten(live)) live.lastWriteError = null;
+        } catch (error) {
+          if (live.writeAbortController.signal.aborted) return;
+          writeFailed = true;
+          writeError = error;
+          live.lastWriteError = error instanceof Error ? error.message : String(error);
+        } finally {
+          live.inFlightAgentConfigs = live.inFlightAgentConfigs.filter(
+            (config) => !addedSet.has(config),
+          );
+          live.pendingJoinWrites.delete(writeTask);
+        }
+      });
+      live.pendingJoinWrites.add(writeTask);
+      const settledInTime = await this.awaitWithinDeadline(writeTask, live.deadline, live.settled);
+      if (settledInTime && writeFailed) {
+        throw writeError;
+      }
+    }
     this.deps.log("[ceremony] a later connect joined the live sign-in");
     return { ...live.view, reused: true };
   }
 
   private async open(request: CeremonyStartRequest): Promise<CeremonyView> {
     const deadline = this.now() + request.ttlMs;
+    this.recentOutcomes.delete(request.confirmUrl);
     if (request.skipBrowser === true) {
+      let markSettled!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        markSettled = resolve;
+      });
       const live: LiveCeremony = {
         request,
         finalize: request.finalize,
@@ -414,7 +522,14 @@ export class BrokerCeremonyHost {
         deadline,
         claim: null,
         session: null,
+        writtenAgentConfigs: [],
+        inFlightAgentConfigs: [],
+        pendingJoinWrites: new Set(),
+        lastWriteError: null,
         ended: null,
+        settled,
+        markSettled,
+        writeAbortController: new AbortController(),
       };
       this.live = live;
       this.deps.log("[ceremony] link-only sign-in open (no browser); waiting for the claim");
@@ -429,12 +544,97 @@ export class BrokerCeremonyHost {
       callerHasDisplay: request.callerHasDisplay,
     });
     let exposure: SharedCeremonyExposure;
+    let openAborted = false;
     try {
       if (request.forceReloginProviders?.length) {
         await this.deps.logoutProviders(tab, request.confirmUrl, request.forceReloginProviders);
       }
       const beforeIdentities = (await tab.readIdentities?.().catch(() => null)) ?? null;
       let live: LiveCeremony | null = null;
+      let shortUrlActive = false;
+      let latestUpstreamUrl: string | null = null;
+      let lastSyncedUpstreamUrl: string | null = null;
+      let syncInFlight: Promise<void> | null = null;
+
+      const scheduleRecoverySync = (): void => {
+        if (syncInFlight !== null) return;
+        syncInFlight = (async () => {
+          let retryDelayMs = this.shareRetryIntervalMs;
+          let loggedFailure = false;
+          while (
+            !openAborted &&
+            live !== null &&
+            this.live === live &&
+            live.ended === null &&
+            this.now() < live.deadline &&
+            latestUpstreamUrl !== null &&
+            latestUpstreamUrl !== lastSyncedUpstreamUrl
+          ) {
+            const activeLive = live;
+            const targetUrl = latestUpstreamUrl;
+            const capability = request.handoffCapability;
+            if (capability === undefined) {
+              activeLive.view = {
+                ...activeLive.view,
+                browser_location: { kind: "virtual", url: targetUrl },
+              };
+              lastSyncedUpstreamUrl = targetUrl;
+              continue;
+            }
+            const shortUrl = await this.registerShareUrl(
+              request.apiBase,
+              request.setupCode,
+              capability,
+              targetUrl,
+            ).catch(() => null);
+            if (openAborted || this.live !== activeLive || activeLive.ended !== null) return;
+            if (shortUrl !== null) {
+              shortUrlActive = true;
+              lastSyncedUpstreamUrl = targetUrl;
+              retryDelayMs = this.shareRetryIntervalMs;
+              loggedFailure = false;
+              activeLive.view = {
+                ...activeLive.view,
+                browser_location: { kind: "virtual", url: shortUrl },
+              };
+              continue;
+            }
+            if (!shortUrlActive) {
+              // No short link was ever handed out; update the raw URL directly.
+              activeLive.view = {
+                ...activeLive.view,
+                browser_location: { kind: "virtual", url: targetUrl },
+              };
+              lastSyncedUpstreamUrl = targetUrl;
+              continue;
+            }
+            if (!loggedFailure) {
+              this.deps.log(
+                "[ceremony] short share URL refresh failed after tunnel recovery (will retry)",
+              );
+              loggedFailure = true;
+            }
+            const remaining = activeLive.deadline - this.now();
+            if (remaining <= 0) return;
+            await this.sleep(Math.min(retryDelayMs, remaining));
+            retryDelayMs = Math.min(retryDelayMs * 2, SHARE_RETRY_MAX_INTERVAL_MS);
+          }
+        })().finally(() => {
+          syncInFlight = null;
+          if (
+            !openAborted &&
+            live !== null &&
+            this.live === live &&
+            live.ended === null &&
+            this.now() < live.deadline &&
+            latestUpstreamUrl !== null &&
+            latestUpstreamUrl !== lastSyncedUpstreamUrl
+          ) {
+            scheduleRecoverySync();
+          }
+        });
+      };
+
       exposure = await this.deps.expose({
         profileDir: this.deps.profileDir,
         callerHasDisplay: request.callerHasDisplay,
@@ -447,12 +647,63 @@ export class BrokerCeremonyHost {
         onExpired: () => {
           if (live !== null) void this.end(live, "the sign-in window outlived its own bound");
         },
+        onTunnelRecovered: (newUrl: string) => {
+          // Always capture the latest recovered URL — even while startup
+          // registration is still in flight (`live === null`).
+          latestUpstreamUrl = newUrl;
+          if (!openAborted && live !== null && live.ended === null) {
+            scheduleRecoverySync();
+          }
+        },
       });
       if (exposure.kind === "unshowable") {
+        openAborted = true;
         await tab.close().catch(() => undefined);
         this.deps.log(`[ceremony] the sign-in tab cannot be shown here: ${exposure.reason}`);
         return { state: "unshowable", confirm_url: request.confirmUrl, reason: exposure.reason };
       }
+      let publicShareUrl: string | undefined;
+      if (exposure.kind === "exposed") {
+        if (latestUpstreamUrl === null) {
+          latestUpstreamUrl = exposure.url;
+        }
+        publicShareUrl = latestUpstreamUrl;
+        if (request.handoffCapability !== undefined) {
+          while (!openAborted && this.now() < deadline && latestUpstreamUrl !== null) {
+            const targetUrl: string = latestUpstreamUrl;
+            const shortUrl = await this.registerShareUrl(
+              request.apiBase,
+              request.setupCode,
+              request.handoffCapability,
+              targetUrl,
+            ).catch(() => null);
+            if (shortUrl !== null) {
+              publicShareUrl = shortUrl;
+              shortUrlActive = true;
+              lastSyncedUpstreamUrl = targetUrl;
+              // If tunnel recovery arrived during the initial registration,
+              // immediately sync the newer URL before handing back the view.
+              if (latestUpstreamUrl !== targetUrl) {
+                continue;
+              }
+              break;
+            }
+            // Initial registration failed before any short URL was minted:
+            // fall back cleanly to the latest raw tunnel URL. If a short URL
+            // WAS already minted on an earlier pass (e.g. initial pass succeeded
+            // then startup-recovery refresh failed transiently), keep the short
+            // URL and let the background retry loop sync `latestUpstreamUrl`.
+            if (!shortUrlActive) {
+              publicShareUrl = latestUpstreamUrl;
+            }
+            break;
+          }
+        }
+      }
+      let markSettled!: () => void;
+      const settled = new Promise<void>((resolve) => {
+        markSettled = resolve;
+      });
       live = {
         request,
         finalize: request.finalize,
@@ -461,7 +712,7 @@ export class BrokerCeremonyHost {
           confirm_url: request.confirmUrl,
           browser_location:
             exposure.kind === "exposed"
-              ? { kind: "virtual", url: exposure.url }
+              ? { kind: "virtual", url: publicShareUrl! }
               : { kind: "host_screen" },
           reused: false,
         },
@@ -472,10 +723,26 @@ export class BrokerCeremonyHost {
         deadline,
         claim: null,
         session: null,
+        writtenAgentConfigs: [],
+        inFlightAgentConfigs: [],
+        pendingJoinWrites: new Set(),
+        lastWriteError: null,
         ended: null,
+        settled,
+        markSettled,
+        writeAbortController: new AbortController(),
       };
       this.live = live;
+      if (
+        exposure.kind === "exposed" &&
+        latestUpstreamUrl !== null &&
+        latestUpstreamUrl !== lastSyncedUpstreamUrl &&
+        shortUrlActive
+      ) {
+        scheduleRecoverySync();
+      }
     } catch (error) {
+      openAborted = true;
       await tab.close().catch(() => undefined);
       throw error;
     }
@@ -510,7 +777,7 @@ export class BrokerCeremonyHost {
         }
         if (this.live !== live || live.ended !== null) return;
         if (status?.status === "expired") {
-          await this.end(live, live.session === null ? "the install link expired" : "finished");
+          await this.end(live, "the install link expired");
           return;
         }
         if (status?.status === "claimed") {
@@ -530,7 +797,13 @@ export class BrokerCeremonyHost {
           status !== null &&
           (status.status === "claimed" || status.status === "delivered") &&
           status.finished;
-        if (finished && live.session !== null && (await this.requestedProviderPresent(live))) {
+        if (
+          finished &&
+          live.session !== null &&
+          this.allConfigsWritten(live) &&
+          live.lastWriteError === null &&
+          (await this.requestedProviderPresent(live))
+        ) {
           const handoff =
             live.request.skipBrowser !== true && live.request.handoffCapability !== undefined
               ? await this.resolveHandoffWithinWindow(live)
@@ -551,28 +824,60 @@ export class BrokerCeremonyHost {
     }
   }
 
+  private allConfigsWritten(live: LiveCeremony): boolean {
+    return live.finalize.agentConfigs.every((config) =>
+      live.writtenAgentConfigs.some((known) => sameConfig(known, config)),
+    );
+  }
+
   // The token is delivered exactly once, so a failed write is retried on every
   // poll rather than abandoned.
   private async landClaim(live: LiveCeremony): Promise<void> {
-    if (live.claim === null || live.session !== null) return;
+    if (live.claim === null) return;
+    if (live.session !== null && this.allConfigsWritten(live) && live.lastWriteError === null) {
+      return;
+    }
     try {
-      const plan = live.finalize;
-      const session = await this.deps.finalize(plan, live.claim, this.deps.profileDir);
-      let written = plan.agentConfigs;
+      if (live.session === null) {
+        const plan = live.finalize;
+        const session = await runWithCeremonyWriteSignal(live.writeAbortController.signal, () =>
+          this.deps.finalize(plan, live.claim!, this.deps.profileDir),
+        );
+        if (live.writeAbortController.signal.aborted) return;
+        const trackedSession: SessionData = { ...session };
+        bindSessionWriteSignal(trackedSession, live.writeAbortController.signal);
+        live.session = trackedSession;
+        live.writtenAgentConfigs = [...plan.agentConfigs];
+        this.deps.log("[ceremony] session written");
+      }
       while (true) {
+        if (live.writeAbortController.signal.aborted) return;
         const pending = live.finalize.agentConfigs.filter(
-          (config) => !written.some((known) => sameConfig(known, config)),
+          (config) =>
+            !live.writtenAgentConfigs.some((known) => sameConfig(known, config)) &&
+            !live.inFlightAgentConfigs.some((inFlight) => sameConfig(inFlight, config)),
         );
         if (pending.length === 0) break;
-        await this.deps.writeAgentConfigs(pending, session);
-        written = [...written, ...pending];
+        const pendingSet = new Set(pending);
+        live.inFlightAgentConfigs = [...live.inFlightAgentConfigs, ...pending];
+        try {
+          await runWithCeremonyWriteSignal(live.writeAbortController.signal, () =>
+            this.deps.writeAgentConfigs(pending, live.session!),
+          );
+          if (live.writeAbortController.signal.aborted) return;
+          live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...pending];
+        } finally {
+          live.inFlightAgentConfigs = live.inFlightAgentConfigs.filter(
+            (config) => !pendingSet.has(config),
+          );
+        }
       }
-      live.session = session;
-      this.deps.log("[ceremony] session written");
+      if (this.allConfigsWritten(live)) live.lastWriteError = null;
     } catch (error) {
-      this.deps.log(
-        `[ceremony] writing the claimed session failed (will retry): ${error instanceof Error ? error.message : String(error)}`,
-      );
+      if (live.writeAbortController.signal.aborted) return;
+      const message = error instanceof Error ? error.message : String(error);
+      live.lastWriteError = message;
+      this.deps.log(`[ceremony] writing the claimed session failed (will retry): ${message}`);
     }
   }
 
@@ -725,8 +1030,40 @@ export class BrokerCeremonyHost {
     }).catch(() => undefined);
   }
 
+  private async awaitWithinDeadline(
+    work: Promise<unknown>,
+    deadline: number,
+    abortOn?: Promise<void>,
+  ): Promise<boolean> {
+    const remaining = deadline - this.now();
+    if (remaining <= 0) return false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timedOut = new Promise<"timeout">((resolve) => {
+      timer = setTimeout(() => resolve("timeout"), remaining);
+    });
+    const racers: Promise<"done" | "timeout">[] = [
+      work.then(
+        () => "done" as const,
+        () => "done" as const,
+      ),
+      timedOut,
+    ];
+    if (abortOn !== undefined) {
+      racers.push(abortOn.then(() => "timeout" as const));
+    }
+    try {
+      const winner = await Promise.race(racers);
+      return winner === "done";
+    } finally {
+      if (timer !== undefined) clearTimeout(timer);
+    }
+  }
+
   private end(live: LiveCeremony, reason: string, handoffUrl?: string): Promise<void> {
     live.ended ??= (async () => {
+      if (reason !== "finished" && !live.writeAbortController.signal.aborted) {
+        live.writeAbortController.abort(new Error(`ceremony ended (${reason})`));
+      }
       await this.recordCeremonyIdentityRecency(live).catch(() => undefined);
       if (live.sendHandoff !== null && reason === "finished") {
         // ShareGateway path: publish any broker-fetched one-time
@@ -743,7 +1080,52 @@ export class BrokerCeremonyHost {
       // The display and the browser stay with the broker.
       await live.stopExposure?.().catch(() => undefined);
       await live.tab?.close().catch(() => undefined);
+      // Wait for any join config writes that started before or during handoff,
+      // strictly bounded by the pairing deadline so a stalled write never holds
+      // the ceremony or CLI waiter past expiry. When the ceremony is already
+      // ending for expiry or shutdown, publish the terminal outcome immediately.
+      while (reason === "finished" && live.pendingJoinWrites.size > 0) {
+        const settledInTime = await this.awaitWithinDeadline(
+          Promise.allSettled([...live.pendingJoinWrites]),
+          live.deadline,
+        );
+        if (!settledInTime) break;
+      }
+      if (
+        reason === "finished" &&
+        live.session !== null &&
+        !this.allConfigsWritten(live) &&
+        this.now() < live.deadline
+      ) {
+        await this.awaitWithinDeadline(this.landClaim(live), live.deadline);
+      }
+      if (!live.writeAbortController.signal.aborted) {
+        live.writeAbortController.abort(new Error(`ceremony ended (${reason})`));
+      }
+      const configsDone = this.allConfigsWritten(live);
+      let outcome: CeremonyTerminalOutcome;
+      let settledReason: string;
+      if (
+        reason === "finished" &&
+        live.session !== null &&
+        configsDone &&
+        live.lastWriteError === null
+      ) {
+        outcome = "completed";
+        settledReason = "finished";
+      } else if (live.lastWriteError !== null) {
+        outcome = "failed";
+        settledReason = live.lastWriteError;
+      } else if (reason === "broker shutting down") {
+        outcome = "failed";
+        settledReason = reason;
+      } else {
+        outcome = "expired";
+        settledReason = reason === "finished" ? "the pairing window closed" : reason;
+      }
+      this.recordSettledOutcome(live.request.confirmUrl, outcome, settledReason);
       if (this.live === live) this.live = null;
+      live.markSettled();
       this.deps.log(
         `[ceremony] sign-in window closed: ${reason}` +
           (live.session === null ? " (no session was written)" : ""),
@@ -908,6 +1290,7 @@ export async function exposeCeremonyDisplay(
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
+    onTunnelRecovered?: (newUrl: string) => void;
   },
   deps: {
     platform?: NodeJS.Platform;
@@ -943,6 +1326,9 @@ export async function exposeCeremonyDisplay(
       ...(input.namedTunnel !== undefined ? { namedTunnel: input.namedTunnel } : {}),
       ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
       onExpired: input.onExpired,
+      ...(input.onTunnelRecovered !== undefined
+        ? { onTunnelRecovered: input.onTunnelRecovered }
+        : {}),
     });
     return {
       kind: "exposed",
@@ -1079,6 +1465,7 @@ export function operatorCeremonyTab(
               namedTunnel?: { hostname: string; port: number };
               ttlMs?: number;
               onExpired?: () => void;
+              onTunnelRecovered?: (newUrl: string) => void;
             }) => await operator.ceremonyStartShare!(principal, owned, shareOptions),
           }
         : {}),

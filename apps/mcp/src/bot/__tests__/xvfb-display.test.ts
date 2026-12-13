@@ -309,18 +309,35 @@ process.exit(23);
     expect(describeLoopbackPortHolder(47000, () => ss)).toBeNull();
   });
 
-  it("prints a clean single-use ShareGateway sign-in banner with zero VNC password prompt, including long trycloudflare URLs", () => {
+  it("prints a flush-left unboxed blank-line-padded URL with zero borders, leading spaces, or OSC-8 escapes", () => {
+    const origCols = process.stdout.columns;
+    const origIsTTY = process.stderr.isTTY;
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
-      printRemoteSignInBanner("https://share.example.test/s/tok_abc/");
+      Object.defineProperty(process.stderr, "isTTY", { value: true, configurable: true });
+      for (const cols of [48, 80]) {
+        spy.mockClear();
+        Object.defineProperty(process.stdout, "columns", { value: cols, configurable: true });
+        const shortUrl = "https://trustysquire.ai/c/aB3dE5fG7h";
+        printRemoteSignInBanner(shortUrl);
+        const rendered = spy.mock.calls.flat().join("\n");
+        expect(rendered).toContain(`\n\n${shortUrl}\n`);
+        expect(rendered).not.toMatch(/[┌┐└┘│─]/);
+        expect(rendered).not.toContain("\x1b]8;;");
+        expect(rendered.split("\n")).toContain(shortUrl);
+        expect(rendered).not.toMatch(/VNC/i);
+      }
+
+      spy.mockClear();
       const longUrl =
         "https://bundle-utah-libraries-porcelain.trycloudflare.com/s/xzQwvznvazBc5kR7_7MTHeMDAvLus12kCQbEHxsJdY4/";
       printRemoteSignInBanner(longUrl);
-      const rendered = spy.mock.calls.flat().join("\n");
-      expect(rendered).toContain("https://share.example.test/s/tok_abc/");
-      expect(rendered).toContain(longUrl);
-      expect(rendered).not.toMatch(/VNC/i);
+      const longRendered = spy.mock.calls.flat().join("\n");
+      expect(longRendered.split("\n")).toContain(longUrl);
+      expect(longRendered).not.toMatch(/[┌┐└┘│─]/);
     } finally {
+      Object.defineProperty(process.stdout, "columns", { value: origCols, configurable: true });
+      Object.defineProperty(process.stderr, "isTTY", { value: origIsTTY, configurable: true });
       spy.mockRestore();
     }
   });

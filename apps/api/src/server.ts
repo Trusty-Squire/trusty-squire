@@ -70,6 +70,9 @@ export interface BuildServerOpts {
   // Test seam for asserting structured logs. Supplying a stream enables the
   // same redacted Pino logger production uses, at debug level.
   logStream?: Writable;
+  // Optional ShareGateway host allowlist and test seam for deterministic short-code generation.
+  allowedShareHosts?: readonly string[];
+  generateShareShortCode?: () => string;
 }
 
 // Base URL of the web app that install/approval links point at. The
@@ -397,6 +400,10 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
     requireAny: auth.requireAny,
     resolveAuth: auth.resolveAuth,
     installBaseUrl,
+    ...(opts.allowedShareHosts !== undefined ? { allowedShareHosts: opts.allowedShareHosts } : {}),
+    ...(opts.generateShareShortCode !== undefined
+      ? { generateShareShortCode: opts.generateShareShortCode }
+      : {}),
   });
   await fastify.register(registerMcpSessionsRoute, {
     deps,

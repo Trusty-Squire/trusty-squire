@@ -382,6 +382,8 @@ export interface ApiPrismaClient {
       handoff_expires_at?: Date | null;
       handoff_consumed_at?: Date | null;
       handoff_capability_hash?: string | null;
+      share_short_code?: string | null;
+      share_upstream_url?: string | null;
     } | null>;
     findFirst?(args: { where: Record<string, unknown> }): Promise<{
       token: string;
@@ -400,6 +402,8 @@ export interface ApiPrismaClient {
       handoff_expires_at?: Date | null;
       handoff_consumed_at?: Date | null;
       handoff_capability_hash?: string | null;
+      share_short_code?: string | null;
+      share_upstream_url?: string | null;
     } | null>;
     update(args: { where: { token: string }; data: Record<string, unknown> }): Promise<{
       token: string;

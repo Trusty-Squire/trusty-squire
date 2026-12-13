@@ -306,11 +306,20 @@ export class BrokerClient {
   }
   static async connect(
     path: string,
-    options: { probe?: boolean; handshakeTimeoutMs?: number } = {},
+    options: { probe?: boolean; handshakeTimeoutMs?: number; signal?: AbortSignal } = {},
   ): Promise<BrokerClient> {
+    if (options.signal?.aborted) {
+      throw new BrokerRefusal("cancelled", "Broker connection cancelled");
+    }
     const socket = createConnection(path);
     const client = new BrokerClient(socket);
     let handshakeTimeout: BrokerRefusal | undefined;
+    let abortRefusal: BrokerRefusal | undefined;
+    const onAbort = () => {
+      abortRefusal = new BrokerRefusal("cancelled", "Broker connection cancelled");
+      socket.destroy(abortRefusal);
+    };
+    options.signal?.addEventListener("abort", onAbort, { once: true });
     const deadline = setTimeout(() => {
       handshakeTimeout = new BrokerRefusal(
         "broker_handshake_timeout",
@@ -333,10 +342,11 @@ export class BrokerClient {
     } catch (error) {
       socket.destroy();
       // Socket close rejects pending calls as broker_lost. During connect only,
-      // preserve the deadline cause so callers can report a wedged service.
-      throw handshakeTimeout ?? error;
+      // preserve abort/deadline cause so callers handle cancellation cleanly.
+      throw abortRefusal ?? handshakeTimeout ?? error;
     } finally {
       clearTimeout(deadline);
+      options.signal?.removeEventListener("abort", onAbort);
     }
   }
   call(

@@ -17,7 +17,8 @@
     "dedup-credentials": "node dist/scripts/dedup-credentials.bin.js",
     "dedup-credentials:apply": "node dist/scripts/dedup-credentials.bin.js --apply",
     "backfill-proxy-daily": "node dist/scripts/backfill-proxy-daily.bin.js",
-    "active-credential-slot-index": "node dist/scripts/dedup-credentials.bin.js --apply --ensure-index"
+    "active-credential-slot-index": "node dist/scripts/dedup-credentials.bin.js --apply --ensure-index",
+    "pairing-share-short-code-index": "node dist/scripts/ensure-pairing-share-index.bin.js"
   },
   "dependencies": {
     "@fastify/cookie": "^9.4.0",

@@ -141,6 +141,14 @@ model PairingToken {
   // at /initiate so only the broker that initiated this install (never an
   // ordinary agent session) can retrieve handoff_url after Finish.
   handoff_capability_hash    String?
+  // Short single-use ceremony redirect (`https://trustysquire.ai/c/<code>` ->
+  // broker ShareGateway ticket URL). Lifetime matches this PairingToken.
+  // Uniqueness is enforced at the DB level by partial unique index
+  // `PairingToken_share_short_code_key` (WHERE share_short_code IS NOT NULL),
+  // rolled out via `ensure-pairing-share-index.bin.js` in fly.toml's
+  // release_command so flag-less `prisma db push` stays non-destructive.
+  share_short_code           String?
+  share_upstream_url         String?
 
   @@index([machine_token])
   @@index([handoff_token])

@@ -19,8 +19,6 @@ import {
 } from "node:fs";
 import { createServer } from "node:net";
 import { basename, delimiter, join, resolve } from "node:path";
-import boxen from "boxen";
-import chalk from "chalk";
 import {
   ownerTrackedHelperState,
   releaseOwnerTrackedHelper,
@@ -475,32 +473,9 @@ export function assertXvfbDisplayLive(rig: XvfbDisplayRig): void {
 }
 
 export function printRemoteSignInBanner(publicUrl: string): void {
-  const columns = process.stdout.columns ?? 80;
-  const width = Math.max(40, Math.min(columns - 2, 78));
-  const styledUrl = process.stderr.isTTY
-    ? `\x1b]8;;${publicUrl}\x1b\\${chalk.hex("#cf3a52").underline(publicUrl)}\x1b]8;;\x1b\\`
-    : publicUrl;
-  const prompt = "Open this single-use link on any device, any network:";
-  // boxen throws RangeError ("Invalid count value") when an unbroken line
-  // exceeds its fixed width, and hard-wrapping a URL across right borders
-  // breaks copy-paste. Keep long ShareGateway URLs unbroken on one line.
-  if (publicUrl.length + 6 > width) {
-    console.error(`\n┌  Sign in to Trusty Squire\n│  ${prompt}\n│\n│    ${styledUrl}\n└\n`);
-    return;
-  }
-  const body = `${prompt}\n\n  ${styledUrl}`;
-  console.error(
-    "\n" +
-      boxen(body, {
-        title: "Sign in to Trusty Squire",
-        titleAlignment: "left",
-        padding: { top: 0, bottom: 0, left: 1, right: 1 },
-        borderStyle: "single",
-        borderColor: "#cf3a52",
-        width,
-      }) +
-      "\n",
-  );
+  // Flush-left plain URL on its own blank-line-padded line (no box borders,
+  // leading spaces, or OSC-8 escapes) so mobile SSH terminals tap and copy it cleanly.
+  console.error(`\nOpen this link to sign in:\n\n${publicUrl}\n`);
 }
 
 const rigTeardowns = new WeakMap<XvfbDisplayRig, Promise<void>>();
