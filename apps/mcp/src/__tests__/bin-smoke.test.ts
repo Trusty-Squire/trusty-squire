@@ -372,17 +372,26 @@ describe("launched through a bin symlink", () => {
         profile: anchor,
         accountBinding: null,
       });
+      // Restrict the child's PATH to stubbed service-manager binaries that always
+      // report no user manager, preventing real systemd/launchd access on Linux and macOS.
+      const stubBin = path.join(home, "stub-bin");
+      await fs.mkdir(stubBin, { recursive: true, mode: 0o700 });
+      for (const tool of ["systemctl", "launchctl"]) {
+        const stubPath = path.join(stubBin, tool);
+        await fs.writeFile(stubPath, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+      }
 
       const pyDriver = `
 import errno, fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
 
-node_bin, script, home, profile = sys.argv[1:5]
+node_bin, script, home, profile, stub_bin = sys.argv[1:6]
 master_fd, slave_fd = pty.openpty()
 fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 48, 0, 0))
 env = os.environ.copy()
 env.update({
     "HOME": home,
     "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+    "PATH": stub_bin,
     "TRUSTY_SQUIRE_PROFILE_DIR": profile,
     "TRUSTY_SQUIRE_API_BASE": "http://127.0.0.1:1",
     "TRUSTY_SQUIRE_SKIP_VERSION_CHECK": "1",
@@ -443,10 +452,14 @@ rc = child.wait(timeout=5)
 raw = b"".join(chunks).decode("utf-8", errors="replace")
 print(json.dumps({"returncode": rc, "sent_ctrl_c": sent_ctrl_c, "raw": raw}))
 `;
-      const result = spawnSync("python3", ["-c", pyDriver, process.execPath, link, home, canonicalProfile], {
-        encoding: "utf8",
-        timeout: 20_000,
-      });
+      const result = spawnSync(
+        "python3",
+        ["-c", pyDriver, process.execPath, link, home, canonicalProfile, stubBin],
+        {
+          encoding: "utf8",
+          timeout: 20_000,
+        },
+      );
       expect(result.status, result.stderr).toBe(0);
       const parsed = JSON.parse(result.stdout.trim()) as {
         returncode: number;
