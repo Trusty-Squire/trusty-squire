@@ -71,7 +71,8 @@ describe.runIf(CHROME_BINARY !== null)(
         }
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
         res.end(
-          `<html><body style="margin:0;padding:24px;background:#fff;font:16px sans-serif">
+          `<html><body style="margin:0;padding:110px 24px 24px;background:#fff;font:16px sans-serif">
+            <button id="top-action" type="button" onclick="window.__topActionClicks = (window.__topActionClicks || 0) + 1" style="position:fixed;top:0;left:0;width:100vw;height:96px;background:#e5e7eb;border:none;font-size:18px">Top action</button>
             <h1>Target App</h1>
             <input id="otp" type="text" autofocus style="width:260px;height:36px;font-size:18px" />
           </body></html>`,
@@ -175,11 +176,83 @@ describe.runIf(CHROME_BINARY !== null)(
         { timeout: 5_000 },
       );
 
-      // 3. Simulate a transient mobile WS drop (non-1000 close) and prove share.html
-      //    auto-reconnects WITHOUT reloading the page!
+      // 2b. Verify floating #render-notice is pointer-transparent: a real mouse click at
+      //     #render-notice's coordinates passes through to #canvas and clicks the remote button.
+      const noticePoint = (await viewerChrome.evaluate(
+        viewerPage.handle,
+        `(() => {
+          const notice = document.getElementById("render-notice");
+          const noticeText = document.getElementById("render-notice-text");
+          noticeText.textContent = "Blank frame notice";
+          notice.hidden = false;
+          const r = notice.getBoundingClientRect();
+          const cx = r.left + r.width / 2;
+          const cy = r.top + r.height / 2;
+          const hit = document.elementFromPoint(cx, cy);
+          return { cx, cy, hitId: hit?.id || "" };
+        })()`,
+      )) as { cx: number; cy: number; hitId: string };
+      expect(noticePoint.hitId).toBe("canvas");
+      const viewerSid = viewerChrome.getPageCdpSessionId(viewerPage.handle);
+      await viewerChrome.client.send(
+        "Input.dispatchMouseEvent",
+        { type: "mousePressed", x: noticePoint.cx, y: noticePoint.cy, button: "left", clickCount: 1 },
+        { sessionId: viewerSid },
+      );
+      await viewerChrome.client.send(
+        "Input.dispatchMouseEvent",
+        { type: "mouseReleased", x: noticePoint.cx, y: noticePoint.cy, button: "left", clickCount: 1 },
+        { sessionId: viewerSid },
+      );
+      await vi.waitFor(
+        async () => {
+          const clicks = (await targetChrome.evaluate(
+            targetPage.handle,
+            `window.__topActionClicks || 0`,
+          )) as number;
+          expect(clicks).toBeGreaterThanOrEqual(1);
+        },
+        { timeout: 5_000 },
+      );
       await viewerChrome.evaluate(
         viewerPage.handle,
-        `(() => { window.__viewerMarker = "no-reload"; })()`,
+        `(() => { document.getElementById("render-notice").hidden = true; })()`,
+      );
+      await targetChrome.evaluate(targetPage.handle, `document.getElementById("otp").focus()`);
+
+      // 3. Simulate a transient mobile WS drop (non-1000 close) at 390x844 mobile width
+      //    and prove #state becomes visibly rendered with the Reconnecting text while #bar
+      //    stays single-row, then auto-reconnects WITHOUT reloading the page!
+      await viewerChrome.client.send(
+        "Emulation.setDeviceMetricsOverride",
+        { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
+        { sessionId: viewerSid },
+      );
+      await viewerChrome.evaluate(
+        viewerPage.handle,
+        `(() => {
+          window.__viewerMarker = "no-reload";
+          window.__mobileReconnectSnapshot = null;
+          const observer = new MutationObserver(() => {
+            if (document.body.dataset.wsState === "reconnecting") {
+              const st = document.getElementById("state");
+              const bar = document.getElementById("bar");
+              const sr = st.getBoundingClientRect();
+              const cs = getComputedStyle(st);
+              window.__mobileReconnectSnapshot = {
+                text: st.textContent || "",
+                role: st.getAttribute("role"),
+                ariaLive: st.getAttribute("aria-live"),
+                width: sr.width,
+                height: sr.height,
+                display: cs.display,
+                pointerEvents: cs.pointerEvents,
+                barHeight: bar.getBoundingClientRect().height
+              };
+            }
+          });
+          observer.observe(document.body, { attributes: true, attributeFilter: ["data-ws-state"] });
+        })()`,
       );
       const activeRoutes = (
         gateway as unknown as {
@@ -205,7 +278,8 @@ describe.runIf(CHROME_BINARY !== null)(
         { timeout: 8_000 },
       );
 
-      // Viewer must stay on the same document (no reload) and return to controlling state.
+      // Viewer must stay on the same document (no reload), expose Reconnecting visibly at
+      // 390px during the drop while keeping #bar single-row, and return to controlling state.
       await vi.waitFor(
         async () => {
           const info = (await viewerChrome.evaluate(
@@ -213,14 +287,64 @@ describe.runIf(CHROME_BINARY !== null)(
             `({
               marker: window.__viewerMarker,
               status: document.getElementById("state")?.textContent || "",
-              wsState: document.body.dataset.wsState || ""
+              wsState: document.body.dataset.wsState || "",
+              reconnect: window.__mobileReconnectSnapshot
             })`,
-          )) as { marker: string; status: string; wsState: string };
+          )) as {
+            marker: string;
+            status: string;
+            wsState: string;
+            reconnect: {
+              text: string;
+              role: string | null;
+              ariaLive: string | null;
+              width: number;
+              height: number;
+              display: string;
+              pointerEvents: string;
+              barHeight: number;
+            } | null;
+          };
           expect(info.marker).toBe("no-reload");
           expect(info.status).toContain("controlling");
           expect(info.wsState).toBe("live");
+          expect(info.reconnect).not.toBeNull();
+          expect(info.reconnect!.text).toContain("Reconnecting");
+          expect(info.reconnect!.role).toBe("status");
+          expect(info.reconnect!.ariaLive).toBe("polite");
+          expect(info.reconnect!.width).toBeGreaterThan(40);
+          expect(info.reconnect!.height).toBeGreaterThan(16);
+          expect(info.reconnect!.display).not.toBe("none");
+          expect(info.reconnect!.pointerEvents).toBe("none");
+          expect(info.reconnect!.barHeight).toBeLessThanOrEqual(56);
         },
         { timeout: 5_000 },
+      );
+      // Also verify the ended state surfaces visibly at 390px without wrapping #bar.
+      const mobileEnded = (await viewerChrome.evaluate(
+        viewerPage.handle,
+        `(() => {
+          const prevState = document.body.dataset.wsState;
+          const st = document.getElementById("state");
+          const prevText = st.textContent;
+          document.body.dataset.wsState = "ended";
+          st.textContent = "Live view ended";
+          const sr = st.getBoundingClientRect();
+          const barHeight = document.getElementById("bar").getBoundingClientRect().height;
+          const out = { text: st.textContent, width: sr.width, height: sr.height, barHeight };
+          document.body.dataset.wsState = prevState;
+          st.textContent = prevText;
+          return out;
+        })()`,
+      )) as { text: string; width: number; height: number; barHeight: number };
+      expect(mobileEnded.text).toBe("Live view ended");
+      expect(mobileEnded.width).toBeGreaterThan(40);
+      expect(mobileEnded.height).toBeGreaterThan(16);
+      expect(mobileEnded.barHeight).toBeLessThanOrEqual(56);
+      await viewerChrome.client.send(
+        "Emulation.clearDeviceMetricsOverride",
+        {},
+        { sessionId: viewerSid },
       );
       expect(provider.getControlState()).toBe("human");
 

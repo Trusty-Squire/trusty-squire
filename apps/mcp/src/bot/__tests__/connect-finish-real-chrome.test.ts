@@ -4,7 +4,6 @@ import {
   type Server as HttpServer,
 } from "node:http";
 import { connect as netConnect, createServer } from "node:net";
-import type { Duplex } from "node:stream";
 import { createRequire } from "node:module";
 import { execFile, execFileSync, spawn, spawnSync, type ChildProcess } from "node:child_process";
 import { accessSync, constants } from "node:fs";
@@ -85,7 +84,6 @@ let closeApi: (() => Promise<void>) | undefined;
 let apiProxy: HttpServer | undefined;
 let webProxy: HttpServer | undefined;
 let outerVncProxy: HttpServer | undefined;
-const trackedUpgradeSockets = new Set<Duplex>();
 let outerChrome: ChildProcess | undefined;
 let daemon: ChildProcess | undefined;
 let connect: ChildProcess | undefined;
@@ -102,74 +100,36 @@ beforeEach(async () => {
   vi.stubEnv("XDG_CONFIG_HOME", join(home, ".config"));
 });
 
-function trackUpgradeSocket(sock: Duplex): void {
-  trackedUpgradeSockets.add(sock);
-  sock.once("close", () => {
-    trackedUpgradeSockets.delete(sock);
-  });
-}
-
 afterEach(async () => {
-  const activeClient = client;
-  const activeOuterChrome = outerChrome;
-  const activeConnect = connect;
-  const activeDaemon = daemon;
-  const activeWeb = web;
-  const activeOuterVncProxy = outerVncProxy;
-  const activeWebProxy = webProxy;
-  const activeApiProxy = apiProxy;
-  const activeCloseApi = closeApi;
+  await client?.release().catch(() => undefined);
   client = undefined;
+  await Promise.all([
+    stopChild(outerChrome, "SIGTERM", 2_000),
+    stopChild(connect, "SIGTERM", 2_000),
+    stopChild(daemon, "SIGINT", 5_000),
+    stopChild(web, "SIGTERM", 3_000),
+  ]);
   outerChrome = undefined;
   connect = undefined;
   daemon = undefined;
   web = undefined;
+  const closeServer = async (srv: HttpServer | undefined) => {
+    if (srv === undefined) return;
+    await new Promise<void>((resolve) => {
+      srv.closeAllConnections?.();
+      srv.close(() => resolve());
+    });
+  };
+  await Promise.all([
+    closeServer(outerVncProxy),
+    closeServer(webProxy),
+    closeServer(apiProxy),
+    closeApi?.().catch(() => undefined),
+  ]);
   outerVncProxy = undefined;
   webProxy = undefined;
   apiProxy = undefined;
   closeApi = undefined;
-
-  await activeClient?.release().catch(() => undefined);
-  await Promise.all([
-    stopChild(activeOuterChrome, "SIGTERM", 2_000),
-    stopChild(activeConnect, "SIGTERM", 2_000),
-    stopChild(activeDaemon, "SIGINT", 5_000),
-    stopChild(activeWeb, "SIGTERM", 3_000),
-  ]);
-  for (const sock of [...trackedUpgradeSockets]) {
-    try {
-      sock.destroy();
-    } catch {
-      // Already destroyed.
-    }
-  }
-  trackedUpgradeSockets.clear();
-  const closeServer = async (srv: HttpServer | undefined) => {
-    if (srv === undefined) return;
-    await new Promise<void>((resolve) => {
-      const timer = setTimeout(resolve, 5_000);
-      timer.unref();
-      srv.closeAllConnections?.();
-      srv.close(() => {
-        clearTimeout(timer);
-        resolve();
-      });
-    });
-  };
-  await Promise.all([
-    closeServer(activeOuterVncProxy),
-    closeServer(activeWebProxy),
-    closeServer(activeApiProxy),
-    activeCloseApi
-      ? Promise.race([
-          activeCloseApi().catch(() => undefined),
-          new Promise<void>((resolve) => {
-            const timer = setTimeout(resolve, 5_000);
-            timer.unref();
-          }),
-        ])
-      : Promise.resolve(),
-  ]);
   vi.unstubAllEnvs();
   if (savedWaylandDisplay !== undefined) process.env.WAYLAND_DISPLAY = savedWaylandDisplay;
   else delete process.env.WAYLAND_DISPLAY;
@@ -183,27 +143,22 @@ async function stopChild(
 ): Promise<void> {
   if (child === undefined || child.exitCode !== null || child.signalCode !== null) return;
   await new Promise<void>((resolve) => {
-    let forceResolveTimer: ReturnType<typeof setTimeout> | undefined;
-    const finish = () => {
-      clearTimeout(timer);
-      if (forceResolveTimer !== undefined) clearTimeout(forceResolveTimer);
-      resolve();
-    };
     const timer = setTimeout(() => {
       try {
         child.kill("SIGKILL");
       } catch {
         // Already exited.
       }
-      forceResolveTimer = setTimeout(finish, 2_000);
-      forceResolveTimer.unref();
     }, killAfterMs);
-    timer.unref();
-    child.once("exit", finish);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
     try {
       child.kill(signal);
     } catch {
-      finish();
+      clearTimeout(timer);
+      resolve();
     }
   });
 }
@@ -515,7 +470,6 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           req.pipe(upstreamReq);
         });
         webProxy.on("upgrade", (req, socket, head) => {
-          trackUpgradeSocket(socket);
           const upstream = netConnect(nextPort, "127.0.0.1", () => {
             const rawHeaders: string[] = [];
             for (let i = 0; i < req.rawHeaders.length; i += 2) {
@@ -528,11 +482,8 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             upstream.pipe(socket);
             socket.pipe(upstream);
           });
-          trackUpgradeSocket(upstream);
           upstream.on("error", () => socket.destroy());
           socket.on("error", () => upstream.destroy());
-          upstream.on("close", () => socket.destroy());
-          socket.on("close", () => upstream.destroy());
         });
         await new Promise<void>((resolve) => webProxy!.listen(0, "127.0.0.1", resolve));
         const webProxyAddr = webProxy.address();
@@ -858,7 +809,6 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           req.pipe(upstreamReq);
         });
         outerVncProxy.on("upgrade", (req, socket, head) => {
-          trackUpgradeSocket(socket);
           if ((req.url ?? "").endsWith("/stream")) {
             outerWsConnected = true;
           }
@@ -878,11 +828,8 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             upstream.pipe(socket);
             socket.pipe(upstream);
           });
-          trackUpgradeSocket(upstream);
           upstream.on("error", () => socket.destroy());
           socket.on("error", () => upstream.destroy());
-          upstream.on("close", () => socket.destroy());
-          socket.on("close", () => upstream.destroy());
         });
         await new Promise<void>((resolve) => outerVncProxy!.listen(0, "127.0.0.1", resolve));
         const outerShareAddr = outerVncProxy.address();
