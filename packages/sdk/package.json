@@ -1,6 +1,6 @@
 {
   "name": "@trusty-squire/sdk",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "type": "module",
   "description": "Typed client for Trusty Squire: connect a user, use vaulted keys without seeing them, mint app access, and draw passkey approvals inside your own app.",
   "license": "MIT",
