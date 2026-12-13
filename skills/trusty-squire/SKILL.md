@@ -177,8 +177,14 @@ Outside `repl`, use the direct MCP vault tools:
   conversation transcript permanently. Use either **only** when the raw value
   must land somewhere you control (e.g., a GitHub Actions secret, `.env`, or
   config file) and no proxy path exists.
-- `grant_app_access`, `list_app_access`, `revoke_app_access` — mint, inspect, or
-  instantly revoke scoped, rate-limited egress tokens for deployed apps.
+- For a standing app, check `list_app_access({ active_only: true })` and the
+  deployment's secret storage for an existing grant. When you need a new one,
+  give it a descriptive `label` in `grant_app_access`. Save the returned base
+  URL and one-time token in backend secret storage and reuse them across runs.
+  Update settings on the same grant with `edit_app_access`.
+- For temporary scripts, pass `expires_in_seconds` to `grant_app_access`
+  (60 seconds to one year). Access ends automatically. Use `revoke_app_access`
+  for suspected leaks or to retire a standing grant.
 - `audit_log` — review credential access history without exposing secret values.
 - `list_payment_cards` / `edit_payment_card` — inspect saved cards (`id`, `label`,
   `last4`) or start/resume a passkey-approved card edit.

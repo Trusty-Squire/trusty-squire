@@ -10,7 +10,15 @@
 // deliver the value once, sealed to this app's own key and opened here; card
 // and status payloads never carry it.
 
-import { ApiClient, DEFAULT_API_BASE_URL, type CredentialMetadataChanges, type CredentialSelector, type ProvisionInput, type UseCredentialInput } from "./client.js";
+import {
+  ApiClient,
+  DEFAULT_API_BASE_URL,
+  type AppAccessGrantChanges,
+  type CredentialMetadataChanges,
+  type CredentialSelector,
+  type ProvisionInput,
+  type UseCredentialInput,
+} from "./client.js";
 import { approvalFromWire, isFinalStatus, type Approval, type ApprovalWire } from "./approval.js";
 import { ApiCallError, MissingTokenError, SealedDeliveryError } from "./errors.js";
 import {
@@ -334,7 +342,10 @@ export class Squire {
   readonly apps = {
     grant: async (input: Parameters<ApiClient["grantAppAccess"]>[0]) =>
       await this.api().grantAppAccess(input),
-    list: async () => (await this.api().listEgressGrants()).grants,
+    list: async (options?: { activeOnly?: boolean }) =>
+      (await this.api().listEgressGrants(options)).grants,
+    update: async (grantId: string, changes: AppAccessGrantChanges) =>
+      await this.api().updateEgressGrant(grantId, changes),
     revoke: async (grantId: string) => await this.api().revokeEgressGrant(grantId),
   };
 

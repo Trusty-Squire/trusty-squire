@@ -11,6 +11,8 @@ import { describe, expect, it, vi } from "vitest";
 import { ApiCallError, type ApiClient } from "../api-client.js";
 import {
   auditLogTool,
+  editAppAccessTool,
+  grantAppAccessTool,
   listAppAccessTool,
   listCredentialsTool,
   listPaymentCardsTool,
@@ -184,15 +186,36 @@ describe("revoke_app_access", () => {
 });
 
 describe("list_app_access", () => {
-  it("lists this account's egress grants", async () => {
+  it.each([{}, { active_only: true }, { active_only: false }])("lists grants with filter %o", async (filter) => {
     const listEgressGrants = vi.fn().mockResolvedValue({
       grants: [{ grant_id: "g1", credential_ref: "vault://a/c", revoked_at: null }],
     });
     const api = makeMockApi({ listEgressGrants } as unknown as ApiClient);
-    const parsed = listAppAccessTool.inputSchema.parse({});
+    const parsed = listAppAccessTool.inputSchema.parse(filter);
     const res = (await listAppAccessTool.handler(parsed, api)) as { grants: unknown[] };
     expect(res.grants).toHaveLength(1);
-    expect(listEgressGrants).toHaveBeenCalledOnce();
+    expect(listEgressGrants).toHaveBeenCalledWith(
+      ...("active_only" in filter ? [{ activeOnly: filter.active_only }] : []),
+    );
+  });
+});
+
+describe("grant_app_access and edit_app_access", () => {
+  it("passes labels and expiry to mint, and explicit clears to the update endpoint", async () => {
+    const grantAppAccess = vi.fn().mockResolvedValue({ grant_id: "g_abc" });
+    const updateEgressGrant = vi.fn().mockResolvedValue({ grant_id: "g_abc", expires_at: null });
+    const api = makeMockApi({ grantAppAccess, updateEgressGrant });
+    const mint = { service: "OpenAI", label: "Reports", expires_in_seconds: 60 };
+    await grantAppAccessTool.handler(grantAppAccessTool.inputSchema.parse(mint), api);
+    expect(grantAppAccess).toHaveBeenCalledWith(mint);
+
+    const changes = { label: null, expires_in_seconds: null, rate_limit_per_hour: 3 };
+    const parsed = editAppAccessTool.inputSchema.parse({ grant_id: "g_abc", ...changes });
+    await expect(editAppAccessTool.handler(parsed, api)).resolves.toEqual({
+      grant_id: "g_abc", expires_at: null,
+    });
+    expect(updateEgressGrant).toHaveBeenCalledWith("g_abc", changes);
+    expect(editAppAccessTool.inputSchema.safeParse({ grant_id: "g_abc" }).success).toBe(false);
   });
 });
 
@@ -253,6 +276,7 @@ describe("TOOLS registry", () => {
       "audit_log",
       "delete_credential",
       "edit_credential",
+      "edit_app_access",
       "fetch_credential",
       "grant_app_access",
       "list_app_access",
@@ -282,14 +306,14 @@ describe("TOOLS registry", () => {
       const tools = buildToolRegistry(
         disabled === undefined ? {} : { TRUSTY_SQUIRE_DIAGNOSTICS: disabled },
       );
-      expect(tools).toHaveLength(13);
+      expect(tools).toHaveLength(14);
       expect(tools.map((tool) => tool.name)).not.toEqual(
         expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
       );
     }
 
     const tools = buildToolRegistry({ TRUSTY_SQUIRE_DIAGNOSTICS: "1" });
-    expect(tools).toHaveLength(15);
+    expect(tools).toHaveLength(16);
     expect(tools.map((tool) => tool.name)).toEqual(
       expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
     );
@@ -335,6 +359,7 @@ describe("TOOLS registry", () => {
     expect(names).toContain("fetch_credential");
     expect(names).toContain("grant_app_access");
     expect(names).toContain("list_app_access");
+    expect(names).toContain("edit_app_access");
     expect(names).toContain("revoke_app_access");
     expect(names).toContain("audit_log");
     expect(names).toContain("list_payment_cards");

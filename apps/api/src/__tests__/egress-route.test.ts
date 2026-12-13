@@ -97,8 +97,11 @@ async function pollAudit(
   }
   throw new Error("no matching vault.proxy_executed audit row");
 }
-async function setup(opts: { egressGrantStore?: EgressGrantStore } = {}): Promise<Harness> {
-  const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+async function setup(opts: { egressGrantStore?: EgressGrantStore; now?: () => Date } = {}): Promise<Harness> {
+  const deps = buildInMemoryDeps({
+    sessionSecret: SESSION_SECRET,
+    ...(opts.now !== undefined ? { now: opts.now } : {}),
+  });
   const server = await buildServer({
     deps,
     proxyExecutor: fakeExecutor(),
@@ -411,16 +414,22 @@ describe("Egress Grants — /v1/egress", () => {
     expect(res.statusCode).toBe(403);
   });
 
-  it("enforces the per-grant rate limit (429)", async () => {
+  it("enforces an edited rate limit and clears it without replacing the token", async () => {
     const account = await h.deps.accountStore.createAccount("rl@example.test", "RL");
     const cookie = await webCookie(h.deps, account.id);
     const token = await agentToken(h.deps, account.id);
     await storeCred(h, cookie, "OpenAI");
     const { grant_id, egressToken } = await mintGrantHttp(h, token, {
       service: "OpenAI",
-      rate_limit_per_hour: 1,
     });
 
+    const edit = (payload: object) =>
+      h.server.inject({
+        method: "PATCH",
+        url: `/v1/egress/grants/${grant_id}`,
+        headers: { authorization: `Bearer ${token}` },
+        payload,
+      });
     const call = () =>
       h.server.inject({
         method: "POST",
@@ -428,6 +437,14 @@ describe("Egress Grants — /v1/egress", () => {
         headers: { authorization: `Bearer ${egressToken}`, "content-type": "application/json" },
         payload: {},
       });
+    expect((await call()).statusCode).toBe(200);
+    const edited = await edit({ rate_limit_per_hour: 1, spend_cap_usd: 10 });
+    expect(edited.statusCode).toBe(200);
+    expect(edited.json()).toMatchObject({
+      grant_id, rate_limit_per_hour: 1, spend_cap_usd: 10, status: "active",
+    });
+    expect(edited.json()).not.toHaveProperty("token");
+    expect(edited.json()).not.toHaveProperty("token_hash");
     expect((await call()).statusCode).toBe(200);
     const limited = await call();
     expect(limited.statusCode).toBe(429);
@@ -440,6 +457,106 @@ describe("Egress Grants — /v1/egress", () => {
       window_seconds: 3600,
     });
     expect((limited.json() as { reset_at: string }).reset_at).toMatch(/^\d{4}-\d{2}-\d{2}T/);
+    const cleared = await edit({ rate_limit_per_hour: null, spend_cap_usd: null });
+    expect(cleared.statusCode).toBe(200);
+    expect(cleared.json()).toMatchObject({ rate_limit_per_hour: null, spend_cap_usd: null });
+    expect((await call()).statusCode).toBe(200);
+  });
+
+  it("mints labeled grants, edits expiry, and stops forwarding at the expiry boundary", async () => {
+    await h.server.close();
+    const startedAt = Date.now();
+    let time = startedAt;
+    h = await setup({ now: () => new Date(time) });
+    const account = await h.deps.accountStore.createAccount("expiry@example.test", "Expiry");
+    const cookie = await webCookie(h.deps, account.id);
+    const headers = { authorization: `Bearer ${await agentToken(h.deps, account.id)}` };
+    const reference = await storeCred(h, cookie, "OpenAI");
+    const mint = (payload: object) => h.server.inject({
+      method: "POST", url: "/v1/egress/grants", headers, payload: { reference, ...payload },
+    });
+    const minted = await mint({ label: "Nightly sync", expires_in_seconds: 60 });
+    expect(minted.statusCode).toBe(201);
+    const grant = minted.json() as { grant_id: string; token: string };
+    expect(minted.json()).toMatchObject({
+      label: "Nightly sync",
+      expires_at: new Date(startedAt + 60_000).toISOString(),
+      status: "active",
+    });
+    const edits = (id: string, payload: object) => h.server.inject({
+      method: "PATCH", url: `/v1/egress/grants/${id}`, headers, payload,
+    });
+    const proxy = () => h.server.inject({
+      method: "GET", url: `/v1/egress/${grant.grant_id}/v1/models`,
+      headers: { authorization: `Bearer ${grant.token}` },
+    });
+    time += 30_000;
+    expect((await edits(grant.grant_id, { expires_in_seconds: 120 })).json()).toMatchObject({
+      label: "Nightly sync", expires_at: new Date(startedAt + 150_000).toISOString(),
+    });
+    const standing = (await mint({ label: "Standing app", expires_in_seconds: 60 })).json() as { grant_id: string };
+    expect((await edits(standing.grant_id, { expires_in_seconds: null, label: null })).json())
+      .toMatchObject({ expires_at: null, label: null });
+    const revoked = (await mint({ label: "Retired app" })).json() as { grant_id: string };
+    expect((await h.server.inject({
+      method: "DELETE", url: `/v1/egress/grants/${revoked.grant_id}`, headers,
+    })).statusCode).toBe(200);
+
+    time = startedAt + 149_999;
+    expect((await proxy()).statusCode).toBe(200);
+    time += 1;
+    const expired = await proxy();
+    expect(expired.statusCode).toBe(403);
+    expect(expired.json()).toEqual({ error: "grant_expired" });
+    expect(seen).toHaveLength(1);
+    const afterExpiry = await edits(grant.grant_id, { expires_in_seconds: null });
+    expect(afterExpiry.statusCode).toBe(409);
+    expect(afterExpiry.json()).toEqual({ error: "grant_expired" });
+    const afterRevoke = await edits(revoked.grant_id, { label: "Changed" });
+    expect(afterRevoke.statusCode).toBe(409);
+    expect(afterRevoke.json()).toEqual({ error: "grant_revoked" });
+
+    const list = (query: string) => h.server.inject({
+      method: "GET", url: `/v1/egress/grants${query}`, headers,
+    });
+    const rows = (await list("?active_only=false")).json().grants as unknown[];
+    expect(rows).toHaveLength(3);
+    expect(rows).toEqual(expect.arrayContaining([
+      expect.objectContaining({ grant_id: standing.grant_id, status: "active", expires_at: null }),
+      expect.objectContaining({ grant_id: revoked.grant_id, status: "revoked" }),
+      expect.objectContaining({ grant_id: grant.grant_id, status: "expired", label: "Nightly sync" }),
+    ]));
+    expect((await list("?active_only=true")).json().grants).toEqual([
+      expect.objectContaining({ grant_id: standing.grant_id, status: "active" }),
+    ]);
+  });
+
+  it("rejects invalid edits and hides missing or foreign grants", async () => {
+    const account = await h.deps.accountStore.createAccount("owner@example.test", "Owner");
+    const other = await h.deps.accountStore.createAccount("other@example.test", "Other");
+    const ownerToken = await agentToken(h.deps, account.id);
+    const otherToken = await agentToken(h.deps, other.id);
+    const reference = await storeCred(h, await webCookie(h.deps, account.id), "OpenAI");
+    const { grant_id } = await mintGrantHttp(h, ownerToken, { reference });
+    const edit = (id: string, token: string, payload: object) => h.server.inject({
+      method: "PATCH", url: `/v1/egress/grants/${id}`,
+      headers: { authorization: `Bearer ${token}` }, payload,
+    });
+    for (const payload of [
+      {}, { unknown_field: true }, { label: "x".repeat(81) },
+      { expires_in_seconds: 59 }, { expires_in_seconds: 31_536_001 },
+    ]) {
+      const response = await edit(grant_id, ownerToken, payload);
+      expect(response.statusCode).toBe(400);
+      expect(response.json()).toMatchObject({ error: "invalid_request" });
+    }
+    for (const response of await Promise.all([
+      edit(grant_id, otherToken, { label: "Changed" }),
+      edit("g_missing", ownerToken, { label: "Changed" }),
+    ])) {
+      expect(response.statusCode).toBe(404);
+      expect(response.json()).toEqual({ error: "grant_not_found" });
+    }
   });
 
   it("limits are opt-in: a grant minted without a rate is unlimited", async () => {
@@ -498,6 +615,7 @@ describe("Egress Grants — /v1/egress", () => {
     const flakyStore: EgressGrantStore = {
       create: (grant: EgressGrant) => backing.create(grant),
       listByAccount: (accountId: string) => backing.listByAccount(accountId),
+      update: (id, accountId, changes, now) => backing.update(id, accountId, changes, now),
       revoke: (id: string, accountId: string, at: string) => backing.revoke(id, accountId, at),
       getById: async (id: string) => {
         if (failReads) throw new EgressGrantStoreUnavailableError("P1017 after retry");

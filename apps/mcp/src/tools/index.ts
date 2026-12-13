@@ -15,7 +15,7 @@ import { listExtractFailuresTool, getExtractFailureTool } from "./extract-failur
 import { storeCredentialTool } from "./store-credential.js";
 import { useCredentialTool } from "./use-credential.js";
 import { grantAppAccessTool } from "./grant-app-access.js";
-import { revokeAppAccessTool, listAppAccessTool } from "./revoke-app-access.js";
+import { editAppAccessTool, listAppAccessTool, revokeAppAccessTool } from "./revoke-app-access.js";
 import { auditLogTool } from "./audit-log.js";
 import { listPaymentCardsTool } from "./list-payment-cards.js";
 import { deleteCredentialTool, editCredentialTool } from "./credential-mutations.js";
@@ -85,6 +85,7 @@ export function buildToolRegistry(env: NodeJS.ProcessEnv = process.env): Tool[] 
     // Egress grants: a deployed app uses a vaulted credential via the proxy.
     grantAppAccessTool,
     listAppAccessTool,
+    editAppAccessTool,
     revokeAppAccessTool,
     // Audit ledger: who-touched-my-keys (account-scoped, no secret values).
     auditLogTool,
@@ -119,6 +120,7 @@ export {
   fetchCredentialTool,
   grantAppAccessTool,
   listAppAccessTool,
+  editAppAccessTool,
   revokeAppAccessTool,
   auditLogTool,
   listExtractFailuresTool,

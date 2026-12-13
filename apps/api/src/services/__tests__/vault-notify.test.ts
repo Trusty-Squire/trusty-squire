@@ -6,6 +6,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { InMemoryVaultAuditStore, VAULT_AUDIT_TYPES } from "@trusty-squire/vault";
 import { InMemoryAccountStore } from "../in-memory-account-store.js";
+import type { EmailForwarder } from "../email-forwarder.js";
 import {
   formatVaultEventMessage,
   NotifyingVaultAuditStore,
@@ -23,8 +24,11 @@ async function setup(opts: { linked?: boolean; send?: TelegramSend } = {}) {
     opts.send ?? (async () => true),
   );
   const inner = new InMemoryVaultAuditStore();
-  const store = new NotifyingVaultAuditStore(inner, accounts, send);
-  return { store, inner, send, accountId: account.id };
+  const sendDirect = vi.fn(async () => ({ success: true }));
+  const store = new NotifyingVaultAuditStore(
+    inner, accounts, send, { sendDirect } as unknown as EmailForwarder,
+  );
+  return { store, inner, send, sendDirect, accountId: account.id };
 }
 
 // The send is fired void'd — flush the microtask queue before asserting.
@@ -61,6 +65,23 @@ describe("NotifyingVaultAuditStore", () => {
     }
     await flush();
     expect(send).not.toHaveBeenCalled();
+  });
+
+  it.each([true, false])("audits grant events without Telegram or email (linked: %s)", async (linked) => {
+    const { store, inner, send, sendDirect, accountId } = await setup({ linked });
+    for (const type of [VAULT_AUDIT_TYPES.grantMinted, VAULT_AUDIT_TYPES.grantRevoked]) {
+      await store.record({
+        account_id: accountId,
+        type,
+        payload: { reference: "vault://x", requester: "agent", grant_id: "g_1" },
+      });
+    }
+    await flush();
+    expect((await inner.list(accountId)).map(({ type }) => type).sort()).toEqual([
+      VAULT_AUDIT_TYPES.grantMinted, VAULT_AUDIT_TYPES.grantRevoked,
+    ]);
+    expect(send).not.toHaveBeenCalled();
+    expect(sendDirect).not.toHaveBeenCalled();
   });
 
   it("does not push when the account has no Telegram linked", async () => {

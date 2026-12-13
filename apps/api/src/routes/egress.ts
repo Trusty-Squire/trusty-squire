@@ -7,6 +7,7 @@
 //
 //   POST   /v1/egress/grants        (agent)  mint a grant for a credential
 //   GET    /v1/egress/grants        (agent)  list this account's grants
+//   PATCH  /v1/egress/grants/:id    (agent)  edit an active grant
 //   DELETE /v1/egress/grants/:id    (agent)  revoke a grant
 //   ALL    /v1/egress/:grant/*      (grant token)  transparent injecting proxy
 //
@@ -33,7 +34,8 @@ import {
   parseAuthShape,
   mintGrant,
   verifyEgressToken,
-  grantIsLive,
+  grantStatus,
+  type EgressGrant,
   type EgressGrantStore,
 } from "../services/egress-grant.js";
 import { isRetryablePrismaConnectionError } from "../services/prisma-egress-grant-store.js";
@@ -42,22 +44,65 @@ import {
   recordVaultAuditAfterPersist,
 } from "../services/vault-notify.js";
 
+const grantLabel = z.string().min(1).max(80);
+const grantRate = z.number().int().min(1).max(100000);
+const grantSpend = z.number().min(0);
+const grantTtl = z.number().int().min(60).max(365 * 24 * 60 * 60);
+
 const mintBody = z
   .object({
     reference: z.string().min(1).max(400).optional(),
     service: z.string().min(1).max(120).optional(),
-    rate_limit_per_hour: z.number().int().min(1).max(100000).optional(),
-    spend_cap_usd: z.number().min(0).optional(),
+    label: grantLabel.optional(),
+    rate_limit_per_hour: grantRate.optional(),
+    spend_cap_usd: grantSpend.optional(),
+    expires_in_seconds: grantTtl.optional(),
   })
   .refine((b) => b.reference !== undefined || b.service !== undefined, {
     message: "one of reference or service is required",
   });
 
+const patchBody = z
+  .object({
+    label: grantLabel.nullish(),
+    rate_limit_per_hour: grantRate.nullish(),
+    spend_cap_usd: grantSpend.nullish(),
+    expires_in_seconds: grantTtl.nullish(),
+  })
+  .refine((body) => Object.values(body).some((value) => value !== undefined), {
+    message: "at least one editable field is required",
+  });
+
+const listQuery = z.object({ active_only: z.enum(["true", "false"]).optional() });
+
+function expiryFromTtl(now: number, seconds: number | null): string | null {
+  return seconds === null ? null : new Date(now + seconds * 1000).toISOString();
+}
+
+function grantSettings(grant: EgressGrant) {
+  return {
+    grant_id: grant.id,
+    label: grant.label,
+    rate_limit_per_hour: grant.rate_limit_per_hour > 0 ? grant.rate_limit_per_hour : null,
+    spend_cap_usd: grant.spend_cap_usd,
+    expires_at: grant.expires_at,
+  };
+}
+
+function summarizeGrant(grant: EgressGrant, now: number) {
+  return {
+    ...grantSettings(grant),
+    credential_ref: grant.credential_ref,
+    created_at: grant.created_at,
+    revoked_at: grant.revoked_at,
+    status: grantStatus(grant, now),
+  };
+}
+
 // Minimal per-grant rolling-hour rate limiter (in-memory). Limits are OPT-IN:
 // a grant minted without a rate carries perHour <= 0, which means UNLIMITED and
-// the limiter never blocks it. A leaked token is still bounded by revocation +
-// the (optional) spend cap; the rate cap only exists when the caller asked for
-// one. One writer per process, kept local here.
+// the limiter never blocks it. Revocation and expiry apply to all grants.
+// Rate limit counters are local to each process.
 class GrantRateLimiter {
   private readonly hits = new Map<string, number[]>();
   check(
@@ -169,7 +214,7 @@ export const registerEgressRoutes: FastifyPluginAsync<{
     const raw = Number(process.env.EGRESS_CRED_CACHE_TTL_MS);
     return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 15_000;
   })();
-  const now = opts.now ?? (() => new Date());
+  const now = opts.now ?? opts.deps.now ?? (() => new Date());
   const UNLIMITED_RATE = 0;
 
   const resolveCredential = async (reference: string): Promise<CredentialRecord | null> => {
@@ -242,12 +287,15 @@ export const registerEgressRoutes: FastifyPluginAsync<{
       });
       return;
     }
+    const mintedAt = now();
     const { grant, token } = mintGrant({
       account_id: auth.account_id,
       credential_ref: selected.reference,
+      ...(parsed.data.label !== undefined ? { label: parsed.data.label } : {}),
       rate_limit_per_hour: parsed.data.rate_limit_per_hour ?? UNLIMITED_RATE,
       spend_cap_usd: parsed.data.spend_cap_usd ?? null,
-      now: now().toISOString(),
+      expires_at: expiryFromTtl(mintedAt.getTime(), parsed.data.expires_in_seconds ?? null),
+      now: mintedAt.toISOString(),
     });
     const auditEvent = {
       account_id: auth.account_id,
@@ -282,11 +330,10 @@ export const registerEgressRoutes: FastifyPluginAsync<{
         : req.protocol;
     const base = `${proto}://${req.headers.host ?? "egress.trustysquire.ai"}/v1/egress/${grant.id}`;
     reply.code(201).send({
-      grant_id: grant.id,
+      ...grantSettings(grant),
+      status: "active",
       base_url: base,
       token, // returned ONCE — only the hash is stored
-      rate_limit_per_hour: grant.rate_limit_per_hour > 0 ? grant.rate_limit_per_hour : null, // null = unlimited
-      spend_cap_usd: grant.spend_cap_usd, // null = unlimited
       hint: "Backend-only token. Point the SDK's base URL at base_url; it injects the real key server-side.",
     });
   });
@@ -295,18 +342,71 @@ export const registerEgressRoutes: FastifyPluginAsync<{
   fastify.get("/v1/egress/grants", { preHandler: opts.requireAgent }, async (req, reply) => {
     const auth = req.auth!;
     if (auth.kind !== "agent") return;
+    const parsed = listQuery.safeParse(req.query);
+    if (!parsed.success) {
+      reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+      return;
+    }
     const grants = await opts.egressGrantStore.listByAccount(auth.account_id);
+    const listedAt = now().getTime();
+    const summaries = grants.map((grant) => summarizeGrant(grant, listedAt));
     reply.send({
-      grants: grants.map((g) => ({
-        grant_id: g.id,
-        credential_ref: g.credential_ref,
-        rate_limit_per_hour: g.rate_limit_per_hour > 0 ? g.rate_limit_per_hour : null, // null = unlimited
-        spend_cap_usd: g.spend_cap_usd, // null = unlimited
-        created_at: g.created_at,
-        revoked_at: g.revoked_at, // token_hash deliberately omitted
-      })),
+      grants:
+        parsed.data.active_only === "true"
+          ? summaries.filter((grant) => grant.status === "active")
+          : summaries,
     });
   });
+
+  // ── Edit (agent) ──────────────────────────────────────────────
+  fastify.patch<{ Params: { id: string } }>(
+    "/v1/egress/grants/:id",
+    { preHandler: opts.requireAgent },
+    async (req, reply) => {
+      const auth = req.auth!;
+      if (auth.kind !== "agent") return;
+      const parsed = patchBody.safeParse(req.body);
+      if (!parsed.success) {
+        reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+        return;
+      }
+      const { label, rate_limit_per_hour, spend_cap_usd, expires_in_seconds } = parsed.data;
+      const editedAt = now().getTime();
+      try {
+        const result = await opts.egressGrantStore.update(
+          req.params.id,
+          auth.account_id,
+          {
+            ...(label !== undefined ? { label } : {}),
+            ...(rate_limit_per_hour !== undefined
+              ? { rate_limit_per_hour: rate_limit_per_hour ?? UNLIMITED_RATE }
+              : {}),
+            ...(spend_cap_usd !== undefined ? { spend_cap_usd } : {}),
+            ...(expires_in_seconds !== undefined
+              ? { expires_at: expiryFromTtl(editedAt, expires_in_seconds) }
+              : {}),
+          },
+          editedAt,
+        );
+        if (result.status !== "active") {
+          reply.code(result.status === "not_found" ? 404 : 409).send({
+            error: `grant_${result.status}`,
+          });
+          return;
+        }
+        reply.send(summarizeGrant(result.grant, editedAt));
+      } catch (err) {
+        if (
+          err instanceof EgressGrantStoreUnavailableError ||
+          isRetryablePrismaConnectionError(err)
+        ) {
+          sendEgressStoreUnavailable(reply);
+          return;
+        }
+        throw err;
+      }
+    },
+  );
 
   // ── Revoke (agent) ────────────────────────────────────────────
   fastify.delete<{ Params: { id: string } }>(
@@ -401,11 +501,12 @@ export const registerEgressRoutes: FastifyPluginAsync<{
           reply.code(401).send({ error: "invalid_egress_token" });
           return;
         }
-        if (!grantIsLive(grant)) {
-          reply.code(403).send({ error: "grant_revoked" });
+        const requestNow = now().getTime();
+        const status = grantStatus(grant, requestNow);
+        if (status !== "active") {
+          reply.code(403).send({ error: `grant_${status}` });
           return;
         }
-        const requestNow = now().getTime();
         const rate = limiter.check(grant.id, grant.rate_limit_per_hour, requestNow);
         if (!rate.allowed) {
           const retryAfterSeconds = Math.max(1, Math.ceil((rate.resetAt - requestNow) / 1000));

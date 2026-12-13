@@ -15,10 +15,12 @@ interface Row {
   account_id: string;
   credential_ref: string;
   token_hash: string;
+  label: string | null;
   rate_limit_per_hour: number;
   spend_cap_usd: number | null;
   created_at: Date;
   revoked_at: Date | null;
+  expires_at: Date | null;
 }
 
 interface AuditRow {
@@ -76,10 +78,12 @@ function fakePrisma(): {
         account_id: d.account_id as string,
         credential_ref: d.credential_ref as string,
         token_hash: d.token_hash as string,
+        label: (d.label as string | null) ?? null,
         rate_limit_per_hour: d.rate_limit_per_hour as number,
         spend_cap_usd: (d.spend_cap_usd as number | null) ?? null,
         created_at: d.created_at as Date,
         revoked_at: (d.revoked_at as Date | null) ?? null,
+        expires_at: (d.expires_at as Date | null) ?? null,
       };
       if (rows.has(row.id)) throw p2002();
       rows.set(row.id, row);
@@ -97,8 +101,21 @@ function fakePrisma(): {
       const acct = args.where.account_id as string | undefined;
       return [...rows.values()].filter((r) => acct === undefined || r.account_id === acct);
     },
-    async update(args: { where: { id: string }; data: Record<string, unknown> }) {
-      const r = rows.get(args.where.id)!;
+    async update(args: {
+      where: {
+        id: string;
+        account_id: string;
+        revoked_at: null;
+        OR: [{ expires_at: null }, { expires_at: { gt: Date } }];
+      };
+      data: Record<string, unknown>;
+    }) {
+      const r = rows.get(args.where.id);
+      if (r === undefined || r.account_id !== args.where.account_id
+        || r.revoked_at !== args.where.revoked_at
+        || (r.expires_at !== null && r.expires_at <= args.where.OR[1].expires_at.gt)) {
+        throw Object.assign(new Error("Record not found"), { code: "P2025" });
+      }
       const next = { ...r, ...(args.data as Partial<Row>) };
       rows.set(r.id, next);
       return next;
@@ -217,17 +234,21 @@ describe("PrismaEgressGrantStore", () => {
   it("create() then getById() roundtrips and converts DateTime back to ISO strings", async () => {
     const fake = fakePrisma();
     const store = new PrismaEgressGrantStore(fake.prisma);
-    const grant = makeGrant();
+    const grant = {
+      ...makeGrant(), label: "Reports", expires_at: "2026-06-13T12:01:00.000Z",
+    };
     await store.create(grant);
 
     // Persisted as a real Date, not an ISO string.
     expect(fake.rows.get(grant.id)!.created_at).toBeInstanceOf(Date);
+    expect(fake.rows.get(grant.id)!.expires_at).toBeInstanceOf(Date);
 
-    const got = await store.getById(grant.id);
+    const got = await new PrismaEgressGrantStore(fake.prisma).getById(grant.id);
     expect(got).not.toBeNull();
     expect(got!.created_at).toBe("2026-06-13T12:00:00.000Z");
     expect(got!.revoked_at).toBeNull();
     expect(got!.credential_ref).toBe(grant.credential_ref);
+    expect(got).toMatchObject({ label: grant.label, expires_at: grant.expires_at });
   });
 
   it("createWithAudit() rolls back the grant when the audit insert fails", async () => {
@@ -336,6 +357,49 @@ describe("PrismaEgressGrantStore", () => {
 
     expect(grants.every((value) => value?.id === grant.id)).toBe(true);
     expect(fake.calls.findUnique).toBe(1);
+  });
+
+  it("evicts edited settings immediately and clamps cache lifetime to the new expiry", async () => {
+    const fake = fakePrisma();
+    let now = 1_000;
+    const store = new PrismaEgressGrantStore(fake.prisma, { now: () => now });
+    const grant = makeGrant();
+    await store.create(grant);
+
+    const expiresAt = new Date(now + 5_000).toISOString();
+    const changes = { label: "Reports", rate_limit_per_hour: 2, spend_cap_usd: 9, expires_at: expiresAt };
+    expect(await store.update(grant.id, ACCOUNT, changes, now)).toMatchObject({
+      status: "active", grant: { ...grant, ...changes },
+    });
+    expect(await store.getById(grant.id)).toMatchObject(changes);
+    expect(fake.calls.findUnique).toBe(1);
+
+    now += 4_999;
+    await store.getById(grant.id);
+    expect(fake.calls.findUnique).toBe(1);
+    now += 1;
+    expect(await store.getById(grant.id)).toMatchObject(changes);
+    expect(fake.calls.findUnique).toBe(2);
+    expect(await store.update(grant.id, ACCOUNT, { expires_at: null }, now)).toEqual({ status: "expired" });
+  });
+
+  it("discards a stale database read that finishes after an edit", async () => {
+    const fake = fakePrisma();
+    const store = new PrismaEgressGrantStore(fake.prisma, { liveTtlMs: 0 });
+    const grant = makeGrant();
+    await store.create(grant);
+    let finishRead!: () => void;
+    const readGate = new Promise<void>((resolve) => { finishRead = resolve; });
+    vi.spyOn(fake.prisma.egressGrant, "findUnique").mockImplementationOnce(async () => {
+      const stale = fake.rows.get(grant.id)!;
+      await readGate;
+      return stale;
+    });
+
+    const read = store.getById(grant.id);
+    await store.update(grant.id, ACCOUNT, { rate_limit_per_hour: 2 }, Date.now());
+    finishRead();
+    expect(await read).toMatchObject({ rate_limit_per_hour: 2 });
   });
 
   it("getById() retries once on Prisma P1017 and reconnects before surfacing success", async () => {

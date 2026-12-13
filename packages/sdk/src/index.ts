@@ -13,6 +13,7 @@ export {
   DEFAULT_API_BASE_URL,
   type ApiClientConfig,
   type AppAccessGrant,
+  type AppAccessGrantChanges,
   type AppAccessGrantSummary,
   type ApprovalWebhookRegistration,
   type AuditDailyPage,

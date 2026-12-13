@@ -33,11 +33,23 @@ export interface EgressGrant {
   account_id: string; // inherits the vault credential's account scoping
   credential_ref: string; // the vault credential whose secret is injected
   token_hash: string; // sha256 of the egress token; the token itself is never stored
+  label: string | null;
   rate_limit_per_hour: number; // 0 = unlimited; a positive value opts into a cap
-  spend_cap_usd: number | null; // optional hard ceiling
+  spend_cap_usd: number | null;
   created_at: string;
   revoked_at: string | null; // set = instant kill, no key rotation needed
+  expires_at: string | null; // null = standing grant
 }
+
+export type EgressGrantStatus = "active" | "revoked" | "expired";
+
+export type EgressGrantChanges = Partial<
+  Pick<EgressGrant, "label" | "rate_limit_per_hour" | "spend_cap_usd" | "expires_at">
+>;
+
+export type EgressGrantUpdate =
+  | { status: "active"; grant: EgressGrant }
+  | { status: "not_found" | "revoked" | "expired" };
 
 export interface MintedGrant {
   grant: EgressGrant;
@@ -126,8 +138,10 @@ export function verifyEgressToken(token: string, tokenHash: string): boolean {
 export function mintGrant(input: {
   account_id: string;
   credential_ref: string;
+  label?: string;
   rate_limit_per_hour: number;
   spend_cap_usd?: number | null;
+  expires_at?: string | null;
   now: string;
   randomId?: () => string;
   randomToken?: () => string;
@@ -139,10 +153,12 @@ export function mintGrant(input: {
     account_id: input.account_id,
     credential_ref: input.credential_ref,
     token_hash: hashEgressToken(token),
+    label: input.label ?? null,
     rate_limit_per_hour: input.rate_limit_per_hour,
     spend_cap_usd: input.spend_cap_usd ?? null,
     created_at: input.now,
     revoked_at: null,
+    expires_at: input.expires_at ?? null,
   };
   return { grant, token };
 }
@@ -154,6 +170,12 @@ export interface EgressGrantStore {
   createWithAudit?(grant: EgressGrant, event: VaultAuditEventInput): Promise<void>;
   getById(id: string): Promise<EgressGrant | null>;
   listByAccount(accountId: string): Promise<EgressGrant[]>;
+  update(
+    id: string,
+    accountId: string,
+    changes: EgressGrantChanges,
+    now: number,
+  ): Promise<EgressGrantUpdate>;
   revoke(id: string, accountId: string, at: string): Promise<boolean>;
   revokeWithAudit?(
     id: string,
@@ -182,6 +204,22 @@ export class InMemoryEgressGrantStore implements EgressGrantStore {
   async listByAccount(accountId: string): Promise<EgressGrant[]> {
     return [...this.grants.values()].filter((g) => g.account_id === accountId);
   }
+  async update(
+    id: string,
+    accountId: string,
+    changes: EgressGrantChanges,
+    now: number,
+  ): Promise<EgressGrantUpdate> {
+    const existing = this.grants.get(id);
+    if (existing === undefined || existing.account_id !== accountId) {
+      return { status: "not_found" };
+    }
+    const status = grantStatus(existing, now);
+    if (status !== "active") return { status };
+    const grant = { ...existing, ...changes };
+    this.grants.set(id, grant);
+    return { status, grant };
+  }
   async revoke(id: string, accountId: string, at: string): Promise<boolean> {
     const g = this.grants.get(id);
     if (g === undefined || g.account_id !== accountId) return false;
@@ -191,7 +229,12 @@ export class InMemoryEgressGrantStore implements EgressGrantStore {
   }
 }
 
-// True when a grant may currently authorize a call.
-export function grantIsLive(grant: EgressGrant): boolean {
-  return grant.revoked_at === null;
+export function grantStatus(grant: EgressGrant, now = Date.now()): EgressGrantStatus {
+  if (grant.revoked_at !== null) return "revoked";
+  if (grant.expires_at !== null && Date.parse(grant.expires_at) <= now) return "expired";
+  return "active";
+}
+
+export function grantIsLive(grant: EgressGrant, now = Date.now()): boolean {
+  return grantStatus(grant, now) === "active";
 }

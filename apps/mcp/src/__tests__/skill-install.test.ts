@@ -53,6 +53,7 @@ describe("canonical SKILL.md and bundled MCP asset", () => {
       "fetch_credential",
       "grant_app_access",
       "list_app_access",
+      "edit_app_access",
       "revoke_app_access",
       "audit_log",
       "list_payment_cards",
