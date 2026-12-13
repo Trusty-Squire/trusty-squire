@@ -1,5 +1,9 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.6 (2026-12-13)
+
+- Align `connect` CLI output with the approved terminal UX contract: re-enable TTY auto-wrap (`\x1b[?7h`), print a plain `Trusty Squire` heading with a transient startup spinner that clears cleanly on handoff, error, or `Ctrl-C`, emit the exact `Open to sign in (single-use):` / `✓ Connected — configured <agents>.` copy, and route uncaught install errors through `ui.fail` (#1299).
+
 ## 1.4.1-rc.5 (2026-12-13)
 
 - Fit live-share screens to phone viewports and keyboards, remove the passkey warning banner, and add Back/Forward/Reload navigation with icon-only Keyboard and Paste controls (#1297).
