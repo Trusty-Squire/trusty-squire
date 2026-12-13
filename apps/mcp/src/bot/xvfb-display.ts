@@ -475,7 +475,7 @@ export function assertXvfbDisplayLive(rig: XvfbDisplayRig): void {
 export function printRemoteSignInBanner(publicUrl: string): void {
   // Flush-left plain URL on its own blank-line-padded line (no box borders,
   // leading spaces, or OSC-8 escapes) so mobile SSH terminals tap and copy it cleanly.
-  console.error(`\nOpen this link to sign in:\n\n${publicUrl}\n`);
+  console.error(`Open to sign in (single-use):\n\n${publicUrl}\n`);
 }
 
 const rigTeardowns = new WeakMap<XvfbDisplayRig, Promise<void>>();

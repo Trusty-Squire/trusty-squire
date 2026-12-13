@@ -329,15 +329,18 @@ describe("launched through a bin symlink", () => {
     ).toBe(true);
   }, 30_000);
 
-  it("`mcp connect` reaches the setup flow", async () => {
+  it("`mcp connect` reaches the setup flow and formats uncaught CLI failures with ui.fail", async () => {
     const link = await linkTo("mcp-connect-link.js");
-    // Bogus API base + sandbox HOME: it fails at the API call, but only
+    // Bogus API base + sandbox HOME: it fails at broker/API startup, but only
     // after the entrypoint fired and dispatched into connect.
     const out = runSubcommand(link, [
       "connect",
       "--target=claude-code",
     ]);
-    expect(out).toContain("Trusty Squire · Claude Code");
+    expect(out).toContain("Trusty Squire");
+    expect(out).not.toContain("Trusty Squire ·");
+    expect(out).toContain("✗ ");
+    expect(out).not.toContain("[trusty-squire] cli failed:");
   }, 30_000);
 
   it("`mcp install` is removed", async () => {

@@ -727,6 +727,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       ...(!explicitTarget ? { preserveExistingBinding: true } : {}),
     }));
     const targetsLabel = formatTargetsLabel(targetAgents);
+    const configuredTargetsLabel = targetAgents.length > 0 ? targetsLabel : undefined;
     await withConnectTargetEnvironment(
       {
         profileDir: canonicalProfileDir,
@@ -739,10 +740,24 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           profileDir: canonicalProfileDir,
           browser_location: { kind: "none" },
         });
-        await installBrokerService(canonicalProfileDir);
-        const live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
+        let live: Extract<CeremonyView, { state: "live" }> | null;
+        const brokerSpinner = ui.startTransientSpinner("Starting sign-in…", {
+          disabled: args.json === true,
+        });
+        try {
+          await installBrokerService(canonicalProfileDir);
+          live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
+        } finally {
+          brokerSpinner.stop();
+        }
         if (live !== null) {
-          await reportCeremonyHandedOff(args, canonicalProfileDir, live, placed);
+          await reportCeremonyHandedOff(
+            args,
+            canonicalProfileDir,
+            live,
+            placed,
+            configuredTargetsLabel,
+          );
           return;
         }
         if (
@@ -759,6 +774,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           args,
           agentConfigs,
           targetsLabel,
+          configuredTargetsLabel,
           canonicalProfileDir,
           context.agentIdentity,
           wantInteractive,
@@ -795,10 +811,9 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
 async function prepareConnect(
   args: Argv,
 ): Promise<{ agents: AgentDefinition[]; wantInteractive: boolean }> {
+  ui.enableAutoWrap({ disabled: args.json === true });
   const agents = await resolveConnectTargets(args.target);
-  const title =
-    agents.length > 0 ? `Trusty Squire · ${formatTargetsLabel(agents)}` : "Trusty Squire";
-  ui.heading(title);
+  ui.heading("Trusty Squire");
   return { agents, wantInteractive: false };
 }
 
@@ -950,6 +965,7 @@ async function runConnectInstall(
   args: Argv,
   agentConfigs: readonly AgentConfigPlan[],
   targetsLabel: string,
+  configuredTargetsLabel: string | undefined,
   profileDir: string,
   agentIdentity: string,
   wantInteractive: boolean,
@@ -1013,52 +1029,61 @@ async function runConnectInstall(
 
   const consent = consentFromArgs(args);
 
-  ui.step("Starting sign-in…");
-  // Detect egress class so the asn rides along in the install payload
-  // (API uses it to correlate captcha failures with network class).
-  // Best-effort: a failure returns null and the install continues.
-  const asn = await detectAsn().catch(() => null);
-
-  // The machine token is the bot-internal credential the operator driver
-  // uses for the LLM proxy and the operator inbox-OTP service. It
-  // is NOT the user's auth — the agent_session_token (issued via the
-  // browser confirm flow below) is. The MCP server reads both from the
-  // session file.
-  const machine = await issueMachineToken(args.apiBase, fetch, asn ?? undefined);
-
-  // Browser confirm: bind this machine in the bot's real Chrome profile.
-  // The user signs into trustysquire from inside the bot's persistent
-  // Chrome profile on a visible display. That
-  // single sign-in does TWO things at once: trustysquire claims the
-  // install (sets agent_session_token), AND the provider session
-  // lands in the bot's Chrome profile so future OAuth-based signups
-  // can ride it.
-  const baseSession: SessionData = {
-    api_base_url: args.apiBase,
-    saved_at: new Date().toISOString(),
-    machine_token: machine.machine_token,
-    consent_skillify_telemetry: consent.skillifyTelemetry,
-    consent_operator_inbox_otp: consent.operatorInboxOtp,
-  };
-  const claim = await runInstallClaim(args.apiBase, agentIdentity, baseSession, args.skipBrowser, {
-    applyServerPrefs: true,
-    profileDir,
-    agentConfigs: [...agentConfigs],
-    placed,
-    ...(args.forceReloginProvider === undefined
-      ? {}
-      : { requestedProvider: args.forceReloginProvider }),
-    reportSignInOpen: (confirm_url, browser_location) =>
-      emitConnectStatus(args, {
-        outcome: { kind: "sign_in_open", confirm_url },
-        profileDir,
-        browser_location,
-        ownBrowserPid: placed.ownBrowserPid,
-      }),
-    ...(deferredReloginProviders.length ? { forceReloginProviders: deferredReloginProviders } : {}),
+  const signInSpinner = ui.startTransientSpinner("Starting sign-in…", {
+    disabled: args.json === true,
   });
+  let claim: InstallClaimResult;
+  try {
+    // Detect egress class so the asn rides along in the install payload
+    // (API uses it to correlate captcha failures with network class).
+    // Best-effort: a failure returns null and the install continues.
+    const asn = await detectAsn().catch(() => null);
+
+    // The machine token is the bot-internal credential the operator driver
+    // uses for the LLM proxy and the operator inbox-OTP service. It
+    // is NOT the user's auth — the agent_session_token (issued via the
+    // browser confirm flow below) is. The MCP server reads both from the
+    // session file.
+    const machine = await issueMachineToken(args.apiBase, fetch, asn ?? undefined);
+
+    // Browser confirm: bind this machine in the bot's real Chrome profile.
+    // The user signs into trustysquire from inside the bot's persistent
+    // Chrome profile on a visible display. That
+    // single sign-in does TWO things at once: trustysquire claims the
+    // install (sets agent_session_token), AND the provider session
+    // lands in the bot's Chrome profile so future OAuth-based signups
+    // can ride it.
+    const baseSession: SessionData = {
+      api_base_url: args.apiBase,
+      saved_at: new Date().toISOString(),
+      machine_token: machine.machine_token,
+      consent_skillify_telemetry: consent.skillifyTelemetry,
+      consent_operator_inbox_otp: consent.operatorInboxOtp,
+    };
+    claim = await runInstallClaim(args.apiBase, agentIdentity, baseSession, args.skipBrowser, {
+      applyServerPrefs: true,
+      profileDir,
+      agentConfigs: [...agentConfigs],
+      placed,
+      ...(args.forceReloginProvider === undefined
+        ? {}
+        : { requestedProvider: args.forceReloginProvider }),
+      reportSignInOpen: (confirm_url, browser_location) =>
+        emitConnectStatus(args, {
+          outcome: { kind: "sign_in_open", confirm_url },
+          profileDir,
+          browser_location,
+          ownBrowserPid: placed.ownBrowserPid,
+        }),
+      ...(deferredReloginProviders.length
+        ? { forceReloginProviders: deferredReloginProviders }
+        : {}),
+    });
+  } finally {
+    signInSpinner.stop();
+  }
   if (claim.kind === "handed_off") {
-    await reportCeremonyHandedOff(args, profileDir, claim.ceremony, placed);
+    await reportCeremonyHandedOff(args, profileDir, claim.ceremony, placed, configuredTargetsLabel);
     return;
   }
   if (claim.kind === "confirm_failed") {
@@ -1191,6 +1216,7 @@ const CEREMONY_WAIT_POLL_MS = 1_500;
 export async function waitForBrokerCeremony(options: {
   profileDir: string;
   ceremony: Extract<CeremonyView, { state: "live" }>;
+  targetsLabel?: string;
   pollIntervalMs?: number;
   pollCeremony?: (signal: AbortSignal) => Promise<CeremonyView>;
 }): Promise<CeremonyWaitResult> {
@@ -1282,7 +1308,12 @@ export async function waitForBrokerCeremony(options: {
   }
   if (settledView !== null) {
     if (settledView.outcome === "completed") {
-      ui.success("Connected");
+      const configured = options.targetsLabel?.trim();
+      ui.success(
+        configured !== undefined && configured.length > 0
+          ? `Connected — configured ${configured}.`
+          : "Connected.",
+      );
       return { outcome: "connected" };
     }
     return { outcome: settledView.outcome, reason: settledView.reason };
@@ -1301,6 +1332,7 @@ async function reportCeremonyHandedOff(
   profileDir: string,
   ceremony: Extract<CeremonyView, { state: "live" }>,
   placed: BrowserPlacementSlot,
+  targetsLabel?: string,
 ): Promise<void> {
   placed.value = ceremony.browser_location;
   emitConnectStatus(args, {
@@ -1328,6 +1360,7 @@ async function reportCeremonyHandedOff(
   const result = await waitForBrokerCeremony({
     profileDir,
     ceremony,
+    ...(targetsLabel !== undefined ? { targetsLabel } : {}),
   });
   if (result.outcome === "expired") {
     ui.fail(`Sign-in expired. Run ${ui.code("npx @trusty-squire/mcp connect")} to try again.`);
