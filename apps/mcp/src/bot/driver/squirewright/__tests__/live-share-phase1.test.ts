@@ -37,7 +37,10 @@ import { BrokerAuthority } from "../../../broker/authority.js";
 import { ReplBrokerBridge, type ReplVaultProvider } from "../../../repl/broker-bridge.js";
 import type { ReplDriverBackend } from "../../types.js";
 
-function createFakeDriver(onResize?: () => Promise<void>) {
+function createFakeDriver(
+  onResize?: () => Promise<void>,
+  onClear?: (sid?: string) => Promise<void>,
+) {
   const cdpEvents = new Map<string, Set<(params: Record<string, unknown>, sid?: string) => void>>();
   const lifecycleListeners = new Set<(event: SquirewrightPageLifecycleEvent) => void>();
   const dialogListeners = new Set<(pageId: OpaquePageId) => void>();
@@ -62,6 +65,7 @@ function createFakeDriver(onResize?: () => Promise<void>) {
           ...(params !== undefined ? { params } : {}),
           ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
         });
+        if (method === "Emulation.clearDeviceMetricsOverride") await onClear?.(opts?.sessionId);
         if (method === "Emulation.setDeviceMetricsOverride") await onResize?.();
         if (method === "Page.getNavigationHistory")
           return { currentIndex: 0, entries: [{ id: 4 }, { id: 7 }] };
@@ -370,7 +374,16 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const resizing = new Promise<void>((resolve) => {
       resumeResize = resolve;
     });
-    const fake = createFakeDriver(() => resizing);
+    let finishClear!: () => void;
+    const clearing = new Promise<void>((resolve) => {
+      finishClear = resolve;
+    });
+    const fake = createFakeDriver(
+      () => resizing,
+      async (sid) => {
+        if (sid === "cdp-opener") await clearing;
+      },
+    );
     const openerId = asOpaquePageId("p-opener");
     const popupId = asOpaquePageId("p-popup");
     const unownedId = asOpaquePageId("p-other");
@@ -537,8 +550,45 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(handbacks).toBe(0);
 
     // After grace expires without reconnect, control returns to "agent" and triggers handback.
-    await new Promise((r) => setTimeout(r, 140));
-    expect(provider.getControlState()).toBe("agent");
+    await vi.waitFor(() =>
+      expect(fake.sentCdp).toContainEqual({
+        method: "Emulation.clearDeviceMetricsOverride",
+        sessionId: "cdp-opener",
+      }),
+    );
+    const beforeReconnect = sizes().length;
+    const reconnect = new WebSocket(viewer.streamUrl.toString(), {
+      headers: { cookie: viewer.cookieHeader, origin: viewer.origin },
+    });
+    cleanups.push(() => reconnect.close());
+    await new Promise<void>((resolve, reject) => {
+      reconnect.once("open", resolve);
+      reconnect.once("error", reject);
+    });
+    reconnect.send(JSON.stringify({ ...viewport, height: 336, keyboardOpen: true }));
+    await new Promise<void>((resolve) => {
+      reconnect.once("pong", () => resolve());
+      reconnect.ping();
+    });
+    // A popup adopted while the reconnect is waiting must not inherit mobile emulation.
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: asOpaquePageId("p-late-popup"),
+      openerPageId: openerId,
+      cdpSessionId: "cdp-late-popup",
+      url: "https://app.example/late",
+      origin: "https://app.example",
+    });
+    await vi.waitFor(() =>
+      expect(
+        fake.sentCdp.some(
+          (c) => c.method === "Page.startScreencast" && c.sessionId === "cdp-late-popup",
+        ),
+      ).toBe(true),
+    );
+    finishClear();
+    await vi.waitFor(() => expect(provider.getControlState()).toBe("agent"));
+    expect(sizes()).toHaveLength(beforeReconnect);
     expect(handbacks).toBe(1);
     expect(
       fake.sentCdp

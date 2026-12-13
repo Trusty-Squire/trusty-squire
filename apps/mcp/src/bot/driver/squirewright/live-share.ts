@@ -198,6 +198,7 @@ function parseViewport(msg: Record<string, unknown>): ViewerViewport | null {
 }
 
 interface ConfiguredChromeSession {
+  metricsTail: Promise<void>;
   overridden: boolean;
   readonly enabledFetch: boolean;
   readonly unregisterAuth: () => void;
@@ -211,6 +212,7 @@ interface OwnedPageEntry {
 }
 
 interface ActiveShareState {
+  releasing: boolean;
   viewport: ViewerViewport | null;
   readonly registration: RegisteredShareHandle;
   readonly ownedPages: OwnedPageEntry[];
@@ -233,6 +235,7 @@ interface ActiveShareState {
   offFedCmClosed: () => void;
   offFileChooser: () => void;
   offLifecycle: () => void;
+  offDocument: () => void;
   offClose: () => void;
   onEnded?: () => void;
   life: { stopped: boolean };
@@ -325,7 +328,7 @@ export function createSquirewrightLiveShareProvider(
     void Promise.resolve(options.onHandback?.()).catch(() => undefined);
   };
 
-  const clearViewport = async (sessionId: string, session: ConfiguredChromeSession) => {
+  const clearMetrics = async (sessionId: string, session: ConfiguredChromeSession) => {
     if (!session.overridden) return;
     await driver.client
       .send("Emulation.clearDeviceMetricsOverride", undefined, { sessionId, timeoutMs: 2_000 })
@@ -333,6 +336,11 @@ export function createSquirewrightLiveShareProvider(
         session.overridden = false;
       })
       .catch(() => undefined);
+  };
+
+  const clearViewport = (sessionId: string, session: ConfiguredChromeSession) => {
+    session.metricsTail = session.metricsTail.then(() => clearMetrics(sessionId, session));
+    return session.metricsTail;
   };
 
   const teardownChromeSession = async (
@@ -430,6 +438,7 @@ export function createSquirewrightLiveShareProvider(
     current.offFedCmClosed();
     current.offFileChooser();
     current.offLifecycle();
+    current.offDocument();
     current.offClose();
 
     await Promise.all(
@@ -789,6 +798,7 @@ export function createSquirewrightLiveShareProvider(
           typeof driver.hasProxyAuth === "function" && driver.hasProxyAuth()
         );
         const sessionRecord: ConfiguredChromeSession = {
+          metricsTail: Promise.resolve(),
           overridden: false,
           enabledFetch: needFetchEnable,
           unregisterAuth,
@@ -904,44 +914,58 @@ export function createSquirewrightLiveShareProvider(
         const current = active;
         if (current === null || life.stopped) return;
         clearGraceTimer(current);
-        if (current.control !== "human") return;
+        if (current.control !== "human" || current.releasing) return;
+        // Fence reconnects and popup adoption before waiting for any pending CDP calls.
+        current.releasing = true;
         current.viewport = null;
         await Promise.all(
           [...current.configuredSessions].map(([sid, session]) => clearViewport(sid, session)),
         );
         if (life.stopped || active !== current || current.control !== "human") return;
         current.control = "agent";
+        current.releasing = false;
         options.onControlChanged?.("agent");
         broadcast({ type: "control", state: "agent" });
         triggerHandbackOnce(current);
       };
 
       const scrollFocusedInputIntoView = async (sessionId: string) => {
-        const current = active;
-        const opts = { sessionId, timeoutMs: 2_000 };
+        const pageId = getActivePageId();
+        const valid = () =>
+          isTargetReady() &&
+          active?.control === "human" &&
+          !active.releasing &&
+          sessionId === getActiveCdpSessionId();
+        const expression = `(() => {
+          let field = document.activeElement;
+          while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
+          if (field?.matches("iframe,frame")) return "frame";
+          if (field?.matches("input,textarea,[role=textbox]") || field?.isContentEditable) {
+            field.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
+            return "centered";
+          }
+        })()`;
         try {
-          const { frameTree } = await driver.client.send<{ frameTree: { frame: { id: string } } }>(
-            "Page.getFrameTree",
-            undefined,
-            opts,
-          );
-          if (
-            current?.control !== "human" ||
-            !isTargetReady() ||
-            sessionId !== getActiveCdpSessionId()
-          )
-            return;
-          await driver.client.evaluateInIsolatedWorld({
-            ...opts,
-            frameId: frameTree.frame.id,
-            expression: `(() => {
-              let field = document.activeElement;
-              while (field?.shadowRoot?.activeElement) field = field.shadowRoot.activeElement;
-              if (field?.matches("input,textarea,[role=textbox]") || field?.isContentEditable) {
-                field.scrollIntoView({block:"center", inline:"nearest", behavior:"instant"});
-              }
-            })()`,
-          });
+          const page = (await driver.listPages()).find((p) => p.handle.pageId === pageId);
+          if (!page || !valid()) return;
+          const frames = await driver.listFrames(page.handle);
+          const main = frames.find((frame) => frame.isMainFrame);
+          if (!main || !valid()) return;
+          const focus = await driver.probeFrameIsolatedWorld(page.handle, main.frameId, expression);
+          if (focus !== "frame") return;
+          // Resolve each child through the driver so cross-process frames use their own CDP session.
+          for (const frame of frames) {
+            if (!valid()) return;
+            if (frame.isMainFrame) continue;
+            const result = await driver
+              .probeFrameIsolatedWorld(
+                page.handle,
+                frame.frameId,
+                `document.hasFocus() && ${expression}`,
+              )
+              .catch(() => null);
+            if (result === "centered") return;
+          }
         } catch {
           // The focused document can disappear during navigation.
         }
@@ -953,33 +977,50 @@ export function createSquirewrightLiveShareProvider(
         viewport: ViewerViewport,
       ) => {
         const session = current.configuredSessions.get(sessionId);
-        if (!session || current.viewport !== viewport || life.stopped) return;
+        if (!session) return;
+        const valid = () =>
+          !life.stopped &&
+          !current.releasing &&
+          current.viewport === viewport &&
+          current.activeCdpSessionId === sessionId &&
+          current.configuredSessions.get(sessionId) === session;
         const { width, height, mobile, deviceScaleFactor } = viewport;
-        session.overridden = true;
-        try {
+        const opts = { sessionId, timeoutMs: 2_000 };
+        const override = async (emulateMobile: boolean) => {
+          session.overridden = true;
           await driver.client.send(
             "Emulation.setDeviceMetricsOverride",
-            { width, height, mobile, deviceScaleFactor },
-            { sessionId, timeoutMs: 2_000 },
+            { width, height, mobile: emulateMobile, deviceScaleFactor },
+            opts,
           );
-        } catch {
-          // Preserve the stream and use Chrome's actual geometry if emulation fails.
-          if (
-            current.viewport === viewport &&
-            sessionId === getActiveCdpSessionId() &&
-            !life.stopped
-          ) {
+          const metrics = await driver.client.send<{
+            cssVisualViewport?: { clientWidth: number; clientHeight: number; scale: number };
+          }>("Page.getLayoutMetrics", undefined, opts);
+          return metrics.cssVisualViewport;
+        };
+        session.metricsTail = session.metricsTail.then(async () => {
+          if (!valid()) return;
+          try {
+            let visual = await override(mobile);
+            if (!valid()) return;
+            // Chrome shrinks pages without a viewport declaration to a desktop layout.
+            // Keep the same phone-sized surface but disable mobile auto-scaling for this page.
+            if (mobile && visual && visual.scale < 0.99 && visual.clientWidth > width + 1) {
+              visual = await override(false);
+              if (!valid()) return;
+            }
+            // Input coordinates use the scaled viewport, independent of bitmap DPR.
+            frameWidth = visual?.scale ? visual.clientWidth * visual.scale : width;
+            frameHeight = visual?.scale ? visual.clientHeight * visual.scale : height;
+            latestFrameData = null;
+          } catch {
+            if (!valid()) return;
             current.viewport = null;
-            await clearViewport(sessionId, session);
+            await clearMetrics(sessionId, session);
             await syncViewportGeometry(sessionId);
           }
-          return;
-        }
-        if (life.stopped || sessionId !== getActiveCdpSessionId() || current.viewport !== viewport)
-          return;
-        frameWidth = width;
-        frameHeight = height;
-        latestFrameData = null;
+        });
+        await session.metricsTail;
       };
 
       const startCast = async (sessionId: string, viewport: ViewerViewport | null) => {
@@ -1494,7 +1535,12 @@ export function createSquirewrightLiveShareProvider(
             clearGraceTimer(current);
             current.controllingSocket = ws;
 
-            ws.send(JSON.stringify({ type: "control", state: current.control }));
+            ws.send(
+              JSON.stringify({
+                type: "control",
+                state: current.releasing ? "agent" : current.control,
+              }),
+            );
             if (!isTargetReady()) {
               ws.send(JSON.stringify({ type: "blank" }));
             } else {
@@ -1543,7 +1589,7 @@ export function createSquirewrightLiveShareProvider(
 
             let pendingViewport: ViewerViewport | null = null;
             ws.on("message", (data) => {
-              if (current.controllingSocket !== ws || life.stopped) return;
+              if (current.controllingSocket !== ws || current.releasing || life.stopped) return;
               const raw = String(data);
               // Bind every queued input to the target generation visible when
               // the message arrived so opener input can never reach a popup
@@ -1567,6 +1613,7 @@ export function createSquirewrightLiveShareProvider(
                     inputTail = inputTail.then(async () => {
                       if (
                         pendingViewport !== viewport ||
+                        current.releasing ||
                         current.controllingSocket !== ws ||
                         current.control !== "human" ||
                         life.stopped
@@ -2089,6 +2136,14 @@ export function createSquirewrightLiveShareProvider(
             })
           : () => undefined;
 
+      // A navigation may change viewport policy without resizing the viewer.
+      const offDocument = driver.client.onEvent("Page.domContentEventFired", (_, sid) => {
+        const current = active;
+        if (!current?.viewport?.mobile || !isTargetReady() || sid !== current.activeCdpSessionId)
+          return;
+        void applyViewport(current, sid, current.viewport);
+      });
+
       const offLifecycle = driver.onPageLifecycle((event) => {
         const current = active;
         if (current === null || life.stopped) return;
@@ -2187,6 +2242,7 @@ export function createSquirewrightLiveShareProvider(
           { pageId: handle.pageId, cdpSessionId: initialCdpSessionId, openerPageId: null },
         ],
         configuredSessions: new Map(),
+        releasing: false,
         viewport: null,
         webAuthnFastFail,
         activePageId: handle.pageId,
@@ -2206,6 +2262,7 @@ export function createSquirewrightLiveShareProvider(
         offFedCmClosed,
         offFileChooser,
         offLifecycle,
+        offDocument,
         offClose,
         ...(onEnded !== undefined ? { onEnded } : {}),
         life,
