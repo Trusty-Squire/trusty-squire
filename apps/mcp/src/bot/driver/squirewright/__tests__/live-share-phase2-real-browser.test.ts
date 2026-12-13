@@ -1095,35 +1095,71 @@ describe.runIf(CHROME_BINARY !== null)(
       );
 
       // Focus the desktop tab once (simulating an active desktop user on the headed Chrome
-      // window under Xvfb; bare Xvfb has no window manager to auto-focus new windows).
-      await driver!.client.send("Page.bringToFront", undefined, {
-        sessionId: driver!.getPageCdpSessionId(existingPage.handle as never)!,
-        timeoutMs: 2_000,
-      });
-      await driver!.evaluate(
-        existingPage.handle as never,
-        `(() => { window.focus(); window.__focusLossEvents = []; })()`,
+      // window under Xvfb; bare Xvfb has no window manager, so X11 FocusIn delivery to Blink
+      // can settle asynchronously under parallel test load).
+      const existingCdpSessionId = driver!.getPageCdpSessionId(existingPage.handle as never)!;
+      await vi.waitFor(
+        async () => {
+          await driver!.client.send(
+            "Target.activateTarget",
+            { targetId: existingTargetId },
+            { timeoutMs: 2_000 },
+          );
+          await driver!.client.send("Page.bringToFront", undefined, {
+            sessionId: existingCdpSessionId,
+            timeoutMs: 2_000,
+          });
+          await driver!.client.send(
+            "Input.dispatchMouseEvent",
+            { type: "mousePressed", x: 10, y: 10, button: "left", clickCount: 1 },
+            { sessionId: existingCdpSessionId, timeoutMs: 2_000 },
+          );
+          await driver!.client.send(
+            "Input.dispatchMouseEvent",
+            { type: "mouseReleased", x: 10, y: 10, button: "left", clickCount: 1 },
+            { sessionId: existingCdpSessionId, timeoutMs: 2_000 },
+          );
+          const ready = (await driver!.evaluate(
+            existingPage.handle as never,
+            `(() => {
+              window.focus();
+              return {
+                userAgent: navigator.userAgent,
+                visibilityState: document.visibilityState,
+                hasFocus: document.hasFocus(),
+              };
+            })()`,
+          )) as {
+            userAgent: string;
+            visibilityState: string;
+            hasFocus: boolean;
+          };
+          if (HAS_XVFB) {
+            expect(ready.userAgent).not.toContain("HeadlessChrome");
+          }
+          expect(ready.visibilityState).toBe("visible");
+          expect(ready.hasFocus).toBe(true);
+        },
+        { timeout: 10_000, interval: 100 },
       );
 
-      // Verify the desktop tab is genuinely running headed (under Xvfb), visible, and focused
-      // before the SSH ceremony begins.
+      // Clear any focus/visibility transitions from initial window activation, then verify
+      // the desktop tab starts visible and focused before the SSH ceremony begins.
       const beforeDesktopState = (await driver!.evaluate(
         existingPage.handle as never,
-        `({
-          userAgent: navigator.userAgent,
-          visibilityState: document.visibilityState,
-          hasFocus: document.hasFocus(),
-          focusLossEvents: window.__focusLossEvents.slice(),
-        })`,
+        `(() => {
+          window.__focusLossEvents = [];
+          return {
+            visibilityState: document.visibilityState,
+            hasFocus: document.hasFocus(),
+            focusLossEvents: window.__focusLossEvents.slice(),
+          };
+        })()`,
       )) as {
-        userAgent: string;
         visibilityState: string;
         hasFocus: boolean;
         focusLossEvents: string[];
       };
-      if (HAS_XVFB) {
-        expect(beforeDesktopState.userAgent).not.toContain("HeadlessChrome");
-      }
       expect(beforeDesktopState.visibilityState).toBe("visible");
       expect(beforeDesktopState.hasFocus).toBe(true);
       expect(beforeDesktopState.focusLossEvents).toEqual([]);
