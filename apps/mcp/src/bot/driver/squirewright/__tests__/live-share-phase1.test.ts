@@ -37,7 +37,10 @@ import { BrokerAuthority } from "../../../broker/authority.js";
 import { ReplBrokerBridge, type ReplVaultProvider } from "../../../repl/broker-bridge.js";
 import type { ReplDriverBackend } from "../../types.js";
 
-function createFakeDriver() {
+function createFakeDriver(
+  onResize?: () => Promise<void>,
+  onClear?: (sid?: string) => Promise<void>,
+) {
   const cdpEvents = new Map<string, Set<(params: Record<string, unknown>, sid?: string) => void>>();
   const lifecycleListeners = new Set<(event: SquirewrightPageLifecycleEvent) => void>();
   const dialogListeners = new Set<(pageId: OpaquePageId) => void>();
@@ -62,6 +65,10 @@ function createFakeDriver() {
           ...(params !== undefined ? { params } : {}),
           ...(opts?.sessionId !== undefined ? { sessionId: opts.sessionId } : {}),
         });
+        if (method === "Emulation.clearDeviceMetricsOverride") await onClear?.(opts?.sessionId);
+        if (method === "Emulation.setDeviceMetricsOverride") await onResize?.();
+        if (method === "Page.getNavigationHistory")
+          return { currentIndex: 0, entries: [{ id: 4 }, { id: 7 }] };
         if (method === "Page.getLayoutMetrics") {
           return { cssVisualViewport: { clientWidth: 1280, clientHeight: 720 } };
         }
@@ -363,7 +370,20 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
   });
 
   it("waits for atomic vault op before human claim, keeps 90s disconnect grace, and adopts session-owned popups", async () => {
-    const fake = createFakeDriver();
+    let resumeResize!: () => void;
+    const resizing = new Promise<void>((resolve) => {
+      resumeResize = resolve;
+    });
+    let finishClear!: () => void;
+    const clearing = new Promise<void>((resolve) => {
+      finishClear = resolve;
+    });
+    const fake = createFakeDriver(
+      () => resizing,
+      async (sid) => {
+        if (sid === "cdp-opener") await clearing;
+      },
+    );
     const openerId = asOpaquePageId("p-opener");
     const popupId = asOpaquePageId("p-popup");
     const unownedId = asOpaquePageId("p-other");
@@ -415,6 +435,9 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const viewer = await openViewer(started.url);
     cleanups.push(() => viewer.ws.close());
 
+    const send = (message: Record<string, unknown>) => viewer.ws.send(JSON.stringify(message));
+    send({ type: "nav", action: "forward" });
+    send({ type: "nav", action: "reload" });
     // Viewer clicks while atomic vault op is in flight -> control stays "agent" until atomic op completes.
     viewer.ws.send(
       JSON.stringify({ type: "pointer", phase: "down", button: "left", x: 0.5, y: 0.5 }),
@@ -426,6 +449,54 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const claimed = await viewer.waitFor((m) => m.type === "control" && m.state === "human");
     expect(claimed).toEqual({ type: "control", state: "human" });
     expect(provider.getControlState()).toBe("human");
+
+    expect(fake.sentCdp.some((c) => c.method === "Page.reload")).toBe(false);
+    send({ type: "nav", action: "back" });
+    send({ type: "nav", action: "forward" });
+    const viewport = {
+      type: "viewport",
+      width: 390,
+      height: 750,
+      deviceScaleFactor: 2,
+      mobile: true,
+      keyboardOpen: false,
+    };
+    send({ ...viewport, width: "390" });
+    send({ ...viewport, height: -1 });
+    send({ ...viewport, deviceScaleFactor: null });
+    send({ ...viewport, width: 1, height: 1e9, deviceScaleFactor: 5 });
+    const sizes = () =>
+      fake.sentCdp.filter((c) => c.method === "Emulation.setDeviceMetricsOverride");
+    await vi.waitFor(() => expect(sizes()).toHaveLength(1));
+    expect(sizes()[0]?.params).toMatchObject({ width: 320, height: 1440, deviceScaleFactor: 2 });
+    expect(
+      fake.sentCdp.filter((c) => c.method === "Page.navigateToHistoryEntry").map((c) => c.params),
+    ).toEqual([{ entryId: 7 }]);
+    send({ ...viewport, height: 600 });
+    send({ ...viewport, height: 700 });
+    send(viewport);
+    send({ type: "pointer", phase: "move", x: 0.5, y: 0.5 });
+    // Wait until the entire burst has reached the broker while the first resize is blocked.
+    await new Promise<void>((resolve) => {
+      viewer.ws.once("pong", () => resolve());
+      viewer.ws.ping();
+    });
+    resumeResize();
+    await vi.waitFor(() =>
+      expect(fake.sentCdp).toContainEqual(
+        expect.objectContaining({
+          method: "Input.dispatchMouseEvent",
+          params: expect.objectContaining({ x: 195, y: 375 }),
+        }),
+      ),
+    );
+    expect(sizes()).toHaveLength(2);
+    expect(fake.sentCdp).toContainEqual(
+      expect.objectContaining({
+        method: "Page.startScreencast",
+        params: expect.objectContaining({ maxWidth: 780, maxHeight: 1500 }),
+      }),
+    );
 
     // Unowned sibling tab is ignored; session-owned OAuth popup is adopted and returned on close.
     viewer.messages.length = 0;
@@ -456,6 +527,10 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       (m) => m.type === "navigation" && m.origin === "https://accounts.google.com",
     );
     expect(popupNav.origin).toBe("https://accounts.google.com");
+    expect(sizes().at(-1)).toMatchObject({
+      sessionId: "cdp-popup",
+      params: { width: 390, height: 750, mobile: true },
+    });
 
     fake.emitLifecycle({
       kind: "closed",
@@ -475,9 +550,51 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(handbacks).toBe(0);
 
     // After grace expires without reconnect, control returns to "agent" and triggers handback.
-    await new Promise((r) => setTimeout(r, 140));
-    expect(provider.getControlState()).toBe("agent");
+    await vi.waitFor(() =>
+      expect(fake.sentCdp).toContainEqual({
+        method: "Emulation.clearDeviceMetricsOverride",
+        sessionId: "cdp-opener",
+      }),
+    );
+    const beforeReconnect = sizes().length;
+    const reconnect = new WebSocket(viewer.streamUrl.toString(), {
+      headers: { cookie: viewer.cookieHeader, origin: viewer.origin },
+    });
+    cleanups.push(() => reconnect.close());
+    await new Promise<void>((resolve, reject) => {
+      reconnect.once("open", resolve);
+      reconnect.once("error", reject);
+    });
+    reconnect.send(JSON.stringify({ ...viewport, height: 336, keyboardOpen: true }));
+    await new Promise<void>((resolve) => {
+      reconnect.once("pong", () => resolve());
+      reconnect.ping();
+    });
+    // A popup adopted while the reconnect is waiting must not inherit mobile emulation.
+    fake.emitLifecycle({
+      kind: "created",
+      pageId: asOpaquePageId("p-late-popup"),
+      openerPageId: openerId,
+      cdpSessionId: "cdp-late-popup",
+      url: "https://app.example/late",
+      origin: "https://app.example",
+    });
+    await vi.waitFor(() =>
+      expect(
+        fake.sentCdp.some(
+          (c) => c.method === "Page.startScreencast" && c.sessionId === "cdp-late-popup",
+        ),
+      ).toBe(true),
+    );
+    finishClear();
+    await vi.waitFor(() => expect(provider.getControlState()).toBe("agent"));
+    expect(sizes()).toHaveLength(beforeReconnect);
     expect(handbacks).toBe(1);
+    expect(
+      fake.sentCdp
+        .filter((c) => c.method === "Emulation.clearDeviceMetricsOverride")
+        .map((c) => c.sessionId),
+    ).toEqual(["cdp-popup", "cdp-opener"]);
   });
 
   it("persists and restores encrypted session-only cookies, rejects tampering, and enforces 30s flush hold", () => {

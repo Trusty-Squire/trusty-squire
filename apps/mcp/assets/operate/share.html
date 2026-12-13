@@ -36,6 +36,7 @@
         -webkit-font-smoothing: antialiased;
       }
       body {
+        position: fixed;
         display: flex;
         flex-direction: column;
         overflow: hidden;
@@ -156,7 +157,42 @@
         align-items: center;
         gap: 8px;
       }
-      .dock-sep {
+      #dock {
+        display: none;
+      }
+      #navigation {
+        flex: none;
+        display: inline-flex;
+        gap: 2px;
+        padding: 2px;
+        border: 1px solid var(--ls-border);
+        border-radius: 7px;
+        background: rgba(255, 255, 255, 0.04);
+      }
+      #navigation button {
+        width: 28px;
+        height: 26px;
+        padding: 0;
+        border: none;
+        border-radius: 5px;
+        background: transparent;
+      }
+      #navigation button:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.1);
+      }
+      #navigation svg,
+      .tool-actions svg {
+        width: 17px;
+        height: 17px;
+      }
+      .tool-actions button {
+        padding: 0;
+        width: 34px;
+        height: 34px;
+        border-radius: 8px;
+        color: var(--ls-ink);
+      }
+      #hide-keyboard {
         display: none;
       }
       button {
@@ -258,7 +294,7 @@
         display: flex;
         align-items: center;
         justify-content: center;
-        padding: 18px 20px 56px;
+        padding: 18px 20px;
         overflow: hidden;
         touch-action: none;
         background:
@@ -267,8 +303,8 @@
       }
       canvas {
         display: block;
-        max-width: 100%;
-        max-height: 100%;
+        width: 100%;
+        height: 100%;
         object-fit: contain;
         touch-action: none;
         border: none;
@@ -288,7 +324,12 @@
       #keyboard {
         position: absolute;
         opacity: 0;
-        left: -1000px;
+        left: 0;
+        top: 0;
+        width: 1px;
+        height: 1px;
+        font-size: 16px;
+        pointer-events: none;
       }
       .banner {
         display: flex;
@@ -300,35 +341,6 @@
       }
       .banner[hidden] {
         display: none;
-      }
-      #webauthn-banner {
-        position: fixed;
-        bottom: 14px;
-        left: 50%;
-        transform: translateX(-50%);
-        z-index: 25;
-        max-width: calc(100vw - 32px);
-        padding: 7px 10px 7px 14px;
-        border-radius: 999px;
-        background: rgba(21, 23, 28, 0.94);
-        border: 1px solid var(--ls-border-strong);
-        color: var(--ls-ink-2);
-        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
-        backdrop-filter: blur(10px);
-        -webkit-backdrop-filter: blur(10px);
-      }
-      #webauthn-banner-text {
-        min-width: 0;
-      }
-      #webauthn-banner-dismiss {
-        padding: 4px 10px;
-        border-radius: 999px;
-        background: rgba(255, 255, 255, 0.06);
-        border: 1px solid var(--ls-border);
-        color: var(--ls-ink);
-        font-size: 12px;
-        font-weight: 600;
-        flex-shrink: 0;
       }
       #render-notice {
         position: fixed;
@@ -471,11 +483,6 @@
           display: none;
         }
       }
-      @media (min-width: 641px) and (pointer: coarse) {
-        #focus {
-          display: inline-flex;
-        }
-      }
       @media (max-width: 640px) {
         #bar {
           min-height: 48px;
@@ -555,42 +562,46 @@
           padding: 0 12px;
           font-size: 12.5px;
         }
-        .tool-actions {
-          position: fixed;
-          bottom: max(12px, env(safe-area-inset-bottom, 0px));
-          left: 50%;
-          transform: translateX(-50%);
-          z-index: 20;
-          padding: 4px 8px;
-          border-radius: 999px;
-          background: rgba(21, 23, 28, 0.94);
-          border: 1px solid var(--ls-border-strong);
-          box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38);
-          backdrop-filter: blur(10px);
-          -webkit-backdrop-filter: blur(10px);
-          gap: 2px;
+        #dock {
+          display: flex;
+          align-items: center;
+          justify-content: space-between;
+          flex: 0 0 46px;
+          background: var(--ls-chrome);
+          border-top: 1px solid var(--ls-border);
+          padding: 0 8px;
         }
-        .tool-actions button {
-          background: transparent;
+        #navigation {
           border: none;
-          border-radius: 999px;
-          padding: 8px 12px;
-          color: var(--ls-ink);
-          font-size: 12px;
-          gap: 5px;
+          background: transparent;
+          padding: 0;
         }
-        .tool-actions button:hover:not(:disabled) {
-          background: rgba(255, 255, 255, 0.08);
+        #navigation button {
+          width: 34px;
+          height: 34px;
         }
-        .tool-actions .btn-ico {
-          width: 14px;
-          height: 14px;
+        .tool-actions {
+          gap: 6px;
         }
-        .dock-sep {
-          display: block;
-          width: 1px;
-          height: 16px;
-          background: var(--ls-border);
+        .keyboard-open #dock {
+          flex-basis: 36px;
+          background: #1a1d24;
+        }
+        .keyboard-open #navigation button:not([data-nav="back"]),
+        .keyboard-open #focus {
+          display: none;
+        }
+        .keyboard-open .tool-actions {
+          flex: 1;
+          margin-left: 6px;
+          justify-content: space-between;
+        }
+        .keyboard-open #hide-keyboard {
+          display: inline-flex;
+        }
+        .keyboard-open .tool-actions button {
+          height: 28px;
+          width: 30px;
         }
         #screen {
           padding: 0;
@@ -605,15 +616,6 @@
           left: 12px;
           right: 12px;
           width: auto;
-        }
-        #webauthn-banner {
-          bottom: calc(64px + env(safe-area-inset-bottom, 0px));
-          left: 12px;
-          right: 12px;
-          transform: none;
-          max-width: none;
-          border-radius: 12px;
-          padding: 9px 10px 9px 12px;
         }
         #render-notice {
           top: 56px;
@@ -639,6 +641,47 @@
           />
           <path d="M 18.69 74.673 L 87.916 13.084 L 26.327 82.31 Z" fill="currentColor" />
         </svg>
+        <nav id="navigation" aria-label="Browser navigation">
+          <button type="button" data-nav="back" aria-label="Back" title="Back" disabled>
+            <svg
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M20 12H4m7-7-7 7 7 7" />
+            </svg>
+          </button>
+          <button type="button" data-nav="forward" aria-label="Forward" title="Forward" disabled>
+            <svg
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M4 12h16m-7-7 7 7-7 7" />
+            </svg>
+          </button>
+          <button type="button" data-nav="reload" aria-label="Reload" title="Reload" disabled>
+            <svg
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              fill="none"
+              aria-hidden="true"
+            >
+              <path d="M20 11a8 8 0 1 0-2 7M20 4v7h-7" />
+            </svg>
+          </button>
+        </nav>
         <span class="origin-pill">
           <span class="status-dot" aria-hidden="true"></span>
           <svg
@@ -662,7 +705,7 @@
       </div>
       <div class="bar-right">
         <div class="tool-actions">
-          <button id="focus" type="button">
+          <button id="focus" type="button" aria-label="Keyboard" title="Keyboard">
             <svg
               class="btn-ico"
               viewBox="0 0 24 24"
@@ -678,10 +721,8 @@
               <rect x="2" y="5" width="20" height="14" rx="2" />
               <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" />
             </svg>
-            <span>Keyboard</span>
           </button>
-          <span class="dock-sep" aria-hidden="true"></span>
-          <button id="paste-toggle" type="button">
+          <button id="paste-toggle" type="button" aria-label="Paste" title="Paste">
             <svg
               class="btn-ico"
               viewBox="0 0 24 24"
@@ -697,7 +738,20 @@
               <rect x="9" y="9" width="13" height="13" rx="2" />
               <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
             </svg>
-            <span>Paste</span>
+          </button>
+          <button id="hide-keyboard" type="button" aria-label="Hide keyboard" title="Hide keyboard">
+            <svg
+              viewBox="0 0 24 24"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              fill="none"
+              aria-hidden="true"
+            >
+              <rect x="2" y="3" width="20" height="12" rx="2" />
+              <path d="M6 7h.01M10 7h.01M14 7h.01M18 7h.01M8 11h8M8 18l4 3 4-3" />
+            </svg>
           </button>
         </div>
         <button id="handback" type="button">
@@ -716,12 +770,6 @@
       />
       <button id="paste-send" type="button" class="btn-primary">Send</button>
       <button id="paste-close" type="button">Close</button>
-    </div>
-    <div id="webauthn-banner" class="banner" role="status" hidden>
-      <span id="webauthn-banner-text"></span>
-      <button id="webauthn-banner-dismiss" type="button" aria-label="Dismiss passkey notice">
-        Dismiss
-      </button>
     </div>
     <div id="render-notice" class="banner" role="alert" hidden>
       <span id="render-notice-text"></span>
@@ -820,6 +868,7 @@
     <div id="screen">
       <canvas id="canvas" tabindex="0" aria-label="Interactive browser view"></canvas>
     </div>
+    <footer id="dock"></footer>
     <input id="keyboard" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
     <script>
       const canvas = document.getElementById("canvas");
@@ -843,9 +892,7 @@
       const MAX_RECONNECT_WINDOW_MS = 95_000;
       const dialogPanel = document.getElementById("native-dialog");
       const dialogText = document.getElementById("dialog-text");
-      const webauthnBanner = document.getElementById("webauthn-banner");
-      const webauthnBannerText = document.getElementById("webauthn-banner-text");
-      const webauthnBannerDismiss = document.getElementById("webauthn-banner-dismiss");
+
       const renderNotice = document.getElementById("render-notice");
       const renderNoticeText = document.getElementById("render-notice-text");
       const fedcmDialog = document.getElementById("fedcm-dialog");
@@ -876,7 +923,7 @@
       let activeSelect = null;
       let activeAuth = null;
       let activeFileChooser = null;
-      let webauthnDismissed = false;
+
       function updateScreenInert() {
         const hasModal =
           nativeDialog !== null ||
@@ -886,10 +933,6 @@
           activeFileChooser !== null;
         document.getElementById("screen").inert = hasModal;
       }
-      webauthnBannerDismiss.onclick = () => {
-        webauthnDismissed = true;
-        webauthnBanner.hidden = true;
-      };
       fedcmDismiss.onclick = () => {
         if (!activeFedCm) return;
         send({ type: "fedcm_dismiss", dialogId: activeFedCm.dialogId });
@@ -1054,6 +1097,77 @@
       function send(message) {
         if (socket && socket.readyState === WebSocket.OPEN) socket.send(JSON.stringify(message));
       }
+      const navigation = document.getElementById("navigation");
+      const tools = document.querySelector(".tool-actions");
+      const stage = document.getElementById("screen");
+      const mobile = matchMedia("(max-width: 640px)");
+      const viewport = window.visualViewport;
+      let human = false;
+      let historyState = {};
+      function updateNavigation() {
+        for (const button of navigation.querySelectorAll("button")) {
+          button.disabled =
+            !human ||
+            (button.dataset.nav === "back" && !historyState.canGoBack) ||
+            (button.dataset.nav === "forward" && !historyState.canGoForward);
+        }
+      }
+      navigation.onclick = (event) => {
+        const button = event.target.closest("button");
+        if (human && button && !button.disabled) send({ type: "nav", action: button.dataset.nav });
+      };
+      function placeControls() {
+        if (mobile.matches) document.getElementById("dock").append(navigation, tools);
+        else {
+          document.querySelector(".origin-pill").before(navigation);
+          handbackBtn.before(tools);
+        }
+      }
+      mobile.addEventListener("change", placeControls);
+      placeControls();
+
+      let resizeTimer;
+      let keyboardOpen = false;
+      let fullHeight = window.innerHeight;
+      function resizeStage() {
+        const height = Math.round(viewport?.height ?? window.innerHeight);
+        const typing = document.activeElement === keyboard || document.activeElement === pasteInput;
+        if (!typing && !keyboardOpen) fullHeight = window.innerHeight;
+        const open =
+          mobile.matches &&
+          (typing || keyboardOpen) &&
+          Math.max(fullHeight, window.innerHeight) - height > 100;
+        if (open && !keyboardOpen) send({ type: "ensure_focused_visible" });
+        keyboardOpen = open;
+        document.body.classList.toggle("keyboard-open", open);
+        document.body.style.height = height + "px";
+        document.body.style.top = (viewport?.offsetTop ?? 0) + "px";
+        scheduleViewport();
+      }
+      function scheduleViewport() {
+        clearTimeout(resizeTimer);
+        resizeTimer = setTimeout(() => {
+          if (!human) return;
+          const style = getComputedStyle(stage);
+          const width =
+            stage.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
+          const height =
+            stage.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
+          send({
+            type: "viewport",
+            width,
+            height,
+            deviceScaleFactor: window.devicePixelRatio,
+            mobile: mobile.matches,
+            keyboardOpen,
+          });
+        }, 150);
+      }
+      new ResizeObserver(scheduleViewport).observe(stage);
+      viewport?.addEventListener("resize", resizeStage);
+      viewport?.addEventListener("scroll", resizeStage);
+      window.addEventListener("resize", resizeStage);
+      resizeStage();
       function sendText(value) {
         for (let offset = 0; offset < value.length; offset += 500)
           send({ type: "text", text: value.slice(offset, offset + 500) });
@@ -1087,6 +1201,10 @@
       }
       function setWsState(nextState) {
         document.body.dataset.wsState = nextState;
+        if (nextState !== "live") {
+          human = false;
+          updateNavigation();
+        }
       }
       function scheduleReconnect() {
         if (permanentEnd || reconnectTimer !== null) return;
@@ -1140,14 +1258,6 @@
                 document.getElementById("dialog-accept").focus();
               }
             } else if (message.notices?.length) state.textContent = message.notices.at(-1);
-          }
-          if (message.type === "webauthn_notice") {
-            if (message.active && message.message && !webauthnDismissed) {
-              webauthnBannerText.textContent = message.message;
-              webauthnBanner.hidden = false;
-            } else if (!message.active) {
-              webauthnBanner.hidden = true;
-            }
           }
           if (message.type === "render_notice") {
             if (message.kind && message.message) {
@@ -1326,6 +1436,8 @@
             context.clearRect(0, 0, canvas.width, canvas.height);
           }
           if (message.type === "navigation") {
+            historyState = message;
+            updateNavigation();
             const verifiedOrigin =
               typeof message.origin === "string" && message.origin ? message.origin : "";
             const verifiedUrl = typeof message.url === "string" ? message.url : "";
@@ -1333,6 +1445,9 @@
             originBar.title = verifiedUrl || verifiedOrigin;
           }
           if (message.type === "control") {
+            human = message.state === "human";
+            updateNavigation();
+            scheduleViewport();
             state.textContent =
               message.state === "human"
                 ? "You are controlling the browser"
@@ -1404,7 +1519,7 @@
         } catch {
           // Synthetic or already-released pointer IDs can throw NotFoundError.
         }
-        canvas.focus();
+        if (!keyboardOpen || document.activeElement !== keyboard) canvas.focus();
         send({
           type: event.pointerType === "touch" ? "touch" : "pointer",
           phase: event.pointerType === "touch" ? "start" : "down",
@@ -1427,6 +1542,7 @@
           button: ["left", "middle", "right"][event.button] || "left",
           ...point(event),
         });
+        if (keyboardOpen) send({ type: "ensure_focused_visible" });
       });
       canvas.addEventListener("contextmenu", (event) => event.preventDefault());
       canvas.addEventListener(
@@ -1479,7 +1595,10 @@
           sendText(event.key);
         }
       });
-      document.getElementById("focus").onclick = () => keyboard.focus();
+      document.getElementById("focus").onclick = () => keyboard.focus({ preventScroll: true });
+      keyboard.addEventListener("focus", () => send({ type: "ensure_focused_visible" }));
+      document.getElementById("hide-keyboard").onclick = () =>
+        canvas.focus({ preventScroll: true });
       handbackBtn.onclick = () => {
         send({ type: "handback" });
         state.textContent = "Returned control to agent";
