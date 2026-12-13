@@ -147,7 +147,7 @@ import { installInitiate, installPoll, issueMachineToken } from "../api-client.j
 import { captureMachineChannel } from "./machine-channel.js";
 import { installBrokerService } from "../install/broker-service.js";
 import { connect, settings } from "../install/cli.js";
-import { AGENTS } from "../install/agents.js";
+import { AGENTS, bundledSkillPath } from "../install/agents.js";
 import { openSessionStorage } from "../session.js";
 import { VERSION } from "../version.js";
 import { nativeLaunchSpecFromInstalledConfig } from "../../scripts/native-launch-diagnostics.mjs";
@@ -427,6 +427,7 @@ describe("connect --target=<agent> writes a valid config", () => {
           {
             target: "hermes",
             configPath: AGENTS.hermes.config_path(),
+            skillPath: AGENTS.hermes.skill_path(),
             agentIdentity: "hermes",
             profileDir: process.env.TRUSTY_SQUIRE_PROFILE_DIR,
           },
@@ -437,6 +438,56 @@ describe("connect --target=<agent> writes a valid config", () => {
     const session = await (await openSessionStorage()).read();
     expect(session?.account_id).toBe("acct_test");
     expect(session?.agent_session_token).toBe("ts_agent_test_token");
+  });
+
+  it("carries OPENCODE_CONFIG configPath and skillPath across broker handoff after caller env is cleared", async () => {
+    const customDir = path.join(tmpHome, "custom-opencode");
+    const customConfig = path.join(customDir, "opencode.json");
+    const customSkill = path.join(customDir, "skills", "trusty-squire", "SKILL.md");
+    process.env.OPENCODE_CONFIG = customConfig;
+
+    vi.mocked(requestBrokerCeremony).mockImplementation(async (profileDir, request) => {
+      // Simulate broker daemon running without the CLI caller's OPENCODE_CONFIG override.
+      if (request.action === "start") {
+        delete process.env.OPENCODE_CONFIG;
+      }
+      return await emulateBrokerCeremony(profileDir, request);
+    });
+
+    await connect({
+      command: "connect",
+      target: "opencode",
+      apiBase: "https://test.invalid",
+      skipBrowser: false,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: true,
+    });
+
+    const start = lastCeremonyStart();
+    expect(start.finalize.agentConfigs).toEqual([
+      expect.objectContaining({
+        target: "opencode",
+        configPath: customConfig,
+        skillPath: customSkill,
+      }),
+    ]);
+
+    const config = JSON.parse(await fs.readFile(customConfig, "utf8")) as {
+      mcp: { squire: { environment: Record<string, string> } };
+    };
+    expect(config.mcp.squire.environment.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("acct_test");
+    expect(await fs.readFile(customSkill, "utf8")).toBe(
+      await fs.readFile(bundledSkillPath(), "utf8"),
+    );
+
+    // Default XDG OpenCode paths must remain untouched after OPENCODE_CONFIG was cleared.
+    await expect(fs.readFile(AGENTS.opencode.config_path(), "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
+    await expect(fs.readFile(AGENTS.opencode.skill_path(), "utf8")).rejects.toMatchObject({
+      code: "ENOENT",
+    });
   });
 
   it("defers onboarding preferences to the web wizard without terminal prompts", async () => {
@@ -838,6 +889,7 @@ describe("connect --target=<agent> writes a valid config", () => {
               {
                 target: "hermes",
                 configPath: AGENTS.hermes.config_path(),
+                skillPath: AGENTS.hermes.skill_path(),
                 agentIdentity: "hermes",
                 profileDir: hermesProfile,
               },

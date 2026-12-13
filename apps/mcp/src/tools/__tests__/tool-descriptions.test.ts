@@ -81,6 +81,15 @@ describe("v2.0 repl and payment guidance survives cleanup", () => {
     expect(replTool.description).toContain("`pay(params)`");
   });
 
+  it("keeps repl always loaded and proactively routes website signup/provisioning through repl", () => {
+    expect(replTool.meta).toMatchObject({ "anthropic/alwaysLoad": true });
+    expect(SERVER_INSTRUCTIONS).toContain("list_credentials");
+    expect(SERVER_INSTRUCTIONS).toContain("vault.captureFromPage");
+    expect(SERVER_INSTRUCTIONS).toContain("page.share");
+    expect(SERVER_INSTRUCTIONS).toMatch(/signup|provisioning|OAuth/i);
+    expect(SERVER_INSTRUCTIONS).toMatch(/do NOT ask them to do it manually/i);
+  });
+
   it("documents captureFromPage, dialogs, and observe page metadata on the repl tool", () => {
     const description = replTool.description;
     expect(description).toContain("`dialogs()`");

@@ -15,6 +15,7 @@ import {
   type ReplWorkerHost,
   type WireReplWorkerHostOptions,
 } from "../bot/repl/worker-host.js";
+import { ALWAYS_LOAD_META } from "./always-load.js";
 import type { Tool } from "./index.js";
 
 export const replInputSchema = z
@@ -562,6 +563,7 @@ export const replTool: Tool<ReplToolInput> = {
   description: DESCRIPTION,
   inputSchema: replInputSchema,
   annotations: { readOnlyHint: false, destructiveHint: false, idempotentHint: false },
+  meta: ALWAYS_LOAD_META,
   async handler(_args, _api, _context) {
     throw new BrokerRefusal(
       "broker_required",

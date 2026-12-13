@@ -2,9 +2,11 @@
 // how to merge a `squire` server entry into the existing config, and
 // how to detect whether the user has the agent installed.
 
+import { randomUUID } from "node:crypto";
 import { existsSync, promises as fs } from "node:fs";
 import os from "node:os";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
 import {
   applyEdits as applyJsoncEdits,
   modify as modifyJsonc,
@@ -62,6 +64,9 @@ export interface AgentDefinition {
   target: AgentTarget;
   display_name: string;
   config_path: () => string;
+  // Where this harness loads user-level skills from. Derived via home() /
+  // XDG_CONFIG_HOME like config_path() so tests overriding HOME stay isolated.
+  skill_path: () => string;
   // Heuristic: is this agent installed on the user's machine? Used
   // when --target isn't supplied so the CLI can prompt with the
   // detected options first.
@@ -253,7 +258,7 @@ function priorServerEnv(
   return out;
 }
 
-async function writeTextAtomic(filePath: string, contents: string): Promise<void> {
+async function writeTextAtomic(filePath: string, contents: string, mode = 0o600): Promise<void> {
   let writePath = filePath;
   try {
     if ((await fs.lstat(filePath)).isSymbolicLink()) {
@@ -269,9 +274,14 @@ async function writeTextAtomic(filePath: string, contents: string): Promise<void
     if ((err as { code?: string }).code !== "ENOENT") throw err;
   }
   await fs.mkdir(path.dirname(writePath), { recursive: true });
-  const tmp = `${writePath}.tmp-${Date.now()}`;
-  await fs.writeFile(tmp, contents, { mode: 0o600 });
-  await fs.rename(tmp, writePath);
+  const tmp = `${writePath}.tmp-${process.pid}-${randomUUID()}`;
+  await fs.writeFile(tmp, contents, { mode });
+  try {
+    await fs.rename(tmp, writePath);
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => undefined);
+    throw err;
+  }
 }
 
 async function mergeMcpServersJson(filePath: string, input: WriteConfigInput): Promise<void> {
@@ -296,6 +306,7 @@ const claudeCode: AgentDefinition = {
   target: "claude-code",
   display_name: "Claude Code",
   config_path: () => path.join(home(), ".claude.json"),
+  skill_path: () => path.join(home(), ".claude", "skills", "trusty-squire", "SKILL.md"),
   detect: async () => exists(path.join(home(), ".claude")),
   readConfigEnv: async () =>
     readMappedServerEnv(claudeCode.config_path(), parseJsonConfig, "mcpServers", "env"),
@@ -343,6 +354,7 @@ const cursor: AgentDefinition = {
   target: "cursor",
   display_name: "Cursor",
   config_path: () => path.join(home(), ".cursor", "mcp.json"),
+  skill_path: () => path.join(home(), ".cursor", "skills", "trusty-squire", "SKILL.md"),
   detect: async () => exists(path.join(home(), ".cursor")),
   readConfigEnv: async () =>
     readMappedServerEnv(cursor.config_path(), parseJsonConfig, "mcpServers", "env"),
@@ -365,6 +377,8 @@ const goose: AgentDefinition = {
   display_name: "Goose",
   config_path: () =>
     path.join(process.env.XDG_CONFIG_HOME ?? path.join(home(), ".config"), "goose", "config.yaml"),
+  skill_path: () =>
+    path.join(path.dirname(goose.config_path()), "skills", "trusty-squire", "SKILL.md"),
   detect: async () => exists(goose.config_path()),
   readConfigEnv: async () =>
     readMappedServerEnv(goose.config_path(), parseYamlConfig, "extensions", "envs"),
@@ -433,6 +447,7 @@ const hermes: AgentDefinition = {
   target: "hermes",
   display_name: "Hermes",
   config_path: () => path.join(home(), ".hermes", "config.yaml"),
+  skill_path: () => path.join(home(), ".hermes", "skills", "trusty-squire", "SKILL.md"),
   detect: async () => exists(path.join(home(), ".hermes")),
   readConfigEnv: async () =>
     readMappedServerEnv(hermes.config_path(), parseYamlConfig, "mcp_servers", "env"),
@@ -491,6 +506,7 @@ const cline: AgentDefinition = {
       "settings",
       "cline_mcp_settings.json",
     ),
+  skill_path: () => path.join(home(), ".cline", "skills", "trusty-squire", "SKILL.md"),
   detect: async () => exists(path.join(vscodeGlobalStorage(), "saoudrizwan.claude-dev")),
   readConfigEnv: async () =>
     readMappedServerEnv(cline.config_path(), parseJsonConfig, "mcpServers", "env"),
@@ -503,6 +519,7 @@ const continueAgent: AgentDefinition = {
   target: "continue",
   display_name: "Continue",
   config_path: () => path.join(home(), ".continue", "config.yaml"),
+  skill_path: () => path.join(home(), ".continue", "skills", "trusty-squire", "SKILL.md"),
   detect: async () => exists(path.join(home(), ".continue")),
   readConfigEnv: async () => {
     const data = await readConfigObject(continueAgent.config_path(), parseYamlConfig);
@@ -562,6 +579,7 @@ const codex: AgentDefinition = {
   target: "codex",
   display_name: "Codex CLI",
   config_path: () => path.join(home(), ".codex", "config.toml"),
+  skill_path: () => path.join(home(), ".codex", "skills", "trusty-squire", "SKILL.md"),
   detect: async () => exists(path.join(home(), ".codex")),
   readConfigEnv: async () =>
     readMappedServerEnv(codex.config_path(), parseTomlConfig, "mcp_servers", "env"),
@@ -720,6 +738,8 @@ const opencode: AgentDefinition = {
   target: "opencode",
   display_name: "OpenCode",
   config_path: opencodeConfigPath,
+  skill_path: () =>
+    path.join(path.dirname(opencodeConfigPath()), "skills", "trusty-squire", "SKILL.md"),
   detect: async () =>
     (await exists(opencodeConfigPath())) ||
     (await exists(opencodeConfigDir())) ||
@@ -740,6 +760,20 @@ export const AGENTS: Record<AgentTarget, AgentDefinition> = {
   hermes,
   opencode,
 };
+
+export function bundledSkillPath(): string {
+  return fileURLToPath(new URL("../../assets/skill/SKILL.md", import.meta.url));
+}
+
+// Install or refresh Trusty Squire's bundled SKILL.md into the target
+// harness's skills directory. Always overwrites atomically so re-running
+// `connect` upgrades stale v1 skill files.
+export async function writeAgentSkill(target: AgentTarget, skillPath?: string): Promise<string> {
+  const contents = await fs.readFile(bundledSkillPath(), "utf8");
+  const destination = skillPath ?? AGENTS[target].skill_path();
+  await writeTextAtomic(destination, contents, 0o644);
+  return destination;
+}
 
 export async function detectInstalledAgents(): Promise<AgentDefinition[]> {
   const out: AgentDefinition[] = [];
