@@ -5,16 +5,35 @@
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <title>Live browser</title>
     <style>
+      :root {
+        --ls-stage: #0d0e11;
+        --ls-chrome: #15171c;
+        --ls-elevated: #1c1f26;
+        --ls-border: rgba(255, 255, 255, 0.09);
+        --ls-border-strong: rgba(255, 255, 255, 0.16);
+        --ls-ink: #f5f6f8;
+        --ls-ink-2: #a0a7b5;
+        --ls-ink-3: #717887;
+        --ls-live: #22c55e;
+        --ls-warn: #f59e0b;
+        --ls-muted-dot: #6b7280;
+        --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+        --mono: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+      }
+      * {
+        box-sizing: border-box;
+      }
       html,
       body {
         margin: 0;
         width: 100%;
         height: 100%;
-        background: #111;
-        color: white;
-        font:
-          14px system-ui,
-          sans-serif;
+        background: var(--ls-stage);
+        color: var(--ls-ink);
+        font-family: var(--sans);
+        font-size: 14px;
+        line-height: 1.45;
+        -webkit-font-smoothing: antialiased;
       }
       body {
         display: flex;
@@ -22,99 +41,260 @@
         overflow: hidden;
       }
       #bar {
+        min-height: 52px;
+        padding: 9px 14px;
+        background: var(--ls-chrome);
+        border-bottom: 1px solid var(--ls-border);
         display: flex;
-        flex-wrap: wrap;
+        flex-wrap: nowrap;
         align-items: center;
-        gap: 8px;
-        padding: 8px 12px;
-        background: #1f2229;
-        border-bottom: 1px solid #303642;
+        justify-content: space-between;
+        gap: 12px;
+        flex-shrink: 0;
+        z-index: 10;
+      }
+      .bar-left {
+        display: flex;
+        align-items: center;
+        gap: 10px;
+        min-width: 0;
+        flex: 1;
+      }
+      .squire-mark {
+        width: 19px;
+        height: 19px;
+        color: #fafafa;
+        flex-shrink: 0;
+        display: block;
+      }
+      .origin-pill {
+        display: inline-flex;
+        align-items: center;
+        gap: 7px;
+        padding: 5px 12px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.05);
+        border: 1px solid var(--ls-border);
+        color: var(--ls-ink);
+        max-width: min(320px, 42vw);
+        min-width: 0;
+        flex-shrink: 1;
+      }
+      .status-dot {
+        width: 7px;
+        height: 7px;
+        border-radius: 50%;
+        background: var(--ls-warn);
+        box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.2);
+        flex-shrink: 0;
+        transition:
+          background-color 0.2s ease,
+          box-shadow 0.2s ease;
+      }
+      body[data-ws-state="live"] .status-dot {
+        background: var(--ls-live);
+        box-shadow: 0 0 0 3px rgba(34, 197, 94, 0.18);
+        animation: none;
+      }
+      body[data-ws-state="connecting"] .status-dot,
+      body[data-ws-state="reconnecting"] .status-dot {
+        background: var(--ls-warn);
+        box-shadow: 0 0 0 3px rgba(245, 158, 11, 0.22);
+        animation: dot-pulse 1.5s ease-in-out infinite;
+      }
+      body[data-ws-state="ended"] .status-dot {
+        background: var(--ls-muted-dot);
+        box-shadow: none;
+        animation: none;
+      }
+      @keyframes dot-pulse {
+        0%,
+        100% {
+          opacity: 1;
+        }
+        50% {
+          opacity: 0.45;
+        }
+      }
+      @media (prefers-reduced-motion: reduce) {
+        body[data-ws-state="connecting"] .status-dot,
+        body[data-ws-state="reconnecting"] .status-dot {
+          animation: none;
+        }
+      }
+      .origin-lock {
+        width: 12px;
+        height: 12px;
+        color: #9ca3af;
+        flex-shrink: 0;
       }
       #origin-bar {
-        font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+        font-family: var(--mono);
         font-size: 12px;
-        padding: 3px 8px;
-        border-radius: 6px;
-        background: #111318;
-        color: #93c5fd;
-        border: 1px solid #334155;
-        max-width: 45vw;
+        color: var(--ls-ink);
+        min-width: 0;
         overflow: hidden;
         text-overflow: ellipsis;
         white-space: nowrap;
       }
       #state {
-        flex: 1;
-        min-width: 140px;
-        font-size: 13px;
-        color: #e5e7eb;
+        font-size: 12.5px;
+        color: var(--ls-ink-2);
+        min-width: 0;
+        overflow: hidden;
+        text-overflow: ellipsis;
+        white-space: nowrap;
+      }
+      .bar-right {
+        display: flex;
+        align-items: center;
+        gap: 8px;
+        flex-shrink: 0;
+      }
+      .tool-actions {
+        display: inline-flex;
+        align-items: center;
+        gap: 8px;
+      }
+      .dock-sep {
+        display: none;
+      }
+      button {
+        display: inline-flex;
+        align-items: center;
+        justify-content: center;
+        gap: 6px;
+        padding: 7px 11px;
+        border-radius: 7px;
+        border: 1px solid var(--ls-border);
+        background: rgba(255, 255, 255, 0.05);
+        color: var(--ls-ink-2);
+        font-family: inherit;
+        font-size: 12.5px;
+        font-weight: 500;
+        line-height: 1.2;
+        cursor: pointer;
+        white-space: nowrap;
+        transition:
+          background-color 0.15s ease,
+          border-color 0.15s ease,
+          color 0.15s ease;
+      }
+      button:hover:not(:disabled) {
+        background: rgba(255, 255, 255, 0.1);
+        border-color: var(--ls-border-strong);
+        color: var(--ls-ink);
+      }
+      button:focus-visible {
+        outline: 2px solid rgba(250, 250, 250, 0.55);
+        outline-offset: 2px;
+      }
+      button:disabled {
+        opacity: 0.45;
+        cursor: not-allowed;
+      }
+      .btn-ico {
+        width: 13px;
+        height: 13px;
+        flex-shrink: 0;
+      }
+      #handback,
+      .btn-primary {
+        background: #fafafa;
+        border-color: #fafafa;
+        color: #141518;
+        font-weight: 600;
+        padding: 7px 13px;
+      }
+      #handback:hover:not(:disabled),
+      .btn-primary:hover:not(:disabled) {
+        background: #e5e7eb;
+        border-color: #e5e7eb;
+        color: #141518;
+      }
+      #handback[hidden] {
+        display: none;
       }
       #paste-panel {
+        position: fixed;
+        top: 60px;
+        right: 14px;
+        width: min(440px, calc(100vw - 28px));
+        z-index: 30;
         display: flex;
         align-items: center;
         gap: 6px;
-        padding: 8px 12px;
-        background: #272b34;
-        border-bottom: 1px solid #374151;
+        padding: 10px 12px;
+        background: var(--ls-chrome);
+        border: 1px solid var(--ls-border-strong);
+        border-radius: 12px;
+        box-shadow: 0 16px 40px rgba(0, 0, 0, 0.52);
       }
       #paste-panel[hidden] {
         display: none;
       }
       #paste-input {
         flex: 1;
-        padding: 6px 8px;
-        border-radius: 6px;
-        border: 1px solid #4b5563;
-        background: #111827;
-        color: #fff;
+        min-width: 0;
+        padding: 7px 10px;
+        border-radius: 7px;
+        border: 1px solid var(--ls-border-strong);
+        background: var(--ls-stage);
+        color: var(--ls-ink);
         font: inherit;
+        font-size: 13px;
+      }
+      #paste-input::placeholder {
+        color: var(--ls-ink-3);
+      }
+      #paste-input:focus {
+        outline: none;
+        border-color: rgba(255, 255, 255, 0.34);
       }
       #screen {
         flex: 1;
         min-height: 0;
+        position: relative;
         display: flex;
         align-items: center;
         justify-content: center;
+        padding: 18px 20px 56px;
         overflow: hidden;
         touch-action: none;
+        background:
+          radial-gradient(circle at 50% 0%, rgba(255, 255, 255, 0.03), transparent 60%),
+          var(--ls-stage);
       }
       canvas {
+        display: block;
         max-width: 100%;
         max-height: 100%;
         object-fit: contain;
         touch-action: none;
+        border: none;
+        border-radius: 8px;
+        box-shadow:
+          0 18px 44px rgba(0, 0, 0, 0.45),
+          0 0 0 1px rgba(255, 255, 255, 0.08);
+      }
+      canvas:focus {
+        outline: none;
+      }
+      canvas:focus-visible {
+        box-shadow:
+          0 18px 44px rgba(0, 0, 0, 0.45),
+          0 0 0 1px rgba(255, 255, 255, 0.22);
       }
       #keyboard {
         position: absolute;
         opacity: 0;
         left: -1000px;
       }
-      button {
-        padding: 5px 10px;
-        border-radius: 6px;
-        border: 1px solid #4b5563;
-        background: #374151;
-        color: #fff;
-        font-size: 13px;
-        cursor: pointer;
-      }
-      button:hover {
-        background: #4b5563;
-      }
-      #handback {
-        background: #047857;
-        border-color: #059669;
-        font-weight: 600;
-      }
-      #handback:hover {
-        background: #059669;
-      }
       .banner {
         display: flex;
         align-items: center;
         justify-content: space-between;
         gap: 10px;
-        padding: 7px 12px;
         font-size: 12px;
         line-height: 1.4;
       }
@@ -122,19 +302,54 @@
         display: none;
       }
       #webauthn-banner {
-        background: #1e293b;
-        color: #cbd5e1;
-        border-bottom: 1px solid #334155;
+        position: fixed;
+        bottom: 14px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 25;
+        max-width: calc(100vw - 32px);
+        padding: 7px 10px 7px 14px;
+        border-radius: 999px;
+        background: rgba(21, 23, 28, 0.94);
+        border: 1px solid var(--ls-border-strong);
+        color: var(--ls-ink-2);
+        box-shadow: 0 8px 24px rgba(0, 0, 0, 0.38);
+        backdrop-filter: blur(10px);
+        -webkit-backdrop-filter: blur(10px);
+      }
+      #webauthn-banner-text {
+        min-width: 0;
+      }
+      #webauthn-banner-dismiss {
+        padding: 4px 10px;
+        border-radius: 999px;
+        background: rgba(255, 255, 255, 0.06);
+        border: 1px solid var(--ls-border);
+        color: var(--ls-ink);
+        font-size: 12px;
+        font-weight: 600;
+        flex-shrink: 0;
       }
       #render-notice {
-        background: #7c2d12;
-        color: #ffedd5;
-        border-bottom: 1px solid #c2410c;
+        position: fixed;
+        top: 62px;
+        left: 50%;
+        transform: translateX(-50%);
+        z-index: 26;
+        max-width: min(640px, calc(100vw - 24px));
+        padding: 9px 14px;
+        border-radius: 10px;
+        background: rgba(44, 24, 16, 0.95);
+        border: 1px solid rgba(245, 158, 11, 0.42);
+        color: #fde68a;
+        box-shadow: 0 12px 30px rgba(0, 0, 0, 0.48);
       }
       .modal-overlay {
         position: fixed;
         inset: 0;
-        background: rgba(0, 0, 0, 0.72);
+        background: rgba(7, 8, 10, 0.76);
+        backdrop-filter: blur(4px);
+        -webkit-backdrop-filter: blur(4px);
         display: flex;
         align-items: center;
         justify-content: center;
@@ -147,27 +362,34 @@
       .modal-card {
         width: 100%;
         max-width: 420px;
-        max-height: 80vh;
+        max-height: 82vh;
         overflow-y: auto;
-        background: #1f2229;
-        border: 1px solid #374151;
-        border-radius: 10px;
-        padding: 18px;
-        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.5);
+        background: var(--ls-chrome);
+        border: 1px solid var(--ls-border-strong);
+        border-radius: 12px;
+        padding: 20px;
+        box-shadow: 0 22px 56px rgba(0, 0, 0, 0.6);
         display: flex;
         flex-direction: column;
         gap: 12px;
       }
       .modal-title {
         margin: 0;
-        font-size: 16px;
+        font-size: 15.5px;
         font-weight: 600;
-        color: #f9fafb;
+        letter-spacing: -0.01em;
+        color: var(--ls-ink);
       }
-      .modal-subtitle {
+      .modal-subtitle,
+      .modal-message {
         margin: 0;
         font-size: 13px;
-        color: #9ca3af;
+        line-height: 1.45;
+        color: var(--ls-ink-2);
+      }
+      .modal-message {
+        white-space: pre-wrap;
+        color: var(--ls-ink);
       }
       .modal-list {
         display: flex;
@@ -178,80 +400,262 @@
       }
       .modal-option {
         text-align: left;
+        justify-content: flex-start;
+        align-items: flex-start;
         padding: 10px 12px;
-        background: #111827;
-        border: 1px solid #374151;
+        background: rgba(255, 255, 255, 0.04);
+        border: 1px solid var(--ls-border);
         border-radius: 8px;
+        color: var(--ls-ink);
         display: flex;
         flex-direction: column;
         gap: 2px;
+        white-space: normal;
       }
       .modal-option:hover:not(:disabled) {
-        background: #1e293b;
-        border-color: #60a5fa;
+        background: rgba(255, 255, 255, 0.09);
+        border-color: var(--ls-border-strong);
       }
       .modal-option[aria-selected="true"] {
-        border-color: #34d399;
-        background: #064e3b;
-      }
-      .modal-option:disabled {
-        opacity: 0.45;
-        cursor: not-allowed;
+        border-color: rgba(34, 197, 94, 0.55);
+        background: rgba(34, 197, 94, 0.12);
       }
       .modal-option-meta {
         font-size: 12px;
-        color: #9ca3af;
+        color: var(--ls-ink-2);
       }
       .modal-group-label {
         font-size: 11px;
         text-transform: uppercase;
-        letter-spacing: 0.04em;
-        color: #9ca3af;
+        letter-spacing: 0.05em;
+        color: var(--ls-ink-3);
         padding: 6px 4px 2px;
       }
       .modal-field {
         display: flex;
         flex-direction: column;
-        gap: 4px;
+        gap: 5px;
         font-size: 12px;
-        color: #d1d5db;
+        color: var(--ls-ink-2);
       }
-      .modal-field input {
+      .modal-field input,
+      .modal-input {
+        width: 100%;
         padding: 8px 10px;
-        border-radius: 6px;
-        border: 1px solid #4b5563;
-        background: #111827;
-        color: #fff;
+        border-radius: 7px;
+        border: 1px solid var(--ls-border-strong);
+        background: var(--ls-stage);
+        color: var(--ls-ink);
         font: inherit;
+        font-size: 13px;
+      }
+      .modal-field input:focus,
+      .modal-input:focus {
+        outline: none;
+        border-color: rgba(255, 255, 255, 0.34);
       }
       .modal-actions {
         display: flex;
         justify-content: flex-end;
         gap: 8px;
-      }
-      .btn-primary {
-        background: #2563eb;
-        border-color: #3b82f6;
-        font-weight: 600;
-      }
-      .btn-primary:hover {
-        background: #1d4ed8;
+        margin-top: 2px;
       }
       .modal-error {
         margin: 0;
         font-size: 12px;
         color: #fca5a5;
       }
+      @media (min-width: 641px) {
+        #focus {
+          display: none;
+        }
+      }
+      @media (min-width: 641px) and (pointer: coarse) {
+        #focus {
+          display: inline-flex;
+        }
+      }
+      @media (max-width: 640px) {
+        #bar {
+          min-height: 48px;
+          padding: 8px 12px;
+          gap: 8px;
+        }
+        .bar-left {
+          gap: 8px;
+        }
+        .squire-mark {
+          width: 16px;
+          height: 16px;
+        }
+        .origin-pill {
+          background: transparent;
+          border: none;
+          padding: 0;
+          gap: 6px;
+          max-width: none;
+          flex: 1;
+        }
+        .origin-lock,
+        #state,
+        .handback-detail {
+          display: none;
+        }
+        #handback {
+          height: 30px;
+          padding: 0 12px;
+          font-size: 12.5px;
+        }
+        .tool-actions {
+          position: fixed;
+          bottom: max(12px, env(safe-area-inset-bottom, 0px));
+          left: 50%;
+          transform: translateX(-50%);
+          z-index: 20;
+          padding: 4px 8px;
+          border-radius: 999px;
+          background: rgba(21, 23, 28, 0.94);
+          border: 1px solid var(--ls-border-strong);
+          box-shadow: 0 10px 26px rgba(0, 0, 0, 0.38);
+          backdrop-filter: blur(10px);
+          -webkit-backdrop-filter: blur(10px);
+          gap: 2px;
+        }
+        .tool-actions button {
+          background: transparent;
+          border: none;
+          border-radius: 999px;
+          padding: 8px 12px;
+          color: var(--ls-ink);
+          font-size: 12px;
+          gap: 5px;
+        }
+        .tool-actions button:hover:not(:disabled) {
+          background: rgba(255, 255, 255, 0.08);
+        }
+        .tool-actions .btn-ico {
+          width: 14px;
+          height: 14px;
+        }
+        .dock-sep {
+          display: block;
+          width: 1px;
+          height: 16px;
+          background: var(--ls-border);
+        }
+        #screen {
+          padding: 0;
+          background: var(--ls-stage);
+        }
+        canvas {
+          border-radius: 0;
+          box-shadow: none;
+        }
+        #paste-panel {
+          top: 56px;
+          left: 12px;
+          right: 12px;
+          width: auto;
+        }
+        #webauthn-banner {
+          bottom: calc(64px + env(safe-area-inset-bottom, 0px));
+          left: 12px;
+          right: 12px;
+          transform: none;
+          max-width: none;
+          border-radius: 12px;
+          padding: 9px 10px 9px 12px;
+        }
+        #render-notice {
+          top: 56px;
+          left: 12px;
+          right: 12px;
+          transform: none;
+          max-width: none;
+        }
+      }
     </style>
   </head>
-  <body data-handoff-base="__SQUIRE_HANDOFF_BASE__">
-    <div id="bar">
-      <span id="origin-bar" title="Verified browser origin">Connecting…</span>
-      <span id="state">Connecting…</span>
-      <button id="focus" type="button">Keyboard</button>
-      <button id="paste-toggle" type="button">Paste</button>
-      <button id="handback" type="button">Done — return to agent</button>
-    </div>
+  <body data-handoff-base="__SQUIRE_HANDOFF_BASE__" data-ws-state="connecting">
+    <header id="bar">
+      <div class="bar-left">
+        <svg class="squire-mark" viewBox="0 0 100 100" width="19" height="19" aria-hidden="true">
+          <path
+            d="M 20.5 14 L 80.568 14 L 22.106 66.012 A 50 50 0 0 1 17 44 L 17 17.5 A 3.5 3.5 0 0 1 20.5 14 Z"
+            fill="currentColor"
+          />
+          <path
+            d="M 33.228 80.871 L 83 24.928 L 83 44 A 50 50 0 0 1 50 91.021 A 50 50 0 0 1 33.228 80.871 Z"
+            fill="currentColor"
+          />
+          <path d="M 18.69 74.673 L 87.916 13.084 L 26.327 82.31 Z" fill="currentColor" />
+        </svg>
+        <span class="origin-pill">
+          <span class="status-dot" aria-hidden="true"></span>
+          <svg
+            class="origin-lock"
+            viewBox="0 0 24 24"
+            width="12"
+            height="12"
+            fill="none"
+            stroke="currentColor"
+            stroke-width="2"
+            stroke-linecap="round"
+            stroke-linejoin="round"
+            aria-hidden="true"
+          >
+            <rect x="4" y="11" width="16" height="10" rx="2" />
+            <path d="M8 11V7a4 4 0 0 1 8 0v4" />
+          </svg>
+          <span id="origin-bar" title="Verified browser origin">Connecting…</span>
+        </span>
+        <span id="state">Connecting…</span>
+      </div>
+      <div class="bar-right">
+        <div class="tool-actions">
+          <button id="focus" type="button">
+            <svg
+              class="btn-ico"
+              viewBox="0 0 24 24"
+              width="14"
+              height="14"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="2" y="5" width="20" height="14" rx="2" />
+              <path d="M6 10h.01M10 10h.01M14 10h.01M18 10h.01M8 14h8" />
+            </svg>
+            <span>Keyboard</span>
+          </button>
+          <span class="dock-sep" aria-hidden="true"></span>
+          <button id="paste-toggle" type="button">
+            <svg
+              class="btn-ico"
+              viewBox="0 0 24 24"
+              width="13"
+              height="13"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <rect x="9" y="9" width="13" height="13" rx="2" />
+              <path d="M5 15H4a2 2 0 0 1-2-2V4a2 2 0 0 1 2-2h9a2 2 0 0 1 2 2v1" />
+            </svg>
+            <span>Paste</span>
+          </button>
+        </div>
+        <button id="handback" type="button">
+          <span>Done</span><span class="handback-detail"> &middot; Return to agent</span>
+        </button>
+      </div>
+    </header>
     <div id="paste-panel" hidden>
       <input
         id="paste-input"
@@ -261,7 +665,7 @@
         spellcheck="false"
         placeholder="Paste password or 2FA code here, then press Send"
       />
-      <button id="paste-send" type="button">Send</button>
+      <button id="paste-send" type="button" class="btn-primary">Send</button>
       <button id="paste-close" type="button">Close</button>
     </div>
     <div id="webauthn-banner" class="banner" role="status" hidden>
@@ -275,16 +679,20 @@
     </div>
     <section
       id="native-dialog"
+      class="modal-overlay"
       role="alertdialog"
       aria-modal="true"
       aria-labelledby="dialog-message"
       hidden
-      style="padding: 20px; background: #292929"
     >
-      <p id="dialog-message" style="white-space: pre-wrap"></p>
-      <input id="dialog-text" aria-label="Prompt response" maxlength="4096" />
-      <button id="dialog-accept" type="button">OK</button>
-      <button id="dialog-dismiss" type="button">Cancel</button>
+      <div class="modal-card">
+        <p id="dialog-message" class="modal-message"></p>
+        <input id="dialog-text" class="modal-input" aria-label="Prompt response" maxlength="4096" />
+        <div class="modal-actions">
+          <button id="dialog-dismiss" type="button">Cancel</button>
+          <button id="dialog-accept" type="button" class="btn-primary">OK</button>
+        </div>
+      </div>
     </section>
     <div id="fedcm-dialog" class="modal-overlay" hidden>
       <section class="modal-card" role="dialog" aria-modal="true" aria-labelledby="fedcm-title">
@@ -628,15 +1036,20 @@
         };
         image.src = "data:image/jpeg;base64," + data;
       }
+      function setWsState(nextState) {
+        document.body.dataset.wsState = nextState;
+      }
       function scheduleReconnect() {
         if (permanentEnd || reconnectTimer !== null) return;
         const now = Date.now();
         if (!disconnectStartedAt) disconnectStartedAt = now;
         if (now - disconnectStartedAt >= MAX_RECONNECT_WINDOW_MS) {
           permanentEnd = true;
+          setWsState("ended");
           state.textContent = "Live view ended";
           return;
         }
+        setWsState("reconnecting");
         state.textContent = "Reconnecting… (control paused)";
         const delay = reconnectDelayMs;
         reconnectDelayMs = Math.min(reconnectDelayMs * 2, 3000);
@@ -651,12 +1064,16 @@
           clearTimeout(reconnectTimer);
           reconnectTimer = null;
         }
+        if (document.body.dataset.wsState !== "reconnecting") {
+          setWsState("connecting");
+        }
         const ws = new WebSocket(endpoint);
         socket = ws;
         ws.onopen = () => {
           if (socket !== ws) return;
           reconnectDelayMs = 250;
           disconnectStartedAt = 0;
+          setWsState("live");
         };
         ws.onmessage = (event) => {
           if (socket !== ws) return;
@@ -879,6 +1296,7 @@
             // `/install/channels` on the server-baked install origin (establishing
             // the signed-in web session via any broker-fetched one-time handoff token).
             permanentEnd = true;
+            setWsState("ended");
             location.assign(new URL("handoff", location.href).toString());
           }
         };
@@ -886,6 +1304,7 @@
           if (socket !== ws) return;
           if (event.code === 1000 || event.code === 4000) {
             permanentEnd = true;
+            setWsState("ended");
             state.textContent = "Live view ended";
             return;
           }
@@ -893,7 +1312,10 @@
         };
         ws.onerror = () => {
           if (socket !== ws) return;
-          if (permanentEnd) state.textContent = "Live view connection failed";
+          if (permanentEnd) {
+            setWsState("ended");
+            state.textContent = "Live view connection failed";
+          }
         };
       }
       connectSocket();
@@ -1073,6 +1495,7 @@
       });
       window.addEventListener("pagehide", () => {
         permanentEnd = true;
+        setWsState("ended");
         if (reconnectTimer !== null) {
           clearTimeout(reconnectTimer);
           reconnectTimer = null;

@@ -229,6 +229,13 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(viewer.html).toContain('id="paste-panel"');
     expect(viewer.html).toContain('["c", "v", "x"].includes(event.key.toLowerCase())');
     expect(viewer.html).toContain('data-handoff-base="https://trustysquire.ai"');
+    expect(viewer.html).toContain('data-ws-state="connecting"');
+    // Viewer must stay strictly offline/self-contained (no external http(s) asset URLs).
+    const htmlWithoutHandoffBase = viewer.html.replace(/data-handoff-base="[^"]*"/, "");
+    expect(htmlWithoutHandoffBase).not.toMatch(/https?:\/\//i);
+    // Responsive mobile/desktop actions keep single non-duplicated DOM IDs.
+    expect(viewer.html.match(/id="focus"/g)).toHaveLength(1);
+    expect(viewer.html.match(/id="paste-toggle"/g)).toHaveLength(1);
 
     // Missing Origin and scheme-mismatched Origin upgrades are rejected 403.
     const missingOriginStatus = await new Promise<number>((resolve) => {

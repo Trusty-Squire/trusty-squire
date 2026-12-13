@@ -125,11 +125,13 @@ describe.runIf(CHROME_BINARY !== null)(
             `({
               origin: document.getElementById("origin-bar")?.textContent || "",
               status: document.getElementById("state")?.textContent || "",
+              wsState: document.body.dataset.wsState || "",
               width: document.getElementById("canvas")?.width || 0
             })`,
-          )) as { origin: string; status: string; width: number };
+          )) as { origin: string; status: string; wsState: string; width: number };
           expect(state.origin).toBe(fixture.origin);
           expect(state.status).toContain("controlling");
+          expect(state.wsState).toBe("live");
           expect(state.width).toBeGreaterThan(0);
         },
         { timeout: 10_000 },
@@ -210,11 +212,13 @@ describe.runIf(CHROME_BINARY !== null)(
             viewerPage.handle,
             `({
               marker: window.__viewerMarker,
-              status: document.getElementById("state")?.textContent || ""
+              status: document.getElementById("state")?.textContent || "",
+              wsState: document.body.dataset.wsState || ""
             })`,
-          )) as { marker: string; status: string };
+          )) as { marker: string; status: string; wsState: string };
           expect(info.marker).toBe("no-reload");
           expect(info.status).toContain("controlling");
+          expect(info.wsState).toBe("live");
         },
         { timeout: 5_000 },
       );
