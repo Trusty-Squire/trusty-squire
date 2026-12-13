@@ -17,12 +17,20 @@
 // - Session-owned popup adoption (follows OAuth popups and returns to nearest
 //   live owned opener on close; never adopts sibling-session tabs).
 
-import { randomBytes } from "node:crypto";
-import { readFileSync } from "node:fs";
+import { randomBytes, randomUUID } from "node:crypto";
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { basename, join } from "node:path";
+import sharp from "sharp";
 import { WebSocket } from "ws";
 import type { OpaquePageId } from "../types.js";
 import type { ReplLiveShareProvider } from "../../repl/broker-bridge.js";
-import type { SquirewrightDriver } from "./driver.js";
+import type {
+  SquirewrightAuthChallengeEvent,
+  SquirewrightDriver,
+  SquirewrightFileChooserEvent,
+  SquirewrightSelectMenuInfo,
+} from "./driver.js";
 import {
   ShareGateway,
   type RegisteredShareHandle,
@@ -36,7 +44,16 @@ const SHARE_LIFETIME_MS = 10 * 60_000;
 const DEFAULT_DISCONNECT_GRACE_MS = 90_000;
 const MAX_INPUT_BYTES = 4_096;
 const MAX_DIALOG_INPUT_BYTES = 20_000;
+const MAX_UPLOAD_FILES = 5;
+const MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024;
+const MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024;
+const MAX_FILE_UPLOAD_MESSAGE_BYTES = 18 * 1024 * 1024;
+const DEFAULT_BLANK_FRAME_THRESHOLD = 4;
 const FALLBACK_FRAME_INTERVAL_MS = 750;
+const WEBAUTHN_NOTICE_MESSAGE =
+  'Passkeys and security keys are disabled in remote view. If prompted, choose "Try another way" (password, authenticator app, or phone prompt).';
+const BLANK_FRAME_NOTICE_MESSAGE =
+  "The remote browser is rendering blank frames (for example, in a non-interactive Windows Session 0 or logged-out macOS GUI session). Restart the broker in headless mode or re-run connect.";
 const viewerHtmlTemplate = readFileSync(
   new URL("../../../../assets/operate/share.html", import.meta.url),
   "utf8",
@@ -49,8 +66,22 @@ export interface SquirewrightLiveShareOptions {
   readonly tunnelFactory?: SquirewrightShareTunnelFactory;
   /** Fixed trusted origin baked into `share.html` for zero-URL `{type:"handoff"}`. */
   readonly handoffBaseUrl?: string;
+  /** Override share lifetime in ms (default 10 minutes; ceremonies pass pairing TTL). */
+  readonly lifetimeMs?: number;
   /** Disconnect grace window in ms before a dropped viewer releases human control (default 90s). */
   readonly disconnectGraceMs?: number;
+  /**
+   * Enable CDP `WebAuthn.enable` with a zero-authenticator virtual environment during
+   * remote live-share so sites fail fast to "Try another way" (password / TOTP / phone).
+   * Defaults to `true` unless `TRUSTY_SQUIRE_LIVE_SHARE_ALLOW_LOCAL_WEBAUTHN=1`.
+   */
+  readonly webAuthnFastFail?: boolean;
+  /** Consecutive uniform-blank frames on a non-blank page before raising a render notice (default 4). */
+  readonly blankFrameThreshold?: number;
+  /** Optional hook invoked when consecutive uniform-blank frames are detected on a non-blank page. */
+  readonly onBlankFramesDetected?: (info: { consecutiveBlankFrames: number; url: string }) => void;
+  /** Optional custom blank-frame detector (defaults to sharp pixel-channel variance check). */
+  readonly isFrameUniformBlank?: (jpegBase64: string) => Promise<boolean>;
   /** Optional hook awaited before human control takes over from agent (prevents mid-fill focus races). */
   readonly waitForAtomicOperation?: () => Promise<void>;
   /** Invoked whenever `control` transitions between `"agent"` and `"human"`. */
@@ -63,6 +94,84 @@ export interface SquirewrightLiveShareOptions {
   readonly onTunnelDied?: () => void;
 }
 
+export async function isUniformBlankJpegBase64(base64Data: string): Promise<boolean> {
+  return (await probeUniformBlankJpegBase64(base64Data)) === true;
+}
+
+async function probeUniformBlankJpegBase64(base64Data: string): Promise<boolean | null> {
+  if (typeof base64Data !== "string" || base64Data.length === 0) return null;
+  try {
+    const buf = Buffer.from(base64Data, "base64");
+    if (buf.length === 0) return null;
+    const stats = await sharp(buf).stats();
+    if (!Array.isArray(stats.channels) || stats.channels.length === 0) return null;
+    return stats.channels.every((channel) => channel.stdev < 1.0);
+  } catch {
+    return null;
+  }
+}
+
+function sanitizeUploadFilename(rawName: string, fallbackIndex: number): string {
+  const base = basename(rawName.replace(/\\/g, "/"))
+    .replace(/[\x00-\x1f\x7f<>:"|?*]/g, "_")
+    .trim();
+  if (base.length === 0 || base === "." || base === "..") {
+    return `upload-${fallbackIndex + 1}.bin`;
+  }
+  return base.slice(0, 128);
+}
+
+interface PendingFedCmAccount {
+  readonly index: number;
+  readonly accountId: string;
+  readonly name: string;
+  readonly email: string;
+  readonly givenName: string;
+  readonly idpConfigUrl: string;
+  readonly loginState: string;
+}
+
+interface PendingFedCmState {
+  readonly cdpSessionId: string;
+  readonly pageId: OpaquePageId;
+  readonly dialogId: string;
+  readonly dialogType: string;
+  readonly title: string;
+  readonly subtitle: string;
+  readonly accounts: readonly PendingFedCmAccount[];
+}
+
+interface PendingSelectState extends SquirewrightSelectMenuInfo {
+  readonly selectId: string;
+  readonly pageId: OpaquePageId;
+}
+
+interface PendingAuthChallengeState {
+  readonly id: string;
+  readonly requestId: string;
+  readonly cdpSessionId: string;
+  readonly pageId: OpaquePageId | null;
+  readonly origin: string;
+  readonly scheme: string;
+  readonly realm: string;
+}
+
+interface PendingFileChooserState {
+  readonly id: string;
+  readonly pageId: OpaquePageId;
+  readonly cdpSessionId: string;
+  readonly frameId: string;
+  readonly mode: string;
+  readonly backendNodeId?: number;
+  readonly accept?: string;
+}
+
+interface ConfiguredChromeSession {
+  readonly enabledFetch: boolean;
+  readonly unregisterAuth: () => void;
+  webAuthnAuthenticatorIds: string[];
+}
+
 interface OwnedPageEntry {
   readonly pageId: OpaquePageId;
   readonly cdpSessionId: string;
@@ -72,6 +181,8 @@ interface OwnedPageEntry {
 interface ActiveShareState {
   readonly registration: RegisteredShareHandle;
   readonly ownedPages: OwnedPageEntry[];
+  readonly configuredSessions: Map<string, ConfiguredChromeSession>;
+  readonly webAuthnFastFail: boolean;
   activePageId: OpaquePageId;
   activeCdpSessionId: string;
   pendingTargetPageId: OpaquePageId | null;
@@ -85,12 +196,21 @@ interface ActiveShareState {
   fallbackTimer: ReturnType<typeof setInterval>;
   offScreencast: () => void;
   offDialogs: () => void;
+  offFedCmShown: () => void;
+  offFedCmClosed: () => void;
+  offFileChooser: () => void;
   offLifecycle: () => void;
   offClose: () => void;
   onEnded?: () => void;
   life: { stopped: boolean };
   broadcast: (payload: Record<string, unknown>) => void;
   handbackTriggered: boolean;
+  pendingFedCm: PendingFedCmState | null;
+  pendingSelect: PendingSelectState | null;
+  pendingAuth: PendingAuthChallengeState | null;
+  pendingFileChooser: PendingFileChooserState | null;
+  uploadTempDir: string | null;
+  renderNoticeActive: boolean;
 }
 
 const KEY_CODES: Record<string, number> = {
@@ -123,7 +243,7 @@ function renderViewerHtml(handoffBaseUrl?: string): string {
 
 export interface ExtendedReplLiveShareProvider extends ReplLiveShareProvider {
   getControlState(): "agent" | "human" | null;
-  sendHandoff(): boolean;
+  sendHandoff(handoffUrl?: string): boolean;
   closeGateway?(): Promise<void>;
 }
 
@@ -147,6 +267,15 @@ export function createSquirewrightLiveShareProvider(
       ...(options.tunnelFactory !== undefined ? { tunnelFactory: options.tunnelFactory } : {}),
     });
   const disconnectGraceMs = Math.max(0, options.disconnectGraceMs ?? DEFAULT_DISCONNECT_GRACE_MS);
+  const shareLifetimeMs = Math.max(1_000, options.lifetimeMs ?? SHARE_LIFETIME_MS);
+  const webAuthnFastFail =
+    options.webAuthnFastFail ?? process.env.TRUSTY_SQUIRE_LIVE_SHARE_ALLOW_LOCAL_WEBAUTHN !== "1";
+  const blankFrameThreshold = Math.max(
+    1,
+    options.blankFrameThreshold ?? DEFAULT_BLANK_FRAME_THRESHOLD,
+  );
+  const checkUniformBlank: (jpegBase64: string) => Promise<boolean | null> =
+    options.isFrameUniformBlank ?? probeUniformBlankJpegBase64;
 
   let active: ActiveShareState | null = null;
 
@@ -163,6 +292,64 @@ export function createSquirewrightLiveShareProvider(
     void Promise.resolve(options.onHandback?.()).catch(() => undefined);
   };
 
+  const teardownChromeSession = async (
+    state: ActiveShareState,
+    cdpSessionId: string,
+  ): Promise<void> => {
+    if (state.pendingAuth !== null && state.pendingAuth.cdpSessionId === cdpSessionId) {
+      const pendingAuth = state.pendingAuth;
+      state.pendingAuth = null;
+      await driver.client
+        .send(
+          "Fetch.continueWithAuth",
+          {
+            requestId: pendingAuth.requestId,
+            authChallengeResponse: { response: "CancelAuth" },
+          },
+          { sessionId: cdpSessionId, timeoutMs: 2_000 },
+        )
+        .catch(() => undefined);
+    }
+    const configured = state.configuredSessions.get(cdpSessionId);
+    if (configured === undefined) return;
+    state.configuredSessions.delete(cdpSessionId);
+    configured.unregisterAuth();
+    const disableCalls: Array<Promise<unknown>> = [
+      driver.client
+        .send("FedCm.disable", undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 })
+        .catch(() => undefined),
+    ];
+    if (state.webAuthnFastFail) {
+      for (const authenticatorId of configured.webAuthnAuthenticatorIds) {
+        disableCalls.push(
+          driver.client
+            .send(
+              "WebAuthn.removeVirtualAuthenticator",
+              { authenticatorId },
+              { sessionId: cdpSessionId, timeoutMs: 2_000 },
+            )
+            .catch(() => undefined),
+        );
+      }
+      disableCalls.push(
+        driver.client
+          .send("WebAuthn.disable", undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 })
+          .catch(() => undefined),
+      );
+    }
+    if (
+      configured.enabledFetch &&
+      !(typeof driver.hasProxyAuth === "function" && driver.hasProxyAuth())
+    ) {
+      disableCalls.push(
+        driver.client
+          .send("Fetch.disable", undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 })
+          .catch(() => undefined),
+      );
+    }
+    await Promise.all(disableCalls);
+  };
+
   const stopActive = async (): Promise<void> => {
     const current = active;
     if (current === null || current.life.stopped) return;
@@ -173,6 +360,9 @@ export function createSquirewrightLiveShareProvider(
     clearInterval(current.fallbackTimer);
     current.offScreencast();
     current.offDialogs();
+    current.offFedCmShown();
+    current.offFedCmClosed();
+    current.offFileChooser();
     current.offLifecycle();
     current.offClose();
 
@@ -180,6 +370,20 @@ export function createSquirewrightLiveShareProvider(
       current.control = "agent";
       options.onControlChanged?.("agent");
       triggerHandbackOnce(current);
+    }
+
+    await Promise.all(
+      [...current.configuredSessions.keys()].map((sid) => teardownChromeSession(current, sid)),
+    );
+
+    if (current.uploadTempDir !== null) {
+      const dirToRemove = current.uploadTempDir;
+      current.uploadTempDir = null;
+      try {
+        rmSync(dirToRemove, { recursive: true, force: true });
+      } catch {
+        // Best-effort temp upload cleanup.
+      }
     }
 
     await driver.client
@@ -236,6 +440,10 @@ export function createSquirewrightLiveShareProvider(
       let streamGeneration = 0;
       let readyGeneration = 0;
       let stopScreencastPromise: Promise<void> | null = null;
+      let suppressNextPointerUp = false;
+      let suppressNextTouchEnd = false;
+      let consecutiveBlankFrames = 0;
+      let blankCheckInFlight = false;
       const life = { stopped: false };
       const isTargetReady = (): boolean => !life.stopped && readyGeneration === streamGeneration;
       const resolvedHandoffBaseUrl =
@@ -302,12 +510,277 @@ export function createSquirewrightLiveShareProvider(
         };
       };
 
+      const buildFedCmPayload = (state: ActiveShareState | null): Record<string, unknown> => {
+        const pending = state?.pendingFedCm ?? null;
+        if (pending === null || pending.pageId !== getActivePageId()) {
+          return {
+            type: "fedcm_dialog",
+            dialogId: null,
+            dialogType: "",
+            title: "",
+            subtitle: "",
+            accounts: [],
+          };
+        }
+        return {
+          type: "fedcm_dialog",
+          dialogId: pending.dialogId,
+          dialogType: pending.dialogType,
+          title: pending.title,
+          subtitle: pending.subtitle,
+          accounts: pending.accounts,
+        };
+      };
+
+      const buildSelectPayload = (state: ActiveShareState | null): Record<string, unknown> => {
+        const pending = state?.pendingSelect ?? null;
+        if (pending === null || pending.pageId !== getActivePageId()) {
+          return { type: "select_menu", selectId: null, label: "", options: [] };
+        }
+        return {
+          type: "select_menu",
+          selectId: pending.selectId,
+          label: driver.maskOutput(pending.label),
+          options: pending.options.map((opt) => ({
+            index: opt.index,
+            value: driver.maskOutput(opt.value),
+            label: driver.maskOutput(opt.label),
+            disabled: opt.disabled,
+            selected: opt.selected,
+            ...(opt.group !== undefined && opt.group.length > 0
+              ? { group: driver.maskOutput(opt.group) }
+              : {}),
+          })),
+        };
+      };
+
+      const buildAuthPayload = (state: ActiveShareState | null): Record<string, unknown> => {
+        const pending = state?.pendingAuth ?? null;
+        if (pending === null) {
+          return { type: "auth_required", id: null, origin: "", scheme: "", realm: "" };
+        }
+        return {
+          type: "auth_required",
+          id: pending.id,
+          origin: driver.maskOutput(pending.origin),
+          scheme: pending.scheme,
+          realm: driver.maskOutput(pending.realm),
+        };
+      };
+
+      const buildFileChooserPayload = (state: ActiveShareState | null): Record<string, unknown> => {
+        const pending = state?.pendingFileChooser ?? null;
+        if (pending === null || pending.pageId !== getActivePageId()) {
+          return {
+            type: "file_chooser",
+            id: null,
+            mode: "",
+            multiple: false,
+            accept: "",
+            canUpload: false,
+            maxFiles: 0,
+            maxFileBytes: MAX_UPLOAD_FILE_BYTES,
+            maxTotalBytes: MAX_UPLOAD_TOTAL_BYTES,
+          };
+        }
+        return {
+          type: "file_chooser",
+          id: pending.id,
+          mode: pending.mode,
+          multiple: pending.mode === "selectMultiple",
+          accept: pending.accept ?? "",
+          canUpload: pending.backendNodeId !== undefined,
+          maxFiles: pending.mode === "selectMultiple" ? MAX_UPLOAD_FILES : 1,
+          maxFileBytes: MAX_UPLOAD_FILE_BYTES,
+          maxTotalBytes: MAX_UPLOAD_TOTAL_BYTES,
+        };
+      };
+
+      const buildWebAuthnNoticePayload = (): Record<string, unknown> => ({
+        type: "webauthn_notice",
+        active: webAuthnFastFail,
+        message: webAuthnFastFail ? WEBAUTHN_NOTICE_MESSAGE : "",
+      });
+
+      const buildRenderNoticePayload = (
+        state: ActiveShareState | null,
+      ): Record<string, unknown> => ({
+        type: "render_notice",
+        kind: state?.renderNoticeActive === true ? "blank_frame_detected" : null,
+        message: state?.renderNoticeActive === true ? BLANK_FRAME_NOTICE_MESSAGE : "",
+      });
+
       const broadcast = (payload: Record<string, unknown>): void => {
         if (life.stopped) return;
         const ws = active?.controllingSocket ?? null;
         if (ws === null || ws.readyState !== WebSocket.OPEN) return;
         if (payload.type === "frame" && ws.bufferedAmount >= 1_000_000) return;
         ws.send(JSON.stringify(payload));
+      };
+
+      const inspectFrameForBlankRendering = (frameBase64: string): void => {
+        const current = active;
+        if (current === null || life.stopped || blankCheckInFlight || isFrameBlanked()) return;
+        const pageInfo = driver.getPageUrlAndOrigin(getActivePageId());
+        const currentUrl = pageInfo?.url ?? "";
+        if (currentUrl.length === 0 || currentUrl === "about:blank") {
+          consecutiveBlankFrames = 0;
+          return;
+        }
+        blankCheckInFlight = true;
+        void checkUniformBlank(frameBase64)
+          .then((isBlank) => {
+            if (isBlank === null) return;
+            if (life.stopped || active !== current || isFrameBlanked()) return;
+            if (isBlank) {
+              consecutiveBlankFrames += 1;
+              if (consecutiveBlankFrames >= blankFrameThreshold && !current.renderNoticeActive) {
+                current.renderNoticeActive = true;
+                broadcast(buildRenderNoticePayload(current));
+                options.onBlankFramesDetected?.({
+                  consecutiveBlankFrames,
+                  url: driver.maskOutput(currentUrl),
+                });
+              }
+            } else {
+              consecutiveBlankFrames = 0;
+              if (current.renderNoticeActive) {
+                current.renderNoticeActive = false;
+                broadcast(buildRenderNoticePayload(current));
+              }
+            }
+          })
+          .catch(() => undefined)
+          .finally(() => {
+            blankCheckInFlight = false;
+          });
+      };
+
+      const handleAuthChallenge = (event: SquirewrightAuthChallengeEvent): boolean => {
+        const current = active;
+        if (current === null || life.stopped) return false;
+        const ownsSession = current.ownedPages.some(
+          (p) => p.cdpSessionId === event.cdpSessionId || p.pageId === event.pageId,
+        );
+        if (!ownsSession) return false;
+        if (current.pendingAuth !== null) {
+          const prior = current.pendingAuth;
+          void driver.client
+            .send(
+              "Fetch.continueWithAuth",
+              {
+                requestId: prior.requestId,
+                authChallengeResponse: { response: "CancelAuth" },
+              },
+              { sessionId: prior.cdpSessionId, timeoutMs: 2_000 },
+            )
+            .catch(() => undefined);
+        }
+        current.pendingAuth = {
+          id: randomUUID(),
+          requestId: event.requestId,
+          cdpSessionId: event.cdpSessionId,
+          pageId: event.pageId,
+          origin: event.origin || event.url,
+          scheme: event.scheme || "Basic",
+          realm: event.realm || "",
+        };
+        broadcast(buildAuthPayload(current));
+        return true;
+      };
+
+      const configureChromeSession = async (
+        state: ActiveShareState,
+        cdpSessionId: string,
+      ): Promise<void> => {
+        if (life.stopped || state.configuredSessions.has(cdpSessionId)) return;
+        const unregisterAuth =
+          typeof driver.registerAuthChallengeHandler === "function"
+            ? driver.registerAuthChallengeHandler(cdpSessionId, handleAuthChallenge)
+            : () => undefined;
+        const needFetchEnable = !(
+          typeof driver.hasProxyAuth === "function" && driver.hasProxyAuth()
+        );
+        const sessionRecord: ConfiguredChromeSession = {
+          enabledFetch: needFetchEnable,
+          unregisterAuth,
+          webAuthnAuthenticatorIds: [],
+        };
+        state.configuredSessions.set(cdpSessionId, sessionRecord);
+        const setupCalls: Array<Promise<unknown>> = [
+          driver.client
+            .send(
+              "FedCm.enable",
+              { disableRejectionDelay: true },
+              {
+                sessionId: cdpSessionId,
+                timeoutMs: 2_000,
+                ...(signal !== undefined ? { signal } : {}),
+              },
+            )
+            .catch(() => undefined),
+        ];
+        if (state.webAuthnFastFail) {
+          // Chromium's virtual WebAuthn environment with zero authenticators waits out
+          // the full site timeout (60s+) on both `get()` and `create()`. Register empty
+          // non-verifying USB and internal virtual authenticators so every `get()` and
+          // `create()` (across platform/cross-platform and required/preferred/discouraged)
+          // fails fast (~1 ms) with `NotAllowedError` and never mints a credential.
+          setupCalls.push(
+            driver.client
+              .send(
+                "WebAuthn.enable",
+                { enableUI: false },
+                {
+                  sessionId: cdpSessionId,
+                  timeoutMs: 2_000,
+                  ...(signal !== undefined ? { signal } : {}),
+                },
+              )
+              .then(async () => {
+                for (const transport of ["usb", "internal"] as const) {
+                  const added = await driver.client.send<{ authenticatorId?: string }>(
+                    "WebAuthn.addVirtualAuthenticator",
+                    {
+                      options: {
+                        protocol: "ctap2",
+                        transport,
+                        hasResidentKey: true,
+                        hasUserVerification: true,
+                        isUserVerified: false,
+                        automaticPresenceSimulation: true,
+                      },
+                    },
+                    {
+                      sessionId: cdpSessionId,
+                      timeoutMs: 2_000,
+                      ...(signal !== undefined ? { signal } : {}),
+                    },
+                  );
+                  if (typeof added?.authenticatorId === "string") {
+                    sessionRecord.webAuthnAuthenticatorIds.push(added.authenticatorId);
+                  }
+                }
+              })
+              .catch(() => undefined),
+          );
+        }
+        if (needFetchEnable) {
+          setupCalls.push(
+            driver.client
+              .send(
+                "Fetch.enable",
+                { patterns: [{ urlPattern: "*" }], handleAuthRequests: true },
+                {
+                  sessionId: cdpSessionId,
+                  timeoutMs: 2_000,
+                  ...(signal !== undefined ? { signal } : {}),
+                },
+              )
+              .catch(() => undefined),
+          );
+        }
+        await Promise.all(setupCalls);
       };
 
       const emitBlankIfSensitive = (): boolean => {
@@ -404,6 +877,16 @@ export function createSquirewrightLiveShareProvider(
         }
         current.activePageId = nextPageId;
         current.activeCdpSessionId = nextCdpSessionId;
+        current.pendingSelect = null;
+        current.pendingFileChooser = null;
+        if (current.pendingFedCm !== null && current.pendingFedCm.pageId !== nextPageId) {
+          current.pendingFedCm = null;
+        }
+        consecutiveBlankFrames = 0;
+        if (current.renderNoticeActive) {
+          current.renderNoticeActive = false;
+        }
+        await configureChromeSession(current, nextCdpSessionId);
         await syncViewportGeometry(nextCdpSessionId);
         if (!isSwitchStillValid()) {
           if (current.pendingTargetPageId === nextPageId && streamGeneration === nextGen) {
@@ -415,6 +898,11 @@ export function createSquirewrightLiveShareProvider(
         // frames or viewer input for the new target.
         broadcast(buildNavigationPayload());
         broadcast(buildDialogsPayload());
+        broadcast(buildFedCmPayload(current));
+        broadcast(buildSelectPayload(current));
+        broadcast(buildAuthPayload(current));
+        broadcast(buildFileChooserPayload(current));
+        broadcast(buildRenderNoticePayload(current));
         current.pendingTargetPageId = null;
         readyGeneration = nextGen;
         await driver.client
@@ -465,8 +953,38 @@ export function createSquirewrightLiveShareProvider(
           if (phase !== "down" && phase !== "move" && phase !== "up") return;
           await claimHumanControl();
           if (!isTargetStillValid(boundCdpSid)) return;
-          const button =
-            msg.button === "middle" || msg.button === "right" ? msg.button : "left";
+          const button = msg.button === "middle" || msg.button === "right" ? msg.button : "left";
+          if (phase === "up" && suppressNextPointerUp) {
+            suppressNextPointerUp = false;
+            return;
+          }
+          if (phase === "down" && button === "left") {
+            suppressNextPointerUp = false;
+            const current = active;
+            if (current !== null && current.pendingSelect !== null) {
+              current.pendingSelect = null;
+              broadcast(buildSelectPayload(current));
+            }
+            const selectMenu =
+              typeof driver.inspectSelectAtPoint === "function"
+                ? await driver.inspectSelectAtPoint(
+                    getActivePageId(),
+                    msg.x * frameWidth,
+                    msg.y * frameHeight,
+                  )
+                : null;
+            if (!isTargetStillValid(boundCdpSid)) return;
+            if (selectMenu !== null && current !== null) {
+              suppressNextPointerUp = true;
+              current.pendingSelect = {
+                ...selectMenu,
+                selectId: randomUUID(),
+                pageId: getActivePageId(),
+              };
+              broadcast(buildSelectPayload(current));
+              return;
+            }
+          }
           const eventType =
             phase === "down" ? "mousePressed" : phase === "up" ? "mouseReleased" : "mouseMoved";
           await driver.client.send(
@@ -517,11 +1035,41 @@ export function createSquirewrightLiveShareProvider(
           if (phase !== "start" && phase !== "move" && phase !== "end") return;
           await claimHumanControl();
           if (!isTargetStillValid(boundCdpSid)) return;
+          if (phase === "end" && suppressNextTouchEnd) {
+            suppressNextTouchEnd = false;
+            return;
+          }
+          if (phase === "start") {
+            suppressNextTouchEnd = false;
+            const current = active;
+            if (current !== null && current.pendingSelect !== null) {
+              current.pendingSelect = null;
+              broadcast(buildSelectPayload(current));
+            }
+            const selectMenu =
+              typeof driver.inspectSelectAtPoint === "function"
+                ? await driver.inspectSelectAtPoint(
+                    getActivePageId(),
+                    msg.x * frameWidth,
+                    msg.y * frameHeight,
+                  )
+                : null;
+            if (!isTargetStillValid(boundCdpSid)) return;
+            if (selectMenu !== null && current !== null) {
+              suppressNextTouchEnd = true;
+              current.pendingSelect = {
+                ...selectMenu,
+                selectId: randomUUID(),
+                pageId: getActivePageId(),
+              };
+              broadcast(buildSelectPayload(current));
+              return;
+            }
+          }
           await driver.client.send(
             "Input.dispatchTouchEvent",
             {
-              type:
-                phase === "start" ? "touchStart" : phase === "end" ? "touchEnd" : "touchMove",
+              type: phase === "start" ? "touchStart" : phase === "end" ? "touchEnd" : "touchMove",
               touchPoints:
                 phase === "end" ? [] : [{ x: msg.x * frameWidth, y: msg.y * frameHeight }],
             },
@@ -603,6 +1151,24 @@ export function createSquirewrightLiveShareProvider(
             },
             { sessionId: boundCdpSid, timeoutMs: 2_000 },
           );
+          if (key === "Tab" && isTargetStillValid(boundCdpSid)) {
+            const focusedSelect =
+              typeof driver.inspectFocusedSelect === "function"
+                ? await driver.inspectFocusedSelect(getActivePageId())
+                : null;
+            const current = active;
+            if (focusedSelect !== null && current !== null && isTargetStillValid(boundCdpSid)) {
+              current.pendingSelect = {
+                ...focusedSelect,
+                selectId: randomUUID(),
+                pageId: getActivePageId(),
+              };
+              broadcast(buildSelectPayload(current));
+            } else if (current !== null && current.pendingSelect !== null) {
+              current.pendingSelect = null;
+              broadcast(buildSelectPayload(current));
+            }
+          }
         }
       };
 
@@ -620,7 +1186,11 @@ export function createSquirewrightLiveShareProvider(
               cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
             }>("Page.getLayoutMetrics", undefined, { sessionId: cdpSid, timeoutMs: 2_000 })
             .catch(() => null);
-          if (!isTargetReady() || captureGen !== streamGeneration || getActiveCdpSessionId() !== cdpSid) {
+          if (
+            !isTargetReady() ||
+            captureGen !== streamGeneration ||
+            getActiveCdpSessionId() !== cdpSid
+          ) {
             return;
           }
           const vw = metrics?.cssVisualViewport?.clientWidth ?? 0;
@@ -640,7 +1210,11 @@ export function createSquirewrightLiveShareProvider(
             },
             { sessionId: cdpSid, timeoutMs: 3_000 },
           );
-          if (!isTargetReady() || captureGen !== streamGeneration || getActiveCdpSessionId() !== cdpSid) {
+          if (
+            !isTargetReady() ||
+            captureGen !== streamGeneration ||
+            getActiveCdpSessionId() !== cdpSid
+          ) {
             return;
           }
           if (emitBlankIfSensitive()) return;
@@ -648,6 +1222,7 @@ export function createSquirewrightLiveShareProvider(
             lastFrameAt = Date.now();
             latestFrameData = shot.data;
             broadcast({ type: "frame", data: shot.data });
+            inspectFrameForBlankRendering(shot.data);
           }
         } catch {
           // A navigating target can briefly refuse a fallback frame; next tick retries.
@@ -662,6 +1237,7 @@ export function createSquirewrightLiveShareProvider(
         {
           token,
           html: renderViewerHtml(resolvedHandoffBaseUrl),
+          handoffBaseUrl: resolvedHandoffBaseUrl,
           onTunnelRecovered: (newUrl) => {
             const current = active;
             if (current === null || life.stopped) return;
@@ -682,11 +1258,17 @@ export function createSquirewrightLiveShareProvider(
             current.controllingSocket = ws;
 
             ws.send(JSON.stringify({ type: "control", state: current.control }));
+            ws.send(JSON.stringify(buildWebAuthnNoticePayload()));
             if (!isTargetReady()) {
               ws.send(JSON.stringify({ type: "blank" }));
             } else {
               ws.send(JSON.stringify(buildDialogsPayload()));
               ws.send(JSON.stringify(buildNavigationPayload()));
+              ws.send(JSON.stringify(buildFedCmPayload(current)));
+              ws.send(JSON.stringify(buildSelectPayload(current)));
+              ws.send(JSON.stringify(buildAuthPayload(current)));
+              ws.send(JSON.stringify(buildFileChooserPayload(current)));
+              ws.send(JSON.stringify(buildRenderNoticePayload(current)));
               if (isFrameBlanked()) {
                 latestFrameData = null;
                 lastBlankedSent = true;
@@ -730,9 +1312,13 @@ export function createSquirewrightLiveShareProvider(
               // adopted while the message was waiting in the queue or awaiting
               // claimHumanControl().
               const expectedGen = isTargetReady() ? readyGeneration : -1;
-              // Handle `native_dialog` out-of-band because a prior pointer-up
-              // input may be blocked on that dialog in the browser.
-              if (raw.length <= MAX_DIALOG_INPUT_BYTES) {
+              // Handle browser-chrome overlays out-of-band because a prior input
+              // or navigation may be blocked waiting on the modal/challenge.
+              const allowUploadEnvelope =
+                current.pendingFileChooser !== null &&
+                raw.length > MAX_DIALOG_INPUT_BYTES &&
+                raw.length <= MAX_FILE_UPLOAD_MESSAGE_BYTES;
+              if (raw.length <= MAX_DIALOG_INPUT_BYTES || allowUploadEnvelope) {
                 try {
                   const parsed: unknown = JSON.parse(raw);
                   if (
@@ -767,6 +1353,344 @@ export function createSquirewrightLiveShareProvider(
                       });
                     return;
                   }
+
+                  if (
+                    isRecord(parsed) &&
+                    (parsed.type === "fedcm_select" ||
+                      parsed.type === "fedcm_dismiss" ||
+                      parsed.type === "fedcm_click_button") &&
+                    typeof parsed.dialogId === "string"
+                  ) {
+                    const pending = current.pendingFedCm;
+                    if (pending === null || pending.dialogId !== parsed.dialogId) {
+                      broadcast(buildFedCmPayload(current));
+                      return;
+                    }
+                    const targetDialogId = pending.dialogId;
+                    const targetCdpSid = pending.cdpSessionId;
+                    if (parsed.type === "fedcm_select") {
+                      const accountIndex = parsed.accountIndex;
+                      if (
+                        typeof accountIndex !== "number" ||
+                        !Number.isInteger(accountIndex) ||
+                        accountIndex < 0 ||
+                        accountIndex >= pending.accounts.length
+                      ) {
+                        return;
+                      }
+                      current.pendingFedCm = null;
+                      void claimHumanControl()
+                        .then(async () => {
+                          if (
+                            life.stopped ||
+                            active !== current ||
+                            current.controllingSocket !== ws
+                          ) {
+                            return;
+                          }
+                          await driver.client.send(
+                            "FedCm.selectAccount",
+                            { dialogId: targetDialogId, accountIndex },
+                            { sessionId: targetCdpSid, timeoutMs: 3_000 },
+                          );
+                        })
+                        .catch(() => undefined)
+                        .finally(() => {
+                          broadcast(buildFedCmPayload(current));
+                          void captureFallbackFrame();
+                        });
+                      return;
+                    }
+                    if (parsed.type === "fedcm_click_button") {
+                      const dialogButton =
+                        typeof parsed.dialogButton === "string"
+                          ? parsed.dialogButton
+                          : "ConfirmIdpLoginContinue";
+                      current.pendingFedCm = null;
+                      void claimHumanControl()
+                        .then(async () => {
+                          if (
+                            life.stopped ||
+                            active !== current ||
+                            current.controllingSocket !== ws
+                          ) {
+                            return;
+                          }
+                          await driver.client.send(
+                            "FedCm.clickDialogButton",
+                            { dialogId: targetDialogId, dialogButton },
+                            { sessionId: targetCdpSid, timeoutMs: 3_000 },
+                          );
+                        })
+                        .catch(() => undefined)
+                        .finally(() => {
+                          broadcast(buildFedCmPayload(current));
+                          void captureFallbackFrame();
+                        });
+                      return;
+                    }
+                    current.pendingFedCm = null;
+                    void claimHumanControl()
+                      .then(async () => {
+                        if (
+                          life.stopped ||
+                          active !== current ||
+                          current.controllingSocket !== ws
+                        ) {
+                          return;
+                        }
+                        await driver.client.send(
+                          "FedCm.dismissDialog",
+                          { dialogId: targetDialogId, triggerCooldown: false },
+                          { sessionId: targetCdpSid, timeoutMs: 3_000 },
+                        );
+                      })
+                      .catch(() => undefined)
+                      .finally(() => {
+                        broadcast(buildFedCmPayload(current));
+                        void captureFallbackFrame();
+                      });
+                    return;
+                  }
+
+                  if (
+                    isRecord(parsed) &&
+                    (parsed.type === "select_option" || parsed.type === "select_dismiss") &&
+                    typeof parsed.selectId === "string"
+                  ) {
+                    const pending = current.pendingSelect;
+                    if (pending === null || pending.selectId !== parsed.selectId) {
+                      broadcast(buildSelectPayload(current));
+                      return;
+                    }
+                    current.pendingSelect = null;
+                    if (parsed.type === "select_dismiss") {
+                      broadcast(buildSelectPayload(current));
+                      return;
+                    }
+                    const index = parsed.index;
+                    if (
+                      typeof index !== "number" ||
+                      !Number.isInteger(index) ||
+                      index < 0 ||
+                      index >= pending.options.length
+                    ) {
+                      broadcast(buildSelectPayload(current));
+                      return;
+                    }
+                    if (expectedGen < 0) {
+                      broadcast(buildSelectPayload(current));
+                      return;
+                    }
+                    void claimHumanControl()
+                      .then(async () => {
+                        if (
+                          life.stopped ||
+                          active !== current ||
+                          current.controllingSocket !== ws ||
+                          !isTargetReady() ||
+                          streamGeneration !== expectedGen ||
+                          readyGeneration !== expectedGen
+                        ) {
+                          return;
+                        }
+                        await driver.applySelectOption(
+                          pending.cdpSessionId,
+                          pending.cdpFrameId,
+                          pending.backendNodeId,
+                          index,
+                        );
+                      })
+                      .catch(() => undefined)
+                      .finally(() => {
+                        broadcast(buildSelectPayload(current));
+                        void captureFallbackFrame();
+                      });
+                    return;
+                  }
+
+                  if (
+                    isRecord(parsed) &&
+                    parsed.type === "auth_response" &&
+                    typeof parsed.id === "string" &&
+                    (parsed.action === "provide" || parsed.action === "cancel")
+                  ) {
+                    const pending = current.pendingAuth;
+                    if (pending === null || pending.id !== parsed.id) {
+                      broadcast(buildAuthPayload(current));
+                      return;
+                    }
+                    // Extract credentials locally and clear pending state immediately;
+                    // values are forwarded strictly to CDP and never stored or logged.
+                    const username =
+                      parsed.action === "provide" &&
+                      typeof parsed.username === "string" &&
+                      parsed.username.length <= 1_024
+                        ? parsed.username
+                        : "";
+                    const password =
+                      parsed.action === "provide" &&
+                      typeof parsed.password === "string" &&
+                      parsed.password.length <= 1_024
+                        ? parsed.password
+                        : "";
+                    if (
+                      parsed.action === "provide" &&
+                      (typeof parsed.username !== "string" ||
+                        parsed.username.length > 1_024 ||
+                        typeof parsed.password !== "string" ||
+                        parsed.password.length > 1_024)
+                    ) {
+                      return;
+                    }
+                    current.pendingAuth = null;
+                    broadcast(buildAuthPayload(current));
+                    const authChallengeResponse =
+                      parsed.action === "provide"
+                        ? { response: "ProvideCredentials", username, password }
+                        : { response: "CancelAuth" };
+                    void claimHumanControl()
+                      .then(async () => {
+                        if (
+                          life.stopped ||
+                          active !== current ||
+                          current.controllingSocket !== ws
+                        ) {
+                          await driver.client
+                            .send(
+                              "Fetch.continueWithAuth",
+                              {
+                                requestId: pending.requestId,
+                                authChallengeResponse: { response: "CancelAuth" },
+                              },
+                              { sessionId: pending.cdpSessionId, timeoutMs: 2_000 },
+                            )
+                            .catch(() => undefined);
+                          return;
+                        }
+                        await driver.client.send(
+                          "Fetch.continueWithAuth",
+                          {
+                            requestId: pending.requestId,
+                            authChallengeResponse,
+                          },
+                          { sessionId: pending.cdpSessionId, timeoutMs: 3_000 },
+                        );
+                      })
+                      .catch(() => undefined)
+                      .finally(() => {
+                        void captureFallbackFrame();
+                      });
+                    return;
+                  }
+
+                  if (
+                    isRecord(parsed) &&
+                    parsed.type === "file_chooser_response" &&
+                    typeof parsed.id === "string" &&
+                    (parsed.action === "dismiss" || parsed.action === "upload")
+                  ) {
+                    const pending = current.pendingFileChooser;
+                    if (pending === null || pending.id !== parsed.id) {
+                      broadcast(buildFileChooserPayload(current));
+                      return;
+                    }
+                    if (parsed.action === "dismiss") {
+                      current.pendingFileChooser = null;
+                      broadcast(buildFileChooserPayload(current));
+                      return;
+                    }
+                    const rejectFileBatch = (message: string): void => {
+                      broadcast({
+                        type: "file_chooser_error",
+                        id: pending.id,
+                        message,
+                      });
+                    };
+                    if (pending.backendNodeId === undefined || !Array.isArray(parsed.files)) {
+                      rejectFileBatch("File upload is not available for this control.");
+                      return;
+                    }
+                    const maxAllowed = pending.mode === "selectMultiple" ? MAX_UPLOAD_FILES : 1;
+                    if (parsed.files.length === 0 || parsed.files.length > maxAllowed) {
+                      rejectFileBatch(
+                        `Choose between 1 and ${maxAllowed} file(s), or click Dismiss.`,
+                      );
+                      return;
+                    }
+                    const decodedFiles: Array<{ name: string; bytes: Buffer }> = [];
+                    let totalBytes = 0;
+                    const maxFileMb = Math.round(MAX_UPLOAD_FILE_BYTES / (1024 * 1024));
+                    const maxTotalMb = Math.round(MAX_UPLOAD_TOTAL_BYTES / (1024 * 1024));
+                    for (let i = 0; i < parsed.files.length; i += 1) {
+                      const rawFile = parsed.files[i];
+                      if (
+                        !isRecord(rawFile) ||
+                        typeof rawFile.name !== "string" ||
+                        typeof rawFile.dataBase64 !== "string"
+                      ) {
+                        rejectFileBatch("Invalid file payload. Please select files again.");
+                        return;
+                      }
+                      const bytes = Buffer.from(rawFile.dataBase64, "base64");
+                      if (bytes.length > MAX_UPLOAD_FILE_BYTES) {
+                        rejectFileBatch(
+                          `"${sanitizeUploadFilename(rawFile.name, i)}" exceeds the ${maxFileMb} MB per-file limit.`,
+                        );
+                        return;
+                      }
+                      totalBytes += bytes.length;
+                      if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
+                        rejectFileBatch(
+                          `Selected files exceed the ${maxTotalMb} MB combined upload limit. Choose fewer or smaller files, or click Dismiss.`,
+                        );
+                        return;
+                      }
+                      decodedFiles.push({
+                        name: sanitizeUploadFilename(rawFile.name, i),
+                        bytes,
+                      });
+                    }
+                    current.pendingFileChooser = null;
+                    void claimHumanControl()
+                      .then(async () => {
+                        if (
+                          life.stopped ||
+                          active !== current ||
+                          current.controllingSocket !== ws
+                        ) {
+                          return;
+                        }
+                        if (current.uploadTempDir === null) {
+                          current.uploadTempDir = mkdtempSync(
+                            join(tmpdir(), "ts-live-share-upload-"),
+                          );
+                        }
+                        const batchDir = join(current.uploadTempDir, randomUUID());
+                        mkdirSync(batchDir, { recursive: true, mode: 0o700 });
+                        const paths: string[] = [];
+                        for (let i = 0; i < decodedFiles.length; i += 1) {
+                          const f = decodedFiles[i]!;
+                          const targetPath = join(batchDir, `${i}-${f.name}`);
+                          writeFileSync(targetPath, f.bytes, { mode: 0o600 });
+                          paths.push(targetPath);
+                        }
+                        await driver.client.send(
+                          "DOM.setFileInputFiles",
+                          { backendNodeId: pending.backendNodeId, files: paths },
+                          { sessionId: pending.cdpSessionId, timeoutMs: 3_000 },
+                        );
+                      })
+                      .catch(() => undefined)
+                      .finally(() => {
+                        broadcast(buildFileChooserPayload(current));
+                        void captureFallbackFrame();
+                      });
+                    return;
+                  }
+                  if (allowUploadEnvelope) {
+                    return;
+                  }
                 } catch {
                   return;
                 }
@@ -786,7 +1710,7 @@ export function createSquirewrightLiveShareProvider(
       );
 
       const shareUrl = registration.url;
-      const expiresAt = new Date(Date.now() + SHARE_LIFETIME_MS).toISOString();
+      const expiresAt = new Date(Date.now() + shareLifetimeMs).toISOString();
 
       const offScreencast = driver.client.onEvent("Page.screencastFrame", (params, sid) => {
         if (sid !== getActiveCdpSessionId() || life.stopped) return;
@@ -814,6 +1738,7 @@ export function createSquirewrightLiveShareProvider(
           }
           latestFrameData = data;
           broadcast({ type: "frame", data });
+          inspectFrameForBlankRendering(data);
         }
       });
 
@@ -822,6 +1747,92 @@ export function createSquirewrightLiveShareProvider(
           broadcast(buildDialogsPayload());
         }
       });
+
+      const offFedCmShown = driver.client.onEvent("FedCm.dialogShown", (params, sid) => {
+        const current = active;
+        if (current === null || life.stopped || sid === undefined) return;
+        const owned = current.ownedPages.find((p) => p.cdpSessionId === sid);
+        if (owned === undefined) return;
+        const dialogId = typeof params.dialogId === "string" ? params.dialogId : "";
+        if (dialogId.length === 0) return;
+        const rawAccounts = Array.isArray(params.accounts) ? params.accounts : [];
+        const accounts: PendingFedCmAccount[] = rawAccounts.map((acc, index) => {
+          const rec = isRecord(acc) ? acc : {};
+          return {
+            index,
+            accountId: typeof rec.accountId === "string" ? rec.accountId : String(index),
+            name: driver.maskOutput(typeof rec.name === "string" ? rec.name : ""),
+            email: driver.maskOutput(typeof rec.email === "string" ? rec.email : ""),
+            givenName: driver.maskOutput(typeof rec.givenName === "string" ? rec.givenName : ""),
+            idpConfigUrl: typeof rec.idpConfigUrl === "string" ? rec.idpConfigUrl : "",
+            loginState: typeof rec.loginState === "string" ? rec.loginState : "",
+          };
+        });
+        current.pendingFedCm = {
+          cdpSessionId: sid,
+          pageId: owned.pageId,
+          dialogId,
+          dialogType: typeof params.dialogType === "string" ? params.dialogType : "AccountChooser",
+          title: driver.maskOutput(typeof params.title === "string" ? params.title : "Sign in"),
+          subtitle: driver.maskOutput(typeof params.subtitle === "string" ? params.subtitle : ""),
+          accounts,
+        };
+        if (owned.pageId === getActivePageId()) {
+          broadcast(buildFedCmPayload(current));
+        }
+      });
+
+      const offFedCmClosed = driver.client.onEvent("FedCm.dialogClosed", (params, sid) => {
+        const current = active;
+        if (current === null || life.stopped) return;
+        const closedId = typeof params.dialogId === "string" ? params.dialogId : "";
+        if (
+          current.pendingFedCm !== null &&
+          (closedId.length === 0 ||
+            current.pendingFedCm.dialogId === closedId ||
+            (sid !== undefined && current.pendingFedCm.cdpSessionId === sid))
+        ) {
+          current.pendingFedCm = null;
+          broadcast(buildFedCmPayload(current));
+        }
+      });
+
+      const offFileChooser =
+        typeof driver.onFileChooserOpened === "function"
+          ? driver.onFileChooserOpened((event: SquirewrightFileChooserEvent) => {
+              const current = active;
+              if (current === null || life.stopped) return;
+              if (event.pageId !== getActivePageId()) return;
+              const chooserId = randomUUID();
+              const setAndBroadcast = (accept?: string): void => {
+                if (life.stopped || active !== current || event.pageId !== getActivePageId())
+                  return;
+                current.pendingFileChooser = {
+                  id: chooserId,
+                  pageId: event.pageId,
+                  cdpSessionId: event.cdpSessionId,
+                  frameId: event.frameId,
+                  mode: event.mode,
+                  ...(event.backendNodeId !== undefined
+                    ? { backendNodeId: event.backendNodeId }
+                    : {}),
+                  ...(accept !== undefined ? { accept } : {}),
+                };
+                broadcast(buildFileChooserPayload(current));
+              };
+              if (
+                event.backendNodeId !== undefined &&
+                typeof driver.inspectFileInputAccept === "function"
+              ) {
+                void driver
+                  .inspectFileInputAccept(event.cdpSessionId, event.backendNodeId)
+                  .then((accept) => setAndBroadcast(accept))
+                  .catch(() => setAndBroadcast(undefined));
+              } else {
+                setAndBroadcast(undefined);
+              }
+            })
+          : () => undefined;
 
       const offLifecycle = driver.onPageLifecycle((event) => {
         const current = active;
@@ -846,6 +1857,15 @@ export function createSquirewrightLiveShareProvider(
 
         if (event.kind === "navigated") {
           if (event.pageId === current.activePageId) {
+            consecutiveBlankFrames = 0;
+            if (current.pendingSelect !== null) {
+              current.pendingSelect = null;
+              broadcast(buildSelectPayload(current));
+            }
+            if (current.pendingFileChooser !== null) {
+              current.pendingFileChooser = null;
+              broadcast(buildFileChooserPayload(current));
+            }
             broadcast({
               type: "navigation",
               url: driver.maskOutput(event.url),
@@ -859,6 +1879,9 @@ export function createSquirewrightLiveShareProvider(
           const idx = current.ownedPages.findIndex((p) => p.pageId === event.pageId);
           if (idx < 0) return;
           const [closedEntry] = current.ownedPages.splice(idx, 1);
+          if (closedEntry !== undefined) {
+            void teardownChromeSession(current, closedEntry.cdpSessionId);
+          }
           const closedOpenerId = closedEntry?.openerPageId ?? null;
           // Preserve the ancestor chain for any surviving children of the closed page.
           for (const entry of current.ownedPages) {
@@ -903,7 +1926,7 @@ export function createSquirewrightLiveShareProvider(
 
       const timer = setTimeout(() => {
         void stopActive();
-      }, SHARE_LIFETIME_MS);
+      }, shareLifetimeMs);
       timer.unref();
 
       active = {
@@ -911,6 +1934,8 @@ export function createSquirewrightLiveShareProvider(
         ownedPages: [
           { pageId: handle.pageId, cdpSessionId: initialCdpSessionId, openerPageId: null },
         ],
+        configuredSessions: new Map(),
+        webAuthnFastFail,
         activePageId: handle.pageId,
         activeCdpSessionId: initialCdpSessionId,
         pendingTargetPageId: null,
@@ -924,16 +1949,27 @@ export function createSquirewrightLiveShareProvider(
         fallbackTimer,
         offScreencast,
         offDialogs,
+        offFedCmShown,
+        offFedCmClosed,
+        offFileChooser,
         offLifecycle,
         offClose,
         ...(onEnded !== undefined ? { onEnded } : {}),
         life,
         broadcast,
         handbackTriggered: false,
+        pendingFedCm: null,
+        pendingSelect: null,
+        pendingAuth: null,
+        pendingFileChooser: null,
+        uploadTempDir: null,
+        renderNoticeActive: false,
       };
       if (initialControl === "human") {
         options.onControlChanged?.("human");
       }
+
+      await configureChromeSession(active, initialCdpSessionId);
 
       // Do NOT swallow screencast startup failures: if CDP refuses to start
       // streaming, tear down cleanly and propagate the error.
@@ -1006,8 +2042,11 @@ export function createSquirewrightLiveShareProvider(
       return active.control;
     },
 
-    sendHandoff: () => {
+    sendHandoff: (handoffUrl?: string) => {
       if (active === null || active.life.stopped) return false;
+      if (handoffUrl !== undefined) {
+        active.registration.publishHandoff(handoffUrl);
+      }
       active.broadcast({ type: "handoff" });
       return true;
     },

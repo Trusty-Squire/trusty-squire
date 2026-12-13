@@ -660,6 +660,7 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           TRUSTY_SQUIRE_BROKER_UNIT: "",
           TRUSTY_SQUIRE_PROFILE_DIR: profileDir,
           TRUSTY_SQUIRE_BROKER_SOCKET: socket,
+          TRUSTY_SQUIRE_LEGACY_NOVNC: "1",
           TS_LOGIN_PUBLIC_HOSTNAME: "finish-proof.invalid",
           TS_LOGIN_LOCAL_PORT: String(vncPort),
           UNIVERSAL_BOT_CHANNEL: "chrome",

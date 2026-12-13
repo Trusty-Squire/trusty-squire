@@ -1544,9 +1544,9 @@ async function runInstallClaim(
     kind: "confirm_failed",
     detail:
       `the install page opened in the shared browser's private display, which nothing here ` +
-      `can show: ${reason}. Recovery: install the noVNC helpers (x11vnc, websockify, ` +
-      `cloudflared — or set TS_LOGIN_PUBLIC_HOSTNAME and TS_LOGIN_LOCAL_PORT to use your own ` +
-      `tunnel) and run connect again`,
+      `can show: ${reason}. Recovery: install cloudflared — or set TS_LOGIN_PUBLIC_HOSTNAME ` +
+      `and TS_LOGIN_LOCAL_PORT to use your own tunnel — and run connect again (for legacy ` +
+      `noVNC fallback, set TRUSTY_SQUIRE_LEGACY_NOVNC=1 and install x11vnc/websockify)`,
     confirm_url: initiate.confirm_url,
     browser_location,
   };

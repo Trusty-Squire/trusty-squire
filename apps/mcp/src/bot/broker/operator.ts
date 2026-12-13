@@ -20,13 +20,10 @@ import {
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
 import type { CeremonyDisplayClip } from "../ceremony-window.js";
+import { namedTunnelConfig } from "../remote-login-display.js";
 import { currentProfileDir, profilePathIdentity, resolveNamedProfileDir } from "../profile.js";
 import type { ProxySettings } from "../browser-process-runtime.js";
-import {
-  parseEnvProxyOverride,
-  proxySettingsToUrl,
-  validateProxyUrl,
-} from "../proxy-url.js";
+import { parseEnvProxyOverride, proxySettingsToUrl, validateProxyUrl } from "../proxy-url.js";
 import {
   buildProfileProviderIdentities,
   readProfileSignInRecord,
@@ -52,11 +49,7 @@ import {
   type CaptchaVisionSolver,
   type Tier1CaptchaOptions,
 } from "../driver/index.js";
-import {
-  CookieFlushHoldTracker,
-  loadCookieJournal,
-  saveCookieJournal,
-} from "../cookie-journal.js";
+import { CookieFlushHoldTracker, loadCookieJournal, saveCookieJournal } from "../cookie-journal.js";
 import { BrokerTakeoverCoordinator } from "./takeover-coordinator.js";
 import type { LocalCaptchaVisionChallenge } from "../driver/types.js";
 import {
@@ -129,6 +122,7 @@ const openSchema = z
     ephemeral: z.boolean().optional(),
     ephemeralIdleTtlMs: z.number().int().min(1).max(MAX_EPHEMERAL_IDLE_TTL_MS).optional(),
     background: z.boolean().optional(),
+    callerHasDisplay: z.boolean().optional(),
     initialObservation: z.literal("drive").optional(),
     repl: z.boolean().optional(),
     captureDestination: sessionCaptureDestinationSchema.optional(),
@@ -271,10 +265,7 @@ const EXTERNAL_REVEAL_SCHEME: Record<"1password" | "bitwarden", string> = {
   bitwarden: "bw://",
 };
 
-function canonicalExternalRevealRef(
-  provider: "1password" | "bitwarden",
-  ref: string,
-): string {
+function canonicalExternalRevealRef(provider: "1password" | "bitwarden", ref: string): string {
   const trimmed = ref.trim();
   const scheme = EXTERNAL_REVEAL_SCHEME[provider];
   if (trimmed.toLowerCase().startsWith(scheme)) return trimmed;
@@ -494,6 +485,7 @@ interface ReplBridgeEntry {
   cleanup?: () => void;
   ceremonyDriver?: SquirewrightDriver;
   ceremonySessionView?: SquirewrightSessionView;
+  ceremonyProfileDir?: string;
   restoreCeremonyWindow?: (() => Promise<void>) | null;
 }
 
@@ -717,8 +709,7 @@ export class OperatorBroker implements BrokerTransportPort {
       );
       await this.config.onVaultUnlockPrompt?.(event);
     };
-    const revealApprover =
-      this.config.vaultRevealApprover ?? createApiVaultRevealApprover(getApi);
+    const revealApprover = this.config.vaultRevealApprover ?? createApiVaultRevealApprover(getApi);
 
     const squirePolicyConfig = this.vaultProviderFetchPolicies.squire;
     const opPolicyConfig = this.vaultProviderFetchPolicies["1password"];
@@ -1063,6 +1054,112 @@ export class OperatorBroker implements BrokerTransportPort {
         if (restoreFn !== undefined && restoreFn !== null) {
           await restoreFn();
         }
+      },
+    };
+  }
+
+  /**
+   * Internal daemon-only helper: expose an owned ceremony tab through
+   * `ShareGateway` (`live-share.ts`) with zero-URL `{ type: "handoff" }` support.
+   */
+  async ceremonyStartShare(
+    principal: BrokerPrincipal,
+    sessionId: string,
+    options: {
+      handoffBaseUrl?: string;
+      namedTunnel?: { hostname: string; port: number };
+      ttlMs?: number;
+      onExpired?: () => void;
+    } = {},
+  ): Promise<{
+    url: string;
+    stop: () => Promise<void>;
+    sendHandoff: (handoffUrl?: string) => boolean;
+  }> {
+    this.authority.assertOwnedSession(principal, sessionId);
+    const entry = this.replBridges.get(sessionId);
+    if (entry?.ceremonyDriver === undefined || entry.ceremonySessionView === undefined) {
+      throw new BrokerRefusal("stale_lease", "Ceremony session has no live driver");
+    }
+    const driver = entry.ceremonyDriver;
+    const page = await entry.ceremonySessionView.currentPage();
+    const resolvedProfileDir = entry.ceremonyProfileDir;
+    const resolvedHandoffBaseUrl =
+      options.handoffBaseUrl ??
+      this.config.handoffBaseUrl ??
+      process.env.TRUSTY_SQUIRE_WEB_URL ??
+      process.env.TRUSTY_SQUIRE_INSTALL_BASE_URL ??
+      "https://trustysquire.ai";
+
+    const daemonNamed = namedTunnelConfig();
+    const needsDedicatedGateway =
+      options.namedTunnel !== undefined &&
+      this.config.shareTunnelFactory === undefined &&
+      (daemonNamed === null ||
+        daemonNamed.hostname !== options.namedTunnel.hostname ||
+        daemonNamed.port !== options.namedTunnel.port);
+
+    const dedicatedGateway = needsDedicatedGateway
+      ? new ShareGateway({
+          env: {
+            ...process.env,
+            TS_LOGIN_PUBLIC_HOSTNAME: options.namedTunnel!.hostname,
+            TS_LOGIN_LOCAL_PORT: String(options.namedTunnel!.port),
+          },
+        })
+      : null;
+    const gateway = dedicatedGateway ?? this.shareGateway;
+
+    const persistCookies = async (): Promise<void> => {
+      if (resolvedProfileDir === undefined) return;
+      this.cookieFlushHold.markHandback(resolvedProfileDir);
+      const cookies = await driver.exportCookies().catch(() => null);
+      if (cookies !== null) {
+        try {
+          saveCookieJournal(resolvedProfileDir, cookies);
+        } catch {
+          // Best-effort local cookie journal persistence.
+        }
+      }
+    };
+
+    const provider = createSquirewrightLiveShareProvider(driver, {
+      gateway,
+      handoffBaseUrl: resolvedHandoffBaseUrl,
+      ...(options.ttlMs !== undefined ? { lifetimeMs: options.ttlMs } : {}),
+      onHandback: persistCookies,
+    });
+
+    let stoppingExplicitly = false;
+    let started: { url: string; expiresAt: string };
+    try {
+      started = await provider.startShare({
+        handle: page.handle,
+        mode: "takeover",
+        onEnded: () => {
+          if (!stoppingExplicitly) {
+            options.onExpired?.();
+          }
+        },
+      });
+    } catch (err) {
+      stoppingExplicitly = true;
+      await provider.stopShare().catch(() => undefined);
+      await dedicatedGateway?.close().catch(() => undefined);
+      throw err;
+    }
+
+    let stopped = false;
+    return {
+      url: started.url,
+      sendHandoff: (handoffUrl?: string) => provider.sendHandoff(handoffUrl),
+      stop: async () => {
+        if (stopped) return;
+        stopped = true;
+        stoppingExplicitly = true;
+        await persistCookies().catch(() => undefined);
+        await provider.stopShare().catch(() => undefined);
+        await dedicatedGateway?.close().catch(() => undefined);
       },
     };
   }
@@ -1476,8 +1573,7 @@ export class OperatorBroker implements BrokerTransportPort {
       async (id, signal) => {
         if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
         const requestedBackground = input.background;
-        const requestedProxyKey =
-          input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
+        const requestedProxyKey = input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
         const envProxyOverride =
           effectiveCdpEndpoint === undefined && input.proxy === undefined
             ? parseEnvProxyOverride()
@@ -1523,10 +1619,18 @@ export class OperatorBroker implements BrokerTransportPort {
               canonicalProxyKey(stickyProxy) ??
               canonicalProxyKey(accountDefaultProxy));
           const externalCustody = this.resolveExternalCustody();
+          // An SSH/remote ceremony caller must be able to join an already-running
+          // headed desktop cell in a background tab (without popping a window) OR
+          // launch a fresh background/headless cell when none is running yet.
+          const cellBackground =
+            input.ceremony === true &&
+            (requestedBackground === true || input.callerHasDisplay === false)
+              ? undefined
+              : requestedBackground;
           externalCellHandle = await externalCustody.acquireExternalCell<SquirewrightDriver>({
             profileDir,
             ...(activeProfileName !== null ? { profile: activeProfileName } : {}),
-            ...(requestedBackground !== undefined ? { background: requestedBackground } : {}),
+            ...(cellBackground !== undefined ? { background: cellBackground } : {}),
             proxyKey: requestedOrOverrideProxyKey,
             ...(requireDirectProxy ? { requireDirectProxy: true } : {}),
             initialProxyKey: effectiveProxyKey,
@@ -1543,6 +1647,9 @@ export class OperatorBroker implements BrokerTransportPort {
             }) => {
               const launched = await SquirewrightDriver.launch({
                 background: launchBackground,
+                ...(input.callerHasDisplay !== undefined
+                  ? { callerHasDisplay: input.callerHasDisplay }
+                  : {}),
                 ...(this.config.squirewrightHeadless !== undefined
                   ? { headless: this.config.squirewrightHeadless }
                   : {}),
@@ -1627,6 +1734,9 @@ export class OperatorBroker implements BrokerTransportPort {
                   })
                 : await SquirewrightDriver.launch({
                     background: requestedBackground ?? true,
+                    ...(input.callerHasDisplay !== undefined
+                      ? { callerHasDisplay: input.callerHasDisplay }
+                      : {}),
                     ...(this.config.squirewrightHeadless !== undefined
                       ? { headless: this.config.squirewrightHeadless }
                       : {}),
@@ -1665,13 +1775,15 @@ export class OperatorBroker implements BrokerTransportPort {
           const claimInitialPage =
             externalCellHandle !== null ? externalCellHandle.claimedInitialPage : true;
           if (!claimInitialPage) {
+            const openInBackground =
+              input.ceremony === true &&
+              (requestedBackground === true || input.callerHasDisplay === false);
             landed = await withOperatorRequestContext(signal, () =>
               driver.newPage({
                 ...(input.serviceUrl.length > 0 ? { url: input.serviceUrl } : {}),
-                // Give concurrent sessions on the shared profile their own top-level
-                // Chrome window so simultaneous live-share screencasts don't starve
-                // background tabs or fight over focus.
-                newWindow: true,
+                // An SSH/remote ceremony caller talking to an already-running desktop
+                // broker must never pop or raise a foreground window onto the desktop.
+                ...(openInBackground ? { background: true } : { newWindow: true }),
               }),
             );
           } else {
@@ -1736,7 +1848,9 @@ export class OperatorBroker implements BrokerTransportPort {
                 }
               }
             }
-            await this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+            await this.takeoverCoordinator
+              .completeForSession(id, { revoke: true })
+              .catch(() => undefined);
           },
         });
         const unbindGate = driver.bindCeremonyGate(this.authority.ceremonyGate);
@@ -1777,7 +1891,9 @@ export class OperatorBroker implements BrokerTransportPort {
           unbindGate();
           defaultVault.cleanup();
           void liveShareProvider.stopShare().catch(() => undefined);
-          void this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+          void this.takeoverCoordinator
+            .completeForSession(id, { revoke: true })
+            .catch(() => undefined);
           void releaseDriver();
         };
 
@@ -1835,12 +1951,7 @@ export class OperatorBroker implements BrokerTransportPort {
           });
         };
 
-        const readSessionGmail: GmailVerificationReader = async (
-          kind,
-          origin,
-          options,
-          signal,
-        ) => {
+        const readSessionGmail: GmailVerificationReader = async (kind, origin, options, signal) => {
           let effectiveOptions = options;
           if (
             options.accounts === undefined &&
@@ -1961,7 +2072,9 @@ export class OperatorBroker implements BrokerTransportPort {
             });
           },
           onShareStopped: async () => {
-            await this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+            await this.takeoverCoordinator
+              .completeForSession(id, { revoke: true })
+              .catch(() => undefined);
           },
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
@@ -1992,6 +2105,7 @@ export class OperatorBroker implements BrokerTransportPort {
           cleanup,
           ceremonyDriver: driver,
           ceremonySessionView: sessionView,
+          ...(resolvedProfileDir !== undefined ? { ceremonyProfileDir: resolvedProfileDir } : {}),
           restoreCeremonyWindow: null,
         });
 
@@ -2105,7 +2219,10 @@ export class OperatorBroker implements BrokerTransportPort {
 
   async disconnect(principal: BrokerPrincipal, explicit = false): Promise<void> {
     for (const [sessionId, entry] of this.replBridges.entries()) {
-      if (entry.principal.clientId === principal.clientId && !this.authority.isHandedOff(sessionId)) {
+      if (
+        entry.principal.clientId === principal.clientId &&
+        !this.authority.isHandedOff(sessionId)
+      ) {
         entry.bridge.onWorkerDisconnect(
           explicit ? "client_disconnected_explicitly" : "client_disconnected_post_submit",
         );

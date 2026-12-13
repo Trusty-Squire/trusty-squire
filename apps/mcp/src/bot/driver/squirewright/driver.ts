@@ -130,6 +130,43 @@ export interface SquirewrightFileChooserRecord {
   timestamp: number;
 }
 
+export interface SquirewrightFileChooserEvent {
+  readonly pageId: OpaquePageId;
+  readonly cdpSessionId: string;
+  readonly frameId: string;
+  readonly mode: string;
+  readonly backendNodeId?: number;
+}
+
+export interface SquirewrightAuthChallengeEvent {
+  readonly requestId: string;
+  readonly frameId: string;
+  readonly cdpSessionId: string;
+  readonly pageId: OpaquePageId | null;
+  readonly origin: string;
+  readonly scheme: string;
+  readonly realm: string;
+  readonly url: string;
+}
+
+export interface SquirewrightSelectOptionInfo {
+  readonly index: number;
+  readonly value: string;
+  readonly label: string;
+  readonly disabled: boolean;
+  readonly selected: boolean;
+  readonly group?: string;
+}
+
+export interface SquirewrightSelectMenuInfo {
+  readonly cdpSessionId: string;
+  readonly cdpFrameId: string;
+  readonly backendNodeId: number;
+  readonly label: string;
+  readonly multiple: boolean;
+  readonly options: readonly SquirewrightSelectOptionInfo[];
+}
+
 export interface SquirewrightDownloadRecord {
   guid: string;
   url: string;
@@ -396,6 +433,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
   >();
   private readonly dialogChangeListeners = new Set<(pageId: OpaquePageId) => void>();
   private readonly pageLifecycleListeners = new Set<(event: SquirewrightPageLifecycleEvent) => void>();
+  private readonly fileChooserListeners = new Set<(event: SquirewrightFileChooserEvent) => void>();
+  private readonly liveShareAuthHandlers = new Map<
+    string,
+    (event: SquirewrightAuthChallengeEvent) => boolean
+  >();
   private readonly ceremonyGateTokens = new Set<symbol>();
   private readonly fileChooserHistory: SquirewrightFileChooserRecord[] = [];
   private nextFileChooserFiles: string[] | null = null;
@@ -530,6 +572,343 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return () => {
       this.pageLifecycleListeners.delete(listener);
     };
+  }
+
+  /** Subscribe to intercepted file chooser events that were not satisfied by agent-queued files. */
+  onFileChooserOpened(listener: (event: SquirewrightFileChooserEvent) => void): () => void {
+    this.fileChooserListeners.add(listener);
+    return () => {
+      this.fileChooserListeners.delete(listener);
+    };
+  }
+
+  /**
+   * Register a live-share HTTP server auth challenge handler for a CDP session.
+   * Proxy auth challenges are always handled directly by the driver.
+   */
+  registerAuthChallengeHandler(
+    cdpSessionId: string,
+    handler: (event: SquirewrightAuthChallengeEvent) => boolean,
+  ): () => void {
+    this.liveShareAuthHandlers.set(cdpSessionId, handler);
+    return () => {
+      if (this.liveShareAuthHandlers.get(cdpSessionId) === handler) {
+        this.liveShareAuthHandlers.delete(cdpSessionId);
+      }
+    };
+  }
+
+  /** True when the browser was launched with proxy credentials (so Fetch stays enabled). */
+  hasProxyAuth(): boolean {
+    return this.launcher.proxy?.username !== undefined;
+  }
+
+  /** Inspect the `accept` attribute of a file input element by backendNodeId (best-effort). */
+  async inspectFileInputAccept(
+    cdpSessionId: string,
+    backendNodeId: number,
+  ): Promise<string | undefined> {
+    try {
+      const res = await this.client.send<{
+        node?: { attributes?: string[] };
+      }>(
+        "DOM.describeNode",
+        { backendNodeId },
+        { sessionId: cdpSessionId, timeoutMs: 1_500 },
+      );
+      const attrs = res.node?.attributes;
+      if (!Array.isArray(attrs)) return undefined;
+      for (let i = 0; i + 1 < attrs.length; i += 2) {
+        if (attrs[i]?.toLowerCase() === "accept" && typeof attrs[i + 1] === "string") {
+          const val = attrs[i + 1]!.trim();
+          return val.length > 0 ? val : undefined;
+        }
+      }
+    } catch {
+      // Best-effort only.
+    }
+    return undefined;
+  }
+
+  /**
+   * Hit-test `(viewportX, viewportY)` for a native single-select dropdown (`<select>`).
+   * Uses `DOM.getNodeForLocation` + `DOM.describeNode` as a fast prefilter before
+   * touching an isolated world so regular clicks incur zero JS overhead.
+   */
+  async inspectSelectAtPoint(
+    pageId: OpaquePageId,
+    viewportX: number,
+    viewportY: number,
+  ): Promise<SquirewrightSelectMenuInfo | null> {
+    const page = this.pages.get(pageId);
+    if (page === undefined || page.closed) return null;
+    try {
+      const metrics = await this.client
+        .send<{
+          cssLayoutViewport?: { pageX?: number; pageY?: number };
+          layoutViewport?: { pageX?: number; pageY?: number };
+        }>("Page.getLayoutMetrics", undefined, {
+          sessionId: page.cdpSessionId,
+          timeoutMs: 1_500,
+        })
+        .catch(() => null);
+      const scrollX =
+        metrics?.cssLayoutViewport?.pageX ?? metrics?.layoutViewport?.pageX ?? 0;
+      const scrollY =
+        metrics?.cssLayoutViewport?.pageY ?? metrics?.layoutViewport?.pageY ?? 0;
+      const hit = await this.client.send<{ backendNodeId?: number; frameId?: string }>(
+        "DOM.getNodeForLocation",
+        {
+          x: Math.round(viewportX + scrollX),
+          y: Math.round(viewportY + scrollY),
+          includeUserAgentShadowDOM: false,
+          ignorePointerEventsNone: false,
+        },
+        { sessionId: page.cdpSessionId, timeoutMs: 1_500 },
+      );
+      if (typeof hit.backendNodeId !== "number") return null;
+      const cdpFrameId =
+        typeof hit.frameId === "string" && hit.frameId.length > 0
+          ? hit.frameId
+          : page.mainCdpFrameId;
+      const cdpSessionId = page.frames.get(cdpFrameId)?.cdpSessionId ?? page.cdpSessionId;
+      const described = await this.client.send<{
+        node?: { nodeName?: string };
+      }>(
+        "DOM.describeNode",
+        { backendNodeId: hit.backendNodeId },
+        { sessionId: cdpSessionId, timeoutMs: 1_500 },
+      );
+      const nodeName = described.node?.nodeName?.toUpperCase() ?? "";
+      if (nodeName !== "SELECT" && nodeName !== "OPTION" && nodeName !== "OPTGROUP") {
+        return null;
+      }
+      const extracted = await callFunctionOnBackendNodeIsolated<{
+        ok: boolean;
+        label?: string;
+        multiple?: boolean;
+        options?: Array<{
+          index: number;
+          value: string;
+          label: string;
+          disabled: boolean;
+          selected: boolean;
+          group?: string;
+        }>;
+      }>(
+        this.client,
+        cdpSessionId,
+        cdpFrameId,
+        hit.backendNodeId,
+        `function() {
+          const el = this && this.tagName && this.tagName.toLowerCase() === "select"
+            ? this
+            : (this && typeof this.closest === "function" ? this.closest("select") : null);
+          if (!el || el.tagName.toLowerCase() !== "select" || el.disabled) {
+            return { ok: false };
+          }
+          if (el.multiple || (typeof el.size === "number" && el.size > 1)) {
+            return { ok: false };
+          }
+          try { el.focus(); } catch {}
+          let label = el.getAttribute("aria-label") || "";
+          if (!label && el.labels && el.labels.length > 0) {
+            label = (el.labels[0].textContent || "").trim();
+          }
+          if (!label) {
+            label = el.getAttribute("name") || el.getAttribute("id") || "Select option";
+          }
+          const options = Array.from(el.options).map((opt, index) => {
+            const parent = opt.parentElement;
+            const inGroup = parent && parent.tagName && parent.tagName.toLowerCase() === "optgroup";
+            const group = inGroup ? (parent.label || "").trim() : "";
+            return {
+              index,
+              value: String(opt.value ?? ""),
+              label: String((opt.label || opt.text || opt.value || "").trim()),
+              disabled: Boolean(opt.disabled || (inGroup && parent.disabled)),
+              selected: Boolean(opt.selected),
+              ...(group ? { group } : {}),
+            };
+          });
+          return { ok: true, label: label.trim() || "Select option", multiple: false, options };
+        }`,
+        [],
+        { timeoutMs: 2_000, worldName: "squirewright-live-share-select" },
+      );
+      if (!extracted || !extracted.ok || !Array.isArray(extracted.options)) return null;
+      return {
+        cdpSessionId,
+        cdpFrameId,
+        backendNodeId: hit.backendNodeId,
+        label: extracted.label ?? "Select option",
+        multiple: false,
+        options: extracted.options,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * Inspect the currently focused element on `pageId` (e.g. after Tab navigation)
+   * and return its native `<select>` menu metadata if a dropdown `<select>` has focus.
+   */
+  async inspectFocusedSelect(pageId: OpaquePageId): Promise<SquirewrightSelectMenuInfo | null> {
+    const page = this.pages.get(pageId);
+    if (page === undefined || page.closed) return null;
+    const cdpSessionId = page.cdpSessionId;
+    const cdpFrameId = page.mainCdpFrameId;
+    const objectGroup = `sw-ls-focus-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;
+    try {
+      const world = await this.client.send<{ executionContextId: number }>(
+        "Page.createIsolatedWorld",
+        {
+          frameId: cdpFrameId,
+          worldName: "squirewright-live-share-select",
+          grantUniveralAccess: false,
+        },
+        { sessionId: cdpSessionId, timeoutMs: 1_500 },
+      );
+      const evalRes = await this.client.send<{
+        result?: { objectId?: string; subtype?: string };
+      }>(
+        "Runtime.evaluate",
+        {
+          expression: `(() => {
+            let el = document.activeElement;
+            while (el && el.shadowRoot && el.shadowRoot.activeElement) {
+              el = el.shadowRoot.activeElement;
+            }
+            if (!el || !el.tagName || el.tagName.toLowerCase() !== "select") return null;
+            if (el.disabled || el.multiple || (typeof el.size === "number" && el.size > 1)) return null;
+            return el;
+          })()`,
+          contextId: world.executionContextId,
+          objectGroup,
+          returnByValue: false,
+        },
+        { sessionId: cdpSessionId, timeoutMs: 1_500 },
+      );
+      const objectId = evalRes.result?.objectId;
+      if (objectId === undefined) return null;
+      const described = await this.client.send<{
+        node?: { backendNodeId?: number };
+      }>(
+        "DOM.describeNode",
+        { objectId },
+        { sessionId: cdpSessionId, timeoutMs: 1_500 },
+      );
+      const backendNodeId = described.node?.backendNodeId;
+      if (typeof backendNodeId !== "number") return null;
+      const callRes = await this.client.send<{
+        result?: {
+          value?: {
+            label?: string;
+            options?: Array<{
+              index: number;
+              value: string;
+              label: string;
+              disabled: boolean;
+              selected: boolean;
+              group?: string;
+            }>;
+          };
+        };
+      }>(
+        "Runtime.callFunctionOn",
+        {
+          objectId,
+          functionDeclaration: `function() {
+            const el = this;
+            let label = el.getAttribute("aria-label") || "";
+            if (!label && el.labels && el.labels.length > 0) {
+              label = (el.labels[0].textContent || "").trim();
+            }
+            if (!label) {
+              label = el.getAttribute("name") || el.getAttribute("id") || "Select option";
+            }
+            const options = Array.from(el.options).map((opt, index) => {
+              const parent = opt.parentElement;
+              const inGroup = parent && parent.tagName && parent.tagName.toLowerCase() === "optgroup";
+              const group = inGroup ? (parent.label || "").trim() : "";
+              return {
+                index,
+                value: String(opt.value ?? ""),
+                label: String((opt.label || opt.text || opt.value || "").trim()),
+                disabled: Boolean(opt.disabled || (inGroup && parent.disabled)),
+                selected: Boolean(opt.selected),
+                ...(group ? { group } : {}),
+              };
+            });
+            return { label: label.trim() || "Select option", options };
+          }`,
+          returnByValue: true,
+        },
+        { sessionId: cdpSessionId, timeoutMs: 1_500 },
+      );
+      const val = callRes.result?.value;
+      if (!val || !Array.isArray(val.options)) return null;
+      return {
+        cdpSessionId,
+        cdpFrameId,
+        backendNodeId,
+        label: val.label ?? "Select option",
+        multiple: false,
+        options: val.options,
+      };
+    } catch {
+      return null;
+    } finally {
+      await this.client
+        .send("Runtime.releaseObjectGroup", { objectGroup }, {
+          sessionId: cdpSessionId,
+          timeoutMs: 1_500,
+        })
+        .catch(() => undefined);
+    }
+  }
+
+  /** Apply a viewer-selected option index to a native `<select>` element via isolated world CDP. */
+  async applySelectOption(
+    cdpSessionId: string,
+    cdpFrameId: string,
+    backendNodeId: number,
+    optionIndex: number,
+  ): Promise<boolean> {
+    if (!Number.isInteger(optionIndex) || optionIndex < 0) return false;
+    try {
+      const res = await callFunctionOnBackendNodeIsolated<{ ok: boolean }>(
+        this.client,
+        cdpSessionId,
+        cdpFrameId,
+        backendNodeId,
+        `function(idx) {
+          const el = this && this.tagName && this.tagName.toLowerCase() === "select"
+            ? this
+            : (this && typeof this.closest === "function" ? this.closest("select") : null);
+          if (!el || el.tagName.toLowerCase() !== "select" || el.disabled) {
+            return { ok: false };
+          }
+          const opt = el.options[idx];
+          if (!opt || opt.disabled) return { ok: false };
+          const parent = opt.parentElement;
+          if (parent && parent.tagName && parent.tagName.toLowerCase() === "optgroup" && parent.disabled) {
+            return { ok: false };
+          }
+          el.selectedIndex = idx;
+          opt.selected = true;
+          el.dispatchEvent(new Event("input", { bubbles: true, composed: true }));
+          el.dispatchEvent(new Event("change", { bubbles: true, composed: true }));
+          return { ok: true };
+        }`,
+        [optionIndex],
+        { timeoutMs: 2_000, worldName: "squirewright-live-share-select" },
+      );
+      return res?.ok === true;
+    } catch {
+      return false;
+    }
   }
 
   private notifyPageLifecycle(event: SquirewrightPageLifecycleEvent): void {
@@ -1451,7 +1830,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
         });
 
         // If files were queued, supply them via DOM.setFileInputFiles; otherwise
-        // leave the chooser cleanly cancelled (zero OS modal, zero selected files).
+        // notify any live-share viewer listener so the human can upload or dismiss
+        // cleanly (zero OS modal).
         if (queuedFiles !== null && backendNodeId !== undefined) {
           void this.client
             .send(
@@ -1460,6 +1840,21 @@ export class SquirewrightDriver implements ReplDriverBackend {
               { sessionId, timeoutMs: 3_000 },
             )
             .catch(() => undefined);
+        } else if (queuedFiles === null && this.fileChooserListeners.size > 0) {
+          const event: SquirewrightFileChooserEvent = {
+            pageId: page.pageId,
+            cdpSessionId: sessionId,
+            frameId,
+            mode,
+            ...(backendNodeId !== undefined ? { backendNodeId } : {}),
+          };
+          for (const listener of [...this.fileChooserListeners]) {
+            try {
+              listener(event);
+            } catch {
+              // Never allow listener errors to disrupt driver event flow.
+            }
+          }
         }
       }),
     );
@@ -1468,8 +1863,28 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.client.onEvent("Fetch.authRequired", (params, sessionId) => {
         const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
         if (requestId === undefined || sessionId === undefined) return;
-        const authChallenge = params.authChallenge as { source?: unknown } | undefined;
+        const authChallenge = params.authChallenge as
+          | { source?: unknown; origin?: unknown; scheme?: unknown; realm?: unknown }
+          | undefined;
         const isServerChallenge = authChallenge?.source === "Server";
+        if (isServerChallenge && !this.cancelServerAuthSessions.has(sessionId)) {
+          const handler = this.liveShareAuthHandlers.get(sessionId);
+          if (handler !== undefined) {
+            const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+            const reqObj = params.request as { url?: unknown } | undefined;
+            const handled = handler({
+              requestId,
+              frameId: typeof params.frameId === "string" ? params.frameId : "",
+              cdpSessionId: sessionId,
+              pageId: page?.pageId ?? null,
+              origin: typeof authChallenge?.origin === "string" ? authChallenge.origin : "",
+              scheme: typeof authChallenge?.scheme === "string" ? authChallenge.scheme : "Basic",
+              realm: typeof authChallenge?.realm === "string" ? authChallenge.realm : "",
+              url: typeof reqObj?.url === "string" ? reqObj.url : "",
+            });
+            if (handled) return;
+          }
+        }
         const proxy = this.launcher.proxy;
         const authChallengeResponse =
           isServerChallenge && this.cancelServerAuthSessions.has(sessionId)

@@ -1,5 +1,5 @@
-// Whether this process already has a user-visible screen. Xvfb and the
-// noVNC login rig exist only when this is false.
+// Whether this process already has a user-visible screen. Xvfb and remote
+// live-share exposure exist when this is false.
 
 import { connect } from "node:net";
 
@@ -9,19 +9,66 @@ export function drawsWindowsNatively(platform: NodeJS.Platform = process.platfor
   return platform === "darwin" || platform === "win32";
 }
 
+// Remote SSH sessions never own the target box's physical monitor — even on
+// macOS or Windows where a local desktop may belong to another user or be
+// logged out / in Session 0.
+export function isRemoteSshSession(env: NodeJS.ProcessEnv = process.env): boolean {
+  return (
+    (typeof env.SSH_CONNECTION === "string" && env.SSH_CONNECTION.trim().length > 0) ||
+    (typeof env.SSH_TTY === "string" && env.SSH_TTY.trim().length > 0) ||
+    (typeof env.SSH_CLIENT === "string" && env.SSH_CLIENT.trim().length > 0)
+  );
+}
+
+// Windows services and non-interactive OpenSSH sessions run in Session 0
+// (`SESSIONNAME=Services`), where headed Chrome has no interactive desktop.
+export function isWindowsNonInteractiveSession(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (platform !== "win32") return false;
+  return (
+    typeof env.SESSIONNAME === "string" &&
+    env.SESSIONNAME.trim().toLowerCase() === "services"
+  );
+}
+
+export type HostDisplayMode =
+  | "native"
+  | "x11"
+  | "ssh_remote"
+  | "windows_session0"
+  | "headless_linux";
+
+export function classifyHostDisplayMode(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): HostDisplayMode {
+  if (isRemoteSshSession(env)) return "ssh_remote";
+  if (isWindowsNonInteractiveSession(platform, env)) return "windows_session0";
+  if (drawsWindowsNatively(platform)) return "native";
+  if (
+    typeof env.DISPLAY === "string" &&
+    env.DISPLAY.trim().length > 0 &&
+    env.XDG_SESSION_TYPE?.trim().toLowerCase() !== "tty"
+  ) {
+    return "x11";
+  }
+  return "headless_linux";
+}
+
 export function hasDisplay(
   platform: NodeJS.Platform = process.platform,
   env: NodeJS.ProcessEnv = process.env,
 ): boolean {
-  // Native windowing always has a screen; Linux needs an existing
-  // user-visible X display.
-  if (drawsWindowsNatively(platform)) return true;
+  // Check SSH / remote indicators BEFORE native windowing so SSH sessions to
+  // macOS or Windows boxes never pop a login window onto someone else's screen.
+  if (isRemoteSshSession(env)) return false;
+  if (drawsWindowsNatively(platform)) {
+    return !isWindowsNonInteractiveSession(platform, env);
+  }
   if (typeof env.DISPLAY !== "string" || env.DISPLAY.trim().length === 0) return false;
-  if (
-    (typeof env.SSH_CONNECTION === "string" && env.SSH_CONNECTION.trim().length > 0) ||
-    (typeof env.SSH_TTY === "string" && env.SSH_TTY.trim().length > 0) ||
-    env.XDG_SESSION_TYPE?.trim().toLowerCase() === "tty"
-  ) {
+  if (env.XDG_SESSION_TYPE?.trim().toLowerCase() === "tty") {
     return false;
   }
   return true;

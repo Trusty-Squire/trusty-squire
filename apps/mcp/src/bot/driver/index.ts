@@ -62,6 +62,10 @@ export {
   type SquirewrightDriverOptions,
   type SquirewrightDialogRecord,
   type SquirewrightFileChooserRecord,
+  type SquirewrightFileChooserEvent,
+  type SquirewrightAuthChallengeEvent,
+  type SquirewrightSelectOptionInfo,
+  type SquirewrightSelectMenuInfo,
   type SquirewrightDownloadRecord,
   type SquirewrightPageLifecycleEvent,
   type CdpCookie,
@@ -69,6 +73,7 @@ export {
 export { SquirewrightSessionView } from "./squirewright/session-view.js";
 export {
   createSquirewrightLiveShareProvider,
+  isUniformBlankJpegBase64,
   type SquirewrightLiveShareOptions,
   type ExtendedReplLiveShareProvider,
   type SquirewrightShareTunnel,
