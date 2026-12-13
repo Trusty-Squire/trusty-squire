@@ -257,6 +257,67 @@ function priorServerEnv(
   return out;
 }
 
+// Serialize atomic renames per canonical destination path so an in-flight
+// rename from an earlier ceremony cannot finish after a newer ceremony's rename
+// and overwrite the newer binding. Waiters check cancellation while queued and
+// again after acquiring their slot; ceremony expiry never waits on this queue.
+const pathCommitQueues = new Map<string, Promise<void>>();
+
+async function awaitOrAbort(promise: Promise<void>, signal?: AbortSignal): Promise<void> {
+  if (signal === undefined) {
+    await promise;
+    return;
+  }
+  throwIfWriteAborted(signal);
+  let onAbort: (() => void) | undefined;
+  const aborted = new Promise<never>((_resolve, reject) => {
+    onAbort = () => {
+      try {
+        throwIfWriteAborted(signal);
+      } catch (err) {
+        reject(err);
+      }
+    };
+    signal.addEventListener("abort", onAbort, { once: true });
+  });
+  try {
+    await Promise.race([promise, aborted]);
+  } finally {
+    if (onAbort !== undefined) {
+      signal.removeEventListener("abort", onAbort);
+    }
+  }
+}
+
+async function withPathCommitSlot<T>(
+  commitKey: string,
+  signal: AbortSignal | undefined,
+  commit: () => Promise<T>,
+): Promise<T> {
+  throwIfWriteAborted(signal);
+  const previous = pathCommitQueues.get(commitKey);
+  let release!: () => void;
+  const current = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const tail = (previous ?? Promise.resolve()).then(() => current);
+  pathCommitQueues.set(commitKey, tail);
+  void tail.finally(() => {
+    if (pathCommitQueues.get(commitKey) === tail) {
+      pathCommitQueues.delete(commitKey);
+    }
+  });
+  try {
+    if (previous !== undefined) {
+      await awaitOrAbort(previous, signal);
+    }
+    throwIfWriteAborted(signal);
+    return await commit();
+  } finally {
+    release();
+  }
+}
+
 async function writeTextAtomic(
   filePath: string,
   contents: string,
@@ -281,11 +342,16 @@ async function writeTextAtomic(
   throwIfWriteAborted(signal);
   await fs.mkdir(path.dirname(writePath), { recursive: true });
   throwIfWriteAborted(signal);
+  const canonicalDir = await fs
+    .realpath(path.dirname(writePath))
+    .catch(() => path.resolve(path.dirname(writePath)));
+  const commitKey = path.join(canonicalDir, path.basename(writePath));
   const tmp = `${writePath}.tmp-${process.pid}-${randomUUID()}`;
   try {
     await fs.writeFile(tmp, contents, { mode, ...(signal !== undefined ? { signal } : {}) });
-    throwIfWriteAborted(signal);
-    await fs.rename(tmp, writePath);
+    await withPathCommitSlot(commitKey, signal, async () => {
+      await fs.rename(tmp, writePath);
+    });
   } catch (err) {
     await fs.rm(tmp, { force: true }).catch(() => undefined);
     throw err;

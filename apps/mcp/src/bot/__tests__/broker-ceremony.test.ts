@@ -3,6 +3,7 @@
 // claim writes the session, `/status` reporting Finish closes the window, and
 // nothing about it depends on the connect that asked still running.
 
+import { promises as fsPromises } from "node:fs";
 import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -1972,6 +1973,175 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
       const files = await readdir(join(dir, "goose"));
       expect(files.filter((name) => name.includes(".tmp-"))).toEqual([]);
     } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
+  it("serializes atomic config renames so an in-flight expired Goose rename cannot overwrite a newer account binding", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "squire-goose-rename-race-"));
+    const gooseConfigPath = join(dir, "goose", "config.yaml");
+    const gooseSkillPath = join(dir, "goose", "skills", "trusty-squire", "SKILL.md");
+    const goosePlan = {
+      target: "goose" as const,
+      configPath: gooseConfigPath,
+      skillPath: gooseSkillPath,
+      agentIdentity: "goose",
+    };
+
+    const origRename = fsPromises.rename.bind(fsPromises);
+    let firstRenameEntered!: () => void;
+    const firstRenameStarted = new Promise<void>((resolve) => {
+      firstRenameEntered = resolve;
+    });
+    let releaseFirstRename!: () => void;
+    const firstRenameGate = new Promise<void>((resolve) => {
+      releaseFirstRename = resolve;
+    });
+    let firstRenameReleased = false;
+    let gooseRenameCalls = 0;
+
+    const renameSpy = vi.spyOn(fsPromises, "rename").mockImplementation(async (oldPath, newPath) => {
+      if (String(newPath) === gooseConfigPath) {
+        gooseRenameCalls += 1;
+        if (gooseRenameCalls === 1) {
+          firstRenameEntered();
+          await firstRenameGate;
+        }
+      }
+      return await origRename(oldPath, newPath);
+    });
+
+    try {
+      const finalize = vi.fn<CeremonyHostDeps["finalize"]>(async (plan, claim) => {
+        const session: SessionData = {
+          api_base_url: plan.baseSession.api_base_url,
+          saved_at: plan.baseSession.saved_at,
+          agent_session_token: claim.token,
+          account_id: claim.account_id,
+        };
+        await writeCeremonyAgentConfigs(plan.agentConfigs, session);
+        return session;
+      });
+      const h = harness({
+        handoffGraceMs: 0,
+        finalize,
+        writeAgentConfigs: writeCeremonyAgentConfigs,
+      });
+
+      const confirmOld = "https://trustysquire.ai/install?token=rename-old-1";
+      const confirmNew = "https://trustysquire.ai/install?token=rename-new-2";
+
+      await h.host.start(
+        startRequest({
+          confirmUrl: confirmOld,
+          setupCode: "rename-old-1",
+          ttlMs: 120,
+          finalize: {
+            ...startRequest().finalize,
+            agentConfigs: [],
+          },
+        }),
+      );
+      h.setStatus({
+        status: "claimed",
+        agent_session_token: "tok-old",
+        account_id: "acct-old",
+        finished: false,
+      });
+      await vi.waitFor(() => expect(finalize).toHaveBeenCalledTimes(1));
+
+      const joinOldPromise = h.host.call({
+        action: "join",
+        agentConfigs: [goosePlan],
+      });
+      await firstRenameStarted;
+
+      // Expiry reporting must not wait on the stalled rename queue.
+      await vi.waitFor(
+        async () => {
+          expect(await h.host.call({ action: "get", confirmUrl: confirmOld })).toEqual({
+            state: "settled",
+            confirm_url: confirmOld,
+            outcome: "expired",
+            reason: "the pairing window closed",
+          });
+        },
+        { timeout: 2_000 },
+      );
+      expect(firstRenameReleased).toBe(false);
+      await joinOldPromise;
+
+      // A queued cancelled write must abort promptly without waiting for the
+      // stalled rename and must never invoke fs.rename after the slot clears.
+      const queuedCancel = new AbortController();
+      const cancelledWrite = AGENTS.goose.writeConfig({
+        configPath: gooseConfigPath,
+        command: "npx",
+        args: ["-y", "@trusty-squire/mcp@latest", "server"],
+        env: { TRUSTY_SQUIRE_ACCOUNT_ID: "acct-cancelled" },
+        signal: queuedCancel.signal,
+      });
+      await vi.waitFor(async () => {
+        const tmps = (await readdir(join(dir, "goose"))).filter((n) => n.includes(".tmp-"));
+        expect(tmps.length).toBeGreaterThanOrEqual(2);
+      });
+      queuedCancel.abort(new Error("cancelled while queued"));
+      await expect(cancelledWrite).rejects.toThrow("cancelled while queued");
+
+      // Start the second ceremony for a newer account while the first rename is
+      // still stalled; its rename queues behind the in-flight rename.
+      h.setStatus({ status: "pending" });
+      await h.host.start(
+        startRequest({
+          confirmUrl: confirmNew,
+          setupCode: "rename-new-2",
+          ttlMs: 5_000,
+          finalize: {
+            ...startRequest().finalize,
+            agentConfigs: [goosePlan],
+          },
+        }),
+      );
+      h.setStatus({
+        status: "claimed",
+        agent_session_token: "tok-new",
+        account_id: "acct-new",
+        finished: true,
+      });
+      await vi.waitFor(() => expect(finalize).toHaveBeenCalledTimes(2));
+      await vi.waitFor(async () => {
+        const tmps = (await readdir(join(dir, "goose"))).filter((n) => n.includes(".tmp-"));
+        expect(tmps.length).toBeGreaterThanOrEqual(2);
+      });
+      expect(gooseRenameCalls).toBe(1);
+
+      // Release the stalled first rename; the newer ceremony's rename runs next
+      // and wins.
+      firstRenameReleased = true;
+      releaseFirstRename();
+
+      await vi.waitFor(
+        async () => {
+          expect(await h.host.call({ action: "get", confirmUrl: confirmNew })).toEqual({
+            state: "settled",
+            confirm_url: confirmNew,
+            outcome: "completed",
+            reason: "finished",
+          });
+        },
+        { timeout: 2_000 },
+      );
+
+      expect(gooseRenameCalls).toBe(2);
+      const parsed = yamlParse(await readFile(gooseConfigPath, "utf8")) as {
+        extensions?: { squire?: { envs?: Record<string, string> } };
+      };
+      expect(parsed.extensions?.squire?.envs?.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("acct-new");
+      const leftover = (await readdir(join(dir, "goose"))).filter((n) => n.includes(".tmp-"));
+      expect(leftover).toEqual([]);
+    } finally {
+      if (!firstRenameReleased) releaseFirstRename();
+      renameSpy.mockRestore();
       await rm(dir, { recursive: true, force: true });
     }
   });
