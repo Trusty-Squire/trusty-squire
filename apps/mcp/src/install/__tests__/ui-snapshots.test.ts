@@ -221,12 +221,41 @@ describe("ui.enableAutoWrap and ui.startTransientSpinner", () => {
     expect(jsonDisabled.writes).toEqual([]);
 
     const tty = fakeTtyStream(true);
+    const beforeSigintCount = process.listenerCount("SIGINT");
     const spinner = ui.startTransientSpinner("Starting sign-in…", { stream: tty.stream });
+    expect(process.listenerCount("SIGINT")).toBe(beforeSigintCount + 1);
     expect(tty.writes.join("")).toContain("Starting sign-in…");
     expect(tty.writes.join("")).toContain("\x1b[?25l");
     spinner.stop();
     spinner.stop(); // idempotent
+    expect(process.listenerCount("SIGINT")).toBe(beforeSigintCount);
     expect(tty.clearLine).toHaveBeenCalled();
     expect(tty.writes.join("")).toContain("\x1b[?25h");
+  });
+
+  it("stops and clears the active spinner on SIGINT and preserves interrupt termination", () => {
+    const tty = fakeTtyStream(true);
+    const existingListeners = process.listeners("SIGINT");
+    // Temporarily detach existing SIGINT listeners so we can verify re-raise behavior safely.
+    for (const listener of existingListeners) {
+      process.off("SIGINT", listener as () => void);
+    }
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      ui.startTransientSpinner("Starting sign-in…", { stream: tty.stream });
+      expect(tty.writes.join("")).toContain("Starting sign-in…");
+      tty.clearLine.mockClear();
+
+      process.emit("SIGINT");
+
+      expect(tty.clearLine).toHaveBeenCalled();
+      expect(tty.writes.join("")).toContain("\x1b[?25h");
+      expect(killSpy).toHaveBeenCalledWith(process.pid, "SIGINT");
+    } finally {
+      killSpy.mockRestore();
+      for (const listener of existingListeners) {
+        process.on("SIGINT", listener as () => void);
+      }
+    }
   });
 });

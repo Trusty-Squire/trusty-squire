@@ -137,15 +137,28 @@ export function startTransientSpinner(
     hideCursor: true,
   }).start();
   let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    process.off("SIGINT", onSigint);
+    spinner.stop();
+  };
+  const onSigint = () => {
+    stop();
+    // Preserve normal SIGINT exit behavior. Because we used prependOnceListener,
+    // we are already removed before running: if signal-exit (loaded by ora's
+    // cursor restore) is next in line, it sees only itself and re-raises SIGINT;
+    // if no other SIGINT listener exists, re-raise SIGINT directly.
+    if (process.listenerCount("SIGINT") === 0) {
+      process.kill(process.pid, "SIGINT");
+    }
+  };
+  process.prependOnceListener("SIGINT", onSigint);
   return {
     update(next: string) {
       if (!stopped) spinner.text = next;
     },
-    stop() {
-      if (stopped) return;
-      stopped = true;
-      spinner.stop();
-    },
+    stop,
   };
 }
 
