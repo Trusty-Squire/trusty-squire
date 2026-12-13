@@ -1,17 +1,22 @@
 "use client";
 
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../components/AppShell";
 import { CardDetails } from "../components/CardDetails";
 import {
   BitwardenIcon,
+  ChevronDownIcon,
   ConsoleServiceIcon,
   CopyIcon,
+  DeleteIcon,
   DotsIcon,
+  EditIcon,
   EyeIcon,
   OnePasswordIcon,
+  RotateIcon,
+  VerifyIcon,
 } from "../components/ConsoleIcons";
 import { CredentialFields, type FieldsResult } from "../components/CredentialFields";
 import { Modal } from "../components/Modal";
@@ -210,6 +215,125 @@ function hasUnresolvedCard(cards: CardMeta[], spends: Map<string, CardSpendState
   });
 }
 
+interface ServiceGroup {
+  key: string;
+  displayName: string;
+  service: string | null;
+  faviconDomain: string | null;
+  primaryHost: string | undefined;
+  totalRetrievals: number;
+  latestRetrievedAt: string | null;
+  creds: Cred[];
+}
+
+function getPrimaryHost(cred: Cred): string | undefined {
+  const isLogin =
+    cred.auth_strategy === "username_password" ||
+    cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
+  return isLogin
+    ? (cred.login_hosts[0] ?? cred.allowed_hosts[0])
+    : (cred.allowed_hosts[0] ?? cred.login_hosts[0]);
+}
+
+function groupCredentialsByService(creds: Cred[]): ServiceGroup[] {
+  const groups: ServiceGroup[] = [];
+  const byKey = new Map<string, ServiceGroup>();
+
+  for (const cred of creds) {
+    const trimmed = cred.service?.trim() ?? "";
+    const normalized = trimmed.toLowerCase();
+    const key = normalized.length > 0 ? `service:${normalized}` : `single:${cred.id}`;
+    const host = getPrimaryHost(cred);
+    const existing = byKey.get(key);
+
+    if (existing === undefined) {
+      const group: ServiceGroup = {
+        key,
+        displayName: trimmed.length > 0 ? trimmed : "Unknown service",
+        service: cred.service,
+        faviconDomain: cred.favicon_domain,
+        primaryHost: host,
+        totalRetrievals: cred.retrieval_count,
+        latestRetrievedAt: cred.last_retrieved_at,
+        creds: [cred],
+      };
+      byKey.set(key, group);
+      groups.push(group);
+      continue;
+    }
+
+    existing.creds.push(cred);
+    if (existing.faviconDomain === null && cred.favicon_domain !== null) {
+      existing.faviconDomain = cred.favicon_domain;
+    }
+    if (existing.primaryHost === undefined && host !== undefined) {
+      existing.primaryHost = host;
+    }
+    existing.totalRetrievals += cred.retrieval_count;
+    if (cred.last_retrieved_at !== null) {
+      if (
+        existing.latestRetrievedAt === null ||
+        Date.parse(cred.last_retrieved_at) > Date.parse(existing.latestRetrievedAt)
+      ) {
+        existing.latestRetrievedAt = cred.last_retrieved_at;
+      }
+    }
+  }
+
+  return groups;
+}
+
+function findCommonLabelPrefix(labels: string[]): string {
+  if (labels.length < 2) return "";
+  let prefix = labels[0] ?? "";
+  for (let i = 1; i < labels.length; i += 1) {
+    const label = labels[i] ?? "";
+    let j = 0;
+    const limit = Math.min(prefix.length, label.length);
+    while (j < limit && prefix[j] === label[j]) {
+      j += 1;
+    }
+    prefix = prefix.slice(0, j);
+    if (prefix.length === 0) return "";
+  }
+
+  // Split cleanly on a delimiter boundary so the distinguishing suffix is readable.
+  let cut = -1;
+  for (let i = prefix.length - 1; i >= 0; i -= 1) {
+    const ch = prefix[i];
+    if (ch === "-" || ch === "_" || ch === "/" || ch === ":") {
+      cut = i + 1;
+      break;
+    }
+  }
+  if (cut < 4) return "";
+  const candidate = prefix.slice(0, cut);
+  if (labels.some((label) => label.length <= candidate.length)) {
+    return "";
+  }
+  return candidate;
+}
+
+function formatCompactUsage(count: number, lastRetrievedAt: string | null): string {
+  if (count > 0 && lastRetrievedAt !== null) {
+    return `Used ${count}× · ${timeAgo(lastRetrievedAt)}`;
+  }
+  if (count > 0) {
+    return `Used ${count}×`;
+  }
+  return "Never used";
+}
+
+function formatMobileRecency(count: number, lastRetrievedAt: string | null): string {
+  if (lastRetrievedAt !== null) {
+    return timeAgo(lastRetrievedAt);
+  }
+  if (count > 0) {
+    return `Used ${count}×`;
+  }
+  return "Never used";
+}
+
 export default function VaultPage() {
   const router = useRouter();
   const [creds, setCreds] = useState<Cred[] | null>(null);
@@ -378,6 +502,10 @@ export default function VaultPage() {
 
   const totalCount =
     creds !== null && cards !== null ? creds.length + cards.length : undefined;
+  const serviceGroups = useMemo(
+    () => (creds !== null ? groupCredentialsByService(creds) : []),
+    [creds],
+  );
 
   return (
     <AppShell vaultCount={totalCount}>
@@ -483,9 +611,15 @@ export default function VaultPage() {
               <h2 className={styles.blockTitle} id="credentials-heading">
                 Credentials
               </h2>
-              <span className={styles.blockNote}>
-                Stored in Squire Vault · Show or Copy verifies Face ID &amp; logs to Activity
-              </span>
+              {creds.length > 0 ? (
+                <span className={styles.credCountNote}>
+                  {`${serviceGroups.length} ${serviceGroups.length === 1 ? "service" : "services"} · ${creds.length} ${creds.length === 1 ? "key" : "keys"}`}
+                </span>
+              ) : (
+                <span className={styles.blockNote}>
+                  Stored in Squire Vault · Show or Copy verifies Face ID &amp; logs to Activity
+                </span>
+              )}
             </div>
 
             <div className={styles.pmBar}>
@@ -524,19 +658,32 @@ export default function VaultPage() {
                 </p>
               </div>
             ) : (
-              <div className={styles.list}>
-                {creds.map((cred) => (
-                  <CredentialRow
-                    key={cred.id}
-                    cred={cred}
-                    onDeleted={onDeleted}
-                    onChanged={() => {
-                      void load();
-                    }}
-                    onToast={(message) => showToast({ message })}
-                    onUnauthorized={redirectToLogin}
-                  />
-                ))}
+              <div className={styles.credLedger}>
+                {serviceGroups.map((group) =>
+                  group.creds.length === 1 ? (
+                    <SingleCredentialRow
+                      key={group.creds[0]!.id}
+                      cred={group.creds[0]!}
+                      onDeleted={onDeleted}
+                      onChanged={() => {
+                        void load();
+                      }}
+                      onToast={(message) => showToast({ message })}
+                      onUnauthorized={redirectToLogin}
+                    />
+                  ) : (
+                    <GroupedServiceRow
+                      key={group.key}
+                      group={group}
+                      onDeleted={onDeleted}
+                      onChanged={() => {
+                        void load();
+                      }}
+                      onToast={(message) => showToast({ message })}
+                      onUnauthorized={redirectToLogin}
+                    />
+                  ),
+                )}
               </div>
             )}
           </section>
@@ -836,7 +983,149 @@ function CardRow({
   );
 }
 
-function CredentialRow({
+function CredentialOverflowMenu({
+  label,
+  iconSize = 16,
+  disabled = false,
+  isRevealed,
+  onOpenChange,
+  onShow,
+  onCopy,
+  onEdit,
+  onRotate,
+  onVerify,
+  onDelete,
+}: {
+  label: string;
+  iconSize?: number;
+  disabled?: boolean;
+  isRevealed: boolean;
+  onOpenChange?: (open: boolean) => void;
+  onShow: () => void;
+  onCopy: () => void;
+  onEdit: () => void;
+  onRotate: () => void;
+  onVerify: () => void;
+  onDelete: () => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const wrapRef = useRef<HTMLDivElement>(null);
+
+  const updateOpen = useCallback(
+    (next: boolean) => {
+      setOpen(next);
+      onOpenChange?.(next);
+    },
+    [onOpenChange],
+  );
+
+  useEffect(() => {
+    if (!open) return;
+    const onDoc = (e: MouseEvent): void => {
+      if (wrapRef.current !== null && !wrapRef.current.contains(e.target as Node)) {
+        updateOpen(false);
+      }
+    };
+    const onKey = (e: KeyboardEvent): void => {
+      if (e.key === "Escape") updateOpen(false);
+    };
+    document.addEventListener("mousedown", onDoc);
+    document.addEventListener("keydown", onKey);
+    return () => {
+      document.removeEventListener("mousedown", onDoc);
+      document.removeEventListener("keydown", onKey);
+    };
+  }, [open, updateOpen]);
+
+  const run = (fn: () => void) => {
+    updateOpen(false);
+    fn();
+  };
+
+  return (
+    <div className={styles.credMenuWrap} ref={wrapRef}>
+      <button
+        type="button"
+        className={`${styles.credIconBtn}${open ? ` ${styles.credIconBtnActive}` : ""}`}
+        aria-label={label}
+        aria-haspopup="menu"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => updateOpen(!open)}
+      >
+        <DotsIcon size={iconSize} />
+      </button>
+      {open && (
+        <div className={styles.credMenuPop} role="menu">
+          <button
+            type="button"
+            role="menuitem"
+            className={styles.credMenuItem}
+            disabled={disabled}
+            onClick={() => run(onShow)}
+          >
+            <EyeIcon size={14} />
+            <span>{isRevealed ? "Hide" : "Show"}</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={styles.credMenuItem}
+            disabled={disabled}
+            onClick={() => run(onCopy)}
+          >
+            <CopyIcon size={14} />
+            <span>Copy</span>
+          </button>
+          <div className={styles.credMenuDiv} role="separator" />
+          <button
+            type="button"
+            role="menuitem"
+            className={styles.credMenuItem}
+            disabled={disabled}
+            onClick={() => run(onEdit)}
+          >
+            <EditIcon size={14} />
+            <span>Edit</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={styles.credMenuItem}
+            disabled={disabled}
+            onClick={() => run(onRotate)}
+          >
+            <RotateIcon size={14} />
+            <span>Rotate</span>
+          </button>
+          <button
+            type="button"
+            role="menuitem"
+            className={styles.credMenuItem}
+            disabled={disabled}
+            onClick={() => run(onVerify)}
+          >
+            <VerifyIcon size={14} />
+            <span>Verify</span>
+          </button>
+          <div className={styles.credMenuDiv} role="separator" />
+          <button
+            type="button"
+            role="menuitem"
+            className={styles.credMenuItem}
+            disabled={disabled}
+            onClick={() => run(onDelete)}
+          >
+            <DeleteIcon size={14} />
+            <span>Delete</span>
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+function useCredentialActions({
   cred,
   onDeleted,
   onChanged,
@@ -861,7 +1150,7 @@ function CredentialRow({
   const revealExpiresAtRef = useRef<number | null>(null);
   const hideIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
 
-  const name = cred.service ?? "Unknown service";
+  const name = cred.service?.trim() || "Unknown service";
 
   const hideSecret = useCallback(() => {
     if (hideIntervalRef.current !== null) {
@@ -1047,208 +1336,446 @@ function CredentialRow({
     }
   }, [cred.id, name, onToast, onUnauthorized]);
 
-  const isLogin =
-    cred.auth_strategy === "username_password" ||
-    cred.field_names.some((n) => /^(password|pass|passwd|secret)$/i.test(n));
-  const primaryHost = isLogin
-    ? (cred.login_hosts[0] ?? cred.allowed_hosts[0])
-    : (cred.allowed_hosts[0] ?? cred.login_hosts[0]);
+  return {
+    name,
+    revealedFields,
+    secondsLeft,
+    fallbackCopyNeeded,
+    busyAction,
+    rowError,
+    confirmDelete,
+    setConfirmDelete,
+    editingMeta,
+    setEditingMeta,
+    rotatingSecret,
+    setRotatingSecret,
+    hideSecret,
+    onShow,
+    onCopy,
+    onFallbackCopyNow,
+    onCheckHealth,
+    onDeleted,
+    onChanged,
+    onToast,
+    onUnauthorized,
+  };
+}
 
-  const usageSummary =
+function CredentialActionFeedback({
+  cred,
+  actions,
+  panelClassName,
+}: {
+  cred: Cred;
+  actions: ReturnType<typeof useCredentialActions>;
+  panelClassName: string;
+}) {
+  const entries = actions.revealedFields !== null ? Object.entries(actions.revealedFields) : [];
+  const multiField = entries.length > 1;
+  const hasInlinePanel = actions.revealedFields !== null || actions.rowError !== null;
+
+  return (
+    <>
+      {hasInlinePanel && (
+        <div className={panelClassName}>
+          {actions.revealedFields !== null && (
+            <div
+              className={styles.revealStrip}
+              role="region"
+              aria-label={`Revealed secret for ${actions.name}`}
+            >
+              <div className={styles.revealVals}>
+                {entries.map(([fieldName, val]) => (
+                  <div className={styles.revealLine} key={fieldName}>
+                    {multiField && <span className={styles.revealFieldName}>{fieldName}</span>}
+                    <span className={styles.revealVal}>{val}</span>
+                  </div>
+                ))}
+              </div>
+              <span className={styles.revealMeta}>
+                <span>Hides in {actions.secondsLeft}s</span>
+                {actions.fallbackCopyNeeded && (
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`}
+                    onClick={() => void actions.onFallbackCopyNow()}
+                  >
+                    Copy now
+                  </button>
+                )}
+                <button
+                  type="button"
+                  className={`${styles.btn} ${styles.btnSm}`}
+                  onClick={actions.hideSecret}
+                >
+                  Hide
+                </button>
+              </span>
+            </div>
+          )}
+
+          {actions.rowError !== null && (
+            <div className={styles.inlineAlert} role="alert">
+              <span>{actions.rowError.message}</span>
+              {actions.rowError.needsEnroll && (
+                <Link
+                  className={styles.inlineAlertLink}
+                  href="/vault/settings#biometric-approval"
+                >
+                  Enroll this device
+                </Link>
+              )}
+            </div>
+          )}
+        </div>
+      )}
+
+      {actions.confirmDelete && (
+        <DeleteModal
+          cred={cred}
+          onClose={() => actions.setConfirmDelete(false)}
+          onDeleted={() => {
+            actions.setConfirmDelete(false);
+            actions.hideSecret();
+            actions.onDeleted(cred);
+          }}
+          onUnauthorized={actions.onUnauthorized}
+        />
+      )}
+
+      {actions.editingMeta && (
+        <EditMetadataModal
+          cred={cred}
+          onClose={() => actions.setEditingMeta(false)}
+          onSaved={() => {
+            actions.setEditingMeta(false);
+            actions.onToast(`Updated metadata for ${actions.name}.`);
+            actions.onChanged();
+          }}
+        />
+      )}
+
+      {actions.rotatingSecret && (
+        <RotateSecretModal
+          cred={cred}
+          onClose={() => actions.setRotatingSecret(false)}
+          onSaved={() => {
+            actions.setRotatingSecret(false);
+            actions.hideSecret();
+            actions.onToast(`Rotated secret for ${actions.name}.`);
+            actions.onChanged();
+          }}
+        />
+      )}
+    </>
+  );
+}
+
+function SingleCredentialRow({
+  cred,
+  onDeleted,
+  onChanged,
+  onToast,
+  onUnauthorized,
+}: {
+  cred: Cred;
+  onDeleted: (cred: Cred) => void;
+  onChanged: () => void;
+  onToast: (message: string) => void;
+  onUnauthorized: () => void;
+}) {
+  const [detailOpen, setDetailOpen] = useState(false);
+  const [menuOpen, setMenuOpen] = useState(false);
+
+  const actions = useCredentialActions({
+    cred,
+    onDeleted,
+    onChanged,
+    onToast,
+    onUnauthorized,
+  });
+
+  const primaryHost = getPrimaryHost(cred);
+  const compactUsage = formatCompactUsage(cred.retrieval_count, cred.last_retrieved_at);
+  const mobileRecency = formatMobileRecency(cred.retrieval_count, cred.last_retrieved_at);
+  const usageSummaryLong =
     cred.retrieval_count > 0
       ? `Used ${cred.retrieval_count} ${cred.retrieval_count === 1 ? "time" : "times"}`
       : "Never used";
   const lastUsedText =
     cred.last_retrieved_at !== null ? `Last used ${timeAgo(cred.last_retrieved_at)}` : null;
 
-  const entries = revealedFields !== null ? Object.entries(revealedFields) : [];
-  const multiField = entries.length > 1;
-
   return (
-    <div className={styles.rowStack}>
-      <div className={styles.rowTop}>
-        <div className={styles.rowMain}>
-          <ConsoleServiceIcon
-            service={cred.service}
-            domain={cred.favicon_domain}
-            iconClassName={styles.ico}
-            monogramClassName={styles.icoMonogram}
-          />
-          <div className={styles.rowCopy}>
-            <div className={styles.rowTitle}>
-              <span>{name}</span>
-              <span className={`${styles.tag} ${styles.tagAuth}`}>Auth</span>
-              {cred.label !== "default" && (
-                <span className={`${styles.tag} ${styles.tagMuted}`}>{cred.label}</span>
-              )}
-              {cred.stale && (
-                <span
-                  className={`${styles.tag} ${styles.tagWarn}`}
-                  title="Older than the rotation window — consider rotating this credential."
-                >
-                  Rotate
-                </span>
-              )}
-            </div>
-            <div className={styles.rowSub}>
-              {primaryHost !== undefined && (
-                <>
-                  <span className={styles.codeInline}>{primaryHost}</span>
-                  {" · "}
-                </>
-              )}
-              <span>{usageSummary}</span>
-              {lastUsedText !== null && (
-                <>
-                  {" · "}
-                  <span>{lastUsedText}</span>
-                </>
-              )}
-            </div>
-          </div>
-        </div>
-
-        <div className={styles.rowEnd}>
-          <button
-            type="button"
-            className={`${styles.btn} ${styles.btnSm}`}
-            disabled={busyAction !== null}
-            onClick={() => void onShow()}
-          >
-            <EyeIcon size={14} />
-            <span>
-              {busyAction === "show"
-                ? "Verifying…"
-                : revealedFields !== null
-                  ? "Hide"
-                  : "Show"}
+    <div className={`${styles.credItem}${menuOpen ? ` ${styles.credItemElevated}` : ""}`}>
+      <div className={`${styles.credRow}${menuOpen ? ` ${styles.credRowActive}` : ""}`}>
+        <button
+          type="button"
+          className={styles.credRowTrigger}
+          aria-expanded={detailOpen}
+          onClick={() => setDetailOpen((v) => !v)}
+        >
+          <span className={styles.credSvcCell}>
+            <ConsoleServiceIcon
+              service={cred.service}
+              domain={cred.favicon_domain}
+              iconClassName={styles.credSvcIco}
+              monogramClassName={styles.credSvcMonogram}
+              imgClassName={styles.credSvcImg}
+            />
+            <span className={styles.credSvcCopy}>
+              <span className={styles.credTopLine}>
+                <span className={styles.credSvcName}>{actions.name}</span>
+                {cred.label !== "default" && (
+                  <span className={styles.credMutedRef}>{cred.label}</span>
+                )}
+              </span>
+              <span className={styles.credMobileMeta}>
+                {primaryHost !== undefined && (
+                  <>
+                    <span className={styles.credMobileHost}>{primaryHost}</span>
+                    <span className={styles.credMetaSep} aria-hidden="true">
+                      ·
+                    </span>
+                  </>
+                )}
+                <span className={styles.credMetaKeep}>{mobileRecency}</span>
+              </span>
             </span>
-          </button>
-          <button
-            type="button"
-            className={`${styles.btn} ${styles.btnSm}`}
-            disabled={busyAction !== null}
-            onClick={() => void onCopy()}
-          >
-            <CopyIcon size={14} />
-            <span>{busyAction === "copy" ? "Verifying…" : "Copy"}</span>
-          </button>
-          <OverflowMenu
-            label={`More actions for ${name}`}
-            items={[
-              {
-                key: "edit",
-                label: "Edit credential",
-                onClick: () => setEditingMeta(true),
-              },
-              {
-                key: "rotate",
-                label: "Rotate secret",
-                onClick: () => setRotatingSecret(true),
-              },
-              {
-                key: "health",
-                label: busyAction === "health" ? "Checking…" : "Check health",
-                onClick: () => void onCheckHealth(),
-              },
-              {
-                key: "delete",
-                label: "Delete",
-                onClick: () => setConfirmDelete(true),
-                danger: true,
-              },
-            ]}
+          </span>
+          <span className={styles.credHostCol}>{primaryHost ?? ""}</span>
+          <span className={styles.credUsageCol}>{compactUsage}</span>
+        </button>
+
+        <div className={styles.credEnd}>
+          <CredentialOverflowMenu
+            label={`Actions for ${actions.name}`}
+            disabled={actions.busyAction !== null}
+            isRevealed={actions.revealedFields !== null}
+            onOpenChange={setMenuOpen}
+            onShow={() => void actions.onShow()}
+            onCopy={() => void actions.onCopy()}
+            onEdit={() => actions.setEditingMeta(true)}
+            onRotate={() => actions.setRotatingSecret(true)}
+            onVerify={() => void actions.onCheckHealth()}
+            onDelete={() => actions.setConfirmDelete(true)}
           />
         </div>
       </div>
 
-      {revealedFields !== null && (
-        <div
-          className={styles.revealStrip}
-          role="region"
-          aria-label={`Revealed secret for ${name}`}
-        >
-          <div className={styles.revealVals}>
-            {entries.map(([fieldName, val]) => (
-              <div className={styles.revealLine} key={fieldName}>
-                {multiField && <span className={styles.revealFieldName}>{fieldName}</span>}
-                <span className={styles.revealVal}>{val}</span>
-              </div>
-            ))}
-          </div>
-          <span className={styles.revealMeta}>
-            <span>Hides in {secondsLeft}s</span>
-            {fallbackCopyNeeded && (
-              <button
-                type="button"
-                className={`${styles.btn} ${styles.btnPrimary} ${styles.btnSm}`}
-                onClick={() => void onFallbackCopyNow()}
-              >
-                Copy now
-              </button>
-            )}
-            <button
-              type="button"
-              className={`${styles.btn} ${styles.btnSm}`}
-              onClick={hideSecret}
-            >
-              Hide
-            </button>
+      {detailOpen && (
+        <div className={styles.credDetailKv}>
+          {cred.label !== "default" && (
+            <>
+              <span className={styles.credDetailK}>Label</span>
+              <span className={styles.credDetailV}>{cred.label}</span>
+            </>
+          )}
+          {primaryHost !== undefined && (
+            <>
+              <span className={styles.credDetailK}>Host</span>
+              <span className={styles.credDetailV}>{primaryHost}</span>
+            </>
+          )}
+          <span className={styles.credDetailK}>Usage</span>
+          <span className={styles.credDetailV}>
+            {usageSummaryLong}
+            {lastUsedText !== null ? ` · ${lastUsedText}` : ""}
           </span>
         </div>
       )}
 
-      {rowError !== null && (
-        <div className={styles.inlineAlert} role="alert">
-          <span>{rowError.message}</span>
-          {rowError.needsEnroll && (
-            <Link
-              className={styles.inlineAlertLink}
-              href="/vault/settings#biometric-approval"
-            >
-              Enroll this device
-            </Link>
-          )}
+      <CredentialActionFeedback
+        cred={cred}
+        actions={actions}
+        panelClassName={styles.credInlinePanel}
+      />
+    </div>
+  );
+}
+
+function GroupedServiceRow({
+  group,
+  onDeleted,
+  onChanged,
+  onToast,
+  onUnauthorized,
+}: {
+  group: ServiceGroup;
+  onDeleted: (cred: Cred) => void;
+  onChanged: () => void;
+  onToast: (message: string) => void;
+  onUnauthorized: () => void;
+}) {
+  const [expanded, setExpanded] = useState(false);
+  const [openMenuCredId, setOpenMenuCredId] = useState<string | null>(null);
+
+  const compactUsage = formatCompactUsage(group.totalRetrievals, group.latestRetrievedAt);
+  const mobileRecency = formatMobileRecency(group.totalRetrievals, group.latestRetrievedAt);
+
+  const subLabels = useMemo(
+    () => group.creds.map((c) => (c.label !== "default" ? c.label : (c.key_name ?? "default"))),
+    [group.creds],
+  );
+  const commonPrefix = useMemo(() => findCommonLabelPrefix(subLabels), [subLabels]);
+
+  return (
+    <div
+      className={`${styles.credItem}${openMenuCredId !== null ? ` ${styles.credItemElevated}` : ""}`}
+    >
+      <button
+        type="button"
+        className={styles.credGroupTrigger}
+        aria-expanded={expanded}
+        onClick={() => setExpanded((v) => !v)}
+      >
+        <span className={styles.credSvcCell}>
+          <ConsoleServiceIcon
+            service={group.service}
+            domain={group.faviconDomain}
+            iconClassName={styles.credSvcIco}
+            monogramClassName={styles.credSvcMonogram}
+            imgClassName={styles.credSvcImg}
+          />
+          <span className={styles.credSvcCopy}>
+            <span className={styles.credTopLine}>
+              <span className={styles.credSvcName}>{group.displayName}</span>
+              <span className={styles.credGroupCount}>{`${group.creds.length} keys`}</span>
+            </span>
+            <span className={styles.credMobileMeta}>
+              {group.primaryHost !== undefined && (
+                <>
+                  <span className={styles.credMobileHost}>{group.primaryHost}</span>
+                  <span className={styles.credMetaSep} aria-hidden="true">
+                    ·
+                  </span>
+                </>
+              )}
+              <span className={styles.credMetaKeep}>{mobileRecency}</span>
+            </span>
+          </span>
+        </span>
+        <span className={styles.credHostCol}>{group.primaryHost ?? ""}</span>
+        <span className={styles.credUsageCol}>{compactUsage}</span>
+        <span className={styles.credEnd}>
+          <span
+            className={`${styles.credChev}${expanded ? ` ${styles.credChevOpen}` : ""}`}
+            aria-hidden="true"
+          >
+            <ChevronDownIcon size={16} />
+          </span>
+        </span>
+      </button>
+
+      {expanded && (
+        <div className={styles.credShelf}>
+          {group.creds.map((cred, index) => (
+            <GroupedSubRow
+              key={cred.id}
+              cred={cred}
+              groupName={group.displayName}
+              displayLabel={subLabels[index] ?? cred.label}
+              commonPrefix={commonPrefix}
+              groupHost={group.primaryHost}
+              menuOpen={openMenuCredId === cred.id}
+              onMenuOpenChange={(isOpen) =>
+                setOpenMenuCredId((prev) =>
+                  isOpen ? cred.id : prev === cred.id ? null : prev,
+                )
+              }
+              onDeleted={onDeleted}
+              onChanged={onChanged}
+              onToast={onToast}
+              onUnauthorized={onUnauthorized}
+            />
+          ))}
         </div>
       )}
+    </div>
+  );
+}
 
-      {confirmDelete && (
-        <DeleteModal
-          cred={cred}
-          onClose={() => setConfirmDelete(false)}
-          onDeleted={() => {
-            setConfirmDelete(false);
-            hideSecret();
-            onDeleted(cred);
-          }}
-          onUnauthorized={onUnauthorized}
-        />
-      )}
+function GroupedSubRow({
+  cred,
+  groupName,
+  displayLabel,
+  commonPrefix,
+  groupHost,
+  menuOpen,
+  onMenuOpenChange,
+  onDeleted,
+  onChanged,
+  onToast,
+  onUnauthorized,
+}: {
+  cred: Cred;
+  groupName: string;
+  displayLabel: string;
+  commonPrefix: string;
+  groupHost: string | undefined;
+  menuOpen: boolean;
+  onMenuOpenChange: (open: boolean) => void;
+  onDeleted: (cred: Cred) => void;
+  onChanged: () => void;
+  onToast: (message: string) => void;
+  onUnauthorized: () => void;
+}) {
+  const actions = useCredentialActions({
+    cred,
+    onDeleted,
+    onChanged,
+    onToast,
+    onUnauthorized,
+  });
 
-      {editingMeta && (
-        <EditMetadataModal
-          cred={cred}
-          onClose={() => setEditingMeta(false)}
-          onSaved={() => {
-            setEditingMeta(false);
-            onToast(`Updated metadata for ${name}.`);
-            onChanged();
-          }}
-        />
-      )}
+  const host = getPrimaryHost(cred);
+  const showHost = host !== undefined && host !== groupHost;
+  const compactUsage = formatCompactUsage(cred.retrieval_count, cred.last_retrieved_at);
+  const hasSharedPrefix = commonPrefix.length > 0 && displayLabel.startsWith(commonPrefix);
+  const suffix = hasSharedPrefix ? displayLabel.slice(commonPrefix.length) : displayLabel;
 
-      {rotatingSecret && (
-        <RotateSecretModal
-          cred={cred}
-          onClose={() => setRotatingSecret(false)}
-          onSaved={() => {
-            setRotatingSecret(false);
-            hideSecret();
-            onToast(`Rotated secret for ${name}.`);
-            onChanged();
-          }}
+  return (
+    <div className={`${styles.credSubItem}${menuOpen ? ` ${styles.credItemElevated}` : ""}`}>
+      <div className={`${styles.credSubRow}${menuOpen ? ` ${styles.credSubRowActive}` : ""}`}>
+        <span className={styles.credSubBranch} aria-hidden="true" />
+        <div className={styles.credSubMain}>
+          <span className={styles.credSubLabel} title={displayLabel}>
+            {hasSharedPrefix && (
+              <span className={styles.credSubLabelPrefix}>{commonPrefix}</span>
+            )}
+            {suffix}
+          </span>
+          <span className={styles.credSubMeta}>
+            {showHost && (
+              <>
+                <span>{host}</span>
+                <span className={styles.credMetaSep} aria-hidden="true">
+                  ·
+                </span>
+              </>
+            )}
+            <span>{compactUsage}</span>
+          </span>
+        </div>
+        <CredentialOverflowMenu
+          label={`Actions for ${groupName} (${displayLabel})`}
+          iconSize={15}
+          disabled={actions.busyAction !== null}
+          isRevealed={actions.revealedFields !== null}
+          onOpenChange={onMenuOpenChange}
+          onShow={() => void actions.onShow()}
+          onCopy={() => void actions.onCopy()}
+          onEdit={() => actions.setEditingMeta(true)}
+          onRotate={() => actions.setRotatingSecret(true)}
+          onVerify={() => void actions.onCheckHealth()}
+          onDelete={() => actions.setConfirmDelete(true)}
         />
-      )}
+      </div>
+
+      <CredentialActionFeedback
+        cred={cred}
+        actions={actions}
+        panelClassName={styles.credSubInlinePanel}
+      />
     </div>
   );
 }
