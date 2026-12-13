@@ -475,11 +475,20 @@ export function assertXvfbDisplayLive(rig: XvfbDisplayRig): void {
 }
 
 export function printRemoteSignInBanner(publicUrl: string): void {
-  const width = Math.max(40, Math.min((process.stdout.columns ?? 80) - 2, 78));
+  const columns = process.stdout.columns ?? 80;
+  const width = Math.max(40, Math.min(columns - 2, 78));
   const styledUrl = process.stderr.isTTY
     ? `\x1b]8;;${publicUrl}\x1b\\${chalk.hex("#cf3a52").underline(publicUrl)}\x1b]8;;\x1b\\`
     : publicUrl;
-  const body = `Open this single-use link on any device, any network:\n\n  ${styledUrl}`;
+  const prompt = "Open this single-use link on any device, any network:";
+  // boxen throws RangeError ("Invalid count value") when an unbroken line
+  // exceeds its fixed width, and hard-wrapping a URL across right borders
+  // breaks copy-paste. Keep long ShareGateway URLs unbroken on one line.
+  if (publicUrl.length + 6 > width) {
+    console.error(`\n┌  Sign in to Trusty Squire\n│  ${prompt}\n│\n│    ${styledUrl}\n└\n`);
+    return;
+  }
+  const body = `${prompt}\n\n  ${styledUrl}`;
   console.error(
     "\n" +
       boxen(body, {

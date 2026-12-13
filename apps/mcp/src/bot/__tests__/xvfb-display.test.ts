@@ -309,12 +309,16 @@ process.exit(23);
     expect(describeLoopbackPortHolder(47000, () => ss)).toBeNull();
   });
 
-  it("prints a clean single-use ShareGateway sign-in banner with zero VNC password prompt", () => {
+  it("prints a clean single-use ShareGateway sign-in banner with zero VNC password prompt, including long trycloudflare URLs", () => {
     const spy = vi.spyOn(console, "error").mockImplementation(() => undefined);
     try {
       printRemoteSignInBanner("https://share.example.test/s/tok_abc/");
+      const longUrl =
+        "https://bundle-utah-libraries-porcelain.trycloudflare.com/s/xzQwvznvazBc5kR7_7MTHeMDAvLus12kCQbEHxsJdY4/";
+      printRemoteSignInBanner(longUrl);
       const rendered = spy.mock.calls.flat().join("\n");
       expect(rendered).toContain("https://share.example.test/s/tok_abc/");
+      expect(rendered).toContain(longUrl);
       expect(rendered).not.toMatch(/VNC/i);
     } finally {
       spy.mockRestore();
