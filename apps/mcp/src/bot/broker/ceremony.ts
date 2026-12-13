@@ -36,6 +36,10 @@ import {
   type CeremonyFinalizePlan,
   type InstallClaim,
 } from "../../install/ceremony-finalize.js";
+import {
+  bindSessionWriteSignal,
+  runWithCeremonyWriteSignal,
+} from "../../install/ceremony-write-signal.js";
 import { recordProfileSignIn, type DiscoveredGoogleAccount } from "../provider-identity.js";
 import type { OperatorBroker } from "./operator.js";
 
@@ -260,6 +264,7 @@ interface LiveCeremony {
   ended: Promise<void> | null;
   settled: Promise<void>;
   markSettled: () => void;
+  writeAbortController: AbortController;
 }
 
 const POLL_INTERVAL_MS = 3_000;
@@ -465,12 +470,14 @@ export class BrokerCeremonyHost {
       const addedSet = new Set(added);
       live.inFlightAgentConfigs = [...live.inFlightAgentConfigs, ...added];
       let writeTask!: Promise<void>;
-      writeTask = (async () => {
+      writeTask = runWithCeremonyWriteSignal(live.writeAbortController.signal, async () => {
         try {
           await this.deps.writeAgentConfigs(added, live.session!);
+          if (live.writeAbortController.signal.aborted) return;
           live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...added];
           if (this.allConfigsWritten(live)) live.lastWriteError = null;
         } catch (error) {
+          if (live.writeAbortController.signal.aborted) return;
           writeFailed = true;
           writeError = error;
           live.lastWriteError = error instanceof Error ? error.message : String(error);
@@ -480,7 +487,7 @@ export class BrokerCeremonyHost {
           );
           live.pendingJoinWrites.delete(writeTask);
         }
-      })();
+      });
       live.pendingJoinWrites.add(writeTask);
       const settledInTime = await this.awaitWithinDeadline(writeTask, live.deadline, live.settled);
       if (settledInTime && writeFailed) {
@@ -522,6 +529,7 @@ export class BrokerCeremonyHost {
         ended: null,
         settled,
         markSettled,
+        writeAbortController: new AbortController(),
       };
       this.live = live;
       this.deps.log("[ceremony] link-only sign-in open (no browser); waiting for the claim");
@@ -722,6 +730,7 @@ export class BrokerCeremonyHost {
         ended: null,
         settled,
         markSettled,
+        writeAbortController: new AbortController(),
       };
       this.live = live;
       if (
@@ -831,12 +840,18 @@ export class BrokerCeremonyHost {
     try {
       if (live.session === null) {
         const plan = live.finalize;
-        const session = await this.deps.finalize(plan, live.claim, this.deps.profileDir);
-        live.session = session;
+        const session = await runWithCeremonyWriteSignal(live.writeAbortController.signal, () =>
+          this.deps.finalize(plan, live.claim!, this.deps.profileDir),
+        );
+        if (live.writeAbortController.signal.aborted) return;
+        const trackedSession: SessionData = { ...session };
+        bindSessionWriteSignal(trackedSession, live.writeAbortController.signal);
+        live.session = trackedSession;
         live.writtenAgentConfigs = [...plan.agentConfigs];
         this.deps.log("[ceremony] session written");
       }
       while (true) {
+        if (live.writeAbortController.signal.aborted) return;
         const pending = live.finalize.agentConfigs.filter(
           (config) =>
             !live.writtenAgentConfigs.some((known) => sameConfig(known, config)) &&
@@ -846,7 +861,10 @@ export class BrokerCeremonyHost {
         const pendingSet = new Set(pending);
         live.inFlightAgentConfigs = [...live.inFlightAgentConfigs, ...pending];
         try {
-          await this.deps.writeAgentConfigs(pending, live.session);
+          await runWithCeremonyWriteSignal(live.writeAbortController.signal, () =>
+            this.deps.writeAgentConfigs(pending, live.session!),
+          );
+          if (live.writeAbortController.signal.aborted) return;
           live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...pending];
         } finally {
           live.inFlightAgentConfigs = live.inFlightAgentConfigs.filter(
@@ -856,6 +874,7 @@ export class BrokerCeremonyHost {
       }
       if (this.allConfigsWritten(live)) live.lastWriteError = null;
     } catch (error) {
+      if (live.writeAbortController.signal.aborted) return;
       const message = error instanceof Error ? error.message : String(error);
       live.lastWriteError = message;
       this.deps.log(`[ceremony] writing the claimed session failed (will retry): ${message}`);
@@ -1042,6 +1061,9 @@ export class BrokerCeremonyHost {
 
   private end(live: LiveCeremony, reason: string, handoffUrl?: string): Promise<void> {
     live.ended ??= (async () => {
+      if (reason !== "finished" && !live.writeAbortController.signal.aborted) {
+        live.writeAbortController.abort(new Error(`ceremony ended (${reason})`));
+      }
       await this.recordCeremonyIdentityRecency(live).catch(() => undefined);
       if (live.sendHandoff !== null && reason === "finished") {
         // ShareGateway path: publish any broker-fetched one-time
@@ -1076,6 +1098,9 @@ export class BrokerCeremonyHost {
         this.now() < live.deadline
       ) {
         await this.awaitWithinDeadline(this.landClaim(live), live.deadline);
+      }
+      if (!live.writeAbortController.signal.aborted) {
+        live.writeAbortController.abort(new Error(`ceremony ended (${reason})`));
       }
       const configsDone = this.allConfigsWritten(live);
       let outcome: CeremonyTerminalOutcome;

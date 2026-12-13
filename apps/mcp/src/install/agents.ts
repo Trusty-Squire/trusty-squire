@@ -16,6 +16,7 @@ import {
 } from "jsonc-parser";
 import { stringify as yamlStringify, parse as yamlParse } from "yaml";
 import { stringify as tomlStringify, parse as tomlParse } from "smol-toml";
+import { currentCeremonyWriteSignal, throwIfWriteAborted } from "./ceremony-write-signal.js";
 
 // Tests override $HOME to isolate the file system. Node's os.homedir()
 // reads from getpwuid_r and ignores $HOME, so we honor HOME first
@@ -86,6 +87,7 @@ export interface WriteConfigInput {
   command: string;
   args: string[];
   env: Record<string, string>;
+  signal?: AbortSignal;
 }
 
 const SERVER_KEY = "squire";
@@ -210,14 +212,11 @@ async function readMappedServerEnv(
   return stringEnvironment(container[SERVER_KEY], field, filePath);
 }
 
-async function writeJson(filePath: string, data: unknown): Promise<void> {
-  await fs.mkdir(path.dirname(filePath), { recursive: true });
+async function writeJson(filePath: string, data: unknown, signal?: AbortSignal): Promise<void> {
   // Atomic write: ~/.claude.json holds the user's entire Claude Code
   // state, so a torn write would be catastrophic. Write a temp file on
   // the same filesystem, then rename (atomic) over the target.
-  const tmp = `${filePath}.tmp-${Date.now()}`;
-  await fs.writeFile(tmp, JSON.stringify(data, null, 2) + "\n", { mode: 0o600 });
-  await fs.rename(tmp, filePath);
+  await writeTextAtomic(filePath, JSON.stringify(data, null, 2) + "\n", 0o600, signal);
 }
 
 // Merge a `squire` entry into the standard mcpServers map without
@@ -258,7 +257,13 @@ function priorServerEnv(
   return out;
 }
 
-async function writeTextAtomic(filePath: string, contents: string, mode = 0o600): Promise<void> {
+async function writeTextAtomic(
+  filePath: string,
+  contents: string,
+  mode = 0o600,
+  signal?: AbortSignal,
+): Promise<void> {
+  throwIfWriteAborted(signal);
   let writePath = filePath;
   try {
     if ((await fs.lstat(filePath)).isSymbolicLink()) {
@@ -273,10 +278,13 @@ async function writeTextAtomic(filePath: string, contents: string, mode = 0o600)
   } catch (err) {
     if ((err as { code?: string }).code !== "ENOENT") throw err;
   }
+  throwIfWriteAborted(signal);
   await fs.mkdir(path.dirname(writePath), { recursive: true });
+  throwIfWriteAborted(signal);
   const tmp = `${writePath}.tmp-${process.pid}-${randomUUID()}`;
-  await fs.writeFile(tmp, contents, { mode });
   try {
+    await fs.writeFile(tmp, contents, { mode, ...(signal !== undefined ? { signal } : {}) });
+    throwIfWriteAborted(signal);
     await fs.rename(tmp, writePath);
   } catch (err) {
     await fs.rm(tmp, { force: true }).catch(() => undefined);
@@ -285,6 +293,8 @@ async function writeTextAtomic(filePath: string, contents: string, mode = 0o600)
 }
 
 async function mergeMcpServersJson(filePath: string, input: WriteConfigInput): Promise<void> {
+  const signal = input.signal ?? currentCeremonyWriteSignal();
+  throwIfWriteAborted(signal);
   const existing = await readJsonIfExists(filePath);
   const servers =
     existing.mcpServers !== undefined && typeof existing.mcpServers === "object"
@@ -297,7 +307,7 @@ async function mergeMcpServersJson(filePath: string, input: WriteConfigInput): P
     env: { ...priorEnv, ...input.env },
   };
   existing.mcpServers = servers;
-  await writeJson(filePath, existing);
+  await writeJson(filePath, existing, signal);
 }
 
 // ── claude-code ──────────────────────────────────────────────
@@ -329,7 +339,9 @@ const CLAUDE_PERMISSION_ALLOW = [
 // Merge the credential tool allowlist into ~/.claude/settings.json
 // without clobbering the user's existing permissions. Idempotent.
 // Returns the settings path written.
-export async function writeClaudeCodePermissions(): Promise<string> {
+export async function writeClaudeCodePermissions(signal?: AbortSignal): Promise<string> {
+  const effectiveSignal = signal ?? currentCeremonyWriteSignal();
+  throwIfWriteAborted(effectiveSignal);
   const filePath = path.join(home(), ".claude", "settings.json");
   const existing = await readJsonIfExists(filePath);
   const permissions =
@@ -344,7 +356,7 @@ export async function writeClaudeCodePermissions(): Promise<string> {
   }
   permissions.allow = allow;
   existing.permissions = permissions;
-  await writeJson(filePath, existing);
+  await writeJson(filePath, existing, effectiveSignal);
   return filePath;
 }
 
@@ -383,6 +395,8 @@ const goose: AgentDefinition = {
   readConfigEnv: async () =>
     readMappedServerEnv(goose.config_path(), parseYamlConfig, "extensions", "envs"),
   writeConfig: async (input) => {
+    const signal = input.signal ?? currentCeremonyWriteSignal();
+    throwIfWriteAborted(signal);
     const filePath = input.configPath ?? goose.config_path();
     let data: Record<string, unknown> = {};
     try {
@@ -429,8 +443,7 @@ const goose: AgentDefinition = {
       timeout: 300,
     };
     data.extensions = extensions;
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, yamlStringify(data), { mode: 0o600 });
+    await writeTextAtomic(filePath, yamlStringify(data), 0o600, signal);
   },
 };
 
@@ -452,6 +465,8 @@ const hermes: AgentDefinition = {
   readConfigEnv: async () =>
     readMappedServerEnv(hermes.config_path(), parseYamlConfig, "mcp_servers", "env"),
   writeConfig: async (input) => {
+    const signal = input.signal ?? currentCeremonyWriteSignal();
+    throwIfWriteAborted(signal);
     const filePath = input.configPath ?? hermes.config_path();
     let data: Record<string, unknown> = {};
     try {
@@ -485,8 +500,7 @@ const hermes: AgentDefinition = {
       enabled: true,
     };
     data.mcp_servers = servers;
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, yamlStringify(data), { mode: 0o600 });
+    await writeTextAtomic(filePath, yamlStringify(data), 0o600, signal);
   },
 };
 
@@ -536,6 +550,8 @@ const continueAgent: AgentDefinition = {
     );
   },
   writeConfig: async (input) => {
+    const signal = input.signal ?? currentCeremonyWriteSignal();
+    throwIfWriteAborted(signal);
     const filePath = input.configPath ?? continueAgent.config_path();
     let data: Record<string, unknown> = {};
     try {
@@ -563,8 +579,7 @@ const continueAgent: AgentDefinition = {
       env: { ...priorEnv, ...input.env },
     });
     data.mcpServers = filtered;
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, yamlStringify(data), { mode: 0o600 });
+    await writeTextAtomic(filePath, yamlStringify(data), 0o600, signal);
   },
 };
 
@@ -584,6 +599,8 @@ const codex: AgentDefinition = {
   readConfigEnv: async () =>
     readMappedServerEnv(codex.config_path(), parseTomlConfig, "mcp_servers", "env"),
   writeConfig: async (input) => {
+    const signal = input.signal ?? currentCeremonyWriteSignal();
+    throwIfWriteAborted(signal);
     const filePath = input.configPath ?? codex.config_path();
     let data: Record<string, unknown> = {};
     try {
@@ -607,8 +624,7 @@ const codex: AgentDefinition = {
       env: { ...priorEnv, ...input.env },
     };
     data.mcp_servers = servers;
-    await fs.mkdir(path.dirname(filePath), { recursive: true });
-    await fs.writeFile(filePath, tomlStringify(data), { mode: 0o600 });
+    await writeTextAtomic(filePath, tomlStringify(data), 0o600, signal);
   },
 };
 
@@ -670,6 +686,8 @@ function applyJsoncValue(raw: string, jsonPath: (string | number)[], value: unkn
 }
 
 async function writeOpenCodeConfig(filePath: string, input: WriteConfigInput): Promise<void> {
+  const signal = input.signal ?? currentCeremonyWriteSignal();
+  throwIfWriteAborted(signal);
   let raw: string;
   try {
     raw = await fs.readFile(filePath, "utf8");
@@ -731,7 +749,7 @@ async function writeOpenCodeConfig(filePath: string, input: WriteConfigInput): P
   }
   updated = applyJsoncValue(updated, ["mcp", SERVER_KEY], squire);
   if (!updated.endsWith("\n")) updated += "\n";
-  await writeTextAtomic(filePath, updated);
+  await writeTextAtomic(filePath, updated, 0o600, signal);
 }
 
 const opencode: AgentDefinition = {
@@ -768,10 +786,16 @@ export function bundledSkillPath(): string {
 // Install or refresh Trusty Squire's bundled SKILL.md into the target
 // harness's skills directory. Always overwrites atomically so re-running
 // `connect` upgrades stale v1 skill files.
-export async function writeAgentSkill(target: AgentTarget, skillPath?: string): Promise<string> {
+export async function writeAgentSkill(
+  target: AgentTarget,
+  skillPath?: string,
+  signal?: AbortSignal,
+): Promise<string> {
+  const effectiveSignal = signal ?? currentCeremonyWriteSignal();
+  throwIfWriteAborted(effectiveSignal);
   const contents = await fs.readFile(bundledSkillPath(), "utf8");
   const destination = skillPath ?? AGENTS[target].skill_path();
-  await writeTextAtomic(destination, contents, 0o644);
+  await writeTextAtomic(destination, contents, 0o644, effectiveSignal);
   return destination;
 }
 

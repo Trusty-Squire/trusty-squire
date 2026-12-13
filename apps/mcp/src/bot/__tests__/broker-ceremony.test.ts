@@ -3,10 +3,13 @@
 // claim writes the session, `/status` reporting Finish closes the window, and
 // nothing about it depends on the connect that asked still running.
 
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readdir, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
+import { parse as yamlParse } from "yaml";
+import { AGENTS } from "../../install/agents.js";
+import { writeCeremonyAgentConfigs } from "../../install/ceremony-finalize.js";
 import {
   BrokerCeremonyHost,
   exposeCeremonyDisplay,
@@ -1807,5 +1810,169 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
     expect(finishJoinReleased).toBe(false);
     await finishJoinPromise;
     for (const release of finishReleasers) release();
+  });
+
+  it("rejects a stale Goose config write released after ceremony expiry so a newer account binding survives", async () => {
+    const dir = await mkdtemp(join(tmpdir(), "squire-goose-stale-write-"));
+    const gooseConfigPath = join(dir, "goose", "config.yaml");
+    const gooseSkillPath = join(dir, "goose", "skills", "trusty-squire", "SKILL.md");
+    const goosePlan = {
+      target: "goose" as const,
+      configPath: gooseConfigPath,
+      skillPath: gooseSkillPath,
+      agentIdentity: "goose",
+    };
+
+    try {
+      // Sub-case 1: Held write inside writeAgentConfigs before writeCeremonyAgentConfigs commits.
+      let firstWriteEntered!: () => void;
+      const firstWriteStarted = new Promise<void>((resolve) => {
+        firstWriteEntered = resolve;
+      });
+      let releaseFirstWrite!: () => void;
+      const firstWriteGate = new Promise<void>((resolve) => {
+        releaseFirstWrite = resolve;
+      });
+      let firstWriteFinished!: () => void;
+      const firstWriteDone = new Promise<void>((resolve) => {
+        firstWriteFinished = resolve;
+      });
+
+      let heldFirst = false;
+      const finalize = vi.fn<CeremonyHostDeps["finalize"]>(async (plan, claim) => {
+        const session: SessionData = {
+          api_base_url: plan.baseSession.api_base_url,
+          saved_at: plan.baseSession.saved_at,
+          agent_session_token: claim.token,
+          account_id: claim.account_id,
+        };
+        await writeCeremonyAgentConfigs(plan.agentConfigs, session);
+        return session;
+      });
+      const h = harness({
+        handoffGraceMs: 0,
+        finalize,
+        writeAgentConfigs: vi.fn(async (configs, session) => {
+          if (!heldFirst && session.account_id === "acct-old") {
+            heldFirst = true;
+            firstWriteEntered();
+            await firstWriteGate;
+            try {
+              await writeCeremonyAgentConfigs(configs, session);
+            } finally {
+              firstWriteFinished();
+            }
+            return;
+          }
+          await writeCeremonyAgentConfigs(configs, session);
+        }),
+      });
+
+      const confirmOld = "https://trustysquire.ai/install?token=goose-old-1";
+      const confirmNew = "https://trustysquire.ai/install?token=goose-new-2";
+
+      await h.host.start(
+        startRequest({
+          confirmUrl: confirmOld,
+          setupCode: "goose-old-1",
+          ttlMs: 120,
+          finalize: {
+            ...startRequest().finalize,
+            agentConfigs: [],
+          },
+        }),
+      );
+      h.setStatus({
+        status: "claimed",
+        agent_session_token: "tok-old",
+        account_id: "acct-old",
+        finished: false,
+      });
+      await vi.waitFor(() => expect(finalize).toHaveBeenCalledTimes(1));
+
+      const joinOldPromise = h.host.call({
+        action: "join",
+        agentConfigs: [goosePlan],
+      });
+      await firstWriteStarted;
+
+      // First ceremony reports expired promptly while the Goose write is still held open.
+      await vi.waitFor(
+        async () => {
+          expect(await h.host.call({ action: "get", confirmUrl: confirmOld })).toEqual({
+            state: "settled",
+            confirm_url: confirmOld,
+            outcome: "expired",
+            reason: "the pairing window closed",
+          });
+        },
+        { timeout: 2_000 },
+      );
+      await joinOldPromise;
+
+      // Second ceremony completes for a newer account and writes Goose config.
+      h.setStatus({ status: "pending" });
+      await h.host.start(
+        startRequest({
+          confirmUrl: confirmNew,
+          setupCode: "goose-new-2",
+          ttlMs: 5_000,
+          finalize: {
+            ...startRequest().finalize,
+            agentConfigs: [goosePlan],
+          },
+        }),
+      );
+      h.setStatus({
+        status: "claimed",
+        agent_session_token: "tok-new",
+        account_id: "acct-new",
+        finished: true,
+      });
+      await vi.waitFor(
+        async () => {
+          expect(await h.host.call({ action: "get", confirmUrl: confirmNew })).toEqual({
+            state: "settled",
+            confirm_url: confirmNew,
+            outcome: "completed",
+            reason: "finished",
+          });
+        },
+        { timeout: 2_000 },
+      );
+
+      const readGooseAccount = async (): Promise<string | undefined> => {
+        const parsed = yamlParse(await readFile(gooseConfigPath, "utf8")) as {
+          extensions?: { squire?: { envs?: Record<string, string> } };
+        };
+        return parsed.extensions?.squire?.envs?.TRUSTY_SQUIRE_ACCOUNT_ID;
+      };
+      expect(await readGooseAccount()).toBe("acct-new");
+
+      // Release the stale write from the expired ceremony and confirm Goose stays
+      // bound to the newer account.
+      releaseFirstWrite();
+      await firstWriteDone;
+      expect(await readGooseAccount()).toBe("acct-new");
+
+      // Sub-case 2: Direct AGENTS.goose.writeConfig with an already-aborted signal
+      // rejects at commit time and leaves no temporary files behind.
+      const aborted = new AbortController();
+      aborted.abort(new Error("ceremony expired"));
+      await expect(
+        AGENTS.goose.writeConfig({
+          configPath: gooseConfigPath,
+          command: "npx",
+          args: ["-y", "@trusty-squire/mcp@latest", "server"],
+          env: { TRUSTY_SQUIRE_ACCOUNT_ID: "acct-stale" },
+          signal: aborted.signal,
+        }),
+      ).rejects.toThrow("ceremony expired");
+      expect(await readGooseAccount()).toBe("acct-new");
+      const files = await readdir(join(dir, "goose"));
+      expect(files.filter((name) => name.includes(".tmp-"))).toEqual([]);
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });
