@@ -345,7 +345,7 @@ export type SharedCeremonyExposure =
       stop: () => Promise<void>;
       publishHandoff?: (handoffUrl: string) => void;
       /** Zero-URL `{ type: "handoff" }` broadcast for ShareGateway (`live-share.ts`) viewers. */
-      sendHandoff?: () => boolean;
+      sendHandoff?: (handoffUrl?: string) => boolean;
       /** Transport selected for remote ceremony exposure. */
       transport?: "live_share" | "legacy_novnc";
     }

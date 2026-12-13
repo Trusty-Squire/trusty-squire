@@ -20,6 +20,7 @@
 import { randomBytes, timingSafeEqual } from "node:crypto";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
 import type { AddressInfo } from "node:net";
+import type { Duplex } from "node:stream";
 import { WebSocket, WebSocketServer } from "ws";
 import {
   namedTunnelConfig,
@@ -42,6 +43,8 @@ const TUNNEL_WATCHDOG_INTERVAL_MS = 100;
 export interface ShareGatewayRoute {
   readonly token: string;
   readonly html: string;
+  /** Server-baked install origin for fixed `/install/channels` handoff validation. */
+  readonly handoffBaseUrl?: string;
   onViewerConnected(ws: WebSocket): void;
   /** Invoked when a dead quick tunnel was replaced with a fresh upstream ticket URL. */
   onTunnelRecovered?(newUrl: string): void;
@@ -53,6 +56,8 @@ export interface RegisteredShareHandle {
   readonly token: string;
   readonly basePath: string;
   readonly url: string;
+  /** Store a validated one-time `/install/channels` handoff URL server-side (never sent over WS). */
+  publishHandoff(handoffUrl: string): boolean;
   unregister(): void;
 }
 
@@ -124,11 +129,36 @@ function isAllowedWebSocketOrigin(
   return allowedOrigins.has(normalizedOrigin);
 }
 
+function validateFixedChannelsHandoffUrl(
+  candidate: string,
+  handoffBaseUrl: string | undefined,
+): string | null {
+  if (typeof handoffBaseUrl !== "string" || handoffBaseUrl.trim().length === 0) return null;
+  let base: URL;
+  let target: URL;
+  try {
+    base = new URL(handoffBaseUrl.trim());
+    target = new URL(candidate, base);
+  } catch {
+    return null;
+  }
+  const allowedProto =
+    target.protocol === "https:" ||
+    (target.protocol === "http:" &&
+      (target.hostname === "127.0.0.1" || target.hostname === "localhost"));
+  if (!allowedProto) return null;
+  if (target.origin !== base.origin) return null;
+  if (target.pathname !== "/install/channels") return null;
+  return target.toString();
+}
+
 interface ActiveRouteState {
   currentToken: string;
   readonly route: ShareGatewayRoute;
   readonly cookieSecret: string;
   tokenConsumed: boolean;
+  handoffTargetUrl: string | null;
+  handoffConsumed: boolean;
   controllingSocket: WebSocket | null;
 }
 
@@ -224,7 +254,7 @@ export class ShareGateway {
       const named = this.resolveNamedTunnel();
       const bindPort = named !== null ? named.port : 0;
 
-      const wss = new WebSocketServer({ noServer: true, maxPayload: 16 * 1024 * 1024 });
+      const wss = new WebSocketServer({ noServer: true, maxPayload: 20 * 1024 * 1024 });
       const server = createServer((req: IncomingMessage, res: ServerResponse) => {
         this.handleHttpRequest(req, res);
       });
@@ -378,16 +408,22 @@ export class ShareGateway {
     }
   }
 
-  private extractTokenFromUrl(rawUrl: string | undefined): { token: string; isStream: boolean } | null {
+  private extractTokenFromUrl(
+    rawUrl: string | undefined,
+  ): { token: string; kind: "page" | "stream" | "handoff" } | null {
     if (typeof rawUrl !== "string") return null;
     const pathOnly = rawUrl.split("?")[0] ?? "";
     const streamMatch = /^\/s\/([A-Za-z0-9_-]{16,128})\/stream$/.exec(pathOnly);
     if (streamMatch !== null) {
-      return { token: streamMatch[1]!, isStream: true };
+      return { token: streamMatch[1]!, kind: "stream" };
+    }
+    const handoffMatch = /^\/s\/([A-Za-z0-9_-]{16,128})\/handoff$/.exec(pathOnly);
+    if (handoffMatch !== null) {
+      return { token: handoffMatch[1]!, kind: "handoff" };
     }
     const pageMatch = /^\/s\/([A-Za-z0-9_-]{16,128})\/?$/.exec(pathOnly);
     if (pageMatch !== null) {
-      return { token: pageMatch[1]!, isStream: false };
+      return { token: pageMatch[1]!, kind: "page" };
     }
     return null;
   }
@@ -414,7 +450,7 @@ export class ShareGateway {
       return;
     }
     const matched = this.extractTokenFromUrl(req.url);
-    if (matched === null || matched.isStream) {
+    if (matched === null || matched.kind === "stream") {
       res.writeHead(404).end();
       return;
     }
@@ -430,6 +466,29 @@ export class ShareGateway {
       typeof presentedCookie === "string" &&
       presentedCookie.length > 0 &&
       constantTimeEquals(presentedCookie, entry.cookieSecret);
+
+    if (matched.kind === "handoff") {
+      if (!hasValidCookie) {
+        res.writeHead(401).end("Unauthorized");
+        return;
+      }
+      if (entry.handoffConsumed) {
+        res.writeHead(410).end("Handoff already used");
+        return;
+      }
+      const destination =
+        entry.handoffTargetUrl ??
+        validateFixedChannelsHandoffUrl("/install/channels", entry.route.handoffBaseUrl);
+      if (destination === null) {
+        res.writeHead(404).end("Handoff unavailable");
+        return;
+      }
+      entry.handoffConsumed = true;
+      entry.handoffTargetUrl = null;
+      res.writeHead(302, { Location: destination });
+      res.end();
+      return;
+    }
 
     if (entry.tokenConsumed && !hasValidCookie) {
       // Single-use ticket already swapped; reject replay without the bound cookie.
@@ -455,7 +514,7 @@ export class ShareGateway {
 
   private handleUpgrade(
     req: IncomingMessage,
-    socket: import("node:stream").Duplex,
+    socket: Duplex,
     head: Buffer,
     wss: WebSocketServer,
   ): void {
@@ -464,7 +523,7 @@ export class ShareGateway {
       return;
     }
     const matched = this.extractTokenFromUrl(req.url);
-    if (matched === null || !matched.isStream) {
+    if (matched === null || matched.kind !== "stream") {
       socket.end("HTTP/1.1 404 Not Found\r\nConnection: close\r\n\r\n");
       return;
     }
@@ -505,6 +564,8 @@ export class ShareGateway {
         }
       }
       entry.controllingSocket = ws;
+      // Never allow a malformed or oversized client WS frame to crash the broker.
+      ws.on("error", () => undefined);
       ws.once("close", () => {
         if (entry.controllingSocket === ws) {
           entry.controllingSocket = null;
@@ -529,6 +590,8 @@ export class ShareGateway {
       route,
       cookieSecret,
       tokenConsumed: false,
+      handoffTargetUrl: null,
+      handoffConsumed: false,
       controllingSocket: null,
     };
     this.routes.set(route.token, state);
@@ -539,6 +602,13 @@ export class ShareGateway {
       token: route.token,
       basePath,
       url,
+      publishHandoff: (handoffUrl: string) => {
+        const validated = validateFixedChannelsHandoffUrl(handoffUrl, route.handoffBaseUrl);
+        if (validated === null) return false;
+        state.handoffTargetUrl = validated;
+        state.handoffConsumed = false;
+        return true;
+      },
       unregister: () => {
         const current = this.routes.get(state.currentToken);
         if (current !== state) return;

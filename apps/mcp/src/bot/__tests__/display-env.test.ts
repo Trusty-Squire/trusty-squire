@@ -218,4 +218,57 @@ describe("host-mode Chrome launch contracts (Linux Xvfb, macOS SSH, Windows Open
     expect(winLocal.effectiveHeadless).toBe(false);
     expect(winLocal.fellBackToHeadless).toBe(false);
   });
+
+  it("honors callerHasDisplay=false when an SSH caller talks to a broker running on a local desktop", async () => {
+    // Broker on macOS desktop (no SSH env on the broker daemon itself), SSH caller sends callerHasDisplay=false.
+    const macRemoteCaller = await resolveSquirewrightDisplayLaunch(
+      {
+        profileDir: "/tmp/test-profile",
+        baseEnv: {},
+        callerHasDisplay: false,
+      },
+      { platform: "darwin" },
+    );
+    expect(macRemoteCaller.effectiveHeadless).toBe(true);
+    expect(macRemoteCaller.fellBackToHeadless).toBe(true);
+
+    // Broker on Windows Console desktop, SSH caller sends callerHasDisplay=false.
+    const winRemoteCaller = await resolveSquirewrightDisplayLaunch(
+      {
+        profileDir: "/tmp/test-profile",
+        baseEnv: { SESSIONNAME: "Console" },
+        callerHasDisplay: false,
+      },
+      { platform: "win32" },
+    );
+    expect(winRemoteCaller.effectiveHeadless).toBe(true);
+    expect(winRemoteCaller.fellBackToHeadless).toBe(true);
+
+    // Broker on Linux X11 desktop (live display socket), SSH caller sends callerHasDisplay=false -> uses private Xvfb.
+    await serveDisplay(7);
+    const fakeRig = {
+      width: 1280,
+      height: 1024,
+      procs: [],
+      display: ":92",
+      authFile: "/tmp/tsq-login-ssh/xauthority",
+      binaries: { xvfb: "/usr/bin/Xvfb", x11vnc: "", websockify: "" },
+    };
+    const linuxRemoteCaller = await resolveSquirewrightDisplayLaunch(
+      {
+        profileDir: "/tmp/test-profile",
+        baseEnv: { DISPLAY: ":7", XDG_SESSION_TYPE: "x11" },
+        callerHasDisplay: false,
+      },
+      {
+        platform: "linux",
+        hostDisplayAcceptsConnections: (p, e) => hostDisplayAcceptsConnections(p, e, socketDir),
+        createXvfbDisplayRig: () => fakeRig,
+        startRemoteLoginDisplay: async () => ":92",
+      },
+    );
+    expect(linuxRemoteCaller.effectiveHeadless).toBe(false);
+    expect(linuxRemoteCaller.ownedDisplayRig).toBe(fakeRig);
+    expect(linuxRemoteCaller.effectiveBaseEnv.DISPLAY).toBe(":92");
+  });
 });

@@ -1005,7 +1005,11 @@ describe("probe_google broker wire boundary", () => {
       expect(signedInWithoutFeed).toEqual({ state: "signed_in" });
       expect(JSON.stringify(signedInWithoutFeed)).not.toContain(privateEmail);
 
-      nextAccount = { status: 200, finalUrl: accountUrl, bodyText: "<title>Google Account</title>" };
+      nextAccount = {
+        status: 200,
+        finalUrl: accountUrl,
+        bodyText: "<title>Google Account</title>",
+      };
       expect(await client.call("ceremony", { action: "probe_google" })).toEqual({
         state: "unknown",
       });
@@ -1212,11 +1216,15 @@ describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE
     });
   });
 
-  it("BrokerCeremonyHost broadcasts zero-URL sendHandoff on Finish without calling fetchHandoff, and skips it on expiry", async () => {
+  it("BrokerCeremonyHost fetches one-time handoff_url and passes it to ShareGateway sendHandoff on Finish, and skips it on expiry", async () => {
     const events: string[] = [];
-    const fetchHandoff = vi.fn(async () => ({ kind: "ok" as const, handoffUrl: "https://unused.invalid" }));
-    const sendHandoff = vi.fn(() => {
-      events.push("sendHandoff");
+    const oneTimeHandoff = "https://trustysquire.ai/install/channels?handoff=one-time-tok";
+    const fetchHandoff = vi.fn(async () => ({
+      kind: "ok" as const,
+      handoffUrl: oneTimeHandoff,
+    }));
+    const sendHandoff = vi.fn((url?: string) => {
+      events.push(`sendHandoff:${url ?? ""}`);
       return true;
     });
     const stopExposure = vi.fn(async () => {
@@ -1243,11 +1251,11 @@ describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE
     });
 
     await vi.waitFor(() => expect(stopExposure).toHaveBeenCalledTimes(1));
-    expect(sendHandoff).toHaveBeenCalledTimes(1);
-    expect(fetchHandoff).not.toHaveBeenCalled();
-    expect(events).toEqual(["sendHandoff", "stopExposure"]);
+    expect(fetchHandoff).toHaveBeenCalledTimes(1);
+    expect(sendHandoff).toHaveBeenCalledWith(oneTimeHandoff);
+    expect(events).toEqual([`sendHandoff:${oneTimeHandoff}`, "stopExposure"]);
 
-    // Expiry must NOT fire zero-URL handoff.
+    // Expiry must NOT fire handoff.
     const expirySendHandoff = vi.fn(() => true);
     const expiryStop = vi.fn(async () => undefined);
     const h2 = harness({
@@ -1264,5 +1272,83 @@ describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE
     await h2.host.start(startRequest());
     await vi.waitFor(() => expect(expiryStop).toHaveBeenCalledTimes(1));
     expect(expirySendHandoff).not.toHaveBeenCalled();
+  });
+
+  it("applies callerHasDisplay before opening the ceremony tab so an SSH caller never requests a foreground window from a desktop broker", async () => {
+    const openCalls: Array<{
+      url: string;
+      options?: { background?: boolean; callerHasDisplay?: boolean };
+    }> = [];
+    const h = harness({
+      openTab: async (url, options) => {
+        openCalls.push({ url, ...(options !== undefined ? { options } : {}) });
+        return fakeCeremonyTab();
+      },
+      expose: async () => ({
+        kind: "exposed",
+        url: "https://share.test/s/ssh-caller/",
+        stop: vi.fn(async () => undefined),
+        sendHandoff: vi.fn(() => true),
+        transport: "live_share",
+      }),
+    });
+
+    await h.host.start(startRequest({ callerHasDisplay: false }));
+    expect(openCalls).toEqual([
+      {
+        url: CONFIRM_URL,
+        options: { background: true, callerHasDisplay: false },
+      },
+    ]);
+    await h.host.shutdown();
+
+    openCalls.length = 0;
+    const hDesktop = harness({
+      openTab: async (url, options) => {
+        openCalls.push({ url, ...(options !== undefined ? { options } : {}) });
+        return fakeCeremonyTab();
+      },
+      expose: async () => ({ kind: "already_visible", reason: "local desktop" }),
+    });
+    await hDesktop.host.start(startRequest({ callerHasDisplay: true }));
+    expect(openCalls).toEqual([
+      {
+        url: CONFIRM_URL,
+        options: { background: false, callerHasDisplay: true },
+      },
+    ]);
+    await hDesktop.host.shutdown();
+
+    // Verify `operatorCeremonyTab` forwards both `background: true` and `callerHasDisplay: false`
+    // into `operator.open` for an SSH caller talking to a desktop broker.
+    const openSpy = vi.fn(async () => ({ sessionId: "ssh-sess-1", observation: {} }));
+    const mockOp = {
+      open: openSpy,
+      rpc: vi.fn(async () => ({ rpcVersion: 1, ok: true, result: {}, receipt: {} })),
+      ceremonyFetchText: vi.fn(async () => null),
+      ceremonyReadProviderIdentities: vi.fn(async () => null),
+      ceremonyWindowControl: vi.fn(() => ({
+        showPhone: vi.fn(async () => ({ left: 0, top: 0, width: 500, height: 932 })),
+        restore: vi.fn(async () => undefined),
+      })),
+      closeSession: vi.fn(async () => ({ closed: true })),
+      disconnect: vi.fn(async () => undefined),
+    };
+    const sshTab = await operatorCeremonyTab(mockOp as never)(CONFIRM_URL, {
+      background: true,
+      callerHasDisplay: false,
+    });
+    expect(openSpy).toHaveBeenCalledWith(
+      expect.objectContaining({ agentId: "connect-ceremony" }),
+      {
+        serviceUrl: CONFIRM_URL,
+        ceremony: true,
+        repl: true,
+        background: true,
+        callerHasDisplay: false,
+      },
+      expect.any(String),
+    );
+    await sshTab.close();
   });
 });

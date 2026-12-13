@@ -83,9 +83,7 @@ export type CeremonyStartRequest = z.infer<typeof ceremonyStartSchema>;
 const ceremonyRequestSchema = z.union([
   ceremonyStartSchema,
   z.object({ action: z.literal("get") }).strict(),
-  z
-    .object({ action: z.literal("join"), agentConfigs: z.array(agentConfigPlanSchema) })
-    .strict(),
+  z.object({ action: z.literal("join"), agentConfigs: z.array(agentConfigPlanSchema) }).strict(),
   z.object({ action: z.literal("probe_google") }).strict(),
 ]);
 export type CeremonyRequest = z.infer<typeof ceremonyRequestSchema>;
@@ -147,7 +145,7 @@ export interface CeremonyProviderIdentitySnapshot {
 export interface CeremonyLiveShareHandle {
   readonly url: string;
   stop(): Promise<void>;
-  sendHandoff(): boolean;
+  sendHandoff(handoffUrl?: string): boolean;
 }
 
 /** The broker session tab the ceremony runs in (Squirewright / rpcV1). */
@@ -191,7 +189,10 @@ export interface FetchInstallHandoffContext {
 
 export interface CeremonyHostDeps {
   profileDir: string;
-  openTab(url: string, options?: { background?: boolean }): Promise<CeremonyTab>;
+  openTab(
+    url: string,
+    options?: { background?: boolean; callerHasDisplay?: boolean },
+  ): Promise<CeremonyTab>;
   logoutProviders(
     tab: CeremonyTab,
     confirmUrl: string,
@@ -239,7 +240,7 @@ interface LiveCeremony {
   beforeIdentities: CeremonyProviderIdentitySnapshot | null;
   stopExposure: (() => Promise<void>) | null;
   publishHandoff: ((handoffUrl: string) => void) | null;
-  sendHandoff: (() => boolean) | null;
+  sendHandoff: ((handoffUrl?: string) => boolean) | null;
   deadline: number;
   claim: InstallClaim | null;
   session: SessionData | null;
@@ -320,9 +321,7 @@ export class BrokerCeremonyHost {
   }
 
   /** The broker wire's `ceremony` method. */
-  async call(
-    params: Record<string, unknown>,
-  ): Promise<CeremonyView | CeremonyGoogleProbeResult> {
+  async call(params: Record<string, unknown>): Promise<CeremonyView | CeremonyGoogleProbeResult> {
     const request = ceremonyRequestSchema.parse(params);
     if (request.action === "get") return this.current();
     if (request.action === "probe_google") return await this.probeGoogle();
@@ -444,7 +443,13 @@ export class BrokerCeremonyHost {
       void this.run(this.live);
       return this.live.view;
     }
-    const tab = await this.deps.openTab(request.confirmUrl, { background: false });
+    // Apply the caller's display decision BEFORE opening or raising any tab/window:
+    // an SSH or headless caller (`callerHasDisplay: false`) talking to an
+    // already-running desktop broker must never pop a foreground window on the desktop.
+    const tab = await this.deps.openTab(request.confirmUrl, {
+      background: !request.callerHasDisplay,
+      callerHasDisplay: request.callerHasDisplay,
+    });
     let exposure: SharedCeremonyExposure;
     try {
       if (request.forceReloginProviders?.length) {
@@ -559,13 +564,6 @@ export class BrokerCeremonyHost {
           (status.status === "claimed" || status.status === "delivered") &&
           status.finished;
         if (finished && live.session !== null && (await this.requestedProviderPresent(live))) {
-          if (live.sendHandoff !== null) {
-            // Default ShareGateway (`live-share.ts`) path: zero-URL `{ type: "handoff" }`
-            // navigates `share.html` to its server-baked `/install/channels` path.
-            if (this.live !== live || live.ended !== null) return;
-            await this.end(live, "finished");
-            return;
-          }
           const handoff =
             live.request.skipBrowser !== true && live.request.handoffCapability !== undefined
               ? await this.resolveHandoffWithinWindow(live)
@@ -629,7 +627,10 @@ export class BrokerCeremonyHost {
       const attemptTimeoutPromise = new Promise<FetchInstallHandoffResult>((resolve) => {
         timeoutHandle = setTimeout(() => {
           controller.abort();
-          resolve({ kind: "retryable", detail: `handoff request timed out after ${attemptTimeoutMs}ms` });
+          resolve({
+            kind: "retryable",
+            detail: `handoff request timed out after ${attemptTimeoutMs}ms`,
+          });
         }, attemptTimeoutMs);
       });
       let result: FetchInstallHandoffResult;
@@ -761,10 +762,11 @@ export class BrokerCeremonyHost {
     live.ended ??= (async () => {
       await this.recordCeremonyIdentityRecency(live).catch(() => undefined);
       if (live.sendHandoff !== null && reason === "finished") {
-        // Default ShareGateway path: send zero-URL `{ type: "handoff" }` so
-        // `share.html` navigates to its server-baked `/install/channels` path
-        // before the live-share WebSocket closes.
-        live.sendHandoff();
+        // Default ShareGateway path: publish any broker-fetched one-time
+        // `/install/channels?handoff=...` URL server-side on ShareGateway and
+        // broadcast zero-URL `{ type: "handoff" }` over WS so the viewer
+        // exchanges its authenticated session before the share closes.
+        live.sendHandoff(handoffUrl);
         if (this.handoffGraceMs > 0) await this.sleep(this.handoffGraceMs);
       } else if (handoffUrl !== undefined) {
         if (live.publishHandoff !== null) {
@@ -1030,7 +1032,10 @@ export function operatorCeremonyTab(
     | "disconnect"
   > &
     Partial<Pick<OperatorBroker, "ceremonyPostJson" | "ceremonyStartShare">>,
-): (url: string, options?: { background?: boolean }) => Promise<CeremonyTab> {
+): (
+  url: string,
+  options?: { background?: boolean; callerHasDisplay?: boolean },
+) => Promise<CeremonyTab> {
   return async (url, options) => {
     const principal = { agentId: "connect-ceremony", clientId: `ceremony-${randomUUID()}` };
     let sessionId: string | undefined;
@@ -1042,6 +1047,9 @@ export function operatorCeremonyTab(
           ceremony: true,
           repl: true,
           ...(options?.background !== undefined ? { background: options.background } : {}),
+          ...(options?.callerHasDisplay !== undefined
+            ? { callerHasDisplay: options.callerHasDisplay }
+            : {}),
         },
         randomUUID(),
       );
@@ -1125,8 +1133,7 @@ export function operatorCeremonyTab(
         typeof operator.ceremonyPostJson === "function"
           ? await operator.ceremonyPostJson(principal, owned, targetUrl, headers, timeoutMs)
           : null,
-      readIdentities: async () =>
-        await operator.ceremonyReadProviderIdentities(principal, owned),
+      readIdentities: async () => await operator.ceremonyReadProviderIdentities(principal, owned),
       ...(typeof operator.ceremonyStartShare === "function"
         ? {
             startLiveShare: async (shareOptions?: {

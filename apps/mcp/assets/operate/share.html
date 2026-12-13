@@ -508,19 +508,28 @@
         }
         const maxFiles = activeFileChooser.maxFiles || 1;
         const maxFileBytes = activeFileChooser.maxFileBytes || 5 * 1024 * 1024;
+        const maxTotalBytes = activeFileChooser.maxTotalBytes || 10 * 1024 * 1024;
         if (files.length > maxFiles) {
           fileChooserError.textContent = `You can upload at most ${maxFiles} file(s).`;
           fileChooserError.hidden = false;
           return;
         }
+        let totalBytes = 0;
         for (const f of files) {
           if (f.size > maxFileBytes) {
-            fileChooserError.textContent = `"${f.name}" exceeds the ${Math.round(maxFileBytes / (1024 * 1024))} MB limit.`;
+            fileChooserError.textContent = `"${f.name}" exceeds the ${Math.round(maxFileBytes / (1024 * 1024))} MB per-file limit.`;
             fileChooserError.hidden = false;
             return;
           }
+          totalBytes += f.size;
+        }
+        if (totalBytes > maxTotalBytes) {
+          fileChooserError.textContent = `Selected files exceed the ${Math.round(maxTotalBytes / (1024 * 1024))} MB combined upload limit. Choose fewer or smaller files, or click Dismiss.`;
+          fileChooserError.hidden = false;
+          return;
         }
         fileChooserError.hidden = true;
+        fileChooserUpload.disabled = true;
         try {
           const encoded = await Promise.all(
             files.map(
@@ -541,13 +550,12 @@
             ),
           );
           const id = activeFileChooser.id;
-          fileChooserInput.value = "";
-          activeFileChooser = null;
-          fileChooserDialog.hidden = true;
-          updateScreenInert();
+          // Keep the dialog open until the server confirms completion (via
+          // `{ type: "file_chooser", id: null }`) or reports an error via
+          // `{ type: "file_chooser_error" }` so rejected batches never fail silently.
           send({ type: "file_chooser_response", id, action: "upload", files: encoded });
-          canvas.focus();
         } catch {
+          fileChooserUpload.disabled = false;
           fileChooserError.textContent = "Could not read the selected file.";
           fileChooserError.hidden = false;
         }
@@ -778,7 +786,9 @@
               selectDialog.hidden = false;
               updateScreenInert();
               const focusTarget =
-                selectedBtn || selectOptions.querySelector("button:not(:disabled)") || selectDismiss;
+                selectedBtn ||
+                selectOptions.querySelector("button:not(:disabled)") ||
+                selectDismiss;
               focusTarget.focus();
             }
           }
@@ -801,6 +811,7 @@
             }
           }
           if (message.type === "file_chooser") {
+            fileChooserUpload.disabled = false;
             if (!message.id) {
               activeFileChooser = null;
               fileChooserInput.value = "";
@@ -808,11 +819,15 @@
               fileChooserError.textContent = "";
               fileChooserDialog.hidden = true;
               updateScreenInert();
+              canvas.focus();
             } else {
               activeFileChooser = message;
               const maxMb = Math.round((message.maxFileBytes || 5 * 1024 * 1024) / (1024 * 1024));
+              const maxTotalMb = Math.round(
+                (message.maxTotalBytes || 10 * 1024 * 1024) / (1024 * 1024),
+              );
               fileChooserSubtitle.textContent = message.canUpload
-                ? `This page opened a file picker (${message.multiple ? `up to ${message.maxFiles || 5} files` : "single file"}, max ${maxMb} MB each).`
+                ? `This page opened a file picker (${message.multiple ? `up to ${message.maxFiles || 5} files, max ${maxTotalMb} MB total` : "single file"}, max ${maxMb} MB each).`
                 : "This page opened a file picker. Local OS file pickers are not visible in remote view.";
               fileChooserInput.multiple = Boolean(message.multiple);
               if (message.accept) fileChooserInput.setAttribute("accept", message.accept);
@@ -828,6 +843,16 @@
               else fileChooserDismiss.focus();
             }
           }
+          if (message.type === "file_chooser_error") {
+            fileChooserUpload.disabled = false;
+            if (activeFileChooser && (!message.id || activeFileChooser.id === message.id)) {
+              fileChooserError.textContent =
+                message.message || "Selected files could not be uploaded. Try smaller files.";
+              fileChooserError.hidden = false;
+              fileChooserDialog.hidden = false;
+              updateScreenInert();
+            }
+          }
           if (message.type === "frame") paint(message.data);
           if (message.type === "blank") {
             frameEpoch++;
@@ -835,7 +860,8 @@
             context.clearRect(0, 0, canvas.width, canvas.height);
           }
           if (message.type === "navigation") {
-            const verifiedOrigin = typeof message.origin === "string" && message.origin ? message.origin : "";
+            const verifiedOrigin =
+              typeof message.origin === "string" && message.origin ? message.origin : "";
             const verifiedUrl = typeof message.url === "string" ? message.url : "";
             originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
             originBar.title = verifiedUrl || verifiedOrigin;
@@ -848,20 +874,12 @@
             handbackBtn.hidden = message.state !== "human";
           }
           if (message.type === "handoff") {
-            // Zero-URL handoff: navigate strictly to the fixed `/install/channels`
-            // path on the server-baked install origin — never trust a URL over WS.
-            const rawBase = document.body.getAttribute("data-handoff-base") || "";
-            if (rawBase && !rawBase.startsWith("__SQUIRE_")) {
-              try {
-                const target = new URL("/install/channels", rawBase);
-                if (target.protocol === "https:" || target.hostname === "127.0.0.1" || target.hostname === "localhost") {
-                  permanentEnd = true;
-                  location.assign(target.toString());
-                }
-              } catch {
-                // Ignore malformed base.
-              }
-            }
+            // Zero-URL handoff: navigate to the cookie-authenticated, single-use
+            // same-origin gateway `/handoff` endpoint, which redirects strictly to
+            // `/install/channels` on the server-baked install origin (establishing
+            // the signed-in web session via any broker-fetched one-time handoff token).
+            permanentEnd = true;
+            location.assign(new URL("handoff", location.href).toString());
           }
         };
         ws.onclose = (event) => {
@@ -880,7 +898,11 @@
       }
       connectSocket();
       document.addEventListener("visibilitychange", () => {
-        if (!document.hidden && !permanentEnd && (!socket || socket.readyState === WebSocket.CLOSED)) {
+        if (
+          !document.hidden &&
+          !permanentEnd &&
+          (!socket || socket.readyState === WebSocket.CLOSED)
+        ) {
           reconnectDelayMs = 250;
           connectSocket();
         }

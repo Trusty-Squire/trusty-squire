@@ -1,33 +1,40 @@
 /**
- * Model B Phase 2 — Real-Chrome end-to-end CDP browser-chrome acceptance proof.
+ * Model B Phase 2 — Real-Chrome end-to-end CDP browser-chrome & Channels handoff proof.
  *
- * Drives real stock Chrome (both target Chrome and viewer Chrome running
+ * Drives real stock Chrome (target Chrome + fresh viewer Chrome running
  * `assets/operate/share.html` over a real `ShareGateway` HTTP+WS server):
- * 1. WebAuthn zero-authenticator virtual environment fails fast (`NotAllowedError`)
- *    in real Chrome while displaying the passkey notice banner in `share.html`.
- * 2. Native `<select>` dropdown click on `share.html` opens `#select-dialog`,
- *    dispatches selection via CDP, updates the `<select>` value, and fires
- *    real `input`/`change` events in target Chrome.
- * 3. HTTP Basic Auth (`Fetch.authRequired`) on a real 401 endpoint opens
- *    `#auth-dialog` in `share.html`, submits credentials via
- *    `Fetch.continueWithAuth`, loads the authenticated 200 page, and scrubs
- *    credential inputs from `share.html`.
- * 4. File picker (`Page.fileChooserOpened`) opens `#file-chooser-dialog` in
- *    `share.html`, supports both dismiss and bounded file upload into target
- *    Chrome's `<input type="file">`.
- * 5. FedCM CDP domain (`FedCm.enable({ disableRejectionDelay: true })`) enables
- *    on real Chrome and drives `#fedcm-dialog` account selection / dismissal
- *    through `share.html`.
- * 6. `ceremony.ts` default `ShareGateway` path (without `TRUSTY_SQUIRE_LEGACY_NOVNC`)
- *    streams a real Chrome ceremony tab and navigates the viewer to
- *    `/install/channels` on Finish via zero-URL `{ type: "handoff" }`.
+ * 1. Headed Chrome under private Xvfb (`headless: false`, `DISPLAY=""`) proves:
+ *    - Native `<select>` click on `#canvas` opens `#select-dialog` without OS popup
+ *      interference, applies selection via CDP, and fires `input`/`change`.
+ *    - Real Chrome-generated FedCM dialogs (`/.well-known/web-identity` + local IdP
+ *      with zero stubs/spies) render `#fedcm-dialog` in `share.html` and prove BOTH
+ *      real `FedCm.selectAccount` (returns IdP token) and real `FedCm.dismissDialog`.
+ *    - WebAuthn virtual fast-fail rejects BOTH `credentials.get` and `credentials.create`
+ *      across `required`/`preferred`/`discouraged` and `platform`/`cross-platform`
+ *      in milliseconds with `NotAllowedError` (zero fake passkeys created) while
+ *      displaying `#webauthn-banner` in `share.html`.
+ *    - File picker (`Page.fileChooserOpened`) proves dismiss, over-limit combined
+ *      file batch (> 10 MiB total across <= 5 MiB files) keeping the picker open
+ *      with an actionable error, and a valid retry reaching `<input type="file">`.
+ *    - HTTP Basic Auth (`Fetch.authRequired`) on a real 401 endpoint opens
+ *      `#auth-dialog`, submits credentials via `Fetch.continueWithAuth`, loads 200 OK,
+ *      and immediately scrubs `#auth-username` and `#auth-password`.
+ * 2. Default `ceremony.ts` `ShareGateway` Finish handoff against real `apps/api` and
+ *    real Next.js `apps/web`: proves a fresh Chrome viewer profile (zero cookies on
+ *    `apps/web`) receives zero-URL `{ type: "handoff" }`, redeems the cookie-bound
+ *    single-use `/s/<token>/handoff` redirect, exchanges the one-time handoff token
+ *    at `/v1/mcp/install/handoff/exchange`, and renders the signed-in Channels page
+ *    (`"Set up approvals"`, account email, never `"Sign in to continue"`).
  */
 
-import { mkdtempSync, rmSync } from "node:fs";
+import { spawn, type ChildProcess } from "node:child_process";
+import { existsSync, mkdtempSync, rmSync } from "node:fs";
 import { createServer, type IncomingMessage, type Server, type ServerResponse } from "node:http";
+import { createRequire } from "node:module";
 import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import {
   createSquirewrightLiveShareProvider,
@@ -43,15 +50,22 @@ import {
 import { OperatorBroker } from "../../../broker/operator.js";
 
 const CHROME_BINARY = resolveSquirewrightChromeBinary();
+const HAS_XVFB = process.platform === "linux" && existsSync("/usr/bin/Xvfb");
+const webDir = fileURLToPath(new URL("../../../../../../web/", import.meta.url));
+const apiDir = fileURLToPath(new URL("../../../../../../api/src/", import.meta.url));
 
 async function startFixtureServer(
-  handler: (req: IncomingMessage, res: ServerResponse) => void,
-): Promise<{ origin: string; close: () => Promise<void> }> {
-  const srv: Server = createServer(handler);
+  handler: (req: IncomingMessage, res: ServerResponse, origin: string) => void,
+  hostname: "localhost" | "127.0.0.1" = "localhost",
+): Promise<{ origin: string; port: number; close: () => Promise<void> }> {
+  let origin = "";
+  const srv: Server = createServer((req, res) => handler(req, res, origin));
   await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
   const { port } = srv.address() as AddressInfo;
+  origin = `http://${hostname}:${port}`;
   return {
-    origin: `http://localhost:${port}`,
+    origin,
+    port,
     close: () =>
       new Promise<void>((resolve) => {
         srv.closeAllConnections?.();
@@ -60,8 +74,40 @@ async function startFixtureServer(
   };
 }
 
+async function unusedPort(): Promise<number> {
+  const srv = createServer();
+  await new Promise<void>((resolve) => srv.listen(0, "127.0.0.1", () => resolve()));
+  const { port } = srv.address() as AddressInfo;
+  await new Promise<void>((resolve) => srv.close(() => resolve()));
+  return port;
+}
+
+async function stopChild(child: ChildProcess | undefined, timeoutMs = 4_000): Promise<void> {
+  if (child === undefined || child.exitCode !== null || child.signalCode !== null) return;
+  await new Promise<void>((resolve) => {
+    const timer = setTimeout(() => {
+      try {
+        child.kill("SIGKILL");
+      } catch {
+        // Ignore.
+      }
+      resolve();
+    }, timeoutMs);
+    child.once("exit", () => {
+      clearTimeout(timer);
+      resolve();
+    });
+    try {
+      child.kill("SIGTERM");
+    } catch {
+      clearTimeout(timer);
+      resolve();
+    }
+  });
+}
+
 describe.runIf(CHROME_BINARY !== null)(
-  "Model B Phase 2 — Real-Chrome CDP browser-chrome & ceremony ShareGateway proof",
+  "Model B Phase 2 — Real-Chrome CDP browser-chrome & signed-in Channels handoff proof",
   () => {
     const cleanups: Array<() => Promise<void> | void> = [];
 
@@ -71,10 +117,63 @@ describe.runIf(CHROME_BINARY !== null)(
       }
     });
 
-    it("drives WebAuthn fast-fail + notice, native <select>, HTTP Basic Auth, file chooser (dismiss + upload), and FedCM overlay end-to-end through real Chrome share.html", async () => {
+    it("drives headed-Xvfb <select>, live Chrome FedCM (select + dismiss), WebAuthn get/create fast-fail + notice, over-limit file batch retry, and HTTP Basic Auth end-to-end through share.html", async () => {
       const expectedAuth = `Basic ${Buffer.from("alice:s3cr3t-pass").toString("base64")}`;
 
-      const fixture = await startFixtureServer((req, res) => {
+      const fixture = await startFixtureServer((req, res, origin) => {
+        // Real local FedCM Identity Provider endpoints.
+        if (req.url === "/.well-known/web-identity") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({ provider_urls: [`${origin}/fedcm/config.json`] }));
+          return;
+        }
+        if (req.url === "/fedcm/config.json") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              accounts_endpoint: "/fedcm/accounts",
+              client_metadata_endpoint: "/fedcm/client_metadata",
+              id_assertion_endpoint: "/fedcm/id_assertion",
+              login_url: "/fedcm/login",
+            }),
+          );
+          return;
+        }
+        if (req.url === "/fedcm/accounts") {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(
+            JSON.stringify({
+              accounts: [
+                { id: "acc-1", name: "Ada Lovelace", email: "ada@example.test", given_name: "Ada" },
+                {
+                  id: "acc-2",
+                  name: "Alan Turing",
+                  email: "alan@example.test",
+                  given_name: "Alan",
+                },
+              ],
+            }),
+          );
+          return;
+        }
+        if (req.url?.startsWith("/fedcm/client_metadata")) {
+          res.writeHead(200, { "Content-Type": "application/json" });
+          res.end(JSON.stringify({}));
+          return;
+        }
+        if (req.url === "/fedcm/id_assertion") {
+          let body = "";
+          req.on("data", (chunk: Buffer) => {
+            body += chunk.toString("utf8");
+          });
+          req.on("end", () => {
+            const params = new URLSearchParams(body);
+            const accountId = params.get("account_id") ?? "unknown";
+            res.writeHead(200, { "Content-Type": "application/json" });
+            res.end(JSON.stringify({ token: `fedcm-token-${accountId}` }));
+          });
+          return;
+        }
         if (req.url === "/protected") {
           if (req.headers.authorization !== expectedAuth) {
             res.writeHead(401, {
@@ -104,7 +203,7 @@ describe.runIf(CHROME_BINARY !== null)(
                 <span id="region-events">0</span>
               </div>
               <div style="margin-bottom:20px">
-                <input id="upload" type="file" accept=".txt" style="width:260px;height:44px;font-size:16px" />
+                <input id="upload" type="file" multiple accept=".txt" style="width:260px;height:44px;font-size:16px" />
                 <pre id="upload-status">none</pre>
               </div>
               <script>
@@ -114,23 +213,48 @@ describe.runIf(CHROME_BINARY !== null)(
                   document.getElementById("region-events").textContent = String(window.__regionChanges);
                 });
                 document.getElementById("upload").addEventListener("change", async (e) => {
-                  const f = e.target.files && e.target.files[0];
-                  if (!f) {
+                  const files = Array.from(e.target.files || []);
+                  if (files.length === 0) {
                     document.getElementById("upload-status").textContent = "empty";
                     return;
                   }
-                  const text = await f.text();
-                  document.getElementById("upload-status").textContent = f.name + ":" + text;
+                  const parts = await Promise.all(files.map(async (f) => f.name + ":" + (await f.text())));
+                  document.getElementById("upload-status").textContent = parts.join("|");
                 });
+                window.startFedCm = (nonce) => {
+                  window.__fedcmResult = null;
+                  navigator.credentials
+                    .get({
+                      identity: {
+                        providers: [
+                          {
+                            configURL: ${JSON.stringify(`${origin}/fedcm/config.json`)},
+                            clientId: "squire-phase2-test",
+                            nonce,
+                          },
+                        ],
+                      },
+                      mediation: "required",
+                    })
+                    .then((cred) => {
+                      window.__fedcmResult = { ok: true, token: cred && cred.token ? String(cred.token) : "" };
+                    })
+                    .catch((err) => {
+                      window.__fedcmResult = { ok: false, name: err && err.name ? String(err.name) : String(err) };
+                    });
+                };
               </script>
             </body>
           </html>`);
       });
       cleanups.push(() => fixture.close());
 
+      // Launch TARGET Chrome HEADED under private Xvfb on Linux (so native `<select>`
+      // exercises real headed Chrome OS-dropdown interception, not headless).
       const targetChrome = await SquirewrightDriver.launch({
         executablePath: CHROME_BINARY!,
-        headless: true,
+        headless: !HAS_XVFB,
+        env: { ...process.env, DISPLAY: "" },
         windowSize: { width: 800, height: 600 },
       });
       cleanups.push(() => targetChrome.close());
@@ -184,32 +308,61 @@ describe.runIf(CHROME_BINARY !== null)(
         { timeout: 10_000 },
       );
 
-      // 1. WebAuthn zero-authenticator fast-fail in REAL Chrome: must reject quickly
-      //    with NotAllowedError instead of waiting on OS passkey sheet.
+      // 1. WebAuthn fast-fail across BOTH `credentials.get` AND `credentials.create`
+      //    (covering required/preferred/discouraged and platform/cross-platform attachments).
+      const targetCdpSid = targetChrome.getPageCdpSessionId(targetPage.handle);
       const webauthnStartedAt = Date.now();
-      const webauthnOutcome = (await targetChrome.evaluate(
-        targetPage.handle,
-        `(async () => {
-          try {
-            await navigator.credentials.get({
-              publicKey: {
-                challenge: new Uint8Array(32),
-                timeout: 60000,
-                userVerification: "discouraged"
+      const webauthnMatrix = await targetChrome.client.send<{
+        result?: { value?: Record<string, { ok: boolean; name: string }> };
+      }>(
+        "Runtime.evaluate",
+        {
+          userGesture: true,
+          awaitPromise: true,
+          returnByValue: true,
+          expression: `(async () => {
+            const run = async (fn) => {
+              try {
+                await fn();
+                return { ok: true, name: "" };
+              } catch (err) {
+                return { ok: false, name: err && err.name ? String(err.name) : String(err) };
               }
-            });
-            return { ok: true, name: "" };
-          } catch (err) {
-            return { ok: false, name: err && err.name ? String(err.name) : String(err) };
-          }
-        })()`,
-      )) as { ok: boolean; name: string };
-      expect(webauthnOutcome.ok).toBe(false);
-      expect(webauthnOutcome.name).toBe("NotAllowedError");
+            };
+            const baseCreate = {
+              challenge: new Uint8Array(32),
+              rp: { name: "Test", id: "localhost" },
+              user: { id: new Uint8Array(8), name: "u", displayName: "u" },
+              pubKeyCredParams: [{ type: "public-key", alg: -7 }],
+              timeout: 60000,
+            };
+            return {
+              getRequired: await run(() => navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), userVerification: "required", timeout: 60000 } })),
+              getPreferred: await run(() => navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), userVerification: "preferred", timeout: 60000 } })),
+              getDiscouraged: await run(() => navigator.credentials.get({ publicKey: { challenge: new Uint8Array(32), userVerification: "discouraged", timeout: 60000 } })),
+              createPlatformPreferred: await run(() => navigator.credentials.create({ publicKey: { ...baseCreate, authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "preferred" } } })),
+              createPlatformDiscouraged: await run(() => navigator.credentials.create({ publicKey: { ...baseCreate, authenticatorSelection: { authenticatorAttachment: "platform", userVerification: "discouraged" } } })),
+              createCrossPlatform: await run(() => navigator.credentials.create({ publicKey: { ...baseCreate, authenticatorSelection: { authenticatorAttachment: "cross-platform", userVerification: "discouraged" } } })),
+            };
+          })()`,
+        },
+        { sessionId: targetCdpSid, timeoutMs: 8_000 },
+      );
       expect(Date.now() - webauthnStartedAt).toBeLessThan(5_000);
+      const results = webauthnMatrix.result?.value ?? {};
+      for (const key of [
+        "getRequired",
+        "getPreferred",
+        "getDiscouraged",
+        "createPlatformPreferred",
+        "createPlatformDiscouraged",
+        "createCrossPlatform",
+      ]) {
+        expect(results[key], key).toEqual({ ok: false, name: "NotAllowedError" });
+      }
 
-      // 2. Native <select>: click the <select> on #canvas in viewer Chrome -> #select-dialog
-      //    opens with optgroup & options -> click "EU Central" -> target <select> updates!
+      // 2. Native `<select>` in HEADED Chrome under Xvfb: click `<select>` on `#canvas` ->
+      //    `#select-dialog` renders all options -> pick "EU Central" -> updates value & fires change!
       const selectBox = (await targetChrome.evaluate(
         targetPage.handle,
         `(() => {
@@ -275,8 +428,8 @@ describe.runIf(CHROME_BINARY !== null)(
         { timeout: 5_000 },
       );
 
-      // 3. File chooser (Page.fileChooserOpened): click file input on #canvas ->
-      //    #file-chooser-dialog opens -> test Dismiss, then re-open and upload synthetic file!
+      // 3. File chooser: prove dismiss, over-limit combined batch error (keeping picker open),
+      //    and valid retry delivering exact file contents to `<input type="file">`.
       const uploadBox = (await targetChrome.evaluate(
         targetPage.handle,
         `(() => {
@@ -311,14 +464,16 @@ describe.runIf(CHROME_BINARY !== null)(
       await clickUploadOnCanvas();
       await vi.waitFor(
         async () => {
-          const visible = await viewerChrome.evaluate(
-            viewerPage.handle,
-            `!document.getElementById("file-chooser-dialog").hidden`,
-          );
-          expect(visible).toBe(true);
+          expect(
+            await viewerChrome.evaluate(
+              viewerPage.handle,
+              `!document.getElementById("file-chooser-dialog").hidden`,
+            ),
+          ).toBe(true);
         },
         { timeout: 5_000 },
       );
+
       // Dismiss cleanly first.
       await viewerChrome.evaluate(
         viewerPage.handle,
@@ -326,29 +481,54 @@ describe.runIf(CHROME_BINARY !== null)(
       );
       await vi.waitFor(
         async () => {
-          const hidden = await viewerChrome.evaluate(
-            viewerPage.handle,
-            `document.getElementById("file-chooser-dialog").hidden`,
-          );
-          expect(hidden).toBe(true);
+          expect(
+            await viewerChrome.evaluate(
+              viewerPage.handle,
+              `document.getElementById("file-chooser-dialog").hidden`,
+            ),
+          ).toBe(true);
         },
         { timeout: 5_000 },
       );
 
-      // Re-open and upload a bounded file via #file-chooser-input -> target receives exact contents!
+      // Re-open, attempt an over-limit combined batch (3 x 4 MiB = 12 MiB > 10 MiB total,
+      // while each individual file <= 5 MiB) -> picker MUST stay open with an actionable error!
       await clickUploadOnCanvas();
       await vi.waitFor(
         async () => {
-          const visible = await viewerChrome.evaluate(
-            viewerPage.handle,
-            `!document.getElementById("file-chooser-dialog").hidden`,
-          );
-          expect(visible).toBe(true);
+          expect(
+            await viewerChrome.evaluate(
+              viewerPage.handle,
+              `!document.getElementById("file-chooser-dialog").hidden`,
+            ),
+          ).toBe(true);
         },
         { timeout: 5_000 },
       );
 
-      // Supply a real File in viewer Chrome's #file-chooser-input via DataTransfer and click Upload.
+      const overLimitUi = (await viewerChrome.evaluate(
+        viewerPage.handle,
+        `(() => {
+          const dt = new DataTransfer();
+          const fourMb = new Uint8Array(4 * 1024 * 1024);
+          dt.items.add(new File([fourMb], "part1.txt", { type: "text/plain" }));
+          dt.items.add(new File([fourMb], "part2.txt", { type: "text/plain" }));
+          dt.items.add(new File([fourMb], "part3.txt", { type: "text/plain" }));
+          const input = document.getElementById("file-chooser-input");
+          input.files = dt.files;
+          document.getElementById("file-chooser-upload").click();
+          return {
+            dialogStillOpen: !document.getElementById("file-chooser-dialog").hidden,
+            errorVisible: !document.getElementById("file-chooser-error").hidden,
+            errorText: document.getElementById("file-chooser-error").textContent || ""
+          };
+        })()`,
+      )) as { dialogStillOpen: boolean; errorVisible: boolean; errorText: string };
+      expect(overLimitUi.dialogStillOpen).toBe(true);
+      expect(overLimitUi.errorVisible).toBe(true);
+      expect(overLimitUi.errorText).toContain("10 MB");
+
+      // Valid retry while the same picker stays open reaches `<input type="file">`.
       await viewerChrome.evaluate(
         viewerPage.handle,
         `(() => {
@@ -370,48 +550,22 @@ describe.runIf(CHROME_BINARY !== null)(
         },
         { timeout: 5_000 },
       );
+      await vi.waitFor(
+        async () => {
+          expect(
+            await viewerChrome.evaluate(
+              viewerPage.handle,
+              `document.getElementById("file-chooser-dialog").hidden`,
+            ),
+          ).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
 
-      // 4. FedCM overlay round-trip in real viewer Chrome: verify CDP FedCm.enable is active
-      //    and emitting FedCm.dialogShown renders #fedcm-dialog and dispatches FedCm.selectAccount
-      //    when clicked in viewer Chrome.
-      const cdpSessionId = targetChrome.getPageCdpSessionId(targetPage.handle);
-      const origSend = targetChrome.client.send.bind(targetChrome.client);
-      const fedcmDispatched: Array<{ method: string; params?: Record<string, unknown> }> = [];
-      const sendSpy = vi
-        .spyOn(targetChrome.client, "send")
-        .mockImplementation(async (method, params, opts) => {
-          if (method === "FedCm.selectAccount" || method === "FedCm.dismissDialog") {
-            fedcmDispatched.push({
-              method,
-              ...(params !== undefined ? { params } : {}),
-            });
-            return {};
-          }
-          return await origSend(method, params, opts);
-        });
-      cleanups.push(() => sendSpy.mockRestore());
-
-      // Emit a FedCm.dialogShown event through the driver's real RawCdpClient event dispatcher.
-      const listenersMap = (
-        targetChrome.client as unknown as {
-          eventListeners: Map<string, Set<(p: Record<string, unknown>, s?: string) => void>>;
-        }
-      ).eventListeners;
-      for (const fn of listenersMap.get("FedCm.dialogShown") ?? []) {
-        fn(
-          {
-            dialogId: "fedcm-live-1",
-            dialogType: "AccountChooser",
-            title: "Sign in to Squire with Google",
-            subtitle: "accounts.google.com",
-            accounts: [
-              { accountId: "g-1", name: "Ada Lovelace", email: "ada@example.com" },
-              { accountId: "g-2", name: "Alan Turing", email: "alan@example.com" },
-            ],
-          },
-          cdpSessionId,
-        );
-      }
+      // 4. Live Chrome-generated FedCM (ZERO stubs, ZERO injected events):
+      //    4a. Account selection -> real `FedCm.dialogShown` -> `#fedcm-dialog` -> click Alan Turing
+      //        -> real `FedCm.selectAccount` resolves `navigator.credentials.get` with real IdP token!
+      await targetChrome.evaluate(targetPage.handle, `window.startFedCm("nonce-select")`);
 
       await vi.waitFor(
         async () => {
@@ -419,17 +573,14 @@ describe.runIf(CHROME_BINARY !== null)(
             viewerPage.handle,
             `({
               visible: !document.getElementById("fedcm-dialog").hidden,
-              title: document.getElementById("fedcm-title").textContent,
-              count: document.querySelectorAll("#fedcm-accounts button").length
+              accounts: Array.from(document.querySelectorAll("#fedcm-accounts button")).map((b) => b.textContent)
             })`,
-          )) as { visible: boolean; title: string; count: number };
-          expect(fedcmUi).toEqual({
-            visible: true,
-            title: "Sign in to Squire with Google",
-            count: 2,
-          });
+          )) as { visible: boolean; accounts: string[] };
+          expect(fedcmUi.visible).toBe(true);
+          expect(fedcmUi.accounts).toHaveLength(2);
+          expect(fedcmUi.accounts[1]).toContain("Alan Turing");
         },
-        { timeout: 5_000 },
+        { timeout: 8_000 },
       );
 
       await viewerChrome.evaluate(
@@ -438,17 +589,50 @@ describe.runIf(CHROME_BINARY !== null)(
       );
 
       await vi.waitFor(
-        () => {
-          expect(fedcmDispatched).toContainEqual({
-            method: "FedCm.selectAccount",
-            params: { dialogId: "fedcm-live-1", accountIndex: 1 },
-          });
+        async () => {
+          const res = (await targetChrome.evaluate(targetPage.handle, `window.__fedcmResult`)) as {
+            ok: boolean;
+            token?: string;
+          } | null;
+          expect(res).toEqual({ ok: true, token: "fedcm-token-acc-2" });
         },
-        { timeout: 5_000 },
+        { timeout: 8_000 },
+      );
+
+      //    4b. Dismissal -> real `FedCm.dialogShown` -> click Cancel -> real `FedCm.dismissDialog`
+      //        rejects `navigator.credentials.get` cleanly!
+      await targetChrome.evaluate(targetPage.handle, `window.startFedCm("nonce-dismiss")`);
+
+      await vi.waitFor(
+        async () => {
+          expect(
+            await viewerChrome.evaluate(
+              viewerPage.handle,
+              `!document.getElementById("fedcm-dialog").hidden`,
+            ),
+          ).toBe(true);
+        },
+        { timeout: 8_000 },
+      );
+
+      await viewerChrome.evaluate(
+        viewerPage.handle,
+        `document.getElementById("fedcm-dismiss").click()`,
+      );
+
+      await vi.waitFor(
+        async () => {
+          const res = (await targetChrome.evaluate(targetPage.handle, `window.__fedcmResult`)) as {
+            ok: boolean;
+            name?: string;
+          } | null;
+          expect(res?.ok).toBe(false);
+        },
+        { timeout: 8_000 },
       );
 
       // 5. HTTP Basic Auth (real 401 -> real Chrome Fetch.authRequired -> share.html #auth-dialog
-      //    -> Fetch.continueWithAuth -> 200 OK page + scrubbed inputs).
+      //    -> Fetch.continueWithAuth -> 200 OK page + immediately scrubbed inputs).
       const navPromise = targetChrome.navigate(`${fixture.origin}/protected`, targetPage.handle);
 
       await vi.waitFor(
@@ -489,7 +673,6 @@ describe.runIf(CHROME_BINARY !== null)(
         { timeout: 8_000 },
       );
 
-      // Confirm viewer credential inputs were immediately scrubbed.
       const scrubbed = (await viewerChrome.evaluate(
         viewerPage.handle,
         `({
@@ -499,28 +682,346 @@ describe.runIf(CHROME_BINARY !== null)(
         })`,
       )) as { u: string; p: string; hidden: boolean };
       expect(scrubbed).toEqual({ u: "", p: "", hidden: true });
-    }, 45_000);
+    }, 60_000);
 
-    it("ceremony.ts default ShareGateway exposure streams real Chrome and navigates viewer to /install/channels on Finish via zero-URL handoff", async () => {
-      const fixture = await startFixtureServer((req, res) => {
-        if (req.url === "/install/channels") {
-          res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-          res.end("<html><body><h1 id='channels-ok'>Connected Channels Ready</h1></body></html>");
-          return;
+    it(
+      "ceremony.ts default ShareGateway Finish establishes a signed-in session on real /install/channels in a fresh Chrome profile via zero-URL WS + single-use /handoff",
+      { timeout: 120_000 },
+      async () => {
+        const SESSION_SECRET = "phase2-channels-handoff-secret";
+        const { buildServer } = await import(`${apiDir}server.ts`);
+        const { buildInMemoryDeps } = await import(`${apiDir}services/deps.ts`);
+        const { issueSession, signSessionJwt, SESSION_COOKIE_NAME } = await import(
+          `${apiDir}auth/session.ts`
+        );
+
+        const nextPort = await unusedPort();
+        const nextOrigin = `http://127.0.0.1:${nextPort}`;
+        const deps = buildInMemoryDeps({ sessionSecret: SESSION_SECRET });
+        const account = await deps.accountStore.createAccount(
+          "phase2-handoff@example.test",
+          "Phase 2 User",
+        );
+        const { record, jwt } = issueSession({
+          account_id: account.id,
+          ip: null,
+          user_agent: null,
+          now: new Date(),
+        });
+        await deps.sessionStore.insert(record);
+        const ownerCookieValue = signSessionJwt(jwt, SESSION_SECRET);
+        const ownerCookieHeader = `${SESSION_COOKIE_NAME}=${ownerCookieValue}`;
+
+        const app = await buildServer({
+          deps,
+          installBaseUrl: `${nextOrigin}/install`,
+        });
+        await app.listen({ host: "127.0.0.1", port: 0 });
+        cleanups.push(async () => {
+          app.server.closeAllConnections?.();
+          await app.close();
+        });
+        const apiAddr = app.server.address();
+        if (apiAddr === null || typeof apiAddr === "string") throw new Error("missing api addr");
+        const apiOrigin = `http://127.0.0.1:${apiAddr.port}`;
+
+        let exchangeCount = 0;
+        const apiProxy = await startFixtureServer((req, res) => {
+          const path = req.url ?? "/";
+          const chunks: Buffer[] = [];
+          req.on("data", (chunk: Buffer) => chunks.push(chunk));
+          req.on("end", () => {
+            const body = Buffer.concat(chunks);
+            const run = async () => {
+              const headers = new Headers();
+              for (const [k, v] of Object.entries(req.headers)) {
+                if (v === undefined || k === "host" || k === "content-length") continue;
+                headers.set(k, Array.isArray(v) ? v.join(", ") : v);
+              }
+              const upstream = await fetch(`${apiOrigin}${path}`, {
+                method: req.method ?? "GET",
+                headers,
+                ...(req.method !== "GET" && req.method !== "HEAD" && body.length > 0
+                  ? { body }
+                  : {}),
+              });
+              if (path === "/v1/mcp/install/handoff/exchange" && upstream.status === 200) {
+                exchangeCount += 1;
+              }
+              const respBuf = Buffer.from(await upstream.arrayBuffer());
+              const outHeaders: Record<string, string | string[]> = {};
+              const setCookies =
+                typeof upstream.headers.getSetCookie === "function"
+                  ? upstream.headers.getSetCookie()
+                  : [];
+              upstream.headers.forEach((value, key) => {
+                if (
+                  key === "content-length" ||
+                  key === "transfer-encoding" ||
+                  key === "set-cookie"
+                ) {
+                  return;
+                }
+                outHeaders[key] = value;
+              });
+              if (setCookies.length > 0) outHeaders["set-cookie"] = setCookies;
+              outHeaders["content-length"] = String(respBuf.length);
+              res.writeHead(upstream.status, outHeaders);
+              res.end(respBuf);
+            };
+            void run().catch((err) => {
+              res.writeHead(502, { "content-type": "application/json" });
+              res.end(JSON.stringify({ error: String(err) }));
+            });
+          });
+        }, "127.0.0.1");
+        cleanups.push(() => apiProxy.close());
+
+        const requireWeb = createRequire(join(webDir, "package.json"));
+        let webLogs = "";
+        const webProc = spawn(
+          process.execPath,
+          [
+            requireWeb.resolve("next/dist/bin/next"),
+            "dev",
+            "--hostname",
+            "127.0.0.1",
+            "--port",
+            String(nextPort),
+          ],
+          {
+            cwd: webDir,
+            env: {
+              ...process.env,
+              NODE_ENV: "development",
+              API_PROXY_TARGET: apiProxy.origin,
+              NEXT_TELEMETRY_DISABLED: "1",
+            },
+            stdio: ["ignore", "pipe", "pipe"],
+          },
+        );
+        cleanups.push(() => stopChild(webProc));
+        webProc.stdout!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+        webProc.stderr!.on("data", (chunk) => {
+          webLogs += String(chunk);
+        });
+
+        await vi.waitFor(
+          async () => {
+            if (webProc.exitCode !== null) throw new Error(`Next exited:\n${webLogs}`);
+            const r = await fetch(`${nextOrigin}/install/channels`);
+            expect(r.ok).toBe(true);
+          },
+          { timeout: 60_000, interval: 250 },
+        );
+
+        // Initiate a real install with a broker-held `handoff_capability`.
+        const initRes = await app.inject({
+          method: "POST",
+          url: "/v1/mcp/install/initiate",
+          payload: {},
+        });
+        expect(initRes.statusCode).toBe(201);
+        const initBody = initRes.json() as {
+          setup_code: string;
+          confirm_url: string;
+          handoff_capability: string;
+        };
+        expect(initBody.handoff_capability).toBeTruthy();
+
+        const profileDir = mkdtempSync(join(tmpdir(), "ts-phase2-ceremony-profile-"));
+        cleanups.push(() => rmSync(profileDir, { recursive: true, force: true }));
+
+        vi.stubEnv("TRUSTY_SQUIRE_SHARE_LOCAL_ONLY", "1");
+        vi.stubEnv("TRUSTY_SQUIRE_LEGACY_NOVNC", "");
+        cleanups.push(() => {
+          vi.unstubAllEnvs();
+        });
+
+        const operator = new OperatorBroker({
+          registryBaseUrl: apiProxy.origin,
+          defaultProfileDir: profileDir,
+          pinDefaultProfileDir: true,
+          squirewrightHeadless: true,
+          cookieFlushHoldMs: 50,
+        });
+        cleanups.push(() => operator.shutdown());
+
+        // Seed the broker's ceremony profile with the owner's web session cookie
+        // (simulating the user having signed in inside the streamed ceremony browser).
+        const baseOpenTab = operatorCeremonyTab(operator);
+        const host = new BrokerCeremonyHost({
+          profileDir,
+          openTab: async (url, options) => {
+            const tab = await baseOpenTab(url, options);
+            // Set the owner's HttpOnly session cookie inside the broker Chrome so
+            // `fetchInstallHandoffThroughTab` authenticates POST /handoff just like
+            // a real Google sign-in inside the ceremony tab.
+            const anyOp = operator as unknown as {
+              replBridges: Map<string, { ceremonyDriver?: SquirewrightDriver }>;
+            };
+            const driver = [...anyOp.replBridges.values()].at(-1)?.ceremonyDriver;
+            if (driver !== undefined) {
+              await driver.client.send("Storage.setCookies", {
+                cookies: [
+                  {
+                    name: SESSION_COOKIE_NAME,
+                    value: ownerCookieValue,
+                    domain: "127.0.0.1",
+                    path: "/",
+                    httpOnly: true,
+                    secure: false,
+                    sameSite: "Lax",
+                  },
+                ],
+              });
+            }
+            return tab;
+          },
+          logoutProviders: async () => undefined,
+          expose: async (input) =>
+            await exposeCeremonyDisplay(input, {
+              env: { TRUSTY_SQUIRE_LEGACY_NOVNC: "" },
+              checkAlreadyVisible: () => ({ visible: false }),
+            }),
+          pollStatus: async () => {
+            const r = await fetch(
+              `${apiProxy.origin}/v1/mcp/install/${encodeURIComponent(initBody.setup_code)}/status`,
+            );
+            const b = (await r.json()) as Record<string, unknown>;
+            if (b.status === "claimed" && typeof b.agent_session_token === "string") {
+              return {
+                status: "claimed",
+                agent_session_token: b.agent_session_token,
+                account_id: String(b.account_id ?? account.id),
+                finished: b.finished === true,
+              };
+            }
+            if (b.status === "delivered") {
+              return { status: "delivered", finished: b.finished === true };
+            }
+            return { status: "pending" };
+          },
+          finalize: async () => ({
+            api_base_url: apiProxy.origin,
+            saved_at: new Date().toISOString(),
+            agent_session_token: "tok-phase2",
+            account_id: account.id,
+          }),
+          writeAgentConfigs: async () => undefined,
+          detectProviders: async () => ["google"],
+          log: () => undefined,
+          pollIntervalMs: 80,
+          handoffGraceMs: 1_500,
+        });
+        cleanups.push(() => host.shutdown());
+
+        const view = await host.start({
+          action: "start",
+          confirmUrl: initBody.confirm_url,
+          setupCode: initBody.setup_code,
+          handoffCapability: initBody.handoff_capability,
+          apiBase: apiProxy.origin,
+          ttlMs: 120_000,
+          callerHasDisplay: false,
+          finalize: {
+            baseSession: { api_base_url: apiProxy.origin, saved_at: new Date().toISOString() },
+            applyServerPrefs: true,
+            agentConfigs: [],
+          },
+        });
+        expect(view.state).toBe("live");
+        if (view.state !== "live" || view.browser_location.kind !== "virtual") {
+          throw new Error(`Expected virtual live-share ceremony, got ${JSON.stringify(view)}`);
         }
+
+        // Open the ShareGateway viewer in a COMPLETELY FRESH Chrome profile (zero cookies on web).
+        const freshViewerProfile = mkdtempSync(join(tmpdir(), "ts-phase2-fresh-viewer-"));
+        cleanups.push(() => rmSync(freshViewerProfile, { recursive: true, force: true }));
+        const viewerChrome = await SquirewrightDriver.launch({
+          executablePath: CHROME_BINARY!,
+          profileDir: freshViewerProfile,
+          headless: true,
+        });
+        cleanups.push(() => viewerChrome.close());
+        const initialViewerPage = await viewerChrome.currentPage();
+        await viewerChrome.navigate(view.browser_location.url, initialViewerPage.handle);
+        const viewerPage = await viewerChrome.currentPage();
+
+        await vi.waitFor(
+          async () => {
+            const ui = (await viewerChrome.evaluate(
+              viewerPage.handle,
+              `({
+                origin: document.getElementById("origin-bar")?.textContent || "",
+                w: document.getElementById("canvas")?.width || 0
+              })`,
+            )) as { origin: string; w: number };
+            expect(ui.origin).toBe(nextOrigin);
+            expect(ui.w).toBeGreaterThan(0);
+          },
+          { timeout: 10_000 },
+        );
+
+        // Claim and Finish the install on the real API -> broker fetches one-time handoff_url
+        // through the ceremony tab, stores it server-side on ShareGateway, and broadcasts
+        // zero-URL `{ type: "handoff" }` to the fresh viewer Chrome!
+        const claimRes = await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${initBody.setup_code}/claim`,
+          headers: { cookie: ownerCookieHeader },
+          payload: {
+            tos_version: "2026-12",
+            registry_enabled: true,
+            consent_operator_inbox_otp: true,
+            consent_captcha_solver: true,
+          },
+        });
+        expect(claimRes.statusCode).toBe(200);
+        const finishRes = await app.inject({
+          method: "POST",
+          url: `/v1/mcp/install/${initBody.setup_code}/finish`,
+          headers: { cookie: ownerCookieHeader },
+        });
+        expect(finishRes.statusCode).toBe(200);
+
+        // Fresh viewer Chrome MUST land signed-in on the real Channels page (zero second login!).
+        await vi.waitFor(
+          async () => {
+            const liveViewerPage = await viewerChrome.currentPage();
+            const state = (await viewerChrome.evaluate(
+              liveViewerPage.handle,
+              `({
+                url: location.href,
+                text: document.body?.innerText || ""
+              })`,
+            )) as { url: string; text: string };
+            expect(state.url).toContain(`${nextOrigin}/install/channels`);
+            expect(state.text).toContain("Set up approvals");
+            expect(state.text).toContain("phase2-handoff@example.test");
+            expect(state.text).not.toContain("Sign in to continue");
+          },
+          { timeout: 20_000, interval: 250 },
+        );
+        expect(exchangeCount).toBe(1);
+
+        await vi.waitFor(() => expect(host.current()).toEqual({ state: "none" }), {
+          timeout: 10_000,
+        });
+      },
+    );
+
+    it("SSH caller (callerHasDisplay=false) talking to an already-running broker opens the ceremony tab in the background without popping a new foreground window", async () => {
+      const fixture = await startFixtureServer((_req, res) => {
         res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
-        res.end("<html><body><h1>Squire Install Ceremony</h1></body></html>");
+        res.end("<html><body><h1>Already Running Desktop Broker</h1></body></html>");
       });
       cleanups.push(() => fixture.close());
 
-      const profileDir = mkdtempSync(join(tmpdir(), "ts-phase2-ceremony-profile-"));
+      const profileDir = mkdtempSync(join(tmpdir(), "ts-phase2-ssh-desktop-broker-"));
       cleanups.push(() => rmSync(profileDir, { recursive: true, force: true }));
-
-      vi.stubEnv("TRUSTY_SQUIRE_SHARE_LOCAL_ONLY", "1");
-      vi.stubEnv("TRUSTY_SQUIRE_LEGACY_NOVNC", "");
-      cleanups.push(() => {
-        vi.unstubAllEnvs();
-      });
 
       const operator = new OperatorBroker({
         registryBaseUrl: fixture.origin,
@@ -531,104 +1032,54 @@ describe.runIf(CHROME_BINARY !== null)(
       });
       cleanups.push(() => operator.shutdown());
 
-      let status:
-        | { status: "pending" }
-        | {
-            status: "claimed";
-            agent_session_token: string;
-            account_id: string;
-            finished: boolean;
-          } = { status: "pending" };
+      // 1. Broker already has an active desktop session running on its Chrome profile.
+      const desktopPrincipal = { agentId: "desktop-agent", clientId: "desktop-client-1" };
+      const existing = await operator.open(
+        desktopPrincipal,
+        { serviceUrl: `${fixture.origin}/existing`, repl: true, background: false },
+        "req-existing-1",
+      );
+      expect(existing.sessionId).toBeTruthy();
 
-      const host = new BrokerCeremonyHost({
-        profileDir,
-        openTab: operatorCeremonyTab(operator),
-        logoutProviders: async () => undefined,
-        expose: async (input) =>
-          await exposeCeremonyDisplay(input, {
-            env: { TRUSTY_SQUIRE_LEGACY_NOVNC: "" },
-            checkAlreadyVisible: () => ({ visible: false }),
-          }),
-        pollStatus: async () => status,
-        finalize: async () => ({
-          api_base_url: fixture.origin,
-          saved_at: new Date().toISOString(),
-          agent_session_token: "tok-phase2",
-          account_id: "acct-phase2",
-        }),
-        writeAgentConfigs: async () => undefined,
-        detectProviders: async () => ["google"],
-        log: () => undefined,
-        pollIntervalMs: 50,
-        handoffGraceMs: 400,
-      });
-      cleanups.push(() => host.shutdown());
+      const bridges = (
+        operator as unknown as {
+          replBridges: Map<
+            string,
+            {
+              ceremonyDriver?: SquirewrightDriver;
+              ceremonySessionView?: { currentPage: () => Promise<{ handle: { pageId: string } }> };
+            }
+          >;
+        }
+      ).replBridges;
+      const existingEntry = bridges.get(existing.sessionId!);
+      const driver = existingEntry?.ceremonyDriver;
+      expect(driver).toBeDefined();
+      const existingPage = await existingEntry!.ceremonySessionView!.currentPage();
+      const existingTargetId = driver!.getPageTargetId(existingPage.handle.pageId as never);
+      const existingWindow = await driver!.client.send<{ windowId: number }>(
+        "Browser.getWindowForTarget",
+        { targetId: existingTargetId },
+      );
 
-      const view = await host.start({
-        action: "start",
-        confirmUrl: `${fixture.origin}/install?token=phase2-code`,
-        setupCode: "phase2-code",
-        apiBase: fixture.origin,
-        ttlMs: 120_000,
+      // 2. An SSH caller (`callerHasDisplay: false`) starts a ceremony on that same running broker.
+      const sshTab = await operatorCeremonyTab(operator)(`${fixture.origin}/install`, {
+        background: true,
         callerHasDisplay: false,
-        finalize: {
-          baseSession: { api_base_url: fixture.origin, saved_at: new Date().toISOString() },
-          applyServerPrefs: true,
-          agentConfigs: [],
-        },
       });
-      expect(view.state).toBe("live");
-      if (view.state !== "live" || view.browser_location.kind !== "virtual") {
-        throw new Error(`Expected virtual live-share ceremony, got ${JSON.stringify(view)}`);
-      }
-      expect(view.browser_location.url).toMatch(/\/s\/[A-Za-z0-9_-]+\/$/);
+      cleanups.push(() => sshTab.close());
 
-      const viewerChrome = await SquirewrightDriver.launch({
-        executablePath: CHROME_BINARY!,
-        headless: true,
-      });
-      cleanups.push(() => viewerChrome.close());
-      const initialViewerPage = await viewerChrome.currentPage();
-      await viewerChrome.navigate(view.browser_location.url, initialViewerPage.handle);
-      const viewerPage = await viewerChrome.currentPage();
-
-      await vi.waitFor(
-        async () => {
-          const ui = (await viewerChrome.evaluate(
-            viewerPage.handle,
-            `({
-              origin: document.getElementById("origin-bar")?.textContent || "",
-              w: document.getElementById("canvas")?.width || 0
-            })`,
-          )) as { origin: string; w: number };
-          expect(ui.origin).toBe(fixture.origin);
-          expect(ui.w).toBeGreaterThan(0);
-        },
-        { timeout: 10_000 },
+      const ceremonyEntry = [...bridges.entries()].find(([id]) => id !== existing.sessionId)?.[1];
+      expect(ceremonyEntry?.ceremonySessionView).toBeDefined();
+      const ceremonyPage = await ceremonyEntry!.ceremonySessionView!.currentPage();
+      const ceremonyTargetId = driver!.getPageTargetId(ceremonyPage.handle.pageId as never);
+      const ceremonyWindow = await driver!.client.send<{ windowId: number }>(
+        "Browser.getWindowForTarget",
+        { targetId: ceremonyTargetId },
       );
 
-      // Mark ceremony claimed + finished -> zero-URL `{ type: "handoff" }` navigates viewer to /install/channels!
-      status = {
-        status: "claimed",
-        agent_session_token: "tok-phase2",
-        account_id: "acct-phase2",
-        finished: true,
-      };
-
-      await vi.waitFor(
-        async () => {
-          const liveViewerPage = await viewerChrome.currentPage();
-          const text = (await viewerChrome.evaluate(
-            liveViewerPage.handle,
-            `document.getElementById("channels-ok")?.textContent || ""`,
-          )) as string;
-          expect(text).toBe("Connected Channels Ready");
-        },
-        { timeout: 10_000 },
-      );
-
-      // Ceremony settles cleanly back to `none`.
-      await vi.waitFor(() => expect(host.current()).toEqual({ state: "none" }), { timeout: 5_000 });
-    }, 45_000);
+      // Ceremony tab MUST open in the background of the existing window (NO new OS window popped!).
+      expect(ceremonyWindow.windowId).toBe(existingWindow.windowId);
+    }, 30_000);
   },
 );

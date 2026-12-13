@@ -33,7 +33,8 @@ function createPhase2FakeDriver(opts: { hasProxyAuth?: boolean } = {}) {
   const fileChooserListeners = new Set<(event: SquirewrightFileChooserEvent) => void>();
   const authHandlers = new Map<string, (event: SquirewrightAuthChallengeEvent) => boolean>();
   const closeListeners = new Set<() => void>();
-  const sentCdp: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const sentCdp: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> =
+    [];
   const pageUrls = new Map<string, { url: string; origin: string }>();
   const pageSessions = new Map<string, string>();
   let nextSelectAtPoint: SquirewrightSelectMenuInfo | null = null;
@@ -67,10 +68,7 @@ function createPhase2FakeDriver(opts: { hasProxyAuth?: boolean } = {}) {
         }
         return {};
       },
-      onEvent: (
-        name: string,
-        handler: (params: Record<string, unknown>, sid?: string) => void,
-      ) => {
+      onEvent: (name: string, handler: (params: Record<string, unknown>, sid?: string) => void) => {
         let set = cdpEvents.get(name);
         if (set === undefined) {
           set = new Set();
@@ -325,7 +323,7 @@ describe("Model B Phase 2 — CDP Browser-Chrome Coverage & Blank-Frame Detectio
     expect(fake.sentCdp.some((c) => c.method === "FedCm.disable")).toBe(true);
   });
 
-  it("WebAuthn: enables zero-authenticator virtual environment by default with notice banner, disables on stop, and supports local opt-out", async () => {
+  it("WebAuthn: enables non-verifying virtual authenticators (usb + internal) for fast fallback with notice banner, disables on stop, and supports local opt-out", async () => {
     const fake = createPhase2FakeDriver();
     const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
     cleanups.push(() => gateway.close());
@@ -337,15 +335,21 @@ describe("Model B Phase 2 — CDP Browser-Chrome Coverage & Blank-Frame Detectio
 
     const started = await provider.startShare({ handle: makePageHandle(), mode: "takeover" });
     expect(
-      fake.sentCdp.some(
-        (c) => c.method === "WebAuthn.enable" && c.params?.enableUI === false,
-      ),
+      fake.sentCdp.some((c) => c.method === "WebAuthn.enable" && c.params?.enableUI === false),
     ).toBe(true);
     expect(
       fake.sentCdp.some(
         (c) =>
           c.method === "WebAuthn.addVirtualAuthenticator" &&
           (c.params?.options as Record<string, unknown>)?.transport === "usb" &&
+          (c.params?.options as Record<string, unknown>)?.isUserVerified === false,
+      ),
+    ).toBe(true);
+    expect(
+      fake.sentCdp.some(
+        (c) =>
+          c.method === "WebAuthn.addVirtualAuthenticator" &&
+          (c.params?.options as Record<string, unknown>)?.transport === "internal" &&
           (c.params?.options as Record<string, unknown>)?.isUserVerified === false,
       ),
     ).toBe(true);
@@ -407,8 +411,12 @@ describe("Model B Phase 2 — CDP Browser-Chrome Coverage & Blank-Frame Detectio
     cleanups.push(() => viewer.ws.close());
 
     // Pointer down + up on <select> must open select_menu and NOT forward raw mousePressed/mouseReleased.
-    viewer.ws.send(JSON.stringify({ type: "pointer", phase: "down", button: "left", x: 0.5, y: 0.5 }));
-    viewer.ws.send(JSON.stringify({ type: "pointer", phase: "up", button: "left", x: 0.5, y: 0.5 }));
+    viewer.ws.send(
+      JSON.stringify({ type: "pointer", phase: "down", button: "left", x: 0.5, y: 0.5 }),
+    );
+    viewer.ws.send(
+      JSON.stringify({ type: "pointer", phase: "up", button: "left", x: 0.5, y: 0.5 }),
+    );
 
     const menuMsg = await viewer.nextMatching(
       (m) => m.type === "select_menu" && typeof m.selectId === "string",
@@ -418,9 +426,7 @@ describe("Model B Phase 2 — CDP Browser-Chrome Coverage & Blank-Frame Detectio
     expect(fake.sentCdp.some((c) => c.method === "Input.dispatchMouseEvent")).toBe(false);
 
     // Selecting option 1 applies it via driver.applySelectOption and clears menu.
-    viewer.ws.send(
-      JSON.stringify({ type: "select_option", selectId: menuMsg.selectId, index: 1 }),
-    );
+    viewer.ws.send(JSON.stringify({ type: "select_option", selectId: menuMsg.selectId, index: 1 }));
     await vi.waitFor(() => expect(fake.appliedSelects).toHaveLength(1));
     expect(fake.appliedSelects[0]).toEqual({
       cdpSessionId: "cdp-main",
@@ -597,6 +603,138 @@ describe("Model B Phase 2 — CDP Browser-Chrome Coverage & Blank-Frame Detectio
     // Stopping share cleans up the temp upload directory cleanly.
     await provider.stopShare();
     expect(existsSync(uploadedPath)).toBe(false);
+  });
+
+  it("File chooser: rejects over-limit combined batches with file_chooser_error, keeps picker open, and accepts a valid retry", async () => {
+    const fake = createPhase2FakeDriver();
+    const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+    cleanups.push(() => gateway.close());
+
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+
+    const started = await provider.startShare({ handle: makePageHandle(), mode: "takeover" });
+    const viewer = await openViewerSocket(started.url);
+    cleanups.push(() => viewer.ws.close());
+
+    fake.emitFileChooser({
+      pageId: asOpaquePageId("page-1"),
+      cdpSessionId: "cdp-main",
+      frameId: "frame-main",
+      mode: "selectMultiple",
+      backendNodeId: 101,
+    });
+
+    const chooserMsg = await viewer.nextMatching(
+      (m) => m.type === "file_chooser" && typeof m.id === "string",
+    );
+    expect(chooserMsg.maxTotalBytes).toBe(10 * 1024 * 1024);
+
+    // Send 3 files of 4 MiB each (12 MiB total > 10 MiB combined limit; each <= 5 MiB per-file).
+    const fourMbBase64 = Buffer.alloc(4 * 1024 * 1024, 0x41).toString("base64");
+    viewer.ws.send(
+      JSON.stringify({
+        type: "file_chooser_response",
+        id: chooserMsg.id,
+        action: "upload",
+        files: [
+          { name: "a.txt", dataBase64: fourMbBase64 },
+          { name: "b.txt", dataBase64: fourMbBase64 },
+          { name: "c.txt", dataBase64: fourMbBase64 },
+        ],
+      }),
+    );
+
+    const errMsg = await viewer.nextMatching((m) => m.type === "file_chooser_error");
+    expect(errMsg.id).toBe(chooserMsg.id);
+    expect(String(errMsg.message)).toContain("10 MB");
+    expect(fake.sentCdp.some((c) => c.method === "DOM.setFileInputFiles")).toBe(false);
+
+    // Retry with a valid small file on the SAME still-open chooser ID -> succeeds!
+    viewer.ws.send(
+      JSON.stringify({
+        type: "file_chooser_response",
+        id: chooserMsg.id,
+        action: "upload",
+        files: [{ name: "retry-ok.txt", dataBase64: Buffer.from("retry-ok").toString("base64") }],
+      }),
+    );
+
+    await vi.waitFor(() => {
+      const cmd = fake.sentCdp.find((c) => c.method === "DOM.setFileInputFiles");
+      expect(cmd).toBeDefined();
+      const files = cmd?.params?.files as string[];
+      expect(files).toHaveLength(1);
+      expect(readFileSync(files[0]!, "utf8")).toBe("retry-ok");
+    });
+  });
+
+  it("ShareGateway handoff: keeps WS zero-URL while redirecting authenticated single-use /handoff to fixed /install/channels?handoff=...", async () => {
+    const fake = createPhase2FakeDriver();
+    const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+    cleanups.push(() => gateway.close());
+
+    const provider = createSquirewrightLiveShareProvider(fake.driver, {
+      gateway,
+      handoffBaseUrl: "https://trustysquire.ai",
+    });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+
+    const started = await provider.startShare({ handle: makePageHandle(), mode: "takeover" });
+    const pageRes = await fetch(started.url);
+    expect(pageRes.status).toBe(200);
+    const cookiePair = pageRes.headers.get("set-cookie")!.split(";")[0]!;
+
+    const parsed = new URL(started.url);
+    const wsUrl = new URL("stream", started.url);
+    wsUrl.protocol = "ws:";
+    const ws = new WebSocket(wsUrl.toString(), {
+      headers: { Origin: parsed.origin, Cookie: cookiePair },
+    });
+    cleanups.push(() => ws.close());
+    const wsMsgs: Array<Record<string, unknown>> = [];
+    ws.on("message", (d) => wsMsgs.push(JSON.parse(String(d)) as Record<string, unknown>));
+    await new Promise<void>((resolve, reject) => {
+      ws.once("open", () => resolve());
+      ws.once("error", reject);
+    });
+
+    // Reject cross-origin or wrong-path handoff URLs (falls back strictly to fixed /install/channels).
+    const handoffEndpoint = new URL("handoff", started.url).toString();
+    expect(provider.sendHandoff("https://evil.example/install/channels?handoff=bad")).toBe(true);
+    await vi.waitFor(() => {
+      expect(wsMsgs.some((m) => m.type === "handoff")).toBe(true);
+    });
+    // WS message carries ZERO URL / ZERO token.
+    const wsHandoff = wsMsgs.find((m) => m.type === "handoff");
+    expect(wsHandoff).toEqual({ type: "handoff" });
+
+    // Unauthenticated /handoff request must return 401 without consuming the handoff.
+    const unauthRes = await fetch(handoffEndpoint, { redirect: "manual" });
+    expect(unauthRes.status).toBe(401);
+
+    // Publish valid same-origin /install/channels?handoff=<token> and redeem once with cookie.
+    const validOneTime = "https://trustysquire.ai/install/channels?handoff=secret-one-time-tok";
+    expect(provider.sendHandoff(validOneTime)).toBe(true);
+    const authedRes = await fetch(handoffEndpoint, {
+      redirect: "manual",
+      headers: { Cookie: cookiePair },
+    });
+    expect(authedRes.status).toBe(302);
+    expect(authedRes.headers.get("location")).toBe(validOneTime);
+    expect(authedRes.headers.get("cache-control")).toBe("no-store");
+    expect(authedRes.headers.get("referrer-policy")).toBe("no-referrer");
+
+    // Replaying /handoff with the same cookie must return 410 Gone (single-use).
+    const replayRes = await fetch(handoffEndpoint, {
+      redirect: "manual",
+      headers: { Cookie: cookiePair },
+    });
+    expect(replayRes.status).toBe(410);
   });
 
   it("Blank-frame detection: distinguishes uniform blank JPEGs from rendered pages and surfaces/clears render_notice", async () => {

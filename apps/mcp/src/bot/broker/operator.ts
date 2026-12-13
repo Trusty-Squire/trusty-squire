@@ -23,11 +23,7 @@ import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import { namedTunnelConfig } from "../remote-login-display.js";
 import { currentProfileDir, profilePathIdentity, resolveNamedProfileDir } from "../profile.js";
 import type { ProxySettings } from "../browser-process-runtime.js";
-import {
-  parseEnvProxyOverride,
-  proxySettingsToUrl,
-  validateProxyUrl,
-} from "../proxy-url.js";
+import { parseEnvProxyOverride, proxySettingsToUrl, validateProxyUrl } from "../proxy-url.js";
 import {
   buildProfileProviderIdentities,
   readProfileSignInRecord,
@@ -53,11 +49,7 @@ import {
   type CaptchaVisionSolver,
   type Tier1CaptchaOptions,
 } from "../driver/index.js";
-import {
-  CookieFlushHoldTracker,
-  loadCookieJournal,
-  saveCookieJournal,
-} from "../cookie-journal.js";
+import { CookieFlushHoldTracker, loadCookieJournal, saveCookieJournal } from "../cookie-journal.js";
 import { BrokerTakeoverCoordinator } from "./takeover-coordinator.js";
 import type { LocalCaptchaVisionChallenge } from "../driver/types.js";
 import {
@@ -130,6 +122,7 @@ const openSchema = z
     ephemeral: z.boolean().optional(),
     ephemeralIdleTtlMs: z.number().int().min(1).max(MAX_EPHEMERAL_IDLE_TTL_MS).optional(),
     background: z.boolean().optional(),
+    callerHasDisplay: z.boolean().optional(),
     initialObservation: z.literal("drive").optional(),
     repl: z.boolean().optional(),
     captureDestination: sessionCaptureDestinationSchema.optional(),
@@ -272,10 +265,7 @@ const EXTERNAL_REVEAL_SCHEME: Record<"1password" | "bitwarden", string> = {
   bitwarden: "bw://",
 };
 
-function canonicalExternalRevealRef(
-  provider: "1password" | "bitwarden",
-  ref: string,
-): string {
+function canonicalExternalRevealRef(provider: "1password" | "bitwarden", ref: string): string {
   const trimmed = ref.trim();
   const scheme = EXTERNAL_REVEAL_SCHEME[provider];
   if (trimmed.toLowerCase().startsWith(scheme)) return trimmed;
@@ -719,8 +709,7 @@ export class OperatorBroker implements BrokerTransportPort {
       );
       await this.config.onVaultUnlockPrompt?.(event);
     };
-    const revealApprover =
-      this.config.vaultRevealApprover ?? createApiVaultRevealApprover(getApi);
+    const revealApprover = this.config.vaultRevealApprover ?? createApiVaultRevealApprover(getApi);
 
     const squirePolicyConfig = this.vaultProviderFetchPolicies.squire;
     const opPolicyConfig = this.vaultProviderFetchPolicies["1password"];
@@ -1085,7 +1074,7 @@ export class OperatorBroker implements BrokerTransportPort {
   ): Promise<{
     url: string;
     stop: () => Promise<void>;
-    sendHandoff: () => boolean;
+    sendHandoff: (handoffUrl?: string) => boolean;
   }> {
     this.authority.assertOwnedSession(principal, sessionId);
     const entry = this.replBridges.get(sessionId);
@@ -1163,7 +1152,7 @@ export class OperatorBroker implements BrokerTransportPort {
     let stopped = false;
     return {
       url: started.url,
-      sendHandoff: () => provider.sendHandoff(),
+      sendHandoff: (handoffUrl?: string) => provider.sendHandoff(handoffUrl),
       stop: async () => {
         if (stopped) return;
         stopped = true;
@@ -1584,8 +1573,7 @@ export class OperatorBroker implements BrokerTransportPort {
       async (id, signal) => {
         if (signal.aborted) throw new BrokerRefusal("cancelled", "Start cancelled");
         const requestedBackground = input.background;
-        const requestedProxyKey =
-          input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
+        const requestedProxyKey = input.proxy !== undefined ? canonicalProxyKey(input.proxy) : null;
         const envProxyOverride =
           effectiveCdpEndpoint === undefined && input.proxy === undefined
             ? parseEnvProxyOverride()
@@ -1631,10 +1619,18 @@ export class OperatorBroker implements BrokerTransportPort {
               canonicalProxyKey(stickyProxy) ??
               canonicalProxyKey(accountDefaultProxy));
           const externalCustody = this.resolveExternalCustody();
+          // An SSH/remote ceremony caller must be able to join an already-running
+          // headed desktop cell in a background tab (without popping a window) OR
+          // launch a fresh background/headless cell when none is running yet.
+          const cellBackground =
+            input.ceremony === true &&
+            (requestedBackground === true || input.callerHasDisplay === false)
+              ? undefined
+              : requestedBackground;
           externalCellHandle = await externalCustody.acquireExternalCell<SquirewrightDriver>({
             profileDir,
             ...(activeProfileName !== null ? { profile: activeProfileName } : {}),
-            ...(requestedBackground !== undefined ? { background: requestedBackground } : {}),
+            ...(cellBackground !== undefined ? { background: cellBackground } : {}),
             proxyKey: requestedOrOverrideProxyKey,
             ...(requireDirectProxy ? { requireDirectProxy: true } : {}),
             initialProxyKey: effectiveProxyKey,
@@ -1651,6 +1647,9 @@ export class OperatorBroker implements BrokerTransportPort {
             }) => {
               const launched = await SquirewrightDriver.launch({
                 background: launchBackground,
+                ...(input.callerHasDisplay !== undefined
+                  ? { callerHasDisplay: input.callerHasDisplay }
+                  : {}),
                 ...(this.config.squirewrightHeadless !== undefined
                   ? { headless: this.config.squirewrightHeadless }
                   : {}),
@@ -1735,6 +1734,9 @@ export class OperatorBroker implements BrokerTransportPort {
                   })
                 : await SquirewrightDriver.launch({
                     background: requestedBackground ?? true,
+                    ...(input.callerHasDisplay !== undefined
+                      ? { callerHasDisplay: input.callerHasDisplay }
+                      : {}),
                     ...(this.config.squirewrightHeadless !== undefined
                       ? { headless: this.config.squirewrightHeadless }
                       : {}),
@@ -1773,13 +1775,15 @@ export class OperatorBroker implements BrokerTransportPort {
           const claimInitialPage =
             externalCellHandle !== null ? externalCellHandle.claimedInitialPage : true;
           if (!claimInitialPage) {
+            const openInBackground =
+              input.ceremony === true &&
+              (requestedBackground === true || input.callerHasDisplay === false);
             landed = await withOperatorRequestContext(signal, () =>
               driver.newPage({
                 ...(input.serviceUrl.length > 0 ? { url: input.serviceUrl } : {}),
-                // Give concurrent sessions on the shared profile their own top-level
-                // Chrome window so simultaneous live-share screencasts don't starve
-                // background tabs or fight over focus.
-                newWindow: true,
+                // An SSH/remote ceremony caller talking to an already-running desktop
+                // broker must never pop or raise a foreground window onto the desktop.
+                ...(openInBackground ? { background: true } : { newWindow: true }),
               }),
             );
           } else {
@@ -1844,7 +1848,9 @@ export class OperatorBroker implements BrokerTransportPort {
                 }
               }
             }
-            await this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+            await this.takeoverCoordinator
+              .completeForSession(id, { revoke: true })
+              .catch(() => undefined);
           },
         });
         const unbindGate = driver.bindCeremonyGate(this.authority.ceremonyGate);
@@ -1885,7 +1891,9 @@ export class OperatorBroker implements BrokerTransportPort {
           unbindGate();
           defaultVault.cleanup();
           void liveShareProvider.stopShare().catch(() => undefined);
-          void this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+          void this.takeoverCoordinator
+            .completeForSession(id, { revoke: true })
+            .catch(() => undefined);
           void releaseDriver();
         };
 
@@ -1943,12 +1951,7 @@ export class OperatorBroker implements BrokerTransportPort {
           });
         };
 
-        const readSessionGmail: GmailVerificationReader = async (
-          kind,
-          origin,
-          options,
-          signal,
-        ) => {
+        const readSessionGmail: GmailVerificationReader = async (kind, origin, options, signal) => {
           let effectiveOptions = options;
           if (
             options.accounts === undefined &&
@@ -2069,7 +2072,9 @@ export class OperatorBroker implements BrokerTransportPort {
             });
           },
           onShareStopped: async () => {
-            await this.takeoverCoordinator.completeForSession(id, { revoke: true }).catch(() => undefined);
+            await this.takeoverCoordinator
+              .completeForSession(id, { revoke: true })
+              .catch(() => undefined);
           },
           ...(this.authority.ceremonyJournal !== undefined
             ? { journal: this.authority.ceremonyJournal }
@@ -2214,7 +2219,10 @@ export class OperatorBroker implements BrokerTransportPort {
 
   async disconnect(principal: BrokerPrincipal, explicit = false): Promise<void> {
     for (const [sessionId, entry] of this.replBridges.entries()) {
-      if (entry.principal.clientId === principal.clientId && !this.authority.isHandedOff(sessionId)) {
+      if (
+        entry.principal.clientId === principal.clientId &&
+        !this.authority.isHandedOff(sessionId)
+      ) {
         entry.bridge.onWorkerDisconnect(
           explicit ? "client_disconnected_explicitly" : "client_disconnected_post_submit",
         );

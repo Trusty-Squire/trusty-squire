@@ -43,10 +43,7 @@ import {
   drawsWindowsNatively,
   hostDisplayAcceptsConnections,
 } from "../../display-env.js";
-import {
-  trackOwnerBrowserLaunch,
-  untrackOwnerBrowserLaunch,
-} from "../../owner-process-reaper.js";
+import { trackOwnerBrowserLaunch, untrackOwnerBrowserLaunch } from "../../owner-process-reaper.js";
 import {
   createXvfbDisplayRig,
   remoteLoginEnvironment,
@@ -62,11 +59,7 @@ import {
   readLockHolder,
   type ProfileProcessIdentity,
 } from "../../profile.js";
-import {
-  connectWebSocketTransport,
-  PipeCdpTransport,
-  RawCdpClient,
-} from "./cdp-client.js";
+import { connectWebSocketTransport, PipeCdpTransport, RawCdpClient } from "./cdp-client.js";
 
 const DEFAULT_WINDOW_SIZE = { width: 1280, height: 1024 };
 const STICKY_PROXY_FILENAME = "squirewright-sticky-proxy.json";
@@ -124,7 +117,9 @@ export function peekStickyProxyForProfile(profileDir: string): ProxySettings | n
   const markerPath = join(profileDir, STICKY_PROXY_FILENAME);
   if (!existsSync(markerPath)) return null;
   try {
-    const parsed = JSON.parse(readFileSync(markerPath, "utf8")) as Partial<StickyProfileProxyRecord>;
+    const parsed = JSON.parse(
+      readFileSync(markerPath, "utf8"),
+    ) as Partial<StickyProfileProxyRecord>;
     if (typeof parsed.server === "string" && parsed.server.length > 0) {
       const base = parseProxyUrl(parsed.server);
       return {
@@ -140,9 +135,7 @@ export function peekStickyProxyForProfile(profileDir: string): ProxySettings | n
 }
 
 /** Canonical proxy comparison key (`server|username|password`) for cell reuse checks. */
-export function canonicalProxyKey(
-  proxy: ProxySettings | string | null | undefined,
-): string | null {
+export function canonicalProxyKey(proxy: ProxySettings | string | null | undefined): string | null {
   if (proxy === null || proxy === undefined) return null;
   const parsed = typeof proxy === "string" ? parseProxyUrl(proxy) : proxy;
   return `${parsed.server}|${parsed.username ?? ""}|${parsed.password ?? ""}`;
@@ -158,9 +151,7 @@ export function resolveStickyProxyForProfile(
   explicitProxy?: ProxySettings | string | null,
 ): ProxySettings | null {
   const parsedExplicit =
-    typeof explicitProxy === "string"
-      ? parseProxyUrl(explicitProxy)
-      : (explicitProxy ?? null);
+    typeof explicitProxy === "string" ? parseProxyUrl(explicitProxy) : (explicitProxy ?? null);
 
   const markerPath = join(profileDir, STICKY_PROXY_FILENAME);
   if (parsedExplicit !== null) {
@@ -211,9 +202,7 @@ export function resolveLaunchProxy(options: {
 }): ProxySettings | null {
   if (options.ephemeralProfile) {
     const explicit =
-      typeof options.proxy === "string"
-        ? parseProxyUrl(options.proxy)
-        : (options.proxy ?? null);
+      typeof options.proxy === "string" ? parseProxyUrl(options.proxy) : (options.proxy ?? null);
     if (explicit !== null) return explicit;
     if (options.overrideProxy === "direct") return null;
     return options.overrideProxy ?? options.defaultProxy ?? null;
@@ -335,6 +324,12 @@ export interface SquirewrightLaunchArgOptions {
   profileDir: string;
   headless?: boolean;
   background?: boolean;
+  /**
+   * Whether the caller that requested this browser session has a local display
+   * (e.g. `false` when an SSH CLI talks to a desktop broker daemon). When
+   * `false`, the launcher never pops a window onto the broker host's monitor.
+   */
+  callerHasDisplay?: boolean;
   windowSize?: { width: number; height: number };
   locale?: string;
   egressGeo?: EgressGeoWithLocale | EgressGeo | null;
@@ -517,6 +512,12 @@ export interface SquirewrightLaunchOptions {
   profileDir?: string;
   headless?: boolean;
   background?: boolean;
+  /**
+   * Whether the caller that requested this browser session has a local display
+   * (e.g. `false` when an SSH CLI talks to a desktop broker daemon). When
+   * `false`, the launcher never pops a window onto the broker host's monitor.
+   */
+  callerHasDisplay?: boolean;
   windowSize?: { width: number; height: number };
   locale?: string;
   egressGeo?: EgressGeoWithLocale | EgressGeo | null;
@@ -597,6 +598,7 @@ export async function resolveSquirewrightDisplayLaunch(
   options: {
     headless?: boolean;
     background?: boolean;
+    callerHasDisplay?: boolean;
     windowSize?: { width: number; height: number };
     profileDir: string;
     baseEnv: NodeJS.ProcessEnv;
@@ -619,14 +621,15 @@ export async function resolveSquirewrightDisplayLaunch(
   let ownedDisplayRig: RemoteLoginRig | null = null;
   let effectiveBaseEnv = options.baseEnv;
   let fellBackToHeadless = false;
+  const callerAllowsHostDisplay = options.callerHasDisplay !== false;
+  const hostHasDisplayForCaller =
+    callerAllowsHostDisplay && (await checkHostDisplay(platform, options.baseEnv));
 
-  if (
-    !effectiveHeadless &&
-    drawsWindowsNatively(platform) &&
-    !(await checkHostDisplay(platform, options.baseEnv))
-  ) {
+  if (!effectiveHeadless && drawsWindowsNatively(platform) && !hostHasDisplayForCaller) {
     if (options.headless === undefined) {
-      const mode = classifyHostDisplayMode(platform, options.baseEnv);
+      const mode = !callerAllowsHostDisplay
+        ? "remote_caller_no_display"
+        : classifyHostDisplayMode(platform, options.baseEnv);
       effectiveHeadless = true;
       effectiveBaseEnv = options.baseEnv;
       fellBackToHeadless = true;
@@ -634,19 +637,14 @@ export async function resolveSquirewrightDisplayLaunch(
         `[squirewright] No interactive desktop on ${platform} (${mode}); launching --headless=new instead of popping a window onto a remote or non-interactive session`,
       );
     }
-  } else if (
-    !effectiveHeadless &&
-    platform === "linux" &&
-    !(await checkHostDisplay(platform, options.baseEnv))
-  ) {
+  } else if (!effectiveHeadless && platform === "linux" && !hostHasDisplayForCaller) {
     try {
       ownedDisplayRig = makeRig(options.windowSize ?? DEFAULT_WINDOW_SIZE);
       await startDisplay(ownedDisplayRig, options.profileDir);
       const displayEnv = remoteLoginEnvironment(ownedDisplayRig, options.baseEnv);
-      effectiveBaseEnv =
-        !displayEnv.DBUS_SESSION_BUS_ADDRESS
-          ? { ...displayEnv, DBUS_SESSION_BUS_ADDRESS: "/dev/null" }
-          : displayEnv;
+      effectiveBaseEnv = !displayEnv.DBUS_SESSION_BUS_ADDRESS
+        ? { ...displayEnv, DBUS_SESSION_BUS_ADDRESS: "/dev/null" }
+        : displayEnv;
     } catch (err) {
       if (ownedDisplayRig !== null) {
         await teardownRig(ownedDisplayRig).catch(() => undefined);
@@ -656,7 +654,8 @@ export async function resolveSquirewrightDisplayLaunch(
         effectiveHeadless = true;
         effectiveBaseEnv = options.baseEnv;
         fellBackToHeadless = true;
-        const reason = err instanceof Error ? (err.message.split("\n")[0] ?? err.message) : String(err);
+        const reason =
+          err instanceof Error ? (err.message.split("\n")[0] ?? err.message) : String(err);
         logFallback(
           `[squirewright] Xvfb unavailable on headless Linux; falling back to --headless=new (${reason})`,
         );
@@ -687,12 +686,9 @@ export async function launchSquirewrightChrome(
   }
 
   const ephemeralRoot =
-    options.profileDir === undefined
-      ? mkdtempSync(join(tmpdir(), "squirewright-profile-"))
-      : null;
+    options.profileDir === undefined ? mkdtempSync(join(tmpdir(), "squirewright-profile-")) : null;
   const ephemeralProfile = ephemeralRoot !== null;
-  const profileDir =
-    options.profileDir ?? join(ephemeralRoot!, "profile");
+  const profileDir = options.profileDir ?? join(ephemeralRoot!, "profile");
   mkdirSync(profileDir, { recursive: true });
 
   const proxy = resolveLaunchProxy({
@@ -723,6 +719,9 @@ export async function launchSquirewrightChrome(
     const resolvedDisplay = await resolveSquirewrightDisplayLaunch({
       ...(options.headless !== undefined ? { headless: options.headless } : {}),
       background,
+      ...(options.callerHasDisplay !== undefined
+        ? { callerHasDisplay: options.callerHasDisplay }
+        : {}),
       ...(options.windowSize !== undefined ? { windowSize: options.windowSize } : {}),
       profileDir,
       baseEnv,
@@ -821,7 +820,9 @@ export async function launchSquirewrightChrome(
     runClose = (async (): Promise<void> => {
       try {
         if (client !== null && !client.isClosed) {
-          await client.send("Browser.close", undefined, { timeoutMs: 2_000 }).catch(() => undefined);
+          await client
+            .send("Browser.close", undefined, { timeoutMs: 2_000 })
+            .catch(() => undefined);
         }
       } finally {
         if (client !== null) {
@@ -849,17 +850,20 @@ export async function launchSquirewrightChrome(
             child.removeListener("exit", finish);
             resolve();
           };
-          const timer = setTimeout(() => {
-            try {
-              child.kill("SIGKILL");
-            } catch {
-              // Ignore.
-            }
-            killTimer = setTimeout(finish, options.forceKillTimeoutMs ?? 1_000);
-            killTimer.unref?.();
-          }, typeof options.gracefulQuitTimeoutMs === "function"
-            ? options.gracefulQuitTimeoutMs()
-            : (options.gracefulQuitTimeoutMs ?? 3_000));
+          const timer = setTimeout(
+            () => {
+              try {
+                child.kill("SIGKILL");
+              } catch {
+                // Ignore.
+              }
+              killTimer = setTimeout(finish, options.forceKillTimeoutMs ?? 1_000);
+              killTimer.unref?.();
+            },
+            typeof options.gracefulQuitTimeoutMs === "function"
+              ? options.gracefulQuitTimeoutMs()
+              : (options.gracefulQuitTimeoutMs ?? 3_000),
+          );
           timer.unref?.();
           child.once("exit", finish);
         });
@@ -966,7 +970,9 @@ export async function connectSquirewrightRemote(
 ): Promise<LaunchedSquirewrightChrome> {
   const endpoint = options.cdpEndpoint ?? process.env.BOT_CDP_ENDPOINT;
   if (endpoint === undefined || endpoint.trim().length === 0) {
-    throw new Error("squirewright_missing_cdp_endpoint: cdpEndpoint or BOT_CDP_ENDPOINT is required");
+    throw new Error(
+      "squirewright_missing_cdp_endpoint: cdpEndpoint or BOT_CDP_ENDPOINT is required",
+    );
   }
   const transport = await connectWebSocketTransport(endpoint, {
     ...(options.timeoutMs !== undefined ? { timeoutMs: options.timeoutMs } : {}),

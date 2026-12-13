@@ -47,7 +47,7 @@ const MAX_DIALOG_INPUT_BYTES = 20_000;
 const MAX_UPLOAD_FILES = 5;
 const MAX_UPLOAD_FILE_BYTES = 5 * 1024 * 1024;
 const MAX_UPLOAD_TOTAL_BYTES = 10 * 1024 * 1024;
-const MAX_FILE_UPLOAD_MESSAGE_BYTES = 16 * 1024 * 1024;
+const MAX_FILE_UPLOAD_MESSAGE_BYTES = 18 * 1024 * 1024;
 const DEFAULT_BLANK_FRAME_THRESHOLD = 4;
 const FALLBACK_FRAME_INTERVAL_MS = 750;
 const WEBAUTHN_NOTICE_MESSAGE =
@@ -169,7 +169,7 @@ interface PendingFileChooserState {
 interface ConfiguredChromeSession {
   readonly enabledFetch: boolean;
   readonly unregisterAuth: () => void;
-  webAuthnAuthenticatorId?: string;
+  webAuthnAuthenticatorIds: string[];
 }
 
 interface OwnedPageEntry {
@@ -243,7 +243,7 @@ function renderViewerHtml(handoffBaseUrl?: string): string {
 
 export interface ExtendedReplLiveShareProvider extends ReplLiveShareProvider {
   getControlState(): "agent" | "human" | null;
-  sendHandoff(): boolean;
+  sendHandoff(handoffUrl?: string): boolean;
   closeGateway?(): Promise<void>;
 }
 
@@ -269,9 +269,11 @@ export function createSquirewrightLiveShareProvider(
   const disconnectGraceMs = Math.max(0, options.disconnectGraceMs ?? DEFAULT_DISCONNECT_GRACE_MS);
   const shareLifetimeMs = Math.max(1_000, options.lifetimeMs ?? SHARE_LIFETIME_MS);
   const webAuthnFastFail =
-    options.webAuthnFastFail ??
-    process.env.TRUSTY_SQUIRE_LIVE_SHARE_ALLOW_LOCAL_WEBAUTHN !== "1";
-  const blankFrameThreshold = Math.max(1, options.blankFrameThreshold ?? DEFAULT_BLANK_FRAME_THRESHOLD);
+    options.webAuthnFastFail ?? process.env.TRUSTY_SQUIRE_LIVE_SHARE_ALLOW_LOCAL_WEBAUTHN !== "1";
+  const blankFrameThreshold = Math.max(
+    1,
+    options.blankFrameThreshold ?? DEFAULT_BLANK_FRAME_THRESHOLD,
+  );
   const checkUniformBlank: (jpegBase64: string) => Promise<boolean | null> =
     options.isFrameUniformBlank ?? probeUniformBlankJpegBase64;
 
@@ -318,12 +320,12 @@ export function createSquirewrightLiveShareProvider(
         .catch(() => undefined),
     ];
     if (state.webAuthnFastFail) {
-      if (configured.webAuthnAuthenticatorId !== undefined) {
+      for (const authenticatorId of configured.webAuthnAuthenticatorIds) {
         disableCalls.push(
           driver.client
             .send(
               "WebAuthn.removeVirtualAuthenticator",
-              { authenticatorId: configured.webAuthnAuthenticatorId },
+              { authenticatorId },
               { sessionId: cdpSessionId, timeoutMs: 2_000 },
             )
             .catch(() => undefined),
@@ -335,7 +337,10 @@ export function createSquirewrightLiveShareProvider(
           .catch(() => undefined),
       );
     }
-    if (configured.enabledFetch && !(typeof driver.hasProxyAuth === "function" && driver.hasProxyAuth())) {
+    if (
+      configured.enabledFetch &&
+      !(typeof driver.hasProxyAuth === "function" && driver.hasProxyAuth())
+    ) {
       disableCalls.push(
         driver.client
           .send("Fetch.disable", undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 })
@@ -575,6 +580,7 @@ export function createSquirewrightLiveShareProvider(
             canUpload: false,
             maxFiles: 0,
             maxFileBytes: MAX_UPLOAD_FILE_BYTES,
+            maxTotalBytes: MAX_UPLOAD_TOTAL_BYTES,
           };
         }
         return {
@@ -586,6 +592,7 @@ export function createSquirewrightLiveShareProvider(
           canUpload: pending.backendNodeId !== undefined,
           maxFiles: pending.mode === "selectMultiple" ? MAX_UPLOAD_FILES : 1,
           maxFileBytes: MAX_UPLOAD_FILE_BYTES,
+          maxTotalBytes: MAX_UPLOAD_TOTAL_BYTES,
         };
       };
 
@@ -595,7 +602,9 @@ export function createSquirewrightLiveShareProvider(
         message: webAuthnFastFail ? WEBAUTHN_NOTICE_MESSAGE : "",
       });
 
-      const buildRenderNoticePayload = (state: ActiveShareState | null): Record<string, unknown> => ({
+      const buildRenderNoticePayload = (
+        state: ActiveShareState | null,
+      ): Record<string, unknown> => ({
         type: "render_notice",
         kind: state?.renderNoticeActive === true ? "blank_frame_detected" : null,
         message: state?.renderNoticeActive === true ? BLANK_FRAME_NOTICE_MESSAGE : "",
@@ -695,6 +704,7 @@ export function createSquirewrightLiveShareProvider(
         const sessionRecord: ConfiguredChromeSession = {
           enabledFetch: needFetchEnable,
           unregisterAuth,
+          webAuthnAuthenticatorIds: [],
         };
         state.configuredSessions.set(cdpSessionId, sessionRecord);
         const setupCalls: Array<Promise<unknown>> = [
@@ -711,10 +721,11 @@ export function createSquirewrightLiveShareProvider(
             .catch(() => undefined),
         ];
         if (state.webAuthnFastFail) {
-          // Enable virtual WebAuthn with an empty non-verifying USB authenticator so
-          // `isUserVerifyingPlatformAuthenticatorAvailable()` reports `false` AND
-          // `credentials.get`/`create` reject in ~1ms with `NotAllowedError` instead
-          // of waiting out the full site timeout (60s+) with zero authenticators.
+          // Chromium's virtual WebAuthn environment with zero authenticators waits out
+          // the full site timeout (60s+) on both `get()` and `create()`. Register empty
+          // non-verifying USB and internal virtual authenticators so every `get()` and
+          // `create()` (across platform/cross-platform and required/preferred/discouraged)
+          // fails fast (~1 ms) with `NotAllowedError` and never mints a credential.
           setupCalls.push(
             driver.client
               .send(
@@ -727,26 +738,28 @@ export function createSquirewrightLiveShareProvider(
                 },
               )
               .then(async () => {
-                const added = await driver.client.send<{ authenticatorId?: string }>(
-                  "WebAuthn.addVirtualAuthenticator",
-                  {
-                    options: {
-                      protocol: "ctap2",
-                      transport: "usb",
-                      hasResidentKey: true,
-                      hasUserVerification: true,
-                      isUserVerified: false,
-                      automaticPresenceSimulation: true,
+                for (const transport of ["usb", "internal"] as const) {
+                  const added = await driver.client.send<{ authenticatorId?: string }>(
+                    "WebAuthn.addVirtualAuthenticator",
+                    {
+                      options: {
+                        protocol: "ctap2",
+                        transport,
+                        hasResidentKey: true,
+                        hasUserVerification: true,
+                        isUserVerified: false,
+                        automaticPresenceSimulation: true,
+                      },
                     },
-                  },
-                  {
-                    sessionId: cdpSessionId,
-                    timeoutMs: 2_000,
-                    ...(signal !== undefined ? { signal } : {}),
-                  },
-                );
-                if (typeof added?.authenticatorId === "string") {
-                  sessionRecord.webAuthnAuthenticatorId = added.authenticatorId;
+                    {
+                      sessionId: cdpSessionId,
+                      timeoutMs: 2_000,
+                      ...(signal !== undefined ? { signal } : {}),
+                    },
+                  );
+                  if (typeof added?.authenticatorId === "string") {
+                    sessionRecord.webAuthnAuthenticatorIds.push(added.authenticatorId);
+                  }
                 }
               })
               .catch(() => undefined),
@@ -940,8 +953,7 @@ export function createSquirewrightLiveShareProvider(
           if (phase !== "down" && phase !== "move" && phase !== "up") return;
           await claimHumanControl();
           if (!isTargetStillValid(boundCdpSid)) return;
-          const button =
-            msg.button === "middle" || msg.button === "right" ? msg.button : "left";
+          const button = msg.button === "middle" || msg.button === "right" ? msg.button : "left";
           if (phase === "up" && suppressNextPointerUp) {
             suppressNextPointerUp = false;
             return;
@@ -1057,8 +1069,7 @@ export function createSquirewrightLiveShareProvider(
           await driver.client.send(
             "Input.dispatchTouchEvent",
             {
-              type:
-                phase === "start" ? "touchStart" : phase === "end" ? "touchEnd" : "touchMove",
+              type: phase === "start" ? "touchStart" : phase === "end" ? "touchEnd" : "touchMove",
               touchPoints:
                 phase === "end" ? [] : [{ x: msg.x * frameWidth, y: msg.y * frameHeight }],
             },
@@ -1175,7 +1186,11 @@ export function createSquirewrightLiveShareProvider(
               cssVisualViewport?: { clientWidth?: number; clientHeight?: number };
             }>("Page.getLayoutMetrics", undefined, { sessionId: cdpSid, timeoutMs: 2_000 })
             .catch(() => null);
-          if (!isTargetReady() || captureGen !== streamGeneration || getActiveCdpSessionId() !== cdpSid) {
+          if (
+            !isTargetReady() ||
+            captureGen !== streamGeneration ||
+            getActiveCdpSessionId() !== cdpSid
+          ) {
             return;
           }
           const vw = metrics?.cssVisualViewport?.clientWidth ?? 0;
@@ -1195,7 +1210,11 @@ export function createSquirewrightLiveShareProvider(
             },
             { sessionId: cdpSid, timeoutMs: 3_000 },
           );
-          if (!isTargetReady() || captureGen !== streamGeneration || getActiveCdpSessionId() !== cdpSid) {
+          if (
+            !isTargetReady() ||
+            captureGen !== streamGeneration ||
+            getActiveCdpSessionId() !== cdpSid
+          ) {
             return;
           }
           if (emitBlankIfSensitive()) return;
@@ -1218,6 +1237,7 @@ export function createSquirewrightLiveShareProvider(
         {
           token,
           html: renderViewerHtml(resolvedHandoffBaseUrl),
+          handoffBaseUrl: resolvedHandoffBaseUrl,
           onTunnelRecovered: (newUrl) => {
             const current = active;
             if (current === null || life.stopped) return;
@@ -1361,7 +1381,11 @@ export function createSquirewrightLiveShareProvider(
                       current.pendingFedCm = null;
                       void claimHumanControl()
                         .then(async () => {
-                          if (life.stopped || active !== current || current.controllingSocket !== ws) {
+                          if (
+                            life.stopped ||
+                            active !== current ||
+                            current.controllingSocket !== ws
+                          ) {
                             return;
                           }
                           await driver.client.send(
@@ -1385,7 +1409,11 @@ export function createSquirewrightLiveShareProvider(
                       current.pendingFedCm = null;
                       void claimHumanControl()
                         .then(async () => {
-                          if (life.stopped || active !== current || current.controllingSocket !== ws) {
+                          if (
+                            life.stopped ||
+                            active !== current ||
+                            current.controllingSocket !== ws
+                          ) {
                             return;
                           }
                           await driver.client.send(
@@ -1404,7 +1432,11 @@ export function createSquirewrightLiveShareProvider(
                     current.pendingFedCm = null;
                     void claimHumanControl()
                       .then(async () => {
-                        if (life.stopped || active !== current || current.controllingSocket !== ws) {
+                        if (
+                          life.stopped ||
+                          active !== current ||
+                          current.controllingSocket !== ws
+                        ) {
                           return;
                         }
                         await driver.client.send(
@@ -1519,7 +1551,11 @@ export function createSquirewrightLiveShareProvider(
                         : { response: "CancelAuth" };
                     void claimHumanControl()
                       .then(async () => {
-                        if (life.stopped || active !== current || current.controllingSocket !== ws) {
+                        if (
+                          life.stopped ||
+                          active !== current ||
+                          current.controllingSocket !== ws
+                        ) {
                           await driver.client
                             .send(
                               "Fetch.continueWithAuth",
@@ -1559,23 +1595,33 @@ export function createSquirewrightLiveShareProvider(
                       broadcast(buildFileChooserPayload(current));
                       return;
                     }
-                    current.pendingFileChooser = null;
                     if (parsed.action === "dismiss") {
+                      current.pendingFileChooser = null;
                       broadcast(buildFileChooserPayload(current));
                       return;
                     }
+                    const rejectFileBatch = (message: string): void => {
+                      broadcast({
+                        type: "file_chooser_error",
+                        id: pending.id,
+                        message,
+                      });
+                    };
                     if (pending.backendNodeId === undefined || !Array.isArray(parsed.files)) {
-                      broadcast(buildFileChooserPayload(current));
+                      rejectFileBatch("File upload is not available for this control.");
                       return;
                     }
-                    const maxAllowed =
-                      pending.mode === "selectMultiple" ? MAX_UPLOAD_FILES : 1;
+                    const maxAllowed = pending.mode === "selectMultiple" ? MAX_UPLOAD_FILES : 1;
                     if (parsed.files.length === 0 || parsed.files.length > maxAllowed) {
-                      broadcast(buildFileChooserPayload(current));
+                      rejectFileBatch(
+                        `Choose between 1 and ${maxAllowed} file(s), or click Dismiss.`,
+                      );
                       return;
                     }
                     const decodedFiles: Array<{ name: string; bytes: Buffer }> = [];
                     let totalBytes = 0;
+                    const maxFileMb = Math.round(MAX_UPLOAD_FILE_BYTES / (1024 * 1024));
+                    const maxTotalMb = Math.round(MAX_UPLOAD_TOTAL_BYTES / (1024 * 1024));
                     for (let i = 0; i < parsed.files.length; i += 1) {
                       const rawFile = parsed.files[i];
                       if (
@@ -1583,17 +1629,21 @@ export function createSquirewrightLiveShareProvider(
                         typeof rawFile.name !== "string" ||
                         typeof rawFile.dataBase64 !== "string"
                       ) {
-                        broadcast(buildFileChooserPayload(current));
+                        rejectFileBatch("Invalid file payload. Please select files again.");
                         return;
                       }
                       const bytes = Buffer.from(rawFile.dataBase64, "base64");
                       if (bytes.length > MAX_UPLOAD_FILE_BYTES) {
-                        broadcast(buildFileChooserPayload(current));
+                        rejectFileBatch(
+                          `"${sanitizeUploadFilename(rawFile.name, i)}" exceeds the ${maxFileMb} MB per-file limit.`,
+                        );
                         return;
                       }
                       totalBytes += bytes.length;
                       if (totalBytes > MAX_UPLOAD_TOTAL_BYTES) {
-                        broadcast(buildFileChooserPayload(current));
+                        rejectFileBatch(
+                          `Selected files exceed the ${maxTotalMb} MB combined upload limit. Choose fewer or smaller files, or click Dismiss.`,
+                        );
                         return;
                       }
                       decodedFiles.push({
@@ -1601,9 +1651,14 @@ export function createSquirewrightLiveShareProvider(
                         bytes,
                       });
                     }
+                    current.pendingFileChooser = null;
                     void claimHumanControl()
                       .then(async () => {
-                        if (life.stopped || active !== current || current.controllingSocket !== ws) {
+                        if (
+                          life.stopped ||
+                          active !== current ||
+                          current.controllingSocket !== ws
+                        ) {
                           return;
                         }
                         if (current.uploadTempDir === null) {
@@ -1750,7 +1805,8 @@ export function createSquirewrightLiveShareProvider(
               if (event.pageId !== getActivePageId()) return;
               const chooserId = randomUUID();
               const setAndBroadcast = (accept?: string): void => {
-                if (life.stopped || active !== current || event.pageId !== getActivePageId()) return;
+                if (life.stopped || active !== current || event.pageId !== getActivePageId())
+                  return;
                 current.pendingFileChooser = {
                   id: chooserId,
                   pageId: event.pageId,
@@ -1986,8 +2042,11 @@ export function createSquirewrightLiveShareProvider(
       return active.control;
     },
 
-    sendHandoff: () => {
+    sendHandoff: (handoffUrl?: string) => {
       if (active === null || active.life.stopped) return false;
+      if (handoffUrl !== undefined) {
+        active.registration.publishHandoff(handoffUrl);
+      }
       active.broadcast({ type: "handoff" });
       return true;
     },
