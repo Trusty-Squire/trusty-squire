@@ -1,5 +1,10 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.5 (2026-12-13)
+
+- Fit live-share screens to phone viewports and keyboards, remove the passkey warning banner, and add Back/Forward/Reload navigation with icon-only Keyboard and Paste controls (#1297).
+- Shorten `connect` sign-in URLs to `trustysquire.ai/c/<code>`, trim CLI output with a bare copyable link, and wait interactively in TTY sessions with prompt `Ctrl-C` cancellation (#1296).
+
 ## 1.4.1-rc.4 (2026-12-13)
 
 - Reusable, quieter egress grants: optional `label`, optional `expires_in`, editable limits via `PATCH`, clearer standing-grant reuse guidance, and muted Telegram push notifications for `grant_minted`/`grant_revoked` while keeping Vault Activity logging (#1293).
