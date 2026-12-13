@@ -434,7 +434,17 @@ export async function startXvfbDisplay(rig: XvfbDisplayRig, profileDir: string):
     const xvfb = captureHelperStderr(
       spawnOwnerTrackedHelper(
         rig.xvfbBinary,
-        ["-screen", "0", `${rig.width}x${rig.height}x24`, "-auth", authFile, "-displayfd", "3"],
+        [
+          "-nolisten",
+          "tcp",
+          "-screen",
+          "0",
+          `${rig.width}x${rig.height}x24`,
+          "-auth",
+          authFile,
+          "-displayfd",
+          "3",
+        ],
         {
           stdio: ["ignore", "pipe", "pipe", "pipe"],
           env: process.env,

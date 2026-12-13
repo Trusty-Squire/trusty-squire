@@ -75,10 +75,14 @@ export class SquirewrightSessionView implements ReplDriverBackend {
         ) {
           this.ownedPageIds.add(p.handle.pageId);
           ownedTargetIds.add(info.targetId);
-          if (this.allowedCookieOrigins !== null) {
-            await this.driver
-              .setPageAllowedCookieOrigins(p.handle.pageId, this.allowedCookieOrigins)
-              .catch(() => undefined);
+          if (
+            this.allowedCookieOrigins !== null &&
+            !this.driver.hasAllowedCookieOriginsForPage(p.handle.pageId)
+          ) {
+            await this.driver.setPageAllowedCookieOrigins(
+              p.handle.pageId,
+              this.allowedCookieOrigins,
+            );
           }
           changed = true;
         }
@@ -110,9 +114,8 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     const owned = await this.syncSessionPages().catch(() => []);
     for (const p of owned) {
       this.ownedPageIds.delete(p.handle.pageId);
-      if (this.allowedCookieOrigins !== null) {
-        await this.driver.setPageAllowedCookieOrigins(p.handle.pageId, null).catch(() => undefined);
-      }
+      // Keep `allowedCookieOrigins` interception active until `closePage`
+      // finishes destroying the target so unload/pagehide requests stay scoped.
       await this.driver
         .closePage({ contextId: p.handle.contextId, pageId: p.handle.pageId })
         .catch(() => undefined);

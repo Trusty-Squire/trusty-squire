@@ -8,7 +8,10 @@ import { openSession, BrokerRefusal } from "../../../../client.js";
 import { createSquirewrightLiveShareProvider } from "../live-share.js";
 import { ShareGateway } from "../share-gateway.js";
 import { asDocumentGeneration, asOpaqueContextId, asOpaquePageId } from "../../types.js";
-import type { SquirewrightDriver } from "../driver.js";
+import { RawCdpClient, type CdpTransport } from "../cdp-client.js";
+import { SquirewrightDriver } from "../driver.js";
+import { SquirewrightSessionView } from "../session-view.js";
+import type { LaunchedSquirewrightChrome } from "../launcher.js";
 
 describe("Model B Phase 3 — allowedCookieOrigins validation & Fetch composition", () => {
   it("normalizes and deduplicates valid http/https origins and allows empty allowlist", () => {
@@ -202,5 +205,371 @@ describe("Model B Phase 3 — allowedCookieOrigins validation & Fetch compositio
     } finally {
       await gateway.close();
     }
+  });
+});
+
+interface RecordedCdpCommand {
+  id: number;
+  method: string;
+  params: Record<string, unknown> | undefined;
+  sessionId: string | undefined;
+}
+
+class ProgrammableCdpTransport implements CdpTransport {
+  readonly commands: RecordedCdpCommand[] = [];
+  private onMsg: ((msg: string) => void) | null = null;
+  private onCls: ((err?: Error) => void) | null = null;
+  private handler: (cmd: RecordedCdpCommand) => void;
+
+  constructor(handler: (cmd: RecordedCdpCommand, transport: ProgrammableCdpTransport) => void) {
+    this.handler = (cmd) => handler(cmd, this);
+  }
+
+  send(message: string): void {
+    const parsed = JSON.parse(message) as {
+      id: number;
+      method: string;
+      params?: Record<string, unknown>;
+      sessionId?: string;
+    };
+    const cmd: RecordedCdpCommand = {
+      id: parsed.id,
+      method: parsed.method,
+      params: parsed.params,
+      sessionId: parsed.sessionId,
+    };
+    this.commands.push(cmd);
+    queueMicrotask(() => this.handler(cmd));
+  }
+
+  onMessage(handler: (message: string) => void): void {
+    this.onMsg = handler;
+  }
+
+  onClose(handler: (error?: Error) => void): void {
+    this.onCls = handler;
+  }
+
+  replyOk(id: number, result: Record<string, unknown> = {}): void {
+    this.onMsg?.(JSON.stringify({ id, result }));
+  }
+
+  replyError(id: number, message: string, code = -32000): void {
+    this.onMsg?.(JSON.stringify({ id, error: { code, message } }));
+  }
+
+  emitEvent(method: string, params: Record<string, unknown>, sessionId?: string): void {
+    this.onMsg?.(
+      JSON.stringify({
+        method,
+        params,
+        ...(sessionId !== undefined ? { sessionId } : {}),
+      }),
+    );
+  }
+
+  async close(): Promise<void> {
+    this.onCls?.();
+  }
+}
+
+async function createFakeDriver(
+  customHandler?: (cmd: RecordedCdpCommand, transport: ProgrammableCdpTransport) => boolean,
+): Promise<{ driver: SquirewrightDriver; transport: ProgrammableCdpTransport }> {
+  const transport = new ProgrammableCdpTransport((cmd, t) => {
+    if (customHandler?.(cmd, t) === true) return;
+    if (cmd.method === "Target.getTargets") {
+      t.replyOk(cmd.id, {
+        targetInfos: [
+          {
+            targetId: "t_main",
+            type: "page",
+            url: "https://allowed.test/",
+            title: "Main",
+            attached: false,
+          },
+        ],
+      });
+      return;
+    }
+    if (cmd.method === "Target.attachToTarget") {
+      t.replyOk(cmd.id, { sessionId: `sess_${String(cmd.params?.targetId ?? "main")}` });
+      return;
+    }
+    if (cmd.method === "Page.getFrameTree") {
+      t.replyOk(cmd.id, {
+        frameTree: {
+          frame: {
+            id: `frame_${cmd.sessionId ?? "main"}`,
+            url: "https://allowed.test/",
+            securityOrigin: "https://allowed.test",
+          },
+        },
+      });
+      return;
+    }
+    if (cmd.method === "Target.closeTarget") {
+      const targetId = String(cmd.params?.targetId ?? "");
+      t.replyOk(cmd.id, { success: true });
+      t.emitEvent("Target.targetDestroyed", { targetId });
+      return;
+    }
+    t.replyOk(cmd.id, {});
+  });
+  const client = new RawCdpClient(transport, { defaultTimeoutMs: 5_000 });
+  const launcher = {
+    client,
+    transportKind: "pipe" as const,
+    locale: "en-US",
+    timezoneId: "UTC",
+    proxy: null,
+    egressGeo: null,
+    process: null,
+    close: async () => {
+      await client.close();
+    },
+  } as unknown as LaunchedSquirewrightChrome;
+  const driver = await SquirewrightDriver.createFromLauncher(launcher);
+  return { driver, transport };
+}
+
+describe("Model B Phase 3 — fail-closed cookie interception lifecycle", () => {
+  it("fails closed (closes target and throws) when Fetch.enable rejects during setPageAllowedCookieOrigins", async () => {
+    const { driver, transport } = await createFakeDriver((cmd, t) => {
+      if (cmd.method === "Fetch.enable") {
+        t.replyError(cmd.id, "Fetch domain unavailable");
+        return true;
+      }
+      return false;
+    });
+    const page = await driver.currentPage();
+
+    await expect(
+      driver.setPageAllowedCookieOrigins(page.handle.pageId, ["https://allowed.test"]),
+    ).rejects.toThrow(/allowed_cookie_origins_interception_failed/);
+
+    expect(
+      transport.commands.some(
+        (c) => c.method === "Target.closeTarget" && c.params?.targetId === "t_main",
+      ),
+    ).toBe(true);
+    await expect(driver.listPages()).resolves.toEqual([]);
+    await driver.close();
+  });
+
+  it("pauses auto-attached popups and OOPIFs and arms Fetch.enable strictly before Runtime.runIfWaitingForDebugger", async () => {
+    const events: string[] = [];
+    const { driver, transport } = await createFakeDriver((cmd, t) => {
+      if (
+        cmd.method === "Target.setAutoAttach" ||
+        cmd.method === "Fetch.enable" ||
+        cmd.method === "Runtime.runIfWaitingForDebugger"
+      ) {
+        const sid = cmd.sessionId ?? "browser";
+        const waitFlag =
+          cmd.method === "Target.setAutoAttach"
+            ? `:wait=${String(cmd.params?.waitForDebuggerOnStart)}`
+            : "";
+        events.push(`${sid}:${cmd.method}${waitFlag}`);
+      }
+      if (
+        cmd.method === "Fetch.enable" &&
+        (cmd.sessionId === "sess_popup" || cmd.sessionId === "sess_oopif")
+      ) {
+        // Delay Fetch.enable resolution slightly to prove Runtime.runIfWaitingForDebugger waits for it.
+        setTimeout(() => t.replyOk(cmd.id, {}), 20);
+        return true;
+      }
+      return false;
+    });
+    const page = await driver.currentPage();
+    await driver.setPageAllowedCookieOrigins(page.handle.pageId, ["https://allowed.test"]);
+
+    expect(events).toContain("browser:Target.setAutoAttach:wait=true");
+    expect(events).toContain("sess_t_main:Target.setAutoAttach:wait=true");
+
+    // Simulate Chromium pausing a new popup from the scoped page.
+    transport.emitEvent("Target.attachedToTarget", {
+      sessionId: "sess_popup",
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: "t_popup",
+        type: "page",
+        openerId: "t_main",
+        url: "https://disallowed.test/first-request",
+        title: "",
+      },
+    });
+
+    // Simulate Chromium pausing a new OOPIF inside the scoped page.
+    transport.emitEvent(
+      "Target.attachedToTarget",
+      {
+        sessionId: "sess_oopif",
+        waitingForDebugger: true,
+        targetInfo: {
+          targetId: "t_oopif",
+          type: "iframe",
+          url: "https://disallowed.test/iframe-first",
+          title: "",
+        },
+      },
+      "sess_t_main",
+    );
+
+    await vi.waitFor(() => {
+      expect(events).toContain("sess_popup:Runtime.runIfWaitingForDebugger");
+      expect(events).toContain("sess_oopif:Runtime.runIfWaitingForDebugger");
+    });
+
+    expect(events.indexOf("sess_popup:Fetch.enable")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("sess_popup:Fetch.enable")).toBeLessThan(
+      events.indexOf("sess_popup:Runtime.runIfWaitingForDebugger"),
+    );
+    expect(events.indexOf("sess_popup:Target.setAutoAttach:wait=true")).toBeLessThan(
+      events.indexOf("sess_popup:Runtime.runIfWaitingForDebugger"),
+    );
+
+    expect(events.indexOf("sess_oopif:Fetch.enable")).toBeGreaterThanOrEqual(0);
+    expect(events.indexOf("sess_oopif:Fetch.enable")).toBeLessThan(
+      events.indexOf("sess_oopif:Runtime.runIfWaitingForDebugger"),
+    );
+    expect(events.indexOf("sess_oopif:Target.setAutoAttach:wait=true")).toBeLessThan(
+      events.indexOf("sess_oopif:Runtime.runIfWaitingForDebugger"),
+    );
+
+    await driver.close();
+  });
+
+  it("never resumes a paused scoped popup or OOPIF when Fetch.enable fails (fails closed by closing target)", async () => {
+    const { driver, transport } = await createFakeDriver((cmd, t) => {
+      if (
+        cmd.method === "Fetch.enable" &&
+        (cmd.sessionId === "sess_bad_popup" || cmd.sessionId === "sess_bad_oopif")
+      ) {
+        t.replyError(cmd.id, "Fetch.enable refused");
+        return true;
+      }
+      return false;
+    });
+    const page = await driver.currentPage();
+    await driver.setPageAllowedCookieOrigins(page.handle.pageId, ["https://allowed.test"]);
+
+    transport.emitEvent("Target.attachedToTarget", {
+      sessionId: "sess_bad_popup",
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: "t_bad_popup",
+        type: "page",
+        openerId: "t_main",
+        url: "https://disallowed.test/secret",
+        title: "",
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(
+        transport.commands.some(
+          (c) => c.method === "Target.closeTarget" && c.params?.targetId === "t_bad_popup",
+        ),
+      ).toBe(true);
+    });
+    expect(
+      transport.commands.some(
+        (c) => c.method === "Runtime.runIfWaitingForDebugger" && c.sessionId === "sess_bad_popup",
+      ),
+    ).toBe(false);
+
+    // Now test a failing OOPIF under the scoped main page -> closes the scoped main page without resuming the OOPIF.
+    transport.emitEvent(
+      "Target.attachedToTarget",
+      {
+        sessionId: "sess_bad_oopif",
+        waitingForDebugger: true,
+        targetInfo: {
+          targetId: "t_bad_oopif",
+          type: "iframe",
+          url: "https://disallowed.test/frame",
+          title: "",
+        },
+      },
+      "sess_t_main",
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        transport.commands.some(
+          (c) => c.method === "Target.closeTarget" && c.params?.targetId === "t_main",
+        ),
+      ).toBe(true);
+    });
+    expect(
+      transport.commands.some(
+        (c) => c.method === "Runtime.runIfWaitingForDebugger" && c.sessionId === "sess_bad_oopif",
+      ),
+    ).toBe(false);
+
+    await driver.close();
+  });
+
+  it("keeps cookie interception active throughout session teardown until Target.targetDestroyed (never sends Fetch.disable before close)", async () => {
+    let finishCloseTarget: (() => void) | null = null;
+    const { driver, transport } = await createFakeDriver((cmd, t) => {
+      if (cmd.method === "Target.closeTarget" && cmd.params?.targetId === "t_main") {
+        finishCloseTarget = () => {
+          t.replyOk(cmd.id, { success: true });
+          t.emitEvent("Target.detachedFromTarget", { sessionId: "sess_t_main" });
+          t.emitEvent("Target.targetDestroyed", { targetId: "t_main" });
+        };
+        return true;
+      }
+      return false;
+    });
+    const page = await driver.currentPage();
+    const origins = new Set(["https://allowed.test"]);
+    await driver.setPageAllowedCookieOrigins(page.handle.pageId, origins);
+    const view = new SquirewrightSessionView(driver, page.handle.pageId, origins);
+
+    const closePromise = view.closeOwnedPages();
+    await vi.waitFor(() => {
+      expect(finishCloseTarget).not.toBeNull();
+    });
+
+    // Fetch.disable MUST NOT have been sent before Target.closeTarget.
+    expect(transport.commands.some((c) => c.method === "Fetch.disable")).toBe(false);
+
+    // Simulate an unload/pagehide beacon firing while Target.closeTarget is still in flight.
+    transport.emitEvent(
+      "Fetch.requestPaused",
+      {
+        requestId: "req_unload_1",
+        request: {
+          url: "https://disallowed.test/unload-beacon",
+          headers: { Cookie: "secret=should_strip", "X-Test": "1" },
+        },
+      },
+      "sess_t_main",
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        transport.commands.some(
+          (c) => c.method === "Fetch.continueRequest" && c.params?.requestId === "req_unload_1",
+        ),
+      ).toBe(true);
+    });
+
+    const continueCmd = transport.commands.find(
+      (c) => c.method === "Fetch.continueRequest" && c.params?.requestId === "req_unload_1",
+    );
+    expect(continueCmd?.params?.headers).toEqual([
+      { name: "X-Test", value: "1" },
+      { name: "Cookie", value: "" },
+    ]);
+
+    finishCloseTarget!();
+    await closePromise;
+    expect(driver.hasAllowedCookieOriginsForSession("sess_t_main")).toBe(false);
+    await driver.close();
   });
 });

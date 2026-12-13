@@ -1,5 +1,5 @@
 import { EventEmitter } from "node:events";
-import { createServer } from "node:net";
+import { createConnection, createServer } from "node:net";
 import type { ChildProcess } from "node:child_process";
 import {
   chmodSync,
@@ -133,10 +133,12 @@ describe("internal Xvfb display lifecycle (zero noVNC/x11vnc/websockify)", () =>
     expect(xvfb.kill).toHaveBeenNthCalledWith(2, "SIGKILL");
   });
 
-  it("allocates a private Xauthority inside the profile directory with zero VNC files or ports", async () => {
+  it("allocates a private Xauthority inside the profile directory with -nolisten tcp and zero VNC files or ports", async () => {
     const executable = fakeExecutable(`
 const fs = require("node:fs");
 if (process.argv.includes("-ac")) process.exit(20);
+const nlFlag = process.argv.indexOf("-nolisten");
+if (nlFlag < 0 || process.argv[nlFlag + 1] !== "tcp") process.exit(24);
 const authFlag = process.argv.indexOf("-auth");
 if (authFlag < 0 || !fs.existsSync(process.argv[authFlag + 1])) process.exit(22);
 const flag = process.argv.indexOf("-displayfd");
@@ -214,7 +216,7 @@ process.exit(23);
     expect(() => assertXvfbDisplayLive(rig)).toThrow("display helper Xvfb exited (code 17)");
   });
 
-  it("creates an XvfbDisplayRig with only the Xvfb binary when available", () => {
+  it("creates an XvfbDisplayRig with only the Xvfb binary when available and starts real Xvfb with no TCP listener", async () => {
     const bin = resolveHostBinary("Xvfb");
     if (bin === null) return;
     const rig = createXvfbDisplayRig({ width: 1024, height: 768 });
@@ -224,6 +226,33 @@ process.exit(23);
       procs: [],
       xvfbBinary: bin,
     });
+
+    const profileDir = mkdtempSync(join(tmpdir(), "ts-xvfb-nolisten-"));
+    try {
+      const display = await startXvfbDisplay(rig, profileDir);
+      const displayNum = Number(display.replace(/^:/, ""));
+      expect(Number.isInteger(displayNum)).toBe(true);
+      expect(rig.procs[0]?.spawnargs).toContain("-nolisten");
+      const nlIdx = rig.procs[0]?.spawnargs.indexOf("-nolisten") ?? -1;
+      expect(rig.procs[0]?.spawnargs[nlIdx + 1]).toBe("tcp");
+
+      // X11 TCP port for :N would be 6000 + N; verify TCP connection is refused.
+      const tcpPort = 6000 + displayNum;
+      const tcpError = await new Promise<string | null>((resolve) => {
+        const sock = createConnection({ host: "127.0.0.1", port: tcpPort });
+        sock.once("connect", () => {
+          sock.destroy();
+          resolve(null);
+        });
+        sock.once("error", (err: NodeJS.ErrnoException) => {
+          resolve(err.code ?? err.message);
+        });
+      });
+      expect(tcpError).toBe("ECONNREFUSED");
+    } finally {
+      await teardownXvfbDisplay(rig, 1_000);
+      rmSync(profileDir, { recursive: true, force: true });
+    }
   });
 
   it("provides Xvfb-only and cloudflared install hints without x11vnc/websockify/novnc", () => {

@@ -355,7 +355,11 @@ export function createSquirewrightLiveShareProvider(
               },
               { sessionId: cdpSessionId, timeoutMs: 2_000 },
             )
-            .catch(() => undefined),
+            .catch(async () => {
+              if (typeof driver.failClosedScopedSession === "function") {
+                await driver.failClosedScopedSession(cdpSessionId).catch(() => undefined);
+              }
+            }),
         );
       } else {
         disableCalls.push(

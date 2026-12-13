@@ -1812,6 +1812,23 @@ export class OperatorBroker implements BrokerTransportPort {
         }
 
         const resolvedProfileDir = externalCellHandle?.profileDir ?? profileDir;
+        // Only the broker-owned browser cell (`externalCellHandle`) owns a
+        // persistent local profile directory. Externally attached CDP sessions
+        // (`cdpEndpoint` / `BOT_CDP_ENDPOINT`) and ephemeral/factory
+        // sessions must NEVER export their cookies into the local profile journal.
+        const ownedJournalProfileDir =
+          !isEphemeral && externalCellHandle !== null ? externalCellHandle.profileDir : undefined;
+        const persistOwnedProfileCookies = async (): Promise<void> => {
+          if (ownedJournalProfileDir === undefined) return;
+          const cookies = await driver.exportCookies().catch(() => null);
+          if (cookies !== null) {
+            try {
+              saveCookieJournal(ownedJournalProfileDir, cookies);
+            } catch {
+              // Best-effort local cookie journal persistence.
+            }
+          }
+        };
         const resolvedHandoffBaseUrl =
           this.config.handoffBaseUrl ??
           process.env.TRUSTY_SQUIRE_WEB_URL ??
@@ -1833,16 +1850,9 @@ export class OperatorBroker implements BrokerTransportPort {
               .catch(() => undefined);
           },
           onHandback: async () => {
-            this.cookieFlushHold.markHandback(resolvedProfileDir);
-            if (!isEphemeral && resolvedProfileDir !== undefined) {
-              const cookies = await driver.exportCookies().catch(() => null);
-              if (cookies !== null) {
-                try {
-                  saveCookieJournal(resolvedProfileDir, cookies);
-                } catch {
-                  // Best-effort local cookie journal persistence.
-                }
-              }
+            if (ownedJournalProfileDir !== undefined) {
+              this.cookieFlushHold.markHandback(ownedJournalProfileDir);
+              await persistOwnedProfileCookies();
             }
             await this.takeoverCoordinator
               .completeForSession(id, { revoke: true })
@@ -2101,7 +2111,9 @@ export class OperatorBroker implements BrokerTransportPort {
           cleanup,
           ceremonyDriver: driver,
           ceremonySessionView: sessionView,
-          ...(resolvedProfileDir !== undefined ? { ceremonyProfileDir: resolvedProfileDir } : {}),
+          ...(ownedJournalProfileDir !== undefined
+            ? { ceremonyProfileDir: ownedJournalProfileDir }
+            : {}),
         });
 
         armIdleTimer();
@@ -2144,16 +2156,7 @@ export class OperatorBroker implements BrokerTransportPort {
               unbindGate();
               defaultVault.cleanup();
               await liveShareProvider.stopShare().catch(() => undefined);
-              if (!isEphemeral && resolvedProfileDir !== undefined) {
-                const cookies = await driver.exportCookies().catch(() => null);
-                if (cookies !== null) {
-                  try {
-                    saveCookieJournal(resolvedProfileDir, cookies);
-                  } catch {
-                    // Best-effort local cookie journal persistence on graceful session close.
-                  }
-                }
-              }
+              await persistOwnedProfileCookies();
             }
             await releaseDriver();
             return true;

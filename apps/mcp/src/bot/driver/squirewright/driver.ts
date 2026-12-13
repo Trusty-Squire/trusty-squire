@@ -450,6 +450,14 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   private readonly unsubscribers: Array<() => void> = [];
   private readonly cancelServerAuthSessions = new Set<string>();
+  /**
+   * Active per-CDP-session `allowedCookieOrigins` policy. Retained until the
+   * target actually detaches/destroys so in-flight and unload/pagehide
+   * requests during teardown remain strictly scoped.
+   */
+  private readonly sessionCookiePolicy = new Map<string, ReadonlySet<string>>();
+  private readonly targetCookiePolicy = new Map<string, ReadonlySet<string>>();
+  private browserAutoAttachPaused = false;
   private closed = false;
 
   private constructor(
@@ -605,68 +613,141 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   /** True when `cdpSessionId` belongs to a page/OOPIF with per-session `allowedCookieOrigins` enforcement. */
   hasAllowedCookieOriginsForSession(cdpSessionId: string): boolean {
+    if (this.sessionCookiePolicy.has(cdpSessionId)) return true;
     const page = this.pageBySessionId.get(cdpSessionId) ?? this.oopifParentPage.get(cdpSessionId);
     return page?.allowedCookieOrigins !== null && page?.allowedCookieOrigins !== undefined;
   }
 
+  /** True when `pageId` already has `allowedCookieOrigins` armed. */
+  hasAllowedCookieOriginsForPage(pageId: OpaquePageId): boolean {
+    const page = this.pages.get(pageId);
+    if (page === undefined || page.closed) return false;
+    return page.allowedCookieOrigins !== null || this.sessionCookiePolicy.has(page.cdpSessionId);
+  }
+
   /**
-   * Configure or clear optional per-session `allowedCookieOrigins` on a page
-   * (and its current OOPIF child sessions). Enforced via CDP `Fetch` by
-   * stripping outbound `Cookie` headers on requests outside these origins while
+   * Ensure browser-level auto-attach pauses new targets (popups) before their
+   * first request so `Fetch.enable` can be armed before `Runtime.runIfWaitingForDebugger`.
+   */
+  private async ensureBrowserAutoAttachPaused(): Promise<void> {
+    if (this.browserAutoAttachPaused) return;
+    await this.client.enableFlatAutoAttach(undefined, {
+      waitForDebuggerOnStart: true,
+      timeoutMs: 3_000,
+    });
+    this.browserAutoAttachPaused = true;
+  }
+
+  /**
+   * Arm mandatory `Fetch.enable` + paused child auto-attach on a CDP session.
+   * Never swallows errors: callers must fail closed if interception cannot be armed.
+   */
+  private async armCookieOriginInterceptionForSession(
+    sid: string,
+    origins: ReadonlySet<string>,
+  ): Promise<void> {
+    this.sessionCookiePolicy.set(sid, origins);
+    await Promise.all([
+      this.client.send(
+        "Fetch.enable",
+        {
+          patterns: [{ urlPattern: "*", requestStage: "Request" }],
+          handleAuthRequests:
+            this.hasProxyAuth() ||
+            this.liveShareAuthHandlers.has(sid) ||
+            this.cancelServerAuthSessions.has(sid),
+        },
+        { sessionId: sid, timeoutMs: 3_000 },
+      ),
+      this.client.enableFlatAutoAttach(sid, {
+        waitForDebuggerOnStart: true,
+        timeoutMs: 3_000,
+      }),
+    ]);
+  }
+
+  /**
+   * Fail closed when cookie-origin interception cannot be armed or maintained:
+   * keep `sessionCookiePolicy` active until the target is destroyed, close the
+   * target so it cannot run unscoped, and only clear policies after destruction.
+   */
+  private async failClosedScopedPage(
+    page: InternalPageState,
+    extraSessionIds: readonly string[] = [],
+  ): Promise<void> {
+    const sessionIds = [page.cdpSessionId, ...page.childSessions, ...extraSessionIds];
+    const targetId = page.targetId;
+    this.ownedTargetIds.delete(targetId);
+    this.createdTargetIds.delete(targetId);
+    this.markPageClosed(page);
+    try {
+      if (!this.client.isClosed) {
+        const destroyed = this.client
+          .waitForEvent("Target.targetDestroyed", (params) => params.targetId === targetId, {
+            timeoutMs: 1_500,
+          })
+          .catch(() => undefined);
+        await this.client
+          .send("Target.closeTarget", { targetId }, { timeoutMs: 2_000 })
+          .catch(() => undefined);
+        await destroyed;
+      }
+    } finally {
+      for (const sid of sessionIds) {
+        this.sessionCookiePolicy.delete(sid);
+      }
+      this.targetCookiePolicy.delete(targetId);
+    }
+  }
+
+  /** Fail closed for a scoped CDP session whose interception could not be maintained. */
+  async failClosedScopedSession(cdpSessionId: string): Promise<void> {
+    const page = this.pageBySessionId.get(cdpSessionId) ?? this.oopifParentPage.get(cdpSessionId);
+    if (page !== undefined) {
+      await this.failClosedScopedPage(page, [cdpSessionId]);
+      return;
+    }
+    this.sessionCookiePolicy.delete(cdpSessionId);
+  }
+
+  /**
+   * Configure optional per-session `allowedCookieOrigins` on a page (and its
+   * current OOPIF child sessions). Enforced via CDP `Fetch` by stripping
+   * outbound `Cookie` headers on requests outside these origins while
    * preserving the single physical Chrome profile per broker.
+   *
+   * Fails closed: if `Fetch.enable` or paused child auto-attach cannot be
+   * armed on the target family, closes the scoped target and throws.
    */
   async setPageAllowedCookieOrigins(
     pageId: OpaquePageId,
-    origins: readonly string[] | ReadonlySet<string> | null,
+    origins: readonly string[] | ReadonlySet<string>,
   ): Promise<void> {
     const page = this.pages.get(pageId);
-    if (page === undefined || page.closed) return;
-    const normalized: ReadonlySet<string> | null =
-      origins === null
-        ? null
-        : origins instanceof Set
-          ? (origins as ReadonlySet<string>)
-          : new Set(
-              Array.from(origins as readonly string[], (o) => new URL(o).origin.toLowerCase()),
-            );
+    if (page === undefined || page.closed) {
+      throw new Error("allowed_cookie_origins_target_closed");
+    }
+    const normalized: ReadonlySet<string> =
+      origins instanceof Set
+        ? (origins as ReadonlySet<string>)
+        : new Set(Array.from(origins as readonly string[], (o) => new URL(o).origin.toLowerCase()));
     page.allowedCookieOrigins = normalized;
+    this.targetCookiePolicy.set(page.targetId, normalized);
 
     const targetSessions = [page.cdpSessionId, ...page.childSessions];
-    if (normalized !== null) {
-      await Promise.all(
-        targetSessions.map((sid) =>
-          this.client
-            .send(
-              "Fetch.enable",
-              {
-                patterns: [{ urlPattern: "*", requestStage: "Request" }],
-                handleAuthRequests:
-                  this.hasProxyAuth() ||
-                  this.liveShareAuthHandlers.has(sid) ||
-                  this.cancelServerAuthSessions.has(sid),
-              },
-              { sessionId: sid, timeoutMs: 3_000 },
-            )
-            .catch(() => undefined),
-        ),
-      );
-      return;
+    for (const sid of targetSessions) {
+      this.sessionCookiePolicy.set(sid, normalized);
     }
-
-    await Promise.all(
-      targetSessions.map((sid) => {
-        if (
-          this.hasProxyAuth() ||
-          this.liveShareAuthHandlers.has(sid) ||
-          this.cancelServerAuthSessions.has(sid)
-        ) {
-          return Promise.resolve();
-        }
-        return this.client
-          .send("Fetch.disable", undefined, { sessionId: sid, timeoutMs: 2_000 })
-          .catch(() => undefined);
-      }),
-    );
+    try {
+      await this.ensureBrowserAutoAttachPaused();
+      await Promise.all(
+        targetSessions.map((sid) => this.armCookieOriginInterceptionForSession(sid, normalized)),
+      );
+    } catch (err) {
+      await this.failClosedScopedPage(page);
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new Error(`allowed_cookie_origins_interception_failed: ${detail}`);
+    }
   }
 
   /** Inspect the `accept` attribute of a file input element by backendNodeId (best-effort). */
@@ -1511,6 +1592,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.unsubscribers.push(
       this.client.onEvent("Target.attachedToTarget", (params, parentSessionId) => {
         const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
+        const waitingForDebugger = params.waitingForDebugger === true;
         const info = params.targetInfo as
           | {
               targetId?: string;
@@ -1523,16 +1605,36 @@ export class SquirewrightDriver implements ReplDriverBackend {
           | undefined;
         if (sessionId === undefined || info?.targetId === undefined) return;
 
+        const resumeWaitingTarget = (sid: string): void => {
+          if (!waitingForDebugger) return;
+          void this.client
+            .send("Runtime.runIfWaitingForDebugger", undefined, {
+              sessionId: sid,
+              timeoutMs: 2_000,
+            })
+            .catch(() => undefined);
+        };
+
         if (info.type === "page") {
           if (this.attachOnlyOwned) {
             const isOwned = this.ownedTargetIds.has(info.targetId);
             const isOwnedPopup =
               info.openerId !== undefined && this.ownedTargetIds.has(info.openerId);
             if (!isOwned && !isOwnedPopup) {
-              // Unowned legacy tab: detach immediately without sending any Page.* commands.
-              void this.client
-                .send("Target.detachFromTarget", { sessionId }, { timeoutMs: 2_000 })
-                .catch(() => undefined);
+              // Unowned legacy tab: resume if paused by browser-level auto-attach, then detach.
+              void (async () => {
+                if (waitingForDebugger) {
+                  await this.client
+                    .send("Runtime.runIfWaitingForDebugger", undefined, {
+                      sessionId,
+                      timeoutMs: 2_000,
+                    })
+                    .catch(() => undefined);
+                }
+                await this.client
+                  .send("Target.detachFromTarget", { sessionId }, { timeoutMs: 2_000 })
+                  .catch(() => undefined);
+              })();
               return;
             }
             if (isOwnedPopup) {
@@ -1540,7 +1642,27 @@ export class SquirewrightDriver implements ReplDriverBackend {
               this.createdTargetIds.add(info.targetId);
             }
           }
-          if (this.pageByTargetId.has(info.targetId)) return;
+          const existingPage = this.pageByTargetId.get(info.targetId);
+          if (existingPage !== undefined) {
+            if (waitingForDebugger) {
+              void (async () => {
+                try {
+                  await existingPage.readyPromise;
+                  if (!existingPage.closed) {
+                    await this.client
+                      .send("Runtime.runIfWaitingForDebugger", undefined, {
+                        sessionId,
+                        timeoutMs: 2_000,
+                      })
+                      .catch(() => undefined);
+                  }
+                } catch {
+                  // Fail closed: existing scoped page failed interception setup; do not resume.
+                }
+              })();
+            }
+            return;
+          }
           void this.registerAttachedPageSession(
             info.targetId,
             sessionId,
@@ -1562,8 +1684,74 @@ export class SquirewrightDriver implements ReplDriverBackend {
             void this.registerAttachedOopifSession(parentPage, sessionId, info.targetId).catch(
               () => undefined,
             );
+            return;
           }
+          const closingPolicy =
+            parentSessionId !== undefined
+              ? this.sessionCookiePolicy.get(parentSessionId)
+              : undefined;
+          if (closingPolicy !== undefined) {
+            // Parent page is closing while scoped: never resume child unscoped.
+            this.sessionCookiePolicy.set(sessionId, closingPolicy);
+            void (async () => {
+              try {
+                await this.armCookieOriginInterceptionForSession(sessionId, closingPolicy);
+                await this.client
+                  .send("Runtime.runIfWaitingForDebugger", undefined, {
+                    sessionId,
+                    timeoutMs: 2_000,
+                  })
+                  .catch(() => undefined);
+              } catch {
+                // Leave paused / closed; do not resume unscoped.
+              }
+            })();
+            return;
+          }
+          resumeWaitingTarget(sessionId);
+          return;
         }
+
+        const parentPolicy =
+          parentSessionId !== undefined ? this.sessionCookiePolicy.get(parentSessionId) : undefined;
+        if (parentPolicy !== undefined) {
+          // Dedicated/shared worker attached under a scoped target: arm Fetch before resuming.
+          this.sessionCookiePolicy.set(sessionId, parentPolicy);
+          const parentPage =
+            parentSessionId !== undefined
+              ? (this.pageBySessionId.get(parentSessionId) ??
+                this.oopifParentPage.get(parentSessionId))
+              : undefined;
+          void (async () => {
+            try {
+              await this.client.send(
+                "Fetch.enable",
+                {
+                  patterns: [{ urlPattern: "*", requestStage: "Request" }],
+                  handleAuthRequests: this.hasProxyAuth(),
+                },
+                { sessionId, timeoutMs: 3_000 },
+              );
+              if (waitingForDebugger) {
+                await this.client
+                  .send("Runtime.runIfWaitingForDebugger", undefined, {
+                    sessionId,
+                    timeoutMs: 2_000,
+                  })
+                  .catch(() => undefined);
+              }
+            } catch {
+              if (parentPage !== undefined) {
+                await this.failClosedScopedPage(parentPage, [sessionId]).catch(() => undefined);
+              } else {
+                this.sessionCookiePolicy.delete(sessionId);
+              }
+            }
+          })();
+          return;
+        }
+
+        resumeWaitingTarget(sessionId);
       }),
     );
 
@@ -1571,6 +1759,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.client.onEvent("Target.detachedFromTarget", (params) => {
         const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
         if (sessionId === undefined) return;
+        this.sessionCookiePolicy.delete(sessionId);
 
         const page = this.pageBySessionId.get(sessionId);
         if (page !== undefined) {
@@ -1629,6 +1818,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.client.onEvent("Target.targetDestroyed", (params) => {
         const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
         if (targetId === undefined) return;
+        this.targetCookiePolicy.delete(targetId);
         const page = this.pageByTargetId.get(targetId);
         if (page !== undefined) {
           this.markPageClosed(page);
@@ -1969,7 +2159,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
         const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
         if (requestId === undefined || sessionId === undefined) return;
         const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
-        const allowedOrigins = page?.allowedCookieOrigins ?? null;
+        const allowedOrigins =
+          this.sessionCookiePolicy.get(sessionId) ?? page?.allowedCookieOrigins ?? null;
         if (allowedOrigins !== null) {
           const reqObj = params.request as
             | { url?: unknown; headers?: Record<string, unknown> }
@@ -2345,8 +2536,15 @@ export class SquirewrightDriver implements ReplDriverBackend {
       childSessions: new Set(),
       dialogRevision: 0,
       dialogWaiters: new Set(),
-      allowedCookieOrigins: openerPage?.allowedCookieOrigins ?? null,
+      allowedCookieOrigins:
+        openerPage?.allowedCookieOrigins ??
+        (openerTargetId !== null ? (this.targetCookiePolicy.get(openerTargetId) ?? null) : null),
     };
+
+    if (page.allowedCookieOrigins !== null) {
+      this.sessionCookiePolicy.set(sessionId, page.allowedCookieOrigins);
+      this.targetCookiePolicy.set(targetId, page.allowedCookieOrigins);
+    }
 
     this.pages.set(pageId, page);
     this.pageByTargetId.set(targetId, page);
@@ -2376,9 +2574,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     const ready = (async (): Promise<void> => {
       // Enable safe domains ONLY (NEVER Runtime.enable / Console.enable).
-      // Arm Fetch BEFORE Runtime.runIfWaitingForDebugger when proxy auth or
-      // per-session `allowedCookieOrigins` is active so popup initial requests
-      // can never race ahead of cookie stripping.
+      // When `allowedCookieOrigins` is active on this page, arm Fetch.enable
+      // AND paused child auto-attach BEFORE Runtime.runIfWaitingForDebugger,
+      // and fail closed (close the target without resuming) if arming fails.
+      const isScoped = page.allowedCookieOrigins !== null;
       const setupCalls: Array<Promise<unknown>> = [
         this.client.send("Page.enable", undefined, { sessionId }),
         this.client.send("DOM.enable", undefined, { sessionId }),
@@ -2386,23 +2585,28 @@ export class SquirewrightDriver implements ReplDriverBackend {
         this.client
           .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
           .catch(() => undefined),
-        this.client.enableFlatAutoAttach(sessionId),
       ];
-      const needFetch =
-        this.launcher.proxy?.username !== undefined || page.allowedCookieOrigins !== null;
-      if (needFetch) {
+      if (isScoped) {
         setupCalls.push(
-          this.client
-            .send(
-              "Fetch.enable",
-              {
-                patterns: [{ urlPattern: "*", requestStage: "Request" }],
-                handleAuthRequests: this.launcher.proxy?.username !== undefined,
-              },
-              { sessionId },
-            )
-            .catch(() => undefined),
+          this.ensureBrowserAutoAttachPaused(),
+          this.armCookieOriginInterceptionForSession(sessionId, page.allowedCookieOrigins!),
         );
+      } else {
+        setupCalls.push(this.client.enableFlatAutoAttach(sessionId));
+        if (this.launcher.proxy?.username !== undefined) {
+          setupCalls.push(
+            this.client
+              .send(
+                "Fetch.enable",
+                {
+                  patterns: [{ urlPattern: "*", requestStage: "Request" }],
+                  handleAuthRequests: true,
+                },
+                { sessionId },
+              )
+              .catch(() => undefined),
+          );
+        }
       }
       if (this.launcher.egressGeo !== null) {
         setupCalls.push(
@@ -2433,7 +2637,14 @@ export class SquirewrightDriver implements ReplDriverBackend {
           );
         }
       }
-      await Promise.all(setupCalls);
+      try {
+        await Promise.all(setupCalls);
+      } catch (err) {
+        if (isScoped) {
+          await this.failClosedScopedPage(page);
+        }
+        throw err;
+      }
       await this.client
         .send("Runtime.runIfWaitingForDebugger", undefined, { sessionId })
         .catch(() => undefined);
@@ -2474,6 +2685,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     ownerPage.childSessions.add(sessionId);
     this.oopifParentPage.set(sessionId, ownerPage);
 
+    const policy =
+      ownerPage.allowedCookieOrigins ??
+      this.sessionCookiePolicy.get(ownerPage.cdpSessionId) ??
+      null;
     const oopifSetup: Array<Promise<unknown>> = [
       this.client.send("Page.enable", undefined, { sessionId }).catch(() => undefined),
       this.client.send("DOM.enable", undefined, { sessionId }).catch(() => undefined),
@@ -2481,23 +2696,34 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.client
         .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
         .catch(() => undefined),
-      this.client.enableFlatAutoAttach(sessionId).catch(() => undefined),
     ];
-    if (this.launcher.proxy?.username !== undefined || ownerPage.allowedCookieOrigins !== null) {
-      oopifSetup.push(
-        this.client
-          .send(
-            "Fetch.enable",
-            {
-              patterns: [{ urlPattern: "*", requestStage: "Request" }],
-              handleAuthRequests: this.launcher.proxy?.username !== undefined,
-            },
-            { sessionId },
-          )
-          .catch(() => undefined),
-      );
+    if (policy !== null) {
+      oopifSetup.push(this.armCookieOriginInterceptionForSession(sessionId, policy));
+    } else {
+      oopifSetup.push(this.client.enableFlatAutoAttach(sessionId).catch(() => undefined));
+      if (this.launcher.proxy?.username !== undefined) {
+        oopifSetup.push(
+          this.client
+            .send(
+              "Fetch.enable",
+              {
+                patterns: [{ urlPattern: "*", requestStage: "Request" }],
+                handleAuthRequests: true,
+              },
+              { sessionId },
+            )
+            .catch(() => undefined),
+        );
+      }
     }
-    await Promise.all(oopifSetup);
+    try {
+      await Promise.all(oopifSetup);
+    } catch (err) {
+      if (policy !== null) {
+        await this.failClosedScopedPage(ownerPage, [sessionId]);
+      }
+      throw err;
+    }
     await this.client
       .send("Runtime.runIfWaitingForDebugger", undefined, { sessionId })
       .catch(() => undefined);
@@ -3448,19 +3674,28 @@ export class SquirewrightDriver implements ReplDriverBackend {
   async closePage(handle: PageHandle): Promise<void> {
     const page = this.resolvePageHandle(handle);
     const contextId = page.contextId;
-    this.ownedTargetIds.delete(page.targetId);
-    this.createdTargetIds.delete(page.targetId);
+    const sessionIds = [page.cdpSessionId, ...page.childSessions];
+    const targetId = page.targetId;
+    this.ownedTargetIds.delete(targetId);
+    this.createdTargetIds.delete(targetId);
     this.markPageClosed(page);
-    if (!this.client.isClosed) {
-      const destroyed = this.client
-        .waitForEvent("Target.targetDestroyed", (params) => params.targetId === page.targetId, {
-          timeoutMs: 1_500,
-        })
-        .catch(() => undefined);
-      await this.client
-        .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 3_000 })
-        .catch(() => undefined);
-      await destroyed;
+    try {
+      if (!this.client.isClosed) {
+        const destroyed = this.client
+          .waitForEvent("Target.targetDestroyed", (params) => params.targetId === targetId, {
+            timeoutMs: 1_500,
+          })
+          .catch(() => undefined);
+        await this.client
+          .send("Target.closeTarget", { targetId }, { timeoutMs: 3_000 })
+          .catch(() => undefined);
+        await destroyed;
+      }
+    } finally {
+      for (const sid of sessionIds) {
+        this.sessionCookiePolicy.delete(sid);
+      }
+      this.targetCookiePolicy.delete(targetId);
     }
 
     const extra = this.extraContexts.get(contextId);
@@ -3528,19 +3763,28 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     for (const page of [...this.pages.values()]) {
       if (page.contextId === contextId) {
-        this.ownedTargetIds.delete(page.targetId);
-        this.createdTargetIds.delete(page.targetId);
+        const sessionIds = [page.cdpSessionId, ...page.childSessions];
+        const targetId = page.targetId;
+        this.ownedTargetIds.delete(targetId);
+        this.createdTargetIds.delete(targetId);
         this.markPageClosed(page);
-        if (!this.client.isClosed) {
-          const destroyed = this.client
-            .waitForEvent("Target.targetDestroyed", (params) => params.targetId === page.targetId, {
-              timeoutMs: 1_500,
-            })
-            .catch(() => undefined);
-          await this.client
-            .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 2_000 })
-            .catch(() => undefined);
-          await destroyed;
+        try {
+          if (!this.client.isClosed) {
+            const destroyed = this.client
+              .waitForEvent("Target.targetDestroyed", (params) => params.targetId === targetId, {
+                timeoutMs: 1_500,
+              })
+              .catch(() => undefined);
+            await this.client
+              .send("Target.closeTarget", { targetId }, { timeoutMs: 2_000 })
+              .catch(() => undefined);
+            await destroyed;
+          }
+        } finally {
+          for (const sid of sessionIds) {
+            this.sessionCookiePolicy.delete(sid);
+          }
+          this.targetCookiePolicy.delete(targetId);
         }
       }
     }

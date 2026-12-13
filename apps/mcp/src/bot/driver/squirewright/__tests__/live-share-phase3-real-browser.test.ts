@@ -1,5 +1,5 @@
 import { createServer, type RequestListener, type Server } from "node:http";
-import { execFileSync } from "node:child_process";
+import { execFileSync, spawn } from "node:child_process";
 import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
@@ -120,6 +120,17 @@ describe.runIf(CHROME_BINARY !== null)(
             "Access-Control-Allow-Origin": originA,
             "Access-Control-Allow-Credentials": "true",
           });
+          if (url === "/post-share-check") {
+            res.end(`
+              <h1>Origin B ${url}</h1>
+              <script>
+                window.addEventListener("pagehide", () => {
+                  fetch("${originB}/teardown-beacon", { credentials: "include", keepalive: true }).catch(() => {});
+                });
+              </script>
+            `);
+            return;
+          }
           res.end(`<h1>Origin B ${url}</h1>`);
         }, "localhost");
         cleanups.push(() => srvB.close());
@@ -234,7 +245,13 @@ describe.runIf(CHROME_BINARY !== null)(
         expect(chromeMainProcs).toHaveLength(1);
 
         await unscopedSession.close();
+        const countBeforeScopedClose = seenB.length;
         await scopedSession.close();
+        await new Promise((r) => setTimeout(r, 150));
+        // Any teardown/pagehide request fired by the closing scoped session MUST carry zero cookies.
+        for (const req of seenB.slice(countBeforeScopedClose)) {
+          expect(req.cookie ?? "", `Teardown Origin B ${req.url} leaked cookies`).toBe("");
+        }
       },
     );
 
@@ -509,9 +526,17 @@ describe.runIf(CHROME_BINARY !== null)(
 
         const psOut = execFileSync("ps", ["-ww", "-eo", "pid,args"], { encoding: "utf8" });
         const lines = psOut.split("\n");
-        expect(lines.some((l) => /\bXvfb\b/.test(l) && l.includes(profileDir))).toBe(true);
+        const xvfbLine = lines.find((l) => /\bXvfb\b/.test(l) && l.includes(profileDir));
+        expect(xvfbLine).toBeDefined();
+        expect(xvfbLine).toContain("-nolisten tcp");
         expect(lines.some((l) => /\bx11vnc\b/.test(l) && l.includes(profileDir))).toBe(false);
         expect(lines.some((l) => l.includes("websockify") && l.includes(profileDir))).toBe(false);
+
+        // Verify the live Xvfb process has no TCP listening socket (zero X11 TCP exposure).
+        const xvfbPid = Number(xvfbLine!.trim().split(/\s+/)[0]);
+        expect(Number.isInteger(xvfbPid) && xvfbPid > 0).toBe(true);
+        const ssOut = execFileSync("ss", ["-ltnp"], { encoding: "utf8" });
+        expect(ssOut).not.toContain(`pid=${xvfbPid},`);
 
         const initialPage = await driver.currentPage();
         await driver.navigate(`${oauthSrv.origin}/app`, initialPage.handle);
@@ -605,6 +630,103 @@ describe.runIf(CHROME_BINARY !== null)(
         v2.ws.send(JSON.stringify({ type: "handback" }));
         await waitFor(() => provider.getControlState() === "agent");
         v2.ws.close();
+      },
+    );
+
+    it(
+      "never exports cookies from an externally attached Chrome CDP session into the local broker profile's cookie journal",
+      { timeout: 60_000 },
+      async () => {
+        const extSrv = await startServer((req, res) => {
+          if (req.url === "/set-ext") {
+            res.writeHead(200, {
+              "Content-Type": "text/html",
+              "Set-Cookie": "ext_only=do_not_leak_to_local_journal; Path=/; HttpOnly",
+            });
+            res.end("<h1>external chrome</h1>");
+            return;
+          }
+          res.writeHead(200, { "Content-Type": "text/html" });
+          res.end("ok");
+        });
+        cleanups.push(() => extSrv.close());
+
+        const localProfileDir = mkdtempSync(join(tmpdir(), "ts-phase3-local-profile-"));
+        const externalProfileDir = mkdtempSync(join(tmpdir(), "ts-phase3-ext-chrome-"));
+        cleanups.push(() => rmSync(localProfileDir, { recursive: true, force: true }));
+        cleanups.push(() => rmSync(externalProfileDir, { recursive: true, force: true }));
+
+        // Spawn a separate external Chrome on its own remote debugging port.
+        const extChrome = spawn(
+          CHROME_BINARY!,
+          [
+            "--headless=new",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--remote-debugging-port=0",
+            `--user-data-dir=${externalProfileDir}`,
+            "about:blank",
+          ],
+          { stdio: ["ignore", "pipe", "pipe"] },
+        );
+        cleanups.push(async () => {
+          extChrome.kill("SIGTERM");
+          await new Promise<void>((resolve) => {
+            if (extChrome.exitCode !== null) {
+              resolve();
+              return;
+            }
+            const t = setTimeout(() => {
+              extChrome.kill("SIGKILL");
+              resolve();
+            }, 2_000);
+            extChrome.once("exit", () => {
+              clearTimeout(t);
+              resolve();
+            });
+          });
+        });
+
+        let cdpWsUrl = "";
+        extChrome.stderr?.on("data", (chunk: Buffer) => {
+          const match = chunk.toString().match(/DevTools listening on (ws:\/\/[^\s]+)/);
+          if (match !== null) cdpWsUrl = match[1]!;
+        });
+        await waitFor(() => cdpWsUrl.length > 0, 15_000);
+
+        const operator = new OperatorBroker({
+          registryBaseUrl: "http://127.0.0.1:1",
+          cdpEndpoint: cdpWsUrl,
+          defaultProfileDir: localProfileDir,
+          pinDefaultProfileDir: true,
+          squirewrightHeadless: true,
+        });
+        cleanups.push(() => operator.shutdown());
+
+        const guard = { bind: async () => null } as unknown as SessionGuard;
+        const transport = new InProcessOperatorPrincipal(
+          { agentId: "ext-agent", clientId: "ext-1" },
+          operator,
+          guard,
+        );
+        cleanups.push(() => transport.close());
+
+        const session = await openSession({
+          url: `${extSrv.origin}/set-ext`,
+          transport,
+        });
+        const obs = await session.observe();
+        expect(obs.ok).toBe(true);
+        // Confirm no local broker Chrome was launched on localProfileDir (we attached to external CDP).
+        const psOut = execFileSync("ps", ["-ww", "-eo", "pid,args"], { encoding: "utf8" });
+        expect(psOut).not.toContain(`--user-data-dir=${localProfileDir}`);
+
+        await session.close();
+        await operator.shutdown();
+
+        // Local broker profile MUST have no cookie journal created from the external Chrome!
+        expect(loadCookieJournal(localProfileDir)).toBeNull();
       },
     );
   },
