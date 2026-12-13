@@ -225,6 +225,7 @@ export interface AppAccessGrantSummary {
   credential_ref: string;
   label: string | null;
   rate_limit_per_hour: number | null;
+  /** USD amount stored for reference only. */
   spend_cap_usd: number | null;
   created_at: string;
   revoked_at: string | null;
@@ -235,6 +236,7 @@ export interface AppAccessGrantSummary {
 export interface AppAccessGrantChanges {
   label?: string | null;
   rate_limit_per_hour?: number | null;
+  /** USD amount stored for reference only. Pass null to clear it. */
   spend_cap_usd?: number | null;
   expires_in_seconds?: number | null;
 }
@@ -494,6 +496,7 @@ export class ApiClient {
     service?: string;
     label?: string;
     rate_limit_per_hour?: number;
+    /** USD amount stored for reference only. */
     spend_cap_usd?: number;
     expires_in_seconds?: number;
   }): Promise<AppAccessGrant> {

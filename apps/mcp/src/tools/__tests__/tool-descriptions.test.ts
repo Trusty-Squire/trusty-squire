@@ -43,6 +43,8 @@ it("steers standing apps toward reuse and scripts toward expiry", () => {
   expect(grantAppAccessTool.description).toContain("edit_app_access");
   expect(listAppAccessTool.description).toContain("active_only: true");
   expect(editAppAccessTool.description).toContain("keeping its base URL and token");
+  expect(grantAppAccessTool.description).toContain("`spend_cap_usd` is metadata for reference only");
+  expect(editAppAccessTool.description).toContain("spend_cap_usd is metadata for reference only");
   expect(revokeAppAccessTool.description).toContain("retire a");
 });
 

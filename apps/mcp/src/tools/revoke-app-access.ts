@@ -57,7 +57,7 @@ const editInput = z.object({
   grant_id: z.string().min(1),
   label: z.string().min(1).max(80).nullish(),
   rate_limit_per_hour: z.number().int().min(1).max(100000).nullish(),
-  spend_cap_usd: z.number().min(0).nullish(),
+  spend_cap_usd: z.number().min(0).nullish().describe("USD amount stored for reference only."),
   expires_in_seconds: z.number().int().min(60).max(365 * 24 * 60 * 60).nullish(),
 }).refine(
   ({ grant_id: _grantId, ...changes }) => Object.values(changes).some((value) => value !== undefined),
@@ -68,8 +68,9 @@ export const editAppAccessTool: Tool<z.infer<typeof editInput>> = {
   name: "edit_app_access",
   description: `Edit an active egress grant while keeping its base URL and token. Use
 list_app_access to find the grant ID. Omit fields to keep their current values.
-Pass null to clear a label, remove a rate limit or stored spend cap, or make
-access standing. A new expires_in_seconds value starts from the time of the edit.
+Pass null to clear a label, remove a rate limit, clear spend_cap_usd, or make
+access standing. spend_cap_usd is metadata for reference only. A new
+expires_in_seconds value starts from the time of the edit.
 Revoked and expired grants cannot be edited.`,
   inputSchema: editInput,
   meta: ALWAYS_LOAD_META,
