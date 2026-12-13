@@ -66,7 +66,7 @@ export const ceremonyStartSchema = z
     // the GitHub session reaches the profile, not only until Finish.
     requestedProvider: z.literal("github").optional(),
     // Link-only mode (`connect --skip-browser`): track the claim in the
-    // background without opening Chrome or starting noVNC.
+    // background without opening Chrome or starting ShareGateway.
     skipBrowser: z.boolean().optional(),
     // Old provider sessions to sign out in the ceremony tab first, because
     // the standalone cookie clear found the profile busy.

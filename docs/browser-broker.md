@@ -347,17 +347,24 @@ attempts; a failure leaves a retryable Finish control. `/status` reports
 `finished` even after the claim's token has been delivered. The daemon closes
 the tab and `ShareGateway` exposure only after successful finalization and
 Finish (sending a zero-URL WebSocket handoff signal so the viewer establishes
-its own signed-in session on `/install/channels` via single-use `/handoff`); a
-scoped `--force-relogin=<provider>` refresh also requires that requested
-provider session. The pairing deadline ends the ceremony regardless. Starts
-remain serialized with terminal cleanup, so a new exposure cannot compete with
-helpers that are still closing. No loopback callback and no tab observation
-take part. A broker started before this ceremony existed answers `ceremony`
-with `unknown_method`; `connect` reports that as an outdated service to restart.
-With `--skip-browser`, `connect` prints the link-only sign-in URL for the
-user's own browser, opens no bot browser, and settles `connected` after claim
-without waiting for or requiring Google cookies in the bot profile; sites that
-later need browser auth prompt lazily via authenticated live-share.
+its own signed-in session on `/install/channels` via single-use `/handoff`).
+For scoped relogin, the in-profile broker ceremony holds the tab open past
+Finish until the requested provider session is detected only for
+`--force-relogin=github` (because an in-profile Google claim establishes Google
+directly); for link-only `connect --skip-browser`, plain `connect` settles
+`connected` after claim without waiting on or requiring bot-profile provider
+cookies, while an explicit `--force-relogin=google` or
+`--force-relogin=github` with `--skip-browser` runs the CLI's post-claim
+profile check and reports `no-browser` (`requested_provider_missing`) if the
+requested provider did not land in the bot profile. The pairing deadline ends
+the ceremony regardless. Starts remain serialized with terminal cleanup, so a
+new exposure cannot compete with helpers that are still closing. No loopback
+callback and no tab observation take part. A broker started before this
+ceremony existed answers `ceremony` with `unknown_method`; `connect` reports
+that as an outdated service to restart. With plain `--skip-browser`, `connect`
+prints the link-only sign-in URL for the user's own browser, opens no bot
+browser, and settles `connected` after claim; sites that later need browser
+auth prompt lazily via authenticated live-share.
 
 When an install does need the login ceremony, the daemon opens the confirm
 page as a TAB in the shared broker browser — an ordinary operator session it

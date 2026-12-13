@@ -457,6 +457,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
    */
   private readonly sessionCookiePolicy = new Map<string, ReadonlySet<string>>();
   private readonly targetCookiePolicy = new Map<string, ReadonlySet<string>>();
+  private readonly sessionsByTargetId = new Map<string, Set<string>>();
+  private readonly targetIdBySessionId = new Map<string, string>();
   private browserAutoAttachPaused = false;
   private closed = false;
 
@@ -666,38 +668,151 @@ export class SquirewrightDriver implements ReplDriverBackend {
     ]);
   }
 
+  /** Record a CDP session's cookie policy and bind it to its owning targetId until confirmed teardown. */
+  private recordScopedSession(
+    targetId: string | undefined,
+    sid: string,
+    origins: ReadonlySet<string>,
+  ): void {
+    this.sessionCookiePolicy.set(sid, origins);
+    if (targetId !== undefined) {
+      let set = this.sessionsByTargetId.get(targetId);
+      if (set === undefined) {
+        set = new Set();
+        this.sessionsByTargetId.set(targetId, set);
+      }
+      set.add(sid);
+      this.targetIdBySessionId.set(sid, targetId);
+    }
+  }
+
+  /** Clear target ownership and cookie policies ONLY once Chrome confirms destruction or transport closes. */
+  private clearConfirmedClosedTarget(
+    targetId: string,
+    extraSessionIds: readonly string[] = [],
+  ): void {
+    this.ownedTargetIds.delete(targetId);
+    this.createdTargetIds.delete(targetId);
+    this.targetCookiePolicy.delete(targetId);
+    const tracked = this.sessionsByTargetId.get(targetId);
+    if (tracked !== undefined) {
+      for (const sid of tracked) {
+        this.sessionCookiePolicy.delete(sid);
+        this.targetIdBySessionId.delete(sid);
+      }
+      this.sessionsByTargetId.delete(targetId);
+    }
+    for (const sid of extraSessionIds) {
+      this.sessionCookiePolicy.delete(sid);
+      this.targetIdBySessionId.delete(sid);
+    }
+  }
+
+  /**
+   * Close a target and clear its ownership + cookie-origin policies ONLY if
+   * Chrome confirms destruction (`Target.targetDestroyed`) or the CDP transport
+   * is already closed. If `Target.closeTarget` fails or destruction times out,
+   * the surviving target keeps its cookie policy and ownership until Chrome
+   * later emits `Target.targetDestroyed` / `Target.detachedFromTarget`.
+   */
+  private async closeTargetAndConfirmTeardown(
+    page: InternalPageState,
+    opts: {
+      closeTimeoutMs?: number;
+      destroyTimeoutMs?: number;
+      extraSessionIds?: readonly string[];
+    } = {},
+  ): Promise<boolean> {
+    const targetId = page.targetId;
+    const sessionIds = [page.cdpSessionId, ...page.childSessions, ...(opts.extraSessionIds ?? [])];
+    const activePolicy =
+      page.allowedCookieOrigins ??
+      this.targetCookiePolicy.get(targetId) ??
+      this.sessionCookiePolicy.get(page.cdpSessionId);
+    if (activePolicy !== undefined) {
+      this.targetCookiePolicy.set(targetId, activePolicy);
+      for (const sid of sessionIds) {
+        this.recordScopedSession(targetId, sid, activePolicy);
+      }
+    }
+    this.markPageClosed(page);
+
+    if (this.client.isClosed) {
+      this.clearConfirmedClosedTarget(targetId, sessionIds);
+      return true;
+    }
+
+    let destroyedObserved = false;
+    let resolveDestroyed: ((value: boolean) => void) | null = null;
+    const offDestroyed = this.client.onEvent("Target.targetDestroyed", (params) => {
+      if (params.targetId === targetId) {
+        destroyedObserved = true;
+        resolveDestroyed?.(true);
+      }
+    });
+    const offClose = this.client.onClose(() => {
+      resolveDestroyed?.(true);
+    });
+
+    try {
+      let closeSucceeded = false;
+      try {
+        const res = await this.client.send<{ success?: boolean }>(
+          "Target.closeTarget",
+          { targetId },
+          { timeoutMs: opts.closeTimeoutMs ?? 3_000 },
+        );
+        closeSucceeded = res.success !== false;
+      } catch {
+        closeSucceeded = false;
+      }
+
+      if (closeSucceeded && !destroyedObserved && !this.client.isClosed) {
+        const destroyTimeoutMs = opts.destroyTimeoutMs ?? 1_500;
+        await new Promise<boolean>((resolve) => {
+          resolveDestroyed = resolve;
+          const timer = setTimeout(() => {
+            resolveDestroyed = null;
+            resolve(false);
+          }, destroyTimeoutMs);
+          timer.unref?.();
+          const origResolve = resolveDestroyed;
+          resolveDestroyed = (val: boolean) => {
+            clearTimeout(timer);
+            resolveDestroyed = null;
+            origResolve(val);
+          };
+        });
+      }
+    } finally {
+      offDestroyed();
+      offClose();
+    }
+
+    if (destroyedObserved || this.client.isClosed) {
+      this.clearConfirmedClosedTarget(targetId, sessionIds);
+      return true;
+    }
+    // Target survived close or timed out waiting for Target.targetDestroyed:
+    // keep ownership and cookie policies intact until Chrome confirms closure.
+    return false;
+  }
+
   /**
    * Fail closed when cookie-origin interception cannot be armed or maintained:
-   * keep `sessionCookiePolicy` active until the target is destroyed, close the
-   * target so it cannot run unscoped, and only clear policies after destruction.
+   * keep `sessionCookiePolicy` active until Chrome confirms the target is
+   * destroyed, close the target so it cannot run unscoped, and never drop
+   * policies or ownership on a failed or timed-out close.
    */
   private async failClosedScopedPage(
     page: InternalPageState,
     extraSessionIds: readonly string[] = [],
   ): Promise<void> {
-    const sessionIds = [page.cdpSessionId, ...page.childSessions, ...extraSessionIds];
-    const targetId = page.targetId;
-    this.ownedTargetIds.delete(targetId);
-    this.createdTargetIds.delete(targetId);
-    this.markPageClosed(page);
-    try {
-      if (!this.client.isClosed) {
-        const destroyed = this.client
-          .waitForEvent("Target.targetDestroyed", (params) => params.targetId === targetId, {
-            timeoutMs: 1_500,
-          })
-          .catch(() => undefined);
-        await this.client
-          .send("Target.closeTarget", { targetId }, { timeoutMs: 2_000 })
-          .catch(() => undefined);
-        await destroyed;
-      }
-    } finally {
-      for (const sid of sessionIds) {
-        this.sessionCookiePolicy.delete(sid);
-      }
-      this.targetCookiePolicy.delete(targetId);
-    }
+    await this.closeTargetAndConfirmTeardown(page, {
+      closeTimeoutMs: 2_000,
+      destroyTimeoutMs: 1_500,
+      extraSessionIds,
+    });
   }
 
   /** Fail closed for a scoped CDP session whose interception could not be maintained. */
@@ -707,7 +822,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       await this.failClosedScopedPage(page, [cdpSessionId]);
       return;
     }
-    this.sessionCookiePolicy.delete(cdpSessionId);
+    // Keep sessionCookiePolicy active until Target.detachedFromTarget / client close.
   }
 
   /**
@@ -736,7 +851,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     const targetSessions = [page.cdpSessionId, ...page.childSessions];
     for (const sid of targetSessions) {
-      this.sessionCookiePolicy.set(sid, normalized);
+      this.recordScopedSession(page.targetId, sid, normalized);
     }
     try {
       await this.ensureBrowserAutoAttachPaused();
@@ -1692,7 +1807,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
               : undefined;
           if (closingPolicy !== undefined) {
             // Parent page is closing while scoped: never resume child unscoped.
-            this.sessionCookiePolicy.set(sessionId, closingPolicy);
+            const parentTargetId =
+              parentSessionId !== undefined
+                ? this.targetIdBySessionId.get(parentSessionId)
+                : undefined;
+            this.recordScopedSession(parentTargetId, sessionId, closingPolicy);
             void (async () => {
               try {
                 await this.armCookieOriginInterceptionForSession(sessionId, closingPolicy);
@@ -1716,7 +1835,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
           parentSessionId !== undefined ? this.sessionCookiePolicy.get(parentSessionId) : undefined;
         if (parentPolicy !== undefined) {
           // Dedicated/shared worker attached under a scoped target: arm Fetch before resuming.
-          this.sessionCookiePolicy.set(sessionId, parentPolicy);
+          const parentTargetId =
+            parentSessionId !== undefined
+              ? this.targetIdBySessionId.get(parentSessionId)
+              : undefined;
+          this.recordScopedSession(parentTargetId, sessionId, parentPolicy);
           const parentPage =
             parentSessionId !== undefined
               ? (this.pageBySessionId.get(parentSessionId) ??
@@ -1743,9 +1866,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
             } catch {
               if (parentPage !== undefined) {
                 await this.failClosedScopedPage(parentPage, [sessionId]).catch(() => undefined);
-              } else {
-                this.sessionCookiePolicy.delete(sessionId);
               }
+              // Otherwise keep sessionCookiePolicy armed until detached/closed.
             }
           })();
           return;
@@ -1760,6 +1882,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
         const sessionId = typeof params.sessionId === "string" ? params.sessionId : undefined;
         if (sessionId === undefined) return;
         this.sessionCookiePolicy.delete(sessionId);
+        const ownerTargetId = this.targetIdBySessionId.get(sessionId);
+        if (ownerTargetId !== undefined) {
+          this.sessionsByTargetId.get(ownerTargetId)?.delete(sessionId);
+          this.targetIdBySessionId.delete(sessionId);
+        }
 
         const page = this.pageBySessionId.get(sessionId);
         if (page !== undefined) {
@@ -1818,11 +1945,20 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.client.onEvent("Target.targetDestroyed", (params) => {
         const targetId = typeof params.targetId === "string" ? params.targetId : undefined;
         if (targetId === undefined) return;
-        this.targetCookiePolicy.delete(targetId);
         const page = this.pageByTargetId.get(targetId);
         if (page !== undefined) {
           this.markPageClosed(page);
         }
+        this.clearConfirmedClosedTarget(targetId);
+      }),
+    );
+
+    this.unsubscribers.push(
+      this.client.onClose(() => {
+        this.sessionCookiePolicy.clear();
+        this.targetCookiePolicy.clear();
+        this.sessionsByTargetId.clear();
+        this.targetIdBySessionId.clear();
       }),
     );
 
@@ -2542,8 +2678,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
     };
 
     if (page.allowedCookieOrigins !== null) {
-      this.sessionCookiePolicy.set(sessionId, page.allowedCookieOrigins);
       this.targetCookiePolicy.set(targetId, page.allowedCookieOrigins);
+      this.recordScopedSession(targetId, sessionId, page.allowedCookieOrigins);
     }
 
     this.pages.set(pageId, page);
@@ -2698,6 +2834,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
         .catch(() => undefined),
     ];
     if (policy !== null) {
+      this.recordScopedSession(ownerPage.targetId, sessionId, policy);
       oopifSetup.push(this.armCookieOriginInterceptionForSession(sessionId, policy));
     } else {
       oopifSetup.push(this.client.enableFlatAutoAttach(sessionId).catch(() => undefined));
@@ -3435,22 +3572,62 @@ export class SquirewrightDriver implements ReplDriverBackend {
   }
 
   private async closeCreatedTarget(targetId: string): Promise<void> {
-    this.ownedTargetIds.delete(targetId);
-    this.createdTargetIds.delete(targetId);
     const page = this.pageByTargetId.get(targetId);
     if (page !== undefined) {
-      this.markPageClosed(page);
+      await this.closeTargetAndConfirmTeardown(page, {
+        closeTimeoutMs: 3_000,
+        destroyTimeoutMs: 1_500,
+      });
+      return;
     }
-    if (this.client.isClosed) return;
-    const destroyed = this.client
-      .waitForEvent("Target.targetDestroyed", (params) => params.targetId === targetId, {
-        timeoutMs: 1_500,
-      })
-      .catch(() => undefined);
-    await this.client
-      .send("Target.closeTarget", { targetId }, { timeoutMs: 3_000 })
-      .catch(() => undefined);
-    await destroyed;
+    if (this.client.isClosed) {
+      this.clearConfirmedClosedTarget(targetId);
+      return;
+    }
+    let destroyedObserved = false;
+    let resolveDestroyed: ((value: boolean) => void) | null = null;
+    const offDestroyed = this.client.onEvent("Target.targetDestroyed", (params) => {
+      if (params.targetId === targetId) {
+        destroyedObserved = true;
+        resolveDestroyed?.(true);
+      }
+    });
+    const offClose = this.client.onClose(() => {
+      resolveDestroyed?.(true);
+    });
+    try {
+      let closeSucceeded = false;
+      try {
+        const res = await this.client.send<{ success?: boolean }>(
+          "Target.closeTarget",
+          { targetId },
+          { timeoutMs: 3_000 },
+        );
+        closeSucceeded = res.success !== false;
+      } catch {
+        closeSucceeded = false;
+      }
+      if (closeSucceeded && !destroyedObserved && !this.client.isClosed) {
+        await new Promise<boolean>((resolve) => {
+          const timer = setTimeout(() => {
+            resolveDestroyed = null;
+            resolve(false);
+          }, 1_500);
+          timer.unref?.();
+          resolveDestroyed = (val: boolean) => {
+            clearTimeout(timer);
+            resolveDestroyed = null;
+            resolve(val);
+          };
+        });
+      }
+    } finally {
+      offDestroyed();
+      offClose();
+    }
+    if (destroyedObserved || this.client.isClosed) {
+      this.clearConfirmedClosedTarget(targetId);
+    }
   }
 
   async newPage(opts?: {
@@ -3674,29 +3851,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
   async closePage(handle: PageHandle): Promise<void> {
     const page = this.resolvePageHandle(handle);
     const contextId = page.contextId;
-    const sessionIds = [page.cdpSessionId, ...page.childSessions];
-    const targetId = page.targetId;
-    this.ownedTargetIds.delete(targetId);
-    this.createdTargetIds.delete(targetId);
-    this.markPageClosed(page);
-    try {
-      if (!this.client.isClosed) {
-        const destroyed = this.client
-          .waitForEvent("Target.targetDestroyed", (params) => params.targetId === targetId, {
-            timeoutMs: 1_500,
-          })
-          .catch(() => undefined);
-        await this.client
-          .send("Target.closeTarget", { targetId }, { timeoutMs: 3_000 })
-          .catch(() => undefined);
-        await destroyed;
-      }
-    } finally {
-      for (const sid of sessionIds) {
-        this.sessionCookiePolicy.delete(sid);
-      }
-      this.targetCookiePolicy.delete(targetId);
-    }
+    await this.closeTargetAndConfirmTeardown(page, {
+      closeTimeoutMs: 3_000,
+      destroyTimeoutMs: 1_500,
+    });
 
     const extra = this.extraContexts.get(contextId);
     if (extra !== undefined && extra.ephemeral) {
@@ -3763,29 +3921,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     for (const page of [...this.pages.values()]) {
       if (page.contextId === contextId) {
-        const sessionIds = [page.cdpSessionId, ...page.childSessions];
-        const targetId = page.targetId;
-        this.ownedTargetIds.delete(targetId);
-        this.createdTargetIds.delete(targetId);
-        this.markPageClosed(page);
-        try {
-          if (!this.client.isClosed) {
-            const destroyed = this.client
-              .waitForEvent("Target.targetDestroyed", (params) => params.targetId === targetId, {
-                timeoutMs: 1_500,
-              })
-              .catch(() => undefined);
-            await this.client
-              .send("Target.closeTarget", { targetId }, { timeoutMs: 2_000 })
-              .catch(() => undefined);
-            await destroyed;
-          }
-        } finally {
-          for (const sid of sessionIds) {
-            this.sessionCookiePolicy.delete(sid);
-          }
-          this.targetCookiePolicy.delete(targetId);
-        }
+        await this.closeTargetAndConfirmTeardown(page, {
+          closeTimeoutMs: 2_000,
+          destroyTimeoutMs: 1_500,
+        });
       }
     }
     await this.client

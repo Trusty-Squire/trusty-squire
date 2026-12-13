@@ -275,6 +275,7 @@ class ProgrammableCdpTransport implements CdpTransport {
 
 async function createFakeDriver(
   customHandler?: (cmd: RecordedCdpCommand, transport: ProgrammableCdpTransport) => boolean,
+  options: { transportKind?: "pipe" | "websocket"; attachOnlyOwned?: boolean } = {},
 ): Promise<{ driver: SquirewrightDriver; transport: ProgrammableCdpTransport }> {
   const transport = new ProgrammableCdpTransport((cmd, t) => {
     if (customHandler?.(cmd, t) === true) return;
@@ -319,7 +320,7 @@ async function createFakeDriver(
   const client = new RawCdpClient(transport, { defaultTimeoutMs: 5_000 });
   const launcher = {
     client,
-    transportKind: "pipe" as const,
+    transportKind: options.transportKind ?? ("pipe" as const),
     locale: "en-US",
     timezoneId: "UTC",
     proxy: null,
@@ -329,7 +330,10 @@ async function createFakeDriver(
       await client.close();
     },
   } as unknown as LaunchedSquirewrightChrome;
-  const driver = await SquirewrightDriver.createFromLauncher(launcher);
+  const driver = await SquirewrightDriver.createFromLauncher(
+    launcher,
+    options.attachOnlyOwned === true ? { attachOnlyOwned: true } : undefined,
+  );
   return { driver, transport };
 }
 
@@ -570,6 +574,129 @@ describe("Model B Phase 3 — fail-closed cookie interception lifecycle", () => 
     finishCloseTarget!();
     await closePromise;
     expect(driver.hasAllowedCookieOriginsForSession("sess_t_main")).toBe(false);
+    await driver.close();
+  });
+
+  it("retains cookie policy and target ownership when Target.closeTarget fails until Chrome confirms Target.targetDestroyed", async () => {
+    let failCloseTarget = true;
+    const { driver, transport } = await createFakeDriver(
+      (cmd, t) => {
+        if (cmd.method === "Target.createTarget") {
+          t.replyOk(cmd.id, { targetId: "t_scoped_new" });
+          return true;
+        }
+        if (cmd.method === "Target.closeTarget" && cmd.params?.targetId === "t_scoped_new") {
+          if (failCloseTarget) {
+            t.replyError(cmd.id, "beforeunload prevented close");
+            return true;
+          }
+          t.replyOk(cmd.id, { success: true });
+          t.emitEvent("Target.detachedFromTarget", { sessionId: "sess_t_scoped_new" });
+          t.emitEvent("Target.targetDestroyed", { targetId: "t_scoped_new" });
+          return true;
+        }
+        return false;
+      },
+      { transportKind: "websocket", attachOnlyOwned: true },
+    );
+
+    const created = await driver.newPage({ allowedCookieOrigins: ["https://allowed.test"] });
+    await driver.closePage(created.handle);
+
+    // Target survived failed close: cookie policy MUST stay active.
+    expect(driver.hasAllowedCookieOriginsForSession("sess_t_scoped_new")).toBe(true);
+
+    transport.emitEvent(
+      "Fetch.requestPaused",
+      {
+        requestId: "req_surviving_after_err",
+        request: {
+          url: "https://disallowed.test/still-alive",
+          headers: { Cookie: "secret=must_strip" },
+        },
+      },
+      "sess_t_scoped_new",
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        transport.commands.some(
+          (c) =>
+            c.method === "Fetch.continueRequest" &&
+            c.params?.requestId === "req_surviving_after_err",
+        ),
+      ).toBe(true);
+    });
+    const continueCmd = transport.commands.find(
+      (c) =>
+        c.method === "Fetch.continueRequest" && c.params?.requestId === "req_surviving_after_err",
+    );
+    expect(continueCmd?.params?.headers).toEqual([{ name: "Cookie", value: "" }]);
+
+    // Ownership was retained, so a later driver.close() retries Target.closeTarget and clears policy on confirmation.
+    failCloseTarget = false;
+    const closeCountBefore = transport.commands.filter(
+      (c) => c.method === "Target.closeTarget" && c.params?.targetId === "t_scoped_new",
+    ).length;
+    await driver.close();
+    const closeCountAfter = transport.commands.filter(
+      (c) => c.method === "Target.closeTarget" && c.params?.targetId === "t_scoped_new",
+    ).length;
+    expect(closeCountAfter).toBeGreaterThan(closeCountBefore);
+    expect(driver.hasAllowedCookieOriginsForSession("sess_t_scoped_new")).toBe(false);
+  });
+
+  it("retains cookie policy and target ownership when Target.targetDestroyed times out, clearing only when Chrome confirms destruction", async () => {
+    const { driver, transport } = await createFakeDriver((cmd, t) => {
+      if (cmd.method === "Target.createTarget") {
+        t.replyOk(cmd.id, { targetId: "t_timeout_close" });
+        return true;
+      }
+      if (cmd.method === "Target.closeTarget" && cmd.params?.targetId === "t_timeout_close") {
+        // Reply ok without emitting Target.targetDestroyed so teardown confirmation times out.
+        t.replyOk(cmd.id, { success: true });
+        return true;
+      }
+      return false;
+    });
+
+    const created = await driver.newPage({ allowedCookieOrigins: ["https://allowed.test"] });
+    await driver.closePage(created.handle);
+
+    // Destruction timed out: policy MUST remain active on the surviving target.
+    expect(driver.hasAllowedCookieOriginsForSession("sess_t_timeout_close")).toBe(true);
+
+    transport.emitEvent(
+      "Fetch.requestPaused",
+      {
+        requestId: "req_surviving_after_timeout",
+        request: {
+          url: "https://disallowed.test/late-request",
+          headers: { Cookie: "secret=must_strip_timeout" },
+        },
+      },
+      "sess_t_timeout_close",
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        transport.commands.some(
+          (c) =>
+            c.method === "Fetch.continueRequest" &&
+            c.params?.requestId === "req_surviving_after_timeout",
+        ),
+      ).toBe(true);
+    });
+    const continueCmd = transport.commands.find(
+      (c) =>
+        c.method === "Fetch.continueRequest" &&
+        c.params?.requestId === "req_surviving_after_timeout",
+    );
+    expect(continueCmd?.params?.headers).toEqual([{ name: "Cookie", value: "" }]);
+
+    // Once Chrome actually emits Target.targetDestroyed, the policy clears.
+    transport.emitEvent("Target.targetDestroyed", { targetId: "t_timeout_close" });
+    expect(driver.hasAllowedCookieOriginsForSession("sess_t_timeout_close")).toBe(false);
     await driver.close();
   });
 });
