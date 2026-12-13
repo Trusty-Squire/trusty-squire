@@ -1,9 +1,9 @@
 import { createServer } from "node:http";
-import { mkdtemp, readFile, rm } from "node:fs/promises";
+import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { AGENTS } from "../agents.js";
+import { AGENTS, bundledSkillPath } from "../agents.js";
 import {
   finalizeCeremonyClaim,
   storeTwoCaptchaKey,
@@ -39,6 +39,66 @@ it("writes the caller's resolved OpenCode destination after its environment is g
   const config = JSON.parse(await readFile(destination, "utf8"));
   expect(config.mcp.squire.environment.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("account-1");
   await expect(readFile(AGENTS.opencode.config_path())).rejects.toMatchObject({ code: "ENOENT" });
+  // Custom configPath without explicit skillPath does not touch the default HOME skill dir.
+  await expect(readFile(AGENTS.opencode.skill_path())).rejects.toMatchObject({ code: "ENOENT" });
+});
+
+it("installs SKILL.md for standard HOME-isolated connect plans and explicit skillPath", async () => {
+  const expectedSkill = await readFile(bundledSkillPath(), "utf8");
+  const session = {
+    api_base_url: "https://api.invalid",
+    saved_at: "t",
+    account_id: "account-1",
+  };
+
+  // Default plan without configPath (e.g. `settings` path)
+  await writeAgentConfig({ target: "codex" }, session, true);
+  expect(await readFile(AGENTS.codex.skill_path(), "utf8")).toBe(expectedSkill);
+
+  // Real `connect` plan passing resolved default configPath
+  await writeAgentConfig(
+    { target: "claude-code", configPath: AGENTS["claude-code"].config_path() },
+    session,
+    true,
+  );
+  expect(await readFile(AGENTS["claude-code"].skill_path(), "utf8")).toBe(expectedSkill);
+
+  // Custom configPath without skillPath skips default HOME skill_path
+  const customCursorConfig = join(home, "custom", "cursor-mcp.json");
+  await writeAgentConfig({ target: "cursor", configPath: customCursorConfig }, session, true);
+  await expect(readFile(AGENTS.cursor.skill_path())).rejects.toMatchObject({ code: "ENOENT" });
+
+  // Custom configPath WITH explicit skillPath writes to that exact skillPath
+  const customSkill = join(home, "custom", "skills", "trusty-squire", "SKILL.md");
+  await writeAgentConfig(
+    { target: "cursor", configPath: customCursorConfig, skillPath: customSkill },
+    session,
+    true,
+  );
+  expect(await readFile(customSkill, "utf8")).toBe(expectedSkill);
+});
+
+it("treats an unwritable skills directory as non-fatal during writeAgentConfig", async () => {
+  // Block ~/.hermes/skills with a regular file so mkdir(recursive: true) fails even as root.
+  const skillsBlocker = dirname(dirname(AGENTS.hermes.skill_path()));
+  await mkdir(dirname(skillsBlocker), { recursive: true });
+  await writeFile(skillsBlocker, "not-a-directory", "utf8");
+
+  await expect(
+    writeAgentConfig(
+      { target: "hermes" },
+      {
+        api_base_url: "https://api.invalid",
+        saved_at: "t",
+        account_id: "account-1",
+      },
+      true,
+    ),
+  ).resolves.toBeUndefined();
+
+  // MCP config was still written cleanly despite the skill-install failure.
+  const hermesConfig = await readFile(AGENTS.hermes.config_path(), "utf8");
+  expect(hermesConfig).toContain("squire");
 });
 
 it("bounds a vault POST whose server never responds", { timeout: 10_000 }, async () => {

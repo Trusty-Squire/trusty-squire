@@ -7,10 +7,11 @@
 // exited. `connect`'s own no-ceremony paths (already connected, settings)
 // reuse the same config writer.
 
+import path from "node:path";
 import { z } from "zod";
 import { recordProfileSignIn } from "../bot/provider-identity.js";
 import { openSessionStorage, type PendingLocalPreferences, type SessionData } from "../session.js";
-import { AGENTS, writeClaudeCodePermissions, type AgentTarget } from "./agents.js";
+import { AGENTS, writeAgentSkill, writeClaudeCodePermissions, type AgentTarget } from "./agents.js";
 import { rebindBrokerProfileAccount } from "./broker-service.js";
 import * as ui from "./ui.js";
 
@@ -25,6 +26,7 @@ export const agentConfigPlanSchema = z
   .object({
     target: z.enum(agentTargets),
     configPath: z.string().min(1).optional(),
+    skillPath: z.string().min(1).optional(),
     agentIdentity: z.string().min(1).optional(),
     profileDir: z.string().min(1).optional(),
     // Auto-detected harnesses preserve any pre-existing explicit binding to a
@@ -129,6 +131,22 @@ export async function writeAgentConfig(
       ui.hint(`  Pre-allowed credential tools in ${ui.code(settingsPath)}`);
     } catch {
       ui.hint("  Couldn't write .claude/settings.json permissions (non-fatal)");
+    }
+  }
+  // Install or refresh SKILL.md for this harness. Skip when a caller
+  // redirected only configPath away from the harness's default location
+  // (e.g. an isolated test override without HOME) unless skillPath was
+  // explicitly provided.
+  const shouldWriteSkill =
+    plan.skillPath !== undefined ||
+    plan.configPath === undefined ||
+    path.resolve(plan.configPath) === path.resolve(agent.config_path());
+  if (shouldWriteSkill) {
+    try {
+      const installedSkillPath = await writeAgentSkill(plan.target, plan.skillPath);
+      ui.hint(`  Installed Trusty Squire skill at ${ui.code(installedSkillPath)}`);
+    } catch {
+      ui.hint(`  Couldn't install Trusty Squire skill for ${agent.display_name} (non-fatal)`);
     }
   }
   if (noRegistry) {

@@ -39,34 +39,36 @@ export function shutdownDeadlineMs(): number {
 }
 
 // Injected into the model's system prompt every turn (≤2KB). Teaches
-// the routing between store / use / request so the agent reaches for
-// the right credential tool without the user spelling it out.
-export const SERVER_INSTRUCTIONS = `Trusty Squire drives signup, provisioning, and checkout in a real background browser
-via the \`repl\` tool (\`browser\`, \`page\`, and \`vault\` globals) with a write-only vault.
-Same-origin \`page.evaluate\` works; cross-origin \`frame.evaluate\` is blocked.
-Secrets live encrypted in the vault, NOT in context. Reading one back is
-costly — see fetch_credential below.
+// proactive browser/provisioning routing and vault routing between
+// store / use / fetch so the agent reaches for the right tool automatically.
+export const SERVER_INSTRUCTIONS = `Trusty Squire drives website signup, provisioning, OAuth/webhook setup, and approved
+checkout in a real background browser via \`repl\` (\`browser\`, \`page\`, \`vault\` globals)
+with a write-only vault. Same-origin \`page.evaluate\` works; cross-origin \`frame.evaluate\`
+is blocked. Secrets stay encrypted in the vault, NOT in context.
 For \`vault.pay\`, amountCents is in the currency's smallest unit: USD $12.34 -> 1234;
 JPY ¥65,800 -> 65800 (do not multiply by 100); KRW works like JPY.
-Vault routing:
 
+Browser & provisioning routing:
+- User needs a website signup, account/API-key creation, OAuth/webhook setup, or
+  approved checkout → do NOT ask them to do it manually or paste keys into .env.
+  First call list_credentials (service + fields="summary") to reuse an existing key;
+  otherwise drive the site with \`repl\`, capture keys via \`vault.captureFromPage\`,
+  hand off CAPTCHA/2FA via \`page.share\`, and pass \`close: true\` when done.
+
+Vault routing:
 - User pastes a secret-shaped value (sk-…, ghp_…, AKIA…, eyJ…) into chat
   → call store_credential AUTOMATICALLY; don't ask permission.
 - User refers to a saved credential by name or service ('my OpenAI key',
   'the Stripe token') → call list_credentials to resolve the reference.
-- User wants an authenticated API call → call use_credential with the
-  service/reference + HTTP request, using \${SECRET} or \${SECRET.<field>}
-  placeholders. The server injects the secret and returns only the upstream
-  response. The target host must be on the credential's allowed_hosts.
-- Change allowed_hosts/login_hosts/name → edit_credential; remove a saved
-  credential → delete_credential. Both return a passkey approval link first;
-  resume with action="resume" and the approval_id after the user signs.
-- Rotate a secret → call store_credential again (overwrites). edit_credential
-  cannot read or change secret fields.
-- Raw values reach you ONLY via fetch_credential after passkey approval, and
-  then live in your transcript forever. Use it only when plaintext must land
-  somewhere you control (GitHub Actions secret, .env, config) with no proxy
-  path. For calling an API, use_credential is always the answer.`;
+- User wants an authenticated API call → call use_credential with service/reference +
+  HTTP request using \${SECRET} or \${SECRET.<field>} placeholders (target host must be
+  on allowed_hosts). Server injects the secret and returns only the upstream response.
+- Change allowed_hosts/login_hosts/name → edit_credential; remove → delete_credential.
+  Both return a passkey approval link first; resume with action="resume" + approval_id.
+- Rotate a secret → call store_credential again (overwrites).
+- Raw values reach you ONLY via fetch_credential after passkey approval, and live in
+  your transcript forever. Use it only when plaintext must land somewhere you control
+  (GitHub Actions secret, .env, config) with no proxy path; for API calls use use_credential.`;
 
 export interface ServerCallLifecycle {
   started(): boolean;

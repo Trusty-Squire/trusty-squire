@@ -19,6 +19,7 @@ function configuredAgent(env: Record<string, string> | null): AgentDefinition {
     target: "hermes",
     display_name: "Hermes",
     config_path: () => "/synthetic/hermes.yaml",
+    skill_path: () => "/synthetic/skills/trusty-squire/SKILL.md",
     detect: async () => true,
     readConfigEnv: async () => env,
     writeConfig: async () => undefined,

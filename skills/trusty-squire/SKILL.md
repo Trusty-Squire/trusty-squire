@@ -1,17 +1,18 @@
 ---
 name: trusty-squire
 description: >-
-  Use when a coding agent needs to sign up for a website or SaaS, provision an
-  OAuth client or API key, pay a checkout, or otherwise act on a real website on
-  the user's behalf — and the secret or card must NOT land in chat, source code,
-  or a .env file. Trusty Squire is an MCP server that drives a real browser
-  through signup, sign-in, provisioning, checkout, email verification, and bot
-  gates, then vaults captured keys write-only and uses payment cards only through
-  a user-approved vault flow. Triggers: "sign me up for X", "get an API key for
-  X", "create an account on X", "set up X and save the key", "provision X",
-  "work through publishing this app on X", "ship this app through X", "send X as
-  a gift", "book X for me", "let my app call X without the key", "pay this
-  checkout with my saved card", "AI agent API key management".
+  Use when a coding agent needs to sign up for a website or SaaS, create an
+  account, generate or capture an API key, configure an OAuth app or webhook,
+  complete dashboard provisioning, or pay a checkout on the user's behalf —
+  without leaking secrets or payment cards into chat, source code, or `.env`.
+  Trusty Squire is an MCP server that drives a real background browser via the
+  `repl` tool (`browser`, `page`, and `vault` globals) backed by an encrypted,
+  write-only vault and user-approved payment flows. Triggers: "sign me up for X",
+  "create an account on X", "get an API key for X", "set up X and save the key",
+  "provision X", "configure OAuth for X", "set up a webhook on X", "log in to X",
+  "let my app call X without the key", "call X with my saved key", "pay this
+  checkout with my saved card", "buy/book/send X for me", "AI agent API key
+  management".
 license: MIT
 metadata:
   homepage: https://trustysquire.ai
@@ -21,164 +22,163 @@ metadata:
 
 # Trusty Squire
 
-Trusty Squire is an MCP server your coding agent drives. It signs up for
-websites, provisions setup behind a login, and pays checkouts. Resulting API
-keys go into an encrypted, **write-only** vault, while payment cards are added
-by the user and released only through an approved purchase flow — so neither a
-raw secret nor card enters your chat, your code, or a `.env` file. This skill is
-the discoverable wrapper; the MCP server supplies the actual capabilities.
-Publishing, gifting, and booking are composed workflows driven by
-`operate_drive` for the goal (signup, checkout, provision), with the
-flat operator verbs — `operate_start`, `operate_observe`, `operate_click`,
-`operate_type`, `operate_select`, `operate_navigate`, `inject_card`, and
-`operate_finish` — as the fallback for a single step the drive handed back;
-they are not separate one-shot tools.
+Trusty Squire is an MCP server your coding agent drives to sign up for websites,
+provision accounts and dashboards, configure OAuth apps and webhooks, capture API
+keys, and pay approved checkouts. Captured secrets go directly into an encrypted,
+**write-only** vault and payment cards are released only through a user-approved
+flow — so raw secrets and card numbers stay out of chat, source code, and `.env`.
 
-For login and approval call shapes, follow the
-[explicit action contract](https://github.com/Trusty-Squire/trusty-squire/blob/main/docs/operator-tool-surface.md#explicit-action-inputs).
+## 1. When to reach for Trusty Squire automatically
 
-## 1. When Trusty Squire is appropriate
+Reach for Trusty Squire proactively instead of asking the user to click through a
+website manually or paste secrets into `.env`:
 
-Use it when the task requires an agent to **sign up, provision, coordinate, or
-purchase on a real website**, especially when a secret or payment card must stay
-out of the conversation, the repo, and `.env`. Concretely:
+- **Account signup & provisioning**: "Sign me up for Resend / Clerk / <service>
+  and save the API key", "create a project and generate a key", "set up OAuth /
+  webhooks / environment config in the dashboard."
+- **API calls with saved keys**: Calling an external API with an already-vaulted
+  credential without exposing the raw secret to the agent context.
+- **App access grants**: Giving a deployed app scoped, revocable access to call a
+  provider through the injecting proxy instead of copying the raw key.
+- **Approved checkout & purchases**: Completing a web checkout, booking, or gift
+  order using a saved payment card after the user approves the exact amount.
 
-- "Sign me up for Resend / Clerk / <service> and save the API key."
-- "Set up <provider>, create a project, generate the key, and wire it in."
-- "Get an API key for <service> without showing it to me or putting it in `.env`."
-- Finishing authenticated setup — OAuth apps, webhooks, project/region config.
-- Working through an authenticated app publishing or deployment flow with the
-  general operator loop, including handing user decisions back to the user.
-- Sending a gift or booking a reservation by composing website actions with an
-  approved payment when needed; there is no dedicated gift or booking tool.
-- Using an already-vaulted key to call a provider **without** the raw value
-  returning to the agent's context.
-- Paying a supported checkout with a saved or just-in-time card after the user
-  approves the exact purchase on their phone.
+Always check `list_credentials` (with `service` and `fields: "summary"`) **before**
+signing up for a service so you reuse an existing credential instead of creating a
+duplicate account.
 
-Do **not** reach for it when:
+Do **not** use the browser when the provider's own API or CLI can complete the
+task directly using an already-vaulted credential via `use_credential`.
 
-- The key already exists and just needs storing — that is a secrets manager.
-- The provider's own API/CLI creates the key without a browser (use that).
+## 2. Install or connect the MCP server
 
-## 2. How to install / connect the MCP
-
-Trusty Squire runs on the user's machine. Install and connect in one command:
+Install, sign in, configure detected harnesses, and install/refresh this skill in
+one command:
 
 ```bash
 npx @trusty-squire/mcp connect
 ```
 
-To wire a specific host explicitly:
+To target a specific harness explicitly:
 
 ```bash
 npx @trusty-squire/mcp connect --target=codex
 # targets: claude-code, cursor, codex, opencode, goose, cline, continue, hermes
 ```
 
-`connect` signs the user in with Google or GitHub, detects the coding agent, and
-merges the `squire` MCP server into that agent's config. It is free during beta.
+`connect` signs the user in with Google or GitHub, registers the `squire` MCP
+server, and installs or refreshes `skills/trusty-squire/SKILL.md` for each
+configured harness.
 
-> **Restart the coding agent after `connect`** so it loads the new `squire`
-> tools. Until you restart, the tools below are not available.
+> **Restart the coding agent after `connect`** so it loads the `squire` MCP tools
+> if they were not already registered.
 
-## 3. How to use its tools safely (after restart)
+## 3. Browser automation & provisioning with `repl`
 
-Once connected and restarted, the `squire` MCP tools appear. The core loop:
+Trusty Squire exposes a single browser/vault scripting tool, `repl`, running async
+JavaScript inside an OS-confined worker with `browser`, `page`, and `vault`
+globals (zero direct filesystem, network, env, or plaintext secret access):
 
-- For a signup, checkout, or other goal-shaped website task, call
-  `operate_drive` with the goal and a `facts` bag (email, name, address,
-  `card_ref`, …). Pass `session_id` of an open `operate_start` session, or
-  `url` to open the page and drive in one call. Resume the same session with
-  `answer` (an option key from a handoff) and/or added `facts`. Do not plan
-  each click and type yourself unless the drive handed a question back.
-- `operate_start`, `operate_observe`, `operate_click`, `operate_type`,
-  `operate_select`, `operate_press`, `operate_scroll`, and `operate_navigate`
-  open the real website and drive a single step — the fallback after a drive
-  handoff, or for a task that is not a goal. Use `operate_login` for
-  OAuth and the username/password lifecycle. For browser host behavior, see the
-  [operator egress contract](https://github.com/Trusty-Squire/trusty-squire/blob/main/docs/operator-tool-surface.md#browser-egress-is-unrestricted).
-- When a Compact V2 observation does not render the control you need, call
-  `operate_observe` with `query`. The query searches the whole live document,
-  including below the viewport, and returns actionable refs; use
-  `more_above`/`more_below` with `operate_scroll` to change the viewport.
-  Follow the [tool guide](https://github.com/Trusty-Squire/trusty-squire/blob/main/docs/reference.md#mcp-tools)
-  instead of reading a V1 snapshot file.
-- For shopping, add items through the observed cart UI with `operate_click` and
-  re-observe the cart before continuing, or let `operate_drive` run the
-  checkout goal with `facts.card_ref`. Follow the
-  [payment guide](https://github.com/Trusty-Squire/trusty-squire/blob/main/docs/reference.md#direct-payment-observation)
-  for `inject_card`.
-- Email verification is page state: `operate_drive` reads the inbox itself when
-  the goal needs a code or link. You can also call `operate_read_inbox` in a
-  dedicated utility tab, then type the code or follow the link. Never navigate
-  the waiting page to Gmail.
-- `operate_extract` — capture a revealed API key/secret
-  straight into the write-only vault (never back into the conversation).
-- `list_credentials`, `use_credential` — find a stored credential and make an
-  authenticated API call **without** the raw value returning to the agent; put
-  `${SECRET}` (or `${SECRET.field}`) placeholders in the request and the server
-  injects the real value at the boundary.
-- `fetch_credential` is the sole raw-value exception, and it is not an agent
-  shortcut. The first call returns an approval link and **no value**. Only after
-  the user signs that exact fetch with their passkey may one resumed call using
-  its `approval_id` return the value once. A payment or mutation approval cannot
-  authorize it. Prefer `use_credential` or an app grant whenever server-side
-  injection can complete the task.
-- `grant_app_access`, `revoke_app_access` — mint or instantly revoke a scoped,
-  rate-limited egress grant so a deployed app can call the provider while holding
-  a revocable token, not the raw key.
-- `audit_log` — review what touched a credential; never exposes secret values.
-- `list_payment_cards`, `inject_card` — select a saved card by opaque
-  `card_ref` (list first when several are saved). `inject_card` requests phone
-  approval for the exact purchase and fills only the supplied pan/cvv refs.
-  Expiry, cardholder name, and billing are ordinary `operate_type` /
-  `operate_select` fills. Continue a pending release by re-calling
-  `inject_card` with its `approval_id`. `operate_drive` calls this same path
-  when the goal reaches the card step and `facts.card_ref` is present.
-  Card fields never return through MCP.
-- Treat `payment_outcome_unknown` as unconfirmed: do not claim success or
-  submit again blindly. The card may already have been charged — manually
-  check the merchant's order state before any retry.
-- `inject_card` fills only pan/cvv. Drive expiry, name, billing, and the
-  place-order click yourself (or via `operate_drive`). Re-observe before
-  submit and confirm no competing saved-card control is selected. The operator
-  detects a rendered 3-D Secure challenge and notifies the cardholder once;
-  do not solve or wait on it — keep observing until the checkout resolves.
-  If the payment gets stuck or the card is declined, recover with
-  `operate_finish` and start a fresh session.
-- Always call `operate_finish` when done, including when a payment remains
-  unresolved. Use its flat `outcome` enum (`none` or `result`),
-  not a nested outcome object. A result’s agent-provided `data` reports what the
-  agent saw; it does not establish authentication, provisioning, or mutation
-  success. The current server advertises the common finish receipt (`session_id`,
-  `operation_id`, `execution`, `mutation`, `cleanup`, `closed:boolean`) through
-  `tools/list`. Only `closed:true` establishes closure. Older servers may omit
-  this receipt; absence is never closure proof. The authoritative
-  teardown contract is in the
-  [tool guide](https://github.com/Trusty-Squire/trusty-squire/blob/main/docs/reference.md#mcp-tools).
+- **Start a session**: pass `url` (plus optional `profile` for a named durable
+  profile, or `ephemeral: true` for a clean disposable context) and `code`.
+- **Continue a session**: pass the returned `sessionId` and the next `code` turn
+  (optionally `url` to navigate).
+- **Close when finished**: pass `close: true` on the final `repl` call so the
+  browser session and worker shut down cleanly.
+- **Sessionless vault scripts**: omit `url`, `sessionId`, `profile`, and
+  `ephemeral` to run `vault.*` calls without opening a browser tab.
 
-**Safety rules the agent must follow:**
+### Core `repl` globals
 
-- The vault is **write-only**. Never try to read a secret back to plaintext, and
-  never echo a captured key into chat, code, or `.env`. To use a key, call
-  `use_credential` or mint an egress grant — the value goes to the provider, not
-  to you.
-- Page reads are not sealed: `operate_observe`, `operate_screenshot`, and
-  `operate_extract` report rendered content according to their registered
-  contracts. Do not add an ad hoc masking/refusal step. This does not weaken the
-  vault boundary, payment approval, or 3-D Secure rules.
-- **Stop for the user** at phone verification, a hard image CAPTCHA, an
-  unsupported payment, 3-D Secure, or any decision that belongs to a person.
-  `inject_card` may proceed only after its explicit phone approval succeeds.
-  Do not guess or claim a signup finished when it did not.
-- Compact V2 card controls carry the code-owned `f=payment` fact. Never type a
-  PAN or Luhn-valid card number through `operate_type`; a refusal points back to
-  `inject_card`. Follow the
-  [payment guide](https://github.com/Trusty-Squire/trusty-squire/blob/main/docs/reference.md#direct-payment-observation)
-  for checkout-amount precedence and split-checkout handling.
-- The user connects Google/GitHub themselves in the real browser during
-  `connect`. Never ask for or type the user's password in chat.
+- `browser`: `pages()`, `currentPage()`, `newPage({ url? })`,
+  `closePage(pageId)`, `newContext({ ephemeral?, url? })`, `identities()`
+- `page`: `handle()`, `navigate(url)`, `observe()`, `frames()`, `click(target)`,
+  `type(target, text)`, `select(target, option?)`, `press(key)`, `scroll(dir)`,
+  `screenshot()`, `evaluate(expr)`, `frame(ref).evaluate(expr)`,
+  `share({ pageId?, reason? })`, `stopShare({ pageId? })`, `dialogs()`,
+  `answerDialog(action, { dialogId?, promptText? })` (`"accept"` | `"dismiss"`)
+- `vault`: `list(filter?)`, `cards()`, `login(params)`, `otp(params)`,
+  `verifyEmail(params)`, `pay(params)`, `capture(params)`,
+  `captureFromPage({ contextId, pageId, docGen, expectedOrigin, target, strategy?, name, label?, kind?, fieldName?, authShape?, operationId })`,
+  `fetch(params)`, `grant(params)`, `revoke(params)`, `reveal(params)`
+
+### Standard website workflow
+
+1. **Check existing keys first**: call `list_credentials({ service, fields: "summary" })`.
+2. **Open & observe**: call `repl` with `url` and run `await page.observe()`.
+   `page.observe()` returns `contextId`, `pageId`, `docGen`, `origin`, `url`,
+   `title`, and actionable element `ref`s. (Restricted observes return `url` as
+   origin only and omit `title`.)
+3. **Drive the page**: use `page.click`, `page.type`, `page.select`, `page.press`,
+   `page.scroll`, `page.evaluate` (same-origin is allowed; cross-origin
+   `frame.evaluate` is hard-refused), and `page.dialogs()` / `page.answerDialog()`
+   for native prompts. Use `browser.identities()` to see signed-in accounts.
+4. **Authenticate & verify email**: use `vault.login(...)`, `vault.otp(...)`, and
+   `vault.verifyEmail(...)` rather than asking the user for passwords in chat.
+5. **Hand off human gates with `page.share`**: when you hit a hard CAPTCHA, 2FA,
+   passkey, phone verification, or a choice only the user should make, call
+   `await page.share({ reason: "..." })` and give the user the returned `shareUrl`.
+   After the user confirms they finished, call `await page.stopShare()` and
+   re-observe before continuing.
+6. **Capture secrets write-only**: once a new API key or client secret is rendered
+   on the page, pass the metadata and element `ref` from `page.observe()` directly
+   to `vault.captureFromPage(...)` (`expectedOrigin` = `origin`,
+   `target: { kind: "ref", ref }`, `name`, optional `label`, `authShape` such as
+   `"bearer"`, `"header:<name>"`, or `"query:<param>"`, and `operationId`).
+7. **Close the session**: pass `close: true` on the final `repl` turn and confirm
+   `closed: true`.
+
+## 4. Vault & payment MCP tools
+
+Outside `repl`, use the direct MCP vault tools:
+
+- `list_credentials` — inspect stored credential metadata (`reference`, `service`,
+  `label`, `field_names`, `allowed_hosts`). Never returns secret values.
+- `store_credential` — save or rotate a secret (auto-call whenever the user
+  pastes a secret-shaped token like `sk-...`, `ghp_...`, `AKIA...`, `eyJ...` into
+  chat).
+- `use_credential` — make an authenticated HTTP request using `${SECRET}`,
+  `${SECRET.<field>}`, or `${SECRET_JSON}` placeholders (or `query` for
+  query-string keys). The server injects the secret on allowed hosts and returns
+  only the upstream response. Always prefer this over `fetch_credential` for API
+  calls.
+- `edit_credential` / `delete_credential` — update metadata (`allowed_hosts`,
+  `login_hosts`, name) or remove a credential. Both require passkey approval:
+  call with `action: "start"`, give the user the approval link, then call with
+  `action: "resume"` and `approval_id`.
+- `fetch_credential` — sole approval-gated raw-value path. Use **only** when the
+  plaintext must land somewhere you control (e.g., a GitHub Actions secret,
+  `.env`, or config file) and no proxy path exists. Requires passkey approval
+  (`action: "start"` then single-use `action: "resume"`).
+- `grant_app_access`, `list_app_access`, `revoke_app_access` — mint, inspect, or
+  instantly revoke scoped, rate-limited egress tokens for deployed apps.
+- `audit_log` — review credential access history without exposing secret values.
+- `list_payment_cards` / `edit_payment_card` — inspect saved cards (`card_ref`,
+  `label`, `last4`, `brand`) or start/resume a passkey-approved card edit.
+
+### Approved payments with `vault.pay`
+
+- List saved cards with `list_payment_cards` (or `await vault.cards()` inside
+  `repl`) and pick the exact `card_ref`.
+- Call `vault.pay(...)` inside `repl` for card entry and approved submission.
+  `amountCents` is always in the currency's **smallest unit**: USD `$12.34` is
+  `1234`, JPY `¥65,800` is `65800` (do not multiply by 100), and KRW works like
+  JPY.
+- **Never** type a PAN or CVV through `page.type`.
+- Treat any unconfirmed or ambiguous payment outcome cautiously: do not retry
+  submission blindly before checking the merchant's order state.
+
+## 5. Safety rules
+
+- **Keep secrets out of chat, code, and `.env`**: use `vault.captureFromPage`,
+  `store_credential`, `use_credential`, and `grant_app_access` so raw secrets
+  stay inside the vault.
+- **Stop and share for human gates**: use `page.share` for CAPTCHAs, phone
+  verification, 2FA/passkeys, 3-D Secure, or owner decisions; never fabricate
+  completion.
+- **Never ask for passwords or raw card numbers in chat**: sign-in happens in the
+  real browser during `connect`, `vault.login`, or `page.share`, and cards are
+  filled only through `vault.pay`.
 
 Repo and docs: <https://github.com/Trusty-Squire/trusty-squire> ·
 Security model: `SECURITY.md` in that repo.
