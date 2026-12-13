@@ -12,6 +12,8 @@
 // New proxy rows carry their grant id directly. Historical rows remain
 // readable and use the prior credential-within-grant-lifetime fallback.
 
+import type { AppAccessGrantSummary } from "@trusty-squire/sdk";
+
 export interface AuditEvent {
   id: string;
   type: string;
@@ -32,8 +34,11 @@ export interface DailyTotal {
   last_at: string;
 }
 
-export interface EgressGrantSummary {
+type GrantLifecycle = Pick<AppAccessGrantSummary, "expires_at" | "status">;
+
+export interface EgressGrantSummary extends Partial<GrantLifecycle> {
   grant_id: string;
+  label?: string | null;
   credential_ref: string;
   created_at: string;
   revoked_at: string | null;
@@ -59,10 +64,10 @@ export interface EgressRollup extends RollupKey {
   error_count: number;
   anomaly_count: number;
   total_bytes: number;
-  grants: Array<{ grant_id: string; label?: string }>;
+  grants: Array<GrantLifecycle & { grant_id: string; label?: string }>;
 }
 
-export interface GrantTotals {
+export interface GrantTotals extends GrantLifecycle {
   grant_id: string;
   credential_ref: string;
   calls: number;
@@ -173,6 +178,41 @@ function ms(iso: string): number {
   return Number.isNaN(parsed) ? 0 : parsed;
 }
 
+function grantLifecycle(grant: EgressGrantSummary, now: number): GrantLifecycle {
+  const expires_at = grant.expires_at ?? null;
+  // Older API responses do not include a status or expiry.
+  let status = grant.status;
+  if (status === undefined) {
+    if (grant.revoked_at !== null) status = "revoked";
+    else if (expires_at !== null && ms(expires_at) <= now) status = "expired";
+    else status = "active";
+  }
+  return { expires_at, status };
+}
+
+function describeGrant(grant: EgressGrantSummary, now: number, labels?: Map<string, string>) {
+  const label = grant.label ?? labels?.get(grant.grant_id);
+  return {
+    grant_id: grant.grant_id,
+    ...grantLifecycle(grant, now),
+    ...(label !== undefined ? { label } : {}),
+  };
+}
+
+function matchesGrantLifetime(
+  grant: EgressGrantSummary,
+  from: number,
+  to: number,
+): boolean {
+  // Untagged daily totals cannot be split at expiry. Attribute them only if
+  // every recorded call precedes expiry.
+  return (
+    ms(grant.created_at) <= to &&
+    (grant.revoked_at === null || ms(grant.revoked_at) >= from) &&
+    (grant.expires_at == null || ms(grant.expires_at) > to)
+  );
+}
+
 function bump(into: Record<string, number>, key: string): void {
   into[key] = (into[key] ?? 0) + 1;
 }
@@ -196,6 +236,7 @@ export function buildEgressRollups(
   },
 ): EgressRollup[] {
   const gapMs = options.windowMinutes * 60_000;
+  const now = Date.now();
   const clusters = new Map<string, AuditEvent[][]>();
   for (const event of events) {
     if (!isEgressCall(event)) continue;
@@ -247,11 +288,15 @@ export function buildEgressRollups(
       const exactGrantIds = new Set(
         group.map((event) => str(event.grant_id)).filter((id): id is string => id !== null),
       );
-      const hasPerEventAttribution = group.some(hasStructuredAttribution);
-      const matchingGrants =
-        exactGrantIds.size > 0 || hasPerEventAttribution
-          ? (options.grants ?? []).filter((grant) => exactGrantIds.has(grant.grant_id))
-          : grantsForWindow(options.grants ?? [], reference, key.from, key.to);
+      const legacyTimes = group
+        .filter((event) => str(event.grant_id) === null && !hasStructuredAttribution(event))
+        .map((event) => ms(event.emitted_at));
+      const matchingGrants = (options.grants ?? []).filter(
+        (grant) =>
+          exactGrantIds.has(grant.grant_id) ||
+          (grant.credential_ref === reference &&
+            legacyTimes.some((at) => matchesGrantLifetime(grant, at, at))),
+      );
       rollups.push({
         ...key,
         id: encodeRollupId(key),
@@ -260,10 +305,7 @@ export function buildEgressRollups(
         error_count: errors,
         anomaly_count: anomalies,
         total_bytes: bytes,
-        grants: matchingGrants.map((g) => {
-          const label = options.labels?.get(g.grant_id);
-          return label !== undefined ? { grant_id: g.grant_id, label } : { grant_id: g.grant_id };
-        }),
+        grants: matchingGrants.map((grant) => describeGrant(grant, now, options.labels)),
       });
     }
   }
@@ -285,11 +327,14 @@ export function buildEgressRollups(
         statuses[status] = (statuses[status] ?? 0) + count;
       }
     const ids = new Set(group.map((t) => t.grant_id).filter(Boolean));
+    const legacyTotals = group.filter((total) => total.grant_id === "");
     const grants = (options.grants ?? []).filter(
-      (g) =>
-        ids.has(g.grant_id) ||
-        (group.some((t) => t.grant_id === "") &&
-          grantsForWindow([g], first.reference, from, to).length > 0),
+      (grant) =>
+        ids.has(grant.grant_id) ||
+        (grant.credential_ref === first.reference &&
+          legacyTotals.some((total) =>
+            matchesGrantLifetime(grant, ms(total.first_at), ms(total.last_at)),
+          )),
     );
     rollups.push({
       ...key,
@@ -299,28 +344,11 @@ export function buildEgressRollups(
       total_bytes: group.reduce((n, t) => n + t.total_bytes, 0),
       error_count: 0,
       anomaly_count: 0,
-      grants: grants.map((g) => {
-        const label = options.labels?.get(g.grant_id);
-        return label === undefined ? { grant_id: g.grant_id } : { grant_id: g.grant_id, label };
-      }),
+      grants: grants.map((grant) => describeGrant(grant, now, options.labels)),
     });
   }
   rollups.sort((a, b) => ms(b.to) - ms(a.to));
   return rollups;
-}
-
-function grantsForWindow(
-  grants: readonly EgressGrantSummary[],
-  reference: string,
-  from: string,
-  to: string,
-): EgressGrantSummary[] {
-  return grants.filter(
-    (g) =>
-      g.credential_ref === reference &&
-      ms(g.created_at) <= ms(to) &&
-      (g.revoked_at === null || ms(g.revoked_at) >= ms(from)),
-  );
 }
 
 /**
@@ -334,6 +362,7 @@ export function buildGrantTotals(
   grants: readonly EgressGrantSummary[],
   dailyTotals: readonly DailyTotal[] = [],
 ): GrantTotals[] {
+  const now = Date.now();
   return (
     grants
       .map((grant) => {
@@ -349,8 +378,7 @@ export function buildGrantTotals(
           if (eventGrantId === null && hasStructuredAttribution(event)) continue;
           if (str(event.reference) !== grant.credential_ref) continue;
           const at = ms(event.emitted_at);
-          if (at < ms(grant.created_at)) continue;
-          if (grant.revoked_at !== null && at > ms(grant.revoked_at)) continue;
+          if (eventGrantId === null && !matchesGrantLifetime(grant, at, at)) continue;
           calls += 1;
           bytes += num(event.response_size) ?? 0;
           const status = num(event.response_status);
@@ -364,8 +392,7 @@ export function buildGrantTotals(
             total.grant_id !== grant.grant_id &&
             !(
               total.grant_id === "" &&
-              ms(total.last_at) >= ms(grant.created_at) &&
-              (grant.revoked_at === null || ms(total.first_at) <= ms(grant.revoked_at))
+              matchesGrantLifetime(grant, ms(total.first_at), ms(total.last_at))
             )
           )
             continue;
@@ -385,15 +412,14 @@ export function buildGrantTotals(
           status_breakdown: statuses,
           anomaly_count: anomalies,
           revoked_at: grant.revoked_at,
+          ...grantLifecycle(grant, now),
           ...(grant.rate_limit_per_hour !== undefined
             ? { rate_limit_per_hour: grant.rate_limit_per_hour }
             : {}),
           ...(grant.spend_cap_usd !== undefined ? { spend_cap_usd: grant.spend_cap_usd } : {}),
         };
       })
-      // A live grant is worth showing even at zero calls (it is standing access);
-      // a revoked one with no traffic in the scanned window is just noise.
-      .filter((t) => t.calls > 0 || t.revoked_at === null)
+      .filter((t) => t.calls > 0 || t.status === "active")
   );
 }
 

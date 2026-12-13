@@ -153,7 +153,10 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
     this.pendingReads.delete(id);
   }
 
-  async getById(id: string): Promise<EgressGrant | null> {
+  async getById(id: string, options?: { fresh: true }): Promise<EgressGrant | null> {
+    // A cached row or an in-flight lookup could predate a PATCH on another instance.
+    if (options?.fresh) return this.readById(id);
+
     const cached = this.cache.get(id);
     if (cached !== undefined && cached.expiresAt > this.now()) return cached.grant;
 

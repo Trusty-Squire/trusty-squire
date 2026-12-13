@@ -64,7 +64,7 @@ By default (\`view:"ledger"\`) the response is SHAPED so it is readable:
   target host x UTC day: count, status breakdown, total bytes, first/last
   timestamp, and grants. Historical calls retain burst grouping. Pass \`id\`
   as \`expand\` to see daily totals or historical calls.
-- \`grant_totals\` — per egress grant: cumulative calls, bytes, last used.
+- \`grant_totals\` — grant status, expiry, calls, bytes, and last use.
 - \`summary\` — one human-readable line per rollup / headline.
 
 Escape hatches and filters: \`view:"raw"\` returns the flat unaggregated page
@@ -133,21 +133,14 @@ async function scanEvents(
   return { events, next_before: cursor };
 }
 
-// Egress grants give the rollups their "which standing access spent this key"
-// context. Best-effort: an account with no egress at all should not pay for the
+// Egress grants tell the rollups which grant used each key.
+// Best-effort: an account with no egress at all should not pay for the
 // extra call, and a failure here must not sink the whole ledger read.
 async function loadGrants(api: ApiClient, needed: boolean): Promise<EgressGrantSummary[] | null> {
   if (!needed) return [];
   try {
     const { grants } = await api.listEgressGrants();
-    return grants.map((g) => ({
-      grant_id: g.grant_id,
-      credential_ref: g.credential_ref,
-      created_at: g.created_at,
-      revoked_at: g.revoked_at,
-      rate_limit_per_hour: g.rate_limit_per_hour,
-      spend_cap_usd: g.spend_cap_usd,
-    }));
+    return grants;
   } catch {
     return null;
   }

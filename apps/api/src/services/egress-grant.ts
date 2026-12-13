@@ -168,7 +168,8 @@ export function mintGrant(input: {
 export interface EgressGrantStore {
   create(grant: EgressGrant): Promise<void>;
   createWithAudit?(grant: EgressGrant, event: VaultAuditEventInput): Promise<void>;
-  getById(id: string): Promise<EgressGrant | null>;
+  // Authorization reads must observe committed edits made by any API instance.
+  getById(id: string, options?: { fresh: true }): Promise<EgressGrant | null>;
   listByAccount(accountId: string): Promise<EgressGrant[]>;
   update(
     id: string,

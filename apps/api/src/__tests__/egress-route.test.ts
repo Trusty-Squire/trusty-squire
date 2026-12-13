@@ -16,9 +16,12 @@ import { VAULT_AUDIT_TYPES, type VaultAuditPayload } from "@trusty-squire/vault"
 import { HttpProxyExecutor } from "../services/http-proxy.js";
 import {
   EgressGrantStoreUnavailableError,
+  mintGrant,
   type EgressGrant,
   type EgressGrantStore,
 } from "../services/egress-grant.js";
+import type { ApiPrismaClient } from "../services/api-prisma-client.js";
+import { PrismaEgressGrantStore } from "../services/prisma-egress-grant-store.js";
 import { streamOf } from "./dispatch-fixture.js";
 
 const SESSION_SECRET = "dev-test-secret-do-not-use-anywhere-else";
@@ -461,6 +464,59 @@ describe("Egress Grants — /v1/egress", () => {
     expect(cleared.statusCode).toBe(200);
     expect(cleared.json()).toMatchObject({ rate_limit_per_hour: null, spend_cap_usd: null });
     expect((await call()).statusCode).toBe(200);
+  });
+
+  it("enforces an edit on the next request to another instance with a warm cache", async () => {
+    const account = await h.deps.accountStore.createAccount("replicas@example.test", "Replicas");
+    const cookie = await webCookie(h.deps, account.id);
+    const auth = await agentToken(h.deps, account.id);
+    const reference = await storeCred(h, cookie, "OpenAI");
+    const { grant, token } = mintGrant({
+      account_id: account.id,
+      credential_ref: reference,
+      rate_limit_per_hour: 0,
+      now: new Date().toISOString(),
+    });
+    let row = { ...grant, created_at: new Date(grant.created_at), revoked_at: null, expires_at: null };
+    const database = {
+      egressGrant: {
+        findUnique: async () => row,
+        update: async ({ data }: { data: { rate_limit_per_hour: number } }) => {
+          row = { ...row, ...data };
+          return row;
+        },
+      },
+    } as unknown as ApiPrismaClient;
+    const readerStore = new PrismaEgressGrantStore(database);
+    const writerStore = new PrismaEgressGrantStore(database);
+    const options = { deps: h.deps, proxyExecutor: fakeExecutor() };
+    await h.server.close();
+    h.server = await buildServer({ ...options, egressGrantStore: readerStore });
+    const writer = await buildServer({ ...options, egressGrantStore: writerStore });
+    try {
+      const call = () => h.server.inject({
+        method: "GET",
+        url: `/v1/egress/${grant.id}/v1/models`,
+        headers: { authorization: `Bearer ${token}` },
+      });
+      expect((await readerStore.getById(grant.id))?.rate_limit_per_hour).toBe(0);
+      expect((await call()).statusCode).toBe(200);
+      const edit = await writer.inject({
+        method: "PATCH",
+        url: `/v1/egress/grants/${grant.id}`,
+        headers: { authorization: `Bearer ${auth}` },
+        payload: { rate_limit_per_hour: 1 },
+      });
+      expect(edit.statusCode).toBe(200);
+      expect((await readerStore.getById(grant.id))?.rate_limit_per_hour).toBe(0);
+      expect((await call()).statusCode).toBe(200);
+      const limited = await call();
+      expect(limited.statusCode).toBe(429);
+      expect(limited.json()).toMatchObject({ error: "rate_limited", limit_per_hour: 1 });
+      expect(seen).toHaveLength(2);
+    } finally {
+      await writer.close();
+    }
   });
 
   it("mints labeled grants, edits expiry, and stops forwarding at the expiry boundary", async () => {

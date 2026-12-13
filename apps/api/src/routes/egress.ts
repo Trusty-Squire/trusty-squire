@@ -486,7 +486,7 @@ export const registerEgressRoutes: FastifyPluginAsync<{
         const token = /^Bearer\s+(.+)$/i.exec(authz)?.[1]?.trim() ?? "";
         let grant;
         try {
-          grant = await opts.egressGrantStore.getById(req.params.grant);
+          grant = await opts.egressGrantStore.getById(req.params.grant, { fresh: true });
         } catch (err) {
           if (
             err instanceof EgressGrantStoreUnavailableError ||
