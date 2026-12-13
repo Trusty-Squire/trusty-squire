@@ -699,4 +699,95 @@ describe("Model B Phase 3 — fail-closed cookie interception lifecycle", () => 
     expect(driver.hasAllowedCookieOriginsForSession("sess_t_timeout_close")).toBe(false);
     await driver.close();
   });
+
+  it("restores the retained target cookie policy before resuming when Chrome reattaches a surviving target after a failed close", async () => {
+    const replacementEvents: string[] = [];
+    const { driver, transport } = await createFakeDriver((cmd, t) => {
+      if (cmd.method === "Target.createTarget") {
+        t.replyOk(cmd.id, { targetId: "t_reattach" });
+        return true;
+      }
+      if (cmd.method === "Target.closeTarget" && cmd.params?.targetId === "t_reattach") {
+        t.replyError(cmd.id, "beforeunload prevented close");
+        return true;
+      }
+      if (cmd.sessionId === "sess_t_reattach_replacement") {
+        if (
+          cmd.method === "Fetch.enable" ||
+          cmd.method === "Target.setAutoAttach" ||
+          cmd.method === "Runtime.runIfWaitingForDebugger"
+        ) {
+          const waitFlag =
+            cmd.method === "Target.setAutoAttach"
+              ? `:wait=${String(cmd.params?.waitForDebuggerOnStart)}`
+              : "";
+          replacementEvents.push(`${cmd.method}${waitFlag}`);
+        }
+        if (cmd.method === "Fetch.enable") {
+          setTimeout(() => t.replyOk(cmd.id, {}), 20);
+          return true;
+        }
+      }
+      return false;
+    });
+
+    const created = await driver.newPage({ allowedCookieOrigins: ["https://allowed.test"] });
+    await driver.closePage(created.handle);
+
+    // Original session detached, target survived close, and Chrome reattaches a replacement session for the same targetId (no openerId).
+    transport.emitEvent("Target.detachedFromTarget", { sessionId: "sess_t_reattach" });
+    transport.emitEvent("Target.attachedToTarget", {
+      sessionId: "sess_t_reattach_replacement",
+      waitingForDebugger: true,
+      targetInfo: {
+        targetId: "t_reattach",
+        type: "page",
+        url: "https://disallowed.test/reattached",
+        title: "Reattached",
+      },
+    });
+
+    await vi.waitFor(() => {
+      expect(replacementEvents).toContain("Runtime.runIfWaitingForDebugger");
+    });
+
+    expect(replacementEvents.indexOf("Fetch.enable")).toBeGreaterThanOrEqual(0);
+    expect(replacementEvents.indexOf("Fetch.enable")).toBeLessThan(
+      replacementEvents.indexOf("Runtime.runIfWaitingForDebugger"),
+    );
+    expect(replacementEvents.indexOf("Target.setAutoAttach:wait=true")).toBeLessThan(
+      replacementEvents.indexOf("Runtime.runIfWaitingForDebugger"),
+    );
+    expect(driver.hasAllowedCookieOriginsForSession("sess_t_reattach_replacement")).toBe(true);
+
+    // Verify requests on the replacement session still strip disallowed-origin cookies.
+    transport.emitEvent(
+      "Fetch.requestPaused",
+      {
+        requestId: "req_reattached_1",
+        request: {
+          url: "https://disallowed.test/reattached-api",
+          headers: { Cookie: "secret=must_strip_reattach" },
+        },
+      },
+      "sess_t_reattach_replacement",
+    );
+
+    await vi.waitFor(() => {
+      expect(
+        transport.commands.some(
+          (c) => c.method === "Fetch.continueRequest" && c.params?.requestId === "req_reattached_1",
+        ),
+      ).toBe(true);
+    });
+    const continueCmd = transport.commands.find(
+      (c) => c.method === "Fetch.continueRequest" && c.params?.requestId === "req_reattached_1",
+    );
+    expect(continueCmd?.params?.headers).toEqual([{ name: "Cookie", value: "" }]);
+
+    // Once Chrome destroys the target, the restored replacement policy clears cleanly.
+    transport.emitEvent("Target.targetDestroyed", { targetId: "t_reattach" });
+    expect(driver.hasAllowedCookieOriginsForSession("sess_t_reattach_replacement")).toBe(false);
+    await driver.close();
+  });
 });

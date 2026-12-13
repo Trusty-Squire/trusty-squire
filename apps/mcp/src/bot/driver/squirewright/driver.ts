@@ -2673,6 +2673,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       dialogRevision: 0,
       dialogWaiters: new Set(),
       allowedCookieOrigins:
+        this.targetCookiePolicy.get(targetId) ??
         openerPage?.allowedCookieOrigins ??
         (openerTargetId !== null ? (this.targetCookiePolicy.get(openerTargetId) ?? null) : null),
     };
