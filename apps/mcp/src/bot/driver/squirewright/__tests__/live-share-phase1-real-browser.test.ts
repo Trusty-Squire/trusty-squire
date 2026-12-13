@@ -221,8 +221,9 @@ describe.runIf(CHROME_BINARY !== null)(
       await targetChrome.evaluate(targetPage.handle, `document.getElementById("otp").focus()`);
 
       // 3. Simulate a transient mobile WS drop (non-1000 close) at 390x844 mobile width
-      //    and prove #state becomes visibly rendered with the Reconnecting text while #bar
-      //    stays single-row, then auto-reconnects WITHOUT reloading the page!
+      //    with the Paste panel open, and prove #state becomes visibly rendered clear of
+      //    #paste-panel with the Reconnecting text while #bar stays single-row, then
+      //    auto-reconnects WITHOUT reloading the page!
       await viewerChrome.client.send(
         "Emulation.setDeviceMetricsOverride",
         { width: 390, height: 844, deviceScaleFactor: 2, mobile: true },
@@ -233,18 +234,26 @@ describe.runIf(CHROME_BINARY !== null)(
         `(() => {
           window.__viewerMarker = "no-reload";
           window.__mobileReconnectSnapshot = null;
+          document.getElementById("paste-toggle").click();
           const observer = new MutationObserver(() => {
             if (document.body.dataset.wsState === "reconnecting") {
               const st = document.getElementById("state");
               const bar = document.getElementById("bar");
+              const paste = document.getElementById("paste-panel");
               const sr = st.getBoundingClientRect();
+              const pr = paste.getBoundingClientRect();
               const cs = getComputedStyle(st);
+              const hit = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2);
               window.__mobileReconnectSnapshot = {
                 text: st.textContent || "",
                 role: st.getAttribute("role"),
                 ariaLive: st.getAttribute("aria-live"),
                 width: sr.width,
                 height: sr.height,
+                stateBottom: sr.bottom,
+                pasteVisible: !paste.hidden,
+                pasteTop: pr.top,
+                coveredByPaste: hit !== null && paste.contains(hit),
                 display: cs.display,
                 pointerEvents: cs.pointerEvents,
                 barHeight: bar.getBoundingClientRect().height
@@ -300,6 +309,10 @@ describe.runIf(CHROME_BINARY !== null)(
               ariaLive: string | null;
               width: number;
               height: number;
+              stateBottom: number;
+              pasteVisible: boolean;
+              pasteTop: number;
+              coveredByPaste: boolean;
               display: string;
               pointerEvents: string;
               barHeight: number;
@@ -314,32 +327,60 @@ describe.runIf(CHROME_BINARY !== null)(
           expect(info.reconnect!.ariaLive).toBe("polite");
           expect(info.reconnect!.width).toBeGreaterThan(40);
           expect(info.reconnect!.height).toBeGreaterThan(16);
+          expect(info.reconnect!.pasteVisible).toBe(true);
+          expect(info.reconnect!.stateBottom).toBeLessThanOrEqual(info.reconnect!.pasteTop);
+          expect(info.reconnect!.coveredByPaste).toBe(false);
           expect(info.reconnect!.display).not.toBe("none");
           expect(info.reconnect!.pointerEvents).toBe("none");
           expect(info.reconnect!.barHeight).toBeLessThanOrEqual(56);
         },
         { timeout: 5_000 },
       );
-      // Also verify the ended state surfaces visibly at 390px without wrapping #bar.
+      // Also verify the ended state surfaces visibly and clear of the open Paste panel at 390px.
       const mobileEnded = (await viewerChrome.evaluate(
         viewerPage.handle,
         `(() => {
           const prevState = document.body.dataset.wsState;
           const st = document.getElementById("state");
+          const paste = document.getElementById("paste-panel");
           const prevText = st.textContent;
           document.body.dataset.wsState = "ended";
           st.textContent = "Live view ended";
           const sr = st.getBoundingClientRect();
+          const pr = paste.getBoundingClientRect();
+          const hit = document.elementFromPoint(sr.left + sr.width / 2, sr.top + sr.height / 2);
           const barHeight = document.getElementById("bar").getBoundingClientRect().height;
-          const out = { text: st.textContent, width: sr.width, height: sr.height, barHeight };
+          const out = {
+            text: st.textContent,
+            width: sr.width,
+            height: sr.height,
+            stateBottom: sr.bottom,
+            pasteVisible: !paste.hidden,
+            pasteTop: pr.top,
+            coveredByPaste: hit !== null && paste.contains(hit),
+            barHeight
+          };
           document.body.dataset.wsState = prevState;
           st.textContent = prevText;
+          document.getElementById("paste-close").click();
           return out;
         })()`,
-      )) as { text: string; width: number; height: number; barHeight: number };
+      )) as {
+        text: string;
+        width: number;
+        height: number;
+        stateBottom: number;
+        pasteVisible: boolean;
+        pasteTop: number;
+        coveredByPaste: boolean;
+        barHeight: number;
+      };
       expect(mobileEnded.text).toBe("Live view ended");
       expect(mobileEnded.width).toBeGreaterThan(40);
       expect(mobileEnded.height).toBeGreaterThan(16);
+      expect(mobileEnded.pasteVisible).toBe(true);
+      expect(mobileEnded.stateBottom).toBeLessThanOrEqual(mobileEnded.pasteTop);
+      expect(mobileEnded.coveredByPaste).toBe(false);
       expect(mobileEnded.barHeight).toBeLessThanOrEqual(56);
       await viewerChrome.client.send(
         "Emulation.clearDeviceMetricsOverride",

@@ -545,8 +545,10 @@
           color: var(--ls-ink);
         }
         body[data-ws-state="reconnecting"] #render-notice,
-        body[data-ws-state="ended"] #render-notice {
-          top: 94px;
+        body[data-ws-state="ended"] #render-notice,
+        body[data-ws-state="reconnecting"] #paste-panel,
+        body[data-ws-state="ended"] #paste-panel {
+          top: 96px;
         }
         #handback {
           height: 30px;
