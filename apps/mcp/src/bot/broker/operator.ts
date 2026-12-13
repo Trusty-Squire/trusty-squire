@@ -19,8 +19,7 @@ import {
   MultiProfileBrokerCustody,
 } from "./runtime.js";
 import type { BrokerTransportPort } from "./transport.js";
-import type { CeremonyDisplayClip } from "../ceremony-window.js";
-import { namedTunnelConfig } from "../remote-login-display.js";
+import { namedTunnelConfig } from "../xvfb-display.js";
 import { currentProfileDir, profilePathIdentity, resolveNamedProfileDir } from "../profile.js";
 import type { ProxySettings } from "../browser-process-runtime.js";
 import { parseEnvProxyOverride, proxySettingsToUrl, validateProxyUrl } from "../proxy-url.js";
@@ -80,6 +79,7 @@ import {
 } from "../vault/index.js";
 import {
   BROKER_CAPABILITIES,
+  normalizeAllowedCookieOrigins,
   type BrokerAccount,
   type BrokerRpcResponse,
   type CloseResult,
@@ -127,6 +127,7 @@ const openSchema = z
     repl: z.boolean().optional(),
     captureDestination: sessionCaptureDestinationSchema.optional(),
     restrictedObserve: z.boolean().optional(),
+    allowedCookieOrigins: z.array(z.string().min(1)).max(64).optional(),
     ceremony: z.boolean().optional(),
     account: z
       .object({
@@ -486,7 +487,6 @@ interface ReplBridgeEntry {
   ceremonyDriver?: SquirewrightDriver;
   ceremonySessionView?: SquirewrightSessionView;
   ceremonyProfileDir?: string;
-  restoreCeremonyWindow?: (() => Promise<void>) | null;
 }
 
 /**
@@ -1028,36 +1028,6 @@ export class OperatorBroker implements BrokerTransportPort {
     );
   }
 
-  /** Internal daemon-only helper: phone-clip window control for an owned ceremony tab. */
-  ceremonyWindowControl(
-    principal: BrokerPrincipal,
-    sessionId: string,
-  ): { showPhone: () => Promise<CeremonyDisplayClip>; restore: () => Promise<void> } {
-    return {
-      showPhone: async () => {
-        this.authority.assertOwnedSession(principal, sessionId);
-        const entry = this.replBridges.get(sessionId);
-        if (entry?.ceremonyDriver === undefined || entry.ceremonySessionView === undefined) {
-          throw new BrokerRefusal("stale_lease", "Ceremony session has no live driver");
-        }
-        await entry.restoreCeremonyWindow?.().catch(() => undefined);
-        entry.restoreCeremonyWindow = null;
-        const page = await entry.ceremonySessionView.currentPage();
-        const resized = await entry.ceremonyDriver.resizeCeremonyWindowForPage(page.handle);
-        entry.restoreCeremonyWindow = resized.restore;
-        return resized.clip;
-      },
-      restore: async () => {
-        const entry = this.replBridges.get(sessionId);
-        const restoreFn = entry?.restoreCeremonyWindow;
-        if (entry !== undefined) entry.restoreCeremonyWindow = null;
-        if (restoreFn !== undefined && restoreFn !== null) {
-          await restoreFn();
-        }
-      },
-    };
-  }
-
   /**
    * Internal daemon-only helper: expose an owned ceremony tab through
    * `ShareGateway` (`live-share.ts`) with zero-URL `{ type: "handoff" }` support.
@@ -1538,6 +1508,19 @@ export class OperatorBroker implements BrokerTransportPort {
     setServingAccountId(account?.accountId ?? null);
 
     const isEphemeral = input.ephemeral === true;
+    let allowedCookieOriginsSet: ReadonlySet<string> | null = null;
+    if (input.allowedCookieOrigins !== undefined) {
+      try {
+        allowedCookieOriginsSet = new Set(
+          normalizeAllowedCookieOrigins(input.allowedCookieOrigins),
+        );
+      } catch (err) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          err instanceof Error ? err.message : "Invalid allowedCookieOrigins",
+        );
+      }
+    }
     const resolvedProfile = await this.resolveDurableProfile(input, account?.accountId);
     const profileDir = resolvedProfile.profileDir;
     const activeProfileName = resolvedProfile.profile;
@@ -1784,10 +1767,19 @@ export class OperatorBroker implements BrokerTransportPort {
                 // An SSH/remote ceremony caller talking to an already-running desktop
                 // broker must never pop or raise a foreground window onto the desktop.
                 ...(openInBackground ? { background: true } : { newWindow: true }),
+                ...(allowedCookieOriginsSet !== null
+                  ? { allowedCookieOrigins: allowedCookieOriginsSet }
+                  : {}),
               }),
             );
           } else {
             const initialPage = (await driver.listPages())[0] ?? (await driver.currentPage());
+            if (allowedCookieOriginsSet !== null) {
+              await driver.setPageAllowedCookieOrigins(
+                initialPage.handle.pageId,
+                allowedCookieOriginsSet,
+              );
+            }
             if (input.serviceUrl.length > 0 && initialPage.url !== input.serviceUrl) {
               await withOperatorRequestContext(signal, () =>
                 driver.navigate(input.serviceUrl, initialPage.handle),
@@ -1798,7 +1790,11 @@ export class OperatorBroker implements BrokerTransportPort {
             );
             landed = refreshed ?? initialPage;
           }
-          sessionView = new SquirewrightSessionView(driver, landed.handle.pageId);
+          sessionView = new SquirewrightSessionView(
+            driver,
+            landed.handle.pageId,
+            allowedCookieOriginsSet,
+          );
           currentUrl = landed.url;
           if (input.ceremony !== true) {
             const captcha = await sessionView.attemptLocalCaptcha(landed.handle, {
@@ -1816,6 +1812,23 @@ export class OperatorBroker implements BrokerTransportPort {
         }
 
         const resolvedProfileDir = externalCellHandle?.profileDir ?? profileDir;
+        // Only the broker-owned browser cell (`externalCellHandle`) owns a
+        // persistent local profile directory. Externally attached CDP sessions
+        // (`cdpEndpoint` / `BOT_CDP_ENDPOINT`) and ephemeral/factory
+        // sessions must NEVER export their cookies into the local profile journal.
+        const ownedJournalProfileDir =
+          !isEphemeral && externalCellHandle !== null ? externalCellHandle.profileDir : undefined;
+        const persistOwnedProfileCookies = async (): Promise<void> => {
+          if (ownedJournalProfileDir === undefined) return;
+          const cookies = await driver.exportCookies().catch(() => null);
+          if (cookies !== null) {
+            try {
+              saveCookieJournal(ownedJournalProfileDir, cookies);
+            } catch {
+              // Best-effort local cookie journal persistence.
+            }
+          }
+        };
         const resolvedHandoffBaseUrl =
           this.config.handoffBaseUrl ??
           process.env.TRUSTY_SQUIRE_WEB_URL ??
@@ -1837,16 +1850,9 @@ export class OperatorBroker implements BrokerTransportPort {
               .catch(() => undefined);
           },
           onHandback: async () => {
-            this.cookieFlushHold.markHandback(resolvedProfileDir);
-            if (!isEphemeral && resolvedProfileDir !== undefined) {
-              const cookies = await driver.exportCookies().catch(() => null);
-              if (cookies !== null) {
-                try {
-                  saveCookieJournal(resolvedProfileDir, cookies);
-                } catch {
-                  // Best-effort local cookie journal persistence.
-                }
-              }
+            if (ownedJournalProfileDir !== undefined) {
+              this.cookieFlushHold.markHandback(ownedJournalProfileDir);
+              await persistOwnedProfileCookies();
             }
             await this.takeoverCoordinator
               .completeForSession(id, { revoke: true })
@@ -2105,8 +2111,9 @@ export class OperatorBroker implements BrokerTransportPort {
           cleanup,
           ceremonyDriver: driver,
           ceremonySessionView: sessionView,
-          ...(resolvedProfileDir !== undefined ? { ceremonyProfileDir: resolvedProfileDir } : {}),
-          restoreCeremonyWindow: null,
+          ...(ownedJournalProfileDir !== undefined
+            ? { ceremonyProfileDir: ownedJournalProfileDir }
+            : {}),
         });
 
         armIdleTimer();
@@ -2139,11 +2146,6 @@ export class OperatorBroker implements BrokerTransportPort {
           close: async (reason) => {
             const bridgeEntry = this.replBridges.get(id);
             if (bridgeEntry !== undefined) {
-              const restoreFn = bridgeEntry.restoreCeremonyWindow;
-              bridgeEntry.restoreCeremonyWindow = null;
-              if (restoreFn !== undefined && restoreFn !== null) {
-                await restoreFn().catch(() => undefined);
-              }
               bridgeEntry.bridge.close(`session_close_${reason ?? "finish"}`);
               this.replBridges.delete(id);
             }
@@ -2154,6 +2156,7 @@ export class OperatorBroker implements BrokerTransportPort {
               unbindGate();
               defaultVault.cleanup();
               await liveShareProvider.stopShare().catch(() => undefined);
+              await persistOwnedProfileCookies();
             }
             await releaseDriver();
             return true;

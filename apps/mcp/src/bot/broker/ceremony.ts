@@ -16,20 +16,16 @@
 
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { CeremonyDisplayClip } from "../ceremony-window.js";
 import type { InteractiveElement } from "../driver/types.js";
 import {
-  exposeSharedBrokerCeremonyDisplay,
   GMAIL_FEED_URL,
   GOOGLE_ACCOUNT_PROBE_URL,
   googleSessionFromAccountPage,
   googleSessionFromFeed,
   isCeremonyTabAlreadyVisible,
-  isLegacyNoVncEnabled,
   type CeremonyBrowserPlacement,
   type SharedCeremonyExposure,
 } from "../google-login.js";
-import { namedTunnelConfig } from "../remote-login-display.js";
 import type { OAuthProviderId } from "../oauth-providers.js";
 import type { SessionData } from "../../session.js";
 import {
@@ -70,7 +66,7 @@ export const ceremonyStartSchema = z
     // the GitHub session reaches the profile, not only until Finish.
     requestedProvider: z.literal("github").optional(),
     // Link-only mode (`connect --skip-browser`): track the claim in the
-    // background without opening Chrome or starting noVNC.
+    // background without opening Chrome or starting ShareGateway.
     skipBrowser: z.boolean().optional(),
     // Old provider sessions to sign out in the ceremony tab first, because
     // the standalone cookie clear found the profile busy.
@@ -166,10 +162,6 @@ export interface CeremonyTab {
     ttlMs?: number;
     onExpired?: () => void;
   }): Promise<CeremonyLiveShareHandle>;
-  windowControl: {
-    showPhone(): Promise<CeremonyDisplayClip>;
-    restore(): Promise<void>;
-  };
   close(): Promise<void>;
 }
 
@@ -206,7 +198,6 @@ export interface CeremonyHostDeps {
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
-    windowControl: { showPhone: () => Promise<CeremonyDisplayClip>; restore: () => Promise<void> };
   }): Promise<SharedCeremonyExposure>;
   pollStatus(apiBase: string, setupCode: string): Promise<InstallStatus>;
   fetchHandoff?: (
@@ -239,7 +230,6 @@ interface LiveCeremony {
   tab: CeremonyTab | null;
   beforeIdentities: CeremonyProviderIdentitySnapshot | null;
   stopExposure: (() => Promise<void>) | null;
-  publishHandoff: ((handoffUrl: string) => void) | null;
   sendHandoff: ((handoffUrl?: string) => boolean) | null;
   deadline: number;
   claim: InstallClaim | null;
@@ -258,18 +248,6 @@ function sameConfig(a: AgentConfigPlan, b: AgentConfigPlan): boolean {
     a.configPath === b.configPath &&
     a.agentIdentity === b.agentIdentity &&
     a.profileDir === b.profileDir
-  );
-}
-
-function validClip(clip: unknown): clip is CeremonyDisplayClip {
-  if (clip === null || typeof clip !== "object") return false;
-  const record = clip as Record<string, unknown>;
-  return (
-    ["left", "top", "width", "height"].every((key) => Number.isInteger(record[key])) &&
-    (record.left as number) >= 0 &&
-    (record.top as number) >= 0 &&
-    (record.width as number) > 0 &&
-    (record.height as number) > 0
   );
 }
 
@@ -431,7 +409,6 @@ export class BrokerCeremonyHost {
         tab: null,
         beforeIdentities: null,
         stopExposure: null,
-        publishHandoff: null,
         sendHandoff: null,
         deadline,
         claim: null,
@@ -464,20 +441,10 @@ export class BrokerCeremonyHost {
         confirmUrl: request.confirmUrl,
         ttlMs: request.ttlMs,
         tab,
-        // The rig's own lifetime is a backstop past the pairing window; if it
+        // The share's own lifetime is a backstop past the pairing window; if it
         // ever fires, the ceremony it belongs to is over.
         onExpired: () => {
           if (live !== null) void this.end(live, "the sign-in window outlived its own bound");
-        },
-        windowControl: {
-          showPhone: async () => {
-            const clip = await tab.windowControl.showPhone();
-            if (!validClip(clip)) throw new Error("broker did not return ceremony window bounds");
-            return clip;
-          },
-          restore: async () => {
-            await tab.windowControl.restore();
-          },
         },
       });
       if (exposure.kind === "unshowable") {
@@ -500,7 +467,6 @@ export class BrokerCeremonyHost {
         tab,
         beforeIdentities,
         stopExposure: exposure.kind === "exposed" ? exposure.stop : null,
-        publishHandoff: exposure.kind === "exposed" ? (exposure.publishHandoff ?? null) : null,
         sendHandoff: exposure.kind === "exposed" ? (exposure.sendHandoff ?? null) : null,
         deadline,
         claim: null,
@@ -762,23 +728,15 @@ export class BrokerCeremonyHost {
     live.ended ??= (async () => {
       await this.recordCeremonyIdentityRecency(live).catch(() => undefined);
       if (live.sendHandoff !== null && reason === "finished") {
-        // Default ShareGateway path: publish any broker-fetched one-time
+        // ShareGateway path: publish any broker-fetched one-time
         // `/install/channels?handoff=...` URL server-side on ShareGateway and
         // broadcast zero-URL `{ type: "handoff" }` over WS so the viewer
         // exchanges its authenticated session before the share closes.
         live.sendHandoff(handoffUrl);
         if (this.handoffGraceMs > 0) await this.sleep(this.handoffGraceMs);
-      } else if (handoffUrl !== undefined) {
-        if (live.publishHandoff !== null) {
-          // Legacy noVNC path (`TRUSTY_SQUIRE_LEGACY_NOVNC=1`): serve the sealed
-          // handoff artifact so the outer viewer tab transitions into
-          // /install/channels before websockify stops.
-          live.publishHandoff(handoffUrl);
-          if (this.handoffGraceMs > 0) await this.sleep(this.handoffGraceMs);
-        } else if (live.view.browser_location.kind === "host_screen") {
-          // Local desktop path: open /install/channels in the OS default browser.
-          void this.openExternalUrl(handoffUrl).catch(() => undefined);
-        }
+      } else if (handoffUrl !== undefined && live.view.browser_location.kind === "host_screen") {
+        // Local desktop path: open /install/channels in the OS default browser.
+        void this.openExternalUrl(handoffUrl).catch(() => undefined);
       }
       // Helpers first (they are the daemon's own children); then the tab.
       // The display and the browser stay with the broker.
@@ -937,12 +895,8 @@ function controlLabelFromElement(el: InteractiveElement): string {
 }
 
 /**
- * Expose a broker ceremony tab remotely.
- *
- * - Default (Model B Phase 2): uses `ShareGateway` (`live-share.ts`) over raw
- *   CDP with zero-URL `{ type: "handoff" }` on Finish.
- * - Legacy fallback: strictly behind `TRUSTY_SQUIRE_LEGACY_NOVNC=1`, delegates
- *   to `x11vnc`/`websockify`/noVNC (`exposeSharedBrokerCeremonyDisplay`).
+ * Expose a broker ceremony tab remotely via `ShareGateway` (`live-share.ts`)
+ * over raw CDP with zero-URL `{ type: "handoff" }` on Finish.
  */
 export async function exposeCeremonyDisplay(
   input: {
@@ -953,28 +907,13 @@ export async function exposeCeremonyDisplay(
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
-    windowControl: { showPhone: () => Promise<CeremonyDisplayClip>; restore: () => Promise<void> };
   },
   deps: {
-    env?: NodeJS.ProcessEnv;
     platform?: NodeJS.Platform;
-    exposeLegacyNoVnc?: typeof exposeSharedBrokerCeremonyDisplay;
     checkAlreadyVisible?: typeof isCeremonyTabAlreadyVisible;
   } = {},
 ): Promise<SharedCeremonyExposure> {
-  const env = deps.env ?? process.env;
   const platform = deps.platform ?? process.platform;
-  if (isLegacyNoVncEnabled(env)) {
-    const legacyExpose = deps.exposeLegacyNoVnc ?? exposeSharedBrokerCeremonyDisplay;
-    return await legacyExpose(
-      input.profileDir,
-      input.onExpired,
-      input.windowControl,
-      input.callerHasDisplay,
-      input.namedTunnel ?? namedTunnelConfig(env),
-    );
-  }
-
   const checkVisible = deps.checkAlreadyVisible ?? isCeremonyTabAlreadyVisible;
   const localScreen = checkVisible(input.profileDir, input.callerHasDisplay, platform);
   if (localScreen.visible) {
@@ -1027,7 +966,6 @@ export function operatorCeremonyTab(
     | "rpc"
     | "ceremonyFetchText"
     | "ceremonyReadProviderIdentities"
-    | "ceremonyWindowControl"
     | "closeSession"
     | "disconnect"
   > &
@@ -1068,7 +1006,6 @@ export function operatorCeremonyTab(
       throw error;
     }
     const owned = sessionId;
-    const windowControl = operator.ceremonyWindowControl(principal, owned);
     return {
       navigate: async (targetUrl: string) => {
         const res = await operator.rpc(
@@ -1144,9 +1081,7 @@ export function operatorCeremonyTab(
             }) => await operator.ceremonyStartShare!(principal, owned, shareOptions),
           }
         : {}),
-      windowControl,
       close: async () => {
-        await windowControl.restore().catch(() => undefined);
         await operator
           .closeSession(principal, { sessionId: owned }, randomUUID())
           .catch(() => undefined);

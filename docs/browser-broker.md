@@ -316,18 +316,17 @@ any account exists and still refuse a second account afterwards.
 `broker-only-path-acceptance.test.ts` proves both behaviours against a real
 broker, real Chrome, and real MCP stdio servers.
 
-Connect's already-provisioned preflight first reads the stored session and a
-byte copy of the profile's cookie store (`detectProviderSessionsFromProfile`).
-That read takes no profile SQLite lock. An absent Google marker goes straight
-to the ceremony. A present marker is confirmed through the shared broker
-using the profile browser's own cookie jar. A Gmail Atom feed title of
-`Gmail - Inbox for <email>` confirms the session. If Gmail does not confirm it,
-the broker checks the protected Google Account personal-info page for a
-server-rendered account chip with an email address. Gmail can refuse feed
-access before the inbox has established its own session. Both reads use the
-same identity-neutral ceremony tab, and only the liveness state crosses IPC.
-An unreadable snapshot or failed live check reports `unverified`; a rejected
-Google session enters the ordinary Google refresh ceremony on plain `connect`.
+Connect's already-provisioned preflight checks the stored session and validates
+the account token. Reading a byte copy of the profile's cookie store
+(`detectProviderSessionsFromProfile`, taking no profile SQLite lock) and
+confirming live Google sessions through the broker are best-effort informational
+checks for `account.providers` — missing, stale, or unreadable provider cookies
+do not fail a validly bound install or force a re-ceremony. A Gmail Atom feed
+title of `Gmail - Inbox for <email>` confirms a live Google session when
+checked; if Gmail does not confirm it, the broker checks the protected Google
+Account personal-info page for a server-rendered account chip with an email
+address. Both reads use the same identity-neutral ceremony tab, and only the
+liveness state crosses IPC.
 
 The broker daemon owns the ceremony end to end
 (`apps/mcp/src/bot/broker/ceremony.ts`): `connect` starts or joins a live
@@ -336,29 +335,36 @@ the caller's host-agent config destination, including a custom
 `OPENCODE_CONFIG`, for the same claim. The daemon polls the install `/status`,
 retains its single-use claim, and retries session/config finalization after a
 failure until the pairing deadline. Configs joined during finalization are
-written before it completes. A successful in-profile Google claim establishes
-the Google session; a post-claim cookie snapshot can still be empty while the
-broker holds Chrome and must not override that evidence. No provider list is
-persisted in the account session file. The optional 2Captcha vault write is best-effort with a
-three-second timeout.
+written before it completes. `account.providers` records observed or
+ceremony-established providers as informational metadata without persisting a
+provider list in the account session file. The optional 2Captcha vault write is
+best-effort with a three-second timeout.
 
 The wizard records Finish through the same-origin
 `POST /v1/mcp/install/:code/finish`; it navigates to Connected only after an
 acknowledgement. Each request has a five-second timeout, with up to three
 attempts; a failure leaves a retryable Finish control. `/status` reports
 `finished` even after the claim's token has been delivered. The daemon closes
-the tab and noVNC exposure only after successful finalization and Finish; a
-scoped GitHub refresh also requires that provider session. The pairing deadline
-ends the ceremony regardless. Starts remain serialized with terminal cleanup,
-so a new exposure cannot compete with helpers that are still closing. No
-loopback callback and no tab observation take part. A broker started before
-this ceremony existed answers `ceremony` with `unknown_method`; `connect`
-reports that as an outdated service to restart.
-With `--skip-browser`, the claim happens in a different browser, so
-`probeProviderSessionsAfterCeremony` still checks the bot profile afterward.
-It may poll committed-cookie snapshots for up to 45 seconds, awaiting Google
-and any explicitly requested provider. An unreadable snapshot is unknown,
-not proof of sign-out.
+the tab and `ShareGateway` exposure only after successful finalization and
+Finish (sending a zero-URL WebSocket handoff signal so the viewer establishes
+its own signed-in session on `/install/channels` via single-use `/handoff`).
+For scoped relogin, the in-profile broker ceremony holds the tab open past
+Finish until the requested provider session is detected only for
+`--force-relogin=github` (because an in-profile Google claim establishes Google
+directly); for link-only `connect --skip-browser`, plain `connect` settles
+`connected` after claim without waiting on or requiring bot-profile provider
+cookies, while an explicit `--force-relogin=google` or
+`--force-relogin=github` with `--skip-browser` runs the CLI's post-claim
+profile check and reports `no-browser` (`requested_provider_missing`) if the
+requested provider did not land in the bot profile. The pairing deadline ends
+the ceremony regardless. Starts remain serialized with terminal cleanup, so a
+new exposure cannot compete with helpers that are still closing. No loopback
+callback and no tab observation take part. A broker started before this
+ceremony existed answers `ceremony` with `unknown_method`; `connect` reports
+that as an outdated service to restart. With plain `--skip-browser`, `connect`
+prints the link-only sign-in URL for the user's own browser, opens no bot
+browser, and settles `connected` after claim; sites that later need browser
+auth prompt lazily via authenticated live-share.
 
 When an install does need the login ceremony, the daemon opens the confirm
 page as a TAB in the shared broker browser — an ordinary operator session it
@@ -367,71 +373,54 @@ lock. **There is no fallback browser.** The broker is the only
 thing in the product that launches one: with no resident broker the installer first starts its user service (which requires
 no enrollment), whose browser hosts the tab. A host with a screen (`hasDisplay()` in
 `apps/mcp/src/bot/display-env.ts`) launches that Chrome on the machine
-display — no Xvfb, no noVNC. That decision is the daemon's, taken when it
+display — no Xvfb, no tunnel. That decision is the daemon's, taken when it
 launches its Chrome: a broker started without DISPLAY (over SSH, or from a
 user service) cannot see the GUI session's display and parks its Chrome on a
-private Xvfb. A later connect from a screened terminal keeps the noVNC
-exposure for that Chrome rather than refusing — nothing here can move a live
-Chrome between X displays, and the profile that Chrome holds is the one the
-ceremony needs. Headless hosts likewise use the broker's private Xvfb and the
-daemon exposes it over noVNC for the ceremony (the x11vnc + websockify + tunnel
-helpers are the daemon's own children, reaped when the ceremony ends);
-`connect` prints the URL — a tab no human can see is a tab no human can
-complete.
+private Xvfb (`apps/mcp/src/bot/xvfb-display.ts`, spawned with `-nolisten tcp`
+and a mode-`0600` Xauthority inside the profile directory — zero network
+exposure and zero `x11vnc`/`websockify`/noVNC processes). Headless hosts and
+remote SSH callers stream only the ceremony tab over the single WebSocket
+`ShareGateway` (`apps/mcp/src/bot/driver/squirewright/share-gateway.ts` +
+`live-share.ts`, fronted by an optional operator-managed named tunnel or an
+on-demand `cloudflared` quick tunnel); `connect` prints the single-use URL — a
+tab no human can see is a tab no human can complete.
 The ceremony lands where the PERSON RUNNING CONNECT can see it, and the
 broker's own environment never decides that: its Chrome may sit on the
 machine's screen while connect runs over SSH, or on a private Xvfb while
 connect runs at the desk. The tab counts as already visible only when the
 holder is on the machine's own screen AND this connect has one (`hasDisplay()`
 in `apps/mcp/src/bot/display-env.ts`, evaluated by `connect` and sent as
-`callerHasDisplay`); every other named display — the
-broker's Xvfb, or the host's screen seen from a screenless connect — is
-exposed over noVNC. The noVNC URL therefore shows whatever that display is
-carrying, the machine's own desktop included; the disclosure label says so.
+`callerHasDisplay`); every other case — the broker's Xvfb, or a host desktop
+reached from a screenless SSH/TTY `connect` — streams the ceremony tab over
+`ShareGateway` without popping or disturbing desktop windows.
 Display discovery reads the live Chrome process tree: Chrome
 can erase its main process environment while children retain DISPLAY/XAUTHORITY.
 The holder's own evidence classifies its display: every rig this repo starts
 sets DISPLAY and XAUTHORITY together, so a holder carrying DISPLAY without
 XAUTHORITY is provably on the machine's screen (startx/xinit, WSLg and several
-display managers do not export it). A display no evidence can name is
-unshowable and stops the ceremony immediately — except where windows are drawn
-natively (macOS, Windows), which has no X display to discover and no rig it
-could be hiding on. A failed noVNC exposure stops it immediately too.
-Cleanup removes the ceremony's helpers and tab, preserving the broker's browser
-and display even on setup failure.
+display managers do not export it). A failed `ShareGateway` exposure stops the
+ceremony immediately.
+Cleanup tears down the `ShareGateway` session and ceremony tab, preserving the
+broker's browser and display even on setup failure.
 `shared-ceremony-exposure.test.ts`, `broker-ceremony.test.ts`, and
 `broker-connect-attach.test.ts` pin these contracts.
 
 The ceremony adopts the browser's current proxy identity instead of requesting
 a conflicting bare browser. Its `ceremony` open bypasses account binding so
-sign-in can create the Google session that ordinary account-acting sessions
-require. Ordinary agent-facing `open` admission is unchanged.
+sign-in can create the session for the newly bound account. Ordinary
+agent-facing `open` admission is unchanged.
 
-Known property of that exposure, decided with the connect-browser-claim work:
-the noVNC URL shows the WHOLE shared display, not just the ceremony tab. While
-the ceremony runs (bounded by its deadline), anyone holding the URL can see —
-and, x11vnc not being view-only, drive — every tab the shared browser is
-running, including sibling operator sessions' tabs. The window is the
-ceremony deadline, and the URL is single-use: a fresh VNC password is minted
-per ceremony and the quick tunnel is torn down when the ceremony ends. Beyond
-the daemon's own pairing deadline, `registerRemoteLoginRigCleanup` arms a
-rig-owned lifetime — `LOGIN_RIG_OWNED_LIFETIME_MS` in
-`apps/mcp/src/pairing-ttl.ts`, the pairing-token window plus a short grace, a
-constant rather than an environment knob — when the rig is registered, so the
-display is never published past that bound; it reaps the helpers and leaves the
-daemon running. The
-`isOwnedLoginRigXauthority` check keeps real user desktops out of scope —
-this paragraph covers the broker's own rig only. This is a decision, not an
-oversight: do not narrow it without the maintainer's word.
+Because `ShareGateway` streams only the ceremony tab over CDP (rather than an
+entire X display), sibling sessions' tabs and any host desktop windows remain
+isolated from the ceremony viewer. The share link is single-use, bounded by the
+ceremony deadline, and torn down when the ceremony completes or expires.
 
 The exposure is warned about only where it is a real disclosure. The ceremony
 prints the shared-browser warning only when the tab lands on a real
 human-facing screen in the browser the person running connect is already using
 — the same browser later Trusty Squire sessions keep opening tabs in, so agent
-work then shares a browser with their own browsing. The headless noVNC
-ceremony prints no warning at all: its tabs all belong to the same owner,
-acting for the same account, on a link handed to themselves, so nothing is
-disclosed. The noVNC banner still carries the URL and password.
+work then shares a browser with their own browsing. The remote `ShareGateway`
+ceremony prints no shared-desktop warning (and no VNC password prompt);
 `sharedBrowserDisclosureWarning` in `apps/mcp/src/bot/google-login.ts` is the
 single place that decides it.
 

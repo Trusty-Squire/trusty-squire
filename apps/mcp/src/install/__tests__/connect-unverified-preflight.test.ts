@@ -67,7 +67,7 @@ afterEach(async () => {
 });
 
 describe("connect unverified preflight", () => {
-  it("refreshes host config without claiming the machine is connected", async () => {
+  it("refreshes host config and settles connected with unchecked provider metadata when profile is busy", async () => {
     const output: string[] = [];
     const warn = vi.spyOn(console, "warn").mockImplementation((message?: unknown) => {
       output.push(String(message));
@@ -90,7 +90,7 @@ describe("connect unverified preflight", () => {
       mcpServers?: Record<string, unknown>;
     };
     expect(config.mcpServers?.squire).toBeDefined();
-    expect(output.join("\n")).toContain("profile is in use by another Trusty Squire session");
-    expect(output.join("\n")).not.toContain("Already connected");
+    expect(output.join("\n")).toContain("Already connected");
+    expect(output.join("\n")).toContain("Google not checked; GitHub not checked");
   });
 });

@@ -341,11 +341,33 @@ export function createSquirewrightLiveShareProvider(
       configured.enabledFetch &&
       !(typeof driver.hasProxyAuth === "function" && driver.hasProxyAuth())
     ) {
-      disableCalls.push(
-        driver.client
-          .send("Fetch.disable", undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 })
-          .catch(() => undefined),
-      );
+      if (
+        typeof driver.hasAllowedCookieOriginsForSession === "function" &&
+        driver.hasAllowedCookieOriginsForSession(cdpSessionId)
+      ) {
+        disableCalls.push(
+          driver.client
+            .send(
+              "Fetch.enable",
+              {
+                patterns: [{ urlPattern: "*", requestStage: "Request" }],
+                handleAuthRequests: false,
+              },
+              { sessionId: cdpSessionId, timeoutMs: 2_000 },
+            )
+            .catch(async () => {
+              if (typeof driver.failClosedScopedSession === "function") {
+                await driver.failClosedScopedSession(cdpSessionId).catch(() => undefined);
+              }
+            }),
+        );
+      } else {
+        disableCalls.push(
+          driver.client
+            .send("Fetch.disable", undefined, { sessionId: cdpSessionId, timeoutMs: 2_000 })
+            .catch(() => undefined),
+        );
+      }
     }
     await Promise.all(disableCalls);
   };

@@ -125,10 +125,7 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
           },
           id,
         );
-        if (
-          rawResp.callerSinkDelivery !== undefined ||
-          rawResp.callerSinkReconcile !== undefined
-        ) {
+        if (rawResp.callerSinkDelivery !== undefined || rawResp.callerSinkReconcile !== undefined) {
           const safeReply = { ...rawResp };
           delete safeReply.callerSinkDelivery;
           delete safeReply.callerSinkReconcile;
@@ -158,36 +155,43 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
       const reply = await withServingAccountId(
         account?.accountId ?? null,
         async () =>
-          await withBrokerNotifier(notifyUser, async () =>
-            await this.operator.withRegisteredRequest(
-              this.principal,
-              requestId,
-              async (registeredSignal) => {
-                if (signal?.aborted) onAbort();
-                return await this.operator.call(
-                  this.principal,
-                  "open",
-                  {
-                    serviceUrl: url,
-                    repl: true,
-                    ...(options?.profile !== undefined ? { profile: options.profile } : {}),
-                    ...(options?.ephemeral === true ? { ephemeral: true } : {}),
-                    ...(options?.ephemeralIdleTtlMs !== undefined
-                      ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }
-                      : {}),
-                    ...(options?.background !== undefined ? { background: options.background } : {}),
-                    ...(options?.proxy !== undefined ? { proxy: options.proxy } : {}),
-                    ...(options?.captureDestination !== undefined
-                      ? { captureDestination: options.captureDestination }
-                      : {}),
-                    ...(options?.restrictedObserve === true ? { restrictedObserve: true } : {}),
-                    ...(account ? { account } : {}),
-                  },
-                  requestId,
-                  registeredSignal,
-                );
-              },
-            ),
+          await withBrokerNotifier(
+            notifyUser,
+            async () =>
+              await this.operator.withRegisteredRequest(
+                this.principal,
+                requestId,
+                async (registeredSignal) => {
+                  if (signal?.aborted) onAbort();
+                  return await this.operator.call(
+                    this.principal,
+                    "open",
+                    {
+                      serviceUrl: url,
+                      repl: true,
+                      ...(options?.profile !== undefined ? { profile: options.profile } : {}),
+                      ...(options?.ephemeral === true ? { ephemeral: true } : {}),
+                      ...(options?.ephemeralIdleTtlMs !== undefined
+                        ? { ephemeralIdleTtlMs: options.ephemeralIdleTtlMs }
+                        : {}),
+                      ...(options?.background !== undefined
+                        ? { background: options.background }
+                        : {}),
+                      ...(options?.proxy !== undefined ? { proxy: options.proxy } : {}),
+                      ...(options?.captureDestination !== undefined
+                        ? { captureDestination: options.captureDestination }
+                        : {}),
+                      ...(options?.restrictedObserve === true ? { restrictedObserve: true } : {}),
+                      ...(options?.allowedCookieOrigins !== undefined
+                        ? { allowedCookieOrigins: [...options.allowedCookieOrigins] }
+                        : {}),
+                      ...(account ? { account } : {}),
+                    },
+                    requestId,
+                    registeredSignal,
+                  );
+                },
+              ),
           ),
       );
       if (!record(reply) || !record(reply.observation)) {
@@ -218,13 +222,15 @@ export class InProcessOperatorPrincipal implements OperatorRpcTransport {
     const reply = await withServingAccountId(
       account?.accountId ?? null,
       async () =>
-        await withBrokerNotifier(notifyUser, async () =>
-          await this.operator.call(
-            this.principal,
-            "close",
-            { sessionId, ...(account ? { account } : {}) },
-            requestId,
-          ),
+        await withBrokerNotifier(
+          notifyUser,
+          async () =>
+            await this.operator.call(
+              this.principal,
+              "close",
+              { sessionId, ...(account ? { account } : {}) },
+              requestId,
+            ),
         ),
     );
     if (!record(reply)) throw new BrokerRefusal("invalid_broker_result", "Invalid close reply");

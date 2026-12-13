@@ -84,8 +84,19 @@ describe("logout", () => {
 });
 
 describe("decideConnectPreflight", () => {
-  it("refreshes config without a connected claim when the live probe fails", () => {
-    expect(decideConnectPreflight(boundSession, true, null)).toEqual({ kind: "unverified" });
+  it("treats a valid bound session as provisioned even when providers are empty or null", () => {
+    expect(decideConnectPreflight(boundSession, true, null)).toEqual({
+      kind: "provisioned",
+      providers: null,
+    });
+    expect(decideConnectPreflight(boundSession, true, [])).toEqual({
+      kind: "provisioned",
+      providers: [],
+    });
+    expect(decideConnectPreflight(boundSession, true, ["github"])).toEqual({
+      kind: "provisioned",
+      providers: ["github"],
+    });
     const message = preflightUnverifiedMessage("profile is in use");
     expect(message).toContain("profile is in use");
     expect(message).toContain("config was refreshed");
@@ -97,15 +108,13 @@ describe("decideConnectPreflight", () => {
   });
 });
 
-// The external-browser probe's wait list and the gate's demand list are the
-// same contract seen from two sides. When they drifted, a run whose Google sign-in had just
-// succeeded was rejected `no_google_session`: the probe stopped at the first
-// non-empty read — GitHub cookies already on disk from an earlier run — while
-// Google's were still inside Chrome's commit window.
-describe("providersConnectMustAwait matches the external-browser success gate", () => {
+describe("providersConnectMustAwait matches the explicit provider refresh gate", () => {
   const cases: Array<undefined | "google" | "github"> = [undefined, "google", "github"];
 
-  it("waits for exactly the providers that would satisfy the gate", () => {
+  it("waits only for explicitly requested providers and satisfies decideConnectComplete", () => {
+    expect(providersConnectMustAwait(undefined)).toEqual([]);
+    expect(providersConnectMustAwait("google")).toEqual(["google"]);
+    expect(providersConnectMustAwait("github")).toEqual(["github"]);
     for (const requested of cases) {
       const awaited = providersConnectMustAwait(requested);
       expect(decideConnectComplete(awaited, requested), `requested=${requested}`).toEqual({
@@ -113,72 +122,38 @@ describe("providersConnectMustAwait matches the external-browser success gate", 
       });
     }
   });
-
-  it("always waits for Google, whatever was explicitly requested", () => {
-    for (const requested of cases) {
-      expect(providersConnectMustAwait(requested), `requested=${requested}`).toContain("google");
-    }
-  });
-
-  it("never lets a stale GitHub cookie answer for a Google sign-in still committing", () => {
-    // What the probe would see on its first read in the reported state.
-    expect(decideConnectComplete(["github"])).toEqual({
-      ok: false,
-      reason: "no_google_session",
-    });
-    // So "github" alone must never be the whole wait list.
-    for (const requested of cases) {
-      expect(providersConnectMustAwait(requested), `requested=${requested}`).not.toEqual([
-        "github",
-      ]);
-    }
-  });
 });
 
-describe("decideConnectComplete (connect's success gate)", () => {
-  it("accepts a completed in-profile ceremony without a post-claim probe", () => {
+describe("decideConnectComplete (no hard Google cookie gate)", () => {
+  it("accepts claimed installs (including --skip-browser and non-Google logins) without Google cookies", () => {
     expect(decideConnectComplete(null, undefined, true)).toEqual({ ok: true });
+    expect(decideConnectComplete(null, undefined, false)).toEqual({ ok: true });
+    expect(decideConnectComplete([], undefined, false)).toEqual({ ok: true });
+    expect(decideConnectComplete(["github"], undefined, false)).toEqual({ ok: true });
+    expect(decideConnectComplete(["google"], undefined, false)).toEqual({ ok: true });
+    expect(decideConnectComplete(["google", "github"], undefined, false)).toEqual({ ok: true });
+  });
+
+  it("gates only an explicitly requested --force-relogin=<provider>", () => {
     expect(decideConnectComplete([], "google", true)).toEqual({ ok: true });
-    expect(decideConnectComplete([], "github", true)).toEqual({
+    expect(decideConnectComplete([], "google", false)).toEqual({
       ok: false,
       reason: "requested_provider_missing",
     });
-  });
-
-  it("passes an external-browser claim only with a live Google session", () => {
-    expect(decideConnectComplete(["google"])).toEqual({ ok: true });
-    expect(decideConnectComplete(["google", "github"])).toEqual({ ok: true });
-  });
-
-  it("fails when an external-browser ceremony left no live Google session", () => {
-    expect(decideConnectComplete([])).toEqual({ ok: false, reason: "no_google_session" });
-    expect(decideConnectComplete(["github"])).toEqual({
-      ok: false,
-      reason: "no_google_session",
-    });
-  });
-
-  it("fails closed when the external-browser probe itself failed", () => {
-    // Unverifiable is not verified: reporting success here is exactly how an
-    // install ended up "connected" with no session behind it.
-    expect(decideConnectComplete(null)).toEqual({ ok: false, reason: "probe_failed" });
-  });
-
-  it("fails when a scoped --force-relogin provider didn't land", () => {
     expect(decideConnectComplete(["google"], "github")).toEqual({
       ok: false,
       reason: "requested_provider_missing",
+    });
+    expect(decideConnectComplete(null, "github")).toEqual({
+      ok: false,
+      reason: "probe_failed",
     });
     expect(decideConnectComplete(["google", "github"], "github")).toEqual({ ok: true });
   });
 });
 
 describe("connectIncompleteMessage", () => {
-  const reasons: ConnectIncompleteReason[] = [
-    "probe_failed",
-    "no_google_session",
-    "requested_provider_missing",
-  ];
+  const reasons: ConnectIncompleteReason[] = ["probe_failed", "requested_provider_missing"];
 
   it("always routes the fix back through connect, never the removed command", () => {
     for (const reason of reasons) {
@@ -190,12 +165,18 @@ describe("connectIncompleteMessage", () => {
     }
   });
 
-  it("explains why --skip-browser can't establish the session", () => {
-    expect(connectIncompleteMessage("no_google_session", true)).toContain("--skip-browser");
-    expect(connectIncompleteMessage("no_google_session", false)).not.toContain("--skip-browser");
-    expect(connectIncompleteMessage("no_google_session", true)).toContain(
-      "connect --force-relogin",
+  it("explains why --skip-browser can't establish an explicitly requested provider session", () => {
+    expect(connectIncompleteMessage("requested_provider_missing", true, "github")).toContain(
+      "--skip-browser",
     );
-    expect(connectIncompleteMessage("no_google_session", true)).toContain("fresh browser sign-in");
+    expect(connectIncompleteMessage("requested_provider_missing", false, "github")).not.toContain(
+      "--skip-browser",
+    );
+    expect(connectIncompleteMessage("requested_provider_missing", true, "github")).toContain(
+      "connect --force-relogin=github",
+    );
+    expect(connectIncompleteMessage("requested_provider_missing", true, "github")).toContain(
+      "fresh browser sign-in",
+    );
   });
 });

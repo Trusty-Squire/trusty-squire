@@ -524,13 +524,13 @@ export class RawCdpClient {
   /** Enable flattened auto-attach for pages and OOPIFs (zero `Runtime.enable`). */
   async enableFlatAutoAttach(
     sessionId?: string,
-    options: { timeoutMs?: number; signal?: AbortSignal } = {},
+    options: { timeoutMs?: number; signal?: AbortSignal; waitForDebuggerOnStart?: boolean } = {},
   ): Promise<void> {
     await this.send(
       "Target.setAutoAttach",
       {
         autoAttach: true,
-        waitForDebuggerOnStart: false,
+        waitForDebuggerOnStart: options.waitForDebuggerOnStart === true,
         flatten: true,
       },
       {
@@ -589,10 +589,14 @@ export class RawCdpClient {
       }
       return evaluated.result?.value as T;
     } finally {
-      await this.send("Runtime.releaseObjectGroup", { objectGroup }, {
-        sessionId: options.sessionId,
-        timeoutMs: 2_000,
-      }).catch(() => undefined);
+      await this.send(
+        "Runtime.releaseObjectGroup",
+        { objectGroup },
+        {
+          sessionId: options.sessionId,
+          timeoutMs: 2_000,
+        },
+      ).catch(() => undefined);
     }
   }
 

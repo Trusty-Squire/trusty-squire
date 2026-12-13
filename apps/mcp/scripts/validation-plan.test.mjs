@@ -59,7 +59,7 @@ describe("fail-closed validation plan", () => {
     expect(plan(["apps/mcp/vitest.tiers.ts"]).kind).toBe(PLAN_KIND.FULL);
     expect(plan(["pnpm-lock.yaml"]).kind).toBe(PLAN_KIND.FULL);
     expect(plan(["package.json"]).kind).toBe(PLAN_KIND.FULL);
-    expect(plan(["apps/mcp/src/bot/ceremony-window.ts"]).kind).toBe(PLAN_KIND.FULL);
+    expect(plan(["apps/mcp/src/bot/xvfb-display.ts"]).kind).toBe(PLAN_KIND.FULL);
     expect(
       plan(["apps/mcp/src/bot/driver/squirewright/driver.ts"]).reason.startsWith(
         "BROWSER_BROKER_CONFIG_CONE:",

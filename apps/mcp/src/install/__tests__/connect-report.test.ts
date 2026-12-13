@@ -68,19 +68,29 @@ describe("buildConnectReport", () => {
     ).toEqual(otherHolder);
   });
 
-  // The no-ceremony fast path opens nothing — it reads the profile's cookie
-  // store — so its `connected` must not pass for a probed one. The human copy
-  // on that branch already warns those cookies can outlive the real session.
-  it("marks a connected answer read off the cookie store as exactly that", () => {
+  it("reports a provisioned bound install as connected with informational provider metadata", () => {
     const provisioned = classify({
       outcome: { kind: "provisioned", account_id: "acc_1", providers: ["google", "github"] },
     });
     expect(provisioned).toEqual({
       state: "connected",
       terminal: true,
-      reason: "cached_cookie_evidence",
+      reason: null,
       sign_in_url: null,
       account: { id: "acc_1", providers: ["google", "github"] },
+      holder: noneHolder,
+      browser_location: noBrowser,
+    });
+
+    const nonGoogleProvisioned = classify({
+      outcome: { kind: "provisioned", account_id: "acc_1", providers: [] },
+    });
+    expect(nonGoogleProvisioned).toEqual({
+      state: "connected",
+      terminal: true,
+      reason: null,
+      sign_in_url: null,
+      account: { id: "acc_1", providers: [] },
       holder: noneHolder,
       browser_location: noBrowser,
     });
@@ -98,7 +108,7 @@ describe("buildConnectReport", () => {
     expect(afterCeremony.sign_in_url).toBeNull();
   });
 
-  it("reports an in-profile claim as connected without cookie evidence", () => {
+  it("reports an in-profile claim as connected without fabricating Google providers", () => {
     const report = classify({
       outcome: {
         kind: "ceremony_complete",
@@ -106,11 +116,11 @@ describe("buildConnectReport", () => {
         providers: null,
         in_profile_ceremony: true,
       },
-      browser_location: { kind: "virtual", url: "https://example.test/novnc" },
+      browser_location: { kind: "virtual", url: "https://example.test/s/tok/" },
     });
     expect(report.state).toBe("connected");
     expect(report.reason).toBeNull();
-    expect(report.account).toEqual({ id: "acc_1", providers: ["google"] });
+    expect(report.account).toEqual({ id: "acc_1", providers: null });
   });
 
   it("never reports connected from an unverified machine claim", () => {
@@ -124,9 +134,12 @@ describe("buildConnectReport", () => {
     expect(report.sign_in_url).toBeNull();
   });
 
-  it("fails closed when the --skip-browser post-ceremony probe itself failed", () => {
-    expect(decideConnectComplete(null)).toEqual({ ok: false, reason: "probe_failed" });
-    const report = classify({
+  it("settles --skip-browser and non-Google claims as connected even when providers are null or empty", () => {
+    expect(decideConnectComplete(null)).toEqual({ ok: true });
+    expect(decideConnectComplete([])).toEqual({ ok: true });
+    expect(decideConnectComplete(["github"])).toEqual({ ok: true });
+
+    const nullProviders = classify({
       outcome: {
         kind: "ceremony_complete",
         account_id: "acc_1",
@@ -134,12 +147,24 @@ describe("buildConnectReport", () => {
       },
       holder: otherHolder,
     });
-    expect(report.state).toBe("busy");
-    expect(report.reason).toBe("profile_unverifiable");
-    // The ceremony claimed the install and the session was written before the
-    // probe threw, so the binding is proven; `providers: null` is the probe
-    // saying it could not look, which is not the same as seeing none.
-    expect(report.account).toEqual({ id: "acc_1", providers: null });
+    expect(nullProviders.state).toBe("connected");
+    expect(nullProviders.reason).toBeNull();
+    expect(nullProviders.account).toEqual({ id: "acc_1", providers: null });
+
+    // An explicitly requested --force-relogin=<provider> still fails closed if the probe failed.
+    expect(decideConnectComplete(null, "github")).toEqual({ ok: false, reason: "probe_failed" });
+    const scopedProbeFail = classify({
+      outcome: {
+        kind: "ceremony_complete",
+        account_id: "acc_1",
+        providers: null,
+        requested_provider: "github",
+      },
+      holder: otherHolder,
+    });
+    expect(scopedProbeFail.state).toBe("busy");
+    expect(scopedProbeFail.reason).toBe("profile_unverifiable");
+    expect(scopedProbeFail.account).toEqual({ id: "acc_1", providers: null });
   });
 
   it("puts the still-live sign-in URL in its own field, never mixed with other links", () => {
@@ -264,7 +289,7 @@ describe("buildConnectReport", () => {
     expect(report.browser_location).toEqual({ kind: "none" });
   });
 
-  it("maps skip-browser leftover with no Google session to no-browser", () => {
+  it("settles skip-browser and non-Google installs as connected without provider_session_missing", () => {
     const report = classify({
       outcome: {
         kind: "ceremony_complete",
@@ -272,11 +297,8 @@ describe("buildConnectReport", () => {
         providers: [],
       },
     });
-    expect(report.state).toBe("no-browser");
-    expect(report.reason).toBe("provider_session_missing");
-    // The run bound this machine to that account before the probe answered —
-    // reporting no account would deny a binding connect had just written.
-    // The empty provider list is what the probe actually saw.
+    expect(report.state).toBe("connected");
+    expect(report.reason).toBeNull();
     expect(report.account).toEqual({ id: "acc_1", providers: [] });
   });
 
@@ -351,14 +373,22 @@ describe("buildConnectReport", () => {
 });
 
 describe("human copy renders from the same facts", () => {
-  it("keeps the already-connected sentence", () => {
+  it("renders already-connected sentences with or without warm providers", () => {
     expect(alreadyConnectedMessage(["google", "github"], "Cursor")).toBe(
       "Already connected (google + github). Cursor config refreshed.",
     );
+    expect(alreadyConnectedMessage([], "Cursor")).toBe(
+      "Already connected. Cursor config refreshed.",
+    );
+    expect(alreadyConnectedMessage(null, "Cursor")).toBe(
+      "Already connected. Cursor config refreshed.",
+    );
   });
 
-  it("keeps the incomplete-reason sentences", () => {
-    expect(connectIncompleteMessage("no_google_session", true)).toContain("--skip-browser");
+  it("keeps the incomplete-reason sentences for explicit --force-relogin requests", () => {
+    expect(connectIncompleteMessage("requested_provider_missing", true, "github")).toContain(
+      "--skip-browser",
+    );
     expect(connectIncompleteMessage("probe_failed", true)).toContain("could not be verified");
   });
 });

@@ -12,11 +12,9 @@
 
 import { randomUUID } from "node:crypto";
 import { resolveBrokerSocket } from "./bot/broker/discovery.js";
+import { OperatorForwarder, type OperatorRpcTransport } from "./bot/broker/forwarder.js";
 import {
-  OperatorForwarder,
-  type OperatorRpcTransport,
-} from "./bot/broker/forwarder.js";
-import {
+  normalizeAllowedCookieOrigins,
   supportsBrokerClientSdkV1,
   supportsBrokerMultiSessionV1,
   supportsBrokerRpcV1,
@@ -138,6 +136,13 @@ export interface OpenClientSessionOptions {
   readonly captureDestination?: ClientCaptureDestination;
   /** When true, arms the pre-reveal restricted observe fence from startup. */
   readonly restrictedObserve?: boolean;
+  /**
+   * Optional per-session origin allowlist for outbound `Cookie` headers.
+   * Enforced inside the broker via CDP `Fetch` on this session's target family
+   * by stripping `Cookie` headers on requests outside these origins while
+   * preserving the single physical Chrome profile per broker.
+   */
+  readonly allowedCookieOrigins?: readonly string[];
   /** Explicit Unix socket path for the broker (defaults to `resolveBrokerSocket()`). */
   readonly socketPath?: string;
   /** Optional pre-built transport (`OperatorForwarder` or `InProcessOperatorPrincipal`). */
@@ -362,9 +367,7 @@ export interface SquireClientSession {
     pageId: string,
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<{ readonly closed: true; readonly pageId: string }>>;
-  identities(
-    options?: ClientRpcCallOptions,
-  ): Promise<ClientRpcReply<ProfileProviderIdentities>>;
+  identities(options?: ClientRpcCallOptions): Promise<ClientRpcReply<ProfileProviderIdentities>>;
   navigate(
     url: string,
     params?: PageScopeParams,
@@ -423,7 +426,9 @@ export interface SquireClientSession {
     params?: PageScopeParams,
     options?: ClientRpcCallOptions,
   ): Promise<ClientRpcReply<{ readonly stopped: true }>>;
-  shareStatus(options?: ClientRpcCallOptions): Promise<ClientRpcReply<{ readonly active: boolean }>>;
+  shareStatus(
+    options?: ClientRpcCallOptions,
+  ): Promise<ClientRpcReply<{ readonly active: boolean }>>;
   dialogs(
     params?: PageScopeParams,
     options?: ClientRpcCallOptions,
@@ -497,9 +502,11 @@ export interface SquireClientSession {
   ): Promise<ClientRpcReply<Record<string, unknown>>>;
 
   /** Detach the owned session and return a single-use resume token for owner/CLI handoff. */
-  handoff(
-    options?: ClientRpcCallOptions,
-  ): Promise<{ readonly sessionId: string; readonly resumeToken: string; readonly handedOff: true }>;
+  handoff(options?: ClientRpcCallOptions): Promise<{
+    readonly sessionId: string;
+    readonly resumeToken: string;
+    readonly handedOff: true;
+  }>;
 
   /** Close the browser session (and transport if created by `openSession`). */
   close(options?: ClientRpcCallOptions): Promise<void>;
@@ -565,14 +572,23 @@ function defaultGuardForAccount(account?: BrokerAccount): Pick<SessionGuard, "bi
  * Negotiates `clientSdkV1` capability before opening the session and fails fast
  * with `BrokerRefusal("broker_upgrade_required", ...)` if connected to an older broker.
  */
-export async function openSession(
-  options: OpenClientSessionOptions,
-): Promise<SquireClientSession> {
+export async function openSession(options: OpenClientSessionOptions): Promise<SquireClientSession> {
   if (typeof options.url !== "string" || options.url.trim().length === 0) {
     throw new BrokerRefusal("invalid_arguments", "openSession requires a non-empty url");
   }
   if (options.signal?.aborted) {
     throw options.signal.reason ?? new BrokerRefusal("cancelled", "openSession cancelled");
+  }
+  let normalizedAllowedCookieOrigins: string[] | undefined;
+  if (options.allowedCookieOrigins !== undefined) {
+    try {
+      normalizedAllowedCookieOrigins = normalizeAllowedCookieOrigins(options.allowedCookieOrigins);
+    } catch (err) {
+      throw new BrokerRefusal(
+        "invalid_arguments",
+        err instanceof Error ? err.message : "Invalid allowedCookieOrigins",
+      );
+    }
   }
 
   const ownsTransport = options.transport === undefined;
@@ -622,6 +638,9 @@ export async function openSession(
         ...(options.proxy !== undefined ? { proxy: options.proxy } : {}),
         captureDestination: wireDestination,
         ...(options.restrictedObserve === true ? { restrictedObserve: true } : {}),
+        ...(normalizedAllowedCookieOrigins !== undefined
+          ? { allowedCookieOrigins: normalizedAllowedCookieOrigins }
+          : {}),
       },
     );
   } catch (err) {
@@ -1018,8 +1037,7 @@ export async function openSession(
         typeof safeResp.result === "object" &&
         (safeResp.result as { pendingCallerSink?: boolean }).pendingCallerSink === true
       ) {
-        const msg =
-          "Broker awaited caller_sink confirmation but no delivery envelope was received";
+        const msg = "Broker awaited caller_sink confirmation but no delivery envelope was received";
         return {
           rpcVersion: 1,
           ok: false,
@@ -1066,7 +1084,9 @@ export async function openSession(
     if (fallback === undefined) return {};
     return {
       ...fallback,
-      ...(typeof r.docGen === "number" && fallback.docGen !== undefined ? { docGen: r.docGen } : {}),
+      ...(typeof r.docGen === "number" && fallback.docGen !== undefined
+        ? { docGen: r.docGen }
+        : {}),
     };
   };
 
@@ -1150,7 +1170,7 @@ export async function openSession(
     }
   };
 
-  const withCaptchaVision = async <T,>(
+  const withCaptchaVision = async <T>(
     reply: ClientRpcReply<T>,
     scope: PageScopeParams | undefined,
     callOpts?: ClientRpcCallOptions,
@@ -1236,8 +1256,7 @@ export async function openSession(
         opts,
       ),
     press: (key, params, opts) => rpc("page.press", { key, ...(params ?? {}) }, opts),
-    scroll: (direction, params, opts) =>
-      rpc("page.scroll", { direction, ...(params ?? {}) }, opts),
+    scroll: (direction, params, opts) => rpc("page.scroll", { direction, ...(params ?? {}) }, opts),
     screenshot: (params, opts) => rpc("page.screenshot", { ...(params ?? {}) }, opts),
     frames: (params, opts) => rpc("page.frames", { ...(params ?? {}) }, opts),
     share: (params, opts) => rpc("page.share", { ...(params ?? {}) }, opts),
@@ -1259,11 +1278,7 @@ export async function openSession(
       rpc("vault.fetch", params as unknown as Record<string, unknown>, opts),
     vaultGrant: (params, opts) => rpc("vault.grant", params, opts),
     vaultRevoke: (approvalId, reason, opts) =>
-      rpc(
-        "vault.revoke",
-        { approvalId, ...(reason !== undefined ? { reason } : {}) },
-        opts,
-      ),
+      rpc("vault.revoke", { approvalId, ...(reason !== undefined ? { reason } : {}) }, opts),
     vaultReveal: (params, opts) =>
       rpc("vault.reveal", params as unknown as Record<string, unknown>, opts),
     vaultPay: (params, opts) => rpc("vault.pay", params, opts),

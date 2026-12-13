@@ -26,7 +26,7 @@ import {
   namedTunnelConfig,
   startQuickViewTunnel,
   type NamedLoginTunnel,
-} from "../../remote-login-display.js";
+} from "../../xvfb-display.js";
 
 export type SquirewrightShareTunnel = {
   url: string;

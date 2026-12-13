@@ -196,7 +196,7 @@ function listProcesses(): Array<{ pid: number; args: string }> {
   return rows;
 }
 
-function findOwnedCeremonyProcesses(profileDir: string, testHome: string, vncPort: number) {
+function findOwnedCeremonyProcesses(profileDir: string, testHome: string) {
   const procs = listProcesses();
   return {
     chrome: procs.filter(
@@ -204,9 +204,7 @@ function findOwnedCeremonyProcesses(profileDir: string, testHome: string, vncPor
     ),
     xvfb: procs.filter((p) => /\bXvfb\b/.test(p.args) && p.args.includes(testHome)),
     x11vnc: procs.filter((p) => /\bx11vnc\b/.test(p.args) && p.args.includes(testHome)),
-    websockify: procs.filter(
-      (p) => p.args.includes("websockify") && p.args.includes(String(vncPort)),
-    ),
+    websockify: procs.filter((p) => p.args.includes("websockify") && p.args.includes(testHome)),
   };
 }
 
@@ -312,7 +310,7 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
   "production install Finish in real Chrome (Squirewright, zero Playwright)",
   () => {
     it(
-      "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish and a stalled first /handoff, redirects the outer noVNC tab to /install/channels, and cleans up Chrome/Xvfb/noVNC",
+      "enrolls via CLI connect against the production broker daemon, retries 3x 503 Finish and a stalled first /handoff, redirects the outer ShareGateway viewer tab to /install/channels, and cleans up Chrome/Xvfb with zero noVNC helpers",
       {
         timeout: 180_000,
       },
@@ -447,10 +445,7 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
                   const injected = isInstallChunk
                     ? buildTestDriverJs()
                     : buildOuterChannelsObserverJs();
-                  const buf = Buffer.concat([
-                    Buffer.concat(chunks),
-                    Buffer.from(injected, "utf8"),
-                  ]);
+                  const buf = Buffer.concat([Buffer.concat(chunks), Buffer.from(injected, "utf8")]);
                   const respHeaders = { ...upstreamRes.headers };
                   delete respHeaders["transfer-encoding"];
                   delete respHeaders["content-encoding"];
@@ -640,7 +635,6 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         const profileDir = join(home, ".trusty-squire", "chrome-profile");
         const socket = join(home, "broker.sock");
         const testTmp = join(home, "tmp");
-        const vncPort = await unusedPort();
         await mkdir(join(home, ".trusty-squire"), { recursive: true, mode: 0o700 });
         await mkdir(profileDir, { recursive: true, mode: 0o700 });
         await mkdir(testTmp, { recursive: true, mode: 0o700 });
@@ -660,15 +654,15 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           TRUSTY_SQUIRE_BROKER_UNIT: "",
           TRUSTY_SQUIRE_PROFILE_DIR: profileDir,
           TRUSTY_SQUIRE_BROKER_SOCKET: socket,
-          TRUSTY_SQUIRE_LEGACY_NOVNC: "1",
-          TS_LOGIN_PUBLIC_HOSTNAME: "finish-proof.invalid",
-          TS_LOGIN_LOCAL_PORT: String(vncPort),
+          TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1",
           UNIVERSAL_BOT_CHANNEL: "chrome",
           DBUS_SESSION_BUS_ADDRESS: "",
           XDG_RUNTIME_DIR: join(home, "runtime"),
         };
         delete daemonEnv.WAYLAND_DISPLAY;
         delete daemonEnv.TRUSTY_SQUIRE_ACCOUNT_ID;
+        delete daemonEnv.TS_LOGIN_PUBLIC_HOSTNAME;
+        delete daemonEnv.TS_LOGIN_LOCAL_PORT;
 
         let daemonLogs = "";
         daemon = spawnForTest(
@@ -713,13 +707,13 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           TRUSTY_SQUIRE_PROFILE_DIR: profileDir,
           TRUSTY_SQUIRE_BROKER_SOCKET: socket,
           TRUSTY_SQUIRE_API_BASE: proxyOrigin,
-          TS_LOGIN_PUBLIC_HOSTNAME: "finish-proof.invalid",
-          TS_LOGIN_LOCAL_PORT: String(vncPort),
           DBUS_SESSION_BUS_ADDRESS: "",
           XDG_RUNTIME_DIR: join(home, "runtime"),
         };
         delete connectEnv.WAYLAND_DISPLAY;
         delete connectEnv.TRUSTY_SQUIRE_ACCOUNT_ID;
+        delete connectEnv.TS_LOGIN_PUBLIC_HOSTNAME;
+        delete connectEnv.TS_LOGIN_LOCAL_PORT;
 
         connect = spawnForTest(
           process.execPath,
@@ -760,53 +754,45 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         handoffSuffix = `/v1/mcp/install/${encodeURIComponent(code)}/handoff`;
 
         const browserLocation = terminalReport?.browser_location as { kind: string; url?: string };
-        expect(browserLocation.url).toContain("finish-proof.invalid");
-        // Verify fragment carries both VNC password and 256-bit viewer handoff secret.
-        const noVncFrag = new URLSearchParams(new URL(browserLocation.url!).hash.replace(/^#/, ""));
-        expect(noVncFrag.get("p")).toBeTruthy();
-        expect((noVncFrag.get("h") ?? "").length).toBeGreaterThanOrEqual(32);
+        expect(browserLocation.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+\/s\/[A-Za-z0-9_-]+\/$/);
+        const shareParsedUrl = new URL(browserLocation.url!);
+        const sharePort = Number(shareParsedUrl.port);
+        const sharePath = shareParsedUrl.pathname;
+        const shareOrigin = shareParsedUrl.origin;
         if (evidenceDir) await writeFile(join(evidenceDir, "finish-connect.txt"), connectOutput);
 
-        // Verify the production daemon spawned real Chrome, owned Xvfb, x11vnc, and websockify/noVNC.
-        const noVncOrigin = `http://127.0.0.1:${vncPort}`;
-        await waitFor(
-          async () =>
-            fetch(noVncOrigin)
-              .then((r) => r.ok)
-              .catch(() => false),
-          15_000,
-        );
-        // Unauthenticated static handoff file must never be served on the public noVNC tunnel.
-        const unauthHandoff = await fetch(`${noVncOrigin}/ceremony-handoff.json`);
-        expect(unauthHandoff.status).toBe(404);
-        const liveProcs = findOwnedCeremonyProcesses(profileDir, home, vncPort);
+        // Verify the production daemon spawned real Chrome and private Xvfb with ZERO x11vnc/websockify processes.
+        const liveProcs = findOwnedCeremonyProcesses(profileDir, home);
         expect(liveProcs.chrome.length, daemonLogs).toBe(1);
         expect(liveProcs.xvfb.length, daemonLogs).toBeGreaterThanOrEqual(1);
-        expect(liveProcs.x11vnc.length, daemonLogs).toBeGreaterThanOrEqual(1);
-        expect(liveProcs.websockify.length, daemonLogs).toBeGreaterThanOrEqual(1);
+        expect(liveProcs.x11vnc.length, daemonLogs).toBe(0);
+        expect(liveProcs.websockify.length, daemonLogs).toBe(0);
 
-        // Open the REAL outer noVNC viewer page in a separate real Chrome (empty
+        // Unauthenticated handoff fetch without the viewer cookie must fail closed (401).
+        const unauthHandoff = await fetch(`${shareOrigin}${sharePath}handoff`, {
+          redirect: "manual",
+        });
+        expect(unauthHandoff.status).toBe(401);
+
+        // Open the REAL outer ShareGateway viewer page in a separate real Chrome (empty
         // profile, zero cookies) through a lightweight local proxy so we can observe
-        // the WebSocket RFB connect + sealed handoff artifact fetch + automatic redirect
+        // the WebSocket /stream connect + cookie-authenticated /handoff 302 redirect
         // to /install/channels after the broker retries the failed first /handoff call.
         let outerWsConnected = false;
-        let outerHandoffArtifactServed = false;
+        let outerHandoffRedirectServed = false;
         outerVncProxy = createHttpServer((req, res) => {
           const reqPath = req.url ?? "/";
           const upstreamReq = httpRequest(
             {
               hostname: "127.0.0.1",
-              port: vncPort,
+              port: sharePort,
               path: reqPath,
               method: req.method ?? "GET",
-              headers: { ...req.headers, host: `127.0.0.1:${vncPort}` },
+              headers: { ...req.headers, host: `127.0.0.1:${sharePort}` },
             },
             (upstreamRes) => {
-              if (
-                reqPath.startsWith("/handoff-") &&
-                (upstreamRes.statusCode ?? 0) === 200
-              ) {
-                outerHandoffArtifactServed = true;
+              if (reqPath.endsWith("/handoff") && (upstreamRes.statusCode ?? 0) === 302) {
+                outerHandoffRedirectServed = true;
               }
               res.writeHead(upstreamRes.statusCode ?? 200, upstreamRes.headers);
               upstreamRes.pipe(res);
@@ -823,13 +809,17 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           req.pipe(upstreamReq);
         });
         outerVncProxy.on("upgrade", (req, socket, head) => {
-          if ((req.url ?? "").startsWith("/websockify")) {
+          if ((req.url ?? "").endsWith("/stream")) {
             outerWsConnected = true;
           }
-          const upstream = netConnect(vncPort, "127.0.0.1", () => {
+          const upstream = netConnect(sharePort, "127.0.0.1", () => {
             const rawHeaders: string[] = [];
             for (let i = 0; i < req.rawHeaders.length; i += 2) {
-              rawHeaders.push(`${req.rawHeaders[i]}: ${req.rawHeaders[i + 1]}`);
+              const name = req.rawHeaders[i]!;
+              let value = req.rawHeaders[i + 1]!;
+              if (name.toLowerCase() === "host") value = `127.0.0.1:${sharePort}`;
+              if (name.toLowerCase() === "origin") value = shareOrigin;
+              rawHeaders.push(`${name}: ${value}`);
             }
             upstream.write(
               `${req.method ?? "GET"} ${req.url ?? "/"} HTTP/${req.httpVersion}\r\n${rawHeaders.join("\r\n")}\r\n\r\n`,
@@ -842,12 +832,12 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           socket.on("error", () => upstream.destroy());
         });
         await new Promise<void>((resolve) => outerVncProxy!.listen(0, "127.0.0.1", resolve));
-        const outerVncAddr = outerVncProxy.address();
-        if (outerVncAddr === null || typeof outerVncAddr === "string") {
+        const outerShareAddr = outerVncProxy.address();
+        if (outerShareAddr === null || typeof outerShareAddr === "string") {
           throw new Error("missing outerVncProxy address");
         }
-        const outerVncUrl = `http://127.0.0.1:${outerVncAddr.port}/${new URL(browserLocation.url!).hash}`;
-        const outerProfileDir = join(home, "outer-novnc-viewer-profile");
+        const outerShareUrl = `http://127.0.0.1:${outerShareAddr.port}${sharePath}`;
+        const outerProfileDir = join(home, "outer-share-viewer-profile");
         await mkdir(outerProfileDir, { recursive: true, mode: 0o700 });
         outerChrome = spawn(
           resolveSquirewrightChromeBinary()!,
@@ -856,13 +846,11 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
             "--no-sandbox",
             "--disable-gpu",
             `--user-data-dir=${outerProfileDir}`,
-            outerVncUrl,
+            outerShareUrl,
           ],
           { stdio: ["ignore", "ignore", "ignore"] },
         );
         await waitFor(() => outerWsConnected, 20_000);
-        // Allow RFB authentication to finish and start polling for handoff.
-        await new Promise((r) => setTimeout(r, 700));
 
         // Wait for the real wizard in Chrome to claim the install and the production
         // daemon to persist the claimed session, while keeping the ceremony open until Finish.
@@ -879,7 +867,8 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           );
         }
         await waitFor(() => latestDomState?.finishEnabled === true, 30_000);
-        expect((await fetch(noVncOrigin)).ok).toBe(true);
+        // Single-use URL ticket replay without the viewer cookie returns 410 Gone while live.
+        expect((await fetch(browserLocation.url!)).status).toBe(410);
 
         // After foreground connect exits, a second client joining gets the live ceremony.
         await client!.release();
@@ -915,24 +904,22 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         pendingActions.push("click_finish");
 
         // Verify Continue routes to /install/channels in real Chrome before teardown.
-        await waitFor(
-          () => {
-            if (!latestDomState?.url) return false;
-            try {
-              return new URL(latestDomState.url).pathname === "/install/channels";
-            } catch {
-              return false;
-            }
-          },
-          30_000,
-        );
+        await waitFor(() => {
+          if (!latestDomState?.url) return false;
+          try {
+            return new URL(latestDomState.url).pathname === "/install/channels";
+          } catch {
+            return false;
+          }
+        }, 30_000);
 
         // Verify the broker aborted the stalled first /handoff request, retried
-        // inside the owning bot Chrome session, published the sealed artifact to
-        // noVNC, and the outer noVNC viewer tab automatically redirected to
+        // inside the owning bot Chrome session, published the one-time handoff
+        // server-side on ShareGateway, broadcast zero-URL { type: "handoff" } over WS,
+        // and the outer ShareGateway viewer tab automatically redirected to
         // /install/channels and exchanged the handoff without prompting for Google.
         await waitFor(
-          () => handoffAttempts >= 2 && stalledFirstHandoffAborted && outerHandoffArtifactServed,
+          () => handoffAttempts >= 2 && stalledFirstHandoffAborted && outerHandoffRedirectServed,
           30_000,
         );
         expect(handoffAttempts).toBe(2);
@@ -952,17 +939,16 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
           const state = (await client!.call("ceremony", { action: "get" })) as CeremonyView;
           return state.state === "none";
         }, 30_000);
+        // After Finish, the ShareGateway route is unregistered (404) while the
+        // production broker daemon stays alive with zero noVNC helpers.
         await waitFor(async () =>
-          fetch(noVncOrigin)
-            .then(() => false)
+          fetch(browserLocation.url!)
+            .then((r) => r.status === 404)
             .catch(() => true),
         );
-        // After Finish, noVNC helpers (x11vnc + websockify) are torn down while the
-        // production broker daemon stays alive.
-        await waitFor(() => {
-          const p = findOwnedCeremonyProcesses(profileDir, home, vncPort);
-          return p.x11vnc.length === 0 && p.websockify.length === 0;
-        }, 15_000);
+        const postFinishProcs = findOwnedCeremonyProcesses(profileDir, home);
+        expect(postFinishProcs.x11vnc.length).toBe(0);
+        expect(postFinishProcs.websockify.length).toBe(0);
         expect(daemon.exitCode).toBeNull();
         expect((await deps.pairingTokenStore.find(code)).finished_at).toBeInstanceOf(Date);
         // Fresh install keeps registry contribution OFF (consent_skillify_telemetry: false).
@@ -981,14 +967,14 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
         });
         expect(codex.mcp_servers?.squire?.env).not.toHaveProperty("TRUSTY_SQUIRE_REGISTRY_URL");
 
-        // Stop the production daemon cleanly and verify Chrome, Xvfb, x11vnc, and websockify
+        // Stop the production daemon cleanly and verify Chrome and Xvfb
         // are ALL torn down with zero surviving processes.
         await client.release();
         client = undefined;
         await stopChild(daemon, "SIGINT");
         daemon = undefined;
         await waitFor(() => {
-          const after = findOwnedCeremonyProcesses(profileDir, home, vncPort);
+          const after = findOwnedCeremonyProcesses(profileDir, home);
           return (
             after.chrome.length === 0 &&
             after.xvfb.length === 0 &&
@@ -1111,7 +1097,11 @@ describe.runIf(process.platform === "linux" && resolveSquirewrightChromeBinary()
                   ? upstream.headers.getSetCookie()
                   : [];
               upstream.headers.forEach((value, key) => {
-                if (key === "content-length" || key === "transfer-encoding" || key === "set-cookie") {
+                if (
+                  key === "content-length" ||
+                  key === "transfer-encoding" ||
+                  key === "set-cookie"
+                ) {
                   return;
                 }
                 outHeaders[key] = value;

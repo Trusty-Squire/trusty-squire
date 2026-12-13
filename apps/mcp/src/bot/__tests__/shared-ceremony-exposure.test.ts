@@ -3,96 +3,24 @@
 // the machine's screen while connect runs over SSH, or on a private Xvfb
 // while connect runs at the desk. So the tab counts as visible only when the
 // holder is on the machine's own screen AND this connect is at that machine;
-// every other named display is exposed over noVNC. The result names WHY there
-// is no exposure, because the states are not equivalent (round-12 review-3):
-// "unshowable" means the tab provably cannot be shown to anyone and the
-// connect fails immediately with the cause and the recovery, rather than
-// polling out its deadline against a screen nobody is watching.
+// every other case is exposed over ShareGateway (`live-share.ts`).
 
-import { existsSync, symlinkSync } from "node:fs";
+import { symlinkSync } from "node:fs";
 import { mkdtemp, mkdir, rm } from "node:fs/promises";
 import { spawn, type ChildProcess } from "node:child_process";
 import { hostname, tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
-import {
-  exposeSharedBrokerCeremonyDisplay,
-  sharedBrowserDisclosureWarning,
-} from "../google-login.js";
-import { spawnOwnerTrackedHelper } from "../owner-process-reaper.js";
-import type * as RemoteLoginDisplayModule from "../remote-login-display.js";
-
-const mockState = {
-  rigCreated: 0,
-  attachAttempts: 0,
-  rigSetupFails: false,
-  attachSucceeds: false,
-  secretSetupFails: false,
-  privateDirs: [] as string[],
-  helpers: [] as ChildProcess[],
-  rigs: [] as RemoteLoginDisplayModule.RemoteLoginRig[],
-};
-vi.mock("../remote-login-display.js", async (importOriginal) => {
-  const actual = await importOriginal<typeof RemoteLoginDisplayModule>();
-  return {
-    ...actual,
-    createRemoteLoginRig: () => {
-      mockState.rigCreated += 1;
-      if (mockState.rigSetupFails) throw new Error("no x11vnc on PATH");
-      const rig = {
-        width: 720,
-        height: 1280,
-        procs: [],
-        binaries: {
-          xvfb: "/unused/xvfb",
-          x11vnc: "/unused/x11vnc",
-          websockify: "/unused/websockify",
-        },
-      };
-      mockState.rigs.push(rig);
-      return rig;
-    },
-    createRemoteLoginVncSecrets: (rig: RemoteLoginDisplayModule.RemoteLoginRig) => {
-      actual.createRemoteLoginVncSecrets(rig);
-      mockState.privateDirs.push(rig.privateDir!);
-      if (mockState.secretSetupFails) {
-        // A helper already belongs to the partially prepared rig. Failure
-        // must reap it as well as remove secrets, without touching the holder.
-        const helper = spawnOwnerTrackedHelper(
-          process.execPath,
-          ["-e", "setInterval(() => {}, 1000)"],
-          { stdio: "ignore" },
-        );
-        rig.procs.push(helper);
-        mockState.helpers.push(helper);
-        throw new Error("secret setup failed");
-      }
-    },
-    exposeRemoteLoginDisplay: async () => {
-      mockState.attachAttempts += 1;
-      if (!mockState.attachSucceeds) throw new Error("vnc attach down");
-      return "https://fixture.invalid";
-    },
-  };
-});
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { exposeCeremonyDisplay, type CeremonyTab } from "../broker/ceremony.js";
+import { isCeremonyTabAlreadyVisible, sharedBrowserDisclosureWarning } from "../google-login.js";
 
 const dirs: string[] = [];
 const children: ChildProcess[] = [];
 
 afterEach(async () => {
-  for (const child of mockState.helpers.splice(0)) child.kill("SIGKILL");
   vi.unstubAllEnvs();
   for (const child of children.splice(0)) child.kill("SIGKILL");
   for (const dir of dirs.splice(0)) await rm(dir, { recursive: true, force: true });
-  mockState.rigCreated = 0;
-  mockState.attachAttempts = 0;
-  mockState.rigSetupFails = false;
-  mockState.attachSucceeds = false;
-  mockState.secretSetupFails = false;
-  mockState.privateDirs = [];
-  for (const rig of mockState.rigs.splice(0)) {
-    if (rig.privateDir) await rm(rig.privateDir, { recursive: true, force: true });
-  }
 });
 
 async function tempProfile(): Promise<string> {
@@ -103,11 +31,6 @@ async function tempProfile(): Promise<string> {
   return profile;
 }
 
-// The production reader (`currentProfileHolderPid`) consults the profile's
-// SingletonLock SYMLINK ("<host>-<pid>") — not the operation-guard lock file
-// — so the fixture's holder is a live child whose pid the symlink names.
-// The child's exec-time environment (read via /proc/<pid>/environ) decides
-// whether the helper sees a display at all.
 async function spawnHolder(env: NodeJS.ProcessEnv, profile?: string): Promise<ChildProcess> {
   const args = ["-e", "setInterval(() => undefined, 1000);"];
   if (profile !== undefined) args.push("--", `--user-data-dir=${profile}`);
@@ -116,8 +39,6 @@ async function spawnHolder(env: NodeJS.ProcessEnv, profile?: string): Promise<Ch
     stdio: "ignore",
   });
   children.push(child);
-  // Wait until the pid is actually live so the symlink never names a dead
-  // process (a dead pid would read as a stale lock, a different branch).
   const deadline = Date.now() + 10_000;
   for (;;) {
     try {
@@ -135,29 +56,24 @@ async function holderOwnsProfile(profile: string, child: ChildProcess): Promise<
   symlinkSync(`${hostname()}-${child.pid}`, join(profile, "SingletonLock"));
 }
 
-// These cases turn on whether THIS process has a screen (`hasDisplay()`), so
-// the suite pins the host shape instead of inheriting the runner's.
-function headlessHost(): void {
-  vi.stubEnv("DISPLAY", "");
+function fakeShareTab(
+  startLiveShare: CeremonyTab["startLiveShare"] | null = vi.fn(async () => ({
+    url: "https://share.example.test/s/tok-123/",
+    stop: vi.fn(async () => undefined),
+    sendHandoff: vi.fn(() => true),
+  })),
+): CeremonyTab {
+  return {
+    navigate: vi.fn(async () => undefined),
+    observe: vi.fn(async () => []),
+    click: vi.fn(async () => undefined),
+    fetchText: vi.fn(async () => null),
+    ...(startLiveShare !== null && startLiveShare !== undefined ? { startLiveShare } : {}),
+    close: vi.fn(async () => undefined),
+  };
 }
-
-function screenedHost(): void {
-  vi.stubEnv("DISPLAY", ":0");
-  vi.stubEnv("SSH_CONNECTION", "");
-  vi.stubEnv("SSH_TTY", "");
-  vi.stubEnv("XDG_SESSION_TYPE", "x11");
-}
-
-beforeEach(() => {
-  headlessHost();
-});
 
 describe("sharedBrowserDisclosureWarning", () => {
-  // The warning earns a line in exactly one case: a real human-facing display
-  // where the login tab is in the browser the person is using, the one later
-  // Trusty Squire sessions keep opening tabs in. On a headless display every
-  // other tab belongs to the same owner acting for the same account on a link
-  // handed to themselves, so there is nothing to disclose and nothing prints.
   it("prints one short sentence when the tab is in the browser the person uses", () => {
     const warning = sharedBrowserDisclosureWarning({ kind: "host_screen" });
     expect(warning).toMatch(/keep opening tabs in this browser/i);
@@ -169,9 +85,12 @@ describe("sharedBrowserDisclosureWarning", () => {
     ).toHaveLength(1);
   });
 
-  it("prints nothing at all on a headless display", () => {
+  it("prints nothing at all on a virtual or unreachable display", () => {
     expect(
-      sharedBrowserDisclosureWarning({ kind: "virtual", url: "https://vnc.test/#p=secret" }),
+      sharedBrowserDisclosureWarning({
+        kind: "virtual",
+        url: "https://share.example.test/s/tok-123/",
+      }),
     ).toBeNull();
     expect(
       sharedBrowserDisclosureWarning({ kind: "unreachable", reason: "no display" }),
@@ -179,231 +98,142 @@ describe("sharedBrowserDisclosureWarning", () => {
   });
 });
 
-describe("exposeSharedBrokerCeremonyDisplay", () => {
-  it("exposes the child's display when Chrome erased the holder environment", async () => {
+describe("isCeremonyTabAlreadyVisible", () => {
+  it("treats a non-owned host X11 display as already visible only when the caller has a local display", async () => {
     const profile = await tempProfile();
-    const authFile = join(tmpdir(), "tsq-login-child", "xauthority");
-    const holder = spawn(
-      process.execPath,
-      [
-        "-e",
-        `
-      const { spawn } = require("node:child_process");
-      const child = spawn(process.execPath, ["-e", "setInterval(() => {}, 1000)"], {
-        env: { DISPLAY: ":71", XAUTHORITY: ${JSON.stringify(authFile)} }, stdio: "ignore"
+    const child = await spawnHolder({ DISPLAY: ":0", XAUTHORITY: "/home/user/.Xauthority" });
+    await holderOwnsProfile(profile, child);
+
+    expect(isCeremonyTabAlreadyVisible(profile, true, "linux")).toMatchObject({ visible: true });
+    expect(isCeremonyTabAlreadyVisible(profile, false, "linux")).toEqual({ visible: false });
+  });
+
+  it("never treats a private broker Xvfb display (tsq-xvfb- or tsq-login-) as already visible", async () => {
+    for (const prefix of ["tsq-xvfb-broker", "tsq-login-broker"]) {
+      const profile = await tempProfile();
+      const child = await spawnHolder({
+        DISPLAY: ":99",
+        XAUTHORITY: join(tmpdir(), prefix, "xauthority"),
       });
-      child.once("spawn", () => process.send(child.pid));
-      process.on("disconnect", () => { child.kill("SIGKILL"); process.exit(); });
-    `,
-      ],
-      { env: { PATH: process.env.PATH }, stdio: ["ignore", "ignore", "ignore", "ipc"] },
-    );
-    const childPid = await new Promise<number>((resolve) => holder.once("message", resolve));
-    try {
-      await holderOwnsProfile(profile, holder);
-      mockState.attachSucceeds = true;
-      const exposure = await exposeSharedBrokerCeremonyDisplay(profile);
-      expect(exposure.kind).toBe("exposed");
-      expect(mockState.rigs[0]).toMatchObject({ display: ":71", authFile });
-      if (exposure.kind === "exposed") await exposure.stop();
-      expect(() => process.kill(holder.pid!, 0)).not.toThrow();
-    } finally {
-      try {
-        process.kill(childPid, "SIGKILL");
-      } catch {}
-      holder.disconnect();
+      await holderOwnsProfile(profile, child);
+      expect(isCeremonyTabAlreadyVisible(profile, true, "linux")).toEqual({ visible: false });
     }
   });
 
-  it("removes a partially prepared exposure rig when setup fails", async () => {
+  it("never treats macOS/Windows SSH callers (callerHasDisplay=false) as already visible", async () => {
+    const profile = await tempProfile();
+    expect(isCeremonyTabAlreadyVisible(profile, false, "darwin")).toEqual({ visible: false });
+    expect(isCeremonyTabAlreadyVisible(profile, false, "win32")).toEqual({ visible: false });
+    expect(isCeremonyTabAlreadyVisible(profile, true, "darwin")).toMatchObject({ visible: true });
+    expect(isCeremonyTabAlreadyVisible(profile, true, "win32")).toMatchObject({ visible: true });
+  });
+});
+
+describe("exposeCeremonyDisplay (ShareGateway exclusive)", () => {
+  it("exposes via ShareGateway when the broker runs on a private Xvfb display", async () => {
     const profile = await tempProfile();
     const child = await spawnHolder({
       DISPLAY: ":99",
-      XAUTHORITY: join(tmpdir(), "tsq-login-broker", "xauthority"),
+      XAUTHORITY: join(tmpdir(), "tsq-xvfb-broker", "xauthority"),
     });
     await holderOwnsProfile(profile, child);
-    mockState.secretSetupFails = true;
-    const exposure = await exposeSharedBrokerCeremonyDisplay(profile);
+
+    const stop = vi.fn(async () => undefined);
+    const sendHandoff = vi.fn(() => true);
+    const startLiveShare = vi.fn(async () => ({
+      url: "https://share.example.test/s/xvfb-tok/",
+      stop,
+      sendHandoff,
+    }));
+
+    const exposure = await exposeCeremonyDisplay(
+      {
+        profileDir: profile,
+        callerHasDisplay: true,
+        confirmUrl: "https://trustysquire.ai/install?token=abc",
+        ttlMs: 120_000,
+        tab: fakeShareTab(startLiveShare),
+        onExpired: vi.fn(),
+      },
+      { platform: "linux" },
+    );
+
+    expect(exposure).toMatchObject({
+      kind: "exposed",
+      url: "https://share.example.test/s/xvfb-tok/",
+      transport: "live_share",
+    });
+    expect(startLiveShare).toHaveBeenCalledWith(
+      expect.objectContaining({
+        handoffBaseUrl: "https://trustysquire.ai",
+        ttlMs: 120_000,
+      }),
+    );
+  });
+
+  it("reports already_visible on a local Linux host display without starting ShareGateway", async () => {
+    const profile = await tempProfile();
+    const child = await spawnHolder({ DISPLAY: ":0", XAUTHORITY: "/home/user/.Xauthority" });
+    await holderOwnsProfile(profile, child);
+
+    const startLiveShare = vi.fn();
+    const exposure = await exposeCeremonyDisplay(
+      {
+        profileDir: profile,
+        callerHasDisplay: true,
+        confirmUrl: "https://trustysquire.ai/install?token=abc",
+        tab: fakeShareTab(startLiveShare),
+        onExpired: vi.fn(),
+      },
+      { platform: "linux" },
+    );
+
+    expect(exposure).toEqual({
+      kind: "already_visible",
+      reason: expect.stringMatching(/own screen/i),
+    });
+    expect(startLiveShare).not.toHaveBeenCalled();
+  });
+
+  it("reports unshowable when ShareGateway fails to start", async () => {
+    const profile = await tempProfile();
+    const startLiveShare = vi.fn(async () => {
+      throw new Error("cloudflared is not installed");
+    });
+
+    const exposure = await exposeCeremonyDisplay(
+      {
+        profileDir: profile,
+        callerHasDisplay: false,
+        confirmUrl: "https://trustysquire.ai/install?token=abc",
+        tab: fakeShareTab(startLiveShare),
+        onExpired: vi.fn(),
+      },
+      { platform: "linux" },
+    );
+
     expect(exposure).toMatchObject({
       kind: "unshowable",
-      reason: expect.stringContaining("secret setup failed"),
+      reason: expect.stringMatching(/cloudflared is not installed/),
     });
-    expect(mockState.rigs).toHaveLength(1);
-    expect(mockState.rigs[0]!.privateDir).toBeUndefined();
-    expect(mockState.privateDirs.every((path) => !existsSync(path))).toBe(true);
-    expect(mockState.attachAttempts).toBe(0);
-    expect(mockState.helpers).toHaveLength(1);
-    await vi.waitFor(() => expect(mockState.helpers[0]!.signalCode).toBe("SIGTERM"));
-    expect(() => process.kill(child.pid!, 0)).not.toThrow();
   });
 
-  it("reports unshowable when no process holds the profile", async () => {
+  it("reports unshowable when the ceremony tab provides no ShareGateway handle", async () => {
     const profile = await tempProfile();
-    await expect(exposeSharedBrokerCeremonyDisplay(profile)).resolves.toEqual({
+    const exposure = await exposeCeremonyDisplay(
+      {
+        profileDir: profile,
+        callerHasDisplay: false,
+        confirmUrl: "https://trustysquire.ai/install?token=abc",
+        tab: fakeShareTab(null),
+        onExpired: vi.fn(),
+      },
+      { platform: "linux" },
+    );
+
+    expect(exposure).toMatchObject({
       kind: "unshowable",
-      reason: expect.stringMatching(/could not be discovered/),
+      reason: expect.stringMatching(/ShareGateway/i),
     });
-  });
-
-  it("reports unshowable when the holder's environment has no display at all", async () => {
-    const profile = await tempProfile();
-    // A live holder whose environment carries no DISPLAY at all: the tab
-    // provably cannot be shown to anyone — and certainly no rig the helper
-    // should adopt — so it must return before touching the mocked rig
-    // helpers.
-    const child = await spawnHolder({ PATH: process.env.PATH ?? "" });
-    await holderOwnsProfile(profile, child);
-    await expect(exposeSharedBrokerCeremonyDisplay(profile)).resolves.toEqual({
-      kind: "unshowable",
-      reason: expect.stringMatching(/without a DISPLAY in its launch record/),
-    });
-    // Prove the skip happened BEFORE the mocked rig helpers: no rig was
-    // created and no attach was attempted for a non-owned environment.
-    expect(mockState.rigCreated).toBe(0);
-    expect(mockState.attachAttempts).toBe(0);
-  });
-
-  it("reports already_visible when a connect at the screen finds the holder on it", async () => {
-    const profile = await tempProfile();
-    // A foreign XAUTHORITY belongs to the machine's own screen, and this
-    // connect is signed in at that screen — the user is looking at the tab
-    // right now, so it is neither unshowable nor worth a noVNC rig.
-    screenedHost();
-    const child = await spawnHolder({
-      PATH: process.env.PATH ?? "",
-      DISPLAY: ":0",
-      XAUTHORITY: "/home/someone/.Xauthority",
-    });
-    await holderOwnsProfile(profile, child);
-    await expect(exposeSharedBrokerCeremonyDisplay(profile)).resolves.toEqual({
-      kind: "already_visible",
-      reason: expect.stringMatching(/this machine's own screen/),
-    });
-    expect(mockState.rigCreated).toBe(0);
-    expect(mockState.attachAttempts).toBe(0);
-  });
-
-  // The exposure runs in the broker daemon, whose own environment may carry the
-  // machine's DISPLAY while the person who ran connect is over SSH. Only the
-  // caller's answer decides that the screen is in front of them.
-  it("asks the connect caller, not the daemon's own environment, whether the screen is visible", async () => {
-    const profile = await tempProfile();
-    screenedHost();
-    const child = await spawnHolder({
-      PATH: process.env.PATH ?? "",
-      DISPLAY: ":0",
-      XAUTHORITY: "/home/someone/.Xauthority",
-    });
-    await holderOwnsProfile(profile, child);
-    mockState.attachSucceeds = true;
-    const exposure = await exposeSharedBrokerCeremonyDisplay(profile, undefined, undefined, false);
-    expect(exposure).toMatchObject({ kind: "exposed", url: "https://fixture.invalid" });
-    if (exposure.kind === "exposed") await exposure.stop();
-    expect(mockState.attachAttempts).toBe(1);
-  });
-
-  it("reports unshowable — with the concrete cause — when preparing the noVNC rig fails", async () => {
-    const profile = await tempProfile();
-    const child = await spawnHolder({
-      PATH: process.env.PATH ?? "",
-      DISPLAY: ":99",
-      XAUTHORITY: join(tmpdir(), "tsq-login-ceremonytest", "Xauthority"),
-    });
-    await holderOwnsProfile(profile, child);
-    mockState.rigSetupFails = true;
-    await expect(exposeSharedBrokerCeremonyDisplay(profile)).resolves.toEqual({
-      kind: "unshowable",
-      reason: expect.stringMatching(/no x11vnc on PATH/),
-    });
-  });
-
-  it("reports unshowable — with the concrete cause — when the noVNC attach fails", async () => {
-    const profile = await tempProfile();
-    // The holder's environment names an owned tsq-login- rig, so the helper
-    // TRIES to attach — and the mocked attach fails. The tab provably cannot
-    // be shown: the result carries the cause so the ceremony can stop
-    // immediately instead of silently polling to its deadline.
-    const child = await spawnHolder({
-      PATH: process.env.PATH ?? "",
-      DISPLAY: ":99",
-      XAUTHORITY: join(tmpdir(), "tsq-login-ceremonytest", "Xauthority"),
-    });
-    await holderOwnsProfile(profile, child);
-    await expect(exposeSharedBrokerCeremonyDisplay(profile)).resolves.toEqual({
-      kind: "unshowable",
-      reason: expect.stringMatching(/noVNC attach failed.*vnc attach down/),
-    });
-    // Prove the attach path was REACHED: the rig was created and the attach
-    // was attempted (and threw).
-    expect(mockState.rigCreated).toBe(1);
-    expect(mockState.attachAttempts).toBe(1);
-  });
-
-  // The ceremony goes where the PERSON RUNNING CONNECT can see it. A broker
-  // whose Chrome sits on the machine's own screen is no help to someone
-  // signing in over SSH, so that display is exposed to them rather than
-  // described to them.
-  it("exposes a host display over noVNC when connect has no screen of its own", async () => {
-    const profile = await tempProfile();
-    const child = await spawnHolder({
-      PATH: process.env.PATH ?? "",
-      DISPLAY: ":0",
-      XAUTHORITY: "/home/someone/.Xauthority",
-    });
-    await holderOwnsProfile(profile, child);
-    mockState.attachSucceeds = true;
-    const exposure = await exposeSharedBrokerCeremonyDisplay(profile);
-    expect(exposure.kind).toBe("exposed");
-    expect(mockState.rigs[0]).toMatchObject({
-      display: ":0",
-      authFile: "/home/someone/.Xauthority",
-    });
-    if (exposure.kind === "exposed") await exposure.stop();
-  });
-
-  // An Xvfb started without access control (-ac) has no Xauthority at all;
-  // noVNC attaches to it with DISPLAY alone.
-  it("exposes a display with no XAUTHORITY over noVNC when connect has no screen", async () => {
-    const profile = await tempProfile();
-    const child = await spawnHolder({ PATH: process.env.PATH ?? "", DISPLAY: ":99" });
-    await holderOwnsProfile(profile, child);
-    mockState.attachSucceeds = true;
-    const exposure = await exposeSharedBrokerCeremonyDisplay(profile);
-    expect(exposure.kind).toBe("exposed");
-    expect(mockState.rigs[0]).toMatchObject({ display: ":99" });
-    expect(mockState.rigs[0]?.authFile).toBeUndefined();
-    if (exposure.kind === "exposed") await exposure.stop();
-  });
-
-  // Every rig this repo starts sets DISPLAY and XAUTHORITY together, so a
-  // holder carrying only DISPLAY is provably on the machine's own screen —
-  // the holder's own evidence decides, not this process's environment.
-  it("reads a holder with DISPLAY and no XAUTHORITY as the machine's screen", async () => {
-    const profile = await tempProfile();
-    screenedHost();
-    const child = await spawnHolder({ PATH: process.env.PATH ?? "", DISPLAY: ":0" });
-    await holderOwnsProfile(profile, child);
-    await expect(exposeSharedBrokerCeremonyDisplay(profile)).resolves.toMatchObject({
-      kind: "already_visible",
-      reason: expect.stringMatching(/this machine's own screen/),
-    });
-    expect(mockState.rigCreated).toBe(0);
-    expect(mockState.attachAttempts).toBe(0);
-  });
-
-  it("refuses to call an unnamed display visible just because this host has a screen", async () => {
-    const profile = await tempProfile();
-    // A broker parked on an Xvfb whose evidence is unreadable is NOT on the
-    // screen in front of this connect; saying it is would poll to the
-    // deadline against a tab nobody can see.
-    screenedHost();
-    const child = await spawnHolder({ PATH: process.env.PATH ?? "" });
-    await holderOwnsProfile(profile, child);
-    await expect(exposeSharedBrokerCeremonyDisplay(profile)).resolves.toEqual({
-      kind: "unshowable",
-      reason: expect.stringMatching(/without a DISPLAY in its launch record/),
-    });
-    expect(mockState.rigCreated).toBe(0);
-    expect(mockState.attachAttempts).toBe(0);
   });
 });

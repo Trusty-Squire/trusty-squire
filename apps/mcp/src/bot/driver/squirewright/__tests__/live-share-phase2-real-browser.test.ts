@@ -835,7 +835,6 @@ describe.runIf(CHROME_BINARY !== null)(
         cleanups.push(() => rmSync(profileDir, { recursive: true, force: true }));
 
         vi.stubEnv("TRUSTY_SQUIRE_SHARE_LOCAL_ONLY", "1");
-        vi.stubEnv("TRUSTY_SQUIRE_LEGACY_NOVNC", "");
         cleanups.push(() => {
           vi.unstubAllEnvs();
         });
@@ -883,7 +882,6 @@ describe.runIf(CHROME_BINARY !== null)(
           logoutProviders: async () => undefined,
           expose: async (input) =>
             await exposeCeremonyDisplay(input, {
-              env: { TRUSTY_SQUIRE_LEGACY_NOVNC: "" },
               checkAlreadyVisible: () => ({ visible: false }),
             }),
           pollStatus: async () => {
@@ -1185,23 +1183,14 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(ceremonyWindow.windowId).toBe(existingWindow.windowId);
 
       // Expose the SSH ceremony tab over ShareGateway and attach a real viewer Chrome to stream it.
-      const exposed = await exposeCeremonyDisplay(
-        {
-          tab: sshTab,
-          profileDir,
-          callerHasDisplay: false,
-          confirmUrl: `${fixture.origin}/install`,
-          ttlMs: 120_000,
-          onExpired: () => undefined,
-          windowControl: {
-            showPhone: async () => ({ left: 0, top: 0, width: 1280, height: 800 }),
-            restore: async () => undefined,
-          },
-        },
-        {
-          env: { TRUSTY_SQUIRE_LEGACY_NOVNC: "" },
-        },
-      );
+      const exposed = await exposeCeremonyDisplay({
+        tab: sshTab,
+        profileDir,
+        callerHasDisplay: false,
+        confirmUrl: `${fixture.origin}/install`,
+        ttlMs: 120_000,
+        onExpired: () => undefined,
+      });
       if (exposed.kind !== "exposed") {
         throw new Error(`Expected ShareGateway exposure, got ${JSON.stringify(exposed)}`);
       }

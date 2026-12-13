@@ -26,11 +26,8 @@ import {
   saveCookieJournal,
   writeCookieFlushHold,
 } from "../../../cookie-journal.js";
-import { findFreeLoginPort } from "../../../remote-login-display.js";
-import {
-  fenceStaleProfileOwner,
-  PROFILE_BROKER_OWNER_FILE,
-} from "../../../broker/runtime.js";
+import { findFreeLoopbackPort as findFreeLoginPort } from "../../../xvfb-display.js";
+import { fenceStaleProfileOwner, PROFILE_BROKER_OWNER_FILE } from "../../../broker/runtime.js";
 import {
   BrokerTakeoverCoordinator,
   deriveRegistrableOrigin,
@@ -45,7 +42,8 @@ function createFakeDriver() {
   const lifecycleListeners = new Set<(event: SquirewrightPageLifecycleEvent) => void>();
   const dialogListeners = new Set<(pageId: OpaquePageId) => void>();
   const closeListeners = new Set<() => void>();
-  const sentCdp: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> = [];
+  const sentCdp: Array<{ method: string; params?: Record<string, unknown>; sessionId?: string }> =
+    [];
   const pageUrls = new Map<string, { url: string; origin: string }>();
   const pageSessions = new Map<string, string>();
   let cardMaskActive = false;
@@ -72,10 +70,7 @@ function createFakeDriver() {
         }
         return {};
       },
-      onEvent: (
-        name: string,
-        handler: (params: Record<string, unknown>, sid?: string) => void,
-      ) => {
+      onEvent: (name: string, handler: (params: Record<string, unknown>, sid?: string) => void) => {
         let set = cdpEvents.get(name);
         if (set === undefined) {
           set = new Set();
@@ -366,7 +361,12 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const popupId = asOpaquePageId("p-popup");
     const unownedId = asOpaquePageId("p-other");
     fake.setPageMeta(openerId, "cdp-opener", "https://app.example/login", "https://app.example");
-    fake.setPageMeta(popupId, "cdp-popup", "https://accounts.google.com/o/oauth2", "https://accounts.google.com");
+    fake.setPageMeta(
+      popupId,
+      "cdp-popup",
+      "https://accounts.google.com/o/oauth2",
+      "https://accounts.google.com",
+    );
 
     let releaseAtomic!: () => void;
     const atomicGate = new Promise<void>((resolve) => {
@@ -409,7 +409,9 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     cleanups.push(() => viewer.ws.close());
 
     // Viewer clicks while atomic vault op is in flight -> control stays "agent" until atomic op completes.
-    viewer.ws.send(JSON.stringify({ type: "pointer", phase: "down", button: "left", x: 0.5, y: 0.5 }));
+    viewer.ws.send(
+      JSON.stringify({ type: "pointer", phase: "down", button: "left", x: 0.5, y: 0.5 }),
+    );
     await new Promise((r) => setTimeout(r, 30));
     expect(provider.getControlState()).toBe("agent");
 
@@ -429,7 +431,11 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       origin: "https://sibling.example",
     });
     await new Promise((r) => setTimeout(r, 20));
-    expect(viewer.messages.some((m) => m.type === "navigation" && m.origin === "https://sibling.example")).toBe(false);
+    expect(
+      viewer.messages.some(
+        (m) => m.type === "navigation" && m.origin === "https://sibling.example",
+      ),
+    ).toBe(false);
 
     fake.emitLifecycle({
       kind: "created",
@@ -510,7 +516,10 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(afterLogout!.cookies).toEqual([]);
 
     // Tampered ciphertext fails closed cleanly (returns null).
-    writeFileSync(join(dir, ".squire-cookie-journal.enc"), Buffer.from("corrupted-bytes-123456789012345678901234567890"));
+    writeFileSync(
+      join(dir, ".squire-cookie-journal.enc"),
+      Buffer.from("corrupted-bytes-123456789012345678901234567890"),
+    );
     expect(loadCookieJournal(dir)).toBeNull();
 
     // 30-second flush hold tracker extends graceful quit timeout AND writes on-disk hold marker.
@@ -887,7 +896,11 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       params?: Record<string, unknown>,
       opts?: { sessionId?: string },
     ) => {
-      if (method === "Page.captureScreenshot" && opts?.sessionId === "cdp-root" && !slowShotPending) {
+      if (
+        method === "Page.captureScreenshot" &&
+        opts?.sessionId === "cdp-root" &&
+        !slowShotPending
+      ) {
         slowShotPending = true;
         return await new Promise<{ data: string }>((resolve) => {
           resolveSlowShot = resolve;
@@ -951,7 +964,9 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const staleFrameMarker = Buffer.from("STALE_ROOT_PIXELS").toString("base64");
     resolveSlowShot({ data: staleFrameMarker });
     await new Promise((r) => setTimeout(r, 30));
-    expect(viewer1.messages.some((m) => m.type === "frame" && m.data === staleFrameMarker)).toBe(false);
+    expect(viewer1.messages.some((m) => m.type === "frame" && m.data === staleFrameMarker)).toBe(
+      false,
+    );
 
     // 2. Root opens a second sibling popup2; closing popup2 must return to root (its actual opener), NOT sibling popup1!
     fake.emitLifecycle({
@@ -1058,7 +1073,8 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       vault: fakeVault,
       gmail: {
         contextId: ctxId,
-        read: async () => ({ status: "available", value: "https://app.example/verify?t=abc" }) as never,
+        read: async () =>
+          ({ status: "available", value: "https://app.example/verify?t=abc" }) as never,
       },
       liveShare: {
         startShare: async ({ mode }) => {
@@ -1471,8 +1487,18 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const fake1 = createFakeDriver();
     const openerId = asOpaquePageId("p-adopt-opener");
     const popupId = asOpaquePageId("p-adopt-popup");
-    fake1.setPageMeta(openerId, "cdp-adopt-opener", "https://opener.example/", "https://opener.example");
-    fake1.setPageMeta(popupId, "cdp-adopt-popup", "https://popup.example/auth", "https://popup.example");
+    fake1.setPageMeta(
+      openerId,
+      "cdp-adopt-opener",
+      "https://opener.example/",
+      "https://opener.example",
+    );
+    fake1.setPageMeta(
+      popupId,
+      "cdp-adopt-popup",
+      "https://popup.example/auth",
+      "https://popup.example",
+    );
 
     let releaseStop!: () => void;
     let stopBlocked = false;
@@ -1482,7 +1508,11 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       params?: Record<string, unknown>,
       opts?: { sessionId?: string },
     ) => {
-      if (method === "Page.stopScreencast" && opts?.sessionId === "cdp-adopt-opener" && !stopBlocked) {
+      if (
+        method === "Page.stopScreencast" &&
+        opts?.sessionId === "cdp-adopt-opener" &&
+        !stopBlocked
+      ) {
         stopBlocked = true;
         await new Promise<void>((resolve) => {
           releaseStop = resolve;
@@ -1569,8 +1599,18 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     const fake2 = createFakeDriver();
     const inOpenerId = asOpaquePageId("p-in-opener");
     const inPopupId = asOpaquePageId("p-in-popup");
-    fake2.setPageMeta(inOpenerId, "cdp-in-opener", "https://opener.example/", "https://opener.example");
-    fake2.setPageMeta(inPopupId, "cdp-in-popup", "https://popup.example/oauth", "https://popup.example");
+    fake2.setPageMeta(
+      inOpenerId,
+      "cdp-in-opener",
+      "https://opener.example/",
+      "https://opener.example",
+    );
+    fake2.setPageMeta(
+      inPopupId,
+      "cdp-in-popup",
+      "https://popup.example/oauth",
+      "https://popup.example",
+    );
 
     let releaseAtomic!: () => void;
     let atomicBlocked = false;
@@ -1609,7 +1649,9 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     // Viewer sends pointer click + queued text intended for opener (generation 0).
     // First message blocks in claimHumanControl() awaiting waitForAtomicOperation;
     // second message waits behind it in inputTail.
-    viewer2.ws.send(JSON.stringify({ type: "pointer", phase: "down", x: 0.5, y: 0.5, button: "left" }));
+    viewer2.ws.send(
+      JSON.stringify({ type: "pointer", phase: "down", x: 0.5, y: 0.5, button: "left" }),
+    );
     viewer2.ws.send(JSON.stringify({ type: "text", text: "secret-for-opener" }));
     await vi.waitFor(() => expect(atomicBlocked).toBe(true), { timeout: 2_000 });
 
@@ -1636,7 +1678,9 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     ).toBe(false);
 
     // Fresh input sent AFTER popup is visible (generation 1) DOES reach popup.
-    viewer2.ws.send(JSON.stringify({ type: "pointer", phase: "down", x: 0.25, y: 0.25, button: "left" }));
+    viewer2.ws.send(
+      JSON.stringify({ type: "pointer", phase: "down", x: 0.25, y: 0.25, button: "left" }),
+    );
     await vi.waitFor(
       () =>
         expect(

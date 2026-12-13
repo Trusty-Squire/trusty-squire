@@ -1,6 +1,10 @@
 import { randomUUID } from "node:crypto";
 import { z } from "zod";
-import type { BrokerCallReceipt, NeedsOwnerActionStatus } from "../bot/broker/protocol.js";
+import {
+  normalizeAllowedCookieOrigins,
+  type BrokerCallReceipt,
+  type NeedsOwnerActionStatus,
+} from "../bot/broker/protocol.js";
 import type { ReplTurnDispatchSummary } from "../bot/repl/protocol.js";
 import type { OperatorRpcTransport } from "../bot/broker/forwarder.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
@@ -41,6 +45,13 @@ export const replInputSchema = z
       .optional()
       .describe(
         "When true, open a disposable isolated BrowserContext (clean cookies/storage, reaped on close or idle TTL). Mutually exclusive with profile.",
+      ),
+    allowedCookieOrigins: z
+      .array(z.string().min(1))
+      .max(64)
+      .optional()
+      .describe(
+        "Optional origin allowlist for outbound Cookie headers on this session's target family (strips Cookie headers outside these origins while keeping the shared Chrome profile).",
       ),
     code: z
       .string()
@@ -167,8 +178,7 @@ function extractNeedsOwnerAction(
       };
       if (action.shareUrl !== undefined) {
         if (!linklessOnly) shareBacked = action;
-      }
-      else linkless = action;
+      } else linkless = action;
     } else if (r.method === "page.stopShare" && r.status === "ok") {
       sawShareLifecycleReceipt = true;
       shareBacked = undefined;
@@ -189,7 +199,7 @@ function extractNeedsOwnerAction(
       receiptId:
         typeof value.receiptId === "string"
           ? value.receiptId
-          : receipts[receipts.length - 1]?.callId ?? "repl_turn",
+          : (receipts[receipts.length - 1]?.callId ?? "repl_turn"),
     };
   }
   return carriedLinkless;
@@ -221,10 +231,7 @@ export class ReplToolRuntime {
     }
   }
 
-  private async getOrCreateHost(
-    sessionId: string,
-    signal?: AbortSignal,
-  ): Promise<ReplWorkerHost> {
+  private async getOrCreateHost(sessionId: string, signal?: AbortSignal): Promise<ReplWorkerHost> {
     this.assertNotClosing(sessionId);
     const existing = this.hostPromises.get(sessionId);
     if (existing !== undefined) return await existing;
@@ -271,6 +278,17 @@ export class ReplToolRuntime {
     if (args.profile !== undefined) {
       // Strictly validate slug before contacting the broker or touching disk.
       validateNamedProfileSlug(args.profile);
+    }
+    let normalizedAllowedCookieOrigins: string[] | undefined;
+    if (args.allowedCookieOrigins !== undefined) {
+      try {
+        normalizedAllowedCookieOrigins = normalizeAllowedCookieOrigins(args.allowedCookieOrigins);
+      } catch (err) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          err instanceof Error ? err.message : "Invalid allowedCookieOrigins",
+        );
+      }
     }
     const requestId = ctx.requestId ?? randomUUID();
 
@@ -319,6 +337,9 @@ export class ReplToolRuntime {
       const openOpts = {
         ...(args.profile !== undefined ? { profile: args.profile } : {}),
         ...(args.ephemeral === true ? { ephemeral: true } : {}),
+        ...(normalizedAllowedCookieOrigins !== undefined
+          ? { allowedCookieOrigins: normalizedAllowedCookieOrigins }
+          : {}),
         ...(process.env.TRUSTY_SQUIRE_BACKGROUND_CHROME === "0" ? {} : { background: true }),
       };
       const opened = await this.transport.openReplSession(

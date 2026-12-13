@@ -184,8 +184,8 @@ describe("host-mode Chrome launch contracts (Linux Xvfb, macOS SSH, Windows Open
       height: 1024,
       procs: [],
       display: ":91",
-      authFile: "/tmp/tsq-login-test/xauthority",
-      binaries: { xvfb: "/usr/bin/Xvfb", x11vnc: "", websockify: "" },
+      authFile: "/tmp/tsq-xvfb-test/xauthority",
+      xvfbBinary: "/usr/bin/Xvfb",
     };
     const linuxResolved = await resolveSquirewrightDisplayLaunch(
       {
@@ -196,7 +196,7 @@ describe("host-mode Chrome launch contracts (Linux Xvfb, macOS SSH, Windows Open
         platform: "linux",
         hostDisplayAcceptsConnections: async () => false,
         createXvfbDisplayRig: () => fakeRig,
-        startRemoteLoginDisplay: async () => ":91",
+        startXvfbDisplay: async () => ":91",
       },
     );
     expect(linuxResolved.effectiveHeadless).toBe(false);
@@ -255,8 +255,8 @@ describe("host-mode Chrome launch contracts (Linux Xvfb, macOS SSH, Windows Open
       height: 1024,
       procs: [],
       display: ":92",
-      authFile: "/tmp/tsq-login-ssh/xauthority",
-      binaries: { xvfb: "/usr/bin/Xvfb", x11vnc: "", websockify: "" },
+      authFile: "/tmp/tsq-xvfb-ssh/xauthority",
+      xvfbBinary: "/usr/bin/Xvfb",
     };
     const linuxRemoteCaller = await resolveSquirewrightDisplayLaunch(
       {
@@ -268,7 +268,7 @@ describe("host-mode Chrome launch contracts (Linux Xvfb, macOS SSH, Windows Open
         platform: "linux",
         hostDisplayAcceptsConnections: (p, e) => hostDisplayAcceptsConnections(p, e, socketDir),
         createXvfbDisplayRig: () => fakeRig,
-        startRemoteLoginDisplay: async () => ":92",
+        startXvfbDisplay: async () => ":92",
       },
     );
     expect(linuxRemoteCaller.effectiveHeadless).toBe(false);

@@ -33,7 +33,6 @@ export type ConnectState = (typeof CONNECT_STATES)[number];
 // a holder, a browser location and a sign-in URL already name their own
 // cases, so those carry no reason at all.
 export type ConnectReasonCode =
-  | "provider_session_missing"
   | "requested_provider_missing"
   | "profile_unverifiable"
   | "install_expired"
@@ -62,9 +61,9 @@ export type ConnectBrowserLocation =
 
 export interface ConnectAccount {
   id: string;
-  // Providers established by this run. An in-profile Google ceremony proves
-  // Google directly; --skip-browser and preflight use the profile probe.
-  // `null` means the probe could not read the profile at all.
+  // Informational metadata naming warm OAuth provider sessions observed in the
+  // bot's Chrome profile. `[]` means none were observed; `null` means the
+  // profile was not checked or could not be read. Neither blocks `connected`.
   providers: OAuthProviderId[] | null;
 }
 
@@ -110,7 +109,7 @@ export type ConnectOutcome =
   // run ends here. The link stays open until the person presses Finish or the
   // pairing window closes.
   | { kind: "sign_in_handed_off"; confirm_url: string }
-  | { kind: "provisioned"; account_id: string; providers: OAuthProviderId[] }
+  | { kind: "provisioned"; account_id: string; providers: OAuthProviderId[] | null }
   | { kind: "unverified"; account_id: string | null }
   | {
       kind: "ceremony_complete";
@@ -204,16 +203,11 @@ export function buildConnectReport(input: ConnectReportInput): ConnectReport {
     case "sign_in_handed_off":
       return signInOutstanding(input, outcome.confirm_url, true);
     case "provisioned":
-      // The no-ceremony fast path reads the profile's cookie store and opens
-      // nothing, so it cannot claim the session is live — the human copy on
-      // this branch says the same.
-      return settled("connected", "cached_cookie_evidence", input, {
+      return settled("connected", null, input, {
         account: connectedAccount(outcome.account_id, outcome.providers),
       });
     case "ceremony_complete": {
-      const providers: OAuthProviderId[] | null = outcome.in_profile_ceremony
-        ? ["google", ...(outcome.providers ?? []).filter((provider) => provider !== "google")]
-        : outcome.providers;
+      const providers: OAuthProviderId[] | null = outcome.providers;
       const gate = decideConnectComplete(
         providers,
         outcome.requested_provider,
@@ -224,8 +218,7 @@ export function buildConnectReport(input: ConnectReportInput): ConnectReport {
           account: connectedAccount(outcome.account_id, providers),
         });
       }
-      // The external-browser claim bound the account, but the bot profile
-      // could not be checked.
+      // An explicitly requested `--force-relogin=<provider>` could not be checked.
       if (gate.reason === "probe_failed") {
         return settled("busy", "profile_unverifiable", input, {
           account: connectedAccount(outcome.account_id, providers),
@@ -233,14 +226,7 @@ export function buildConnectReport(input: ConnectReportInput): ConnectReport {
       }
       // The run fails and exits non-zero on this gate, so the machine channel
       // must not answer `connected` for a missing requested provider.
-      if (gate.reason === "requested_provider_missing") {
-        return settled("no-browser", "requested_provider_missing", input, {
-          account: connectedAccount(outcome.account_id, providers),
-        });
-      }
-      // The external-browser session was written before the profile probe,
-      // so the account binding remains known even when Google is absent.
-      return settled("no-browser", "provider_session_missing", input, {
+      return settled("no-browser", "requested_provider_missing", input, {
         account: connectedAccount(outcome.account_id, providers),
       });
     }
@@ -271,40 +257,38 @@ export function buildConnectReport(input: ConnectReportInput): ConnectReport {
 }
 
 export function alreadyConnectedMessage(
-  providers: OAuthProviderId[],
+  providers: OAuthProviderId[] | null,
   agentDisplayName: string,
 ): string {
-  return `Already connected (${providers.join(" + ")}). ${agentDisplayName} config refreshed.`;
+  if (providers !== null && providers.length > 0) {
+    return `Already connected (${providers.join(" + ")}). ${agentDisplayName} config refreshed.`;
+  }
+  return `Already connected. ${agentDisplayName} config refreshed.`;
 }
 
-export type ConnectIncompleteReason =
-  | "probe_failed"
-  | "no_google_session"
-  | "requested_provider_missing";
+export type ConnectIncompleteReason = "probe_failed" | "requested_provider_missing";
 
 export function connectIncompleteMessage(
   reason: ConnectIncompleteReason,
   skipBrowser: boolean,
+  requestedProvider: OAuthProviderId = "github",
 ): string {
   const retry = "npx @trusty-squire/mcp connect --force-relogin";
   const skipBrowserNote = skipBrowser
-    ? " --skip-browser used a separate browser, so the bot's Chrome did not gain the session."
+    ? " --skip-browser used a separate browser, so the bot's Chrome did not gain the provider session."
     : "";
   const retryStep = skipBrowser
-    ? `Run ${retry} without --skip-browser to open a fresh browser sign-in.`
-    : `Run ${retry} to open a fresh browser sign-in.`;
+    ? `Run ${retry}=${requestedProvider} without --skip-browser to open a fresh browser sign-in.`
+    : `Run ${retry}=${requestedProvider} to open a fresh browser sign-in.`;
   switch (reason) {
     case "probe_failed":
-      return `The Google session in the bot's Chrome could not be verified. ` + retryStep;
-    case "no_google_session":
       return (
-        `The bot's Chrome has no live Google session, so the operator cannot act as you.` +
-        `${skipBrowserNote} ${retryStep}`
+        `The requested provider session in the bot's Chrome could not be verified. ` + retryStep
       );
     case "requested_provider_missing":
       return (
         `This machine is connected, but the provider sign-in you asked to refresh didn't ` +
-        `complete. Re-run ${retry}=github and finish the GitHub step in the browser.`
+        `complete.${skipBrowserNote} ${retryStep}`
       );
   }
 }
@@ -320,8 +304,8 @@ export function preflightUnverifiedMessage(detail: string): string {
 export function decideProvisioned(
   session: SessionData | null,
   tokenValid: boolean,
-  providers: OAuthProviderId[],
-): { providers: OAuthProviderId[] } | null {
+  providers: OAuthProviderId[] | null = [],
+): { providers: OAuthProviderId[] | null } | null {
   if (
     session === null ||
     session.machine_token === undefined ||
@@ -331,27 +315,13 @@ export function decideProvisioned(
     return null;
   }
   if (!tokenValid) return null;
-  if (!providers.includes("google")) return null;
   return { providers };
 }
 
 export type ConnectPreflight =
   | { kind: "ceremony" }
-  | { kind: "provisioned"; providers: OAuthProviderId[] }
-  | { kind: "unverified" };
+  | { kind: "provisioned"; providers: OAuthProviderId[] | null };
 
-type VerifiedConnectPreflight = Exclude<ConnectPreflight, { kind: "unverified" }>;
-
-export function decideConnectPreflight(
-  session: SessionData | null,
-  tokenValid: boolean,
-  providers: null,
-): Extract<ConnectPreflight, { kind: "ceremony" } | { kind: "unverified" }>;
-export function decideConnectPreflight(
-  session: SessionData | null,
-  tokenValid: boolean,
-  providers: OAuthProviderId[],
-): VerifiedConnectPreflight;
 export function decideConnectPreflight(
   session: SessionData | null,
   tokenValid: boolean,
@@ -365,11 +335,8 @@ export function decideConnectPreflight(
   ) {
     return { kind: "ceremony" };
   }
-  // Deliberately precede probe-null: an expired agent token must re-pair, not
-  // silently refresh config into an install that 401s on every MCP call.
-  // Do not flip this ordering.
+  // An expired agent token must re-pair so MCP calls don't 401.
   if (!tokenValid) return { kind: "ceremony" };
-  if (providers === null) return { kind: "unverified" };
   const provisioned = decideProvisioned(session, tokenValid, providers);
   return provisioned === null
     ? { kind: "ceremony" }
@@ -377,19 +344,12 @@ export function decideConnectPreflight(
 }
 
 /**
- * The providers the --skip-browser post-ceremony probe must wait for.
- *
- * Google is required on the external-browser path, plus an explicitly
- * requested `--force-relogin=<provider>`. Awaiting only the requested one let
- * the snapshot answer on cookies that were already on disk — a profile with
- * GitHub committed from an earlier run returns `["github"]` on the first read
- * while the Google session the user just created is still inside Chrome's
- * ~30s commit window, and the gate rejects a sign-in that succeeded.
+ * The providers an explicit `--force-relogin=<provider>` post-ceremony probe
+ * must wait for. Plain connects (including `--skip-browser` and non-Google
+ * logins) do not require waiting for Google cookies.
  */
 export function providersConnectMustAwait(requestedProvider?: OAuthProviderId): OAuthProviderId[] {
-  return requestedProvider === undefined || requestedProvider === "google"
-    ? ["google"]
-    : ["google", requestedProvider];
+  return requestedProvider !== undefined ? [requestedProvider] : [];
 }
 
 export function decideConnectComplete(
@@ -397,19 +357,20 @@ export function decideConnectComplete(
   requestedProvider?: OAuthProviderId,
   inProfileCeremony = false,
 ): { ok: true } | { ok: false; reason: ConnectIncompleteReason } {
-  // The successful claim in bot Chrome proves Google there. Only a claim in
-  // another browser needs the post-ceremony profile probe to establish it.
-  if (!inProfileCeremony) {
-    if (providers === null) return { ok: false, reason: "probe_failed" };
-    if (!providers.includes("google")) return { ok: false, reason: "no_google_session" };
+  // Claimed installs (including `--skip-browser` and non-Google logins) settle
+  // `connected` cleanly without a hard Google cookie gate; `account.providers`
+  // is informational metadata. Only an explicit `--force-relogin=<provider>`
+  // gates completion on that requested provider.
+  if (requestedProvider === undefined) {
+    return { ok: true };
   }
-  // A scoped --force-relogin=<provider> is an explicit ask; silently landing
-  // only Google would report success for work the user didn't get.
-  if (
-    requestedProvider !== undefined &&
-    requestedProvider !== "google" &&
-    !providers?.includes(requestedProvider)
-  ) {
+  if (requestedProvider === "google" && inProfileCeremony) {
+    return { ok: true };
+  }
+  if (providers === null) {
+    return { ok: false, reason: "probe_failed" };
+  }
+  if (!providers.includes(requestedProvider)) {
     return { ok: false, reason: "requested_provider_missing" };
   }
   return { ok: true };

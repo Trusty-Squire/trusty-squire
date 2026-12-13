@@ -6,7 +6,7 @@
 // (broker/ceremony.ts) and completes it on server-side facts: the claim and
 // the person's Finish, both read from the install `/status`.
 
-import { readFileSync, readdirSync, writeFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { copyFile, mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, dirname, join } from "node:path";
@@ -23,20 +23,7 @@ import type {
 import type { BrokerClient } from "./broker/transport.js";
 import { ownerTrackedBrowserDisplay } from "./owner-process-reaper.js";
 import type { OAuthProviderId } from "./oauth-providers.js";
-import {
-  createRemoteLoginRig,
-  createRemoteLoginVncSecrets,
-  exposeRemoteLoginDisplay,
-  handoffArtifactName,
-  namedTunnelConfig,
-  type NamedLoginTunnel,
-  registerRemoteLoginRigCleanup,
-  sealCeremonyHandoff,
-  teardownRemoteLoginRig,
-  type RemoteLoginRig,
-} from "./remote-login-display.js";
-import { drawsWindowsNatively, hasDisplay } from "./display-env.js";
-import type { CeremonyDisplayClip } from "./ceremony-window.js";
+import { drawsWindowsNatively } from "./display-env.js";
 
 export { extractOAuthScopes, scopesAreBasic, scrapeGoogleScopePhrases } from "./oauth-scope.js";
 
@@ -343,23 +330,13 @@ export type SharedCeremonyExposure =
       kind: "exposed";
       url: string;
       stop: () => Promise<void>;
-      publishHandoff?: (handoffUrl: string) => void;
       /** Zero-URL `{ type: "handoff" }` broadcast for ShareGateway (`live-share.ts`) viewers. */
       sendHandoff?: (handoffUrl?: string) => boolean;
       /** Transport selected for remote ceremony exposure. */
-      transport?: "live_share" | "legacy_novnc";
+      transport?: "live_share";
     }
   | { kind: "already_visible"; reason: string }
   | { kind: "unshowable"; reason: string };
-
-/**
- * Legacy noVNC/x11vnc/websockify ceremony exposure is strictly opt-in via
- * `TRUSTY_SQUIRE_LEGACY_NOVNC=1` while Model B `ShareGateway` (`live-share.ts`)
- * is the default remote exposure path.
- */
-export function isLegacyNoVncEnabled(env: NodeJS.ProcessEnv = process.env): boolean {
-  return env.TRUSTY_SQUIRE_LEGACY_NOVNC === "1";
-}
 
 /**
  * Determine whether the broker's ceremony tab is already visible on the caller's
@@ -385,95 +362,6 @@ export function isCeremonyTabAlreadyVisible(
     };
   }
   return { visible: false };
-}
-
-export async function exposeSharedBrokerCeremonyDisplay(
-  profileDir: string,
-  onExpired?: () => void,
-  windowControl?: {
-    showPhone: () => Promise<CeremonyDisplayClip>;
-    restore: () => Promise<void>;
-  },
-  callerHasDisplay: boolean = hasDisplay(),
-  namedTunnel: NamedLoginTunnel | null = namedTunnelConfig(),
-): Promise<SharedCeremonyExposure> {
-  const holder = holderCeremonyDisplay(profileDir);
-  if (holder.kind === "unnamed")
-    return drawsWindowsNatively()
-      ? { kind: "already_visible", reason: "this machine draws its windows natively" }
-      : { kind: "unshowable", reason: holder.reason };
-  if (!holder.owned && callerHasDisplay)
-    return {
-      kind: "already_visible",
-      reason: "it runs on this machine's own screen, which you are signed in at",
-    };
-  const authFile = holder.authFile;
-  let rig: RemoteLoginRig | undefined;
-  let clip: CeremonyDisplayClip | undefined;
-  try {
-    rig = createRemoteLoginRig(namedTunnel);
-    createRemoteLoginVncSecrets(rig);
-    rig.display = holder.display;
-    if (authFile !== null) rig.authFile = authFile;
-    clip = await windowControl?.showPhone();
-  } catch (err) {
-    if (rig !== undefined) await teardownRemoteLoginRig(rig).catch(() => undefined);
-    await windowControl?.restore().catch(() => undefined);
-    return {
-      kind: "unshowable",
-      reason: `preparing the noVNC rig failed (${err instanceof Error ? err.message : String(err)})`,
-    };
-  }
-  const exposureRig = rig;
-  const removeCleanup = registerRemoteLoginRigCleanup(exposureRig, () => windowControl?.restore, {
-    ...(onExpired !== undefined ? { onExpired } : {}),
-  });
-  let url: string;
-  try {
-    url = await exposeRemoteLoginDisplay(rig, clip, namedTunnel);
-  } catch (err) {
-    removeCleanup();
-    await teardownRemoteLoginRig(rig).catch(() => undefined);
-    await windowControl?.restore().catch(() => undefined);
-    return {
-      kind: "unshowable",
-      reason: `the noVNC attach failed (${err instanceof Error ? err.message : String(err)})`,
-    };
-  }
-  return {
-    kind: "exposed",
-    url,
-    transport: "legacy_novnc",
-    publishHandoff: (handoffUrl: string) => {
-      if (
-        exposureRig.webDir === undefined ||
-        exposureRig.handoffSecret === undefined ||
-        exposureRig.vncPassword === undefined
-      ) {
-        return;
-      }
-      try {
-        const artifact = handoffArtifactName(exposureRig.handoffSecret, exposureRig.vncPassword);
-        const sealed = sealCeremonyHandoff(
-          handoffUrl,
-          exposureRig.handoffSecret,
-          exposureRig.vncPassword,
-        );
-        writeFileSync(join(exposureRig.webDir, artifact), JSON.stringify(sealed), { mode: 0o600 });
-      } catch {
-        // Best-effort sealed handoff signal for the authenticated noVNC viewer.
-      }
-    },
-    stop: async () => {
-      // Helpers only: the display and the browser belong to the broker daemon.
-      removeCleanup();
-      try {
-        await teardownRemoteLoginRig(exposureRig);
-      } finally {
-        await windowControl?.restore();
-      }
-    },
-  };
 }
 
 type HolderCeremonyDisplay =
@@ -506,7 +394,8 @@ function holderCeremonyDisplay(profileDir: string): HolderCeremonyDisplay {
 }
 
 function isOwnedLoginRigXauthority(authFile: string): boolean {
-  return basename(dirname(authFile)).startsWith("tsq-login-");
+  const dir = basename(dirname(authFile));
+  return dir.startsWith("tsq-xvfb-") || dir.startsWith("tsq-login-");
 }
 
 function readProcessTreeDisplay(holderPid: number): NodeJS.ProcessEnv | null {

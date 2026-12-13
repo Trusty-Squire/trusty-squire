@@ -6,9 +6,7 @@ export const MCP_TEST_INCLUDE_GLOBS = ["src/**/*.test.ts", "scripts/**/*.test.mj
 // These long packaging/integration files run after every relevant merge and in
 // the complete nightly suite. Unit and logic tests not listed here stay in the
 // required fast-core glob.
-export const SLOW_POST_MERGE_FILES = [
-  "src/__tests__/bin-smoke.test.ts",
-];
+export const SLOW_POST_MERGE_FILES = ["src/__tests__/bin-smoke.test.ts"];
 
 // Test files that launch a real browser (stock Chrome over Squirewright's
 // `--remote-debugging-pipe` or remote CDP). They run post-merge
@@ -21,6 +19,7 @@ export const REAL_BROWSER_FILES = [
   "src/bot/__tests__/connect-finish-real-chrome.test.ts",
   "src/bot/driver/squirewright/__tests__/live-share-phase1-real-browser.test.ts",
   "src/bot/driver/squirewright/__tests__/live-share-phase2-real-browser.test.ts",
+  "src/bot/driver/squirewright/__tests__/live-share-phase3-real-browser.test.ts",
   "src/bot/driver/squirewright/__tests__/scrolled-hittest-real-browser.test.ts",
   "src/bot/repl/__tests__/captcha-parity-real-browser.test.ts",
   "src/bot/repl/__tests__/milestone0-real-browser.test.ts",
@@ -58,6 +57,8 @@ export const REQUIRED_BEHAVIOR_FILES = [
   "src/bot/broker/__tests__/singleton.test.ts",
   "src/bot/driver/squirewright/__tests__/live-share-phase1.test.ts",
   "src/bot/driver/squirewright/__tests__/live-share-phase2.test.ts",
+  "src/bot/driver/squirewright/__tests__/live-share-phase3.test.ts",
+  "src/bot/__tests__/xvfb-display.test.ts",
   "src/bot/driver/squirewright/__tests__/squirewright-unit.test.ts",
   "src/bot/repl/__tests__/milestone0-trust-contract.test.ts",
   "src/bot/repl/__tests__/milestone1-repl-cli.test.ts",
