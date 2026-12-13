@@ -39,6 +39,7 @@ export class SquirewrightSessionView implements ReplDriverBackend {
   constructor(
     private readonly driver: SquirewrightDriver,
     initialPageId: OpaquePageId,
+    private readonly allowedCookieOrigins: ReadonlySet<string> | null = null,
   ) {
     this.ownedPageIds.add(initialPageId);
     this.activePageId = initialPageId;
@@ -67,9 +68,18 @@ export class SquirewrightSessionView implements ReplDriverBackend {
           continue;
         }
         const info = this.driver.getPageOwnershipInfo(p.handle.pageId);
-        if (info?.openerTargetId !== null && info !== null && ownedTargetIds.has(info.openerTargetId)) {
+        if (
+          info?.openerTargetId !== null &&
+          info !== null &&
+          ownedTargetIds.has(info.openerTargetId)
+        ) {
           this.ownedPageIds.add(p.handle.pageId);
           ownedTargetIds.add(info.targetId);
+          if (this.allowedCookieOrigins !== null) {
+            await this.driver
+              .setPageAllowedCookieOrigins(p.handle.pageId, this.allowedCookieOrigins)
+              .catch(() => undefined);
+          }
           changed = true;
         }
       }
@@ -100,6 +110,9 @@ export class SquirewrightSessionView implements ReplDriverBackend {
     const owned = await this.syncSessionPages().catch(() => []);
     for (const p of owned) {
       this.ownedPageIds.delete(p.handle.pageId);
+      if (this.allowedCookieOrigins !== null) {
+        await this.driver.setPageAllowedCookieOrigins(p.handle.pageId, null).catch(() => undefined);
+      }
       await this.driver
         .closePage({ contextId: p.handle.contextId, pageId: p.handle.pageId })
         .catch(() => undefined);
@@ -125,7 +138,12 @@ export class SquirewrightSessionView implements ReplDriverBackend {
   }
 
   async newPage(opts?: { url?: string }): Promise<OpaquePageInfo> {
-    const created = await this.driver.newPage(opts);
+    const created = await this.driver.newPage({
+      ...opts,
+      ...(this.allowedCookieOrigins !== null
+        ? { allowedCookieOrigins: this.allowedCookieOrigins }
+        : {}),
+    });
     this.ownedPageIds.add(created.handle.pageId);
     this.activePageId = created.handle.pageId;
     return created;
@@ -139,7 +157,12 @@ export class SquirewrightSessionView implements ReplDriverBackend {
   }
 
   async newContext(opts?: { ephemeral?: boolean; url?: string }): Promise<OpaquePageInfo> {
-    const created = await this.driver.newContext(opts);
+    const created = await this.driver.newContext({
+      ...opts,
+      ...(this.allowedCookieOrigins !== null
+        ? { allowedCookieOrigins: this.allowedCookieOrigins }
+        : {}),
+    });
     this.ownedContextIds.add(created.handle.contextId);
     this.ownedPageIds.add(created.handle.pageId);
     this.activePageId = created.handle.pageId;
@@ -246,8 +269,7 @@ export class SquirewrightSessionView implements ReplDriverBackend {
         return false;
       });
       const closedPages = raw.closedPages.filter((entry) => {
-        const match =
-          belongsToSession(entry) || openedPages.some((o) => o.pageId === entry.pageId);
+        const match = belongsToSession(entry) || openedPages.some((o) => o.pageId === entry.pageId);
         if (match) this.ownedPageIds.delete(entry.pageId);
         return match;
       });

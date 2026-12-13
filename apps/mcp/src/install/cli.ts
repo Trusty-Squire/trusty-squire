@@ -35,7 +35,6 @@ import { dirname, join } from "node:path";
 import { loadHarvesterEnvFile } from "../operator-env.js";
 import { installInitiate, installPoll, issueMachineToken } from "../api-client.js";
 import {
-  applyInstallPreferences,
   cleanPendingPreferences,
   reconcilePendingAgainstSnapshot,
   syncAccountPreferences,
@@ -57,7 +56,7 @@ import {
   sharedBrowserDisclosureWarning,
 } from "../bot/google-login.js";
 import type { CeremonyView } from "../bot/broker/ceremony.js";
-import { namedTunnelConfig, printRemoteLoginBanner } from "../bot/remote-login-display.js";
+import { namedTunnelConfig, printRemoteSignInBanner } from "../bot/xvfb-display.js";
 import { type OAuthProviderId } from "../bot/oauth-providers.js";
 import { clearBrowserProfile, clearProviderCookies } from "../bot/login-state.js";
 import {
@@ -75,10 +74,7 @@ import {
 import { BrokerRefusal } from "../bot/broker/refusal.js";
 import { ensureLatestVersion, VersionUpdateRequiredError } from "./version-check.js";
 import * as ui from "./ui.js";
-import {
-  runSettingsSetup,
-  showOutro,
-} from "./interactive.js";
+import { runSettingsSetup, showOutro } from "./interactive.js";
 import chalk from "chalk";
 import {
   alreadyConnectedMessage,
@@ -89,7 +85,6 @@ import {
   decideConnectPreflight,
   emitConnectReport,
   emitConnectUsageError,
-  preflightUnverifiedMessage,
   providersConnectMustAwait,
   snapshotConnectHolder,
   type ConnectBrowserLocation,
@@ -506,7 +501,9 @@ async function settings(args: Argv): Promise<void> {
       ? { registry_enabled: { ...session.pending_preferences.registry_enabled } }
       : {}),
     ...(session.pending_preferences?.consent_operator_inbox_otp !== undefined
-      ? { consent_operator_inbox_otp: { ...session.pending_preferences.consent_operator_inbox_otp } }
+      ? {
+          consent_operator_inbox_otp: { ...session.pending_preferences.consent_operator_inbox_otp },
+        }
       : {}),
   };
   if (registryChanged) {
@@ -601,11 +598,15 @@ function formatTargetsLabel(agents: readonly AgentDefinition[]): string {
   return agents.map((a) => a.display_name).join(", ");
 }
 
-async function resolveConnectTargets(explicit: AgentTarget | undefined): Promise<AgentDefinition[]> {
+async function resolveConnectTargets(
+  explicit: AgentTarget | undefined,
+): Promise<AgentDefinition[]> {
   if (explicit !== undefined) return [AGENTS[explicit]];
   const detected = await detectInstalledAgents();
   if (detected.length > 0) {
-    ui.info(`Detected ${formatTargetsLabel(detected)}. Configuring squire for all detected agents.`);
+    ui.info(
+      `Detected ${formatTargetsLabel(detected)}. Configuring squire for all detected agents.`,
+    );
     return detected;
   }
   ui.info("No coding agents auto-detected; installing Trusty Squire for this machine.");
@@ -706,8 +707,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
         const accountDiffers =
           entry.accountId !== undefined &&
           (chosenAccount === undefined || entry.accountId !== chosenAccount);
-        const profileDiffers =
-          entry.profileDir !== undefined && entry.profileDir !== chosenProfile;
+        const profileDiffers = entry.profileDir !== undefined && entry.profileDir !== chosenProfile;
         if (accountDiffers || profileDiffers) {
           ui.info(
             `Preserving existing ${entry.agent.display_name} binding; pass --target=${entry.agent.target} to reconfigure it.`,
@@ -905,18 +905,13 @@ async function withConnectTargetEnvironment<T>(
 
 /**
  * Settle a connect that needs no login ceremony, using only reads: the stored
- * session, the account-bound plumbing, and a cookie probe of the profile on
- * disk. Returns true when the connect is finished.
+ * session, the account-bound token check, and an informational cookie probe of
+ * the profile on disk. Returns true when the connect is finished.
  *
- * An existing install is "connected" only when BOTH the account-bound plumbing
- * still works and the bot profile has Google session cookies. A bare
- * machine/agent token can talk to Trusty Squire, but it cannot act as the user
- * at third-party sites, so it must not skip the browser confirm. Pass
- * --force-relogin to bypass (e.g. to switch Google).
- *
- * This runs before any browser work and takes no profile lease: a machine
- * whose browser is busy is exactly the machine this path exists to settle
- * without touching the browser at all.
+ * A bound install with a valid agent token settles `connected` cleanly even
+ * when Google cookies are absent, expired, or unreadable (`account.providers`
+ * is informational metadata; sites needing browser auth prompt lazily via
+ * live-share). Pass --force-relogin to re-run the browser sign-in.
  */
 async function settleAlreadyConnected(
   args: Argv,
@@ -927,39 +922,32 @@ async function settleAlreadyConnected(
 ): Promise<boolean> {
   if (args.forceRelogin) return false;
   const preflight = await checkAlreadyProvisioned(profileDir, accountId);
-  if (preflight.kind === "stale_google" || preflight.kind === "ceremony") return false;
+  if (preflight.kind === "ceremony") return false;
   ui.divider();
   await hydrateArgsFromStoredPreferences(args, accountId);
   await ensureConsentRecorded(consentFromArgs(args), args.advancedConfigured === true, accountId);
-  if (preflight.kind === "unverified") {
-    await writeCeremonyAgentConfigs(agentConfigs, preflight.session);
-    emitConnectStatus(args, {
-      outcome: { kind: "unverified", account_id: preflight.session.account_id ?? null },
-      profileDir,
-      browser_location: { kind: "none" },
-    });
-    ui.warn(preflightUnverifiedMessage(preflight.detail));
-    ui.hint(
-      `Close any other Trusty Squire session and re-run ` +
-        `${ui.code("npx @trusty-squire/mcp connect --force-relogin")} to verify it.`,
-    );
-    return true;
-  }
+  const providers = preflight.providers;
   const reconnectGithub =
-    !preflight.providers.includes("github") && (await offerGithubReloginIfDead(args));
+    providers !== null && !providers.includes("github") && (await offerGithubReloginIfDead(args));
   if (!reconnectGithub) {
     await writeCeremonyAgentConfigs(agentConfigs, preflight.session);
     emitConnectStatus(args, {
       outcome: {
         kind: "provisioned",
         account_id: preflight.session.account_id ?? "",
-        providers: preflight.providers,
+        providers,
       },
       profileDir,
       browser_location: { kind: "none" },
     });
-    ui.success(alreadyConnectedMessage(preflight.providers, targetsLabel));
-    printProviderState(preflight.providers);
+    ui.success(alreadyConnectedMessage(providers, targetsLabel));
+    printProviderState(providers);
+    if (providers === null || !providers.includes("google")) {
+      ui.hint(
+        `Sites needing Google sign-in will prompt lazily via live-share ` +
+          `(or run ${ui.code("npx @trusty-squire/mcp connect --force-relogin")} to warm the bot browser).`,
+      );
+    }
     ui.hint(`Pass ${ui.code("--force-relogin")} to switch accounts.`);
     return true;
   }
@@ -978,8 +966,10 @@ async function runConnectInstall(
   placed: BrowserPlacementSlot,
 ): Promise<void> {
   ui.step(
-    "Opening the Trusty Squire install page in a browser. " +
-      "The page walks you through signing in with Google and (optionally) GitHub.",
+    args.skipBrowser
+      ? "Starting link-only sign-in in your own browser (sites needing browser auth will prompt lazily via live-share)."
+      : "Opening the Trusty Squire install page in the bot's Chrome so one sign-in binds this machine " +
+          "and warms the browser profile (pass --skip-browser to use your own browser instead).",
   );
   // --force-relogin means "redo the OAuth dance from scratch". The scoped
   // form clears only one provider; bare --force-relogin is the full-profile
@@ -1087,7 +1077,14 @@ async function runConnectInstall(
     ...(deferredReloginProviders.length ? { forceReloginProviders: deferredReloginProviders } : {}),
   });
   if (claim.kind === "handed_off") {
-    reportCeremonyHandedOff(args, targetsLabel, profileDir, wantInteractive, claim.ceremony, placed);
+    reportCeremonyHandedOff(
+      args,
+      targetsLabel,
+      profileDir,
+      wantInteractive,
+      claim.ceremony,
+      placed,
+    );
     return;
   }
   if (claim.kind === "confirm_failed") {
@@ -1136,14 +1133,15 @@ async function runConnectInstall(
 
   let providers: OAuthProviderId[] | null = null;
   try {
+    const awaited = providersConnectMustAwait(args.forceReloginProvider);
     providers = await ui.withSpinner({
       start: "Checking provider sessions",
       done: "Provider sessions checked",
       fail: () => "Provider session check failed",
       task: () =>
-        probeProviderSessionsAfterCeremony(profileDir, {
-          awaitProviders: providersConnectMustAwait(args.forceReloginProvider),
-        }),
+        awaited.length > 0
+          ? probeProviderSessionsAfterCeremony(profileDir, { awaitProviders: awaited })
+          : detectProviderSessionsFromProfile(profileDir),
     });
     if (providers !== null) {
       providers = await confirmLiveGoogleProviderSnapshot(profileDir, providers);
@@ -1154,8 +1152,6 @@ async function runConnectInstall(
 
   printProviderState(providers);
 
-  // Config lands either way: the session is real and re-running connect
-  // must be able to pick up from here. Only the SUCCESS claim is gated.
   await writeCeremonyAgentConfigs(agentConfigs, session);
 
   const complete = decideConnectComplete(providers, args.forceReloginProvider, false);
@@ -1175,7 +1171,11 @@ async function runConnectInstall(
   });
   if (!complete.ok) {
     ui.fail(
-      `Session saved (${storage.path}), but setup is incomplete. ${connectIncompleteMessage(complete.reason, true)}`,
+      `Session saved (${storage.path}), but setup is incomplete. ${connectIncompleteMessage(
+        complete.reason,
+        true,
+        args.forceReloginProvider,
+      )}`,
     );
     process.exit(1);
   }
@@ -1225,7 +1225,7 @@ function reportCeremonyHandedOff(
   });
   if (ceremony.reused) ui.info("A sign-in is already open on this machine — use that window.");
   if (ceremony.browser_location.kind === "virtual") {
-    printRemoteLoginBanner(ceremony.browser_location.url);
+    printRemoteSignInBanner(ceremony.browser_location.url);
   } else if (ceremony.browser_location.kind === "none") {
     ui.panel(`Open this URL to sign in and confirm:\n\n  ${ui.link(ceremony.confirm_url)}`, {
       color: "wine",
@@ -1240,9 +1240,12 @@ function reportCeremonyHandedOff(
     if (warning !== null) console.error(`${warning}\n`);
   }
   const closingLine =
-    `Sign in with Google — every step after Google is optional. The browser service saves the ` +
-    `session, writes the config for ${targetsLabel}, and closes the window on its own; this ` +
-    `command does not need to keep running.`;
+    ceremony.browser_location.kind === "none"
+      ? `Complete sign-in in your own browser. The browser service saves the session and writes ` +
+        `the config for ${targetsLabel}; sites needing browser auth will prompt lazily via live-share.`
+      : `Sign in once (Google or email) — every step after sign-in is optional. The browser service ` +
+        `saves the session, writes the config for ${targetsLabel}, and closes the window on its own ` +
+        `(pass --skip-browser to sign in with your own browser instead).`;
   if (wantInteractive) {
     showOutro(closingLine);
   } else {
@@ -1330,9 +1333,7 @@ export async function agentTokenStillValid(
 
 type CheckedConnectPreflight =
   | { kind: "ceremony" }
-  | { kind: "stale_google" }
-  | { kind: "provisioned"; providers: OAuthProviderId[]; session: SessionData }
-  | { kind: "unverified"; detail: string; session: SessionData };
+  | { kind: "provisioned"; providers: OAuthProviderId[] | null; session: SessionData };
 
 async function checkAlreadyProvisioned(
   profileDir: string,
@@ -1341,8 +1342,6 @@ async function checkAlreadyProvisioned(
   try {
     const storage = await openSessionStorage();
     const session = await storage.read(accountId);
-    // Need the token present before we can validate it; an incomplete
-    // session is decided (→ null) without an API round-trip.
     if (
       session === null ||
       session.machine_token === undefined ||
@@ -1356,47 +1355,21 @@ async function checkAlreadyProvisioned(
       session.api_base_url,
       session.agent_session_token,
     );
-    // Read the profile's cookie store instead of trusting the marker: the
-    // marker is a cache that can lie after logout/expiry. This is a byte-copy
-    // read — it takes no profile lease, waits for nothing, and opens no
-    // browser — because the machines that are already connected are exactly the
-    // machines whose browser is busy, and asking the profile a question must
-    // never contend with the browser the question is about.
-    //
-    // A busy profile or any other probe failure must not force a re-pair: that
-    // is the connect-loops-forever bug. It also must not become a connected
-    // claim based on cached markers, because only reading the profile proves the
-    // provider session. Refresh config with an explicit unverified warning.
-    let providers: OAuthProviderId[] | null;
-    try {
-      providers = await detectProviderSessionsFromProfile(profileDir);
-    } catch (err) {
-      const preflight = decideConnectPreflight(session, stillValid, null);
-      if (preflight.kind === "unverified") {
-        return {
-          kind: "unverified",
-          detail: err instanceof Error ? err.message : String(err),
-          session,
-        };
-      }
-      return preflight;
+    if (!stillValid) {
+      return { kind: "ceremony" };
     }
-    if (stillValid) {
-      // The disk row is a cheap negative, never proof that Google still accepts
-      // the session. Ask the browser that owns the profile in a temporary tab.
-      const liveProviders = await confirmLiveGoogleProviderSnapshot(profileDir, providers);
-      if (liveProviders === null) {
-        return { kind: "unverified", detail: "Google session could not be checked", session };
-      }
-      if (providers.includes("google") && !liveProviders.includes("google")) {
-        return { kind: "stale_google" };
-      }
+    // Informational provider metadata: best-effort read of warm provider
+    // sessions in the bot profile without blocking `connected` when Google
+    // cookies are absent, stale, or unreadable.
+    let providers: OAuthProviderId[] | null = null;
+    try {
+      const snapshot = await detectProviderSessionsFromProfile(profileDir);
+      const liveProviders = await confirmLiveGoogleProviderSnapshot(profileDir, snapshot);
       providers = liveProviders;
+    } catch {
+      providers = null;
     }
     const preflight = decideConnectPreflight(session, stillValid, providers);
-    // The profile IS the record: what its cookie store proves decides the
-    // claim, every run. Nothing persists a provider list to compare against,
-    // so a stale one can never demote a machine that is really signed in.
     return preflight.kind === "provisioned" ? { ...preflight, session } : preflight;
   } catch {
     return { kind: "ceremony" };
@@ -1545,8 +1518,8 @@ async function runInstallClaim(
     detail:
       `the install page opened in the shared browser's private display, which nothing here ` +
       `can show: ${reason}. Recovery: install cloudflared — or set TS_LOGIN_PUBLIC_HOSTNAME ` +
-      `and TS_LOGIN_LOCAL_PORT to use your own tunnel — and run connect again (for legacy ` +
-      `noVNC fallback, set TRUSTY_SQUIRE_LEGACY_NOVNC=1 and install x11vnc/websockify)`,
+      `and TS_LOGIN_LOCAL_PORT to use your own tunnel — and run connect again (or pass ` +
+      `--skip-browser to sign in with your own browser instead)`,
     confirm_url: initiate.confirm_url,
     browser_location,
   };
@@ -1609,7 +1582,9 @@ function printHelp(): void {
   console.warn("");
   console.warn(`${chalk.bold("Flags for connect")}`);
   console.warn(`  --target=<${Object.keys(AGENTS).join("|")}>`);
-  console.warn(`  --skip-browser               use a separate browser for sign-in (CI mode)`);
+  console.warn(
+    `  --skip-browser               sign in with your own browser instead of the bot's Chrome`,
+  );
   console.warn(
     `  --force-relogin[=google|github] re-sign-in: switch the bound account or refresh one provider`,
   );

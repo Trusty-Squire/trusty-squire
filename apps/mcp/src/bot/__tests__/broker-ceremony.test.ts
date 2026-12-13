@@ -22,7 +22,7 @@ import {
   type InstallStatus,
 } from "../broker/ceremony.js";
 import { BrokerClient, listenBroker } from "../broker/transport.js";
-import { isLegacyNoVncEnabled, logoutProvidersThroughSession } from "../google-login.js";
+import { logoutProvidersThroughSession } from "../google-login.js";
 import type { SessionData } from "../../session.js";
 
 const CONFIRM_URL = "https://trustysquire.ai/install?token=code-1";
@@ -106,22 +106,12 @@ function harness(overrides: Partial<CeremonyHostDeps> = {}): Harness {
           tab.commands.push({ name: "fetchText", args: { url } });
           return { status: 200, finalUrl: url, bodyText: "" };
         },
-        windowControl: {
-          showPhone: async () => {
-            tab.commands.push({ name: "windowControl", args: { action: "show_phone" } });
-            return { left: 0, top: 0, width: 400, height: 800 };
-          },
-          restore: async () => {
-            tab.commands.push({ name: "windowControl", args: { action: "restore" } });
-          },
-        },
         close: tab.close,
       } satisfies CeremonyTab;
     },
     logoutProviders: vi.fn(async () => undefined),
-    expose: async ({ onExpired, windowControl }) => {
+    expose: async ({ onExpired }) => {
       expired.fire = onExpired;
-      await windowControl.showPhone();
       return { kind: "exposed", url: VNC_URL, stop: stopExposure };
     },
     pollStatus: async () => {
@@ -507,12 +497,12 @@ describe("broker-owned connect ceremony", () => {
     expect(h.tabs[0]!.close).toHaveBeenCalled();
   });
 
-  it("fetches handoff_url with the install-scoped broker capability and publishes to the outer noVNC wrapper before closing", async () => {
-    const publishHandoff = vi.fn();
+  it("fetches handoff_url with the install-scoped broker capability and sends zero-URL ShareGateway handoff before closing", async () => {
+    const sendHandoff = vi.fn(() => true);
     const stop = vi.fn(async () => undefined);
     const fetchHandoff = vi.fn(async () => ({
       kind: "ok" as const,
-      handoffUrl: "https://trustysquire.ai/install/channels?handoff=hf_novnc_1",
+      handoffUrl: "https://trustysquire.ai/install/channels?handoff=hf_share_1",
     }));
     const h = harness({
       handoffGraceMs: 0,
@@ -520,11 +510,11 @@ describe("broker-owned connect ceremony", () => {
       expose: async () => ({
         kind: "exposed",
         url: VNC_URL,
-        publishHandoff,
+        sendHandoff,
         stop,
       }),
     });
-    await h.host.call(startRequest({ handoffCapability: "cap_novnc_1" }));
+    await h.host.call(startRequest({ handoffCapability: "cap_share_1" }));
     h.setStatus({
       ...CLAIMED,
       finished: true,
@@ -533,16 +523,16 @@ describe("broker-owned connect ceremony", () => {
     expect(fetchHandoff).toHaveBeenCalledWith(
       "https://api.invalid",
       "code-1",
-      "cap_novnc_1",
+      "cap_share_1",
       expect.objectContaining({
         confirmUrl: CONFIRM_URL,
         timeoutMs: expect.any(Number),
       }),
     );
-    expect(publishHandoff).toHaveBeenCalledWith(
-      "https://trustysquire.ai/install/channels?handoff=hf_novnc_1",
+    expect(sendHandoff).toHaveBeenCalledWith(
+      "https://trustysquire.ai/install/channels?handoff=hf_share_1",
     );
-    expect(publishHandoff.mock.invocationCallOrder[0]!).toBeLessThan(
+    expect(sendHandoff.mock.invocationCallOrder[0]!).toBeLessThan(
       stop.mock.invocationCallOrder[0]!,
     );
   });
@@ -604,19 +594,19 @@ describe("broker-owned connect ceremony", () => {
     expect(h.tabs).toHaveLength(0);
   });
 
-  it("retries transient handoff fetch failures within the install window before publishing noVNC handoff and tearing down", async () => {
-    const published: string[] = [];
+  it("retries transient handoff fetch failures within the install window before sending ShareGateway handoff and tearing down", async () => {
+    const published: Array<string | undefined> = [];
     let handoffAttempts = 0;
     const h = harness({
-      expose: async ({ onExpired, windowControl }) => {
+      expose: async ({ onExpired }) => {
         h.expired.fire = onExpired;
-        await windowControl.showPhone();
         return {
           kind: "exposed",
           url: VNC_URL,
           stop: h.stopExposure,
-          publishHandoff: (url) => {
+          sendHandoff: (url) => {
             published.push(url);
+            return true;
           },
         };
       },
@@ -643,18 +633,18 @@ describe("broker-owned connect ceremony", () => {
   });
 
   it("does not retry permanent handoff refusals and closes cleanly", async () => {
-    const published: string[] = [];
+    const published: Array<string | undefined> = [];
     const fetchHandoff = vi.fn(async () => ({ kind: "unavailable" as const }));
     const h = harness({
-      expose: async ({ onExpired, windowControl }) => {
+      expose: async ({ onExpired }) => {
         h.expired.fire = onExpired;
-        await windowControl.showPhone();
         return {
           kind: "exposed",
           url: VNC_URL,
           stop: h.stopExposure,
-          publishHandoff: (url) => {
+          sendHandoff: (url) => {
             published.push(url);
+            return true;
           },
         };
       },
@@ -666,24 +656,24 @@ describe("broker-owned connect ceremony", () => {
     await h.host.call(startRequest({ handoffCapability: "cap-secret-2" }));
     await vi.waitFor(() => expect(h.tabs[0]!.close).toHaveBeenCalledOnce());
     expect(fetchHandoff).toHaveBeenCalledOnce();
-    expect(published).toEqual([]);
+    expect(published).toEqual([undefined]);
   });
 
   it("aborts a stalled first handoff attempt bounded by remaining install time and succeeds on retry", async () => {
-    const published: string[] = [];
+    const published: Array<string | undefined> = [];
     const seenTimeouts: number[] = [];
     let abortedFirst = false;
     let attempts = 0;
     const h = harness({
-      expose: async ({ onExpired, windowControl }) => {
+      expose: async ({ onExpired }) => {
         h.expired.fire = onExpired;
-        await windowControl.showPhone();
         return {
           kind: "exposed",
           url: VNC_URL,
           stop: h.stopExposure,
-          publishHandoff: (url) => {
+          sendHandoff: (url) => {
             published.push(url);
+            return true;
           },
         };
       },
@@ -873,8 +863,6 @@ describe("pollInstallStatus", () => {
 
 describe("operatorCeremonyTab", () => {
   function fakeOperator(opened: { sessionId?: string; observation?: unknown }) {
-    const restore = vi.fn(async () => undefined);
-    const showPhone = vi.fn(async () => ({ left: 0, top: 0, width: 500, height: 932 }));
     return {
       open: vi.fn(async () => ({ observation: {}, ...opened })),
       rpc: vi.fn(async (_p, req: { method: string }) =>
@@ -894,7 +882,6 @@ describe("operatorCeremonyTab", () => {
         finalUrl: "https://mail.google.com/mail/u/0/feed/atom",
         bodyText: "<title>Gmail - Inbox for user@example.com</title>",
       })),
-      ceremonyWindowControl: vi.fn(() => ({ showPhone, restore })),
       closeSession: vi.fn(async () => ({ closed: true })),
       disconnect: vi.fn(async () => undefined),
     };
@@ -963,10 +950,6 @@ describe("probe_google broker wire boundary", () => {
         observe: async () => [],
         click: async () => undefined,
         fetchText: async (url) => (url === accountUrl ? nextAccount : nextFeed),
-        windowControl: {
-          showPhone: async () => ({ left: 0, top: 0, width: 500, height: 932 }),
-          restore: async () => undefined,
-        },
         close: async () => undefined,
       }),
     });
@@ -1069,7 +1052,7 @@ describe("logoutProvidersThroughSession", () => {
   });
 });
 
-describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE_LEGACY_NOVNC=1 fallback", () => {
+describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legacy noVNC retired)", () => {
   function fakeCeremonyTab(startLiveShare?: CeremonyTab["startLiveShare"]): CeremonyTab {
     return {
       navigate: vi.fn(async () => undefined),
@@ -1077,19 +1060,11 @@ describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE
       click: vi.fn(async () => undefined),
       fetchText: vi.fn(async () => null),
       ...(startLiveShare !== undefined ? { startLiveShare } : {}),
-      windowControl: {
-        showPhone: vi.fn(async () => ({ left: 0, top: 0, width: 500, height: 932 })),
-        restore: vi.fn(async () => undefined),
-      },
       close: vi.fn(async () => undefined),
     };
   }
 
-  it("defaults to ShareGateway (live-share.ts) when TRUSTY_SQUIRE_LEGACY_NOVNC is unset or 0", async () => {
-    expect(isLegacyNoVncEnabled({})).toBe(false);
-    expect(isLegacyNoVncEnabled({ TRUSTY_SQUIRE_LEGACY_NOVNC: "0" })).toBe(false);
-    expect(isLegacyNoVncEnabled({ TRUSTY_SQUIRE_LEGACY_NOVNC: "1" })).toBe(true);
-
+  it("uses ShareGateway (live-share.ts) exclusively even if TRUSTY_SQUIRE_LEGACY_NOVNC=1 is set in env", async () => {
     const stopShare = vi.fn(async () => undefined);
     const sendHandoff = vi.fn(() => true);
     const startLiveShare = vi.fn(async () => ({
@@ -1097,48 +1072,44 @@ describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE
       stop: stopShare,
       sendHandoff,
     }));
-    const legacyNoVnc = vi.fn(async () => ({
-      kind: "exposed" as const,
-      url: "https://legacy-vnc.invalid/#p=secret",
-      stop: vi.fn(async () => undefined),
-    }));
 
     const tab = fakeCeremonyTab(startLiveShare);
-    const exposure = await exposeCeremonyDisplay(
-      {
-        profileDir: "/profiles/test",
-        callerHasDisplay: false,
-        confirmUrl: CONFIRM_URL,
-        ttlMs: 300_000,
-        tab,
-        onExpired: vi.fn(),
-        windowControl: tab.windowControl,
-      },
-      {
-        env: {},
-        platform: "linux",
-        exposeLegacyNoVnc: legacyNoVnc,
-        checkAlreadyVisible: () => ({ visible: false }),
-      },
-    );
+    vi.stubEnv("TRUSTY_SQUIRE_LEGACY_NOVNC", "1");
+    try {
+      const exposure = await exposeCeremonyDisplay(
+        {
+          profileDir: "/profiles/test",
+          callerHasDisplay: false,
+          confirmUrl: CONFIRM_URL,
+          ttlMs: 300_000,
+          tab,
+          onExpired: vi.fn(),
+        },
+        {
+          platform: "linux",
+          checkAlreadyVisible: () => ({ visible: false }),
+        },
+      );
 
-    expect(legacyNoVnc).not.toHaveBeenCalled();
-    expect(startLiveShare).toHaveBeenCalledWith(
-      expect.objectContaining({
-        handoffBaseUrl: "https://trustysquire.ai",
-        ttlMs: 300_000,
-      }),
-    );
-    expect(exposure).toMatchObject({
-      kind: "exposed",
-      url: "https://share.test/s/tok-abc/",
-      transport: "live_share",
-    });
-    if (exposure.kind === "exposed") {
-      expect(exposure.sendHandoff?.()).toBe(true);
-      expect(sendHandoff).toHaveBeenCalledTimes(1);
-      await exposure.stop();
-      expect(stopShare).toHaveBeenCalledTimes(1);
+      expect(startLiveShare).toHaveBeenCalledWith(
+        expect.objectContaining({
+          handoffBaseUrl: "https://trustysquire.ai",
+          ttlMs: 300_000,
+        }),
+      );
+      expect(exposure).toMatchObject({
+        kind: "exposed",
+        url: "https://share.test/s/tok-abc/",
+        transport: "live_share",
+      });
+      if (exposure.kind === "exposed") {
+        expect(exposure.sendHandoff?.()).toBe(true);
+        expect(sendHandoff).toHaveBeenCalledTimes(1);
+        await exposure.stop();
+        expect(stopShare).toHaveBeenCalledTimes(1);
+      }
+    } finally {
+      vi.unstubAllEnvs();
     }
   });
 
@@ -1157,9 +1128,8 @@ describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE
           confirmUrl: CONFIRM_URL,
           tab,
           onExpired: vi.fn(),
-          windowControl: tab.windowControl,
         },
-        { env: {}, platform },
+        { platform },
       );
       expect(exposure.kind).toBe("exposed");
       expect(startLiveShare).toHaveBeenCalledTimes(1);
@@ -1174,46 +1144,11 @@ describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE
         confirmUrl: CONFIRM_URL,
         tab,
         onExpired: vi.fn(),
-        windowControl: tab.windowControl,
       },
-      { env: {}, platform: "darwin" },
+      { platform: "darwin" },
     );
     expect(localExposure.kind).toBe("already_visible");
     expect(tab.startLiveShare).not.toHaveBeenCalled();
-  });
-
-  it("delegates strictly to legacy noVNC when TRUSTY_SQUIRE_LEGACY_NOVNC=1", async () => {
-    const startLiveShare = vi.fn();
-    const legacyNoVnc = vi.fn(async () => ({
-      kind: "exposed" as const,
-      url: "https://legacy-vnc.invalid/#p=secret",
-      stop: vi.fn(async () => undefined),
-      publishHandoff: vi.fn(),
-      transport: "legacy_novnc" as const,
-    }));
-    const tab = fakeCeremonyTab(startLiveShare);
-    const exposure = await exposeCeremonyDisplay(
-      {
-        profileDir: "/profiles/test",
-        callerHasDisplay: false,
-        confirmUrl: CONFIRM_URL,
-        tab,
-        onExpired: vi.fn(),
-        windowControl: tab.windowControl,
-      },
-      {
-        env: { TRUSTY_SQUIRE_LEGACY_NOVNC: "1" },
-        platform: "linux",
-        exposeLegacyNoVnc: legacyNoVnc,
-      },
-    );
-    expect(startLiveShare).not.toHaveBeenCalled();
-    expect(legacyNoVnc).toHaveBeenCalledTimes(1);
-    expect(exposure).toMatchObject({
-      kind: "exposed",
-      url: "https://legacy-vnc.invalid/#p=secret",
-      transport: "legacy_novnc",
-    });
   });
 
   it("BrokerCeremonyHost fetches one-time handoff_url and passes it to ShareGateway sendHandoff on Finish, and skips it on expiry", async () => {
@@ -1327,10 +1262,6 @@ describe("Model B Phase 2 — ceremony.ts ShareGateway migration & TRUSTY_SQUIRE
       rpc: vi.fn(async () => ({ rpcVersion: 1, ok: true, result: {}, receipt: {} })),
       ceremonyFetchText: vi.fn(async () => null),
       ceremonyReadProviderIdentities: vi.fn(async () => null),
-      ceremonyWindowControl: vi.fn(() => ({
-        showPhone: vi.fn(async () => ({ left: 0, top: 0, width: 500, height: 932 })),
-        restore: vi.fn(async () => undefined),
-      })),
       closeSession: vi.fn(async () => ({ closed: true })),
       disconnect: vi.fn(async () => undefined),
     };

@@ -86,14 +86,18 @@ export function isMcpWorkspaceDep(repoPath) {
 export function isFullSuiteCone(mcpRel) {
   const rel = mcpRel.replace(/\\/g, "/");
   if (rel === "package.json") return true;
-  if (/^vitest[.-]/.test(basename(rel)) || rel === "vitest.tiers.ts" || rel === "vitest.shared.ts") {
+  if (
+    /^vitest[.-]/.test(basename(rel)) ||
+    rel === "vitest.tiers.ts" ||
+    rel === "vitest.shared.ts"
+  ) {
     return true;
   }
   if (rel.startsWith("src/bot/driver/squirewright/")) return true;
   if (rel.startsWith("src/bot/broker/")) return true;
   if (rel.startsWith("src/bot/browser-process-")) return true;
   if (rel.startsWith("src/bot/owner-process-reaper")) return true;
-  if (rel === "src/bot/ceremony-window.ts") return true;
+  if (rel === "src/bot/xvfb-display.ts") return true;
   return false;
 }
 
@@ -109,12 +113,7 @@ function plan(kind, reason, extra = {}) {
   return { kind, reason, tests: extra.tests ?? [], extras: extra.extras ?? [] };
 }
 
-export function chooseValidationPlan({
-  changedRepoPaths,
-  packageRoot,
-  graph,
-  realBrowserFiles,
-}) {
+export function chooseValidationPlan({ changedRepoPaths, packageRoot, graph, realBrowserFiles }) {
   const mcpChanges = [];
   let lockfileOrRootConfig = false;
   let workspaceDep = false;
@@ -138,7 +137,10 @@ export function chooseValidationPlan({
   // list when package.json / vitest config change. A lockfile rewrite can
   // change any resolved dep. Cannot prove any test irrelevant → full pass.
   if (lockfileOrRootConfig) {
-    return plan(PLAN_KIND.FULL, "LOCKFILE_OR_ROOT_CONFIG: lockfile or root package.json changed; the runner and every resolved dep may move");
+    return plan(
+      PLAN_KIND.FULL,
+      "LOCKFILE_OR_ROOT_CONFIG: lockfile or root package.json changed; the runner and every resolved dep may move",
+    );
   }
 
   // BROWSER_BROKER_CONFIG_CONE: Unix sockets, spawned daemons, connectOverCDP,
@@ -162,7 +164,10 @@ export function chooseValidationPlan({
   // NO_MCP_CHANGE: an api/web/registry-only diff cannot be caught by an mcp
   // test. Skipping mcp here does not skip a test that could have caught it.
   if (mcpChanges.length === 0) {
-    return plan(PLAN_KIND.SKIP_MCP, "NO_MCP_CHANGE: diff has no apps/mcp or serializer-fixture path");
+    return plan(
+      PLAN_KIND.SKIP_MCP,
+      "NO_MCP_CHANGE: diff has no apps/mcp or serializer-fixture path",
+    );
   }
 
   // SELECTOR_SELF: a bug here skips tests rather than failing them. Own-test
@@ -212,9 +217,13 @@ export function chooseValidationPlan({
   // DIRECT_IMPORT: every test that statically sees the file is in the set.
   // Tests that only reach it through a hub wait for a hub change, the
   // session overlay, or the nightly full pass.
-  return plan(PLAN_KIND.DIRECT, "DIRECT_IMPORT: own test + direct importers + one hop of non-hub callers", {
-    tests: selected.tests,
-  });
+  return plan(
+    PLAN_KIND.DIRECT,
+    "DIRECT_IMPORT: own test + direct importers + one hop of non-hub callers",
+    {
+      tests: selected.tests,
+    },
+  );
 }
 
 export function buildPlanFromRepoPaths(packageRoot, changedRepoPaths) {

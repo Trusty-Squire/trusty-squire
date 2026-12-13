@@ -304,7 +304,7 @@ it("prints the same already-connected facts as JSON without changing the human l
   expect(report.browser_location).toEqual({ kind: "none" });
 });
 
-it("runs Google sign-in on plain connect when stored cookies are stale", async () => {
+it("settles connected with informational empty providers when stored Google cookies are stale", async () => {
   await writeProfileCookies(
     profileDir,
     GOOGLE_SESSION_COOKIES.map((name) => ({ host: ".google.com", name })),
@@ -318,20 +318,15 @@ it("runs Google sign-in on plain connect when stored cookies are stale", async (
 
   const output = await runConnect();
 
-  expect(output).not.toContain("Already connected");
-  expect(output).toContain("Opening the Trusty Squire install page");
+  expect(output).toContain("Already connected");
+  expect(output).toContain("Google not connected");
+  expect(output).not.toContain("Opening the Trusty Squire install page");
   expect(
     calls.some((call) => call.method === "ceremony" && call.params.action === "probe_google"),
   ).toBe(true);
 });
 
-// Regression: a stale Google session can still serve myaccount.google.com
-// before its page-script redirect lands, so the old URL-NAME check read the
-// ceremony tab as "signed in" while a Beeline operator on the same profile was
-// told there was no live Google session. The Gmail atom feed answers
-// server-side, so a stale session gets 401 even while the tab still shows
-// myaccount.google.com. A signed-in profile's feed still claims connected.
-it("does not claim connected when myaccount still answers but the Gmail feed refuses", async () => {
+it("strips stale Google from informational account.providers when Gmail feed refuses while still settling connected", async () => {
   await writeProfileCookies(
     profileDir,
     GOOGLE_SESSION_COOKIES.map((name) => ({ host: ".google.com", name })),
@@ -339,25 +334,48 @@ it("does not claim connected when myaccount still answers but the Gmail feed ref
   profileLease = acquireProfileOperationGuard(profileDir);
   const calls = await listenIdentityBroker(
     { status: 401, body: "<HTML><TITLE>Unauthorized</TITLE></HTML>" },
-    // The stale page the old check was fooled by.
     "https://myaccount.google.com/",
   );
   vi.stubEnv("TRUSTY_SQUIRE_PROFILE_DIR", profileDir);
 
-  const output = await runConnect();
+  const machine = captureMachineChannel();
+  const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
+  const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
+  try {
+    await connect({
+      command: "connect",
+      target: "cursor",
+      apiBase: "https://api.example.test",
+      skipBrowser: false,
+      forceRelogin: false,
+      noRegistry: false,
+      noInteractive: true,
+      json: true,
+    });
+  } finally {
+    error.mockRestore();
+    warn.mockRestore();
+    machine.restore();
+  }
 
-  expect(output).not.toContain("Already connected");
-  expect(output).toContain("Opening the Trusty Squire install page");
-  // The liveness check can be wrong, so connect never signs Google out on it.
+  const report = machine.terminal<{
+    state: string;
+    reason: string | null;
+    account: { id: string; providers: string[] | null } | null;
+  }>();
+  expect(report.state).toBe("connected");
+  expect(report.reason).toBeNull();
+  expect(report.account).toEqual({ id: "account-id", providers: [] });
   expect(JSON.stringify(calls)).not.toMatch(/Logout|logout/);
-  expect(output).not.toMatch(/signed out|cookies were cleared/);
 });
 
 // `JSON.parse(stdout)` is the whole machine contract, so a run that dies
 // before it can settle still owes one object — the ambiguous/zero target
 // resolution a dev box hits the moment --target is omitted.
 it("still reports on stdout when the run fails before a target is resolved", async () => {
-  vi.stubEnv("TRUSTY_SQUIRE_PROFILE_DIR", profileDir);
+  // An empty caller TRUSTY_SQUIRE_PROFILE_DIR throws during target context
+  // resolution before preflight or any browser work.
+  vi.stubEnv("TRUSTY_SQUIRE_PROFILE_DIR", "   ");
 
   const error = vi.spyOn(console, "error").mockImplementation(() => undefined);
   const warn = vi.spyOn(console, "warn").mockImplementation(() => undefined);
@@ -396,21 +414,17 @@ it("still reports on stdout when the run fails before a target is resolved", asy
 // that is abandoned or times out leaves exactly this state with a still-valid
 // agent token. Treating it as unverified makes every later plain `connect`
 // refuse to run a sign-in, permanently.
-it("runs the sign-in ceremony when the profile has no cookie store at all", async () => {
+it("settles connected with empty providers when a bound machine has no cookie store yet (e.g. --skip-browser or non-Google login)", async () => {
   vi.stubEnv("TRUSTY_SQUIRE_PROFILE_DIR", profileDir);
 
   const output = await runConnect();
 
-  expect(output).not.toContain("Already connected");
-  expect(output).not.toContain("couldn't verify");
-  // Past the preflight and into the ceremony, which announces itself first.
-  expect(output).toContain("Opening the Trusty Squire install page");
+  expect(output).toContain("Already connected");
+  expect(output).toContain("Google not connected");
+  expect(output).not.toContain("Opening the Trusty Squire install page");
 });
 
-it("stays unverified rather than re-pairing when the cookie store cannot be read", async () => {
-  // Present but not a database: unknown, not proof of anything. A probe failure
-  // must refresh the config and warn — never force the full ceremony, and never
-  // claim connected (connect-loops-forever).
+it("settles connected with null informational providers when the cookie store cannot be read", async () => {
   await fs.mkdir(path.join(profileDir, "Default"), { recursive: true });
   await fs.writeFile(path.join(profileDir, "Default", "Cookies"), "not a sqlite database");
   profileLease = acquireProfileOperationGuard(profileDir);
@@ -418,15 +432,13 @@ it("stays unverified rather than re-pairing when the cookie store cannot be read
 
   const output = await runConnect();
 
-  expect(output).toContain("couldn't verify");
-  expect(output).not.toContain("Already connected");
-  // It also never approached the browser: the lease above is still untouched,
-  // so no ProfileBusyError was raised against it.
+  expect(output).toContain("Already connected");
+  expect(output).toContain("Google not checked");
   expect(output).not.toContain("Opening the Trusty Squire install page");
   expect(output).not.toContain("already using the browser");
 });
 
-it("does not claim a provider whose cookies have expired", async () => {
+it("excludes expired cookies from informational providers while still settling connected", async () => {
   await writeProfileCookies(
     profileDir,
     GOOGLE_SESSION_COOKIES.map((name) => ({ host: ".google.com", name })),
@@ -436,8 +448,9 @@ it("does not claim a provider whose cookies have expired", async () => {
 
   const output = await runConnect();
 
-  expect(output).not.toContain("Already connected");
-  expect(output).toContain("Opening the Trusty Squire install page");
+  expect(output).toContain("Already connected");
+  expect(output).toContain("Google not connected");
+  expect(output).not.toContain("Opening the Trusty Squire install page");
 });
 
 async function recordConnectedProviders(providers: string[]): Promise<string> {

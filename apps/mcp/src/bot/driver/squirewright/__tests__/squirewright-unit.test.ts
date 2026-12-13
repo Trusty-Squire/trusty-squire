@@ -306,7 +306,11 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(distinctDelays.size).toBeGreaterThan(1);
 
       // Fast deterministic mode (`humanize: false`) returns single direct step with 0ms delay.
-      const fast = generateHumanMousePath({ x: 20, y: 30 }, { x: 420, y: 310 }, { humanize: false });
+      const fast = generateHumanMousePath(
+        { x: 20, y: 30 },
+        { x: 420, y: 310 },
+        { humanize: false },
+      );
       expect(fast).toEqual([{ x: 420, y: 310, delayMs: 0 }]);
     });
 
@@ -469,12 +473,9 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         await dispatchHumanType(client, "sess-1", "a\tb", { humanize: true, seed: 202 });
         const tabKeyEvents = recorded.filter((r) => r.method === "Input.dispatchKeyEvent");
         const tabInsertEvents = recorded.filter((r) => r.method === "Input.insertText");
-        expect(tabKeyEvents.map((e) => `${String(e.params.type)}:${String(e.params.key)}`)).toEqual([
-          "keyDown:a",
-          "keyUp:a",
-          "keyDown:b",
-          "keyUp:b",
-        ]);
+        expect(tabKeyEvents.map((e) => `${String(e.params.type)}:${String(e.params.key)}`)).toEqual(
+          ["keyDown:a", "keyUp:a", "keyDown:b", "keyUp:b"],
+        );
         expect(tabInsertEvents.map((e) => e.params.text)).toEqual(["\t"]);
 
         // Fast deterministic mode (`humanize: false`) uses a single atomic Input.insertText.
@@ -767,7 +768,7 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         width: 1280,
         height: 1024,
         procs: [],
-        binaries: { xvfb: "/usr/bin/Xvfb", x11vnc: "", websockify: "" },
+        xvfbBinary: "/usr/bin/Xvfb",
       };
       const spawnFailure = await resolveSquirewrightDisplayLaunch(
         { profileDir: "/tmp/sw-xvfb-fail", baseEnv: {} },
@@ -775,10 +776,10 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
           platform: "linux",
           hostDisplayAcceptsConnections: async () => false,
           createXvfbDisplayRig: () => fakeRig,
-          startRemoteLoginDisplay: async () => {
+          startXvfbDisplay: async () => {
             throw new Error("xvfb_spawn_failed");
           },
-          teardownRemoteLoginRig: async () => {
+          teardownXvfbDisplay: async () => {
             tornDown += 1;
           },
           onFallbackDiagnostic: (msg) => diagnostics.push(msg),
@@ -821,7 +822,7 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         width: 1280,
         height: 1024,
         procs: [],
-        binaries: { xvfb: "/usr/bin/Xvfb", x11vnc: "", websockify: "" },
+        xvfbBinary: "/usr/bin/Xvfb",
         display: ":99",
         authFile: "/tmp/sw-xvfb-ok/xauthority",
       };
@@ -831,7 +832,7 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
           platform: "linux",
           hostDisplayAcceptsConnections: async () => false,
           createXvfbDisplayRig: () => readyRig,
-          startRemoteLoginDisplay: async () => ":99",
+          startXvfbDisplay: async () => ":99",
         },
       );
       expect(started.effectiveHeadless).toBe(false);
@@ -907,9 +908,9 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       expect(args.some((a) => a.startsWith("--remote-debugging-port"))).toBe(false);
       expect(args.some((a) => a.startsWith("--remote-debugging-address"))).toBe(false);
       expect(args).not.toContain("--enable-automation");
-      expect(args.some((a) => /imagesEnabled=false|disable-images|disable-remote-fonts/i.test(a))).toBe(
-        false,
-      );
+      expect(
+        args.some((a) => /imagesEnabled=false|disable-images|disable-remote-fonts/i.test(a)),
+      ).toBe(false);
     });
 
     it("applies defaultProxy without persisting it to squirewright-sticky-proxy.json", () => {
@@ -1118,7 +1119,8 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
           frameId: "f-ts",
           framePath: "0",
           frameOrigin: "https://challenges.cloudflare.com",
-          frameUrl: "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/light/normal",
+          frameUrl:
+            "https://challenges.cloudflare.com/cdn-cgi/challenge-platform/h/b/turnstile/if/ov2/av0/rcv/abc/0x4AAA/light/normal",
           frameDocGen: asDocumentGeneration(1),
           isMainFrame: false,
           isCrossOrigin: true,
@@ -1657,7 +1659,9 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       emitDcl = () => emitEvent("Page.domContentEventFired", { timestamp: 1 }, SESSION);
       try {
         const started = Date.now();
-        await expect(driver.navigate("https://late-reply.example/", handle)).resolves.toBeUndefined();
+        await expect(
+          driver.navigate("https://late-reply.example/", handle),
+        ).resolves.toBeUndefined();
         const elapsed = Date.now() - started;
         expect(elapsed).toBeGreaterThanOrEqual(280);
         expect(elapsed).toBeLessThan(450);
@@ -1673,9 +1677,7 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         postDclLoadGraceMs: 5_000,
       });
       try {
-        const timersBefore = process
-          .getActiveResourcesInfo()
-          .filter((r) => r === "Timeout").length;
+        const timersBefore = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
         const ac = new AbortController();
         const started = Date.now();
         const nav = withOperatorRequestContext(ac.signal, () =>
@@ -1693,9 +1695,7 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         expect(sentMethods()).toContain("Page.stopLoading");
         expect(pendingWaiters("Page.loadEventFired")).toBe(0);
         expect(pendingWaiters("Page.domContentEventFired")).toBe(0);
-        const timersAfter = process
-          .getActiveResourcesInfo()
-          .filter((r) => r === "Timeout").length;
+        const timersAfter = process.getActiveResourcesInfo().filter((r) => r === "Timeout").length;
         expect(timersAfter).toBeLessThanOrEqual(timersBefore);
       } finally {
         await driver.close();
@@ -1718,7 +1718,6 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         await driver.close();
       }
     });
-
   });
 
   describe("resolveActionablePoint scrolled-page hit-test coordinates", () => {
@@ -1736,8 +1735,12 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
     }
 
     function createActionHarness(options: {
-      mainScroll?: { css?: { pageX?: number; pageY?: number }; layout?: { pageX?: number; pageY?: number } } | "reject";
-      oopifScroll?: { css?: { pageX?: number; pageY?: number }; layout?: { pageX?: number; pageY?: number } } | "reject";
+      mainScroll?:
+        | { css?: { pageX?: number; pageY?: number }; layout?: { pageX?: number; pageY?: number } }
+        | "reject";
+      oopifScroll?:
+        | { css?: { pageX?: number; pageY?: number }; layout?: { pageX?: number; pageY?: number } }
+        | "reject";
       hitOverrides?: {
         main?: number;
         oopif?: number;
@@ -1860,7 +1863,8 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         revalidate: () => undefined,
         resolveFrame: (target) => (target.framePath === "0" ? oopifFrame : mainFrame),
         getMainFrame: () => mainFrame,
-        getFrameByCdpId: (id) => (id === "frame_oopif" ? oopifFrame : id === "frame_main" ? mainFrame : undefined),
+        getFrameByCdpId: (id) =>
+          id === "frame_oopif" ? oopifFrame : id === "frame_main" ? mainFrame : undefined,
         resolveRef: (ref) => {
           if (ref === "ref_oopif") {
             return {
@@ -1896,7 +1900,9 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
       await performClick(ctx, { kind: "ref", ref: "ref_main" as never, method: "click" });
 
       expect(hitCalls).toEqual([{ sessionId: "sess_main", x: 390, y: 1024 }]);
-      const presses = mouseCalls.filter((m) => m.type === "mousePressed" || m.type === "mouseReleased");
+      const presses = mouseCalls.filter(
+        (m) => m.type === "mousePressed" || m.type === "mouseReleased",
+      );
       expect(presses.length).toBeGreaterThanOrEqual(2);
       for (const ev of presses) {
         expect(ev.sessionId).toBe("sess_main");
@@ -1930,7 +1936,9 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         { sessionId: "sess_oopif", x: 100, y: 150 },
         { sessionId: "sess_main", x: 205, y: 774 },
       ]);
-      const presses = mouseCalls.filter((m) => m.type === "mousePressed" || m.type === "mouseReleased");
+      const presses = mouseCalls.filter(
+        (m) => m.type === "mousePressed" || m.type === "mouseReleased",
+      );
       expect(presses.length).toBeGreaterThanOrEqual(2);
       for (const ev of presses) {
         expect(ev.sessionId).toBe("sess_main");
@@ -1949,7 +1957,11 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         hitOverrides: { main: 999 },
       });
       await expect(
-        performClick(occludedHarness.ctx, { kind: "ref", ref: "ref_main" as never, method: "click" }),
+        performClick(occludedHarness.ctx, {
+          kind: "ref",
+          ref: "ref_main" as never,
+          method: "click",
+        }),
       ).rejects.toSatisfy(
         (err: unknown) =>
           err instanceof BrokerRefusal &&

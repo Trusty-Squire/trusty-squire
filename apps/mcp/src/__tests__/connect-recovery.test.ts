@@ -74,14 +74,24 @@ describe("agentTokenStillValid (fix #1: expired-token detection)", () => {
 });
 
 describe("decideProvisioned (fast-path gate: write config without a re-claim)", () => {
-  it("is NOT connected when the account token is valid but the bot has no Google session", () => {
-    // Connect identity: account-bound plumbing alone is hollow. The bot must
-    // hold the user's Google session before connect can skip the browser flow.
-    expect(decideProvisioned(fullSession, true, [])).toBeNull();
+  it("settles connected with empty providers when the account token is valid and no warm provider cookies exist", () => {
+    // Phase 3: account binding + valid token settles connected without a hard
+    // Google cookie gate; provider sessions are informational metadata.
+    expect(decideProvisioned(fullSession, true, [])).toEqual({
+      providers: [],
+    });
   });
 
-  it("is NOT connected with only optional GitHub; Google is the primary identity", () => {
-    expect(decideProvisioned(fullSession, true, ["github"])).toBeNull();
+  it("settles connected with only GitHub (non-Google) provider cookies", () => {
+    expect(decideProvisioned(fullSession, true, ["github"])).toEqual({
+      providers: ["github"],
+    });
+  });
+
+  it("settles connected with null providers when the profile was not inspected", () => {
+    expect(decideProvisioned(fullSession, true, null)).toEqual({
+      providers: null,
+    });
   });
 
   it("connected and carries the confirmed providers when Google is present", () => {

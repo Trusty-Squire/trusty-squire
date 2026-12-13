@@ -46,11 +46,11 @@ import {
 import { trackOwnerBrowserLaunch, untrackOwnerBrowserLaunch } from "../../owner-process-reaper.js";
 import {
   createXvfbDisplayRig,
-  remoteLoginEnvironment,
-  startRemoteLoginDisplay,
-  teardownRemoteLoginRig,
-  type RemoteLoginRig,
-} from "../../remote-login-display.js";
+  startXvfbDisplay,
+  teardownXvfbDisplay,
+  xvfbDisplayEnvironment,
+  type XvfbDisplayRig,
+} from "../../xvfb-display.js";
 import {
   acquireProfileOperationGuard,
   currentProfileHolderPid,
@@ -571,7 +571,7 @@ export interface LaunchedSquirewrightChrome {
 export interface ResolvedSquirewrightDisplayLaunch {
   effectiveHeadless: boolean;
   effectiveBaseEnv: NodeJS.ProcessEnv;
-  ownedDisplayRig: RemoteLoginRig | null;
+  ownedDisplayRig: XvfbDisplayRig | null;
   fellBackToHeadless: boolean;
 }
 
@@ -579,8 +579,8 @@ export interface SquirewrightDisplayLaunchDeps {
   platform?: NodeJS.Platform;
   hostDisplayAcceptsConnections?: typeof hostDisplayAcceptsConnections;
   createXvfbDisplayRig?: typeof createXvfbDisplayRig;
-  startRemoteLoginDisplay?: typeof startRemoteLoginDisplay;
-  teardownRemoteLoginRig?: typeof teardownRemoteLoginRig;
+  startXvfbDisplay?: typeof startXvfbDisplay;
+  teardownXvfbDisplay?: typeof teardownXvfbDisplay;
   onFallbackDiagnostic?: (message: string) => void;
 }
 
@@ -608,8 +608,8 @@ export async function resolveSquirewrightDisplayLaunch(
   const platform = deps.platform ?? process.platform;
   const checkHostDisplay = deps.hostDisplayAcceptsConnections ?? hostDisplayAcceptsConnections;
   const makeRig = deps.createXvfbDisplayRig ?? createXvfbDisplayRig;
-  const startDisplay = deps.startRemoteLoginDisplay ?? startRemoteLoginDisplay;
-  const teardownRig = deps.teardownRemoteLoginRig ?? teardownRemoteLoginRig;
+  const startDisplay = deps.startXvfbDisplay ?? startXvfbDisplay;
+  const teardownRig = deps.teardownXvfbDisplay ?? teardownXvfbDisplay;
   const logFallback =
     deps.onFallbackDiagnostic ??
     ((message: string) => {
@@ -618,7 +618,7 @@ export async function resolveSquirewrightDisplayLaunch(
 
   const background = options.background ?? options.headless ?? true;
   let effectiveHeadless = options.headless ?? false;
-  let ownedDisplayRig: RemoteLoginRig | null = null;
+  let ownedDisplayRig: XvfbDisplayRig | null = null;
   let effectiveBaseEnv = options.baseEnv;
   let fellBackToHeadless = false;
   const callerAllowsHostDisplay = options.callerHasDisplay !== false;
@@ -639,7 +639,7 @@ export async function resolveSquirewrightDisplayLaunch(
     try {
       ownedDisplayRig = makeRig(options.windowSize ?? DEFAULT_WINDOW_SIZE);
       await startDisplay(ownedDisplayRig, options.profileDir);
-      const displayEnv = remoteLoginEnvironment(ownedDisplayRig, options.baseEnv);
+      const displayEnv = xvfbDisplayEnvironment(ownedDisplayRig, options.baseEnv);
       effectiveBaseEnv = !displayEnv.DBUS_SESSION_BUS_ADDRESS
         ? { ...displayEnv, DBUS_SESSION_BUS_ADDRESS: "/dev/null" }
         : displayEnv;
@@ -712,7 +712,7 @@ export async function launchSquirewrightChrome(
   const baseEnv = options.env ?? process.env;
   let effectiveHeadless: boolean;
   let effectiveBaseEnv: NodeJS.ProcessEnv;
-  let ownedDisplayRig: RemoteLoginRig | null;
+  let ownedDisplayRig: XvfbDisplayRig | null;
   try {
     const resolvedDisplay = await resolveSquirewrightDisplayLaunch({
       ...(options.headless !== undefined ? { headless: options.headless } : {}),
@@ -759,7 +759,7 @@ export async function launchSquirewrightChrome(
 
   if (options.signal?.aborted) {
     if (ownedDisplayRig !== null) {
-      await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
+      await teardownXvfbDisplay(ownedDisplayRig).catch(() => undefined);
     }
     if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
     throw new Error("squirewright_launch_aborted");
@@ -786,7 +786,7 @@ export async function launchSquirewrightChrome(
   } catch (err) {
     untrackOwnerBrowserLaunch(trackMarker);
     if (ownedDisplayRig !== null) {
-      await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
+      await teardownXvfbDisplay(ownedDisplayRig).catch(() => undefined);
     }
     if (ephemeralRoot !== null) rmSync(ephemeralRoot, { recursive: true, force: true });
     throw err;
@@ -874,7 +874,7 @@ export async function launchSquirewrightChrome(
       }
       untrackOwnerBrowserLaunch(trackMarker);
       if (ownedDisplayRig !== null) {
-        await teardownRemoteLoginRig(ownedDisplayRig).catch(() => undefined);
+        await teardownXvfbDisplay(ownedDisplayRig).catch(() => undefined);
       }
       if (ephemeralRoot !== null) {
         rmSync(ephemeralRoot, { recursive: true, force: true });

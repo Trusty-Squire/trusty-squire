@@ -22,10 +22,6 @@ import {
   type PixelMaskRect,
 } from "../../card-value-output-mask.js";
 import {
-  resizeCeremonyWindow,
-  type CeremonyDisplayClip,
-} from "../../ceremony-window.js";
-import {
   currentOperatorRequestSignal,
   withOperatorRequestContext,
 } from "../../request-cancellation.js";
@@ -254,6 +250,8 @@ interface InternalPageState {
   childSessions: Set<string>;
   dialogRevision: number;
   dialogWaiters: Set<() => void>;
+  /** Optional per-session origin allowlist for outbound `Cookie` headers (enforced via CDP `Fetch`). */
+  allowedCookieOrigins: ReadonlySet<string> | null;
   readyPromise?: Promise<void>;
 }
 
@@ -432,7 +430,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
     { record: SquirewrightDialogRecord; page: InternalPageState; answering?: boolean }
   >();
   private readonly dialogChangeListeners = new Set<(pageId: OpaquePageId) => void>();
-  private readonly pageLifecycleListeners = new Set<(event: SquirewrightPageLifecycleEvent) => void>();
+  private readonly pageLifecycleListeners = new Set<
+    (event: SquirewrightPageLifecycleEvent) => void
+  >();
   private readonly fileChooserListeners = new Set<(event: SquirewrightFileChooserEvent) => void>();
   private readonly liveShareAuthHandlers = new Map<
     string,
@@ -603,6 +603,72 @@ export class SquirewrightDriver implements ReplDriverBackend {
     return this.launcher.proxy?.username !== undefined;
   }
 
+  /** True when `cdpSessionId` belongs to a page/OOPIF with per-session `allowedCookieOrigins` enforcement. */
+  hasAllowedCookieOriginsForSession(cdpSessionId: string): boolean {
+    const page = this.pageBySessionId.get(cdpSessionId) ?? this.oopifParentPage.get(cdpSessionId);
+    return page?.allowedCookieOrigins !== null && page?.allowedCookieOrigins !== undefined;
+  }
+
+  /**
+   * Configure or clear optional per-session `allowedCookieOrigins` on a page
+   * (and its current OOPIF child sessions). Enforced via CDP `Fetch` by
+   * stripping outbound `Cookie` headers on requests outside these origins while
+   * preserving the single physical Chrome profile per broker.
+   */
+  async setPageAllowedCookieOrigins(
+    pageId: OpaquePageId,
+    origins: readonly string[] | ReadonlySet<string> | null,
+  ): Promise<void> {
+    const page = this.pages.get(pageId);
+    if (page === undefined || page.closed) return;
+    const normalized: ReadonlySet<string> | null =
+      origins === null
+        ? null
+        : origins instanceof Set
+          ? (origins as ReadonlySet<string>)
+          : new Set(
+              Array.from(origins as readonly string[], (o) => new URL(o).origin.toLowerCase()),
+            );
+    page.allowedCookieOrigins = normalized;
+
+    const targetSessions = [page.cdpSessionId, ...page.childSessions];
+    if (normalized !== null) {
+      await Promise.all(
+        targetSessions.map((sid) =>
+          this.client
+            .send(
+              "Fetch.enable",
+              {
+                patterns: [{ urlPattern: "*", requestStage: "Request" }],
+                handleAuthRequests:
+                  this.hasProxyAuth() ||
+                  this.liveShareAuthHandlers.has(sid) ||
+                  this.cancelServerAuthSessions.has(sid),
+              },
+              { sessionId: sid, timeoutMs: 3_000 },
+            )
+            .catch(() => undefined),
+        ),
+      );
+      return;
+    }
+
+    await Promise.all(
+      targetSessions.map((sid) => {
+        if (
+          this.hasProxyAuth() ||
+          this.liveShareAuthHandlers.has(sid) ||
+          this.cancelServerAuthSessions.has(sid)
+        ) {
+          return Promise.resolve();
+        }
+        return this.client
+          .send("Fetch.disable", undefined, { sessionId: sid, timeoutMs: 2_000 })
+          .catch(() => undefined);
+      }),
+    );
+  }
+
   /** Inspect the `accept` attribute of a file input element by backendNodeId (best-effort). */
   async inspectFileInputAccept(
     cdpSessionId: string,
@@ -611,11 +677,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     try {
       const res = await this.client.send<{
         node?: { attributes?: string[] };
-      }>(
-        "DOM.describeNode",
-        { backendNodeId },
-        { sessionId: cdpSessionId, timeoutMs: 1_500 },
-      );
+      }>("DOM.describeNode", { backendNodeId }, { sessionId: cdpSessionId, timeoutMs: 1_500 });
       const attrs = res.node?.attributes;
       if (!Array.isArray(attrs)) return undefined;
       for (let i = 0; i + 1 < attrs.length; i += 2) {
@@ -652,10 +714,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
           timeoutMs: 1_500,
         })
         .catch(() => null);
-      const scrollX =
-        metrics?.cssLayoutViewport?.pageX ?? metrics?.layoutViewport?.pageX ?? 0;
-      const scrollY =
-        metrics?.cssLayoutViewport?.pageY ?? metrics?.layoutViewport?.pageY ?? 0;
+      const scrollX = metrics?.cssLayoutViewport?.pageX ?? metrics?.layoutViewport?.pageX ?? 0;
+      const scrollY = metrics?.cssLayoutViewport?.pageY ?? metrics?.layoutViewport?.pageY ?? 0;
       const hit = await this.client.send<{ backendNodeId?: number; frameId?: string }>(
         "DOM.getNodeForLocation",
         {
@@ -794,11 +854,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       if (objectId === undefined) return null;
       const described = await this.client.send<{
         node?: { backendNodeId?: number };
-      }>(
-        "DOM.describeNode",
-        { objectId },
-        { sessionId: cdpSessionId, timeoutMs: 1_500 },
-      );
+      }>("DOM.describeNode", { objectId }, { sessionId: cdpSessionId, timeoutMs: 1_500 });
       const backendNodeId = described.node?.backendNodeId;
       if (typeof backendNodeId !== "number") return null;
       const callRes = await this.client.send<{
@@ -861,10 +917,14 @@ export class SquirewrightDriver implements ReplDriverBackend {
       return null;
     } finally {
       await this.client
-        .send("Runtime.releaseObjectGroup", { objectGroup }, {
-          sessionId: cdpSessionId,
-          timeoutMs: 1_500,
-        })
+        .send(
+          "Runtime.releaseObjectGroup",
+          { objectGroup },
+          {
+            sessionId: cdpSessionId,
+            timeoutMs: 1_500,
+          },
+        )
         .catch(() => undefined);
     }
   }
@@ -967,7 +1027,12 @@ export class SquirewrightDriver implements ReplDriverBackend {
         httpOnly: c.httpOnly === true,
         secure: c.secure === true,
       };
-      if (typeof c.expires === "number" && Number.isFinite(c.expires) && c.expires > 0 && c.session !== true) {
+      if (
+        typeof c.expires === "number" &&
+        Number.isFinite(c.expires) &&
+        c.expires > 0 &&
+        c.session !== true
+      ) {
         entry.expires = c.expires;
       }
       if (c.sameSite === "Strict" || c.sameSite === "Lax" || c.sameSite === "None") {
@@ -976,7 +1041,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
       if (c.priority === "Low" || c.priority === "Medium" || c.priority === "High") {
         entry.priority = c.priority;
       }
-      if (c.sourceScheme === "Unset" || c.sourceScheme === "NonSecure" || c.sourceScheme === "Secure") {
+      if (
+        c.sourceScheme === "Unset" ||
+        c.sourceScheme === "NonSecure" ||
+        c.sourceScheme === "Secure"
+      ) {
         entry.sourceScheme = c.sourceScheme;
       }
       if (typeof c.sourcePort === "number" && Number.isInteger(c.sourcePort) && c.sourcePort > 0) {
@@ -1030,11 +1099,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
   }
 
   /** Explicitly answer a pending native JS dialog (`alert`/`confirm`/`prompt`/`beforeunload`). */
-  async answerDialog(
-    id: string,
-    action: "accept" | "dismiss",
-    promptText?: string,
-  ): Promise<void> {
+  async answerDialog(id: string, action: "accept" | "dismiss", promptText?: string): Promise<void> {
     const entry = this.pendingDialogsById.get(id);
     if (entry === undefined) {
       throw new Error("stale_native_dialog");
@@ -1093,9 +1158,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const page = this.resolvePageHandle(handle);
     const pending = this.pendingDialogs(page.pageId);
     const target =
-      options?.dialogId !== undefined
-        ? pending.find((d) => d.id === options.dialogId)
-        : pending[0];
+      options?.dialogId !== undefined ? pending.find((d) => d.id === options.dialogId) : pending[0];
     if (target === undefined) {
       throw new Error("stale_native_dialog");
     }
@@ -1115,14 +1178,6 @@ export class SquirewrightDriver implements ReplDriverBackend {
     const page = this.pages.get(pageId);
     if (page === undefined || page.closed) return null;
     return { targetId: page.targetId, openerTargetId: page.openerTargetId };
-  }
-
-  /** Resize the Chrome window hosting `handle` to phone ceremony bounds over raw CDP. */
-  async resizeCeremonyWindowForPage(
-    handle: PageHandle,
-  ): Promise<{ clip: CeremonyDisplayClip; restore: () => Promise<void> }> {
-    const page = this.resolvePageHandle(handle);
-    return await resizeCeremonyWindow(this.client, page.targetId);
   }
 
   /**
@@ -1153,55 +1208,55 @@ export class SquirewrightDriver implements ReplDriverBackend {
         enabledFetch = true;
       }
       let docResponse: { requestId: string; status: number; url: string } | null = null;
-      const responseDone = new Promise<
-        { requestId: string; status: number; url: string } | null
-      >((resolve) => {
-        let settled = false;
-        const finish = (
-          value: { requestId: string; status: number; url: string } | null,
-        ): void => {
-          if (settled) return;
-          settled = true;
-          clearTimeout(timer);
-          resolve(value);
-        };
-        const timer = setTimeout(() => finish(docResponse), timeoutMs);
-        timer.unref?.();
-        cleanups.push(() => clearTimeout(timer));
-        cleanups.push(
-          this.client.onEvent("Network.responseReceived", (params, eventSessionId) => {
-            if (eventSessionId !== sessionId) return;
-            if (params.type !== "Document") return;
-            const requestId = typeof params.requestId === "string" ? params.requestId : null;
-            const response = params.response as { status?: unknown; url?: unknown } | undefined;
-            if (
-              requestId !== null &&
-              typeof response?.status === "number" &&
-              typeof response.url === "string"
-            ) {
-              docResponse = { requestId, status: response.status, url: response.url };
-            }
-          }),
-        );
-        cleanups.push(
-          this.client.onEvent("Network.loadingFinished", (params, eventSessionId) => {
-            if (eventSessionId !== sessionId) return;
-            if (docResponse !== null && params.requestId === docResponse.requestId) {
-              finish(docResponse);
-            }
-          }),
-        );
-        cleanups.push(
-          this.client.onEvent("Network.loadingFailed", (params, eventSessionId) => {
-            if (eventSessionId !== sessionId) return;
-            if (docResponse !== null && params.requestId === docResponse.requestId) {
-              finish(docResponse);
-            } else if (params.type === "Document") {
-              finish(docResponse);
-            }
-          }),
-        );
-      });
+      const responseDone = new Promise<{ requestId: string; status: number; url: string } | null>(
+        (resolve) => {
+          let settled = false;
+          const finish = (
+            value: { requestId: string; status: number; url: string } | null,
+          ): void => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            resolve(value);
+          };
+          const timer = setTimeout(() => finish(docResponse), timeoutMs);
+          timer.unref?.();
+          cleanups.push(() => clearTimeout(timer));
+          cleanups.push(
+            this.client.onEvent("Network.responseReceived", (params, eventSessionId) => {
+              if (eventSessionId !== sessionId) return;
+              if (params.type !== "Document") return;
+              const requestId = typeof params.requestId === "string" ? params.requestId : null;
+              const response = params.response as { status?: unknown; url?: unknown } | undefined;
+              if (
+                requestId !== null &&
+                typeof response?.status === "number" &&
+                typeof response.url === "string"
+              ) {
+                docResponse = { requestId, status: response.status, url: response.url };
+              }
+            }),
+          );
+          cleanups.push(
+            this.client.onEvent("Network.loadingFinished", (params, eventSessionId) => {
+              if (eventSessionId !== sessionId) return;
+              if (docResponse !== null && params.requestId === docResponse.requestId) {
+                finish(docResponse);
+              }
+            }),
+          );
+          cleanups.push(
+            this.client.onEvent("Network.loadingFailed", (params, eventSessionId) => {
+              if (eventSessionId !== sessionId) return;
+              if (docResponse !== null && params.requestId === docResponse.requestId) {
+                finish(docResponse);
+              } else if (params.type === "Document") {
+                finish(docResponse);
+              }
+            }),
+          );
+        },
+      );
       await this.client.send("Page.navigate", { url }, { sessionId, timeoutMs });
       const captured = await responseDone;
       if (captured === null) return null;
@@ -1231,7 +1286,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     } finally {
       for (const unsub of cleanups) unsub();
       this.cancelServerAuthSessions.delete(sessionId);
-      if (enabledFetch) {
+      if (enabledFetch && !this.hasAllowedCookieOriginsForSession(sessionId)) {
         await this.client
           .send("Fetch.disable", undefined, { sessionId, timeoutMs: 2_000 })
           .catch(() => undefined);
@@ -1686,7 +1741,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
         const parentId = frameInfo.parentId ?? existing?.parentCdpFrameId ?? null;
         this.upsertFrame(page, frameInfo.id, parentId, sessionId, fullUrl, true);
 
-        if (frameInfo.id === page.mainCdpFrameId || (parentId === null && sessionId === page.cdpSessionId)) {
+        if (
+          frameInfo.id === page.mainCdpFrameId ||
+          (parentId === null && sessionId === page.cdpSessionId)
+        ) {
           page.mainCdpFrameId = frameInfo.id;
           page.url = fullUrl;
           page.origin = safeOriginFromUrl(fullUrl);
@@ -1910,7 +1968,48 @@ export class SquirewrightDriver implements ReplDriverBackend {
       this.client.onEvent("Fetch.requestPaused", (params, sessionId) => {
         const requestId = typeof params.requestId === "string" ? params.requestId : undefined;
         if (requestId === undefined || sessionId === undefined) return;
-        // Zero HTML/CSP rewriting: always continue unmodified.
+        const page = this.pageBySessionId.get(sessionId) ?? this.oopifParentPage.get(sessionId);
+        const allowedOrigins = page?.allowedCookieOrigins ?? null;
+        if (allowedOrigins !== null) {
+          const reqObj = params.request as
+            | { url?: unknown; headers?: Record<string, unknown> }
+            | undefined;
+          const requestUrl = typeof reqObj?.url === "string" ? reqObj.url : "";
+          let stripCookies = false;
+          if (requestUrl.length > 0) {
+            try {
+              const parsedUrl = new URL(requestUrl);
+              if (parsedUrl.protocol === "http:" || parsedUrl.protocol === "https:") {
+                stripCookies = !allowedOrigins.has(parsedUrl.origin.toLowerCase());
+              }
+            } catch {
+              stripCookies = false;
+            }
+          }
+          if (stripCookies) {
+            const headers: Array<{ name: string; value: string }> = [];
+            const rawHeaders = reqObj?.headers;
+            if (rawHeaders !== undefined && rawHeaders !== null && typeof rawHeaders === "object") {
+              for (const [name, value] of Object.entries(rawHeaders)) {
+                if (name.toLowerCase() === "cookie") continue;
+                if (value === undefined || value === null) continue;
+                headers.push({ name, value: String(value) });
+              }
+            }
+            // Explicitly set an empty `Cookie` header so Chromium's network stack
+            // never attaches ambient cookies from Chrome's CookieStore on disallowed origins.
+            headers.push({ name: "Cookie", value: "" });
+            void this.client
+              .send(
+                "Fetch.continueRequest",
+                { requestId, headers },
+                { sessionId, timeoutMs: 3_000 },
+              )
+              .catch(() => undefined);
+            return;
+          }
+        }
+        // Zero HTML/CSP rewriting: continue unmodified on allowed origins or unscoped sessions.
         void this.client
           .send("Fetch.continueRequest", { requestId }, { sessionId, timeoutMs: 3_000 })
           .catch(() => undefined);
@@ -1935,10 +2034,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       return !this.attachOnlyOwned;
     };
 
-    const handleDownloadWillBegin = (
-      params: Record<string, unknown>,
-      sessionId?: string,
-    ): void => {
+    const handleDownloadWillBegin = (params: Record<string, unknown>, sessionId?: string): void => {
       const guid = typeof params.guid === "string" ? params.guid : undefined;
       if (guid === undefined) return;
       const frameId = typeof params.frameId === "string" ? params.frameId : undefined;
@@ -2200,7 +2296,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     const contextId =
       contextIdOverride ??
-      (browserContextId !== null ? this.contextIdByBrowserContext.get(browserContextId) : undefined) ??
+      (browserContextId !== null
+        ? this.contextIdByBrowserContext.get(browserContextId)
+        : undefined) ??
       (openerTargetId !== null ? this.pageByTargetId.get(openerTargetId)?.contextId : undefined) ??
       this.defaultContextId;
 
@@ -2247,6 +2345,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
       childSessions: new Set(),
       dialogRevision: 0,
       dialogWaiters: new Set(),
+      allowedCookieOrigins: openerPage?.allowedCookieOrigins ?? null,
     };
 
     this.pages.set(pageId, page);
@@ -2277,8 +2376,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     const ready = (async (): Promise<void> => {
       // Enable safe domains ONLY (NEVER Runtime.enable / Console.enable).
-      // Send Runtime.runIfWaitingForDebugger so auto-attached window.open()
-      // popups resume immediately instead of deadlocking the opener's mouseup.
+      // Arm Fetch BEFORE Runtime.runIfWaitingForDebugger when proxy auth or
+      // per-session `allowedCookieOrigins` is active so popup initial requests
+      // can never race ahead of cookie stripping.
       const setupCalls: Array<Promise<unknown>> = [
         this.client.send("Page.enable", undefined, { sessionId }),
         this.client.send("DOM.enable", undefined, { sessionId }),
@@ -2287,19 +2387,18 @@ export class SquirewrightDriver implements ReplDriverBackend {
           .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
           .catch(() => undefined),
         this.client.enableFlatAutoAttach(sessionId),
-        this.client
-          .send("Runtime.runIfWaitingForDebugger", undefined, { sessionId })
-          .catch(() => undefined),
       ];
-      if (this.launcher.proxy?.username !== undefined) {
-        // Proxy auth ONLY: `Fetch.requestPaused` always immediately calls
-        // `Fetch.continueRequest` unmodified (zero HTML/CSP rewriting), while
-        // `handleAuthRequests: true` answers HTTP 407 proxy auth challenges.
+      const needFetch =
+        this.launcher.proxy?.username !== undefined || page.allowedCookieOrigins !== null;
+      if (needFetch) {
         setupCalls.push(
           this.client
             .send(
               "Fetch.enable",
-              { patterns: [{ urlPattern: "*" }], handleAuthRequests: true },
+              {
+                patterns: [{ urlPattern: "*", requestStage: "Request" }],
+                handleAuthRequests: this.launcher.proxy?.username !== undefined,
+              },
               { sessionId },
             )
             .catch(() => undefined),
@@ -2335,6 +2434,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
         }
       }
       await Promise.all(setupCalls);
+      await this.client
+        .send("Runtime.runIfWaitingForDebugger", undefined, { sessionId })
+        .catch(() => undefined);
       if (page.closed) return;
 
       const treeRes = await this.client.send<{ frameTree: CdpFrameTree }>(
@@ -2380,22 +2482,25 @@ export class SquirewrightDriver implements ReplDriverBackend {
         .send("Page.setInterceptFileChooserDialog", { enabled: true }, { sessionId })
         .catch(() => undefined),
       this.client.enableFlatAutoAttach(sessionId).catch(() => undefined),
-      this.client
-        .send("Runtime.runIfWaitingForDebugger", undefined, { sessionId })
-        .catch(() => undefined),
     ];
-    if (this.launcher.proxy?.username !== undefined) {
+    if (this.launcher.proxy?.username !== undefined || ownerPage.allowedCookieOrigins !== null) {
       oopifSetup.push(
         this.client
           .send(
             "Fetch.enable",
-            { patterns: [{ urlPattern: "*" }], handleAuthRequests: true },
+            {
+              patterns: [{ urlPattern: "*", requestStage: "Request" }],
+              handleAuthRequests: this.launcher.proxy?.username !== undefined,
+            },
             { sessionId },
           )
           .catch(() => undefined),
       );
     }
     await Promise.all(oopifSetup);
+    await this.client
+      .send("Runtime.runIfWaitingForDebugger", undefined, { sessionId })
+      .catch(() => undefined);
 
     const treeRes = await this.client
       .send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, { sessionId })
@@ -2727,9 +2832,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
   }
 
-  drainLineageEvents(
-    predicate?: (entry: ActionTabLineageEntry) => boolean,
-  ): { openedPages: ActionTabLineageEntry[]; closedPages: ActionTabLineageEntry[] } {
+  drainLineageEvents(predicate?: (entry: ActionTabLineageEntry) => boolean): {
+    openedPages: ActionTabLineageEntry[];
+    closedPages: ActionTabLineageEntry[];
+  } {
     const openedPages: ActionTabLineageEntry[] = [];
     const closedPages: ActionTabLineageEntry[] = [];
     for (const [pid, entry] of this.retainedLifecycleOpened) {
@@ -3056,9 +3162,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   async listPages(): Promise<OpaquePageInfo[]> {
     if (this.closed || this.client.isClosed) return [];
-    return [...this.pages.values()]
-      .filter((p) => !p.closed)
-      .map((p) => this.toOpaquePageInfo(p));
+    return [...this.pages.values()].filter((p) => !p.closed).map((p) => this.toOpaquePageInfo(p));
   }
 
   async refreshPageInfo(handle: PageHandle): Promise<OpaquePageInfo> {
@@ -3113,11 +3217,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
     if (this.client.isClosed) return;
     const destroyed = this.client
-      .waitForEvent(
-        "Target.targetDestroyed",
-        (params) => params.targetId === targetId,
-        { timeoutMs: 1_500 },
-      )
+      .waitForEvent("Target.targetDestroyed", (params) => params.targetId === targetId, {
+        timeoutMs: 1_500,
+      })
       .catch(() => undefined);
     await this.client
       .send("Target.closeTarget", { targetId }, { timeoutMs: 3_000 })
@@ -3129,6 +3231,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     url?: string;
     background?: boolean;
     newWindow?: boolean;
+    allowedCookieOrigins?: readonly string[] | ReadonlySet<string> | null;
   }): Promise<OpaquePageInfo> {
     let created: { targetId: string };
     if (opts?.newWindow === true) {
@@ -3157,6 +3260,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
     try {
       const page = await this.attachPageTarget(created.targetId, null, null, "about:blank", "");
       if (opts?.background !== true) this.activePageId = page.pageId;
+      if (opts?.allowedCookieOrigins !== undefined && opts.allowedCookieOrigins !== null) {
+        await this.setPageAllowedCookieOrigins(page.pageId, opts.allowedCookieOrigins);
+      }
       if (opts?.url !== undefined) {
         await this.navigate(opts.url, this.toOpaquePageInfo(page).handle);
       }
@@ -3284,7 +3390,12 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
   /** Broker-only reader. A background tab in the profile's default context
    * uses the existing Gmail sign-in and never joins a caller's page family. */
-  readonly readGmailVerification: GmailVerificationReader = async (kind, origin, options, signal) => {
+  readonly readGmailVerification: GmailVerificationReader = async (
+    kind,
+    origin,
+    options,
+    signal,
+  ) => {
     const tab = await this.newPage({ background: true });
     // Gmail navigations advance docGen. The private tab identity remains fixed.
     const handle = { contextId: tab.handle.contextId, pageId: tab.handle.pageId };
@@ -3318,10 +3429,13 @@ export class SquirewrightDriver implements ReplDriverBackend {
           origin,
           { ...options, ...(accounts !== undefined ? { accounts } : {}) },
           async (selector) => {
-            await this.evaluate(handle, `if (location.origin === "https://mail.google.com") {
+            await this.evaluate(
+              handle,
+              `if (location.origin === "https://mail.google.com") {
               const row = document.querySelector(${JSON.stringify(selector)});
               (row?.querySelector(".xS, .y6") ?? row)?.click();
-            }`);
+            }`,
+            );
           },
           deadline,
         ),
@@ -3339,11 +3453,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
     this.markPageClosed(page);
     if (!this.client.isClosed) {
       const destroyed = this.client
-        .waitForEvent(
-          "Target.targetDestroyed",
-          (params) => params.targetId === page.targetId,
-          { timeoutMs: 1_500 },
-        )
+        .waitForEvent("Target.targetDestroyed", (params) => params.targetId === page.targetId, {
+          timeoutMs: 1_500,
+        })
         .catch(() => undefined);
       await this.client
         .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 3_000 })
@@ -3362,7 +3474,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
     }
   }
 
-  async newContext(opts?: { ephemeral?: boolean; url?: string }): Promise<OpaquePageInfo> {
+  async newContext(opts?: {
+    ephemeral?: boolean;
+    url?: string;
+    allowedCookieOrigins?: readonly string[] | ReadonlySet<string> | null;
+  }): Promise<OpaquePageInfo> {
     const createdCtx = await this.client.send<{ browserContextId: string }>(
       "Target.createBrowserContext",
       { disposeOnDetach: true },
@@ -3391,6 +3507,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
         "",
         contextId,
       );
+      if (opts?.allowedCookieOrigins !== undefined && opts.allowedCookieOrigins !== null) {
+        await this.setPageAllowedCookieOrigins(page.pageId, opts.allowedCookieOrigins);
+      }
       if (opts?.url !== undefined) {
         await this.navigate(opts.url, this.toOpaquePageInfo(page).handle);
       }
@@ -3414,11 +3533,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
         this.markPageClosed(page);
         if (!this.client.isClosed) {
           const destroyed = this.client
-            .waitForEvent(
-              "Target.targetDestroyed",
-              (params) => params.targetId === page.targetId,
-              { timeoutMs: 1_500 },
-            )
+            .waitForEvent("Target.targetDestroyed", (params) => params.targetId === page.targetId, {
+              timeoutMs: 1_500,
+            })
             .catch(() => undefined);
           await this.client
             .send("Target.closeTarget", { targetId: page.targetId }, { timeoutMs: 2_000 })
@@ -3644,11 +3761,15 @@ export class SquirewrightDriver implements ReplDriverBackend {
 
     let treeRes: { frameTree: CdpFrameTree } | null;
     try {
-      treeRes = await this.client.send<{ frameTree: CdpFrameTree }>("Page.getFrameTree", undefined, {
-        sessionId: page.cdpSessionId,
-        timeoutMs: this.actionTimeoutMs,
-        ...(signal !== undefined ? { signal } : {}),
-      });
+      treeRes = await this.client.send<{ frameTree: CdpFrameTree }>(
+        "Page.getFrameTree",
+        undefined,
+        {
+          sessionId: page.cdpSessionId,
+          timeoutMs: this.actionTimeoutMs,
+          ...(signal !== undefined ? { signal } : {}),
+        },
+      );
     } catch (err) {
       if (err instanceof CdpAbortedError || signal?.aborted) {
         throw err instanceof CdpAbortedError ? err : new CdpAbortedError("Page.getFrameTree");
@@ -3936,10 +4057,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
           { sessionId, timeoutMs: 3_000 },
         );
 
-        const guaranteedMaskNodes = new Map<
-          number,
-          { cdpFrameId: string; isElement: boolean }
-        >();
+        const guaranteedMaskNodes = new Map<number, { cdpFrameId: string; isElement: boolean }>();
         const inspectValueCandidates: Array<{ backendNodeId: number; cdpFrameId: string }> = [];
 
         const walk = (node: PiercedMaskNode, currentFrameId: string): void => {
@@ -4086,10 +4204,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
     modeArg?: ObserveMode,
   ): Promise<PageCapture> {
     const page = this.resolvePageHandle(handle);
-    const opts = typeof settleOrOptions === "object" && settleOrOptions !== null ? settleOrOptions : undefined;
+    const opts =
+      typeof settleOrOptions === "object" && settleOrOptions !== null ? settleOrOptions : undefined;
     const restricted = opts?.restricted === true;
-    const mode: ObserveMode =
-      opts?.mode ?? modeArg ?? (restricted ? "ax" : "full");
+    const mode: ObserveMode = opts?.mode ?? modeArg ?? (restricted ? "ax" : "full");
     const settlePage = opts !== undefined ? opts.settlePage === true : settleOrOptions === true;
 
     if (restricted && mode === "full") {
@@ -4296,10 +4414,14 @@ export class SquirewrightDriver implements ReplDriverBackend {
       return res.result?.value;
     } finally {
       await this.client
-        .send("Runtime.releaseObject", { objectId }, {
-          sessionId: live.cdpSessionId,
-          timeoutMs: 2_000,
-        })
+        .send(
+          "Runtime.releaseObject",
+          { objectId },
+          {
+            sessionId: live.cdpSessionId,
+            timeoutMs: 2_000,
+          },
+        )
         .catch(() => undefined);
     }
   }
@@ -4341,12 +4463,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
     );
     if (owner.backendNodeId === undefined) throw new Error("frame_owner_not_found");
 
-    const box = await getElementViewportBox(
-      this.client,
-      parent.cdpSessionId,
-      owner.backendNodeId,
-      { timeoutMs: this.actionTimeoutMs },
-    );
+    const box = await getElementViewportBox(this.client, parent.cdpSessionId, owner.backendNodeId, {
+      timeoutMs: this.actionTimeoutMs,
+    });
     const ctx = this.buildActionContext(page, handle);
     const parentLive = this.toLiveFrameRecord(page, parent);
     const parentOffset = parentLive.isMainFrame
@@ -4357,17 +4476,11 @@ export class SquirewrightDriver implements ReplDriverBackend {
       x: parentOffset.offsetX + box.x + Math.min(36, box.width / 2),
       y: parentOffset.offsetY + box.y + box.height / 2,
     };
-    const nextPtr = await dispatchHumanClick(
-      this.client,
-      page.cdpSessionId,
-      page.pointer,
-      point,
-      {
-        humanize: this.humanize,
-        ...(this.rng !== undefined ? { rng: this.rng } : {}),
-        timeoutMs: this.actionTimeoutMs,
-      },
-    );
+    const nextPtr = await dispatchHumanClick(this.client, page.cdpSessionId, page.pointer, point, {
+      humanize: this.humanize,
+      ...(this.rng !== undefined ? { rng: this.rng } : {}),
+      timeoutMs: this.actionTimeoutMs,
+    });
     page.pointer = nextPtr;
   }
 
@@ -4415,11 +4528,9 @@ export class SquirewrightDriver implements ReplDriverBackend {
     );
     if (owner.backendNodeId === undefined) throw new Error("frame_owner_not_found");
     const model = await this.client
-      .send<{ model?: { border?: number[]; content?: number[] } }>(
-        "DOM.getBoxModel",
-        { backendNodeId: owner.backendNodeId },
-        sendOpts,
-      )
+      .send<{
+        model?: { border?: number[]; content?: number[] };
+      }>("DOM.getBoxModel", { backendNodeId: owner.backendNodeId }, sendOpts)
       .catch(() => null);
     const quad = which === "content" ? model?.model?.content : model?.model?.border;
     if (quad === undefined || quad.length < 8) return null;
@@ -4457,7 +4568,10 @@ export class SquirewrightDriver implements ReplDriverBackend {
   }
 
   /** CAPTCHA helper: frame content origin in top-level viewport CSS px. */
-  async getFrameViewportOffset(handle: PageHandle, frameId: string): Promise<{ x: number; y: number }> {
+  async getFrameViewportOffset(
+    handle: PageHandle,
+    frameId: string,
+  ): Promise<{ x: number; y: number }> {
     const page = this.resolvePageHandle(handle);
     return await this.frameContentOffset(page, this.findLiveFrame(page, frameId));
   }

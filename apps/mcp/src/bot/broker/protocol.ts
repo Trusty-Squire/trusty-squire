@@ -239,10 +239,16 @@ export function extractSingleCaptureTargetRef(params: {
     params.target !== null && typeof params.target === "object"
       ? (params.target as Record<string, unknown>)
       : null;
-  if (targetObj === null || targetObj.kind !== "ref" || typeof targetObj.ref !== "string" || targetObj.ref.length === 0) {
+  if (
+    targetObj === null ||
+    targetObj.kind !== "ref" ||
+    typeof targetObj.ref !== "string" ||
+    targetObj.ref.length === 0
+  ) {
     return {
       ok: false,
-      reason: "vault.captureFromPage requires a document-bound opaque element ref (not a raw selector)",
+      reason:
+        "vault.captureFromPage requires a document-bound opaque element ref (not a raw selector)",
     };
   }
   const rawFrame =
@@ -257,8 +263,12 @@ export function extractSingleCaptureTargetRef(params: {
           targetFrame: {
             ...(typeof rawFrame.frameId === "string" ? { frameId: rawFrame.frameId } : {}),
             ...(typeof rawFrame.framePath === "string" ? { framePath: rawFrame.framePath } : {}),
-            ...(typeof rawFrame.frameDocGen === "number" ? { frameDocGen: rawFrame.frameDocGen } : {}),
-            ...(typeof rawFrame.frameOrigin === "string" ? { frameOrigin: rawFrame.frameOrigin } : {}),
+            ...(typeof rawFrame.frameDocGen === "number"
+              ? { frameDocGen: rawFrame.frameDocGen }
+              : {}),
+            ...(typeof rawFrame.frameOrigin === "string"
+              ? { frameOrigin: rawFrame.frameOrigin }
+              : {}),
           },
         }
       : {}),
@@ -303,9 +313,7 @@ export function computeCanonicalCaptureFingerprint(
       ? explicitFrameDocGen
       : params.docGen;
   const frameId =
-    typeof params.frameId === "string"
-      ? params.frameId
-      : (extracted.targetFrame?.frameId ?? "");
+    typeof params.frameId === "string" ? params.frameId : (extracted.targetFrame?.frameId ?? "");
   const framePath =
     typeof params.framePath === "string"
       ? params.framePath
@@ -336,7 +344,12 @@ export function computeCanonicalCaptureFingerprint(
     ...(Array.isArray(params.apiHosts) && params.apiHosts.length ? [params.apiHosts] : []),
     // Appended only when set so unlabeled captures keep their original fingerprint.
     ...(label !== undefined || authShape !== undefined
-      ? [{ ...(label !== undefined ? { label } : {}), ...(authShape !== undefined ? { authShape } : {}) }]
+      ? [
+          {
+            ...(label !== undefined ? { label } : {}),
+            ...(authShape !== undefined ? { authShape } : {}),
+          },
+        ]
       : []),
   ]);
 }
@@ -508,6 +521,47 @@ export interface ConnectResult {
   capabilities?: BrokerCapabilities;
 }
 
+/**
+ * Normalize and strictly validate optional per-session `allowedCookieOrigins`.
+ * Each entry must be a valid `http:` or `https:` origin (no embedded credentials).
+ * Returns deduplicated lowercase origin strings (empty array = strip cookies on all origins).
+ */
+export function normalizeAllowedCookieOrigins(origins: readonly string[]): string[] {
+  const normalized: string[] = [];
+  const seen = new Set<string>();
+  for (const raw of origins) {
+    if (typeof raw !== "string") {
+      throw new Error("allowedCookieOrigins entries must be strings");
+    }
+    const trimmed = raw.trim();
+    if (trimmed.length === 0) {
+      throw new Error("allowedCookieOrigins entries must be non-empty http(s) origins");
+    }
+    let parsed: URL;
+    try {
+      parsed = new URL(trimmed);
+    } catch {
+      throw new Error(`Invalid allowedCookieOrigins entry: ${JSON.stringify(raw)}`);
+    }
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new Error(
+        `allowedCookieOrigins entry must use http: or https: scheme: ${JSON.stringify(raw)}`,
+      );
+    }
+    if (parsed.username.length > 0 || parsed.password.length > 0) {
+      throw new Error(
+        `allowedCookieOrigins entry must not include credentials: ${JSON.stringify(raw)}`,
+      );
+    }
+    const origin = parsed.origin.toLowerCase();
+    if (!seen.has(origin)) {
+      seen.add(origin);
+      normalized.push(origin);
+    }
+  }
+  return normalized;
+}
+
 /** open: start one operator session on the shared browser. */
 export interface OpenRequest {
   /** Pin credential delivery to the embedded caller for this session. */
@@ -531,6 +585,13 @@ export interface OpenRequest {
   captureDestination?: SessionCaptureDestination;
   /** When true, arms the pre-reveal restricted observe fence on the session from startup. */
   restrictedObserve?: boolean;
+  /**
+   * Optional per-session origin allowlist for outbound `Cookie` headers.
+   * Enforced inside the broker via CDP `Fetch` on this session's target family
+   * by stripping `Cookie` headers on requests outside these origins while
+   * preserving the single physical Chrome profile per broker.
+   */
+  allowedCookieOrigins?: readonly string[];
   /** This open IS the connect re-auth ceremony, and one thing follows from it:
    * it adopts whatever identity the shared browser is already live under
    * instead of requesting one. Without that, an open carrying no proxy

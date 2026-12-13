@@ -5,6 +5,7 @@ import type { SessionGuard } from "../../session-guard.js";
 import type { BrokerClient, BrokerNotifier } from "./transport.js";
 import { BrokerRefusal } from "./refusal.js";
 import {
+  normalizeAllowedCookieOrigins,
   supportsBrokerClientSdkV1,
   supportsBrokerMultiSessionV1,
   supportsBrokerRpcV1,
@@ -30,6 +31,7 @@ export interface OpenReplSessionOptions {
   readonly proxy?: string;
   readonly captureDestination?: SessionCaptureDestination;
   readonly restrictedObserve?: boolean;
+  readonly allowedCookieOrigins?: readonly string[];
 }
 
 /** Shared transport contract implemented by `OperatorForwarder` and `InProcessOperatorPrincipal`. */
@@ -261,10 +263,7 @@ export class OperatorForwarder implements OperatorRpcTransport {
           },
           id,
         );
-        if (
-          rawResp.callerSinkDelivery !== undefined ||
-          rawResp.callerSinkReconcile !== undefined
-        ) {
+        if (rawResp.callerSinkDelivery !== undefined || rawResp.callerSinkReconcile !== undefined) {
           const safeReply = { ...rawResp };
           delete safeReply.callerSinkDelivery;
           delete safeReply.callerSinkReconcile;
@@ -305,13 +304,28 @@ export class OperatorForwarder implements OperatorRpcTransport {
       );
     }
     if (
-      (options?.captureDestination !== undefined || options?.restrictedObserve === true) &&
+      (options?.captureDestination !== undefined ||
+        options?.restrictedObserve === true ||
+        options?.allowedCookieOrigins !== undefined) &&
       !supportsClientSdk
     ) {
       throw new BrokerRefusal(
         "broker_upgrade_required",
-        "Connected broker does not support clientSdkV1 session-bound capture destinations or restricted observe; upgrade and restart the broker service",
+        "Connected broker does not support clientSdkV1 session-bound capture destinations, restricted observe, or allowedCookieOrigins; upgrade and restart the broker service",
       );
+    }
+    let normalizedAllowedCookieOrigins: string[] | undefined;
+    if (options?.allowedCookieOrigins !== undefined) {
+      try {
+        normalizedAllowedCookieOrigins = normalizeAllowedCookieOrigins(
+          options.allowedCookieOrigins,
+        );
+      } catch (err) {
+        throw new BrokerRefusal(
+          "invalid_arguments",
+          err instanceof Error ? err.message : "Invalid allowedCookieOrigins",
+        );
+      }
     }
     const account = await this.callAccount();
     if (signal?.aborted) {
@@ -344,6 +358,9 @@ export class OperatorForwarder implements OperatorRpcTransport {
               : {}),
             ...(supportsClientSdk && options?.restrictedObserve === true
               ? { restrictedObserve: true }
+              : {}),
+            ...(supportsClientSdk && normalizedAllowedCookieOrigins !== undefined
+              ? { allowedCookieOrigins: normalizedAllowedCookieOrigins }
               : {}),
             ...(this.options.deliverCredentials === true ? { deliverCredentials: true } : {}),
             ...(account === undefined ? {} : { account }),

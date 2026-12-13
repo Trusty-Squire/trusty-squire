@@ -718,10 +718,6 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         github: [],
         activeGitHubUsername: null,
       }),
-      windowControl: {
-        showPhone: async () => ({ left: 0, top: 0, width: 400, height: 800 }),
-        restore: async () => undefined,
-      },
       close: async () => undefined,
     };
     const nowMs = Date.parse("2026-12-11T16:00:00.000Z");
