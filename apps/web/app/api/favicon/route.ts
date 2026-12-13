@@ -6,8 +6,8 @@ const MAX_HOSTNAME_LENGTH = 253;
 const MAX_CACHE_ENTRIES = 500;
 const HIT_TTL_MS = 24 * 60 * 60 * 1000;
 const MISS_TTL_MS = 5 * 60 * 1000;
-const FETCH_TIMEOUT_MS = 3_000;
 const MAX_REDIRECTS = 3;
+export const FETCH_TIMEOUT_MS = 3_000;
 export const MAX_FAVICON_BYTES = 128 * 1024;
 
 const HOSTNAME_RE =
@@ -198,18 +198,21 @@ function parseRasterContentType(header: string | null): string | null {
   return ALLOWED_RASTER_MIMES.has(mime) ? mime : null;
 }
 
-async function fetchWithValidatedRedirects(initialUrl: URL): Promise<Response | null> {
+async function fetchWithValidatedRedirects(
+  initialUrl: URL,
+  signal: AbortSignal,
+): Promise<Response | null> {
   let currentUrl = initialUrl;
 
   for (let hop = 0; hop <= MAX_REDIRECTS; hop += 1) {
-    if (!isApprovedUpstreamUrl(currentUrl)) {
+    if (signal.aborted || !isApprovedUpstreamUrl(currentUrl)) {
       return null;
     }
 
     let res: Response;
     try {
       res = await fetch(currentUrl.toString(), {
-        signal: AbortSignal.timeout(FETCH_TIMEOUT_MS),
+        signal,
         redirect: "manual",
         headers: {
           Accept:
@@ -223,7 +226,7 @@ async function fetchWithValidatedRedirects(initialUrl: URL): Promise<Response | 
     if (res.status >= 300 && res.status < 400) {
       const location = res.headers.get("location");
       await res.body?.cancel().catch(() => undefined);
-      if (location === null || hop === MAX_REDIRECTS) {
+      if (signal.aborted || location === null || hop === MAX_REDIRECTS) {
         return null;
       }
       let nextUrl: URL;
@@ -248,7 +251,13 @@ async function fetchWithValidatedRedirects(initialUrl: URL): Promise<Response | 
 async function readBodyWithByteLimit(
   response: Response,
   maxBytes: number,
+  signal: AbortSignal,
 ): Promise<Uint8Array<ArrayBuffer> | null> {
+  if (signal.aborted) {
+    await response.body?.cancel().catch(() => undefined);
+    return null;
+  }
+
   const declaredLen = response.headers.get("content-length");
   if (declaredLen !== null) {
     const parsed = Number(declaredLen);
@@ -259,20 +268,37 @@ async function readBodyWithByteLimit(
   }
 
   if (response.body === null) {
-    const buf = await response.arrayBuffer();
-    if (buf.byteLength === 0 || buf.byteLength > maxBytes) {
+    try {
+      const buf = await response.arrayBuffer();
+      if (signal.aborted || buf.byteLength === 0 || buf.byteLength > maxBytes) {
+        return null;
+      }
+      return new Uint8Array(buf);
+    } catch {
       return null;
     }
-    return new Uint8Array(buf);
   }
 
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
 
+  const onAbort = () => {
+    void reader.cancel().catch(() => undefined);
+  };
+  signal.addEventListener("abort", onAbort, { once: true });
+
   try {
     while (true) {
+      if (signal.aborted) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
       const { done, value } = await reader.read();
+      if (signal.aborted) {
+        await reader.cancel().catch(() => undefined);
+        return null;
+      }
       if (done) break;
       if (value === undefined || value.byteLength === 0) continue;
       total += value.byteLength;
@@ -285,9 +311,11 @@ async function readBodyWithByteLimit(
   } catch {
     await reader.cancel().catch(() => undefined);
     return null;
+  } finally {
+    signal.removeEventListener("abort", onAbort);
   }
 
-  if (total === 0) return null;
+  if (signal.aborted || total === 0) return null;
 
   const out = new Uint8Array(new ArrayBuffer(total));
   let offset = 0;
@@ -342,38 +370,47 @@ export async function GET(request: NextRequest): Promise<NextResponse> {
   const initialUrl = new URL(
     `https://www.google.com/s2/favicons?domain=${encodeURIComponent(domain)}&sz=64`,
   );
-  const upstream = await fetchWithValidatedRedirects(initialUrl);
-  if (upstream === null) {
-    return notFoundResponse();
-  }
+  const controller = new AbortController();
+  const timeoutId = setTimeout(() => {
+    controller.abort(new DOMException("Favicon upstream timed out", "TimeoutError"));
+  }, FETCH_TIMEOUT_MS);
 
-  if (!upstream.ok) {
-    await upstream.body?.cancel().catch(() => undefined);
-    setCached(domain, { kind: "miss", expiresAt: Date.now() + MISS_TTL_MS });
-    return notFoundResponse();
-  }
+  try {
+    const upstream = await fetchWithValidatedRedirects(initialUrl, controller.signal);
+    if (upstream === null) {
+      return notFoundResponse();
+    }
 
-  const headerMime = parseRasterContentType(upstream.headers.get("content-type"));
-  if (headerMime === null) {
-    await upstream.body?.cancel().catch(() => undefined);
-    return notFoundResponse();
-  }
+    if (!upstream.ok) {
+      await upstream.body?.cancel().catch(() => undefined);
+      setCached(domain, { kind: "miss", expiresAt: Date.now() + MISS_TTL_MS });
+      return notFoundResponse();
+    }
 
-  const bytes = await readBodyWithByteLimit(upstream, MAX_FAVICON_BYTES);
-  if (bytes === null) {
-    return notFoundResponse();
-  }
+    const headerMime = parseRasterContentType(upstream.headers.get("content-type"));
+    if (headerMime === null) {
+      await upstream.body?.cancel().catch(() => undefined);
+      return notFoundResponse();
+    }
 
-  const verifiedMime = sniffRasterMime(bytes);
-  if (verifiedMime === null) {
-    return notFoundResponse();
-  }
+    const bytes = await readBodyWithByteLimit(upstream, MAX_FAVICON_BYTES, controller.signal);
+    if (bytes === null) {
+      return notFoundResponse();
+    }
 
-  setCached(domain, {
-    kind: "hit",
-    body: bytes,
-    contentType: verifiedMime,
-    expiresAt: Date.now() + HIT_TTL_MS,
-  });
-  return hitResponse(bytes, verifiedMime);
+    const verifiedMime = sniffRasterMime(bytes);
+    if (verifiedMime === null) {
+      return notFoundResponse();
+    }
+
+    setCached(domain, {
+      kind: "hit",
+      body: bytes,
+      contentType: verifiedMime,
+      expiresAt: Date.now() + HIT_TTL_MS,
+    });
+    return hitResponse(bytes, verifiedMime);
+  } finally {
+    clearTimeout(timeoutId);
+  }
 }

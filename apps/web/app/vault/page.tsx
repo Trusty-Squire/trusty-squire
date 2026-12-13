@@ -1627,6 +1627,22 @@ function SingleCredentialRow({
 }) {
   const [detailOpen, setDetailOpen] = useState(false);
   const [menuOpen, setMenuOpen] = useState(false);
+  const [nameTruncated, setNameTruncated] = useState(false);
+  const svcNameRef = useRef<HTMLSpanElement>(null);
+
+  const measureNameTruncated = useCallback(() => {
+    const el = svcNameRef.current;
+    if (el === null) return;
+    setNameTruncated(el.scrollWidth > el.clientWidth + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!detailOpen) return;
+    window.addEventListener("resize", measureNameTruncated);
+    return () => {
+      window.removeEventListener("resize", measureNameTruncated);
+    };
+  }, [detailOpen, measureNameTruncated]);
 
   const actions = useCredentialActions({
     cred,
@@ -1653,7 +1669,10 @@ function SingleCredentialRow({
           type="button"
           className={styles.credRowTrigger}
           aria-expanded={detailOpen}
-          onClick={() => setDetailOpen((v) => !v)}
+          onClick={() => {
+            measureNameTruncated();
+            setDetailOpen((v) => !v);
+          }}
         >
           <span className={styles.credSvcCell}>
             <ConsoleServiceIcon
@@ -1665,7 +1684,7 @@ function SingleCredentialRow({
             />
             <span className={styles.credSvcCopy}>
               <span className={styles.credTopLine}>
-                <span className={styles.credSvcName} title={actions.name}>
+                <span ref={svcNameRef} className={styles.credSvcName} title={actions.name}>
                   {actions.name}
                 </span>
                 {cred.label !== "default" && (
@@ -1709,8 +1728,12 @@ function SingleCredentialRow({
 
       {detailOpen && (
         <div className={styles.credDetailKv}>
-          <span className={styles.credDetailK}>Service</span>
-          <span className={styles.credDetailV}>{actions.name}</span>
+          {nameTruncated && (
+            <>
+              <span className={styles.credDetailK}>Service</span>
+              <span className={styles.credDetailV}>{actions.name}</span>
+            </>
+          )}
           {cred.label !== "default" && (
             <>
               <span className={styles.credDetailK}>Label</span>
@@ -1755,6 +1778,22 @@ function GroupedServiceRow({
 }) {
   const [expanded, setExpanded] = useState(false);
   const [openMenuCredId, setOpenMenuCredId] = useState<string | null>(null);
+  const [nameTruncated, setNameTruncated] = useState(false);
+  const svcNameRef = useRef<HTMLSpanElement>(null);
+
+  const measureNameTruncated = useCallback(() => {
+    const el = svcNameRef.current;
+    if (el === null) return;
+    setNameTruncated(el.scrollWidth > el.clientWidth + 1);
+  }, []);
+
+  useEffect(() => {
+    if (!expanded) return;
+    window.addEventListener("resize", measureNameTruncated);
+    return () => {
+      window.removeEventListener("resize", measureNameTruncated);
+    };
+  }, [expanded, measureNameTruncated]);
 
   const compactUsage = formatCompactUsage(group.totalRetrievals, group.latestRetrievedAt);
   const mobileRecency = formatMobileRecency(group.totalRetrievals, group.latestRetrievedAt);
@@ -1773,7 +1812,10 @@ function GroupedServiceRow({
         type="button"
         className={styles.credGroupTrigger}
         aria-expanded={expanded}
-        onClick={() => setExpanded((v) => !v)}
+        onClick={() => {
+          measureNameTruncated();
+          setExpanded((v) => !v);
+        }}
       >
         <span className={styles.credSvcCell}>
           <ConsoleServiceIcon
@@ -1785,7 +1827,7 @@ function GroupedServiceRow({
           />
           <span className={styles.credSvcCopy}>
             <span className={styles.credTopLine}>
-              <span className={styles.credSvcName} title={group.displayName}>
+              <span ref={svcNameRef} className={styles.credSvcName} title={group.displayName}>
                 {group.displayName}
               </span>
               <span className={styles.credGroupCount}>{`${group.creds.length} keys`}</span>
@@ -1817,7 +1859,7 @@ function GroupedServiceRow({
 
       {expanded && (
         <div className={styles.credShelf}>
-          {group.displayName.length > 18 && (
+          {nameTruncated && (
             <div className={styles.credShelfService}>
               <span className={styles.credDetailK}>Service</span>
               <span className={styles.credDetailV}>{group.displayName}</span>

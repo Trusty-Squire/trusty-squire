@@ -1,6 +1,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { NextRequest } from "next/server";
 import {
+  FETCH_TIMEOUT_MS,
   GET,
   MAX_FAVICON_BYTES,
   clearFaviconCacheForTest,
@@ -269,6 +270,85 @@ describe("/api/favicon SSRF validation and proxy hardening", () => {
     const res = await GET(makeRequest("slow-site.dev"));
     expect(res.status).toBe(404);
     expect(res.headers.get("x-content-type-options")).toBe("nosniff");
+  });
+
+  it("enforces one shared 3s deadline across a multi-hop redirect chain and body read", async () => {
+    vi.useFakeTimers();
+    const seenSignals: AbortSignal[] = [];
+
+    const fetchSpy = vi.fn().mockImplementation((_url: string, init?: RequestInit) => {
+      const signal = init?.signal as AbortSignal;
+      seenSignals.push(signal);
+
+      return new Promise<Response>((resolve, reject) => {
+        const onAbort = () => reject(signal.reason ?? new DOMException("Timed out", "TimeoutError"));
+        if (signal.aborted) {
+          onAbort();
+          return;
+        }
+        signal.addEventListener("abort", onAbort, { once: true });
+
+        // Each hop stays individually under 3s (1.7s each), so a per-hop timer would
+        // allow the chain to take 3.4s+, whereas a shared 3s deadline must abort hop 2.
+        const hopIndex = seenSignals.length;
+        setTimeout(() => {
+          signal.removeEventListener("abort", onAbort);
+          if (hopIndex === 1) {
+            resolve(
+              new Response(null, {
+                status: 301,
+                headers: {
+                  location: "https://t0.gstatic.com/faviconV2?url=https://slow-chain.dev&size=64",
+                },
+              }),
+            );
+          } else {
+            resolve(
+              new Response(PNG_BYTES, {
+                status: 200,
+                headers: { "content-type": "image/png" },
+              }),
+            );
+          }
+        }, 1_700);
+      });
+    });
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const resPromise = GET(makeRequest("slow-chain.dev"));
+    await vi.advanceTimersByTimeAsync(FETCH_TIMEOUT_MS + 50);
+    const res = await resPromise;
+
+    expect(res.status).toBe(404);
+    expect(seenSignals).toHaveLength(2);
+    expect(seenSignals[0]).toBe(seenSignals[1]);
+    expect(seenSignals[0]?.aborted).toBe(true);
+    expect(getFaviconCacheSizeForTest()).toBe(0);
+  });
+
+  it("aborts a stalled body stream when the shared 3s deadline expires mid-read", async () => {
+    vi.useFakeTimers();
+
+    const stalledStream = new ReadableStream<Uint8Array>({
+      start(controller) {
+        controller.enqueue(PNG_BYTES.subarray(0, 4));
+        // Never enqueue remaining bytes or close.
+      },
+    });
+    const fetchSpy = vi.fn().mockResolvedValue(
+      new Response(stalledStream, {
+        status: 200,
+        headers: { "content-type": "image/png" },
+      }),
+    );
+    vi.stubGlobal("fetch", fetchSpy);
+
+    const resPromise = GET(makeRequest("stalled-body.dev"));
+    await vi.advanceTimersByTimeAsync(FETCH_TIMEOUT_MS + 50);
+    const res = await resPromise;
+
+    expect(res.status).toBe(404);
+    expect(getFaviconCacheSizeForTest()).toBe(0);
   });
 
   it("returns 404 when upstream responds with 404", async () => {

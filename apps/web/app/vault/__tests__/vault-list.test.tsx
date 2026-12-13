@@ -1058,10 +1058,12 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(screen.getByText("2 keys")).toBeTruthy();
     expect(screen.queryByText(/rc14-selector-2026-09-11/)).toBeNull();
 
-    // Tapping a single-key row opens its detail drawer with full label & usage.
+    // Tapping a single-key row opens its detail drawer with full label & usage,
+    // omitting a duplicate Service row when the service name is not truncated.
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: /^groq/i }));
     expect(screen.getByText("Used 2 times · Last used 2d ago")).toBeTruthy();
+    expect(screen.queryByText("Service")).toBeNull();
 
     // Expand exa group to inspect sub-rows and verb-only monochrome menu.
     await user.click(screen.getByRole("button", { name: /exa.*2 keys/i }));
@@ -1262,5 +1264,29 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     expect(screen.queryByRole("status")).toBeNull();
 
     setIntervalSpy.mockRestore();
+  });
+
+  it("shows the full Service line in the single-key drawer only when the row name is truncated", async () => {
+    const longName = "acme-enterprise-production-billing-gateway-us-east-1-credentials";
+    const longCred = {
+      ...SAMPLE_CRED,
+      id: "cred_long",
+      service: longName,
+      label: "default",
+      allowed_hosts: ["billing.acme.example.com"],
+      favicon_domain: null,
+    };
+    mockLists([], [longCred]);
+    render(<VaultPage />);
+    const nameEl = await screen.findByTitle(longName);
+
+    // Simulate CSS ellipsis clipping on the row title span.
+    Object.defineProperty(nameEl, "scrollWidth", { configurable: true, value: 420 });
+    Object.defineProperty(nameEl, "clientWidth", { configurable: true, value: 180 });
+
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: new RegExp(`^${longName}`) }));
+    expect(screen.getByText("Service")).toBeTruthy();
+    expect(screen.getAllByText(longName)).toHaveLength(2);
   });
 });
