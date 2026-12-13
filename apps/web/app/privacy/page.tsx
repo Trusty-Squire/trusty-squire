@@ -1,3 +1,4 @@
+import { isThirdPartyVaultsEnabled } from "../lib/feature-flags";
 import { MarketingNav, MarketingFooter } from "../components/MarketingChrome";
 import { publicMetadata } from "../lib/public-metadata";
 
@@ -76,8 +77,9 @@ export default function PrivacyPage() {
           The Squire vault uses envelope encryption. When an agent uses a
           credential through the proxy, the proxy injects it into the request
           to the provider. Revealing the raw value is a separate operation
-          that requires your biometric approval. You can also configure the
-          host-local broker to use 1Password or Bitwarden.
+          that requires your biometric approval.
+          {isThirdPartyVaultsEnabled() &&
+            " You can also configure the host-local broker to use 1Password or Bitwarden."}
         </p>
 
         <h2>Third parties</h2>

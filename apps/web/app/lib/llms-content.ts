@@ -1,3 +1,4 @@
+import { isThirdPartyVaultsEnabled } from "./feature-flags";
 import { COMPARISON_ROUTES } from "../compare/content";
 import { GUIDES, GUIDE_SLUGS } from "../guides/content";
 import { SERVICES, SERVICE_PAGE_SAMPLES } from "../services/service-content";
@@ -34,7 +35,7 @@ Free to start.
 ## Safety boundary
 
 - Provider credentials are captured into an encrypted, write-only vault.
-- The host-local broker supports Squire, 1Password, and Bitwarden. Agents can use and add credentials automatically. Spending money or reading, editing, or deleting an existing credential requires Vouchflow biometric approval.
+- The host-local broker supports ${isThirdPartyVaultsEnabled() ? "Squire, 1Password, and Bitwarden" : "Squire Vault only"}. Agents can use and add credentials automatically. Spending money or reading, editing, or deleting an existing credential requires Vouchflow biometric approval.
 - Credential tools use references and server-side injection instead of returning stored plaintext.
 - Deployed backends can receive host-scoped, auditable, revocable egress grants. The grant token is returned once through MCP and can enter agent context; it is not the provider key. Use \`use_credential\` when zero grant-token exposure is required.
 - A run stops for a phone requirement, hard CAPTCHA, hardware authentication prompt, or human decision instead of guessing.

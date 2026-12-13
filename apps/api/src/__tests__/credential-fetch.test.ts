@@ -1039,7 +1039,23 @@ describe("passkey-gated fetch_credential", () => {
     expectNoValueAnywhere(anonymousResume.body);
   });
 
+  it.each([
+    ["1password", "op://Work/GitHub"],
+    ["bitwarden", "bw://GitHub"],
+  ])("rejects %s before minting an approval by default", async (external_provider, reference) => {
+    const response = await server.inject({
+      method: "POST",
+      url: "/v1/vault/fetch-approvals",
+      headers: { authorization: `Bearer ${agentToken}` },
+      payload: { external_provider, reference, field: "password", reason: "test" },
+    });
+    expect(response.statusCode).toBe(403);
+    expect(response.json()).toMatchObject({ error: "third_party_vaults_disabled" });
+  });
+
   it("authorizes external 3rd-party vault reveals through the same single-use passkey ceremony", async () => {
+    await server.close();
+    server = await buildServer({ deps, vouchVerifier, enableThirdPartyVaults: true });
     // Scheme mismatch is refused before minting.
     const badScheme = await server.inject({
       method: "POST",

@@ -222,7 +222,7 @@ Every visual choice reinforces asymmetric custody: **using** existing credential
 - **Product thesis & custody line:** [`VISION.md`](../VISION.md) is the authority. Every screen must uphold its three-question PR test: zero-touch background execution without site quirks in core, asymmetric Vouchflow custody with pluggable vaults matched to the stakes, and a lean browser-location-agnostic runtime free of hosted browser farms.
 - **Vault provider distinctions:**
   - **`VISION.md` examples:** Names the free, zero-config first-party **Squire Vault** alongside illustrative external vaults users already live in plus caller-supplied/exportable vaults for SDK apps.
-  - **Registered broker providers in this checkout (`apps/mcp/src/bot/vault/`):** `VaultProviderRouter` registers three concrete providers — **`squire`** (`vault://`, default and pinned payment-card provider), **`1password`** (`op://`, host-local CLI), and **`bitwarden`** (`bw://`, host-local CLI). OS-native keychain adapters are intentionally not registered in the broker to keep the vault stack OS-agnostic.
+  - **Registered broker providers in this checkout (`apps/mcp/src/bot/vault/`):** By default the broker registers only Squire Vault. With `TRUSTY_SQUIRE_THIRD_PARTY_VAULTS` enabled on the broker and API, the available providers are **`squire`** (`vault://`, default and pinned payment-card provider), **`1password`** (`op://`, host-local CLI), and **`bitwarden`** (`bw://`, host-local CLI). OS-native keychain adapters are intentionally not registered in the broker to keep the vault stack OS-agnostic.
 - **Security boundary:** [`SECURITY.md`](../SECURITY.md#client-encrypted-card-data) owns client-encrypted card sealing and the never-rendered CVV boundary on saved-card detail views.
 
 ### Brand Mark
@@ -407,6 +407,8 @@ Implemented specifically for the **console credential row `Show` and `Copy` flow
 
 ### External Password Manager Quick-Jump Bar & Host-Local Setup Guides
 
+The jump bar, setup section, and external provider copy are hidden by default. To restore them, rebuild the web app with `NEXT_PUBLIC_ENABLE_THIRD_PARTY_VAULTS` enabled. Both flags accept `1`, `true`, or `yes` (case-insensitive).
+
 - **Vault Jump Bar (`.pmBar`):** Compact white container (`10px` radius, `13px 16px` padding, `1px solid #E4E4DE`) above the credentials list offering quick-jump chips (`8px` radius, `#F5F5F2` fill, inline `16px` brand SVGs) to `/vault/settings?pm=...` for the two external providers, `1Password` and `Bitwarden`.
 - **Settings PM Section ([`vault/settings/page.tsx`](../apps/web/app/vault/settings/page.tsx)):** Lists **`Squire Vault`** (`Default · Active`, green tag — routes `vault://` refs and holds all passkey-sealed payment cards) alongside expandable dark CLI drawers (`.cliBlock`, `#141518` fill, `#FAFAFA` `12px` mono at `1.6` line-height, `#9CA3AF` comments, `#86EFAC` checkmarks) with zero cloud mirroring:
   - **`1Password` (`op://`) and `Bitwarden` (`bw://`):** The host-local broker routes references to the respective CLI. Settings labels these adapters `Host-local · op://` and `Host-local · bw://`. Public Read pages use the same provider names.
@@ -434,7 +436,7 @@ Implemented specifically for the **console credential row `Show` and `Copy` flow
 - **Do** enforce the `30s` elapsed-time reveal countdown (with `visibilitychange` sync) and `30s` module-scoped best-effort clipboard auto-clear on the console credential `Show` and `Copy` flow.
 - **Do** render known service icons inline (`ConsoleServiceIcon`) with a monochrome monogram fallback so the console never leaks vaulted hostnames to external favicon services.
 - **Do** preserve the strict per-request nonce Content Security Policy in [`apps/web/proxy.ts`](../apps/web/proxy.ts) (`script-src 'self' 'nonce-<nonce>' 'strict-dynamic'`, `object-src 'none'`, `frame-ancestors 'none'` everywhere except allowlisted `embed=sheet` approval routes).
-- **Do** describe Squire Vault as the default and 1Password and Bitwarden as host-local CLI integrations with zero cloud mirroring.
+- **Do** describe Squire Vault as the only active vault by default. Mention the host-local CLI integrations only when enabled.
 
 ### Don't:
 
