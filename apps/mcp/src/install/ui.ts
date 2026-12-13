@@ -17,6 +17,7 @@
 // construction.
 
 import chalk from "chalk";
+import ora from "ora";
 
 // Wine — the single brand accent from the PWA design system. Used on
 // links, primary CTAs, focus, and at most one focal figure per view.
@@ -92,6 +93,73 @@ export interface PanelOpts {
 export function panel(body: string, opts: PanelOpts = {}): void {
   const lines = body.split("\n");
   console.warn([`┌  ${opts.title ?? ""}`, ...lines.map((line) => `│  ${line}`), "└"].join("\n"));
+}
+
+// Re-enable terminal auto-wrap (DECAWM) on interactive stderr so a prior
+// TUI that left auto-wrap off cannot truncate output at the last column.
+export function enableAutoWrap(
+  options: { disabled?: boolean; stream?: NodeJS.WriteStream } = {},
+): void {
+  const stream = options.stream ?? process.stderr;
+  if (options.disabled === true || stream.isTTY !== true) return;
+  stream.write("\x1b[?7h");
+}
+
+export interface TransientSpinner {
+  update(text: string): void;
+  stop(): void;
+}
+
+// Transient TTY spinner backed by ora on stderr. Emits zero bytes on non-TTY
+// streams or when disabled (e.g. --json), and erases itself cleanly via stop()
+// before subsequent output or errors.
+export function startTransientSpinner(
+  text: string,
+  options: { disabled?: boolean; stream?: NodeJS.WriteStream } = {},
+): TransientSpinner {
+  const stream = options.stream ?? process.stderr;
+  const canSpin =
+    options.disabled !== true &&
+    stream.isTTY === true &&
+    typeof stream.cursorTo === "function" &&
+    typeof stream.clearLine === "function";
+  if (!canSpin) {
+    return {
+      update: () => undefined,
+      stop: () => undefined,
+    };
+  }
+  const spinner = ora({
+    text,
+    stream,
+    isEnabled: true,
+    discardStdin: false,
+    hideCursor: true,
+  }).start();
+  let stopped = false;
+  const stop = () => {
+    if (stopped) return;
+    stopped = true;
+    process.off("SIGINT", onSigint);
+    spinner.stop();
+  };
+  const onSigint = () => {
+    stop();
+    // Preserve normal SIGINT exit behavior. Because we used prependOnceListener,
+    // we are already removed before running: if signal-exit (loaded by ora's
+    // cursor restore) is next in line, it sees only itself and re-raises SIGINT;
+    // if no other SIGINT listener exists, re-raise SIGINT directly.
+    if (process.listenerCount("SIGINT") === 0) {
+      process.kill(process.pid, "SIGINT");
+    }
+  };
+  process.prependOnceListener("SIGINT", onSigint);
+  return {
+    update(next: string) {
+      if (!stopped) spinner.text = next;
+    },
+    stop,
+  };
 }
 
 // Durable clack-style progress lines keep long broker and network waits

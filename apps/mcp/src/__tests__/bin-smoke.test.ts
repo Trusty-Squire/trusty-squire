@@ -21,6 +21,8 @@ import { sharedMcpSocketPath } from "../bot/broker/mcp-socket-path.js";
 import { createSessionGuard } from "../session-guard.js";
 import { SessionStore } from "../session.js";
 import { VERSION } from "../version.js";
+import { writeBrokerUnitMarker } from "../bot/broker/managed-marker.js";
+import { profileDeviceAnchor, profilePathIdentity } from "../bot/profile-path.js";
 
 const pkgRoot = fileURLToPath(new URL("../../", import.meta.url));
 const repoRoot = path.resolve(pkgRoot, "../..");
@@ -329,15 +331,18 @@ describe("launched through a bin symlink", () => {
     ).toBe(true);
   }, 30_000);
 
-  it("`mcp connect` reaches the setup flow", async () => {
+  it("`mcp connect` reaches the setup flow and formats uncaught CLI failures with ui.fail", async () => {
     const link = await linkTo("mcp-connect-link.js");
-    // Bogus API base + sandbox HOME: it fails at the API call, but only
+    // Bogus API base + sandbox HOME: it fails at broker/API startup, but only
     // after the entrypoint fired and dispatched into connect.
     const out = runSubcommand(link, [
       "connect",
       "--target=claude-code",
     ]);
-    expect(out).toContain("Trusty Squire · Claude Code");
+    expect(out).toContain("Trusty Squire");
+    expect(out).not.toContain("Trusty Squire ·");
+    expect(out).toContain("✗ ");
+    expect(out).not.toContain("[trusty-squire] cli failed:");
   }, 30_000);
 
   it("`mcp install` is removed", async () => {
@@ -348,6 +353,133 @@ describe("launched through a bin symlink", () => {
     ]);
     expect(out).toMatch(/`install` has been removed/);
   }, 30_000);
+
+  it.skipIf(process.platform === "win32")(
+    "`mcp connect` clears the active startup spinner and exits on Ctrl-C during pending broker startup",
+    async () => {
+      const link = await linkTo("mcp-connect-sigint-link.js");
+      const home = await fs.mkdtemp(path.join(tmpDir, "sigint-startup-"));
+      const profileDir = path.join(home, ".trusty-squire", "chrome-profile");
+      await fs.mkdir(profileDir, { recursive: true, mode: 0o700 });
+      const canonicalProfile = profilePathIdentity(profileDir);
+      const anchor = profileDeviceAnchor(canonicalProfile);
+      if (anchor === null) throw new Error("failed to compute profile anchor");
+      // A valid marker pointing at a not-yet-listening socket makes installBrokerService
+      // wait on broker listeners while the transient startup spinner is actively spinning.
+      await writeBrokerUnitMarker(canonicalProfile, {
+        version: 1,
+        socket: path.join(home, "pending-broker.sock"),
+        profile: anchor,
+        accountBinding: null,
+      });
+      // Restrict the child's PATH to stubbed service-manager binaries that always
+      // report no user manager, preventing real systemd/launchd access on Linux and macOS.
+      const stubBin = path.join(home, "stub-bin");
+      await fs.mkdir(stubBin, { recursive: true, mode: 0o700 });
+      for (const tool of ["systemctl", "launchctl"]) {
+        const stubPath = path.join(stubBin, tool);
+        await fs.writeFile(stubPath, "#!/bin/sh\nexit 1\n", { mode: 0o700 });
+      }
+
+      const pyDriver = `
+import errno, fcntl, json, os, pty, select, struct, subprocess, sys, termios, time
+
+node_bin, script, home, profile, stub_bin = sys.argv[1:6]
+master_fd, slave_fd = pty.openpty()
+fcntl.ioctl(slave_fd, termios.TIOCSWINSZ, struct.pack("HHHH", 24, 48, 0, 0))
+env = os.environ.copy()
+env.update({
+    "HOME": home,
+    "XDG_CONFIG_HOME": os.path.join(home, ".config"),
+    "PATH": stub_bin,
+    "TRUSTY_SQUIRE_PROFILE_DIR": profile,
+    "TRUSTY_SQUIRE_API_BASE": "http://127.0.0.1:1",
+    "TRUSTY_SQUIRE_SKIP_VERSION_CHECK": "1",
+    "TERM": "xterm-256color",
+    "DBUS_SESSION_BUS_ADDRESS": "unix:path=/nonexistent",
+    "XDG_RUNTIME_DIR": os.path.join(home, "no-runtime"),
+})
+env.pop("CI", None)
+env.pop("NO_COLOR", None)
+
+def attach_ctty():
+    os.setsid()
+    fcntl.ioctl(0, termios.TIOCSCTTY, 0)
+
+child = subprocess.Popen(
+    [node_bin, script, "connect", "--target=claude-code"],
+    stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+    env=env, close_fds=True, preexec_fn=attach_ctty,
+)
+os.close(slave_fd)
+
+chunks = []
+sent_ctrl_c = False
+deadline = time.time() + 12.0
+while time.time() < deadline:
+    r, _, _ = select.select([master_fd], [], [], 0.05)
+    if r:
+        try:
+            data = os.read(master_fd, 4096)
+            if not data:
+                break
+            chunks.append(data)
+            text = b"".join(chunks).decode("utf-8", errors="replace")
+            if not sent_ctrl_c and "Starting sign-in" in text:
+                os.write(master_fd, b"\\x03")
+                sent_ctrl_c = True
+        except OSError as e:
+            if e.errno == errno.EIO:
+                break
+            raise
+    elif child.poll() is not None:
+        while True:
+            r2, _, _ = select.select([master_fd], [], [], 0.05)
+            if not r2:
+                break
+            try:
+                data = os.read(master_fd, 4096)
+                if not data:
+                    break
+                chunks.append(data)
+            except OSError:
+                break
+        break
+os.close(master_fd)
+if child.poll() is None:
+    child.kill()
+rc = child.wait(timeout=5)
+raw = b"".join(chunks).decode("utf-8", errors="replace")
+print(json.dumps({"returncode": rc, "sent_ctrl_c": sent_ctrl_c, "raw": raw}))
+`;
+      const result = spawnSync(
+        "python3",
+        ["-c", pyDriver, process.execPath, link, home, canonicalProfile, stubBin],
+        {
+          encoding: "utf8",
+          timeout: 20_000,
+        },
+      );
+      expect(result.status, result.stderr).toBe(0);
+      const parsed = JSON.parse(result.stdout.trim()) as {
+        returncode: number;
+        sent_ctrl_c: boolean;
+        raw: string;
+      };
+      expect(parsed.sent_ctrl_c).toBe(true);
+      // Python subprocess wait() returns -SIGINT (-2) when terminated by SIGINT.
+      expect(parsed.returncode).toBe(-2);
+      // Verify the spinner rendered, then was erased (CR/cursorTo(0) + clearLine(1)) and cursor restored.
+      const lastSpinnerIdx = parsed.raw.lastIndexOf("Starting sign-in");
+      expect(lastSpinnerIdx).toBeGreaterThan(-1);
+      const afterSpinner = parsed.raw.slice(lastSpinnerIdx);
+      expect(afterSpinner).toContain("\x1b[1G");
+      expect(afterSpinner).toMatch(/\x1b\[0?K/);
+      expect(afterSpinner).toContain("\x1b[?25h");
+      expect(parsed.raw).toContain("Trusty Squire");
+    },
+    30_000,
+  );
 });
 
 interface InitResponse {

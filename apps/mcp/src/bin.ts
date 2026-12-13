@@ -70,15 +70,22 @@ dispatch()
     if (isServer || isRelay) process.exit(code);
     if (!isBroker) process.exit(code);
   })
-  .catch((err: unknown) => {
+  .catch(async (err: unknown) => {
     // stderr lands in the host agent's MCP log; keep it useful.
+    const msg = err instanceof Error ? err.message : String(err);
     if (err instanceof Error && err.name === "MissingSessionError") {
       console.error(err.message);
+    } else if (!isServer && !isBroker && !isRelay && !isReplCli) {
+      try {
+        const ui = await import("./install/ui.js");
+        ui.enableAutoWrap({ disabled: argv.includes("--json") });
+        ui.fail(msg);
+      } catch {
+        console.error(`✗ ${msg}`);
+      }
     } else {
       const surface = isServer ? "server" : "cli";
-      console.error(
-        `[trusty-squire] ${surface} failed: ` + (err instanceof Error ? err.message : String(err)),
-      );
+      console.error(`[trusty-squire] ${surface} failed: ${msg}`);
     }
     process.exit(1);
   });

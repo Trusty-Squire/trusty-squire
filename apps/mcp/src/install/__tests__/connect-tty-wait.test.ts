@@ -25,7 +25,7 @@ describe("waitForBrokerCeremony (interactive TTY wait loop)", () => {
     reused: false,
   };
 
-  it("polls until broker reports completed, prints ✓ Connected, and returns connected", async () => {
+  it("polls until broker reports completed, prints ✓ Connected. (or configured agents), and returns connected", async () => {
     const warned: string[] = [];
     const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
       warned.push(String(m ?? ""));
@@ -52,7 +52,23 @@ describe("waitForBrokerCeremony (interactive TTY wait loop)", () => {
       expect(result).toEqual({ outcome: "connected" });
       expect(polls).toBe(3);
       expect(warned[0]).toBe("Waiting for sign-in... (Ctrl-C to finish in background)");
-      expect(warned[1]).toBe("✓ Connected");
+      expect(warned[1]).toBe("✓ Connected.");
+
+      warned.length = 0;
+      const withAgents = await waitForBrokerCeremony({
+        profileDir: "/tmp/profile",
+        ceremony: liveCeremony,
+        targetsLabel: "Claude Code, Cursor, Codex CLI",
+        pollIntervalMs: 5,
+        pollCeremony: async () => ({
+          state: "settled",
+          confirm_url: CONFIRM_URL,
+          outcome: "completed",
+          reason: "finished",
+        }),
+      });
+      expect(withAgents).toEqual({ outcome: "connected" });
+      expect(warned[1]).toBe("✓ Connected — configured Claude Code, Cursor, Codex CLI.");
     } finally {
       warn.mockRestore();
     }
@@ -384,6 +400,7 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
       lines.push(String(m ?? ""));
     });
     const stdoutWrite = vi.spyOn(process.stdout, "write").mockImplementation(() => true);
+    const stderrWrite = vi.spyOn(process.stderr, "write").mockImplementation(() => true);
     try {
       await connect({
         command: "connect",
@@ -396,6 +413,7 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
         ...flags,
       });
     } finally {
+      stderrWrite.mockRestore();
       stdoutWrite.mockRestore();
       error.mockRestore();
       warn.mockRestore();
@@ -403,17 +421,27 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
 
     expect(actions).not.toContain("get");
     const output = lines.join("\n");
-    expect(output).toContain("Trusty Squire · Claude Code");
+    expect(output).toContain("\nTrusty Squire\n");
+    expect(output).not.toContain("Trusty Squire ·");
+    expect(output).not.toContain("Starting sign-in");
+    expect(output).toContain(`Open to sign in (single-use):\n\n${SHORT_URL}\n`);
     expect(output.split("\n")).toContain(SHORT_URL);
     expect(output).not.toContain("Waiting for sign-in");
     expect(output).not.toMatch(/machine token/i);
     expect(output).not.toMatch(/browser service/i);
     expect(output).not.toContain("--skip-browser");
     expect(output).not.toMatch(/[┌┐└┘│]/);
+    if (!tty || flags.json) {
+      const rawStderr = stderrWrite.mock.calls.map((c) => String(c[0] ?? "")).join("");
+      expect(rawStderr).not.toContain("\x1b[?7h");
+      expect(rawStderr).not.toContain("\x1b[?25l");
+    }
   });
 
-  it("waits interactively in a TTY and prints ✓ Connected once the broker reports completed for that ceremony", async () => {
+  it("waits interactively in a TTY and matches the exact verbatim output contract", async () => {
     setTty(true);
+    const origStderrTTY = process.stderr.isTTY;
+    Object.defineProperty(process.stderr, "isTTY", { value: true, configurable: true });
     let observedConfirmUrl: unknown;
     const actions = await startFakeCeremonyBroker(async (_count, params) => {
       observedConfirmUrl = params.confirmUrl;
@@ -426,11 +454,16 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
     });
 
     const lines: string[] = [];
+    const stderrRaw: string[] = [];
     const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
       lines.push(String(m ?? ""));
     });
     const error = vi.spyOn(console, "error").mockImplementation((m?: unknown) => {
       lines.push(String(m ?? ""));
+    });
+    const stderrWrite = vi.spyOn(process.stderr, "write").mockImplementation((chunk) => {
+      stderrRaw.push(String(chunk));
+      return true;
     });
     try {
       await connect({
@@ -443,17 +476,67 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
         noInteractive: false,
       });
     } finally {
+      Object.defineProperty(process.stderr, "isTTY", { value: origStderrTTY, configurable: true });
+      stderrWrite.mockRestore();
       error.mockRestore();
       warn.mockRestore();
     }
 
     expect(actions).toContain("get");
     expect(observedConfirmUrl).toBe(CONFIRM_URL);
+    expect(stderrRaw.join("")).toContain("\x1b[?7h");
+    const output = lines.join("\n").trim();
+    expect(output).toBe(
+      [
+        "Trusty Squire",
+        "",
+        "Open to sign in (single-use):",
+        "",
+        SHORT_URL,
+        "",
+        "Waiting for sign-in... (Ctrl-C to finish in background)",
+        "✓ Connected — configured Claude Code.",
+      ].join("\n"),
+    );
+  });
+
+  it("prints ✓ Connected. when zero agents were auto-detected", async () => {
+    setTty(true);
+    const origPath = process.env.PATH;
+    process.env.PATH = "";
+    await startFakeCeremonyBroker(async () => ({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "completed",
+      reason: "finished",
+    }));
+
+    const lines: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
+      lines.push(String(m ?? ""));
+    });
+    const error = vi.spyOn(console, "error").mockImplementation((m?: unknown) => {
+      lines.push(String(m ?? ""));
+    });
+    try {
+      await connect({
+        command: "connect",
+        apiBase: "https://api.example.test",
+        skipBrowser: false,
+        forceRelogin: false,
+        noRegistry: false,
+        noInteractive: false,
+      });
+    } finally {
+      if (origPath === undefined) delete process.env.PATH;
+      else process.env.PATH = origPath;
+      error.mockRestore();
+      warn.mockRestore();
+    }
+
     const output = lines.join("\n");
-    expect(output).toContain("Trusty Squire · Claude Code");
-    expect(output.split("\n")).toContain(SHORT_URL);
-    expect(output).toContain("Waiting for sign-in... (Ctrl-C to finish in background)");
-    expect(output).toContain("✓ Connected");
+    expect(output).toContain("✓ Connected.");
+    expect(output).not.toContain("configured this machine");
   });
 
   it("exits 1 when a joined ceremony expires after claim without Finish even if an older local session exists", async () => {

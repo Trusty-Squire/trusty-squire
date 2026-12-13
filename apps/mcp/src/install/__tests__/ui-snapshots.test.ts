@@ -166,3 +166,96 @@ describe("ui.panel", () => {
     }
   });
 });
+
+describe("ui.enableAutoWrap and ui.startTransientSpinner", () => {
+  function fakeTtyStream(isTTY: boolean) {
+    const writes: string[] = [];
+    const cursorTo = vi.fn(() => {
+      writes.push("\x1b[1G");
+      return true;
+    });
+    const clearLine = vi.fn(() => {
+      writes.push("\x1b[0K");
+      return true;
+    });
+    const moveCursor = vi.fn(() => true);
+    const stream = {
+      isTTY,
+      columns: 80,
+      write: vi.fn((chunk: string) => {
+        writes.push(chunk);
+        return true;
+      }),
+      ...(isTTY ? { cursorTo, clearLine, moveCursor } : {}),
+    } as unknown as NodeJS.WriteStream;
+    return { stream, writes, cursorTo, clearLine };
+  }
+
+  it("emits DECAWM auto-wrap enable only on enabled TTY streams", () => {
+    const tty = fakeTtyStream(true);
+    ui.enableAutoWrap({ stream: tty.stream });
+    expect(tty.writes).toEqual(["\x1b[?7h"]);
+
+    const disabled = fakeTtyStream(true);
+    ui.enableAutoWrap({ stream: disabled.stream, disabled: true });
+    expect(disabled.writes).toEqual([]);
+
+    const piped = fakeTtyStream(false);
+    ui.enableAutoWrap({ stream: piped.stream });
+    expect(piped.writes).toEqual([]);
+  });
+
+  it("spins on TTY stderr, clears cleanly on stop(), and writes zero bytes on non-TTY or disabled", () => {
+    const piped = fakeTtyStream(false);
+    const noOpPiped = ui.startTransientSpinner("Starting sign-in…", { stream: piped.stream });
+    noOpPiped.update("Still starting…");
+    noOpPiped.stop();
+    expect(piped.writes).toEqual([]);
+
+    const jsonDisabled = fakeTtyStream(true);
+    const noOpDisabled = ui.startTransientSpinner("Starting sign-in…", {
+      stream: jsonDisabled.stream,
+      disabled: true,
+    });
+    noOpDisabled.stop();
+    expect(jsonDisabled.writes).toEqual([]);
+
+    const tty = fakeTtyStream(true);
+    const beforeSigintCount = process.listenerCount("SIGINT");
+    const spinner = ui.startTransientSpinner("Starting sign-in…", { stream: tty.stream });
+    expect(process.listenerCount("SIGINT")).toBe(beforeSigintCount + 1);
+    expect(tty.writes.join("")).toContain("Starting sign-in…");
+    expect(tty.writes.join("")).toContain("\x1b[?25l");
+    spinner.stop();
+    spinner.stop(); // idempotent
+    expect(process.listenerCount("SIGINT")).toBe(beforeSigintCount);
+    expect(tty.clearLine).toHaveBeenCalled();
+    expect(tty.writes.join("")).toContain("\x1b[?25h");
+  });
+
+  it("stops and clears the active spinner on SIGINT and preserves interrupt termination", () => {
+    const tty = fakeTtyStream(true);
+    const existingListeners = process.listeners("SIGINT");
+    // Temporarily detach existing SIGINT listeners so we can verify re-raise behavior safely.
+    for (const listener of existingListeners) {
+      process.off("SIGINT", listener as () => void);
+    }
+    const killSpy = vi.spyOn(process, "kill").mockImplementation(() => true);
+    try {
+      ui.startTransientSpinner("Starting sign-in…", { stream: tty.stream });
+      expect(tty.writes.join("")).toContain("Starting sign-in…");
+      tty.clearLine.mockClear();
+
+      process.emit("SIGINT");
+
+      expect(tty.clearLine).toHaveBeenCalled();
+      expect(tty.writes.join("")).toContain("\x1b[?25h");
+      expect(killSpy).toHaveBeenCalledWith(process.pid, "SIGINT");
+    } finally {
+      killSpy.mockRestore();
+      for (const listener of existingListeners) {
+        process.on("SIGINT", listener as () => void);
+      }
+    }
+  });
+});
