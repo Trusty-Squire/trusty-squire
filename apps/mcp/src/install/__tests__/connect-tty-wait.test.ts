@@ -9,7 +9,6 @@ import { connect, waitForBrokerCeremony } from "../cli.js";
 import { listenBroker } from "../../bot/broker/transport.js";
 import type { CeremonyView } from "../../bot/broker/ceremony.js";
 import { profilePathIdentity } from "../../bot/profile.js";
-import type { SessionData } from "../../session.js";
 
 const SHORT_URL = "https://trustysquire.ai/c/aB3dE5fG7h";
 const CONFIRM_URL = "https://trustysquire.ai/install?token=setup-wait-1";
@@ -26,35 +25,31 @@ describe("waitForBrokerCeremony (interactive TTY wait loop)", () => {
     reused: false,
   };
 
-  it("polls until settled, prints ✓ Connected, and returns connected when a new session lands", async () => {
+  it("polls until broker reports completed, prints ✓ Connected, and returns connected", async () => {
     const warned: string[] = [];
     const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
       warned.push(String(m ?? ""));
     });
     let polls = 0;
-    const savedSession: SessionData = {
-      api_base_url: "https://api.example.test",
-      saved_at: "2026-12-13T18:10:00.000Z",
-      machine_token: "tsm_new",
-      agent_session_token: "ts_agent_new",
-      account_id: "acct_1",
-    };
     try {
-      const outcome = await waitForBrokerCeremony({
-        apiBase: "https://api.example.test",
+      const result = await waitForBrokerCeremony({
         profileDir: "/tmp/profile",
         ceremony: liveCeremony,
-        beforeSession: null,
-        expectedMachineToken: "tsm_new",
         pollIntervalMs: 5,
         pollCeremony: async () => {
           polls += 1;
-          return polls < 3 ? liveCeremony : { state: "none" };
+          return polls < 3
+            ? liveCeremony
+            : {
+                state: "settled",
+                confirm_url: CONFIRM_URL,
+                outcome: "completed",
+                reason: "finished",
+              };
         },
-        readSession: async () => savedSession,
       });
 
-      expect(outcome).toBe("connected");
+      expect(result).toEqual({ outcome: "connected" });
       expect(polls).toBe(3);
       expect(warned[0]).toBe("Waiting for sign-in... (Ctrl-C to finish in background)");
       expect(warned[1]).toBe("✓ Connected");
@@ -63,68 +58,126 @@ describe("waitForBrokerCeremony (interactive TTY wait loop)", () => {
     }
   });
 
-  it("returns expired when the broker settles without writing a new session", async () => {
+  it("never reports connected when a joined ceremony disappears or expires without Finish", async () => {
     const warned: string[] = [];
     const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
       warned.push(String(m ?? ""));
     });
-    const oldSession: SessionData = {
-      api_base_url: "https://api.example.test",
-      saved_at: "2026-12-12T00:00:00.000Z",
-      machine_token: "tsm_old",
-      agent_session_token: "ts_agent_old",
-      account_id: "acct_old",
-    };
     try {
-      const outcome = await waitForBrokerCeremony({
-        apiBase: "https://api.example.test",
+      const expired = await waitForBrokerCeremony({
         profileDir: "/tmp/profile",
-        ceremony: liveCeremony,
-        beforeSession: oldSession,
-        expectedMachineToken: "tsm_new",
+        ceremony: { ...liveCeremony, reused: true },
+        pollIntervalMs: 5,
+        pollCeremony: async () => ({
+          state: "settled",
+          confirm_url: CONFIRM_URL,
+          outcome: "expired",
+          reason: "the install link expired",
+        }),
+      });
+      expect(expired).toEqual({ outcome: "expired", reason: "the install link expired" });
+
+      const vanished = await waitForBrokerCeremony({
+        profileDir: "/tmp/profile",
+        ceremony: { ...liveCeremony, reused: true },
         pollIntervalMs: 5,
         pollCeremony: async () => ({ state: "none" }),
-        readSession: async () => oldSession,
       });
-
-      expect(outcome).toBe("expired");
-      expect(warned).toEqual(["Waiting for sign-in... (Ctrl-C to finish in background)"]);
+      expect(vanished.outcome).toBe("expired");
+      expect(warned.join("\n")).not.toContain("✓ Connected");
     } finally {
       warn.mockRestore();
     }
   });
 
-  it("detaches cleanly on SIGINT without stopping the broker ceremony", async () => {
+  it("reports failed with broker reason when session or agent-config write fails", async () => {
     const warned: string[] = [];
     const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
       warned.push(String(m ?? ""));
     });
-    let polls = 0;
     try {
-      const waitPromise = waitForBrokerCeremony({
-        apiBase: "https://api.example.test",
+      const result = await waitForBrokerCeremony({
         profileDir: "/tmp/profile",
         ceremony: liveCeremony,
-        beforeSession: null,
-        pollIntervalMs: 5_000,
-        pollCeremony: async () => {
-          polls += 1;
-          if (polls === 1) {
-            setTimeout(() => {
-              process.emit("SIGINT");
-            }, 10);
-          }
-          return liveCeremony;
-        },
-        readSession: async () => null,
+        pollIntervalMs: 5,
+        pollCeremony: async () => ({
+          state: "settled",
+          confirm_url: CONFIRM_URL,
+          outcome: "failed",
+          reason: "EACCES claude.json",
+        }),
       });
-
-      const outcome = await waitPromise;
-      expect(outcome).toBe("detached");
-      expect(warned[0]).toBe("Waiting for sign-in... (Ctrl-C to finish in background)");
-      expect(warned[1]).toContain("Detached — sign-in stays active");
+      expect(result).toEqual({ outcome: "failed", reason: "EACCES claude.json" });
+      expect(warned.join("\n")).not.toContain("✓ Connected");
     } finally {
       warn.mockRestore();
+    }
+  });
+
+  it("detaches promptly on SIGINT during an in-flight broker poll, closes the client connection, and leaves the broker ceremony live", async () => {
+    const socketRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ts-sigint-poll-"));
+    const socket = path.join(socketRoot, "b.sock");
+    let pollStarted!: () => void;
+    const pollInFlight = new Promise<void>((resolve) => {
+      pollStarted = resolve;
+    });
+    let releasePendingPoll!: () => void;
+    let disconnected = false;
+    let ceremonyStillLive = true;
+
+    const broker = await listenBroker(socket, {
+      connected: async () => undefined,
+      call: async (_principal, method, params) => {
+        if (method === "ceremony" && params.action === "get") {
+          pollStarted();
+          // Deliberately leave this poll pending so SIGINT fires mid-RPC.
+          await new Promise<void>((resolve) => {
+            releasePendingPoll = resolve;
+          });
+          return liveCeremony;
+        }
+        if (method === "ceremony" && params.action === "stop") {
+          ceremonyStillLive = false;
+        }
+        return { closed: true };
+      },
+      disconnect: async () => {
+        disconnected = true;
+      },
+    });
+
+    vi.stubEnv("TRUSTY_SQUIRE_BROKER_SOCKET", socket);
+    const warned: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
+      warned.push(String(m ?? ""));
+    });
+    try {
+      const startedAt = Date.now();
+      const waitPromise = waitForBrokerCeremony({
+        profileDir: socketRoot,
+        ceremony: liveCeremony,
+        pollIntervalMs: 5_000,
+      });
+
+      await pollInFlight;
+      // Emit SIGINT while the broker's `ceremony get` RPC is still pending!
+      process.emit("SIGINT");
+
+      const result = await waitPromise;
+      const elapsedMs = Date.now() - startedAt;
+      expect(result).toEqual({ outcome: "detached" });
+      expect(elapsedMs).toBeLessThan(1_000);
+      expect(warned[0]).toBe("Waiting for sign-in... (Ctrl-C to finish in background)");
+      expect(warned[1]).toContain("Detached — sign-in stays active");
+      // The CLI closed its own socket connection promptly while leaving the broker ceremony untouched.
+      await vi.waitFor(() => expect(disconnected).toBe(true), { timeout: 1_000 });
+      expect(ceremonyStillLive).toBe(true);
+    } finally {
+      releasePendingPoll?.();
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+      await broker.close();
+      await fs.rm(socketRoot, { recursive: true, force: true });
     }
   });
 });
@@ -171,7 +224,7 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
             { status: 201, headers: { "content-type": "application/json" } },
           );
         }
-        return new Response(JSON.stringify({ status: "pending" }), {
+        return new Response(JSON.stringify({ status: "claimed" }), {
           status: 200,
           headers: { "content-type": "application/json" },
         });
@@ -194,7 +247,10 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
     await fs.rm(socketRoot, { recursive: true, force: true });
   });
 
-  async function startFakeCeremonyBroker(onGet?: (count: number) => Promise<CeremonyView>) {
+  async function startFakeCeremonyBroker(
+    onGet?: (count: number, params: Record<string, unknown>) => Promise<CeremonyView>,
+    options: { joinLive?: boolean } = {},
+  ) {
     const actions: string[] = [];
     let getCount = 0;
     const socket = path.join(socketRoot, "b.sock");
@@ -204,7 +260,16 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
         if (method === "ceremony") {
           const action = String(params.action ?? "");
           actions.push(action);
-          if (action === "join") return { state: "none" };
+          if (action === "join") {
+            return options.joinLive
+              ? {
+                  state: "live",
+                  confirm_url: CONFIRM_URL,
+                  browser_location: { kind: "virtual", url: SHORT_URL },
+                  reused: true,
+                }
+              : { state: "none" };
+          }
           if (action === "start") {
             return {
               state: "live",
@@ -216,7 +281,7 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
           if (action === "get") {
             getCount += 1;
             return onGet
-              ? await onGet(getCount)
+              ? await onGet(getCount, params)
               : {
                   state: "live",
                   confirm_url: CONFIRM_URL,
@@ -284,22 +349,17 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
     expect(output).not.toMatch(/[┌┐└┘│]/);
   });
 
-  it("waits interactively in a TTY and prints ✓ Connected once the broker writes the session and closes", async () => {
+  it("waits interactively in a TTY and prints ✓ Connected once the broker reports completed for that ceremony", async () => {
     setTty(true);
-    const sessionDir = path.join(process.env.XDG_CONFIG_HOME!, "trusty-squire");
-    const actions = await startFakeCeremonyBroker(async () => {
-      await fs.mkdir(sessionDir, { recursive: true });
-      await fs.writeFile(
-        path.join(sessionDir, "session.json"),
-        JSON.stringify({
-          api_base_url: "https://api.example.test",
-          saved_at: new Date().toISOString(),
-          machine_token: "tsm_test_12345678",
-          agent_session_token: "ts_agent_done",
-          account_id: "acct_done",
-        }),
-      );
-      return { state: "none" };
+    let observedConfirmUrl: unknown;
+    const actions = await startFakeCeremonyBroker(async (_count, params) => {
+      observedConfirmUrl = params.confirmUrl;
+      return {
+        state: "settled",
+        confirm_url: CONFIRM_URL,
+        outcome: "completed",
+        reason: "finished",
+      };
     });
 
     const lines: string[] = [];
@@ -325,6 +385,7 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
     }
 
     expect(actions).toContain("get");
+    expect(observedConfirmUrl).toBe(CONFIRM_URL);
     const output = lines.join("\n");
     expect(output).toContain("Trusty Squire · Claude Code");
     expect(output.split("\n")).toContain(SHORT_URL);
@@ -332,9 +393,29 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
     expect(output).toContain("✓ Connected");
   });
 
-  it("exits 1 with a concise error in interactive TTY when the ceremony expires without a session", async () => {
+  it("exits 1 when a joined ceremony expires after claim without Finish even if an older local session exists", async () => {
     setTty(true);
-    await startFakeCeremonyBroker(async () => ({ state: "none" }));
+    const sessionDir = path.join(process.env.XDG_CONFIG_HOME!, "trusty-squire");
+    await fs.mkdir(sessionDir, { recursive: true });
+    await fs.writeFile(
+      path.join(sessionDir, "session.json"),
+      JSON.stringify({
+        api_base_url: "https://api.example.test",
+        saved_at: "2026-12-01T00:00:00.000Z",
+        machine_token: "tsm_old",
+        agent_session_token: "ts_agent_old",
+        account_id: "acct_old",
+      }),
+    );
+    await startFakeCeremonyBroker(
+      async () => ({
+        state: "settled",
+        confirm_url: CONFIRM_URL,
+        outcome: "expired",
+        reason: "the install link expired",
+      }),
+      { joinLive: true },
+    );
 
     const lines: string[] = [];
     const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
@@ -366,5 +447,48 @@ describe("connect CLI trimmed output + TTY wait gating", () => {
 
     const output = lines.join("\n");
     expect(output).toContain("Sign-in expired");
+    expect(output).not.toContain("✓ Connected");
+  });
+
+  it("exits 1 with broker failure reason when session or agent-config write fails", async () => {
+    setTty(true);
+    await startFakeCeremonyBroker(async () => ({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "failed",
+      reason: "EACCES claude.json",
+    }));
+
+    const lines: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
+      lines.push(String(m ?? ""));
+    });
+    const error = vi.spyOn(console, "error").mockImplementation((m?: unknown) => {
+      lines.push(String(m ?? ""));
+    });
+    const exit = vi.spyOn(process, "exit").mockImplementation((code?: string | number | null) => {
+      throw new Error(`exit:${code}`);
+    });
+    try {
+      await expect(
+        connect({
+          command: "connect",
+          target: "claude-code",
+          apiBase: "https://api.example.test",
+          skipBrowser: false,
+          forceRelogin: false,
+          noRegistry: false,
+          noInteractive: false,
+        }),
+      ).rejects.toThrow("exit:1");
+    } finally {
+      exit.mockRestore();
+      error.mockRestore();
+      warn.mockRestore();
+    }
+
+    const output = lines.join("\n");
+    expect(output).toContain("Sign-in failed: EACCES claude.json");
+    expect(output).not.toContain("✓ Connected");
   });
 });

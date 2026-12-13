@@ -506,11 +506,31 @@ export async function logoutProvidersThroughSession(
 export async function requestBrokerCeremony(
   profileDir: string,
   request: CeremonyRequest,
+  options: { signal?: AbortSignal } = {},
 ): Promise<CeremonyView> {
-  const client = await connectBroker(resolveBrokerSocket(profileDir), { ceremony: true });
+  if (options.signal?.aborted) {
+    throw new BrokerRefusal("cancelled", "Ceremony request cancelled");
+  }
+  const client = await connectBroker(resolveBrokerSocket(profileDir), {
+    ceremony: true,
+    ...(options.signal !== undefined ? { signal: options.signal } : {}),
+  });
+  const onAbort = () => {
+    // Destroy only the CLI's own connection to unblock the in-flight RPC
+    // immediately without stopping the broker's running ceremony.
+    void client.close();
+  };
+  options.signal?.addEventListener("abort", onAbort, { once: true });
   try {
+    if (options.signal?.aborted) {
+      void client.close();
+      throw new BrokerRefusal("cancelled", "Ceremony request cancelled");
+    }
     return (await client.call("ceremony", request)) as CeremonyView;
   } catch (err) {
+    if (options.signal?.aborted) {
+      throw new BrokerRefusal("cancelled", "Ceremony request cancelled");
+    }
     if (err instanceof BrokerRefusal && err.code === "unknown_method") {
       throw new BrokerRefusal(
         "broker_outdated",
@@ -522,6 +542,11 @@ export async function requestBrokerCeremony(
     }
     throw err;
   } finally {
-    await client.release().catch(() => undefined);
+    options.signal?.removeEventListener("abort", onAbort);
+    if (options.signal?.aborted) {
+      await client.close().catch(() => undefined);
+    } else {
+      await client.release().catch(() => undefined);
+    }
   }
 }

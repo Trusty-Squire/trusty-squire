@@ -41,8 +41,82 @@ const HANDOFF_TOKEN_BYTES = 32;
 const SHARE_SHORT_CODE_LENGTH = 10;
 const SHARE_SHORT_CODE_ALPHABET = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
 const SHARE_SHORT_CODE_RE = /^[A-Za-z0-9]{6,32}$/;
+// Cloudflare quick tunnels are always a single DNS label under `.trycloudflare.com`.
+const TRYCLOUDFLARE_HOST_RE = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.trycloudflare\.com$/;
+const TRUSTYSQUIRE_HOST_RE = /^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)*trustysquire\.ai$/;
 export const HANDOFF_CAPABILITY_HEADER = "x-handoff-capability";
 export const CURRENT_TOS_VERSION = "2026-12";
+
+function parseAllowedShareHosts(raw: string | undefined): string[] {
+  if (raw === undefined || raw.trim().length === 0) return [];
+  return raw
+    .split(",")
+    .map((entry) => entry.trim().toLowerCase())
+    .filter((entry) => entry.length > 0);
+}
+
+function matchesConfiguredShareHost(hostname: string, allowedHosts: readonly string[]): boolean {
+  for (const rule of allowedHosts) {
+    const normalized = rule.trim().toLowerCase();
+    if (normalized.length === 0) continue;
+    if (normalized.startsWith(".")) {
+      // Suffix rule (e.g. ".example.com") matches subdomains only, never bare suffix.
+      if (hostname.endsWith(normalized) && hostname.length > normalized.length) {
+        return true;
+      }
+    } else if (hostname === normalized) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Validate a broker ShareGateway URL before publishing it behind the public
+ * `/c/:shortCode` redirect. Enforces `validateUpstreamTicketUrl` (HTTPS or
+ * non-prod loopback, no credentials/query/fragment, strict `/s/<token>/` path)
+ * AND restricts the target origin to trusted ShareGateway tunnel hosts:
+ *   - single-label `*.trycloudflare.com` (standard HTTPS port)
+ *   - `trustysquire.ai` / `*.trustysquire.ai` (standard HTTPS port)
+ *   - operator-configured `SHARE_ALLOWED_HOSTS` (standard HTTPS port)
+ *   - loopback (`127.0.0.1`, `localhost`, `[::1]`) in non-production only.
+ */
+export function validateCeremonyShareUrl(
+  raw: unknown,
+  options: {
+    allowLoopbackHttp?: boolean;
+    allowedShareHosts?: readonly string[];
+  } = {},
+): string | null {
+  const allowLoopback = options.allowLoopbackHttp ?? process.env.NODE_ENV !== "production";
+  const validated = validateUpstreamTicketUrl(raw, allowLoopback);
+  if (validated === null) return null;
+  let parsed: URL;
+  try {
+    parsed = new URL(validated);
+  } catch {
+    return null;
+  }
+  const hostname = parsed.hostname.toLowerCase();
+  if (
+    allowLoopback &&
+    (hostname === "127.0.0.1" || hostname === "localhost" || hostname === "[::1]")
+  ) {
+    return validated;
+  }
+  if (parsed.protocol !== "https:" || parsed.port !== "") {
+    return null;
+  }
+  if (TRYCLOUDFLARE_HOST_RE.test(hostname) || TRUSTYSQUIRE_HOST_RE.test(hostname)) {
+    return validated;
+  }
+  const allowedHosts =
+    options.allowedShareHosts ?? parseAllowedShareHosts(process.env.SHARE_ALLOWED_HOSTS);
+  if (matchesConfiguredShareHost(hostname, allowedHosts)) {
+    return validated;
+  }
+  return null;
+}
 
 function generateShareShortCode(length = SHARE_SHORT_CODE_LENGTH): string {
   // Rejection-sample bytes < 248 (62 * 4) so every base62 character is uniform.
@@ -132,8 +206,17 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
   requireAny?: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   resolveAuth?: (req: FastifyRequest) => Promise<void>;
   installBaseUrl?: string;
+  allowedShareHosts?: readonly string[];
+  generateShareShortCode?: () => string;
 }> = async (fastify, opts) => {
   const installBaseUrl = opts.installBaseUrl ?? "https://trustysquire.ai/install";
+  const nextShareShortCode = opts.generateShareShortCode ?? (() => generateShareShortCode());
+  const validateShareUrl = (raw: unknown): string | null =>
+    validateCeremonyShareUrl(raw, {
+      ...(opts.allowedShareHosts !== undefined
+        ? { allowedShareHosts: opts.allowedShareHosts }
+        : {}),
+    });
   let shortUrlOrigin: string;
   try {
     shortUrlOrigin = new URL(installBaseUrl).origin;
@@ -465,7 +548,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         reply.code(400).send({ error: "invalid_upstream_url" });
         return;
       }
-      const upstreamUrl = validateUpstreamTicketUrl(parsed.data.upstream_url);
+      const upstreamUrl = validateShareUrl(parsed.data.upstream_url);
       if (upstreamUrl === null) {
         reply.code(400).send({ error: "invalid_upstream_url" });
         return;
@@ -476,7 +559,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       }
       const MAX_SHORT_CODE_ATTEMPTS = 5;
       for (let attempt = 0; attempt < MAX_SHORT_CODE_ATTEMPTS; attempt += 1) {
-        const candidate = generateShareShortCode();
+        const candidate = nextShareShortCode();
         const result = await opts.deps.pairingTokenStore.setShareUrl(
           req.params.code,
           upstreamUrl,
@@ -544,7 +627,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
         reply.code(410).send({ error: "share_link_expired" });
         return;
       }
-      const target = validateUpstreamTicketUrl(record.share_upstream_url);
+      const target = validateShareUrl(record.share_upstream_url);
       if (target === null) {
         reply.code(410).send({ error: "share_link_expired" });
         return;

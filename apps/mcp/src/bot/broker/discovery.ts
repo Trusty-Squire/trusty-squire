@@ -472,6 +472,8 @@ export interface BrokerConnectOptions {
   ceremony?: boolean;
   /** When true (the default), a machine with no user service manager may start the broker once. */
   onDemand?: boolean;
+  /** Optional cancellation signal for connect/handshake wait. */
+  signal?: AbortSignal | undefined;
 }
 
 async function maybeStartOnDemandBroker(
@@ -499,14 +501,19 @@ export async function connectBroker(
   ensureProfileDeviceAnchor(profileDir);
   const { socket } = await brokerConnectionTarget(profileDir, path, options);
   if (socket === brokerSocketPath(profileDir)) {
-    await maybeStartOnDemandBroker(profileDir, socket, { onDemand: options.onDemand });
+    await maybeStartOnDemandBroker(profileDir, socket, {
+      onDemand: options.onDemand,
+      signal: options.signal,
+    });
   }
   return await waitForBroker(async (remainingMs) => {
     try {
       return await BrokerClient.connect(socket, {
         handshakeTimeoutMs: Math.min(remainingMs, 5_000),
+        ...(options.signal !== undefined ? { signal: options.signal } : {}),
       });
     } catch (error) {
+      if (options.signal?.aborted) throw error;
       if (isUnavailable(error)) return undefined;
       if (error instanceof BrokerRefusal && error.code === "unauthorized") {
         throw new BrokerRefusal(
@@ -516,7 +523,7 @@ export async function connectBroker(
       }
       throw error;
     }
-  });
+  }, options.signal);
 }
 
 /** Wait for the service's MCP listener without opening a wire session. */

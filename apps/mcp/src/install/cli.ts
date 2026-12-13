@@ -740,18 +740,9 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           browser_location: { kind: "none" },
         });
         await installBrokerService(canonicalProfileDir);
-        const beforeSession = await openSessionStorage()
-          .then((s) => s.read())
-          .catch(() => null);
         const live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
         if (live !== null) {
-          await reportCeremonyHandedOff(
-            args,
-            canonicalProfileDir,
-            live,
-            placed,
-            beforeSession,
-          );
+          await reportCeremonyHandedOff(args, canonicalProfileDir, live, placed);
           return;
         }
         if (
@@ -772,7 +763,6 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           context.agentIdentity,
           wantInteractive,
           placed,
-          beforeSession,
         );
       },
     );
@@ -964,7 +954,6 @@ async function runConnectInstall(
   agentIdentity: string,
   wantInteractive: boolean,
   placed: BrowserPlacementSlot,
-  beforeSession: SessionData | null,
 ): Promise<void> {
   // --force-relogin means "redo the OAuth dance from scratch". The scoped
   // form clears only one provider; bare --force-relogin is the full-profile
@@ -1069,14 +1058,7 @@ async function runConnectInstall(
     ...(deferredReloginProviders.length ? { forceReloginProviders: deferredReloginProviders } : {}),
   });
   if (claim.kind === "handed_off") {
-    await reportCeremonyHandedOff(
-      args,
-      profileDir,
-      claim.ceremony,
-      placed,
-      beforeSession,
-      machine.machine_token,
-    );
+    await reportCeremonyHandedOff(args, profileDir, claim.ceremony, placed);
     return;
   }
   if (claim.kind === "confirm_failed") {
@@ -1199,62 +1181,43 @@ async function liveBrokerCeremony(
 
 export type CeremonyWaitOutcome = "connected" | "detached" | "expired" | "failed";
 
+export interface CeremonyWaitResult {
+  outcome: CeremonyWaitOutcome;
+  reason?: string;
+}
+
 const CEREMONY_WAIT_POLL_MS = 1_500;
 
-function setupCodeFromConfirmUrl(confirmUrl: string): string | null {
-  try {
-    const token = new URL(confirmUrl).searchParams.get("token");
-    return token !== null && token.length > 0 ? token : null;
-  } catch {
-    return null;
-  }
-}
-
-async function checkInstallStateClaimed(
-  apiBase: string,
-  confirmUrl: string,
-  fetchImpl: typeof fetch = fetch,
-): Promise<boolean> {
-  const code = setupCodeFromConfirmUrl(confirmUrl);
-  if (code === null) return false;
-  try {
-    const res = await fetchImpl(
-      `${apiBase.replace(/\/+$/, "")}/v1/mcp/install/${encodeURIComponent(code)}/state`,
-    );
-    if (!res.ok) return false;
-    const body = (await res.json()) as { status?: unknown };
-    return body.status === "claimed" || body.status === "delivered";
-  } catch {
-    return false;
-  }
-}
-
 export async function waitForBrokerCeremony(options: {
-  apiBase: string;
   profileDir: string;
   ceremony: Extract<CeremonyView, { state: "live" }>;
-  beforeSession: SessionData | null;
-  expectedMachineToken?: string;
   pollIntervalMs?: number;
-  pollCeremony?: () => Promise<CeremonyView>;
-  readSession?: () => Promise<SessionData | null>;
-  fetchImpl?: typeof fetch;
-}): Promise<CeremonyWaitOutcome> {
+  pollCeremony?: (signal: AbortSignal) => Promise<CeremonyView>;
+}): Promise<CeremonyWaitResult> {
   const pollIntervalMs = options.pollIntervalMs ?? CEREMONY_WAIT_POLL_MS;
   const pollCeremony =
     options.pollCeremony ??
-    (() => requestBrokerCeremony(options.profileDir, { action: "get" }));
-  const readSession =
-    options.readSession ??
-    (async () => await openSessionStorage().then((s) => s.read()).catch(() => null));
+    ((signal: AbortSignal) =>
+      requestBrokerCeremony(
+        options.profileDir,
+        { action: "get", confirmUrl: options.ceremony.confirm_url },
+        { signal },
+      ));
 
   ui.hint("Waiting for sign-in... (Ctrl-C to finish in background)");
 
+  const abortController = new AbortController();
   let detached = false;
   let cancelSleep: (() => void) | null = null;
+  let resolveAbort!: () => void;
+  const abortPromise = new Promise<"aborted">((resolve) => {
+    resolveAbort = () => resolve("aborted");
+  });
   const onSigint = () => {
     detached = true;
+    abortController.abort();
     cancelSleep?.();
+    resolveAbort();
   };
   process.once("SIGINT", onSigint);
 
@@ -1275,19 +1238,33 @@ export async function waitForBrokerCeremony(options: {
       };
     });
 
+  let settledView: Extract<CeremonyView, { state: "settled" }> | null = null;
   let brokerError: string | null = null;
   try {
     while (!detached) {
-      let view: CeremonyView;
+      let pollResult: CeremonyView | "aborted";
       try {
-        view = await pollCeremony();
+        pollResult = await Promise.race([
+          pollCeremony(abortController.signal),
+          abortPromise,
+        ]);
       } catch (err) {
-        if (detached) break;
+        if (detached || abortController.signal.aborted) break;
         brokerError = err instanceof Error ? err.message : String(err);
         break;
       }
-      if (detached) break;
-      if (view.state !== "live" || view.confirm_url !== options.ceremony.confirm_url) {
+      if (detached || pollResult === "aborted") break;
+      if (
+        pollResult.state === "settled" &&
+        pollResult.confirm_url === options.ceremony.confirm_url
+      ) {
+        settledView = pollResult;
+        break;
+      }
+      if (
+        pollResult.state !== "live" ||
+        pollResult.confirm_url !== options.ceremony.confirm_url
+      ) {
         break;
       }
       await sleepInterruptible(pollIntervalMs);
@@ -1298,38 +1275,21 @@ export async function waitForBrokerCeremony(options: {
 
   if (detached) {
     ui.info("Detached — sign-in stays active");
-    return "detached";
+    return { outcome: "detached" };
   }
   if (brokerError !== null) {
-    return "failed";
+    return { outcome: "failed", reason: brokerError };
   }
-
-  const afterSession = await readSession();
-  const hasNewSession =
-    afterSession !== null &&
-    afterSession.agent_session_token !== undefined &&
-    afterSession.account_id !== undefined &&
-    (options.beforeSession === null ||
-      afterSession.saved_at !== options.beforeSession.saved_at ||
-      afterSession.agent_session_token !== options.beforeSession.agent_session_token ||
-      (options.expectedMachineToken !== undefined &&
-        afterSession.machine_token === options.expectedMachineToken));
-
-  if (
-    hasNewSession ||
-    (options.ceremony.reused &&
-      afterSession?.agent_session_token !== undefined &&
-      afterSession.account_id !== undefined &&
-      (await checkInstallStateClaimed(
-        options.apiBase,
-        options.ceremony.confirm_url,
-        options.fetchImpl,
-      )))
-  ) {
-    ui.success("Connected");
-    return "connected";
+  if (settledView !== null) {
+    if (settledView.outcome === "completed") {
+      ui.success("Connected");
+      return { outcome: "connected" };
+    }
+    return { outcome: settledView.outcome, reason: settledView.reason };
   }
-  return "expired";
+  // No terminal completion recorded for this specific ceremony (e.g. broker
+  // restarted or ceremony vanished before settling) — never guess success.
+  return { outcome: "expired", reason: "the sign-in window closed without finishing" };
 }
 
 // connect prints the sign-in link once the broker holds the ceremony. In an
@@ -1341,8 +1301,6 @@ async function reportCeremonyHandedOff(
   profileDir: string,
   ceremony: Extract<CeremonyView, { state: "live" }>,
   placed: BrowserPlacementSlot,
-  beforeSession: SessionData | null,
-  expectedMachineToken?: string,
 ): Promise<void> {
   placed.value = ceremony.browser_location;
   emitConnectStatus(args, {
@@ -1367,19 +1325,19 @@ async function reportCeremonyHandedOff(
     return;
   }
 
-  const outcome = await waitForBrokerCeremony({
-    apiBase: args.apiBase,
+  const result = await waitForBrokerCeremony({
     profileDir,
     ceremony,
-    beforeSession,
-    ...(expectedMachineToken !== undefined ? { expectedMachineToken } : {}),
   });
-  if (outcome === "expired") {
+  if (result.outcome === "expired") {
     ui.fail(`Sign-in expired. Run ${ui.code("npx @trusty-squire/mcp connect")} to try again.`);
     process.exit(1);
   }
-  if (outcome === "failed") {
-    ui.fail(`Sign-in interrupted. Run ${ui.code("npx @trusty-squire/mcp connect")} to try again.`);
+  if (result.outcome === "failed") {
+    const detail = result.reason !== undefined && result.reason.length > 0 ? `: ${result.reason}` : "";
+    ui.fail(
+      `Sign-in failed${detail}. Run ${ui.code("npx @trusty-squire/mcp connect")} to try again.`,
+    );
     process.exit(1);
   }
 }

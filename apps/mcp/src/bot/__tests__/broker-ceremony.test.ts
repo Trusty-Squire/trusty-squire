@@ -1422,4 +1422,161 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
     );
     expect(networkErr).toBeNull();
   });
+
+  it("queues tunnel recovery during initial registration, serializes updates, and retries transient refresh failures", async () => {
+    const rawUrl1 =
+      "https://one-alpha-beta-gamma.trycloudflare.com/s/1111111111111111111111111111111111111111111/";
+    const rawUrl2 =
+      "https://two-alpha-beta-gamma.trycloudflare.com/s/2222222222222222222222222222222222222222222/";
+    const rawUrl3 =
+      "https://three-alpha-beta-gamma.trycloudflare.com/s/3333333333333333333333333333333333333333333/";
+    const rawUrl4 =
+      "https://four-alpha-beta-gamma.trycloudflare.com/s/4444444444444444444444444444444444444444444/";
+    const shortUrl = "https://trustysquire.ai/c/aB3dE5fG7h";
+
+    let triggerRecovered: ((url: string) => void) | undefined;
+    let releaseInitial!: () => void;
+    const initialStarted = new Promise<void>((resolve) => {
+      // resolved when first registerShareUrl call enters
+      void resolve;
+    });
+    void initialStarted;
+    let inFlight = 0;
+    let maxConcurrent = 0;
+    const attempts: string[] = [];
+    let rawUrl3FailuresRemaining = 2;
+    let resolveFirstEntered!: () => void;
+    const firstEntered = new Promise<void>((resolve) => {
+      resolveFirstEntered = resolve;
+    });
+
+    const h = harness({
+      shareRetryIntervalMs: 1,
+      expose: async ({ onTunnelRecovered }) => {
+        triggerRecovered = onTunnelRecovered;
+        return { kind: "exposed", url: rawUrl1, stop: vi.fn(async () => undefined) };
+      },
+      registerShareUrl: async (_apiBase, _setupCode, _cap, upstreamUrl) => {
+        inFlight += 1;
+        maxConcurrent = Math.max(maxConcurrent, inFlight);
+        attempts.push(upstreamUrl);
+        try {
+          if (attempts.length === 1) {
+            resolveFirstEntered();
+            await new Promise<void>((resolve) => {
+              releaseInitial = resolve;
+            });
+            return shortUrl;
+          }
+          if (upstreamUrl === rawUrl3 && rawUrl3FailuresRemaining > 0) {
+            rawUrl3FailuresRemaining -= 1;
+            // While retry #1 is in flight, queue an even newer recovery (rawUrl4)
+            if (rawUrl3FailuresRemaining === 0) {
+              triggerRecovered!(rawUrl4);
+            }
+            return null;
+          }
+          return shortUrl;
+        } finally {
+          inFlight -= 1;
+        }
+      },
+    });
+
+    const startPromise = h.host.start(startRequest({ handoffCapability: "cap-secret-recovery" }));
+    await firstEntered;
+    // Tunnel recovers WHILE initial registration for rawUrl1 is still in flight (`live === null`).
+    triggerRecovered!(rawUrl2);
+    releaseInitial();
+
+    const view = await startPromise;
+    expect(view).toMatchObject({
+      state: "live",
+      browser_location: { kind: "virtual", url: shortUrl },
+    });
+    // Both rawUrl1 and startup-recovered rawUrl2 were registered in order before start resolved.
+    expect(attempts).toEqual([rawUrl1, rawUrl2]);
+
+    // Later recovery hits transient failures and a newer recovery supersedes it;
+    // retries stay serialized and converge on rawUrl4.
+    triggerRecovered!(rawUrl3);
+    await vi.waitFor(() => expect(attempts.at(-1)).toBe(rawUrl4));
+    expect(maxConcurrent).toBe(1);
+    expect(attempts).toEqual([rawUrl1, rawUrl2, rawUrl3, rawUrl3, rawUrl4]);
+    await h.host.shutdown();
+  });
+
+  it("reports per-ceremony terminal outcomes for completed, expired-after-claim, failed session write, and failed agent-config write", async () => {
+    // 1. Completed: claim + session + agent config + Finish
+    const hOk = harness();
+    await hOk.host.start(startRequest());
+    hOk.setStatus({ ...CLAIMED, finished: true });
+    await vi.waitFor(() => expect(hOk.host.current()).toEqual({ state: "none" }));
+    expect(await hOk.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "completed",
+      reason: "finished",
+    });
+
+    // 2. Expired after claim without Finish (must NOT report completed)
+    const hExpiredAfterClaim = harness();
+    await hExpiredAfterClaim.host.start(startRequest());
+    hExpiredAfterClaim.setStatus({ ...CLAIMED, finished: false });
+    await vi.waitFor(() => expect(hExpiredAfterClaim.finalize).toHaveBeenCalledTimes(1));
+    hExpiredAfterClaim.setStatus({ status: "expired" });
+    await vi.waitFor(() => expect(hExpiredAfterClaim.host.current()).toEqual({ state: "none" }));
+    expect(
+      await hExpiredAfterClaim.host.call({ action: "get", confirmUrl: CONFIRM_URL }),
+    ).toMatchObject({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "expired",
+    });
+
+    // 3. Failed session write before ceremony expires
+    const hFailedSession = harness({
+      finalize: vi.fn(async () => {
+        throw new Error("EACCES session.json");
+      }),
+    });
+    await hFailedSession.host.start(startRequest());
+    hFailedSession.setStatus({ ...CLAIMED, finished: true });
+    await vi.waitFor(() => expect(hFailedSession.deps.finalize).toHaveBeenCalled());
+    hFailedSession.setStatus({ status: "expired" });
+    await vi.waitFor(() => expect(hFailedSession.host.current()).toEqual({ state: "none" }));
+    expect(await hFailedSession.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "failed",
+      reason: "EACCES session.json",
+    });
+
+    // 4. Failed agent-config write for a late-joining agent before ceremony expires
+    const writeAgentConfigs = vi.fn(async () => {
+      throw new Error("EACCES claude.json");
+    });
+    const hFailedConfig = harness({ writeAgentConfigs });
+    await hFailedConfig.host.start(startRequest());
+    hFailedConfig.setStatus({ ...CLAIMED, finished: false });
+    await vi.waitFor(() => expect(hFailedConfig.finalize).toHaveBeenCalledTimes(1));
+    await expect(
+      hFailedConfig.host.call({
+        action: "join",
+        agentConfigs: [{ target: "claude-code", agentIdentity: "claude-code" }],
+      }),
+    ).rejects.toThrow("EACCES claude.json");
+    hFailedConfig.setStatus({ status: "delivered", finished: true });
+    await vi.waitFor(() => expect(writeAgentConfigs.mock.calls.length).toBeGreaterThanOrEqual(2));
+    // Ceremony must NOT settle as completed while the joined config write is failing.
+    expect(hFailedConfig.host.current()).not.toEqual({ state: "none" });
+    hFailedConfig.setStatus({ status: "expired" });
+    await vi.waitFor(() => expect(hFailedConfig.host.current()).toEqual({ state: "none" }));
+    expect(await hFailedConfig.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+      state: "settled",
+      confirm_url: CONFIRM_URL,
+      outcome: "failed",
+      reason: "EACCES claude.json",
+    });
+  });
 });

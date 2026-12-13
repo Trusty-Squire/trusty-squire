@@ -7,6 +7,21 @@
 import type { ApiPrismaClient } from "../services/api-prisma-client.js";
 import type { PairingStatus, PairingTokenRecord, PairingTokenStore } from "./pairing-token.js";
 
+function isShareShortCodeUniqueError(error: unknown): boolean {
+  if (error === null || typeof error !== "object") return false;
+  const candidate = error as {
+    code?: unknown;
+    meta?: { code?: unknown };
+    cause?: { code?: unknown };
+  };
+  return (
+    candidate.code === "P2002" ||
+    candidate.code === "23505" ||
+    candidate.meta?.code === "23505" ||
+    candidate.cause?.code === "23505"
+  );
+}
+
 export class PrismaPairingTokenStore implements PairingTokenStore {
   constructor(private readonly prisma: ApiPrismaClient) {}
 
@@ -234,29 +249,27 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
       }
     }
 
-    // Check short-code collision before initial assignment (column uses @@index
-    // rather than @unique so flag-less `prisma db push` stays non-destructive).
-    if (this.prisma.pairingToken.findFirst !== undefined) {
-      const collision = await this.prisma.pairingToken.findFirst({
-        where: { share_short_code: candidateShortCode },
+    // Rely on the DB partial unique index (`PairingToken_share_short_code_key`)
+    // to reject concurrent duplicate short-code allocations atomically.
+    try {
+      await this.prisma.pairingToken.updateMany({
+        where: {
+          token,
+          expires_at: { gt: now },
+          finished_at: null,
+          share_short_code: null,
+        } as Record<string, unknown>,
+        data: {
+          share_short_code: candidateShortCode,
+          share_upstream_url: upstreamUrl,
+        },
       });
-      if (collision !== null && collision.token !== token) {
+    } catch (error) {
+      if (isShareShortCodeUniqueError(error)) {
         return { status: "short_code_taken" };
       }
+      throw error;
     }
-
-    await this.prisma.pairingToken.updateMany({
-      where: {
-        token,
-        expires_at: { gt: now },
-        finished_at: null,
-        share_short_code: null,
-      } as Record<string, unknown>,
-      data: {
-        share_short_code: candidateShortCode,
-        share_upstream_url: upstreamUrl,
-      },
-    });
 
     const row = await this.prisma.pairingToken.findUnique({ where: { token } });
     if (row === null) return { status: "not_found" };
