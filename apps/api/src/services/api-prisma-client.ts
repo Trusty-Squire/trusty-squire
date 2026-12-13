@@ -315,10 +315,12 @@ interface EgressGrantRow {
   account_id: string;
   credential_ref: string;
   token_hash: string;
+  label: string | null;
   rate_limit_per_hour: number;
   spend_cap_usd: number | null;
   created_at: Date;
   revoked_at: Date | null;
+  expires_at: Date | null;
 }
 
 export interface ApiPrismaClient {
@@ -678,14 +680,17 @@ export interface ApiPrismaClient {
   };
   egressGrant: {
     create(args: { data: Record<string, unknown> }): Promise<EgressGrantRow>;
-    // Metrics exporter: total grants + active (revoked_at: null) grants.
+    // Metrics exporter: total and active grants.
     count(args?: { where?: Record<string, unknown> }): Promise<number>;
     findUnique(args: { where: { id: string } }): Promise<EgressGrantRow | null>;
     findMany(args: {
       where: Record<string, unknown>;
       orderBy?: Record<string, unknown>;
     }): Promise<EgressGrantRow[]>;
-    update(args: { where: { id: string }; data: Record<string, unknown> }): Promise<EgressGrantRow>;
+    update(args: {
+      where: { id: string } & Record<string, unknown>;
+      data: Record<string, unknown>;
+    }): Promise<EgressGrantRow>;
     updateMany(args: {
       where: Record<string, unknown>;
       data: Record<string, unknown>;

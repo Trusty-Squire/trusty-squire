@@ -14,8 +14,11 @@ import type { VaultAuditEventInput } from "@trusty-squire/vault";
 import type { ApiPrismaClient } from "./api-prisma-client.js";
 import {
   EgressGrantStoreUnavailableError,
+  grantIsLive,
   type EgressGrant,
+  type EgressGrantChanges,
   type EgressGrantStore,
+  type EgressGrantUpdate,
 } from "./egress-grant.js";
 import { PrismaVaultAuditStore } from "./prisma-vault-audit-store.js";
 
@@ -24,10 +27,12 @@ interface EgressGrantRow {
   account_id: string;
   credential_ref: string;
   token_hash: string;
+  label: string | null;
   rate_limit_per_hour: number;
   spend_cap_usd: number | null;
   created_at: Date;
   revoked_at: Date | null;
+  expires_at: Date | null;
 }
 
 function toGrant(row: EgressGrantRow): EgressGrant {
@@ -36,10 +41,21 @@ function toGrant(row: EgressGrantRow): EgressGrant {
     account_id: row.account_id,
     credential_ref: row.credential_ref,
     token_hash: row.token_hash,
+    label: row.label,
     rate_limit_per_hour: row.rate_limit_per_hour,
     spend_cap_usd: row.spend_cap_usd,
     created_at: row.created_at.toISOString(),
     revoked_at: row.revoked_at === null ? null : row.revoked_at.toISOString(),
+    expires_at: row.expires_at?.toISOString() ?? null,
+  };
+}
+
+function toGrantRow(grant: EgressGrant) {
+  return {
+    ...grant,
+    created_at: new Date(grant.created_at),
+    revoked_at: grant.revoked_at === null ? null : new Date(grant.revoked_at),
+    expires_at: grant.expires_at === null ? null : new Date(grant.expires_at),
   };
 }
 
@@ -68,36 +84,14 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
   private readonly randomUUID: () => string;
 
   async create(grant: EgressGrant): Promise<void> {
-    await this.prisma.egressGrant.create({
-      data: {
-        id: grant.id,
-        account_id: grant.account_id,
-        credential_ref: grant.credential_ref,
-        token_hash: grant.token_hash,
-        rate_limit_per_hour: grant.rate_limit_per_hour,
-        spend_cap_usd: grant.spend_cap_usd,
-        created_at: new Date(grant.created_at),
-        revoked_at: grant.revoked_at === null ? null : new Date(grant.revoked_at),
-      },
-    });
-    this.cacheGrant(grant);
+    await this.prisma.egressGrant.create({ data: toGrantRow(grant) });
+    this.cacheGrant(grant.id, grant);
   }
 
   async createWithAudit(grant: EgressGrant, event: VaultAuditEventInput): Promise<void> {
     const transaction = () =>
       this.prisma.$transaction(async (tx) => {
-        await tx.egressGrant.create({
-          data: {
-            id: grant.id,
-            account_id: grant.account_id,
-            credential_ref: grant.credential_ref,
-            token_hash: grant.token_hash,
-            rate_limit_per_hour: grant.rate_limit_per_hour,
-            spend_cap_usd: grant.spend_cap_usd,
-            created_at: new Date(grant.created_at),
-            revoked_at: grant.revoked_at === null ? null : new Date(grant.revoked_at),
-          },
-        });
+        await tx.egressGrant.create({ data: toGrantRow(grant) });
         await new PrismaVaultAuditStore(tx).record(event);
       });
 
@@ -111,7 +105,7 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
         await disconnectPrisma(this.prisma);
       }
       if (await this.createWasCommitted(grant)) {
-        this.cacheGrant(grant);
+        this.cacheGrant(grant.id, grant);
         return;
       }
       if (isPrismaUniqueConstraintError(err)) throw err;
@@ -129,7 +123,7 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
           await disconnectPrisma(this.prisma);
         }
         if (await this.createWasCommitted(grant)) {
-          this.cacheGrant(grant);
+          this.cacheGrant(grant.id, grant);
           return;
         }
         if (isRetryablePrismaConnectionError(retryErr)) {
@@ -140,24 +134,41 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
         throw retryErr;
       }
     }
-    this.cacheGrant(grant);
+    this.cacheGrant(grant.id, grant);
   }
 
-  private cacheGrant(grant: EgressGrant): void {
-    this.cache.set(grant.id, {
-      grant,
-      expiresAt: this.now() + (grant.revoked_at === null ? this.liveTtlMs : this.revokedTtlMs),
-    });
+  private cacheGrant(id: string, grant: EgressGrant | null): void {
+    const now = this.now();
+    const live = grant !== null && grantIsLive(grant, now);
+    const ttlDeadline = now + (live ? this.liveTtlMs : this.revokedTtlMs);
+    const expiresAt =
+      live && grant.expires_at !== null
+        ? Math.min(ttlDeadline, Date.parse(grant.expires_at))
+        : ttlDeadline;
+    this.cache.set(id, { grant, expiresAt });
   }
 
-  async getById(id: string): Promise<EgressGrant | null> {
+  private invalidate(id: string): void {
+    this.cache.delete(id);
+    this.pendingReads.delete(id);
+  }
+
+  async getById(id: string, options?: { fresh: true }): Promise<EgressGrant | null> {
+    // A cached row or an in-flight lookup could predate a PATCH on another instance.
+    if (options?.fresh) return this.readById(id);
+
     const cached = this.cache.get(id);
     if (cached !== undefined && cached.expiresAt > this.now()) return cached.grant;
 
     const pending = this.pendingReads.get(id);
     if (pending !== undefined) return pending;
 
-    const read = this.readById(id);
+    const read: Promise<EgressGrant | null> = this.readById(id).then((grant) => {
+      // A mutation invalidated this read while it was in flight.
+      if (this.pendingReads.get(id) !== read) return this.getById(id);
+      this.cacheGrant(id, grant);
+      return grant;
+    });
     this.pendingReads.set(id, read);
     try {
       return await read;
@@ -171,12 +182,7 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
       () => this.prisma.egressGrant.findUnique({ where: { id } }),
       `get egress grant ${id}`,
     );
-    const grant = row === null ? null : toGrant(row);
-    this.cache.set(id, {
-      grant,
-      expiresAt: this.now() + (grant?.revoked_at === null ? this.liveTtlMs : this.revokedTtlMs),
-    });
-    return grant;
+    return row === null ? null : toGrant(row);
   }
 
   async listByAccount(accountId: string): Promise<EgressGrant[]> {
@@ -185,6 +191,39 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
       orderBy: { created_at: "desc" },
     });
     return rows.map(toGrant);
+  }
+
+  async update(
+    id: string,
+    accountId: string,
+    changes: EgressGrantChanges,
+    now: number,
+  ): Promise<EgressGrantUpdate> {
+    const { expires_at, ...fields } = changes;
+    try {
+      const row = await this.prisma.egressGrant.update({
+        where: {
+          id,
+          account_id: accountId,
+          revoked_at: null,
+          OR: [{ expires_at: null }, { expires_at: { gt: new Date(now) } }],
+        },
+        data: {
+          ...fields,
+          ...(expires_at !== undefined
+            ? { expires_at: expires_at === null ? null : new Date(expires_at) }
+            : {}),
+        },
+      });
+      return { status: "active", grant: toGrant(row) };
+    } catch (err) {
+      if (!hasPrismaErrorCode(err, "P2025")) throw err;
+      const row = await this.findForReconciliation(id, `get egress grant ${id} after update miss`);
+      if (row === null || row.account_id !== accountId) return { status: "not_found" };
+      return { status: row.revoked_at === null ? "expired" : "revoked" };
+    } finally {
+      this.invalidate(id);
+    }
   }
 
   async revoke(id: string, accountId: string, at: string): Promise<boolean> {
@@ -196,7 +235,7 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
         }),
       `revoke egress grant ${id}`,
     );
-    this.cache.delete(id);
+    this.invalidate(id);
     return result.count > 0;
   }
 
@@ -214,7 +253,7 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
         revoke_attempt_nonce: attemptNonce,
       },
     };
-    this.cache.delete(id);
+    this.invalidate(id);
     const before = await this.findForReconciliation(
       id,
       `reconcile egress grant ${id} before revoke`,
@@ -281,6 +320,8 @@ export class PrismaEgressGrantStore implements EgressGrantStore {
           `revoke egress grant ${id} with audit: ${prismaErrorMessage(retryErr)}`,
         );
       }
+    } finally {
+      this.invalidate(id);
     }
   }
 
@@ -367,11 +408,15 @@ export function isRetryablePrismaConnectionError(err: unknown): boolean {
 }
 
 function isPrismaUniqueConstraintError(err: unknown): boolean {
+  return hasPrismaErrorCode(err, "P2002");
+}
+
+function hasPrismaErrorCode(err: unknown, code: string): boolean {
   return (
     err !== null &&
     typeof err === "object" &&
     "code" in err &&
-    String((err as { code?: unknown }).code ?? "") === "P2002"
+    (err as { code?: unknown }).code === code
   );
 }
 
@@ -381,10 +426,12 @@ function rowsDescribeSameGrant(row: EgressGrantRow, grant: EgressGrant): boolean
     row.account_id === grant.account_id &&
     row.credential_ref === grant.credential_ref &&
     row.token_hash === grant.token_hash &&
+    row.label === grant.label &&
     row.rate_limit_per_hour === grant.rate_limit_per_hour &&
     row.spend_cap_usd === grant.spend_cap_usd &&
     row.created_at.toISOString() === grant.created_at &&
-    (row.revoked_at === null ? null : row.revoked_at.toISOString()) === grant.revoked_at
+    (row.revoked_at === null ? null : row.revoked_at.toISOString()) === grant.revoked_at &&
+    (row.expires_at?.toISOString() ?? null) === grant.expires_at
   );
 }
 

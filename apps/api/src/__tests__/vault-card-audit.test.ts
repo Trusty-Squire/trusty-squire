@@ -269,7 +269,7 @@ describe("card / payment / grant events on the vault audit trail", () => {
       method: "POST",
       url: "/v1/egress/grants",
       headers: { authorization: `Bearer ${agentToken}` },
-      payload: { reference },
+      payload: { reference, label: "Nightly reports" },
     });
     expect(mint.statusCode).toBe(201);
     const grantId = (mint.json() as { grant_id: string }).grant_id;
@@ -297,7 +297,7 @@ describe("card / payment / grant events on the vault audit trail", () => {
     expect(JSON.stringify(events)).not.toContain(token);
   });
 
-  it("emits one subject-rich revoke event and notification across retries", async () => {
+  it("audits mint and revoke without pushing grant notifications, including revoke retries", async () => {
     const messages = await captureTelegramNotifications();
 
     const cred = await server.inject({
@@ -330,10 +330,10 @@ describe("card / payment / grant events on the vault audit trail", () => {
     }
     await new Promise((resolve) => setImmediate(resolve));
 
-    const events = await deps.vaultAuditStore.list(accountId);
+    const events = await auditEvents();
     expect(events.filter((event) => event.type === VAULT_AUDIT_TYPES.grantRevoked)).toHaveLength(1);
     expect(
-      events.find((event) => event.type === VAULT_AUDIT_TYPES.grantMinted)?.payload,
+      events.find((event) => event.type === VAULT_AUDIT_TYPES.grantMinted),
     ).toMatchObject({
       reference,
       service: "openrouter",
@@ -341,16 +341,14 @@ describe("card / payment / grant events on the vault audit trail", () => {
       grant_id: grantId,
     });
     expect(
-      events.find((event) => event.type === VAULT_AUDIT_TYPES.grantRevoked)?.payload,
+      events.find((event) => event.type === VAULT_AUDIT_TYPES.grantRevoked),
     ).toMatchObject({
       reference,
       service: "openrouter",
       label: "production",
       grant_id: grantId,
     });
-    expect(messages.filter(({ text }) => text.includes("Egress grant revoked"))).toEqual([
-      { chat_id: "chat-42", text: "⛔ Egress grant revoked · openrouter (production)" },
-    ]);
+    expect(messages.filter(({ text }) => text.includes("Egress grant"))).toEqual([]);
   });
 
   it("card detail response carries metadata + sealed blob and never a cvv/pan field", async () => {

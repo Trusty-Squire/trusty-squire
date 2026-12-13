@@ -9,6 +9,8 @@ import { useCredentialTool } from "../use-credential.js";
 import { fetchCredentialTool } from "../fetch-credential.js";
 import { storeCredentialTool } from "../store-credential.js";
 import { listCredentialsTool } from "../list-credentials.js";
+import { grantAppAccessTool } from "../grant-app-access.js";
+import { editAppAccessTool, listAppAccessTool, revokeAppAccessTool } from "../revoke-app-access.js";
 import { SERVER_INSTRUCTIONS } from "../../server.js";
 
 const STEERING_SURFACE = [
@@ -32,6 +34,18 @@ describe("agent-facing steering text", () => {
   it("stays inside the ~2KB system-prompt budget", () => {
     expect(Buffer.byteLength(SERVER_INSTRUCTIONS, "utf8")).toBeLessThanOrEqual(2048);
   });
+});
+
+it("steers standing apps toward reuse and scripts toward expiry", () => {
+  expect(grantAppAccessTool.description).toContain("reuse them");
+  expect(grantAppAccessTool.description).toContain("backend secret storage");
+  expect(grantAppAccessTool.description).toContain("expires_in_seconds");
+  expect(grantAppAccessTool.description).toContain("edit_app_access");
+  expect(listAppAccessTool.description).toContain("active_only: true");
+  expect(editAppAccessTool.description).toContain("keeping its base URL and token");
+  expect(grantAppAccessTool.description).toContain("`spend_cap_usd` is metadata for reference only");
+  expect(editAppAccessTool.description).toContain("spend_cap_usd is metadata for reference only");
+  expect(revokeAppAccessTool.description).toContain("retire a");
 });
 
 // fetch_credential is the one tool whose correct use is mostly "don't". The

@@ -588,10 +588,12 @@ model EgressGrant {
   account_id          String    @db.VarChar(26)
   credential_ref      String
   token_hash          String    @unique
+  label               String?   @db.VarChar(80)
   rate_limit_per_hour Int
   spend_cap_usd       Float?
   created_at          DateTime  @default(now())
   revoked_at          DateTime?
+  expires_at          DateTime?
 
   @@index([account_id])
   @@index([token_hash])

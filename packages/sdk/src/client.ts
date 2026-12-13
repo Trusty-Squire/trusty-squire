@@ -208,23 +208,37 @@ export interface UseCredentialResult {
   response: { status: number; headers: Record<string, string>; body: string; truncated: boolean };
 }
 
-export interface AppAccessGrant {
-  grant_id: string;
+export interface AppAccessGrant
+  extends Pick<
+    AppAccessGrantSummary,
+    "grant_id" | "label" | "rate_limit_per_hour" | "spend_cap_usd" | "expires_at"
+  > {
   base_url: string;
   /** A revocable bearer token for your backend. Not the vaulted key. */
   token: string;
-  rate_limit_per_hour: number | null;
-  spend_cap_usd: number | null;
+  status: "active";
   hint: string;
 }
 
 export interface AppAccessGrantSummary {
   grant_id: string;
   credential_ref: string;
+  label: string | null;
   rate_limit_per_hour: number | null;
+  /** USD amount stored for reference only. */
   spend_cap_usd: number | null;
   created_at: string;
   revoked_at: string | null;
+  expires_at: string | null;
+  status: "active" | "revoked" | "expired";
+}
+
+export interface AppAccessGrantChanges {
+  label?: string | null;
+  rate_limit_per_hour?: number | null;
+  /** USD amount stored for reference only. Pass null to clear it. */
+  spend_cap_usd?: number | null;
+  expires_in_seconds?: number | null;
 }
 
 export interface AuditPage {
@@ -480,14 +494,27 @@ export class ApiClient {
   async grantAppAccess(input: {
     reference?: string;
     service?: string;
+    label?: string;
     rate_limit_per_hour?: number;
+    /** USD amount stored for reference only. */
     spend_cap_usd?: number;
+    expires_in_seconds?: number;
   }): Promise<AppAccessGrant> {
     return this.post("/v1/egress/grants", input);
   }
 
-  async listEgressGrants(): Promise<{ grants: AppAccessGrantSummary[] }> {
-    return this.get("/v1/egress/grants");
+  async listEgressGrants(
+    options: { activeOnly?: boolean } = {},
+  ): Promise<{ grants: AppAccessGrantSummary[] }> {
+    const query = options.activeOnly === undefined ? "" : `?active_only=${options.activeOnly}`;
+    return this.get(`/v1/egress/grants${query}`);
+  }
+
+  async updateEgressGrant(
+    grantId: string,
+    changes: AppAccessGrantChanges,
+  ): Promise<AppAccessGrantSummary> {
+    return this.request("PATCH", `/v1/egress/grants/${encodeURIComponent(grantId)}`, changes);
   }
 
   async revokeEgressGrant(grantId: string): Promise<{ revoked: boolean; grant_id: string }> {
@@ -557,7 +584,11 @@ export class ApiClient {
     return (await this.handleResponse(res, "POST", path)) as T;
   }
 
-  protected async request<T>(method: "PUT" | "DELETE", path: string, body?: unknown): Promise<T> {
+  protected async request<T>(
+    method: "PUT" | "PATCH" | "DELETE",
+    path: string,
+    body?: unknown,
+  ): Promise<T> {
     const res = await this.fetchImpl(`${this.config.apiBaseUrl}${path}`, {
       method,
       headers: this.headers(),

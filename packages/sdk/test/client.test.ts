@@ -92,6 +92,26 @@ describe("ApiClient", () => {
 });
 
 describe("Squire", () => {
+  it("mints, lists, and edits app grants through the SDK, preserving explicit nulls", async () => {
+    const summary = { grant_id: "g_1", label: "Sync", status: "active", expires_at: null };
+    const { fetch, calls } = recordingFetch((call) =>
+      call.method === "GET"
+        ? jsonResponse(200, { grants: [summary] })
+        : jsonResponse(200, summary),
+    );
+    const squire = new Squire({ token: "t", baseUrl: "https://api.test", fetch });
+    const mint = { service: "openai", label: "Sync", expires_in_seconds: 60 };
+    const changes = { expires_in_seconds: null, rate_limit_per_hour: 4 };
+    await squire.apps.grant(mint);
+    await expect(squire.apps.list({ activeOnly: true })).resolves.toEqual([summary]);
+    await expect(squire.apps.update("g/1", changes)).resolves.toEqual(summary);
+    expect(calls.map((call) => [call.method, call.url, call.body])).toEqual([
+      ["POST", "https://api.test/v1/egress/grants", mint],
+      ["GET", "https://api.test/v1/egress/grants?active_only=true", undefined],
+      ["PATCH", "https://api.test/v1/egress/grants/g%2F1", changes],
+    ]);
+  });
+
   it("refuses API calls without a token, but still builds for browser-only use", async () => {
     const squire = new Squire();
     await expect(squire.credentials.list()).rejects.toBeInstanceOf(MissingTokenError);

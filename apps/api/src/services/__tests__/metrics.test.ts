@@ -40,7 +40,7 @@ describe("renderPrometheus", () => {
         "# HELP squire_egress_grants_total Total egress grants ever minted.",
         "# TYPE squire_egress_grants_total gauge",
         "squire_egress_grants_total 9",
-        "# HELP squire_egress_grants_active Egress grants not yet revoked.",
+        "# HELP squire_egress_grants_active Egress grants that are neither revoked nor expired.",
         "# TYPE squire_egress_grants_active gauge",
         "squire_egress_grants_active 5",
         "# HELP squire_captcha_events_total Total captcha encounters recorded.",
@@ -131,7 +131,10 @@ describe("collectMetrics", () => {
     );
     expect(snap).toEqual(SNAPSHOT);
     expect(calls.residentialWhere).toEqual({ asn_class: "residential" });
-    expect(calls.activeWhere).toEqual({ revoked_at: null });
+    expect(calls.activeWhere).toEqual({
+      revoked_at: null,
+      OR: [{ expires_at: null }, { expires_at: { gt: now } }],
+    });
     expect(calls.auditRecentWhere).toEqual({
       emitted_at: { gte: new Date("2026-07-29T14:00:00.000Z") },
     });

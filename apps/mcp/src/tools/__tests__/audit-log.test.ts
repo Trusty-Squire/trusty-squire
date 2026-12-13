@@ -264,7 +264,79 @@ describe("audit_log ledger view", () => {
     expect(totals.calls).toBe(10);
     expect(totals.total_bytes).toBe(5_000);
     expect(totals.last_used_at).toBe(at(0));
-    expect(res.egress.rollups[0]!.grants).toEqual([{ grant_id: "g1", label: "openrouter-prod" }]);
+    expect(res.egress.rollups[0]!.grants).toEqual([
+      { grant_id: "g1", label: "openrouter-prod", expires_at: null, status: "active" },
+    ]);
+  });
+
+  it("shows historical calls on expired grants and omits expired grants without history", async () => {
+    const grant = {
+      credential_ref: REF,
+      created_at: at(-10_000),
+      revoked_at: null,
+      expires_at: at(0),
+      status: "expired",
+    };
+    const listEgressGrants = vi.fn().mockResolvedValue({
+      grants: [
+        { ...grant, grant_id: "used" },
+        { ...grant, grant_id: "unused", created_at: at(-500) },
+      ],
+    });
+    const events = [
+      ...egressBurst(1, { startOffsetMs: 120_000 }),
+      ...egressBurst(1),
+      ...egressBurst(1, { startOffsetMs: -1_000 }),
+    ];
+    const { api } = pagedApi(events, { listEgressGrants });
+    const ledger = await runLedger(api, { window_minutes: 1 });
+    expect(ledger.grant_totals).toEqual([
+      expect.objectContaining({ grant_id: "used", calls: 1, expires_at: at(0), status: "expired" }),
+    ]);
+    expect(ledger.egress.rollups[0]?.grants).toEqual([]);
+    expect(ledger.egress.rollups[1]?.grants).toEqual([
+      { grant_id: "used", expires_at: at(0), status: "expired" },
+    ]);
+  });
+
+  it("retains exact daily attribution and does not guess how to split untagged calls at expiry", async () => {
+    const grant = {
+      grant_id: "g1",
+      label: "Nightly run",
+      credential_ref: REF,
+      created_at: at(-60_000),
+      revoked_at: null,
+      expires_at: at(0),
+      status: "expired",
+    };
+    const total = {
+      day: "2026-09-03",
+      reference: REF,
+      target_host: HOST,
+      requester: "agent",
+      grant_id: grant.grant_id,
+      calls: 2,
+      status_breakdown: { "200": 2 },
+      total_bytes: 1000,
+      first_at: at(-1000),
+      last_at: at(1000),
+    };
+    const beforeExpiry = { ...total, grant_id: "", last_at: at(-1) };
+    const crossesExpiry = { ...total, grant_id: "" };
+    const afterExpiry = { ...total, grant_id: "", first_at: at(0) };
+    const { api } = pagedApi([], {
+      listEgressGrants: vi.fn().mockResolvedValue({ grants: [grant] }),
+      listAuditDaily: vi.fn().mockResolvedValue({
+        totals: [total, beforeExpiry, crossesExpiry, afterExpiry],
+        next_before: null,
+      }),
+    });
+    const ledger = await runLedger(api);
+    expect(ledger.egress.calls).toBe(8);
+    expect(ledger.egress.rollups[0]?.grants).toEqual([
+      { grant_id: "g1", label: "Nightly run", expires_at: at(0), status: "expired" },
+    ]);
+    expect(ledger.grant_totals[0]).toMatchObject({ calls: 4, expires_at: at(0), status: "expired" });
   });
 
   it("uses exact per-event grant attribution and excludes new direct proxy calls", async () => {
@@ -301,7 +373,7 @@ describe("audit_log ledger view", () => {
       windowMinutes: 60,
       grants,
     });
-    expect(rollups[0]?.grants).toEqual([{ grant_id: "g1" }]);
+    expect(rollups[0]?.grants).toEqual([{ grant_id: "g1", expires_at: null, status: "active" }]);
   });
 
   it("uses the lifetime fallback for caller-missing proxy history", () => {
@@ -329,7 +401,7 @@ describe("audit_log ledger view", () => {
     const totals = buildGrantTotals([legacy!], grants);
     expect(totals[0]).toMatchObject({ grant_id: "g1", calls: 1, total_bytes: 300 });
     const rollups = buildEgressRollups([legacy!], { windowMinutes: 60, grants });
-    expect(rollups[0]?.grants).toEqual([{ grant_id: "g1" }]);
+    expect(rollups[0]?.grants).toEqual([{ grant_id: "g1", expires_at: null, status: "active" }]);
   });
 
   it("survives an egress-grant lookup failure", async () => {

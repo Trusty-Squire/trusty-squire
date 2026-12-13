@@ -48,7 +48,8 @@ export async function collectMetrics(
   const up = await pingDb();
   if (!up) return { ...ZERO_SNAPSHOT, db_up: 0 };
 
-  const auditHourCutoff = new Date(now().getTime() - 60 * 60 * 1000);
+  const measuredAt = now();
+  const auditHourCutoff = new Date(measuredAt.getTime() - 60 * 60 * 1000);
   const [
     accounts_total,
     machine_tokens_total,
@@ -65,7 +66,9 @@ export async function collectMetrics(
     prisma.machineToken.count({ where: { asn_class: "residential" } }),
     prisma.credential.count(),
     prisma.egressGrant.count(),
-    prisma.egressGrant.count({ where: { revoked_at: null } }),
+    prisma.egressGrant.count({
+      where: { revoked_at: null, OR: [{ expires_at: null }, { expires_at: { gt: measuredAt } }] },
+    }),
     prisma.captchaEvent.count(),
     prisma.vaultAuditEvent.count(),
     prisma.vaultAuditEvent.count({ where: { emitted_at: { gte: auditHourCutoff } } }),
@@ -96,7 +99,7 @@ const GAUGES: ReadonlyArray<{ key: keyof MetricsSnapshot; help: string }> = [
   },
   { key: "credentials_total", help: "Total credentials stored in the vault." },
   { key: "egress_grants_total", help: "Total egress grants ever minted." },
-  { key: "egress_grants_active", help: "Egress grants not yet revoked." },
+  { key: "egress_grants_active", help: "Egress grants that are neither revoked nor expired." },
   { key: "captcha_events_total", help: "Total captcha encounters recorded." },
   { key: "vault_audit_events_total", help: "Total vault audit-trail events recorded." },
   {
