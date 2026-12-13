@@ -120,11 +120,25 @@ globals (zero direct filesystem, network, env, or plaintext secret access):
    `await page.share({ reason: "..." })` and give the user the returned `shareUrl`.
    After the user confirms they finished, call `await page.stopShare()` and
    re-observe before continuing.
-6. **Capture secrets write-only**: once a new API key or client secret is rendered
-   on the page, pass the metadata and element `ref` from `page.observe()` directly
-   to `vault.captureFromPage(...)` (`expectedOrigin` = `origin`,
-   `target: { kind: "ref", ref }`, `name`, optional `label`, `authShape` such as
-   `"bearer"`, `"header:<name>"`, or `"query:<param>"`, and `operationId`).
+6. **Protect & capture newly revealed secrets without exposing them**:
+   ordinary `page.observe()` or `page.screenshot()` can return rendered API keys
+   into your context, and capturing afterward cannot undo that leak. Before
+   revealing or creating a secret on the page:
+   - Arm the pre-reveal fence **on the reveal/create click**:
+     `await page.click({ kind: "ref", ref: revealBtnRef }, { preRevealFence: true })`
+     (or arm it via `await page.observe({ mode: "ax", restricted: true, preRevealFence: true })`).
+     While the fence is armed, full observes, `page.screenshot()`, and
+     `page.evaluate()` are blocked, and restricted observes omit `title` and
+     truncate `url` to the origin.
+   - Locate the revealed key node with a **restricted** observation:
+     `const obs = await page.observe({ mode: "ax", restricted: true })`.
+   - Bind fence release to your capture operation and target ref:
+     `await page.observe({ mode: "ax", restricted: true, preRevealFence: { operationId, targetRef: keyRef } })`.
+   - Capture straight into the write-only vault with
+     `vault.captureFromPage({ contextId: obs.contextId, pageId: obs.pageId, docGen: obs.docGen, expectedOrigin: obs.origin, target: { kind: "ref", ref: keyRef }, name, label?, authShape?, operationId })`
+     (`authShape`: `"bearer"`, `"header:<name>"`, or `"query:<param>"`; omit for
+     `kind: "login"`). The fence disarms once the bound capture succeeds (or when
+     the page navigates away or closes).
 7. **Close the session**: pass `close: true` on the final `repl` turn and confirm
    `closed: true`.
 
@@ -140,45 +154,82 @@ Outside `repl`, use the direct MCP vault tools:
 - `use_credential` — make an authenticated HTTP request using `${SECRET}`,
   `${SECRET.<field>}`, or `${SECRET_JSON}` placeholders (or `query` for
   query-string keys). The server injects the secret on allowed hosts and returns
-  only the upstream response. Always prefer this over `fetch_credential` for API
-  calls.
+  only the upstream response. Always prefer this over `fetch_credential` or
+  `vault.reveal` for API calls.
 - `edit_credential` / `delete_credential` — update metadata (`allowed_hosts`,
   `login_hosts`, name) or remove a credential. Both require passkey approval:
   call with `action: "start"`, give the user the approval link, then call with
   `action: "resume"` and `approval_id`.
-- `fetch_credential` — sole approval-gated raw-value path. Use **only** when the
-  plaintext must land somewhere you control (e.g., a GitHub Actions secret,
-  `.env`, or config file) and no proxy path exists. Requires passkey approval
-  (`action: "start"` then single-use `action: "resume"`).
+- `fetch_credential` (MCP tool) and `vault.reveal` (inside `repl`) — the two
+  approval-gated raw-value paths. Both require explicit human passkey approval
+  (`approval_pending` -> user signs -> resumed call with `approval_id` /
+  `approvalId`) and place plaintext into your conversation transcript permanently.
+  Use either **only** when the raw value must land somewhere you control (e.g., a
+  GitHub Actions secret, `.env`, or config file) and no proxy path exists.
 - `grant_app_access`, `list_app_access`, `revoke_app_access` — mint, inspect, or
   instantly revoke scoped, rate-limited egress tokens for deployed apps.
 - `audit_log` — review credential access history without exposing secret values.
-- `list_payment_cards` / `edit_payment_card` — inspect saved cards (`card_ref`,
-  `label`, `last4`, `brand`) or start/resume a passkey-approved card edit.
+- `list_payment_cards` / `edit_payment_card` — inspect saved cards (`id`, `label`,
+  `last4`) or start/resume a passkey-approved card edit.
 
-### Approved payments with `vault.pay`
+### Approved payments with `vault.grant` and `vault.pay`
 
-- List saved cards with `list_payment_cards` (or `await vault.cards()` inside
-  `repl`) and pick the exact `card_ref`.
-- Call `vault.pay(...)` inside `repl` for card entry and approved submission.
-  `amountCents` is always in the currency's **smallest unit**: USD `$12.34` is
-  `1234`, JPY `¥65,800` is `65800` (do not multiply by 100), and KRW works like
-  JPY.
-- **Never** type a PAN or CVV through `page.type`.
-- Treat any unconfirmed or ambiguous payment outcome cautiously: do not retry
-  submission blindly before checking the merchant's order state.
+1. **Select a saved card**: call `list_payment_cards` (returns `{ id, label, last4 }`,
+   where `id` is the card reference / `card_ref`) or `await vault.cards()` inside
+   `repl` (returns `{ cardId, label?, last4, brand? }`). Pass that chosen `id` /
+   `card_ref` as `cardId` in both `vault.grant` (`detail.cardId`) and `vault.pay`
+   (`cardId`).
+2. **Prepare checkout fields & inspect frames**: fill shipping, billing, and
+   non-card fields with normal `page.type` / `page.select` / `page.click`, confirm
+   the total and currency, and verify no competing merchant-saved-card option is
+   selected. Use `page.frames()` and `page.observe()` to locate the real hosted
+   card inputs (ignoring decoy autofill/focus-helper inputs) and the place-order
+   control.
+3. **Request and resume payment approval via `vault.grant`**:
+   - Call `await vault.grant({ kind: "payment", contextId, pageId, docGen, topOrigin, recipientFrameOrigin, frameId?, frameDocGen?, detail: { merchant, amountCents, currency, cardId, item?, reason? } })`.
+   - `amountCents` is always in the currency's **smallest unit**: USD `$12.34` is
+     `1234`, JPY `¥65,800` is `65800` (do not multiply by 100), and KRW works like
+     JPY.
+   - If approval has not been signed yet, `vault.grant` returns
+     `{ approved: false, status: "approval_pending", approvalId, approvalUrl }`.
+     Give the user `approvalUrl` to sign with their passkey, then call
+     `vault.grant` again with the same parameters plus `approvalId` so the broker
+     records the page-bound approval in its durable ceremony WAL.
+4. **Fill card fields and submit atomically via `vault.pay`**:
+   - Call `await vault.pay({ approvalId, submitIntentId, cardId, contextId, pageId, docGen, topOrigin, recipientFrameOrigin, frameId?, framePath, frameDocGen, amountCents?, currency?, merchant?, fields: { panTarget, cvvTarget, expMonthTarget?, expYearTarget?, holderTarget?, submitTarget } })`.
+   - Supply a unique `submitIntentId` per checkout submit. `vault.pay` requires the
+     WAL-recorded approval from `vault.grant`, registers the released PAN/CVV in
+     the session output mask, fills the named card fields inside the privileged
+     broker, consumes the approval atomically, and dispatches `submitTarget`. Do
+     **not** click Place Order separately, and **never** type a PAN or CVV via
+     `page.type`.
+5. **Observe merchant confirmation & handle 3-D Secure**:
+   - Keep observing the live checkout with `page.observe()` and `page.screenshot()`
+     until you see merchant order confirmation or an explicit validation/decline
+     error.
+   - If a **3-D Secure** challenge renders, the operator detects it on the next
+     observation or action result, notifies the cardholder once through the
+     purchase notification path, and reports `three_ds` with state
+     `challenge_detected`. Do not try to solve or block on it — ask the cardholder
+     to complete the challenge in their bank app and keep observing until the
+     checkout resolves. (If `three_ds` reports `sdk_error_retryable`, the
+     processor's 3DS SDK failed transiently before rendering a challenge and no
+     notification was sent; re-observe before deciding whether to retry.)
+   - On `outcome_unknown` or any ambiguous post-submit state, do **not** retry
+     blindly — verify the merchant's order state first so you never double-charge.
 
 ## 5. Safety rules
 
-- **Keep secrets out of chat, code, and `.env`**: use `vault.captureFromPage`,
-  `store_credential`, `use_credential`, and `grant_app_access` so raw secrets
-  stay inside the vault.
+- **Keep secrets out of chat, code, and `.env`**: arm `preRevealFence` before
+  revealing keys, observe with `restricted: true`, capture with
+  `vault.captureFromPage`, and use `store_credential`, `use_credential`, or
+  `grant_app_access` so raw secrets stay inside the vault.
 - **Stop and share for human gates**: use `page.share` for CAPTCHAs, phone
-  verification, 2FA/passkeys, 3-D Secure, or owner decisions; never fabricate
-  completion.
+  verification, 2FA/passkeys, or owner decisions (and follow the notification-only
+  `three_ds` observation loop for 3-D Secure); never fabricate completion.
 - **Never ask for passwords or raw card numbers in chat**: sign-in happens in the
   real browser during `connect`, `vault.login`, or `page.share`, and cards are
-  filled only through `vault.pay`.
+  filled only through `vault.grant` -> `vault.pay`.
 
 Repo and docs: <https://github.com/Trusty-Squire/trusty-squire> ·
 Security model: `SECURITY.md` in that repo.

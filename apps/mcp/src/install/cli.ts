@@ -722,6 +722,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
     const agentConfigs: AgentConfigPlan[] = targetAgents.map((agent) => ({
       target: agent.target,
       configPath: agent.config_path(),
+      skillPath: agent.skill_path(),
       profileDir: canonicalProfileDir,
       agentIdentity: targetAgents.length === 1 ? context.agentIdentity : agent.target,
       ...(!explicitTarget ? { preserveExistingBinding: true } : {}),

@@ -19,6 +19,7 @@ describe("canonical SKILL.md and bundled MCP asset", () => {
   it("documents the v2 repl + vault surface with zero retired operate_* or inject_card references", async () => {
     const skill = await fs.readFile(ROOT_SKILL_PATH, "utf8");
     expect(skill).not.toMatch(/operate_[a-z_]+|inject_card/);
+    expect(skill).not.toMatch(/sole approval-gated raw-value path/i);
 
     for (const token of [
       "repl",
@@ -27,8 +28,16 @@ describe("canonical SKILL.md and bundled MCP asset", () => {
       "vault",
       "page.share",
       "page.stopShare",
+      "preRevealFence",
+      "restricted: true",
       "vault.captureFromPage",
+      "vault.reveal",
+      "vault.grant",
       "vault.pay",
+      "submitIntentId",
+      "cardId",
+      "3-D Secure",
+      "three_ds",
       "list_credentials",
       "store_credential",
       "use_credential",

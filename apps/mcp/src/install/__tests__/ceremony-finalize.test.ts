@@ -43,6 +43,34 @@ it("writes the caller's resolved OpenCode destination after its environment is g
   await expect(readFile(AGENTS.opencode.skill_path())).rejects.toMatchObject({ code: "ENOENT" });
 });
 
+it("writes both OpenCode config and skill when plan carries resolved configPath and skillPath after OPENCODE_CONFIG is cleared", async () => {
+  const customDir = join(home, "custom-opencode");
+  const destination = join(customDir, "opencode.json");
+  vi.stubEnv("OPENCODE_CONFIG", destination);
+  const plan = {
+    target: "opencode" as const,
+    configPath: AGENTS.opencode.config_path(),
+    skillPath: AGENTS.opencode.skill_path(),
+  };
+  vi.stubEnv("OPENCODE_CONFIG", "");
+  await writeAgentConfig(
+    plan,
+    {
+      api_base_url: "https://api.invalid",
+      saved_at: "t",
+      account_id: "account-1",
+    },
+    true,
+  );
+  const config = JSON.parse(await readFile(destination, "utf8"));
+  expect(config.mcp.squire.environment.TRUSTY_SQUIRE_ACCOUNT_ID).toBe("account-1");
+  expect(await readFile(join(customDir, "skills", "trusty-squire", "SKILL.md"), "utf8")).toBe(
+    await readFile(bundledSkillPath(), "utf8"),
+  );
+  await expect(readFile(AGENTS.opencode.config_path())).rejects.toMatchObject({ code: "ENOENT" });
+  await expect(readFile(AGENTS.opencode.skill_path())).rejects.toMatchObject({ code: "ENOENT" });
+});
+
 it("installs SKILL.md for standard HOME-isolated connect plans and explicit skillPath", async () => {
   const expectedSkill = await readFile(bundledSkillPath(), "utf8");
   const session = {
