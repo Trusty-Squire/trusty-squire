@@ -180,6 +180,69 @@ describe("waitForBrokerCeremony (interactive TTY wait loop)", () => {
       await fs.rm(socketRoot, { recursive: true, force: true });
     }
   });
+
+  it("closes the CLI socket promptly on SIGINT even when the broker's close reply stalls during release", async () => {
+    const socketRoot = await fs.mkdtemp(path.join(os.tmpdir(), "ts-sigint-close-"));
+    const socket = path.join(socketRoot, "b.sock");
+    let closeEntered!: () => void;
+    const closeInFlight = new Promise<void>((resolve) => {
+      closeEntered = resolve;
+    });
+    let releaseStalledClose!: () => void;
+    let disconnected = false;
+
+    const broker = await listenBroker(socket, {
+      connected: async () => undefined,
+      call: async (_principal, method, params) => {
+        if (method === "ceremony" && params.action === "get") {
+          return liveCeremony;
+        }
+        if (method === "close") {
+          closeEntered();
+          // Deliberately stall the close reply so SIGINT arrives during client.release().
+          await new Promise<void>((resolve) => {
+            releaseStalledClose = resolve;
+          });
+          return { closed: true };
+        }
+        return { closed: true };
+      },
+      disconnect: async () => {
+        disconnected = true;
+      },
+    });
+
+    vi.stubEnv("TRUSTY_SQUIRE_BROKER_SOCKET", socket);
+    const warned: string[] = [];
+    const warn = vi.spyOn(console, "warn").mockImplementation((m?: unknown) => {
+      warned.push(String(m ?? ""));
+    });
+    try {
+      const waitPromise = waitForBrokerCeremony({
+        profileDir: socketRoot,
+        ceremony: liveCeremony,
+        pollIntervalMs: 5_000,
+      });
+
+      await closeInFlight;
+      const sigintAt = Date.now();
+      process.emit("SIGINT");
+
+      const result = await waitPromise;
+      expect(result).toEqual({ outcome: "detached" });
+      expect(Date.now() - sigintAt).toBeLessThan(1_000);
+      expect(warned[1]).toContain("Detached — sign-in stays active");
+      // The abort listener must stay active through client.release() so the socket
+      // closes promptly instead of remaining open while close is stalled.
+      await vi.waitFor(() => expect(disconnected).toBe(true), { timeout: 1_000 });
+    } finally {
+      releaseStalledClose?.();
+      warn.mockRestore();
+      vi.unstubAllEnvs();
+      await broker.close();
+      await fs.rm(socketRoot, { recursive: true, force: true });
+    }
+  });
 });
 
 describe("connect CLI trimmed output + TTY wait gating", () => {

@@ -254,6 +254,7 @@ interface LiveCeremony {
   claim: InstallClaim | null;
   session: SessionData | null;
   writtenAgentConfigs: AgentConfigPlan[];
+  pendingJoinWrites: Set<Promise<void>>;
   lastWriteError: string | null;
   ended: Promise<void> | null;
 }
@@ -378,14 +379,15 @@ export class BrokerCeremonyHost {
     if (confirmUrl === undefined) {
       return this.live === null || this.live.ended !== null ? { state: "none" } : this.live.view;
     }
-    if (
-      this.live !== null &&
-      this.live.ended === null &&
-      this.live.view.confirm_url === confirmUrl
-    ) {
+    const settled = this.recentOutcomes.get(confirmUrl);
+    if (settled !== undefined) return settled;
+    // Keep this ceremony visible as live while teardown/cleanup is still
+    // running so the CLI waiter never observes a transient `none` gap before
+    // the terminal outcome is recorded.
+    if (this.live !== null && this.live.view.confirm_url === confirmUrl) {
       return this.live.view;
     }
-    return this.recentOutcomes.get(confirmUrl) ?? { state: "none" };
+    return { state: "none" };
   }
 
   private recordSettledOutcome(
@@ -455,13 +457,21 @@ export class BrokerCeremonyHost {
         : {}),
     };
     if (live.session !== null && added.length > 0) {
+      const writeTask = (async () => {
+        try {
+          await this.deps.writeAgentConfigs(added, live.session!);
+          live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...added];
+          if (this.allConfigsWritten(live)) live.lastWriteError = null;
+        } catch (error) {
+          live.lastWriteError = error instanceof Error ? error.message : String(error);
+          throw error;
+        }
+      })();
+      live.pendingJoinWrites.add(writeTask);
       try {
-        await this.deps.writeAgentConfigs(added, live.session);
-        live.writtenAgentConfigs = [...live.writtenAgentConfigs, ...added];
-        live.lastWriteError = null;
-      } catch (error) {
-        live.lastWriteError = error instanceof Error ? error.message : String(error);
-        throw error;
+        await writeTask;
+      } finally {
+        live.pendingJoinWrites.delete(writeTask);
       }
     }
     this.deps.log("[ceremony] a later connect joined the live sign-in");
@@ -489,6 +499,7 @@ export class BrokerCeremonyHost {
         claim: null,
         session: null,
         writtenAgentConfigs: [],
+        pendingJoinWrites: new Set(),
         lastWriteError: null,
         ended: null,
       };
@@ -681,6 +692,7 @@ export class BrokerCeremonyHost {
         claim: null,
         session: null,
         writtenAgentConfigs: [],
+        pendingJoinWrites: new Set(),
         lastWriteError: null,
         ended: null,
       };
@@ -980,6 +992,14 @@ export class BrokerCeremonyHost {
       // The display and the browser stay with the broker.
       await live.stopExposure?.().catch(() => undefined);
       await live.tab?.close().catch(() => undefined);
+      // Wait for any join config writes that started before or during handoff
+      // to settle before computing the ceremony's final terminal outcome.
+      while (live.pendingJoinWrites.size > 0) {
+        await Promise.allSettled([...live.pendingJoinWrites]);
+      }
+      if (reason === "finished" && live.session !== null && !this.allConfigsWritten(live)) {
+        await this.landClaim(live);
+      }
       const configsDone = this.allConfigsWritten(live);
       let outcome: CeremonyTerminalOutcome;
       let settledReason: string;

@@ -1579,4 +1579,112 @@ describe("Model B Phase 3 — ceremony.ts exclusive ShareGateway exposure (legac
       reason: "EACCES claude.json",
     });
   });
+
+  it("keeps the ceremony visible to its waiter while Finish tab cleanup is held open", async () => {
+    let cleanupEntered!: () => void;
+    const cleanupStarted = new Promise<void>((resolve) => {
+      cleanupEntered = resolve;
+    });
+    let releaseCleanup!: () => void;
+
+    const h = harness({
+      openTab: async () => ({
+        navigate: async () => undefined,
+        observe: async () => [],
+        click: async () => undefined,
+        fetchText: async () => null,
+        close: async () => {
+          cleanupEntered();
+          await new Promise<void>((resolve) => {
+            releaseCleanup = resolve;
+          });
+        },
+      }),
+    });
+
+    await h.host.start(startRequest());
+    h.setStatus({ ...CLAIMED, finished: true });
+    await cleanupStarted;
+
+    // While tab.close() is still pending, bare current() sees `none`, but a
+    // waiter polling with confirmUrl MUST still see `live` (never a `none` gap).
+    expect(h.host.current()).toEqual({ state: "none" });
+    expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toMatchObject({
+      state: "live",
+      confirm_url: CONFIRM_URL,
+    });
+
+    releaseCleanup();
+    await vi.waitFor(async () => {
+      expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+        state: "settled",
+        confirm_url: CONFIRM_URL,
+        outcome: "completed",
+        reason: "finished",
+      });
+    });
+  });
+
+  it("waits for a joiner's agent-config write started during handoff before recording final settlement", async () => {
+    let handoffEntered!: () => void;
+    const handoffStarted = new Promise<void>((resolve) => {
+      handoffEntered = resolve;
+    });
+    let releaseHandoff!: () => void;
+    let joinWriteEntered!: () => void;
+    const joinWriteStarted = new Promise<void>((resolve) => {
+      joinWriteEntered = resolve;
+    });
+    let releaseJoinWrite!: () => void;
+
+    const writeAgentConfigs = vi.fn(async () => {
+      joinWriteEntered();
+      await new Promise<void>((resolve) => {
+        releaseJoinWrite = resolve;
+      });
+    });
+
+    const h = harness({
+      handoffGraceMs: 0,
+      writeAgentConfigs,
+      fetchHandoff: async () => {
+        handoffEntered();
+        await new Promise<void>((resolve) => {
+          releaseHandoff = resolve;
+        });
+        return { kind: "ok", handoffUrl: "https://trustysquire.ai/install/channels?handoff=ok" };
+      },
+    });
+
+    await h.host.start(startRequest({ handoffCapability: "cap-join-during-handoff" }));
+    h.setStatus({ ...CLAIMED, finished: true });
+    await handoffStarted;
+
+    // A second caller joins while handoff is pending; its config write stays in flight past handoff.
+    const joinPromise = h.host.call({
+      action: "join",
+      agentConfigs: [{ target: "claude-code", agentIdentity: "claude-code" }],
+    });
+    await joinWriteStarted;
+
+    // Handoff completes and enters end() while the joiner's write is still pending.
+    releaseHandoff();
+    await new Promise((resolve) => setTimeout(resolve, 20));
+    expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toMatchObject({
+      state: "live",
+      confirm_url: CONFIRM_URL,
+    });
+
+    // Now the joiner's config write succeeds after handoff — settlement MUST be completed.
+    releaseJoinWrite();
+    await joinPromise;
+    await vi.waitFor(async () => {
+      expect(await h.host.call({ action: "get", confirmUrl: CONFIRM_URL })).toEqual({
+        state: "settled",
+        confirm_url: CONFIRM_URL,
+        outcome: "completed",
+        reason: "finished",
+      });
+    });
+  });
 });
