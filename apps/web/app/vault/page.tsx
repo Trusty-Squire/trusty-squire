@@ -1,5 +1,6 @@
 "use client";
 
+import { isThirdPartyVaultsEnabled } from "../lib/feature-flags";
 import { useCallback, useEffect, useMemo, useRef, useState, type KeyboardEvent as ReactKeyboardEvent } from "react";
 import Link from "next/link";
 import { useRouter } from "next/navigation";
@@ -623,33 +624,35 @@ export default function VaultPage() {
               )}
             </div>
 
-            <div className={styles.pmBar}>
-              <div className={styles.pmLeft}>
-                <span className={styles.pmLabel}>
-                  Already keep logins in another password manager?
-                </span>
-                <span className={styles.pmSub}>
-                  Your local broker routes 1Password and Bitwarden references on your host
-                  without copying secrets to Squire Cloud.
-                </span>
+            {isThirdPartyVaultsEnabled() && (
+              <div className={styles.pmBar}>
+                <div className={styles.pmLeft}>
+                  <span className={styles.pmLabel}>
+                    Already keep logins in another password manager?
+                  </span>
+                  <span className={styles.pmSub}>
+                    Your local broker routes 1Password and Bitwarden references on your host
+                    without copying secrets to Squire Cloud.
+                  </span>
+                </div>
+                <div className={styles.pmChips}>
+                  <Link
+                    className={styles.pmChip}
+                    href="/vault/settings?pm=onepassword#pm-onepassword"
+                  >
+                    <OnePasswordIcon size={16} />
+                    <span>1Password · op://</span>
+                  </Link>
+                  <Link
+                    className={styles.pmChip}
+                    href="/vault/settings?pm=bitwarden#pm-bitwarden"
+                  >
+                    <BitwardenIcon size={16} />
+                    <span>Bitwarden · bw://</span>
+                  </Link>
+                </div>
               </div>
-              <div className={styles.pmChips}>
-                <Link
-                  className={styles.pmChip}
-                  href="/vault/settings?pm=onepassword#pm-onepassword"
-                >
-                  <OnePasswordIcon size={16} />
-                  <span>1Password · op://</span>
-                </Link>
-                <Link
-                  className={styles.pmChip}
-                  href="/vault/settings?pm=bitwarden#pm-bitwarden"
-                >
-                  <BitwardenIcon size={16} />
-                  <span>Bitwarden · bw://</span>
-                </Link>
-              </div>
-            </div>
+            )}
 
             {creds.length === 0 ? (
               <div className={styles.emptyBox}>

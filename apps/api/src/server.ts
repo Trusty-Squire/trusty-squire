@@ -66,6 +66,7 @@ export interface BuildServerOpts {
   // Test seam for signed approval flows. Production leaves this undefined and
   // both payment and vault mutations use the shared JWKS-backed verifier.
   vouchVerifier?: VouchMandateVerifier;
+  enableThirdPartyVaults?: boolean;
   // Test seam for asserting structured logs. Supplying a stream enables the
   // same redacted Pino logger production uses, at debug level.
   logStream?: Writable;
@@ -336,6 +337,9 @@ export async function buildServer(opts: BuildServerOpts = {}): Promise<FastifyIn
   // credential value to an agent. Same passkey ceremony, its own vouch
   // context and its own store (see routes/credential-fetch.ts).
   await fastify.register(registerCredentialFetchRoutes, {
+    ...(opts.enableThirdPartyVaults !== undefined
+      ? { enableThirdPartyVaults: opts.enableThirdPartyVaults }
+      : {}),
     deps,
     requireAny: auth.requireAny,
     requireAgent: auth.requireAgent,

@@ -100,13 +100,25 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.unstubAllEnvs();
   cleanup();
   vi.restoreAllMocks();
   window.history.replaceState(null, "", "/vault/settings");
 });
 
 describe("Console Settings", () => {
+  it("ignores external setup links and omits routing copy by default", async () => {
+    window.history.replaceState(null, "", "/vault/settings?pm=onepassword");
+    const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
+    render(<SettingsPage />);
+    await screen.findByText("Enrolled");
+    expect(document.getElementById("pm-section")).toBeNull();
+    expect(screen.queryByText(/external password manager routing/i)).toBeNull();
+    expect(scroll).not.toHaveBeenCalled();
+  });
+
   it("renders Telegram, biometric passkey, shipped external PM copy without keychain footnote, and OAuth identities", async () => {
+    vi.stubEnv("NEXT_PUBLIC_ENABLE_THIRD_PARTY_VAULTS", "YeS");
     render(<SettingsPage />);
     await waitFor(() => expect(screen.getByText("Connected")).toBeTruthy());
     expect(screen.getByRole("heading", { name: "Vouchflow Biometric Approval" })).toBeTruthy();
@@ -241,6 +253,7 @@ describe("Console Settings", () => {
   });
 
   it("ignores the old Google Password Manager deep link", async () => {
+    vi.stubEnv("NEXT_PUBLIC_ENABLE_THIRD_PARTY_VAULTS", "YeS");
     window.history.replaceState(null, "", "/vault/settings?pm=google-passwords");
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
     render(<SettingsPage />);

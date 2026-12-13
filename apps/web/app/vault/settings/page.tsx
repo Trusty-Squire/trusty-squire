@@ -1,5 +1,6 @@
 "use client";
 
+import { isThirdPartyVaultsEnabled } from "../../lib/feature-flags";
 import { useCallback, useEffect, useRef, useState, useSyncExternalStore } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
@@ -131,7 +132,7 @@ export default function SettingsPage() {
   }, []);
 
   useEffect(() => {
-    if (initialPm === "onepassword" || initialPm === "bitwarden") {
+    if (isThirdPartyVaultsEnabled() && (initialPm === "onepassword" || initialPm === "bitwarden")) {
       const target = document.getElementById(`pm-${initialPm}`);
       if (target !== null && typeof target.scrollIntoView === "function") {
         target.scrollIntoView({ behavior: "smooth", block: "center" });
@@ -446,7 +447,7 @@ export default function SettingsPage() {
         <div>
           <h1 className={styles.pageTitle}>Settings</h1>
           <p className={styles.pageSub}>
-            Alerts, biometric approval, external password manager routing, and account identities.
+            Alerts, biometric approval, {isThirdPartyVaultsEnabled() && "external password manager routing, "}and account identities.
           </p>
         </div>
       </div>
@@ -629,137 +630,139 @@ export default function SettingsPage() {
       </section>
 
       {/* 2. External Password Managers */}
-      <section className={styles.block} id="pm-section" aria-labelledby="pm-heading">
-        <div className={styles.blockHead}>
-          <h2 className={styles.blockTitle} id="pm-heading">
-            External Password Managers
-          </h2>
-          <span className={styles.blockNote}>
-            Configured locally on the host running Squire · Squire Vault always holds payment cards
-          </span>
-        </div>
-
-        <div className={styles.list}>
-          <div className={styles.row}>
-            <div className={styles.rowMain}>
-              <span className={styles.icoSvg}>
-                <SquireMark size={20} />
-              </span>
-              <div className={styles.rowCopy}>
-                <div className={styles.rowTitle}>
-                  <span>Squire Vault</span>
-                  <span className={`${styles.tag} ${styles.tagPay}`}>Default · Active</span>
-                </div>
-                <div className={styles.rowSub}>
-                  Routes <span className={styles.codeInline}>vault://</span> refs and all
-                  passkey-sealed payment cards across laptops, Linux boxes, and cloud servers.
-                </div>
-              </div>
-            </div>
+      {isThirdPartyVaultsEnabled() && (
+        <section className={styles.block} id="pm-section" aria-labelledby="pm-heading">
+          <div className={styles.blockHead}>
+            <h2 className={styles.blockTitle} id="pm-heading">
+              External Password Managers
+            </h2>
+            <span className={styles.blockNote}>
+              Configured locally on the host running Squire · Squire Vault always holds payment cards
+            </span>
           </div>
 
-          <div className={styles.rowStack} id="pm-onepassword">
-            <div className={styles.rowTop}>
+          <div className={styles.list}>
+            <div className={styles.row}>
               <div className={styles.rowMain}>
-                <span className={styles.ico}>
-                  <OnePasswordIcon size={20} />
+                <span className={styles.icoSvg}>
+                  <SquireMark size={20} />
                 </span>
                 <div className={styles.rowCopy}>
                   <div className={styles.rowTitle}>
-                    <span>1Password</span>
-                    <span className={`${styles.tag} ${styles.tagAuth}`}>
-                      Host-local · op://
-                    </span>
+                    <span>Squire Vault</span>
+                    <span className={`${styles.tag} ${styles.tagPay}`}>Default · Active</span>
                   </div>
                   <div className={styles.rowSub}>
-                    Nothing is copied to Squire Cloud. Your local broker routes{" "}
-                    <span className={styles.codeInline}>op://</span> references directly through
-                    the 1Password CLI on your host.
+                    Routes <span className={styles.codeInline}>vault://</span> refs and all
+                    passkey-sealed payment cards across laptops, Linux boxes, and cloud servers.
                   </div>
                 </div>
               </div>
-              <div className={styles.rowEnd}>
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnSm}`}
-                  aria-expanded={openDrawers.onepassword}
-                  onClick={() => toggleDrawer("onepassword")}
-                >
-                  Setup guide
-                </button>
-              </div>
             </div>
-            {openDrawers.onepassword && (
-              <div className={styles.setupDrawer}>
-                <pre className={styles.cliBlock}>
-                  <code>
-                    <span className={styles.cliDim}>
-                      # Host-local setup (macOS / Linux):
-                    </span>
-                    {"\n$ op signin\n$ npx @trusty-squire/mcp connect\n"}
-                    <span className={styles.cliOk}>✓</span>
-                    {" Broker routes op://<vault>/<item>[/<field>] locally via the 1Password CLI\n"}
-                    <span className={styles.cliDim}>
-                      # Secrets stay in 1Password and are never uploaded to Squire Cloud.
-                    </span>
-                  </code>
-                </pre>
-              </div>
-            )}
-          </div>
 
-          <div className={styles.rowStack} id="pm-bitwarden">
-            <div className={styles.rowTop}>
-              <div className={styles.rowMain}>
-                <span className={styles.ico}>
-                  <BitwardenIcon size={20} />
-                </span>
-                <div className={styles.rowCopy}>
-                  <div className={styles.rowTitle}>
-                    <span>Bitwarden</span>
-                    <span className={`${styles.tag} ${styles.tagAuth}`}>
-                      Host-local · bw://
-                    </span>
-                  </div>
-                  <div className={styles.rowSub}>
-                    Nothing is copied to Squire Cloud. Your local broker routes{" "}
-                    <span className={styles.codeInline}>bw://</span> references directly through
-                    the Bitwarden CLI on your host.
+            <div className={styles.rowStack} id="pm-onepassword">
+              <div className={styles.rowTop}>
+                <div className={styles.rowMain}>
+                  <span className={styles.ico}>
+                    <OnePasswordIcon size={20} />
+                  </span>
+                  <div className={styles.rowCopy}>
+                    <div className={styles.rowTitle}>
+                      <span>1Password</span>
+                      <span className={`${styles.tag} ${styles.tagAuth}`}>
+                        Host-local · op://
+                      </span>
+                    </div>
+                    <div className={styles.rowSub}>
+                      Nothing is copied to Squire Cloud. Your local broker routes{" "}
+                      <span className={styles.codeInline}>op://</span> references directly through
+                      the 1Password CLI on your host.
+                    </div>
                   </div>
                 </div>
+                <div className={styles.rowEnd}>
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnSm}`}
+                    aria-expanded={openDrawers.onepassword}
+                    onClick={() => toggleDrawer("onepassword")}
+                  >
+                    Setup guide
+                  </button>
+                </div>
               </div>
-              <div className={styles.rowEnd}>
-                <button
-                  type="button"
-                  className={`${styles.btn} ${styles.btnSm}`}
-                  aria-expanded={openDrawers.bitwarden}
-                  onClick={() => toggleDrawer("bitwarden")}
-                >
-                  Setup guide
-                </button>
-              </div>
+              {openDrawers.onepassword && (
+                <div className={styles.setupDrawer}>
+                  <pre className={styles.cliBlock}>
+                    <code>
+                      <span className={styles.cliDim}>
+                        # Host-local setup (macOS / Linux):
+                      </span>
+                      {"\n$ op signin\n$ npx @trusty-squire/mcp connect\n"}
+                      <span className={styles.cliOk}>✓</span>
+                      {" Broker routes op://<vault>/<item>[/<field>] locally via the 1Password CLI\n"}
+                      <span className={styles.cliDim}>
+                        # Secrets stay in 1Password and are never uploaded to Squire Cloud.
+                      </span>
+                    </code>
+                  </pre>
+                </div>
+              )}
             </div>
-            {openDrawers.bitwarden && (
-              <div className={styles.setupDrawer}>
-                <pre className={styles.cliBlock}>
-                  <code>
-                    <span className={styles.cliDim}>
-                      # Host-local setup (Linux / macOS):
-                    </span>
-                    {'\n$ bw login && export BW_SESSION="$(bw unlock --raw)"\n$ npx @trusty-squire/mcp connect\n'}
-                    <span className={styles.cliOk}>✓</span>
-                    {" Broker routes bw://<item>[/<field>] locally via the Bitwarden CLI\n"}
-                    <span className={styles.cliDim}>
-                      # Secrets stay in Bitwarden and are never uploaded to Squire Cloud.
-                    </span>
-                  </code>
-                </pre>
-              </div>
-            )}
-          </div>
 
-        </div>
-      </section>
+            <div className={styles.rowStack} id="pm-bitwarden">
+              <div className={styles.rowTop}>
+                <div className={styles.rowMain}>
+                  <span className={styles.ico}>
+                    <BitwardenIcon size={20} />
+                  </span>
+                  <div className={styles.rowCopy}>
+                    <div className={styles.rowTitle}>
+                      <span>Bitwarden</span>
+                      <span className={`${styles.tag} ${styles.tagAuth}`}>
+                        Host-local · bw://
+                      </span>
+                    </div>
+                    <div className={styles.rowSub}>
+                      Nothing is copied to Squire Cloud. Your local broker routes{" "}
+                      <span className={styles.codeInline}>bw://</span> references directly through
+                      the Bitwarden CLI on your host.
+                    </div>
+                  </div>
+                </div>
+                <div className={styles.rowEnd}>
+                  <button
+                    type="button"
+                    className={`${styles.btn} ${styles.btnSm}`}
+                    aria-expanded={openDrawers.bitwarden}
+                    onClick={() => toggleDrawer("bitwarden")}
+                  >
+                    Setup guide
+                  </button>
+                </div>
+              </div>
+              {openDrawers.bitwarden && (
+                <div className={styles.setupDrawer}>
+                  <pre className={styles.cliBlock}>
+                    <code>
+                      <span className={styles.cliDim}>
+                        # Host-local setup (Linux / macOS):
+                      </span>
+                      {'\n$ bw login && export BW_SESSION="$(bw unlock --raw)"\n$ npx @trusty-squire/mcp connect\n'}
+                      <span className={styles.cliOk}>✓</span>
+                      {" Broker routes bw://<item>[/<field>] locally via the Bitwarden CLI\n"}
+                      <span className={styles.cliDim}>
+                        # Secrets stay in Bitwarden and are never uploaded to Squire Cloud.
+                      </span>
+                    </code>
+                  </pre>
+                </div>
+              )}
+            </div>
+
+          </div>
+        </section>
+      )}
 
       {/* 3. Browser Proxy */}
       <section className={styles.block} id="browser-proxy" aria-labelledby="proxy-heading">

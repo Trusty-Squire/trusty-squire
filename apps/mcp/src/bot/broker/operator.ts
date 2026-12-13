@@ -489,6 +489,10 @@ interface ReplBridgeEntry {
   ceremonyProfileDir?: string;
 }
 
+export function thirdPartyVaultsEnabled(env = process.env): boolean {
+  return /^(1|true|yes)$/i.test(env.TRUSTY_SQUIRE_THIRD_PARTY_VAULTS?.trim() ?? "");
+}
+
 /**
  * Squirewright-only broker owning per-profile Chrome custody, `rpcV1` REPL
  * bridges, pluggable vault providers, and internal connect ceremony tabs.
@@ -498,6 +502,7 @@ export class OperatorBroker implements BrokerTransportPort {
   private readonly ownedJournal?: CeremonyJournal;
   private readonly vaultUnlockCoordinator: UnlockCoordinator;
   private readonly ownsUnlockCoordinator: boolean;
+  private readonly enableThirdPartyVaults: boolean;
   private readonly vaultFetchPolicy: LocalVaultFetchPolicy;
   private readonly vaultProviderFetchPolicies: Partial<
     Record<VaultProviderId, VaultFetchPolicyConfig>
@@ -532,6 +537,7 @@ export class OperatorBroker implements BrokerTransportPort {
       /** Optional custom profiles root dir used for named profile validation/resolution. */
       profilesRootDir?: string;
       /** Default vault provider when callers omit `provider` and pass bare credential IDs (default `"squire"`). */
+      enableThirdPartyVaults?: boolean;
       defaultVaultProvider?: VaultProviderId;
       /** Optional shared unlock coordinator override for local 3rd-party vault adapters. */
       vaultUnlockCoordinator?: UnlockCoordinator;
@@ -597,6 +603,8 @@ export class OperatorBroker implements BrokerTransportPort {
       callerCaptureSinks?: Record<string, CallerCaptureSink>;
     },
   ) {
+    this.enableThirdPartyVaults = config.enableThirdPartyVaults ?? thirdPartyVaultsEnabled();
+    this.assertVaultEnabled(config.defaultVaultProvider ?? "squire");
     this.shareGateway = new ShareGateway({
       ...(config.shareTunnelFactory !== undefined
         ? { tunnelFactory: config.shareTunnelFactory }
@@ -701,20 +709,7 @@ export class OperatorBroker implements BrokerTransportPort {
     getAccountId: () => string | null,
     getCurrentUrl?: () => string,
   ): VaultProviderRouter {
-    const onUnlockPrompt: VaultUnlockPromptHook = async (event) => {
-      const notifyUser = brokerNotifier();
-      await notifyUser?.(
-        `Action required: unlock ${event.provider}${event.account ? ` (${event.account})` : ""} to continue.`,
-        { status: "needs_owner_action", provider: event.provider, reason: event.reason },
-      );
-      await this.config.onVaultUnlockPrompt?.(event);
-    };
-    const revealApprover = this.config.vaultRevealApprover ?? createApiVaultRevealApprover(getApi);
-
     const squirePolicyConfig = this.vaultProviderFetchPolicies.squire;
-    const opPolicyConfig = this.vaultProviderFetchPolicies["1password"];
-    const bwPolicyConfig = this.vaultProviderFetchPolicies.bitwarden;
-
     const squireProvider =
       this.config.vaultProviders?.squire ??
       createSquireVaultProvider(getApi, {
@@ -727,33 +722,45 @@ export class OperatorBroker implements BrokerTransportPort {
         ...(squirePolicyConfig !== undefined ? { fetchPolicyConfig: squirePolicyConfig } : {}),
         ceremonyGate: this.authority.ceremonyGate,
       });
-    const onePasswordProvider =
-      this.config.vaultProviders?.["1password"] ??
-      createOnePasswordVaultProvider({
-        unlockCoordinator: this.vaultUnlockCoordinator,
-        fetchPolicy: this.vaultFetchPolicy,
-        ...(opPolicyConfig !== undefined ? { fetchPolicyConfig: opPolicyConfig } : {}),
-        ceremonyGate: this.authority.ceremonyGate,
-        onUnlockPrompt,
-        revealApprover,
-      });
-    const bitwardenProvider =
-      this.config.vaultProviders?.bitwarden ??
-      createBitwardenVaultProvider({
-        unlockCoordinator: this.vaultUnlockCoordinator,
-        fetchPolicy: this.vaultFetchPolicy,
-        ...(bwPolicyConfig !== undefined ? { fetchPolicyConfig: bwPolicyConfig } : {}),
-        ceremonyGate: this.authority.ceremonyGate,
-        onUnlockPrompt,
-        revealApprover,
-      });
+    const providers: Partial<Record<VaultProviderId, VaultProvider>> = { squire: squireProvider };
+    if (this.enableThirdPartyVaults) {
+      const onUnlockPrompt: VaultUnlockPromptHook = async (event) => {
+        const notifyUser = brokerNotifier();
+        await notifyUser?.(
+          `Action required: unlock ${event.provider}${event.account ? ` (${event.account})` : ""} to continue.`,
+          { status: "needs_owner_action", provider: event.provider, reason: event.reason },
+        );
+        await this.config.onVaultUnlockPrompt?.(event);
+      };
+      const revealApprover = this.config.vaultRevealApprover ?? createApiVaultRevealApprover(getApi);
+
+      const opPolicyConfig = this.vaultProviderFetchPolicies["1password"];
+      const bwPolicyConfig = this.vaultProviderFetchPolicies.bitwarden;
+
+      providers["1password"] =
+        this.config.vaultProviders?.["1password"] ??
+        createOnePasswordVaultProvider({
+          unlockCoordinator: this.vaultUnlockCoordinator,
+          fetchPolicy: this.vaultFetchPolicy,
+          ...(opPolicyConfig !== undefined ? { fetchPolicyConfig: opPolicyConfig } : {}),
+          ceremonyGate: this.authority.ceremonyGate,
+          onUnlockPrompt,
+          revealApprover,
+        });
+      providers.bitwarden =
+        this.config.vaultProviders?.bitwarden ??
+        createBitwardenVaultProvider({
+          unlockCoordinator: this.vaultUnlockCoordinator,
+          fetchPolicy: this.vaultFetchPolicy,
+          ...(bwPolicyConfig !== undefined ? { fetchPolicyConfig: bwPolicyConfig } : {}),
+          ceremonyGate: this.authority.ceremonyGate,
+          onUnlockPrompt,
+          revealApprover,
+        });
+    }
 
     return new VaultProviderRouter({
-      providers: {
-        squire: squireProvider,
-        "1password": onePasswordProvider,
-        bitwarden: bitwardenProvider,
-      },
+      providers,
       defaultProvider: this.config.defaultVaultProvider ?? "squire",
       unlockCoordinator: this.vaultUnlockCoordinator,
       ceremonyGate: this.authority.ceremonyGate,
@@ -775,6 +782,12 @@ export class OperatorBroker implements BrokerTransportPort {
   /** Advertise additive broker capability flags in `ConnectResult`. */
   connected(): Record<string, unknown> {
     return { capabilities: BROKER_CAPABILITIES };
+  }
+
+  private assertVaultEnabled(provider: VaultProviderId): void {
+    if (!this.enableThirdPartyVaults && provider !== "squire") {
+      throw new BrokerRefusal("provider_unavailable", `Vault provider "${provider}" is disabled on this broker`);
+    }
   }
 
   private resolveBoundCaptureDestination(
@@ -805,6 +818,7 @@ export class OperatorBroker implements BrokerTransportPort {
             sinkId: normalizedSinkId!,
           }
       : { kind: "vault", provider: this.config.defaultVaultProvider ?? "squire" };
+    if (destination.kind === "vault") this.assertVaultEnabled(destination.provider);
     const sink =
       destination.kind === "caller_sink"
         ? (this.config.callerCaptureSinks?.[destination.sinkId ?? "default"] ??
@@ -839,6 +853,7 @@ export class OperatorBroker implements BrokerTransportPort {
       cleanup?: () => void;
     },
   ): Promise<string> {
+    const resolvedDest = this.resolveBoundCaptureDestination(options.captureDestination);
     let sessionAccountId: string | null = options.accountId ?? null;
     let sessionApi: ApiClient | null = null;
     const defaultVault =
@@ -848,7 +863,6 @@ export class OperatorBroker implements BrokerTransportPort {
             () => sessionAccountId,
           )
         : null;
-    const resolvedDest = this.resolveBoundCaptureDestination(options.captureDestination);
     const effectiveSink = options.callerCaptureSink ?? resolvedDest.sink;
     const sessionId = await this.authority.open(principal, async () => ({
       targetId: options.targetId ?? "repl-opaque-target",
@@ -1503,6 +1517,7 @@ export class OperatorBroker implements BrokerTransportPort {
     requestSignal?: AbortSignal,
   ): Promise<OpenResult> {
     if (requestSignal?.aborted) throw requestSignal.reason;
+    const resolvedDest = this.resolveBoundCaptureDestination(input.captureDestination);
     const account = input.account;
     const pinnedApi = this.apiFor(principal, account);
     setServingAccountId(account?.accountId ?? null);
@@ -1990,7 +2005,6 @@ export class OperatorBroker implements BrokerTransportPort {
           return await driver.readGmailVerification(kind, origin, effectiveOptions, signal);
         };
 
-        const resolvedDest = this.resolveBoundCaptureDestination(input.captureDestination);
         const replBridge = new ReplBrokerBridge({
           authority: this.authority,
           sessionId: id,

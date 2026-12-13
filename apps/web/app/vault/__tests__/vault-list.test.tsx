@@ -141,6 +141,7 @@ beforeEach(() => {
   mandate.signPayload.mockResolvedValue({ assertion: "signed-mandate" });
 });
 afterEach(() => {
+  vi.unstubAllEnvs();
   resetClipboardClearTimerForTest();
   vi.useRealTimers();
   cleanup();
@@ -151,6 +152,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
     mockLists([FULL_CARD], [SAMPLE_CRED]);
     const { container } = render(<VaultPage />);
     await waitFor(() => expect(screen.getByText("Payment Cards")).toBeTruthy());
+    expect(screen.queryByText(/Already keep logins/)).toBeNull();
     const text = container.textContent ?? "";
     expect(text.indexOf("Payment Cards")).toBeGreaterThanOrEqual(0);
     expect(text.indexOf("Payment Cards")).toBeLessThan(text.indexOf("Credentials"));
@@ -167,6 +169,7 @@ describe("vault console v4 — Payment Cards, Credentials & Approvals", () => {
   });
 
   it("links only to the host-local password manager setup guides", async () => {
+    vi.stubEnv("NEXT_PUBLIC_ENABLE_THIRD_PARTY_VAULTS", "YeS");
     mockLists([]);
     render(<VaultPage />);
     expect(await screen.findByText(/without copying secrets to Squire Cloud/)).toBeTruthy();

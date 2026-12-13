@@ -773,6 +773,65 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     expect(observedHttpsRequests[1]!.headers["x-safe-header"]).toBe("keep-me");
   });
 
+  it.each([
+    ["1password", "op://Work/GitHub"],
+    ["bitwarden", "bw://GitHub"],
+  ] as const)("refuses %s before invoking even an injected adapter by default", async (provider, ref) => {
+    const runner = vi.fn(async () => ({ exitCode: 0, stdout: "[]", stderr: "" }));
+    const config = {
+      registryBaseUrl: "https://registry.invalid",
+      vaultProviders: {
+        "1password": createOnePasswordVaultProvider({ runner }),
+        bitwarden: createBitwardenVaultProvider({ runner }),
+      },
+    };
+    const broker = new OperatorBroker(config);
+    cleanups.push(() => broker.shutdown());
+    const principal = { clientId: "client_disabled", agentId: "agent_disabled" };
+    for (const request of [
+      { method: "vault.list", params: { provider } },
+      { method: "vault.reveal", params: { ref, field: "password", reason: "test" } },
+    ]) {
+      const response = await broker.rpc(principal, { rpcVersion: 1, ...request }, request.method);
+      expect(response.error?.code).toBe("provider_unavailable");
+    }
+    const enabledBroker = new OperatorBroker({ ...config, enableThirdPartyVaults: true });
+    cleanups.push(() => enabledBroker.shutdown());
+    for (const [target, expected] of [
+      [broker, "provider_unavailable"],
+      [enabledBroker, "destination_override_rejected"],
+    ] as const) {
+      const sessionId = await target.openReplSession(principal, {
+        driver: makeSyntheticDriver("https://github.com").driver,
+        captureDestination: { kind: "vault", provider: "squire" },
+      });
+      const capture = await target.rpc(
+        principal,
+        {
+          rpcVersion: 1,
+          sessionId,
+          method: "vault.capture",
+          params: {
+            provider,
+            name: "pinned-capture",
+            origin: "https://github.com",
+            kind: "api_key",
+            fields: { api_key: "test-only" },
+          },
+        },
+        "pinned_capture",
+      );
+      expect(capture.error?.code).toBe(expected);
+    }
+    expect(runner).not.toHaveBeenCalled();
+    await expect(broker.openReplSession(principal, {
+      driver: makeSyntheticDriver("https://github.com").driver,
+      captureDestination: { kind: "vault", provider },
+    })).rejects.toMatchObject({ code: "provider_unavailable" });
+    expect(() => new OperatorBroker({ ...config, defaultVaultProvider: provider }))
+      .toThrow(expect.objectContaining({ code: "provider_unavailable" }));
+  });
+
   it("executes end-to-end 1Password login + local vault.fetch through isolated REPL worker + OperatorBroker with zero secret leakage in outputs, receipts, or errors", async () => {
     const OP_LOGIN_PASS = "op-login-secret-pw-884422";
     const OP_API_TOKEN = "op-api-token-secret-773311";
@@ -879,6 +938,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
     });
 
     const broker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       ceremonyGate: gate,
       ceremonyJournal: journal,
@@ -1538,6 +1598,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       },
     });
     const noHostBroker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       vaultProviders: { "1password": noHostOp },
     });
@@ -1620,6 +1681,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       resolveLoginSecret: async () => ({ username: "ada", password: "op-password" }),
     };
     const payBroker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       ceremonyJournal: payJournal,
       defaultVaultProvider: "1password",
@@ -1749,6 +1811,7 @@ describe("Milestone 4 — Pluggable VaultProvider Router, Coalesced Unlocks & Un
       },
     });
     const handbackBroker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       vaultProviders: { "1password": lockedOp },
     });
@@ -2014,6 +2077,7 @@ process.exit(1);
 
     // Default OperatorBroker with NO vaultProviders and NO vaultRevealApprover!
     const defaultBroker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       apiFactory: () => mockApi,
     });
@@ -2643,6 +2707,7 @@ process.exit(1);
     } as unknown as ApiClient;
 
     const normalBroker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: policyFile,
       apiFactory: () => mockApi,
@@ -2724,6 +2789,7 @@ process.exit(1);
 
     const bwUpstreamHits: string[] = [];
     const bwBroker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: policyFile,
       vaultFetchPolicy: new LocalVaultFetchPolicy({
@@ -2838,6 +2904,7 @@ process.exit(1);
 
     const badPolicyFetchSpy = vi.fn();
     const badPolicyBroker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: badProviderPolicyFile,
       apiFactory: () =>
@@ -2891,6 +2958,7 @@ process.exit(1);
     //    Squire Cloud credentials on their allowlisted host while refusing off-allowlist hosts.
     const hostOnlyHits: string[] = [];
     const defaultNoPolicyBroker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.invalid",
       vaultFetchPolicyPath: join(tempDir, "nonexistent-policy.json"),
       apiFactory: () =>

@@ -1218,6 +1218,7 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
 
   it("reports wire caller_sink storage only after confirmation, binds plain vault.capture strictly, rolls back partial split-box OTP, and limits/disarms preRevealFence cleanly", async () => {
     const broker = new OperatorBroker({
+      enableThirdPartyVaults: true,
       registryBaseUrl: "https://registry.trustysquire.test",
     });
     cleanups.push(() => broker.shutdown());

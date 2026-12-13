@@ -1,3 +1,4 @@
+import { isThirdPartyVaultsEnabled } from "./lib/feature-flags";
 import type { Metadata } from "next";
 import Link from "next/link";
 import { Fragment } from "react";
@@ -208,11 +209,15 @@ const FAQS = [
     answer:
       "Passive bot checks and light challenges clear automatically in the background. If a site enforces an enterprise CAPTCHA, hardware passkey, or human-only decision, Squire stops honestly and opens a 1-click live handoff so you can clear the gate and hand the session right back.",
   },
-  {
-    question: "Can I bring 1Password or my existing password manager?",
-    answer:
-      "Yes. Trusty Squire includes a free, zero-config first-party vault and supports pluggable local vault adapters (1Password and Bitwarden) so you can match vault custody to the stakes of each workflow.",
-  },
+  ...(isThirdPartyVaultsEnabled()
+    ? [
+        {
+          question: "Can I bring 1Password or my existing password manager?",
+          answer:
+            "Yes. Trusty Squire includes a free, zero-config first-party vault and supports pluggable local vault adapters (1Password and Bitwarden) so you can match vault custody to the stakes of each workflow.",
+        },
+      ]
+    : []),
   {
     question: "How is this different from Playwright or cloud browser APIs?",
     answer:

@@ -619,6 +619,8 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
         },
       });
       await vi.waitFor(() => expect(host.current()).toEqual({ state: "none" }));
+      // current() clears as soon as shutdown starts. Wait for the identity write too.
+      await host.shutdown();
 
       // 1. Browser tab, account binding, and recency record all targeted `startupProfile` (NOT `work`).
       expect(openedDirs[0]).toBe(startupProfile);
@@ -763,6 +765,8 @@ describe("provider identity discovery and latest-signed-in defaults", () => {
       },
     });
     await vi.waitFor(() => expect(host.current()).toEqual({ state: "none" }));
+    // current() clears as soon as shutdown starts. Wait for the identity write too.
+    await host.shutdown();
     const record = await readProfileSignInRecord(profileDir);
     expect(record?.googleSignIns?.["lower-slot@gmail.com"]).toBe("2026-12-11T16:00:00.000Z");
     expect(record?.googleSignIns?.["higher-slot@gmail.com"]).toBe("2026-12-10T10:00:00.000Z");

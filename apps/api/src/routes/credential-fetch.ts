@@ -271,7 +271,11 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
   requireAny: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   requireAgent: (req: FastifyRequest, reply: FastifyReply) => Promise<void>;
   vouchVerifier?: VouchMandateVerifier;
+  enableThirdPartyVaults?: boolean;
 }> = async (fastify, opts) => {
+  const enableThirdPartyVaults =
+    opts.enableThirdPartyVaults ??
+    /^(1|true|yes)$/i.test(process.env.TRUSTY_SQUIRE_THIRD_PARTY_VAULTS?.trim() ?? "");
   const verifyVouch = opts.vouchVerifier ?? createVouchMandateVerifier();
   const vouchflowAudience = process.env.VOUCHFLOW_CUSTOMER_ID?.trim() ?? "";
 
@@ -280,6 +284,13 @@ export const registerCredentialFetchRoutes: FastifyPluginAsync<{
     const parsed = createBody.safeParse(req.body);
     if (!parsed.success) {
       reply.code(400).send({ error: "invalid_request", issues: parsed.error.issues });
+      return;
+    }
+    if (parsed.data.external_provider !== undefined && !enableThirdPartyVaults) {
+      reply.code(403).send({
+        error: "third_party_vaults_disabled",
+        message: "Only Squire Vault is enabled.",
+      });
       return;
     }
     const recipientPublicKey = parsed.data.recipient_public_key ?? null;
