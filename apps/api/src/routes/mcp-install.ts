@@ -699,10 +699,13 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
 
   // Single-use 5-minute onboarding handoff exchange. Allows the user's real
   // browser (via noVNC outer-page transition or local OS browser auto-open) to
-  // land directly on /install/channels without a second Google sign-in.
-  // Security invariant: ONLY mints a web session when the account currently has
-  // zero enrolled Vouchflow devices; accounts with an existing device must sign
-  // in normally before managing devices or channels.
+  // land directly on /install/channels (or /vault when already enrolled)
+  // without a second Google sign-in.
+  // Security invariant: ceremony-finish handoffs (from an initiated, claimed,
+  // and finished install ceremony) always mint a web session for the owning
+  // account. Desktop-to-phone QR handoffs (/handoff/phone) ONLY mint a web
+  // session when the account currently has zero enrolled Vouchflow devices;
+  // accounts with an existing device must sign in normally.
   fastify.post("/v1/mcp/install/handoff/exchange", async (req, reply) => {
     const parsed = handoffExchangeBody.safeParse(req.body ?? {});
     if (!parsed.success) {
@@ -725,7 +728,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       return;
     }
     const devices = await opts.deps.vouchflowDeviceStore.listTokensByAccount(account.id);
-    if (devices.length > 0) {
+    if (!consumed.is_ceremony_finish && devices.length > 0) {
       return reply.code(200).send({
         ok: false,
         requires_login: true,
@@ -746,7 +749,7 @@ export const registerMcpInstallRoute: FastifyPluginAsync<{
       account_id: account.id,
       email: account.email,
       telegram_connected: account.telegram_chat_id !== null,
-      vouchflow_enrolled: false,
+      vouchflow_enrolled: devices.length > 0,
     });
   });
 

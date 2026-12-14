@@ -5,7 +5,12 @@
 // collection.
 
 import type { ApiPrismaClient } from "../services/api-prisma-client.js";
-import type { PairingStatus, PairingTokenRecord, PairingTokenStore } from "./pairing-token.js";
+import {
+  isCeremonyFinishHandoff,
+  type PairingStatus,
+  type PairingTokenRecord,
+  type PairingTokenStore,
+} from "./pairing-token.js";
 
 function isShareShortCodeUniqueError(error: unknown): boolean {
   if (error === null || typeof error !== "object") return false;
@@ -196,7 +201,7 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
   async consumeHandoffToken(
     handoffToken: string,
     now: Date,
-  ): Promise<{ account_id: string } | null> {
+  ): Promise<{ account_id: string; is_ceremony_finish: boolean } | null> {
     if (this.prisma.pairingToken.findFirst === undefined) return null;
     const row = await this.prisma.pairingToken.findFirst({
       where: {
@@ -216,7 +221,10 @@ export class PrismaPairingTokenStore implements PairingTokenStore {
       data: { handoff_consumed_at: now },
     });
     if (updated.count === 0) return null;
-    return { account_id: row.account_id };
+    return {
+      account_id: row.account_id,
+      is_ceremony_finish: isCeremonyFinishHandoff(row),
+    };
   }
 
   async setShareUrl(

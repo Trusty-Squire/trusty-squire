@@ -106,8 +106,13 @@ export interface PairingTokenStore {
   // install so the user's real browser can open /install/channels.
   issueHandoffToken?(token: string, handoffToken: string, expiresAt: Date): Promise<string | null>;
   // Atomically consume a valid, unexpired, unused handoff token and return the
-  // owning account id, or null if invalid/expired/used.
-  consumeHandoffToken?(handoffToken: string, now: Date): Promise<{ account_id: string } | null>;
+  // owning account id plus whether it originated from an initiated + claimed
+  // install ceremony (vs a synthetic /handoff/phone QR row), or null if
+  // invalid/expired/used.
+  consumeHandoffToken?(
+    handoffToken: string,
+    now: Date,
+  ): Promise<{ account_id: string; is_ceremony_finish: boolean } | null>;
   // Register or refresh the broker's ShareGateway upstream ticket URL for this
   // ceremony. First registration stores `candidateShortCode`; subsequent updates
   // (e.g. tunnel recovery) preserve the existing `share_short_code` and replace
@@ -132,6 +137,19 @@ export interface InstallPreferences {
   registry_enabled?: boolean;
   consent_operator_inbox_otp?: boolean;
   google_email?: string | null;
+}
+
+export function isCeremonyFinishHandoff(row: {
+  status: string;
+  finished_at?: Date | null;
+  handoff_capability_hash?: string | null;
+}): boolean {
+  return (
+    (row.status === "claimed" || row.status === "delivered") &&
+    row.finished_at != null &&
+    typeof row.handoff_capability_hash === "string" &&
+    row.handoff_capability_hash.length > 0
+  );
 }
 
 export function issuePairingToken(
@@ -282,7 +300,7 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
   async consumeHandoffToken(
     handoffToken: string,
     now: Date,
-  ): Promise<{ account_id: string } | null> {
+  ): Promise<{ account_id: string; is_ceremony_finish: boolean } | null> {
     for (const r of this.rows.values()) {
       if (r.handoff_token !== handoffToken) continue;
       if (r.account_id === null) return null;
@@ -291,7 +309,10 @@ export class InMemoryPairingTokenStore implements PairingTokenStore {
         return null;
       }
       r.handoff_consumed_at = now;
-      return { account_id: r.account_id };
+      return {
+        account_id: r.account_id,
+        is_ceremony_finish: isCeremonyFinishHandoff(r),
+      };
     }
     return null;
   }
