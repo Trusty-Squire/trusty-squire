@@ -1912,8 +1912,11 @@ describe("connect --target=<agent> writes a valid config", () => {
   it("prints and best-effort opens the web settings URL without requiring a local session", async () => {
     const origWebBase = process.env.TRUSTY_SQUIRE_WEB_BASE;
     const origDisplay = process.env.DISPLAY;
+    const origWaylandDisplay = process.env.WAYLAND_DISPLAY;
+    const origXdgSessionType = process.env.XDG_SESSION_TYPE;
     const origSshTty = process.env.SSH_TTY;
     const origSshConn = process.env.SSH_CONNECTION;
+    const origSshClient = process.env.SSH_CLIENT;
     const origStdinTTY = process.stdin.isTTY;
     const origStdoutTTY = process.stdout.isTTY;
     const stdoutChunks: string[] = [];
@@ -1956,6 +1959,9 @@ describe("connect --target=<agent> writes a valid config", () => {
       Object.defineProperty(process.stdout, "isTTY", { value: true, configurable: true });
       delete process.env.SSH_TTY;
       delete process.env.SSH_CONNECTION;
+      delete process.env.SSH_CLIENT;
+      delete process.env.XDG_SESSION_TYPE;
+      delete process.env.WAYLAND_DISPLAY;
       process.env.DISPLAY = ":0";
 
       await settings(parseArgs(["settings", "--skip-browser"]), openSpy);
@@ -1968,7 +1974,37 @@ describe("connect --target=<agent> writes a valid config", () => {
       expect(openSpy).toHaveBeenCalledWith("https://trustysquire.ai/vault/settings");
       expect(confirm).not.toHaveBeenCalled();
 
-      // 5. Swallows browser launch failure cleanly and still prints the URL.
+      // 5. Local Wayland-only desktop (WAYLAND_DISPLAY without DISPLAY) opens the URL on Linux.
+      if (process.platform === "linux") {
+        openSpy.mockClear();
+        delete process.env.DISPLAY;
+        process.env.WAYLAND_DISPLAY = "wayland-0";
+        process.env.XDG_SESSION_TYPE = "wayland";
+        await settings(parseArgs(["settings"]), openSpy);
+        expect(openSpy).toHaveBeenCalledTimes(1);
+        expect(openSpy).toHaveBeenCalledWith("https://trustysquire.ai/vault/settings");
+
+        // SSH session or virtual console TTY with WAYLAND_DISPLAY set must still skip browser launch.
+        openSpy.mockClear();
+        process.env.SSH_CONNECTION = "10.0.0.1 55555 10.0.0.2 22";
+        await settings(parseArgs(["settings"]), openSpy);
+        expect(openSpy).not.toHaveBeenCalled();
+        delete process.env.SSH_CONNECTION;
+
+        process.env.XDG_SESSION_TYPE = "tty";
+        await settings(parseArgs(["settings"]), openSpy);
+        expect(openSpy).not.toHaveBeenCalled();
+        delete process.env.XDG_SESSION_TYPE;
+
+        // Headless Linux (neither DISPLAY nor WAYLAND_DISPLAY) skips browser launch.
+        delete process.env.WAYLAND_DISPLAY;
+        await settings(parseArgs(["settings"]), openSpy);
+        expect(openSpy).not.toHaveBeenCalled();
+
+        process.env.DISPLAY = ":0";
+      }
+
+      // 6. Swallows browser launch failure cleanly and still prints the URL.
       warn.mockClear();
       openSpy.mockRejectedValueOnce(new Error("xdg-open missing"));
       await settings(parseArgs(["settings"]), openSpy);
@@ -1980,10 +2016,16 @@ describe("connect --target=<agent> writes a valid config", () => {
       else process.env.TRUSTY_SQUIRE_WEB_BASE = origWebBase;
       if (origDisplay === undefined) delete process.env.DISPLAY;
       else process.env.DISPLAY = origDisplay;
+      if (origWaylandDisplay === undefined) delete process.env.WAYLAND_DISPLAY;
+      else process.env.WAYLAND_DISPLAY = origWaylandDisplay;
+      if (origXdgSessionType === undefined) delete process.env.XDG_SESSION_TYPE;
+      else process.env.XDG_SESSION_TYPE = origXdgSessionType;
       if (origSshTty === undefined) delete process.env.SSH_TTY;
       else process.env.SSH_TTY = origSshTty;
       if (origSshConn === undefined) delete process.env.SSH_CONNECTION;
       else process.env.SSH_CONNECTION = origSshConn;
+      if (origSshClient === undefined) delete process.env.SSH_CLIENT;
+      else process.env.SSH_CLIENT = origSshClient;
       Object.defineProperty(process.stdin, "isTTY", { value: origStdinTTY, configurable: true });
       Object.defineProperty(process.stdout, "isTTY", { value: origStdoutTTY, configurable: true });
     }

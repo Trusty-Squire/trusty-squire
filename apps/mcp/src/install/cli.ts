@@ -61,6 +61,7 @@ import {
   sharedBrowserDisclosureWarning,
 } from "../bot/google-login.js";
 import { prepareCeremonyRelogin, type CeremonyView } from "../bot/broker/ceremony.js";
+import { isRemoteSshSession } from "../bot/display-env.js";
 import { namedTunnelConfig, printRemoteSignInBanner } from "../bot/xvfb-display.js";
 import { type OAuthProviderId } from "../bot/oauth-providers.js";
 import {
@@ -106,6 +107,21 @@ function settingsWebUrl(env: NodeJS.ProcessEnv = process.env): string {
   const raw = env.TRUSTY_SQUIRE_WEB_BASE?.trim();
   const base = (raw && raw.length > 0 ? raw : DEFAULT_WEB_BASE).replace(/\/+$/, "");
   return `${base}/vault/settings`;
+}
+
+function hasBrowserDesktopDisplay(
+  platform: NodeJS.Platform = process.platform,
+  env: NodeJS.ProcessEnv = process.env,
+): boolean {
+  if (hasDisplay(platform, env)) return true;
+  if (isRemoteSshSession(env)) return false;
+  if (env.XDG_SESSION_TYPE?.trim().toLowerCase() === "tty") return false;
+  return (
+    platform !== "darwin" &&
+    platform !== "win32" &&
+    typeof env.WAYLAND_DISPLAY === "string" &&
+    env.WAYLAND_DISPLAY.trim().length > 0
+  );
 }
 
 type ProviderArg = "google" | "github";
@@ -539,7 +555,7 @@ async function settings(
     !args.noInteractive &&
     process.stdin.isTTY === true &&
     process.stdout.isTTY === true &&
-    hasDisplay();
+    hasBrowserDesktopDisplay();
   let opened = false;
   if (shouldOpen) {
     try {

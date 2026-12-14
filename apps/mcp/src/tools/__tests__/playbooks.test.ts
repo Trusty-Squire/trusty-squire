@@ -100,6 +100,9 @@ it.each([
   { label: "disabled", prefResponse: () => Response.json({ preferences: { registry_enabled: false, consent_operator_inbox_otp: true, revision: 2 } }), allowed: false },
   { label: "404", prefResponse: () => new Response("{}", { status: 404 }), allowed: false },
   { label: "malformed", prefResponse: () => new Response("not-json", { status: 200 }), allowed: false },
+  { label: "invalid-string-revision-missing-otp", prefResponse: () => Response.json({ preferences: { registry_enabled: true, revision: "3" } }), allowed: false },
+  { label: "invalid-negative-revision", prefResponse: () => Response.json({ preferences: { registry_enabled: true, consent_operator_inbox_otp: true, revision: -1 } }), allowed: false },
+  { label: "invalid-missing-otp", prefResponse: () => Response.json({ preferences: { registry_enabled: true, revision: 3 } }), allowed: false },
   { label: "timeout", prefResponse: () => Promise.reject(new DOMException("timeout", "TimeoutError")), allowed: false },
 ])("enforces live GET /v1/mcp/install/preferences for publish ($label)", async ({ prefResponse, allowed }) => {
   const registryCalls: string[] = [];

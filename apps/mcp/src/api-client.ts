@@ -182,6 +182,33 @@ export interface AccountPreferencesResponse {
   };
 }
 
+export function parseAccountPreferencesResponse(raw: unknown): AccountPreferencesResponse {
+  if (raw === null || typeof raw !== "object" || Array.isArray(raw)) {
+    throw new Error("Invalid account preferences response");
+  }
+  const prefs = (raw as { preferences?: unknown }).preferences;
+  if (prefs === null || typeof prefs !== "object" || Array.isArray(prefs)) {
+    throw new Error("Invalid account preferences response");
+  }
+  const record = prefs as Record<string, unknown>;
+  if (
+    typeof record.registry_enabled !== "boolean" ||
+    typeof record.consent_operator_inbox_otp !== "boolean" ||
+    typeof record.revision !== "number" ||
+    !Number.isSafeInteger(record.revision) ||
+    record.revision < 0
+  ) {
+    throw new Error("Invalid account preferences response");
+  }
+  return {
+    preferences: {
+      registry_enabled: record.registry_enabled,
+      consent_operator_inbox_otp: record.consent_operator_inbox_otp,
+      revision: record.revision,
+    },
+  };
+}
+
 export interface HeightenedAuthNotificationResult {
   sent: boolean;
   deduped: boolean;
@@ -433,11 +460,12 @@ export class ApiClient extends SdkApiClient {
         headers: this.headers(),
         signal: controller.signal,
       });
-      return (await this.handleResponse(
+      const raw: unknown = await this.handleResponse(
         res,
         "GET",
         "/v1/mcp/install/preferences",
-      )) as AccountPreferencesResponse;
+      );
+      return parseAccountPreferencesResponse(raw);
     } finally {
       clearTimeout(timer);
       options?.signal?.removeEventListener("abort", onCallerAbort);

@@ -6,7 +6,12 @@ import {
   type ExternalBrowserCellHandle,
 } from "./custody.js";
 import { z } from "zod";
-import { ApiCallError, ApiClient, type ApiClientConfig } from "../../api-client.js";
+import {
+  ApiCallError,
+  ApiClient,
+  parseAccountPreferencesResponse,
+  type ApiClientConfig,
+} from "../../api-client.js";
 import { setServingAccountId } from "../../session-guard.js";
 import { BrokerAuthority, type BrokerPrincipal } from "./authority.js";
 import type { CeremonyGate } from "./ceremony-gate.js";
@@ -516,7 +521,10 @@ export class OperatorBroker implements BrokerTransportPort {
   private readonly vaultFetchPolicyLoadError?: BrokerRefusal;
   private readonly apis = new Map<string, Map<string, ApiClient>>();
   private readonly observedAccountProxy = new Map<string, boolean>();
-  private readonly observedAccountInboxOtp = new Map<string, boolean>();
+  private readonly observedAccountInboxOtp = new Map<
+    string,
+    { allowed: boolean; revision: number }
+  >();
   private readonly replBridges = new Map<string, ReplBridgeEntry>();
   private readonly requestControllers = new Map<
     string,
@@ -1528,28 +1536,26 @@ export class OperatorBroker implements BrokerTransportPort {
   ): Promise<boolean> {
     const cacheKey = accountId ?? "__default__";
     if (api === null || typeof api.getAccountPreferences !== "function") {
-      return this.observedAccountInboxOtp.get(cacheKey) !== false;
+      return this.observedAccountInboxOtp.get(cacheKey)?.allowed !== false;
     }
     try {
       const rawResponse: unknown = await api.getAccountPreferences({ signal, timeoutMs: 3_000 });
-      const prefs =
-        rawResponse !== null && typeof rawResponse === "object" && !Array.isArray(rawResponse)
-          ? (rawResponse as { preferences?: unknown }).preferences
-          : null;
-      const value =
-        prefs !== null && typeof prefs === "object" && !Array.isArray(prefs)
-          ? (prefs as { consent_operator_inbox_otp?: unknown }).consent_operator_inbox_otp
-          : undefined;
-      if (typeof value === "boolean") {
-        this.observedAccountInboxOtp.set(cacheKey, value);
-        return value;
+      const parsed = parseAccountPreferencesResponse(rawResponse);
+      const { consent_operator_inbox_otp: allowed, revision } = parsed.preferences;
+      const latest = this.observedAccountInboxOtp.get(cacheKey);
+      if (latest !== undefined && revision < latest.revision) {
+        return latest.allowed;
       }
-      return this.observedAccountInboxOtp.get(cacheKey) !== false;
+      if (latest !== undefined && revision === latest.revision && latest.allowed === false) {
+        return false;
+      }
+      this.observedAccountInboxOtp.set(cacheKey, { allowed, revision });
+      return allowed;
     } catch {
       if (signal.aborted) {
         throw signal.reason;
       }
-      if (this.observedAccountInboxOtp.get(cacheKey) === false) {
+      if (this.observedAccountInboxOtp.get(cacheKey)?.allowed === false) {
         return false;
       }
       return true;

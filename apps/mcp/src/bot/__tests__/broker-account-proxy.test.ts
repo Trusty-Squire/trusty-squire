@@ -629,6 +629,7 @@ describe("OperatorBroker Gmail OTP live preference enforcement", () => {
 
   it("enforces live consent_operator_inbox_otp across vault.verifyEmail and vault.otp and fails closed on API outage after opt-out", async () => {
     let inboxOtpPref: boolean | "error" = false;
+    let prefRevision = 4;
     const getAccountPreferences = vi.fn<() => Promise<AccountPreferencesResponse>>(async () => {
       if (inboxOtpPref === "error") {
         throw new Error("Preferences API timed out");
@@ -637,7 +638,7 @@ describe("OperatorBroker Gmail OTP live preference enforcement", () => {
         preferences: {
           registry_enabled: false,
           consent_operator_inbox_otp: inboxOtpPref,
-          revision: 4,
+          revision: prefRevision,
         },
       };
     });
@@ -742,8 +743,9 @@ describe("OperatorBroker Gmail OTP live preference enforcement", () => {
     });
     expect(readGmailSpy).not.toHaveBeenCalled();
 
-    // 4. Owner toggles Gmail OTP back ON -> immediately resumes reading Gmail on the same session!
+    // 4. Owner toggles Gmail OTP back ON (new revision) -> immediately resumes reading Gmail on the same session!
     inboxOtpPref = true;
+    prefRevision = 5;
     const verifyEnabled = await broker.rpc(
       principal,
       {
@@ -763,5 +765,158 @@ describe("OperatorBroker Gmail OTP live preference enforcement", () => {
     );
 
     await broker.closeSession(principal, { sessionId }, "req-close-otp");
+  });
+
+  it("rejects an older delayed Gmail preference response after a newer opt-out and stays fail-closed on a following outage", async () => {
+    let resolveDelayed!: (value: AccountPreferencesResponse) => void;
+    const delayedAllow = new Promise<AccountPreferencesResponse>((resolve) => {
+      resolveDelayed = resolve;
+    });
+    let callCount = 0;
+    const getAccountPreferences = vi.fn<() => Promise<AccountPreferencesResponse>>(async () => {
+      callCount += 1;
+      if (callCount === 1) {
+        return await delayedAllow;
+      }
+      if (callCount === 2) {
+        return {
+          preferences: {
+            registry_enabled: false,
+            consent_operator_inbox_otp: false,
+            revision: 5,
+          },
+        };
+      }
+      if (callCount === 3) {
+        throw new Error("Preferences API outage");
+      }
+      return {
+        preferences: {
+          registry_enabled: false,
+          consent_operator_inbox_otp: true,
+          revision: 6,
+        },
+      };
+    });
+
+    const readGmailSpy = vi.fn(async () => ({
+      status: "available" as const,
+      value: "https://example.test/verify?token=fresh",
+    }));
+    const navigateSpy = vi.fn(async () => undefined);
+    let createdDriver!: SquirewrightDriver;
+
+    const broker = new OperatorBroker({
+      registryBaseUrl: "http://unused.test",
+      defaultProfileDir: profileDir,
+      apiFactory: () => ({ getAccountPreferences }) as unknown as ApiClient,
+      squirewrightDriverFactory: async (ctx) => {
+        const driver = await createMockDriver({
+          ...(ctx.proxy !== undefined ? { proxy: ctx.proxy } : {}),
+        });
+        createdDriver = driver;
+        vi.spyOn(driver, "readGmailVerification").mockImplementation(readGmailSpy);
+        vi.spyOn(driver, "navigate").mockImplementation(navigateSpy);
+        return driver;
+      },
+    });
+    brokers.push(broker);
+
+    const opened = await broker.open(
+      principal,
+      { serviceUrl: "https://example.test/", repl: true, account },
+      "req-open-overlap",
+    );
+    const sessionId = opened.sessionId!;
+    const current = await createdDriver.currentPage();
+    const page = {
+      contextId: current.handle.contextId,
+      pageId: current.handle.pageId,
+      docGen: current.handle.docGen,
+    };
+
+    // Call 1 starts first (will receive stale rev 4: true).
+    const firstPromise = broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.verifyEmail",
+        params: { ...page, topOrigin: "https://example.test" },
+      },
+      "req-overlap-1",
+    );
+    await vi.waitFor(() => expect(getAccountPreferences).toHaveBeenCalledTimes(1));
+
+    // Call 2 overlaps and returns newer rev 5: false first.
+    const secondRes = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.verifyEmail",
+        params: { ...page, topOrigin: "https://example.test" },
+      },
+      "req-overlap-2",
+    );
+    expect(secondRes.ok).toBe(true);
+    expect(secondRes.result).toEqual({
+      opened: false,
+      status: "disabled",
+      reason: "Gmail OTP & verification links is disabled in https://trustysquire.ai/vault/settings",
+    });
+
+    // Now release delayed older rev 4: true -> must NOT undo rev 5 opt-out or read Gmail!
+    resolveDelayed({
+      preferences: {
+        registry_enabled: false,
+        consent_operator_inbox_otp: true,
+        revision: 4,
+      },
+    });
+    const firstRes = await firstPromise;
+    expect(firstRes.ok).toBe(true);
+    expect(firstRes.result).toEqual({
+      opened: false,
+      status: "disabled",
+      reason: "Gmail OTP & verification links is disabled in https://trustysquire.ai/vault/settings",
+    });
+    expect(readGmailSpy).not.toHaveBeenCalled();
+
+    // Call 3 hits an API outage right after -> cached rev 5 opt-out still blocks Gmail reads!
+    const outageRes = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.verifyEmail",
+        params: { ...page, topOrigin: "https://example.test" },
+      },
+      "req-overlap-3-outage",
+    );
+    expect(outageRes.ok).toBe(true);
+    expect(outageRes.result).toEqual({
+      opened: false,
+      status: "disabled",
+      reason: "Gmail OTP & verification links is disabled in https://trustysquire.ai/vault/settings",
+    });
+    expect(readGmailSpy).not.toHaveBeenCalled();
+
+    // Call 4 receives newer rev 6: true -> updates cache and reads Gmail.
+    const reenabledRes = await broker.rpc(
+      principal,
+      {
+        rpcVersion: 1,
+        sessionId,
+        method: "vault.verifyEmail",
+        params: { ...page, topOrigin: "https://example.test" },
+      },
+      "req-overlap-4-reenabled",
+    );
+    expect(reenabledRes.ok).toBe(true);
+    expect(reenabledRes.result).toEqual({ opened: true, status: "opened" });
+    expect(readGmailSpy).toHaveBeenCalledTimes(1);
+
+    await broker.closeSession(principal, { sessionId }, "req-close-overlap");
   });
 });

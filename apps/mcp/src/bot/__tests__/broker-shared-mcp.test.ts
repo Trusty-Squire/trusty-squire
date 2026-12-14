@@ -1006,13 +1006,18 @@ it("enforces live GET /v1/mcp/install/preferences for playbooks(publish) even wh
   const root = await mkdtemp(join(tmpdir(), "ts-live-playbook-prefs-"));
   cleanup.push(async () => await rm(root, { recursive: true, force: true }));
 
-  let registryEnabled: boolean | "error" = true;
+  let registryEnabled: boolean | "error" | "invalid_payload" = true;
   let publishedCount = 0;
   const apiServer = createServer((req, res) => {
     if (req.url === "/v1/mcp/install/preferences" && req.method === "GET") {
       if (registryEnabled === "error") {
         res.writeHead(503, { "content-type": "application/json" });
         res.end(JSON.stringify({ error: "unavailable" }));
+        return;
+      }
+      if (registryEnabled === "invalid_payload") {
+        res.writeHead(200, { "content-type": "application/json" });
+        res.end(JSON.stringify({ preferences: { registry_enabled: true, revision: "3" } }));
         return;
       }
       res.writeHead(200, { "content-type": "application/json" });
@@ -1126,5 +1131,11 @@ it("enforces live GET /v1/mcp/install/preferences for playbooks(publish) even wh
   registryEnabled = "error";
   const third = text(await peer.tool("playbooks", publishArgs));
   expect(third).toMatchObject({ ok: false, error: "consent_required" });
+  expect(publishedCount).toBe(1);
+
+  // 5. Invalid payload (string revision, missing Gmail OTP boolean) fails closed without sending a publish request.
+  registryEnabled = "invalid_payload";
+  const fourth = text(await peer.tool("playbooks", publishArgs));
+  expect(fourth).toMatchObject({ ok: false, error: "consent_required" });
   expect(publishedCount).toBe(1);
 });
