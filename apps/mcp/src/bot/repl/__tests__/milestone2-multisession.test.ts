@@ -1,3 +1,5 @@
+import { openSessionStorage } from "../../../session.js";
+import { brokerAccountBindingPath } from "../../broker/account-binding.js";
 import { ChildProcess, spawn } from "node:child_process";
 import {
   chmodSync,
@@ -2488,6 +2490,51 @@ describe("Milestone 2: CLI flag parsing for --profile and --ephemeral", () => {
     expect(code2).toBe(CLI_EXIT_RUNTIME_ERROR);
     expect(JSON.parse(out2.read()).error.code).toBe("invalid_profile");
   });
+
+  it.each(["exec", "repl"])(
+    "uses the selected profile account for %s even when another account is current",
+    async (command) => {
+      const dir = resolveNamedProfileDir("office");
+      mkdirSync(dir, { recursive: true });
+      writeFileSync(
+        brokerAccountBindingPath(dir),
+        JSON.stringify({ version: 1, accountId: "office" }),
+      );
+      const storage = await openSessionStorage();
+      for (const id of ["office", "home"]) {
+        await storage.write({
+          account_id: id,
+          api_base_url: "https://api.invalid",
+          saved_at: new Date().toISOString(),
+          agent_session_token: "test-" + id,
+        });
+      }
+      const sock = join(mkdtempSync(join(tmpdir(), "ts-account-")), "broker.sock");
+      const opened = vi.fn();
+      const listener = await listenBroker(sock, {
+        connected: () => ({ capabilities: BROKER_CAPABILITIES }),
+        call: async (_principal, method, params) => {
+          if (method === "open") opened(params);
+          throw new BrokerRefusal("stop", "fixture");
+        },
+        disconnect: async () => undefined,
+      });
+      try {
+        await runReplCli(
+          [command, "--socket", sock, "--profile", "office", "-e", "return 1", "--json"],
+          { stdout: captureStream().stream, stderr: captureStream().stream, env: {}, isTTY: false },
+        );
+        expect(opened).toHaveBeenCalledWith(
+          expect.objectContaining({
+            profile: "office",
+            account: expect.objectContaining({ accountId: "office" }),
+          }),
+        );
+      } finally {
+        await listener.close();
+      }
+    },
+  );
 
   it("preserves broker typed owner-action refusal on open in both CLI and MCP ReplToolRuntime", async () => {
     const dir = mkdtempSync(join(tmpdir(), "ts-m2-open-wall-"));

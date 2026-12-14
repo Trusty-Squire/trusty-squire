@@ -6,13 +6,17 @@
 // so the provider session lands in the profile as a side effect of
 // the install confirm itself.
 
+import { writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { describe, expect, it, vi } from "vitest";
 import { captureMachineChannel } from "./machine-channel.js";
 import { parseArgs, resolveConnectTargetContext, runCli } from "../install/cli.js";
 import { applyInstallPreferences } from "../install/ceremony-finalize.js";
-import type { SessionData } from "../session.js";
+import { openSessionStorage, type SessionData } from "../session.js";
 import type { AgentDefinition } from "../install/agents.js";
-import { CHROME_PROFILE_DIR } from "../bot/profile.js";
+import { CHROME_PROFILE_DIR, resolveNamedProfileDir } from "../bot/profile.js";
+import { rebindBrokerProfileAccount } from "../install/broker-service.js";
+import { recordProfileSignIn } from "../bot/provider-identity.js";
 
 function configuredAgent(env: Record<string, string> | null): AgentDefinition {
   return {
@@ -188,6 +192,23 @@ describe("parseArgs --force-relogin", () => {
 });
 
 describe("strict command flags", () => {
+  it("selects named, default and new profiles", () => {
+    for (const flag of ["--profile", "--profile-name"]) {
+      expect(parseArgs(["connect", flag + "=work"]).profileName).toBe("work");
+      const explicit = parseArgs(["connect", flag, "default"]);
+      expect(explicit.profileName).toBeUndefined();
+      expect(explicit.explicitProfileName).toBe("default");
+    }
+    for (const flags of [["--new-profile=work"], ["--new-profile", "work"]]) {
+      expect(parseArgs(["connect", ...flags])).toMatchObject({
+        newProfile: true,
+        profileName: "work",
+        explicitProfileName: "work",
+      });
+    }
+    expect(parseArgs(["profiles", "--json"])).toMatchObject({ command: "profiles", json: true });
+  });
+
   it("accepts both value forms for connect, settings, and logout", () => {
     for (const argv of [
       ["connect", "--target=claude-code"],
@@ -210,6 +231,17 @@ describe("strict command flags", () => {
   });
 
   it.each([
+    ...["../bad", "UPPER", ""].map((name) => ({
+      argv: ["connect", "--profile-name=" + name],
+      message: "Invalid profile",
+    })),
+    { argv: ["connect", "--new-profile"], message: "requires a name" },
+    { argv: ["connect", "--new-profile", "--json"], message: "requires a name" },
+    { argv: ["connect", "--new-profile=default"], message: "reserved" },
+    { argv: ["connect", "--new-profile=../bad"], message: "Invalid profile" },
+    { argv: ["connect", "--new-profile=UPPER"], message: "Invalid profile" },
+    { argv: ["connect", "--new-profile=work", "--profile-name=work"], message: "cannot be combined" },
+    { argv: ["connect", "--profile=work", "--new-profile=test"], message: "cannot be combined" },
     { argv: ["connect", "--targte=codex"], message: "Valid flags" },
     { argv: ["settings", "--json"], message: "Valid flags" },
     { argv: ["logout", "--target=codex"], message: "Valid flags" },
@@ -335,3 +367,88 @@ async function expectDeprecatedExit(argv: string[]): Promise<string> {
     warning.mockRestore();
   }
 }
+
+it("lists local identities and marks the most recent sign-in without printing paths or tokens", async () => {
+  const output = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    await runCli(["profiles"]);
+    expect(output).toHaveBeenCalledWith(
+      "No profiles connected yet. Run npx @trusty-squire/mcp connect.",
+    );
+    const work = resolveNamedProfileDir("work");
+    const signedInAt = "2026-12-10T12:00:00.000Z";
+    await rebindBrokerProfileAccount(work, "acct_work");
+    await recordProfileSignIn(work, {
+      accountId: "acct_previous",
+      defaultGoogleEmail: "old@example.com",
+      defaultGitHubUsername: "old",
+      signedInGoogleEmails: ["old@example.com"],
+    });
+    await recordProfileSignIn(work, {
+      accountId: "acct_work",
+      signedInAt,
+      signedInGitHubUsernames: ["worker"],
+    });
+    await (
+      await openSessionStorage()
+    ).write({
+      account_id: "acct_work",
+      saved_at: signedInAt,
+      api_base_url: "https://api.invalid",
+      machine_token: "test-machine",
+      agent_session_token: "test-session",
+    });
+    output.mockClear();
+    await runCli(["profiles", "--json"]);
+    expect(output).toHaveBeenCalledOnce();
+    expect(JSON.parse(output.mock.calls[0]![0])).toEqual({
+      profiles: [
+        {
+          name: "default",
+          connected: false,
+          is_default: false,
+          account_id: null,
+          google_email: null,
+          github_username: null,
+          signed_in_at: null,
+        },
+        {
+          name: "work",
+          connected: true,
+          is_default: true,
+          account_id: "acct_work",
+          google_email: null,
+          github_username: "worker",
+          signed_in_at: signedInAt,
+        },
+      ],
+    });
+    output.mockClear();
+    await runCli(["profiles"]);
+    expect(output.mock.calls.flat().join("\n")).toBe(
+      "Trusty Squire\n\n  default  not connected\n* work     @worker   connected",
+    );
+    await recordProfileSignIn(work, { signedInAt, signedInGoogleEmails: ["prior@example.com"] });
+    await recordProfileSignIn(work, {
+      signedInAt: "2026-12-11T12:00:00.000Z",
+      signedInGoogleEmails: ["current@example.com"],
+    });
+    output.mockClear();
+    await runCli(["profiles"]);
+    expect(output.mock.calls.flat().join("\n")).toContain(
+      "* work     current@example.com   connected",
+    );
+
+    const storage = await openSessionStorage();
+    await storage.write({ ...(await storage.read("acct_work"))!, account_id: "acct_legacy" });
+    await writeFile(join(dirname(storage.path), "sessions", "acct_work.json"), "{");
+    output.mockClear();
+    await runCli(["profiles", "--json"]);
+    expect(JSON.parse(output.mock.calls[0]![0]).profiles).toMatchObject([
+      { name: "default", account_id: "acct_legacy", connected: true },
+      { name: "work", account_id: "acct_work", connected: false },
+    ]);
+  } finally {
+    output.mockRestore();
+  }
+});

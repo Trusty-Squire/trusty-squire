@@ -125,12 +125,13 @@ export class OperatorForwarder implements OperatorRpcTransport {
     private readonly options: { deliverCredentials?: true } = {},
   ) {}
 
-  private connect(): Promise<BrokerClient> {
+  private connect(profile?: string): Promise<BrokerClient> {
     if (this.connection === undefined) {
       this.connecting = true;
       this.connection = (async () => {
         const session = await this.guard.bind();
         const client = await connectBroker(this.path, {
+          profile,
           ...(session?.account_id === undefined ? {} : { accountId: session.account_id }),
         });
         this.client = client;
@@ -142,7 +143,7 @@ export class OperatorForwarder implements OperatorRpcTransport {
     return this.connection;
   }
 
-  private async ensureClient(signal?: AbortSignal): Promise<BrokerClient> {
+  private async ensureClient(signal?: AbortSignal, profile?: string): Promise<BrokerClient> {
     if (signal?.aborted) {
       throw signal.reason ?? new BrokerRefusal("cancelled", "Request cancelled before dispatch");
     }
@@ -161,7 +162,7 @@ export class OperatorForwarder implements OperatorRpcTransport {
         reconnecting = true;
       }
     }
-    const client = await awaitOperatorPreparation(this.connect(), signal);
+    const client = await awaitOperatorPreparation(this.connect(profile), signal);
     if (signal?.aborted) {
       throw signal.reason ?? new BrokerRefusal("cancelled", "Request cancelled before dispatch");
     }
@@ -284,7 +285,7 @@ export class OperatorForwarder implements OperatorRpcTransport {
     notifyUser?: BrokerNotifier,
     options?: OpenReplSessionOptions,
   ): Promise<{ sessionId?: string; observation: Record<string, unknown> }> {
-    const client = await this.ensureClient(signal);
+    const client = await this.ensureClient(signal, options?.profile);
     if (!supportsBrokerRpcV1(client.welcome)) {
       throw new BrokerRefusal(
         "broker_upgrade_required",

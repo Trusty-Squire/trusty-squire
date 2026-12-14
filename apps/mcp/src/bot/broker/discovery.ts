@@ -1,3 +1,4 @@
+import { resolveNamedProfileDir } from "../profile-path.js";
 import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { existsSync, lstatSync } from "node:fs";
@@ -13,7 +14,7 @@ import {
   profilePathIdentity,
 } from "../profile.js";
 import { BrokerClient } from "./transport.js";
-import { readBrokerAccountBinding } from "./account-binding.js";
+import { hasNamedProfileBinding, readBrokerAccountBinding } from "./account-binding.js";
 import { BrokerRefusal } from "./refusal.js";
 import { sharedMcpSocketPath } from "./mcp-socket-path.js";
 import {
@@ -400,9 +401,18 @@ async function assertJoinAccount(
   // Enrollment creates the account. Its ceremony must reach the profile's
   // browser even when a previous connect left a different binding behind.
   if (options.ceremony === true) return;
+  // The marker describes the root profile. A named profile can be enrolled
+  // to another account without running a separate service.
+  if (options.profile !== undefined) {
+    const target = await readBrokerAccountBinding(resolveNamedProfileDir(options.profile));
+    if (target !== null) declared = target;
+  }
   if (declared === null) return;
   const clientBinding =
     options.accountId ?? (await readBrokerAccountBinding(profilePathIdentity(profileDir)));
+  if (clientBinding !== declared && clientBinding && options.profile === undefined) {
+    if (await hasNamedProfileBinding(clientBinding)) return;
+  }
   if (clientBinding !== declared) {
     throw new BrokerRefusal(
       "account_mismatch",
@@ -468,6 +478,7 @@ export async function brokerConnectionTarget(
 }
 
 export interface BrokerConnectOptions {
+  profile?: string | undefined;
   accountId?: string | undefined;
   ceremony?: boolean;
   /** When true (the default), a machine with no user service manager may start the broker once. */

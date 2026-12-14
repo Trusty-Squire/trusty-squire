@@ -497,6 +497,28 @@ describe("managed-broker connection discovery", () => {
     }
   });
 
+  it("admits the named account on the shared socket and rejects foreign accounts", async () => {
+    const profile = sandboxProfile();
+    ensureProfile(profile);
+    const work = join(profile, "..", "profiles", "work");
+    mkdirSync(work, { recursive: true });
+    writeFileSync(brokerAccountBindingPath(work), JSON.stringify({ version: 1, accountId: "b" }));
+    const socket = defaultBrokerSocket(profile);
+    await writeProfileMarker(profile, socket, "a");
+    try {
+      for (const options of [{ accountId: "b", profile: "work" }, { accountId: "b" }]) {
+        await expect(brokerConnectionTarget(profile, socket, options)).resolves.toEqual({ socket });
+      }
+      for (const options of [{ accountId: "a", profile: "work" }, { accountId: "c" }]) {
+        await expect(brokerConnectionTarget(profile, socket, options)).rejects.toMatchObject({
+          code: "account_mismatch",
+        });
+      }
+    } finally {
+      await removeBrokerUnitMarker(profile);
+    }
+  });
+
   it("an enrolled client joins a marker whose profile is not yet bound", async () => {
     const profile = sandboxProfile();
     ensureProfile(profile);

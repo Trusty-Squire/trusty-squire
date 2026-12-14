@@ -13,7 +13,8 @@ import {
   type NeedsOwnerActionStatus,
 } from "../bot/broker/protocol.js";
 import { BrokerRefusal } from "../bot/broker/refusal.js";
-import { validateNamedProfileSlug } from "../bot/profile.js";
+import { readBrokerAccountBinding } from "../bot/broker/account-binding.js";
+import { resolveNamedProfileDir, validateNamedProfileSlug } from "../bot/profile.js";
 import { BrokerClient } from "../bot/broker/transport.js";
 import type { ReplTurnResult } from "../bot/repl/protocol.js";
 import {
@@ -39,6 +40,11 @@ export interface ReplCliIo {
   env?: NodeJS.ProcessEnv;
   guard?: Pick<SessionGuard, "bind">;
   hostOptions?: WireReplWorkerHostOptions;
+}
+
+interface AccountIo {
+  guard: ReplCliIo["guard"];
+  env: NodeJS.ProcessEnv;
 }
 
 interface ParsedReplArgs {
@@ -365,7 +371,13 @@ async function readStreamAll(stream: Readable): Promise<string> {
   return Buffer.concat(chunks).toString("utf8");
 }
 
-async function resolveAccount(guard: Pick<SessionGuard, "bind">): Promise<BrokerAccount | undefined> {
+async function resolveAccount(io: AccountIo, profile?: string): Promise<BrokerAccount | undefined> {
+  const explicit = io.env.TRUSTY_SQUIRE_ACCOUNT_ID?.trim();
+  const bound =
+    profile && !io.guard && !explicit
+      ? await readBrokerAccountBinding(resolveNamedProfileDir(profile))
+      : null;
+  const guard = io.guard ?? createSessionGuard({ accountId: explicit || bound || undefined });
   const session = await guard.bind().catch(() => null);
   if (
     session?.account_id &&
@@ -379,6 +391,12 @@ async function resolveAccount(guard: Pick<SessionGuard, "bind">): Promise<Broker
       apiBaseUrl: session.api_base_url,
     };
   }
+  if (profile && (explicit || bound)) {
+    throw new BrokerRefusal(
+      "account_session_missing",
+      `Reconnect profile ${profile} before opening it.`,
+    );
+  }
   return undefined;
 }
 
@@ -386,6 +404,7 @@ async function connectRpcBroker(
   explicitSocketPath: string | undefined,
   env: NodeJS.ProcessEnv,
   account: BrokerAccount | undefined,
+  profile?: string,
 ): Promise<BrokerClient> {
   const configuredEnvSocket = env.TRUSTY_SQUIRE_BROKER_SOCKET?.trim();
   const directSocket = explicitSocketPath ?? (configuredEnvSocket ? configuredEnvSocket : undefined);
@@ -393,6 +412,7 @@ async function connectRpcBroker(
     directSocket !== undefined
       ? await BrokerClient.connect(directSocket, { handshakeTimeoutMs: 5_000 })
       : await connectBroker(resolveBrokerSocket(), {
+          profile,
           ...(account?.accountId !== undefined ? { accountId: account.accountId } : {}),
         });
   if (!supportsBrokerRpcV1(client.welcome)) {
@@ -918,8 +938,7 @@ async function executeScriptAgainstBroker(params: {
   explicitClose?: boolean | undefined;
   json: boolean;
   socketPath?: string | undefined;
-  io: Required<Pick<ReplCliIo, "stdout" | "stderr" | "env" | "guard">> &
-    Pick<ReplCliIo, "hostOptions">;
+  io: Required<Pick<ReplCliIo, "stdout" | "stderr">> & AccountIo & Pick<ReplCliIo, "hostOptions">;
 }): Promise<number> {
   if (params.profile !== undefined && params.ephemeral === true) {
     writeCliError(
@@ -941,10 +960,11 @@ async function executeScriptAgainstBroker(params: {
       return CLI_EXIT_RUNTIME_ERROR;
     }
   }
-  const account = await resolveAccount(params.io.guard);
+  let account: BrokerAccount | undefined;
   let client: BrokerClient;
   try {
-    client = await connectRpcBroker(params.socketPath, params.io.env, account);
+    account = await resolveAccount(params.io, params.profile);
+    client = await connectRpcBroker(params.socketPath, params.io.env, account, params.profile);
   } catch (err) {
     const code = err instanceof BrokerRefusal ? err.code : "broker_unavailable";
     const message = err instanceof Error ? err.message : String(err);
@@ -1109,7 +1129,8 @@ async function runInteractiveRepl(params: {
   explicitClose?: boolean | undefined;
   json: boolean;
   socketPath?: string | undefined;
-  io: Required<Pick<ReplCliIo, "stdin" | "stdout" | "stderr" | "env" | "guard">> &
+  io: Required<Pick<ReplCliIo, "stdin" | "stdout" | "stderr">> &
+    AccountIo &
     Pick<ReplCliIo, "hostOptions">;
 }): Promise<number> {
   if (params.profile !== undefined && params.ephemeral === true) {
@@ -1132,10 +1153,11 @@ async function runInteractiveRepl(params: {
       return CLI_EXIT_RUNTIME_ERROR;
     }
   }
-  const account = await resolveAccount(params.io.guard);
+  let account: BrokerAccount | undefined;
   let client: BrokerClient;
   try {
-    client = await connectRpcBroker(params.socketPath, params.io.env, account);
+    account = await resolveAccount(params.io, params.profile);
+    client = await connectRpcBroker(params.socketPath, params.io.env, account, params.profile);
   } catch (err) {
     const code = err instanceof BrokerRefusal ? err.code : "broker_unavailable";
     const message = err instanceof Error ? err.message : String(err);
@@ -1377,7 +1399,7 @@ async function runInteractiveRepl(params: {
 
 async function runFetchSubcommand(
   args: readonly string[],
-  io: Required<Pick<ReplCliIo, "stdout" | "stderr" | "env" | "guard">>,
+  io: Required<Pick<ReplCliIo, "stdout" | "stderr">> & AccountIo,
 ): Promise<number> {
   let parsed: ParsedFetchArgs;
   try {
@@ -1400,7 +1422,7 @@ async function runFetchSubcommand(
     return CLI_EXIT_USAGE_ERROR;
   }
 
-  const account = await resolveAccount(io.guard);
+  const account = await resolveAccount(io);
   let client: BrokerClient;
   try {
     client = await connectRpcBroker(parsed.socketPath, io.env, account);
@@ -1480,13 +1502,12 @@ export async function runReplCli(argv: readonly string[], rawIo: ReplCliIo = {})
   const stderr = rawIo.stderr ?? process.stderr;
   const isTTY = rawIo.isTTY ?? Boolean((stdin as { isTTY?: boolean }).isTTY);
   const env = rawIo.env ?? process.env;
-  const guard = rawIo.guard ?? createSessionGuard();
   const io = {
     stdin,
     stdout,
     stderr,
     env,
-    guard,
+    guard: rawIo.guard,
     ...(rawIo.hostOptions !== undefined ? { hostOptions: rawIo.hostOptions } : {}),
   };
 

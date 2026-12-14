@@ -201,12 +201,16 @@ export function googleSessionFromAccountPage(
  * profile. The daemon uses an identity-neutral ceremony tab in the shared
  * Chrome and returns only the liveness state. `null` means the check failed.
  */
-export async function probeGoogleSessionInBroker(profileDir: string): Promise<boolean | null> {
+export async function probeGoogleSessionInBroker(
+  profileDir: string,
+  profile?: string,
+): Promise<boolean | null> {
   let client: BrokerClient | undefined;
   try {
     client = await connectBroker(resolveBrokerSocket(profileDir), { ceremony: true });
     const fetched = (await client.call("ceremony", {
       action: "probe_google",
+      ...(profile ? { profile } : {}),
     })) as CeremonyGoogleProbeResult | null;
     if (fetched === null || typeof fetched !== "object") return null;
     if (fetched.state === "signed_in") return true;

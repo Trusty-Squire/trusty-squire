@@ -29,7 +29,14 @@
 // entrypoint guard, no top-level execution.
 
 import process from "node:process";
-import { cpSync, rmSync } from "node:fs";
+import {
+  namedProfilesRootDir,
+  resolveNamedProfileDir,
+  validateNamedProfileSlug,
+} from "../bot/profile-path.js";
+import { readProfileSignInRecord, resolveDefaultDurableProfile } from "../bot/provider-identity.js";
+import { hasNamedProfileBinding, readBrokerAccountBinding } from "../bot/broker/account-binding.js";
+import { cpSync, mkdirSync, rmdirSync, rmSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { loadHarvesterEnvFile } from "../operator-env.js";
@@ -50,21 +57,21 @@ import { detectAsn } from "../bot/index.js";
 import {
   detectProviderSessionsFromProfile,
   confirmLiveGoogleProviderSnapshot,
+  probeGoogleSessionInBroker,
   hasDisplay,
   probeProviderSessionsAfterCeremony,
   requestBrokerCeremony,
   sharedBrowserDisclosureWarning,
 } from "../bot/google-login.js";
-import type { CeremonyView } from "../bot/broker/ceremony.js";
+import { prepareCeremonyRelogin, type CeremonyView } from "../bot/broker/ceremony.js";
 import { namedTunnelConfig, printRemoteSignInBanner } from "../bot/xvfb-display.js";
 import { type OAuthProviderId } from "../bot/oauth-providers.js";
-import { clearBrowserProfile, clearProviderCookies } from "../bot/login-state.js";
 import {
   CHROME_PROFILE_DIR,
+  currentProfileHolderPid,
   PROFILE_BUSY_MESSAGE,
   ProfileBusyError,
   profilePathIdentity,
-  withProfileOperationGuard,
 } from "../bot/profile.js";
 import {
   isBrowserContentionRefusal,
@@ -98,6 +105,10 @@ const DEFAULT_API_BASE = process.env.TRUSTY_SQUIRE_API_BASE ?? "https://trusty-s
 type ProviderArg = "google" | "github";
 
 type Argv = {
+  // Explicit "default" is visible to the caller but never sent as a named profile.
+  explicitProfileName?: string;
+  profileName?: string;
+  newProfile?: boolean;
   command: string;
   target?: AgentTarget;
   apiBase: string;
@@ -149,7 +160,19 @@ function commandFromArgv(argv: readonly string[]): string {
 }
 
 const VALID_FLAGS = {
-  connect: ["--target", "--force-relogin", "--skip-browser", "--no-wait", "--json", "--help", "-h"],
+  profiles: ["--json", "--help", "-h"],
+  connect: [
+    "--profile-name",
+    "--profile",
+    "--new-profile",
+    "--target",
+    "--force-relogin",
+    "--skip-browser",
+    "--no-wait",
+    "--json",
+    "--help",
+    "-h",
+  ],
   settings: ["--target", "--help", "-h"],
   logout: ["--account", "--help", "-h"],
   help: ["--help", "-h"],
@@ -174,7 +197,9 @@ function parseArgs(argv: string[]): Argv {
     );
   }
   if (!Object.hasOwn(VALID_FLAGS, command)) {
-    rejectUsage(`unknown command '${command}'. Valid commands: connect, settings, logout, help`);
+    rejectUsage(
+      `unknown command '${command}'. Valid commands: connect, profiles, settings, logout, help`,
+    );
   }
   const parsedCommand = command as keyof typeof VALID_FLAGS;
   const tokens = command === argv[0] ? argv.slice(1) : argv;
@@ -185,6 +210,7 @@ function parseArgs(argv: string[]): Argv {
   let forceReloginProvider: ProviderArg | undefined;
   let json = false;
   let account: string | undefined;
+  let profileName: string | undefined;
   let showHelp = false;
   const seen = new Set<string>();
   for (let i = 0; i < tokens.length; i++) {
@@ -242,6 +268,28 @@ function parseArgs(argv: string[]): Argv {
       return value;
     };
     switch (flag) {
+      case "--new-profile":
+      case "--profile":
+      case "--profile-name": {
+        if (profileName !== undefined) {
+          if (seen.has("--new-profile")) {
+            rejectUsage("--new-profile cannot be combined with --profile-name or --profile.");
+          }
+          rejectUsage("Specify a profile only once.");
+        }
+        const value = attached ?? tokens[++i];
+        if (flag === "--new-profile" && (!value || value.startsWith("-"))) {
+          rejectUsage("--new-profile requires a name. Use --new-profile=<name>.");
+        }
+        try {
+          profileName = validateNamedProfileSlug(value);
+        } catch {
+          rejectUsage(
+            "Invalid profile name. Use lowercase letters, digits, underscores or hyphens, starting with a letter or digit (1–48 characters).",
+          );
+        }
+        break;
+      }
       case "--target": {
         const value = requiredValue();
         if (!isAgentTarget(value)) {
@@ -284,7 +332,13 @@ function parseArgs(argv: string[]): Argv {
         break;
     }
   }
+  if (seen.has("--new-profile") && profileName === "default") {
+    rejectUsage('The name "default" is reserved. Use --profile-name=default to connect it.');
+  }
   const args: Argv = {
+    ...(profileName ? { explicitProfileName: profileName } : {}),
+    ...(profileName && profileName !== "default" ? { profileName } : {}),
+    ...(seen.has("--new-profile") ? { newProfile: true } : {}),
     command: showHelp ? "help" : parsedCommand,
     apiBase: DEFAULT_API_BASE,
     skipBrowser,
@@ -415,6 +469,9 @@ export async function runCli(argv: string[]): Promise<void> {
     switch (args.command) {
       case "connect":
         await connect(args, argv);
+        return;
+      case "profiles":
+        await listProfiles(args.json);
         return;
       case "logout":
         await logout(args);
@@ -612,12 +669,123 @@ async function resolveConnectTargets(
   return await detectInstalledAgents();
 }
 
+// A ceremony records provider sign-ins without necessarily pinning a default identity.
+function latestSignIn(history?: Readonly<Record<string, string>>): string | null {
+  const entries = Object.entries(history ?? {});
+  entries.sort(([, a], [, b]) => Date.parse(b) - Date.parse(a));
+  return entries[0]?.[0] ?? null;
+}
+
+async function profileSession(
+  storage: Awaited<ReturnType<typeof openSessionStorage>>,
+  binding: string | null,
+  named: boolean,
+  explicitAccountId?: string,
+): Promise<SessionData | null> {
+  if (named) return binding ? storage.readAccountFile(binding) : null;
+  const session = await storage.read(binding ?? explicitAccountId);
+  if (binding) return session?.account_id === binding ? session : null;
+  // The legacy pointer follows the last sign-in, including named profiles.
+  if (session?.account_id && (await hasNamedProfileBinding(session.account_id))) return null;
+  return session;
+}
+
+async function listProfiles(json = false): Promise<void> {
+  const storage = await openSessionStorage();
+  const local = await resolveDefaultDurableProfile({ defaultProfileDir: CHROME_PROFILE_DIR });
+  const profiles = await Promise.all(
+    local.profiles
+      .filter((p) => p.name !== "default")
+      .map(async (p) => {
+        const dir = p.name ? resolveNamedProfileDir(p.name) : CHROME_PROFILE_DIR;
+        const [binding, metadata] = await Promise.all([
+          readBrokerAccountBinding(dir),
+          readProfileSignInRecord(dir),
+        ]);
+        const session = await profileSession(
+          storage,
+          binding,
+          Boolean(p.name),
+          process.env.TRUSTY_SQUIRE_ACCOUNT_ID,
+        ).catch(() => null);
+        const account = binding ?? session?.account_id ?? null;
+        const record = metadata?.accountId && metadata.accountId !== account ? null : metadata;
+        return {
+          name: p.name ?? "default",
+          is_default: p.isDefault,
+          connected: Boolean(
+            session?.machine_token && session.agent_session_token && session.account_id === account,
+          ),
+          account_id: account,
+          google_email: record?.defaultGoogleEmail ?? latestSignIn(record?.googleSignIns),
+          github_username: record?.defaultGitHubUsername ?? latestSignIn(record?.githubSignIns),
+          signed_in_at: record?.signedInAt ?? null,
+        };
+      }),
+  );
+  profiles.sort((a, b) =>
+    a.name === "default" ? -1 : b.name === "default" ? 1 : a.name.localeCompare(b.name),
+  );
+  if (json) {
+    console.log(JSON.stringify({ profiles }));
+    return;
+  }
+  console.log("Trusty Squire\n");
+  if (!profiles.some((p) => p.connected)) {
+    console.log("No profiles connected yet. Run npx @trusty-squire/mcp connect.");
+    return;
+  }
+  const rows = profiles.map((p) => ({
+    name: (p.is_default ? "* " : "  ") + p.name,
+    identity: p.connected
+      ? (p.google_email ?? (p.github_username ? "@" + p.github_username : p.account_id!))
+      : "",
+  }));
+  const width = ui.termWidth();
+  const nameWidth = Math.max(...rows.map((row) => row.name.length)) + 2;
+  const identityWidth = Math.max(...rows.map((row) => row.identity.length)) + 3;
+  for (const row of rows) {
+    const status = row.identity ? "connected" : "not connected";
+    const line =
+      row.name.padEnd(nameWidth) +
+      (row.identity ? row.identity.padEnd(identityWidth) : "") +
+      status;
+    if (line.length <= width) console.log(line);
+    else console.log([row.name, row.identity, status].filter(Boolean).join("\n    "));
+  }
+}
+
+function reserveProfile(name: string): string {
+  const dir = resolveNamedProfileDir(name);
+  mkdirSync(namedProfilesRootDir(), { recursive: true, mode: 0o700 });
+  try {
+    mkdirSync(dir, { mode: 0o700 });
+    return dir;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== "EEXIST") throw error;
+    throw new Error(`Profile "${name}" already exists. Use --profile-name=${name} to connect it.`);
+  }
+}
+
 async function connect(args: Argv, argv: readonly string[] = []): Promise<void> {
   beginConnectRun();
   let reportProfileDir = CHROME_PROFILE_DIR;
   const placed: BrowserPlacementSlot = { value: null, ownBrowserPid: null };
+  const release = () => {
+    if (!placed.reservedProfileDir) return;
+    try {
+      rmdirSync(placed.reservedProfileDir);
+    } catch {
+      // Only an empty, unclaimed reservation is safe to remove.
+    }
+    delete placed.reservedProfileDir;
+  };
   try {
     await ensureLatestVersion(argv);
+    if (args.newProfile && args.profileName) {
+      placed.reservedProfileDir = reserveProfile(args.profileName);
+      process.once("exit", release);
+    }
     const { agents, wantInteractive } = await prepareConnect(args);
     const explicitTarget = args.target !== undefined;
     let context: ConnectTargetContext;
@@ -703,6 +871,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       // never rewrites another harness's account binding.
       targetAgents = [];
       for (const entry of inspected) {
+        if (args.profileName && (entry.accountId || entry.profileDir)) continue;
         const accountDiffers =
           entry.accountId !== undefined &&
           (chosenAccount === undefined || entry.accountId !== chosenAccount);
@@ -716,13 +885,21 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
         targetAgents.push(entry.agent);
       }
     }
-    const canonicalProfileDir = profilePathIdentity(context.profileDir);
+    const brokerProfileDir = profilePathIdentity(
+      args.explicitProfileName ? CHROME_PROFILE_DIR : context.profileDir,
+    );
+    const canonicalProfileDir = args.profileName
+      ? resolveNamedProfileDir(args.profileName)
+      : brokerProfileDir;
+    const binding = await readBrokerAccountBinding(canonicalProfileDir);
+    if (binding) context.accountId = binding;
+    else if (args.profileName) delete context.accountId;
     reportProfileDir = canonicalProfileDir;
     const agentConfigs: AgentConfigPlan[] = targetAgents.map((agent) => ({
       target: agent.target,
       configPath: agent.config_path(),
       skillPath: agent.skill_path(),
-      profileDir: canonicalProfileDir,
+      profileDir: brokerProfileDir,
       agentIdentity: targetAgents.length === 1 ? context.agentIdentity : agent.target,
       ...(!explicitTarget ? { preserveExistingBinding: true } : {}),
     }));
@@ -730,7 +907,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
     const configuredTargetsLabel = targetAgents.length > 0 ? targetsLabel : undefined;
     await withConnectTargetEnvironment(
       {
-        profileDir: canonicalProfileDir,
+        profileDir: brokerProfileDir,
         ...(context.accountId !== undefined ? { accountId: context.accountId } : {}),
         agentIdentity: context.agentIdentity,
       },
@@ -740,13 +917,26 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           profileDir: canonicalProfileDir,
           browser_location: { kind: "none" },
         });
+        const settle = () =>
+          settleAlreadyConnected(
+            args,
+            agentConfigs,
+            targetsLabel,
+            canonicalProfileDir,
+            context.accountId,
+          );
+        // A paired named profile needs no service startup or new browser.
+        // Default connect retains its existing live-ceremony join priority.
+        if (args.profileName && (await settle())) return;
         let live: Extract<CeremonyView, { state: "live" }> | null;
         const brokerSpinner = ui.startTransientSpinner("Starting sign-in…", {
           disabled: args.json === true,
         });
         try {
-          await installBrokerService(canonicalProfileDir);
-          live = await liveBrokerCeremony(canonicalProfileDir, agentConfigs);
+          await installBrokerService(brokerProfileDir);
+          live = args.forceRelogin
+            ? null
+            : await liveBrokerCeremony(brokerProfileDir, agentConfigs, args);
         } finally {
           brokerSpinner.stop();
         }
@@ -760,16 +950,7 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
           );
           return;
         }
-        if (
-          await settleAlreadyConnected(
-            args,
-            agentConfigs,
-            targetsLabel,
-            canonicalProfileDir,
-            context.accountId,
-          )
-        )
-          return;
+        if (!args.profileName && (await settle())) return;
         await runConnectInstall(
           args,
           agentConfigs,
@@ -783,10 +964,15 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       },
     );
   } catch (err) {
+    release();
     if (err instanceof ProfileBusyError || err instanceof BrokerRefusal) {
       const contended = err instanceof ProfileBusyError || isBrowserContentionRefusal(err);
       emitConnectStatus(args, {
-        outcome: contended ? { kind: "profile_busy" } : { kind: "run_failed" },
+        outcome: contended
+          ? { kind: "profile_busy" }
+          : err instanceof BrokerRefusal && err.code === "cookie_clear_failed"
+            ? { kind: "cookie_clear_failed" }
+            : { kind: "run_failed" },
         profileDir: reportProfileDir,
         browser_location: placed.value ?? { kind: "none" },
         ownBrowserPid: placed.ownBrowserPid,
@@ -805,6 +991,8 @@ async function connect(args: Argv, argv: readonly string[] = []): Promise<void> 
       ownBrowserPid: placed.ownBrowserPid,
     });
     throw err;
+  } finally {
+    process.off("exit", release);
   }
 }
 
@@ -875,6 +1063,7 @@ function emitConnectStatus(
 ): void {
   emitConnectReport(
     buildConnectReport({
+      ...(args.explicitProfileName ? { profileName: args.explicitProfileName } : {}),
       outcome: input.outcome,
       holder: snapshotConnectHolder(input.profileDir, input.ownBrowserPid ?? null),
       browser_location: input.browser_location,
@@ -925,15 +1114,23 @@ async function settleAlreadyConnected(
   profileDir: string,
   accountId: string | undefined,
 ): Promise<boolean> {
-  if (args.forceRelogin) return false;
-  const preflight = await checkAlreadyProvisioned(profileDir, accountId);
+  if (args.forceRelogin || args.newProfile || (args.profileName && !accountId)) return false;
+  const preflight = await checkAlreadyProvisioned(profileDir, accountId, args.profileName);
   if (preflight.kind === "ceremony") return false;
   ui.divider();
-  await hydrateArgsFromStoredPreferences(args, accountId);
-  await ensureConsentRecorded(consentFromArgs(args), args.advancedConfigured === true, accountId);
+  const settledAccount = preflight.session.account_id;
+  await hydrateArgsFromStoredPreferences(args, settledAccount);
+  await ensureConsentRecorded(
+    consentFromArgs(args),
+    args.advancedConfigured === true,
+    settledAccount,
+  );
   const providers = preflight.providers;
   const reconnectGithub =
-    providers !== null && !providers.includes("github") && (await offerGithubReloginIfDead(args));
+    !args.profileName &&
+    providers !== null &&
+    !providers.includes("github") &&
+    (await offerGithubReloginIfDead(args));
   if (!reconnectGithub) {
     await writeCeremonyAgentConfigs(agentConfigs, preflight.session);
     emitConnectStatus(args, {
@@ -945,9 +1142,13 @@ async function settleAlreadyConnected(
       profileDir,
       browser_location: { kind: "none" },
     });
-    ui.success(alreadyConnectedMessage(providers, targetsLabel));
+    ui.success(
+      args.explicitProfileName
+        ? `Already connected (profile: ${args.explicitProfileName}).`
+        : alreadyConnectedMessage(providers, targetsLabel),
+    );
     printProviderState(providers);
-    if (providers === null || !providers.includes("google")) {
+    if (!args.profileName && (providers === null || !providers.includes("google"))) {
       ui.hint(
         `Sites needing Google sign-in will prompt lazily via live-share ` +
           `(or run ${ui.code("npx @trusty-squire/mcp connect --force-relogin")} to warm the bot browser).`,
@@ -971,62 +1172,6 @@ async function runConnectInstall(
   wantInteractive: boolean,
   placed: BrowserPlacementSlot,
 ): Promise<void> {
-  // --force-relogin means "redo the OAuth dance from scratch". The scoped
-  // form clears only one provider; bare --force-relogin is the full-profile
-  // account-switch escape hatch.
-  //
-  // clearProviderCookies launches its own short-lived headless Chrome and
-  // fail-fasts while any other browser holds the profile — including the
-  // resident broker's Chrome. Run it BEFORE clearBrowserProfile so an
-  // account-switch on a busy machine is refused at the gate instead of
-  // deleting the profile directory out from under a live Chrome. Both steps
-  // hold ONE profile operation lease (the guard is re-entrant, so the
-  // clear's own inner acquisition nests): releasing between them would let
-  // a browser claim the now-uncontended profile in the window before the
-  // wipe deletes its live user-data-dir. When the clear DOES busy-fail, the
-  // clear now rides the upcoming ceremony instead of hard-refusing the
-  // re-login: the confirm tab signs the providers out through the shared
-  // browser (or the self-launched context, when it wins the profile) — no
-  // second Chrome, no drain.
-  let deferredReloginProviders: OAuthProviderId[] = [];
-  if (args.forceRelogin) {
-    const wanted: OAuthProviderId[] =
-      args.forceReloginProvider !== undefined ? [args.forceReloginProvider] : ["google", "github"];
-    let cleared = false;
-    let busy = false;
-    try {
-      await withProfileOperationGuard(profileDir, async () => {
-        if (args.forceReloginProvider !== undefined) {
-          cleared = await clearProviderCookies(profileDir, args.forceReloginProvider);
-        } else {
-          cleared = await clearProviderCookies(profileDir);
-          if (cleared) clearBrowserProfile(profileDir);
-        }
-      });
-    } catch (err) {
-      if (!(err instanceof ProfileBusyError)) throw err;
-      busy = true;
-    }
-    if (busy) {
-      deferredReloginProviders = wanted;
-      ui.warn(
-        "The bot profile is busy; old provider sessions will be signed out " +
-          "through the browser sign-in instead.",
-      );
-    } else if (!cleared) {
-      emitConnectStatus(args, {
-        outcome: { kind: "cookie_clear_failed" },
-        profileDir,
-        browser_location: { kind: "none" },
-      });
-      ui.fail(
-        "I couldn't verify that the previous provider cookies were cleared. " +
-          "Close every Chrome process using the bot profile and retry with --force-relogin.",
-      );
-      process.exit(1);
-    }
-  }
-
   const consent = consentFromArgs(args);
 
   const signInSpinner = ui.startTransientSpinner("Starting sign-in…", {
@@ -1034,6 +1179,8 @@ async function runConnectInstall(
   });
   let claim: InstallClaimResult;
   try {
+    const brokerDir = args.profileName ? CHROME_PROFILE_DIR : profileDir;
+    const relogin = args.forceRelogin ? await negotiateRelogin(brokerDir, args) : {};
     // Detect egress class so the asn rides along in the install payload
     // (API uses it to correlate captcha failures with network class).
     // Best-effort: a failure returns null and the install continues.
@@ -1062,7 +1209,9 @@ async function runConnectInstall(
     };
     claim = await runInstallClaim(args.apiBase, agentIdentity, baseSession, args.skipBrowser, {
       applyServerPrefs: true,
-      profileDir,
+      profileDir: brokerDir,
+      ...ceremonyTarget(args),
+      ...relogin,
       agentConfigs: [...agentConfigs],
       placed,
       ...(args.forceReloginProvider === undefined
@@ -1075,9 +1224,6 @@ async function runConnectInstall(
           browser_location,
           ownBrowserPid: placed.ownBrowserPid,
         }),
-      ...(deferredReloginProviders.length
-        ? { forceReloginProviders: deferredReloginProviders }
-        : {}),
     });
   } finally {
     signInSpinner.stop();
@@ -1182,18 +1328,50 @@ async function runConnectInstall(
   closeConnect(targetsLabel, wantInteractive);
 }
 
+async function negotiateRelogin(profileDir: string, args: Argv) {
+  // Equal package versions can speak different ceremony protocols. An empty
+  // join waits for pending starts without adding agent configs to a live sign-in.
+  const view = await requestBrokerCeremony(profileDir, { action: "join", agentConfigs: [] });
+  if (view.state !== "none") {
+    throw new BrokerRefusal("ceremony_active", "Finish the open sign-in before forcing a new one.");
+  }
+  const force = args.forceReloginProvider ?? ("all" as const);
+  if (view.brokerRelogin) return { forceRelogin: force };
+  if (args.profileName) {
+    throw new BrokerRefusal(
+      "broker_outdated",
+      "Restart the browser service before refreshing a named profile.",
+    );
+  }
+  // Older brokers only understand provider logout through the sign-in tab.
+  const providers = await prepareCeremonyRelogin(profileDir, force);
+  if (providers.length && args.skipBrowser) {
+    throw new BrokerRefusal("profile_busy", "Close Chrome or retry without --skip-browser.");
+  }
+  return providers.length ? { forceReloginProviders: providers } : {};
+}
+
+function ceremonyTarget(args: Argv) {
+  return {
+    ...(args.profileName ? { profile: args.profileName } : {}),
+    ...(args.newProfile ? { reservedProfile: true as const } : {}),
+  };
+}
+
 // The broker's live ceremony, if any. A broker from before the daemon owned
 // the ceremony cannot be running one, so its refusal is "none", not a failure:
 // an already-connected machine must still settle without it.
 async function liveBrokerCeremony(
   profileDir: string,
   agentConfigs: readonly AgentConfigPlan[],
+  args: Argv,
 ): Promise<Extract<CeremonyView, { state: "live" }> | null> {
   // No listening broker, no live ceremony: do not wait for one to start.
   if (!(await liveUnixSocket(resolveBrokerSocket(profileDir)))) return null;
   try {
     const view = await requestBrokerCeremony(profileDir, {
       action: "join",
+      ...ceremonyTarget(args),
       agentConfigs: [...agentConfigs],
     });
     // From this connect's side, a ceremony that was already running is reused.
@@ -1214,6 +1392,7 @@ export interface CeremonyWaitResult {
 const CEREMONY_WAIT_POLL_MS = 1_500;
 
 export async function waitForBrokerCeremony(options: {
+  profileName?: string;
   profileDir: string;
   ceremony: Extract<CeremonyView, { state: "live" }>;
   targetsLabel?: string;
@@ -1310,9 +1489,11 @@ export async function waitForBrokerCeremony(options: {
     if (settledView.outcome === "completed") {
       const configured = options.targetsLabel?.trim();
       ui.success(
-        configured !== undefined && configured.length > 0
-          ? `Connected — configured ${configured}.`
-          : "Connected.",
+        options.profileName
+          ? `Connected — profile ${options.profileName}${configured ? ` (configured ${configured})` : ""}.`
+          : configured !== undefined && configured.length > 0
+            ? `Connected — configured ${configured}.`
+            : "Connected.",
       );
       return { outcome: "connected" };
     }
@@ -1334,6 +1515,21 @@ async function reportCeremonyHandedOff(
   placed: BrowserPlacementSlot,
   targetsLabel?: string,
 ): Promise<void> {
+  // Once live, only the broker releases the reservation. By the time a waiter
+  // observes expiry another caller may already have reused the name.
+  if (placed.reservedProfileDir && ceremony.reused && !ceremony.reservedProfile) {
+    throw new BrokerRefusal(
+      "broker_outdated",
+      "The broker did not accept the new profile reservation. Restart it and retry.",
+    );
+  }
+  if (ceremony.reservedProfile) delete placed.reservedProfileDir;
+  if (ceremony.deferredRelogin && args.forceRelogin) {
+    ui.warn(
+      "The bot profile is busy; old provider sessions will be signed out " +
+        "through the browser sign-in instead.",
+    );
+  }
   placed.value = ceremony.browser_location;
   emitConnectStatus(args, {
     outcome: { kind: "sign_in_handed_off", confirm_url: ceremony.confirm_url },
@@ -1341,12 +1537,14 @@ async function reportCeremonyHandedOff(
     browser_location: ceremony.browser_location,
     ownBrowserPid: placed.ownBrowserPid,
   });
+  if (args.explicitProfileName) console.error(`Profile: ${args.explicitProfileName}\n`);
   if (ceremony.reused) ui.info("Sign-in already open:");
   if (ceremony.browser_location.kind === "virtual") {
     printRemoteSignInBanner(ceremony.browser_location.url);
   } else if (ceremony.browser_location.kind === "none") {
     printRemoteSignInBanner(ceremony.confirm_url);
   } else {
+    if (args.explicitProfileName) printRemoteSignInBanner(ceremony.confirm_url);
     console.error("\nSign-in opened in your browser.\n");
     const warning = sharedBrowserDisclosureWarning(ceremony.browser_location);
     if (warning !== null) console.error(`${warning}\n`);
@@ -1358,7 +1556,8 @@ async function reportCeremonyHandedOff(
   }
 
   const result = await waitForBrokerCeremony({
-    profileDir,
+    profileDir: args.profileName ? CHROME_PROFILE_DIR : profileDir,
+    ...(args.explicitProfileName ? { profileName: args.explicitProfileName } : {}),
     ceremony,
     ...(targetsLabel !== undefined ? { targetsLabel } : {}),
   });
@@ -1459,14 +1658,20 @@ type CheckedConnectPreflight =
 async function checkAlreadyProvisioned(
   profileDir: string,
   accountId?: string,
+  profileName?: string,
 ): Promise<CheckedConnectPreflight> {
   try {
     const storage = await openSessionStorage();
-    const session = await storage.read(accountId);
+    const session = await profileSession(
+      storage,
+      await readBrokerAccountBinding(profileDir),
+      Boolean(profileName),
+      accountId,
+    );
     if (
       session === null ||
-      session.machine_token === undefined ||
-      session.agent_session_token === undefined ||
+      !session.machine_token ||
+      !session.agent_session_token ||
       session.account_id === undefined
     ) {
       return { kind: "ceremony" };
@@ -1485,8 +1690,16 @@ async function checkAlreadyProvisioned(
     let providers: OAuthProviderId[] | null = null;
     try {
       const snapshot = await detectProviderSessionsFromProfile(profileDir);
-      const liveProviders = await confirmLiveGoogleProviderSnapshot(profileDir, snapshot);
-      providers = liveProviders;
+      providers =
+        profileName && currentProfileHolderPid(profileDir) === null
+          ? snapshot
+          : await confirmLiveGoogleProviderSnapshot(
+              profileDir,
+              snapshot,
+              profileName
+                ? () => probeGoogleSessionInBroker(CHROME_PROFILE_DIR, profileName)
+                : undefined,
+            );
     } catch {
       providers = null;
     }
@@ -1549,6 +1762,7 @@ async function ensureConsentRecorded(
 // `ownBrowserPid` is the Chrome this run launched, so the holder snapshot can
 // tell its own ceremony window apart from another session's.
 interface BrowserPlacementSlot {
+  reservedProfileDir?: string;
   value: ConnectBrowserLocation | null;
   ownBrowserPid: number | null;
 }
@@ -1579,12 +1793,15 @@ async function runInstallClaim(
   skipBrowser: boolean,
   options: {
     applyServerPrefs: boolean;
+    profile?: string;
+    reservedProfile?: boolean;
     profileDir: string;
     agentConfigs: AgentConfigPlan[];
     requestedProvider?: OAuthProviderId;
     placed: BrowserPlacementSlot;
     reportSignInOpen: (confirm_url: string, browser_location: ConnectBrowserLocation) => void;
-    forceReloginProviders?: readonly OAuthProviderId[];
+    forceRelogin?: "all" | OAuthProviderId;
+    forceReloginProviders?: OAuthProviderId[];
   },
 ): Promise<InstallClaimResult> {
   const initiate = await installInitiate(apiBase, agentIdentity, baseSession.machine_token ?? null);
@@ -1603,6 +1820,8 @@ async function runInstallClaim(
   // blocks in the foreground waiting for a pending claim.
   const view = await requestBrokerCeremony(options.profileDir, {
     action: "start",
+    ...(options.profile ? { profile: options.profile } : {}),
+    ...(options.reservedProfile ? { reservedProfile: true as const } : {}),
     confirmUrl: initiate.confirm_url,
     setupCode: initiate.setup_code,
     ...(typeof handoffCapability === "string" && handoffCapability.length > 0 && !skipBrowser
@@ -1614,8 +1833,9 @@ async function runInstallClaim(
     ...(skipBrowser ? { skipBrowser: true } : {}),
     ...(namedTunnel !== null ? { namedTunnel } : {}),
     ...(options.requestedProvider === "github" ? { requestedProvider: "github" as const } : {}),
-    ...(options.forceReloginProviders?.length
-      ? { forceReloginProviders: [...options.forceReloginProviders] }
+    ...(options.forceRelogin ? { forceRelogin: options.forceRelogin } : {}),
+    ...(options.forceReloginProviders
+      ? { forceReloginProviders: options.forceReloginProviders }
       : {}),
     finalize: {
       baseSession,
@@ -1625,7 +1845,10 @@ async function runInstallClaim(
   });
   if (view.state === "live") {
     options.placed.value = view.browser_location;
-    return { kind: "handed_off", ceremony: view };
+    return {
+      kind: "handed_off",
+      ceremony: options.forceReloginProviders ? { ...view, deferredRelogin: true } : view,
+    };
   }
   // A tab no human can see is a tab no human can complete; when it provably
   // cannot be shown, waiting out the deadline would only burn it.
@@ -1696,11 +1919,16 @@ function printHelp(): void {
   console.warn("");
   console.warn(`${chalk.bold("Commands")}`);
   console.warn(`  ${ui.code("connect")}                       set up this machine (default)`);
+  console.warn("  profiles [--json]               list local browser profiles and accounts");
   console.warn(`  ${ui.code("settings")}                      edit registry and OTP choices`);
   console.warn(`  ${ui.code("logout [--account=<id>]")}       clear ONE account's local session`);
   console.warn(`  ${ui.code("help")}                          show this help`);
   console.warn("");
   console.warn(`${chalk.bold("Flags for connect")}`);
+  console.warn(
+    "  --profile-name=<name>          select a profile (alias --profile, default: default)",
+  );
+  console.warn("  --new-profile=<name>           create a profile with a unique name");
   console.warn(`  --target=<${Object.keys(AGENTS).join("|")}>`);
   console.warn(
     `  --skip-browser               sign in with your own browser instead of the bot's Chrome`,

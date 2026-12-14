@@ -229,6 +229,13 @@ export class SessionStore {
     return accounts.length === 1 ? accounts[0]! : null;
   }
 
+  /** Named profiles require a dedicated account file even on mixed-version installs. */
+  async readAccountFile(accountId: string): Promise<SessionData | null> {
+    if (!isSafeAccountKey(accountId)) return null;
+    const entry = parseEntry(await this.readJson(this.accountFile(accountId)));
+    return entry?.account_id === accountId ? entry : null;
+  }
+
   /**
    * One account's entry. With `accountId`, ONLY that account's file — a caller
    * bound to an account never silently reads another's. Without it, the account
