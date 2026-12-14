@@ -624,14 +624,19 @@ export async function openSession(options: OpenClientSessionOptions): Promise<Sq
       : undefined;
   const profile = options.profile ?? envProfile;
   let guard: Pick<SessionGuard, "bind"> | undefined = options.guard;
+  // An injected transport owns account selection, so an explicit profile is
+  // only bound here when openSession builds the transport itself. A profile
+  // pinned by TRUSTY_SQUIRE_PROFILE is checked with any transport, so a pinned
+  // process never runs with a missing or unbound profile.
   if (
     guard === undefined &&
     options.account === undefined &&
     profile !== undefined &&
-    profile !== "default"
+    profile !== "default" &&
+    (options.transport === undefined || envProfile !== undefined)
   ) {
     guard = pinnedProfileGuard(profile);
-    // Fail closed before touching the broker, whichever transport is in use.
+    // Fail closed before touching the broker.
     await guard.bind();
   }
 

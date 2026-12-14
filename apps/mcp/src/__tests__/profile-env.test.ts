@@ -246,13 +246,17 @@ describe("openSession with TRUSTY_SQUIRE_PROFILE", () => {
   });
 
   it("refuses an explicit named profile with no binding before reaching the broker", async () => {
-    const { transport, opened } = fakeTransport();
-    const capabilities = vi.spyOn(transport, "capabilities");
+    // No broker listens here: the refusal must come before any connection.
+    const socketPath = path.join(dir, "absent.sock");
     await expect(
-      openSession({ url: "https://example.test", transport, profile: "work" }),
+      openSession({ url: "https://example.test", socketPath, profile: "work" }),
     ).rejects.toMatchObject({ code: "profile_unbound" });
-    expect(capabilities).not.toHaveBeenCalled();
-    expect(opened).toEqual([]);
+  });
+
+  it("leaves account selection to an injected transport for an explicit profile", async () => {
+    const { transport, opened } = fakeTransport();
+    await (await openSession({ url: "https://example.test", transport, profile: "work" })).close();
+    expect(opened[0]).toMatchObject({ profile: "work" });
   });
 
   it.each(["explicit", "env"] as const)(
