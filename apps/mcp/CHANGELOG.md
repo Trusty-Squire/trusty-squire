@@ -1,5 +1,11 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.8 (2026-12-13)
+
+- Support `TRUSTY_SQUIRE_PROFILE=<name>` to pin a process (CLI, relay, MCP server, broker daemon, and client) to a named profile and its bound account, refusing to fall back to the default profile when unbound or missing (#1306).
+- Fit live-share viewports before painting the first frame and hand off setup directly from `/install` into live share (#1305).
+- Connect and list multiple named Chrome profiles and accounts (`connect --new-profile=<name>`, `--profile-name=<name>`, `profiles`) through one shared broker (#1302).
+
 ## 1.4.1-rc.7 (2026-12-13)
 
 - Fix Linux systemd specifier and `%`-escaping handling in the broker service installer so upgrades and `connect --force-relogin` expand `%h` / `%t` / `%%` safely, self-heal units already corrupted with doubled `%` socket paths, and wait for an activating broker without unnecessary restarts (#1301).
