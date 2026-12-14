@@ -1082,6 +1082,7 @@
       let viewportId = 0;
       let historyState = {};
       let lastVerifiedUrl = "";
+      let navigationEpoch = 0;
       let statusNoticeTimer = null;
       function clearStatusNotice() {
         if (statusNoticeTimer !== null) {
@@ -1505,6 +1506,7 @@
             originBar.textContent = verifiedOrigin || verifiedUrl || "about:blank";
             originBar.title = verifiedUrl || verifiedOrigin;
             if (verifiedUrl && lastVerifiedUrl && verifiedUrl !== lastVerifiedUrl) {
+              navigationEpoch++;
               if (document.activeElement === keyboard) keyboard.blur();
             }
             if (verifiedUrl) lastVerifiedUrl = verifiedUrl;
@@ -1522,6 +1524,7 @@
             handbackBtn.hidden = message.state !== "human";
           }
           if (message.type === "handoff_pending") {
+            navigationEpoch++;
             human = false;
             viewerControlsViewport = false;
             updateNavigation();
@@ -1541,6 +1544,7 @@
         };
         ws.onclose = (event) => {
           if (socket !== ws) return;
+          navigationEpoch++;
           frameEpoch++;
           nextFrame = null;
           paintedFrame = null;
@@ -1770,11 +1774,33 @@
           showStatusNotice("Clipboard unavailable — use your keyboard paste");
           return;
         }
+        const startSocket = socket;
+        const startUrl = lastVerifiedUrl;
+        const startEpoch = navigationEpoch;
+        if (!startSocket || startSocket.readyState !== WebSocket.OPEN) return;
         try {
           const text = await navigator.clipboard.readText();
-          if (text) sendText(text);
+          if (
+            !text ||
+            permanentEnd ||
+            !handoffPending.hidden ||
+            socket !== startSocket ||
+            socket.readyState !== WebSocket.OPEN ||
+            navigationEpoch !== startEpoch ||
+            lastVerifiedUrl !== startUrl
+          ) {
+            return;
+          }
+          sendText(text);
         } catch {
-          showStatusNotice("Clipboard unavailable — use your keyboard paste");
+          if (
+            socket === startSocket &&
+            navigationEpoch === startEpoch &&
+            lastVerifiedUrl === startUrl &&
+            document.body.dataset.wsState === "live"
+          ) {
+            showStatusNotice("Clipboard unavailable — use your keyboard paste");
+          }
         }
       };
       keyboard.addEventListener("input", () => {

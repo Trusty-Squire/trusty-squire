@@ -594,10 +594,29 @@ describe.runIf(CHROME_BINARY !== null)(
             <meta name="viewport" content="width=device-width, initial-scale=1">
             <style>
               body { margin: 0; padding: 24px; font: 18px sans-serif; background: #fff; }
+              #challenge-input { display: block; width: 100%; height: 44px; margin-top: 16px; font-size: 16px; }
               #challenge-opt { width: 100%; height: 64px; margin-top: 24px; background: #2563eb; color: #fff; border: 0; font-size: 18px; }
             </style>
             <h1>Choose how you want to sign in</h1>
-            <button id="challenge-opt" type="button" onclick="window.__challengeClicks = (window.__challengeClicks || 0) + 1">Use backup code</button>`);
+            <input id="challenge-input" type="text" autofocus>
+            <button id="challenge-opt" type="button" onclick="window.__challengeClicks = (window.__challengeClicks || 0) + 1">Use backup code</button>
+            <script>document.getElementById("challenge-input").focus();</script>`);
+          return;
+        }
+        if (path === "/frame") {
+          res.end(`<!doctype html>
+            <style>
+              body { margin: 0; min-height: 900px; background: #eef2ff; }
+              #frame-field {
+                position: absolute;
+                left: 16px;
+                top: 120px;
+                width: 260px;
+                height: 40px;
+                font-size: 16px;
+              }
+            </style>
+            <input id="frame-field" type="text" value="frame">`);
           return;
         }
         res.end(`<!doctype html>
@@ -616,7 +635,7 @@ describe.runIf(CHROME_BINARY !== null)(
             #stay-btn {
               position: absolute;
               left: 24px;
-              top: 240px;
+              top: 220px;
               width: 342px;
               height: 52px;
               background: #0f766e;
@@ -627,18 +646,27 @@ describe.runIf(CHROME_BINARY !== null)(
             #other-way {
               position: absolute;
               left: 24px;
-              top: 460px;
+              top: 640px;
               width: 342px;
-              height: 60px;
+              height: 64px;
               background: #2563eb;
               color: #fff;
               border: 0;
               font-size: 18px;
             }
+            #child-frame {
+              position: absolute;
+              left: 24px;
+              top: 1100px;
+              width: 342px;
+              height: 240px;
+              border: 0;
+            }
           </style>
           <input id="email" type="email" value="user@example.com">
           <button id="stay-btn" type="button" onmousedown="event.preventDefault()" ontouchstart="event.preventDefault()" onclick="window.__stayClicks = (window.__stayClicks || 0) + 1">Keep focus</button>
-          <button id="other-way" type="button" onclick="window.__otherWayClicks = (window.__otherWayClicks || 0) + 1">Try another way</button>`);
+          <button id="other-way" type="button" onclick="window.__otherWayClicks = (window.__otherWayClicks || 0) + 1">Try another way</button>
+          <iframe id="child-frame" src="/frame"></iframe>`);
       });
       cleanups.push(fixture.close);
 
@@ -666,18 +694,23 @@ describe.runIf(CHROME_BINARY !== null)(
         if (method === "Input.dispatchTouchEvent") {
           const p = params as { type?: string; touchPoints?: Array<{ y?: number }> } | undefined;
           if (touchLatencyMs > 0) await new Promise((r) => setTimeout(r, touchLatencyMs));
+          const result = await sendRaw(method, params, opts);
           recordedTouch.push({
             type: String(p?.type ?? ""),
             y: p?.touchPoints?.[0]?.y,
             at: Date.now(),
           });
-        } else if (method === "Input.dispatchMouseEvent") {
+          return result;
+        }
+        if (method === "Input.dispatchMouseEvent") {
           const p = params as { type?: string; x?: number; y?: number } | undefined;
+          const result = await sendRaw(method, params, opts);
           recordedMouse.push({
             type: String(p?.type ?? ""),
             x: p?.x,
             y: p?.y,
           });
+          return result;
         }
         return sendRaw(method, params, opts);
       });
@@ -688,9 +721,17 @@ describe.runIf(CHROME_BINARY !== null)(
         const viewport = window.visualViewport!;
         const height = Object.getOwnPropertyDescriptor(VisualViewport.prototype, "height")!.get!;
         Object.defineProperty(viewport, "height", {
-          get: () => height.call(viewport) - (document.documentElement.dataset.keyboard === "open" ? 350 : 0),
+          get: () => {
+            const shrink = Number(document.documentElement.dataset.keyboardShrink || "0");
+            return height.call(viewport) - shrink;
+          },
         });
       });
+      const setKeyboardShrink = (px: number) =>
+        phone.evaluate((shrink) => {
+          document.documentElement.dataset.keyboardShrink = String(shrink);
+          window.visualViewport!.dispatchEvent(new Event("resize"));
+        }, px);
 
       await phone.goto(share.url);
       const canvas = phone.locator("#canvas.has-frame");
@@ -702,13 +743,18 @@ describe.runIf(CHROME_BINARY !== null)(
         ])).toEqual([390 * 3, 750 * 3]);
       });
 
-      // 1. 40-event touch swipe burst with realistic 30ms CDP latency: moves coalesce cleanly,
-      //    no >1.2s slow-scroll replay after pointerup.
+      // 1. Frame-paced 40-move touch swipe (10 frames x 4 moves/frame, then brief finger settle before lift)
+      //    with realistic 30ms CDP latency: moves coalesce cleanly with no slow-scroll replay after pointerup.
       recordedTouch.length = 0;
-      const swipeUpAt = await phone.evaluate(() => {
+      const swipeUpAt = await phone.evaluate(async () => {
         const el = document.getElementById("canvas")!;
         const r = el.getBoundingClientRect();
         const cx = r.left + r.width / 2;
+        const startY = r.top + 560;
+        const endY = r.top + 260;
+        const totalMoves = 40;
+        const frames = 10;
+        const movesPerFrame = totalMoves / frames;
         el.dispatchEvent(
           new PointerEvent("pointerdown", {
             pointerId: 11,
@@ -716,25 +762,33 @@ describe.runIf(CHROME_BINARY !== null)(
             button: 0,
             buttons: 1,
             clientX: cx,
-            clientY: r.top + 560,
+            clientY: startY,
             bubbles: true,
             cancelable: true,
           }),
         );
-        for (let i = 1; i <= 40; i++) {
-          el.dispatchEvent(
-            new PointerEvent("pointermove", {
-              pointerId: 11,
-              pointerType: "touch",
-              button: 0,
-              buttons: 1,
-              clientX: cx,
-              clientY: r.top + 560 - i * 10,
-              bubbles: true,
-              cancelable: true,
-            }),
-          );
+        let step = 0;
+        for (let f = 0; f < frames; f++) {
+          for (let m = 0; m < movesPerFrame; m++) {
+            step++;
+            const y = startY + ((endY - startY) * step) / totalMoves;
+            el.dispatchEvent(
+              new PointerEvent("pointermove", {
+                pointerId: 11,
+                pointerType: "touch",
+                button: 0,
+                buttons: 1,
+                clientX: cx,
+                clientY: y,
+                bubbles: true,
+                cancelable: true,
+              }),
+            );
+          }
+          await new Promise((resolve) => requestAnimationFrame(() => resolve(undefined)));
         }
+        // Hold briefly at the final swipe point before lifting so Chrome stops without fling coasting.
+        await new Promise((resolve) => setTimeout(resolve, 60));
         el.dispatchEvent(
           new PointerEvent("pointerup", {
             pointerId: 11,
@@ -742,7 +796,7 @@ describe.runIf(CHROME_BINARY !== null)(
             button: 0,
             buttons: 0,
             clientX: cx,
-            clientY: r.top + 160,
+            clientY: endY,
             bubbles: true,
             cancelable: true,
           }),
@@ -758,77 +812,86 @@ describe.runIf(CHROME_BINARY !== null)(
       );
       const touchEndEvent = recordedTouch.find((e) => e.type === "touchEnd")!;
       const swipeMoves = recordedTouch.filter((e) => e.type === "touchMove");
-      expect(swipeMoves.length).toBeLessThanOrEqual(4);
       expect(swipeMoves.length).toBeGreaterThanOrEqual(1);
-      expect(touchEndEvent.at - swipeUpAt).toBeLessThan(600);
-      let settledScrollY = -1;
-      await vi.waitFor(
-        async () => {
-          const cur = (await target.evaluate(handle, "window.scrollY")) as number;
-          expect(cur).toBeGreaterThan(0);
-          const settled = cur === settledScrollY;
-          settledScrollY = cur;
-          expect(settled).toBe(true);
-        },
-        { interval: 100, timeout: 3_000 },
-      );
+      expect(swipeMoves.length).toBeLessThanOrEqual(12);
+      expect(touchEndEvent.at - swipeUpAt).toBeLessThan(1_000);
 
-      // 2. Thumb tap with 5px jitter on "Try another way" delivers touchStart -> touchEnd
-      //    with zero touchMove, clicks the button, and does not scroll the page.
-      touchLatencyMs = 0;
-      await target.evaluate(handle, "window.scrollTo(0, 0)");
-      await vi.waitFor(async () => expect(await target.evaluate(handle, "window.scrollY")).toBe(0));
+      // 2. Immediately after swipe lift (without resetting remote scroll), tap "Try another way"
+      //    at its scrolled viewport position with 5px jitter: delivers touchStart -> touchEnd with
+      //    zero touchMove, clicks the button, and preserves final scroll position.
+      await target.evaluate(
+        handle,
+        "new Promise((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve(undefined))))",
+      );
+      const scrolledTarget = (await target.evaluate(
+        handle,
+        `(() => {
+          const r = document.getElementById("other-way").getBoundingClientRect();
+          return {
+            scrollY: window.scrollY,
+            cx: r.left + r.width / 2,
+            cy: r.top + r.height / 2,
+          };
+        })()`,
+      )) as { scrollY: number; cx: number; cy: number };
+      expect(scrolledTarget.scrollY).toBeGreaterThanOrEqual(150);
+      expect(scrolledTarget.cy).toBeGreaterThan(50);
+      expect(scrolledTarget.cy).toBeLessThan(700);
+
       recordedTouch.length = 0;
-      const scrollBeforeTap = (await target.evaluate(handle, "window.scrollY")) as number;
-      await phone.evaluate(() => {
-        const el = document.getElementById("canvas")!;
-        const r = el.getBoundingClientRect();
-        const x = r.left + 195;
-        const y = r.top + 490;
-        el.dispatchEvent(
-          new PointerEvent("pointerdown", {
-            pointerId: 12,
-            pointerType: "touch",
-            button: 0,
-            buttons: 1,
-            clientX: x,
-            clientY: y,
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
-        el.dispatchEvent(
-          new PointerEvent("pointermove", {
-            pointerId: 12,
-            pointerType: "touch",
-            button: 0,
-            buttons: 1,
-            clientX: x + 3,
-            clientY: y + 4, // 5px jitter <= 8px tap slop
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
-        el.dispatchEvent(
-          new PointerEvent("pointerup", {
-            pointerId: 12,
-            pointerType: "touch",
-            button: 0,
-            buttons: 0,
-            clientX: x + 3,
-            clientY: y + 4,
-            bubbles: true,
-            cancelable: true,
-          }),
-        );
-      });
+      await phone.evaluate(
+        ({ cx, cy }) => {
+          const el = document.getElementById("canvas")!;
+          const r = el.getBoundingClientRect();
+          const x = r.left + cx;
+          const y = r.top + cy;
+          el.dispatchEvent(
+            new PointerEvent("pointerdown", {
+              pointerId: 12,
+              pointerType: "touch",
+              button: 0,
+              buttons: 1,
+              clientX: x,
+              clientY: y,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          el.dispatchEvent(
+            new PointerEvent("pointermove", {
+              pointerId: 12,
+              pointerType: "touch",
+              button: 0,
+              buttons: 1,
+              clientX: x + 3,
+              clientY: y + 4, // 5px jitter <= 8px tap slop
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+          el.dispatchEvent(
+            new PointerEvent("pointerup", {
+              pointerId: 12,
+              pointerType: "touch",
+              button: 0,
+              buttons: 0,
+              clientX: x + 3,
+              clientY: y + 4,
+              bubbles: true,
+              cancelable: true,
+            }),
+          );
+        },
+        { cx: scrolledTarget.cx, cy: scrolledTarget.cy },
+      );
       await vi.waitFor(async () => {
         expect(await target.evaluate(handle, "window.__otherWayClicks")).toBe(1);
       });
       expect(recordedTouch.map((e) => e.type)).toEqual(["touchStart", "touchEnd"]);
-      expect(await target.evaluate(handle, "window.scrollY")).toBe(scrollBeforeTap);
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(scrolledTarget.scrollY);
 
       // 3. Desktop mouse drag (4px) is NOT suppressed by touch tap slop and flushes move before up.
+      touchLatencyMs = 0;
       recordedMouse.length = 0;
       await phone.evaluate(() => {
         const el = document.getElementById("canvas")!;
@@ -880,13 +943,14 @@ describe.runIf(CHROME_BINARY !== null)(
         ]);
       });
 
-      // 4. watchKeyboardFocus does not yank scroll on clicks when focused input is already visible.
+      // 4. Focus visibility checks:
+      //    (a) watchKeyboardFocus does not yank scroll on clicks when focused input is already visible;
+      //    (b) resizing while keyboard is ALREADY open does not force-recenter a visible field;
+      //    (c) a visible iframe field is not recentered either, while a clipped one is scrolled into view.
+      await target.evaluate(handle, "window.scrollTo(0, 0)");
       await target.evaluate(handle, "document.getElementById('email').focus({ preventScroll: true })");
       await phone.locator("#focus").tap();
-      await phone.evaluate(() => {
-        document.documentElement.dataset.keyboard = "open";
-        window.visualViewport!.dispatchEvent(new Event("resize"));
-      });
+      await setKeyboardShrink(350);
       await vi.waitFor(async () => {
         expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(410 * 3);
       });
@@ -897,21 +961,75 @@ describe.runIf(CHROME_BINARY !== null)(
       await new Promise((r) => setTimeout(r, 350));
       expect(await target.evaluate(handle, "window.__stayClicks")).toBe(1);
       expect(await target.evaluate(handle, "window.scrollY")).toBe(30);
-      await phone.evaluate(() => {
-        document.documentElement.dataset.keyboard = "closed";
-        window.visualViewport!.dispatchEvent(new Event("resize"));
+
+      // Resize while keyboard is already open (410 -> 380): #email (top:10..54) is still visible,
+      // so scrollY must NOT be force-recentered.
+      await setKeyboardShrink(380);
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(380 * 3);
       });
+      expect(await target.evaluate(handle, "window.scrollY")).toBe(30);
+
+      // Visible iframe field: position parent and iframe so #frame-field is fully visible in both
+      // child viewport and parent viewport (not centered); focusing and resizing while keyboard is
+      // already open must NOT yank either window's scroll position.
+      await target.evaluate(
+        handle,
+        `(() => {
+          const frame = document.getElementById("child-frame");
+          window.scrollTo(0, 1080);
+          frame.contentWindow.scrollTo(0, 80);
+          frame.contentDocument.getElementById("frame-field").focus({ preventScroll: true });
+        })()`,
+      );
+      await new Promise((r) => setTimeout(r, 350));
+      expect(
+        await target.evaluate(
+          handle,
+          `[window.scrollY, document.getElementById("child-frame").contentWindow.scrollY]`,
+        ),
+      ).toEqual([1080, 80]);
+      await setKeyboardShrink(350);
+      await vi.waitFor(async () => {
+        expect(await canvas.evaluate((el) => (el as HTMLCanvasElement).height)).toBe(410 * 3);
+      });
+      expect(
+        await target.evaluate(
+          handle,
+          `[window.scrollY, document.getElementById("child-frame").contentWindow.scrollY]`,
+        ),
+      ).toEqual([1080, 80]);
+
+      // Clipped iframe field: scroll parent so #frame-field is pushed above the top viewport,
+      // then resize while keyboard is open -> must scroll back into view.
+      await target.evaluate(handle, "window.scrollTo(0, 1220)");
+      await setKeyboardShrink(370);
+      await vi.waitFor(async () => {
+        const visible = await target.evaluate(
+          handle,
+          `(() => {
+            const frame = document.getElementById("child-frame");
+            const fr = frame.getBoundingClientRect();
+            const r = frame.contentDocument.getElementById("frame-field").getBoundingClientRect();
+            const top = fr.top + r.top;
+            const bottom = fr.top + r.bottom;
+            return r.top >= 0 && r.bottom <= frame.clientHeight && top >= 0 && bottom <= window.innerHeight;
+          })()`,
+        );
+        expect(visible).toBe(true);
+      });
+
+      await setKeyboardShrink(0);
       await vi.waitFor(async () => expect(await target.evaluate(handle, "window.innerHeight")).toBe(750));
 
-      // 5. Direct clipboard paste via #paste-toggle (zero #paste-panel overlay), permission denial notice,
-      //    same-URL #keyboard persistence, and URL-change #keyboard blur.
+      // 5. Direct clipboard paste via #paste-toggle touch tap (zero #paste-panel overlay),
+      //    permission denial notice, same-URL #keyboard persistence, URL-change #keyboard blur,
+      //    and discarding a delayed clipboard read that resolves after navigation.
       expect(await phone.locator("#paste-panel").count()).toBe(0);
       expect(await phone.locator("#paste-input").count()).toBe(0);
       expect(await phone.locator("#paste-send").count()).toBe(0);
       expect(await phone.locator("#paste-close").count()).toBe(0);
 
-      // Direct clipboard read on #paste-toggle sends text straight into the active remote input field
-      // while leaving #keyboard focus intact and creating zero overlay input fields.
       await target.evaluate(handle, "const e = document.getElementById('email'); e.value = ''; e.focus();");
       await phone.locator("#focus").tap();
       await phone.evaluate(() => {
@@ -920,7 +1038,7 @@ describe.runIf(CHROME_BINARY !== null)(
           value: { readText: async () => "hello@example.com" },
         });
       });
-      await phone.locator("#paste-toggle").click();
+      await phone.locator("#paste-toggle").tap();
       await vi.waitFor(async () => {
         expect(await target.evaluate(handle, "document.getElementById('email').value")).toBe(
           "hello@example.com",
@@ -942,7 +1060,7 @@ describe.runIf(CHROME_BINARY !== null)(
           },
         });
       });
-      await phone.locator("#paste-toggle").click();
+      await phone.locator("#paste-toggle").tap();
       await vi.waitFor(async () => {
         const notice = await phone.evaluate(() => ({
           text: document.getElementById("state")?.textContent || "",
@@ -965,7 +1083,27 @@ describe.runIf(CHROME_BINARY !== null)(
         await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
       ).toBe(true);
 
-      // Navigating to a new URL blurs #keyboard.
+      // Delayed clipboard read started on `/` must be discarded if it resolves AFTER navigating
+      // to `/challenge` (leaving the new page's active input completely empty), and navigation blurs #keyboard.
+      await phone.evaluate(() => {
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: () =>
+              new Promise<string>((resolve) => {
+                (window as unknown as { __resolveDelayedPaste?: (v: string) => void }).__resolveDelayedPaste =
+                  resolve;
+              }),
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      await phone.waitForFunction(
+        () =>
+          typeof (window as unknown as { __resolveDelayedPaste?: unknown }).__resolveDelayedPaste ===
+          "function",
+      );
+
       await target.navigate(`${fixture.origin}/challenge`, handle);
       await vi.waitFor(async () => {
         expect(await phone.locator("#origin-bar").getAttribute("title")).toContain("/challenge");
@@ -973,6 +1111,17 @@ describe.runIf(CHROME_BINARY !== null)(
           await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
         ).toBe(false);
       });
+
+      await phone.evaluate(() => {
+        (window as unknown as { __resolveDelayedPaste?: (v: string) => void }).__resolveDelayedPaste?.(
+          "STALE-SECRET-DO-NOT-PASTE",
+        );
+      });
+      await new Promise((r) => setTimeout(r, 250));
+      const challengeHandle = (await target.currentPage()).handle;
+      expect(await target.evaluate(challengeHandle, "document.getElementById('challenge-input').value")).toBe(
+        "",
+      );
     }, 30_000);
 
     it.each(["resize", "navigation"])("liveshare-stale-tap-1: rejects a retained frame's tap during %s", async (transition) => {

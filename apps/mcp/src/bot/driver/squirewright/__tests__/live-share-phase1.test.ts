@@ -2617,4 +2617,129 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(mouseEvents[mouseEvents.length - 1]!.params?.type).toBe("mouseReleased");
     expect(dragElapsedMs).toBeLessThan(400);
   });
+
+  it("preserves queued input order, touch release, and handback under queue saturation and coalesces superseded viewport work", async () => {
+    const fake = createFakeDriver();
+    const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+    cleanups.push(() => gateway.close());
+    const provider = createSquirewrightLiveShareProvider(fake.driver, { gateway });
+    cleanups.push(async () => {
+      await provider.stopShare();
+    });
+    const share = await provider.startShare({
+      mode: "takeover",
+      handle: {
+        contextId: asOpaqueContextId("ctx-sat"),
+        pageId: asOpaquePageId("page-sat"),
+        docGen: asDocumentGeneration(1),
+      },
+    });
+    const viewer = await openViewer(share.url, "w=390&h=750&dpr=3&m=1&kb=0&frameInput=1");
+    cleanups.push(() => viewer.ws.close());
+    const initial = await viewer.waitFor((m) => m.type === "frame");
+    const frameRevision = initial.frameRevision as number;
+
+    const sendRaw = fake.driver.client.send.bind(fake.driver.client);
+    let releaseFirstTouch!: () => void;
+    let firstTouchHeld = false;
+    const firstTouchGate = new Promise<void>((resolve) => {
+      releaseFirstTouch = resolve;
+    });
+    let setMetricsCalls = 0;
+    vi.spyOn(fake.driver.client, "send").mockImplementation(async (method, params, opts) => {
+      if (method === "Input.dispatchTouchEvent" && params?.type === "touchStart" && !firstTouchHeld) {
+        firstTouchHeld = true;
+        await firstTouchGate;
+      }
+      if (method === "Emulation.setDeviceMetricsOverride") {
+        setMetricsCalls++;
+      }
+      return sendRaw(method, params, opts);
+    });
+
+    const sendMsg = (msg: Record<string, unknown>) => viewer.ws.send(JSON.stringify(msg));
+
+    // Hold touchStart in flight while flooding 265 ordered keys (exceeds 256 cap),
+    // followed by a touch release and handback.
+    sendMsg({ type: "touch", phase: "start", frameRevision, x: 0.5, y: 0.5 });
+    await vi.waitFor(() => expect(firstTouchHeld).toBe(true));
+
+    for (let i = 0; i < 265; i++) {
+      const ch = i === 0 ? "A" : i === 255 ? "Z" : i >= 256 ? "!" : "x";
+      sendMsg({ type: "text", text: ch });
+    }
+    sendMsg({ type: "touch", phase: "end", frameRevision, x: 0.5, y: 0.5 });
+    sendMsg({ type: "handback" });
+
+    // Ensure every WS frame has reached the server before releasing the in-flight touchStart.
+    await new Promise<void>((resolve) => {
+      viewer.ws.once("pong", () => resolve());
+      viewer.ws.ping();
+    });
+
+    releaseFirstTouch();
+
+    await vi.waitFor(() => expect(provider.getControlState()).toBe("agent"), { timeout: 3_000 });
+
+    const keyDowns = fake.sentCdp
+      .filter((c) => c.method === "Input.dispatchKeyEvent" && c.params?.type === "keyDown")
+      .map((c) => String(c.params?.key ?? ""));
+    // First 256 discrete text chunks execute in exact order with zero silent eviction; excess drops at ingress.
+    expect(keyDowns).toHaveLength(256);
+    expect(keyDowns[0]).toBe("A");
+    expect(keyDowns[255]).toBe("Z");
+    expect(keyDowns).not.toContain("!");
+
+    // Touch release executes after the queued text chunks and before handback clears control.
+    const touchTypes = fake.sentCdp
+      .filter((c) => c.method === "Input.dispatchTouchEvent")
+      .map((c) => c.params?.type);
+    expect(touchTypes).toEqual(["touchStart", "touchEnd"]);
+    let lastKeyIdx = -1;
+    for (let i = fake.sentCdp.length - 1; i >= 0; i--) {
+      const c = fake.sentCdp[i]!;
+      if (c.method === "Input.dispatchKeyEvent" && c.params?.key === "Z") {
+        lastKeyIdx = i;
+        break;
+      }
+    }
+    const touchEndIdx = fake.sentCdp.findIndex(
+      (c) => c.method === "Input.dispatchTouchEvent" && c.params?.type === "touchEnd",
+    );
+    const clearViewportIdx = fake.sentCdp.findIndex(
+      (c) => c.method === "Emulation.clearDeviceMetricsOverride",
+    );
+    expect(touchEndIdx).toBeGreaterThan(lastKeyIdx);
+    expect(clearViewportIdx).toBeGreaterThan(touchEndIdx);
+
+    // Re-claim human control and verify rapid superseded viewport requests coalesce to the latest height.
+    const viewer2 = await connectViewer(viewer.streamUrl, viewer.cookieHeader, viewer.origin);
+    cleanups.push(() => viewer2.ws.close());
+    const v2Frame = await viewer2.waitFor((m) => m.type === "frame");
+    const v2Rev = v2Frame.frameRevision as number;
+    viewer2.ws.send(
+      JSON.stringify({ type: "pointer", phase: "down", frameRevision: v2Rev, x: 0.5, y: 0.5, button: "left" }),
+    );
+    viewer2.ws.send(
+      JSON.stringify({ type: "pointer", phase: "up", frameRevision: v2Rev, x: 0.5, y: 0.5, button: "left" }),
+    );
+    await vi.waitFor(() => expect(provider.getControlState()).toBe("human"));
+
+    setMetricsCalls = 0;
+    for (let h = 600; h < 612; h++) {
+      viewer2.ws.send(
+        JSON.stringify({
+          type: "viewport",
+          width: 390,
+          height: h,
+          deviceScaleFactor: 3,
+          mobile: true,
+          keyboardOpen: false,
+          viewportId: h,
+        }),
+      );
+    }
+    await viewer2.waitFor((m) => m.type === "frame" && m.viewportId === 611);
+    expect(setMetricsCalls).toBeLessThanOrEqual(2);
+  });
 });
