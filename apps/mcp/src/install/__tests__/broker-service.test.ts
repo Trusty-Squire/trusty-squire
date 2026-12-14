@@ -4,7 +4,7 @@ import type * as Singleton from "../../bot/broker/singleton.js";
 import { execFileSync, spawnSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join, dirname } from "node:path";
-import { homedir } from "node:os";
+import { homedir, userInfo } from "node:os";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import {
   brokerServiceName,
@@ -17,7 +17,7 @@ import {
   type BrokerServiceConfig,
 } from "../broker-service.js";
 import { VERSION } from "../../version.js";
-import { liveUnixSocket, probeBrokerServingVersion } from "../../bot/broker/discovery.js";
+import { defaultBrokerSocket, liveUnixSocket, probeBrokerServingVersion } from "../../bot/broker/discovery.js";
 import { ensureOnDemandBroker, userServiceManagerAvailable } from "../../bot/broker/on-demand.js";
 import {
   readBrokerUnitMarkerSync,
@@ -208,6 +208,104 @@ it("reuses an up-to-date externally maintained unit and its custom socket withou
   expect(liveUnixSocket).toHaveBeenCalledWith(socket);
   expect(await readFile(unitPath, "utf8")).toBe("# maintained by Beeline\n");
 });
+it.each(["%h/.trusty-squire/broker.sock", "%h/100%%dir/broker.sock", "%t/%u/%U/broker.sock"])(
+  "Reproduction systemd-socket-percent-doubling: repeated upgrades of %s",
+  async (raw) => {
+    const home = homedir();
+    vi.stubEnv("XDG_RUNTIME_DIR", join(home, "run"));
+    const socket = raw.startsWith("%t")
+      ? join(home, "run", userInfo().username, String(process.getuid!()), "broker.sock")
+      : raw.replace("%h", home).replace("%%", "%");
+    const unitPath = join(
+      process.env.XDG_CONFIG_HOME!,
+      "systemd/user/trusty-squire-broker.service",
+    );
+    await mkdir(dirname(unitPath), { recursive: true });
+    const custom = "CUSTOM=100%% XDG_CONFIG_HOME=%h/.config UNKNOWN=%x";
+    let unit = [
+      "[Service]",
+      `Environment=TRUSTY_SQUIRE_PROFILE_DIR=${profile.replace(home, "%h")}`,
+      `Environment=TRUSTY_SQUIRE_BROKER_SOCKET=${raw} ${custom}`,
+      "",
+    ].join("\n");
+    for (let pass = 0; pass < 3; pass++) {
+      // Simulate an older registration while retaining the previous Environment lines.
+      await writeFile(
+        unitPath,
+        unit
+          .replace(/^ExecStart=.*$/m, "")
+          .replace(/^Environment="TRUSTY_SQUIRE_BROKER_VERSION=.*$/m, ""),
+      );
+      await installBrokerService(profile);
+      unit = await readFile(unitPath, "utf8");
+      expect(unit).toContain(
+        `Environment="TRUSTY_SQUIRE_BROKER_SOCKET=${socket.replaceAll("%", "%%")}"`,
+      );
+      expect(unit).toContain(`Environment="TRUSTY_SQUIRE_PROFILE_DIR=${profile}"`);
+      expect(unit).toContain(`Environment=${custom}`);
+      expect(readBrokerUnitMarkerSync(profile)).toMatchObject({ marker: { socket } });
+      expect(liveUnixSocket).toHaveBeenCalledWith(socket);
+    }
+  },
+);
+
+it.each([
+  ["%%%%h/.trusty-squire/broker.sock", "%%h/.trusty-squire/broker.sock"],
+  ["%%h/.trusty-squire/broker.sock", "%h/.trusty-squire/broker.sock"],
+  ["relative.sock", "relative.sock"],
+])(
+  "Reproduction systemd-socket-percent-doubling: repairs current unit with %s",
+  async (disk, loaded) => {
+    const id = "trusty-squire-broker.service";
+    const unitPath = join(process.env.XDG_CONFIG_HOME!, "systemd/user", id);
+    const socket = disk.startsWith("%")
+      ? join(homedir(), ".trusty-squire/broker.sock")
+      : defaultBrokerSocket(profile);
+    await mkdir(dirname(unitPath), { recursive: true });
+    await writeFile(
+      unitPath,
+      [
+        "[Service]",
+        `Environment=TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}`,
+        `Environment=TRUSTY_SQUIRE_BROKER_SOCKET=${disk}`,
+        "",
+      ].join("\n"),
+    );
+    // The second pass sees a repaired file but stale manager state.
+    for (const current of [loaded, loaded, socket]) {
+      vi.mocked(execFileSync)
+        .mockClear()
+        .mockReturnValue(
+          `Id=${id}\nActiveState=active\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_SOCKET=${current} TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}\n`,
+        );
+      await installBrokerService(profile);
+      expect(readBrokerUnitMarkerSync(profile)).toMatchObject({ marker: { socket } });
+      expect(await readFile(unitPath, "utf8")).toContain(`TRUSTY_SQUIRE_BROKER_SOCKET=${socket}"`);
+      expect(liveUnixSocket).toHaveBeenCalledWith(socket);
+      const actions = vi.mocked(execFileSync).mock.calls.map(([, args]) => args?.[1]);
+      expect(actions.includes("daemon-reload")).toBe(current !== socket);
+      expect(actions.includes("restart")).toBe(current !== socket);
+    }
+  },
+);
+
+it("migrates a disk-only legacy socket and profile using the systemd home specifier", async () => {
+  const dir = join(process.env.XDG_CONFIG_HOME!, "systemd/user");
+  await mkdir(dir, { recursive: true });
+  await writeFile(
+    join(dir, "trusty-squire-broker-1.2.8.service"),
+    [
+      "[Service]",
+      `Environment=TRUSTY_SQUIRE_PROFILE_DIR=${profile.replace(homedir(), "%h")}`,
+      "Environment=TRUSTY_SQUIRE_BROKER_SOCKET=%h/legacy.sock",
+    ].join("\n"),
+  );
+  await installBrokerService(profile);
+  const socket = join(homedir(), "legacy.sock");
+  expect(readBrokerUnitMarkerSync(profile)).toMatchObject({ marker: { socket } });
+  expect(await readFile(join(dir, "trusty-squire-broker.service"), "utf8")).toContain(socket);
+});
+
 it("replaces an outdated externally maintained Linux unit in place while preserving directives, profile, socket, and settings", async () => {
   const socket = join(profile, "custom.sock");
   const unitPath = join(
