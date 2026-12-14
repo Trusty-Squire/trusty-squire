@@ -956,15 +956,22 @@ function normalizeBrokerSocketPath(raw: string, home: string, profile: string): 
 }
 
 function systemdUserRuntimeDir(): string {
-  // %t belongs to the user manager, which can have a different environment from the CLI.
-  const line = run("systemctl", ["--user", "show-environment"])
-    .split("\n")
-    .find((entry) => entry.startsWith("XDG_RUNTIME_DIR="));
-  const runtime = line && splitSystemdWords(line)[0]?.slice("XDG_RUNTIME_DIR=".length);
-  return runtime && isAbsolute(runtime) ? runtime : `/run/user/${process.getuid!()}`;
+  const uid = String(process.getuid!());
+  // The environment exported to services can differ from the user's runtime directory.
+  try {
+    const path = run("loginctl", ["show-user", uid, "-p", "RuntimePath", "--value"]).trim();
+    if (isAbsolute(path)) return path;
+  } catch {
+    // A standalone user manager can run without logind.
+  }
+  return `/run/user/${uid}`;
 }
 
-function parseSystemdEnvFromFile(text: string, home: string): Record<string, string> {
+function parseSystemdEnvFromFile(
+  text: string,
+  home: string,
+  unit: ManagedBrokerUnit | undefined,
+): Record<string, string> {
   let runtimeDir: string | undefined;
   const env: Record<string, string> = {};
   let inService = false;
@@ -983,8 +990,19 @@ function parseSystemdEnvFromFile(text: string, home: string): Record<string, str
     for (const word of splitSystemdWords(raw)) {
       const eq = word.indexOf("=");
       if (eq <= 0) continue;
-      // Expand once, only on disk. systemctl already returns expanded values.
-      env[word.slice(0, eq)] = word.slice(eq + 1).replace(/%[%htuU]/g, (token) => {
+      const key = word.slice(0, eq);
+      const value = word.slice(eq + 1);
+      // For an unchanged unit, systemd has already resolved %t against its own runtime prefix.
+      const loaded = unit?.environment[key];
+      if (
+        !unit?.needDaemonReload &&
+        loaded && isAbsolute(loaded) &&
+        value.replaceAll("%%", "").includes("%t")
+      ) {
+        env[key] = loaded;
+        continue;
+      }
+      env[key] = value.replace(/%[%htuU]/g, (token) => {
         switch (token) {
           case "%%":
             return "%";
@@ -1226,7 +1244,7 @@ function inspectLinuxCandidate(
   const fileText = filePath ? readFileSafe(filePath) : null;
 
   // On-disk record: strictly derived from the unit file on disk.
-  const onDiskEnvironment = fileText ? parseSystemdEnvFromFile(fileText, home) : {};
+  const onDiskEnvironment = fileText ? parseSystemdEnvFromFile(fileText, home, unit) : {};
   const fileTokens = fileText ? parseSystemdExecTokens(fileText) : [];
   const onDiskNode = fileTokens[0] ?? null;
   const onDiskEntry = extractBrokerEntryFromCommand(fileTokens);
@@ -1994,7 +2012,7 @@ export async function installBrokerService(profileDir: string): Promise<void> {
         (changed ||
           socketMismatch ||
           liveProcessIsBehind(canonicalCandidate, winner) ||
-          !(await liveUnixSocket(socket)));
+          (canonicalUnit?.activeState === "active" && !(await liveUnixSocket(socket))));
       if (!active) {
         run("systemctl", ["--user", "enable", "--now", canonicalUnitId]);
       } else if (needsRestart) {

@@ -213,9 +213,11 @@ it.each(["%h/.trusty-squire/broker.sock", "%h/100%%dir/broker.sock", "%t/%u/%U/b
   async (raw) => {
     const home = homedir();
     vi.stubEnv("XDG_RUNTIME_DIR", join(home, "cli"));
-    vi.mocked(execFileSync).mockImplementation((_command, args) =>
-      args?.includes("show-environment") ? `XDG_RUNTIME_DIR=${join(home, "run")}\n` : "",
-    );
+    vi.mocked(execFileSync).mockImplementation((command, args) => {
+      if (command === "loginctl" && args?.includes("RuntimePath")) return join(home, "run");
+      if (args?.includes("show-environment")) return `XDG_RUNTIME_DIR=${home}/exported\n`;
+      return "";
+    });
     const socket = raw.startsWith("%t")
       ? join(home, "run", userInfo().username, String(process.getuid!()), "broker.sock")
       : raw.replace("%h", home).replace("%%", "%");
@@ -252,7 +254,7 @@ it.each(["%h/.trusty-squire/broker.sock", "%h/100%%dir/broker.sock", "%t/%u/%U/b
   },
 );
 
-it("keeps a working %t socket when the CLI and manager runtime directories differ", async () => {
+it("keeps the loaded %t socket despite conflicting CLI and exported runtime directories", async () => {
   const id = "trusty-squire-broker.service";
   const unitPath = join(process.env.XDG_CONFIG_HOME!, "systemd/user", id);
   const runtime = join(homedir(), "manager");
@@ -267,7 +269,7 @@ it("keeps a working %t socket when the CLI and manager runtime directories diffe
   await mkdir(dirname(unitPath), { recursive: true });
   await writeFile(unitPath, unit);
   vi.mocked(execFileSync).mockImplementation((_command, args) => {
-    if (args?.includes("show-environment")) return `XDG_RUNTIME_DIR=${runtime}\n`;
+    if (args?.includes("show-environment")) return `XDG_RUNTIME_DIR=${homedir()}/exported\n`;
     if (args?.includes("show"))
       return `Id=${id}\nActiveState=active\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_SOCKET=${socket} TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}\n`;
     return "";
@@ -276,6 +278,18 @@ it("keeps a working %t socket when the CLI and manager runtime directories diffe
   expect(readBrokerUnitMarkerSync(profile)).toMatchObject({ marker: { socket } });
   expect(await readFile(unitPath, "utf8")).toBe(unit);
   expect(liveUnixSocket).toHaveBeenCalledWith(socket);
+  expect(vi.mocked(execFileSync).mock.calls.some(([, args]) => args?.includes("restart"))).toBe(false);
+});
+
+it("waits for an activating broker whose socket becomes ready on the next probe", async () => {
+  const id = "trusty-squire-broker.service";
+  const socket = join(profile, "starting.sock");
+  vi.mocked(execFileSync).mockReturnValue(
+    `Id=${id}\nActiveState=activating\nEnvironment=TRUSTY_SQUIRE_PROFILE_DIR=${profile} TRUSTY_SQUIRE_BROKER_SOCKET=${socket} TRUSTY_SQUIRE_BROKER_VERSION=${VERSION}\n`,
+  );
+  vi.mocked(liveUnixSocket).mockResolvedValueOnce(false);
+  await installBrokerService(profile);
+  expect(vi.mocked(liveUnixSocket).mock.calls.slice(0, 2)).toEqual([[socket], [socket]]);
   expect(vi.mocked(execFileSync).mock.calls.some(([, args]) => args?.includes("restart"))).toBe(false);
 });
 
