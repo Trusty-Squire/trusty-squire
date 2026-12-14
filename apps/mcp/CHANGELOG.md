@@ -1,5 +1,13 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.10 (2026-12-14)
+
+- Coalesce mobile live-share touch moves, add tap slop to prevent phantom slow-scrolling and missed button taps, remove the overlay paste bar, and paste directly from the clipboard into the active remote input (#1314).
+- Add sandboxed REPL playbook lookup, sharing, and outcome reporting tools backed by the registry (#1315).
+- Add `page.fillIdentity` in the REPL to fill signup identity fields from the signed-in Google profile without exposing values to the model (#1313).
+- Compact `connect` output when refreshing already-connected harnesses and remove the legacy v1 skill-registry disabled notice (#1316).
+- Keep the mobile live-share canvas full width during vertical keyboard resizes until the resized frame paints (#1312).
+
 ## 1.4.1-rc.9 (2026-12-14)
 
 - Keep mobile live shares visible across viewport resizes and main-frame navigations without blanking to black, keep focused inputs scrolled above the mobile keyboard, and reject gestures or end mouse drags when a frame goes stale (#1310).
