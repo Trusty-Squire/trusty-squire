@@ -665,6 +665,24 @@ export class ApiClient extends SdkApiClient {
     return this.post("/v1/vault/browser-otp", input);
   }
 
+  async enrollTotp(input: {
+    reference?: string;
+    service?: string;
+    name?: string;
+    totp_secret: string;
+    current_host?: string;
+  }): Promise<{
+    reference: string;
+    service: string | null;
+    label: string;
+    field_names: string[];
+    rotated_at: string;
+    has_totp: true;
+    require_vouchflow_for_2fa: false;
+  }> {
+    return this.post("/v1/vault/credentials/totp", input);
+  }
+
   // ── Subscriptions ─────────────────────────────────────────
 
   async listSubscriptions(): Promise<{ subscriptions: unknown[] }> {

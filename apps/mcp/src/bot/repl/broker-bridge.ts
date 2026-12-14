@@ -178,6 +178,7 @@ export interface ReplVaultProvider {
     topOrigin: string,
     options?: { provider?: string; account?: string; signal?: AbortSignal },
   ): Promise<VaultOtpResolution>;
+  enrollTotp?: VaultProvider["enrollTotp"];
   resolveCardSecret(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?: VaultProvider["capture"];
@@ -570,6 +571,27 @@ const vaultOtpSchema = z
       v.gmail === undefined ||
       (v.provider === undefined && v.sourceId === undefined && v.account === undefined),
     { message: "Gmail and vault OTP selectors are mutually exclusive" },
+  );
+
+const vaultEnrollTotpSchema = z
+  .object({
+    sourceId: z.string().min(1).optional(),
+    service: z.string().min(1).optional(),
+    reference: z.string().min(1).optional(),
+    name: z.string().min(1).optional(),
+    secret: z.string().min(1).max(2048),
+    origin: z.string().min(1).max(2048).optional(),
+    provider: z.string().min(1).optional(),
+    account: z.string().min(1).optional(),
+  })
+  .strict()
+  .refine(
+    (v) =>
+      v.sourceId !== undefined ||
+      v.service !== undefined ||
+      v.reference !== undefined ||
+      v.origin !== undefined,
+    { message: "Specify sourceId, service, reference, or origin" },
   );
 
 const vaultPaySchema = z
@@ -5379,6 +5401,69 @@ export class ReplBrokerBridge {
             unpinPayCeremony();
             this.releasePendingApprovalPin(parsed.approvalId);
           }
+          break;
+        }
+
+        case "vault.enrollTotp": {
+          // Register the supplied TOTP secret BEFORE validation or API calls so
+          // the ceremony gate scrubs it from any error, receipt, or output.
+          if (typeof rawParams.secret === "string") {
+            const rawSecret = rawParams.secret;
+            const trimmedSecret = rawSecret.trim();
+            if (trimmedSecret.length > 0) {
+              this.authority.ceremonyGate.registerSecretMarker(rawSecret);
+              if (trimmedSecret !== rawSecret) {
+                this.authority.ceremonyGate.registerSecretMarker(trimmedSecret);
+              }
+              if (trimmedSecret.toLowerCase().startsWith("otpauth://")) {
+                try {
+                  const parsedUri = new URL(trimmedSecret);
+                  const seedParam = parsedUri.searchParams.get("secret")?.trim();
+                  if (seedParam && seedParam.length > 0) {
+                    this.authority.ceremonyGate.registerSecretMarker(seedParam);
+                  }
+                } catch {
+                  // Malformed URI; raw secret is already registered for redaction.
+                }
+              }
+            }
+          }
+          const parsed = vaultEnrollTotpSchema.parse(rawParams);
+          if (parsed.provider !== undefined) {
+            const provider = assertVaultProviderId(parsed.provider);
+            this.vault.assertProviderAvailable?.(provider);
+          }
+          if (this.vault.enrollTotp === undefined) {
+            throw new BrokerRefusal(
+              "vault_enroll_totp_not_supported",
+              "Configured vault provider does not support vault.enrollTotp",
+            );
+          }
+          const enrolled = await this.authority.executeFencedRpc(
+            this.principal,
+            this.sessionId,
+            async (signal) => {
+              this.assertNotFenced(signal);
+              return await this.vault.enrollTotp!({
+                ...(parsed.sourceId !== undefined ? { sourceId: parsed.sourceId } : {}),
+                ...(parsed.service !== undefined ? { service: parsed.service } : {}),
+                ...(parsed.reference !== undefined ? { reference: parsed.reference } : {}),
+                ...(parsed.name !== undefined ? { name: parsed.name } : {}),
+                secret: parsed.secret,
+                ...(parsed.origin !== undefined ? { origin: parsed.origin } : {}),
+                ...(parsed.provider !== undefined ? { provider: parsed.provider } : {}),
+                ...(parsed.account !== undefined ? { account: parsed.account } : {}),
+                signal,
+              });
+            },
+            { signal: callSignal },
+          );
+          result = {
+            enrolled: true as const,
+            reference: enrolled.reference,
+            hasTotp: true as const,
+            ...(enrolled.provider !== undefined ? { provider: enrolled.provider } : {}),
+          };
           break;
         }
 

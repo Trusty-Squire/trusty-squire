@@ -1765,11 +1765,7 @@ function SingleCredentialRow({
                   </span>
                 )}
                 {cred.has_totp === true && (
-                  <span
-                    className={`${styles.tag} ${cred.require_vouchflow_for_2fa !== false ? styles.tagAuth : styles.tagMuted}`}
-                  >
-                    {cred.require_vouchflow_for_2fa !== false ? "2FA · Vouchflow" : "2FA"}
-                  </span>
+                  <span className={`${styles.tag} ${styles.tagMuted}`}>2FA</span>
                 )}
               </span>
               <span className={styles.credMobileMeta}>
@@ -2028,11 +2024,7 @@ function GroupedSubRow({
             {cred.has_totp === true && (
               <>
                 {" "}
-                <span
-                  className={`${styles.tag} ${cred.require_vouchflow_for_2fa !== false ? styles.tagAuth : styles.tagMuted}`}
-                >
-                  {cred.require_vouchflow_for_2fa !== false ? "2FA · Vouchflow" : "2FA"}
-                </span>
+                <span className={`${styles.tag} ${styles.tagMuted}`}>2FA</span>
               </>
             )}
           </span>
@@ -2158,8 +2150,6 @@ function EditMetadataModal({
   const relevantHosts = isLogin ? cred.login_hosts : cred.allowed_hosts;
   const [label, setLabel] = useState(cred.label === "default" ? "" : cred.label);
   const [hostsText, setHostsText] = useState(relevantHosts.join("\n"));
-  const initialRequireVouchflow2fa = cred.require_vouchflow_for_2fa !== false;
-  const [requireVouchflow2fa, setRequireVouchflow2fa] = useState(initialRequireVouchflow2fa);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
 
@@ -2173,9 +2163,6 @@ function EditMetadataModal({
     if (nextLabel !== cred.label) changes.label = nextLabel;
     if (hostsChanged) {
       changes[isLogin ? "login_hosts" : "allowed_hosts"] = { mode: "replace", hosts };
-    }
-    if (isLogin && cred.has_totp === true && requireVouchflow2fa !== initialRequireVouchflow2fa) {
-      changes.require_vouchflow_for_2fa = requireVouchflow2fa;
     }
     if (Object.keys(changes).length === 0) {
       onClose();
@@ -2229,7 +2216,7 @@ function EditMetadataModal({
       }
       setBusy(false);
     }
-  }, [cred, hostsText, initialRequireVouchflow2fa, isLogin, label, onClose, onSaved, requireVouchflow2fa]);
+  }, [cred, hostsText, isLogin, label, onClose, onSaved]);
 
   return (
     <Modal
@@ -2271,29 +2258,6 @@ function EditMetadataModal({
               : "Hosts where Trusty Squire may inject this credential. One per line."}
           </span>
         </div>
-        {isLogin && cred.has_totp === true && (
-          <div className="field">
-            <label
-              htmlFor={`edit-vouchflow-2fa-${cred.id}`}
-              style={{ display: "flex", alignItems: "flex-start", gap: "8px", cursor: "pointer" }}
-            >
-              <input
-                id={`edit-vouchflow-2fa-${cred.id}`}
-                type="checkbox"
-                checked={requireVouchflow2fa}
-                onChange={(e) => setRequireVouchflow2fa(e.target.checked)}
-                disabled={busy}
-                style={{ width: "auto", marginTop: "3px" }}
-              />
-              <span>Require Vouchflow passkey approval for 2FA codes</span>
-            </label>
-            <span className="field-hint">
-              {requireVouchflow2fa
-                ? "Your phone approves each 2FA code before filling (recommended for sensitive accounts)."
-                : "Agents fill 2FA codes automatically on allowed sign-in hosts without prompting you."}
-            </span>
-          </div>
-        )}
         <div className="form-actions">
           <button
             className="btn-primary"
@@ -2397,9 +2361,6 @@ function ManageTotpModal({
 }) {
   const hasTotp = cred.has_totp === true;
   const [totpSecret, setTotpSecret] = useState("");
-  const [requireVouchflow, setRequireVouchflow] = useState(
-    hasTotp ? cred.require_vouchflow_for_2fa !== false : true,
-  );
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const name = cred.service ?? "credential";
@@ -2419,14 +2380,13 @@ function ManageTotpModal({
     try {
       await apiPut(`/v1/vault/credentials/${cred.id}/totp`, {
         totp_secret: checked.normalized,
-        ...(!hasTotp ? { require_vouchflow_for_2fa: requireVouchflow } : {}),
       });
       onSaved(hasTotp ? `Updated 2FA authenticator for ${name}.` : `Added 2FA authenticator for ${name}.`);
     } catch (err) {
       setError(err instanceof Error ? err.message : "Couldn't save 2FA authenticator.");
       setBusy(false);
     }
-  }, [cred.id, hasTotp, name, onSaved, requireVouchflow, totpSecret]);
+  }, [cred.id, hasTotp, name, onSaved, totpSecret]);
 
   const remove = useCallback(async () => {
     setBusy(true);
@@ -2445,7 +2405,7 @@ function ManageTotpModal({
       title={`${hasTotp ? "Manage" : "Add"} 2FA · ${name}`}
       subtitle={
         hasTotp
-          ? "Replace or remove this login's authenticator key without touching its saved password. To change Vouchflow gating, use Edit."
+          ? "Replace or remove this login's authenticator key without touching its saved password."
           : "Attach a time-based authenticator key so agents can clear 2FA without exposing the seed. Your saved password stays untouched."
       }
       onClose={onClose}
@@ -2456,12 +2416,6 @@ function ManageTotpModal({
           id={`manage-totp-${cred.id}`}
           value={totpSecret}
           onChange={setTotpSecret}
-          {...(!hasTotp
-            ? {
-                requireVouchflow,
-                onRequireVouchflowChange: setRequireVouchflow,
-              }
-            : {})}
           disabled={busy}
         />
         <div className="form-actions">

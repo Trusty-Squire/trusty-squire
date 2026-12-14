@@ -9,9 +9,6 @@ export interface TotpInputProps {
   value: string;
   onChange: (value: string) => void;
   optional?: boolean;
-  /** When defined, renders the "Require Vouchflow for 2FA" checkbox (default ON). */
-  requireVouchflow?: boolean;
-  onRequireVouchflowChange?: (next: boolean) => void;
   disabled?: boolean;
 }
 
@@ -20,8 +17,6 @@ export function TotpInput({
   value,
   onChange,
   optional = false,
-  requireVouchflow,
-  onRequireVouchflowChange,
   disabled = false,
 }: TotpInputProps) {
   const [reveal, setReveal] = useState(false);
@@ -66,14 +61,8 @@ export function TotpInput({
     [onChange],
   );
 
-  const showPolicyToggle =
-    requireVouchflow !== undefined &&
-    onRequireVouchflowChange !== undefined &&
-    (!optional || trimmed.length > 0);
-
   return (
-    <>
-      <div className="field">
+    <div className="field">
         <label htmlFor={id}>
           Authenticator key (2FA){optional ? " — optional" : ""}
         </label>
@@ -140,31 +129,6 @@ export function TotpInput({
             {validation.config.accountName ? ` (${validation.config.accountName})` : ""})
           </span>
         )}
-      </div>
-
-      {showPolicyToggle && (
-        <div className="field">
-          <label
-            htmlFor={`${id}-vouchflow`}
-            style={{ display: "flex", alignItems: "flex-start", gap: "8px", cursor: "pointer" }}
-          >
-            <input
-              id={`${id}-vouchflow`}
-              type="checkbox"
-              checked={requireVouchflow}
-              onChange={(e) => onRequireVouchflowChange(e.target.checked)}
-              disabled={disabled}
-              style={{ width: "auto", marginTop: "3px" }}
-            />
-            <span>Require Vouchflow passkey approval for 2FA codes</span>
-          </label>
-          <span className="field-hint">
-            {requireVouchflow
-              ? "Recommended for sensitive accounts: your phone approves each 2FA code with Face ID / passkey before filling."
-              : "Zero-touch auto-fill: agents fill 2FA codes automatically on allowed sign-in hosts without prompting you."}
-          </span>
-        </div>
-      )}
-    </>
+    </div>
   );
 }

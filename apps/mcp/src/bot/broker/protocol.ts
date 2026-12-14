@@ -408,6 +408,7 @@ export type BrokerRpcMethod =
   | "vault.cards"
   | "vault.login"
   | "vault.otp"
+  | "vault.enrollTotp"
   | "vault.verifyEmail"
   | "vault.pay"
   | "vault.capture"

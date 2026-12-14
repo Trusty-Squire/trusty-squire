@@ -154,6 +154,25 @@ export type VaultOtpOutcome =
 
 export type VaultOtpResolution = { readonly code: string } | VaultOtpOutcome | null;
 
+export interface VaultEnrollTotpParams {
+  readonly sourceId?: string;
+  readonly service?: string;
+  readonly reference?: string;
+  readonly name?: string;
+  readonly secret: string;
+  readonly origin?: string;
+  readonly provider?: string;
+  readonly account?: string;
+  readonly signal?: AbortSignal;
+}
+
+export interface VaultEnrollTotpResult {
+  readonly enrolled: true;
+  readonly reference: string;
+  readonly hasTotp: true;
+  readonly provider?: VaultProviderId;
+}
+
 /** Trusted caller-provided capture sink bound at session open (never selectable from REPL/planner args). */
 export interface CallerCaptureSink {
   store(record: {
@@ -287,6 +306,7 @@ export interface VaultProvider {
     topOrigin: string,
     options?: VaultOtpResolveOptions,
   ): Promise<VaultOtpResolution>;
+  enrollTotp?(params: VaultEnrollTotpParams): Promise<VaultEnrollTotpResult>;
   resolveCardSecret?(cardId: string, approvalId: string): Promise<VaultCardSecret | null>;
   requestApproval?(request: VaultApprovalRequest): Promise<VaultApprovalDecision>;
   capture?(params: VaultCaptureParams): Promise<VaultCaptureResult>;

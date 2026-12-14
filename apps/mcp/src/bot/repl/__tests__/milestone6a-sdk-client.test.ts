@@ -19,6 +19,7 @@ import {
 } from "../../../client.js";
 import { CeremonyJournal } from "../../broker/ceremony-journal.js";
 import { OperatorBroker } from "../../broker/operator.js";
+import { BrokerRefusal } from "../../broker/refusal.js";
 import {
   BROKER_CAPABILITIES,
   encodeCaptureDestinationIdentity,
@@ -3434,5 +3435,110 @@ describe("Milestone 6a: Option C rpcV1 primitives & @trusty-squire/mcp/client SD
     expect(res.error?.code).toBe("target_occluded");
     expect(res.receipt.status).toBe("refused");
     expect(res.receipt.code).toBe("target_occluded");
+  });
+
+  it("enrolls TOTP via SDK vaultEnrollTotp, scrubs raw secret on errors/receipts, and immediately fills via vaultOtp with zero Vouchflow", async () => {
+    const broker = new OperatorBroker({ registryBaseUrl: "https://registry.trustysquire.test" });
+    cleanups.push(() => broker.shutdown());
+
+    const mock = makeMinimalMockDriver("https://github.com");
+    const rawSeed = "JBSWY3DPEHPK3PXP";
+    let storedSeed: string | null = null;
+    let filledValues: string[] = [];
+    mock.driver.fillOtpGroup = async (_handle, _targets, values) => {
+      filledValues = [...values];
+    };
+
+    const vault: ReplVaultProvider = {
+      list: async () => [],
+      cards: async () => [],
+      resolveLoginSecret: async () => null,
+      enrollTotp: async (params) => {
+        if (storedSeed !== null) {
+          // Deliberately include secret in thrown error to verify broker scrubs it!
+          throw new BrokerRefusal(
+            "totp_already_configured",
+            `Already configured; refusing replacement ${params.secret}`,
+          );
+        }
+        storedSeed = params.secret;
+        return {
+          enrolled: true,
+          reference: "vault://acct_1/github.com/default",
+          hasTotp: true,
+          provider: "squire",
+        };
+      },
+      resolveOtpSecret: async () =>
+        storedSeed !== null
+          ? { status: "available", code: "482910" }
+          : { status: "unavailable", reason: "No TOTP configured" },
+      resolveCardSecret: async () => null,
+      requestApproval: async () => {
+        throw new Error("Vouchflow approval MUST NOT be invoked for vault.enrollTotp or vault.otp");
+      },
+    };
+
+    const principal = { clientId: "client_enroll_totp", agentId: "sdk-enroll-totp" };
+    const sessionId = await broker.openReplSession(principal, { driver: mock.driver, vault });
+    const transport: OperatorRpcTransport = {
+      capabilities: async () => BROKER_CAPABILITIES,
+      assertRpcV1: async () => undefined,
+      openReplSession: async () => ({ sessionId, observation: { driver: "squirewright" } }),
+      rpc: async (req, id) =>
+        await broker.rpc(principal, { rpcVersion: 1, ...req }, id ?? "req_enroll_totp_default"),
+      abortRpc: async () => undefined,
+      createRpcClient: async () => ({ call: async () => ({}), abort: async () => undefined }),
+      closeReplSession: async () => ({}),
+      hasSession: () => true,
+      defaultSessionId: () => sessionId,
+    };
+    const sdkSess = await openSession({
+      url: "https://github.com/settings/two_factor_authentication/setup",
+      transport,
+    });
+    cleanups.push(() => sdkSess.close());
+
+    const page = mock.pageInfo.handle;
+
+    // 1. Enroll TOTP hands-free
+    const enrolled = await sdkSess.vaultEnrollTotp({
+      service: "github.com",
+      secret: `otpauth://totp/GitHub:bot@example.com?secret=${rawSeed}&issuer=GitHub`,
+      origin: "https://github.com/settings/two_factor_authentication/setup",
+    });
+    expect(enrolled.ok, JSON.stringify(enrolled.error)).toBe(true);
+    expect(enrolled.result).toEqual({
+      enrolled: true,
+      reference: "vault://acct_1/github.com/default",
+      hasTotp: true,
+      provider: "squire",
+    });
+    expect(JSON.stringify(enrolled)).not.toContain(rawSeed);
+
+    // 2. Immediately call vaultOtp to fill the verification code (zero Vouchflow)
+    const otp = await sdkSess.vaultOtp({
+      contextId: page.contextId,
+      pageId: page.pageId,
+      docGen: page.docGen,
+      sourceId: enrolled.result!.reference,
+      topOrigin: "https://github.com",
+      target: { kind: "selector", selector: "#totp-code" },
+    });
+    expect(otp.ok, JSON.stringify(otp.error)).toBe(true);
+    expect(otp.result).toMatchObject({ injected: true, length: 6 });
+    expect(filledValues).toEqual(["482910"]);
+    expect(JSON.stringify(otp)).not.toContain("482910");
+
+    // 3. Re-enrolling refuses with totp_already_configured and scrubs the raw secret from error/receipt
+    const secondSeed = "GEZDGNBVGY3TQOJQ";
+    const dup = await sdkSess.vaultEnrollTotp({
+      reference: enrolled.result!.reference,
+      secret: secondSeed,
+      origin: "https://github.com/settings/two_factor_authentication/setup",
+    });
+    expect(dup.ok).toBe(false);
+    expect(dup.error?.code).toBe("totp_already_configured");
+    expect(JSON.stringify(dup)).not.toContain(secondSeed);
   });
 });

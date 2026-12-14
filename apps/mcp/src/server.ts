@@ -60,23 +60,22 @@ Browser & provisioning routing:
   approved checkout → do NOT ask them to do it manually or paste keys into .env.
   First call list_credentials (service + fields="summary") to reuse an existing key;
   otherwise drive the site with \`repl\`, capture keys via \`vault.captureFromPage\`,
-  hand off CAPTCHA/2FA via \`page.share\`, and pass \`close: true\` when done.
+  enroll/fill TOTP 2FA via \`vault.enrollTotp\`/\`vault.otp\`, hand off CAPTCHA/SMS/passkey
+  via \`page.share\`, and pass \`close: true\` when done.
 
 Vault routing:
-- User pastes a secret-shaped value (sk-…, ghp_…, AKIA…, eyJ…) into chat
-  → call store_credential AUTOMATICALLY; don't ask permission.
-- User refers to a saved credential by name or service ('my OpenAI key',
-  'the Stripe token') → call list_credentials to resolve the reference.
+- User pastes a secret (sk-…, ghp_…, AKIA…, eyJ…) → call store_credential AUTOMATICALLY.
+- User names a saved credential ('my OpenAI key') → call list_credentials for its reference.
 - User wants an authenticated API call → call use_credential with service/reference +
   HTTP request using \${SECRET} or \${SECRET.<field>} placeholders (target host must be
   on allowed_hosts). Server injects the secret and returns only the upstream response.
 - Change allowed_hosts/login_hosts/name → edit_credential; remove → delete_credential.
   Both return a passkey approval link first; resume with action="resume" + approval_id.
 - Extra key for a service → pass a distinct label (no overwrites).
-- Raw values reach you only via fetch_credential (or vault.reveal in repl) after
-  passkey approval, and live in your transcript forever. Use them only when plaintext
-  must land somewhere you control (GitHub Actions secret, .env, config) with no proxy
-  path; for API calls always use use_credential.`;
+- Raw values reach you only via fetch_credential (or vault.reveal) after passkey approval,
+  and stay in your transcript forever. Use only when plaintext must land somewhere you
+  control (GitHub Actions secret, .env, config) with no proxy path; for API calls always
+  use use_credential.`;
 
 export interface ServerCallLifecycle {
   started(): boolean;
