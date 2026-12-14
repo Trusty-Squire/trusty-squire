@@ -1587,6 +1587,98 @@ describe("Squirewright unit tests (Foil invariants, cadence, proxy geo, boundary
         await driver.close();
       }
     });
+
+    it("ignores Chromium uncommitted ':' frame URL from Page.getFrameTree when correlating popup Page.windowOpen", async () => {
+      const { transport, emitEvent } = createAutoRespondingMockTransport();
+      const origSend = transport.send.bind(transport);
+      transport.send = (raw: string) => {
+        const parsed = JSON.parse(raw) as { id?: number; method?: string; sessionId?: string };
+        if (
+          typeof parsed.id === "number" &&
+          parsed.method === "Page.getFrameTree" &&
+          parsed.sessionId === "sess_popup_colon"
+        ) {
+          queueMicrotask(() => {
+            transport.emitIncoming({
+              id: parsed.id,
+              result: {
+                frameTree: {
+                  frame: {
+                    id: "frame_sess_popup_colon",
+                    url: ":",
+                    securityOrigin: "://",
+                  },
+                },
+              },
+            });
+          });
+          return;
+        }
+        origSend(raw);
+      };
+      const client = new RawCdpClient(transport, { defaultTimeoutMs: 2_000 });
+      const driver = await SquirewrightDriver.createFromLauncher({
+        client,
+        transportKind: "pipe",
+        process: null,
+        profileDir: null,
+        proxy: null,
+        egressGeo: null,
+        locale: "en-US",
+        timezoneId: "UTC",
+        isProcessExited: () => client.isClosed,
+        close: async () => {
+          await client.close();
+        },
+      });
+      try {
+        const pages = await driver.listPages();
+        const openerPageId = pages[0]!.handle.pageId;
+        const openerSessionId = "sess_opener_target_1";
+
+        const finish = driver.beginActionLineage("act_colon_popup", openerPageId);
+        emitEvent(
+          "Page.windowOpen",
+          {
+            url: "https://oauth.example/start",
+            windowName: "oauth_win",
+            userGesture: true,
+          },
+          openerSessionId,
+        );
+        emitEvent("Target.attachedToTarget", {
+          sessionId: "sess_popup_colon",
+          targetInfo: {
+            targetId: "popup_colon",
+            type: "page",
+            url: "",
+            title: "",
+            openerId: "opener_target_1",
+          },
+        });
+        await new Promise((r) => setTimeout(r, 20));
+        emitEvent(
+          "Page.frameNavigated",
+          {
+            frame: {
+              id: "frame_sess_popup_colon",
+              url: "https://oauth.example/start",
+            },
+          },
+          "sess_popup_colon",
+        );
+        await driver.waitForPendingActionLineage("act_colon_popup", 250);
+        const delta = finish();
+        expect(delta.openedPages).toHaveLength(1);
+        expect(delta.openedPages[0]).toMatchObject({
+          openerPageId,
+          triggeringActionId: "act_colon_popup",
+          url: "https://oauth.example/start",
+        });
+      } finally {
+        await driver.close();
+      }
+    });
   });
 
   describe("SquirewrightDriver.navigate load / DOMContentLoaded readiness", () => {

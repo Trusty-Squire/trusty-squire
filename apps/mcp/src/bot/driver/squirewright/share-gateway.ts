@@ -321,6 +321,10 @@ export class ShareGateway {
           await started.close().catch(() => undefined);
           throw new Error("share_gateway_closed");
         }
+        if (started.alive?.() === false) {
+          await started.close().catch(() => undefined);
+          throw new Error("share_tunnel_not_alive");
+        }
         this.tunnel = started;
         this.tunnelIsQuickFallback = isQuick;
         this.startTunnelWatchdog();

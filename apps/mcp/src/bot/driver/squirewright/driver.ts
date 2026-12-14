@@ -280,8 +280,17 @@ interface CdpFrameTree {
   childFrames?: CdpFrameTree[];
 }
 
+function isUncommittedOrBlankUrl(rawUrl: string): boolean {
+  return (
+    rawUrl.length === 0 ||
+    rawUrl === "about:blank" ||
+    rawUrl === ":" ||
+    !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl)
+  );
+}
+
 function safeOriginFromUrl(rawUrl: string): string {
-  if (!rawUrl || rawUrl === ":" || rawUrl === "about:blank") return "null";
+  if (isUncommittedOrBlankUrl(rawUrl)) return "null";
   try {
     return new URL(rawUrl).origin;
   } catch {
@@ -1975,8 +1984,8 @@ export class SquirewrightDriver implements ReplDriverBackend {
         const page = this.pageByTargetId.get(info.targetId);
         if (page !== undefined && !page.closed) {
           if (typeof info.title === "string") page.title = info.title;
-          if (typeof info.url === "string" && info.url.length > 0 && info.url !== "about:blank") {
-            if (page.url === "" || page.url === "about:blank") {
+          if (typeof info.url === "string" && !isUncommittedOrBlankUrl(info.url)) {
+            if (isUncommittedOrBlankUrl(page.url)) {
               page.url = info.url;
               page.origin = safeOriginFromUrl(info.url);
             }
@@ -2020,7 +2029,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
         // Target.targetDestroyed for a fast-closing callback popup) on the browser session
         // slightly before this opener-session Page.windowOpen event, correlate that unique
         // waiting popup now (still strictly bound to opener, URL, window, and attachedActionIds).
-        if (userGesture && actionId !== null && url.length > 0 && url !== "about:blank") {
+        if (userGesture && actionId !== null && !isUncommittedOrBlankUrl(url)) {
           this.prunePendingClosedPopupCandidates(now);
           const candidateById = new Map<OpaquePageId, InternalPageState>();
           for (const p of this.pages.values()) {
@@ -2078,7 +2087,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
           page.mainCdpFrameId = frameInfo.id;
           page.url = fullUrl;
           page.origin = safeOriginFromUrl(fullUrl);
-          if (page.pendingWindowOpenResolution && fullUrl.length > 0 && fullUrl !== "about:blank") {
+          if (page.pendingWindowOpenResolution && !isUncommittedOrBlankUrl(fullUrl)) {
             this.correlatePendingWindowOpen(page, fullUrl);
           }
           this.bumpPageDocGen(page);
@@ -2695,7 +2704,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
     // Blank targets are retained immediately as unattributed lifecycle events so they are
     // visible even if they never navigate, and cannot steal a later click's queued event.
     if (page.pendingWindowOpenResolution) {
-      if (initialUrl.length > 0 && initialUrl !== "about:blank") {
+      if (!isUncommittedOrBlankUrl(initialUrl)) {
         this.correlatePendingWindowOpen(page, initialUrl);
       } else {
         this.retainLifecycleOpened(this.toLineageEntry(page));
@@ -2800,14 +2809,14 @@ export class SquirewrightDriver implements ReplDriverBackend {
       const frameUrl = `${treeRes.frameTree.frame.url || initialUrl}${treeRes.frameTree.frame.urlFragment ?? ""}`;
       page.mainCdpFrameId = treeRes.frameTree.frame.id;
       if (
-        frameUrl.length > 0 &&
-        (frameUrl !== "about:blank" || page.url === "" || page.url === "about:blank")
+        !isUncommittedOrBlankUrl(frameUrl) ||
+        (frameUrl === "about:blank" && isUncommittedOrBlankUrl(page.url))
       ) {
         page.url = frameUrl;
         page.origin = safeOriginFromUrl(frameUrl);
       }
       this.syncFrameTree(page, treeRes.frameTree, sessionId, null);
-      if (page.pendingWindowOpenResolution && frameUrl.length > 0 && frameUrl !== "about:blank") {
+      if (page.pendingWindowOpenResolution && !isUncommittedOrBlankUrl(frameUrl)) {
         this.correlatePendingWindowOpen(page, frameUrl);
       }
       this.updatePageUrlForLineage(page);
@@ -2951,7 +2960,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
    */
   private correlatePendingWindowOpen(page: InternalPageState, resolvedUrl: string): void {
     if (!page.pendingWindowOpenResolution || page.openerPageId === null) return;
-    if (resolvedUrl.length === 0 || resolvedUrl === "about:blank") return;
+    if (isUncommittedOrBlankUrl(resolvedUrl)) return;
 
     const now = Date.now();
     const POPUP_CORRELATION_WINDOW_MS = 1_500;
@@ -3240,8 +3249,7 @@ export class SquirewrightDriver implements ReplDriverBackend {
             (e) =>
               e.userGesture &&
               e.actionId === actionId &&
-              e.url.length > 0 &&
-              e.url !== "about:blank",
+              !isUncommittedOrBlankUrl(e.url),
           )
         ) {
           hasPending = true;
