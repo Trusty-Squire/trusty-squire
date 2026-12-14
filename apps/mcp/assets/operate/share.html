@@ -316,6 +316,26 @@
       canvas:focus {
         outline: none;
       }
+      #canvas:not(.has-frame) {
+        opacity: 0;
+        pointer-events: none;
+      }
+      #canvas[hidden] {
+        display: none;
+      }
+      #handoff-pending {
+        color: var(--ls-ink);
+        text-align: center;
+        padding: 24px;
+      }
+      #handoff-pending h1 {
+        margin: 0;
+        font-size: 20px;
+      }
+      #handoff-pending p {
+        margin: 8px 0 0;
+        color: var(--ls-ink-2);
+      }
       canvas:focus-visible {
         box-shadow:
           0 18px 44px rgba(0, 0, 0, 0.45),
@@ -867,11 +887,16 @@
     </div>
     <div id="screen">
       <canvas id="canvas" tabindex="0" aria-label="Interactive browser view"></canvas>
+      <div id="handoff-pending" role="status" hidden>
+        <h1>Finishing setup</h1>
+        <p>Opening Approvals &amp; Alerts…</p>
+      </div>
     </div>
     <footer id="dock"></footer>
     <input id="keyboard" type="text" autocomplete="off" autocapitalize="off" spellcheck="false" />
     <script>
       const canvas = document.getElementById("canvas");
+      const handoffPending = document.getElementById("handoff-pending");
       const state = document.getElementById("state");
       const originBar = document.getElementById("origin-bar");
       const keyboard = document.getElementById("keyboard");
@@ -1103,6 +1128,9 @@
       const mobile = matchMedia("(max-width: 640px)");
       const viewport = window.visualViewport;
       let human = false;
+      let viewerControlsViewport = false;
+      let measuredViewport = null;
+      let viewportId = 0;
       let historyState = {};
       function updateNavigation() {
         for (const button of navigation.querySelectorAll("button")) {
@@ -1145,23 +1173,33 @@
         scheduleViewport();
       }
       function scheduleViewport() {
+        if (!updateViewport()) return;
         clearTimeout(resizeTimer);
-        resizeTimer = setTimeout(() => {
-          if (!human) return;
-          const style = getComputedStyle(stage);
-          const width =
-            stage.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight);
-          const height =
-            stage.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom);
-          send({
-            type: "viewport",
-            width,
-            height,
-            deviceScaleFactor: window.devicePixelRatio,
-            mobile: mobile.matches,
-            keyboardOpen,
-          });
-        }, 150);
+        resizeTimer = setTimeout(sendViewport, 150);
+      }
+      function measureViewport() {
+        const style = getComputedStyle(stage);
+        return {
+          width: stage.clientWidth - parseFloat(style.paddingLeft) - parseFloat(style.paddingRight),
+          height: stage.clientHeight - parseFloat(style.paddingTop) - parseFloat(style.paddingBottom),
+          deviceScaleFactor: window.devicePixelRatio,
+          mobile: mobile.matches,
+          keyboardOpen,
+        };
+      }
+      function updateViewport() {
+        const next = measureViewport();
+        if (measuredViewport && Object.keys(next).every((key) => measuredViewport[key] === next[key]))
+          return false;
+        measuredViewport = next;
+        viewportId++;
+        if (viewerControlsViewport) clearFrame();
+        return true;
+      }
+      function sendViewport() {
+        if (!human) return;
+        updateViewport();
+        send({ type: "viewport", ...measuredViewport, viewportId });
       }
       new ResizeObserver(scheduleViewport).observe(stage);
       viewport?.addEventListener("resize", resizeStage);
@@ -1172,14 +1210,16 @@
         for (let offset = 0; offset < value.length; offset += 500)
           send({ type: "text", text: value.slice(offset, offset + 500) });
       }
-      function paint(data) {
-        nextFrame = data;
+      function paint(frame) {
+        if (human && frame.viewportId !== viewportId) return;
+        nextFrame = frame;
         if (drawing) return;
         drawing = true;
         const epoch = frameEpoch;
         const image = new Image();
         image.onload = () => {
-          if (epoch !== frameEpoch) {
+          if (human) scheduleViewport();
+          if (epoch !== frameEpoch || (human && frame.viewportId !== viewportId)) {
             drawing = false;
             const queued = nextFrame;
             nextFrame = null;
@@ -1189,15 +1229,22 @@
           canvas.width = image.naturalWidth;
           canvas.height = image.naturalHeight;
           context.drawImage(image, 0, 0);
+          canvas.classList.add("has-frame");
           drawing = false;
           const queued = nextFrame;
           nextFrame = null;
-          if (queued && queued !== data) paint(queued);
+          if (queued && queued !== frame) paint(queued);
         };
         image.onerror = () => {
           drawing = false;
         };
-        image.src = "data:image/jpeg;base64," + data;
+        image.src = "data:image/jpeg;base64," + frame.data;
+      }
+      function clearFrame() {
+        frameEpoch++;
+        nextFrame = null;
+        canvas.classList.remove("has-frame");
+        context.clearRect(0, 0, canvas.width, canvas.height);
       }
       function setWsState(nextState) {
         document.body.dataset.wsState = nextState;
@@ -1234,6 +1281,16 @@
         if (document.body.dataset.wsState !== "reconnecting") {
           setWsState("connecting");
         }
+        updateViewport();
+        const initial = measuredViewport;
+        viewportId = 0;
+        endpoint.search = new URLSearchParams({
+          w: initial.width,
+          h: initial.height,
+          dpr: initial.deviceScaleFactor,
+          m: initial.mobile ? 1 : 0,
+          kb: initial.keyboardOpen ? 1 : 0,
+        });
         const ws = new WebSocket(endpoint);
         socket = ws;
         ws.onopen = () => {
@@ -1429,12 +1486,8 @@
               updateScreenInert();
             }
           }
-          if (message.type === "frame") paint(message.data);
-          if (message.type === "blank") {
-            frameEpoch++;
-            nextFrame = null;
-            context.clearRect(0, 0, canvas.width, canvas.height);
-          }
+          if (message.type === "frame" && handoffPending.hidden) paint(message);
+          if (message.type === "blank") clearFrame();
           if (message.type === "navigation") {
             historyState = message;
             updateNavigation();
@@ -1445,14 +1498,25 @@
             originBar.title = verifiedUrl || verifiedOrigin;
           }
           if (message.type === "control") {
-            human = message.state === "human";
+            human = message.state === "human" && handoffPending.hidden;
+            if (human && !viewerControlsViewport) clearFrame();
+            viewerControlsViewport = human;
             updateNavigation();
-            scheduleViewport();
+            clearTimeout(resizeTimer);
+            sendViewport();
             state.textContent =
               message.state === "human"
                 ? "You are controlling the browser"
                 : "Watching — touch to take control";
             handbackBtn.hidden = message.state !== "human";
+          }
+          if (message.type === "handoff_pending") {
+            human = false;
+            viewerControlsViewport = false;
+            updateNavigation();
+            clearFrame();
+            canvas.hidden = true;
+            handoffPending.hidden = false;
           }
           if (message.type === "handoff") {
             // Zero-URL handoff: navigate to the cookie-authenticated, single-use
@@ -1466,6 +1530,8 @@
         };
         ws.onclose = (event) => {
           if (socket !== ws) return;
+          frameEpoch++;
+          nextFrame = null;
           if (event.code === 1000 || event.code === 4000) {
             permanentEnd = true;
             setWsState("ended");
@@ -1597,8 +1663,10 @@
       });
       document.getElementById("focus").onclick = () => keyboard.focus({ preventScroll: true });
       keyboard.addEventListener("focus", () => send({ type: "ensure_focused_visible" }));
-      document.getElementById("hide-keyboard").onclick = () =>
+      document.getElementById("hide-keyboard").onclick = () => {
+        keyboard.blur();
         canvas.focus({ preventScroll: true });
+      };
       handbackBtn.onclick = () => {
         send({ type: "handback" });
         state.textContent = "Returned control to agent";

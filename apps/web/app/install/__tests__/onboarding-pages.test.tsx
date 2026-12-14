@@ -2,6 +2,7 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { cleanup, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { renderToString } from "react-dom/server";
 
 const api = vi.hoisted(() => ({
   ApiError: class ApiError extends Error {
@@ -71,8 +72,21 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     );
   });
 
-  it("renders /install Step 1 with Permissions & Terms directly above Agree & Continue with Google", async () => {
-    window.history.replaceState({}, "", "/install?token=tok_fresh");
+  it("starts on the loading screen before hydration can read the Google return URL", () => {
+    window.history.replaceState({}, "", "/install?token=tok_return&claim=1");
+    const html = renderToString(<InstallPage />);
+    expect(html).toContain("Loading setup");
+    expect(html).not.toContain("Invalid install link");
+  });
+
+  it("reports a missing install token once the browser URL is available", () => {
+    window.history.replaceState({}, "", "/install");
+    render(<InstallPage />);
+    expect(screen.getByRole("heading", { name: "Invalid install link" })).toBeTruthy();
+  });
+
+  it.each(["", "&claim=1"])("renders /install Step 1 for a signed-out viewer (%s)", async (query) => {
+    window.history.replaceState({}, "", `/install?token=tok_fresh${query}`);
     api.apiGet.mockImplementation((path: string) => {
       if (path === "/v1/mcp/install/tok_fresh/state") {
         return Promise.resolve({ status: "pending" });
@@ -93,6 +107,7 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     expect(screen.getByText("create and use credentials")).toBeTruthy();
     expect(screen.getByRole("button", { name: /Agree & Continue with Google/ })).toBeTruthy();
     expect(screen.queryByText(/2Captcha/i)).toBeNull();
+    expect(api.apiPost).not.toHaveBeenCalled();
   });
 
   it("renders /install Step 2 after Google sign-in and skips GitHub into Finish", async () => {
@@ -149,7 +164,8 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
       }
       return Promise.reject(new Error(`unexpected GET ${path}`));
     });
-    api.apiPost.mockResolvedValue({ ok: true });
+    let finishClaim!: (result: { ok: boolean }) => void;
+    api.apiPost.mockReturnValueOnce(new Promise((resolve) => { finishClaim = resolve; }));
 
     render(<InstallPage />);
     await waitFor(() =>
@@ -162,10 +178,14 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
         }),
       ),
     );
+    expect(screen.queryByRole("button", { name: /Agree & Continue with Google/ })).toBeNull();
+    expect(screen.getByText(/Confirming setup/)).toBeTruthy();
     const claimCall = api.apiPost.mock.calls.find(
       ([path]) => path === "/v1/mcp/install/tok_reg/claim",
     );
     expect(claimCall?.[1]).not.toHaveProperty("registry_enabled");
+    finishClaim({ ok: true });
+    expect(await screen.findByRole("button", { name: /Skip & continue/ })).toBeTruthy();
   });
 
   it("retries /install claim on 409 revision_conflict with the latest revision and leaves newer preferences untouched", async () => {
@@ -216,6 +236,19 @@ describe("daylight onboarding pages (/login, /install, /install/channels, /insta
     expect(retryPayload).not.toHaveProperty("registry_enabled");
     expect(await screen.findByRole("button", { name: /Skip & continue/ })).toBeTruthy();
     expect(screen.queryByText(/revision_conflict/i)).toBeNull();
+  });
+
+  it("offers Google sign-in again when the returned session cannot claim the install", async () => {
+    window.history.replaceState({}, "", "/install?token=tok_unauthorized&claim=1");
+    api.apiGet.mockImplementation(async (path: string) =>
+      path.endsWith("/state")
+        ? { status: "pending" }
+        : { signed_in: true, identities: ["google"] },
+    );
+    api.apiPost.mockRejectedValueOnce(new api.ApiError(401, "Unauthorized"));
+    render(<InstallPage />);
+    expect(await screen.findByRole("button", { name: /Agree & Continue with Google/ })).toBeTruthy();
+    expect(api.apiPost).toHaveBeenCalledTimes(1);
   });
 
   it("exchanges handoff token on /install/channels and renders Vouchflow + Telegram QR with Email fallback", async () => {

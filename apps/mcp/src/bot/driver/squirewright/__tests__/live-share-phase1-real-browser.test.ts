@@ -20,6 +20,7 @@ import type { AddressInfo } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { launchMobileShareViewer } from "../../../../../scripts/mobile-share-viewer.mjs";
 import {
   createSquirewrightLiveShareProvider,
   resolveSquirewrightChromeBinary,
@@ -61,6 +62,188 @@ describe.runIf(CHROME_BINARY !== null)(
         await cleanups.pop()?.();
       }
     });
+
+    it("liveshare-mobile-settle: paints the phone viewport at full DPR and keeps channels off the canvas", async () => {
+      let deferredRequested = false;
+      let releaseDeferred!: () => void;
+      const deferredScript = new Promise<void>((resolve) => {
+        releaseDeferred = resolve;
+      });
+      const fixture = await startFixtureServer((req, res) => {
+        const path = new URL(req.url!, "http://localhost").pathname;
+        if (path === "/delayed.js") {
+          deferredRequested = true;
+          void deferredScript.then(() => {
+            res.writeHead(200, { "Content-Type": "text/javascript" });
+            res.end("");
+          });
+          return;
+        }
+        const channels = path === "/install/channels";
+        const noViewport = path === "/no-viewport";
+        const popup = path === "/popup";
+        res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+        res.end(`<!doctype html>
+            ${noViewport ? '<script defer src="/delayed.js"></script>' : '<meta name="viewport" content="width=device-width, initial-scale=1">'}
+            <style>
+              body { margin: 0; background: ${channels ? "#ff00ff" : "#ff0000"}; }
+              @media (max-width: 500px) { body.install { background: ${popup ? "#ffff00" : noViewport ? "#00ffff" : "#00ff00"}; } }
+              a { display: grid; place-items: center; width: 100vw; height: 100vh; }
+            </style>
+            ${channels
+              ? "<h1>Approvals &amp; Alerts</h1>"
+              : '<body class="install">' + (popup
+                ? '<a href="#" onclick="window.close(); return false">Close popup</a>'
+                : '<a href="/install/channels">Finish</a>')}`);
+      });
+      cleanups.push(fixture.close);
+      const target = await SquirewrightDriver.launch({
+        executablePath: CHROME_BINARY!,
+        headless: true,
+      });
+      cleanups.push(() => target.close());
+      await target.navigate(`${fixture.origin}/install`, (await target.currentPage()).handle);
+      const gateway = new ShareGateway({ env: { TRUSTY_SQUIRE_SHARE_LOCAL_ONLY: "1" } });
+      cleanups.push(() => gateway.close());
+      const reachedChannels = vi.fn();
+      const shareOptions = {
+        gateway,
+        handoffBaseUrl: fixture.origin,
+        onHandoffPageReached: reachedChannels,
+      };
+      const provider = createSquirewrightLiveShareProvider(target, shareOptions);
+      cleanups.push(async () => {
+        await provider.stopShare();
+      });
+      const share = await provider.startShare({
+        handle: (await target.currentPage()).handle,
+        mode: "takeover",
+      });
+      const commands = vi.spyOn(target.client, "send");
+      const { browser, page: phone } = await launchMobileShareViewer(CHROME_BINARY!);
+      cleanups.push(() => browser.close());
+      await phone.addInitScript(() => {
+        const paints: Array<{ width: number; height: number; color: number[] }> = [];
+        Object.assign(window, { paints });
+        const draw = CanvasRenderingContext2D.prototype.drawImage;
+        CanvasRenderingContext2D.prototype.drawImage = function (...args: unknown[]) {
+          Reflect.apply(draw, this, args);
+          const { width, height, id } = this.canvas;
+          if (id === "canvas") {
+            paints.push({ width, height, color: Array.from(this.getImageData(10, 10, 1, 1).data) });
+          }
+        };
+      });
+      const paints = () =>
+        phone.evaluate(
+          () =>
+            (
+              window as unknown as {
+                paints: Array<{ width: number; height: number; color: number[] }>;
+              }
+            ).paints,
+        );
+      await phone.goto(share.url);
+      const canvas = phone.locator("#canvas");
+      await vi.waitFor(async () => expect(await paints()).not.toHaveLength(0));
+      const stage = (await canvas.boundingBox())!;
+      const expectedSize = { width: stage.width * 3, height: stage.height * 3 };
+      const first = (await paints())[0]!;
+      expect.soft(first).toMatchObject(expectedSize);
+      expect.soft(first.color[1]).toBeGreaterThan(245);
+      expect
+        .soft(commands.mock.calls)
+        .toContainEqual([
+          "Page.captureScreenshot",
+          { format: "jpeg", quality: 85, captureBeyondViewport: false, fromSurface: true },
+          expect.objectContaining({ sessionId: expect.any(String) }),
+        ]);
+      const paintCount = (await paints()).length;
+      await phone.setViewportSize({ width: 375, height: 700 });
+      await phone.waitForFunction(() => document.body.clientHeight === 700);
+      const resized = (await canvas.boundingBox())!;
+      const resizedSize = { width: resized.width * 3, height: resized.height * 3 };
+      await vi.waitFor(async () => {
+        expect((await paints()).slice(paintCount)).toContainEqual(
+          expect.objectContaining(resizedSize),
+        );
+      });
+      await target.evaluate(
+        (await target.currentPage()).handle,
+        'document.body.style.backgroundColor = "#0000ff"',
+      );
+      await vi.waitFor(async () => {
+        const updated = (await paints()).find(({ color }) => color[0]! < 10 && color[2]! > 245);
+        expect(updated).toMatchObject(resizedSize);
+      });
+      const beforeNavigation = (await paints()).length;
+      await Promise.all([
+        target.navigate(`${fixture.origin}/no-viewport`, (await target.currentPage()).handle),
+        (async () => {
+          try {
+            await vi.waitFor(async () => {
+              expect(deferredRequested).toBe(true);
+              const firstPaint = (await paints()).slice(beforeNavigation).find(({ color }) =>
+                color[0]! < 10 && color[1]! > 245 && color[2]! > 245,
+              );
+              expect(firstPaint).toMatchObject(resizedSize);
+            }, { timeout: 4_000 });
+            const red = (await paints()).slice(beforeNavigation).filter(({ color }) =>
+              color[0]! > 245 && color[1]! < 10 && color[2]! < 10,
+            );
+            expect(red).toEqual([]);
+          } finally {
+            releaseDeferred();
+          }
+        })(),
+      ]);
+      const opener = (await target.currentPage()).handle;
+      const beforePopup = (await paints()).length;
+      await target.evaluate(opener, `document.querySelector("a").addEventListener("click", (event) => {
+        event.preventDefault();
+        window.open("/popup", "approval-popup");
+      }, { once: true })`);
+      await canvas.click({ timeout: 4_000 });
+      await vi.waitFor(async () => {
+        expect(await phone.locator("#origin-bar").getAttribute("title")).toContain("/popup");
+        expect(await canvas.evaluate((el) => el.classList.contains("has-frame"))).toBe(true);
+      }, { timeout: 5_000 });
+      const popupPaints = (await paints()).slice(beforePopup);
+      expect(popupPaints.at(-1)).toMatchObject(resizedSize);
+      expect(popupPaints.at(-1)?.color[0]).toBeGreaterThan(245);
+      expect(popupPaints.at(-1)?.color[1]).toBeGreaterThan(245);
+      const beforePopupClose = (await paints()).length;
+      await canvas.click();
+      await vi.waitFor(async () => {
+        const returned = (await paints()).slice(beforePopupClose).find(({ color }) => color[0]! < 10 &&
+          color[1]! > 245 && color[2]! > 245);
+        expect(returned).toMatchObject(resizedSize);
+      });
+      await canvas.click();
+      await vi.waitFor(
+        async () => {
+          const remoteChannels = (await paints()).some(
+            ({ color }) => color[0]! > 245 && color[2]! > 245,
+          );
+          expect(
+            remoteChannels || (await phone.getByText("Opening Approvals & Alerts…").isVisible()),
+          ).toBe(true);
+        },
+        { timeout: 5_000 },
+      );
+      expect.soft(await canvas.isVisible()).toBe(false);
+      expect.soft(reachedChannels).toHaveBeenCalledTimes(1);
+      // Leave handoff pending beyond a fallback tick, as with a slow broker request.
+      await new Promise((resolve) => setTimeout(resolve, 1_000));
+      expect
+        .soft((await paints()).filter(({ color }) => color[0]! > 245 && color[2]! > 245))
+        .toEqual([]);
+      const screenshotPath = process.env.TRUSTY_SQUIRE_HANDOFF_PROOF_PATH;
+      if (screenshotPath) await phone.screenshot({ path: screenshotPath });
+      provider.sendHandoff();
+      await phone.waitForURL(`${fixture.origin}/install/channels`);
+      expect(await phone.getByRole("heading", { name: "Approvals & Alerts" }).isVisible()).toBe(true);
+    }, 25_000);
 
     it("real Chrome viewer: supports clipboard, reconnect, phone keyboard, history, handback and zero-URL handoff", async () => {
       const fixture = await startFixtureServer((req, res) => {
@@ -235,6 +418,16 @@ describe.runIf(CHROME_BINARY !== null)(
         `(() => {
           window.__viewerMarker = "no-reload";
           window.__mobileReconnectSnapshot = null;
+          window.__mismatchedPhonePaints = [];
+          const draw = CanvasRenderingContext2D.prototype.drawImage;
+          CanvasRenderingContext2D.prototype.drawImage = function (...args) {
+            Reflect.apply(draw, this, args);
+            const { id, width, height, clientWidth, clientHeight } = this.canvas;
+            if (id === "canvas" && (width !== clientWidth * devicePixelRatio ||
+                height !== clientHeight * devicePixelRatio)) {
+              window.__mismatchedPhonePaints.push([width, height, clientWidth, clientHeight]);
+            }
+          };
           document.getElementById("paste-toggle").click();
           const observer = new MutationObserver(() => {
             if (document.body.dataset.wsState === "reconnecting") {
@@ -277,6 +470,11 @@ describe.runIf(CHROME_BINARY !== null)(
       expect(firstSocket).not.toBeNull();
       // Force-drop the controlling socket with transient close code 1012 (network/mobile blip).
       firstSocket!.close(1012);
+      await viewerChrome.client.send(
+        "Emulation.setDeviceMetricsOverride",
+        { width: 410, height: 800, deviceScaleFactor: 2, mobile: true },
+        { sessionId: viewerSid },
+      );
 
       // Wait until the viewer opens a BRAND-NEW WebSocket automatically without reloading.
       await vi.waitFor(
@@ -452,6 +650,7 @@ describe.runIf(CHROME_BINARY !== null)(
 
       // The top document sees the iframe as active. Only the child can center its field.
       await vi.waitFor(async () => expect(await target("innerHeight")).toBe(750), { timeout: 5000 });
+      expect(await view("window.__mismatchedPhonePaints")).toEqual([]);
       await target(`(() => {
           document.querySelector("#otp").remove();
           const frame = document.createElement("iframe");
@@ -464,15 +663,16 @@ describe.runIf(CHROME_BINARY !== null)(
       await resizePhone(420);
       await vi.waitFor(
         async () => {
-          expect(
-            await target(`(() => {
+          const focus = await target(`(() => {
             const frame = document.activeElement;
-            const field = frame.contentDocument.activeElement.getBoundingClientRect();
-            const y = frame.getBoundingClientRect().top + field.top;
-            return innerHeight === 336 && field.top >= 0 && field.bottom <= frame.clientHeight &&
-              y >= 96 && y + field.height <= innerHeight;
-          })()`),
-          ).toBe(true);
+            const field = frame.contentDocument?.activeElement.getBoundingClientRect();
+            const y = field && frame.getBoundingClientRect().top + field.top;
+            return { height: innerHeight, visible: !!field && field.top >= 0 &&
+              field.bottom <= frame.clientHeight && y >= 96 && y + field.height <= innerHeight };
+          })()`);
+          expect(focus, JSON.stringify(await view(`({
+            keyboardOpen, human, measuredViewport, viewportId, focused: document.activeElement.id
+          })`))).toEqual({ height: 336, visible: true });
         },
         { timeout: 3000 },
       );

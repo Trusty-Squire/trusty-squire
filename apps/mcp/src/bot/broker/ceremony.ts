@@ -223,6 +223,7 @@ export interface CeremonyTab {
   readIdentities?(): Promise<CeremonyProviderIdentitySnapshot | null>;
   startLiveShare?(options?: {
     handoffBaseUrl?: string;
+    onHandoffPageReached?: () => void;
     namedTunnel?: { hostname: string; port: number };
     ttlMs?: number;
     onExpired?: () => void;
@@ -264,6 +265,7 @@ export interface CeremonyHostDeps {
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
+    onHandoffPageReached?: () => void;
     onTunnelRecovered?: (newUrl: string) => void;
   }): Promise<SharedCeremonyExposure>;
   pollStatus(apiBase: string, setupCode: string): Promise<InstallStatus>;
@@ -630,6 +632,7 @@ export class BrokerCeremonyHost {
     });
     let exposure: SharedCeremonyExposure;
     let openAborted = false;
+    const handoffPageReached = new AbortController();
     try {
       if (logout?.length) {
         await this.deps.logoutProviders(tab, request.confirmUrl, logout);
@@ -727,6 +730,7 @@ export class BrokerCeremonyHost {
         confirmUrl: request.confirmUrl,
         ttlMs: request.ttlMs,
         tab,
+        onHandoffPageReached: () => handoffPageReached.abort(),
         // The share's own lifetime is a backstop past the pairing window; if it
         // ever fires, the ceremony it belongs to is over.
         onExpired: () => {
@@ -837,11 +841,14 @@ export class BrokerCeremonyHost {
     this.deps.log(
       `[ceremony] sign-in open (${this.live.view.browser_location.kind}); waiting for the claim and Finish`,
     );
-    void this.run(this.live);
+    void this.run(
+      this.live,
+      this.live.view.browser_location.kind === "virtual" ? handoffPageReached.signal : undefined,
+    );
     return this.live.view;
   }
 
-  private async run(live: LiveCeremony): Promise<void> {
+  private async run(live: LiveCeremony, handoffPageReached?: AbortSignal): Promise<void> {
     const expiry = setTimeout(
       () => {
         void this.end(live, "the pairing window closed");
@@ -904,11 +911,30 @@ export class BrokerCeremonyHost {
           );
           return;
         }
-        await this.sleep(this.pollIntervalMs);
+        if (handoffPageReached) {
+          await this.waitForFinishPoll(handoffPageReached);
+          if (handoffPageReached.aborted) handoffPageReached = undefined;
+        } else {
+          await this.sleep(this.pollIntervalMs);
+        }
       }
       if (this.live === live) await this.end(live, "the pairing window closed");
     } finally {
       clearTimeout(expiry);
+    }
+  }
+
+  private async waitForFinishPoll(handoffPageReached: AbortSignal): Promise<void> {
+    if (handoffPageReached.aborted) return;
+    let wake!: () => void;
+    const reached = new Promise<void>((resolve) => {
+      wake = resolve;
+    });
+    handoffPageReached.addEventListener("abort", wake, { once: true });
+    try {
+      await Promise.race([this.sleep(this.pollIntervalMs), reached]);
+    } finally {
+      handoffPageReached.removeEventListener("abort", wake);
     }
   }
 
@@ -1382,6 +1408,7 @@ export async function exposeCeremonyDisplay(
     ttlMs?: number;
     tab?: CeremonyTab;
     onExpired: () => void;
+    onHandoffPageReached?: () => void;
     onTunnelRecovered?: (newUrl: string) => void;
   },
   deps: {
@@ -1415,6 +1442,9 @@ export async function exposeCeremonyDisplay(
   try {
     const share = await input.tab.startLiveShare({
       ...(handoffBaseUrl !== undefined ? { handoffBaseUrl } : {}),
+      ...(input.onHandoffPageReached !== undefined
+        ? { onHandoffPageReached: input.onHandoffPageReached }
+        : {}),
       ...(input.namedTunnel !== undefined ? { namedTunnel: input.namedTunnel } : {}),
       ...(input.ttlMs !== undefined ? { ttlMs: input.ttlMs } : {}),
       onExpired: input.onExpired,
@@ -1553,13 +1583,8 @@ export function operatorCeremonyTab(
       readIdentities: async () => await operator.ceremonyReadProviderIdentities(principal, owned),
       ...(typeof operator.ceremonyStartShare === "function"
         ? {
-            startLiveShare: async (shareOptions?: {
-              handoffBaseUrl?: string;
-              namedTunnel?: { hostname: string; port: number };
-              ttlMs?: number;
-              onExpired?: () => void;
-              onTunnelRecovered?: (newUrl: string) => void;
-            }) => await operator.ceremonyStartShare!(principal, owned, shareOptions),
+            startLiveShare: (shareOptions) =>
+              operator.ceremonyStartShare!(principal, owned, shareOptions),
           }
         : {}),
       close: async () => {
