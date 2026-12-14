@@ -1,5 +1,9 @@
 # Changelog — @trusty-squire/mcp
 
+## 1.4.1-rc.13 (2026-12-14)
+
+- Make built-in website login 2FA zero-touch without Vouchflow prompts, add additive-only agent TOTP enrollment (`vault.enrollTotp`) across the REPL/SDK/broker, and update `SKILL.md` instructions (#1332).
+
 ## 1.4.1-rc.12 (2026-12-14)
 
 - Refuse duplicate credential overwrites and require distinct labels (#1329).
