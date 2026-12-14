@@ -3,7 +3,7 @@
   "version": "0.1.0",
   "private": true,
   "type": "module",
-  "description": "Skill registry — serves signed learned skills over HTTP; housekeeper backplane + publish CLI.",
+  "description": "Playbook registry — serves signed v2 JS playbooks over HTTP.",
   "main": "./src/server.ts",
   "scripts": {
     "build": "tsc -p tsconfig.json",
@@ -12,27 +12,21 @@
     "test:cov": "vitest run --coverage",
     "dev": "tsx watch src/server.ts",
     "start": "node dist/server.js",
-    "publish:adapter": "tsx src/publish.ts",
-    "backfill:pii": "tsx src/backfill-pii.ts",
-    "backfill:entry-url": "tsx src/backfill-entry-url.ts",
     "prisma:validate": "prisma validate --schema=prisma/schema.prisma",
     "prisma:generate": "prisma generate --schema=prisma/schema.prisma",
     "prisma:migrate:dev": "prisma migrate dev --schema=prisma/schema.prisma"
   },
   "dependencies": {
-    "@trusty-squire/skill-schema": "workspace:*",
     "@prisma/client": "^5.22.0",
     "acorn": "^8.16.0",
     "acorn-walk": "^8.3.5",
     "canonicalize": "^2.0.0",
     "fastify": "^4.28.0",
-    "semver": "^7.6.3",
     "tldts": "^7.0.30",
     "zod": "^3.23.8"
   },
   "devDependencies": {
     "@types/node": "^22.10.2",
-    "@types/semver": "^7.5.8",
     "@vitest/coverage-v8": "^1.6.1",
     "prisma": "^5.22.0",
     "tsx": "^4.7.0",

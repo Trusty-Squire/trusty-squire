@@ -4,7 +4,7 @@ import type { JsonSchemaType } from "@modelcontextprotocol/sdk/validation/types.
 import { buildToolRegistry } from "../index.js";
 import { inputJsonSchema } from "../input-json-schema.js";
 
-const tools = buildToolRegistry({ TRUSTY_SQUIRE_DIAGNOSTICS: "1" });
+const tools = buildToolRegistry();
 
 function advertised(name: string) {
   const tool = tools.find((entry) => entry.name === name)!;

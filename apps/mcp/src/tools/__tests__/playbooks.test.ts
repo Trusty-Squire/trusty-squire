@@ -29,7 +29,7 @@ function call(input: object, fetchImpl: typeof fetch, consent = false, url = reg
   return tool.handler(tool.inputSchema.parse(input), api);
 }
 
-it("keeps diagnostics and their bearer on the legacy registry", async () => {
+it("uses TRUSTY_SQUIRE_REGISTRY_URL for playbook reads and rejects unpinned custom writes", async () => {
   const env = {
     TRUSTY_SQUIRE_REGISTRY_URL: "https://playbooks.test",
     ADAPTER_REGISTRY_URL: "https://legacy.test",
@@ -45,17 +45,15 @@ it("keeps diagnostics and their bearer on the legacy registry", async () => {
     machineToken: "tsm_fixture",
     fetch: async (url, init) => {
       requests.push([String(url), new Headers(init?.headers).get("authorization")]);
-      return Response.json({ playbooks: [], snapshots: [] });
+      return Response.json({ playbooks: [] });
     },
   });
   await client.lookupPlaybooks("example.com");
-  await client.listExtractFailures(5);
   await expect(client.reportPlaybookOutcome("id", randomUUID(), "failed")).rejects.toThrow(
     "registry",
   );
   expect(requests).toEqual([
     ["https://playbooks.test/v2/playbooks?domain=example.com", null],
-    ["https://legacy.test/v1/extract-failures?limit=5", "Bearer private"],
   ]);
 });
 

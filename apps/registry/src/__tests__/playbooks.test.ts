@@ -187,3 +187,14 @@ it("limits publishing by verified account even when the claimed header changes",
   expect((await publish({}, "a", "Bearer tsm_testB")).statusCode).toBe(201);
   expect((await publish({}, "b", "")).statusCode).toBe(401);
 });
+
+it("serves /health and returns 404 for removed legacy v1 routes", async () => {
+  const health = await app.inject({ method: "GET", url: "/health" });
+  expect(health.statusCode).toBe(200);
+  expect(health.json()).toEqual({ ok: true });
+
+  for (const legacyPath of ["/skills", "/v1/services/github/health", "/v1/extract-failures", "/admin"]) {
+    const res = await app.inject({ method: "GET", url: legacyPath });
+    expect(res.statusCode, legacyPath).toBe(404);
+  }
+});

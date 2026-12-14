@@ -302,51 +302,12 @@ describe("TOOLS registry", () => {
     expect(findTool("operate_pay")).toBeNull();
   });
 
-  it("adds the two-stage extract diagnostics profile only when explicitly enabled", async () => {
-    for (const disabled of [undefined, "", "0", "false", "off"]) {
-      const tools = buildToolRegistry(
-        disabled === undefined ? {} : { TRUSTY_SQUIRE_DIAGNOSTICS: disabled },
-      );
-      expect(tools).toHaveLength(15);
-      expect(tools.map((tool) => tool.name)).not.toEqual(
-        expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
-      );
-    }
-
+  it("does not expose removed legacy extract-failure diagnostics tools", () => {
     const tools = buildToolRegistry({ TRUSTY_SQUIRE_DIAGNOSTICS: "1" });
-    expect(tools).toHaveLength(17);
-    expect(tools.map((tool) => tool.name)).toEqual(
+    expect(tools).toHaveLength(15);
+    expect(tools.map((tool) => tool.name)).not.toEqual(
       expect.arrayContaining(["list_extract_failures", "get_extract_failure"]),
     );
-
-    const list = tools.find((tool) => tool.name === "list_extract_failures")!;
-    const detail = tools.find((tool) => tool.name === "get_extract_failure")!;
-    const listExtractFailures = vi.fn().mockResolvedValue({
-      snapshots: [{ id: "extract_1", service: "railway" }],
-    });
-    const getExtractFailure = vi.fn().mockResolvedValue({
-      id: "extract_1",
-      html: "<button>Copy token</button>",
-      screenshot_jpeg_base64: "jpeg-bytes",
-    });
-    const api = makeMockApi({ listExtractFailures, getExtractFailure } as unknown as ApiClient);
-
-    const listed = (await list.handler(list.inputSchema.parse({ limit: 5 }), api)) as {
-      snapshots: { id: string }[];
-    };
-    const fetched = (await detail.handler(
-      detail.inputSchema.parse({ id: listed.snapshots[0]!.id }),
-      api,
-    )) as Record<string, unknown>;
-
-    expect(listExtractFailures).toHaveBeenCalledWith(5);
-    expect(getExtractFailure).toHaveBeenCalledWith("extract_1");
-    expect(fetched).toMatchObject({
-      id: "extract_1",
-      html: "<button>Copy token</button>",
-      screenshot_omitted: true,
-    });
-    expect(fetched).not.toHaveProperty("screenshot_jpeg_base64");
   });
 
   it("exposes the lean v2.0 tool surface (repl + playbooks + vault tools) with zero legacy operate_* or inject_card tools", () => {

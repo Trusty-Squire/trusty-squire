@@ -11,7 +11,6 @@
 import { z, type ZodIssue, type ZodTypeAny } from "zod";
 import type { ApiClient } from "../api-client.js";
 import { listCredentialsTool } from "./list-credentials.js";
-import { listExtractFailuresTool, getExtractFailureTool } from "./extract-failures.js";
 import { storeCredentialTool } from "./store-credential.js";
 import { useCredentialTool } from "./use-credential.js";
 import { grantAppAccessTool } from "./grant-app-access.js";
@@ -63,16 +62,9 @@ export function assertApi(api: ApiClient | null): asserts api is ApiClient {
   }
 }
 
-const diagnosticsTools = [listExtractFailuresTool, getExtractFailureTool] as const;
-
-function diagnosticsProfileEnabled(env: NodeJS.ProcessEnv): boolean {
-  const value = (env.TRUSTY_SQUIRE_DIAGNOSTICS ?? "").trim().toLowerCase();
-  return value === "1" || value === "true" || value === "yes";
-}
-
-// Build the agent-facing tool registry: lean v2.0 surface (`repl` + vault/
-// credential tools, plus opt-in maintainer diagnostics).
-export function buildToolRegistry(env: NodeJS.ProcessEnv = process.env): Tool[] {
+// Build the agent-facing tool registry: lean v2.0 surface (`repl` + playbooks +
+// vault/credential tools).
+export function buildToolRegistry(_env: NodeJS.ProcessEnv = process.env): Tool[] {
   return [
     listCredentialsTool,
     // Vault lifecycle + write-only-sink proxy (the credential surface).
@@ -90,7 +82,6 @@ export function buildToolRegistry(env: NodeJS.ProcessEnv = process.env): Tool[] 
     revokeAppAccessTool,
     // Audit ledger: who-touched-my-keys (account-scoped, no secret values).
     auditLogTool,
-    ...(diagnosticsProfileEnabled(env) ? diagnosticsTools : []),
     listPaymentCardsTool,
     // Saved-card edit: same passkey ceremony, browser-side decrypt/re-encrypt.
     editPaymentCardTool,
@@ -125,8 +116,6 @@ export {
   editAppAccessTool,
   revokeAppAccessTool,
   auditLogTool,
-  listExtractFailuresTool,
-  getExtractFailureTool,
   listPaymentCardsTool,
   editPaymentCardTool,
   replTool,

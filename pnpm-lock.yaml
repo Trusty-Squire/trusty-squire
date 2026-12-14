@@ -205,9 +205,6 @@ importers:
       '@prisma/client':
         specifier: ^5.22.0
         version: 5.22.0(prisma@5.22.0)
-      '@trusty-squire/skill-schema':
-        specifier: workspace:*
-        version: link:../../packages/skill-schema
       acorn:
         specifier: ^8.16.0
         version: 8.16.0
@@ -220,9 +217,6 @@ importers:
       fastify:
         specifier: ^4.28.0
         version: 4.29.1
-      semver:
-        specifier: ^7.6.3
-        version: 7.8.0
       tldts:
         specifier: ^7.0.30
         version: 7.0.30
@@ -233,9 +227,6 @@ importers:
       '@types/node':
         specifier: ^22.10.2
         version: 22.19.19
-      '@types/semver':
-        specifier: ^7.5.8
-        version: 7.7.1
       '@vitest/coverage-v8':
         specifier: ^1.6.1
         version: 1.6.1(vitest@1.6.1)
@@ -2231,10 +2222,6 @@ packages:
     resolution: {integrity: sha512-ilcTH/UniCkMdtexkoCN0bI7pMcJDvmQFPvuPvmEaYA/NSfFTAgdUSLAoVjaRJm7+6PvcM+q1zYOwS4wTYMF9w==}
     dependencies:
       csstype: 3.2.3
-    dev: true
-
-  /@types/semver@7.7.1:
-    resolution: {integrity: sha512-FmgJfu+MOcQ370SD0ev7EI8TlCAfKYU+B4m5T3yXc1CiRN94g/SZPtsCkk506aUDtlMnFZvasDwHHUcZUEaYuA==}
     dev: true
 
   /@types/whatwg-mimetype@3.0.2:
