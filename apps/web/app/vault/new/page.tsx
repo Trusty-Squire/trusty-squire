@@ -1,6 +1,6 @@
 "use client";
 
-import { useCallback, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useRouter } from "next/navigation";
 import { AppShell } from "../../components/AppShell";
 import { CardEntry } from "../../components/CardEntry";
@@ -40,6 +40,16 @@ export default function NewCredentialPage() {
   const [allowedHosts, setAllowedHosts] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const labelInputRef = useRef<HTMLInputElement>(null);
+  const pendingLabelFocusRef = useRef(false);
+  const [focusLabelSeq, setFocusLabelSeq] = useState(0);
+
+  useEffect(() => {
+    if (!advanced || !pendingLabelFocusRef.current || !labelInputRef.current) return;
+    pendingLabelFocusRef.current = false;
+    labelInputRef.current.focus();
+    labelInputRef.current.select();
+  }, [advanced, focusLabelSeq]);
 
   const submit = useCallback(
     async (e: React.FormEvent) => {
@@ -105,6 +115,28 @@ export default function NewCredentialPage() {
       } catch (err) {
         if (err instanceof ApiError && err.status === 401) {
           router.replace("/login?next=/vault/new");
+          return;
+        }
+        if (
+          err instanceof ApiError &&
+          (err.status === 409 || err.message === "credential_already_exists")
+        ) {
+          const data = err.data as { service?: unknown; label?: unknown } | undefined;
+          const conflictService =
+            typeof data?.service === "string"
+              ? data.service
+              : kind === "login"
+                ? (deriveLoginTarget(website).host ?? website.trim())
+                : service.trim();
+          const conflictLabel =
+            typeof data?.label === "string" ? data.label : label.trim() || "default";
+          pendingLabelFocusRef.current = true;
+          setAdvanced(true);
+          setFocusLabelSeq((n) => n + 1);
+          setError(
+            `A credential for "${conflictService}" with label "${conflictLabel}" already exists. Enter a distinct label (for example, sandbox or prod) to save a separate entry.`,
+          );
+          setBusy(false);
           return;
         }
         setError(err instanceof Error ? err.message : "Failed to save.");
@@ -243,6 +275,7 @@ export default function NewCredentialPage() {
               <div className="field">
                 <label htmlFor="label">Label</label>
                 <input
+                  ref={labelInputRef}
                   id="label"
                   className="mono"
                   value={label}
@@ -275,7 +308,11 @@ export default function NewCredentialPage() {
             </>
           )}
 
-          {error !== null && <div className="form-err">{error}</div>}
+          {error !== null && (
+            <div className="form-err" role="alert">
+              {error}
+            </div>
+          )}
 
           <div className="form-actions">
             <button className="btn-primary" type="submit" disabled={busy}>

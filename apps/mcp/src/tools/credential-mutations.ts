@@ -111,7 +111,8 @@ name (combine service+name to disambiguate). Call with action="start" first. The
 approval_pending and an approval_id. After the user approves, call
 edit_credential again with action="resume" and that approval_id. Unknown and immutable fields
 are rejected. This tool can never read or alter the stored secret value; rotate
-a secret only by calling store_credential with the new value.`;
+a secret from the web vault or store a new entry with a distinct label via
+store_credential.`;
 
 export const editCredentialTool: Tool<z.infer<typeof editInput>> = {
   name: "edit_credential",

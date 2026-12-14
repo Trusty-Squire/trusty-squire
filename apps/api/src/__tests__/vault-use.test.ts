@@ -354,11 +354,12 @@ describe("POST /v1/vault/use", () => {
         headers: { cookie, "content-type": "application/json" },
         payload: {
           service: "OpenAI",
+          label: "mixed-case",
           value: "Sk-Mixed-Case-Secret",
           type: "api_key",
         },
       });
-      expect([200, 201]).toContain(mixedStore.statusCode);
+      expect(mixedStore.statusCode).toBe(201);
       const mixedRef = (mixedStore.json() as { reference: string }).reference;
       const mixedRes = await echoServer.inject({
         method: "POST",
@@ -512,11 +513,12 @@ describe("POST /v1/vault/use", () => {
         headers: { cookie, "content-type": "application/json" },
         payload: {
           service: "OpenAI",
+          label: "short-bool",
           value: "tr",
           type: "api_key",
         },
       });
-      expect([200, 201]).toContain(shortBoolStore.statusCode);
+      expect(shortBoolStore.statusCode).toBe(201);
       const shortBoolRef = (shortBoolStore.json() as { reference: string }).reference;
       mode = "body";
       const jsonSafeRes = await shortServer.inject({
@@ -579,6 +581,7 @@ describe("POST /v1/vault/use", () => {
       const cookie = await webCookie(numDeps, account.id);
       const token = await agentToken(numDeps, account.id);
 
+      let numericSeq = 0;
       const storeAndUse = async (
         secretValue: string,
         rawJson: string,
@@ -588,9 +591,14 @@ describe("POST /v1/vault/use", () => {
           method: "POST",
           url: "/v1/vault/credentials/manual",
           headers: { cookie, "content-type": "application/json" },
-          payload: { service: "OpenAI", value: secretValue, type: "api_key" },
+          payload: {
+            service: "OpenAI",
+            label: `numeric-${++numericSeq}`,
+            value: secretValue,
+            type: "api_key",
+          },
         });
-        expect([200, 201]).toContain(stored.statusCode);
+        expect(stored.statusCode).toBe(201);
         const { reference } = stored.json() as { reference: string };
         responseBody = rawJson;
         const res = await numServer.inject({

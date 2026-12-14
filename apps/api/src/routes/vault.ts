@@ -1,26 +1,30 @@
 // Vault API — credential CRUD (write-only sink, multi-field).
 //
 //   GET    /v1/vault/credentials                → web+agent: metadata
-//   POST   /v1/vault/credentials                → agent: upsert store
-//   POST   /v1/vault/credentials/manual         → web: upsert store
+//   POST   /v1/vault/credentials                → agent: create-only store
+//   POST   /v1/vault/credentials/manual         → web: create-only store
 //   POST   /v1/vault/credentials/:id/reveal     → retired (410 Gone; use /v1/vault/fetch-approvals)
 //   PATCH  /v1/vault/credentials/:id            → web: replace fields
 //   DELETE /v1/vault/credentials/:id            → web: soft delete
 //   POST   /v1/vault/credentials/:id/fields     → web: add a field
 //
-// store is an upsert keyed (account, service, label) — re-storing a
-// service overwrites it (that IS rotation). Credential metadata edits enter
-// through the signed credential-mutation approval route. No route here returns
-// a raw value: cookie-only `reveal` is retired (410 Gone). Every raw reveal
-// (agent or web console) goes through routes/credential-fetch.ts and requires a
-// passkey-signed Vouchflow approval per fetch.
+// store is create-only per (account, service, label) — storing into an
+// already-occupied slot returns 409 credential_already_exists so callers must
+// choose a distinct label instead of silently overwriting. Explicit web
+// rotation uses PATCH /v1/vault/credentials/:id. Credential metadata edits
+// enter through the signed credential-mutation approval route. No route here
+// returns a raw value: cookie-only `reveal` is retired (410 Gone). Every raw
+// reveal (agent or web console) goes through routes/credential-fetch.ts and
+// requires a passkey-signed Vouchflow approval per fetch.
 
 import { z } from "zod";
 import { ulid } from "ulid";
 import type { FastifyPluginAsync, FastifyReply, FastifyRequest } from "fastify";
 import {
+  CredentialAlreadyExistsError,
   CredentialConcurrentModificationError,
   CredentialNotFoundError,
+  CredentialSlotConflictError,
   FieldExistsError,
   RestoreConflictError,
   TOTP_FIELD_NAMES,
@@ -306,17 +310,17 @@ export const registerVaultRoute: FastifyPluginAsync<{
     },
   );
 
-  // ── store (agent): upsert ────────────────────────────────────
+  // ── store (agent): create-only ───────────────────────────────
   fastify.post("/v1/vault/credentials", { preHandler: opts.requireAgent }, async (req, reply) => {
     const auth = req.auth!;
     if (auth.kind !== "agent") return;
     // Bot stores happen with no human watching, so a fresh key gets the
-    // legacy "key added" email. Re-stores skip that email; Telegram
-    // lifecycle notifications ride the audit event for both paths.
-    return storeUpsert(opts, auth.account_id, req, reply, "squire", forwarder, true);
+    // legacy "key added" email. Telegram lifecycle notifications ride the
+    // audit event for both paths.
+    return storeCreate(opts, auth.account_id, req, reply, "squire", forwarder, true);
   });
 
-  // ── store (web manual paste): upsert ─────────────────────────
+  // ── store (web manual paste): create-only ────────────────────
   fastify.post(
     "/v1/vault/credentials/manual",
     { preHandler: opts.requireWeb },
@@ -325,7 +329,7 @@ export const registerVaultRoute: FastifyPluginAsync<{
       if (auth.kind !== "web") return;
       // Manual stores skip the unattended-create email. The shared audit
       // decorator still sends the linked account's Telegram lifecycle alert.
-      return storeUpsert(opts, auth.account_id, req, reply, "manual", forwarder, false);
+      return storeCreate(opts, auth.account_id, req, reply, "manual", forwarder, false);
     },
   );
 
@@ -687,7 +691,7 @@ export const registerVaultRoute: FastifyPluginAsync<{
   );
 };
 
-async function storeUpsert(
+async function storeCreate(
   opts: { deps: ApiDeps },
   accountId: string,
   req: FastifyRequest,
@@ -738,76 +742,76 @@ async function storeUpsert(
       : hasTotp
         ? true
         : undefined;
-  const entry = await opts.deps.vault.store({
-    account_id: accountId,
-    subscription_id: ulid(),
-    service: data.service,
-    ...(data.write_id !== undefined ? { write_id: data.write_id } : {}),
-    ...(data.label !== undefined ? { label: data.label } : {}),
-    fields: normalizedFields,
-    ...(data.type !== undefined ? { type: data.type } : {}),
-    ...(data.env_var_suggestion !== undefined
-      ? { env_var_suggestion: data.env_var_suggestion }
-      : {}),
-    ...(data.observed_hosts !== undefined ? { observed_hosts: data.observed_hosts } : {}),
-    metadata: {
-      source,
-      ...(data.auth_shape !== undefined ? { auth_shape: data.auth_shape } : {}),
-      ...(authStrategy !== undefined ? { auth_strategy: authStrategy } : {}),
-      ...(data.signin_url !== undefined ? { signin_url: data.signin_url } : {}),
-      ...(loginHosts !== undefined ? { login_hosts: loginHosts } : {}),
-      ...(effectiveRequireVouchflowFor2fa !== undefined
-        ? { require_vouchflow_for_2fa: effectiveRequireVouchflowFor2fa }
+  let entry;
+  try {
+    entry = await opts.deps.vault.store({
+      account_id: accountId,
+      subscription_id: ulid(),
+      service: data.service,
+      ...(data.write_id !== undefined ? { write_id: data.write_id } : {}),
+      ...(data.label !== undefined ? { label: data.label } : {}),
+      fields: normalizedFields,
+      ...(data.type !== undefined ? { type: data.type } : {}),
+      ...(data.env_var_suggestion !== undefined
+        ? { env_var_suggestion: data.env_var_suggestion }
         : {}),
-    },
-  });
+      ...(data.observed_hosts !== undefined ? { observed_hosts: data.observed_hosts } : {}),
+      metadata: {
+        source,
+        ...(data.auth_shape !== undefined ? { auth_shape: data.auth_shape } : {}),
+        ...(authStrategy !== undefined ? { auth_strategy: authStrategy } : {}),
+        ...(data.signin_url !== undefined ? { signin_url: data.signin_url } : {}),
+        ...(loginHosts !== undefined ? { login_hosts: loginHosts } : {}),
+        ...(effectiveRequireVouchflowFor2fa !== undefined
+          ? { require_vouchflow_for_2fa: effectiveRequireVouchflowFor2fa }
+          : {}),
+      },
+    });
+  } catch (err) {
+    if (err instanceof CredentialAlreadyExistsError) {
+      reply.code(409).send({
+        error: "credential_already_exists",
+        message: err.message,
+        service: err.service,
+        label: err.label,
+      });
+      return;
+    }
+    if (err instanceof CredentialSlotConflictError) {
+      const label = data.label ?? "default";
+      reply.code(409).send({
+        error: "credential_already_exists",
+        message: `a credential for "${data.service}" with label "${label}" already exists; choose a distinct label`,
+        service: data.service,
+        label,
+      });
+      return;
+    }
+    throw err;
+  }
   // Send the legacy email when a key lands unattended. Only on a fresh
-  // create (not a rotation), and never fatal to the store. Telegram
-  // lifecycle alerts are separate and already follow the audit write.
+  // create, and never fatal to the store. Telegram lifecycle alerts are
+  // separate and already follow the audit write.
   if (notifyOnCreate && !entry.updated && data.write_id === undefined) {
     await notifyNewKey(opts.deps, forwarder, accountId, entry.service, entry.label);
   }
-  const persisted = entry.updated
-    ? await opts.deps.credentialStore.findActive(entry.reference)
-    : null;
-  const persistedMetadata = persisted?.metadata ?? {};
   // Duplicate detection is advisory. A list/KMS failure must not turn a
-  // completed write into an error or change the upsert/rotation contract.
+  // completed write into an error or change the create contract.
   const duplicateOf = await opts.deps.vault
     .findDuplicates(accountId, fieldsFrom(data), entry.reference)
     .catch(() => []);
-  reply.code(entry.updated ? 200 : 201).send({
+  reply.code(201).send({
     reference: entry.reference,
     service: entry.service,
     label: entry.label,
     field_names: entry.field_names,
-    type: persisted?.type ?? data.type ?? "api_key",
-    auth_strategy:
-      persisted !== null
-        ? typeof persistedMetadata.auth_strategy === "string"
-          ? persistedMetadata.auth_strategy
-          : null
-        : (authStrategy ?? null),
-    signin_url:
-      persisted !== null
-        ? typeof persistedMetadata.signin_url === "string"
-          ? persistedMetadata.signin_url
-          : null
-        : (data.signin_url ?? null),
-    login_hosts:
-      persisted !== null
-        ? Array.isArray(persistedMetadata.login_hosts)
-          ? persistedMetadata.login_hosts.filter((host): host is string => typeof host === "string")
-          : []
-        : (loginHosts ?? []),
+    type: data.type ?? "api_key",
+    auth_strategy: authStrategy ?? null,
+    signin_url: data.signin_url ?? null,
+    login_hosts: loginHosts ?? [],
     allowed_hosts: entry.allowed_hosts,
     has_totp: hasTotpField(entry.field_names),
-    require_vouchflow_for_2fa:
-      persisted !== null
-        ? typeof persistedMetadata.require_vouchflow_for_2fa === "boolean"
-          ? persistedMetadata.require_vouchflow_for_2fa
-          : hasTotpField(entry.field_names)
-        : (effectiveRequireVouchflowFor2fa ?? false),
+    require_vouchflow_for_2fa: effectiveRequireVouchflowFor2fa ?? false,
     created_at: entry.created_at,
     updated: entry.updated,
     ...(duplicateOf.length > 0
