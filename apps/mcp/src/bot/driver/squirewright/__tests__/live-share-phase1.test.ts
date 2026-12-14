@@ -2673,6 +2673,9 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
       const ch = i === 0 ? "A" : i === 255 ? "Z" : i >= 256 ? "!" : "x";
       sendMsg({ type: "text", text: ch });
     }
+    for (let i = 0; i < 20; i++) {
+      sendMsg({ type: `unknown_client_type_${i}` });
+    }
     sendMsg({ type: "touch", phase: "end", frameRevision, x: 0.5, y: 0.5 });
     sendMsg({ type: "handback" });
 
@@ -2695,12 +2698,23 @@ describe("Model B Phase 1 — Live share security, popup adoption, cookie journa
     expect(keyDowns[255]).toBe("Z");
     expect(keyDowns).not.toContain("!");
 
-    // Sender is explicitly notified when excess text is rejected due to queue saturation.
-    expect(viewer.messages).toContainEqual(
+    // Sender is explicitly notified when excess text is rejected due to queue saturation,
+    // and repeated unknown input types normalize to a single bounded "other" notice per period.
+    const rejectedNotices = viewer.messages.filter((m) => m.type === "input_rejected");
+    expect(rejectedNotices).toHaveLength(2);
+    expect(rejectedNotices).toContainEqual(
       expect.objectContaining({
         type: "input_rejected",
         reason: "queue_full",
         inputType: "text",
+        message: expect.any(String),
+      }),
+    );
+    expect(rejectedNotices).toContainEqual(
+      expect.objectContaining({
+        type: "input_rejected",
+        reason: "queue_full",
+        inputType: "other",
         message: expect.any(String),
       }),
     );

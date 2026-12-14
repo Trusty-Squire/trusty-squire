@@ -1931,17 +1931,29 @@ export function createSquirewrightLiveShareProvider(
 
       const pendingInputQueue: QueuedInputTask[] = [];
       let drainingInputQueue = false;
+      const SUPPORTED_OVERLOAD_INPUT_TYPES = new Set([
+        "touch",
+        "pointer",
+        "wheel",
+        "text",
+        "key",
+        "nav",
+        "handback",
+        "ensure_focused_visible",
+      ]);
       const rejectedTypesWhileSaturated = new Set<string>();
+
+      const normalizeOverloadInputType = (parsedInput: unknown): string => {
+        const rawType =
+          isRecord(parsedInput) && typeof parsedInput.type === "string" ? parsedInput.type : "";
+        return SUPPORTED_OVERLOAD_INPUT_TYPES.has(rawType) ? rawType : "other";
+      };
 
       const notifyQueueOverflow = (ws: WebSocket, parsedInput: unknown): void => {
         if (ws.readyState !== WebSocket.OPEN) return;
-        const inputType =
-          isRecord(parsedInput) && typeof parsedInput.type === "string"
-            ? parsedInput.type
-            : "input";
-        const key = `${inputType}`;
-        if (rejectedTypesWhileSaturated.has(key)) return;
-        rejectedTypesWhileSaturated.add(key);
+        const inputType = normalizeOverloadInputType(parsedInput);
+        if (rejectedTypesWhileSaturated.has(inputType)) return;
+        rejectedTypesWhileSaturated.add(inputType);
         ws.send(
           JSON.stringify({
             type: "input_rejected",

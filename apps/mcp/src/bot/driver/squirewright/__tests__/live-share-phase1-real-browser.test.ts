@@ -771,6 +771,57 @@ describe.runIf(CHROME_BINARY !== null)(
             return height.call(viewport) - shrink;
           },
         });
+        // Hold only the very first `navigation` message so the test can tap #paste-toggle
+        // while the socket is open but before the server's initial documentId arrives.
+        let holdingInitialNav = true;
+        const heldNavEvents: Array<() => void> = [];
+        Object.assign(window, {
+          __initialNavHeld: false,
+          __releaseInitialNav: () => {
+            holdingInitialNav = false;
+            while (heldNavEvents.length > 0) heldNavEvents.shift()?.();
+          },
+        });
+        const NativeWebSocket = window.WebSocket;
+        const WrappedWebSocket = function (this: unknown, url: string | URL, protocols?: string | string[]) {
+          const ws =
+            protocols !== undefined
+              ? new NativeWebSocket(url, protocols)
+              : new NativeWebSocket(url);
+          let userOnMessage: ((this: WebSocket, ev: MessageEvent) => unknown) | null = null;
+          Object.defineProperty(ws, "onmessage", {
+            configurable: true,
+            get: () => userOnMessage,
+            set: (fn: ((this: WebSocket, ev: MessageEvent) => unknown) | null) => {
+              userOnMessage = fn;
+              ws.addEventListener("message", (ev) => {
+                if (!userOnMessage) return;
+                if (holdingInitialNav && typeof ev.data === "string") {
+                  try {
+                    const parsed = JSON.parse(ev.data) as { type?: string };
+                    if (parsed.type === "navigation") {
+                      (window as unknown as { __initialNavHeld: boolean }).__initialNavHeld = true;
+                      heldNavEvents.push(() => userOnMessage?.call(ws, ev));
+                      return;
+                    }
+                  } catch {
+                    // ignore non-JSON
+                  }
+                }
+                userOnMessage.call(ws, ev);
+              });
+            },
+          });
+          return ws;
+        } as unknown as typeof WebSocket;
+        WrappedWebSocket.prototype = NativeWebSocket.prototype;
+        Object.assign(WrappedWebSocket, {
+          CONNECTING: NativeWebSocket.CONNECTING,
+          OPEN: NativeWebSocket.OPEN,
+          CLOSING: NativeWebSocket.CLOSING,
+          CLOSED: NativeWebSocket.CLOSED,
+        });
+        window.WebSocket = WrappedWebSocket;
       });
       const setKeyboardShrink = (px: number) =>
         phone.evaluate((shrink) => {
@@ -779,6 +830,34 @@ describe.runIf(CHROME_BINARY !== null)(
         }, px);
 
       await phone.goto(share.url);
+      // Before the first server `navigation` delivers a documentId, Paste must stay unavailable
+      // and never read the clipboard or send unbound text.
+      await phone.waitForFunction(
+        () => (window as unknown as { __initialNavHeld?: boolean }).__initialNavHeld === true,
+      );
+      await phone.evaluate(() => {
+        (window as unknown as { __prematurePasteCalls: number }).__prematurePasteCalls = 0;
+        Object.defineProperty(navigator, "clipboard", {
+          configurable: true,
+          value: {
+            readText: async () => {
+              (window as unknown as { __prematurePasteCalls: number }).__prematurePasteCalls++;
+              return "PREMATURE-UNBOUND-PASTE";
+            },
+          },
+        });
+      });
+      await phone.locator("#paste-toggle").tap();
+      expect(
+        await phone.evaluate(
+          () => (window as unknown as { __prematurePasteCalls: number }).__prematurePasteCalls,
+        ),
+      ).toBe(0);
+      expect(await target.evaluate(handle, "document.getElementById('email').value")).toBe("");
+      await phone.evaluate(() => {
+        (window as unknown as { __releaseInitialNav?: () => void }).__releaseInitialNav?.();
+      });
+
       const canvas = phone.locator("#canvas.has-frame");
       await canvas.waitFor();
       await vi.waitFor(async () => {
@@ -1195,8 +1274,9 @@ describe.runIf(CHROME_BINARY !== null)(
         );
       });
 
-      // Same-URL reload creates a replacement document: a delayed clipboard read started before
-      // reload MUST be discarded so stale text never lands in the reloaded document's active field.
+      // Same-URL reload creates a replacement document: #keyboard stays focused because the
+      // verified URL did not change, while a delayed clipboard read started before reload MUST
+      // still be discarded via documentId so stale text never lands in the reloaded field.
       await phone.locator("#focus").tap();
       await phone.evaluate(() => {
         Object.defineProperty(navigator, "clipboard", {
@@ -1228,11 +1308,10 @@ describe.runIf(CHROME_BINARY !== null)(
         reloadedHandle,
         "const e = document.getElementById('email'); e.value = ''; e.focus();",
       );
-      await vi.waitFor(async () => {
-        expect(
-          await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
-        ).toBe(false);
-      });
+      await new Promise((r) => setTimeout(r, 200));
+      expect(
+        await phone.evaluate(() => document.activeElement === document.getElementById("keyboard")),
+      ).toBe(true);
       await phone.evaluate(() => {
         (window as unknown as { __resolveReloadPaste?: (v: string) => void }).__resolveReloadPaste?.(
           "STALE-RELOAD-SECRET",

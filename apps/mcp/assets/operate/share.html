@@ -1515,7 +1515,9 @@
             const docChanged = Boolean(docId && currentDocumentId && docId !== currentDocumentId);
             if (urlChanged || docChanged) {
               navigationEpoch++;
-              if (document.activeElement === keyboard) keyboard.blur();
+            }
+            if (urlChanged && document.activeElement === keyboard) {
+              keyboard.blur();
             }
             if (verifiedUrl) lastVerifiedUrl = verifiedUrl;
             if (docId) currentDocumentId = docId;
@@ -1564,6 +1566,7 @@
         ws.onclose = (event) => {
           if (socket !== ws) return;
           navigationEpoch++;
+          currentDocumentId = "";
           frameEpoch++;
           nextFrame = null;
           paintedFrame = null;
@@ -1797,7 +1800,10 @@
         const startUrl = lastVerifiedUrl;
         const startDocumentId = currentDocumentId;
         const startEpoch = navigationEpoch;
-        if (!startSocket || startSocket.readyState !== WebSocket.OPEN) return;
+        if (!startSocket || startSocket.readyState !== WebSocket.OPEN || !startDocumentId) {
+          showStatusNotice("Live view connecting — try Paste again in a moment");
+          return;
+        }
         try {
           const text = await navigator.clipboard.readText();
           if (
