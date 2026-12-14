@@ -1026,4 +1026,57 @@ describe("vouch-gated card mutations", () => {
     expect(unlockRes.json()).toEqual({ error: "card_mutation_approval_not_pending" });
     expect(unlockRes.body).not.toContain("original-ct");
   });
+
+  it("refuses to release ciphertext if the approval is denied during the final card lookup", async () => {
+    const cardId = await storeCard();
+    const created = await createMutation({ operation: "edit_card", card_id: cardId });
+    const id = (created.json() as { approval_id: string }).approval_id;
+    const ceremony = await cardCeremony(id);
+    const unlockJws = await signHash(
+      ceremony.unlock_payload_sha256!,
+      CREDENTIAL_MUTATION_VOUCH_CONTEXT,
+      `mandate_unlock_lookup_deny_${id}`,
+    );
+
+    const originalGet = deps.e2eCredentialStore.getByIdForAccount.bind(deps.e2eCredentialStore);
+    let lookupCount = 0;
+    let markFinalLookup!: () => void;
+    const finalLookupStarted = new Promise<void>((resolve) => {
+      markFinalLookup = resolve;
+    });
+    let resumeFinalLookup!: () => void;
+    const finalLookupGate = new Promise<void>((resolve) => {
+      resumeFinalLookup = resolve;
+    });
+    deps.e2eCredentialStore.getByIdForAccount = async (targetCardId, targetAccountId) => {
+      lookupCount += 1;
+      // 1st lookup is pre-verification hash binding; 2nd lookup is the final disclosure read.
+      if (lookupCount === 2) {
+        markFinalLookup();
+        await finalLookupGate;
+      }
+      return originalGet(targetCardId, targetAccountId);
+    };
+
+    const unlockPromise = server.inject({
+      method: "POST",
+      url: `/v1/vault/card-mutation-approvals/${id}/unlock`,
+      payload: { jws: unlockJws },
+    });
+    await finalLookupStarted;
+
+    const denied = await server.inject({
+      method: "POST",
+      url: `/v1/approvals/${id}/deny`,
+      headers: { cookie: webCookie },
+      payload: {},
+    });
+    expect(denied.statusCode).toBe(200);
+
+    resumeFinalLookup();
+    const unlockRes = await unlockPromise;
+    expect(unlockRes.statusCode).toBe(409);
+    expect(unlockRes.json()).toEqual({ error: "card_mutation_approval_not_pending" });
+    expect(unlockRes.body).not.toContain("original-ct");
+  });
 });

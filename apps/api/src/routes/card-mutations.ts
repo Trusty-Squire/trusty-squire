@@ -439,9 +439,21 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
       );
       if (signer === null) return;
 
-      // Re-check approval status, expiry, and exact ciphertext version at the
-      // point of disclosure so a concurrent denial, expiry, or card rotation
-      // during mandate verification can never release ciphertext.
+      // Read and compare the ciphertext first, then recheck approval status
+      // and expiry immediately before sending with no intervening await so a
+      // denial or expiry during the card lookup can never release ciphertext.
+      const latestCard = await opts.deps.e2eCredentialStore.getByIdForAccount(
+        record.cardId,
+        record.accountId,
+      );
+      if (latestCard === null) {
+        reply.code(404).send({ error: "card_not_found" });
+        return;
+      }
+      if (latestCard.blob !== card.blob) {
+        reply.code(409).send({ error: "card_changed" });
+        return;
+      }
       const latestRecord = await opts.deps.cardMutationApprovalStore.getById(req.params.id);
       if (latestRecord === null) {
         reply.code(404).send({ error: "card_mutation_approval_not_found" });
@@ -454,18 +466,6 @@ export const registerCardMutationRoutes: FastifyPluginAsync<{
       const postVerifyNow = opts.deps.now?.() ?? new Date();
       if (latestRecord.expiresAt <= postVerifyNow) {
         reply.code(409).send({ error: "card_mutation_approval_expired" });
-        return;
-      }
-      const latestCard = await opts.deps.e2eCredentialStore.getByIdForAccount(
-        latestRecord.cardId,
-        latestRecord.accountId,
-      );
-      if (latestCard === null) {
-        reply.code(404).send({ error: "card_not_found" });
-        return;
-      }
-      if (latestCard.blob !== card.blob) {
-        reply.code(409).send({ error: "card_changed" });
         return;
       }
       return reply.code(200).send({ blob: latestCard.blob });
